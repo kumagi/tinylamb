@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <utility>
+
+#include "common/string_util.hpp"
 
 namespace tinylamb {
 
@@ -583,35 +586,48 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::FromKeys(
 
 namespace {
 
-inline unsigned char FoldAsciiChar(unsigned char c,
-                                   bool case_insensitive) noexcept {
-  if (case_insensitive && c >= 'A' && c <= 'Z') {
-    return static_cast<unsigned char>(c + ('a' - 'A'));
-  }
-  return c;
-}
-
 std::string FoldStringKey(std::string_view key, bool case_insensitive) {
-  std::string out;
-  out.resize(key.size());
-  for (size_t i = 0; i < key.size(); ++i) {
-    out[i] = static_cast<char>(
-        FoldAsciiChar(static_cast<unsigned char>(key[i]), case_insensitive));
+  if (!case_insensitive) {
+    return std::string(key);
   }
-  return out;
+  return AsciiToLower(key);
 }
 
-uint64_t HashStringProbe(std::string_view key, unsigned probe,
-                         bool case_insensitive) noexcept {
-  uint64_t h = (probe == 0) ? 14695981039346656037ULL : 0x9e3779b97f4a7c15ULL;
-  for (const char ch : key) {
-    h ^= static_cast<uint64_t>(
-        FoldAsciiChar(static_cast<unsigned char>(ch), case_insensitive));
-    h *= 1099511628211ULL;
+// Single-pass 64-bit word hash for string Bloom filters (with optional SWAR
+// ASCII case folding). Both probe bit positions derive from this single mix,
+// avoiding two separate byte-by-byte FNV-1a passes per key.
+uint64_t HashStringBase(std::string_view key, bool case_insensitive) noexcept {
+  constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+  uint64_t h = 14695981039346656037ULL ^ (key.size() * kMul);
+  const char* p = key.data();
+  size_t n = key.size();
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, sizeof(w));
+    if (case_insensitive) {
+      w = AsciiToLowerWord(w);
+    }
+    w *= kMul;
+    w ^= w >> 47;
+    w *= kMul;
+    h ^= w;
+    h *= kMul;
+    p += 8;
+    n -= 8;
   }
-  h ^= h >> 33;
-  h *= 0xff51afd7ed558ccdULL;
-  h ^= h >> 33;
+  if (n > 0) {
+    uint64_t tail = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto uc = static_cast<unsigned char>(
+          case_insensitive ? AsciiToLower(p[i]) : p[i]);
+      tail |= static_cast<uint64_t>(uc) << (i * 8);
+    }
+    h ^= tail;
+    h *= kMul;
+  }
+  h ^= h >> 47;
+  h *= kMul;
+  h ^= h >> 47;
   return h;
 }
 
@@ -643,10 +659,11 @@ bool RuntimeFilterGroup::RejectString(std::string_view key) const noexcept {
     return false;
   }
   if (string_use_bloom_) {
+    const uint64_t h = HashStringBase(key, string_case_insensitive_);
+    const uint64_t stride = std::rotl(h, 32) | 1U;
     for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes; ++probe) {
-      const size_t bit = static_cast<size_t>(HashStringProbe(
-                             key, probe, string_case_insensitive_)) &
-                         string_bloom_mask_;
+      const size_t bit =
+          static_cast<size_t>(h + (stride * probe)) & string_bloom_mask_;
       if ((string_bloom_bits_[bit >> 6] & (uint64_t{1} << (bit & 63))) == 0) {
         return true;
       }
@@ -676,12 +693,27 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterGroup::FromStringBloom(
     std::vector<uint64_t> bits, size_t bit_count, size_t distinct_keys,
     bool case_insensitive) {
   auto grp = std::make_shared<RuntimeFilterGroup>();
+  // Match BloomRuntimeFilter's invariant: `bit_count` must be a non-zero power
+  // of two fully covered by `bits`. On non-conforming input, disable string
+  // pruning rather than allowing RejectString to read past
+  // `string_bloom_bits_`.
+  const size_t required_words =
+      (bit_count >> 6) + static_cast<size_t>((bit_count & 63) != 0);
+  if (bit_count == 0 || (bit_count & (bit_count - 1)) != 0 ||
+      bits.size() < required_words) {
+    grp->has_string_filter_ = false;
+    grp->string_use_bloom_ = false;
+    grp->string_case_insensitive_ = case_insensitive;
+    grp->string_distinct_keys_ = 0;
+    grp->string_bloom_mask_ = 0;
+    return grp;
+  }
   grp->has_string_filter_ = true;
   grp->string_case_insensitive_ = case_insensitive;
   grp->string_use_bloom_ = true;
   grp->string_distinct_keys_ = distinct_keys;
   grp->string_bloom_bits_ = std::move(bits);
-  grp->string_bloom_mask_ = (bit_count > 0) ? (bit_count - 1) : 0;
+  grp->string_bloom_mask_ = bit_count - 1;
   return grp;
 }
 
@@ -726,10 +758,11 @@ std::shared_ptr<const RuntimeFilterGroup> StringRuntimeFilterBuilder::Build(
   const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
   std::vector<uint64_t> words(bits / 64, 0);
   for (const std::string& k : keys_) {
+    // Keys in `keys_` are already folded according to `case_insensitive_`.
+    const uint64_t h = HashStringBase(k, false);
+    const uint64_t stride = std::rotl(h, 32) | 1U;
     for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes; ++probe) {
-      // Keys in `keys_` are already folded according to `case_insensitive_`.
-      const size_t bit =
-          static_cast<size_t>(HashStringProbe(k, probe, false)) & (bits - 1);
+      const size_t bit = static_cast<size_t>(h + (stride * probe)) & (bits - 1);
       words[bit >> 6] |= (uint64_t{1} << (bit & 63));
     }
   }

@@ -31,8 +31,10 @@
 #include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
+#include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "query/statement.hpp"
 #include "type/collation.hpp"
@@ -1382,54 +1384,156 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
     return limited;
   }
 
-  // The sort already ordered peers next to each other. Retain only the
-  // boundary row for comparison, and send accepted rows through AddRow so
-  // even an arbitrarily large peer group can spill.
-  const auto tied = [&](const Row& last_row,
-                        const Row& current_row) -> StatusOr<bool> {
-    for (const auto& term : statement.OrderBy()) {
+  // Pre-resolve ORDER BY terms against the projected output schema so that
+  // ordinals, SELECT-list aliases, and already-resolved SELECT-list
+  // expressions read the projected output column directly instead of
+  // re-evaluating input-column references against the post-projection schema
+  // (where an input column may be shadowed by an alias or omitted).
+  struct TieKeySpec {
+    std::optional<size_t> output_col;
+    bool use_explicit_collation{false};
+    Collation collation{Collation::kNone};
+    Expression expression;
+  };
+  const auto is_star_item = [](const NamedExpression& item) {
+    return item.expression != nullptr &&
+           item.expression->Type() == TypeTag::kColumnValue &&
+           item.expression->AsColumnValue().GetColumnName().name == "*";
+  };
+  const auto& select_list = statement.SelectList();
+  const size_t output_cols = input.schema.ColumnCount();
+  std::vector<std::optional<size_t>> select_output_pos(select_list.size(),
+                                                       std::nullopt);
+  size_t first_star = select_list.size();
+  for (size_t i = 0; i < select_list.size(); ++i) {
+    if (is_star_item(select_list[i])) {
+      first_star = i;
+      break;
+    }
+    if (i < output_cols) {
+      select_output_pos[i] = i;
+    }
+  }
+  if (first_star < select_list.size()) {
+    size_t suffix = 0;
+    for (size_t i = select_list.size(); i > first_star + 1; --i) {
+      const size_t idx = i - 1;
+      if (is_star_item(select_list[idx])) {
+        break;
+      }
+      if (suffix < output_cols) {
+        select_output_pos[idx] = output_cols - 1 - suffix;
+        ++suffix;
+      }
+    }
+  }
+
+  std::vector<TieKeySpec> tie_keys;
+  tie_keys.reserve(statement.OrderBy().size());
+  for (const auto& term : statement.OrderBy()) {
+    TieKeySpec spec;
+    spec.expression = term.expression;
+    if (!term.ordinal_resolved && term.expression) {
       // ORDER BY <ordinal> COLLATE 'spec': the sort bound the ordinal to
       // that output column under the spec's collation. Evaluating the
       // COLLATE wrapper per row compares the ordinal literal with itself
       // and ties every row, so resolve to the bound column value first
       // (same gate as the ordinal binding above; an unsupported spec
       // resolves to the engine default exactly as COLLATE() does).
-      if (term.expression) {
-        const std::optional<CollatedOrdinal> collated =
-            AsCollatedOrdinal(term.expression);
-        if (collated.has_value() && collated->ordinal >= 1 &&
-            std::cmp_less_equal(collated->ordinal, last_row.values_.size()) &&
-            std::cmp_less_equal(collated->ordinal,
-                                current_row.values_.size())) {
-          const auto column = static_cast<size_t>(collated->ordinal - 1);
-          const std::optional<Collation> spec = CollationOfSpec(collated->spec);
-          const int cmp = CompareUnderCollation(
-              last_row.values_[column], current_row.values_[column],
-              spec.value_or(Collation::kNone));
-          if (cmp != 0) {
-            return false;
-          }
-          continue;
-        }
+      if (const std::optional<CollatedOrdinal> collated =
+              AsCollatedOrdinal(term.expression);
+          collated.has_value() && collated->ordinal >= 1 &&
+          std::cmp_less_equal(collated->ordinal, output_cols)) {
+        spec.output_col = static_cast<size_t>(collated->ordinal - 1);
+        spec.use_explicit_collation = true;
+        spec.collation =
+            CollationOfSpec(collated->spec).value_or(Collation::kNone);
+        tie_keys.push_back(std::move(spec));
+        continue;
       }
       // ORDER BY <ordinal>: the sort bound the integer to that output
       // column; comparing the literal with itself would tie every row.
-      if (term.expression &&
-          term.expression->Type() == TypeTag::kConstantValue) {
+      if (term.expression->Type() == TypeTag::kConstantValue &&
+          dynamic_cast<const ParameterSlot*>(term.expression.get()) ==
+              nullptr) {
         const Value& ordinal = term.expression->AsConstantValue().GetValue();
-        if (ordinal.type == ValueType::kInt64 && !ordinal.IsUnsigned() &&
-            ordinal.value.int_value >= 1 &&
-            std::cmp_less_equal(ordinal.value.int_value,
-                                last_row.values_.size()) &&
-            std::cmp_less_equal(ordinal.value.int_value,
-                                current_row.values_.size())) {
-          const auto column = static_cast<size_t>(ordinal.value.int_value - 1);
-          if (!EqualUnderCollation(last_row.values_[column],
-                                   current_row.values_[column])) {
-            return false;
-          }
+        if (ordinal.type == ValueType::kInt64 && !ordinal.IsNull() &&
+            !ordinal.IsUnsigned() && ordinal.value.int_value >= 1 &&
+            std::cmp_less_equal(ordinal.value.int_value, output_cols)) {
+          spec.output_col = static_cast<size_t>(ordinal.value.int_value - 1);
+          tie_keys.push_back(std::move(spec));
           continue;
         }
+      }
+    }
+    if (term.expression) {
+      Expression unwrapped = term.expression;
+      bool has_explicit_collation = false;
+      Collation explicit_collation = Collation::kNone;
+      if (term.expression->Type() == TypeTag::kFunctionCallExp) {
+        const auto& call = term.expression->AsFunctionCallExpression();
+        if (call.FuncName() == "collate" && call.Args().size() == 2 &&
+            call.Args()[0] != nullptr) {
+          const Collation static_col = CollationOfExpression(term.expression);
+          if (static_col != Collation::kNone) {
+            unwrapped = call.Args()[0];
+            has_explicit_collation = true;
+            explicit_collation = static_col;
+          }
+        }
+      }
+      if (!term.ordinal_resolved &&
+          unwrapped->Type() == TypeTag::kColumnValue &&
+          unwrapped->AsColumnValue().GetColumnName().schema.empty()) {
+        const std::string& name =
+            unwrapped->AsColumnValue().GetColumnName().name;
+        for (size_t i = 0; i < select_list.size(); ++i) {
+          if (select_output_pos[i].has_value() &&
+              !select_list[i].name.empty() &&
+              IdentifierEquals(select_list[i].name, name)) {
+            spec.output_col = *select_output_pos[i];
+            spec.use_explicit_collation = has_explicit_collation;
+            spec.collation = explicit_collation;
+            break;
+          }
+        }
+      }
+      if (!spec.output_col.has_value()) {
+        const std::string unwrapped_str = unwrapped->ToString();
+        for (size_t i = 0; i < select_list.size(); ++i) {
+          if (select_output_pos[i].has_value() &&
+              select_list[i].expression != nullptr &&
+              select_list[i].expression->ToString() == unwrapped_str) {
+            spec.output_col = *select_output_pos[i];
+            spec.use_explicit_collation = has_explicit_collation;
+            spec.collation = explicit_collation;
+            break;
+          }
+        }
+      }
+    }
+    tie_keys.push_back(std::move(spec));
+  }
+
+  // The sort already ordered peers next to each other. Retain only the
+  // boundary row for comparison, and send accepted rows through AddRow so
+  // even an arbitrarily large peer group can spill.
+  const auto tied = [&](const Row& last_row,
+                        const Row& current_row) -> StatusOr<bool> {
+    for (const TieKeySpec& key : tie_keys) {
+      if (key.output_col.has_value() &&
+          *key.output_col < last_row.values_.size() &&
+          *key.output_col < current_row.values_.size()) {
+        const Value& lhs = last_row.values_[*key.output_col];
+        const Value& rhs = current_row.values_[*key.output_col];
+        if (key.use_explicit_collation) {
+          if (CompareUnderCollation(lhs, rhs, key.collation) != 0) {
+            return false;
+          }
+        } else if (!EqualUnderCollation(lhs, rhs)) {
+          return false;
+        }
+        continue;
       }
       Scope scope_last{
           .row = &last_row, .schema = &input.schema, .outer = outer};
@@ -1437,15 +1541,15 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
           .row = &current_row, .schema = &input.schema, .outer = outer};
       StatusOr<Value> last_or =
           context != nullptr && ctes != nullptr
-              ? TryEvaluate(term.expression, scope_last, nullptr, *context,
+              ? TryEvaluate(key.expression, scope_last, nullptr, *context,
                             *ctes)
-              : term.expression->TryEvaluate(last_row, input.schema);
+              : key.expression->TryEvaluate(last_row, input.schema);
       ASSIGN_OR_RETURN(Value, val_last, (std::move(last_or)));
       StatusOr<Value> curr_or =
           context != nullptr && ctes != nullptr
-              ? TryEvaluate(term.expression, scope_curr, nullptr, *context,
+              ? TryEvaluate(key.expression, scope_curr, nullptr, *context,
                             *ctes)
-              : term.expression->TryEvaluate(current_row, input.schema);
+              : key.expression->TryEvaluate(current_row, input.schema);
       ASSIGN_OR_RETURN(Value, val_curr, (std::move(curr_or)));
       // Peers must collapse exactly the way the ORDER BY grouped them, so a
       // case-insensitive key treats 'a' and 'A' as the same tie instead of

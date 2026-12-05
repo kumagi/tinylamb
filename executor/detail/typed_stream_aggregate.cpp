@@ -434,6 +434,12 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       return std::move(*columnar_tlcs_result);
     }
   }
+  TableLease scan_lease;
+  if (!use_direct_lstable && cached_relation == nullptr) {
+    ASSIGN_OR_RETURN(TableLease, acquired_lease,
+                     table.AcquireLease(context.txn_.ID()));
+    scan_lease = std::move(acquired_lease);
+  }
   Status morsel_status = Status::kSuccess;
   const std::vector<Table::ScanMorsel> morsels =
       (use_direct_lstable || cached_relation != nullptr)

@@ -353,6 +353,7 @@ void RunShard(uint64_t shard) {
 TEST(SqlOocFuzzer, SeededSessionsShard0) { RunShard(0); }
 TEST(SqlOocFuzzer, SeededSessionsShard1) { RunShard(1); }
 TEST(SqlOocFuzzer, SeededSessionsShard2) { RunShard(2); }
+TEST(SqlOocFuzzer, SeededSessionsShard3) { RunShard(3); }
 TEST(SqlOocFuzzer, SeededSessionsShard4) { RunShard(4); }
 TEST(SqlOocFuzzer, SeededSessionsShard5) { RunShard(5); }
 TEST(SqlOocFuzzer, SeededSessionsShard6) { RunShard(6); }

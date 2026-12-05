@@ -2203,6 +2203,24 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
                          uint64_t* count_out, double* sum_out,
                          const Schema* sc = nullptr);
 
+// Dispatches a DOUBLE predicate count/sum to Chimp128ColumnCountSum,
+// AlpRdTansColumnCountSum, or PatasColumnCountSum when the column uses one of
+// those schemes. Returns false if none of the column's row groups uses them.
+bool TryFastDoubleColumnCountSum(const PaxChunk& chunk, slot_t col,
+                                 PaxChunk::CompareOp op, double literal,
+                                 uint64_t* count_out, double* sum_out,
+                                 const Schema* sc = nullptr);
+
+// Compressed-domain block-metadata count/sum for a single DOUBLE sub-region
+// encoded with kChimp128, kAlpRdTans, or kPatas under IEEE-754 range bounds.
+// Returns false when the scheme is unsupported or the region is malformed.
+bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
+                                      PaxChunk::Scheme scheme, uint32_t param,
+                                      uint32_t rows, bool has_lo,
+                                      bool lo_inclusive, double lo, bool has_hi,
+                                      bool hi_inclusive, double hi,
+                                      uint64_t* count_out, double* sum_out);
+
 // Dictionary code histogram over one int64 DICT region: freq[d] counts rows
 // with code d, freq[ncodes] counts clamped (corrupt high) codes. Nulls arrive
 // as raw 0 codes like the decode path. Returns false when the region is not
@@ -2503,9 +2521,9 @@ PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
                                         const std::vector<Predicate>& preds,
                                         uint32_t g, bool all_inside = false);
 
-// Block-level LSTable-native 67-scheme adaptive column encoding/decoding.
+// Block-level LSTable-native 68-scheme adaptive column encoding/decoding.
 // Splits arbitrary-sized column blocks into <= PaxChunk::kRowGroupSize (1024)
-// sub-regions and invokes PaxChunk's full adaptive codec selector (all 67
+// sub-regions and invokes PaxChunk's full adaptive codec selector (all 68
 // PaxChunk::Scheme codecs for INT64/DATE, DOUBLE, and VARCHAR). Used by both
 // persistent `.tlcs` files (`TlcsColumnEncoding::kPaxNative*`) and in-memory
 // `LSTableStore` blocks.
@@ -2538,7 +2556,7 @@ inline constexpr size_t kPaxSchemeCount =
     static_cast<size_t>(PaxChunk::Scheme::kDeltaFastPfor) + 1;
 
 // Per-column sampled adaptive scheme cache (BtrBlocks-style): block 0 and every
-// kProbeInterval sub-regions run full 67-scheme adaptive selection;
+// kProbeInterval sub-regions run full 68-scheme adaptive selection;
 // intermediate sub-regions try the column's winning scheme directly (1 codec
 // instead of ~45), falling back to full adaptive selection if infeasible or if
 // size regresses.
@@ -2577,10 +2595,10 @@ struct PaxColumnSchemeHint {
 // schemes (kAlp, kBitWeave, kForBp, kDict, kOpDict, kConst, kArith, kLane,
 // kRleBp, kPlain, etc.), falling back to single-subregion decode only for dense
 // hits or sequential-only schemes.
-[[nodiscard]] bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
-                                               uint32_t expected_rows,
-                                               std::span<const uint32_t> rows,
-                                               int64_t* dst);
+[[nodiscard]] bool GatherPaxNativeNumericBytes(
+    std::span<const uint8_t> raw, uint32_t expected_rows,
+    std::span<const uint32_t> rows, int64_t* dst,
+    uint64_t* point_rows_out = nullptr, uint64_t* block_rows_out = nullptr);
 
 [[nodiscard]] bool DecodePaxNativeVarcharBlock(const PaxNativeBlock& block,
                                                const uint8_t* nulls,

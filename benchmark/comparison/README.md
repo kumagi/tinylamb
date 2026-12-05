@@ -268,11 +268,8 @@ SQL競合は別集計し、成功TPSへ含めない。PG比10倍以上はp50 1�
 MySQL比は0件。非キー検索／範囲集計の12条件はPG比最大1.54倍、旧PG固定比最大1.72倍。
 書き込み系120条件中55条件で最大／最小TPSが2倍以上変動したため、短時間窓の観測として扱う。
 全表、初回、ロード／索引構築、役割別HTAP、エラー、実行カウンタ、過去値との比較は
-`analysis/`に保存し、本文を次で再生成できる。
-
-```bash
-python3 benchmark/comparison/results/2026-10-29-full5/analysis/generate_report.py
-```
+実験時のローカル出力ディレクトリ `results/2026-10-29-full5/analysis/` に保存した
+（`benchmark/comparison/results/` は `.gitignore` 対象のため、fresh checkout には含まれない）。
 
 既存の実行記録を上書きしない。再測定は`command-*.json`を参照し、対応バイナリと
 新しい`--output`を指定して`run.py`を両構成で実行する。

@@ -125,6 +125,7 @@ struct NamedWindowParts {
   WindowFrameBound frame_start;
   WindowFrameBound frame_end;
   bool has_frame{false};
+  WindowFrameExclusion exclusion{WindowFrameExclusion::kNone};
 };
 
 extern thread_local std::unordered_map<std::string, NamedWindowParts>

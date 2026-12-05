@@ -1181,4 +1181,243 @@ TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedAndSavesWideGather) {
   }
 }
 
+TEST(SimdComparisonKernelTest, CompareDoubleVectorsNaNAndSignedZero) {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> lhs = {-0.0, 0.0,  1.5,  2.5,  qnan, 3.0,  qnan, -inf,
+                             inf,  -1.0, 42.0, -0.0, 10.0, 10.0, qnan};
+  std::vector<double> rhs = {0.0, -0.0, 2.5,  1.5,  1.0,  qnan, qnan, -inf,
+                             inf, 1.0,  42.0, -0.0, 10.0, 11.0, 0.0};
+  while (lhs.size() < 71) {
+    const size_t i = lhs.size();
+    lhs.push_back(i % 7 == 0 ? qnan : static_cast<double>(i) * 0.5);
+    rhs.push_back(i % 11 == 0 ? qnan : static_cast<double>(i % 13) * 0.5);
+  }
+
+  const BinaryOperation ops[] = {
+      BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
+      BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
+  };
+  for (BinaryOperation op : ops) {
+    ValidityBitmap mask;
+    SimdComparisonKernel::CompareDoubleVectors(lhs.data(), rhs.data(),
+                                               lhs.size(), op, &mask);
+
+    ASSERT_EQ(mask.Size(), lhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      const double a = lhs[i];
+      const double b = rhs[i];
+      bool expected = false;
+      switch (op) {
+        case BinaryOperation::kEquals:
+          expected = (a == b);
+          break;
+        case BinaryOperation::kNotEquals:
+          expected = (a != b || std::isnan(a) || std::isnan(b));
+          break;
+        case BinaryOperation::kLessThan:
+          expected = (a < b);
+          break;
+        case BinaryOperation::kLessThanEquals:
+          expected = (a <= b);
+          break;
+        case BinaryOperation::kGreaterThan:
+          expected = (a > b);
+          break;
+        case BinaryOperation::kGreaterThanEquals:
+          expected = (a >= b);
+          break;
+        default:
+          break;
+      }
+      EXPECT_EQ(mask.Get(i), expected) << "i=" << i;
+    }
+  }
+}
+
+TEST(SimdComparisonKernelTest, CompareStringPrefixAndEmbeddedNul) {
+  std::vector<std::string> storage = {
+      "",
+      "a",
+      "abcdefgh",
+      "abcdefgh1",
+      "abcdefgh0",
+      "abcdefgg",
+      "abcdefgi",
+      std::string("abc\0def", 7),
+      std::string("abc\0deg", 7),
+      std::string("abc", 3),
+      "zzzzzzzzzz",
+  };
+  while (storage.size() < 70) {
+    storage.push_back("abcdefgh" + std::to_string(storage.size()));
+  }
+  std::vector<std::string_view> views;
+  views.reserve(storage.size());
+  for (const std::string& s : storage) {
+    views.emplace_back(s);
+  }
+
+  const std::string targets_storage[] = {
+      "",
+      "abcdefgh",
+      "abcdefgh1",
+      std::string("abc\0def", 7),
+  };
+  const BinaryOperation ops[] = {
+      BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
+      BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
+  };
+  for (const std::string& target_str : targets_storage) {
+    const std::string_view target(target_str);
+    for (BinaryOperation op : ops) {
+      ValidityBitmap mask;
+      SimdComparisonKernel::CompareString(views.data(), views.size(), op,
+                                          target, &mask);
+
+      ASSERT_EQ(mask.Size(), views.size());
+      for (size_t i = 0; i < views.size(); ++i) {
+        bool expected = false;
+        switch (op) {
+          case BinaryOperation::kEquals:
+            expected = (views[i] == target);
+            break;
+          case BinaryOperation::kNotEquals:
+            expected = (views[i] != target);
+            break;
+          case BinaryOperation::kLessThan:
+            expected = (views[i] < target);
+            break;
+          case BinaryOperation::kLessThanEquals:
+            expected = (views[i] <= target);
+            break;
+          case BinaryOperation::kGreaterThan:
+            expected = (views[i] > target);
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            expected = (views[i] >= target);
+            break;
+          default:
+            break;
+        }
+        EXPECT_EQ(mask.Get(i), expected) << "i=" << i;
+      }
+    }
+  }
+}
+
+TEST(ValidityBitmapTest, SimdBulkOpsSelectionAndRankScatter) {
+  constexpr size_t kN = 300;
+  ValidityBitmap a(kN, false);
+  ValidityBitmap b(kN, false);
+  std::vector<uint32_t> src(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    src[i] = static_cast<uint32_t>(i * 3 + 7);
+    if (i < 64 || (i % 3 == 0)) {
+      a.SetBit(i);
+    }
+    if ((i >= 64 && i < 128) || (i % 5 == 0)) {
+      b.SetBit(i);
+    }
+  }
+
+  ValidityBitmap and_bm = a.BitwiseAnd(b);
+  ValidityBitmap or_bm = a.BitwiseOr(b);
+  ValidityBitmap not_a = a.BitwiseNot();
+  ValidityBitmap a_and_eq = a;
+  a_and_eq &= b;
+  ValidityBitmap a_or_eq = a;
+  a_or_eq |= b;
+
+  for (size_t i = 0; i < kN; ++i) {
+    EXPECT_EQ(and_bm.Get(i), a.Get(i) && b.Get(i));
+    EXPECT_EQ(a_and_eq.Get(i), a.Get(i) && b.Get(i));
+    EXPECT_EQ(or_bm.Get(i), a.Get(i) || b.Get(i));
+    EXPECT_EQ(a_or_eq.Get(i), a.Get(i) || b.Get(i));
+    EXPECT_EQ(not_a.Get(i), !a.Get(i));
+  }
+
+  SelectionVector sel;
+  a.ToSelectionVector(&sel);
+  ASSERT_EQ(sel.Size(), a.CountValid());
+  size_t pos = 0;
+  for (size_t i = 0; i < kN; ++i) {
+    if (a.Get(i)) {
+      EXPECT_EQ(sel[pos++], static_cast<uint32_t>(i));
+    }
+  }
+
+  std::vector<uint32_t> dst(kN, 0);
+  const size_t scattered = a.RankScatter(src.data(), dst.data());
+  ASSERT_EQ(scattered, a.CountValid());
+  for (size_t i = 0; i < scattered; ++i) {
+    EXPECT_EQ(dst[i], src[sel[i]]);
+  }
+}
+
+TEST(DataChunkTest, AppendGatherFastPathsPreserveValuesAndZoneMaps) {
+  Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kDouble),
+            Column("c", ValueType::kVarChar)});
+  DataChunk src(schema, 128);
+  for (int64_t i = 0; i < 100; ++i) {
+    if (i % 10 == 0) {
+      src.Append(Row({Value(), Value(), Value()}), RowPosition(1, i));
+    } else {
+      src.Append(Row({Value(i), Value(static_cast<double>(i) * 0.5),
+                      Value("s" + std::to_string(i))}),
+                 RowPosition(1, i));
+    }
+  }
+
+  // Full contiguous, sub-slice, clustered runs, and sparse selection.
+  std::vector<std::vector<uint32_t>> selections(4);
+  for (uint32_t i = 0; i < 100; ++i) {
+    selections[0].push_back(i);
+  }
+  for (uint32_t i = 15; i < 65; ++i) {
+    selections[1].push_back(i);
+  }
+  for (uint32_t i = 0; i < 20; ++i) {
+    selections[2].push_back(i);
+  }
+  for (uint32_t i = 50; i < 75; ++i) {
+    selections[2].push_back(i);
+  }
+  selections[3] = {99, 2, 50, 10, 0, 77, 33, 11};
+
+  const std::vector<size_t> proj = {2, 0};
+  for (const auto& sel : selections) {
+    DataChunk dst;
+    dst.AppendGather(src, sel.data(), sel.size());
+
+    ASSERT_EQ(dst.Size(), sel.size());
+    for (size_t i = 0; i < sel.size(); ++i) {
+      EXPECT_EQ(dst.RowAt(i), src.RowAt(sel[i]));
+      EXPECT_EQ(dst.PositionAt(i), src.PositionAt(sel[i]));
+    }
+    EXPECT_TRUE(dst.ZoneMapAt(0).Initialized());
+
+    DataChunk pdst;
+    pdst.AppendGatherProjected(src, sel.data(), sel.size(), proj);
+
+    ASSERT_EQ(pdst.Size(), sel.size());
+    ASSERT_EQ(pdst.ColumnCount(), 2U);
+    for (size_t i = 0; i < sel.size(); ++i) {
+      const Row orig = src.RowAt(sel[i]);
+      EXPECT_EQ(pdst.RowAt(i), Row({orig[2], orig[0]}));
+      EXPECT_EQ(pdst.PositionAt(i), src.PositionAt(sel[i]));
+    }
+  }
+}
+
+TEST(PipelineOpsTest, RenameOpIsPassThrough) {
+  RenameOp op("t", "t_alias");
+
+  EXPECT_TRUE(op.IsPassThrough());
+  EXPECT_TRUE(op.IsRowPreserving());
+}
+
 }  // namespace tinylamb

@@ -162,6 +162,50 @@ constexpr bool IsIdempotentDistinctInsensitive(AggregationType type) noexcept {
   }
 }
 
+std::string RuntimeElementSqlType(const Value& value) {
+  if (value.IsArray()) {
+    return "ARRAY<" + value.ArrayElementSqlType() + ">";
+  }
+  if (value.type == ValueType::kInt64 && value.IsUnsigned()) {
+    return "UINT64";
+  }
+  if (value.type == ValueType::kVarChar) {
+    if (value.IsInterval()) {
+      return "INTERVAL";
+    }
+    return "STRING";
+  }
+  return std::string(ElementSqlTypeName(value.type));
+}
+
+std::string CanonicalArrayElemType(std::string_view type) {
+  std::string upper(type);
+  for (char& c : upper) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  const size_t paren = upper.find('(');
+  const std::string_view bare = paren == std::string_view::npos
+                                    ? std::string_view(upper)
+                                    : std::string_view(upper).substr(0, paren);
+  if (bare == "DOUBLE" || bare == "FLOAT" || bare == "FLOAT32" ||
+      bare == "FLOAT64" || bare == "REAL") {
+    return "FLOAT64";
+  }
+  if (bare == "BIGINT" || bare == "INT64" || bare == "INT" ||
+      bare == "INTEGER" || bare == "INT32" || bare == "INT16" ||
+      bare == "SMALLINT" || bare == "INT8" || bare == "TINYINT") {
+    return "INT64";
+  }
+  if (bare == "VARCHAR" || bare == "TEXT" || bare == "CHAR" ||
+      bare == "STRING") {
+    return "STRING";
+  }
+  if (bare == "BOOLEAN" || bare == "BOOL") {
+    return "BOOL";
+  }
+  return upper;
+}
+
 }  // namespace
 
 AggregateAccumulator::Shape AggregateAccumulator::AnalyzeShape(
@@ -196,18 +240,26 @@ AggregateAccumulator::Shape AggregateAccumulator::AnalyzeShape(
       shape.resolved_element_type = "TIMESTAMP";
     }
   }
-  if (shape.resolved_element_type.empty() && input_schema != nullptr &&
+  if (shape.resolved_element_type.empty() &&
       aggregate->GetType() == AggregationType::kArrayAgg &&
-      aggregate->Child() != nullptr &&
-      aggregate->Child()->Type() == TypeTag::kColumnValue) {
-    const int offset = input_schema->Offset(
-        aggregate->Child()->AsColumnValue().GetColumnName());
-    if (offset >= 0) {
-      const Column& column =
-          input_schema->GetColumn(static_cast<size_t>(offset));
+      aggregate->Child() != nullptr) {
+    if (aggregate->Child()->Type() == TypeTag::kCastExp) {
+      shape.resolved_element_type =
+          aggregate->Child()->AsCastExpression().TargetTypeName();
+    } else {
+      static const Schema empty_schema;
+      const Column column = ProjectionExpressionColumn(
+          "", aggregate->Child(),
+          input_schema != nullptr ? *input_schema : empty_schema);
       shape.resolved_element_type = ElementSqlTypeName(column.Type());
       if (column.Type() == ValueType::kInt64 && column.IsUnsigned()) {
         shape.resolved_element_type = "UINT64";
+      } else if (column.Type() == ValueType::kVarChar) {
+        if (column.IsInterval()) {
+          shape.resolved_element_type = "INTERVAL";
+        } else if (column.GetTextDomain() == TextDomain::kTimestamp) {
+          shape.resolved_element_type = "TIMESTAMP";
+        }
       }
     }
   }
@@ -480,18 +532,42 @@ Status AggregateAccumulator::TryApplyCore(
       }
       break;
     }
-    case AggregationType::kArrayConcatAgg:
+    case AggregationType::kArrayConcatAgg: {
       if (!value.IsArray()) {
         return StatusError(StatusCode::kInvalidArgument,
                            "ARRAY_CONCAT_AGG requires an ARRAY argument");
       }
-      if (concat_elem_type_.empty()) {
-        concat_elem_type_ = value.ArrayElementSqlType();
+      const auto& elements = value.ArrayElements();
+      std::string arr_type = value.ArrayElementSqlType();
+      if (arr_type.empty() && !elements.empty()) {
+        for (const Value& element : elements) {
+          if (!element.IsNull()) {
+            arr_type = RuntimeElementSqlType(element);
+            break;
+          }
+        }
       }
-      for (const Value& element : value.ArrayElements()) {
+      if (!elements.empty()) {
+        if (!arr_type.empty()) {
+          if (!concat_has_non_empty_type_) {
+            concat_elem_type_ = arr_type;
+            concat_has_non_empty_type_ = true;
+          } else if (CanonicalArrayElemType(concat_elem_type_) !=
+                     CanonicalArrayElemType(arr_type)) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "ARRAY_CONCAT_AGG arguments must have matching element types");
+          }
+        }
+      } else if (!concat_has_non_empty_type_ && concat_elem_type_.empty() &&
+                 !arr_type.empty()) {
+        concat_elem_type_ = arr_type;
+      }
+      for (const Value& element : elements) {
         array_values_.push_back(element);
       }
       break;
+    }
     case AggregationType::kElementwiseSum:
     case AggregationType::kElementwiseAvg:
       RETURN_IF_FAIL(TryElementwiseApply(value));
@@ -668,11 +744,13 @@ Status AggregateAccumulator::TryElementwiseApply(const Value& arr) {
     if (element.IsNull()) {
       continue;
     }
-    ++ew_count_[i];
     if (element.type == ValueType::kDouble) {
+      ++ew_count_[i];
       ew_saw_double_[i] = true;
       ew_double_sum_[i] += element.value.double_value;
-    } else {
+    } else if (element.type == ValueType::kInt64 ||
+               element.type == ValueType::kDate) {
+      ++ew_count_[i];
       // GoogleSQL SUM raises on INT64 overflow rather than wrapping; keep
       // ELEMENTWISE_SUM on the same contract. AVG (and SUM lanes already
       // widened to DOUBLE) finish in double, so spill the addend there.
@@ -688,6 +766,12 @@ Status AggregateAccumulator::TryElementwiseApply(const Value& arr) {
       } else {
         ew_int_sum_[i] = updated;
       }
+    } else {
+      // VARCHAR/ARRAY/other payloads have no int_value to sum; reading
+      // the union member anyway produced meaningless totals (matches
+      // window_eval.cpp).
+      return StatusError(StatusCode::kInvalidArgument,
+                         "numeric value required");
     }
   }
 
@@ -1952,14 +2036,13 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       if (element_type.empty()) {
         for (const Value& value : array_values_) {
           if (!value.IsNull()) {
-            element_type = ElementSqlTypeName(value.type);
-            if (element_type == "STRING" && value.type == ValueType::kVarChar &&
-                LooksLikeZonedTimestampText(value.value.varchar_value)) {
-              element_type = "TIMESTAMP";
-            }
+            element_type = RuntimeElementSqlType(value);
             break;
           }
         }
+      }
+      if (element_type.empty()) {
+        element_type = "INT64";
       }
       return Value::Array(array_values_, std::move(element_type));
     }

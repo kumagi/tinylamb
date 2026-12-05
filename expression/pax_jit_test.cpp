@@ -490,44 +490,66 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
 
   std::array<bool, kPaxSchemeCount> covered_ids{};
 
-  auto check_int_scheme =
-      [&](const char* name, PaxChunk::Scheme expected_scheme,
-          const std::vector<int64_t>& vals, std::span<const uint8_t> nulls,
-          int64_t lo, int64_t hi) {
-        setenv("TINYLAMB_FORCE_SCHEME", name, 1);
-        const PaxNativeBlock blk =
-            EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, nulls);
-        unsetenv("TINYLAMB_FORCE_SCHEME");
-        ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
-        EXPECT_EQ(blk.subs[0].scheme, expected_scheme)
-            << "forced scheme=" << name
-            << " actually stored id=" << static_cast<int>(blk.subs[0].scheme);
-        covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
+  auto check_int_scheme = [&](const char* name,
+                              PaxChunk::Scheme expected_scheme,
+                              const std::vector<int64_t>& vals,
+                              std::span<const uint8_t> nulls, int64_t lo,
+                              int64_t hi) {
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, nulls);
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
+    EXPECT_EQ(blk.subs[0].scheme, expected_scheme)
+        << "forced scheme=" << name
+        << " actually stored id=" << static_cast<int>(blk.subs[0].scheme);
+    covered_ids[static_cast<size_t>(blk.subs[0].scheme)] = true;
 
-        uint64_t exp_cnt = 0;
-        __int128 exp_sum = 0;
-        for (uint32_t i = 0; i < vals.size(); ++i) {
-          const int64_t v = (!nulls.empty() && nulls[i] != 0) ? 0 : vals[i];
-          if (v >= lo && v <= hi) {
-            ++exp_cnt;
-            exp_sum += static_cast<__int128>(v);
-          }
-        }
+    uint64_t exp_cnt = 0;
+    __int128 exp_sum = 0;
+    for (uint32_t i = 0; i < vals.size(); ++i) {
+      const int64_t v = (!nulls.empty() && nulls[i] != 0) ? 0 : vals[i];
+      if (v >= lo && v <= hi) {
+        ++exp_cnt;
+        exp_sum += static_cast<__int128>(v);
+      }
+    }
 
-        const PaxIntRangePred pred{
-            .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
-        const auto res = PaxCompressedJit::FilterCountSumBlock(blk, pred);
-        EXPECT_EQ(res.count, exp_cnt) << "scheme=" << name;
-        EXPECT_EQ(res.sum, exp_sum) << "scheme=" << name;
-        EXPECT_EQ(res.stats.rgs_fallback, 0U) << "scheme=" << name;
+    const PaxIntRangePred pred{
+        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
+    const auto res = PaxCompressedJit::FilterCountSumBlock(blk, pred);
+    EXPECT_EQ(res.count, exp_cnt) << "scheme=" << name;
+    EXPECT_EQ(res.sum, exp_sum) << "scheme=" << name;
+    EXPECT_EQ(res.stats.rgs_fallback, 0U) << "scheme=" << name;
+    const bool expect_direct_int =
+        expected_scheme == PaxChunk::Scheme::kConst ||
+        expected_scheme == PaxChunk::Scheme::kPlain ||
+        expected_scheme == PaxChunk::Scheme::kForBp ||
+        expected_scheme == PaxChunk::Scheme::kBitWeave ||
+        expected_scheme == PaxChunk::Scheme::kRle ||
+        expected_scheme == PaxChunk::Scheme::kBitmap;
+    if (expect_direct_int && expected_scheme != PaxChunk::Scheme::kRle) {
+      EXPECT_GT(res.stats.rgs_jit_direct_compressed, 0U) << "scheme=" << name;
+      EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "scheme=" << name;
+    } else {
+      EXPECT_GT(res.stats.rgs_jit_direct_compressed +
+                    res.stats.rgs_jit_decompressed +
+                    res.stats.rgs_pruned_empty + res.stats.rgs_pruned_full,
+                0U)
+          << "scheme=" << name;
+    }
 
-        alignas(64) std::array<uint64_t, 16> mask{};
-        PaxJitStats mst;
-        const uint32_t alive = PaxCompressedJit::FilterMaskSubRegion(
-            blk.subs[0], pred, /*and_mode=*/false, mask.data(), &mst);
-        EXPECT_EQ(alive, exp_cnt) << "mask scheme=" << name;
-        EXPECT_EQ(mst.rgs_fallback, 0U) << "mask scheme=" << name;
-      };
+    alignas(64) std::array<uint64_t, 16> mask{};
+    PaxJitStats mst;
+    const uint32_t alive = PaxCompressedJit::FilterMaskSubRegion(
+        blk.subs[0], pred, /*and_mode=*/false, mask.data(), &mst);
+    EXPECT_EQ(alive, exp_cnt) << "mask scheme=" << name;
+    EXPECT_EQ(mst.rgs_fallback, 0U) << "mask scheme=" << name;
+    if (expect_direct_int && expected_scheme != PaxChunk::Scheme::kRle) {
+      EXPECT_GT(mst.rgs_jit_direct_compressed, 0U) << "mask scheme=" << name;
+      EXPECT_EQ(mst.rgs_jit_decompressed, 0U) << "mask scheme=" << name;
+    }
+  };
 
   const std::vector<std::pair<const char*, PaxChunk::Scheme>> mono_schemes = {
       {"PLAIN", PaxChunk::Scheme::kPlain},
@@ -2381,26 +2403,42 @@ TEST(PaxCompressedJitTest, AlpSparseGatherRespectsExceptionsAndInnerBackend) {
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kConst,
                                          const_inner, make_excs(8)),
                    246, false, kN});
-  cases.push_back({"dict_alive256_nexc8_gathers",
+  cases.push_back({"dict_alive344_nexc8_gathers",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kDict,
                                          dict_inner, make_excs(8)),
-                   256, true, 256});
-  cases.push_back({"dict_alive360_nexc8_batches",
+                   344, true, 344});
+  cases.push_back({"dict_alive380_nexc8_batches",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kDict,
                                          dict_inner, make_excs(8)),
-                   360, false, kN});
+                   380, false, kN});
+  cases.push_back({"dict_alive455_nexc256_gathers",
+                   MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kDict,
+                                         dict_inner, make_excs(256)),
+                   455, true, 455});
+  cases.push_back({"dict_alive500_nexc256_batches",
+                   MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kDict,
+                                         dict_inner, make_excs(256)),
+                   500, false, kN});
   cases.push_back({"bw_alive8_nexc256_gathers",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kBitWeave,
                                          bw_inner, make_excs(256)),
                    8, true, 8});
-  cases.push_back({"bw_alive256_nexc8_gathers",
+  cases.push_back({"bw_alive380_nexc8_gathers",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kBitWeave,
                                          bw_inner, make_excs(8)),
-                   256, true, 256});
-  cases.push_back({"bw_alive520_nexc8_batches",
+                   380, true, 380});
+  cases.push_back({"bw_alive420_nexc8_batches",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kBitWeave,
                                          bw_inner, make_excs(8)),
-                   520, false, kN});
+                   420, false, kN});
+  cases.push_back({"bw_alive500_nexc256_gathers",
+                   MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kBitWeave,
+                                         bw_inner, make_excs(256)),
+                   500, true, 500});
+  cases.push_back({"bw_alive550_nexc256_batches",
+                   MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kBitWeave,
+                                         bw_inner, make_excs(256)),
+                   550, false, kN});
   cases.push_back({"rle_alive8_nexc1_batches",
                    MakeSyntheticAlpBlock(kN, 1, PaxChunk::Scheme::kRle,
                                          rle_inner, make_excs(1)),
@@ -2448,6 +2486,52 @@ TEST(PaxCompressedJitTest, AlpSparseGatherRespectsExceptionsAndInnerBackend) {
     EXPECT_EQ(res.stats.decompressed_bytes,
               tc.expect_decompressed_rows * sizeof(double));
   }
+}
+
+TEST(PaxCompressedJitTest, NativeGridZoneMapAllPassFirstPredCountStar) {
+  constexpr uint32_t kN = 512;
+  std::vector<int64_t> ids(kN);
+  std::vector<int64_t> ks(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    ids[i] = static_cast<int64_t>(i);
+    ks[i] = static_cast<int64_t>(i);
+  }
+  const PaxNativeBlock id_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, ids, {});
+  const PaxNativeBlock k_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, ks, {});
+  const uint32_t block_rows[1] = {kN};
+  const PaxNativeColBlockRef cols[2] = {
+      {.raw_bytes = {},
+       .owned_block = &id_blk,
+       .has_null = false,
+       .has_min_max = true,
+       .min_int = 0,
+       .max_int = static_cast<int64_t>(kN - 1)},
+      {.raw_bytes = {},
+       .owned_block = &k_blk,
+       .has_null = false,
+       .has_min_max = true,
+       .min_int = 0,
+       .max_int = static_cast<int64_t>(kN - 1)},
+  };
+  const PaxNativeGrid grid{
+      .block_count = 1, .col_count = 2, .block_rows = block_rows, .cols = cols};
+  const std::array<PaxIntRangePred, 2> ipreds = {
+      PaxIntRangePred{.col = 0, .has_lo = true, .lo = 0, .has_hi = false},
+      PaxIntRangePred{.col = 1, .has_lo = false, .has_hi = true, .hi = 199},
+  };
+  const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kCountStar};
+
+  const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, ipreds, {}, {}, agg_spec, 1);
+  const auto rows_res =
+      PaxCompressedJit::FilterRowIndicesNativeGrid(grid, ipreds, {}, {}, 1);
+
+  EXPECT_EQ(agg_res.count, 200U);
+  EXPECT_EQ(agg_res.stats.rgs_fallback, 0U);
+  EXPECT_EQ(rows_res.row_indices.size(), 200U);
+  EXPECT_EQ(rows_res.stats.rgs_fallback, 0U);
 }
 
 }  // namespace

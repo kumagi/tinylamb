@@ -1863,8 +1863,8 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
   // (the shared-build parallel join has no filter contract), so the dynamic
   // filter shape and the parallel shape are mutually exclusive.
   const bool dynamic_filter = PrefersDynamicFilter();
-  // Inner equi hash joins go parallel past the threshold (TODO.md item
-  // 5b): workers share one concurrent build table, then probe concurrently.
+  // Inner equi hash joins go parallel past the threshold: workers share one
+  // concurrent build table, then probe concurrently.
   // The threshold mirrors the scan/aggregation ones (thread startup only
   // pays past ~8k rows). Semi/anti/outer shapes return above and keep their
   // sequential executors. Null-safe keys (IS NOT DISTINCT FROM) stay

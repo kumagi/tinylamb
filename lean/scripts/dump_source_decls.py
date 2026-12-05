@@ -137,11 +137,12 @@ def main():
                 body = ''
                 if kind in ('def', 'abbrev', 'instance') or term in ('|', 'eol'):
                     nxt = matches[idx+1].start() if idx+1 < len(matches) else len(masked)
-                    body = norm(masked[endpos:nxt])
+                    raw_body = masked[endpos:nxt]
                     # cut at next top-level structural keyword (inductive/structure/etc. not in KIND)
-                    mcut = re.search(r'(?m)^(?:inductive|structure|class|example|notation|syntax|macro|elab|initialize|register_|set_option|end|namespace|section|open|variable|import|#|deriving)\b', body)
-                    if mcut: body = body[:mcut.start()]
-                    body = body[:6000]
+                    # before normalizing whitespace so (?m)^ matches line starts.
+                    mcut = re.search(r'(?m)^(?:inductive|structure|class|example|notation|syntax|macro|elab|initialize|register_|set_option|end|namespace|section|open|variable|import|#|deriving)\b', raw_body)
+                    if mcut: raw_body = raw_body[:mcut.start()]
+                    body = norm(raw_body)[:6000]
                 decls.append({
                     'file': os.path.relpath(path, ROOT),
                     'line': line_no + 1,

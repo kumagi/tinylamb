@@ -96,9 +96,7 @@ inline size_t DeserializeU64(const char* pos, uint64_t* out) {
 }
 
 // Contract: the caller must guarantee that `pos` holds at least
-// SerializeSize(bin) writable/readable bytes. DeserializeStringView trusts the
-// stored length prefix and cannot bounds-check without an end pointer; page
-// images are validated (checksummed) before deserialization.
+// SerializeSize(bin) writable bytes.
 size_t SerializeStringView(char* pos, std::string_view bin);
 inline size_t SerializeSlot(char* pos, slot_t slot) {
   return SerializeU16(pos, slot);
@@ -121,6 +119,11 @@ inline size_t SerializeDouble(char* pos, double d) {
   return SerializeU64(pos, std::bit_cast<uint64_t>(d));
 }
 
+// Unchecked 2-argument overload: trusts the stored length prefix because no
+// `end` pointer is supplied. Callers must ensure the input buffer was already
+// validated (e.g., via page checksum verification) before calling this
+// overload; for untrusted or unverified input, use the 3-argument
+// bounds-checked overload `DeserializeStringView(pos, end, out)` below.
 inline size_t DeserializeStringView(const char* pos, std::string_view* out) {
   bin_size_t len = 0;
   DeserializeU16(pos, &len);

@@ -132,7 +132,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/planning_heuristics.hpp -> query/statement.hpp",
     "executor/detail/relational_sort_limit.cpp -> query/statement.hpp",
     "executor/detail/scan_filter.cpp -> query/statement.hpp",
-    "executor/detail/scan_filter.hpp -> query/statement.hpp",
     "executor/detail/subquery_runtime.cpp -> query/statement.hpp",
     "executor/detail/subquery_runtime.hpp -> query/statement.hpp",
     "executor/detail/typed_column_eval.cpp -> query/statement.hpp",
@@ -142,7 +141,6 @@ DEFAULT_ALLOWLIST = (
     "executor/detail/typed_stream_aggregate_partitioned.hpp -> query/statement.hpp",
     "executor/detail/window_eval.cpp -> query/statement.hpp",
     "executor/detail/window_eval.hpp -> query/statement.hpp",
-    "executor/detail/window_eval_internal.hpp -> query/statement.hpp",
     "executor/relational.cpp -> query/statement.hpp",
     # apply / recursive_cte / unnest 物理演算子とその plan ノードは
     # SelectStatement IR を直接扱う (relational と同じ V3' 系)。
@@ -426,13 +424,29 @@ def main():
     for src, src_layer, include, dst_layer in sorted(unallowed):
         print(f"VIOLATION {src} [{src_layer}] -> {include} [{dst_layer}]")
 
+    # Detect stale allowlist entries so paid-off layering debt cannot silently
+    # re-authorize future regressions. Check DEFAULT_ALLOWLIST when scanning
+    # the real repository (synthetic --root fixtures only contain a subset of
+    # files), and always check any explicit --allowlist entries.
+    edges = [f"{v[0]} -> {v[2]}" for v in violations]
+    stale = []
+    if root.resolve() == ROOT.resolve():
+        for pattern in DEFAULT_ALLOWLIST:
+            if not any(fnmatch.fnmatchcase(edge, pattern) for edge in edges):
+                stale.append(pattern)
+    for pattern in extra:
+        if not any(fnmatch.fnmatchcase(edge, pattern) for edge in edges):
+            stale.append(pattern)
+    for pattern in stale:
+        print(f"STALE ALLOWLIST {pattern}")
+
     counts = {}
     for src, src_layer, _, dst_layer in violations:
         counts[f"{src_layer}->{dst_layer}"] = counts.get(f"{src_layer}->{dst_layer}", 0) + 1
     print(f"{len(violations)} upward edge(s): "
           + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
           + f"; allowlisted={len(violations) - len(unallowed)}")
-    return 1 if unallowed else 0
+    return 1 if (unallowed or stale) else 0
 
 
 if __name__ == "__main__":

@@ -440,7 +440,7 @@ class ColumnCollector {
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   // Physical-order adjacency tracking for the clustering correlation
-  // (TODO.md item 1a). NULLs neither start nor break a run: they are skipped
+  // NULLs neither start nor break a run: they are skipped
   // so the fraction still reflects the order of stored values.
   Value prev_;
   bool has_prev_{false};

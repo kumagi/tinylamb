@@ -1118,6 +1118,21 @@ TEST(PlatformTimeZoneTest, UnknownTimeZonesStayBoundedWithoutCrashing) {
   EXPECT_TRUE(IsKnownTimeZone("UTC"));
 }
 
+TEST(PlatformTimeZoneTest, LegacyBackwardZoneAliasesResolve) {
+  for (const char* alias :
+       {"US/Eastern", "Canada/Eastern", "Brazil/East", "Mexico/General",
+        "Chile/Continental", "NZ", "NZ-CHAT", "Singapore", "Turkey",
+        "Australia/NSW"}) {
+    EXPECT_TRUE(IsKnownTimeZone(alias)) << alias;
+    EXPECT_TRUE(
+        TimeZoneOffsetAtLocalTime(alias, 2024, 1, 15, 12, 0, 0).has_value())
+        << alias;
+  }
+  EXPECT_EQ(
+      TimeZoneOffsetAtLocalTime("Canada/Eastern", 2024, 1, 15, 12, 0, 0),
+      TimeZoneOffsetAtLocalTime("America/Toronto", 2024, 1, 15, 12, 0, 0));
+}
+
 TEST(SoftExtendedAuditTest, CoversSpecialValuesAndDivision) {
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();

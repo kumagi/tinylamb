@@ -1,5 +1,6 @@
-#include "common/platform/process.hpp"
-#include "protocol.hpp"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
@@ -7,10 +8,10 @@
 #include <cstring>
 #include <iostream>
 #include <string>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 #include <vector>
+
+#include "common/platform/process.hpp"
+#include "protocol.hpp"
 
 namespace {
 
@@ -55,6 +56,16 @@ int main(int argc, char** argv) {
   }
 
   if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    ExecLocal(argc, argv);
+  }
+
+  struct ucred cred{};
+  socklen_t cred_len = sizeof(cred);
+  if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+      cred.uid != ::geteuid()) {
+    std::cerr << "distcomp: rejecting untrusted coordinator peer uid="
+              << cred.uid << "\n";
     ::close(fd);
     ExecLocal(argc, argv);
   }
@@ -109,10 +120,12 @@ int main(int argc, char** argv) {
   }
 
   if (!out_str.empty()) {
-    std::cout.write(out_str.data(), static_cast<std::streamsize>(out_str.size()));
+    std::cout.write(out_str.data(),
+                    static_cast<std::streamsize>(out_str.size()));
   }
   if (!err_str.empty()) {
-    std::cerr.write(err_str.data(), static_cast<std::streamsize>(err_str.size()));
+    std::cerr.write(err_str.data(),
+                    static_cast<std::streamsize>(err_str.size()));
   }
   return exit_code;
 }

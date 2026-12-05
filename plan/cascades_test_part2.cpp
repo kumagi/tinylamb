@@ -1639,9 +1639,9 @@ TEST(CascadesTest, DynamicFilterPushdownJoinSkipsNonEqualityJoins) {
   EXPECT_TRUE(search.GetMemo().Get(g2).dynamic_filter_keys.empty());
 }
 
-// A multi-relation probe group is left alone: the filter would have to be
-// pushed through a join, which this rule does not model.
-TEST(CascadesTest, DynamicFilterPushdownJoinSkipsMultiRelationProbe) {
+// A multi-relation inner/semi probe group is annotated so the dynamic filter
+// can propagate through inner/semi joins in a 3+ table chain.
+TEST(CascadesTest, DynamicFilterPushdownJoinAnnotatesMultiRelationInnerProbe) {
   Memo memo;
   (void)memo.Build({"t1", "t2", "t3"});
   const GroupId g1 = memo.EnsureGroup({"t1"});
@@ -2315,6 +2315,46 @@ TEST(CascadesTest, RecursiveTerminationPredicatePushdown) {
     }
   }
   EXPECT_TRUE(found_narrowed);
+}
+
+TEST(CascadesTest, TransitiveInferencePropagatesInIsNotNullAndLike) {
+  Memo memo;
+  const GroupId root = memo.Build({"t1", "t2"});
+  const GroupId g1 = memo.EnsureGroup({"t1"});
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  memo.MergeScanFilter(
+      g1, CombineConjuncts(
+              {InExpressionExp(ColumnValueExp(ColumnName("t1", "id")),
+                               {ConstantValueExp(Value(int64_t{1})),
+                                ConstantValueExp(Value(int64_t{2}))}),
+               UnaryExpressionExp(ColumnValueExp(ColumnName("t1", "id")),
+                                  UnaryOperation::kIsNotNull),
+               BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "name")),
+                                   BinaryOperation::kLike,
+                                   ConstantValueExp(Value("abc%")))}));
+  memo.AddExpression(
+      root,
+      LogicalExpression{
+          .operation = LogicalOperator::kJoin,
+          .children = {g1, g2},
+          .predicate = CombineConjuncts(
+              {BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "id")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("t2", "id"))),
+               BinaryExpressionExp(
+                   ColumnValueExp(ColumnName("t1", "name")),
+                   BinaryOperation::kEquals,
+                   ColumnValueExp(ColumnName("t2", "name")))})});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(root);
+
+  const Expression t2_filter = search.GetMemo().Get(g2).filter;
+  ASSERT_NE(t2_filter, nullptr);
+  const std::string filter_text = t2_filter->ToString();
+  EXPECT_NE(filter_text.find("t2.id IN"), std::string::npos) << filter_text;
+  EXPECT_NE(filter_text.find("IS NOT NULL"), std::string::npos) << filter_text;
+  EXPECT_NE(filter_text.find("t2.name LIKE"), std::string::npos) << filter_text;
 }
 
 }  // namespace tinylamb::cascades

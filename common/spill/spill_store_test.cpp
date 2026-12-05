@@ -1,10 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "common/spill/spill_store.hpp"
 
-#include <array>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -736,6 +736,35 @@ TEST(SpillStoreTest, RejectsInvalidArgumentsAndRecoversBlocksOnDrop) {
             Status::kSuccess);
   EXPECT_EQ(store.Stats().live_segments, 1U);
   store.DropSegment(seg2);
+}
+
+TEST(SpillStoreTest, PositiveSubBlockTempLimitRoundsUpToWholeBlocks) {
+  TempDirGuard dir("spill_store_subblock_limit");
+  SpillStore small_store(
+      SpillStoreOptions{.temp_dir = dir.path,
+                        .temp_limit_bytes = SpillStore::kBlockSize - 1,
+                        .use_global_temp_limit = false});
+
+  auto seg_or = small_store.AllocateSegment();
+  ASSERT_TRUE(seg_or.HasValue());
+  const char byte = 'x';
+  EXPECT_EQ(small_store.Append(seg_or.Value(), &byte, 1), Status::kSuccess);
+
+  std::vector<uint8_t> full_block(SpillStore::kBlockSize, 0x42);
+  EXPECT_EQ(
+      small_store.Append(seg_or.Value(), full_block.data(), full_block.size())
+          .GetCode(),
+      StatusCode::kNoSpace);
+
+  SpillStore unaligned_store(SpillStoreOptions{.temp_dir = dir.path,
+                                               .temp_limit_bytes = 100000,
+                                               .use_global_temp_limit = false});
+  auto seg2_or = unaligned_store.AllocateSegment();
+  ASSERT_TRUE(seg2_or.HasValue());
+  std::vector<uint8_t> payload(100000, 0x55);
+  EXPECT_EQ(
+      unaligned_store.Append(seg2_or.Value(), payload.data(), payload.size()),
+      Status::kSuccess);
 }
 
 }  // namespace

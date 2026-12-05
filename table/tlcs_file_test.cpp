@@ -40,6 +40,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/full_scan.hpp"
 #include "expression/pax_jit.hpp"
 #include "index/index_schema.hpp"
 #include "query/sql_engine.hpp"
@@ -4143,6 +4144,92 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
   }
 
   reopened->DeleteAll();
+}
+
+TEST(TlcsFileTest, StreamCacheLimitRejectsNegativeAndOverflowEnv) {
+  const size_t baseline = TlcsFile::StreamBlockCacheLimitBytes();
+
+  size_t neg_val = 0;
+  {
+    ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "-1");
+    neg_val = TlcsFile::StreamBlockCacheLimitBytes();
+  }
+  size_t overflow_val = 0;
+  {
+    ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES",
+                     "999999999999999999999999999999");
+    overflow_val = TlcsFile::StreamBlockCacheLimitBytes();
+  }
+  size_t small_val = 0;
+  {
+    ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "1024");
+    small_val = TlcsFile::StreamBlockCacheLimitBytes();
+  }
+
+  EXPECT_EQ(neg_val, baseline);
+  EXPECT_EQ(overflow_val, baseline);
+  if (baseline >= 1024) {
+    EXPECT_EQ(small_val, 1024U);
+  }
+}
+
+TEST(TlcsFileTest, FullScanRuntimeFilterCapsAndExactRowCountGate) {
+  const std::string prefix = "full_scan_rf_cap_test-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("RfCapTbl", {Column("k", ValueType::kInt64),
+                                   Column("s", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "RfCapTbl"));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value("s" + std::to_string(i))}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "RfCapTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+
+  StringRuntimeFilterBuilder vbuilder;
+  vbuilder.Observe("s1");
+  const std::shared_ptr<const RuntimeFilterGroup> vrf = vbuilder.Build();
+
+  StringRuntimeFilterBuilder cbuilder;
+  std::string key_buf;
+  AppendTupleKeyInt64(&key_buf, 1);
+  AppendTupleKeyString(&key_buf, "s1", false);
+  cbuilder.Observe(key_buf);
+  const std::shared_ptr<const RuntimeFilterGroup> crf = cbuilder.Build();
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "RfCapTbl"));
+
+  FullScan vscan(ro.txn_, tbl);
+  EXPECT_EQ(vscan.TryExactUnfilteredRowCount(), std::optional<uint64_t>(16));
+  for (int i = 0; i < 7; ++i) {
+    EXPECT_TRUE(vscan.AttachRuntimeFilter(vrf, 1, ValueType::kVarChar));
+  }
+  EXPECT_FALSE(vscan.AttachRuntimeFilter(vrf, 1, ValueType::kVarChar));
+  EXPECT_EQ(vscan.TryExactUnfilteredRowCount(), std::nullopt);
+
+  FullScan cscan(ro.txn_, tbl);
+  EXPECT_EQ(cscan.TryExactUnfilteredRowCount(), std::optional<uint64_t>(16));
+  const std::vector<slot_t> cols = {0, 1};
+  const std::vector<ValueType> types = {ValueType::kInt64, ValueType::kVarChar};
+  const std::vector<bool> ci = {false, false};
+  for (int i = 0; i < 7; ++i) {
+    EXPECT_TRUE(cscan.AttachCompositeRuntimeFilter(crf, cols, types, ci));
+  }
+  EXPECT_FALSE(cscan.AttachCompositeRuntimeFilter(crf, cols, types, ci));
+  EXPECT_EQ(cscan.TryExactUnfilteredRowCount(), std::nullopt);
+
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace

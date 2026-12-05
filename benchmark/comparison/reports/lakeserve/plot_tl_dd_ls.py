@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Merge TinyLamb (v4) + DuckDB 2.0.0 + Lakeserve 0.2.0 across 12 suites and plot Speed & On-Disk Size."""
 import json
+import os
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
@@ -163,12 +164,26 @@ def main():
                 f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS"
             )
         else:
-            p30 = pts[-2]
-            r_ls30 = p30["lakeserve_s"] / p30["tinylamb_s"]
-            ann = (
-                f"@SF=100: TL {p_last['tinylamb_s']:.2f}s ({r_dd:.2f}x vs DD)\n"
-                f"LS @SF=30: {p30['lakeserve_s']:.1f}s ({r_ls30:.0f}x) | @SF=100: H5 >180s"
+            prev = next(
+                (p for p in reversed(pts[:-1]) if p["lakeserve_s"] is not None and p["tinylamb_s"]),
+                None,
             )
+            fail_info = f"{p_last['lakeserve_ok']}/{p_last['lakeserve_total_q']} ok"
+            errs = p_last.get("lakeserve_errors") or {}
+            if errs:
+                fail_info = f"{','.join(sorted(errs))} fail ({fail_info})"
+            last_sf = sf_label(p_last["sf"])
+            if prev is not None:
+                r_ls_prev = prev["lakeserve_s"] / prev["tinylamb_s"]
+                ann = (
+                    f"@SF={last_sf}: TL {p_last['tinylamb_s']:.2f}s ({r_dd:.2f}x vs DD)\n"
+                    f"LS @SF={sf_label(prev['sf'])}: {prev['lakeserve_s']:.1f}s ({r_ls_prev:.0f}x) | @SF={last_sf}: {fail_info}"
+                )
+            else:
+                ann = (
+                    f"@SF={last_sf}: TL {p_last['tinylamb_s']:.2f}s ({r_dd:.2f}x vs DD)\n"
+                    f"LS @SF={last_sf}: {fail_info}"
+                )
         ax.text(
             0.03, 0.96, ann,
             transform=ax.transAxes, ha="left", va="top", fontsize=7.4, fontweight="bold",

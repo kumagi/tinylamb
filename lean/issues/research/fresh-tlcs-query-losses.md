@@ -2,7 +2,7 @@
 
 2026年11月26日16時18分（日本時間）完了の `fresh-tlcs-20261126` を対象に、正解照合が通り tinylamb の中央値が少なくとも一方の相手より遅かった **89クエリ**に、演算と保証を表す名前の Lean 命題を1件ずつ割り当てた。対 DuckDB が86敗、対 ClickHouse が23敗で、20クエリは両方に負けた。前回の `after-ed-cb-20261126` と比べ、75件が継続、14件が今回新たに敗北、8件が敗北を脱した。[前回の対応表](november26-queries.md)
 
-TPC-H SF10（22問）、TPC-DS SF10（99問）、ClickBench 全量（43問）、派生分析5種（26問）、クラウド・BI の tinylamb 計測あり23ケースを調べた。TPC-DS Q44 は結果照合不一致。Iceberg native は tinylamb の時間がなく、CostBench・PBench の比較可能なケースに敗北はなかった。主要3系列の ClickHouse の結果は164問すべて前回の保存記録と同一。通常の速度比較は8スレッド、ウォームアップ後3回の中央値を用い、僅差も含む。公式測定のサンプルを追加したり、統計的有意差を判定したりはしていない。[主要3系列の測定概要](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/summary.json)・[派生分析の測定](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/analytics/results.jsonl)・[クラウド・BI の測定](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/cloud_bi/measurements.json)
+TPC-H SF10（22問）、TPC-DS SF10（99問）、ClickBench 全量（43問）、派生分析5種（26問）、クラウド・BI の tinylamb 計測あり23ケースを調べた。TPC-DS Q44 は結果照合不一致。Iceberg native は tinylamb の時間がなく、CostBench・PBench の比較可能なケースに敗北はなかった。主要3系列の ClickHouse の結果は164問すべて前回の保存記録と同一。通常の速度比較は8スレッド、ウォームアップ後3回の中央値を用い、僅差も含む。公式測定のサンプルを追加したり、統計的有意差を判定したりはしていない。[主要3系列の測定概要](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/summary.json)・[派生分析の測定](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/analytics/results.jsonl)・[クラウド・BI の測定](../../../build/benchmarks/three-db-sf10-20261122/fresh-tlcs-20261126/cloud_bi/measurements.json)（本文書内の `build/` 配下リンクは `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。
 
 ## 実データで確認した二つの候補
 

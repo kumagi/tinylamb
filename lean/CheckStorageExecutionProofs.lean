@@ -27,9 +27,11 @@ run_cmd do
   for (name, info) in env.constants.toList do
     if proofPrefix.isPrefixOf name then
       if let .axiomInfo _ := info then
-        -- `native_decide` generates internal axioms named `…._native.native_decide.ax_*`;
-        -- these are produced by the kernel's native reduction, not user-written `axiom`.
-        unless name.toString.contains "_native.native_decide.ax_" do
+        -- `native_decide` and `bv_decide` generate internal axioms named
+        -- `…._native.{native,bv}_decide.ax_*`; these are produced by the
+        -- kernel's native reduction, not user-written `axiom`.
+        unless name.toString.contains "_native.native_decide.ax_" ||
+               name.toString.contains "_native.bv_decide.ax_" do
           throwError "unexpected axiom declaration: {name}"
   let mut proven : Std.HashSet Name := {}
   let mut refuted : Std.HashSet Name := {}
@@ -59,7 +61,8 @@ run_cmd do
           throwError "{name} depends on sorryAx"
         let allowedAxioms := #[``propext, ``Classical.choice, ``Quot.sound]
         for ax in axs do
-          if ax.toString.contains "_native.native_decide.ax_" then
+          if ax.toString.contains "_native.native_decide.ax_" ||
+             ax.toString.contains "_native.bv_decide.ax_" then
             continue
           unless allowedAxioms.contains ax do
             throwError "{name} depends on unexpected axiom {ax}"

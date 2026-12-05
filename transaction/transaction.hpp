@@ -330,8 +330,8 @@ class Transaction final {
     // its write intents) forever.
     wounded_.store(o.wounded_.load(std::memory_order_acquire),
                    std::memory_order_release);
-    abort_started_.store(o.abort_started_.load(std::memory_order_acquire),
-                         std::memory_order_release);
+    abort_started_ns_.store(o.abort_started_ns_.load(std::memory_order_acquire),
+                            std::memory_order_release);
     intent_wait_failure_ = o.intent_wait_failure_;
     write_set_failure_status_ = std::move(o.write_set_failure_status_);
     // T389 (P422): the move constructor transfers the statement timer and
@@ -364,7 +364,7 @@ class Transaction final {
     // A Wound() arriving at the old handle must not be lost: the registry
     // now points at the new object, so keep the flags observable there.
     o.wounded_.store(false, std::memory_order_release);
-    o.abort_started_.store(false, std::memory_order_release);
+    o.abort_started_ns_.store(0, std::memory_order_release);
     o.catalog_dirty_.store(false, std::memory_order_release);
     return *this;
   }
@@ -770,10 +770,19 @@ class Transaction final {
   // the wait a latch cycle only the WAITER can break. Bounded by no timeout:
   // the flag is definitive, unlike the (last-resort) wait deadline.
   void MarkAbortStarted() noexcept {
-    abort_started_.store(true, std::memory_order_release);
+    int64_t expected = 0;
+    const int64_t now_ns = std::max<int64_t>(
+        1, std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+               .count());
+    (void)abort_started_ns_.compare_exchange_strong(
+        expected, now_ns, std::memory_order_acq_rel, std::memory_order_acquire);
   }
   [[nodiscard]] bool IsAbortStarted() const noexcept {
-    return abort_started_.load(std::memory_order_acquire);
+    return abort_started_ns_.load(std::memory_order_acquire) != 0;
+  }
+  [[nodiscard]] int64_t AbortStartedNs() const noexcept {
+    return abort_started_ns_.load(std::memory_order_acquire);
   }
   // Set when the transaction buffers a catalog (view definition) write.
   // T485: an Abort rolls those writes back without moving the schema-epoch
@@ -1110,9 +1119,10 @@ class Transaction final {
   // checks this on every entry; the next call returns false and the caller
   // aborts the transaction, releasing the held intent cleanly.
   std::atomic<bool> wounded_{false};
-  // Set by TransactionManager::Abort when the undo walk begins; see
-  // MarkAbortStarted for why waiters consult it.
-  std::atomic<bool> abort_started_{false};
+  // Set by TransactionManager::Abort when the undo walk begins (steady_clock
+  // nanoseconds since epoch, 0 when not aborting); see MarkAbortStarted for why
+  // waiters consult it.
+  std::atomic<int64_t> abort_started_ns_{0};
   // Set on the owner thread via MarkCatalogDirty (release) and read across
   // threads by TransactionManager::HasOtherCatalogDirtyTransactions (acquire,
   // under transaction_table_lock, without Database::catalog_mu_).

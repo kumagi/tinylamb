@@ -88,8 +88,11 @@ enum class TlcsDictKind : uint8_t {
 // (`DirCacheLimitBytes()`), point-read decoded/encoded caches
 // (`PointReadCacheLimitBytes()`), varchar bounds cache, and per-column integer
 // frequency histograms. Memory-mapping uses three tiers governed by
-// `mmap_cap = min(ColumnarPoolLimit() / 2,
-// env_limit.value_or(kDefaultResidentMmapLimitBytes))`:
+// `mmap_cap = min(EffectiveColumnarPoolMaxBytes() / 2,
+// env_limit.value_or(kDefaultResidentMmapLimitBytes))` where
+// `EffectiveColumnarPoolMaxBytes() = min(ColumnarPoolLimit(),
+// EffectivePoolMaxBytes(kColumnar))` and `env_limit` is parsed on each `Open`
+// from `TINYLAMB_TLCS_MMAP_LIMIT_BYTES`:
 //   1. Eager resident (`fsize <= min(mmap_cap, kEagerResidentFileBytes)`, 64
 //   MiB
 //      by default; `mmap_cap` when `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` is set):
@@ -301,6 +304,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   };
   struct ColumnAccessTelemetry {
     std::array<ColumnAccessCounters, kTelemetryMaxColumns> by_col{};
+    // Aggregated counters for columns with index >= kTelemetryMaxColumns.
+    ColumnAccessCounters overflow{};
   };
   static void ResetColumnAccessTelemetry() noexcept;
   [[nodiscard]] static ColumnAccessTelemetry
@@ -721,7 +726,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   };
   mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
   mutable std::atomic<size_t> stream_cache_bytes_{0};
+ public:
   [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
+
+ private:
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(
       const DecodedColumnChunk& chunk) noexcept;
 };

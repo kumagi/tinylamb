@@ -41,7 +41,7 @@
 
 ## JOB で差が出たクエリと中間件数
 
-2026-11-25 のリポジトリ内 JOB-style fixture、scale 10、8スレッド、warmup 1回、計測3回の中央値（ms）。5問すべてで両エンジンの結果ハッシュが一致した。これは生成データの5問比較で、標準 IMDb JOB 全体の成績を表すものではない。[クエリと生成器](../../../benchmark/comparison/analytics_bench.py#L203)・[保存済み計測](../../../build/benchmarks/analytics-sf10-waves1-13/results.jsonl)
+2026-11-25 のリポジトリ内 JOB-style fixture、scale 10、8スレッド、warmup 1回、計測3回の中央値（ms）。5問すべてで両エンジンの結果ハッシュが一致した。これは生成データの5問比較で、標準 IMDb JOB 全体の成績を表すものではない。[クエリと生成器](../../../benchmark/comparison/analytics_bench.py#L203)・[保存済み計測](../../../build/benchmarks/analytics-sf10-waves1-13/results.jsonl)（`build/` 配下は `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）
 
 | | J1 | J2 | J3 | J4 | J5 | 中央値の合計 |
 |---|---:|---:|---:|---:|---:|---:|

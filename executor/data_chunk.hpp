@@ -36,6 +36,13 @@ class ColumnVector {
   // The source must share this column's type (or be an all-null kNull column).
   void AppendFrom(const ColumnVector& source, size_t index);
   void AppendRange(const ColumnVector& source);
+  // Copies a contiguous slice `[offset, offset + count)` from `source` using
+  // bulk memcpy/vector insert for fixed-width types and word-level null copies.
+  void AppendSlice(const ColumnVector& source, size_t offset, size_t count);
+  // Gathers `count` rows at `selection[0..count-1]` from `source` column-wise
+  // without per-row type dispatch.
+  void AppendGatherFrom(const ColumnVector& source, const uint32_t* selection,
+                        size_t count);
   // Appends `count` non-null boolean cells from a 0/1 byte array (the JIT
   // filter's output): all rows land in the int64 payload storage with an
   // empty null bitmap region, skipping one Value construction per row.

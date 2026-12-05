@@ -750,6 +750,22 @@ TEST(RuntimeFilterTest, StringFilterRespectsCollationNullAndBloom) {
        ++i) {
     EXPECT_FALSE(bloom->RejectString("key_" + std::to_string(i)));
   }
+
+  // Malformed FromStringBloom inputs must disable string pruning instead of
+  // reading past `string_bloom_bits_`.
+  const auto bad_empty = RuntimeFilterGroup::FromStringBloom({}, 64, 1, false);
+  EXPECT_FALSE(bad_empty->HasStringFilter());
+  EXPECT_FALSE(bad_empty->RejectString("probe"));
+
+  const auto bad_short = RuntimeFilterGroup::FromStringBloom(
+      std::vector<uint64_t>(1, ~0ULL), 512, 1, false);
+  EXPECT_FALSE(bad_short->HasStringFilter());
+  EXPECT_FALSE(bad_short->RejectString("probe"));
+
+  const auto bad_non_pow2 = RuntimeFilterGroup::FromStringBloom(
+      std::vector<uint64_t>(2, ~0ULL), 100, 1, false);
+  EXPECT_FALSE(bad_non_pow2->HasStringFilter());
+  EXPECT_FALSE(bad_non_pow2->RejectString("probe"));
 }
 
 }  // namespace

@@ -1677,7 +1677,8 @@ TEST(FunctionCallTest, JsonExtractMalformedArrayTerminates) {
 TEST(FunctionCallTest, GreatestLeastOnArraysWithIncomparableElements) {
   Row dummy_row;
   Schema dummy_schema;
-  const Value with_null = Value::Array({Value(), Value(int64_t{81})}, "INT64");
+  const Value with_null =
+      Value::Array({Value("x"), Value(int64_t{81})}, "INT64");
   const Value plain =
       Value::Array({Value(int64_t{190}), Value(int64_t{190})}, "INT64");
   for (const char* name : {"least", "greatest"}) {
@@ -2147,6 +2148,73 @@ TEST(FunctionCallTest, GetFieldSafeRejectsRepeatedHasOnMalformedProtoText) {
 
   EXPECT_FALSE(malformed_repeated.HasValue());
   EXPECT_FALSE(malformed_schema_repeated.HasValue());
+}
+
+TEST(FunctionCallTest, LaxRejectsInvalidJsonAndOverflowSymmetrically) {
+  for (const char* bad :
+       {"1+1", "01", "+1", "1.2.3", "-", "\"\\ud800\"", "\"abc"}) {
+    auto r_i = ExecuteFunction("lax_int64", {Value(std::string(bad))});
+    auto r_s = ExecuteFunction("lax_string", {Value(std::string(bad))});
+    ASSERT_TRUE(r_i.HasValue()) << bad;
+    EXPECT_TRUE(r_i.Value().IsNull()) << bad;
+    ASSERT_TRUE(r_s.HasValue()) << bad;
+    EXPECT_TRUE(r_s.Value().IsNull()) << bad;
+  }
+
+  for (const char* ovf : {"1e999", "\"1e999\"", "-1e999", "\"-1e999\"",
+                          "9223372036854775808", "\"9223372036854775808\"",
+                          "-9223372036854775809", "\"-9223372036854775809\""}) {
+    auto r_i = ExecuteFunction("lax_int64", {Value(std::string(ovf))});
+    ASSERT_TRUE(r_i.HasValue()) << ovf;
+    EXPECT_TRUE(r_i.Value().IsNull()) << ovf;
+  }
+  for (const char* nonfinite : {"1e999", "\"1e999\"", "-1e999", "\"-1e999\""}) {
+    auto r_f = ExecuteFunction("lax_float64", {Value(std::string(nonfinite))});
+    auto r_b = ExecuteFunction("lax_bool", {Value(std::string(nonfinite))});
+    ASSERT_TRUE(r_f.HasValue()) << nonfinite;
+    EXPECT_TRUE(r_f.Value().IsNull()) << nonfinite;
+    ASSERT_TRUE(r_b.HasValue()) << nonfinite;
+    EXPECT_TRUE(r_b.Value().IsNull()) << nonfinite;
+  }
+}
+
+TEST(FunctionCallTest, JsonDuplicateKeysLastWinsAndPathEmptyKeyEscapes) {
+  auto dup_val =
+      ExecuteFunction("json_value", {Value(R"({"a":1,"a":2})"), Value("$.a")});
+  auto dup_keys = ExecuteFunction("json_keys", {Value(R"({"a":1,"a":2})")});
+  auto dup_set = ExecuteFunction(
+      "json_set", {Value(R"({"a":1,"a":2})"), Value("$.a"), Value(int64_t{9})});
+  auto dup_rem = ExecuteFunction(
+      "json_remove", {Value(R"({"a":1,"a":2,"b":3})"), Value("$.a")});
+
+  ASSERT_TRUE(dup_val.HasValue());
+  EXPECT_EQ(dup_val.Value(), Value("2"));
+  ASSERT_TRUE(dup_keys.HasValue());
+  ASSERT_TRUE(dup_keys.Value().IsArray());
+  ASSERT_EQ(dup_keys.Value().ArrayElements().size(), 1U);
+  EXPECT_EQ(dup_keys.Value().ArrayElements()[0], Value("a"));
+  ASSERT_TRUE(dup_set.HasValue());
+  EXPECT_EQ(dup_set.Value(), Value(R"({"a":9})"));
+  ASSERT_TRUE(dup_rem.HasValue());
+  EXPECT_EQ(dup_rem.Value(), Value(R"({"b":3})"));
+
+  auto empty_bracket =
+      ExecuteFunction("json_value", {Value(R"({"":5})"), Value(R"($[""])")});
+  auto empty_dot =
+      ExecuteFunction("json_value", {Value(R"({"":5})"), Value(R"($."")")});
+  auto bad_esc = ExecuteFunction("json_value",
+                                 {Value(R"({"aq":1})"), Value(R"($["a\q"])")});
+  auto lone_surr = ExecuteFunction(
+      "json_value", {Value(R"({"a":1})"), Value(R"($["\ud800"])")});
+
+  ASSERT_TRUE(empty_bracket.HasValue());
+  EXPECT_EQ(empty_bracket.Value(), Value("5"));
+  ASSERT_TRUE(empty_dot.HasValue());
+  EXPECT_EQ(empty_dot.Value(), Value("5"));
+  ASSERT_TRUE(bad_esc.HasValue());
+  EXPECT_TRUE(bad_esc.Value().IsNull());
+  ASSERT_TRUE(lone_surr.HasValue());
+  EXPECT_TRUE(lone_surr.Value().IsNull());
 }
 
 }  // namespace

@@ -925,6 +925,7 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
     result->SetDistinctOn(std::move(bound_distinct_on));
   }
   result->SetWithTies(select.WithTies());
+  result->SetGroupByAll(select.IsGroupByAll());
   result->SetAsStruct(select.AsStruct());
   const size_t head_end = *index;
   // UNION ALL branches appear after the main SELECT in SQL text, so bind

@@ -37,11 +37,14 @@ run_cmd do
       goals := goals.push name
   goals := goals.qsort (fun a b => a.toString < b.toString)
   let goalSet := Std.HashSet.ofArray goals
+  let allowedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
   let mut proven : Std.HashSet Name := {}
   let mut refuted : Std.HashSet Name := {}
   let mut bad : Array Name := #[]
+  let mut nativeTrusted : Nat := 0
   for (name, info) in env.constants.toList do
-    unless info.isTheorem do continue
+    let isCandidateDecl := info.isTheorem || match info with | .defnInfo _ => true | _ => false
+    unless isCandidateDecl do continue
     let candidate : Option Name :=
       match info.type.constName? with
       | some g => some g
@@ -50,11 +53,20 @@ run_cmd do
     | some g =>
       if goalSet.contains g then
         let axs ← collectAxioms name
-        if axs.contains ``sorryAx then bad := bad.push name
+        let mut hasBad := false
+        let mut hasNative := false
+        for ax in axs do
+          if ax.toString.contains "_native.native_decide.ax_" ||
+             ax.toString.contains "_native.bv_decide.ax_" then
+            hasNative := true
+          else unless allowedAxioms.contains ax do
+            hasBad := true
+        if hasBad then bad := bad.push name
+        if hasNative then nativeTrusted := nativeTrusted + 1
         if info.type.isAppOf ``Not then refuted := refuted.insert g else proven := proven.insert g
     | none => pure ()
   let missing := goals.filter (fun g => !proven.contains g && !refuted.contains g)
-  logInfo m!"ALL goals: {goals.size}, proven {proven.size}, refuted {refuted.size}, missing {missing.size}, badAx {bad.size}"
+  logInfo m!"ALL goals: {goals.size}, proven {proven.size}, refuted {refuted.size}, missing {missing.size}, badAx {bad.size}, nativeAx {nativeTrusted}"
   let mut groups : Std.HashMap String Nat := {}
   for g in missing do
     let parts := g.toString.splitOn "."

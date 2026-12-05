@@ -23,7 +23,7 @@
 
 タイムは保存された実行サンプルの中央値（通常3回、混合処理は操作別のサンプル列）。tinylamb の中央値が相手を厳密に上回り、結果照合が通った組を採用した。派生分析の照合は行の多重集合とハーネスの数値許容差を使う。TPC-DS Q44 は tinylamb と DuckDB の検証欄が結果不一致なので除外した。Iceberg native の3ケースには tinylamb の測定がない。公開 CostBench の料金比較はローカルの同条件対戦とは別系列。僅差も載せており、統計的な有意差は判定していない。次回は同じ入力・スレッド数・検証方式で相手も測り、正解を保ったうえで中央値が相手を下回るかを判定する。
 
-速度の入力は作業ツリーの以下のファイル。表には測定値そのものも保存した。
+速度の入力は作業ツリーの以下のファイル（`build/` 配下は `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。表には測定値そのものも保存した。
 
 - [TPC-H](../../../build/benchmarks/three-db-sf10-20261122/after-waves1-13-20261125/tpch/results.jsonl)、[TPC-DS](../../../build/benchmarks/three-db-sf10-20261122/after-waves1-13-20261125/tpcds/results.jsonl)、[ClickBench](../../../build/benchmarks/three-db-sf10-20261122/after-waves1-13-20261125/clickbench/results.jsonl)
 - [派生分析5種の SQL・時間・結果照合](../../../build/benchmarks/analytics-sf10-waves1-13/results.jsonl)

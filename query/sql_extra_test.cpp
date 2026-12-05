@@ -1292,4 +1292,124 @@ TEST_F(SqlUdfTest, DmlWhereNonFoldableSubqueryUsesRelationalEval) {
   EXPECT_EQ(after_delete[0][0], Value(int64_t{2}));
 }
 
+TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
+  const auto analyzed =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN (ANALYZE) SELECT 1");
+  EXPECT_FALSE(analyzed.empty());
+
+  const auto parenthesized_query =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN (SELECT 1)");
+  EXPECT_FALSE(parenthesized_query.empty());
+
+  const auto unsupported =
+      engine_->Execute(*context_, "EXPLAIN (FORMAT JSON) SELECT 1");
+  EXPECT_FALSE(unsupported.HasValue());
+  EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
+
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE expl_nonpipe (x INT64)");
+  const char* prev_exec_engine = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
+  const std::optional<std::string> saved_exec_engine =
+      prev_exec_engine != nullptr ? std::optional<std::string>(prev_exec_engine)
+                                  : std::nullopt;
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1),
+            0);
+  const auto non_pipe = RunSql(engine_.get(), context_.get(),
+                               "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe");
+  if (saved_exec_engine.has_value()) {
+    ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE",
+                                           saved_exec_engine->c_str(), 1),
+              0);
+  } else {
+    ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE"), 0);
+  }
+  bool saw_marker = false;
+  for (const Row& row : non_pipe) {
+    if (row.Size() > 0 && row[0].type == ValueType::kVarChar &&
+        row[0].value.varchar_value.find("not lowered to pipeline") !=
+            std::string::npos) {
+      saw_marker = true;
+    }
+  }
+  EXPECT_TRUE(saw_marker);
+}
+
+TEST_F(SqlUdfTest, SafeAggregateAndHavingCommentAndUdfArrayDefault) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE agg_t (g INT64, s VARCHAR, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO agg_t VALUES (1, 'a', 10), (1, 'b', 5), (1, 'c', 7)");
+
+  const auto safe_rows = RunSql(engine_.get(), context_.get(),
+                                "SELECT SAFE.COUNT(v), SAFE.SUM(v) FROM agg_t");
+  ASSERT_EQ(safe_rows.size(), 1U);
+  EXPECT_EQ(safe_rows[0][0], Value(int64_t{3}));
+  EXPECT_EQ(safe_rows[0][1], Value(int64_t{22}));
+
+  const auto having_block =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT ANY_VALUE(s HAVING /*c*/ MIN v) FROM agg_t");
+  ASSERT_EQ(having_block.size(), 1U);
+  EXPECT_EQ(having_block[0][0], Value(std::string("b")));
+
+  const auto having_line =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT ANY_VALUE(s HAVING --c\n MIN v) FROM agg_t");
+  ASSERT_EQ(having_line.size(), 1U);
+  EXPECT_EQ(having_line[0][0], Value(std::string("b")));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP FUNCTION arr_def(x ARRAY<INT64> DEFAULT [7]) "
+         "AS (x[OFFSET(0)])");
+  const auto udf_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT arr_def()");
+  ASSERT_EQ(udf_rows.size(), 1U);
+  EXPECT_EQ(udf_rows[0][0], Value(int64_t{7}));
+}
+
+TEST_F(SqlUdfTest, UnionByNameAndGroupByAllStarAndFullUnpivot) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ub_t (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ub_u (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ub_t VALUES (1, 2)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ub_u VALUES (3, 4)");
+
+  const auto by_name = RunSql(engine_.get(), context_.get(),
+                              "SELECT a, b FROM ub_t "
+                              "UNION ALL BY NAME "
+                              "SELECT b, a FROM ub_u ORDER BY a");
+  ASSERT_EQ(by_name.size(), 2U);
+  EXPECT_EQ(by_name[0][0], Value(int64_t{1}));
+  EXPECT_EQ(by_name[0][1], Value(int64_t{2}));
+  EXPECT_EQ(by_name[1][0], Value(int64_t{3}));
+  EXPECT_EQ(by_name[1][1], Value(int64_t{4}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE gb_star (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO gb_star VALUES (1, 10), (1, 20), (2, 10)");
+
+  const auto gb_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT *, COUNT(*) AS c FROM gb_star GROUP BY ALL ORDER BY a, b");
+  ASSERT_EQ(gb_rows.size(), 3U);
+  EXPECT_EQ(gb_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(gb_rows[0][1], Value(int64_t{10}));
+  EXPECT_EQ(gb_rows[0][2], Value(int64_t{1}));
+  EXPECT_EQ(gb_rows[1][1], Value(int64_t{20}));
+  EXPECT_EQ(gb_rows[2][0], Value(int64_t{2}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE up_all (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO up_all VALUES (1, NULL)");
+
+  const auto up_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT k, v FROM up_all UNPIVOT INCLUDE NULLS (v FOR k IN (a, b)) "
+      "ORDER BY k");
+  ASSERT_EQ(up_rows.size(), 2U);
+  EXPECT_EQ(up_rows[0][0], Value(std::string("a")));
+  EXPECT_EQ(up_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(up_rows[1][0], Value(std::string("b")));
+  EXPECT_TRUE(up_rows[1][1].IsNull());
+}
+
 }  // namespace tinylamb

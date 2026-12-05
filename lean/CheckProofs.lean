@@ -25,7 +25,12 @@ run_cmd do
         pure true
       else match info with
         | .defnInfo d =>
-          let (res, _) ← (Meta.isPropFormerType d.type).run' {} |>.toIO
+          let act : MetaM Bool := do
+            if (← Meta.isProp d.type) then
+              pure true
+            else
+              Meta.isPropFormerType d.type
+          let (res, _) ← act.run' {} |>.toIO
             { fileName := "<CheckProofs>", fileMap := FileMap.ofString "" }
             { env := env }
           pure res

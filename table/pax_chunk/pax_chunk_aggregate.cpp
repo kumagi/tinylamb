@@ -1541,6 +1541,62 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     }
     return;
   }
+  if (s == Scheme::kDeltaSimd) {
+    // Checkpointed deltas packed by kSimdFor: SIMD-decode all deltas in one
+    // pass into `out`, then prefix-sum in place (O(n) instead of O(n*C)).
+    const char* reg_end = region_end;
+    if (reg_end != nullptr && reg_end - region >= 2) {
+      const uint32_t ncp = ReadBE16(region);
+      const uint32_t C = kDeltaCheckpointEvery;
+      if (ncp > 0 && (rc - 1) / C < ncp &&
+          ncp <= static_cast<size_t>(reg_end - region - 2) / sizeof(int64_t)) {
+        const char* ck = region + 2;
+        const char* ir =
+            region + 2 + (static_cast<size_t>(ncp) * sizeof(int64_t));
+        SimdForRegion sf{};
+        if (ParseSimdForRegion(ir, rc, prm, reg_end, &sf)) {
+          DecodeSimdForAll(sf, out);
+          uint64_t v = ReadBE64(ck);
+          out[0] = static_cast<int64_t>(v);
+          for (uint32_t j = 1; j < rc; ++j) {
+            if (j % C == 0) {
+              v = ReadBE64(ck + ((j / C) * sizeof(int64_t)));
+            } else {
+              v += static_cast<uint64_t>(out[j]);
+            }
+            out[j] = static_cast<int64_t>(v);
+          }
+          return;
+        }
+      }
+    }
+  }
+  if (s == Scheme::kBitmap) {
+    // Two-valued bitmap: [tv 8B BE][fv 8B BE][ceil(rc/8) B MSB-first].
+    const size_t bmp_bytes = (static_cast<size_t>(rc) + 7U) / 8U;
+    if (region_end == nullptr || region + 16 + bmp_bytes <= region_end) {
+      const auto tv = static_cast<int64_t>(ReadBE64(region));
+      const auto fv = static_cast<int64_t>(ReadBE64(region + 8));
+      const auto* bmp = reinterpret_cast<const uint8_t*>(region + 16);
+      uint32_t i = 0;
+      for (; i + 8 <= rc; i += 8) {
+        const uint8_t b = bmp[i >> 3];
+        out[i + 0] = (b & 0x80U) != 0 ? tv : fv;
+        out[i + 1] = (b & 0x40U) != 0 ? tv : fv;
+        out[i + 2] = (b & 0x20U) != 0 ? tv : fv;
+        out[i + 3] = (b & 0x10U) != 0 ? tv : fv;
+        out[i + 4] = (b & 0x08U) != 0 ? tv : fv;
+        out[i + 5] = (b & 0x04U) != 0 ? tv : fv;
+        out[i + 6] = (b & 0x02U) != 0 ? tv : fv;
+        out[i + 7] = (b & 0x01U) != 0 ? tv : fv;
+      }
+      for (; i < rc; ++i) {
+        const uint8_t bit = (bmp[i >> 3] >> (7U - (i & 7U))) & 1U;
+        out[i] = bit != 0 ? tv : fv;
+      }
+      return;
+    }
+  }
   if (s == Scheme::kWavelet || s == Scheme::kWaveletR) {
     // O(n*W) full scan via per-level cumulative popcount (rank) tables.
     // The generic per-element path costs O(n^2*W) because PopcountBits(bmp, p)
@@ -2783,6 +2839,199 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
   }
   if (!has_patas) {
     return false;
+  }
+  *count_out = count;
+  *sum_out = sum;
+  return true;
+}
+
+bool TryFastDoubleColumnCountSum(const PaxChunk& chunk, slot_t col,
+                                 PaxChunk::CompareOp op, double literal,
+                                 uint64_t* count_out, double* sum_out,
+                                 const Schema* sc) {
+  if (count_out == nullptr || sum_out == nullptr) {
+    return false;
+  }
+  const PaxChunk::Footer& f = chunk.GetFooter();
+  if (col >= f.column_count || f.row_counts.size() < f.row_group_count ||
+      f.encodings.size() <
+          static_cast<size_t>(f.row_group_count) * f.column_count) {
+    return false;
+  }
+  for (uint32_t g = 0; g < f.row_group_count; ++g) {
+    if (f.row_counts[g] == 0) {
+      continue;
+    }
+    const auto s = static_cast<Scheme>(
+        f.encodings[(static_cast<size_t>(g) * f.column_count) + col]);
+    if (s == Scheme::kChimp128) {
+      return Chimp128ColumnCountSum(chunk, col, op, literal, count_out, sum_out,
+                                    sc);
+    }
+    if (s == Scheme::kAlpRdTans) {
+      return AlpRdTansColumnCountSum(chunk, col, op, literal, count_out,
+                                     sum_out, sc);
+    }
+    if (s == Scheme::kPatas) {
+      return PatasColumnCountSum(chunk, col, op, literal, count_out, sum_out,
+                                 sc);
+    }
+  }
+  return false;
+}
+
+bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
+                                      PaxChunk::Scheme scheme, uint32_t param,
+                                      uint32_t rows, bool has_lo,
+                                      bool lo_inclusive, double lo, bool has_hi,
+                                      bool hi_inclusive, double hi,
+                                      uint64_t* count_out, double* sum_out) {
+  if (count_out == nullptr || sum_out == nullptr || region == nullptr) {
+    return false;
+  }
+  if (scheme != Scheme::kChimp128 && scheme != Scheme::kAlpRdTans &&
+      scheme != Scheme::kPatas) {
+    return false;
+  }
+  if (rows == 0 || (has_lo && std::isnan(lo)) || (has_hi && std::isnan(hi))) {
+    *count_out = 0;
+    *sum_out = 0.0;
+    return true;
+  }
+  const char* end = region + region_size;
+  const auto matches = [&](double v) -> bool {
+    const bool lo_ok = !has_lo || (lo_inclusive ? v >= lo : v > lo);
+    const bool hi_ok = !has_hi || (hi_inclusive ? v <= hi : v < hi);
+    return lo_ok && hi_ok;
+  };
+  const auto none_match = [&](double mn, double mx) -> bool {
+    if (has_lo && (lo_inclusive ? mx < lo : mx <= lo)) {
+      return true;
+    }
+    if (has_hi && (hi_inclusive ? mn > hi : mn >= hi)) {
+      return true;
+    }
+    return false;
+  };
+  const auto all_match = [&](double mn, double mx) -> bool {
+    const bool lo_ok = !has_lo || (lo_inclusive ? mn >= lo : mn > lo);
+    const bool hi_ok = !has_hi || (hi_inclusive ? mx <= hi : mx < hi);
+    return lo_ok && hi_ok;
+  };
+
+  uint64_t count = 0;
+  double sum = 0.0;
+  if (scheme == Scheme::kChimp128) {
+    Chimp128Region parsed;
+    if (!ParseChimp128Region(region, rows, param, end, &parsed)) {
+      return false;
+    }
+    for (uint32_t block = 0; block < parsed.block_count; ++block) {
+      const Chimp128Block& md = parsed.blocks[block];
+      if (md.numeric_metadata) {
+        const double mn = Chimp128Double(md.minimum);
+        const double mx = Chimp128Double(md.maximum);
+        if (none_match(mn, mx)) {
+          continue;
+        }
+        if (all_match(mn, mx)) {
+          const double block_sum = Chimp128Double(md.sum);
+          if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
+              !std::isinf(sum + block_sum)) {
+            count += md.rows;
+            sum += block_sum;
+            continue;
+          }
+        }
+      }
+      std::array<uint64_t, kChimp128BlockRows> decoded{};
+      if (!DecodeChimp128Block(md, decoded.data())) {
+        return false;
+      }
+      for (uint32_t r = 0; r < md.rows; ++r) {
+        const double v = Chimp128Double(decoded[r]);
+        if (matches(v)) {
+          ++count;
+          sum += v;
+        }
+      }
+    }
+    *count_out = count;
+    *sum_out = sum;
+    return true;
+  }
+  if (scheme == Scheme::kAlpRdTans) {
+    AlpRdTansRegion parsed;
+    if (!ParseAlpRdTansRegion(region, rows, param, end, &parsed)) {
+      return false;
+    }
+    for (uint32_t block = 0; block < parsed.block_count; ++block) {
+      const AlpRdTansBlock& md = parsed.blocks[block];
+      if ((md.flags & 1U) != 0) {
+        const double mn = AlpRdTansDouble(md.minimum);
+        const double mx = AlpRdTansDouble(md.maximum);
+        if (none_match(mn, mx)) {
+          continue;
+        }
+        if (all_match(mn, mx)) {
+          const double block_sum = AlpRdTansDouble(md.sum);
+          if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
+              !std::isinf(sum + block_sum)) {
+            count += md.rows;
+            sum += block_sum;
+            continue;
+          }
+        }
+      }
+      std::vector<uint64_t> decoded;
+      if (!AlpRdTansDecodeBlock(parsed, block, &decoded)) {
+        return false;
+      }
+      for (uint32_t r = 0; r < md.rows; ++r) {
+        const double v = AlpRdTansDouble(decoded[r]);
+        if (matches(v)) {
+          ++count;
+          sum += v;
+        }
+      }
+    }
+    *count_out = count;
+    *sum_out = sum;
+    return true;
+  }
+  PatasRegion parsed;
+  if (!ParsePatasRegion(region, rows, param, end, &parsed)) {
+    return false;
+  }
+  for (uint32_t block = 0; block < parsed.block_count; ++block) {
+    const PatasBlock& md = parsed.blocks[block];
+    if ((md.flags & 1U) != 0) {
+      const double mn = PatasDouble(md.minimum);
+      const double mx = PatasDouble(md.maximum);
+      if (none_match(mn, mx)) {
+        continue;
+      }
+      if (all_match(mn, mx)) {
+        const double block_sum = PatasDouble(md.sum);
+        if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
+            !std::isinf(sum + block_sum)) {
+          count += md.rows;
+          sum += block_sum;
+          continue;
+        }
+      }
+    }
+    std::array<uint64_t, kPatasBlockRows> decoded{};
+    if (!DecodePatasBlock(md, decoded.data())) {
+      return false;
+    }
+    for (uint32_t r = 0; r < md.rows; ++r) {
+      const double v = PatasDouble(decoded[r]);
+      if (matches(v)) {
+        ++count;
+        sum += v;
+      }
+    }
   }
   *count_out = count;
   *sum_out = sum;

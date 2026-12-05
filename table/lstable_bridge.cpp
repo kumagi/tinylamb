@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -1185,8 +1186,22 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
   uint64_t max_full_pax_rows = 10000000;
   if (const char* env_max =
           ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MAX_ROWS")) {
-    max_full_pax_rows =
-        static_cast<uint64_t>(std::strtoull(env_max, nullptr, 10));
+    std::string_view text(env_max);
+    const size_t start = text.find_first_not_of(" \t\n\r\v\f");
+    if (start != std::string_view::npos) {
+      text.remove_prefix(start);
+      const size_t last = text.find_last_not_of(" \t\n\r\v\f");
+      text = text.substr(0, last + 1);
+      if (text.starts_with('+')) {
+        text.remove_prefix(1);
+      }
+      uint64_t parsed = 0;
+      const auto [end, err] =
+          std::from_chars(text.data(), text.data() + text.size(), parsed);
+      if (err == std::errc{} && end == text.data() + text.size()) {
+        max_full_pax_rows = parsed;
+      }
+    }
   }
   if (total_rows == 0 || total_rows > max_full_pax_rows ||
       has_unsigned_column) {
@@ -1194,6 +1209,10 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
   }
   std::scoped_lock lk(full_pax_mutex_);
   if (full_pax_ready_.load(std::memory_order_relaxed)) {
+    if (full_pax_chunk_ != nullptr) {
+      FullPaxRebuildStats().cache_hit_count.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     return full_pax_chunk_;
   }
   const auto col_count = table_schema.ColumnCount();

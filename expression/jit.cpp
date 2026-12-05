@@ -92,6 +92,15 @@ void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
   if (count == 0) {
     return;
   }
+  static constexpr auto kByteExpandLut = []() consteval {
+    std::array<std::array<uint8_t, 8>, 256> lut{};
+    for (uint32_t m = 0; m < 256; ++m) {
+      for (uint32_t b = 0; b < 8; ++b) {
+        lut[m][b] = static_cast<uint8_t>((m >> b) & 1U);
+      }
+    }
+    return lut;
+  }();
   const size_t full_words = count / 64;
   for (size_t w = 0; w < full_words; ++w) {
     const uint64_t word = w < bitmap.size() ? bitmap[w] : 0ULL;
@@ -100,15 +109,25 @@ void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
       std::memset(dst, 0, 64);
       continue;
     }
-    for (size_t b = 0; b < 64; ++b) {
-      dst[b] = static_cast<uint8_t>((word >> b) & 1ULL);
+    if (word == ~0ULL) {
+      std::memset(dst, 1, 64);
+      continue;
+    }
+    for (size_t k = 0; k < 8; ++k) {
+      std::memcpy(dst + (k * 8),
+                  kByteExpandLut[(word >> (k * 8)) & 0xFFULL].data(), 8);
     }
   }
   const size_t rem_base = full_words * 64;
   if (rem_base < count) {
     const uint64_t word =
         full_words < bitmap.size() ? bitmap[full_words] : 0ULL;
-    for (size_t i = rem_base; i < count; ++i) {
+    size_t i = rem_base;
+    for (; i + 8 <= count; i += 8) {
+      std::memcpy(out_bytes + i,
+                  kByteExpandLut[(word >> (i - rem_base)) & 0xFFULL].data(), 8);
+    }
+    for (; i < count; ++i) {
       out_bytes[i] = static_cast<uint8_t>((word >> (i - rem_base)) & 1ULL);
     }
   }

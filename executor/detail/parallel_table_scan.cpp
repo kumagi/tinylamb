@@ -4,6 +4,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -74,6 +75,44 @@
 namespace tinylamb::relational_detail {
 
 namespace {
+
+uint64_t ParsePaxJitMinRowsEnv(uint64_t fallback = 4096) {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS");
+  if (env == nullptr || env[0] == '\0') {
+    return fallback;
+  }
+  if (env[0] == '-' || env[0] == '+' ||
+      std::isspace(static_cast<unsigned char>(env[0])) != 0) {
+    return fallback;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(env, &end, 10);
+  if (errno == ERANGE || end == env || *end != '\0') {
+    return fallback;
+  }
+  return static_cast<uint64_t>(parsed);
+}
+
+int ParsePaxJitThreadsEnv(int fallback) {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS");
+  if (env == nullptr || env[0] == '\0') {
+    return fallback;
+  }
+  if (env[0] == '-' || env[0] == '+' ||
+      std::isspace(static_cast<unsigned char>(env[0])) != 0) {
+    return fallback;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(env, &end, 10);
+  if (errno == ERANGE || end == env || *end != '\0' || parsed == 0 ||
+      parsed >
+          static_cast<unsigned long long>(std::numeric_limits<int>::max())) {
+    return fallback;
+  }
+  return static_cast<int>(parsed);
+}
 
 // Tiny exact sets need no data-dependent bitset lookup. Comparing a small
 // fixed batch lets the compiler vectorize the membership test; NULL checks
@@ -1110,11 +1149,7 @@ bool TryParallelTableScan(
       pushed_projection == nullptr && tuple_filter == nullptr &&
       result->rows.empty() && !result->HasSpill() &&
       result->columnar == nullptr) {
-    uint64_t min_rows = 4096;
-    if (const char* env_min =
-            ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
-      min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
-    }
+    const uint64_t min_rows = ParsePaxJitMinRowsEnv();
     if (lstable_store->total_rows >= min_rows) {
       const auto& tschema = table.GetSchema();
       auto to_pax_col = [&](slot_t proj_c) -> std::optional<slot_t> {
@@ -1567,12 +1602,8 @@ bool TryParallelTableScan(
 
       if (!str_preds.empty() || !dbl_preds.empty() || !int_preds.empty()) {
         const auto pax_t0 = std::chrono::steady_clock::now();
-        int threads = static_cast<int>(
-            ParallelWorkerCount(std::thread::hardware_concurrency()));
-        if (const char* env_t =
-                ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
-          threads = std::max(1, std::atoi(env_t));
-        }
+        const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
+            ParallelWorkerCount(std::thread::hardware_concurrency())));
 
         // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
         // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
@@ -1841,6 +1872,7 @@ bool TryParallelTableScan(
   }
 
   std::vector<Table::ScanMorsel> morsels;
+  TableLease scan_lease;
   constexpr size_t kMaxParallelScanWorkers = 64;
   size_t workers = 1;
   bool zm_pruned = false;
@@ -1866,6 +1898,14 @@ bool TryParallelTableScan(
     if (!prefer_direct_tlcs_stream && row_workers <= 1) {
       return false;
     }
+    StatusOr<TableLease> acquired_lease = table.AcquireLease(context.txn_.ID());
+    if (!acquired_lease.HasValue()) {
+      if (error != nullptr) {
+        *error = acquired_lease.GetStatus();
+      }
+      return false;
+    }
+    scan_lease = acquired_lease.MoveValue();
     Status morsel_status = Status::kSuccess;
     morsels = table.BuildScanMorsels(context.txn_, 8, &morsel_status);
     if (morsel_status != Status::kSuccess) {

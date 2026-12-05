@@ -10110,13 +10110,11 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     // The sd x (4-lane interleaved FOR) cell: the same first differences,
     // packed by kSimdFor's layout instead of a byte-offset one.
     consider(EncDeltaSimdI64(vals, budget_for(Scheme::kDeltaSimd)));
-    // Running-max frame of reference (scheme 55): the predictor absorbs dips
-    // and plateaus that set a wide frame for every later row of a
-    // first-difference codec, which is the gap on jittery monotonic columns.
-    // Priced with the 4-lane packer because its seek table is read, not
-    // replayed, so the size race below is the only thing deciding.
-    if (!kNoNewSchemes && !is_double && vals.size() > 1) {
-      consider(EncS4I64(vals, budget_for(Scheme::kS4)));
+    // Running-max frame of reference (scheme 55): see pax_chunk.hpp:709-721;
+    // does not win the adaptive race against the full candidate set, so only
+    // emit when explicitly forced via TINYLAMB_FORCE_SCHEME=S4.
+    if (forced_scheme != nullptr && std::strcmp(forced_scheme, "S4") == 0) {
+      consider(EncS4I64(vals));
     }
     consider(EncDdRiceI64(vals, budget_for(Scheme::kDdRice)));
     consider(EncDeltaVarintI64(vals, budget_for(Scheme::kDeltaVarint)));
@@ -10569,34 +10567,22 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
       // Any finite double; NaN/Inf decline and the caller falls back.
       encoded = EncExpForF64(input);
       break;
-    case Scheme::kFreq:
-    case Scheme::kTopk:
-    case Scheme::kRleX:
-    case Scheme::kDictX: {
-      // The composites operate on raw bit patterns; bitcast the doubles.
+    default: {
+      // Bit-pattern-compatible int64 codecs (kConst, kRle, kDict, kOpDict,
+      // kForBp, kBitWeave, kFreq, kTopk, kRleX, kDictX, etc.) operate directly
+      // on the 64-bit IEEE-754 representation; delegate to EncodeInt64Block and
+      // tag the resulting block as kDoubleBits.
       std::vector<int64_t> ints;
       ints.reserve(input.size());
       for (uint64_t b : input) {
         ints.push_back(static_cast<int64_t>(b));
       }
-      switch (scheme) {
-        case Scheme::kFreq:
-          encoded = EncFreqI64(ints);
-          break;
-        case Scheme::kTopk:
-          encoded = EncTopKI64(ints);
-          break;
-        case Scheme::kRleX:
-          encoded = EncRleXI64(ints);
-          break;
-        default:
-          encoded = EncDictXI64(ints);
-          break;
+      auto delegated = EncodeInt64Block(scheme, ints);
+      if (delegated.has_value()) {
+        delegated->kind = ValueKind::kDoubleBits;
       }
-      break;
+      return delegated;
     }
-    default:
-      return std::nullopt;
   }
   return WrapEncoded(std::move(encoded), static_cast<uint32_t>(input.size()),
                      ValueKind::kDoubleBits);
@@ -10610,7 +10596,8 @@ std::optional<EncodedBlock> EncodeVarcharBlock(
   // These codecs were designed for physical row groups and may carry u16
   // counts/positions internally. Until a codec certifies a wider envelope,
   // decline large experimental blocks instead of emitting truncated headers.
-  if (values.size() > UINT16_MAX && (scheme != Scheme::kPlain)) {
+  if (values.size() > UINT16_MAX &&
+      (scheme != Scheme::kPlain && scheme != Scheme::kConst)) {
     return std::nullopt;
   }
   EncodedCol encoded;
@@ -10622,6 +10609,30 @@ std::optional<EncodedBlock> EncodeVarcharBlock(
         encoded.buf.insert(encoded.buf.end(), value.begin(), value.end());
       }
       break;
+    case Scheme::kConst: {
+      for (size_t i = 1; i < values.size(); ++i) {
+        if (values[i] != values[0]) {
+          return std::nullopt;
+        }
+      }
+      encoded.scheme = Scheme::kConst;
+      AppendBE32(encoded.buf, static_cast<uint32_t>(values[0].size()));
+      encoded.buf.insert(encoded.buf.end(), values[0].begin(), values[0].end());
+      break;
+    }
+    case Scheme::kDict:
+    case Scheme::kOpDict: {
+      std::vector<std::string_view> views;
+      views.reserve(values.size());
+      for (const std::string& value : values) {
+        views.push_back(value);
+      }
+      encoded = EncOpDictStr(views);
+      if (!encoded.buf.empty()) {
+        encoded.scheme = scheme;
+      }
+      break;
+    }
     case Scheme::kFsst: {
       std::vector<std::string_view> views;
       views.reserve(values.size());
@@ -11377,9 +11388,8 @@ void RecordPaxNativeSchemeUse(PaxChunk::Scheme scheme) noexcept {
 }
 
 AdaptiveEnv CurrentPaxNativeEnv() {
-  const char* fp = ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_PLAIN");
   return AdaptiveEnv{
-      .force_plain = (fp != nullptr && std::strcmp(fp, "0") != 0),
+      .force_plain = ForcePlain(),
       .no_new_schemes =
           ::tinylamb::platform::GetEnv("TINYLAMB_NO_NEW_SCHEMES") != nullptr,
       .no_inv_idx = true,
@@ -11431,13 +11441,48 @@ bool ReadLeU32(std::span<const uint8_t> raw, size_t* pos, uint32_t* out) {
   return true;
 }
 
+bool IsNumericPaxNativeType(ValueType type) noexcept {
+  return type == ValueType::kInt64 || type == ValueType::kDouble ||
+         type == ValueType::kDate;
+}
+
+bool IsVarcharOnlyPaxScheme(PaxChunk::Scheme scheme) noexcept {
+  switch (scheme) {
+    case PaxChunk::Scheme::kFsst:
+    case PaxChunk::Scheme::kFrontCode:
+    case PaxChunk::Scheme::kTemplate:
+    case PaxChunk::Scheme::kDStream:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsVarcharPaxScheme(PaxChunk::Scheme scheme) noexcept {
+  switch (scheme) {
+    case PaxChunk::Scheme::kPlain:
+    case PaxChunk::Scheme::kConst:
+    case PaxChunk::Scheme::kDict:
+    case PaxChunk::Scheme::kOpDict:
+    case PaxChunk::Scheme::kDictX:
+    case PaxChunk::Scheme::kFsst:
+    case PaxChunk::Scheme::kFrontCode:
+    case PaxChunk::Scheme::kTemplate:
+    case PaxChunk::Scheme::kDStream:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool DecodePaxNativeNumericSubRegion(const char* region, const char* region_end,
                                      PaxChunk::Scheme scheme, uint32_t param,
                                      uint32_t n, int64_t* output) {
   if (n == 0) {
     return true;
   }
-  if (region == nullptr || region_end < region || output == nullptr) {
+  if (region == nullptr || region_end < region || output == nullptr ||
+      IsVarcharOnlyPaxScheme(scheme)) {
     return false;
   }
   pax_detail::DecodeInt64RegionFast(region, region_end, scheme, param, n,
@@ -11456,7 +11501,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
     return true;
   }
   if (region == nullptr || region_end < region || ends_out == nullptr ||
-      cursor_len == nullptr) {
+      cursor_len == nullptr || !IsVarcharPaxScheme(scheme)) {
     return false;
   }
   auto emit = [&](uint32_t local_i, std::string_view sv) {
@@ -12146,7 +12191,8 @@ bool DeserializePaxNativeBlock(std::span<const uint8_t> raw,
 
 bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
                                  uint32_t expected_rows, int64_t* dst) {
-  if (block.total_rows != expected_rows) {
+  if (!IsNumericPaxNativeType(block.type) ||
+      block.total_rows != expected_rows) {
     return false;
   }
   if (expected_rows == 0) {
@@ -12178,8 +12224,10 @@ bool DecodePaxNativeNumericBytes(std::span<const uint8_t> raw,
   uint16_t sub_count = 0;
   uint32_t total_rows = 0;
   if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) || !ReadLeU16(raw, &pos, &sub_count) ||
-      !ReadLeU32(raw, &pos, &total_rows) || total_rows != expected_rows) {
+      !ReadLeU8(raw, &pos, &vt_raw) ||
+      !IsNumericPaxNativeType(static_cast<ValueType>(vt_raw)) ||
+      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
+      total_rows != expected_rows) {
     return false;
   }
   if (expected_rows == 0) {
@@ -12216,7 +12264,15 @@ bool DecodePaxNativeNumericBytes(std::span<const uint8_t> raw,
 
 bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
                                  uint32_t expected_rows,
-                                 std::span<const uint32_t> rows, int64_t* dst) {
+                                 std::span<const uint32_t> rows, int64_t* dst,
+                                 uint64_t* point_rows_out,
+                                 uint64_t* block_rows_out) {
+  if (point_rows_out != nullptr) {
+    *point_rows_out = 0;
+  }
+  if (block_rows_out != nullptr) {
+    *block_rows_out = 0;
+  }
   if (rows.empty()) {
     return true;
   }
@@ -12229,36 +12285,17 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
   uint16_t sub_count = 0;
   uint32_t total_rows = 0;
   if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) || !ReadLeU16(raw, &pos, &sub_count) ||
-      !ReadLeU32(raw, &pos, &total_rows) || total_rows != expected_rows) {
+      !ReadLeU8(raw, &pos, &vt_raw) ||
+      !IsNumericPaxNativeType(static_cast<ValueType>(vt_raw)) ||
+      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
+      total_rows != expected_rows) {
     return false;
   }
-  auto is_fast_random_access = [](PaxChunk::Scheme sc) noexcept -> bool {
-    switch (sc) {
-      case PaxChunk::Scheme::kPlain:
-      case PaxChunk::Scheme::kConst:
-      case PaxChunk::Scheme::kForBp:
-      case PaxChunk::Scheme::kBitWeave:
-      case PaxChunk::Scheme::kDict:
-      case PaxChunk::Scheme::kOpDict:
-      case PaxChunk::Scheme::kAlp:
-      case PaxChunk::Scheme::kArith:
-      case PaxChunk::Scheme::kLane:
-      case PaxChunk::Scheme::kMod:
-      case PaxChunk::Scheme::kBitmap:
-      case PaxChunk::Scheme::kPfor:
-      case PaxChunk::Scheme::kRleIdx:
-      case PaxChunk::Scheme::kTopk:
-      case PaxChunk::Scheme::kPla:
-        return true;
-      default:
-        return false;
-    }
-  };
   uint32_t row_base = 0;
   size_t ri = 0;
   const size_t nrows = rows.size();
   std::array<int64_t, PaxChunk::kRowGroupSize> sub_tmp{};
+  std::vector<uint32_t> local_rows;
   for (uint16_t s = 0; s < sub_count; ++s) {
     uint8_t scheme_raw = 0;
     uint32_t param = 0;
@@ -12293,6 +12330,9 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
       for (size_t j = ri; j < ri_end; ++j) {
         dst[j] = v;
       }
+      if (point_rows_out != nullptr) {
+        *point_rows_out += hit_count;
+      }
     } else if (scheme == PaxChunk::Scheme::kRleBp) {
       pax_detail::RleBpRegion rle;
       if (!pax_detail::ParseRleBpRegion(region, row_count, param, region_end,
@@ -12315,10 +12355,22 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
       if (j != ri_end) {
         return false;
       }
-    } else if (hit_count * 4 < row_count && is_fast_random_access(scheme)) {
-      for (size_t j = ri; j < ri_end; ++j) {
-        dst[j] = pax_detail::Int64RegionAt(region, scheme, param, row_count,
-                                           rows[j] - row_base, region_end);
+      if (point_rows_out != nullptr) {
+        *point_rows_out += hit_count;
+      }
+    } else if (IsPaxSubRegionFastRandomAccess(
+                   region, byte_len, scheme, row_count,
+                   static_cast<uint32_t>(hit_count))) {
+      local_rows.resize(hit_count);
+      for (size_t j = 0; j < hit_count; ++j) {
+        local_rows[j] = rows[ri + j] - row_base;
+      }
+      if (!GatherPaxSubRegionNumeric(region, byte_len, scheme, param, row_count,
+                                     local_rows, dst + ri)) {
+        return false;
+      }
+      if (point_rows_out != nullptr) {
+        *point_rows_out += hit_count;
       }
     } else {
       if (!DecodePaxNativeNumericSubRegion(region, region_end, scheme, param,
@@ -12327,6 +12379,9 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
       }
       for (size_t j = ri; j < ri_end; ++j) {
         dst[j] = sub_tmp[rows[j] - row_base];
+      }
+      if (block_rows_out != nullptr) {
+        *block_rows_out += row_count;
       }
     }
     ri = ri_end;
@@ -12340,8 +12395,8 @@ bool DecodePaxNativeVarcharBlock(const PaxNativeBlock& block,
                                  std::vector<uint8_t>* bytes_out,
                                  std::vector<uint32_t>* ends_out,
                                  bool lengths_only) {
-  if (block.total_rows != expected_rows || ends_out == nullptr ||
-      (!lengths_only && bytes_out == nullptr)) {
+  if (block.type != ValueType::kVarChar || block.total_rows != expected_rows ||
+      ends_out == nullptr || (!lengths_only && bytes_out == nullptr)) {
     return false;
   }
   if (bytes_out != nullptr) {
@@ -12382,8 +12437,10 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
   uint16_t sub_count = 0;
   uint32_t total_rows = 0;
   if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) || !ReadLeU16(raw, &pos, &sub_count) ||
-      !ReadLeU32(raw, &pos, &total_rows) || total_rows != expected_rows) {
+      !ReadLeU8(raw, &pos, &vt_raw) ||
+      static_cast<ValueType>(vt_raw) != ValueType::kVarChar ||
+      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
+      total_rows != expected_rows) {
     return false;
   }
   if (bytes_out != nullptr) {
@@ -12461,20 +12518,33 @@ bool IsPaxSubRegionFastRandomAccess(const char* region, size_t region_len,
         region_len < 4 + (static_cast<size_t>(nexc) * 10)) {
       return false;
     }
-    // Backend-aware ALP gather crossover (calibrated at n=1024):
+    // Backend-aware ALP gather crossover (calibrated end-to-end on
+    // FusedDoubleFilterAggregateNativeGrid across n in {256, 512, 1024},
+    // prefix & dispersed selections, and nexc in {n/128, n/4}):
     // - kConst: SIMD batch fill is very fast; gather wins only at very low
     //   selectivity (< 6.25%, e.g. alive=8 even with nexc=256).
-    // - kDict: gather beats batch below ~33% selectivity.
-    // - kBitWeave: gather beats batch below ~50% selectivity (even at high
-    //   exception counts because exception hits skip inner bit unpacking).
+    // - kDict / kBitWeave: exception hits skip inner decoding, so the crossover
+    //   tracks expected non-exception inner lookups `alive * (1 - nexc / n)`.
+    //   DICT crosses around ~35.0% (`eff_alive * 20 < 7 * n^2`) and BITWEAVE
+    //   crosses around ~38.5% (`eff_alive * 13 < 5 * n^2`).
     // - kRle / others: sequential inner scan -> always batch decode.
     switch (backend) {
       case PaxChunk::Scheme::kConst:
         return alive * 16 < n;
-      case PaxChunk::Scheme::kDict:
-        return alive * 3 < n;
-      case PaxChunk::Scheme::kBitWeave:
-        return alive * 2 < n;
+      case PaxChunk::Scheme::kDict: {
+        const uint64_t eff_alive =
+            static_cast<uint64_t>(alive) * (static_cast<uint64_t>(n) - nexc);
+        const uint64_t n_sq =
+            static_cast<uint64_t>(n) * static_cast<uint64_t>(n);
+        return eff_alive * 20 < n_sq * 7;
+      }
+      case PaxChunk::Scheme::kBitWeave: {
+        const uint64_t eff_alive =
+            static_cast<uint64_t>(alive) * (static_cast<uint64_t>(n) - nexc);
+        const uint64_t n_sq =
+            static_cast<uint64_t>(n) * static_cast<uint64_t>(n);
+        return eff_alive * 13 < n_sq * 5;
+      }
       default:
         return false;
     }
@@ -12485,6 +12555,133 @@ bool IsPaxSubRegionFastRandomAccess(const char* region, size_t region_len,
   return IsPaxSchemeFastRandomAccess(scheme);
 }
 
+namespace {
+
+bool ValidateFastRandomAccessNumericRegion(const char* region,
+                                           size_t region_len,
+                                           PaxChunk::Scheme scheme,
+                                           uint32_t param,
+                                           uint32_t n) noexcept {
+  if (region == nullptr || n == 0) {
+    return false;
+  }
+  const char* region_end = region + region_len;
+  switch (scheme) {
+    case PaxChunk::Scheme::kPlain:
+      return region_len >= static_cast<size_t>(n) * 8U;
+    case PaxChunk::Scheme::kConst:
+      return region_len >= 8U;
+    case PaxChunk::Scheme::kForBp:
+      return param >= 1U && param <= 8U &&
+             region_len >= 8U + (static_cast<size_t>(n) * param);
+    case PaxChunk::Scheme::kBitWeave: {
+      if (region_len < 9U) {
+        return false;
+      }
+      const uint32_t w = static_cast<uint8_t>(region[8]);
+      if (w > 64U || (param != 0U && w != param)) {
+        return false;
+      }
+      const size_t pack_bytes =
+          ((static_cast<size_t>(n) * static_cast<size_t>(w)) + 7U) / 8U;
+      return region_len >= 9U + pack_bytes;
+    }
+    case PaxChunk::Scheme::kDict:
+    case PaxChunk::Scheme::kOpDict: {
+      if (region_len < 2U) {
+        return false;
+      }
+      const uint32_t ncodes = pax_detail::ReadBE16(region);
+      if (ncodes == 0U || (param != 0U && ncodes != param)) {
+        return false;
+      }
+      const uint32_t cw =
+          static_cast<uint32_t>(pax_detail::BitsNeeded(ncodes - 1U));
+      const size_t code_bytes =
+          ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
+      return region_len >= 2U + code_bytes + (static_cast<size_t>(ncodes) * 8U);
+    }
+    case PaxChunk::Scheme::kAlp: {
+      if (region_len < 4U) {
+        return false;
+      }
+      const int exp = static_cast<uint8_t>(region[0]);
+      const auto backend =
+          static_cast<PaxChunk::Scheme>(static_cast<uint8_t>(region[1]));
+      const uint32_t nexc = pax_detail::ReadBE16(region + 2);
+      const size_t exc_bytes = static_cast<size_t>(nexc) * 10U;
+      if (exp > 18 || nexc > n || region_len < 4U + exc_bytes) {
+        return false;
+      }
+      if (backend != PaxChunk::Scheme::kConst &&
+          backend != PaxChunk::Scheme::kDict &&
+          backend != PaxChunk::Scheme::kBitWeave) {
+        return false;
+      }
+      return ValidateFastRandomAccessNumericRegion(
+          region + 4U + exc_bytes, region_len - 4U - exc_bytes, backend, 0U, n);
+    }
+    case PaxChunk::Scheme::kBitmap:
+      return region_len >= 16U + ((static_cast<size_t>(n) + 7U) / 8U);
+    case PaxChunk::Scheme::kPfor: {
+      if (region_len < 11U) {
+        return false;
+      }
+      const uint32_t w = static_cast<uint8_t>(region[8]);
+      if (w > 64U) {
+        return false;
+      }
+      const uint32_t nexc = pax_detail::ReadBE16(region + 9);
+      const size_t pack_bytes =
+          ((static_cast<size_t>(n) * static_cast<size_t>(w)) + 7U) / 8U;
+      return region_len >= 11U + pack_bytes + (static_cast<size_t>(nexc) * 10U);
+    }
+    case PaxChunk::Scheme::kRleIdx: {
+      pax_detail::RleIdxRegion parsed;
+      return pax_detail::ParseRleIdxRegion(region, n, param, region_end,
+                                           &parsed);
+    }
+    case PaxChunk::Scheme::kPla: {
+      pax_detail::PlaRegion parsed;
+      return pax_detail::ParsePlaRegion(region, n, param, region_end, &parsed);
+    }
+    case PaxChunk::Scheme::kMod: {
+      pax_detail::ModRegion parsed;
+      return pax_detail::ParseModRegion(region, n, param, region_end, &parsed);
+    }
+    case PaxChunk::Scheme::kLane: {
+      pax_detail::LaneRegion parsed;
+      return pax_detail::ParseLaneRegion(region, n, param, region_end, &parsed);
+    }
+    case PaxChunk::Scheme::kArith: {
+      const size_t bmp_bytes = (static_cast<size_t>(n) + 7U) / 8U;
+      if (region_len < 23U + bmp_bytes) {
+        return false;
+      }
+      const auto ischeme = static_cast<uint8_t>(region[16]);
+      const uint32_t nexc = pax_detail::ReadBE16(region + 21);
+      return nexc == param && nexc <= n &&
+             (nexc == 0U || pax_detail::InnerSchemeOk(ischeme));
+    }
+    case PaxChunk::Scheme::kTopk: {
+      constexpr size_t kTopkHeader = 159U;
+      const size_t nib_bytes = (static_cast<size_t>(n) + 1U) / 2U;
+      if (region_len < kTopkHeader + nib_bytes) {
+        return false;
+      }
+      const uint32_t d = pax_detail::ReadBE16(region);
+      const uint32_t nexc = pax_detail::ReadBE16(region + 2);
+      const auto ischeme = static_cast<uint8_t>(region[154]);
+      return d > 0U && d <= 15U && nexc == param && nexc <= n &&
+             (nexc == 0U || pax_detail::InnerSchemeOk(ischeme));
+    }
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
 bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
                                PaxChunk::Scheme scheme, uint32_t param,
                                uint32_t n,
@@ -12494,7 +12691,9 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
     return true;
   }
   if (region == nullptr || dst == nullptr ||
-      !IsPaxSchemeFastRandomAccess(scheme)) {
+      !IsPaxSchemeFastRandomAccess(scheme) ||
+      !ValidateFastRandomAccessNumericRegion(region, region_len, scheme, param,
+                                             n)) {
     return false;
   }
   const char* region_end = region + region_len;

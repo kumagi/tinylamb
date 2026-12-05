@@ -81,6 +81,8 @@ TEST(TableIteratorTest, NullIteratorCanBeLogged) {
   out << iterator;
   EXPECT_FALSE(iterator.IsValid());
   EXPECT_EQ(iterator.GetStatus(), Status::kInvalidArgument);
+  EXPECT_FALSE(iterator.EnforcesVarcharRuntimeFilters());
+  EXPECT_FALSE(iterator.EnforcesCompositeRuntimeFilters());
   EXPECT_EQ(out.str(), "Invalid iterator");
 }
 namespace {
@@ -2058,6 +2060,97 @@ TEST_F(FullScanIteratorTest,
     EXPECT_EQ(bwd.GetStatus().GetCode(), StatusCode::kInvalidArgument);
     ASSERT_SUCCESS(ro.Abort());
   }
+
+  db->DeleteAll();
+}
+
+TEST(FullScanIteratorStubReseekTest,
+     ReseekInvalidatesSparseVarcharAndTracksStubRejections) {
+  const std::string prefix = "stub_reseek_test-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("StubReseekTbl",
+                      {Column("id", ValueType::kInt64),
+                       Column("payload", ValueType::kVarChar)});
+  constexpr int64_t kRows = 64;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "StubReseekTbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row({Value(i), Value("val_" + std::to_string(i))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "StubReseekTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+
+  ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  const std::vector<int64_t> first_keys = {1};
+  std::vector<std::unique_ptr<RuntimeFilter>> p1;
+  p1.push_back(std::make_unique<ExactSetRuntimeFilter>(first_keys, true));
+  RuntimeFilterGroup rf1(std::move(p1), &first_keys);
+
+  const std::vector<int64_t> second_keys = {5};
+  std::vector<std::unique_ptr<RuntimeFilter>> p2;
+  p2.push_back(std::make_unique<ExactSetRuntimeFilter>(second_keys, true));
+  RuntimeFilterGroup rf2(std::move(p2), &second_keys);
+
+  StringRuntimeFilterBuilder vbuilder;
+  vbuilder.Observe("val_50");
+  const std::shared_ptr<const RuntimeFilterGroup> vrf = vbuilder.Build();
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "StubReseekTbl"));
+  Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  it.SetRuntimeFilter(&rf1, 0, ValueType::kInt64);
+  ASSERT_TRUE(it.IsValid());
+  const std::string first_payload((*it)[1].value.varchar_value);
+  it.SetRuntimeFilter(&rf2, 0, ValueType::kInt64);
+  ASSERT_TRUE(it.IsValid());
+  const int64_t second_id = (*it)[0].AsInt64();
+  const std::string second_payload((*it)[1].value.varchar_value);
+  while (it.IsValid()) {
+    ++it;
+  }
+
+  // Drain a fresh scan with rf1 to verify every non-matching row is counted.
+  Iterator drain_it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  const std::vector<int64_t> drain_keys = {1};
+  std::vector<std::unique_ptr<RuntimeFilter>> pd;
+  pd.push_back(std::make_unique<ExactSetRuntimeFilter>(drain_keys, true));
+  RuntimeFilterGroup rf_drain(std::move(pd), &drain_keys);
+  drain_it.SetRuntimeFilter(&rf_drain, 0, ValueType::kInt64);
+  size_t drain_matches = 0;
+  while (drain_it.IsValid()) {
+    ++drain_matches;
+    ++drain_it;
+  }
+  const uint64_t rf1_rejected = rf_drain.RejectedRows();
+
+  Iterator mid_it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  for (int i = 0; i < 40 && mid_it.IsValid(); ++i) {
+    ++mid_it;
+  }
+  ASSERT_TRUE(mid_it.IsValid());
+  mid_it.AddVarcharRuntimeFilter(vrf.get(), 1);
+  ASSERT_TRUE(mid_it.IsValid());
+  const int64_t mid_id = (*mid_it)[0].AsInt64();
+  const uint64_t mid_rejected = vrf->RejectedRows();
+  ASSERT_SUCCESS(ro.Abort());
+
+  EXPECT_EQ(drain_matches, 1U);
+  EXPECT_EQ(first_payload, "val_1");
+  EXPECT_EQ(rf1_rejected, static_cast<uint64_t>(kRows - 1));
+  EXPECT_EQ(second_id, 5);
+  EXPECT_EQ(second_payload, "val_5");
+  EXPECT_EQ(mid_id, 50);
+  EXPECT_LE(mid_rejected, static_cast<uint64_t>(kRows - 40 - 1));
 
   db->DeleteAll();
 }

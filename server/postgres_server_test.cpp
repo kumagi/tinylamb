@@ -3559,7 +3559,9 @@ TEST(PostgresServerTest, SetNoopAnswersStandaloneAndMixed) {
     EXPECT_NE(mixed.find("42"), std::string::npos);
 
     // SET inside an aborted block still gets rejected like any command.
-    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN; THIS IS NOT SQL;")));
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+    ASSERT_TRUE(SendAll(client, QueryMessage("THIS IS NOT SQL;")));
     EXPECT_NE(ReadUntilReady(client).find("42601"), std::string::npos);
     ASSERT_TRUE(SendAll(client, QueryMessage("SET x = 2;")));
     EXPECT_NE(ReadUntilReady(client).find("25P02"), std::string::npos);
@@ -3846,7 +3848,7 @@ TEST(PostgresServerTest, ExtendedQueryExecuteErrorMarksPortalCompleted) {
 
     std::string parse_body;
     parse_body.append("q_err", 6);
-    const std::string sql = "SELECT * FROM no_such_table_for_portal_test";
+    const std::string sql = "SELECT DIV(10, 0)";
     parse_body.append(sql.c_str(), sql.size() + 1);
     pgwire::AppendUint16(&parse_body, 0);
 
@@ -3868,13 +3870,12 @@ TEST(PostgresServerTest, ExtendedQueryExecuteErrorMarksPortalCompleted) {
     EXPECT_NE(first_reply.find('E'), std::string::npos) << first_reply;
     EXPECT_EQ(first_reply.find("55000"), std::string::npos) << first_reply;
 
+    // Sync closes implicit-transaction portals, so a subsequent Execute must
+    // fail with 34000 rather than re-running the portal from scratch.
     ASSERT_TRUE(SendAll(client, frame('E', exec_body) + frame('S', {})));
     const std::string second_reply = ReadUntilReady(client);
 
-    EXPECT_NE(second_reply.find("55000"), std::string::npos) << second_reply;
-    EXPECT_NE(second_reply.find("has already been completed"),
-              std::string::npos)
-        << second_reply;
+    EXPECT_NE(second_reply.find("34000"), std::string::npos) << second_reply;
 
     close(client);
     server.RequestStop();
@@ -4260,15 +4261,33 @@ TEST(PostgresServerTest,
     exec_one.append("p_hold", 7);
     pgwire::AppendUint32(&exec_one, 1);
 
+    // Suspend the portal inside an implicit transaction using Flush (before
+    // Sync closes it), then verify another session's catalog change is
+    // rejected with 55006 until Sync ends the implicit transaction.
     ASSERT_TRUE(SendAll(client, frame('P', parse_body) + frame('B', bind_body) +
-                                    frame('E', exec_one) + frame('S', {})));
-    const std::string suspend_reply = ReadUntilReady(client);
-
+                                    frame('E', exec_one) + frame('H', {})));
+    std::string suspend_reply;
+    for (int i = 0; i < 40 && suspend_reply.find('s') == std::string::npos;
+         ++i) {
+      pollfd pfd{.fd = client, .events = POLLIN, .revents = 0};
+      if (poll(&pfd, 1, 1000) <= 0) {
+        break;
+      }
+      std::array<char, 4096> buf{};
+      const ssize_t n = recv(client, buf.data(), buf.size(), 0);
+      if (n <= 0) {
+        break;
+      }
+      suspend_reply.append(buf.data(), static_cast<size_t>(n));
+    }
     ASSERT_NE(suspend_reply.find('s'), std::string::npos) << suspend_reply;
-    ASSERT_EQ(suspend_reply.back(), 'I') << suspend_reply;
 
-    ASSERT_TRUE(SendAll(client, QueryMessage("CREATE INDEX idx_t_k ON t(k);")));
-    const std::string simple_ddl_reply = ReadUntilReady(client);
+    const int ddl_client = ConnectClient(server.BoundPort());
+    ASSERT_GE(ddl_client, 0);
+
+    ASSERT_TRUE(
+        SendAll(ddl_client, QueryMessage("CREATE INDEX idx_t_k ON t(k);")));
+    const std::string simple_ddl_reply = ReadUntilReady(ddl_client);
 
     EXPECT_NE(simple_ddl_reply.find("55006"), std::string::npos)
         << simple_ddl_reply;
@@ -4290,26 +4309,26 @@ TEST(PostgresServerTest,
     ddl_exec.push_back('\0');
     pgwire::AppendUint32(&ddl_exec, 0);
 
-    ASSERT_TRUE(SendAll(client, frame('P', ddl_parse) + frame('B', ddl_bind) +
-                                    frame('E', ddl_exec) + frame('S', {})));
-    const std::string ext_ddl_reply = ReadUntilReady(client);
+    ASSERT_TRUE(SendAll(ddl_client, frame('P', ddl_parse) +
+                                        frame('B', ddl_bind) +
+                                        frame('E', ddl_exec) + frame('S', {})));
+    const std::string ext_ddl_reply = ReadUntilReady(ddl_client);
 
     EXPECT_NE(ext_ddl_reply.find("55006"), std::string::npos) << ext_ddl_reply;
 
-    std::string exec_rest;
-    exec_rest.append("p_hold", 7);
-    pgwire::AppendUint32(&exec_rest, 0);
-    ASSERT_TRUE(SendAll(client, frame('E', exec_rest) + frame('S', {})));
-    const std::string drain_reply = ReadUntilReady(client);
-    ASSERT_NE(drain_reply.find('C'), std::string::npos) << drain_reply;
+    // Sync closes the implicit transaction and its suspended portal.
+    ASSERT_TRUE(SendAll(client, frame('S', {})));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
 
-    ASSERT_TRUE(SendAll(client, QueryMessage("CREATE INDEX idx_t_k ON t(k);")));
-    const std::string ok_ddl_reply = ReadUntilReady(client);
+    ASSERT_TRUE(
+        SendAll(ddl_client, QueryMessage("CREATE INDEX idx_t_k ON t(k);")));
+    const std::string ok_ddl_reply = ReadUntilReady(ddl_client);
 
     EXPECT_EQ(ok_ddl_reply.find("55006"), std::string::npos) << ok_ddl_reply;
     EXPECT_NE(ok_ddl_reply.find("CREATE INDEX"), std::string::npos)
         << ok_ddl_reply;
 
+    close(ddl_client);
     close(client);
   }
   Database::Create(path).MoveValue()->DeleteAll();
@@ -4498,7 +4517,11 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
       return body;
     };
 
-    // Named statement & portal should survive a Simple Query.
+    // Wrap in an explicit transaction so named portals survive Sync;
+    // named statement & portal should still survive a Simple Query.
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+
     ASSERT_TRUE(SendAll(client, frame('P', make_parse("named", "SELECT 9")) +
                                     frame('B', make_bind("p_named", "named")) +
                                     frame('P', make_parse("", "SELECT 1")) +
@@ -4517,10 +4540,34 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
     const std::string exec_unnamed = ReadUntilReady(client);
     EXPECT_NE(exec_unnamed.find("34000"), std::string::npos) << exec_unnamed;
 
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK; BEGIN;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+
+    ASSERT_TRUE(SendAll(client, frame('B', make_bind("p_named", "named")) +
+                                    frame('P', make_parse("", "SELECT 1")) +
+                                    frame('S', {})));
+    ASSERT_EQ(ReadUntilReady(client).find("ERROR"), std::string::npos);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT 2")));
+    ASSERT_NE(ReadUntilReady(client).find("SELECT 1"), std::string::npos);
+
+    // Unnamed statement must be gone; named portal survives.
+    ASSERT_TRUE(
+        SendAll(client, frame('E', make_exec("p_named")) + frame('S', {})));
+    const std::string exec_named = ReadUntilReady(client);
+    EXPECT_NE(exec_named.find(std::string("D\0\0\0\x0b\0\x01\0\0\0\x01"
+                                          "9",
+                                          12)),
+              std::string::npos)
+        << exec_named;
+
     ASSERT_TRUE(
         SendAll(client, frame('D', make_describe('S', "")) + frame('S', {})));
     const std::string desc_unnamed = ReadUntilReady(client);
     EXPECT_NE(desc_unnamed.find("26000"), std::string::npos) << desc_unnamed;
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
 
     // Cached literal Simple Query path must also destroy unnamed statement.
     ASSERT_TRUE(SendAll(
@@ -4535,16 +4582,6 @@ TEST(PostgresServerTest, SimpleQueryDestroysUnnamedStatementAndPortal) {
     const std::string desc_after_cached = ReadUntilReady(client);
     EXPECT_NE(desc_after_cached.find("26000"), std::string::npos)
         << desc_after_cached;
-
-    // Named portal still executes.
-    ASSERT_TRUE(
-        SendAll(client, frame('E', make_exec("p_named")) + frame('S', {})));
-    const std::string exec_named = ReadUntilReady(client);
-    EXPECT_NE(exec_named.find(std::string("D\0\0\0\x0b\0\x01\0\0\0\x01"
-                                          "9",
-                                          12)),
-              std::string::npos)
-        << exec_named;
 
     close(client);
   }
@@ -4603,6 +4640,9 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
       return body;
     };
 
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'T');
+
     ASSERT_TRUE(SendAll(
         client, frame('P', make_parse("stmt", "SELECT 3")) +
                     frame('B', make_bind("port", "stmt")) +
@@ -4614,11 +4654,6 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
     ASSERT_EQ(close_reply.find("ERROR"), std::string::npos) << close_reply;
 
     ASSERT_TRUE(
-        SendAll(client, frame('E', make_exec("port")) + frame('S', {})));
-    const std::string exec_closed = ReadUntilReady(client);
-    EXPECT_NE(exec_closed.find("34000"), std::string::npos) << exec_closed;
-
-    ASSERT_TRUE(
         SendAll(client, frame('E', make_exec("other_port")) + frame('S', {})));
     const std::string exec_other = ReadUntilReady(client);
     EXPECT_NE(exec_other.find(std::string("D\0\0\0\x0b\0\x01\0\0\0\x01"
@@ -4626,6 +4661,14 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
                                           12)),
               std::string::npos)
         << exec_other;
+
+    ASSERT_TRUE(
+        SendAll(client, frame('E', make_exec("port")) + frame('S', {})));
+    const std::string exec_closed = ReadUntilReady(client);
+    EXPECT_NE(exec_closed.find("34000"), std::string::npos) << exec_closed;
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("ROLLBACK;")));
+    ASSERT_EQ(ReadUntilReady(client).back(), 'I');
 
     close(client);
   }

@@ -1,9 +1,10 @@
-#include <array>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -135,25 +136,40 @@ bool ParsePositiveU32(const char* text, uint32_t* out) {
   return true;
 }
 
-bool ReadFileToString(const std::string& path, std::string& out) {
+bool ReadFileToString(const std::string& path, size_t max_bytes,
+                      std::string& out, bool* oversized) {
+  *oversized = false;
+  out.clear();
   ScopedFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (fd.fd < 0) {
     return false;
   }
+  struct stat st{};
+  if (::fstat(fd.fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+      static_cast<uint64_t>(st.st_size) > max_bytes) {
+    *oversized = true;
+    return false;
+  }
   char buf[65536];
-  out.clear();
   for (;;) {
     ssize_t n = ::read(fd.fd, buf, sizeof(buf));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
+      out.clear();
       return false;
     }
     if (n == 0) {
       break;
     }
-    out.append(buf, static_cast<size_t>(n));
+    const auto count = static_cast<size_t>(n);
+    if (count > max_bytes || out.size() > max_bytes - count) {
+      out.clear();
+      *oversized = true;
+      return false;
+    }
+    out.append(buf, count);
   }
   return true;
 }
@@ -270,7 +286,51 @@ void HandleClient(int client_fd, const std::string& expected_token,
                sizeof(auth_timeout));
   bool authenticated = false;
   std::string req;
-  while (distcomp::RecvFrame(client_fd, req)) {
+  for (;;) {
+    const auto auth_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool readable = false;
+    while (!g_stop_requested.load(std::memory_order_acquire)) {
+      int poll_ms = 200;
+      if (!authenticated) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= auth_deadline) {
+          break;
+        }
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                auth_deadline - now)
+                .count();
+        poll_ms = static_cast<int>(
+            std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 200));
+      }
+      struct pollfd pfd{};
+      pfd.fd = client_fd;
+      pfd.events = POLLIN;
+      const int ready = ::poll(&pfd, 1, poll_ms);
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (ready == 0) {
+        continue;
+      }
+      if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+        break;
+      }
+      if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+        readable = true;
+        break;
+      }
+    }
+    if (!readable || g_stop_requested.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (!distcomp::RecvFrame(client_fd, req)) {
+      break;
+    }
     const auto* p = reinterpret_cast<const uint8_t*>(req.data());
     const auto* end = p + req.size();
 
@@ -519,28 +579,44 @@ void HandleClient(int client_fd, const std::string& expected_token,
 
     std::string o_bytes;
     std::string d_bytes;
-    if (exit_code == 0 && has_o) {
-      if (!ReadFileToString(tmp_o, o_bytes)) {
-        exit_code = 1;
+    const size_t base_resp_size = sizeof(int32_t) + (sizeof(uint32_t) * 4) +
+                                  out_str.size() + err_str.size();
+    bool response_oversized = base_resp_size > distcomp::kMaxFrameBytes;
+    size_t remaining_budget =
+        response_oversized ? 0 : (distcomp::kMaxFrameBytes - base_resp_size);
+    if (exit_code == 0 && has_o && !response_oversized) {
+      bool oversized = false;
+      if (!ReadFileToString(tmp_o, remaining_budget, o_bytes, &oversized)) {
+        if (oversized) {
+          response_oversized = true;
+        } else {
+          exit_code = 1;
+        }
+      } else {
+        remaining_budget -= o_bytes.size();
       }
     }
-    if (exit_code == 0 && has_d) {
-      if (!ReadFileToString(tmp_d, d_bytes)) {
-        exit_code = 1;
+    if (exit_code == 0 && has_d && !response_oversized) {
+      bool oversized = false;
+      if (!ReadFileToString(tmp_d, remaining_budget, d_bytes, &oversized)) {
+        if (oversized) {
+          response_oversized = true;
+        } else {
+          exit_code = 1;
+        }
+      } else {
+        remaining_budget -= d_bytes.size();
       }
     }
     tmp_guard.Cleanup();
 
     // Verify serialized response size against the protocol frame limit before
     // building/sending so the receiver never sees an oversized frame header.
-    const size_t resp_size = sizeof(int32_t) + (sizeof(uint32_t) * 4) +
-                             out_str.size() + err_str.size() + o_bytes.size() +
-                             d_bytes.size();
+    const size_t resp_size = base_resp_size + o_bytes.size() + d_bytes.size();
     std::string resp;
-    if (resp_size > distcomp::kMaxFrameBytes) {
+    if (response_oversized || resp_size > distcomp::kMaxFrameBytes) {
       const std::string msg =
-          "distcomp_worker: compile response exceeds 256 MiB frame limit (" +
-          std::to_string(resp_size) + " bytes)\n";
+          "distcomp_worker: compile response exceeds 256 MiB frame limit\n";
       distcomp::AppendI32(resp, 1);
       distcomp::AppendStr(resp, "");
       distcomp::AppendStr(resp, msg);

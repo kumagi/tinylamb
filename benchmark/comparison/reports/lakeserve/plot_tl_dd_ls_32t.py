@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Merge fresh 32T/24GiB TinyLamb (v4) + DuckDB 2.0.0 + Lakeserve 0.2.0 across 12 suites and plot Speed & Size."""
 import json
+import os
 import statistics
 from pathlib import Path
 import matplotlib
@@ -25,9 +26,11 @@ def sf_label(sf: float) -> str:
     return str(int(sf)) if float(sf).is_integer() else str(sf)
 
 
-def load_per_q_sum(path: Path) -> float:
+def load_per_q_sum(path: Path) -> float | None:
     d = json.loads(path.read_text())
-    return sum(v for v in d.values() if v is not None) / 1000.0
+    if not d or any(v is None for v in d.values()):
+        return None
+    return sum(d.values()) / 1000.0
 
 
 def main():
@@ -40,11 +43,20 @@ def main():
         tag = sf_tag(sf)
         rows = [json.loads(l) for l in (RES32 / "analytics" / f"{tag}.jsonl").read_text().splitlines() if l.strip()]
         by_eng = {"tinylamb": {}, "duckdb": {}}
+        totals = {"tinylamb": {}, "duckdb": {}}
+        oks = {"tinylamb": {}, "duckdb": {}}
         for r in rows:
             eng = r.get("engine")
-            if eng in by_eng and r.get("status") == "ok" and r.get("median_ms") is not None:
-                fam = r["family"]
-                by_eng[eng][fam] = by_eng[eng].get(fam, 0.0) + r["median_ms"] / 1000.0
+            fam = r.get("family")
+            if eng in by_eng and fam is not None:
+                totals[eng][fam] = totals[eng].get(fam, 0) + 1
+                if r.get("status") == "ok" and r.get("median_ms") is not None:
+                    oks[eng][fam] = oks[eng].get(fam, 0) + 1
+                    by_eng[eng][fam] = by_eng[eng].get(fam, 0.0) + r["median_ms"] / 1000.0
+        for eng in ("tinylamb", "duckdb"):
+            for fam, tot in totals[eng].items():
+                if oks[eng].get(fam, 0) != tot:
+                    by_eng[eng][fam] = None
         ana_32t[tag] = by_eng
 
     summary = {"sfs": SFS, "scalable": {}, "fixed": {}}
@@ -62,14 +74,16 @@ def main():
                 ls_s = ls_d["total_s"] if ls_d["ok"] == ls_d["total_q"] else None
                 ls_bytes = ls_d["bytes"]
                 ls_ok, ls_tq = ls_d["ok"], ls_d["total_q"]
+                ls_errs = ls_d.get("errors")
             else:
-                tl_s = ana_32t[tag]["tinylamb"][suite]
-                dd_s = ana_32t[tag]["duckdb"][suite]
+                tl_s = ana_32t[tag]["tinylamb"].get(suite)
+                dd_s = ana_32t[tag]["duckdb"].get(suite)
                 ls_d = json.loads((RES32 / "lakeserve/analytics" / f"{tag}.json").read_text())[suite]
                 ls_s = ls_d["total_s"] if ls_d["ok"] == ls_d["total_q"] else None
                 ls_bytes = ls_d["bytes"]
                 ls_ok, ls_tq = ls_d["ok"], ls_d["total_q"]
-            pts.append({
+                ls_errs = ls_d.get("errors")
+            rec = {
                 "sf": sf,
                 "tinylamb_s": tl_s,
                 "duckdb_s": dd_s,
@@ -79,7 +93,10 @@ def main():
                 "tinylamb_bytes": sp["tinylamb_bytes"],
                 "duckdb_bytes": sp["duckdb_bytes"],
                 "lakeserve_bytes": ls_bytes,
-            })
+            }
+            if ls_errs:
+                rec["lakeserve_errors"] = ls_errs
+            pts.append(rec)
         summary["scalable"][suite] = pts
 
     def cbi_sum(eng: str, sname: str, mode: str) -> float:
@@ -111,9 +128,23 @@ def main():
     print("=== 32T/24GiB SPEED @SF=100 (TinyLamb vs DuckDB vs Lakeserve) ===")
     for suite, pts in summary["scalable"].items():
         p = pts[-1]
+        tl_s = p["tinylamb_s"]
+        dd_s = p["duckdb_s"]
         ls_s = p["lakeserve_s"]
-        ls_str = f"{ls_s:7.3f}s ({ls_s/p['tinylamb_s']:5.2f}x)" if ls_s is not None else f"TIMEOUT ({p['lakeserve_ok']}/{p['lakeserve_total_q']})"
-        print(f"{suite:10s} | TL={p['tinylamb_s']:7.3f}s | DD={p['duckdb_s']:7.3f}s ({p['duckdb_s']/p['tinylamb_s']:5.2f}x) | LS={ls_str}")
+        tl_str = f"{tl_s:7.3f}s" if tl_s is not None else "INCOMPLETE"
+        if dd_s is not None and tl_s:
+            dd_str = f"{dd_s:7.3f}s ({dd_s/tl_s:5.2f}x)"
+        elif dd_s is not None:
+            dd_str = f"{dd_s:7.3f}s"
+        else:
+            dd_str = "INCOMPLETE"
+        if ls_s is not None and tl_s:
+            ls_str = f"{ls_s:7.3f}s ({ls_s/tl_s:5.2f}x)"
+        elif ls_s is not None:
+            ls_str = f"{ls_s:7.3f}s"
+        else:
+            ls_str = f"TIMEOUT ({p['lakeserve_ok']}/{p['lakeserve_total_q']})"
+        print(f"{suite:10s} | TL={tl_str} | DD={dd_str} | LS={ls_str}")
 
     print("\n=== 32T/24GiB SIZE @SF=100 ===")
     def fb(b):
@@ -168,12 +199,14 @@ def main():
         ax = axes1[idx // 4, idx % 4]
         pts = summary["scalable"][key]
         sfs = [p["sf"] for p in pts]
-        tl_s = [max(p["tinylamb_s"], 1e-4) for p in pts]
-        dd_s = [max(p["duckdb_s"], 1e-4) for p in pts]
+        tl_pts = [(p["sf"], max(p["tinylamb_s"], 1e-4)) for p in pts if p["tinylamb_s"] is not None]
+        dd_pts = [(p["sf"], max(p["duckdb_s"], 1e-4)) for p in pts if p["duckdb_s"] is not None]
         ls_pts = [(p["sf"], max(p["lakeserve_s"], 1e-4)) for p in pts if p["lakeserve_s"] is not None]
 
-        ax.plot(sfs, tl_s, "o-", color=C_TL, linewidth=2.3, markersize=6, label="TinyLamb (TLCS)", zorder=4)
-        ax.plot(sfs, dd_s, "s--", color=C_DD, linewidth=1.9, markersize=5.5, label="DuckDB 2.0.0", zorder=3)
+        if tl_pts:
+            ax.plot([x for x, _ in tl_pts], [y for _, y in tl_pts], "o-", color=C_TL, linewidth=2.3, markersize=6, label="TinyLamb (TLCS)", zorder=4)
+        if dd_pts:
+            ax.plot([x for x, _ in dd_pts], [y for _, y in dd_pts], "s--", color=C_DD, linewidth=1.9, markersize=5.5, label="DuckDB 2.0.0", zorder=3)
         if ls_pts:
             ax.plot([x for x, _ in ls_pts], [y for _, y in ls_pts], "^-.", color=C_LS, linewidth=2.0, markersize=6, label="Lakeserve 0.2.0", zorder=2)
 
@@ -188,20 +221,40 @@ def main():
         ax.set_xlabel("Scale Factor (SF)" if key != "clickbench" else "Rows Scale (0.1=100K..100=100M)")
 
         p_last = pts[-1]
-        r_dd = p_last["duckdb_s"] / p_last["tinylamb_s"]
-        if p_last["lakeserve_s"] is not None:
-            r_ls = p_last["lakeserve_s"] / p_last["tinylamb_s"]
+        last_sf = sf_label(p_last["sf"])
+        tl_last = p_last["tinylamb_s"]
+        dd_last = p_last["duckdb_s"]
+        ls_last = p_last["lakeserve_s"]
+        tl_lbl = f"{tl_last:.2f}s" if tl_last is not None else "INCOMPLETE"
+        dd_ratio = f"{dd_last / tl_last:.2f}x vs DD" if (dd_last is not None and tl_last) else "DD: N/A"
+        if ls_last is not None and tl_last:
+            r_ls = ls_last / tl_last
             ann = (
-                f"@SF=100: TL {p_last['tinylamb_s']:.2f}s | LS {p_last['lakeserve_s']:.2f}s\n"
-                f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS"
+                f"@SF={last_sf}: TL {tl_lbl} | LS {ls_last:.2f}s\n"
+                f"TL: {dd_ratio} | {r_ls:.2f}x vs LS"
             )
+        elif ls_last is not None:
+            ann = f"@SF={last_sf}: TL {tl_lbl} | LS {ls_last:.2f}s\n{dd_ratio}"
         else:
-            p30 = pts[-2]
-            r_ls30 = p30["lakeserve_s"] / p30["tinylamb_s"]
-            ann = (
-                f"@SF=100: TL {p_last['tinylamb_s']:.2f}s ({r_dd:.2f}x vs DD)\n"
-                f"LS @SF=30: {p30['lakeserve_s']:.1f}s ({r_ls30:.0f}x) | @SF=100: H5 >180s"
+            prev = next(
+                (p for p in reversed(pts[:-1]) if p["lakeserve_s"] is not None and p["tinylamb_s"]),
+                None,
             )
+            fail_info = f"{p_last['lakeserve_ok']}/{p_last['lakeserve_total_q']} ok"
+            errs = p_last.get("lakeserve_errors") or {}
+            if errs:
+                fail_info = f"{','.join(sorted(errs))} fail ({fail_info})"
+            if prev is not None:
+                r_ls_prev = prev["lakeserve_s"] / prev["tinylamb_s"]
+                ann = (
+                    f"@SF={last_sf}: TL {tl_lbl} ({dd_ratio})\n"
+                    f"LS @SF={sf_label(prev['sf'])}: {prev['lakeserve_s']:.1f}s ({r_ls_prev:.0f}x) | @SF={last_sf}: {fail_info}"
+                )
+            else:
+                ann = (
+                    f"@SF={last_sf}: TL {tl_lbl} ({dd_ratio})\n"
+                    f"LS @SF={last_sf}: {fail_info}"
+                )
         ax.text(
             0.03, 0.96, ann,
             transform=ax.transAxes, ha="left", va="top", fontsize=7.4, fontweight="bold",

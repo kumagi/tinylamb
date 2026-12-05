@@ -283,7 +283,7 @@ TEST(ChunkCodecTest, WriteSplitsOversizedChunkIntoBoundedFrames) {
 }
 
 TEST(ChunkCodecTest, AppliesTheSameRowLimitWhenEncodingAndDecoding) {
-  constexpr size_t kFrameRows = 1U << 22;
+  constexpr size_t kFrameRows = 1U << 16;
   DataChunk chunk;
   chunk.CommitBatchAppend(kFrameRows + 1);
   std::string encoded = "prefix";
@@ -1475,7 +1475,12 @@ TEST(OocPrimitivesPartitionerTest, WriteFailureRollsBackPartitionStatsCleanly) {
         return static_cast<uint64_t>(r[0].AsInt64());
       });
 
-  const std::string payload(512, 'Z');
+  // SpillStore rounds positive sub-block limits up to one 64 KiB block, so
+  // write >64 KiB of incompressible-ish data to trigger kNoSpace.
+  std::string payload(16384, 'Z');
+  for (size_t j = 0; j < payload.size(); ++j) {
+    payload[j] = static_cast<char>('A' + ((j * 31 + 7) % 26));
+  }
   Status add_status = Status::kSuccess;
   for (int i = 0; i < 8; ++i) {
     add_status = partitioner.AddRow(

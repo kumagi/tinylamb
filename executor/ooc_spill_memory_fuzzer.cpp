@@ -92,40 +92,54 @@ uint64_t Mix64(uint64_t z) noexcept {
   return z ^ (z >> 31U);
 }
 
+uint64_t FingerprintValue(uint64_t h, const Value& v) noexcept {
+  h = Mix64(h ^ static_cast<uint64_t>(v.type));
+  switch (v.type) {
+    case ValueType::kNull:
+      return Mix64(h ^ 0x1111111111111111ULL);
+    case ValueType::kInt64:
+    case ValueType::kDate:
+      return Mix64(h ^ static_cast<uint64_t>(v.value.int_value));
+    case ValueType::kDouble: {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &v.value.double_value, sizeof(bits));
+      return Mix64(h ^ bits);
+    }
+    case ValueType::kVarChar: {
+      const std::string_view sv = v.value.varchar_value;
+      h = Mix64(h ^ static_cast<uint64_t>(sv.size()));
+      size_t off = 0;
+      while (off + sizeof(uint64_t) <= sv.size()) {
+        uint64_t word = 0;
+        std::memcpy(&word, sv.data() + off, sizeof(word));
+        h = Mix64(h ^ word);
+        off += sizeof(uint64_t);
+      }
+      if (off < sv.size()) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, sv.data() + off, sv.size() - off);
+        h = Mix64(h ^ tail);
+      }
+      return h;
+    }
+    case ValueType::kArray: {
+      const auto& elems = v.ArrayElements();
+      h = Mix64(h ^ static_cast<uint64_t>(elems.size()));
+      for (const Value& elem : elems) {
+        h = FingerprintValue(h, elem);
+      }
+      return h;
+    }
+  }
+  return h;
+}
+
 // Order-independent fingerprint of a Row for multiset conservation checks.
 uint64_t FingerprintRow(const Row& row) noexcept {
   uint64_t h =
       0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(row.values_.size());
   for (const Value& v : row.values_) {
-    h = Mix64(h ^ static_cast<uint64_t>(v.type));
-    switch (v.type) {
-      case ValueType::kNull:
-        h = Mix64(h ^ 0x1111111111111111ULL);
-        break;
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        h = Mix64(h ^ static_cast<uint64_t>(v.value.int_value));
-        break;
-      case ValueType::kDouble: {
-        uint64_t bits = 0;
-        std::memcpy(&bits, &v.value.double_value, sizeof(bits));
-        h = Mix64(h ^ bits);
-        break;
-      }
-      case ValueType::kVarChar: {
-        const std::string_view sv = v.value.varchar_value;
-        h = Mix64(h ^ static_cast<uint64_t>(sv.size()));
-        if (!sv.empty()) {
-          h = Mix64(
-              h ^ static_cast<uint8_t>(sv.front()) ^
-              (static_cast<uint64_t>(static_cast<uint8_t>(sv.back())) << 8U));
-        }
-        break;
-      }
-      case ValueType::kArray:
-        h = Mix64(h ^ static_cast<uint64_t>(v.ArrayElements().size()));
-        break;
-    }
+    h = FingerprintValue(h, v);
   }
   return h;
 }

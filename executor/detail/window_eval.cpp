@@ -43,6 +43,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval_internal.hpp"
@@ -364,16 +365,46 @@ platform::ExtendedFloat FrameNumericOf(const Value& value) {
 std::string ElementSqlTypeOf(const Value& value) {
   switch (value.type) {
     case ValueType::kInt64:
-      return "INT64";
+      return value.IsUnsigned() ? "UINT64" : "INT64";
     case ValueType::kDouble:
       return "FLOAT64";
     case ValueType::kVarChar:
-      return "STRING";
+      return value.IsInterval() ? "INTERVAL" : "STRING";
     case ValueType::kDate:
       return "DATE";
+    case ValueType::kArray:
+      return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
       return {};
   }
+}
+
+std::string CanonicalWindowArrayElementType(std::string_view type) {
+  std::string upper(type);
+  for (char& c : upper) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  const size_t paren = upper.find('(');
+  const std::string_view bare = paren == std::string_view::npos
+                                    ? std::string_view(upper)
+                                    : std::string_view(upper).substr(0, paren);
+  if (bare == "DOUBLE" || bare == "FLOAT" || bare == "FLOAT32" ||
+      bare == "FLOAT64" || bare == "REAL") {
+    return "FLOAT64";
+  }
+  if (bare == "BIGINT" || bare == "INT64" || bare == "INT" ||
+      bare == "INTEGER" || bare == "INT32" || bare == "INT16" ||
+      bare == "SMALLINT" || bare == "INT8" || bare == "TINYINT") {
+    return "INT64";
+  }
+  if (bare == "VARCHAR" || bare == "TEXT" || bare == "CHAR" ||
+      bare == "STRING") {
+    return "STRING";
+  }
+  if (bare == "BOOLEAN" || bare == "BOOL") {
+    return "BOOL";
+  }
+  return upper;
 }
 
 // Exact first-minus-second distance comparison against `off`, used for RANGE
@@ -1475,16 +1506,49 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     // Concatenates ARRAY elements across the frame rows.
     std::vector<Value> merged;
     std::string element_type;
+    std::string canonical_type;
+    bool has_non_empty_type = false;
     for (const Value& array : non_null) {
-      if (array.IsNull() || !array.IsArray()) {
+      if (array.IsNull()) {
         continue;
       }
-      for (const Value& element : array.ArrayElements()) {
-        if (element_type.empty() && !element.IsNull()) {
-          element_type = ElementSqlTypeOf(element);
+      if (!array.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "ARRAY_CONCAT_AGG requires an ARRAY argument");
+      }
+      const auto& elements = array.ArrayElements();
+      std::string arr_type = array.ArrayElementSqlType();
+      if (arr_type.empty() && !elements.empty()) {
+        for (const Value& element : elements) {
+          if (!element.IsNull()) {
+            arr_type = ElementSqlTypeOf(element);
+            break;
+          }
         }
+      }
+      if (!elements.empty()) {
+        if (!arr_type.empty()) {
+          std::string arr_canon = CanonicalWindowArrayElementType(arr_type);
+          if (!has_non_empty_type) {
+            element_type = arr_type;
+            canonical_type = std::move(arr_canon);
+            has_non_empty_type = true;
+          } else if (canonical_type != arr_canon) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "ARRAY_CONCAT_AGG arguments must have matching element types");
+          }
+        }
+      } else if (!has_non_empty_type && element_type.empty() &&
+                 !arr_type.empty()) {
+        element_type = arr_type;
+      }
+      for (const Value& element : elements) {
         merged.push_back(element);
       }
+    }
+    if (element_type.empty()) {
+      element_type = "INT64";
     }
     return Value::Array(std::move(merged), std::move(element_type));
   }
@@ -1658,6 +1722,40 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         element_type = ElementSqlTypeOf(value);
         break;
       }
+    }
+    if (element_type.empty() && !window.args.empty() && window.args[0]) {
+      if (window.args[0]->Type() == TypeTag::kCastExp) {
+        element_type = window.args[0]->AsCastExpression().TargetTypeName();
+      } else {
+        static const Schema empty_schema;
+        const Column col = ProjectionExpressionColumn(
+            "", window.args[0], schema != nullptr ? *schema : empty_schema);
+        switch (col.Type()) {
+          case ValueType::kInt64:
+            element_type = col.IsUnsigned() ? "UINT64" : "INT64";
+            break;
+          case ValueType::kDouble:
+            element_type = "FLOAT64";
+            break;
+          case ValueType::kVarChar:
+            if (col.IsInterval()) {
+              element_type = "INTERVAL";
+            } else if (col.GetTextDomain() == TextDomain::kTimestamp) {
+              element_type = "TIMESTAMP";
+            } else {
+              element_type = "STRING";
+            }
+            break;
+          case ValueType::kDate:
+            element_type = "DATE";
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    if (element_type.empty()) {
+      element_type = "INT64";
     }
     return Value::Array(std::move(final_values), std::move(element_type));
   }
@@ -4759,6 +4857,15 @@ StatusOr<Value> EvalFrameNavigationAt(
                ? peer
                : (peer && candidate != k);
   };
+  auto passes_filter = [&](size_t candidate) -> StatusOr<bool> {
+    if (!window.where_filter) {
+      return true;
+    }
+    ASSIGN_OR_RETURN(
+        Value, keep,
+        (runtime.EvalAt(window.where_filter, rows, ordered[candidate])));
+    return Truthy(keep);
+  };
   const std::string& fn = window.function;
   size_t target = lo;
   bool found = false;
@@ -4766,6 +4873,10 @@ StatusOr<Value> EvalFrameNavigationAt(
   if (fn == "FIRST_VALUE") {
     for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
       if (excluded(candidate)) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
+      if (!keep) {
         continue;
       }
       if (window.ignore_nulls) {
@@ -4785,22 +4896,25 @@ StatusOr<Value> EvalFrameNavigationAt(
     size_t candidate = safe_hi;
     for (;;) {
       if (!excluded(candidate)) {
-        if (window.ignore_nulls) {
-          ASSIGN_OR_RETURN(
-              Value, candidate_value,
-              (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
-          if (candidate_value.IsNull()) {
-            if (candidate == lo) {
-              break;
+        ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
+        if (keep) {
+          if (window.ignore_nulls) {
+            ASSIGN_OR_RETURN(
+                Value, candidate_value,
+                (runtime.EvalAt(window.args[0], rows, ordered[candidate])));
+            if (candidate_value.IsNull()) {
+              if (candidate == lo) {
+                break;
+              }
+              --candidate;
+              continue;
             }
-            --candidate;
-            continue;
+            selected = std::move(candidate_value);
           }
-          selected = std::move(candidate_value);
+          target = candidate;
+          found = true;
+          break;
         }
-        target = candidate;
-        found = true;
-        break;
       }
       if (candidate == lo) {
         break;
@@ -4833,6 +4947,10 @@ StatusOr<Value> EvalFrameNavigationAt(
     size_t seen = 0;
     for (size_t candidate = lo; candidate <= safe_hi; ++candidate) {
       if (excluded(candidate)) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(bool, keep, passes_filter(candidate));
+      if (!keep) {
         continue;
       }
       if (window.ignore_nulls) {

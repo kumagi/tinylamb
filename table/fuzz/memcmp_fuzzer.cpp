@@ -168,8 +168,9 @@ Value MakeDoubleValue(ByteCursor& c) {
 }
 
 // Adversarial strings hitting the 8-byte group & continuation-flag boundaries
-// (0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25) and embedding NUL, 0x09, 0xFF, and ASCII
-// case pairs, while avoiding spaces so VARCHAR never enters interval parsing.
+// (0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25) and embedding NUL, 0x09, 0xFF, and
+// ASCII case pairs, while avoiding spaces so VARCHAR never enters interval
+// parsing.
 Value MakeVarCharValue(ByteCursor& c) {
   static constexpr std::array<size_t, 12> kLengths = {0,  1,  2,  7,  8,  9,
                                                       15, 16, 17, 23, 24, 25};
@@ -273,22 +274,10 @@ bool SameDecodedValue(const Value& a, const Value& b) {
 }
 
 // Reference comparator matching the memcomparable byte order of a single
-// same-typed column (NULLS FIRST, IEEE total order with NaN above +inf and
-// -0.0 == +0.0 for index keys).
+// same-typed column (GoogleSQL ordering: NULL < NaN < -inf < ... < +inf,
+// with -0.0 == +0.0, matching EncodeMemcomparableFormatDoubleTo and
+// CompareForOrderBy).
 int CompareIndexColumn(const Value& a, const Value& b) {
-  if (a.IsNull() || b.IsNull()) {
-    return (a.IsNull() && b.IsNull()) ? 0 : (a.IsNull() ? -1 : 1);
-  }
-  if (a.type == ValueType::kDouble) {
-    const double da = a.value.double_value;
-    const double db = b.value.double_value;
-    const bool na = std::isnan(da);
-    const bool nb = std::isnan(db);
-    if (na || nb) {
-      return (na && nb) ? 0 : (na ? 1 : -1);
-    }
-    return da < db ? -1 : (db < da ? 1 : 0);
-  }
   return CompareForOrderBy(a, b);
 }
 

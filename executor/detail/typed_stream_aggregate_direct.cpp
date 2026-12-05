@@ -3,6 +3,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -56,6 +58,44 @@
 namespace tinylamb::relational_detail {
 
 namespace {
+
+uint64_t ParsePaxJitMinRowsEnv(uint64_t fallback = 4096) {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS");
+  if (env == nullptr || env[0] == '\0') {
+    return fallback;
+  }
+  if (env[0] == '-' || env[0] == '+' ||
+      std::isspace(static_cast<unsigned char>(env[0])) != 0) {
+    return fallback;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(env, &end, 10);
+  if (errno == ERANGE || end == env || *end != '\0') {
+    return fallback;
+  }
+  return static_cast<uint64_t>(parsed);
+}
+
+int ParsePaxJitThreadsEnv(int fallback) {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS");
+  if (env == nullptr || env[0] == '\0') {
+    return fallback;
+  }
+  if (env[0] == '-' || env[0] == '+' ||
+      std::isspace(static_cast<unsigned char>(env[0])) != 0) {
+    return fallback;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(env, &end, 10);
+  if (errno == ERANGE || end == env || *end != '\0' || parsed == 0 ||
+      parsed >
+          static_cast<unsigned long long>(std::numeric_limits<int>::max())) {
+    return fallback;
+  }
+  return static_cast<int>(parsed);
+}
 
 struct DirectBlockCol {
   const LSTableColumnBlock* col{nullptr};
@@ -2967,11 +3007,7 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") == nullptr &&
       plan.aggregates.size() == 1 && plan.filter_disjunctions.empty() &&
       plan.null_filters.empty() && !plan.aggregates[0].aggregate->Distinct()) {
-    uint64_t min_rows = 4096;
-    if (const char* env_min =
-            ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
-      min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
-    }
+    const uint64_t min_rows = ParsePaxJitMinRowsEnv();
     if (store.total_rows >= min_rows) {
       bool ok = true;
       std::vector<PaxIntRangePred> int_preds;
@@ -3210,12 +3246,8 @@ StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
         }
       }
       if (ok) {
-        int threads = static_cast<int>(
-            ParallelWorkerCount(std::thread::hardware_concurrency()));
-        if (const char* env_t =
-                ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
-          threads = std::max(1, std::atoi(env_t));
-        }
+        const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
+            ParallelWorkerCount(std::thread::hardware_concurrency())));
 
         // Prefer zero-copy direct execution on `.tlcs` mmap `pax_native_bytes`
         // or in-memory `pax_native` blocks without rebuilding a `PaxChunk`.
@@ -5393,11 +5425,7 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
       !plan.null_filters.empty() || !plan.slim || plan.aggregates.empty()) {
     return std::optional<Relation>{};
   }
-  uint64_t min_rows = 4096;
-  if (const char* env_min =
-          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
-    min_rows = static_cast<uint64_t>(std::strtoull(env_min, nullptr, 10));
-  }
+  const uint64_t min_rows = ParsePaxJitMinRowsEnv();
   if (store.total_rows < min_rows) {
     return std::optional<Relation>{};
   }
@@ -5556,12 +5584,8 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
     return std::optional<Relation>{};
   }
 
-  int threads = static_cast<int>(
-      ParallelWorkerCount(std::thread::hardware_concurrency()));
-  if (const char* env_t =
-          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_THREADS")) {
-    threads = std::max(1, std::atoi(env_t));
-  }
+  const int threads = ParsePaxJitThreadsEnv(static_cast<int>(
+      ParallelWorkerCount(std::thread::hardware_concurrency())));
   const auto jit_res = PaxCompressedJit::FusedTpchQ1Double(
       *pax, *pax_sd, sd_le, *pax_rf, *pax_ls, *pax_qty, *pax_ext, *pax_disc,
       *pax_tax, threads);

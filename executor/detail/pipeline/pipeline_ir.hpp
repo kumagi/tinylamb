@@ -158,6 +158,9 @@ class PipelineOperator {
   // (e.g. ProjectionOp, RenameOp), allowing downstream LimitOp demand to bound
   // upstream source batch sizes directly.
   [[nodiscard]] virtual bool IsRowPreserving() const noexcept { return false; }
+  // True when this operator is a metadata-only pass-through (e.g. RenameOp)
+  // that leaves chunk contents unchanged and can be skipped without copying.
+  [[nodiscard]] virtual bool IsPassThrough() const noexcept { return false; }
   // Optional upper bound on remaining input rows needed by this operator.
   [[nodiscard]] virtual std::optional<size_t> MaxInputDemand() const noexcept {
     return std::nullopt;
@@ -171,8 +174,8 @@ class PipelineOperator {
   }
 };
 
-// S2 pipeline-breaking sink interface (`TODO.md` S2): Init -> Consume* ->
-// Combine -> Finalize -> pullable PipelineSource for downstream stages.
+// Pipeline-breaking sink interface: Init -> Consume* -> Combine -> Finalize ->
+// pullable PipelineSource for downstream stages.
 class PipelineSink {
  public:
   PipelineSink() = default;

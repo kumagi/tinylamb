@@ -83,9 +83,8 @@ endif()
 # Architecture tuning: "native" compiles for the building machine (AVX-512
 # etc.); any other non-empty value is passed through as the -march argument
 # (e.g. x86-64-v3). Empty keeps the portable baseline default for the general
-# build -- but the PAX chunk sources below additionally get -mavx2 -mbmi2 on
-# x86_64 regardless of this flag, so those translation units always require
-# an AVX2/BMI2-capable x86_64 target.
+# build; set TINYLAMB_ENABLE_PAX_AVX2=OFF as well when building portable
+# binaries targeting pre-Haswell x86_64 CPUs without AVX2/BMI2.
 set(TINYLAMB_ARCH "" CACHE STRING
     "Architecture flag: empty (portable baseline) | native | <raw -march value>")
 if(NOT TINYLAMB_ARCH STREQUAL "")
@@ -503,10 +502,19 @@ set(TINYLAMB_PAX_SOURCES
         table/pax_chunk/pax_chunk_aggregate.cpp
         table/workload/workload.cpp
         table/fragment/fragment.cpp)
+option(TINYLAMB_ENABLE_PAX_AVX2
+       "Compile PAX chunk sources with -mavx2 -mbmi2 on x86_64 (set OFF for portable pre-Haswell x86_64)"
+       ON)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     set(_pax_compile_opts "-Wno-pedantic;-Wno-shadow;-Wno-undef")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-        list(APPEND _pax_compile_opts "-mavx2" "-mbmi2")
+    if(TINYLAMB_ENABLE_PAX_AVX2 AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-mavx2" TINYLAMB_CXX_HAS_MAVX2)
+        check_cxx_compiler_flag("-mbmi2" TINYLAMB_CXX_HAS_MBMI2)
+        if(TINYLAMB_CXX_HAS_MAVX2 AND TINYLAMB_CXX_HAS_MBMI2)
+            list(APPEND _pax_compile_opts "-mavx2" "-mbmi2")
+        endif()
     endif()
     set_source_files_properties(${TINYLAMB_PAX_SOURCES}
             PROPERTIES COMPILE_OPTIONS "${_pax_compile_opts}")
@@ -1157,7 +1165,7 @@ if(BUILD_TESTING)
     endfunction()
 
     function(add_scale_test file_path)
-        cmake_parse_arguments(SCALE_TEST "" "TARGET" "LIBS;SOURCES" ${ARGN})
+        cmake_parse_arguments(SCALE_TEST "" "TARGET;LIGHTWEIGHT_FILTER" "LIBS;SOURCES" ${ARGN})
         if(SCALE_TEST_TARGET)
             set(target_name ${SCALE_TEST_TARGET})
         else()
@@ -1211,13 +1219,31 @@ if(BUILD_TESTING)
             set(_discovery_mode DISCOVERY_MODE PRE_TEST)
         endif()
         string(REPLACE ";" "\\;" _scale_test_env_escaped "${_scale_test_env}")
-        gtest_discover_tests(${target_name}
-                             ${_discovery_mode}
-                             DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
-                             PROPERTIES
-                             LABELS "scale"
-                             TIMEOUT 600
-                             ENVIRONMENT "${_scale_test_env_escaped}")
+        if(SCALE_TEST_LIGHTWEIGHT_FILTER)
+            gtest_discover_tests(${target_name}
+                                 ${_discovery_mode}
+                                 DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
+                                 TEST_FILTER "${SCALE_TEST_LIGHTWEIGHT_FILTER}"
+                                 PROPERTIES
+                                 TIMEOUT 60
+                                 ENVIRONMENT "${_scale_test_env_escaped}")
+            gtest_discover_tests(${target_name}
+                                 ${_discovery_mode}
+                                 DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
+                                 TEST_FILTER "-${SCALE_TEST_LIGHTWEIGHT_FILTER}"
+                                 PROPERTIES
+                                 LABELS "scale"
+                                 TIMEOUT 600
+                                 ENVIRONMENT "${_scale_test_env_escaped}")
+        else()
+            gtest_discover_tests(${target_name}
+                                 ${_discovery_mode}
+                                 DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
+                                 PROPERTIES
+                                 LABELS "scale"
+                                 TIMEOUT 600
+                                 ENVIRONMENT "${_scale_test_env_escaped}")
+        endif()
     endfunction()
 
 add_simple_test(common/log_message_test.cpp)
@@ -1517,7 +1543,8 @@ add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3b_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3b_test_part2.cpp)
-add_scale_test(common/ooc_scale_baseline_test.cpp)
+add_scale_test(common/ooc_scale_baseline_test.cpp
+        LIGHTWEIGHT_FILTER "OocScaleBaselineTest.ReportsBaselineStructureFootprintsAndPressure:OocScaleBaselineTest.SmallMemoryCapAdmitsValidBudgetQueries")
 
 add_executable(rule_fuzzer plan/rule_fuzzer.cpp)
 tinylamb_apply_options(rule_fuzzer)

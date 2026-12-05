@@ -717,6 +717,14 @@ class SelectStatement : public Statement {
     runtime_id_.Bump();
   }
   bool IsGroupAll() const { return group_all_; }
+  // True when GROUP BY ALL was parsed with an unexpanded `*` in the SELECT
+  // list, so grouping keys must be populated once `*` expands against FROM
+  // schemas.
+  void SetGroupByAll(bool group_by_all) {
+    group_by_all_ = group_by_all;
+    runtime_id_.Bump();
+  }
+  bool IsGroupByAll() const { return group_by_all_; }
   void SetHaving(Expression having) {
     having_ = std::move(having);
     complex_ = true;
@@ -1022,7 +1030,7 @@ class SelectStatement : public Statement {
       append_string(alias);
       append_string(table);
     }
-    stream << "group;" << group_all_ << ';';
+    stream << "group;" << group_all_ << ':' << group_by_all_ << ';';
     for (const Expression& expression : group_by_) {
       append_expression(append_expression, expression);
     }
@@ -1208,6 +1216,7 @@ class SelectStatement : public Statement {
   std::vector<SelectSource> sources_;
   std::vector<Expression> group_by_;
   bool group_all_{false};
+  bool group_by_all_{false};
   Expression having_;
   Expression qualify_;
   std::unordered_map<std::string, std::shared_ptr<SelectStatement>>

@@ -22,8 +22,11 @@ namespace {
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
 
-// Matches ExternalSorter's default ascending OocSortKey ordering over
-// canonicalized group keys (ExtractKeyFromRaw).
+// Matches ExternalSorter's ascending `ignore_collation_tags` OocSortKey
+// ordering over canonicalized group keys (ExtractKeyFromRaw). Non-interval
+// VARCHARs are already folded by CanonicalDistinctValue and compare by raw
+// bytes regardless of collation tag so mixed CI/binary tags stay in one group,
+// matching GroupKeyEqual / DistinctValueEqual.
 int CompareCanonicalGroupKeys(const Row& lhs, const Row& rhs) {
   static const SortKeyOrder kDefaultOrder{};
   const size_t n = std::min(lhs.Count(), rhs.Count());
@@ -37,7 +40,14 @@ int CompareCanonicalGroupKeys(const Row& lhs, const Row& rhs) {
       return kDefaultOrder.NullsFirst() ? (lhs_null ? -1 : 1)
                                         : (lhs_null ? 1 : -1);
     }
-    const int cmp = kDefaultOrder.Compare(lhs[i], rhs[i]);
+    int cmp = 0;
+    if (lhs[i].type == ValueType::kVarChar &&
+        rhs[i].type == ValueType::kVarChar && !lhs[i].IsInterval() &&
+        !rhs[i].IsInterval()) {
+      cmp = lhs[i].value.varchar_value.compare(rhs[i].value.varchar_value);
+    } else {
+      cmp = kDefaultOrder.Compare(lhs[i], rhs[i]);
+    }
     if (cmp != 0) {
       return cmp;
     }
@@ -663,7 +673,8 @@ class
         opts.spill_store = store_;
         opts.memory_budget_bytes = budget_bytes_;
         opts.grant = grant_;
-        opts.keys = {OocSortKey{.column_index = 0}};
+        opts.keys = {
+            OocSortKey{.column_index = 0, .ignore_collation_tags = true}};
         ExternalSorter sorter(std::move(opts));
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& raw) -> Status {
@@ -763,7 +774,8 @@ class
         keys.reserve(gcnt);
         for (size_t i = 0; i < gcnt; ++i) {
           keys.push_back(
-              OocSortKey{.column_index = static_cast<slot_t>(raw_width + i)});
+              OocSortKey{.column_index = static_cast<slot_t>(raw_width + i),
+                         .ignore_collation_tags = true});
         }
         ExternalSorter::Options opts;
         opts.spill_store = store_;
@@ -809,7 +821,8 @@ class
       std::vector<OocSortKey> keys;
       keys.reserve(gcnt + 1);
       for (size_t i = 0; i < gcnt + 1; ++i) {
-        keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(i)});
+        keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(i),
+                                  .ignore_collation_tags = true});
       }
       ExternalSorter::Options opts;
       opts.spill_store = store_;
@@ -876,7 +889,8 @@ class
       }
       sort_keys.reserve(gcnt);
       for (size_t i = 0; i < gcnt; ++i) {
-        sort_keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(i)});
+        sort_keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(i),
+                                       .ignore_collation_tags = true});
       }
       ExternalSorter::Options opts;
       opts.spill_store = store_;
@@ -913,11 +927,13 @@ class
         keys.reserve(key_count);
         for (size_t i = 0; i < gcnt; ++i) {
           keys.push_back(
-              OocSortKey{.column_index = static_cast<slot_t>(raw_width + i)});
+              OocSortKey{.column_index = static_cast<slot_t>(raw_width + i),
+                         .ignore_collation_tags = true});
         }
         if (single_cd) {
-          keys.push_back(OocSortKey{.column_index =
-                                        static_cast<slot_t>(raw_width + gcnt)});
+          keys.push_back(
+              OocSortKey{.column_index = static_cast<slot_t>(raw_width + gcnt),
+                         .ignore_collation_tags = true});
         }
         ExternalSorter::Options opts;
         opts.spill_store = store_;

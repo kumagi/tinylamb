@@ -2,10 +2,12 @@
 #include "executor/simd_comparison.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string_view>
 
@@ -16,6 +18,7 @@
 #endif
 
 #include "common/constants.hpp"
+#include "common/platform/endian.hpp"
 #include "executor/selection_vector.hpp"
 
 namespace tinylamb {
@@ -47,6 +50,41 @@ inline void StoreWordMask(ValidityBitmap* out_mask, size_t word_index,
 // answer cannot depend on the row count or the host CPU.
 inline bool DoubleNotEquals(double value, double target) {
   return value != target || std::isnan(value) || std::isnan(target);
+}
+
+// Loads up to the first 8 bytes of `s` into a big-endian uint64_t (zero-padded
+// on the right when `s.size() < 8`). Unsigned comparison of two prefixes is a
+// sound prefilter for lexicographical byte order even when strings contain
+// embedded NUL bytes: prefix(a) < prefix(b) implies a < b, prefix(a) >
+// prefix(b) implies a > b, and ties fall back to full string_view comparison.
+[[maybe_unused]] inline uint64_t LoadPrefix8BE(std::string_view s) {
+  uint64_t raw = 0;
+  const size_t n = std::min<size_t>(s.size(), 8);
+  if (n > 0) {
+    std::memcpy(&raw, s.data(), n);
+  }
+  return be64toh(raw);
+}
+
+[[maybe_unused]] inline bool CompareStringScalar(std::string_view a,
+                                                 BinaryOperation op,
+                                                 std::string_view b) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return a == b;
+    case BinaryOperation::kNotEquals:
+      return a != b;
+    case BinaryOperation::kLessThan:
+      return a < b;
+    case BinaryOperation::kLessThanEquals:
+      return a <= b;
+    case BinaryOperation::kGreaterThan:
+      return a > b;
+    case BinaryOperation::kGreaterThanEquals:
+      return a >= b;
+    default:
+      return false;
+  }
 }
 
 template <typename T, typename Cmp>
@@ -297,6 +335,159 @@ void EvaluateScalarDoubleAvx2(const double* data, size_t count,
   }
 }
 
+template <int Comparison>
+TINYLAMB_AVX2_TARGET void EvaluateVectorDoubleAvx2Op(const double* lhs,
+                                                     const double* rhs,
+                                                     size_t count,
+                                                     BinaryOperation op,
+                                                     ValidityBitmap* out_mask) {
+  out_mask->Reset(count, false);
+  const size_t vector_count = count & ~size_t{3};
+  for (size_t base = 0; base < vector_count; base += 4) {
+    const __m256d left = _mm256_loadu_pd(lhs + base);
+    const __m256d right = _mm256_loadu_pd(rhs + base);
+    const __m256d comparison = _mm256_cmp_pd(left, right, Comparison);
+    const auto mask = static_cast<uint64_t>(_mm256_movemask_pd(comparison));
+    out_mask->Words()[base / 64] |= mask << (base % 64);
+  }
+  if (vector_count != count) {
+    const size_t base = vector_count;
+    const size_t remaining = count - vector_count;
+    uint64_t word_mask = 0;
+    for (size_t i = 0; i < remaining; ++i) {
+      const double left = lhs[base + i];
+      const double right = rhs[base + i];
+      const bool matches =
+          (op == BinaryOperation::kEquals && left == right) ||
+          (op == BinaryOperation::kNotEquals && DoubleNotEquals(left, right)) ||
+          (op == BinaryOperation::kLessThan && left < right) ||
+          (op == BinaryOperation::kLessThanEquals && left <= right) ||
+          (op == BinaryOperation::kGreaterThan && left > right) ||
+          (op == BinaryOperation::kGreaterThanEquals && left >= right);
+      word_mask |= static_cast<uint64_t>(matches) << i;
+    }
+    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
+               (vector_count % 64) + remaining);
+  }
+}
+
+TINYLAMB_AVX2_TARGET
+void EvaluateVectorDoubleAvx2(const double* lhs, const double* rhs,
+                              size_t count, BinaryOperation op,
+                              ValidityBitmap* out_mask) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      EvaluateVectorDoubleAvx2Op<_CMP_EQ_OQ>(lhs, rhs, count, op, out_mask);
+      return;
+    case BinaryOperation::kNotEquals:
+      EvaluateVectorDoubleAvx2Op<_CMP_NEQ_UQ>(lhs, rhs, count, op, out_mask);
+      return;
+    case BinaryOperation::kLessThan:
+      EvaluateVectorDoubleAvx2Op<_CMP_LT_OQ>(lhs, rhs, count, op, out_mask);
+      return;
+    case BinaryOperation::kLessThanEquals:
+      EvaluateVectorDoubleAvx2Op<_CMP_LE_OQ>(lhs, rhs, count, op, out_mask);
+      return;
+    case BinaryOperation::kGreaterThan:
+      EvaluateVectorDoubleAvx2Op<_CMP_GT_OQ>(lhs, rhs, count, op, out_mask);
+      return;
+    case BinaryOperation::kGreaterThanEquals:
+      EvaluateVectorDoubleAvx2Op<_CMP_GE_OQ>(lhs, rhs, count, op, out_mask);
+      return;
+    default:
+      out_mask->Reset(count, false);
+      return;
+  }
+}
+
+TINYLAMB_AVX2_TARGET
+void EvaluateScalarStringAvx2(const std::string_view* data, size_t count,
+                              BinaryOperation op, std::string_view target,
+                              ValidityBitmap* out_mask) {
+  out_mask->Reset(count, false);
+  const size_t vector_count = count & ~size_t{3};
+  if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+    const size_t target_len = target.size();
+    const __m256i target_len_vec =
+        _mm256_set1_epi64x(static_cast<int64_t>(target_len));
+    const uint64_t target_prefix = LoadPrefix8BE(target);
+    for (size_t base = 0; base < vector_count; base += 4) {
+      const __m256i lens =
+          _mm256_set_epi64x(static_cast<int64_t>(data[base + 3].size()),
+                            static_cast<int64_t>(data[base + 2].size()),
+                            static_cast<int64_t>(data[base + 1].size()),
+                            static_cast<int64_t>(data[base].size()));
+      uint32_t len_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+          _mm256_castsi256_pd(_mm256_cmpeq_epi64(lens, target_len_vec))));
+      uint32_t eq_bits = 0;
+      while (len_mask != 0) {
+        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        len_mask &= len_mask - 1;
+        const std::string_view s = data[base + lane];
+        bool match = true;
+        if (target_len > 0) {
+          match =
+              (LoadPrefix8BE(s) == target_prefix) &&
+              (target_len <= 8 || std::memcmp(s.data() + 8, target.data() + 8,
+                                              target_len - 8) == 0);
+        }
+        if (match) {
+          eq_bits |= (1U << lane);
+        }
+      }
+      const uint64_t mask =
+          op == BinaryOperation::kEquals ? eq_bits : ((~eq_bits) & 0xFU);
+      out_mask->Words()[base / 64] |= mask << (base % 64);
+    }
+  } else if (op == BinaryOperation::kLessThan ||
+             op == BinaryOperation::kLessThanEquals ||
+             op == BinaryOperation::kGreaterThan ||
+             op == BinaryOperation::kGreaterThanEquals) {
+    constexpr uint64_t kSignBit = uint64_t{1} << 63;
+    const int64_t target_key =
+        static_cast<int64_t>(LoadPrefix8BE(target) ^ kSignBit);
+    const __m256i target_vec = _mm256_set1_epi64x(target_key);
+    const bool is_less = (op == BinaryOperation::kLessThan ||
+                          op == BinaryOperation::kLessThanEquals);
+    for (size_t base = 0; base < vector_count; base += 4) {
+      const __m256i p_vec = _mm256_set_epi64x(
+          static_cast<int64_t>(LoadPrefix8BE(data[base + 3]) ^ kSignBit),
+          static_cast<int64_t>(LoadPrefix8BE(data[base + 2]) ^ kSignBit),
+          static_cast<int64_t>(LoadPrefix8BE(data[base + 1]) ^ kSignBit),
+          static_cast<int64_t>(LoadPrefix8BE(data[base]) ^ kSignBit));
+      const __m256i cmp = is_less ? _mm256_cmpgt_epi64(target_vec, p_vec)
+                                  : _mm256_cmpgt_epi64(p_vec, target_vec);
+      uint32_t res_mask =
+          static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(cmp)));
+      uint32_t eq_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+          _mm256_castsi256_pd(_mm256_cmpeq_epi64(p_vec, target_vec))));
+      while (eq_mask != 0) {
+        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        eq_mask &= eq_mask - 1;
+        if (CompareStringScalar(data[base + lane], op, target)) {
+          res_mask |= (1U << lane);
+        }
+      }
+      out_mask->Words()[base / 64] |= static_cast<uint64_t>(res_mask)
+                                      << (base % 64);
+    }
+  } else {
+    return;
+  }
+  if (vector_count != count) {
+    const size_t base = vector_count;
+    const size_t remaining = count - vector_count;
+    uint64_t word_mask = 0;
+    for (size_t i = 0; i < remaining; ++i) {
+      word_mask |=
+          static_cast<uint64_t>(CompareStringScalar(data[base + i], op, target))
+          << i;
+    }
+    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
+               (vector_count % 64) + remaining);
+  }
+}
+
 bool HasAvx2() {
   static const bool supported = __builtin_cpu_supports("avx2");
   return supported;
@@ -508,6 +699,163 @@ void EvaluateScalarDoubleNeon(const double* data, size_t count,
                (vector_count % 64) + remaining);
   }
 }
+
+void EvaluateVectorDoubleNeon(const double* lhs, const double* rhs,
+                              size_t count, BinaryOperation op,
+                              ValidityBitmap* out_mask) {
+  out_mask->Reset(count, false);
+  const size_t vector_count = count & ~size_t{3};
+  for (size_t base = 0; base < vector_count; base += 4) {
+    const float64x2_t l0 = vld1q_f64(lhs + base);
+    const float64x2_t l1 = vld1q_f64(lhs + base + 2);
+    const float64x2_t r0 = vld1q_f64(rhs + base);
+    const float64x2_t r1 = vld1q_f64(rhs + base + 2);
+    uint64x2_t c0;
+    uint64x2_t c1;
+    switch (op) {
+      case BinaryOperation::kEquals:
+        c0 = vceqq_f64(l0, r0);
+        c1 = vceqq_f64(l1, r1);
+        break;
+      case BinaryOperation::kNotEquals:
+        c0 = vreinterpretq_u64_u32(
+            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(l0, r0))));
+        c1 = vreinterpretq_u64_u32(
+            vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(l1, r1))));
+        break;
+      case BinaryOperation::kLessThan:
+        c0 = vcltq_f64(l0, r0);
+        c1 = vcltq_f64(l1, r1);
+        break;
+      case BinaryOperation::kLessThanEquals:
+        c0 = vcleq_f64(l0, r0);
+        c1 = vcleq_f64(l1, r1);
+        break;
+      case BinaryOperation::kGreaterThan:
+        c0 = vcgtq_f64(l0, r0);
+        c1 = vcgtq_f64(l1, r1);
+        break;
+      case BinaryOperation::kGreaterThanEquals:
+        c0 = vcgeq_f64(l0, r0);
+        c1 = vcgeq_f64(l1, r1);
+        break;
+      default:
+        return;
+    }
+    const uint64_t mask = PackNeonMask4(c0, c1);
+    out_mask->Words()[base / 64] |= mask << (base % 64);
+  }
+  if (vector_count != count) {
+    const size_t base = vector_count;
+    const size_t remaining = count - vector_count;
+    uint64_t word_mask = 0;
+    for (size_t i = 0; i < remaining; ++i) {
+      const double left = lhs[base + i];
+      const double right = rhs[base + i];
+      const bool matches =
+          (op == BinaryOperation::kEquals && left == right) ||
+          (op == BinaryOperation::kNotEquals && DoubleNotEquals(left, right)) ||
+          (op == BinaryOperation::kLessThan && left < right) ||
+          (op == BinaryOperation::kLessThanEquals && left <= right) ||
+          (op == BinaryOperation::kGreaterThan && left > right) ||
+          (op == BinaryOperation::kGreaterThanEquals && left >= right);
+      word_mask |= static_cast<uint64_t>(matches) << i;
+    }
+    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
+               (vector_count % 64) + remaining);
+  }
+}
+
+void EvaluateScalarStringNeon(const std::string_view* data, size_t count,
+                              BinaryOperation op, std::string_view target,
+                              ValidityBitmap* out_mask) {
+  out_mask->Reset(count, false);
+  const size_t vector_count = count & ~size_t{3};
+  if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+    const size_t target_len = target.size();
+    const uint64x2_t target_len_vec =
+        vdupq_n_u64(static_cast<uint64_t>(target_len));
+    const uint64_t target_prefix = LoadPrefix8BE(target);
+    for (size_t base = 0; base < vector_count; base += 4) {
+      const uint64_t lens_arr[4] = {
+          static_cast<uint64_t>(data[base].size()),
+          static_cast<uint64_t>(data[base + 1].size()),
+          static_cast<uint64_t>(data[base + 2].size()),
+          static_cast<uint64_t>(data[base + 3].size()),
+      };
+      const uint64x2_t l0 = vld1q_u64(lens_arr);
+      const uint64x2_t l1 = vld1q_u64(lens_arr + 2);
+      uint32_t len_mask = static_cast<uint32_t>(PackNeonMask4(
+          vceqq_u64(l0, target_len_vec), vceqq_u64(l1, target_len_vec)));
+      uint32_t eq_bits = 0;
+      while (len_mask != 0) {
+        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        len_mask &= len_mask - 1;
+        const std::string_view s = data[base + lane];
+        bool match = true;
+        if (target_len > 0) {
+          match =
+              (LoadPrefix8BE(s) == target_prefix) &&
+              (target_len <= 8 || std::memcmp(s.data() + 8, target.data() + 8,
+                                              target_len - 8) == 0);
+        }
+        if (match) {
+          eq_bits |= (1U << lane);
+        }
+      }
+      const uint64_t mask =
+          op == BinaryOperation::kEquals ? eq_bits : ((~eq_bits) & 0xFU);
+      out_mask->Words()[base / 64] |= mask << (base % 64);
+    }
+  } else if (op == BinaryOperation::kLessThan ||
+             op == BinaryOperation::kLessThanEquals ||
+             op == BinaryOperation::kGreaterThan ||
+             op == BinaryOperation::kGreaterThanEquals) {
+    const uint64x2_t target_vec = vdupq_n_u64(LoadPrefix8BE(target));
+    const bool is_less = (op == BinaryOperation::kLessThan ||
+                          op == BinaryOperation::kLessThanEquals);
+    for (size_t base = 0; base < vector_count; base += 4) {
+      const uint64_t p_arr[4] = {
+          LoadPrefix8BE(data[base]),
+          LoadPrefix8BE(data[base + 1]),
+          LoadPrefix8BE(data[base + 2]),
+          LoadPrefix8BE(data[base + 3]),
+      };
+      const uint64x2_t p0 = vld1q_u64(p_arr);
+      const uint64x2_t p1 = vld1q_u64(p_arr + 2);
+      const uint64x2_t c0 =
+          is_less ? vcltq_u64(p0, target_vec) : vcgtq_u64(p0, target_vec);
+      const uint64x2_t c1 =
+          is_less ? vcltq_u64(p1, target_vec) : vcgtq_u64(p1, target_vec);
+      uint32_t res_mask = static_cast<uint32_t>(PackNeonMask4(c0, c1));
+      uint32_t eq_mask = static_cast<uint32_t>(
+          PackNeonMask4(vceqq_u64(p0, target_vec), vceqq_u64(p1, target_vec)));
+      while (eq_mask != 0) {
+        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        eq_mask &= eq_mask - 1;
+        if (CompareStringScalar(data[base + lane], op, target)) {
+          res_mask |= (1U << lane);
+        }
+      }
+      out_mask->Words()[base / 64] |= static_cast<uint64_t>(res_mask)
+                                      << (base % 64);
+    }
+  } else {
+    return;
+  }
+  if (vector_count != count) {
+    const size_t base = vector_count;
+    const size_t remaining = count - vector_count;
+    uint64_t word_mask = 0;
+    for (size_t i = 0; i < remaining; ++i) {
+      word_mask |=
+          static_cast<uint64_t>(CompareStringScalar(data[base + i], op, target))
+          << i;
+    }
+    OrWordMask(out_mask, vector_count / 64, word_mask << (vector_count % 64),
+               (vector_count % 64) + remaining);
+  }
+}
 #endif
 
 }  // namespace
@@ -608,6 +956,15 @@ void SimdComparisonKernel::CompareString(const std::string_view* data,
   if (out_mask == nullptr) {
     return;
   }
+#if defined(__x86_64__) || defined(__i386__)
+  if (HasAvx2()) {
+    EvaluateScalarStringAvx2(data, count, op, target, out_mask);
+    return;
+  }
+#elif defined(__aarch64__)
+  EvaluateScalarStringNeon(data, count, op, target, out_mask);
+  return;
+#endif
   switch (op) {
     case BinaryOperation::kEquals:
       EvaluateScalarComparison(data, count, target, std::equal_to<>(),
@@ -687,6 +1044,15 @@ void SimdComparisonKernel::CompareDoubleVectors(const double* lhs,
   if (out_mask == nullptr) {
     return;
   }
+#if defined(__x86_64__) || defined(__i386__)
+  if (HasAvx2()) {
+    EvaluateVectorDoubleAvx2(lhs, rhs, count, op, out_mask);
+    return;
+  }
+#elif defined(__aarch64__)
+  EvaluateVectorDoubleNeon(lhs, rhs, count, op, out_mask);
+  return;
+#endif
   switch (op) {
     case BinaryOperation::kEquals:
       EvaluateVectorComparison(lhs, rhs, count, std::equal_to<>(), out_mask);

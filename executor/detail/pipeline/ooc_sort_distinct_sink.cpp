@@ -280,7 +280,8 @@ class DistinctOutputSource final : public PipelineSource {
       keys.reserve(distinct_on_exprs_.size() + (has_seq_suffix_ ? 1U : 0U));
       for (size_t i = 0; i < distinct_on_exprs_.size(); ++i) {
         keys.push_back(
-            OocSortKey{.column_index = static_cast<slot_t>(key_base + i)});
+            OocSortKey{.column_index = static_cast<slot_t>(key_base + i),
+                       .ignore_collation_tags = true});
       }
       if (has_seq_suffix_) {
         keys.push_back(
@@ -315,7 +316,8 @@ class DistinctOutputSource final : public PipelineSource {
     std::vector<OocSortKey> sort_keys;
     if (!key_cols_.empty()) {
       for (slot_t c : key_cols_) {
-        sort_keys.push_back(OocSortKey{.column_index = c});
+        sort_keys.push_back(
+            OocSortKey{.column_index = c, .ignore_collation_tags = true});
       }
     }
     ExternalSorter::Options opts;
@@ -340,8 +342,8 @@ class DistinctOutputSource final : public PipelineSource {
             std::vector<OocSortKey> keys;
             keys.reserve(arity + (has_seq_suffix_ ? 1U : 0U));
             for (size_t c = 0; c < arity; ++c) {
-              keys.push_back(
-                  OocSortKey{.column_index = static_cast<slot_t>(c)});
+              keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(c),
+                                        .ignore_collation_tags = true});
             }
             if (has_seq_suffix_) {
               keys.push_back(OocSortKey{

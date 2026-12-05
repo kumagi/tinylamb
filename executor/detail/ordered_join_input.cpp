@@ -1776,6 +1776,14 @@ StatusOr<Relation> BuildOrderedJoinInput(
         // key. Avoids materializing huge uncompacted fact tables (e.g.
         // 133M-row `inventory` in TPC-DS Q72) before hash-joining.
         const auto t_m0 = std::chrono::steady_clock::now();
+        // Hold an outer table lease across BuildScanMorsels and all worker
+        // BeginMorselScan calls so a concurrent DROP cannot commit between
+        // morsels and drop the snapshot mid-scan (#38446).
+        StatusOr<TableLease> scan_lease =
+            table.Value()->AcquireLease(context.txn_.ID());
+        if (!scan_lease.HasValue()) {
+          return std::optional<Relation>{};
+        }
         Status morsel_status = Status::kSuccess;
         std::vector<Table::ScanMorsel> morsels =
             table.Value()->BuildScanMorsels(context.txn_, 8, &morsel_status);

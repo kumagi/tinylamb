@@ -307,7 +307,12 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         return StatusError(StatusCode::kInvalidArgument,
                            "DATE binary parameter out of range");
       }
-      return "DATE '" + Value::DateFromDays(unix_days).AsString() + "'";
+      const std::string formatted = Value::DateFromDays(unix_days).AsString();
+      if (!TryParseDateDays(formatted).HasValue()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "DATE binary parameter out of range");
+      }
+      return "DATE '" + formatted + "'";
     }
     if (param_oid == 16 && bytes.size() == 1) {  // bool
       const auto raw_byte = static_cast<unsigned char>(bytes[0]);
@@ -414,17 +419,24 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         "invalid input syntax for type double precision: \"" + bytes + "\"");
   }
   if (format_code == 0 && param_oid == 16) {  // bool
+    const std::string_view trimmed = TrimAsciiWhitespace(bytes);
     std::string lower;
-    lower.reserve(bytes.size());
-    for (const char ch : bytes) {
+    lower.reserve(trimmed.size());
+    for (const char ch : trimmed) {
       lower.push_back(
           static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
-    if (lower == "t" || lower == "true" || lower == "y" || lower == "yes" ||
-        lower == "on" || lower == "1") {
+    // PostgreSQL §8.6: accept trimmed, case-insensitive unique prefixes of
+    // true/yes/on/1 and false/no/off/0 ("o" alone is ambiguous).
+    const auto is_prefix_of = [&](std::string_view word) {
+      return !lower.empty() && lower.size() <= word.size() &&
+             word.substr(0, lower.size()) == lower;
+    };
+    if (is_prefix_of("true") || is_prefix_of("yes") || lower == "on" ||
+        lower == "1") {
       return std::string("TRUE");
     }
-    if (lower == "f" || lower == "false" || lower == "n" || lower == "no" ||
+    if (is_prefix_of("false") || is_prefix_of("no") || lower == "of" ||
         lower == "off" || lower == "0") {
       return std::string("FALSE");
     }
@@ -1569,7 +1581,7 @@ std::string NegotiateProtocolVersion(
 }
 
 StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
-    std::string_view sql) {
+    std::string_view sql, size_t max_statements) {
   std::vector<SqlStatement> statements;
   bool overflowed = false;
   std::string current;
@@ -1600,7 +1612,7 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
     current.resize(meaningful);
     const std::string_view text = Trim(current);
     if (!text.empty()) {
-      if (statements.size() >= kMaxSqlStatements) {
+      if (max_statements > 0 && statements.size() >= max_statements) {
         overflowed = true;
       } else {
         const size_t start =
@@ -1803,18 +1815,22 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
     }
     Append(current_char);
   }
+  if (block_comment) {
+    return StatusError(StatusCode::kInvalidArgument, "unterminated /* comment");
+  }
   FlushCurrent(sql.size());
   if (overflowed) {
     return StatusError(StatusCode::kInvalidArgument,
                        "too many SQL statements in one message (limit " +
-                           std::to_string(kMaxSqlStatements) + ")");
+                           std::to_string(max_statements) + ")");
   }
   return statements;
 }
 
-StatusOr<std::vector<std::string>> SplitSqlStatements(std::string_view sql) {
+StatusOr<std::vector<std::string>> SplitSqlStatements(std::string_view sql,
+                                                      size_t max_statements) {
   ASSIGN_OR_RETURN(std::vector<SqlStatement>, with_positions,
-                   SplitSqlStatementsWithPositions(sql));
+                   SplitSqlStatementsWithPositions(sql, max_statements));
   std::vector<std::string> statements;
   statements.reserve(with_positions.size());
   for (SqlStatement& statement : with_positions) {

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 
@@ -1635,6 +1636,69 @@ TEST_F(RelationalRegressionTest, FullJoinNullAggregatesKeepMultiplicity) {
     EXPECT_EQ(overflow.GetStatus(), Status::kIsInfinity);
   }
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
+}
+
+TEST_F(RelationalRegressionTest, WithTiesDoesNotRebindAliasOrResolvedOrdinal) {
+  RelationalRun(*rs_, "CREATE TABLE TieAliasN (v INT64, m INT64)");
+  RelationalRun(*rs_,
+                "INSERT INTO TieAliasN VALUES (1, 0), (2, 1), (3, 0), (10, 1)");
+
+  for (bool force_rel : {true, false}) {
+    auto rows = RelationalRun(*rs_,
+                              "SELECT m + 1 AS k, v * 100 AS m FROM TieAliasN "
+                              "ORDER BY k LIMIT 1 WITH TIES",
+                              force_rel);
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      return a[1].AsInt64() < b[1].AsInt64();
+    });
+    EXPECT_EQ(rows, std::vector<Row>({Row({Value(1), Value(100)}),
+                                      Row({Value(1), Value(300)})}))
+        << "force_rel=" << force_rel;
+
+    auto ord_rows = RelationalRun(
+        *rs_,
+        "SELECT m + 1 AS k, v FROM TieAliasN ORDER BY 1 LIMIT 2 WITH TIES",
+        force_rel);
+    std::sort(ord_rows.begin(), ord_rows.end(), [](const Row& a, const Row& b) {
+      return a[1].AsInt64() < b[1].AsInt64();
+    });
+    EXPECT_EQ(ord_rows, std::vector<Row>({Row({Value(1), Value(1)}),
+                                          Row({Value(1), Value(3)})}))
+        << "force_rel=" << force_rel;
+  }
+}
+
+TEST_F(RelationalRegressionTest,
+       DistinctOnPreProjectionHonorsShadowedOrderByAlias) {
+  RelationalRun(*rs_,
+                "CREATE TABLE DistinctAliasDt (k STRING, name STRING, "
+                "adj INT64)");
+  RelationalRun(*rs_,
+                "INSERT INTO DistinctAliasDt VALUES "
+                "('x', 'a', 1), ('x', 'b', 100), ('y', 'c', 2), "
+                "('y', 'd', 50)");
+
+  for (bool force_rel : {true, false}) {
+    const auto rows = RelationalRun(
+        *rs_,
+        "SELECT DISTINCT ON (k) k, name, -adj AS adj FROM DistinctAliasDt "
+        "ORDER BY k, adj",
+        force_rel);
+    EXPECT_EQ(rows,
+              std::vector<Row>({Row({Value("x"), Value("b"), Value(-100)}),
+                                Row({Value("y"), Value("d"), Value(-50)})}))
+        << "force_rel=" << force_rel;
+
+    const auto omitted_key_rows = RelationalRun(
+        *rs_,
+        "SELECT DISTINCT ON (k) name, -adj AS adj FROM DistinctAliasDt "
+        "ORDER BY k, adj",
+        force_rel);
+    EXPECT_EQ(omitted_key_rows,
+              std::vector<Row>({Row({Value("b"), Value(-100)}),
+                                Row({Value("d"), Value(-50)})}))
+        << "force_rel=" << force_rel;
+  }
 }
 
 }  // namespace

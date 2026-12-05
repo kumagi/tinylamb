@@ -74,9 +74,11 @@ class IndexScanIterator : public IteratorBase {
            status_ == rhs.status_ && value_offset_ == rhs.value_offset_ &&
            begin_key_ == rhs.begin_key_ && end_key_ == rhs.end_key_ &&
            entry_loaded_ == rhs.entry_loaded_ &&
+           distinct_keys_mode_ == rhs.distinct_keys_mode_ &&
            cache_heap_images_ == rhs.cache_heap_images_ &&
            integer_peeks_ == rhs.integer_peeks_ &&
-           projection_ == rhs.projection_ && pos_ == rhs.pos_ &&
+           projection_ == rhs.projection_ &&
+           sparse_projection_ == rhs.sparse_projection_ && pos_ == rhs.pos_ &&
            keys_ == rhs.keys_ && include_ == rhs.include_ &&
            current_row_ == rhs.current_row_;
   }

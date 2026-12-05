@@ -3694,10 +3694,9 @@ TEST(JsonLenientDepthTest, ParserStopsAtValidatorBudget) {
 TEST(ExpressionRewriteTest, NotComparisonDoesNotRewriteArrayOrderedComparison) {
   const Schema schema("s", {Column("x", ValueType::kInt64)});
   const Row row({Value(int64_t{1})});
-  const Expression lhs =
-      ArrayExpressionExp({ConstantValueExp(Value("l"))}, "STRING");
+  const Expression lhs = ConstantValueExp(Value::Array({Value("l")}, ""));
   const Expression rhs =
-      ArrayExpressionExp({ConstantValueExp(Value())}, "STRING");
+      ConstantValueExp(Value::Array({Value(int64_t{1})}, ""));
   const Expression expr = UnaryExpressionExp(
       BinaryExpressionExp(lhs, BinaryOperation::kLessThan, rhs),
       UnaryOperation::kNot);

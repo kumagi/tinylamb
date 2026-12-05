@@ -76,7 +76,6 @@ DEFAULT_ALLOWLIST = {
     ("executor/query_memory.hpp", "forced_reserve"): 1,
     ("executor/query_memory.cpp", "forced_reserve"): 4,
     ("executor/aggregation.cpp", "forced_reserve"): 1,
-    ("executor/parallel_aggregation.cpp", "forced_reserve"): 2,
     ("executor/detail/relation.cpp", "forced_reserve"): 1,
     ("executor/detail/window_eval.cpp", "forced_reserve"): 1,
     ("query/sql_engine.hpp", "collect"): 1,  # declaration: std::vector<Row> Collect();
@@ -87,13 +86,6 @@ DEFAULT_ALLOWLIST = {
     ("executor/hash_join.cpp", "read_all_rows"): 17,
     ("executor/set_operation.cpp", "read_all_rows"): 1,
     ("executor/window.cpp", "read_all_rows"): 1,
-    # T36: pre-materialised pipeline sources.  The two vector members hold
-    # caller-owned input fixed at construction (test/fixture supply, not an
-    # operator growing during execution) and active_chunk_ is one bounded
-    # read buffer refilled from the spill store.  New OOC accumulators must
-    # either charge through a grant (any budget vocabulary clears the file)
-    # or land here.
-    ("executor/detail/pipeline/pipeline_ops.hpp", "grant_blind_rows"): 3,
 }
 
 
@@ -257,9 +249,12 @@ def check_repo(root: Path, allowlist: dict | None = None,
   if counts is None:
     counts = scan_repo(root)
   errors: list[str] = []
-  for (rel_s, cat), _ in sorted(allowlist.items()):
+  for (rel_s, cat), limit in sorted(allowlist.items()):
     if not (root / rel_s).is_file():
       errors.append(f"{rel_s}: stale allowlist entry for {cat}; file is missing")
+    elif counts.get((rel_s, cat), 0) == 0:
+      errors.append(
+          f"{rel_s}: stale allowlist entry for {cat} (limit {limit}, actual 0)")
   for (rel_s, cat), count in sorted(counts.items()):
     allowed = allowlist.get((rel_s, cat), 0)
     if count > allowed:

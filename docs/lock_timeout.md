@@ -6,8 +6,9 @@ Row-level write serialization uses MVCC write intents
 `transaction/transaction_manager.hpp`, sharded across 256 `VersionShard`s;
 `LockManager` is retired). Waiting mode (`wait=true`) blocks up to
 `TINYLAMB_WRITE_INTENT_WAIT_MS` (default **5 seconds**, stretched toward
-`kDurabilityIntentWaitFloor` = 60 seconds while a WAL durability barrier is in
-flight) for a conflicting intent holder to commit or abort. Non-waiting mode
+`kDurabilityIntentWaitFloor` = 60 seconds from wait entry while a WAL
+durability barrier is in flight or the group-commit backlog exceeds 1 MiB) for
+a conflicting intent holder to commit or abort. Non-waiting mode
 (`wait=false`, used by `TryAddWriteSet`) is a try-lock.
 
 `DeadlockPolicy::kNoWait` also makes the transaction manager's page-specific
@@ -53,8 +54,9 @@ stale edge cannot fabricate a phantom cycle.
 - By default, the 5-second wait ceiling (`TINYLAMB_WRITE_INTENT_WAIT_MS`)
   resets whenever the intent hands over to a new holder
   (`check_holder_progress`), so deep queues that make forward progress do not
-  time out. When the A/B hatch `TINYLAMB_INTENT_NO_PROGRESS_RESET` is set
-  (any value, including `0`), the wait keeps its entry-time deadline instead.
+  time out. When the A/B hatch `TINYLAMB_INTENT_NO_PROGRESS_RESET` is set to a
+  nonempty value other than `"0"`, the wait keeps its entry-time deadline instead
+  (unset, empty, or `"0"` keeps the default no-progress reset).
 - Version chains and write intents are sharded across 256 `VersionShard`s by
   `(page_id * 131 + slot) % 256`.
 

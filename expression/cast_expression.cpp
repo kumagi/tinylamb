@@ -229,7 +229,8 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
       }
     }
   }
-  return ct->year <= 9999;
+  return ct->year >= 1 &&
+         ct->year <= static_cast<int>(std::chrono::year::max());
 }
 
 std::string FormatCivilTime(const CivilTime& ct) {
@@ -324,7 +325,9 @@ StatusOr<Value> CastCivilTime(std::string_view text, std::string_view target) {
       ct = ShiftCivilTimeSeconds(ct, local_offset);
     }
   }
-  if (ct.year < 1 || ct.year > 9999) {
+  const int max_year =
+      target == "DATE" ? static_cast<int>(std::chrono::year::max()) : 9999;
+  if (ct.year < 1 || ct.year > max_year) {
     return invalid();
   }
   if (target == "TIME") {
@@ -681,7 +684,32 @@ std::vector<std::pair<std::string, std::string>> SplitStructMembers(
     }
     const std::string member = body.substr(segment_begin, i - segment_begin);
     segment_begin = i + 1;
-    const size_t colon = member.find(':');
+    size_t colon = std::string::npos;
+    {
+      int member_depth = 0;
+      bool member_in_string = false;
+      for (size_t j = 0; j < member.size(); ++j) {
+        const char mc = member[j];
+        if (member_in_string) {
+          if (mc == '\\' && j + 1 < member.size()) {
+            ++j;
+          } else if (mc == '"') {
+            member_in_string = false;
+          }
+          continue;
+        }
+        if (mc == '"') {
+          member_in_string = true;
+        } else if (mc == '{' || mc == '[' || mc == '(') {
+          ++member_depth;
+        } else if (mc == '}' || mc == ']' || mc == ')') {
+          --member_depth;
+        } else if (mc == ':' && member_depth == 0) {
+          colon = j;
+          break;
+        }
+      }
+    }
     if (colon == std::string::npos) {
       continue;
     }
@@ -697,39 +725,15 @@ std::vector<std::pair<std::string, std::string>> SplitStructMembers(
   return members;
 }
 
-// Decodes a struct-member scalar: quoted strings are unescaped, everything
-// else keeps its raw text (nested objects/arrays stay textual). Always returns
-// a string (with an unescape fallback), so there is no error to propagate.
-std::string DecodeStructMemberText(const std::string& raw) {
+// Decodes a struct-member scalar: quoted strings are strictly JSON-unescaped
+// (returning nullopt on malformed escapes/surrogates), while unquoted tokens
+// and nested objects/arrays keep their raw text.
+std::optional<std::string> DecodeStructMemberText(const std::string& raw) {
   if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
     // The canonical struct text (EncodeStructJson) escapes control bytes as
-    // \uXXXX; DecodeJsonString handles the full JSON escape set.
-    if (std::optional<std::string> decoded = json_text::DecodeJsonString(raw)) {
-      return std::move(*decoded);
-    }
-    std::string out;
-    for (size_t i = 1; i + 1 < raw.size(); ++i) {
-      if (raw[i] == '\\' && i + 2 < raw.size()) {
-        const char next = raw[++i];
-        switch (next) {
-          case 'n':
-            out.push_back('\n');
-            break;
-          case 't':
-            out.push_back('\t');
-            break;
-          case 'r':
-            out.push_back('\r');
-            break;
-          default:
-            out.push_back(next);
-            break;
-        }
-      } else {
-        out.push_back(raw[i]);
-      }
-    }
-    return out;
+    // \uXXXX; DecodeJsonString handles the full JSON escape set and rejects
+    // invalid escapes or lone surrogates.
+    return json_text::DecodeJsonString(raw);
   }
   return raw;
 }
@@ -1151,7 +1155,15 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           continue;
         }
         const std::string raw_member = members[i].second;
-        std::string raw = DecodeStructMemberText(raw_member);
+        std::optional<std::string> decoded_raw =
+            DecodeStructMemberText(raw_member);
+        if (!decoded_raw.has_value()) {
+          if (safe) {
+            return Value();
+          }
+          return fail();
+        }
+        std::string raw = std::move(*decoded_raw);
         // Nested objects/arrays stay textual; only STRUCT targets recurse.
         if ((raw.starts_with("{") && raw.ends_with("}")) ||
             (raw_member.starts_with("[") && raw_member.ends_with("]"))) {

@@ -573,6 +573,28 @@ TEST_F(PlanTest, FullScanWithRowLimit_ReportsCappedCostAndCardinality) {
   EXPECT_NE(scan.ToString().find("max rows: 2"), std::string::npos);
 }
 
+TEST_F(PlanTest, ScanPlanDumpShowsIndexBoundsAndFullScanPeeks) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("Sc2"));
+
+  FullScanPlan full_with_peek(
+      *table, *stats,
+      std::vector<IntegerPeekCompare>{
+          IntegerPeekCompare{0, BinaryOperation::kGreaterThanEquals, 10}});
+  IndexScanPlan bounded_rev(*table, table->GetIndex(0), *stats,
+                            {Value(int64_t{1})}, {Value(int64_t{5})},
+                            /*ascending=*/false, nullptr);
+
+  const std::string full_str = full_with_peek.ToString();
+  EXPECT_NE(full_str.find("peek: [d1 >= 10]"), std::string::npos) << full_str;
+  const std::string idx_str = bounded_rev.ToString();
+  EXPECT_NE(idx_str.find("[1..5]"), std::string::npos) << idx_str;
+  EXPECT_NE(idx_str.find("reverse"), std::string::npos) << idx_str;
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 TEST_F(PlanTest, ProjectionExpressionColumn) {
   // Arrange -- begin context, get Sc1 table
   auto ctx = rs_->BeginContext();

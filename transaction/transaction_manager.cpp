@@ -897,37 +897,37 @@ Status TransactionManager::PreCommit(Transaction& txn,
   if (txn.IsCatalogDirty()) {
     NotifyCatalogCommitted(stable_timestamp_.load(std::memory_order_acquire));
   }
-    txn.SetStatus(TransactionStatus::kCommitted);
-    // D4 also applies to a write-capable context with no persistent work.
-    // A transaction that read a
-    // version published from a not-yet-durable commit must wait for that
-    // commit LSN before its result is returned -- never skipped just because
-    // there is no own commit record to flush.
-    const lsn_t dependence = txn.DurabilityDependence();
-    if (external_durability_target != nullptr) {
-      *external_durability_target = dependence;
-      txn.DebugSetPhase(nullptr);
-      ForgetTransaction(txn);
-      return Status::kSuccess;
-    }
-    if (dependence != 0) {
-      txn.DebugSetPhase("ro-dependency-durable-wait");
-      const Status durable = WaitForWalDurable(dependence);
-      if (durable != Status::kSuccess) {
-        // Nothing was published, but the registry slot and snapshot entry
-        // must not outlive this stack-allocated transaction: a later
-        // checkpoint, wounding, or deadlock scan would dereference freed
-        // memory, and the orphaned snapshot would pin MVCC GC forever.
-        RemoveWaitForEdgesOf(txn.ID());
-        txn.SetStatus(TransactionStatus::kAborted);
-        ForgetTransaction(txn);
-        txn.DebugSetPhase(nullptr);
-        return durable;
-      }
-    }
+  txn.SetStatus(TransactionStatus::kCommitted);
+  // D4 also applies to a write-capable context with no persistent work.
+  // A transaction that read a
+  // version published from a not-yet-durable commit must wait for that
+  // commit LSN before its result is returned -- never skipped just because
+  // there is no own commit record to flush.
+  const lsn_t dependence = txn.DurabilityDependence();
+  if (external_durability_target != nullptr) {
+    *external_durability_target = dependence;
     txn.DebugSetPhase(nullptr);
     ForgetTransaction(txn);
     return Status::kSuccess;
+  }
+  if (dependence != 0) {
+    txn.DebugSetPhase("ro-dependency-durable-wait");
+    const Status durable = WaitForWalDurable(dependence);
+    if (durable != Status::kSuccess) {
+      // Nothing was published, but the registry slot and snapshot entry
+      // must not outlive this stack-allocated transaction: a later
+      // checkpoint, wounding, or deadlock scan would dereference freed
+      // memory, and the orphaned snapshot would pin MVCC GC forever.
+      RemoveWaitForEdgesOf(txn.ID());
+      txn.SetStatus(TransactionStatus::kAborted);
+      ForgetTransaction(txn);
+      txn.DebugSetPhase(nullptr);
+      return durable;
+    }
+  }
+  txn.DebugSetPhase(nullptr);
+  ForgetTransaction(txn);
+  return Status::kSuccess;
 }
 
 Status TransactionManager::Abort(Transaction& txn) {
@@ -1175,7 +1175,8 @@ bool TransactionManager::AcquireWriteIntent(
   // escape-hatch deadline and the holder-abort grace restart from the
   // handover. A single holder that never moves still trips the hatch exactly
   // as before, which is the latch-cycle protection the limit exists for.
-  auto wait_begin = std::chrono::steady_clock::now();
+  const auto entry_wait_begin = std::chrono::steady_clock::now();
+  auto wait_begin = entry_wait_begin;
   auto intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
   // Honor a shorter statement deadline so a timed-out statement does not
   // block for the full write-intent wait limit.
@@ -1190,11 +1191,19 @@ bool TransactionManager::AcquireWriteIntent(
   // The holder has been unwinding for kHolderAbortGiveupDelay without
   // finishing: a live abort releases its intents in far less time, so this
   // abort is stuck -- typically on the page latch THIS waiter holds -- and
-  // waiting longer only rides the multi-second escape hatch.
+  // waiting longer only rides the multi-second escape hatch. Anchor the grace
+  // window to the holder's actual abort-start timestamp (not wait_begin) so a
+  // waiter that already waited >250ms for a live holder does not abandon it the
+  // instant it begins a clean abort.
   auto holder_abort_stuck = [&] {
-    return std::chrono::steady_clock::now() - wait_begin >=
-               kHolderAbortGiveupDelay &&
-           IsAborting(holder_id());
+    const int64_t abort_ns = AbortStartedNs(holder_id());
+    if (abort_ns == 0) {
+      return false;
+    }
+    const auto abort_tp = std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(abort_ns));
+    return std::chrono::steady_clock::now() - abort_tp >=
+           kHolderAbortGiveupDelay;
   };
   // A handover happened since we last looked: restart both clocks.
   // TINYLAMB_INTENT_NO_PROGRESS_RESET=1 restores the entry-time deadline
@@ -1396,7 +1405,7 @@ bool TransactionManager::AcquireWriteIntent(
             return false;
           }
           if (!ExtendIntentDeadlineForDurabilityBarrier(
-                  wait_begin, &intent_wait_deadline)) {
+                  entry_wait_begin, &intent_wait_deadline)) {
             // Latch-cycle escape hatch: the holder may be a transaction whose
             // abort walk needs the page latch THIS waiter holds (page ops run
             // exclusively latched). Giving up unwinds us, releases the latch,
@@ -1501,7 +1510,7 @@ bool TransactionManager::AcquireWriteIntent(
             return false;
           }
           if (!ExtendIntentDeadlineForDurabilityBarrier(
-                  wait_begin, &intent_wait_deadline)) {
+                  entry_wait_begin, &intent_wait_deadline)) {
             // Latch-cycle escape hatch: see the kWaitDie branch.
             RecordIntentWaitTimeout(txn, rp);
             if (measure) {
@@ -1585,7 +1594,7 @@ bool TransactionManager::AcquireWriteIntent(
             return false;
           }
           if (!ExtendIntentDeadlineForDurabilityBarrier(
-                  wait_begin, &intent_wait_deadline)) {
+                  entry_wait_begin, &intent_wait_deadline)) {
             // Latch-cycle escape hatch: see the kWaitDie branch. The wait-for
             // edge is moot once we give up.
             RemoveWaitForEdge(txn.ID());
@@ -1768,7 +1777,8 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     }
   }
   AddWaitForEdge(txn.ID(), initial_holder, rp);
-  auto wait_begin = std::chrono::steady_clock::now();
+  const auto entry_wait_begin = std::chrono::steady_clock::now();
+  auto wait_begin = entry_wait_begin;
   auto intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
   if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
     const auto stmt_tp =
@@ -1810,17 +1820,21 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
       }
     }
     // Same latch-cycle escape as the AcquireWriteIntent loops: if the
-    // holder has been aborting for the grace delay, it is stuck on a latch
-    // this waiter holds. Give up now instead of riding the 5s/60s hatch.
-    if (std::chrono::steady_clock::now() - wait_begin >=
-            kHolderAbortGiveupDelay &&
-        IsAborting(holder_id())) {
-      RecordHolderAbortGiveup();
-      RemoveWaitForEdge(txn.ID());
-      txn.RecordIntentWaitFailure(
-          Transaction::IntentWaitFailure::kHolderAborting);
-      txn.DebugSetPhase(nullptr);
-      return Status::kConflicts;
+    // holder has been aborting for the grace delay (measured from when the
+    // holder actually started aborting), it is stuck on a latch this waiter
+    // holds. Give up now instead of riding the 5s/60s hatch.
+    if (const int64_t abort_ns = AbortStartedNs(holder_id()); abort_ns != 0) {
+      const auto abort_tp = std::chrono::steady_clock::time_point(
+          std::chrono::nanoseconds(abort_ns));
+      if (std::chrono::steady_clock::now() - abort_tp >=
+          kHolderAbortGiveupDelay) {
+        RecordHolderAbortGiveup();
+        RemoveWaitForEdge(txn.ID());
+        txn.RecordIntentWaitFailure(
+            Transaction::IntentWaitFailure::kHolderAborting);
+        txn.DebugSetPhase(nullptr);
+        return Status::kConflicts;
+      }
     }
     const auto now = std::chrono::steady_clock::now();
     if (now >= intent_wait_deadline) {
@@ -1831,7 +1845,7 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
         txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
         return st;
       }
-      if (!ExtendIntentDeadlineForDurabilityBarrier(wait_begin,
+      if (!ExtendIntentDeadlineForDurabilityBarrier(entry_wait_begin,
                                                     &intent_wait_deadline)) {
         RemoveWaitForEdge(txn.ID());
         txn.DebugSetPhase(nullptr);
@@ -2477,16 +2491,21 @@ bool TransactionManager::IsRunningUncommitted(txn_id_t id) const {
 }
 
 bool TransactionManager::IsAborting(txn_id_t id) const {
+  return AbortStartedNs(id) != 0;
+}
+
+int64_t TransactionManager::AbortStartedNs(txn_id_t id) const {
   if (id == 0) {
-    return false;
+    return 0;
   }
   // The registry lookup under the table lock pins the find: a transaction
-  // cannot finish (and be erased) between the find and the flag read, so
+  // cannot finish (and be erased) between the find and the timestamp read, so
   // dereferencing the pointer here is safe without any other coordination.
   std::scoped_lock lk(transaction_table_lock);
   const auto found = active_transactions_.find(id);
-  return found != active_transactions_.end() && found->second != nullptr &&
-         found->second->IsAbortStarted();
+  return found != active_transactions_.end() && found->second != nullptr
+             ? found->second->AbortStartedNs()
+             : 0;
 }
 
 Status TransactionManager::RegisterVersionWrite(

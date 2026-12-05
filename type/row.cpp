@@ -17,6 +17,7 @@
 #include "type/row.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,12 @@
 #include <utility>
 #include <vector>
 
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TINYLAMB_ROW_BSWAP_X86 1
+#endif
+
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
@@ -40,6 +47,43 @@
 #include "type/value_type.hpp"
 
 namespace tinylamb {
+
+namespace {
+#ifdef TINYLAMB_ROW_BSWAP_X86
+bool HasAvx2RowBswap() noexcept {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+__attribute__((target("avx2"))) slot_t DecodeFixedNoNullAvx2(
+    const char* src, slot_t count, const ValueType* types, Value* out) {
+  const __m256i swap64 =
+      _mm256_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7,
+                       6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+  slot_t i = 0;
+  const slot_t vec_end = static_cast<slot_t>(count & ~slot_t{3});
+  for (; i < vec_end; i = static_cast<slot_t>(i + 4)) {
+    const __m256i raw = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i*>(src + (i * sizeof(uint64_t))));
+    const __m256i swapped = _mm256_shuffle_epi8(raw, swap64);
+    alignas(32) std::array<uint64_t, 4> lanes{};
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes.data()), swapped);
+    for (slot_t k = 0; k < 4; ++k) {
+      Value& dst = out[i + k];
+      const ValueType vt = types[i + k];
+      if (vt == ValueType::kDouble) {
+        dst.value.double_value = std::bit_cast<double>(lanes[k]);
+      } else {
+        dst.value.int_value = static_cast<int64_t>(lanes[k]);
+      }
+      dst.type = vt;
+      dst.SetCollation(0);
+    }
+  }
+  return i;
+}
+#endif
+}  // namespace
 
 size_t Row::Serialize(char* dst) const {
   const char* const original_offset = dst;
@@ -405,6 +449,10 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
       if (schema_columns[i].IsInterval() && !value.IsNull()) {
         value.SetInterval();
       }
+      if (schema_columns[i].GetCollation() != 0 &&
+          value.type == ValueType::kVarChar && !value.IsNull()) {
+        value.SetCollation(schema_columns[i].GetCollation());
+      }
       ++projection;
     } else {
       if (!values_[i].IsNull()) {
@@ -447,6 +495,10 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
       }
       if (schema_columns[i].IsInterval() && !value.IsNull()) {
         value.SetInterval();
+      }
+      if (schema_columns[i].GetCollation() != 0 &&
+          value.type == ValueType::kVarChar && !value.IsNull()) {
+        value.SetCollation(schema_columns[i].GetCollation());
       }
       ++projection;
     } else {
@@ -521,7 +573,14 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
     Value* const out = values_.data();
     if (!has_null) [[likely]] {
       if (kept_count == plan.stored_count) {
-        for (slot_t i = 0; i < count; ++i) {
+        slot_t i = 0;
+#ifdef TINYLAMB_ROW_BSWAP_X86
+        if (count >= 4 && HasAvx2RowBswap()) {
+          i = DecodeFixedNoNullAvx2(src, count, types, out);
+          src += static_cast<size_t>(i) * sizeof(uint64_t);
+        }
+#endif
+        for (; i < count; ++i) {
           uint64_t bits = 0;
           std::memcpy(&bits, src, sizeof(bits));
           src += sizeof(bits);

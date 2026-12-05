@@ -1362,9 +1362,10 @@ StatusOr<Expression> VisitFunction(
   // MEDIAN(x) [OVER (...)] ≡ PERCENTILE_CONT(x, 0.5): one alias here makes
   // both the aggregate and window routes reuse the exact interpolation
   // implementation instead of carrying a second median accumulator.
-  const bool median_alias = name == "median";
+  const bool median_alias = name == "median" || name == "safe.median";
   if (median_alias) {
-    name = "percentile_cont";
+    name =
+        name.starts_with("safe.") ? "safe.percentile_cont" : "percentile_cont";
   }
   if (name == "array_transform" || name == "array_filter" ||
       name == "array_includes") {
@@ -1628,13 +1629,16 @@ StatusOr<Expression> VisitFunction(
       std::string modifier = UpperCopy(child.detail);
       if (modifier.find("MIN") == std::string::npos &&
           modifier.find("MAX") == std::string::npos) {
-        modifier = UpperCopy(SliceSource(&child));
-        const size_t kw = modifier.find("HAVING");
-        modifier =
-            kw == std::string::npos ? std::string() : modifier.substr(kw + 6);
-        const size_t first = modifier.find_first_not_of(" \t\n");
-        modifier = first == std::string::npos ? std::string()
-                                              : modifier.substr(first, 3);
+        const std::string raw = SliceSource(&child);
+        const std::string upper_raw = UpperCopy(raw);
+        const size_t kw = upper_raw.find("HAVING");
+        if (kw != std::string::npos) {
+          size_t pos = kw + 6;
+          SkipSqlTrivia(raw, &pos);
+          modifier = UpperCopy(raw.substr(pos, 3));
+        } else {
+          modifier.clear();
+        }
       }
       having = modifier.find("MIN") != std::string::npos
                    ? AggregateHavingModifier::kMin
@@ -1706,6 +1710,10 @@ StatusOr<Expression> VisitFunction(
   if (median_alias) {
     arguments.push_back(ConstantValueExp(Value(0.5)));
   }
+
+  const bool is_safe_call = name.starts_with("safe.") && name.size() > 5;
+  const std::string_view agg_name =
+      is_safe_call ? std::string_view(name).substr(5) : std::string_view(name);
 
   auto finish_aggregate = [&](AggregationType type) -> StatusOr<Expression> {
     // GoogleSQL only orders/limits the aggregates whose result keeps input
@@ -1787,6 +1795,9 @@ StatusOr<Expression> VisitFunction(
         break;
       }
     }
+    if (is_safe_call) {
+      return Expression(FunctionCallExp("nulliferror", {std::move(aggregate)}));
+    }
     return aggregate;
   };
 
@@ -1808,72 +1819,74 @@ StatusOr<Expression> VisitFunction(
                            {std::move(items), std::move(separator)});
   }
 
-  if (name == "count" || name == "sum" || name == "avg" || name == "min" ||
-      name == "max" || name == "logical_and" || name == "logical_or" ||
-      name == "array_agg" || name == "string_agg" || name == "countif" ||
-      name == "bit_and" || name == "bit_or" || name == "bit_xor" ||
-      name == "array_concat_agg" || name == "elementwise_sum" ||
-      name == "elementwise_avg" || name == "any_value" || name == "mode") {
+  if (agg_name == "count" || agg_name == "sum" || agg_name == "avg" ||
+      agg_name == "min" || agg_name == "max" || agg_name == "logical_and" ||
+      agg_name == "logical_or" || agg_name == "array_agg" ||
+      agg_name == "string_agg" || agg_name == "countif" ||
+      agg_name == "bit_and" || agg_name == "bit_or" || agg_name == "bit_xor" ||
+      agg_name == "array_concat_agg" || agg_name == "elementwise_sum" ||
+      agg_name == "elementwise_avg" || agg_name == "any_value" ||
+      agg_name == "mode") {
     const bool is_bit =
-        name == "bit_and" || name == "bit_or" || name == "bit_xor";
+        agg_name == "bit_and" || agg_name == "bit_or" || agg_name == "bit_xor";
     // STRING_AGG accepts 1 or 2 arguments and is exempt from the strict
     // single-argument aggregate arity check.
     const bool arity_ok =
-        is_bit || name == "string_agg" || arguments.size() == 1;
+        is_bit || agg_name == "string_agg" || arguments.size() == 1;
     if (!arity_ok) {
       return AstError<Expression>("GoogleSQL AST: aggregate arity");
     }
     AggregationType type = AggregationType::kCount;
-    if (name == "sum") {
+    if (agg_name == "sum") {
       type = AggregationType::kSum;
     }
-    if (name == "avg") {
+    if (agg_name == "avg") {
       type = AggregationType::kAvg;
     }
-    if (name == "min") {
+    if (agg_name == "min") {
       type = AggregationType::kMin;
     }
-    if (name == "max") {
+    if (agg_name == "max") {
       type = AggregationType::kMax;
     }
-    if (name == "logical_and") {
+    if (agg_name == "logical_and") {
       type = AggregationType::kLogicalAnd;
     }
-    if (name == "logical_or") {
+    if (agg_name == "logical_or") {
       type = AggregationType::kLogicalOr;
     }
-    if (name == "array_agg") {
+    if (agg_name == "array_agg") {
       type = AggregationType::kArrayAgg;
     }
-    if (name == "string_agg") {
+    if (agg_name == "string_agg") {
       type = AggregationType::kStringAgg;
     }
-    if (name == "countif") {
+    if (agg_name == "countif") {
       type = AggregationType::kCountIf;
     }
     // Preserve the SQL aggregate identity for EXPLAIN and plan dumps.
-    if (name == "any_value") {
+    if (agg_name == "any_value") {
       type = AggregationType::kAnyValue;
     }
-    if (name == "mode") {
+    if (agg_name == "mode") {
       type = AggregationType::kMode;
     }
-    if (name == "bit_and") {
+    if (agg_name == "bit_and") {
       type = AggregationType::kBitAnd;
     }
-    if (name == "bit_or") {
+    if (agg_name == "bit_or") {
       type = AggregationType::kBitOr;
     }
-    if (name == "bit_xor") {
+    if (agg_name == "bit_xor") {
       type = AggregationType::kBitXor;
     }
-    if (name == "array_concat_agg") {
+    if (agg_name == "array_concat_agg") {
       type = AggregationType::kArrayConcatAgg;
     }
-    if (name == "elementwise_sum") {
+    if (agg_name == "elementwise_sum") {
       type = AggregationType::kElementwiseSum;
     }
-    if (name == "elementwise_avg") {
+    if (agg_name == "elementwise_avg") {
       type = AggregationType::kElementwiseAvg;
     }
     return finish_aggregate(type);
@@ -1887,86 +1900,86 @@ StatusOr<Expression> VisitFunction(
     size_t min_arity = 1;
     size_t max_arity = 1;
     bool matched = true;
-    if (name == "var_samp" || name == "variance") {
+    if (agg_name == "var_samp" || agg_name == "variance") {
       extended = AggregationType::kVarSamp;
-    } else if (name == "var_pop") {
+    } else if (agg_name == "var_pop") {
       extended = AggregationType::kVarPop;
-    } else if (name == "stddev_samp" || name == "stddev") {
+    } else if (agg_name == "stddev_samp" || agg_name == "stddev") {
       extended = AggregationType::kStddevSamp;
-    } else if (name == "stddev_pop") {
+    } else if (agg_name == "stddev_pop") {
       extended = AggregationType::kStddevPop;
-    } else if (name == "covar_samp") {
+    } else if (agg_name == "covar_samp") {
       extended = AggregationType::kCovarSamp;
       min_arity = max_arity = 2;
-    } else if (name == "covar_pop") {
+    } else if (agg_name == "covar_pop") {
       extended = AggregationType::kCovarPop;
       min_arity = max_arity = 2;
-    } else if (name == "corr") {
+    } else if (agg_name == "corr") {
       extended = AggregationType::kCorr;
       min_arity = max_arity = 2;
-    } else if (name == "regr_slope") {
+    } else if (agg_name == "regr_slope") {
       extended = AggregationType::kRegrSlope;
       min_arity = max_arity = 2;
-    } else if (name == "regr_intercept") {
+    } else if (agg_name == "regr_intercept") {
       extended = AggregationType::kRegrIntercept;
       min_arity = max_arity = 2;
-    } else if (name == "regr_count") {
+    } else if (agg_name == "regr_count") {
       extended = AggregationType::kRegrCount;
       min_arity = max_arity = 2;
-    } else if (name == "regr_r2") {
+    } else if (agg_name == "regr_r2") {
       extended = AggregationType::kRegrR2;
       min_arity = max_arity = 2;
-    } else if (name == "regr_avgx") {
+    } else if (agg_name == "regr_avgx") {
       extended = AggregationType::kRegrAvgX;
       min_arity = max_arity = 2;
-    } else if (name == "regr_avgy") {
+    } else if (agg_name == "regr_avgy") {
       extended = AggregationType::kRegrAvgY;
       min_arity = max_arity = 2;
-    } else if (name == "regr_sxx") {
+    } else if (agg_name == "regr_sxx") {
       extended = AggregationType::kRegrSxx;
       min_arity = max_arity = 2;
-    } else if (name == "regr_syy") {
+    } else if (agg_name == "regr_syy") {
       extended = AggregationType::kRegrSyy;
       min_arity = max_arity = 2;
-    } else if (name == "regr_sxy") {
+    } else if (agg_name == "regr_sxy") {
       extended = AggregationType::kRegrSxy;
       min_arity = max_arity = 2;
-    } else if (name == "approx_quantiles") {
+    } else if (agg_name == "approx_quantiles") {
       extended = AggregationType::kApproxQuantiles;
       min_arity = max_arity = 2;
-    } else if (name == "approx_top_count") {
+    } else if (agg_name == "approx_top_count") {
       extended = AggregationType::kApproxTopCount;
       min_arity = max_arity = 2;
-    } else if (name == "approx_top_sum") {
+    } else if (agg_name == "approx_top_sum") {
       extended = AggregationType::kApproxTopSum;
       min_arity = max_arity = 3;
-    } else if (name == "hll_count.init") {
+    } else if (agg_name == "hll_count.init") {
       extended = AggregationType::kHllInit;
       max_arity = 2;
-    } else if (name == "hll_count.merge") {
+    } else if (agg_name == "hll_count.merge") {
       extended = AggregationType::kHllMerge;
-    } else if (name == "hll_count.merge_partial") {
+    } else if (agg_name == "hll_count.merge_partial") {
       extended = AggregationType::kHllMergePartial;
-    } else if (name == "kll_quantiles.init_int64") {
+    } else if (agg_name == "kll_quantiles.init_int64") {
       extended = AggregationType::kKllInitInt64;
       max_arity = 2;
-    } else if (name == "kll_quantiles.init_uint64") {
+    } else if (agg_name == "kll_quantiles.init_uint64") {
       extended = AggregationType::kKllInitUint64;
       max_arity = 2;
-    } else if (name == "kll_quantiles.init_double") {
+    } else if (agg_name == "kll_quantiles.init_double") {
       extended = AggregationType::kKllInitDouble;
       max_arity = 2;
-    } else if (name == "kll_quantiles.merge_partial") {
+    } else if (agg_name == "kll_quantiles.merge_partial") {
       extended = AggregationType::kKllMergePartial;
-    } else if (name == "percentile_cont") {
+    } else if (agg_name == "percentile_cont") {
       extended = AggregationType::kPercentileCont;
       min_arity = max_arity = 2;
-    } else if (name == "percentile_disc") {
+    } else if (agg_name == "percentile_disc") {
       // T2243: PERCENTILE_DISC is an aggregate AND an analytic function; the
       // window route already existed, the aggregate alias did not.
       extended = AggregationType::kPercentileDisc;
       min_arity = max_arity = 2;
-    } else if (name == "approx_count_distinct") {
+    } else if (agg_name == "approx_count_distinct") {
       extended = AggregationType::kApproxCountDistinct;
       min_arity = max_arity = 1;
     } else {
@@ -2737,9 +2750,11 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     // `GROUPS BETWEEN ...` into ROWS, evaluating peer-group frames as plain
     // row offsets (window_eval's kGroups arm was unreachable from SQL).
     const std::string frame_unit_text = UpperCopy(frame->detail);
-    parts.frame_unit = frame_unit_text == "RANGE"    ? WindowFrameUnit::kRange
-                       : frame_unit_text == "GROUPS" ? WindowFrameUnit::kGroups
-                                                     : WindowFrameUnit::kRows;
+    parts.frame_unit = frame_unit_text.starts_with("RANGE")
+                           ? WindowFrameUnit::kRange
+                       : frame_unit_text.starts_with("GROUPS")
+                           ? WindowFrameUnit::kGroups
+                           : WindowFrameUnit::kRows;
     const auto bounds = frame->Children("WindowFrameExpr");
     // Single-bound frames (`ROWS UNBOUNDED PRECEDING`, `ROWS 3 PRECEDING`,
     // `ROWS CURRENT ROW`) mean BETWEEN <bound> AND CURRENT ROW; a FOLLOWING
@@ -2770,6 +2785,40 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     } else {
       return AstError<NamedWindowParts>(
           "GoogleSQL AST: window frame has no bounds");
+    }
+    const GoogleSqlAstNode* exclusion_node =
+        frame->Child("WindowFrameExclusion");
+    if (exclusion_node == nullptr) {
+      exclusion_node = frame->Child("WindowFrameExclude");
+    }
+    std::string exclusion_text;
+    if (exclusion_node != nullptr) {
+      exclusion_text = UpperCopy(exclusion_node->detail);
+    } else if (const size_t exclude_pos = frame_unit_text.find("EXCLUDE");
+               exclude_pos != std::string::npos) {
+      exclusion_text = frame_unit_text.substr(exclude_pos + 7);
+    }
+    if (!exclusion_text.empty()) {
+      const size_t first = exclusion_text.find_first_not_of(" \t\r\n");
+      const size_t last = exclusion_text.find_last_not_of(" \t\r\n");
+      const std::string_view trimmed =
+          first == std::string::npos
+              ? std::string_view{}
+              : std::string_view(exclusion_text)
+                    .substr(first, last - first + 1);
+      if (trimmed == "CURRENT ROW" || trimmed == "CURRENT_ROW") {
+        parts.exclusion = WindowFrameExclusion::kCurrentRow;
+      } else if (trimmed == "GROUP") {
+        parts.exclusion = WindowFrameExclusion::kGroup;
+      } else if (trimmed == "TIES") {
+        parts.exclusion = WindowFrameExclusion::kTies;
+      } else if (trimmed == "NO OTHERS" || trimmed == "NO_OTHERS") {
+        parts.exclusion = WindowFrameExclusion::kNone;
+      } else {
+        return AstError<NamedWindowParts>(
+            "GoogleSQL AST: unsupported window frame exclusion " +
+            std::string(trimmed));
+      }
     }
   }
   return parts;
@@ -2912,6 +2961,7 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
       window->frame_start = found->second.frame_start;
       window->frame_end = found->second.frame_end;
       window->has_frame = found->second.has_frame;
+      window->exclusion = found->second.exclusion;
     } else {
       ASSIGN_OR_RETURN(NamedWindowParts, parts,
                        (ParseWindowSpecification(*spec)));
@@ -2921,6 +2971,7 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
       window->frame_start = parts.frame_start;
       window->frame_end = parts.frame_end;
       window->has_frame = parts.has_frame;
+      window->exclusion = parts.exclusion;
     }
   }
   // Numbering and navigation functions take no window frame.

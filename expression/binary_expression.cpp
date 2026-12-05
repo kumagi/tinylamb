@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -40,6 +41,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/json_string.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/time_format.hpp"
 #include "common/string_util.hpp"
@@ -127,7 +129,32 @@ std::vector<std::string> ExtractStructValues(std::string_view json) {
            (std::isspace(static_cast<unsigned char>(p.back())) != 0)) {
       p.remove_suffix(1);
     }
-    size_t colon = p.find(':');
+    size_t colon = std::string_view::npos;
+    {
+      bool key_in_string = false;
+      int key_depth = 0;
+      for (size_t j = 0; j < p.size(); ++j) {
+        const char ch = p[j];
+        if (key_in_string) {
+          if (ch == '\\' && j + 1 < p.size()) {
+            ++j;
+          } else if (ch == '"') {
+            key_in_string = false;
+          }
+          continue;
+        }
+        if (ch == '"') {
+          key_in_string = true;
+        } else if (ch == '{' || ch == '[' || ch == '(') {
+          ++key_depth;
+        } else if ((ch == '}' || ch == ']' || ch == ')') && key_depth > 0) {
+          --key_depth;
+        } else if (ch == ':' && key_depth == 0) {
+          colon = j;
+          break;
+        }
+      }
+    }
     if (colon != std::string_view::npos) {
       p = p.substr(colon + 1);
       while (!p.empty() &&
@@ -166,6 +193,81 @@ Value StructJsonCompare(std::string_view lhs, std::string_view rhs) {
     }
   }
   return saw_null ? Value() : Value(true);
+}
+
+std::optional<int> StructJsonOrderCompare(std::string_view lhs,
+                                          std::string_view rhs);
+
+std::optional<int> CompareStructFieldToken(  // NOLINT(misc-no-recursion)
+    std::string_view a, std::string_view b) {
+  if (a == b) {
+    return 0;
+  }
+  if (IsStructJson(a) && IsStructJson(b)) {
+    return StructJsonOrderCompare(a, b);
+  }
+  if (a.size() >= 2 && a.front() == '"' && a.back() == '"' && b.size() >= 2 &&
+      b.front() == '"' && b.back() == '"') {
+    const auto da = json_text::DecodeJsonString(a);
+    const auto db = json_text::DecodeJsonString(b);
+    if (da.has_value() && db.has_value()) {
+      return *da < *db ? -1 : (*da > *db ? 1 : 0);
+    }
+    return a < b ? -1 : 1;
+  }
+  if ((a == "true" || a == "false") && (b == "true" || b == "false")) {
+    return a == "false" ? -1 : 1;
+  }
+  int64_t ia = 0;
+  int64_t ib = 0;
+  const auto [pa, eca] = std::from_chars(a.data(), a.data() + a.size(), ia);
+  const auto [pb, ecb] = std::from_chars(b.data(), b.data() + b.size(), ib);
+  if (eca == std::errc() && pa == a.data() + a.size() && ecb == std::errc() &&
+      pb == b.data() + b.size()) {
+    return ia < ib ? -1 : (ia > ib ? 1 : 0);
+  }
+  const std::string sa(a);
+  const std::string sb(b);
+  char* end_a = nullptr;
+  char* end_b = nullptr;
+  const double da = std::strtod(sa.c_str(), &end_a);
+  const double db = std::strtod(sb.c_str(), &end_b);
+  if (end_a == sa.c_str() + sa.size() && end_b == sb.c_str() + sb.size() &&
+      !std::isnan(da) && !std::isnan(db)) {
+    return da < db ? -1 : (da > db ? 1 : 0);
+  }
+  return a < b ? -1 : 1;
+}
+
+// Positional lexicographical ordering for STRUCT JSON values (ignoring field
+// names so `<`, `<=`, `>`, `>=` satisfy trichotomy with `StructJsonCompare`).
+std::optional<int> StructJsonOrderCompare(  // NOLINT(misc-no-recursion)
+    std::string_view lhs, std::string_view rhs) {
+  if (!IsStructJson(lhs) || !IsStructJson(rhs)) {
+    return lhs < rhs ? -1 : (lhs > rhs ? 1 : 0);
+  }
+  auto v1 = ExtractStructValues(lhs);
+  auto v2 = ExtractStructValues(rhs);
+  if (v1.empty() && v2.empty()) {
+    return lhs < rhs ? -1 : (lhs > rhs ? 1 : 0);
+  }
+  const size_t n = std::min(v1.size(), v2.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (v1[i] == "null" || v2[i] == "null") {
+      return std::nullopt;
+    }
+    const std::optional<int> cmp = CompareStructFieldToken(v1[i], v2[i]);
+    if (!cmp.has_value()) {
+      return std::nullopt;
+    }
+    if (*cmp != 0) {
+      return *cmp;
+    }
+  }
+  if (v1.size() != v2.size()) {
+    return v1.size() < v2.size() ? -1 : 1;
+  }
+  return 0;
 }
 
 bool IsComparisonOp(BinaryOperation op) {
@@ -1354,25 +1456,32 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
       return Value(*folded_left != *folded_right);
     case BinaryOperation::kLessThan: {
+      if (folded_left->type == ValueType::kVarChar &&
+          folded_right->type == ValueType::kVarChar &&
+          IsStructJson(folded_left->value.varchar_value) &&
+          IsStructJson(folded_right->value.varchar_value)) {
+        const std::optional<int> cmp =
+            StructJsonOrderCompare(folded_left->value.varchar_value,
+                                   folded_right->value.varchar_value);
+        return cmp.has_value() ? Value(*cmp < 0) : Value();
+      }
       ASSIGN_OR_RETURN(bool, result, folded_left->TryLess(*folded_right));
       return Value(result);
     }
     case BinaryOperation::kLessThanEquals:
     case BinaryOperation::kGreaterThanEquals: {
-      // Struct-JSON equality uses field-wise comparison via StructJsonCompare,
-      // while TryLess/TryGreater compare raw text. If the two are equal under
-      // the equality domain, both <= and >= must be TRUE regardless of the
-      // raw-text ordering (otherwise `x = y TRUE` but `x <= y FALSE`).
       if (folded_left->type == ValueType::kVarChar &&
           folded_right->type == ValueType::kVarChar &&
           IsStructJson(folded_left->value.varchar_value) &&
           IsStructJson(folded_right->value.varchar_value)) {
-        const Value equal =
-            StructJsonCompare(folded_left->value.varchar_value,
-                              folded_right->value.varchar_value);
-        if (equal.IsNull() || equal.Truthy()) {
-          return equal.IsNull() ? Value() : Value(true);
+        const std::optional<int> cmp =
+            StructJsonOrderCompare(folded_left->value.varchar_value,
+                                   folded_right->value.varchar_value);
+        if (!cmp.has_value()) {
+          return Value();
         }
+        return Value(op == BinaryOperation::kLessThanEquals ? (*cmp <= 0)
+                                                            : (*cmp >= 0));
       }
       bool lt = false;
       if (op == BinaryOperation::kLessThanEquals) {
@@ -1385,6 +1494,15 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       return Value(lt || *folded_left == *folded_right);
     }
     case BinaryOperation::kGreaterThan: {
+      if (folded_left->type == ValueType::kVarChar &&
+          folded_right->type == ValueType::kVarChar &&
+          IsStructJson(folded_left->value.varchar_value) &&
+          IsStructJson(folded_right->value.varchar_value)) {
+        const std::optional<int> cmp =
+            StructJsonOrderCompare(folded_left->value.varchar_value,
+                                   folded_right->value.varchar_value);
+        return cmp.has_value() ? Value(*cmp > 0) : Value();
+      }
       ASSIGN_OR_RETURN(bool, result, folded_left->TryGreater(*folded_right));
       return Value(result);
     }

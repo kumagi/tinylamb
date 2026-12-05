@@ -3,11 +3,13 @@
 #define TINYLAMB_TYPE_COLLATION_HPP
 
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 
+#include "common/string_util.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -99,19 +101,40 @@ enum class Collation : uint8_t {
 [[nodiscard]] std::string FoldCaseForCollation(std::string_view s);
 
 // Allocation-free sibling of FoldCaseForCollation for hash paths (T3752):
-// folds each byte through the same ASCII A-Z -> a-z map and streams the
-// result into FNV-1a, so hashing a row pays no per-cell scratch string.
+// folds 8 bytes at a time via SWAR ASCII A-Z -> a-z and mixes 64-bit words,
+// avoiding both per-cell scratch strings and byte-by-byte FNV-1a latency.
 // Only deterministic dependence on the folded bytes matters for bucketing,
 // and that matches FoldCaseForCollation byte for byte.
 [[nodiscard]] inline size_t HashFoldedForCollation(
     std::string_view s) noexcept {
-  uint64_t hash = 14695981039346656037ULL;  // FNV-1a offset basis
-  for (const char c : s) {
-    const auto uc = static_cast<unsigned char>(c);
-    hash ^= uc >= 'A' && uc <= 'Z' ? static_cast<uint64_t>(uc + ('a' - 'A'))
-                                   : static_cast<uint64_t>(uc);
-    hash *= 1099511628211ULL;  // FNV-1a prime
+  constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+  uint64_t hash = 14695981039346656037ULL ^ (s.size() * kMul);
+  const char* p = s.data();
+  size_t n = s.size();
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, sizeof(w));
+    w = AsciiToLowerWord(w);
+    w *= kMul;
+    w ^= w >> 47;
+    w *= kMul;
+    hash ^= w;
+    hash *= kMul;
+    p += 8;
+    n -= 8;
   }
+  if (n > 0) {
+    uint64_t tail = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto uc = static_cast<unsigned char>(AsciiToLower(p[i]));
+      tail |= static_cast<uint64_t>(uc) << (i * 8);
+    }
+    hash ^= tail;
+    hash *= kMul;
+  }
+  hash ^= hash >> 47;
+  hash *= kMul;
+  hash ^= hash >> 47;
   return static_cast<size_t>(hash);
 }
 

@@ -224,13 +224,33 @@ size_t PartitionOf(const std::vector<Value>& key, size_t partitions) {
   return relational_detail::SpillPartitionOf(encoded, partitions);
 }
 
+// Compare two canonicalized group-key components without breaking peers on
+// collation-tag rank: a CASE expression has static collation kNone while
+// individual rows can carry kCaseInsensitive vs kNone tags on the same folded
+// text, so ResolveCollation merges the key's static collation with both
+// operands' tags instead of SortKeyOrder::Compare's tag-order tiebreak.
+int CompareCanonicalKeyComponent(const SortKeyOrder& order, const Value& left,
+                                 const Value& right) {
+  if (left.IsNull() || right.IsNull()) {
+    if (left.IsNull() && right.IsNull()) {
+      return 0;
+    }
+    const int null_side = left.IsNull() ? -1 : 1;
+    return order.NullsFirst() ? null_side : -null_side;
+  }
+  const Collation resolved =
+      ResolveCollation(order.KeyCollation(), ResolveCollation(left, right));
+  const int cmp = CompareUnderCollation(left, right, resolved);
+  return order.Ascending() ? cmp : -cmp;
+}
+
 bool SameGroup(const std::vector<SortKeyOrder>& orders, const Row& left,
                const Row& right) {
   if (left.values_.size() != right.values_.size()) {
     return false;
   }
   for (size_t i = 0; i < orders.size(); ++i) {
-    if (orders[i].Compare(left[i], right[i]) != 0) {
+    if (CompareCanonicalKeyComponent(orders[i], left[i], right[i]) != 0) {
       return false;
     }
   }
@@ -1033,7 +1053,8 @@ Status StreamAggregateExecutor::CheckInputOrder(const Row& key) {
   // a key that advanced frees the positions after it.
   if (have_last_) {
     for (size_t i = 0; i < key.values_.size(); ++i) {
-      const int compared = key_orders_[i].Compare(last_key_[i], key[i]);
+      const int compared =
+          CompareCanonicalKeyComponent(key_orders_[i], last_key_[i], key[i]);
       if (compared == 0) {
         continue;
       }

@@ -402,7 +402,7 @@ class PageManager {
   void SetCompactionCallback(std::function<void()> callback);
   void SetDurableWaiter(std::function<Status(lsn_t)> waiter);
   using ColumnarStubHydrator =
-      std::function<StatusOr<std::vector<std::string>>(page_id_t)>;
+      std::function<StatusOr<std::vector<std::string>>(page_id_t, slot_t)>;
   void SetColumnarStubHydrator(ColumnarStubHydrator hydrator);
   void SetRecoveryDestroyFloorLsns(std::unordered_map<page_id_t, lsn_t> floors);
   void ClearRecoveryDestroyFloorLsns();
@@ -713,6 +713,11 @@ class PageManager {
   std::function<Status(lsn_t)> durable_waiter_;
   mutable std::mutex stub_hydrator_mu_;
   ColumnarStubHydrator stub_hydrator_;
+  // Serializes fuzzy-checkpoint block emission (shared) against atomic
+  // table-chain stub installation (exclusive) so a checkpoint never captures a
+  // mixed row-page/columnar-stub snapshot of the same table chain. Acquired
+  // strictly before Page::Latch() and blocks_mu_.
+  mutable std::shared_mutex stub_install_mu_;
   std::unordered_map<page_id_t, lsn_t> recovery_destroy_floors_;
 
   mutable std::atomic<uint64_t> cache_hits_{0};

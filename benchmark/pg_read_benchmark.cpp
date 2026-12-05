@@ -110,7 +110,9 @@ bool IsKnownPgBackendMessageType(char type) {
 }
 
 ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
-                          const std::atomic<bool>* stopping = nullptr) {
+                          const std::atomic<bool>* stopping = nullptr,
+                          bool require_command_complete = false) {
+  bool saw_command_complete = false;
   std::string input;
   while (true) {
     pollfd descriptor{.fd = static_cast<decltype(pollfd::fd)>(fd),
@@ -150,9 +152,15 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
       }
       if (type == 'E') {
         *server_error = true;
+      } else if (type == 'C') {
+        saw_command_complete = true;
       }
       cursor += 1 + length;
       if (type == 'Z') {
+        if (require_command_complete && !*server_error &&
+            !saw_command_complete) {
+          return ReadStatus::kError;
+        }
         return ReadStatus::kReady;
       }
     }
@@ -335,8 +343,8 @@ int main(int argc, char** argv) {
             errors.fetch_add(1);
             break;
           }
-          const ReadStatus status =
-              ReadUntilReady(fd, &server_error, &stopping);
+          const ReadStatus status = ReadUntilReady(
+              fd, &server_error, &stopping, /*require_command_complete=*/true);
           if (status == ReadStatus::kStopped) {
             break;
           }

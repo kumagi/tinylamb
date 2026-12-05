@@ -38,6 +38,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -53,6 +54,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "common/unwind_guard.hpp"
 
@@ -2294,6 +2296,242 @@ std::string NormalizeCreateTableEngine(std::string_view sql) {
 
 }  // namespace
 
+struct WindowFrameExcludeSite {
+  size_t start{0};
+  size_t end{0};
+  std::string mode;
+};
+
+bool IsFrontendIdentChar(char c) {
+  const auto u = static_cast<unsigned char>(c);
+  return std::isalnum(u) != 0 || c == '_';
+}
+
+bool ContainsJsonTableCall(std::string_view sql) {
+  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
+  constexpr std::string_view kNeedle = "json_table";
+  size_t pos = 0;
+  while ((pos = mask.find(kNeedle, pos)) != std::string::npos) {
+    const bool boundary_before =
+        pos == 0 ||
+        (!IsFrontendIdentChar(mask[pos - 1]) && mask[pos - 1] != '.');
+    size_t after = pos + kNeedle.size();
+    const bool boundary_after =
+        after >= mask.size() || !IsFrontendIdentChar(mask[after]);
+    if (boundary_before && boundary_after) {
+      while (after < mask.size() &&
+             std::isspace(static_cast<unsigned char>(mask[after])) != 0) {
+        ++after;
+      }
+      if (after < mask.size() && mask[after] == '(') {
+        return true;
+      }
+    }
+    pos += kNeedle.size();
+  }
+  return false;
+}
+
+bool ExtractWindowFrameExclusions(std::string_view sql,
+                                  std::string* out_rewritten,
+                                  std::string* out_mask,
+                                  std::vector<WindowFrameExcludeSite>* sites) {
+  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
+  constexpr std::string_view kExclude = "exclude";
+  const auto match_word = [&mask](size_t pos, std::string_view word) -> size_t {
+    if (pos + word.size() > mask.size() ||
+        mask.compare(pos, word.size(), word) != 0) {
+      return std::string::npos;
+    }
+    const size_t end = pos + word.size();
+    if (end < mask.size() && IsFrontendIdentChar(mask[end])) {
+      return std::string::npos;
+    }
+    return end;
+  };
+  const auto skip_ws = [&mask](size_t p) {
+    while (p < mask.size() &&
+           std::isspace(static_cast<unsigned char>(mask[p])) != 0) {
+      ++p;
+    }
+    return p;
+  };
+
+  sites->clear();
+  size_t pos = 0;
+  while ((pos = mask.find(kExclude, pos)) != std::string::npos) {
+    if (pos > 0 && IsFrontendIdentChar(mask[pos - 1])) {
+      pos += kExclude.size();
+      continue;
+    }
+    const size_t after_exclude = match_word(pos, kExclude);
+    if (after_exclude == std::string::npos) {
+      pos += kExclude.size();
+      continue;
+    }
+    const size_t mode_start = skip_ws(after_exclude);
+    size_t mode_end = std::string::npos;
+    std::string mode;
+    if (const size_t after_cur = match_word(mode_start, "current");
+        after_cur != std::string::npos) {
+      const size_t row_start = skip_ws(after_cur);
+      if (const size_t after_row = match_word(row_start, "row");
+          after_row != std::string::npos) {
+        mode_end = after_row;
+        mode = "CURRENT ROW";
+      }
+    } else if (const size_t after_grp = match_word(mode_start, "group");
+               after_grp != std::string::npos) {
+      mode_end = after_grp;
+      mode = "GROUP";
+    } else if (const size_t after_ties = match_word(mode_start, "ties");
+               after_ties != std::string::npos) {
+      mode_end = after_ties;
+      mode = "TIES";
+    } else if (const size_t after_no = match_word(mode_start, "no");
+               after_no != std::string::npos) {
+      const size_t others_start = skip_ws(after_no);
+      if (const size_t after_others = match_word(others_start, "others");
+          after_others != std::string::npos) {
+        mode_end = after_others;
+        mode = "NO OTHERS";
+      }
+    }
+    if (mode_end == std::string::npos) {
+      pos = after_exclude;
+      continue;
+    }
+    const size_t after_mode = skip_ws(mode_end);
+    if (after_mode < mask.size() && mask[after_mode] == ')') {
+      sites->push_back(WindowFrameExcludeSite{
+          .start = pos, .end = mode_end, .mode = std::move(mode)});
+      pos = mode_end;
+      continue;
+    }
+    pos = mode_end;
+  }
+  if (sites->empty()) {
+    return false;
+  }
+  *out_rewritten = std::string(sql);
+  for (const WindowFrameExcludeSite& site : *sites) {
+    for (size_t i = site.start; i < site.end; ++i) {
+      (*out_rewritten)[i] = ' ';
+    }
+  }
+  *out_mask = mask;
+  return true;
+}
+
+bool InjectWindowFrameExclusions(
+    std::string& ast, std::string_view mask,
+    const std::vector<WindowFrameExcludeSite>& sites) {
+  struct FrameNode {
+    size_t line_end{0};
+    size_t indent{0};
+    size_t f_end{0};
+    bool used{false};
+  };
+  std::vector<FrameNode> frames;
+  size_t line_start = 0;
+  while (line_start < ast.size()) {
+    const size_t line_end = ast.find('\n', line_start);
+    const size_t end = line_end == std::string::npos ? ast.size() : line_end;
+    const size_t indent_pos = ast.find_first_not_of(' ', line_start);
+    if (indent_pos < end) {
+      const std::string_view line(ast.data() + indent_pos, end - indent_pos);
+      if (line.starts_with("WindowFrame") &&
+          (line.size() == 11 || line[11] == '(' || line[11] == ' ')) {
+        const size_t open = line.rfind(" [");
+        if (open != std::string_view::npos && line.back() == ']') {
+          const size_t dash = line.rfind('-', line.size() - 2);
+          if (dash != std::string_view::npos && dash > open + 2) {
+            size_t parsed_end = 0;
+            const char* first = line.data() + dash + 1;
+            const char* last = line.data() + line.size() - 1;
+            const auto res = std::from_chars(first, last, parsed_end);
+            if (res.ec == std::errc() && res.ptr == last) {
+              frames.push_back(FrameNode{.line_end = end,
+                                         .indent = indent_pos - line_start,
+                                         .f_end = parsed_end,
+                                         .used = false});
+            }
+          }
+        }
+      }
+    }
+    if (line_end == std::string::npos) {
+      break;
+    }
+    line_start = line_end + 1;
+  }
+
+  std::vector<std::pair<size_t, std::string>> insertions;
+  insertions.reserve(sites.size());
+  for (const WindowFrameExcludeSite& site : sites) {
+    FrameNode* matched = nullptr;
+    for (FrameNode& frame : frames) {
+      if (frame.used || frame.f_end > site.start) {
+        continue;
+      }
+      bool only_ws = true;
+      for (size_t i = frame.f_end; i < site.start; ++i) {
+        if (std::isspace(static_cast<unsigned char>(mask[i])) == 0) {
+          only_ws = false;
+          break;
+        }
+      }
+      if (only_ws) {
+        matched = &frame;
+        break;
+      }
+    }
+    if (matched == nullptr) {
+      return false;
+    }
+    matched->used = true;
+    insertions.emplace_back(matched->line_end,
+                            std::string(matched->indent + 2, ' ') +
+                                "WindowFrameExclusion(" + site.mode + ")\n");
+  }
+  std::sort(insertions.begin(), insertions.end(),
+            [](const auto& lhs, const auto& rhs) {
+              return lhs.first > rhs.first;
+            });
+  for (const auto& [pos, text] : insertions) {
+    if (pos == ast.size()) {
+      ast.push_back('\n');
+      ast.append(text);
+    } else {
+      ast.insert(pos + 1, text);
+    }
+  }
+  return true;
+}
+
+GoogleSqlParseResult ParseRawSubprocessWithWindowExclude(std::string_view sql) {
+  std::string rewritten;
+  std::string mask;
+  std::vector<WindowFrameExcludeSite> sites;
+  if (!ExtractWindowFrameExclusions(sql, &rewritten, &mask, &sites)) {
+    return ParseRawSubprocess(sql);
+  }
+  GoogleSqlParseResult res = ParseRawSubprocess(rewritten);
+  if (!res.ok) {
+    return res;
+  }
+  if (!InjectWindowFrameExclusions(res.ast, mask, sites)) {
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error =
+                "ERROR: Syntax error: Window frame EXCLUDE requires a window "
+                "frame",
+            .retryable = false};
+  }
+  return res;
+}
+
 GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
   std::string current_sql = NormalizeCreateTableEngine(
       NormalizeCaseInsensitiveLike(NormalizeGroupByDistinct(sql)));
@@ -2346,7 +2584,8 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
   std::string rewritten_fetch;
   bool with_ties = false;
   if (ExtractFetchWithTies(current_sql, &rewritten_fetch, &with_ties)) {
-    GoogleSqlParseResult res = ParseRawSubprocess(rewritten_fetch);
+    GoogleSqlParseResult res =
+        ParseRawSubprocessWithWindowExclude(rewritten_fetch);
     if (!res.ok) {
       return res;
     }
@@ -2385,7 +2624,7 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
     return res;
   }
 
-  GoogleSqlParseResult res = ParseRawSubprocess(current_sql);
+  GoogleSqlParseResult res = ParseRawSubprocessWithWindowExclude(current_sql);
   if (res.ok) {
     res.source_sql = std::move(current_sql);
   }
@@ -2524,6 +2763,14 @@ bool GoogleSqlFrontend::Available() {
 GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
 #if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
     (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+  if (ContainsJsonTableCall(sql)) {
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = "JSON_TABLE is not implemented",
+            .retryable = false,
+            .not_implemented = true};
+  }
   const std::string cache_key(sql);
   ParseShard& shard = ShardFor(cache_key);
   std::unique_lock cache_lock(shard.mutex);

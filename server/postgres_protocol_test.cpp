@@ -478,9 +478,10 @@ TEST(PostgresProtocolTest, CommentOnlyInputYieldsNoStatements) {
 }
 
 TEST(PostgresProtocolTest, UnterminatedQuotesAndCommentsDoNotHang) {
-  // Robustness pin (passing): unterminated quoting must neither throw nor
-  // split; everything up to EOF stays one statement.
-  EXPECT_EQ(Split("select /* 1; 2").size(), 1U);
+  // Unterminated block comment is rejected cleanly instead of silently
+  // truncating the trailing comment; unterminated quote stays one statement
+  // for the downstream SQL parser to reject.
+  EXPECT_FALSE(SplitSqlStatements("select /* 1; 2").HasValue());
   EXPECT_EQ(Split("select 'a; b").size(), 1U);
 }
 
@@ -1189,6 +1190,46 @@ TEST(PostgresProtocolTest, BinaryParamsExtendedParsersAndChunkRowErrors) {
   EXPECT_FALSE(
       ParseBindMessage(std::string("p\0s\0\x00\x00\x00\x00\x00\x01", 10))
           .HasValue());
+}
+
+TEST(PostgresProtocolTest, BooleanBindAcceptsTrimmedUniquePrefixes) {
+  const auto ok_true = BindSqlParameters("$1", {16}, {0}, {"  tru  "});
+  const auto ok_yes = BindSqlParameters("$1", {16}, {0}, {"YE"});
+  const auto ok_false = BindSqlParameters("$1", {16}, {0}, {" fa "});
+  const auto ok_of = BindSqlParameters("$1", {16}, {0}, {"of"});
+  const auto bad_o = BindSqlParameters("$1", {16}, {0}, {"o"});
+
+  ASSERT_TRUE(ok_true.HasValue());
+  EXPECT_EQ(ok_true.Value(), "TRUE");
+  ASSERT_TRUE(ok_yes.HasValue());
+  EXPECT_EQ(ok_yes.Value(), "TRUE");
+  ASSERT_TRUE(ok_false.HasValue());
+  EXPECT_EQ(ok_false.Value(), "FALSE");
+  ASSERT_TRUE(ok_of.HasValue());
+  EXPECT_EQ(ok_of.Value(), "FALSE");
+  EXPECT_FALSE(bad_o.HasValue());
+}
+
+TEST(PostgresProtocolTest, BinaryDateBindRejectsYearZeroAndBelow) {
+  std::string year_zero_bytes;
+  AppendUint32(&year_zero_bytes, static_cast<uint32_t>(-730485));
+
+  const auto res = BindSqlParameters("$1", {1082}, {1}, {year_zero_bytes});
+
+  EXPECT_FALSE(res.HasValue());
+}
+
+TEST(PostgresProtocolTest, SplitRejectsUnterminatedBlockCommentAndRespectsCap) {
+  EXPECT_FALSE(SplitSqlStatements("SELECT 1 /* unterminated").HasValue());
+  EXPECT_FALSE(
+      SplitSqlStatements("SELECT 1; /* unterminated ; SELECT 2;").HasValue());
+
+  const auto limited = SplitSqlStatements("SELECT 1; SELECT 2; SELECT 3;", 2);
+  const auto unlimited = SplitSqlStatements("SELECT 1; SELECT 2; SELECT 3;", 0);
+
+  EXPECT_FALSE(limited.HasValue());
+  ASSERT_TRUE(unlimited.HasValue());
+  EXPECT_EQ(unlimited.Value().size(), 3U);
 }
 
 }  // namespace tinylamb::pgwire

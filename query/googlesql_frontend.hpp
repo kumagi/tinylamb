@@ -30,6 +30,7 @@ struct GoogleSqlParseResult {
   std::string source_sql;
   std::string error;
   bool retryable{false};
+  bool not_implemented{false};
 };
 
 // Runs the pinned GoogleSQL parser and returns its parser AST dump. Tinylamb

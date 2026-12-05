@@ -68,13 +68,19 @@ class LsmIndexIterator {
   }
   // Pure predicate: reports whether the current entry is materialized in cache.
   [[nodiscard]] bool HasCachedEntry() const {
-    return valid_ && EntryAt(idx_) != nullptr;
+    return IsValid() && EntryAt(idx_) != nullptr;
   }
   [[nodiscard]] std::string_view CachedKey(size_t i) const {
+    if (status_ != Status::kSuccess) {
+      return std::string_view{};
+    }
     const auto* e = EntryAt(i);
     return e != nullptr ? std::string_view(e->first) : std::string_view{};
   }
   [[nodiscard]] std::string_view CachedValue(size_t i) const {
+    if (status_ != Status::kSuccess) {
+      return std::string_view{};
+    }
     const auto* e = EntryAt(i);
     return e != nullptr ? std::string_view(e->second) : std::string_view{};
   }

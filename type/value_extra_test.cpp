@@ -4,6 +4,7 @@
 // encoding, and double ordering across the sign boundary.
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <sstream>
@@ -11,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "type/date.hpp"
@@ -281,18 +283,104 @@ TEST(ValueExtraTest, TypeMetadataValueTypeLabelsAndFunctionCodec) {
 }
 
 TEST(ValueExtraTest, AggregationTypeClassificationAndResultKinds) {
-  for (auto raw = static_cast<uint8_t>(AggregationType::kCount);
-       raw <= static_cast<uint8_t>(AggregationType::kRegrSxy); ++raw) {
-    const auto agg = static_cast<AggregationType>(raw);
-    EXPECT_FALSE(ToString(agg).empty());
+  struct Expected {
+    AggregationType agg;
+    bool is_stat;
+    bool is_two_input_stat;
+    bool is_sketch;
+    std::optional<ValueType> canonical_result;
+    bool is_extended;
+  };
+  constexpr std::array<Expected, 47> kTable = {{
+      {AggregationType::kCount, false, false, false, ValueType::kInt64, false},
+      {AggregationType::kSum, false, false, false, std::nullopt, false},
+      {AggregationType::kAvg, false, false, false, ValueType::kDouble, false},
+      {AggregationType::kMin, false, false, false, std::nullopt, false},
+      {AggregationType::kMax, false, false, false, std::nullopt, false},
+      {AggregationType::kLogicalAnd, false, false, false, std::nullopt, false},
+      {AggregationType::kLogicalOr, false, false, false, std::nullopt, false},
+      {AggregationType::kArrayAgg, false, false, false, ValueType::kArray,
+       false},
+      {AggregationType::kStringAgg, false, false, false, ValueType::kVarChar,
+       false},
+      {AggregationType::kCountIf, false, false, false, ValueType::kInt64,
+       false},
+      {AggregationType::kAnyValue, false, false, false, std::nullopt, true},
+      {AggregationType::kVarSamp, true, false, false, ValueType::kDouble, true},
+      {AggregationType::kVarPop, true, false, false, ValueType::kDouble, true},
+      {AggregationType::kStddevSamp, true, false, false, ValueType::kDouble,
+       true},
+      {AggregationType::kStddevPop, true, false, false, ValueType::kDouble,
+       true},
+      {AggregationType::kCovarSamp, true, true, false, ValueType::kDouble,
+       true},
+      {AggregationType::kCovarPop, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kCorr, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kApproxQuantiles, false, false, true, ValueType::kArray,
+       true},
+      {AggregationType::kBitAnd, false, false, false, std::nullopt, true},
+      {AggregationType::kBitOr, false, false, false, std::nullopt, true},
+      {AggregationType::kBitXor, false, false, false, std::nullopt, true},
+      {AggregationType::kArrayConcatAgg, false, false, false, ValueType::kArray,
+       true},
+      {AggregationType::kElementwiseSum, false, false, false, ValueType::kArray,
+       true},
+      {AggregationType::kElementwiseAvg, false, false, false, ValueType::kArray,
+       true},
+      {AggregationType::kApproxTopCount, false, false, true, ValueType::kArray,
+       true},
+      {AggregationType::kApproxTopSum, false, false, true, ValueType::kArray,
+       true},
+      {AggregationType::kHllInit, false, false, true, ValueType::kVarChar,
+       true},
+      {AggregationType::kHllMerge, false, false, true, ValueType::kInt64, true},
+      {AggregationType::kHllMergePartial, false, false, true,
+       ValueType::kVarChar, true},
+      {AggregationType::kKllInitInt64, false, false, true, ValueType::kVarChar,
+       true},
+      {AggregationType::kKllInitUint64, false, false, true, ValueType::kVarChar,
+       true},
+      {AggregationType::kKllInitDouble, false, false, true, ValueType::kVarChar,
+       true},
+      {AggregationType::kKllMergePartial, false, false, true,
+       ValueType::kVarChar, true},
+      {AggregationType::kPercentileCont, false, false, false,
+       ValueType::kDouble, true},
+      {AggregationType::kPercentileDisc, false, false, false, std::nullopt,
+       true},
+      {AggregationType::kApproxCountDistinct, false, false, false,
+       ValueType::kInt64, true},
+      {AggregationType::kMode, false, false, false, std::nullopt, true},
+      {AggregationType::kRegrSlope, true, true, false, ValueType::kDouble,
+       true},
+      {AggregationType::kRegrIntercept, true, true, false, ValueType::kDouble,
+       true},
+      {AggregationType::kRegrCount, true, true, false, ValueType::kInt64, true},
+      {AggregationType::kRegrR2, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kRegrAvgX, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kRegrAvgY, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kRegrSxx, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kRegrSyy, true, true, false, ValueType::kDouble, true},
+      {AggregationType::kRegrSxy, true, true, false, ValueType::kDouble, true},
+  }};
+  ASSERT_EQ(kTable.size(), static_cast<size_t>(AggregationType::kRegrSxy) + 1);
+  for (size_t i = 0; i < kTable.size(); ++i) {
+    const auto& row = kTable[i];
+    EXPECT_EQ(static_cast<size_t>(row.agg), i);
+    EXPECT_FALSE(ToString(row.agg).empty());
+    EXPECT_NE(ToString(row.agg), "UNKNOWN");
     std::ostringstream oss;
-    oss << agg;
-    EXPECT_EQ(oss.str(), ToString(agg));
-    std::ignore = IsStatisticalAggregate(agg);
-    std::ignore = IsTwoInputStatAggregate(agg);
-    std::ignore = IsSketchAggregate(agg);
-    std::ignore = CanonicalAggregateResultKind(agg);
-    std::ignore = IsExtendedAggregate(agg);
+    oss << row.agg;
+    EXPECT_EQ(oss.str(), ToString(row.agg));
+    EXPECT_EQ(IsStatisticalAggregate(row.agg), row.is_stat)
+        << ToString(row.agg);
+    EXPECT_EQ(IsTwoInputStatAggregate(row.agg), row.is_two_input_stat)
+        << ToString(row.agg);
+    EXPECT_EQ(IsSketchAggregate(row.agg), row.is_sketch) << ToString(row.agg);
+    EXPECT_EQ(CanonicalAggregateResultKind(row.agg), row.canonical_result)
+        << ToString(row.agg);
+    EXPECT_EQ(IsExtendedAggregate(row.agg), row.is_extended)
+        << ToString(row.agg);
   }
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   const auto unknown = static_cast<AggregationType>(250);
@@ -301,6 +389,37 @@ TEST(ValueExtraTest, AggregationTypeClassificationAndResultKinds) {
   EXPECT_FALSE(IsTwoInputStatAggregate(unknown));
   EXPECT_FALSE(IsSketchAggregate(unknown));
   EXPECT_FALSE(CanonicalAggregateResultKind(unknown).has_value());
+}
+
+TEST(ValueExtraTest, BcDateFormatsWithoutLeakingInternalFallback) {
+  // 0001-01-01 is -719162; one day earlier is 0001-12-31 BC (-719163).
+  const Value bc = Value::DateFromDays(-719163);
+  EXPECT_EQ(bc.AsString(), "0001-12-31 BC");
+  // TryFormatDateDays keeps its strict positive-year contract.
+  EXPECT_FALSE(TryFormatDateDays(-719163).HasValue());
+}
+
+TEST(ValueExtraTest, DateMemcomparableAndStreamDecodeRejectOutOfRangeDays) {
+  // Memcomparable kDate tag (ValueType::kDate == 4) followed by INT64_MAX
+  // (0xFFFFFFFFFFFFFFFF after sign-bit flip).
+  std::string bad_memcmp;
+  bad_memcmp.push_back(static_cast<char>(ValueType::kDate));
+  for (int i = 0; i < 8; ++i) {
+    bad_memcmp.push_back(static_cast<char>(0xFF));
+  }
+  Value out;
+  const auto status = out.TryDecodeMemcomparableFormat(bad_memcmp);
+  EXPECT_FALSE(status.HasValue());
+  EXPECT_EQ(status.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Stream Decoder >> Value must reject out-of-range kDate day counts.
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << static_cast<uint8_t>(ValueType::kDate) << (kDateMaxDays + 1);
+  Decoder dec(ss);
+  Value decoded;
+  dec >> decoded;
+  EXPECT_TRUE(dec.Failed());
 }
 
 }  // namespace tinylamb

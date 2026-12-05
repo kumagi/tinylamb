@@ -265,6 +265,7 @@ struct AggregateAccumulator {
   std::string resolved_element_type_;
   // ARRAY_CONCAT_AGG declared element type (captured even for empty arrays).
   std::string concat_elem_type_;
+  bool concat_has_non_empty_type_{false};
   // ELEMENTWISE_SUM/AVG positional state.
   std::vector<int64_t> ew_int_sum_;
   std::vector<double> ew_double_sum_;

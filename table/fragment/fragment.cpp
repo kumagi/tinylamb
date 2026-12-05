@@ -388,6 +388,10 @@ struct SurvivingRow {
   bool deleted = false;
   bool passed_filter = true;
   uint64_t generation = 0;
+  uint64_t entry_version = 0;
+  // LSM tier precedence for equal-generation tie-breaking:
+  // kChunk (0) < kRun (1) < kMemSnapshot (2).
+  uint8_t artifact_kind_rank = 0;
   // Where the row lives: the artifact index and the row index inside that
   // artifact. The selection bitmask is built over the concatenated row space
   // of the artifacts, in artifact order.
@@ -831,6 +835,7 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
       }
       SurvivingRow row;
       row.generation = generation;
+      row.artifact_kind_rank = 0;
       row.artifact_index = artifact_index;
       row.row_index = global_row;
       row.passed_filter = passes;
@@ -888,6 +893,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
       SurvivingRow row;
       row.deleted = true;
       row.generation = generation;
+      row.artifact_kind_rank = 1;
       row.artifact_index = artifact_index;
       row.row_index = i;
       const std::string_view key = run.GetEntry(i).KeyView(run.Blob());
@@ -978,6 +984,7 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
     }
     SurvivingRow row;
     row.generation = generation;
+    row.artifact_kind_rank = 1;
     row.artifact_index = artifact_index;
     row.row_index = i;
     row.passed_filter = passes;
@@ -1034,6 +1041,8 @@ void ScanMemSnapshot(const std::vector<std::pair<std::string, RowEntry>>& rows,
       row.artifact_index = artifact_index;
       row.row_index = static_cast<uint64_t>(ri);
       row.generation = generation;
+      row.entry_version = entry.version;
+      row.artifact_kind_rank = 2;
       if (MemcomparableInt64Key(key, &row.key)) {
         row.has_key = true;
       }
@@ -1116,6 +1125,8 @@ void ScanMemSnapshot(const std::vector<std::pair<std::string, RowEntry>>& rows,
     row.artifact_index = artifact_index;
     row.row_index = static_cast<uint64_t>(ri);
     row.generation = generation;
+    row.entry_version = entry.version;
+    row.artifact_kind_rank = 2;
     row.passed_filter = passes;
     row.value_offset =
         state->AppendValues(row_values.data(), row_nulls.data(), needed.size());
@@ -1156,13 +1167,24 @@ std::vector<SurvivingRow> ResolveDuplicates(std::vector<SurvivingRow> rows,
       continue;
     }
     const size_t prev = it->second;
-    if (rows[i].generation > rows[prev].generation) {
-      // A newer generation wins: the older row is shadowed.
+    auto row_outranks = [](const SurvivingRow& a, const SurvivingRow& b) {
+      if (a.generation != b.generation) {
+        return a.generation > b.generation;
+      }
+      if (a.entry_version != b.entry_version) {
+        return a.entry_version > b.entry_version;
+      }
+      if (a.artifact_kind_rank != b.artifact_kind_rank) {
+        return a.artifact_kind_rank > b.artifact_kind_rank;
+      }
+      return a.deleted && !b.deleted;
+    };
+    if (row_outranks(rows[i], rows[prev])) {
+      // A newer generation (or deterministic equal-generation tie-break:
+      // higher entry_version, newer LSM tier, or tombstone over live) wins.
       dropped[prev] = 1;
       it->second = i;
     } else {
-      // An older generation loses, and an equal generation breaks the tie by
-      // input order (the first wins). Either way the current row is dropped.
       dropped[i] = 1;
     }
   }
@@ -1483,6 +1505,54 @@ OutputKind OutputKindOf(const Fragment& frag) {
   return OutputKind::kSelection;
 }
 
+// Validates composite-artifact and MVCC-snapshot invariants shared by
+// Estimate(), Execute(), and MaterializeKeyValue().
+// 1. PaxChunk does not store tombstones (BuildFromSortedRun skips deleted
+//    entries), so a chunk at a strictly newer generation than another visible
+//    artifact could silently resurrect rows deleted before chunk creation.
+// 2. MemTable::Snapshot() collapses older_versions per key; if a kMemSnapshot
+//    contains any entry with version > frag.read_version, it was not bounded
+//    to frag.read_version and may already have discarded visible older
+//    versions.
+Status ValidateArtifacts(const ArtifactSet& artifacts, const Fragment& frag) {
+  size_t visible_count = 0;
+  uint64_t min_visible_gen = UINT64_MAX;
+  bool has_chunk = false;
+  uint64_t max_chunk_gen = 0;
+  for (const ArtifactRef& a : artifacts) {
+    const bool present =
+        (a.kind == ArtifactRef::Kind::kChunk && a.chunk != nullptr) ||
+        (a.kind == ArtifactRef::Kind::kRun && a.run != nullptr) ||
+        (a.kind == ArtifactRef::Kind::kMemSnapshot && a.mem_rows != nullptr);
+    if (!present || a.generation > frag.read_version) {
+      continue;
+    }
+    ++visible_count;
+    min_visible_gen = std::min(min_visible_gen, a.generation);
+    if (a.kind == ArtifactRef::Kind::kChunk) {
+      has_chunk = true;
+      max_chunk_gen = std::max(max_chunk_gen, a.generation);
+    } else if (a.kind == ArtifactRef::Kind::kMemSnapshot &&
+               frag.read_version != UINT64_MAX) {
+      for (const auto& kv : *a.mem_rows) {
+        if (kv.second.version != 0 && kv.second.version > frag.read_version) {
+          return StatusError(
+              StatusCode::kNotImplemented,
+              "kMemSnapshot contains entries newer than read_version; pass "
+              "MemTable::Snapshot(read_version)");
+        }
+      }
+    }
+  }
+  if (visible_count > 1 && has_chunk && max_chunk_gen > min_visible_gen) {
+    return StatusError(
+        StatusCode::kNotImplemented,
+        "composite fragment cannot shadow older artifacts with a "
+        "tombstone-free PaxChunk");
+  }
+  return Status::kSuccess;
+}
+
 // Scans every artifact into the scan state. The MVCC bound and the access
 // mode are applied here; the filter and the LSM resolution follow.
 void ScanArtifacts(const ArtifactSet& artifacts, const Fragment& frag,
@@ -1726,7 +1796,8 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
   // fragments the int64 kernels cannot run (e.g. SUM/COUNT_COL over a
   // non-int64 column), and a rejected fragment must keep coverage kNone
   // instead of being priced as a full-coverage scan with limit_rows applied.
-  if (ValidateFragment(sc, fragment) != Status::kSuccess) {
+  if (ValidateFragment(sc, fragment) != Status::kSuccess ||
+      ValidateArtifacts(artifacts, fragment) != Status::kSuccess) {
     report.coverage = Coverage::kNone;
     return report;
   }
@@ -1738,9 +1809,8 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     }
   }
   report.residual_conjuncts = residual;
-  const bool aggregate_pushed =
-      !fragment.aggregate.has_value() ||
-      AggregateSupported(caps, *fragment.aggregate);
+  const bool aggregate_pushed = !fragment.aggregate.has_value() ||
+                                AggregateSupported(caps, *fragment.aggregate);
   const bool group_pushed =
       fragment.group_cols.empty() ||
       (fragment.group_cols.size() == 1 ? caps.group_by_single_column
@@ -1958,6 +2028,13 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     result.coverage = Coverage::kNone;
     return result;
   }
+  const Status art_valid = ValidateArtifacts(artifacts, fragment);
+  if (art_valid != Status::kSuccess) {
+    result.status = art_valid;
+    result.rejected = true;
+    result.coverage = Coverage::kNone;
+    return result;
+  }
   const Capabilities caps = GetCapabilities(runtime);
   result.output_kind = OutputKindOf(fragment);
 
@@ -1988,9 +2065,8 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
 
   // The aggregate, group-by, and top-k capabilities must be pushable, and
   // terminal operators cannot execute over un-evaluated residual conjuncts.
-  const bool aggregate_pushed =
-      !fragment.aggregate.has_value() ||
-      AggregateSupported(caps, *fragment.aggregate);
+  const bool aggregate_pushed = !fragment.aggregate.has_value() ||
+                                AggregateSupported(caps, *fragment.aggregate);
   const bool group_pushed =
       fragment.group_cols.empty() ||
       (fragment.group_cols.size() == 1 ? caps.group_by_single_column
@@ -2061,8 +2137,8 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
   // avoids decoding the full chunk first.
   if (!fragment.group_cols.empty() && group_pushed &&
       !fragment.top_k.has_value() && fragment.conjuncts.empty() &&
-      fragment.access == AccessMode::kFilterScan &&
-      artifacts.size() == 1 && artifacts[0].kind == ArtifactRef::Kind::kChunk &&
+      fragment.access == AccessMode::kFilterScan && artifacts.size() == 1 &&
+      artifacts[0].kind == ArtifactRef::Kind::kChunk &&
       artifacts[0].chunk != nullptr &&
       artifacts[0].generation <= fragment.read_version &&
       fragment.aggregate.has_value() &&
@@ -2080,10 +2156,9 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     }
     const Schema& art_sc =
         (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
-    ASSIGN_OR_RETURN(
-        std::vector<GroupByEntryN>, entries,
-        GroupBySumColumns(*artifacts[0].chunk, fragment.group_cols,
-                          fragment.aggregate->col, &art_sc));
+    ASSIGN_OR_RETURN(std::vector<GroupByEntryN>, entries,
+                     GroupBySumColumns(*artifacts[0].chunk, fragment.group_cols,
+                                       fragment.aggregate->col, &art_sc));
     for (const GroupByEntryN& e : entries) {
       GroupOutput out;
       out.key = e.key;
@@ -2313,6 +2388,10 @@ StatusOr<KeyValueRows> MaterializeKeyValue(Runtime runtime,
     // Three-valued contract: kNotImplemented is a decline (the caller falls
     // back to the residual path), not corruption -- pass it through.
     return valid;
+  }
+  const Status art_valid = ValidateArtifacts(artifacts, fragment);
+  if (art_valid != Status::kSuccess) {
+    return art_valid;
   }
   const slot_t key_col = schema.KeyColumnIndex();
   if (!IsInt64Column(schema, key_col) || !IsInt64Column(schema, value_col)) {

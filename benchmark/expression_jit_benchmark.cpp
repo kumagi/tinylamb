@@ -865,7 +865,10 @@ int main(int argc, char** argv) {
           g.sum_base_price != exp.sum_base_price ||
           g.sum_disc_price != exp.sum_disc_price ||
           g.sum_charge != exp.sum_charge || g.sum_disc != exp.sum_disc ||
-          aot.sum_charge != exp.sum_charge) {
+          aot.count_order != exp.count_order || aot.sum_qty != exp.sum_qty ||
+          aot.sum_base_price != exp.sum_base_price ||
+          aot.sum_disc_price != exp.sum_disc_price ||
+          aot.sum_charge != exp.sum_charge || aot.sum_disc != exp.sum_disc) {
         std::cerr << "TPC-H Q1 value mismatch for (" << g.returnflag << ","
                   << g.linestatus << ")\n";
         return 2;
@@ -1031,6 +1034,11 @@ int main(int argc, char** argv) {
       }
       return sum;
     };
+    const __int128 aot_sum = run_aot_q12();
+    if (aot_sum != raw_sum) {
+      std::cerr << "TPC-H Q12-scan AOT MISMATCH!\n";
+      return 2;
+    }
     const double aot_ms = MeasureMedianMs(run_aot_q12, 3, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {

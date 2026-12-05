@@ -20,19 +20,24 @@ run_audit() {
     echo "$out"
     exit 1
   fi
-  echo "$out" | grep -E "$pattern" || true
+  if ! echo "$out" | grep -E "$pattern"; then
+    echo "error: $file produced no output matching expected audit pattern '$pattern'" >&2
+    echo "$out" >&2
+    exit 1
+  fi
 }
 
-echo "[0/4] build root module"
-run_build TinylambOpt
+echo "[0/5] build default targets (TinylambOpt, demo, CheckProofs) and run demo"
+run_build TinylambOpt demo CheckProofs
+lake exe demo > /dev/null
 
-echo "[1/4] build StorageExecution proof aggregation"
+echo "[1/5] build StorageExecution proof aggregation"
 run_build TinylambOpt.ResearchProofs.StorageExecution.AllGoalProofs
 
-echo "[2/4] build JitFrontiers proof aggregation"
+echo "[2/5] build JitFrontiers proof aggregation"
 run_build TinylambOpt.ResearchProofs.JitFrontiers.AllGoalProofs
 
-echo "[3/4] build auxiliary aggregations"
+echo "[3/5] build auxiliary aggregations"
 run_build \
   TinylambOpt \
   TinylambOpt.ResearchProofs.Compression.Text_All \
@@ -56,7 +61,11 @@ run_build \
   TinylambOpt.ResearchProofs.DatabaseCorrectness.AllGoalProofs \
   TinylambOpt.ResearchProofs.S3Durability.AllGoalProofs
 
-echo "[4/4] coverage audits"
+echo "[4/5] coverage audits"
+run_audit CheckProofs.lean '^CheckProofs OK:|error'
 run_audit CheckStorageExecutionProofs.lean 'StorageExecution audit|error'
 run_audit CheckJitFrontierProofs.lean 'JitFrontiers audit|MISSING|CONFLICT|BADAX|error'
 run_audit CheckAllGoals.lean '^ALL goals|MISSING-GROUP|CONFLICT|BADAX|error'
+
+echo "[5/5] audit unimported TinylambOpt modules"
+python3 scripts/check_unimported_proofs.py

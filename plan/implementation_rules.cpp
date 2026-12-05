@@ -310,12 +310,17 @@ bool CanPushLimitIntoFullScan(const Expression& filter,
 
 std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
     std::string_view pattern) {
-  if (pattern.size() < 2 || pattern.back() != '%') {
+  if (pattern.empty()) {
     return std::nullopt;
   }
-  const std::string_view prefix = pattern.substr(0, pattern.size() - 1);
-  if (prefix.empty() ||
-      prefix.find_first_of("%_\\") != std::string_view::npos) {
+  // Any non-empty literal ASCII prefix before the first wildcard ('%', '_', or
+  // escape '\') bounds the index seek to [prefix, next_prefix), while the
+  // full LIKE predicate remains as a residual filter.
+  const size_t first_wildcard = pattern.find_first_of("%_\\");
+  const std::string_view prefix = first_wildcard == std::string_view::npos
+                                      ? pattern
+                                      : pattern.substr(0, first_wildcard);
+  if (prefix.empty()) {
     return std::nullopt;
   }
   for (const char byte : prefix) {
@@ -2111,9 +2116,11 @@ bool SupportsLateMaterializationKeyType(ValueType type) {
 //   * the probe group must carry that annotation and it must name exactly the
 //     equi-join key -- an annotation over a different key set describes a
 //     different filter, and applying it would be a guess;
-//   * the key must be a single INT64/DATE column, the only domain the runtime
-//     filter is defined over (a composite or non-integer key keeps the plain
-//     hash join);
+//   * at least one equi-join key must be a same-typed signed INT64, DATE, or
+//     VARCHAR column pair (the domains the runtime filter is defined over;
+//     note that the legacy HashJoin executor only publishes for a single
+//     INT64/DATE key, whereas the default pipeline engine also handles
+//     VARCHAR and composite keys);
 //   * the join must be inner and free of null-safe keys, because a
 //     null-rejecting filter is not a membership test for `<=>`;
 //   * the build side must be materially smaller than the probe side, or
@@ -2596,10 +2603,10 @@ std::vector<PlanAlternative> JoinAlternatives(
       }
       if (auto* pp = dynamic_cast<ProductPlan*>(join.get())) {
         pp->SetJoinNotes(equality_null_safe, residual);
-        // A dynamic filter publishes one membership key, so it is only
-        // expressible for single-column equi-joins. Composite keys are left to
-        // the plain hash join on purpose; the size checks guard the front()
-        // calls below rather than accidentally disabling an optimization.
+        // A dynamic filter requires an inner, in-memory, non-NULL-safe
+        // equi-join with at least one supported key column (INT64, DATE, or
+        // VARCHAR). Composite keys are allowed when at least one key pair is
+        // supported; the executor publishes filters for the supported keys.
         if (kind == JoinAlternativeKind::kInner &&
             mode == HashJoinMode::kInMemory && !right_columns.empty() &&
             right_columns.size() == left_columns.size() &&

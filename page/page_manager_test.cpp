@@ -2213,5 +2213,27 @@ TEST_F(PageManagerTest, PageRefAndRowPageErrorAndFormatCoverage) {
   EXPECT_EQ(setup.Abort(), Status::kSuccess);
 }
 
+TEST_F(PageManagerTest, OverlappingSharedPageRefsOnSameThreadNonLifo) {
+  Transaction setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, created,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid = created->PageID();
+  created.PageUnlock();
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  ASSIGN_OR_ASSERT_FAIL(PageRef, r1, pm_->GetPage(pid, /*shared=*/true));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, r2, pm_->GetPage(pid, /*shared=*/true));
+  EXPECT_EQ(r1->PageID(), pid);
+  EXPECT_EQ(r2->PageID(), pid);
+
+  r1.PageUnlock();
+  EXPECT_EQ(r2->PageID(), pid);
+  r2.PageUnlock();
+
+  ASSIGN_OR_ASSERT_FAIL(PageRef, excl, pm_->GetPage(pid, /*shared=*/false));
+  EXPECT_EQ(excl->PageID(), pid);
+  excl.PageUnlock();
+}
+
 }  // namespace
 }  // namespace tinylamb
