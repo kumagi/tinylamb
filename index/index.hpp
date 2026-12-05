@@ -45,6 +45,7 @@ class Index {
   [[nodiscard]] bool RetainsDeletedEntries() const {
     return sc_.RetainsDeletedEntries();
   }
+  [[nodiscard]] bool IsSearch() const { return sc_.IsSearch(); }
   [[nodiscard]] page_id_t Root() const { return pid_; }
   [[nodiscard]] std::unordered_set<slot_t> CoveredColumns() const;
   friend Encoder& operator<<(Encoder& a, const Index& idx);

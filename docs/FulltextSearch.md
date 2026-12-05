@@ -130,3 +130,17 @@ SQL は頻出 2 文字、希少 2 文字、1 文字（頻出・希少）、全�
 3. scalar と SIMD で同一結果を確認し、圧縮の容量と計算コストを比較する。候補数や本文アクセスが支配的なら、位置情報の追加や全走査への切替を先に試す。評価には同じコーパスでの SQL 検索と投入の両方を使う。
 4. 経路選択を有効にする。どの経路でも AST 全走査と同じ結果になること、見積もりを故意に外しても実行時の切り替えで最悪時間が抑えられることを確認する。
 5. JIT はここで再判断する。手書きの復号・交差・集計をつないだ経路を基準に、列フィルタを伴う検索でなお式評価や中間配列の原価が残る場合に限り、初回コンパイル込みと prepared query 反復時を分けた実験を起こす。
+
+## 実装状況（採用の順序 1）
+
+採用の順序の 1 を実装した。全走査を正解として、単件 WAL の索引経路を通す段階である。
+
+- **解析器**: `common/fulltext_analyzer.{hpp,cpp}`。スカラー評価と索引は同じ解析器を使う。文字の単位は、整形式 UTF-8 のスカラー値 1 つ、または整形式の先頭にならないバイト 1 つとする。不正な UTF-8 も含め、索引と全走査の判定がずれない。
+- **SQL**: `CREATE SEARCH INDEX [IF NOT EXISTS] name ON t(col)` と `SEARCH_SUBSTRING(body, query)`。スカラー関数は AST のみで実装する（`executor/detail/function_eval.cpp` は AST に委譲）。対象は STRING 列 1 つ。`OPTIONS` は受け付けない。
+- **キー形式**: `0x02 | bigram を 0 埋めした 8 バイト | bigram 長 | BE64(page_id) | BE16(slot)`（`table/search_index.hpp`）。本文中の memcomparable_varchar と同じ考え方だが、bigram は最大 8 バイトなので固定長 10 バイトの前置部に収まる。1 文字の項は前置部 `0x02 | 文字` の範囲を 1 回読む。
+- **カタログ**: 検索索引は `Table::search_indexes_`（`IndexMode::kSearchBigram`）に置く。通常の `indexes_` に入れないので、等価・範囲・index-only の経路や UNIQUE 検査が誤って使うことはない。カタログには末尾に追記する。
+- **更新**: INSERT は通常索引の後に posting を登録し、失敗時は行と通常索引を戻す。UPDATE は検索対象の列が変わったか、行が移動したときに新位置へ登録する。登録に失敗した場合は行が既に更新済みなので、トランザクションを失敗状態にしてコミットさせない。DELETE、abort の補償、slot の再利用では posting を消さない。
+- **索引経路**: `executor/detail/scan_source.cpp` の `TrySearchIndexSource`。条件は、走査述語の最上位の論理積に `SEARCH_SUBSTRING(列, 文字列リテラル)` があること。候補を行位置順に読み、表のページ鎖に載っていないページはスキップする。可視版を `Table::Read` で読み、`SEARCH_SUBSTRING` を含む走査フィルタ全体で再評価して、ヒープ順で返す。多文字の項は異なる bigram を最大 3 個交差する。読んだ posting が表の行数（最低 65,536）を超えたら全走査に戻る。EXPLAIN ANALYZE には `search_index_scans`・`search_index_candidates`・`search_index_fallbacks` を出す。`TINYLAMB_DISABLE_SEARCH_INDEX` で索引経路を止められる。
+- **まだ無いもの**: 束縛パラメータ（prepared statement）・LIMIT・統計による経路選択（いずれも全走査で正しく答える）、バッチ WAL、索引の削除と再構築。
+- **TLCS**: 検索索引を持つ表は TLCS 圧縮（自動を含む）の対象外とする（`kNotImplemented`）。圧縮の前後で行位置が変わらないことの確認と、[ページ形式](page_format.md) への不変条件の明記が先に必要なため。
+- **テスト**: `common/fulltext_analyzer_test.cpp`（不正な UTF-8 を含む乱択参照比較と、索引が候補を漏らさないことの確認）、`query/fulltext_search_test.cpp`（索引あり・なしの表で同じ DML と検索を行う差分試験。旧スナップショット、大きな本文への UPDATE、削除と再挿入、自トランザクションの未コミット行、乱択 DML を含む）。

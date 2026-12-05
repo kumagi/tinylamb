@@ -1641,9 +1641,12 @@ Status Database::DropTable(TransactionContext& ctx,
   }
   const Schema& schema = current.GetSchema();
   std::vector<page_id_t> index_roots;
-  index_roots.reserve(current.IndexCount());
+  index_roots.reserve(current.IndexCount() + current.SearchIndexCount());
   for (size_t index = 0; index < current.IndexCount(); ++index) {
     index_roots.push_back(current.GetIndex(index).Root());
+  }
+  for (size_t index = 0; index < current.SearchIndexCount(); ++index) {
+    index_roots.push_back(current.GetSearchIndex(index).Root());
   }
   auto index_write_guards = ctx.txn_.AcquireIndexWriteGuards(index_roots);
   for (slot_t column = 0; column < schema.ColumnCount(); ++column) {
@@ -1688,6 +1691,10 @@ Status Database::DropTable(TransactionContext& ctx,
   }
   for (size_t i = 0; i < current.IndexCount(); ++i) {
     RETURN_IF_FAIL(LsmIndex(current.GetIndex(i).Root()).Destroy(ctx.txn_));
+  }
+  for (size_t i = 0; i < current.SearchIndexCount(); ++i) {
+    RETURN_IF_FAIL(
+        LsmIndex(current.GetSearchIndex(i).Root()).Destroy(ctx.txn_));
   }
   storage_->pm_->ForgetTableTail(current.first_pid_);
   {
@@ -2436,8 +2443,13 @@ Status Database::CreateIndex(TransactionContext& ctx,
   // cased reference used to write a second, unreachable catalog entry.
   const std::string canonical(tbl.GetSchema().Name());
   tbl.incarnation_ = SchemaEpoch();
-  RETURN_IF_FAIL(tbl.CreateIndex(ctx.txn_, idx));
-  const page_id_t created_root = tbl.GetIndex(tbl.IndexCount() - 1).Root();
+  // CREATE SEARCH INDEX lands in Table::search_indexes_ (kSearchBigram).
+  const bool search = idx.IsSearch();
+  RETURN_IF_FAIL(search ? tbl.CreateSearchIndex(ctx.txn_, idx)
+                        : tbl.CreateIndex(ctx.txn_, idx));
+  const page_id_t created_root =
+      search ? tbl.GetSearchIndex(tbl.SearchIndexCount() - 1).Root()
+             : tbl.GetIndex(tbl.IndexCount() - 1).Root();
   const auto unwind_index = [&](Status failure) -> Status {
     const Status destroy_st = LsmIndex(created_root).Destroy(ctx.txn_);
     if (destroy_st != Status::kSuccess) {
@@ -3052,6 +3064,11 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   if (tbl.FirstPageId() == 0) {
     return Status::kNotExists;
+  }
+  if (tbl.SearchIndexCount() > 0) {
+    // Search postings address rows by RowPosition and are not rebuilt by
+    // the TLCS rewrite (docs/FulltextSearch.md); keep such tables row-paged.
+    return Status::kNotImplemented;
   }
   const std::shared_ptr<TableIncarnation> incarnation = tbl.incarnation_state_;
   if (incarnation == nullptr) {

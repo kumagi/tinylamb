@@ -4812,14 +4812,30 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
     }
     return text;
   };
-  for (size_t i = 0; i < table->IndexCount(); ++i) {
-    if (lowercase(table->GetIndex(i).sc_.name_) == lowercase(create.Name())) {
+  const auto name_taken = [&] {
+    for (size_t i = 0; i < table->IndexCount(); ++i) {
+      if (lowercase(table->GetIndex(i).sc_.name_) == lowercase(create.Name())) {
+        return true;
+      }
+    }
+    for (size_t i = 0; i < table->SearchIndexCount(); ++i) {
+      if (lowercase(table->GetSearchIndex(i).sc_.name_) ==
+          lowercase(create.Name())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const std::string_view tag =
+      create.Search() ? "CREATE SEARCH INDEX" : "CREATE INDEX";
+  {
+    if (name_taken()) {
       if (!create.IfNotExists()) {
         return StatusError(StatusCode::kAlreadyExists,
                            "index already exists: " + create.Name());
       }
       return Executor(std::make_shared<ConstantExecutor>(
-          Row({Value("CREATE INDEX"), Value(0)})));
+          Row({Value(std::string(tag)), Value(0)})));
     }
   }
   std::vector<slot_t> keys, storing;
@@ -4843,13 +4859,14 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   };
   RETURN_IF_FAIL(resolve(create.Keys(), &keys, used_keys));
   RETURN_IF_FAIL(resolve(create.Storing(), &storing, used_storing));
+  const IndexMode mode = create.Search()   ? IndexMode::kSearchBigram
+                         : create.Unique() ? IndexMode::kUnique
+                                           : IndexMode::kNonUnique;
   RETURN_IF_FAIL(database_->CreateIndex(
       ctx, create.TableName(),
-      IndexSchema(
-          create.Name(), std::move(keys), std::move(storing),
-          create.Unique() ? IndexMode::kUnique : IndexMode::kNonUnique)));
+      IndexSchema(create.Name(), std::move(keys), std::move(storing), mode)));
   return Executor(std::make_shared<ConstantExecutor>(
-      Row({Value("CREATE INDEX"), Value(0)})));
+      Row({Value(std::string(tag)), Value(0)})));
 }
 
 StatusOr<Executor> SqlEngine::ExecuteAlterTable(

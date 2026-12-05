@@ -410,6 +410,7 @@ tinylamb_add_layer(tinylamb_common
         common/runtime_filter.cpp
         common/parallel_work.cpp
         common/sorted_distinct_runs.cpp
+        common/fulltext_analyzer.cpp
         common/regex_guard.cpp
         common/platform/cpu_affinity.cpp
         common/platform/range_selection.cpp
@@ -523,6 +524,7 @@ tinylamb_add_layer(tinylamb_table
         ALIAS tinylamb::table
         SOURCES
         table/table.cpp
+        table/search_index.cpp
         table/full_scan_iterator.cpp
         table/lstable_bridge.cpp
         table/tlcs_compression.cpp
@@ -1265,6 +1267,7 @@ add_simple_test(common/decoder_test.cpp)
 add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
+add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(common/runtime_filter_test.cpp)
 add_simple_test(common/parallel_work_test.cpp)
 add_simple_test(type/value_test.cpp)
@@ -1467,6 +1470,7 @@ add_simple_test(query/analytical_features_test.cpp)
 add_simple_test(query/foreign_key_test.cpp)
 add_simple_test(query/merge_test.cpp)
 add_simple_test(query/alter_table_test.cpp)
+add_simple_test(query/fulltext_search_test.cpp)
 add_simple_test(query/matview_test.cpp)
 add_simple_test(query/sibling_aggregate_fusion_test.cpp)
 add_simple_test(query/next_rule_b_test.cpp)
