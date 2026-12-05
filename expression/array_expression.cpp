@@ -126,8 +126,10 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
              bare == "DOUBLE" || bare == "REAL" || bare == "NUMERIC" ||
              bare == "BIGNUMERIC") {
     expected = ValueType::kDouble;
+  } else if (bare == "BYTES") {
+    expected = ValueType::kBytes;
   } else if (bare == "STRING" || bare == "VARCHAR" || bare == "TEXT" ||
-             bare == "CHAR" || bare == "JSON" || bare == "BYTES" ||
+             bare == "CHAR" || bare == "JSON" ||
              bare == "TIMESTAMP" || bare == "TIME" || bare == "DATETIME" ||
              bare == "INTERVAL" || bare == "PROTO" || bare == "STRUCT") {
     expected = ValueType::kVarChar;
@@ -176,6 +178,10 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
       if (v.type == ValueType::kVarChar) {
         if (inferred_type.empty()) {
           inferred_type = v.IsInterval() ? "INTERVAL" : "STRING";
+        }
+      } else if (v.type == ValueType::kBytes) {
+        if (inferred_type.empty()) {
+          inferred_type = "BYTES";
         }
       } else if (v.type == ValueType::kInt64) {
         if (inferred_type.empty()) {

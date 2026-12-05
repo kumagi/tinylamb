@@ -50,7 +50,8 @@ Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
     case ValueType::kDouble:
       AppendPod(val.value.double_value, dst);
       return Status::kSuccess;
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       if (val.value.varchar_value.size() >
           std::numeric_limits<uint32_t>::max()) {
         return StatusError(StatusCode::kTooBigData,
@@ -137,7 +138,8 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
       // accounting never undercounts reused Value slots.
       total += val.owned_data.RetainedHeapBytes();
       break;
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       // OwnedValuePayload only allocates a StringPayload for a non-empty
       // string; an empty VARCHAR owns no heap header at all unless a reused
       // slot still retains a prior StringPayload buffer. Charge the larger of
@@ -250,6 +252,18 @@ StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth) {
       out.CopyFromStringView(src->substr(0, len));
       src->remove_prefix(len);
       out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kBytes: {
+      uint32_t len = 0;
+      RETURN_IF_FAIL(ReadPod(src, &len));
+      if (src->size() < len) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated bytes in row spill stream");
+      }
+      Value out;
+      out.CopyFromBytesView(src->substr(0, len));
+      src->remove_prefix(len);
       return out;
     }
     case ValueType::kArray: {

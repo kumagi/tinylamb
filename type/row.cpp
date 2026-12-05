@@ -634,7 +634,8 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       if (const size_t fixed = FixedSerializedSize(types[i]); fixed != 0)
           [[likely]] {
         src += fixed;
-      } else if (types[i] == ValueType::kVarChar) [[likely]] {
+      } else if (types[i] == ValueType::kVarChar ||
+                 types[i] == ValueType::kBytes) [[likely]] {
         // VARCHAR dominates the variable-width skip set; inline the
         // length-prefix walk instead of the Status-plumbed call.
         bin_size_t len = 0;
@@ -680,7 +681,8 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       if (const size_t fixed = FixedSerializedSize(types[i]); fixed != 0)
           [[likely]] {
         src += fixed;
-      } else if (types[i] == ValueType::kVarChar) [[likely]] {
+      } else if (types[i] == ValueType::kVarChar ||
+                 types[i] == ValueType::kBytes) [[likely]] {
         // VARCHAR dominates the variable-width skip set; inline the
         // length-prefix walk instead of the Status-plumbed call.
         bin_size_t len = 0;
@@ -863,7 +865,8 @@ size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
         throw std::runtime_error("row exceeds available bytes");
       }
       return need + sizeof(int64_t);
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       if (max_len - need < sizeof(bin_size_t)) {
         throw std::runtime_error("truncated varchar header");
       }

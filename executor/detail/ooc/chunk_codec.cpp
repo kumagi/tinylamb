@@ -64,6 +64,7 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
         total += col.DoubleData().size() * sizeof(double);
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         total += col.StringData().size() * sizeof(std::string);
         for (const std::string& s : col.StringData()) {
           total += s.size();
@@ -212,7 +213,8 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
         }
         break;
       }
-      case ValueType::kVarChar: {
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
         const auto& strs = col.StringData();
         for (uint32_t r = 0; r < row_count; ++r) {
           if (any_null && col.IsNull(r)) {
@@ -330,7 +332,7 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
     uint8_t flags = 0;
     RETURN_IF_FAIL(ReadPod(src, &raw_type));
     RETURN_IF_FAIL(ReadPod(src, &flags));
-    if (raw_type > static_cast<uint8_t>(ValueType::kArray)) {
+    if (raw_type > static_cast<uint8_t>(ValueType::kBytes)) {
       return StatusError(StatusCode::kCorrupt,
                          "invalid ValueType in DataChunk frame");
     }
@@ -439,7 +441,8 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
         col.AppendDoubleBatch(doubles_scratch.data(), nulls_ptr, row_count, zm);
         break;
       }
-      case ValueType::kVarChar: {
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
         // Every cell carries at least a 4-byte length prefix (null cells
         // encode a zero length), so the scratch cannot exceed the payload.
         if (static_cast<size_t>(row_count) * 4 > src->size()) {
@@ -457,7 +460,17 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
           sv_scratch[r] = src->substr(0, slen);
           src->remove_prefix(slen);
         }
-        col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count, zm);
+        if (vt == ValueType::kBytes) {
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+              col.Append(Value());
+            } else {
+              col.Append(Value::Bytes(sv_scratch[r]));
+            }
+          }
+        } else {
+          col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count, zm);
+        }
         break;
       }
       case ValueType::kArray:
@@ -499,6 +512,7 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
         bytes += 8;
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         bytes += 4 + (col.IsNull(r) ? 0 : col.StringData()[r].size());
         break;
       case ValueType::kNull:

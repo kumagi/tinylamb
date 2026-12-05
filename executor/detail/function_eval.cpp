@@ -1072,7 +1072,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const AggregateResultMap* aggregates, TransactionContext& context,
     const CteMap& ctes) {
   auto raw_str = [](const Value& val) -> std::string {
-    if (val.type == ValueType::kVarChar) {
+    if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes) {
       return std::string(val.value.varchar_value);
     }
     return val.AsString();
@@ -1086,7 +1086,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     std::string owned;
     std::string_view view;
     explicit StringArgView(const Value& val) {
-      if (val.type == ValueType::kVarChar) {
+      if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes) {
         view = val.value.varchar_value;
       } else {
         owned = val.AsString();
@@ -4428,19 +4428,23 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return Value::Array(std::move(combined), std::move(element_type));
     }
+    bool any_bytes = false;
     std::string result;
     result.reserve(arguments.size());
     for (const Value& value : arguments) {
       if (value.IsNull()) {
         return Value();
       }
-      if (value.type != ValueType::kVarChar) {
-        result.append(value.AsString());
-      } else {
+      if (value.type == ValueType::kBytes) {
+        any_bytes = true;
         result.append(value.value.varchar_value);
+      } else if (value.type == ValueType::kVarChar) {
+        result.append(value.value.varchar_value);
+      } else {
+        result.append(value.AsString());
       }
     }
-    return Value(std::move(result));
+    return any_bytes ? Value::Bytes(std::move(result)) : Value(std::move(result));
   }
   if (name_view == "byte_length" || name_view == "octet_length") {
     if (arguments.size() != 1) {
@@ -4474,6 +4478,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       RETURN_IF_FAIL(TryFormatDateDays(arguments[0].DateDays()).GetStatus());
     }
     const StringArgView arg(arguments[0]);
+    if (arguments[0].type == ValueType::kBytes) {
+      return Value(static_cast<int64_t>(arg.view.size()));
+    }
     size_t code_points = 0;
     for (const char ch : arg.view) {
       if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
@@ -4490,9 +4497,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type == ValueType::kBytes) {
+      std::string out = raw_str(arguments[0]);
+      for (char& ch : out) {
+        if (ch >= 'a' && ch <= 'z') {
+          ch = static_cast<char>(ch - ('a' - 'A'));
+        }
+      }
+      return Value::Bytes(std::move(out));
+    }
     if (arguments[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "UPPER requires a STRING argument");
+                         "UPPER requires a STRING or BYTES argument");
     }
     return Value(UnicodeUpper(raw_str(arguments[0])));
   }
@@ -4504,9 +4520,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type == ValueType::kBytes) {
+      std::string out = raw_str(arguments[0]);
+      for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+          ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+      }
+      return Value::Bytes(std::move(out));
+    }
     if (arguments[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "LOWER requires a STRING argument");
+                         "LOWER requires a STRING or BYTES argument");
     }
     return Value(UnicodeLower(raw_str(arguments[0])));
   }
@@ -4583,6 +4608,17 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
         arguments.size() == 2 ? raw_str(arguments[1]) : kDefaultTrimCutset;
+    if (arguments[0].type == ValueType::kBytes) {
+      size_t start = 0;
+      while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
+        ++start;
+      }
+      size_t end = s.size();
+      while (end > start && cutset.find(s[end - 1]) != std::string::npos) {
+        --end;
+      }
+      return Value::Bytes(s.substr(start, end - start));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
@@ -4600,6 +4636,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
         arguments.size() == 2 ? raw_str(arguments[1]) : kDefaultTrimCutset;
+    if (arguments[0].type == ValueType::kBytes) {
+      size_t start = 0;
+      while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
+        ++start;
+      }
+      return Value::Bytes(s.substr(start));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
@@ -4617,6 +4660,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
         arguments.size() == 2 ? raw_str(arguments[1]) : kDefaultTrimCutset;
+    if (arguments[0].type == ValueType::kBytes) {
+      size_t end = s.size();
+      while (end > 0 && cutset.find(s[end - 1]) != std::string::npos) {
+        --end;
+      }
+      return Value::Bytes(s.substr(0, end));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/false,
@@ -4631,10 +4681,14 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     for (const auto& arg : arguments) {
-      if (arg.type != ValueType::kVarChar) {
+      if (arg.type != ValueType::kVarChar && arg.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "STARTS_WITH requires STRING arguments");
+                           "STARTS_WITH requires STRING or BYTES arguments");
       }
+    }
+    if (arguments[0].type != arguments[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "STARTS_WITH requires matching argument types");
     }
     const StringArgView text(arguments[0]);
     const StringArgView prefix(arguments[1]);
@@ -4649,10 +4703,14 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     for (const auto& arg : arguments) {
-      if (arg.type != ValueType::kVarChar) {
+      if (arg.type != ValueType::kVarChar && arg.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "ENDS_WITH requires STRING arguments");
+                           "ENDS_WITH requires STRING or BYTES arguments");
       }
+    }
+    if (arguments[0].type != arguments[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ENDS_WITH requires matching argument types");
     }
     const StringArgView text(arguments[0]);
     const StringArgView suffix(arguments[1]);
@@ -4674,7 +4732,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value(int64_t{1});
     }
     size_t pos = text.view.find(needle.view);
-    if (name_view == "byte_strpos") {
+    if (name_view == "byte_strpos" || arguments[0].type == ValueType::kBytes) {
       if (pos == std::string_view::npos) {
         return Value(int64_t{0});
       }
@@ -4800,23 +4858,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     for (const auto& arg : arguments) {
-      if (arg.type != ValueType::kVarChar) {
+      if (arg.type != ValueType::kVarChar && arg.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "REPLACE requires STRING arguments");
+                           "REPLACE requires STRING or BYTES arguments");
       }
     }
+    const bool is_bytes = (arguments[0].type == ValueType::kBytes);
     std::string s = raw_str(arguments[0]);
     const std::string from = raw_str(arguments[1]);
     const std::string to = raw_str(arguments[2]);
     if (from.empty()) {
-      return Value(std::move(s));
+      return is_bytes ? Value::Bytes(std::move(s)) : Value(std::move(s));
     }
     size_t pos = 0;
     while ((pos = s.find(from, pos)) != std::string::npos) {
       s.replace(pos, from.size(), to);
       pos += to.size();
     }
-    return Value(std::move(s));
+    return is_bytes ? Value::Bytes(std::move(s)) : Value(std::move(s));
   }
   if (name_view == "repeat") {
     if (arguments.size() != 2) {
@@ -4836,10 +4895,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "Second argument (repeat count) for REPEAT cannot be negative");
     }
+    const bool is_bytes = (arguments[0].type == ValueType::kBytes);
     if (n == 0 || s.empty()) {
       // REPEAT('', k) is '' for every k; otherwise the loop below would run k
       // times appending nothing (fuzz-found 30s+ timeout for '' x 2^63).
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
     // A plain uint64 multiply wraps (e.g. 8 bytes x 2^61 == 0) and would slip
     // past the 1MB cap into an unbounded append loop.
@@ -4856,7 +4916,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     for (int64_t i = 0; i < n; ++i) {
       res += s;
     }
-    return Value(std::move(res));
+    return is_bytes ? Value::Bytes(std::move(res)) : Value(std::move(res));
   }
 
   if (name_view == "reverse") {
@@ -4867,9 +4927,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
-    if (arguments[0].type != ValueType::kVarChar) {
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "REVERSE requires a STRING argument");
+                         "REVERSE requires a STRING or BYTES argument");
+    }
+    if (arguments[0].type == ValueType::kBytes) {
+      std::string s = raw_str(arguments[0]);
+      std::reverse(s.begin(), s.end());
+      return Value::Bytes(std::move(s));
     }
     const std::string s = raw_str(arguments[0]);
     const auto offsets = utf8_offsets(s);
@@ -4894,12 +4960,14 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     // Same strict signature as the AST reference: SUBSTR(STRING, INT64[,
     // INT64]); a FLOAT64 / STRING offset is a type error, not a coercion.
-    if (arguments[0].type != ValueType::kVarChar ||
+    if ((arguments[0].type != ValueType::kVarChar &&
+         arguments[0].type != ValueType::kBytes) ||
         arguments[1].type != ValueType::kInt64 ||
         (arguments.size() == 3 && arguments[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "SUBSTR argument type mismatch");
     }
+    const bool is_bytes = (arguments[0].type == ValueType::kBytes);
     const std::string input = raw_str(arguments[0]);
     auto to_i64 = [](const Value& v, int64_t def) -> int64_t {
       return ToInt64Exact(v, def);
@@ -4914,28 +4982,32 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                            "SUBSTR length cannot be negative");
       }
       if (len == 0) {
-        return Value(std::string());
+        return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
       }
     }
 
-    const size_t total_cps = utf8_len(input);
+    const size_t total_units = is_bytes ? input.size() : utf8_len(input);
     int64_t actual_start = 0;
     if (start > 0) {
       actual_start = start - 1;
     } else if (start < 0) {
-      actual_start = static_cast<int64_t>(total_cps) + start;
+      actual_start = static_cast<int64_t>(total_units) + start;
     } else {
       actual_start = 0;
     }
     actual_start = std::max<int64_t>(actual_start, 0);
-    if (std::cmp_greater_equal(actual_start, total_cps)) {
-      return Value(std::string());
+    if (std::cmp_greater_equal(actual_start, total_units)) {
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
 
     const size_t length =
         arguments.size() == 3
             ? static_cast<size_t>(std::max(int64_t{0}, to_i64(arguments[2], 0)))
-            : total_cps;
+            : total_units;
+    if (is_bytes) {
+      return Value::Bytes(
+          input.substr(static_cast<size_t>(actual_start), length));
+    }
     return Value(utf8_substr(input, static_cast<size_t>(actual_start), length));
   }
 
@@ -4948,7 +5020,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 3 && arguments[2].IsNull())) {
       return Value();
     }
-    if (arguments[0].type != ValueType::kVarChar ||
+    if ((arguments[0].type != ValueType::kVarChar &&
+         arguments[0].type != ValueType::kBytes) ||
         arguments[1].type != ValueType::kInt64 ||
         (arguments.size() == 3 && arguments[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4966,7 +5039,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                            "BYTE_SUBSTR length cannot be negative");
       }
       if (len == 0) {
-        return Value(std::string());
+        return Value::Bytes(std::string());
       }
     }
 
@@ -4981,14 +5054,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     actual_start = std::max<int64_t>(actual_start, 0);
     if (std::cmp_greater_equal(actual_start, total_bytes)) {
-      return Value(std::string());
+      return Value::Bytes(std::string());
     }
 
     const size_t length =
         arguments.size() == 3
             ? static_cast<size_t>(std::max(int64_t{0}, to_i64(arguments[2], 0)))
             : total_bytes;
-    return Value(input.substr(static_cast<size_t>(actual_start), length));
+    return Value::Bytes(
+        input.substr(static_cast<size_t>(actual_start), length));
   }
 
   if (name_view == "byte_reverse") {
@@ -5001,7 +5075,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     std::string s = raw_str(arguments[0]);
     std::reverse(s.begin(), s.end());
-    return Value(std::move(s));
+    return Value::Bytes(std::move(s));
   }
 
   if (name_view == "left" || name_view == "byte_left") {
@@ -5022,11 +5096,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "Second argument (length) for LEFT cannot be negative");
     }
+    const bool is_bytes =
+        (name_view == "byte_left" || arguments[0].type == ValueType::kBytes);
     if (len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
-    if (name_view == "byte_left") {
-      return Value(s.substr(0, static_cast<size_t>(len)));
+    if (is_bytes) {
+      return Value::Bytes(s.substr(0, static_cast<size_t>(len)));
     }
     return Value(utf8_substr(s, 0, static_cast<size_t>(len)));
   }
@@ -5049,14 +5125,16 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "Second argument (length) for RIGHT cannot be negative");
     }
+    const bool is_bytes =
+        (name_view == "byte_right" || arguments[0].type == ValueType::kBytes);
     if (len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
-    if (name_view == "byte_right") {
+    if (is_bytes) {
       const size_t start = s.size() >= static_cast<size_t>(len)
                                ? s.size() - static_cast<size_t>(len)
                                : 0;
-      return Value(s.substr(start));
+      return Value::Bytes(s.substr(start));
     }
     const size_t total_cps = utf8_len(s);
     const size_t start_cp =
@@ -5090,13 +5168,27 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
+    const bool is_bytes = (arguments[0].type == ValueType::kBytes);
     if (target_len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
     const std::string pad = arguments.size() == 3 ? raw_str(arguments[2]) : " ";
     if (pad.empty()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Pattern in LPAD/RPAD cannot be empty");
+    }
+    if (is_bytes) {
+      if (std::cmp_less_equal(target_len, s.size())) {
+        return Value::Bytes(s.substr(0, static_cast<size_t>(target_len)));
+      }
+      const size_t needed = static_cast<size_t>(target_len) - s.size();
+      std::string pad_str;
+      pad_str.reserve(needed);
+      while (pad_str.size() + pad.size() <= needed) {
+        pad_str += pad;
+      }
+      pad_str.append(pad, 0, needed - pad_str.size());
+      return Value::Bytes(name_view == "lpad" ? pad_str + s : s + pad_str);
     }
     const size_t total_cps = utf8_len(s);
     if (std::cmp_less_equal(target_len, total_cps)) {
@@ -5137,9 +5229,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type == ValueType::kBytes) {
+      const std::string_view sv = arguments[0].value.varchar_value;
+      return Value(sv.empty() ? int64_t{0}
+                              : static_cast<int64_t>(
+                                    static_cast<unsigned char>(sv[0])));
+    }
     if (arguments[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "ASCII requires a STRING argument");
+                         "ASCII requires a STRING or BYTES argument");
     }
     const std::string s = raw_str(arguments[0]);
     if (s.empty()) {
@@ -5275,16 +5373,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
-    if (arguments[0].type != ValueType::kVarChar) {
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
       return StatusError(StatusCode::kInvalidArgument,
                          "TO_CODE_POINTS requires a STRING or BYTES argument");
     }
     std::vector<Value> elements;
     elements.reserve(arguments[0].value.varchar_value.size());
-    for (const uint32_t cp :
-         CodePointsOfBatch(arguments[0].value.varchar_value)) {
-      elements.emplace_back(
-          static_cast<int64_t>(cp));  // NOLINT(modernize-use-emplace)
+    if (arguments[0].type == ValueType::kBytes) {
+      for (const char ch : arguments[0].value.varchar_value) {
+        elements.emplace_back(
+            static_cast<int64_t>(static_cast<unsigned char>(ch)));
+      }
+    } else {
+      for (const uint32_t cp :
+           CodePointsOfBatch(arguments[0].value.varchar_value)) {
+        elements.emplace_back(
+            static_cast<int64_t>(cp));  // NOLINT(modernize-use-emplace)
+      }
     }
     return Value::Array(std::move(elements), "INT64");
   }
@@ -5428,7 +5534,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       res.push_back(static_cast<char>(b));
     }
-    return Value(std::move(res));
+    return Value::Bytes(std::move(res));
   }
 
   if (name_view == "initcap") {
@@ -5549,16 +5655,19 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             it->position() == static_cast<ptrdiff_t>(s.size())) {
           break;
         }
-        if (it->size() > 1) {
-          results.emplace_back(it->str(1));
-        } else {
-          results.emplace_back(it->str(0));
-        }
+        const bool is_bytes = (name_view == "byte_regexp_extract_all" ||
+                               arguments[0].type == ValueType::kBytes);
+        std::string matched = it->size() > 1 ? it->str(1) : it->str(0);
+        results.push_back(is_bytes ? Value::Bytes(std::move(matched))
+                                   : Value(std::move(matched)));
         ++it;
       }
       return Value::Array(
           std::move(results),
-          name_view == "byte_regexp_extract_all" ? "BYTES" : "STRING");
+          (name_view == "byte_regexp_extract_all" ||
+           arguments[0].type == ValueType::kBytes)
+              ? "BYTES"
+              : "STRING");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid regular expression: " + pat);
@@ -5589,7 +5698,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT position and occurrence must be positive");
     }
-    const bool byte_mode = (name_view == "byte_regexp_extract");
+    const bool byte_mode = (name_view == "byte_regexp_extract" ||
+                            arguments[0].type == ValueType::kBytes);
     size_t byte_start = 0;
     if (byte_mode) {
       if (static_cast<uint64_t>(pos_arg) > s.size() + 1) {
@@ -5626,9 +5736,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             if (!(*it)[1].matched) {
               return Value();
             }
-            return Value(it->str(1));
+            return byte_mode ? Value::Bytes(it->str(1)) : Value(it->str(1));
           }
-          return Value(it->str(0));
+          return byte_mode ? Value::Bytes(it->str(0)) : Value(it->str(0));
         }
       }
       return Value();
@@ -5658,11 +5768,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
     }
     try {
-      const bool byte_mode = (name_view == "byte_regexp_replace");
+      const bool byte_mode = (name_view == "byte_regexp_replace" ||
+                              arguments[0].type == ValueType::kBytes);
       ASSIGN_OR_RETURN(
           std::string, replaced,
           ReplaceCheckedRegex(views[0], views[1], views[2], byte_mode));
-      return Value(std::move(replaced));
+      return byte_mode ? Value::Bytes(std::move(replaced))
+                       : Value(std::move(replaced));
     } catch (...) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -7688,16 +7800,16 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     const std::string input = raw_str(arguments[0]);
     if (name_view == "md5") {
-      return Value(digest::Md5Digest(input));
+      return Value::Bytes(digest::Md5Digest(input));
     }
     if (name_view == "sha1") {
-      return Value(digest::Sha1Digest(input));
+      return Value::Bytes(digest::Sha1Digest(input));
     }
     if (name_view == "sha256") {
-      return Value(digest::Sha256Digest(input));
+      return Value::Bytes(digest::Sha256Digest(input));
     }
     if (name_view == "sha512") {
-      return Value(digest::Sha512Digest(input));
+      return Value::Bytes(digest::Sha512Digest(input));
     }
     return Value(static_cast<int64_t>(digest::FarmFingerprint64(input)));
   }
@@ -7725,7 +7837,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return Value(std::string(text));
     }
-    return Value(json_text::ToJsonText(arguments[0]));
+    ASSIGN_OR_RETURN(std::string, json_out,
+                     json_text::TryToJsonText(arguments[0]));
+    return Value(std::move(json_out));
   }
 
   if (name_view == "to_hex") {
@@ -7849,7 +7963,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "FROM_BASE64: invalid padding");
     }
-    return Value(std::move(out));
+    return Value::Bytes(std::move(out));
   }
 
   // T2239 / T2240: RFC 4648 base32 pair, mirroring the base64 arms'
@@ -7930,7 +8044,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         out.push_back(static_cast<char>((buffer >> bits) & 0xFF));
       }
     }
-    return Value(std::move(out));
+    return Value::Bytes(std::move(out));
   }
 
   if (name_view == "from_hex") {
@@ -7975,7 +8089,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       out.push_back(static_cast<char>((hi * 16) + lo));
     }
-    return Value(std::move(out));
+    return Value::Bytes(std::move(out));
   }
 
   if (name_view == "safe_convert_bytes_to_string") {

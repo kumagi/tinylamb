@@ -1463,7 +1463,8 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           cursor += sizeof(bits);
           break;
         }
-        case ValueType::kVarChar: {
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
           if (static_cast<size_t>(row_end - cursor) < sizeof(bin_size_t)) {
             status_ = StatusError(StatusCode::kCorrupt,
                                   "truncated row varchar header");
@@ -2032,6 +2033,13 @@ void FullScanIterator::EnsureLSTableRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value(std::string(sv));
+        break;
+      }
+      case ValueType::kBytes: {
+        const std::string_view sv = col.VarcharAt(r);
+        g_materialized_varchar_bytes.fetch_add(sv.size(),
+                                               std::memory_order_relaxed);
+        current_row_.values_[k] = Value::Bytes(sv);
         break;
       }
       default:
@@ -3083,6 +3091,13 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value(std::string(sv));
+        break;
+      }
+      case ValueType::kBytes: {
+        const std::string_view sv = col.VarcharAt(r);
+        g_materialized_varchar_bytes.fetch_add(sv.size(),
+                                               std::memory_order_relaxed);
+        current_row_.values_[k] = Value::Bytes(sv);
         break;
       }
       default:

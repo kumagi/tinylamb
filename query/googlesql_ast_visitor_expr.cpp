@@ -3565,6 +3565,10 @@ StatusOr<Expression> VisitExpression(
   }
   if (node.kind == "StringLiteral") {
     ASSIGN_OR_RETURN(std::string, h_tmp_2964, (DecodeString(node)));
+    if (!IsValidUtf8Text(h_tmp_2964)) {
+      return AstError<Expression>(
+          "GoogleSQL AST: invalid UTF-8 string literal");
+    }
     return std::make_shared<ConstantValue>(Value(std::move(h_tmp_2964)),
                                            TextDomain::kString);
   }
@@ -3598,7 +3602,7 @@ StatusOr<Expression> VisitExpression(
   }
   if (node.kind == "BytesLiteral") {
     ASSIGN_OR_RETURN(std::string, h_tmp_2991, (DecodeBytes(node)));
-    return ConstantValueExp(Value(std::move(h_tmp_2991)));
+    return ConstantValueExp(Value::Bytes(std::move(h_tmp_2991)));
   }
   if (node.kind == "DateOrTimeLiteral") {
     const GoogleSqlAstNode* literal = node.Child("StringLiteral");

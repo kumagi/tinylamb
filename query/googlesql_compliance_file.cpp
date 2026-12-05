@@ -1056,6 +1056,7 @@ std::string FormatComplianceValue(const Value& value) {
                          static_cast<size_t>(ptr - buffer.data())};
     }
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       return std::string(value.value.varchar_value);
     case ValueType::kDate:
       return FormatDateDays(value.value.int_value);
@@ -1083,7 +1084,9 @@ std::string FormatComplianceValue(const Value& value) {
                    element.type == ValueType::kVarChar) {
           inner += QuoteComplianceString(
               std::string(element.value.varchar_value), false);
-        } else if (sql_type == "BYTES" && element.type == ValueType::kVarChar) {
+        } else if (sql_type == "BYTES" &&
+                   (element.type == ValueType::kBytes ||
+                    element.type == ValueType::kVarChar)) {
           inner += QuoteComplianceString(
               std::string(element.value.varchar_value), true);
         } else {
@@ -1824,6 +1827,14 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     if (static_cast<double>(static_cast<float>(got)) == got &&
         static_cast<float>(got) == static_cast<float>(parsed)) {
       return true;
+    }
+    return false;
+  }
+
+  if (actual.type == ValueType::kBytes) {
+    if (want.size() >= 3 && (want[0] == 'b' || want[0] == 'B') &&
+        want[1] == '"' && want.back() == '"') {
+      return std::string(actual.value.varchar_value) == Unquote(want.substr(1));
     }
     return false;
   }

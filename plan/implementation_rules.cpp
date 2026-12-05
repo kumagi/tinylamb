@@ -362,6 +362,8 @@ std::optional<Value> MinNonNullValueForColumn(const Column& col) {
       return Value::DateFromDays(std::numeric_limits<int64_t>::min());
     case ValueType::kVarChar:
       return Value(std::string());
+    case ValueType::kBytes:
+      return Value::Bytes(std::string());
     case ValueType::kDouble:
       return Value(-std::numeric_limits<double>::infinity());
     case ValueType::kNull:

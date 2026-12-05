@@ -151,4 +151,26 @@ TEST(JsonTextRenderer, RendersUnsignedMagnitudeWithoutWrapping) {
   EXPECT_EQ(json_text::ToJsonText(unsigned_value), "9223372036854775808");
 }
 
+TEST(JsonTextRenderer, BytesRendersAsBase64AndInvalidUtf8StringErrors) {
+  // GoogleSQL TO_JSON(BYTES) uses RFC 4648 Base64.
+  auto google_res = json_text::TryToJsonText(Value::Bytes("Google"));
+  ASSERT_TRUE(google_res.HasValue());
+  EXPECT_EQ(google_res.Value(), "\"R29vZ2xl\"");
+
+  auto ff_res = json_text::TryToJsonText(Value::Bytes(std::string("\xff", 1)));
+  ASSERT_TRUE(ff_res.HasValue());
+  EXPECT_EQ(ff_res.Value(), "\"/w==\"");
+
+  // Fast path (no JSON escapes) and slow path (with quote/newline/NUL) must
+  // both reject invalid UTF-8 in STRING values identically.
+  const std::string bad_fast("\xff", 1);
+  const std::string bad_slow("a\"b\n\x00\xff", 6);
+  EXPECT_FALSE(json_text::TryEncodeJsonString(bad_fast).has_value());
+  EXPECT_FALSE(json_text::TryEncodeJsonString(bad_slow).has_value());
+  EXPECT_FALSE(json_text::TryToJsonText(Value(std::string(bad_fast))).HasValue());
+  EXPECT_FALSE(json_text::TryToJsonText(Value(std::string(bad_slow))).HasValue());
+  EXPECT_FALSE(json_text::IsValid("\"\xff\""));
+  EXPECT_FALSE(json_text::DecodeJsonString("\"\xff\"").has_value());
+}
+
 }  // namespace tinylamb

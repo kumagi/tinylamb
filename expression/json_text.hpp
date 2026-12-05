@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "common/json_string.hpp"
+#include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
@@ -309,63 +311,97 @@ class Validator {
   int depth_{0};
 };
 
-inline bool IsValid(std::string_view text) { return Validator(text).Valid(); }
+inline bool IsValid(std::string_view text) {
+  return IsValidUtf8Text(text) && Validator(text).Valid();
+}
 
-// Renders a Value in JSON text form (TO_JSON semantics). VARCHAR is either a
-// struct payload (leading '{' — kept verbatim so TO_JSON over the engine's
-// anonymous-struct representation round-trips) or a quoted string; numerics
-// and booleans render bare; arrays recurse. A NULL Value renders as `null`;
-// SQL NULL handling stays with the callers.
-inline std::string ToJsonText(const Value& value) {
+inline std::string EncodeBase64(std::string_view input) {
+  static constexpr std::string_view kAlphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((input.size() + 2) / 3 * 4);
+  size_t i = 0;
+  while (i + 3 <= input.size()) {
+    const auto triple = static_cast<uint32_t>(
+        (static_cast<unsigned char>(input[i]) << 16) |
+        (static_cast<unsigned char>(input[i + 1]) << 8) |
+        static_cast<unsigned char>(input[i + 2]));
+    out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
+    out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
+    out.push_back(kAlphabet[(triple >> 6) & 0x3F]);
+    out.push_back(kAlphabet[triple & 0x3F]);
+    i += 3;
+  }
+  const size_t remainder = input.size() - i;
+  if (remainder == 1) {
+    const auto b0 = static_cast<uint32_t>(static_cast<unsigned char>(input[i]));
+    out.push_back(kAlphabet[(b0 >> 2) & 0x3F]);
+    out.push_back(kAlphabet[(b0 & 0x03) << 4]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (remainder == 2) {
+    const auto b0 = static_cast<uint32_t>(static_cast<unsigned char>(input[i]));
+    const auto b1 =
+        static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1]));
+    out.push_back(kAlphabet[(b0 >> 2) & 0x3F]);
+    out.push_back(kAlphabet[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)]);
+    out.push_back(kAlphabet[(b1 & 0x0F) << 2]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+// Renders a Value in JSON text form (GoogleSQL TO_JSON semantics):
+// - STRING (kVarChar): validated UTF-8; struct payloads starting with '{' and
+//   ending with '}' that are valid JSON round-trip verbatim, others quote.
+//   Invalid UTF-8 STRINGs are rejected with kInvalidArgument.
+// - BYTES (kBytes): RFC 4648 Base64-encoded JSON string.
+// - Numerics render bare (non-finite doubles quoted); arrays recurse; NULL -> null.
+inline StatusOr<std::string> TryToJsonText(const Value& value) {
   switch (value.type) {
     case ValueType::kVarChar: {
       const std::string_view text = value.value.varchar_value;
-      // Only treat the value as a pre-encoded STRUCT payload when it really
-      // is valid JSON. A plain STRING like "{not json}" or "{\"a\":}" starts
-      // and ends with braces too; passing it through verbatim would emit
-      // malformed JSON. Fall back to a quoted JSON string in that case.
+      if (!IsValidUtf8Text(text)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TO_JSON: invalid UTF-8 string");
+      }
       if (text.size() >= 2 && text.front() == '{' && text.back() == '}' &&
           IsValid(text)) {
         return std::string(text);
       }
       return EncodeJsonString(text);
     }
+    case ValueType::kBytes:
+      return EncodeJsonString(EncodeBase64(value.value.varchar_value));
     case ValueType::kInt64:
       if (value.IsUnsigned() && value.value.int_value < 0) {
-        // Unsigned values above INT64_MAX carry no sign bit; render the
-        // full magnitude instead of a negative wrap.
         const auto magnitude = static_cast<uint64_t>(value.value.int_value);
         return std::to_string(magnitude);
       }
       return value.AsString();
     case ValueType::kDouble:
-      // JSON has no NaN/Infinity literals; keep the output parseable by
-      // quoting non-finite values, matching the struct-member encoder's
-      // "NaN" / "Infinity" / "-Infinity" convention.
       if (std::isnan(value.value.double_value)) {
-        return "\"NaN\"";
+        return std::string("\"NaN\"");
       }
       if (std::isinf(value.value.double_value)) {
-        return value.value.double_value > 0 ? "\"Infinity\"" : "\"-Infinity\"";
+        return std::string(value.value.double_value > 0 ? "\"Infinity\""
+                                                        : "\"-Infinity\"");
       }
       return FormatDoubleShortest(value.value.double_value);
     case ValueType::kNull:
-      return "null";
+      return std::string("null");
     case ValueType::kArray: {
-      // Render each element once and size the buffer from the rendered bytes:
-      // quoted VARCHARs and exponent-form DOUBLEs are many bytes wider than
-      // one byte per element, so reserving `elements.size() + 2` reallocates
-      // on virtually every non-trivial ARRAY (repeatedly as it grows).
       const auto& elements = value.ArrayElements();
       std::vector<std::string> rendered;
       rendered.reserve(elements.size());
-      size_t estimated = 2;  // '[' and ']'
+      size_t estimated = 2;
       for (const Value& element : elements) {
-        rendered.push_back(ToJsonText(element));
-        estimated += rendered.back().size();
+        ASSIGN_OR_RETURN(std::string, elem_json, TryToJsonText(element));
+        estimated += elem_json.size();
+        rendered.push_back(std::move(elem_json));
       }
       if (!elements.empty()) {
-        estimated += elements.size() - 1;  // separating commas
+        estimated += elements.size() - 1;
       }
       std::string out;
       out.reserve(estimated);
@@ -379,9 +415,19 @@ inline std::string ToJsonText(const Value& value) {
       out += ']';
       return out;
     }
-    default:
+    case ValueType::kDate:
       return EncodeJsonString(value.AsString());
   }
+  return StatusError(StatusCode::kInvalidArgument,
+                     "TO_JSON: unsupported value type");
+}
+
+inline std::string ToJsonText(const Value& value) {
+  auto res = TryToJsonText(value);
+  if (res.HasValue()) {
+    return res.MoveValue();
+  }
+  return EncodeJsonString(value.AsString());
 }
 
 }  // namespace tinylamb::json_text

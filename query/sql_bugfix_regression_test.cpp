@@ -763,9 +763,9 @@ TEST_F(SqlBugfixRegressionTest, Base32RoundTripAndVectors) {
       (std::vector<std::string>{
           "\"ME======\",\"MFRA====\",\"MFRGG===\",\"MZXW6YTBOI======\""}));
   EXPECT_EQ(Query("SELECT FROM_BASE32('MFRGG==='), FROM_BASE32('mfrgg===')"),
-            (std::vector<std::string>{"\"abc\",\"abc\""}));
+            (std::vector<std::string>{"b\"abc\",b\"abc\""}));
   EXPECT_EQ(Query("SELECT FROM_BASE32(TO_BASE32('round trip 42!'))"),
-            (std::vector<std::string>{"\"round trip 42!\""}));
+            (std::vector<std::string>{"b\"round trip 42!\""}));
   StatusOr<QueryResult> bad =
       engine_->Execute(*context_, "SELECT FROM_BASE32('MFRG1===')");
   ASSERT_TRUE(bad.HasValue());
@@ -904,6 +904,78 @@ TEST_F(SqlBugfixRegressionTest, StructWithCollatedFieldKeepsOriginalText) {
             (std::vector<std::string>{"\"AbC\""}));
   EXPECT_EQ(Query("SELECT STRUCT(COLLATE('AbC', 'und:ci') AS x, 'XyZ' AS y).y"),
             (std::vector<std::string>{"\"XyZ\""}));
+}
+
+// #15057: First-class BYTES type and strict UTF-8 validation on STRING/JSON.
+TEST_F(SqlBugfixRegressionTest, BytesTypeAndToJsonConsistencyAcrossSources) {
+  // Create table with BYTES and STRING columns and insert arbitrary binary
+  // including invalid UTF-8 and JSON-escaped characters ('"', '\n', '\x00').
+  Exec("CREATE TABLE bytes_json_t (id INT64, b BYTES, s STRING)");
+  Exec(
+      "INSERT INTO bytes_json_t VALUES "
+      "(1, b'\\xff', 'ok'), "
+      "(2, FROM_HEX('6122620a00ff'), 'plain')");
+
+  // 1) Same byte sequence via literal, table column, and FROM_HEX produces
+  //    identical GoogleSQL Base64 TO_JSON output (both fast & escaped shapes).
+  EXPECT_EQ(Query("SELECT TO_JSON(b'\\xff'), TO_JSON(FROM_HEX('ff'))"),
+            (std::vector<std::string>{"\"\\\"/w==\\\"\",\"\\\"/w==\\\"\""}));
+  EXPECT_EQ(Query("SELECT TO_JSON(b) FROM bytes_json_t WHERE id = 1"),
+            (std::vector<std::string>{"\"\\\"/w==\\\"\""}));
+  EXPECT_EQ(
+      Query("SELECT TO_JSON(b'a\"b\\n\\x00\\xff'), "
+            "TO_JSON(FROM_HEX('6122620a00ff'))"),
+      (std::vector<std::string>{"\"\\\"YSJiCgD/\\\"\",\"\\\"YSJiCgD/\\\"\""}));
+  EXPECT_EQ(Query("SELECT TO_JSON(b) FROM bytes_json_t WHERE id = 2"),
+            (std::vector<std::string>{"\"\\\"YSJiCgD/\\\"\""}));
+
+  // 2) BYTES column filtering, ordering, and grouping round-trip cleanly.
+  EXPECT_EQ(Query("SELECT id FROM bytes_json_t WHERE b = b'\\xff'"),
+            (std::vector<std::string>{"1"}));
+  {
+    StatusOr<QueryResult> ordered =
+        engine_->Execute(*context_, "SELECT id FROM bytes_json_t ORDER BY b");
+    ASSERT_TRUE(ordered.HasValue()) << engine_->LastError();
+    std::vector<int64_t> ids;
+    ordered.Value().ForEach([&](const Row& row) {
+      ids.push_back(row[0].value.int_value);
+      return true;
+    });
+    ASSERT_EQ(ordered.Value().GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ids, (std::vector<int64_t>{2, 1}));
+  }
+
+  // 3) Invalid UTF-8 BYTES -> STRING cast fails (SAFE_CAST returns NULL).
+  {
+    StatusOr<QueryResult> bad_cast =
+        engine_->Execute(*context_, "SELECT CAST(b'\\xff' AS STRING)");
+    if (bad_cast.HasValue()) {
+      bad_cast.Value().Drain();
+      EXPECT_NE(bad_cast.Value().GetStatus().GetCode(), StatusCode::kSuccess);
+    }
+  }
+  {
+    StatusOr<QueryResult> bad_hex_cast =
+        engine_->Execute(*context_, "SELECT CAST(FROM_HEX('ff') AS STRING)");
+    if (bad_hex_cast.HasValue()) {
+      bad_hex_cast.Value().Drain();
+      EXPECT_NE(bad_hex_cast.Value().GetStatus().GetCode(),
+                StatusCode::kSuccess);
+    }
+  }
+  EXPECT_EQ(Query("SELECT SAFE_CAST(b'\\xff' AS STRING), "
+                  "SAFE_CAST(FROM_HEX('ff') AS STRING)"),
+            (std::vector<std::string>{"NULL,NULL"}));
+
+  // 4) Inserting BYTES into a STRING column is rejected.
+  {
+    StatusOr<QueryResult> bad_insert = engine_->Execute(
+        *context_, "INSERT INTO bytes_json_t VALUES (3, b'ok', b'\\xff')");
+    if (bad_insert.HasValue()) {
+      bad_insert.Value().Drain();
+      EXPECT_NE(bad_insert.Value().GetStatus().GetCode(), StatusCode::kSuccess);
+    }
+  }
 }
 
 // Name-resolution errors must be reported on BOTH evaluator routes (default

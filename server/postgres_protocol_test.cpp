@@ -1232,4 +1232,26 @@ TEST(PostgresProtocolTest, SplitRejectsUnterminatedBlockCommentAndRespectsCap) {
   EXPECT_EQ(unlimited.Value().size(), 3U);
 }
 
+TEST(PostgresProtocolTest, BytesUsesByteaOidAndStandardHexOrBinaryEncoding) {
+  const std::string desc = RowDescription({{"b", ValueType::kBytes}});
+  // bytea OID is 17 (0x00000011).
+  EXPECT_NE(desc.find(std::string("\x00\x00\x00\x11", 4)), std::string::npos);
+
+  const std::string raw("\x00\x0f\xab\xff", 4);
+  const std::string text_row = DataRow(Row({Value::Bytes(raw), Value::Bytes("")}));
+  ASSERT_EQ(ReadUint16(text_row, 5).Value(), 2);
+  // First column: "\\x000fabff" (10 bytes).
+  ASSERT_EQ(ReadUint32(text_row, 7).Value(), 10U);
+  EXPECT_EQ(text_row.substr(11, 10), "\\x000fabff");
+  // Second column: empty bytea is "\\x" (2 bytes).
+  ASSERT_EQ(ReadUint32(text_row, 21).Value(), 2U);
+  EXPECT_EQ(text_row.substr(25, 2), "\\x");
+
+  // Binary format (format code 1): raw bytes with 4-byte length prefix.
+  const std::string bin_row = DataRow(Row({Value::Bytes(raw)}), {1});
+  ASSERT_EQ(ReadUint16(bin_row, 5).Value(), 1);
+  ASSERT_EQ(ReadUint32(bin_row, 7).Value(), 4U);
+  EXPECT_EQ(bin_row.substr(11, 4), raw);
+}
+
 }  // namespace tinylamb::pgwire

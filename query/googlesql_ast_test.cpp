@@ -818,7 +818,7 @@ TEST(GoogleSqlAstTest, CreateTableExtendedColumnTypes) {
   EXPECT_EQ(create.Columns()[2].Type(), ValueType::kInt64);
   EXPECT_FALSE(create.Columns()[2].IsUnsigned());
   EXPECT_EQ(create.Columns()[3].Type(), ValueType::kDouble);
-  EXPECT_EQ(create.Columns()[4].Type(), ValueType::kVarChar);
+  EXPECT_EQ(create.Columns()[4].Type(), ValueType::kBytes);
   EXPECT_EQ(create.Columns()[5].Type(), ValueType::kVarChar);
   EXPECT_EQ(create.Columns()[6].Type(), ValueType::kDouble);
 }

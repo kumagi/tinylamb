@@ -1248,7 +1248,7 @@ StatusOr<Value> FormatFunction(const std::string& name,
                                const std::vector<Value>& arguments) {
   (void)name;
   auto raw_str = [](const Value& val) -> std::string {
-    if (val.type == ValueType::kVarChar) {
+    if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes) {
       return std::string(val.value.varchar_value);
     }
     return val.AsString();
@@ -1789,15 +1789,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
   // only need a transient view should use raw_view below: it borrows VARCHAR
   // payloads directly and reuses caller-owned storage for scalar values.
   auto raw_str = [](const Value& val) -> std::string {
-    if (val.type == ValueType::kVarChar) {
+    if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes) {
       return std::string(val.value.varchar_value);
     }
     return val.AsString();
   };
   const auto raw_view = [&](const Value& value,
                             std::string& storage) -> std::string_view {
-    if (value.type == ValueType::kVarChar) {
-      return value.AsStringView();
+    if (value.type == ValueType::kVarChar || value.type == ValueType::kBytes) {
+      return value.value.varchar_value;
     }
     storage = raw_str(value);
     return storage;
@@ -2359,6 +2359,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     // converted strings up front (reserve keeps the views valid even for
     // short/small-string-optimized payloads), then do a checked size sum and
     // a single append pass.
+    bool any_bytes = false;
     std::vector<std::string> owned;
     std::vector<std::string_view> parts;
     owned.reserve(values.size());
@@ -2368,7 +2369,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (value.IsNull()) {
         return Value();
       }
-      if (value.type == ValueType::kVarChar) {
+      if (value.type == ValueType::kBytes) {
+        any_bytes = true;
+        parts.push_back(value.value.varchar_value);
+      } else if (value.type == ValueType::kVarChar) {
         parts.push_back(value.value.varchar_value);
       } else {
         // GoogleSQL implicitly casts scalar arguments to STRING. This mirrors
@@ -2387,7 +2391,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     for (const auto& part : parts) {
       result.append(part);
     }
-    return Value(std::move(result));
+    return any_bytes ? Value::Bytes(std::move(result)) : Value(std::move(result));
   }
   if (name_view == "upper") {
     if (values.size() != 1) {
@@ -2397,9 +2401,18 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
+    if (values[0].type == ValueType::kBytes) {
+      std::string out = raw_str(values[0]);
+      for (char& ch : out) {
+        if (ch >= 'a' && ch <= 'z') {
+          ch = static_cast<char>(ch - ('a' - 'A'));
+        }
+      }
+      return Value::Bytes(std::move(out));
+    }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "UPPER requires a STRING argument");
+                         "UPPER requires a STRING or BYTES argument");
     }
     return Value(UnicodeUpper(raw_str(values[0])));
   }
@@ -2411,9 +2424,18 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
+    if (values[0].type == ValueType::kBytes) {
+      std::string out = raw_str(values[0]);
+      for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+          ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+      }
+      return Value::Bytes(std::move(out));
+    }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "LOWER requires a STRING argument");
+                         "LOWER requires a STRING or BYTES argument");
     }
     return Value(UnicodeLower(raw_str(values[0])));
   }
@@ -3184,12 +3206,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         (values.size() == 3 && values[2].IsNull())) {
       return Value();
     }
-    if (values[0].type != ValueType::kVarChar ||
+    if ((values[0].type != ValueType::kVarChar &&
+         values[0].type != ValueType::kBytes) ||
         values[1].type != ValueType::kInt64 ||
         (values.size() == 3 && values[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "SUBSTR argument type mismatch");
     }
+    const bool is_bytes = (values[0].type == ValueType::kBytes);
     const std::string input = raw_str(values[0]);
     // The argument is kInt64 (unsigned values share that tag): keep the raw
     // bit pattern so a UINT64 start near 2^64 remains a negative
@@ -3203,30 +3227,35 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "SUBSTR length cannot be negative");
       }
       if (len == 0) {
-        return Value(std::string());
+        return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
       }
     }
 
-    const size_t total_cps = utf8_len(input);
+    const size_t total_units = is_bytes ? input.size() : utf8_len(input);
     int64_t actual_start = 0;
     if (start > 0) {
       actual_start = start - 1;
     } else if (start < 0) {
       const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
-      actual_start =
-          neg_mag >= total_cps ? 0 : static_cast<int64_t>(total_cps - neg_mag);
+      actual_start = neg_mag >= total_units
+                         ? 0
+                         : static_cast<int64_t>(total_units - neg_mag);
     } else {
       actual_start = 0;
     }
     actual_start = std::max<int64_t>(actual_start, 0);
-    if (std::cmp_greater_equal(actual_start, total_cps)) {
-      return Value(std::string());
+    if (std::cmp_greater_equal(actual_start, total_units)) {
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
 
     // Reuse the already-validated length; parsing a VARCHAR length twice is
     // pure overhead on a per-row hot path.
     const size_t length =
-        values.size() == 3 ? static_cast<size_t>(len) : total_cps;
+        values.size() == 3 ? static_cast<size_t>(len) : total_units;
+    if (is_bytes) {
+      return Value::Bytes(
+          input.substr(static_cast<size_t>(actual_start), length));
+    }
     return Value(utf8_substr(input, static_cast<size_t>(actual_start), length));
   }
 
@@ -3239,7 +3268,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         (values.size() == 3 && values[2].IsNull())) {
       return Value();
     }
-    if (values[0].type != ValueType::kVarChar ||
+    if ((values[0].type != ValueType::kVarChar &&
+         values[0].type != ValueType::kBytes) ||
         values[1].type != ValueType::kInt64 ||
         (values.size() == 3 && values[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -3258,7 +3288,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "BYTE_SUBSTR length cannot be negative");
       }
       if (len == 0) {
-        return Value(std::string());
+        return Value::Bytes(std::string());
       }
     }
 
@@ -3276,14 +3306,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     actual_start = std::max<int64_t>(actual_start, 0);
     if (std::cmp_greater_equal(actual_start, total_bytes)) {
-      return Value(std::string());
+      return Value::Bytes(std::string());
     }
 
     // Reuse the validated length instead of converting it a second time.
     const size_t length = values.size() == 3
                               ? static_cast<size_t>(std::max(int64_t{0}, len))
                               : total_bytes;
-    return Value(input.substr(static_cast<size_t>(actual_start), length));
+    return Value::Bytes(
+        input.substr(static_cast<size_t>(actual_start), length));
   }
   if (name_view == "length" || name_view == "char_length" ||
       name_view == "character_length" || name_view == "octet_length" ||
@@ -3303,8 +3334,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     } else {
       input = raw_str(values[0]);
     }
-    if (name_view == "octet_length" || name_view == "byte_length") {
-      // BYTE_LENGTH/OCTET_LENGTH count raw bytes.
+    if (name_view == "octet_length" || name_view == "byte_length" ||
+        values[0].type == ValueType::kBytes) {
+      // BYTE_LENGTH/OCTET_LENGTH (and LENGTH on BYTES) count raw bytes.
       return Value(static_cast<int64_t>(input.size()));
     }
     // GoogleSQL LENGTH/CHAR_LENGTH/CHARACTER_LENGTH count characters (code
@@ -3336,7 +3368,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value(int64_t{1});
     }
     size_t pos = hay.find(needle);
-    if (name_view == "byte_strpos") {
+    if (name_view == "byte_strpos" || values[0].type == ValueType::kBytes) {
       if (pos == std::string::npos) {
         return Value(int64_t{0});
       }
@@ -3443,13 +3475,27 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
     }
+    const bool is_bytes = (values[0].type == ValueType::kBytes);
     if (target_len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
     const std::string pad = values.size() == 3 ? raw_str(values[2]) : " ";
     if (pad.empty()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Pattern in LPAD/RPAD cannot be empty");
+    }
+    if (is_bytes) {
+      if (std::cmp_less_equal(target_len, s.size())) {
+        return Value::Bytes(s.substr(0, static_cast<size_t>(target_len)));
+      }
+      const size_t needed = static_cast<size_t>(target_len) - s.size();
+      std::string pad_str;
+      pad_str.reserve(needed);
+      while (pad_str.size() + pad.size() <= needed) {
+        pad_str += pad;
+      }
+      pad_str.append(pad, 0, needed - pad_str.size());
+      return Value::Bytes(name_view == "lpad" ? pad_str + s : s + pad_str);
     }
     const size_t total_cps = utf8_len(s);
     if (std::cmp_less_equal(target_len, total_cps)) {
@@ -3492,6 +3538,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string cutset =
         values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
+    if (values[0].type == ValueType::kBytes) {
+      size_t start = 0;
+      while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
+        ++start;
+      }
+      size_t end = s.size();
+      while (end > start && cutset.find(s[end - 1]) != std::string::npos) {
+        --end;
+      }
+      return Value::Bytes(s.substr(start, end - start));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
@@ -3508,6 +3565,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string cutset =
         values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
+    if (values[0].type == ValueType::kBytes) {
+      size_t start = 0;
+      while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
+        ++start;
+      }
+      return Value::Bytes(s.substr(start));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
@@ -3524,6 +3588,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const std::string cutset =
         values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
+    if (values[0].type == ValueType::kBytes) {
+      size_t end = s.size();
+      while (end > 0 && cutset.find(s[end - 1]) != std::string::npos) {
+        --end;
+      }
+      return Value::Bytes(s.substr(0, end));
+    }
     // Code-point matching (see TrimCodePoints): byte-set matching cuts
     // multi-byte characters apart.
     return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/false,
@@ -3537,18 +3608,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || values[1].IsNull() || values[2].IsNull()) {
       return Value();
     }
+    const bool is_bytes = (values[0].type == ValueType::kBytes);
     std::string s = raw_str(values[0]);
     const std::string from = raw_str(values[1]);
     const std::string to = raw_str(values[2]);
     if (from.empty()) {
-      return Value(std::move(s));
+      return is_bytes ? Value::Bytes(std::move(s)) : Value(std::move(s));
     }
     size_t pos = 0;
     while ((pos = s.find(from, pos)) != std::string::npos) {
       s.replace(pos, from.size(), to);
       pos += to.size();
     }
-    return Value(std::move(s));
+    return is_bytes ? Value::Bytes(std::move(s)) : Value(std::move(s));
   }
   if (name_view == "contains_substr") {
     // T2237: CONTAINS_SUBSTR(expression, search[, json_scope]) — case
@@ -3608,10 +3680,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     for (const auto& value : values) {
-      if (value.type != ValueType::kVarChar) {
+      if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "STARTS_WITH requires STRING arguments");
+                           "STARTS_WITH requires STRING or BYTES arguments");
       }
+    }
+    if (values[0].type != values[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "STARTS_WITH requires matching argument types");
     }
     return Value(raw_str(values[0]).starts_with(raw_str(values[1])));
   }
@@ -3624,10 +3700,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     for (const auto& value : values) {
-      if (value.type != ValueType::kVarChar) {
+      if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "ENDS_WITH requires STRING arguments");
+                           "ENDS_WITH requires STRING or BYTES arguments");
       }
+    }
+    if (values[0].type != values[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "ENDS_WITH requires matching argument types");
     }
     return Value(raw_str(values[0]).ends_with(raw_str(values[1])));
   }
@@ -3640,9 +3720,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
-    if (values[0].type != ValueType::kVarChar) {
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "REVERSE requires a STRING argument");
+                         "REVERSE requires a STRING or BYTES argument");
+    }
+    if (values[0].type == ValueType::kBytes) {
+      std::string s = raw_str(values[0]);
+      std::reverse(s.begin(), s.end());
+      return Value::Bytes(std::move(s));
     }
     const std::string s = raw_str(values[0]);
     const auto offsets = utf8_offsets(s);
@@ -3667,7 +3753,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     std::string s = raw_str(values[0]);
     std::reverse(s.begin(), s.end());
-    return Value(std::move(s));
+    return Value::Bytes(std::move(s));
   }
 
   if (name_view == "array_to_string") {
@@ -3770,10 +3856,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "Second argument (repeat count) for REPEAT cannot be negative");
     }
+    const bool is_bytes = (values[0].type == ValueType::kBytes);
     if (n == 0 || s.empty()) {
       // REPEAT('', k) is '' for every k; without this the loop below runs k
       // times appending nothing (fuzz-found 30s+ timeout for '' x 2^63).
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
     // The old uint64 multiply WRAPPED for e.g. ("abcdefgh", 2^61), slipping
     // past the 1MB cap into an unbounded append loop until OOM (fuzz-found).
@@ -3790,7 +3877,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     for (int64_t i = 0; i < n; ++i) {
       res += s;
     }
-    return Value(std::move(res));
+    return is_bytes ? Value::Bytes(std::move(res)) : Value(std::move(res));
   }
 
   if (name_view == "left" || name_view == "byte_left") {
@@ -3809,11 +3896,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "Second argument (length) for " +
                              std::string(fn_label) + " cannot be negative");
     }
+    const bool is_bytes =
+        (name_view == "byte_left" || values[0].type == ValueType::kBytes);
     if (len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
-    if (name_view == "byte_left") {
-      return Value(s.substr(0, static_cast<size_t>(len)));
+    if (is_bytes) {
+      return Value::Bytes(s.substr(0, static_cast<size_t>(len)));
     }
     return Value(utf8_substr(s, 0, static_cast<size_t>(len)));
   }
@@ -3834,14 +3923,16 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "Second argument (length) for " +
                              std::string(fn_label) + " cannot be negative");
     }
+    const bool is_bytes =
+        (name_view == "byte_right" || values[0].type == ValueType::kBytes);
     if (len == 0) {
-      return Value(std::string());
+      return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
-    if (name_view == "byte_right") {
+    if (is_bytes) {
       const size_t start = s.size() >= static_cast<size_t>(len)
                                ? s.size() - static_cast<size_t>(len)
                                : 0;
-      return Value(s.substr(start));
+      return Value::Bytes(s.substr(start));
     }
     const size_t total_cps = utf8_len(s);
     const size_t start_cp =
@@ -3860,6 +3951,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull()) {
       return Value();
+    }
+    if (name_view == "ascii" && values[0].type == ValueType::kBytes) {
+      const std::string_view sv = values[0].value.varchar_value;
+      return Value(sv.empty() ? int64_t{0}
+                              : static_cast<int64_t>(
+                                    static_cast<unsigned char>(sv[0])));
     }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -3967,15 +4064,23 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
-    if (values[0].type != ValueType::kVarChar) {
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
       return StatusError(StatusCode::kInvalidArgument,
                          "TO_CODE_POINTS requires a STRING or BYTES argument");
     }
     std::vector<Value> elements;
     elements.reserve(values[0].value.varchar_value.size());
-    for (const uint32_t cp : CodePointsOf(values[0].value.varchar_value)) {
-      elements.emplace_back(
-          static_cast<int64_t>(cp));  // NOLINT(modernize-use-emplace)
+    if (values[0].type == ValueType::kBytes) {
+      for (const char ch : values[0].value.varchar_value) {
+        elements.emplace_back(
+            static_cast<int64_t>(static_cast<unsigned char>(ch)));
+      }
+    } else {
+      for (const uint32_t cp : CodePointsOf(values[0].value.varchar_value)) {
+        elements.emplace_back(
+            static_cast<int64_t>(cp));  // NOLINT(modernize-use-emplace)
+      }
     }
     return Value::Array(std::move(elements), "INT64");
   }
@@ -4121,7 +4226,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       res.push_back(static_cast<char>(b));
     }
-    return Value(std::move(res));
+    return Value::Bytes(std::move(res));
   }
 
   if (name_view == "initcap") {
@@ -4471,16 +4576,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             it->position() == static_cast<ptrdiff_t>(s.size())) {
           break;
         }
-        if (it->size() > 1) {
-          results.emplace_back(it->str(1));
-        } else {
-          results.emplace_back(it->str(0));
-        }
+        const bool is_bytes = (name_view == "byte_regexp_extract_all" ||
+                               values[0].type == ValueType::kBytes);
+        std::string matched = it->size() > 1 ? it->str(1) : it->str(0);
+        results.push_back(is_bytes ? Value::Bytes(std::move(matched))
+                                   : Value(std::move(matched)));
         ++it;
       }
       return Value::Array(
           std::move(results),
-          name_view == "byte_regexp_extract_all" ? "BYTES" : "STRING");
+          (name_view == "byte_regexp_extract_all" ||
+           values[0].type == ValueType::kBytes)
+              ? "BYTES"
+              : "STRING");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid regular expression: " + pat);
@@ -4508,7 +4616,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           StatusCode::kInvalidArgument,
           "REGEXP_EXTRACT position and occurrence must be positive");
     }
-    const bool byte_mode = (name_view == "byte_regexp_extract");
+    const bool byte_mode = (name_view == "byte_regexp_extract" ||
+                            values[0].type == ValueType::kBytes);
     size_t byte_start = 0;
     if (byte_mode) {
       if (static_cast<uint64_t>(pos_arg) > s.size() + 1) {
@@ -4546,9 +4655,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             if (!(*it)[1].matched) {
               return Value();
             }
-            return Value(it->str(1));
+            return byte_mode ? Value::Bytes(it->str(1)) : Value(it->str(1));
           }
-          return Value(it->str(0));
+          return byte_mode ? Value::Bytes(it->str(0)) : Value(it->str(0));
         }
       }
       return Value();
@@ -4703,11 +4812,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     try {
-      const bool byte_mode = (name_view == "byte_regexp_replace");
+      const bool byte_mode = (name_view == "byte_regexp_replace" ||
+                              values[0].type == ValueType::kBytes);
       ASSIGN_OR_RETURN(
           std::string, replaced,
           ReplaceCheckedRegex(views[0], views[1], views[2], byte_mode));
-      return Value(std::move(replaced));
+      return byte_mode ? Value::Bytes(std::move(replaced))
+                       : Value(std::move(replaced));
     } catch (...) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -5895,15 +6006,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     const std::string input = raw_str(values[0]);
     if (name_view == "md5") {
-      return Value(digest::Md5Digest(input));
+      return Value::Bytes(digest::Md5Digest(input));
     }
     if (name_view == "sha1") {
-      return Value(digest::Sha1Digest(input));
+      return Value::Bytes(digest::Sha1Digest(input));
     }
     if (name_view == "sha256") {
-      return Value(digest::Sha256Digest(input));
+      return Value::Bytes(digest::Sha256Digest(input));
     }
-    return Value(digest::Sha512Digest(input));
+    return Value::Bytes(digest::Sha512Digest(input));
   }
 
   if (name_view == "farm_fingerprint") {
@@ -5942,7 +6053,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(std::string(text));
     }
-    return Value(json_text::ToJsonText(values[0]));
+    ASSIGN_OR_RETURN(std::string, json_out,
+                     json_text::TryToJsonText(values[0]));
+    return Value(std::move(json_out));
   }
 
   // JSON accessor family.  The same evaluator backs the json_path_constant_fold
@@ -7269,7 +7382,7 @@ StatusOr<std::string> TryEncodeStructMemberJson(const Value& value) {
       // A struct member that is an ARRAY must render as a JSON array;
       // Value::AsString()'s "ARRAY<INT64>[1, 2]" display text is not JSON
       // and broke every later struct-field read.
-      return json_text::ToJsonText(value);
+      return json_text::TryToJsonText(value);
     default:
       break;
   }

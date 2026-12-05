@@ -518,6 +518,18 @@ Value::Value(std::string&& str_val) : owned_data(std::move(str_val)) {
   value.varchar_value = owned_data;
 }
 
+Value Value::Bytes(std::string bytes) {
+  Value result;
+  result.SetBytes(std::move(bytes));
+  return result;
+}
+
+Value Value::Bytes(std::string_view bytes) {
+  Value result;
+  result.CopyFromBytesView(bytes);
+  return result;
+}
+
 Value::Value(double double_value) {
   type = ValueType::kDouble;
   value.double_value = double_value;
@@ -611,7 +623,7 @@ void MoveVarcharPayload(Value& dst, Value& src) {
 
 void Value::InitCopySlow(const Value& o) {
   collation_ = o.collation_;
-  if (type == ValueType::kVarChar) {
+  if (type == ValueType::kVarChar || type == ValueType::kBytes) {
     CopyVarcharPayload(*this, o);
   } else {
     owned_data = o.owned_data;
@@ -620,7 +632,7 @@ void Value::InitCopySlow(const Value& o) {
 
 void Value::InitMoveSlow(Value& o) {
   collation_ = o.collation_;
-  if (type == ValueType::kVarChar) {
+  if (type == ValueType::kVarChar || type == ValueType::kBytes) {
     MoveVarcharPayload(*this, o);
   } else {
     owned_data = std::move(o.owned_data);
@@ -632,7 +644,7 @@ Value& Value::CopyAssignSlow(const Value& rhs) {
   type = rhs.type;
   value = rhs.value;
   collation_ = rhs.collation_;
-  if (rhs.type == ValueType::kVarChar) {
+  if (rhs.type == ValueType::kVarChar || rhs.type == ValueType::kBytes) {
     CopyVarcharPayload(*this, rhs);
   } else {
     owned_data = rhs.owned_data;
@@ -644,7 +656,7 @@ Value& Value::MoveAssignSlow(Value& o) {
   type = o.type;
   value = o.value;
   collation_ = o.collation_;
-  if (o.type == ValueType::kVarChar) {
+  if (o.type == ValueType::kVarChar || o.type == ValueType::kBytes) {
     MoveVarcharPayload(*this, o);
   } else {
     owned_data = std::move(o.owned_data);
@@ -654,7 +666,7 @@ Value& Value::MoveAssignSlow(Value& o) {
 }
 
 std::string Value::MoveString() {
-  if (type != ValueType::kVarChar) {
+  if (type != ValueType::kVarChar && type != ValueType::kBytes) {
     throw std::runtime_error("MoveString called on non-varchar value");
   }
   const bool keep_mutable_storage = owned_data.HasRetainedMutableReference();
@@ -698,6 +710,7 @@ bool Value::Truthy() const {
     case ValueType::kDate:
       return sizeof(int64_t);
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       return SerializeSize(value.varchar_value);
     case ValueType::kDouble:
       return sizeof(double);
@@ -734,6 +747,7 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
     case ValueType::kDouble:
       return Status::kSuccess;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       if (value.varchar_value.size() > std::numeric_limits<bin_size_t>::max()) {
         return StatusError(StatusCode::kTooBigData,
                            "string too long to serialize");
@@ -769,6 +783,7 @@ size_t Value::Serialize(char* dst) const {
     case ValueType::kDate:
       return SerializeInteger(dst, value.int_value);
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       return SerializeStringView(dst, value.varchar_value);
     case ValueType::kDouble:
       return SerializeDouble(dst, value.double_value);
@@ -801,7 +816,7 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
                               Status* out_status) {
   // Reject a corrupt type tag before touching `this`: leaving an invalid
   // ValueType installed makes a later Size()/CheckSerializable() CHECK-fail.
-  if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(ValueType::kArray)) {
+  if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(ValueType::kBytes)) {
     *out_status = StatusError(StatusCode::kCorrupt, "corrupt value type tag");
     // Drop any payload from a previous decode into this slot.  Leaving a
     // large VARCHAR/ARRAY buffer alive behind a kNull tag keeps it pinned
@@ -822,7 +837,8 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
     case ValueType::kInt64:
     case ValueType::kDate:
       return DeserializeInteger(src, &value.int_value);
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       std::string_view decoded;
       const size_t consumed = DeserializeStringView(src, &decoded);
       owned_data.assign(decoded);
@@ -922,7 +938,8 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
       return sizeof(int64_t);
     case ValueType::kDouble:
       return sizeof(double);
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       bin_size_t len = 0;
       DeserializeU16(src, &len);
       return sizeof(bin_size_t) + len;
@@ -1019,6 +1036,27 @@ std::string FormatDoubleShortest(double value) {
       escaped.reserve(value.varchar_value.size() + 2);
       json_text::AppendJsonString(escaped, value.varchar_value);
       return escaped;
+    }
+    case ValueType::kBytes: {
+      static constexpr char kHex[] = "0123456789abcdef";
+      std::string out;
+      out.reserve(value.varchar_value.size() + 3);
+      out += "b\"";
+      for (unsigned char byte : value.varchar_value) {
+        if (byte == '\\') {
+          out += "\\\\";
+        } else if (byte == '"') {
+          out += "\\\"";
+        } else if (byte >= 0x20 && byte <= 0x7E) {
+          out.push_back(static_cast<char>(byte));
+        } else {
+          out += "\\x";
+          out.push_back(kHex[byte >> 4]);
+          out.push_back(kHex[byte & 0x0F]);
+        }
+      }
+      out.push_back('"');
+      return out;
     }
     case ValueType::kDouble: {
       if (std::isnan(value.double_value)) {
@@ -1196,6 +1234,8 @@ bool Value::EqualsSlow(const Value& rhs) const {
       }
       return false;
     }
+    case ValueType::kBytes:
+      return value.varchar_value == rhs.value.varchar_value;
     case ValueType::kDouble: {
       const double lhs = value.double_value;
       const double rhs_double = rhs.value.double_value;
@@ -1231,6 +1271,7 @@ std::string EncodeMemcomparableFormatInteger(int64_t in) {
 
 constexpr uint8_t kMemcomparableUint64 = 6;
 constexpr uint8_t kMemcomparableInterval = 7;
+constexpr uint8_t kMemcomparableBytes = 8;
 
 std::string EncodeMemcomparableFormatUint64(int64_t in) {
   std::string ret(1 + 8, '\0');
@@ -1393,6 +1434,11 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
         return encoded;
       }
       return EncodeMemcomparableFormatVarchar(value.varchar_value);
+    case ValueType::kBytes: {
+      std::string encoded = EncodeMemcomparableFormatVarchar(value.varchar_value);
+      encoded[0] = static_cast<char>(kMemcomparableBytes);
+      return encoded;
+    }
     case ValueType::kDouble:
       return EncodeMemcomparableFormatDouble(value.double_value);
     case ValueType::kArray: {
@@ -1494,6 +1540,11 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
         return encoded.size();
       }
       return EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
+    case ValueType::kBytes: {
+      const size_t n = EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
+      dst[0] = static_cast<char>(kMemcomparableBytes);
+      return n;
+    }
     case ValueType::kDouble:
       return EncodeMemcomparableFormatDoubleTo(dst, value.double_value);
     case ValueType::kArray: {
@@ -1604,6 +1655,14 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
     }
     case static_cast<uint8_t>(ValueType::kVarChar): {
       decoded.type = ValueType::kVarChar;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatVarchar(
+                           cursor, end, &decoded.owned_data.Mutable()));
+      decoded.value.varchar_value = decoded.owned_data;
+      return publish(len + 1);
+    }
+    case kMemcomparableBytes: {
+      decoded.type = ValueType::kBytes;
       ASSIGN_OR_RETURN(size_t, len,
                        DecodeMemcomparableFormatVarchar(
                            cursor, end, &decoded.owned_data.Mutable()));
@@ -1773,6 +1832,8 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
       // ORDER BY path uses; a raw byte compare ignored it.
       return CompareWithCollation(*this, rhs) < 0;
     }
+    case ValueType::kBytes:
+      return value.varchar_value < rhs.value.varchar_value;
     case ValueType::kDouble: {
       // Match CompareForOrderBy's canonical order: NULL < NaN < numbers.
       const bool l_nan = std::isnan(value.double_value);
@@ -1868,6 +1929,8 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
       // Respect the collation tag (CI / ENUM rank) using the shared helper.
       return CompareWithCollation(*this, rhs) > 0;
     }
+    case ValueType::kBytes:
+      return value.varchar_value > rhs.value.varchar_value;
     case ValueType::kDouble: {
       const bool l_nan = std::isnan(value.double_value);
       const bool r_nan = std::isnan(rhs.value.double_value);
@@ -2244,6 +2307,10 @@ int CompareForOrderBy(const Value& a, const Value& b) {
       return CompareVarCharForOrderBy(a.value.varchar_value,
                                       b.value.varchar_value,
                                       /*case_insensitive=*/false);
+    case ValueType::kBytes:
+      return a.value.varchar_value < b.value.varchar_value
+                 ? -1
+                 : (b.value.varchar_value < a.value.varchar_value ? 1 : 0);
     case ValueType::kArray: {
       const std::string_view a_type =
           CanonicalArrayElementType(a.ArrayElementSqlType());
@@ -2306,6 +2373,7 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       a << v.value.int_value;
       break;
     case tinylamb::ValueType::kVarChar:
+    case tinylamb::ValueType::kBytes:
       a << v.value.varchar_value;
       break;
     case tinylamb::ValueType::kDouble:
@@ -2328,7 +2396,7 @@ Decoder& operator>>(Decoder& e, Value& v) {
   const uint8_t collation = encoded_type >> 3;
   // Reject a corrupt type/collation tag before touching `v`: leaving an
   // invalid ValueType installed makes a later Size()/hash CHECK-fail.
-  if (raw_type > static_cast<uint8_t>(ValueType::kArray) || collation > 4) {
+  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) || collation > 4) {
     v = Value{};
     e.Fail();
     return e;
@@ -2356,6 +2424,7 @@ Decoder& operator>>(Decoder& e, Value& v) {
       break;
     }
     case tinylamb::ValueType::kVarChar:
+    case tinylamb::ValueType::kBytes:
       e >> v.owned_data.Mutable();
       v.value.varchar_value = v.owned_data;
       break;
@@ -2433,6 +2502,8 @@ uint64_t std::hash<tinylamb::Value>::operator()(
       // ignoring collation tag) so equal Values always hash equally in standard
       // unordered containers. Collation-aware callers fold or canonicalize
       // explicitly (HashFoldedForCollation / CanonicalDistinctValue).
+      return v.owned_data.StringHash(v.value.varchar_value);
+    case tinylamb::ValueType::kBytes:
       return v.owned_data.StringHash(v.value.varchar_value);
     case tinylamb::ValueType::kDouble: {
       // Canonicalize before hashing so group-key buckets agree with SQL
