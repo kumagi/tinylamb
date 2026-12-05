@@ -3447,6 +3447,154 @@ Status PageManager::LsmInsert(Transaction& txn, page_id_t tree_id,
   return Status::kSuccess;
 }
 
+size_t PageManager::LsmUncommittedStateForTest(page_id_t tree_id) const {
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = FindTreeLocked(tree_id);
+  }
+  if (tree == nullptr) {
+    return 0;
+  }
+  std::shared_lock tree_lk(tree->mutex);
+  return tree->memtable.size() + tree->active_uncommitted_ops;
+}
+
+namespace {
+// Live (not tombstoned) in the memtable or a committed/immutable overlay;
+// sorted runs are not consulted. Requires the tree latch (either mode).
+bool LiveInMemoryLocked(const LsmTreeState& tree, std::string_view key) {
+  if (tree.destroyed) {
+    return false;
+  }
+  if (auto it = tree.memtable.find(key); it != tree.memtable.end()) {
+    return !it->second.deleted;
+  }
+  if (auto it = tree.committed_mem.find(key); it != tree.committed_mem.end()) {
+    return !it->second.deleted;
+  }
+  if (auto it = tree.immutable_mem.find(key); it != tree.immutable_mem.end()) {
+    return !it->second.deleted;
+  }
+  return false;
+}
+}  // namespace
+
+Status PageManager::LsmInsertBatch(Transaction& txn, page_id_t tree_id,
+                                   std::string_view suffix,
+                                   const std::vector<std::string>& prefixes,
+                                   size_t* inserted) {
+  if (inserted != nullptr) {
+    *inserted = 0;
+  }
+  if (prefixes.empty()) {
+    return Status::kSuccess;
+  }
+  if (prefixes.size() > LogRecord::kMaxLsmBatchKeys) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "too many keys for one kLsmPutBatch record");
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = GetOrCreateTreeLocked(tree_id);
+  }
+  // Same two-phase probe as LsmInsert, over the whole set: probe under the
+  // shared latch, then re-probe under the exclusive latch only if a
+  // lookup-visible transition happened in between.
+  std::vector<std::string> fresh;
+  std::string full;
+  const auto probe = [&]() -> Status {
+    fresh.clear();
+    for (const std::string& prefix : prefixes) {
+      full.assign(prefix);
+      full.append(suffix);
+      if (auto mit = tree->memtable.find(full);
+          mit != tree->memtable.end() && !mit->second.deleted &&
+          !mit->second.uncommitted_owners.empty() &&
+          std::ranges::find(mit->second.uncommitted_owners, txn.ID()) ==
+              mit->second.uncommitted_owners.end()) {
+        return StatusError(StatusCode::kConflicts,
+                           "LSM key is held by an uncommitted transaction");
+      }
+      // Only the in-memory layers are consulted. Every batch key carries the
+      // empty value, so writing a key that a sorted run already holds is an
+      // idempotent overwrite (commit, abort and replay all leave the same
+      // committed image), while probing every run per key would dominate
+      // ingest cost.
+      if (!LiveInMemoryLocked(*tree, full)) {
+        fresh.push_back(prefix);
+      }
+    }
+    return Status::kSuccess;
+  };
+  uint64_t epoch = 0;
+  {
+    std::shared_lock tree_lk(tree->mutex);
+    RETURN_IF_FAIL(probe());
+    epoch = tree->next_generation;
+  }
+  // A destroyed tree has no live keys, so an empty `fresh` implies a live
+  // tree whose every key already exists.
+  if (fresh.empty()) {
+    return Status::kSuccess;
+  }
+  std::unique_lock tree_lk(tree->mutex);
+  const bool prev_destroyed = tree->destroyed;
+  const txn_id_t prev_destroyed_by_txn = tree->destroyed_by_txn;
+  const uint64_t prev_generation = tree->next_generation;
+  bool reopened_destroyed = false;
+  if (tree->destroyed) {
+    if (tree->destroyed_by_txn != 0 && tree->destroyed_by_txn != txn.ID()) {
+      return Status::kConflicts;
+    }
+    tree->destroyed = false;
+    tree->destroyed_by_txn = 0;
+    ++tree->next_generation;
+    reopened_destroyed = true;
+  }
+  auto restore_destroyed_on_error = [&]() {
+    if (reopened_destroyed) {
+      tree->destroyed = prev_destroyed;
+      tree->destroyed_by_txn = prev_destroyed_by_txn;
+      tree->next_generation = prev_generation;
+    }
+  };
+  if (reopened_destroyed || tree->next_generation != epoch) {
+    if (const Status reprobe = probe(); reprobe != Status::kSuccess) {
+      restore_destroyed_on_error();
+      return reprobe;
+    }
+  }
+  if (fresh.empty()) {
+    restore_destroyed_on_error();
+    return Status::kSuccess;
+  }
+  StatusOr<lsn_t> lsn_or = txn.LsmPutBatchLog(tree_id, suffix, fresh);
+  if (!lsn_or.HasValue()) {
+    restore_destroyed_on_error();
+    return lsn_or.GetStatus();
+  }
+  const lsn_t lsn = lsn_or.Value();
+  for (const std::string& prefix : fresh) {
+    full.assign(prefix);
+    full.append(suffix);
+    tree->MutateMemtableEntryLocked(full, [&](LsmTreeState::MemEntry& entry) {
+      entry.value.clear();
+      entry.deleted = false;
+      entry.generation = tree->next_generation++;
+      entry.write_lsn = lsn;
+      entry.uncommitted_owners.push_back(txn.ID());
+    });
+    ++tree->active_uncommitted_ops;
+  }
+  AccountTreeMemoryLocked(*tree);
+  if (inserted != nullptr) {
+    *inserted = fresh.size();
+  }
+  return Status::kSuccess;
+}
+
 Status PageManager::LsmUpdate(Transaction& txn, page_id_t tree_id,
                               std::string_view key, std::string_view value) {
   LsmTreeState* tree = nullptr;
@@ -4025,6 +4173,63 @@ Status PageManager::LsmDestroy(Transaction& txn, page_id_t tree_id) {
   return Status::kSuccess;
 }
 
+Status PageManager::ApplyLsmPutBatchCommit(txn_id_t txn_id, lsn_t commit_lsn,
+                                           const LogRecord& r,
+                                           TransactionCommitState* state) {
+  // What one kLsmPut commit per key would do, under one tree latch. Every key
+  // is an empty-valued put with no pre-image, so the committed image is
+  // "live, empty" whatever else committed on the key; only the in-memory
+  // overlays are consulted for the newer committed LSN. A sorted run cannot
+  // hold a different value for a key of a tree written by LsmInsertBatch
+  // (see page_manager.hpp), so it is not probed per key.
+  NoteCommitReflected(commit_lsn);
+  const lsn_t rec_lsn =
+      r.record_lsn == LogRecord::kUnknownRecordLsn ? commit_lsn : r.record_lsn;
+  const std::vector<std::string> keys = r.LsmBatchKeys();
+  if (keys.empty()) {
+    return StatusError(StatusCode::kCorrupt, "malformed kLsmPutBatch record");
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = GetOrCreateTreeLocked(r.pid);
+  }
+  {
+    std::unique_lock tree_lk(tree->mutex);
+    tree->committed_destroyed = false;
+    for (const std::string& key : keys) {
+      lsn_t existing_lsn = 0;
+      if (auto it = tree->committed_mem.find(key);
+          it != tree->committed_mem.end()) {
+        existing_lsn = it->second.committed_lsn;
+      } else if (auto im = tree->immutable_mem.find(key);
+                 im != tree->immutable_mem.end()) {
+        existing_lsn = im->second.committed_lsn;
+      }
+      tree->SetCommittedEntryLocked(
+          key, LsmTreeState::CommittedEntry{
+                   .value = std::string(),
+                   .deleted = false,
+                   .committed_lsn = std::max(rec_lsn, existing_lsn),
+               });
+      tree->UpdateOrEraseMemtableEntryLocked(
+          key, [&](LsmTreeState::MemEntry& me) {
+            RemoveOneOwnerFromFront(&me.uncommitted_owners, txn_id);
+            return !me.uncommitted_owners.empty();
+          });
+      if (tree->active_uncommitted_ops > 0) {
+        --tree->active_uncommitted_ops;
+      }
+    }
+    AccountTreeMemoryLocked(*tree);
+  }
+  if (state != nullptr) {
+    state->any_lsm_commit = true;
+    state->last_lsm_tree = r.pid;
+  }
+  return Status::kSuccess;
+}
+
 void PageManager::BeginTransactionCommit(txn_id_t txn_id) {
   txn_id_t cur_max = max_committed_txn_id_.load(std::memory_order_relaxed);
   while (txn_id > cur_max && !max_committed_txn_id_.compare_exchange_weak(
@@ -4036,6 +4241,9 @@ void PageManager::BeginTransactionCommit(txn_id_t txn_id) {
 Status PageManager::ApplyTransactionCommitRecord(
     txn_id_t txn_id, lsn_t commit_lsn, const LogRecord& r,
     TransactionCommitState* state) {
+  if (r.type == LogType::kLsmPutBatch) {
+    return ApplyLsmPutBatchCommit(txn_id, commit_lsn, r, state);
+  }
   // Lock-order note: every switch case acquires Page::Latch() BEFORE
   // blocks_mu_ (docs/lock_order.md) and releases blocks_mu_ before faulting an
   // evicted page back in.
@@ -4415,6 +4623,13 @@ void PageManager::BeginTransactionAbort(txn_id_t txn_id) {
 
 void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
                                               const LogRecord& r) {
+  if (r.type == LogType::kLsmPutBatch) {
+    const std::vector<LogRecord> puts = r.ExpandLsmPutBatch();
+    for (const LogRecord& put : std::views::reverse(puts)) {
+      ApplyTransactionAbortRecord(txn_id, put);
+    }
+    return;
+  }
   // Lock-order note: each switch case acquires Page::Latch() BEFORE
   // blocks_mu_ (docs/lock_order.md) and releases blocks_mu_ before faulting an
   // evicted page back in.
@@ -6601,6 +6816,12 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
 }
 
 Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
+  if (r.type == LogType::kLsmPutBatch) {
+    for (const LogRecord& put : r.ExpandLsmPutBatch()) {
+      RETURN_IF_FAIL(ReplayCommittedRecord(lsn, put));
+    }
+    return Status::kSuccess;
+  }
   // Single-threaded Pass 2 recovery invariant: ReplayCommittedRecord is
   // invoked sequentially in LSN order before the database opens to concurrent
   // traffic, so page content latches are not acquired here.

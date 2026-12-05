@@ -867,6 +867,9 @@ class Transaction final {
                             std::string_view value,
                             std::string_view prev_value = {},
                             bool had_prev = false);
+  // kLsmPutBatch: new empty-valued keys prefixes[i] + suffix (sorted).
+  StatusOr<lsn_t> LsmPutBatchLog(page_id_t root, std::string_view suffix,
+                                 const std::vector<std::string>& prefixes);
   StatusOr<lsn_t> LsmDeleteLog(page_id_t root, std::string_view key,
                                std::string_view prev_value = {});
   StatusOr<lsn_t> LsmDestroyLog(page_id_t root);

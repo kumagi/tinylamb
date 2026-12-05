@@ -23,6 +23,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/constants.hpp"
 #include "page/page_type.hpp"
@@ -47,6 +48,10 @@ enum class LogType : uint8_t {
   kAbort,
   kBeginCheckpoint,
   kEndCheckpoint,
+  // One row's new, empty-valued LSM keys (search-index postings), all with
+  // the record's LSN. Equivalent to one kLsmPut per key with had_prev=false;
+  // every consumer expands it (LogRecord::ExpandLsmPutBatch).
+  kLsmPutBatch,
 };
 
 // T2115: symbolic name for dumps / DEBUG logs.  A raw uint8 left every
@@ -58,7 +63,9 @@ enum class LogType : uint8_t {
 // Logical LSM & block mutation record for WAL persistence and fuzzy recovery.
 struct LogRecord {
   static constexpr uint16_t kLogRecordMagic = 0x4C53;  // "LS"
-  static constexpr uint16_t kCurrentVersion = 7;
+  static constexpr uint16_t kCurrentVersion = 8;
+  // Upper bound on keys in one kLsmPutBatch record; writers split above it.
+  static constexpr size_t kMaxLsmBatchKeys = 4096;
 
   LogRecord() = default;
   LogRecord(lsn_t prev, txn_id_t txn, LogType log_type);
@@ -106,6 +113,19 @@ struct LogRecord {
       std::string_view prev_value = {});
   [[nodiscard]] static LogRecord LsmDestroyLogRecord(lsn_t prev, txn_id_t txn,
                                                      page_id_t tree_id);
+  // kLsmPutBatch: every key is prefixes[i] + suffix. `prefixes` must make
+  // the full keys strictly ascending and hold 1..kMaxLsmBatchKeys entries.
+  // The suffix travels in `key`, the length-prefixed prefixes in
+  // `redo_data`.
+  [[nodiscard]] static LogRecord LsmPutBatchLogRecord(
+      lsn_t prev, txn_id_t txn, page_id_t tree_id, std::string_view suffix,
+      const std::vector<std::string>& prefixes);
+  // Full keys of a kLsmPutBatch record in ascending order; empty when the
+  // record is not a well-formed batch.
+  [[nodiscard]] std::vector<std::string> LsmBatchKeys() const;
+  [[nodiscard]] bool LsmBatchContainsKey(std::string_view full_key) const;
+  // The equivalent kLsmPut records (same owner, prev_lsn, record_lsn, tree).
+  [[nodiscard]] std::vector<LogRecord> ExpandLsmPutBatch() const;
 
   [[nodiscard]] size_t Size() const;
   [[nodiscard]] std::string Serialize() const;

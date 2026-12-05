@@ -90,6 +90,10 @@ class Database final : public CatalogReader {
   ~Database() override;
 
   TransactionContext BeginContext() { return {storage_->Begin(), this}; }
+  // Tests: make every new transaction take the WAL re-read path (ADR 0008).
+  void SetWalRereadThresholdBytesForTest(size_t bytes) {
+    storage_->tm_->SetWalRereadThresholdBytesForTest(bytes);
+  }
   TransactionContext BeginReadOnlyContext() {
     return {storage_->BeginReadOnly(), this};
   }

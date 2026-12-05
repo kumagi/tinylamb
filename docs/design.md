@@ -33,7 +33,7 @@
 | D6 | 実装完了 | 2026-09-02 | ルート適用、重複集合、最終結果fallbackを併用する |
 | D7 | 実装完了 | 2026-09-02 | Bytecode VM に短絡制御フローを実装する |
 | D8 | 実装完了 | 2026-09-02 | null-safe / RIGHT / FULL を含む spill 対応 hybrid join を実装する |
-| D9 | 実装完了（旧形式互換は撤退） | 2026-11-19 更新 | WAL レコード末尾に CRC32C を追加し、現行 version 7 のみ受理する |
+| D9 | 実装完了（旧形式互換は撤退） | 2026-11-19 更新 | WAL レコード末尾に CRC32C を追加し、現行 version 8 のみ受理する（2026-12 に kLsmPutBatch で 7→8） |
 | D10 | 旧方式を廃止・snapshot/WAL 復元へ置換 | 2026-11-11 更新 | PageManager が committed 状態を永続化する |
 | D11 | 旧 B+Tree 実装の記録 | 2026-09-02 | root lift-up の前提を厳密化し、subtree を再接続してから回収する |
 
