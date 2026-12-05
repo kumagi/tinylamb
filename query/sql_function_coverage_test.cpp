@@ -348,9 +348,9 @@ TEST_F(SqlFunctionCoverageTest, SubstrBranches) {
 
 TEST_F(SqlFunctionCoverageTest, ByteSubstrBranches) {
   ExpectRow("SELECT BYTE_SUBSTR('hello', 2), BYTE_SUBSTR('hello', -2)",
-            Row({Value("ello"), Value("lo")}));
-  ExpectScalar("SELECT BYTE_SUBSTR('hello', 2, 2)", Value("el"));
-  ExpectScalar("SELECT BYTE_SUBSTR('hello', 1, 0)", Value(""));
+            Row({Value::Bytes("ello"), Value::Bytes("lo")}));
+  ExpectScalar("SELECT BYTE_SUBSTR('hello', 2, 2)", Value::Bytes("el"));
+  ExpectScalar("SELECT BYTE_SUBSTR('hello', 1, 0)", Value::Bytes(""));
   ExpectNullScalar("SELECT BYTE_SUBSTR(NULL, 1)");
   ExpectError("SELECT BYTE_SUBSTR('hello', 2, -1)");
 }
@@ -410,7 +410,7 @@ TEST_F(SqlFunctionCoverageTest, ReplaceRepeatReverseBranches) {
   ExpectRow("SELECT REPEAT('ab', 3), REPEAT('ab', 0), REPEAT('', 5)",
             Row({Value("ababab"), Value(""), Value("")}));
   ExpectRow("SELECT REVERSE('abc'), REVERSE('€x'), BYTE_REVERSE('abc')",
-            Row({Value("cba"), Value("x€"), Value("cba")}));
+            Row({Value("cba"), Value("x€"), Value::Bytes("cba")}));
   ExpectNullScalar("SELECT REPLACE(NULL, 'a', 'b')");
   ExpectNullScalar("SELECT REVERSE(NULL)");
   ExpectError("SELECT REPEAT('a', -1)");
@@ -424,8 +424,8 @@ TEST_F(SqlFunctionCoverageTest, LeftRightBranches) {
   ExpectScalar("SELECT RIGHT('hello', 10)", Value("hello"));
   ExpectScalar("SELECT LEFT('héllo', 2)", Value("hé"));
   ExpectScalar("SELECT RIGHT('héllo', 2)", Value("lo"));
-  ExpectScalar("SELECT BYTE_LEFT('hello', 2)", Value("he"));
-  ExpectScalar("SELECT BYTE_RIGHT('hello', 3)", Value("llo"));
+  ExpectScalar("SELECT BYTE_LEFT('hello', 2)", Value::Bytes("he"));
+  ExpectScalar("SELECT BYTE_RIGHT('hello', 3)", Value::Bytes("llo"));
   ExpectNullScalar("SELECT LEFT(NULL, 2)");
   ExpectError("SELECT LEFT('hello', -1)");
   ExpectError("SELECT RIGHT('hello', -1)");
@@ -452,7 +452,7 @@ TEST_F(SqlFunctionCoverageTest, CodePointsBranches) {
   ExpectScalar(
       "SELECT CODE_POINTS_TO_STRING([128512])",
       Value("\xF0\x9F\x98\x80"));  // NOLINT(modernize-raw-string-literal)
-  ExpectScalar("SELECT CODE_POINTS_TO_BYTES([65, 66])", Value("AB"));
+  ExpectScalar("SELECT CODE_POINTS_TO_BYTES([65, 66])", Value::Bytes("AB"));
   ExpectScalar("SELECT CODE_POINTS_TO_STRING([])", Value(""));
   ExpectNullScalar("SELECT CODE_POINTS_TO_STRING(NULL)");
   ExpectError("SELECT CODE_POINTS_TO_STRING(5)");
@@ -829,7 +829,7 @@ TEST_F(SqlFunctionCoverageTest, CastIntervalBranches) {
 }
 
 TEST_F(SqlFunctionCoverageTest, CastBytesBranches) {
-  ExpectScalar("SELECT CAST('abc' AS BYTES)", Value("abc"));
+  ExpectScalar("SELECT CAST('abc' AS BYTES)", Value::Bytes("abc"));
   ExpectScalar("SELECT CAST(CAST('abc' AS BYTES) AS STRING)", Value("abc"));
 }
 
@@ -1011,29 +1011,31 @@ TEST_F(SqlFunctionCoverageTest, FunctionArityErrorBranches) {
 // ---------------------------------------------------------------------------
 
 TEST_F(SqlFunctionCoverageTest, BytesOverloadsOfStringFunctions) {
-  ExpectScalar("SELECT REVERSE(CAST('abc' AS BYTES))", Value("cba"));
-  ExpectScalar("SELECT SUBSTR(CAST('abcdef' AS BYTES), 2, 3)", Value("bcd"));
+  ExpectScalar("SELECT REVERSE(CAST('abc' AS BYTES))", Value::Bytes("cba"));
+  ExpectScalar("SELECT SUBSTR(CAST('abcdef' AS BYTES), 2, 3)",
+               Value::Bytes("bcd"));
   ExpectScalar("SELECT BYTE_SUBSTR(CAST('abcdef' AS BYTES), 2, 3)",
-               Value("bcd"));
+               Value::Bytes("bcd"));
   ExpectScalar("SELECT LENGTH(CAST('abc' AS BYTES))", Value(3));
   ExpectScalar("SELECT OCTET_LENGTH(CAST('abc' AS BYTES))", Value(3));
   ExpectScalar("SELECT TRIM(CAST('xxaxx' AS BYTES), CAST('x' AS BYTES))",
-               Value("a"));
+               Value::Bytes("a"));
   ExpectScalar("SELECT LTRIM(CAST('xxaxx' AS BYTES), CAST('x' AS BYTES))",
-               Value("axx"));
+               Value::Bytes("axx"));
   ExpectScalar("SELECT RTRIM(CAST('axxx' AS BYTES), CAST('x' AS BYTES))",
-               Value("a"));
-  ExpectScalar("SELECT LEFT(CAST('abcdef' AS BYTES), 2)", Value("ab"));
-  ExpectScalar("SELECT RIGHT(CAST('abcdef' AS BYTES), 2)", Value("ef"));
-  ExpectScalar("SELECT REPEAT(CAST('ab' AS BYTES), 3)", Value("ababab"));
+               Value::Bytes("a"));
+  ExpectScalar("SELECT LEFT(CAST('abcdef' AS BYTES), 2)", Value::Bytes("ab"));
+  ExpectScalar("SELECT RIGHT(CAST('abcdef' AS BYTES), 2)", Value::Bytes("ef"));
+  ExpectScalar("SELECT REPEAT(CAST('ab' AS BYTES), 3)",
+               Value::Bytes("ababab"));
   ExpectScalar("SELECT LPAD(CAST('x' AS BYTES), 3, CAST('ab' AS BYTES))",
-               Value("abx"));
+               Value::Bytes("abx"));
   ExpectScalar("SELECT RPAD(CAST('x' AS BYTES), 3, CAST('ab' AS BYTES))",
-               Value("xab"));
+               Value::Bytes("xab"));
   ExpectScalar(
       "SELECT REPLACE(CAST('aaa' AS BYTES), CAST('a' AS BYTES), "
       "CAST('b' AS BYTES))",
-      Value("bbb"));
+      Value::Bytes("bbb"));
   ExpectScalar("SELECT INSTR(CAST('abcabc' AS BYTES), CAST('b' AS BYTES))",
                Value(2));
   ExpectScalar("SELECT STARTS_WITH(CAST('abc' AS BYTES), CAST('ab' AS BYTES))",
@@ -1047,7 +1049,7 @@ TEST_F(SqlFunctionCoverageTest, BytesOverloadsOfStringFunctions) {
   ExpectScalar("SELECT SPLIT(CAST('a,b' AS BYTES), CAST(',' AS BYTES))",
                Value::Array({Value("a"), Value("b")}, "STRING"));
   ExpectScalar("SELECT CONCAT(CAST('a' AS BYTES), CAST('b' AS BYTES))",
-               Value("ab"));
+               Value::Bytes("ab"));
   ExpectScalar(
       "SELECT REGEXP_CONTAINS(CAST('abc' AS BYTES), "
       "CAST('b' AS BYTES))",
@@ -1055,11 +1057,11 @@ TEST_F(SqlFunctionCoverageTest, BytesOverloadsOfStringFunctions) {
   ExpectScalar(
       "SELECT REGEXP_EXTRACT(CAST('a1b2' AS BYTES), "
       "CAST('[0-9]' AS BYTES))",
-      Value("1"));
+      Value::Bytes("1"));
   ExpectScalar(
       "SELECT REGEXP_REPLACE(CAST('aaa' AS BYTES), "
       "CAST('a' AS BYTES), CAST('b' AS BYTES))",
-      Value("bbb"));
+      Value::Bytes("bbb"));
   ExpectError("SELECT SUBSTR(CAST('a' AS BYTES))");
   ExpectError("SELECT REPEAT(CAST('a' AS BYTES))");
 }
@@ -1215,7 +1217,7 @@ TEST_F(SqlFunctionCoverageTest, StringOverloadShapes) {
   ExpectScalar("SELECT TRIM('xxaxxx', 'x')", Value("a"));
   ExpectScalar("SELECT INITCAP('hello big world')", Value("Hello Big World"));
   ExpectScalar("SELECT CODE_POINTS_TO_STRING([65, 66])", Value("AB"));
-  ExpectScalar("SELECT CODE_POINTS_TO_BYTES([65, 66])", Value("AB"));
+  ExpectScalar("SELECT CODE_POINTS_TO_BYTES([65, 66])", Value::Bytes("AB"));
   // position 1, occurrence 2: the second digit (reference GoogleSQL: '2').
   ExpectScalar("SELECT REGEXP_EXTRACT('a1b2', '[0-9]', 1, 2)", Value("2"));
   ExpectScalar("SELECT REGEXP_INSTR('abc', 'b')", Value(2));

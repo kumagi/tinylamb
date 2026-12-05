@@ -1288,8 +1288,10 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
     return ColumnTypeInfo{.type = ValueType::kVarChar,
                           .text_domain = TextDomain::kTimestamp};
   }
-  if (type == "datetime" || type == "time" || type == "bytes" ||
-      type == "json") {
+  if (type == "bytes") {
+    return ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
+  }
+  if (type == "datetime" || type == "time" || type == "json") {
     return ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
   }
   if (type == "array" || type.starts_with("array<")) {

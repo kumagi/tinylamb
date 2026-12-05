@@ -74,7 +74,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
           v.type == ValueType::kInt64 && v.IsUnsigned() &&
           static_cast<uint64_t>(v.value.int_value) >= (uint64_t{1} << 63);
       if (unsigned_high) {
-        out->push_back(static_cast<char>(ValueType::kArray) + 1);
+        out->push_back(static_cast<char>(ValueType::kBytes) + 1);
         const uint64_t be = BSwap64(static_cast<uint64_t>(v.value.int_value));
         out->append(reinterpret_cast<const char*>(&be), 8);
         break;
@@ -94,6 +94,29 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
       const std::string_view s(v.value.varchar_value.data(),
                                v.value.varchar_value.size());
       out->push_back(static_cast<char>(ValueType::kVarChar));
+      if (s.empty()) {
+        out->append(9, '\0');
+        break;
+      }
+      for (size_t i = 0;; i += 8) {
+        if (9 <= s.size() - i) {
+          out->append(s.substr(i, 8));
+          out->push_back('\x09');
+        } else {
+          const size_t tail = s.size() - i;
+          out->append(s.substr(i, tail));
+          out->append(8 - tail, '\0');
+          out->push_back(
+              static_cast<char>((s.size() % 8) + (s.size() % 8 == 0 ? 8 : 0)));
+          break;
+        }
+      }
+      break;
+    }
+    case ValueType::kBytes: {
+      const std::string_view s(v.value.varchar_value.data(),
+                               v.value.varchar_value.size());
+      out->push_back(static_cast<char>(8));  // kMemcomparableBytes
       if (s.empty()) {
         out->append(9, '\0');
         break;

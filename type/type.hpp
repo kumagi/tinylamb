@@ -55,6 +55,7 @@ enum class TypeTag : uint8_t {
   kCastExp,
   kWindowFunctionExp,
   kLambdaExp,
+  kBytes,
 };
 
 class Type {

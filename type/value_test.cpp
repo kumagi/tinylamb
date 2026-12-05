@@ -2196,4 +2196,64 @@ TEST(ValueTest, CopyAndMovePreserveOwnedVarcharSubslices) {
   EXPECT_EQ(move_assigned.AsStringView(), "slice");
 }
 
+TEST(ValueTest, BytesTypeRoundTripOrderingAndMemcomparable) {
+  const std::string raw_bin("\x00\x01\xff\x80\xfe", 5);
+  const Value b1 = Value::Bytes(raw_bin);
+  const Value b2 = Value::Bytes(std::string_view(raw_bin));
+  const Value b3 = Value::Bytes("abc");
+  const Value s3("abc");
+
+  EXPECT_EQ(b1.type, ValueType::kBytes);
+  EXPECT_TRUE(b1.IsBytes());
+  EXPECT_EQ(b1.AsBytesView(), raw_bin);
+  EXPECT_EQ(b1, b2);
+  EXPECT_NE(b3, s3);
+  EXPECT_FALSE(b3.TryLess(s3).HasValue());
+  EXPECT_EQ(b3.AsString(), "b\"abc\"");
+  EXPECT_EQ(Value::Bytes(std::string("\x00\xff", 2)).AsString(),
+            "b\"\\x00\\xff\"");
+
+  // Copy & move semantics preserve kBytes and arbitrary binary payload.
+  Value copied(b1);
+  Value moved(std::move(copied));
+  EXPECT_EQ(moved.type, ValueType::kBytes);
+  EXPECT_EQ(moved.AsBytesView(), raw_bin);
+
+  // Encoder / Decoder round-trip.
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << b1;
+  Decoder dec(ss);
+  Value decoded;
+  dec >> decoded;
+  EXPECT_EQ(decoded.type, ValueType::kBytes);
+  EXPECT_EQ(decoded, b1);
+
+  // Memcomparable round-trip and lexicographical ordering.
+  const Value b_empty = Value::Bytes("");
+  const Value b_a = Value::Bytes(std::string("\x00\x01", 2));
+  const Value b_b = Value::Bytes(std::string("\x00\xff", 2));
+  const Value b_c = Value::Bytes(std::string("\xff", 1));
+  const std::string enc_empty = b_empty.EncodeMemcomparableFormat();
+  const std::string enc_a = b_a.EncodeMemcomparableFormat();
+  const std::string enc_b = b_b.EncodeMemcomparableFormat();
+  const std::string enc_c = b_c.EncodeMemcomparableFormat();
+  EXPECT_LT(enc_empty, enc_a);
+  EXPECT_LT(enc_a, enc_b);
+  EXPECT_LT(enc_b, enc_c);
+
+  Value mem_decoded;
+  mem_decoded.DecodeMemcomparableFormat(enc_b);
+  EXPECT_EQ(mem_decoded.type, ValueType::kBytes);
+  EXPECT_EQ(mem_decoded, b_b);
+
+  // Tag must not collide with UINT64 (6) or INTERVAL (7).
+  Value u64(int64_t{1});
+  u64.SetUnsigned();
+  Value iv("1-0 0 0:0:0");
+  iv.SetInterval();
+  EXPECT_NE(enc_b[0], u64.EncodeMemcomparableFormat()[0]);
+  EXPECT_NE(enc_b[0], iv.EncodeMemcomparableFormat()[0]);
+}
+
 }  // namespace tinylamb

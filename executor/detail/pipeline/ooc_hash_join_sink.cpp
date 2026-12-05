@@ -114,6 +114,29 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
       }
       break;
     }
+    case ValueType::kBytes: {
+      const std::string_view s(v.value.varchar_value.data(),
+                               v.value.varchar_value.size());
+      out->push_back(static_cast<char>(8));  // kMemcomparableBytes
+      if (s.empty()) {
+        out->append(9, '\0');
+        break;
+      }
+      for (size_t i = 0;; i += 8) {
+        if (9 <= s.size() - i) {
+          out->append(s.substr(i, 8));
+          out->push_back('\x09');
+        } else {
+          const size_t tail = s.size() - i;
+          out->append(s.substr(i, tail));
+          out->append(8 - tail, '\0');
+          out->push_back(
+              static_cast<char>((s.size() % 8) + (s.size() % 8 == 0 ? 8 : 0)));
+          break;
+        }
+      }
+      break;
+    }
     case ValueType::kDouble: {
       out->push_back(static_cast<char>(ValueType::kDouble));
       double d = v.value.double_value;

@@ -459,7 +459,8 @@ long double Position(const Value& value) {
       return static_cast<long double>(value.value.int_value);
     case ValueType::kDouble:
       return static_cast<long double>(value.value.double_value);
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       long double position = 0;
       for (size_t i = 0; i < 8; ++i) {
         position *= 257;
@@ -1913,6 +1914,7 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
         break;
       }
       case ValueType::kVarChar:
+      case ValueType::kBytes:
       case ValueType::kArray:
         decoder >> count >> distinct;
         break;

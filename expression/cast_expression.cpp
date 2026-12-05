@@ -904,8 +904,11 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     // CAST(x AS DECIMAL(p,s)) yields a numeric value, not text.
     return {ValueType::kDouble, TypeTag::kDouble};
   }
+  if (upper == "BYTES") {
+    return {ValueType::kBytes, TypeTag::kBytes};
+  }
   if (upper == "STRING" || upper == "VARCHAR" || upper == "TEXT" ||
-      upper == "BYTES" || upper == "JSON" || upper == "DATETIME" ||
+      upper == "JSON" || upper == "DATETIME" ||
       upper == "TIMESTAMP" || upper == "TIME" || upper == "INTERVAL" ||
       upper.find("PB") != std::string::npos ||
       upper.find("PROTO") != std::string::npos) {
@@ -1053,7 +1056,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       ASSIGN_OR_RETURN(std::string, encoded,
                        (EncodeProtoWireMessage(
                            marker, std::string_view(val.value.varchar_value))));
-      return Value(std::move(encoded));
+      return Value::Bytes(std::move(encoded));
     }
   }
   // Registered GoogleSQL enums validate strictly: integers must be known
@@ -1390,11 +1393,12 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       if (val.IsNull()) {
         return Value();
       }
-      if (val.type == ValueType::kVarChar || val.type == ValueType::kInt64 ||
-          val.type == ValueType::kDouble) {
-        const std::string raw = val.type == ValueType::kVarChar
-                                    ? std::string(val.value.varchar_value)
-                                    : val.AsString();
+      if (val.type == ValueType::kVarChar || val.type == ValueType::kBytes ||
+          val.type == ValueType::kInt64 || val.type == ValueType::kDouble) {
+        const std::string raw =
+            (val.type == ValueType::kVarChar || val.type == ValueType::kBytes)
+                ? std::string(val.value.varchar_value)
+                : val.AsString();
         // DecodeProtoWireBytes returns std::optional; a failed decode is
         // checked via has_value() and falls through to the TEXT path below.
         if (std::optional<std::string> decoded =
@@ -1722,6 +1726,16 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         break;
       }
       case ValueType::kVarChar: {
+        if (val.type == ValueType::kBytes) {
+          if (!IsValidUtf8Text(val.value.varchar_value)) {
+            if (safe) {
+              return Value();
+            }
+            return StatusError(StatusCode::kInvalidArgument,
+                               "CAST(BYTES AS STRING): invalid UTF-8");
+          }
+          return Value(std::string(val.value.varchar_value));
+        }
         // Note: BOOL values are stored as INT64 without a boolean tag, so
         // `is_bool` here cannot identify a BOOL source. GoogleSQL casts them
         // to "true"/"false" at the AST boundary; this unreachable branch used
@@ -1768,6 +1782,15 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           return Value(std::move(iv_text)).WithInterval();
         }
         return Value(std::move(s));
+      }
+      case ValueType::kBytes: {
+        if (val.type == ValueType::kBytes) {
+          return val;
+        }
+        if (val.type == ValueType::kVarChar) {
+          return Value::Bytes(val.value.varchar_value);
+        }
+        return Value::Bytes(val.AsString());
       }
       case ValueType::kDate: {
         if (val.type == ValueType::kDate) {

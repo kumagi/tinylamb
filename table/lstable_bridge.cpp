@@ -101,6 +101,9 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
       case ValueType::kVarChar:
         vt = ValueType::kVarChar;
         break;
+      case ValueType::kBytes:
+        vt = ValueType::kBytes;
+        break;
       default:
         return std::nullopt;
     }
@@ -219,7 +222,8 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
         }
         break;
       }
-      case ValueType::kVarChar: {
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
         if (static_cast<size_t>(end - cursor) < sizeof(bin_size_t)) {
           return false;
         }
@@ -1249,6 +1253,9 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
       case ValueType::kVarChar:
         vt = ValueType::kVarChar;
         break;
+      case ValueType::kBytes:
+        vt = ValueType::kBytes;
+        break;
       default:
         full_pax_ready_.store(true, std::memory_order_release);
         return nullptr;
@@ -1309,6 +1316,9 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
             }
             case ValueType::kVarChar:
               vals.emplace_back(std::string(cb.VarcharAt(r)));
+              break;
+            case ValueType::kBytes:
+              vals.push_back(Value::Bytes(cb.VarcharAt(r)));
               break;
             default:
               vals.emplace_back();
@@ -2585,6 +2595,9 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
               }
               case ValueType::kVarChar:
                 vals.emplace_back(std::string(col.VarcharAt(r)));
+                break;
+              case ValueType::kBytes:
+                vals.push_back(Value::Bytes(col.VarcharAt(r)));
                 break;
               default:
                 vals.emplace_back();

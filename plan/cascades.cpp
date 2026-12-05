@@ -1575,6 +1575,7 @@ void AppendIdentityValue(IdentityBuffer& out, const Value& value) {
       out << std::bit_cast<uint64_t>(value.value.double_value);
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       AppendIdentityString(out, value.value.varchar_value);
       break;
     case ValueType::kArray: {

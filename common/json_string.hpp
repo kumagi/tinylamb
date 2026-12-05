@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "common/string_util.hpp"
+
 namespace tinylamb::json_text {
 
 // Appends `text` as a quoted, escaped JSON string literal to `out`.
@@ -92,11 +94,21 @@ inline std::string EncodeJsonString(std::string_view text) {
   return out;
 }
 
+// Validated JSON string encoder: rejects invalid UTF-8 identically on both
+// the fast path (no escaped bytes) and the escaped path.
+inline std::optional<std::string> TryEncodeJsonString(std::string_view text) {
+  if (!IsValidUtf8Text(text)) {
+    return std::nullopt;
+  }
+  return EncodeJsonString(text);
+}
+
 // Decode one complete JSON string, including UTF-16 escape pairs. Escaped
 // U+0000 is valid JSON and is retained in the length-bearing result; a raw
-// control byte in the JSON text is rejected.
+// control byte or invalid UTF-8 byte sequence in the JSON text is rejected.
 inline std::optional<std::string> DecodeJsonString(std::string_view text) {
-  if (text.size() < 2 || text.front() != '"' || text.back() != '"') {
+  if (text.size() < 2 || text.front() != '"' || text.back() != '"' ||
+      !IsValidUtf8Text(text)) {
     return std::nullopt;
   }
   std::string out;

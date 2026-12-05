@@ -132,7 +132,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
       !is_int64 || width == 0 ? 64 : static_cast<uint8_t>(4U << width);
   c.text_domain_ = TextDomain::kUnspecified;
   c.collation_ = 0;
-  if (raw_type > static_cast<uint8_t>(ValueType::kArray) ||
+  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) ||
       (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
       (decoded_collation > 2) ||
       (has_text_domain && (!is_varchar || c.interval_)) ||

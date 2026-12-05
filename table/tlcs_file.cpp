@@ -928,7 +928,8 @@ struct BlockStaging {
           }
           break;
         }
-        case ValueType::kVarChar: {
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
           const std::string_view sv = v.value.varchar_value;
           if (sv.size() != 1) {
             col.all_single_byte_varchar = false;
@@ -1059,7 +1060,8 @@ struct BlockStaging {
           }
           break;
         }
-        case ValueType::kVarChar: {
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
           if (std::cmp_less(end - cursor, sizeof(bin_size_t))) {
             return StatusError(StatusCode::kCorrupt,
                                "truncated row varchar length");
@@ -2924,6 +2926,9 @@ Status FillRowFromDecodedBlock(const TlcsFile::DecodedBlock& blk, uint32_t row,
       }
       case ValueType::kVarChar:
         out->values_[c] = Value(std::string(col.VarcharAt(row)));
+        break;
+      case ValueType::kBytes:
+        out->values_[c] = Value::Bytes(col.VarcharAt(row));
         break;
       default:
         out->values_[c] = Value();
@@ -7707,7 +7712,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
       return StatusError(StatusCode::kCorrupt,
                          "tlcs directory schema truncated");
     }
-    if (vt > static_cast<uint8_t>(ValueType::kArray) || u > 1) {
+    if (vt > static_cast<uint8_t>(ValueType::kBytes) || u > 1) {
       return StatusError(StatusCode::kCorrupt, "tlcs invalid column type byte");
     }
     const auto ftype = static_cast<ValueType>(vt);
@@ -7745,7 +7750,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     if (kind > static_cast<uint8_t>(TlcsDictKind::kPartialFrozen)) {
       return StatusError(StatusCode::kCorrupt, "tlcs unknown dict kind");
     }
-    if (vt > static_cast<uint8_t>(ValueType::kArray) || bw > 1 || ord > 1 ||
+    if (vt > static_cast<uint8_t>(ValueType::kBytes) || bw > 1 || ord > 1 ||
         sb > 1) {
       return StatusError(StatusCode::kCorrupt, "tlcs invalid dictionary flags");
     }

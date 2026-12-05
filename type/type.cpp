@@ -33,6 +33,7 @@ size_t Type::Size() const {
     case TypeTag::kDouble:
       return sizeof(double);
     case TypeTag::kVarChar:
+    case TypeTag::kBytes:
       return 0;
     case TypeTag::kDate:
       return sizeof(int64_t);
@@ -61,6 +62,8 @@ std::string Type::ToString() const {
       return "DOUBLE";
     case TypeTag::kVarChar:
       return "VARCHAR";
+    case TypeTag::kBytes:
+      return "BYTES";
     case TypeTag::kDate:
       return "DATE";
     case TypeTag::kArray:

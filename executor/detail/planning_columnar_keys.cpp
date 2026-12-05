@@ -349,6 +349,12 @@ void AppendMemcomparableValue(const Value& value, std::string* output) {
       AppendMemcomparableVarChar(value.value.varchar_value, output);
       return;
     }
+    case ValueType::kBytes: {
+      const size_t tag_pos = output->size();
+      AppendMemcomparableVarChar(value.value.varchar_value, output);
+      (*output)[tag_pos] = static_cast<char>(8);  // kMemcomparableBytes
+      return;
+    }
     case ValueType::kDouble: {
       // SQL equality folds signed zero; -0.0 must hash/encode as +0.0, as the
       // canonical hash_join.cpp encoder and Value's memcomparable format do.

@@ -258,21 +258,28 @@ class Value {
   [[nodiscard]] static Value DateFromDays(int64_t days);
   [[nodiscard]] static Value Array(std::vector<Value> elements,
                                    std::string element_sql_type);
+  [[nodiscard]] static Value Bytes(std::string bytes);
+  [[nodiscard]] static Value Bytes(std::string_view bytes);
+  [[nodiscard]] static Value Bytes(const char* bytes) {
+    return Bytes(std::string_view(bytes));
+  }
   [[nodiscard]] int64_t DateDays() const;
   [[nodiscard]] bool IsArray() const { return type == ValueType::kArray; }
+  [[nodiscard]] bool IsBytes() const { return type == ValueType::kBytes; }
   [[nodiscard]] const std::vector<Value>& ArrayElements() const;
   [[nodiscard]] const std::string& ArrayElementSqlType() const;
   // The copy/move quartet below keeps scalars (kNull/kInt64/kDouble/kDate) on
   // a straight-line fast path: scalar payloads carry no heap state, so only
-  // value/type/collation move.  The heap paths (VarChar/Array) live in
+  // value/type/collation move.  The heap paths (VarChar/Bytes/Array) live in
   // noinline cold functions in value.cpp -- hot scan/fold callers exhaust
   // their inliner budget long before reaching these, and an out-of-line
   // scalar assign showed up as a top profile entry on multi-million-row
   // aggregate folds.  A scalar overwrite leaves any stale owned_data
   // payload in place: it stays unreachable behind the type tag (bounded to
   // one old payload per slot) and the implicit destructor releases it.
-#define TINYLAMB_VALUE_SCALAR(t) \
-  ((t) != ValueType::kVarChar && (t) != ValueType::kArray)
+#define TINYLAMB_VALUE_SCALAR(t)                                         \
+  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes &&             \
+   (t) != ValueType::kArray)
   [[gnu::always_inline]] Value(const Value& o) : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
       collation_ = o.collation_;
@@ -432,6 +439,8 @@ class Value {
         }
         return value.varchar_value == rhs.value.varchar_value;
       }
+      case ValueType::kBytes:
+        return value.varchar_value == rhs.value.varchar_value;
       default:
         break;
     }
@@ -470,6 +479,8 @@ class Value {
           // and GROUP BY (#11464), so every VARCHAR pair tails into LessSlow.
           break;
         }
+        case ValueType::kBytes:
+          return value.varchar_value < rhs.value.varchar_value;
         default:
           break;
       }
@@ -566,6 +577,18 @@ class Value {
     }
     return value.varchar_value;
   }
+  [[nodiscard]] std::string_view AsBytesView() const {
+    if (type != ValueType::kBytes) {
+      ThrowAsStringView();
+    }
+    return value.varchar_value;
+  }
+  [[nodiscard]] std::string_view RawBytesView() const {
+    if (type != ValueType::kVarChar && type != ValueType::kBytes) {
+      ThrowAsStringView();
+    }
+    return value.varchar_value;
+  }
   [[noreturn]] static void ThrowAsInt64();
   [[noreturn]] static void ThrowAsDouble();
   [[noreturn]] static void ThrowAsStringView();
@@ -605,12 +628,24 @@ class Value {
     value.varchar_value = owned_data;
     collation_ = 0;
   }
+  void SetBytes(std::string&& b) {
+    owned_data = std::move(b);
+    type = ValueType::kBytes;
+    value.varchar_value = owned_data;
+    collation_ = 0;
+  }
   // T1320: deep-copies `s` into this value's owned storage (the old name
   // suggested a zero-copy view; CopyFromStringView says what runs). The
   // paired AsStringView() really is non-owning.
   void CopyFromStringView(std::string_view s) {
     owned_data.assign(s);
     type = ValueType::kVarChar;
+    value.varchar_value = owned_data;
+    collation_ = 0;
+  }
+  void CopyFromBytesView(std::string_view b) {
+    owned_data.assign(b);
+    type = ValueType::kBytes;
     value.varchar_value = owned_data;
     collation_ = 0;
   }

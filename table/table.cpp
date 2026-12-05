@@ -38,6 +38,7 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/string_util.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
@@ -269,8 +270,24 @@ Status Table::CheckRowConstraints(const Row& row) const {
                        "row column count does not match table schema");
   }
   for (slot_t i = 0; i < schema_.ColumnCount(); ++i) {
+    const Column& col = schema_.GetColumn(i);
+    if (!row[i].IsNull()) {
+      if (col.Type() == ValueType::kBytes && row[i].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTES column requires a BYTES value");
+      }
+      if (col.Type() == ValueType::kVarChar && row[i].type == ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "STRING column cannot accept a BYTES value");
+      }
+      if (col.Type() == ValueType::kVarChar && row[i].type == ValueType::kVarChar &&
+          !IsValidUtf8Text(row[i].value.varchar_value)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid UTF-8 string for column " + col.Name().name);
+      }
+    }
     if (!row[i].IsNull() &&
-        schema_.GetColumn(i).IsInterval() != row[i].IsInterval()) {
+        col.IsInterval() != row[i].IsInterval()) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "INTERVAL assignment requires an explicit matching type");
@@ -664,6 +681,7 @@ bool KeyColumnChanged(const Value& a, const Value& b) {
     case ValueType::kDate:
       return a.value.int_value != b.value.int_value;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       return a.value.varchar_value != b.value.varchar_value;
     case ValueType::kDouble:
       return std::bit_cast<uint64_t>(a.value.double_value) !=

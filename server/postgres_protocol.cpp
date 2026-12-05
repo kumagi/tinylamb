@@ -59,6 +59,18 @@ std::string ValueText(const Value& value) {
       return value.AsString();
     case ValueType::kVarChar:
       return std::string(value.value.varchar_value);
+    case ValueType::kBytes: {
+      static constexpr char kHex[] = "0123456789abcdef";
+      const std::string_view sv = value.value.varchar_value;
+      std::string out;
+      out.reserve(2 + sv.size() * 2);
+      out += "\\x";
+      for (unsigned char byte : sv) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0F]);
+      }
+      return out;
+    }
     case ValueType::kDate:
       return value.AsString();
     case ValueType::kDouble:
@@ -97,6 +109,8 @@ PgType ToPgType(ValueType type) {
       return {.oid = 701, .length = 8};  // float8
     case ValueType::kDate:
       return {.oid = 1082, .length = 4};  // date
+    case ValueType::kBytes:
+      return {.oid = 17, .length = -1};  // bytea
     case ValueType::kNull:  // untyped NULL / unknown column type -> text
     case ValueType::kVarChar:
     case ValueType::kArray:
@@ -499,7 +513,8 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value) {
       AppendUint32(wire_out, std::bit_cast<uint32_t>(pg_days));
       return Status::kSuccess;
     }
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       const std::string_view sv = value.value.varchar_value;
       if (sv.size() > std::numeric_limits<uint32_t>::max()) {
         return StatusError(
@@ -1224,7 +1239,8 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
     }
     const uint16_t fmt = ResolveColumnFormat(result_formats, c);
     if (!col.IsHeterogeneous()) {
-      if (col.Type() == ValueType::kVarChar &&
+      if ((col.Type() == ValueType::kVarChar ||
+           col.Type() == ValueType::kBytes) &&
           col.StringData()[row_idx].size() >
               static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
         return StatusError(StatusCode::kTooBigData,
@@ -1286,7 +1302,8 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             wire_out->append(cell.data(), cell.size());
             continue;
           }
-          case ValueType::kVarChar: {
+          case ValueType::kVarChar:
+          case ValueType::kBytes: {
             const std::string& s = col.StringData()[row_idx];
             AppendUint32(wire_out, static_cast<uint32_t>(s.size()));
             wire_out->append(s);

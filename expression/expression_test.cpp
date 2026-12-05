@@ -2989,14 +2989,14 @@ TEST(ExpressionTest, CastStringWithHyphensToBytesPreservesRawBytes) {
   auto cast_date_str =
       CastExpressionExp(ConstantValueExp(Value("2026-01-02")), "BYTES", false);
   Value date_bytes = cast_date_str->Evaluate(dummy_row, dummy_schema);
-  ASSERT_EQ(date_bytes.type, ValueType::kVarChar);
+  ASSERT_EQ(date_bytes.type, ValueType::kBytes);
   EXPECT_EQ(std::string(date_bytes.value.varchar_value), "2026-01-02");
 
   auto cast_uuid_str = CastExpressionExp(
       ConstantValueExp(Value("550e8400-e29b-41d4-a716-446655440000")), "BYTES",
       false);
   Value uuid_bytes = cast_uuid_str->Evaluate(dummy_row, dummy_schema);
-  ASSERT_EQ(uuid_bytes.type, ValueType::kVarChar);
+  ASSERT_EQ(uuid_bytes.type, ValueType::kBytes);
   EXPECT_EQ(std::string(uuid_bytes.value.varchar_value),
             "550e8400-e29b-41d4-a716-446655440000");
 }

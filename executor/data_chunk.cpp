@@ -76,6 +76,9 @@ void UpdateZoneMapFrom(const ColumnVector& column, size_t index,
         zone_map->AddString(column.StringData()[index]);
       }
       break;
+    case ValueType::kBytes:
+      zone_map->Add(column.ValueAt(index));
+      break;
     case ValueType::kArray:
       // Arrays are non-NULL values with no scalar envelope; record them so
       // the zone stays eligible (matching ZoneMap::Add on the row path).
@@ -95,6 +98,7 @@ void UpdateZoneMapRange(const ColumnVector& column, size_t offset, size_t count,
       (column.Type() == ValueType::kInt64 && column.IsUnsigned()) ||
       (column.Type() == ValueType::kVarChar &&
        column.ColumnCollation() != Collation::kNone) ||
+      column.Type() == ValueType::kBytes ||
       column.Type() == ValueType::kArray) {
     for (size_t i = 0; i < count; ++i) {
       UpdateZoneMapFrom(column, offset + i, zone_map);
@@ -231,6 +235,7 @@ void UpdateZoneMapGather(const ColumnVector& column, const uint32_t* selection,
       (column.Type() == ValueType::kInt64 && column.IsUnsigned()) ||
       (column.Type() == ValueType::kVarChar &&
        column.ColumnCollation() != Collation::kNone) ||
+      column.Type() == ValueType::kBytes ||
       column.Type() == ValueType::kArray) {
     for (size_t i = 0; i < count; ++i) {
       UpdateZoneMapFrom(column, selection[i], zone_map);
@@ -535,6 +540,7 @@ void ColumnVector::Append(const Value& value) {
         doubles_.push_back(value.value.double_value);
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         strings_.emplace_back(value.value.varchar_value);
         break;
       case ValueType::kArray:
@@ -599,6 +605,7 @@ void ColumnVector::Append(Value&& value) {
         doubles_.push_back(value.value.double_value);
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         strings_.emplace_back(value.value.varchar_value);
         break;
       case ValueType::kArray:
@@ -684,6 +691,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
         doubles_.push_back(source.doubles_[index]);
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         strings_.emplace_back(source.strings_[index]);
         break;
       case ValueType::kArray:
@@ -759,6 +767,7 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
                       source.doubles_.begin() + static_cast<ptrdiff_t>(n));
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       strings_.insert(strings_.end(), source.strings_.begin(),
                       source.strings_.begin() + static_cast<ptrdiff_t>(n));
       ObserveSourceCollation(source);
@@ -860,6 +869,7 @@ void ColumnVector::AppendSlice(const ColumnVector& source, size_t offset,
                       source.doubles_.begin() + end_off);
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       strings_.insert(strings_.end(), source.strings_.begin() + begin_off,
                       source.strings_.begin() + end_off);
       ObserveSourceCollation(source);
@@ -945,7 +955,8 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
       }
       break;
     }
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       strings_.reserve(old_size + count);
       for (size_t i = 0; i < count; ++i) {
         strings_.push_back(source.strings_[selection[i]]);
@@ -1017,6 +1028,7 @@ void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
         doubles_.resize(size_, 0.0);
         break;
       case ValueType::kVarChar:
+      case ValueType::kBytes:
         strings_.resize(size_);
         break;
       case ValueType::kArray:
@@ -1319,6 +1331,7 @@ void ColumnVector::Reserve(size_t capacity) {
       doubles_.reserve(capacity);
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       strings_.reserve(capacity);
       break;
     case ValueType::kArray:
@@ -1360,6 +1373,7 @@ void ColumnVector::AppendDefault() {
       doubles_.push_back(0.0);
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       strings_.emplace_back();
       break;
     case ValueType::kArray:
@@ -1380,6 +1394,7 @@ void ColumnVector::MaterializeInferredStorage() {
       doubles_.resize(size_);
       break;
     case ValueType::kVarChar:
+    case ValueType::kBytes:
       strings_.resize(size_);
       break;
     case ValueType::kArray:
@@ -1413,6 +1428,8 @@ Value ColumnVector::ValueAt(size_t index) const {
       }
       return v;
     }
+    case ValueType::kBytes:
+      return Value::Bytes(strings_[index]);
     case ValueType::kArray:
       return nested_[index];
     case ValueType::kNull:

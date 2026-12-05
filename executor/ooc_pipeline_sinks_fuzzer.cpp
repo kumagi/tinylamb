@@ -99,7 +99,7 @@ std::string CanonicalRow(const Row& row) {
         oss << d;
       }
     } else {
-      if (static_cast<int>(v.type) > static_cast<int>(ValueType::kArray)) {
+      if (static_cast<int>(v.type) > static_cast<int>(ValueType::kBytes)) {
         std::fprintf(stderr, "BAD VALUE TYPE col=%zu/%zu type=%d int=%lld\n", i,
                      row.values_.size(), static_cast<int>(v.type),
                      static_cast<long long>(v.value.int_value));
