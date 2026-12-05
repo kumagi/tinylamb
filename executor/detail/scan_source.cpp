@@ -911,10 +911,18 @@ StatusOr<bool> TrySearchIndexSource(
   if (context.txn_.IndexKeysMayBeStale(selected->Root())) {
     return false;
   }
+  const auto collect_begin = std::chrono::steady_clock::now();
   ASSIGN_OR_RETURN(
       SearchCandidates, candidates,
       CollectSearchCandidates(context.txn_, *selected, query, budget));
+  const auto fetch_begin = std::chrono::steady_clock::now();
   auto* runtime = context.execution_runtime();
+  if (runtime != nullptr) {
+    runtime->search_index_postings += candidates.postings_read;
+    runtime->search_index_posting_ms +=
+        std::chrono::duration<double, std::milli>(fetch_begin - collect_begin)
+            .count();
+  }
   if (candidates.over_budget) {
     if (runtime != nullptr) {
       ++runtime->search_index_fallbacks;
@@ -995,6 +1003,10 @@ StatusOr<bool> TrySearchIndexSource(
   }
   RETURN_IF_FAIL(result->GetStatus());
   if (runtime != nullptr) {
+    runtime->search_index_fetch_ms +=
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - fetch_begin)
+            .count();
     ++runtime->search_index_scans;
     runtime->search_index_candidates += candidates.positions.size();
     runtime->scan_rows += candidates.positions.size();
