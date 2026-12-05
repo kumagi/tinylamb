@@ -35,6 +35,28 @@ is 0 or 1; when set, its generation identifies `<dbname>.blocks.<gen>` or
 `<dbname>.lsm.<gen>`, respectively. The writer emits generation 0 when the
 corresponding flag is clear; the loader limits the blocks generation to u32.
 
+### LSM run blocks
+
+A disk run in `<dbname>.lsm.<gen>` is a sequence of CRC-32C-protected data
+blocks, each addressed by one `LsmRunBlockMeta` (`last_key`, offset, length,
+entry count). A block is `magic (u32) | entry_count (u32) | entries | crc32c`
+and holds up to ~32 KiB of encoded entries and at most 1024 entries
+(`page/page_lsm_store.cpp`). Two entry encodings exist; the writer emits v2
+and the reader accepts both:
+
+- **v1** (`TLRB`): `lsn (u64) | deleted (u8) | key_len (u32) | key |
+  value_len (u32) | value`.
+- **v2** (`TLR2`): `varint shared | varint suffix_len | suffix |
+  varint value_len | value | varint (zigzag(lsn − previous lsn) << 1 |
+  deleted)`. `shared` counts the leading key bytes equal to the previous
+  entry's key in the same block (0 for the first entry, whose LSN deltas
+  from 0). The decoder rejects a shared length beyond the previous key, any
+  overrun, a negative LSN, descending keys and trailing bytes. Search-index
+  postings, whose sorted keys share the gram and the high bytes of the row
+  position, shrink from ~37 to ~12 bytes on disk (docs/FulltextSearch.md);
+  the per-entry LSN delta (typically 2–4 bytes) is now about as large as the
+  position suffix.
+
 On startup, `RecoveryManager::RecoverFrom` loads `<dbname>.db` via
 `PageManager::LoadFuzzyCheckpoint`. When a checkpoint snapshot is loaded
 (`ckpt_loaded`), WAL replay starts from `min(checkpoint_lsn, replay_start_lsn)`

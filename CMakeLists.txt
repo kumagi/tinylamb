@@ -1001,6 +1001,12 @@ add_executable(tinylamb_lean_opt_benchmark EXCLUDE_FROM_ALL
 tinylamb_apply_options(tinylamb_lean_opt_benchmark)
 target_link_libraries(tinylamb_lean_opt_benchmark PRIVATE tinylamb::sql)
 
+# Full-text search ingest/size/query experiment (docs/FulltextSearch.md).
+add_executable(tinylamb_fts_benchmark EXCLUDE_FROM_ALL
+        benchmark/fts_benchmark.cpp)
+tinylamb_apply_options(tinylamb_fts_benchmark)
+target_link_libraries(tinylamb_fts_benchmark PRIVATE tinylamb::sql)
+
 # Isolated bounded-SPSC aggregate pipeline experiment; not an executor path.
 add_executable(tinylamb_spsc_aggregation_benchmark EXCLUDE_FROM_ALL
         benchmark/spsc_aggregation_benchmark.cpp)

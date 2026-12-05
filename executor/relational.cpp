@@ -715,6 +715,9 @@ void MergeWorkerRuntimeIntoParent(ExecutionRuntime& worker,
   parent->search_index_scans += worker.search_index_scans;
   parent->search_index_candidates += worker.search_index_candidates;
   parent->search_index_fallbacks += worker.search_index_fallbacks;
+  parent->search_index_postings += worker.search_index_postings;
+  parent->search_index_posting_ms += worker.search_index_posting_ms;
+  parent->search_index_fetch_ms += worker.search_index_fetch_ms;
   parent->scan_rows += worker.scan_rows;
   parent->scan_output_rows += worker.scan_output_rows;
   parent->scan_values_decoded += worker.scan_values_decoded;
@@ -4985,6 +4988,9 @@ Status RelationalExecutor::Initialize() {
   search_index_scans_ = runtime.search_index_scans;
   search_index_candidates_ = runtime.search_index_candidates;
   search_index_fallbacks_ = runtime.search_index_fallbacks;
+  search_index_postings_ = runtime.search_index_postings;
+  search_index_posting_ms_ = runtime.search_index_posting_ms;
+  search_index_fetch_ms_ = runtime.search_index_fetch_ms;
   uncorrelated_hash_builds_ = runtime.uncorrelated_hash_builds;
   uncorrelated_hash_probes_ = runtime.uncorrelated_hash_probes;
   exists_short_circuit_queries_ = runtime.exists_short_circuit_queries;
@@ -5118,6 +5124,9 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
          << ", search_index_scans=" << search_index_scans_
          << ", search_index_candidates=" << search_index_candidates_
          << ", search_index_fallbacks=" << search_index_fallbacks_
+         << ", search_index_postings=" << search_index_postings_
+         << ", search_index_posting_ms=" << search_index_posting_ms_
+         << ", search_index_fetch_ms=" << search_index_fetch_ms_
          << ", base_scan_cache_hits=" << base_scan_cache_hits_
          << ", aggregate_input_rows=" << aggregate_input_rows_
          << ", aggregate_groups=" << aggregate_groups_
