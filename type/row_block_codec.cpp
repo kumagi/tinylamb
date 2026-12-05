@@ -1,9 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/row_block_codec.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 #include "type/value_type.hpp"
@@ -11,21 +14,169 @@
 namespace tinylamb {
 namespace {
 
+// Heap-owned VARCHAR/BYTES/ARRAY payload bookkeeping (the StringPayload/
+// ArrayPayload headers and allocator overhead). Those structs are private to
+// value.cpp, so use a conservative bound rather than undercounting: the OOC
+// memory budget relies on this estimate.
+constexpr size_t kHeapPayloadOverhead = 96;
+
+// Cap upfront vector::reserve() calls so a corrupt or huge count never triggers
+// a single giant allocation before elements are actually decoded.
+constexpr uint32_t kUpfrontReserveCap = 4096;
+
+struct DecodeBudget {
+  size_t used{0};
+  size_t limit{0};  // 0 = unlimited
+
+  [[nodiscard]] Status Charge(size_t bytes) noexcept {
+    if (limit == 0) {
+      return Status::kSuccess;
+    }
+    if (bytes > limit || used > limit - bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "spill row decode exceeded memory budget");
+    }
+    used += bytes;
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] size_t Remaining() const noexcept {
+    if (limit == 0) {
+      return std::numeric_limits<size_t>::max();
+    }
+    return used < limit ? (limit - used) : 0;
+  }
+};
+
+class SpanByteSource {
+ public:
+  explicit SpanByteSource(std::string_view* src) noexcept : src_(src) {}
+
+  [[nodiscard]] uint64_t Remaining() const noexcept { return src_->size(); }
+
+  template <typename T>
+  [[nodiscard]] Status ReadPod(T* out) noexcept {
+    if (src_->size() < sizeof(T)) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block stream");
+    }
+    src_->copy(reinterpret_cast<char*>(out), sizeof(T));
+    src_->remove_prefix(sizeof(T));
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadString(size_t len, std::string* out) {
+    if (src_->size() < len) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block stream");
+    }
+    out->assign(src_->data(), len);
+    src_->remove_prefix(len);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadVarCharValue(size_t len, Value* out) {
+    if (src_->size() < len) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated varchar in row spill stream");
+    }
+    out->CopyFromStringView(src_->substr(0, len));
+    src_->remove_prefix(len);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadBytesValue(size_t len, Value* out) {
+    if (src_->size() < len) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated bytes in row spill stream");
+    }
+    out->CopyFromBytesView(src_->substr(0, len));
+    src_->remove_prefix(len);
+    return Status::kSuccess;
+  }
+
+ private:
+  std::string_view* src_;
+};
+
+class BoundedSegmentByteSource {
+ public:
+  BoundedSegmentByteSource(SpillSegmentReader* reader,
+                           uint64_t* bytes_remaining) noexcept
+      : reader_(reader), bytes_remaining_(bytes_remaining) {}
+
+  [[nodiscard]] uint64_t Remaining() const noexcept {
+    return *bytes_remaining_;
+  }
+
+  template <typename T>
+  [[nodiscard]] Status ReadPod(T* out) {
+    if (*bytes_remaining_ < sizeof(T)) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block stream");
+    }
+    RETURN_IF_FAIL(reader_->ReadExact(out, sizeof(T)));
+    *bytes_remaining_ -= sizeof(T);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadString(size_t len, std::string* out) {
+    if (*bytes_remaining_ < len) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block stream");
+    }
+    out->resize(len);
+    if (len > 0) {
+      const Status st = reader_->ReadExact(out->data(), len);
+      if (st != Status::kSuccess) {
+        out->clear();
+        return st;
+      }
+      *bytes_remaining_ -= len;
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadVarCharValue(size_t len, Value* out) {
+    if (*bytes_remaining_ < len) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated varchar in row spill stream");
+    }
+    if (len == 0) {
+      out->CopyFromStringView(std::string_view());
+      return Status::kSuccess;
+    }
+    std::string tmp;
+    tmp.resize(len);
+    RETURN_IF_FAIL(reader_->ReadExact(tmp.data(), len));
+    *bytes_remaining_ -= len;
+    out->CopyFromStringView(tmp);
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ReadBytesValue(size_t len, Value* out) {
+    if (*bytes_remaining_ < len) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated bytes in row spill stream");
+    }
+    if (len == 0) {
+      out->CopyFromBytesView(std::string_view());
+      return Status::kSuccess;
+    }
+    std::string tmp;
+    tmp.resize(len);
+    RETURN_IF_FAIL(reader_->ReadExact(tmp.data(), len));
+    *bytes_remaining_ -= len;
+    out->CopyFromBytesView(tmp);
+    return Status::kSuccess;
+  }
+
+ private:
+  SpillSegmentReader* reader_;
+  uint64_t* bytes_remaining_;
+};
+
 template <typename T>
 void AppendPod(T val, std::string* dst) {
   // append() writes the bytes once; resize() would zero-fill then memcpy.
   const char* bytes = reinterpret_cast<const char*>(&val);
   dst->append(bytes, sizeof(T));
-}
-
-template <typename T>
-Status ReadPod(std::string_view* src, T* out) {
-  if (src->size() < sizeof(T)) {
-    return StatusError(StatusCode::kCorrupt, "truncated row block stream");
-  }
-  src->copy(reinterpret_cast<char*>(out), sizeof(T));
-  src->remove_prefix(sizeof(T));
-  return Status::kSuccess;
 }
 
 Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
@@ -92,25 +243,183 @@ Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
                      "unsupported ValueType in row spill codec");
 }
 
-Status DecodeRowBlockPayload(uint32_t row_count, std::string_view payload,
-                             std::vector<Row>* rows_out) {
+template <typename ByteSource>
+StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
+                                DecodeBudget* budget) {
+  // The depth budget is consumed by arrays only: read the tag first so a
+  // scalar element at max_depth == 0 is still accepted (same boundary as
+  // EncodeValueImpl and Value::CheckSerializableWithDepth).
+  uint8_t tag = 0;
+  RETURN_IF_FAIL(src->ReadPod(&tag));
+  const auto vt = static_cast<ValueType>(tag & 0x07U);
+  const uint8_t collation = (tag >> 3) & 0x07U;
+  if (collation > 4) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt collation tag in row spill stream");
+  }
+  RETURN_IF_FAIL(budget->Charge(sizeof(Value)));
+  switch (vt) {
+    case ValueType::kNull: {
+      Value out;
+      // Keep the tag exactly as Value::operator>> (Decoder) does. Tag 3 is
+      // the unsigned marker rather than a collation, but Value::IsUnsigned()
+      // already requires a non-NULL payload, so preserving it here cannot
+      // turn a NULL into an unsigned value; special-casing it would make the
+      // spill and Encoder/Decoder paths disagree about Collation()/LIKE.
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kInt64: {
+      int64_t v = 0;
+      RETURN_IF_FAIL(src->ReadPod(&v));
+      Value out(v);
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kDate: {
+      int64_t v = 0;
+      RETURN_IF_FAIL(src->ReadPod(&v));
+      Value out = Value::DateFromDays(v);
+      if (out.DateDays() != v) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-range DATE in row spill stream");
+      }
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kDouble: {
+      double d = 0.0;
+      RETURN_IF_FAIL(src->ReadPod(&d));
+      Value out(d);
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kVarChar: {
+      uint32_t len = 0;
+      RETURN_IF_FAIL(src->ReadPod(&len));
+      if (src->Remaining() < len) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated varchar in row spill stream");
+      }
+      if (len > 0) {
+        RETURN_IF_FAIL(budget->Charge(kHeapPayloadOverhead + len));
+      }
+      Value out;
+      RETURN_IF_FAIL(src->ReadVarCharValue(len, &out));
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kBytes: {
+      uint32_t len = 0;
+      RETURN_IF_FAIL(src->ReadPod(&len));
+      if (src->Remaining() < len) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated bytes in row spill stream");
+      }
+      if (len > 0) {
+        RETURN_IF_FAIL(budget->Charge(kHeapPayloadOverhead + len));
+      }
+      Value out;
+      RETURN_IF_FAIL(src->ReadBytesValue(len, &out));
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kArray: {
+      if (max_depth <= 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "array nesting depth exceeded during spill decode");
+      }
+      uint32_t type_len = 0;
+      RETURN_IF_FAIL(src->ReadPod(&type_len));
+      if (src->Remaining() < type_len) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated array SQL type in row spill stream");
+      }
+      RETURN_IF_FAIL(budget->Charge(kHeapPayloadOverhead + type_len));
+      std::string sql_type;
+      RETURN_IF_FAIL(src->ReadString(type_len, &sql_type));
+      uint32_t count = 0;
+      RETURN_IF_FAIL(src->ReadPod(&count));
+      if (src->Remaining() < count) {
+        // Each element consumes at least 1 byte tag, so this is the tightest
+        // format-level validity bound: do not add an arbitrary smaller cap
+        // that would reject valid arrays.
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt array count in row spill stream");
+      }
+      const size_t reserve_n = std::min<size_t>(
+          std::min<uint32_t>(count, kUpfrontReserveCap),
+          budget->Remaining() / sizeof(Value) + 1);
+      std::vector<Value> elems;
+      elems.reserve(reserve_n);
+      for (uint32_t i = 0; i < count; ++i) {
+        if (src->Remaining() < count - i) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated array in row spill stream");
+        }
+        ASSIGN_OR_RETURN(Value, elem,
+                         DecodeValueImpl(src, max_depth - 1, budget));
+        elems.push_back(std::move(elem));
+      }
+      Value out = Value::Array(std::move(elems), std::move(sql_type));
+      out.SetCollation(collation);
+      return out;
+    }
+  }
+  return StatusError(StatusCode::kCorrupt,
+                     "invalid ValueType in row spill stream");
+}
+
+template <typename ByteSource>
+StatusOr<Row> DecodeRowImpl(ByteSource* src, DecodeBudget* budget) {
+  uint32_t col_count = 0;
+  RETURN_IF_FAIL(src->ReadPod(&col_count));
+  if (src->Remaining() < col_count) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt column count in row spill stream");
+  }
+  RETURN_IF_FAIL(budget->Charge(sizeof(Row)));
+  const size_t reserve_n = std::min<size_t>(
+      std::min<uint32_t>(col_count, kUpfrontReserveCap),
+      budget->Remaining() / sizeof(Value) + 1);
+  std::vector<Value> vals;
+  vals.reserve(reserve_n);
+  for (uint32_t i = 0; i < col_count; ++i) {
+    ASSIGN_OR_RETURN(
+        Value, v,
+        DecodeValueImpl(src, static_cast<int>(Value::kMaxArrayNestingDepth),
+                        budget));
+    vals.push_back(std::move(v));
+  }
+  return Row(std::move(vals));
+}
+
+template <typename ByteSource>
+Status DecodeRowBlockStreamImpl(uint32_t row_count, ByteSource* src,
+                                std::vector<Row>* rows_out,
+                                DecodeBudget* budget) {
   // Every encoded row begins with a uint32_t column count, so row_count cannot
-  // exceed payload.size() / sizeof(uint32_t). Validate before reserve() to
+  // exceed payload_bytes / sizeof(uint32_t). Validate before reserve() to
   // guard against OOM on corrupt headers.
-  if (static_cast<uint64_t>(row_count) > payload.size() / sizeof(uint32_t)) {
+  if (static_cast<uint64_t>(row_count) > src->Remaining() / sizeof(uint32_t)) {
     return StatusError(StatusCode::kCorrupt, "corrupt row count in row block");
   }
   const size_t initial_size = rows_out->size();
-  rows_out->reserve(initial_size + row_count);
+  // Cap upfront reserve to match DecodeRowImpl/DecodeValueImpl so a huge
+  // row_count with tiny rows never performs a single giant allocation.
+  const size_t reserve_n = std::min<size_t>(
+      std::min<uint32_t>(row_count, kUpfrontReserveCap),
+      budget->Remaining() / sizeof(Row) + 1);
+  rows_out->reserve(initial_size + reserve_n);
   for (uint32_t i = 0; i < row_count; ++i) {
-    StatusOr<Row> row = DecodeSpillRow(&payload);
+    StatusOr<Row> row = DecodeRowImpl(src, budget);
     if (!row.HasValue()) {
       rows_out->resize(initial_size);
       return row.GetStatus();
     }
     rows_out->push_back(row.MoveValue());
   }
-  if (!payload.empty()) {
+  if (src->Remaining() != 0) {
     rows_out->resize(initial_size);
     return StatusError(StatusCode::kCorrupt,
                        "trailing unconsumed bytes in row block");
@@ -119,12 +428,6 @@ Status DecodeRowBlockPayload(uint32_t row_count, std::string_view payload,
 }
 
 }  // namespace
-
-// Heap-owned VARCHAR/ARRAY payload bookkeeping (the StringPayload/
-// ArrayPayload headers and allocator overhead). Those structs are private to
-// value.cpp, so use a conservative bound rather than undercounting: the OOC
-// memory budget relies on this estimate.
-constexpr size_t kHeapPayloadOverhead = 96;
 
 size_t EstimateValueMemoryBytes(const Value& val) noexcept {
   size_t total = sizeof(Value);
@@ -141,10 +444,11 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       // OwnedValuePayload only allocates a StringPayload for a non-empty
-      // string; an empty VARCHAR owns no heap header at all unless a reused
-      // slot still retains a prior StringPayload buffer. Charge the larger of
-      // the retained capacity footprint and the live string_view footprint so
-      // both reused shrunk slots and borrowed views are accounted accurately.
+      // string; an empty VARCHAR/BYTES owns no heap header at all unless a
+      // reused slot still retains a prior StringPayload buffer. Charge the
+      // larger of the retained capacity footprint and the live string_view
+      // footprint so both reused shrunk slots and borrowed views are accounted
+      // accurately.
       const size_t retained = val.owned_data.RetainedHeapBytes();
       const size_t live =
           val.value.varchar_value.empty()
@@ -186,131 +490,41 @@ Status EncodeSpillValue(const Value& val, std::string* dst, int max_depth) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null dst in EncodeSpillValue");
   }
-  return EncodeValueImpl(val, dst, max_depth);
+  const size_t saved_size = dst->size();
+  try {
+    const Status st = EncodeValueImpl(val, dst, max_depth);
+    if (st != Status::kSuccess) {
+      dst->resize(saved_size);
+    }
+    return st;
+  } catch (const std::bad_alloc&) {
+    dst->resize(saved_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in EncodeSpillValue");
+  } catch (const std::length_error&) {
+    dst->resize(saved_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in EncodeSpillValue");
+  }
 }
 
-StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth) {
+StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth,
+                                 RowDecodeLimits limits) {
   if (src == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null src in DecodeSpillValue");
   }
-  // The depth budget is consumed by arrays only: read the tag first so a
-  // scalar element at max_depth == 0 is still accepted (same boundary as
-  // EncodeValueImpl and Value::CheckSerializableWithDepth).
-  uint8_t tag = 0;
-  RETURN_IF_FAIL(ReadPod(src, &tag));
-  const auto vt = static_cast<ValueType>(tag & 0x07U);
-  const uint8_t collation = (tag >> 3) & 0x07U;
-  if (collation > 4) {
-    return StatusError(StatusCode::kCorrupt,
-                       "corrupt collation tag in row spill stream");
+  try {
+    SpanByteSource byte_src(src);
+    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+    return DecodeValueImpl(&byte_src, max_depth, &budget);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in DecodeSpillValue");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in DecodeSpillValue");
   }
-  switch (vt) {
-    case ValueType::kNull: {
-      Value out;
-      // Keep the tag exactly as Value::operator>> (Decoder) does. Tag 3 is
-      // the unsigned marker rather than a collation, but Value::IsUnsigned()
-      // already requires a non-NULL payload, so preserving it here cannot
-      // turn a NULL into an unsigned value; special-casing it would make the
-      // spill and Encoder/Decoder paths disagree about Collation()/LIKE.
-      out.SetCollation(collation);
-      return out;
-    }
-    case ValueType::kInt64: {
-      int64_t v = 0;
-      RETURN_IF_FAIL(ReadPod(src, &v));
-      Value out(v);
-      out.SetCollation(collation);
-      return out;
-    }
-    case ValueType::kDate: {
-      int64_t v = 0;
-      RETURN_IF_FAIL(ReadPod(src, &v));
-      Value out = Value::DateFromDays(v);
-      if (out.DateDays() != v) {
-        return StatusError(StatusCode::kCorrupt,
-                           "out-of-range DATE in row spill stream");
-      }
-      out.SetCollation(collation);
-      return out;
-    }
-    case ValueType::kDouble: {
-      double d = 0.0;
-      RETURN_IF_FAIL(ReadPod(src, &d));
-      Value out(d);
-      out.SetCollation(collation);
-      return out;
-    }
-    case ValueType::kVarChar: {
-      uint32_t len = 0;
-      RETURN_IF_FAIL(ReadPod(src, &len));
-      if (src->size() < len) {
-        return StatusError(StatusCode::kCorrupt,
-                           "truncated varchar in row spill stream");
-      }
-      Value out;
-      out.CopyFromStringView(src->substr(0, len));
-      src->remove_prefix(len);
-      out.SetCollation(collation);
-      return out;
-    }
-    case ValueType::kBytes: {
-      uint32_t len = 0;
-      RETURN_IF_FAIL(ReadPod(src, &len));
-      if (src->size() < len) {
-        return StatusError(StatusCode::kCorrupt,
-                           "truncated bytes in row spill stream");
-      }
-      Value out;
-      out.CopyFromBytesView(src->substr(0, len));
-      src->remove_prefix(len);
-      return out;
-    }
-    case ValueType::kArray: {
-      if (max_depth <= 0) {
-        return StatusError(StatusCode::kCorrupt,
-                           "array nesting depth exceeded during spill decode");
-      }
-      uint32_t type_len = 0;
-      RETURN_IF_FAIL(ReadPod(src, &type_len));
-      if (src->size() < type_len) {
-        return StatusError(StatusCode::kCorrupt,
-                           "truncated array SQL type in row spill stream");
-      }
-      std::string sql_type(src->substr(0, type_len));
-      src->remove_prefix(type_len);
-      uint32_t count = 0;
-      RETURN_IF_FAIL(ReadPod(src, &count));
-      if (src->size() < count) {
-        // Each element consumes at least 1 byte tag, so this is the tightest
-        // format-level validity bound: do not add an arbitrary smaller cap
-        // that would reject valid arrays.
-        return StatusError(StatusCode::kCorrupt,
-                           "corrupt array count in row spill stream");
-      }
-      std::vector<Value> elems;
-      // A corrupt count can still be close to the remaining byte count, and
-      // sizeof(Value) * count would then be a huge upfront allocation that
-      // throws bad_alloc instead of returning kCorrupt. Reserve only a small
-      // prefix; the vector grows as elements are actually decoded.
-      constexpr uint32_t kUpfrontElementReserve = 4096;
-      elems.reserve(count < kUpfrontElementReserve ? count
-                                                   : kUpfrontElementReserve);
-      for (uint32_t i = 0; i < count; ++i) {
-        if (src->size() < count - i) {
-          return StatusError(StatusCode::kCorrupt,
-                             "truncated array in row spill stream");
-        }
-        ASSIGN_OR_RETURN(Value, elem, DecodeSpillValue(src, max_depth - 1));
-        elems.push_back(std::move(elem));
-      }
-      Value out = Value::Array(std::move(elems), std::move(sql_type));
-      out.SetCollation(collation);
-      return out;
-    }
-  }
-  return StatusError(StatusCode::kCorrupt,
-                     "invalid ValueType in row spill stream");
 }
 
 Status EncodeSpillRow(const Row& row, std::string* dst) {
@@ -322,36 +536,45 @@ Status EncodeSpillRow(const Row& row, std::string* dst) {
     return StatusError(StatusCode::kTooBigData,
                        "row column count exceeds spill limit");
   }
-  AppendPod(static_cast<uint32_t>(row.values_.size()), dst);
-  for (const Value& v : row.values_) {
-    RETURN_IF_FAIL(EncodeSpillValue(v, dst));
+  const size_t saved_size = dst->size();
+  try {
+    AppendPod(static_cast<uint32_t>(row.values_.size()), dst);
+    for (const Value& v : row.values_) {
+      const Status st = EncodeValueImpl(
+          v, dst, static_cast<int>(Value::kMaxArrayNestingDepth));
+      if (st != Status::kSuccess) {
+        dst->resize(saved_size);
+        return st;
+      }
+    }
+    return Status::kSuccess;
+  } catch (const std::bad_alloc&) {
+    dst->resize(saved_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in EncodeSpillRow");
+  } catch (const std::length_error&) {
+    dst->resize(saved_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in EncodeSpillRow");
   }
-  return Status::kSuccess;
 }
 
-StatusOr<Row> DecodeSpillRow(std::string_view* src) {
+StatusOr<Row> DecodeSpillRow(std::string_view* src, RowDecodeLimits limits) {
   if (src == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null src in DecodeSpillRow");
   }
-  uint32_t col_count = 0;
-  RETURN_IF_FAIL(ReadPod(src, &col_count));
-  if (src->size() < col_count) {
-    return StatusError(StatusCode::kCorrupt,
-                       "corrupt column count in row spill stream");
+  try {
+    SpanByteSource byte_src(src);
+    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+    return DecodeRowImpl(&byte_src, &budget);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in DecodeSpillRow");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in DecodeSpillRow");
   }
-  std::vector<Value> vals;
-  // A corrupt col_count can still be close to the remaining byte count, so
-  // sizeof(Value) * col_count would be a huge upfront allocation. Reserve only
-  // a small prefix and grow incrementally as columns are decoded.
-  constexpr uint32_t kUpfrontColumnReserve = 4096;
-  vals.reserve(col_count < kUpfrontColumnReserve ? col_count
-                                                 : kUpfrontColumnReserve);
-  for (uint32_t i = 0; i < col_count; ++i) {
-    ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
-    vals.push_back(std::move(v));
-  }
-  return Row(std::move(vals));
 }
 
 Status EncodeRowBlock(std::span<const Row> rows, std::string* dst) {
@@ -366,43 +589,68 @@ Status EncodeRowBlock(std::span<const Row> rows, std::string* dst) {
   // [row_count, payload_bytes] only: no magic/version, as with OOC spill
   // frames (temporary storage, never shared across binary versions).
   const size_t header_off = dst->size();
-  AppendPod(static_cast<uint32_t>(rows.size()), dst);
-  AppendPod(uint32_t{0}, dst);  // placeholder for payload_bytes
-  const size_t payload_start = dst->size();
-  for (const Row& row : rows) {
-    const Status status = EncodeSpillRow(row, dst);
-    if (status != Status::kSuccess) {
-      dst->resize(header_off);
-      return status;
+  try {
+    AppendPod(static_cast<uint32_t>(rows.size()), dst);
+    AppendPod(uint32_t{0}, dst);  // placeholder for payload_bytes
+    const size_t payload_start = dst->size();
+    for (const Row& row : rows) {
+      const Status status = EncodeSpillRow(row, dst);
+      if (status != Status::kSuccess) {
+        dst->resize(header_off);
+        return status;
+      }
     }
-  }
-  const size_t payload_bytes = dst->size() - payload_start;
-  if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+    const size_t payload_bytes = dst->size() - payload_start;
+    if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+      dst->resize(header_off);
+      return StatusError(StatusCode::kTooBigData,
+                         "row block payload exceeds uint32_t");
+    }
+    const auto pbytes = static_cast<uint32_t>(payload_bytes);
+    std::memcpy(dst->data() + header_off + sizeof(uint32_t), &pbytes,
+                sizeof(uint32_t));
+    return Status::kSuccess;
+  } catch (const std::bad_alloc&) {
     dst->resize(header_off);
-    return StatusError(StatusCode::kTooBigData,
-                       "row block payload exceeds uint32_t");
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in EncodeRowBlock");
+  } catch (const std::length_error&) {
+    dst->resize(header_off);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in EncodeRowBlock");
   }
-  const auto pbytes = static_cast<uint32_t>(payload_bytes);
-  std::memcpy(dst->data() + header_off + sizeof(uint32_t), &pbytes,
-              sizeof(uint32_t));
-  return Status::kSuccess;
 }
 
-Status DecodeRowBlock(std::string_view* src, std::vector<Row>* rows_out) {
+Status DecodeRowBlock(std::string_view* src, std::vector<Row>* rows_out,
+                      RowDecodeLimits limits) {
   if (src == nullptr || rows_out == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null argument in DecodeRowBlock");
   }
-  uint32_t row_count = 0;
-  uint32_t payload_bytes = 0;
-  RETURN_IF_FAIL(ReadPod(src, &row_count));
-  RETURN_IF_FAIL(ReadPod(src, &payload_bytes));
-  if (src->size() < payload_bytes) {
-    return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+  const size_t initial_size = rows_out->size();
+  try {
+    SpanByteSource header_src(src);
+    uint32_t row_count = 0;
+    uint32_t payload_bytes = 0;
+    RETURN_IF_FAIL(header_src.ReadPod(&row_count));
+    RETURN_IF_FAIL(header_src.ReadPod(&payload_bytes));
+    if (src->size() < payload_bytes) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+    }
+    std::string_view payload = src->substr(0, payload_bytes);
+    src->remove_prefix(payload_bytes);
+    SpanByteSource payload_src(&payload);
+    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+    return DecodeRowBlockStreamImpl(row_count, &payload_src, rows_out, &budget);
+  } catch (const std::bad_alloc&) {
+    rows_out->resize(initial_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in DecodeRowBlock");
+  } catch (const std::length_error&) {
+    rows_out->resize(initial_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in DecodeRowBlock");
   }
-  std::string_view payload = src->substr(0, payload_bytes);
-  src->remove_prefix(payload_bytes);
-  return DecodeRowBlockPayload(row_count, payload, rows_out);
 }
 
 Status WriteRowBlock(SpillSegmentWriter* writer, std::span<const Row> rows,
@@ -411,19 +659,41 @@ Status WriteRowBlock(SpillSegmentWriter* writer, std::span<const Row> rows,
     return StatusError(StatusCode::kInvalidArgument,
                        "null writer in WriteRowBlock");
   }
-  std::string local;
-  std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
-  buf->clear();
-  RETURN_IF_FAIL(EncodeRowBlock(rows, buf));
-  return writer->Write(buf->data(), buf->size());
+  try {
+    std::string local;
+    std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
+    buf->clear();
+    const Status encoded = EncodeRowBlock(rows, buf);
+    if (encoded != Status::kSuccess) {
+      buf->clear();
+      return encoded;
+    }
+    const Status written = writer->Write(buf->data(), buf->size());
+    if (written != Status::kSuccess) {
+      buf->clear();
+    }
+    return written;
+  } catch (const std::bad_alloc&) {
+    if (scratch_buffer != nullptr) {
+      scratch_buffer->clear();
+    }
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in WriteRowBlock");
+  } catch (const std::length_error&) {
+    if (scratch_buffer != nullptr) {
+      scratch_buffer->clear();
+    }
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in WriteRowBlock");
+  }
 }
 
 StatusOr<bool> ReadRowBlock(SpillSegmentReader* reader,
                             std::vector<Row>* rows_out,
-                            std::string* scratch_buffer) {
-  // The header contract promises an empty scratch buffer on every failed
-  // read, including Open()/header failures and the clean EOF path. Clear it
-  // up front so a reused buffer never exposes bytes from a previous block.
+                            std::string* scratch_buffer,
+                            RowDecodeLimits limits) {
+  // Always clear scratch_buffer up front; streaming directly from
+  // SpillSegmentReader eliminates the full-block raw staging copy altogether.
   if (scratch_buffer != nullptr) {
     scratch_buffer->clear();
   }
@@ -431,36 +701,107 @@ StatusOr<bool> ReadRowBlock(SpillSegmentReader* reader,
     return StatusError(StatusCode::kInvalidArgument,
                        "null argument in ReadRowBlock");
   }
-  RETURN_IF_FAIL(reader->Open());
-  if (reader->Eof()) {
-    return false;
-  }
-  std::array<uint32_t, 2> header = {0, 0};
-  RETURN_IF_FAIL(reader->ReadExact(header.data(), sizeof(header)));
-  const uint32_t row_count = header[0];
-  const uint32_t payload_bytes = header[1];
-  if (payload_bytes > reader->Remaining()) {
-    return StatusError(StatusCode::kCorrupt, "truncated row block payload");
-  }
-  std::string local;
-  std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
-  buf->resize(payload_bytes);
-  if (payload_bytes > 0) {
-    const Status read = reader->ReadExact(buf->data(), payload_bytes);
-    if (read != Status::kSuccess) {
-      // Do not leave a resized scratch buffer full of stale bytes after a
-      // failed read: mirror WriteRowBlock's clear-on-failure contract.
-      buf->clear();
-      return read;
+  const size_t initial_size = rows_out->size();
+  try {
+    RETURN_IF_FAIL(reader->Open());
+    if (reader->Eof()) {
+      return false;
     }
+    std::array<uint32_t, 2> header = {0, 0};
+    RETURN_IF_FAIL(reader->ReadExact(header.data(), sizeof(header)));
+    const uint32_t row_count = header[0];
+    const uint32_t payload_bytes = header[1];
+    if (payload_bytes > reader->Remaining()) {
+      return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+    }
+    uint64_t remaining = payload_bytes;
+    BoundedSegmentByteSource src(reader, &remaining);
+    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+    RETURN_IF_FAIL(
+        DecodeRowBlockStreamImpl(row_count, &src, rows_out, &budget));
+    return true;
+  } catch (const std::bad_alloc&) {
+    rows_out->resize(initial_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in ReadRowBlock");
+  } catch (const std::length_error&) {
+    rows_out->resize(initial_size);
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in ReadRowBlock");
   }
-  const Status decoded =
-      DecodeRowBlockPayload(row_count, std::string_view(*buf), rows_out);
-  if (decoded != Status::kSuccess) {
-    buf->clear();
-    return decoded;
+}
+
+RowBlockStreamReader::RowBlockStreamReader(SpillSegmentReader* reader,
+                                           RowDecodeLimits limits) noexcept
+    : reader_(reader), limits_(limits) {}
+
+void RowBlockStreamReader::Reset() noexcept {
+  block_rows_remaining_ = 0;
+  block_bytes_remaining_ = 0;
+  in_block_ = false;
+}
+
+StatusOr<bool> RowBlockStreamReader::NextRow(Row* row_out) {
+  if (reader_ == nullptr || row_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "null argument in RowBlockStreamReader::NextRow");
   }
-  return true;
+  try {
+    while (block_rows_remaining_ == 0) {
+      if (in_block_) {
+        if (block_bytes_remaining_ != 0) {
+          return StatusError(StatusCode::kCorrupt,
+                             "trailing unconsumed bytes in row block");
+        }
+        in_block_ = false;
+      }
+      RETURN_IF_FAIL(reader_->Open());
+      if (reader_->Eof()) {
+        return false;
+      }
+      std::array<uint32_t, 2> header = {0, 0};
+      RETURN_IF_FAIL(reader_->ReadExact(header.data(), sizeof(header)));
+      const uint32_t row_count = header[0];
+      const uint32_t payload_bytes = header[1];
+      if (payload_bytes > reader_->Remaining()) {
+        return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+      }
+      if (static_cast<uint64_t>(row_count) > payload_bytes / sizeof(uint32_t)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt row count in row block");
+      }
+      if (row_count == 0) {
+        if (payload_bytes != 0) {
+          return StatusError(StatusCode::kCorrupt,
+                             "trailing unconsumed bytes in row block");
+        }
+        continue;
+      }
+      block_rows_remaining_ = row_count;
+      block_bytes_remaining_ = payload_bytes;
+      in_block_ = true;
+    }
+
+    BoundedSegmentByteSource src(reader_, &block_bytes_remaining_);
+    DecodeBudget budget{.used = 0, .limit = limits_.max_memory_bytes};
+    ASSIGN_OR_RETURN(Row, row, DecodeRowImpl(&src, &budget));
+    --block_rows_remaining_;
+    if (block_rows_remaining_ == 0) {
+      if (block_bytes_remaining_ != 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "trailing unconsumed bytes in row block");
+      }
+      in_block_ = false;
+    }
+    *row_out = std::move(row);
+    return true;
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory in RowBlockStreamReader::NextRow");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "allocation too large in RowBlockStreamReader::NextRow");
+  }
 }
 
 }  // namespace tinylamb

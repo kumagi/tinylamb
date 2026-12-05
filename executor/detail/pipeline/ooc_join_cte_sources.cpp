@@ -2010,33 +2010,23 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     };
 
     std::unique_ptr<SpillSegmentReader> rdr;
-    std::vector<Row> rblk;
-    size_t ridx = 0;
-    std::string rscratch;
+    std::optional<RowBlockStreamReader> rstream;
     bool r_valid = false;
     Row r_cur;
     auto adv_reached = [&]() -> Status {
-      if (rdr == nullptr) {
+      if (!rstream.has_value()) {
         r_valid = false;
         return Status::kSuccess;
       }
-      while (ridx >= rblk.size()) {
-        rblk.clear();
-        ridx = 0;
-        ASSIGN_OR_RETURN(bool, got, ReadRowBlock(rdr.get(), &rblk, &rscratch));
-        if (!got) {
-          r_valid = false;
-          return Status::kSuccess;
-        }
-      }
-      r_cur = std::move(rblk[ridx++]);
-      r_valid = true;
+      ASSIGN_OR_RETURN(bool, got, rstream->NextRow(&r_cur));
+      r_valid = got;
       return Status::kSuccess;
     };
     if (reached_seg != kInvalidSpillSegmentId) {
       rdr = std::make_unique<SpillSegmentReader>(&ctx->spill_store, reached_seg,
                                                  SpillStore::kBlockSize);
       RETURN_IF_FAIL(rdr->Open());
+      rstream.emplace(rdr.get());
       RETURN_IF_FAIL(adv_reached());
     }
 
@@ -2305,16 +2295,14 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
           SpillSegmentReader rdr(&ctx->spill_store, reached_seg,
                                  SpillStore::kBlockSize);
           RETURN_IF_FAIL(rdr.Open());
-          std::vector<Row> blk;
-          std::string scratch;
+          RowBlockStreamReader stream(&rdr);
+          Row rr;
           while (true) {
-            ASSIGN_OR_RETURN(bool, got, ReadRowBlock(&rdr, &blk, &scratch));
+            ASSIGN_OR_RETURN(bool, got, stream.NextRow(&rr));
             if (!got) {
               break;
             }
-            for (Row& rr : blk) {
-              RETURN_IF_FAIL(resort.AddRow(std::move(rr)));
-            }
+            RETURN_IF_FAIL(resort.AddRow(std::move(rr)));
           }
         }
         ctx->spill_store.DropSegment(reached_seg);

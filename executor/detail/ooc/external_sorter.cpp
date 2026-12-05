@@ -375,8 +375,8 @@ Status ExternalSorter::RefreshStreamKey(MergeStream* stream) noexcept {
     // ordering for every later comparison, not just this stream's.
     std::vector<Value> cells(nk);
     std::vector<uint8_t> present(nk, 0);
-    if (!stream->eof && stream->row_idx < stream->block_rows.size()) {
-      const Row& row = stream->block_rows[stream->row_idx];
+    if (!stream->eof && stream->has_row) {
+      const Row& row = stream->current_row;
       for (size_t i = 0; i < nk; ++i) {
         const size_t col_idx = options_.keys[i].column_index;
         if (col_idx < row.Count()) {
@@ -847,28 +847,28 @@ Status ExternalSorter::AddChunk(const DataChunk& chunk) {
 }
 
 Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
-  if (stream->eof) {
+  if (stream->eof || stream->has_row) {
     return Status::kSuccess;
   }
-  while (stream->row_idx >= stream->block_rows.size()) {
-    // Free the previous block's high-water capacity as well as its rows:
-    // keeping it would retain every stream's largest-ever 64 KiB block until
-    // the merge ends, exceeding the computed budget (#12823). swap-with-empty
-    // does not allocate, so it is safe on this Status path.
-    std::vector<Row>().swap(stream->block_rows);
-    stream->row_idx = 0;
-    ASSIGN_OR_RETURN(bool, has_more,
-                     ReadRowBlock(stream->reader.get(), &stream->block_rows,
-                                  &stream->scratch));
-    if (!has_more) {
-      stream->eof = true;
-      stream->scratch.clear();
-      // T3462: shrink_to_fit can throw bad_alloc across the Status
-      // boundary; swap-with-empty frees the capacity without allocating.
-      std::string().swap(stream->scratch);
-      return Status::kSuccess;
-    }
+  if (stream->pushback_row.has_value()) {
+    stream->current_row = std::move(*stream->pushback_row);
+    stream->pushback_row.reset();
+    stream->has_row = true;
+    return Status::kSuccess;
   }
+  if (!stream->row_stream.has_value()) {
+    stream->row_stream.emplace(stream->reader.get());
+  }
+  Row next;
+  ASSIGN_OR_RETURN(bool, has_more, stream->row_stream->NextRow(&next));
+  if (!has_more) {
+    stream->current_row = Row();
+    stream->has_row = false;
+    stream->eof = true;
+    return Status::kSuccess;
+  }
+  stream->current_row = std::move(next);
+  stream->has_row = true;
   return Status::kSuccess;
 } catch (const std::bad_alloc&) {
   return StatusError(StatusCode::kMemoryLimitExceeded,
@@ -955,8 +955,8 @@ Status ExternalSorter::MergeRunGroup(std::span<const SpillSegmentId> inputs,
       }
       const auto idx = static_cast<size_t>(tree.Top());
 
-      Row row = std::move(streams[idx].block_rows[streams[idx].row_idx]);
-      ++streams[idx].row_idx;
+      Row row = std::move(streams[idx].current_row);
+      streams[idx].has_row = false;
       batch_bytes += EstimateRowMemoryBytes(row);
       batch.push_back(std::move(row));
       ++written;
@@ -1161,33 +1161,26 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   // refill) happens before the pop is published to `row_out`/the loser tree,
   // so a failed read leaves the tree and cached key describing the row a
   // retry must emit again (#12636).
-  Row emitted = std::move(stream.block_rows[stream.row_idx]);
-  ++stream.row_idx;
-  auto rollback_emitted = [&]() {
-    try {
-      if (stream.row_idx > 0 && stream.row_idx <= stream.block_rows.size()) {
-        stream.block_rows[--stream.row_idx] = std::move(emitted);
-      } else {
-        stream.block_rows.insert(stream.block_rows.begin(), std::move(emitted));
-        stream.row_idx = 0;
-        stream.eof = false;
-      }
-    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch): keep the
-                                       // primary failure.
-      // Best effort: report the real failure instead of leaking an exception.
-    }
-  };
+  Row emitted = std::move(stream.current_row);
+  stream.has_row = false;
   Status advance = AdvanceMergeStream(&stream);
   if (advance != Status::kSuccess) {
-    rollback_emitted();
+    stream.current_row = std::move(emitted);
+    stream.has_row = true;
+    stream.eof = false;
     return advance;
   }
   // Refresh the loser key before publishing the emitted row. On failure the
   // tree still describes `emitted` (the key cache was left untouched), so
-  // roll the stream cursor back and let a retry emit it again — the same
-  // contract the advance-failure path above maintains.
+  // roll the stream cursor back without allocating and preserve any newly
+  // decoded row in `pushback_row` so a retry loses nothing (#12636).
   if (const Status key_status = RefreshStreamKey(&stream); !key_status.ok()) {
-    rollback_emitted();
+    if (stream.has_row) {
+      stream.pushback_row.emplace(std::move(stream.current_row));
+    }
+    stream.current_row = std::move(emitted);
+    stream.has_row = true;
+    stream.eof = false;
     return key_status;
   }
   *row_out = std::move(emitted);
