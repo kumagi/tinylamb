@@ -40,6 +40,12 @@ struct JitColumnInput {
 void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
                              uint8_t* out_bytes) noexcept;
 
+// Default row-count thresholds for promoting scalar/bytecode execution to
+// LLVM JIT kernels, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` (default
+// 65536) and `TINYLAMB_JIT_EARLY_PROMOTION_ROWS` (default 16384).
+[[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
+[[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
+
 class JitLiteralSearch {
  public:
   [[nodiscard]] static std::optional<JitLiteralSearch> Compile(

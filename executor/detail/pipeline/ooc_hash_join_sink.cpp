@@ -1018,6 +1018,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     }
     join_ctx_->spilled = true;
     join_ctx_->finalized = true;
+    if (spec.dynamic_filter) {
+      join_ctx_->dynamic_filter_description = "skipped=build_spilled";
+    }
     consumer_guard_.reset();
     return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
                                                "BuildSpilled");
@@ -1133,6 +1136,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       if (!pushed) {
         join_ctx_->runtime_filter = std::move(rf);
       }
+    } else {
+      join_ctx_->dynamic_filter_description = "skipped=unusable_domain";
     }
   } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
              (spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
@@ -1174,7 +1179,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         join_ctx_->dynamic_filter_published = pushed;
         join_ctx_->dynamic_filter_keys = rf->DistinctKeys();
         join_ctx_->dynamic_filter_description = rf->Describe();
+      } else {
+        join_ctx_->dynamic_filter_description = "skipped=unusable_domain";
       }
+    } else {
+      join_ctx_->dynamic_filter_description = "skipped=incompatible_key_type";
     }
   } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
              spec.kind == JoinKind::kInner && build_cols.size() > 1 &&
@@ -1386,6 +1395,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       join_ctx_->dynamic_filter_published = true;
       join_ctx_->dynamic_filter_keys = total_keys;
       join_ctx_->dynamic_filter_description = std::move(combined_desc);
+    } else {
+      join_ctx_->dynamic_filter_description = "skipped=attach_refused";
+    }
+  } else if (spec.dynamic_filter) {
+    if (join_ctx_->any_null_safe) {
+      join_ctx_->dynamic_filter_description = "skipped=null_safe_key";
+    } else if (!spec.runtime_filter_probe_target &&
+               spec.runtime_filter_bindings.empty()) {
+      join_ctx_->dynamic_filter_description = "skipped=no_probe_target";
+    } else if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi &&
+               !(spec.kind == JoinKind::kRightOuter && !spec.build_left) &&
+               !(spec.kind == JoinKind::kLeftOuter && spec.build_left)) {
+      join_ctx_->dynamic_filter_description = "skipped=unsupported_join_kind";
+    } else {
+      join_ctx_->dynamic_filter_description = "skipped=unsupported_key_type";
     }
   }
 
@@ -3019,19 +3043,31 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
         << " duplicate_keys_pruned=" << join_ctx_->semi_duplicate_keys_pruned
         << "\n";
   }
-  if (is_dump && !join_ctx_->dynamic_filter_description.empty() &&
-      (join_ctx_->dynamic_filter_published ||
-       join_ctx_->dynamic_filter_rejected != 0)) {
-    out << child_pad
-        << "DynamicFilter build_side=" << (spec.build_left ? "left" : "right")
-        << " published="
-        << (join_ctx_->dynamic_filter_published ? "scan" : "join") << " "
-        << join_ctx_->dynamic_filter_description << "\n"
-        << child_pad
-        << "probe_rows_scanned=" << join_ctx_->dynamic_filter_probe_rows
-        << " probe_rows_pruned=" << join_ctx_->dynamic_filter_rejected << "\n"
-        << child_pad << "probe_rows_null_rejected="
-        << join_ctx_->dynamic_filter_null_rejected << "\n";
+  if (is_dump && !join_ctx_->dynamic_filter_description.empty()) {
+    const bool skipped =
+        join_ctx_->dynamic_filter_description.starts_with("skipped=");
+    if (skipped) {
+      out << child_pad
+          << "DynamicFilter build_side=" << (spec.build_left ? "left" : "right")
+          << " published=none " << join_ctx_->dynamic_filter_description
+          << "\n";
+    } else {
+      out << child_pad
+          << "DynamicFilter build_side=" << (spec.build_left ? "left" : "right")
+          << " published="
+          << (join_ctx_->dynamic_filter_published ? "scan" : "join");
+      if (!join_ctx_->dynamic_filter_published) {
+        out << " attach_reason="
+            << (spec.runtime_filter_probe_target ? "target_refused"
+                                                 : "no_probe_target");
+      }
+      out << " " << join_ctx_->dynamic_filter_description << "\n"
+          << child_pad
+          << "probe_rows_scanned=" << join_ctx_->dynamic_filter_probe_rows
+          << " probe_rows_pruned=" << join_ctx_->dynamic_filter_rejected << "\n"
+          << child_pad << "probe_rows_null_rejected="
+          << join_ctx_->dynamic_filter_null_rejected << "\n";
+    }
   }
   if (is_dump && join_ctx_->finalized && spec.kind == JoinKind::kInner) {
     if (direct_probe_batches_ != 0 || compact_probe_batches_ != 0) {

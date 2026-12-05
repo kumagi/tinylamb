@@ -404,6 +404,40 @@ TEST_F(DatabaseExtraTest, MissingWalFailsClosed) {
   ASSERT_FALSE(ec) << ec.message();
 }
 
+TEST_F(DatabaseExtraTest, OfflineImportReopensAcrossTlcsBlocks) {
+  const int64_t count = RowPage::kMaxColumnarRows + 1;
+  {
+    auto ctx = db_->BeginContext();
+    Schema schema("imported", {Column("id", ValueType::kInt64)});
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    int64_t id = 0;
+    auto ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->ImportOfflineTable(ctx, "imported",
+                                           [&](Row& row) -> StatusOr<bool> {
+                                             if (id == count) return false;
+                                             row.values_ = {Value(++id)};
+                                             return true;
+                                           }));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->WriteCheckpoint(false).HasValue());
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  auto ctx = db_->BeginReadOnlyContext();
+  SqlEngine reopened(*db_);
+  std::vector<Row> rows;
+  ASSERT_TRUE(RunStatement(&reopened, &ctx,
+                           "SELECT COUNT(*), SUM(id) FROM imported", &rows))
+      << reopened.LastError();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], (Row{Value(count), Value(count * (count + 1) / 2)}));
+}
+
 TEST_F(DatabaseExtraTest, CompactTableToTlcsWithoutCheckpointSurvivesCrash) {
   // Multi-page table compacted to TLCS with write_checkpoint=false must not
   // emit premature DestroyPageLog records into the WAL that corrupt the

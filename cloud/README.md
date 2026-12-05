@@ -28,6 +28,10 @@ aws --endpoint-url "$AWS_ENDPOINT_URL" s3 ls s3://tinylamb-cloud-images/
 python3 cloud/smoke.py
 ```
 
+## 設計APIと試作の対応
+
+試作のpgwire入口は起動パケットのDB名（route UUID）で経路を選ぶ。設計版のendpoint・bindingホスト名はTLS SNIで選び、SNI欠落を拒否する。試作の時刻解決はUTCオフセット付き入力も受けるが、設計APIの入力は末尾Zに正規化する。試作で保存済みの点をcheckpointとして実体化する操作に対し、設計版の復元点では未完了取引を除く `synthesized` を公開する。通常のwriter用checkpointは独立の操作である。[設計版の操作契約](../docs/cloud/workflows.md)
+
 ## 境界と復旧
 
 - HTTPの `GET /api/state` はツリー、親子、各時点、枠、接続先を返す。作成は `POST /api/projects` に `{"name":"research"}`、設定変更・削除は `PATCH|DELETE /api/projects/{id}`。分岐は `POST /api/points/{id}/fork` に `{"name":"dev","start":true}`。起動・停止は `POST /api/branches/{id}/start|stop` に `{}` を送る。変更の再送には同じUUIDの `Idempotency-Key` を渡す。SQL自体の再送はクライアントがトランザクション結果を確認する。

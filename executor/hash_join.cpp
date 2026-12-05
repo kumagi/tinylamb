@@ -718,11 +718,6 @@ struct HashJoin::JoinState {
     // Scratch for the spill-partition key encoding, shared by Flush and
     // Accumulate so neither reallocates per row.
     std::string spill_key;
-    // Comparison domain the dynamic filter was built over; a probe value of a
-    // different ValueType is never rejected. `filter_rejects_all` covers the
-    // domain-less RejectAll group (empty / all-NULL build side).
-    ValueType filter_type{ValueType::kInt64};
-    bool filter_rejects_all{false};
 
     [[nodiscard]] bool Spilled() const { return !spills.empty(); }
 
@@ -881,19 +876,26 @@ struct HashJoin::JoinState {
   bool nl_probe_valid = false;
   bool nl_probe_null = false;
 
-  // `runtime_filter` is the dynamic join filter published for
-  // `filter_column`. Scans apply it themselves before row decode; Consume
-  // applies it only when the probe child could not, so a row is never tested
-  // against the filter twice.
-  static void Consume(ExecutorBase* child, const std::vector<slot_t>& cols,
-                      Side* side,
-                      const RuntimeFilterGroup* runtime_filter = nullptr,
-                      std::optional<slot_t> filter_column = std::nullopt) {
+  struct FallbackFilter {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    std::vector<slot_t> cols;
+    std::vector<ValueType> types;
+    bool is_composite{false};
+    bool rejects_all{false};
+  };
+
+  // `fallback_filters` holds any dynamic join filters that the probe child
+  // could not accept for scan-level pushdown. Scans apply pushed filters
+  // themselves before row decode; Consume applies only unpushed filters so a
+  // row is never tested against the same filter twice.
+  static void Consume(
+      ExecutorBase* child, const std::vector<slot_t>& cols, Side* side,
+      const std::vector<FallbackFilter>& fallback_filters = {}) {
     DataChunk batch;
     std::atomic<size_t> filtered{0};
     std::atomic<size_t> filtered_null{0};
-    const bool apply_filter =
-        runtime_filter != nullptr && filter_column.has_value();
+    const bool apply_filter = !fallback_filters.empty();
+    std::string tuple_buf;
     bool stopped = false;
     while (!stopped && child->NextBatch(&batch) != 0) {
       for (size_t i = 0; i < batch.Size(); ++i) {
@@ -904,14 +906,87 @@ struct HashJoin::JoinState {
           side->has_null_key = side->has_null_key || row[col].IsNull();
         }
         if (apply_filter) {
-          const Value& value = row[*filter_column];
-          // A NULL join key never matches an equi-join, and a value outside the
-          // filter's comparison domain is never rejected.
-          if (value.IsNull() || side->filter_rejects_all ||
-              (value.type == side->filter_type &&
-               runtime_filter->Reject(value.value.int_value))) {
+          bool rejected = false;
+          bool rejected_null = false;
+          for (const FallbackFilter& f : fallback_filters) {
+            if (!f.is_composite) {
+              if (f.cols.empty() || f.cols[0] >= row.Count()) {
+                continue;
+              }
+              const Value& value = row[f.cols[0]];
+              // A NULL join key never matches an equi-join, and a value outside
+              // the filter's comparison domain is never rejected.
+              if (value.IsNull()) {
+                rejected = true;
+                rejected_null = true;
+                break;
+              }
+              if (f.rejects_all) {
+                rejected = true;
+                break;
+              }
+              if (f.types[0] == ValueType::kVarChar) {
+                if (value.type == ValueType::kVarChar && !value.IsInterval() &&
+                    f.group->HasStringFilter() &&
+                    f.group->RejectString(value.value.varchar_value)) {
+                  rejected = true;
+                  break;
+                }
+              } else if (f.types[0] == ValueType::kInt64 ||
+                         f.types[0] == ValueType::kDate) {
+                if (value.type == f.types[0] && !value.IsUnsigned() &&
+                    f.group->Reject(value.value.int_value)) {
+                  rejected = true;
+                  break;
+                }
+              }
+            } else {
+              bool any_null = false;
+              bool domain_ok = true;
+              tuple_buf.clear();
+              for (size_t ki = 0; ki < f.cols.size(); ++ki) {
+                if (f.cols[ki] >= row.Count()) {
+                  domain_ok = false;
+                  break;
+                }
+                const Value& value = row[f.cols[ki]];
+                if (value.IsNull()) {
+                  any_null = true;
+                  break;
+                }
+                if (value.IsUnsigned()) {
+                  domain_ok = false;
+                  break;
+                }
+                if ((f.types[ki] == ValueType::kInt64 ||
+                     f.types[ki] == ValueType::kDate) &&
+                    value.type == f.types[ki]) {
+                  AppendTupleKeyInt64(&tuple_buf, value.value.int_value);
+                } else if (f.types[ki] == ValueType::kVarChar &&
+                           value.type == ValueType::kVarChar &&
+                           !value.IsInterval()) {
+                  AppendTupleKeyString(&tuple_buf, value.value.varchar_value,
+                                       /*case_insensitive=*/true);
+                } else {
+                  domain_ok = false;
+                  break;
+                }
+              }
+              if (any_null) {
+                rejected = true;
+                rejected_null = true;
+                break;
+              }
+              if (f.rejects_all || (domain_ok && f.group->HasStringFilter() &&
+                                    f.group->RejectString(tuple_buf))) {
+                rejected = true;
+                break;
+              }
+            }
+          }
+          if (rejected) {
             ++filtered;
-            if (value.IsNull()) {
+            if (rejected_null) {
               ++filtered_null;
             }
             continue;
@@ -2614,13 +2689,13 @@ bool HashJoin::DynamicFilterEligible() const {
   if (mode_ == HashJoinMode::kHybrid) {
     return false;
   }
-  // The runtime filter is defined over a single INT64/DATE key; composite and
-  // non-integer equijoins keep the unchanged path.
+  // Single and composite equijoins over INT64/DATE/VARCHAR keys are eligible;
+  // unsupported key types are skipped per column during filter construction.
   const std::vector<slot_t>& build_cols =
       dynamic_filter_build_left_ ? left_cols_ : right_cols_;
   const std::vector<slot_t>& probe_cols =
       dynamic_filter_build_left_ ? right_cols_ : left_cols_;
-  return build_cols.size() == 1 && probe_cols.size() == 1;
+  return !build_cols.empty() && build_cols.size() == probe_cols.size();
 }
 
 Status HashJoin::MaterializeDynamicFilter() {
@@ -2645,69 +2720,196 @@ Status HashJoin::MaterializeDynamicFilter() {
     return build.spill_error;
   }
 
-  // 2) Derive the filter. A spilled build side is an incomplete key domain, so
-  //    no filter is published for it (the join still runs, just unpruned).
-  std::shared_ptr<const RuntimeFilterGroup> group;
-  ValueType key_type = ValueType::kNull;
+  // 2) Derive the filter(s). A spilled build side is an incomplete key domain,
+  //    so no filter is published for it (the join still runs, just unpruned).
+  std::vector<JoinState::FallbackFilter> fallback_filters;
+  bool any_pushed = false;
+  size_t total_keys = 0;
+  std::string combined_desc;
+  auto append_desc = [&](const std::string& desc) {
+    if (!combined_desc.empty()) {
+      combined_desc += "+";
+    }
+    combined_desc += desc;
+  };
+
   if (!build.Spilled()) {
-    RuntimeFilterBuilder builder;
-    bool unsupported_key_type = false;
-    for (const PositionedRow& item : build.rows) {
-      const Value& key = item.first[build_cols[0]];
-      if (key.IsNull()) {
-        builder.ObserveNull();
+    const size_t key_count = build_cols.size();
+    std::vector<ValueType> detected_types(key_count, ValueType::kNull);
+    bool all_keys_tuple_compatible = (key_count >= 2);
+    bool emitted_reject_all = false;
+
+    for (size_t ki = 0; ki < key_count; ++ki) {
+      const slot_t bcol = build_cols[ki];
+      ValueType col_type = ValueType::kNull;
+      bool col_supported = true;
+      for (const PositionedRow& item : build.rows) {
+        if (bcol >= item.first.Count()) {
+          col_supported = false;
+          break;
+        }
+        const Value& key = item.first[bcol];
+        if (key.IsNull()) {
+          continue;
+        }
+        if (key.IsUnsigned() || key.IsInterval() ||
+            (key.type != ValueType::kInt64 && key.type != ValueType::kDate &&
+             key.type != ValueType::kVarChar)) {
+          col_supported = false;
+          break;
+        }
+        if (col_type == ValueType::kNull) {
+          col_type = key.type;
+        } else if (col_type != key.type) {
+          // A build column mixing types has no single comparison domain; leave
+          // this key unfiltered.
+          col_supported = false;
+          break;
+        }
+      }
+      if (!col_supported) {
+        all_keys_tuple_compatible = false;
         continue;
       }
-      if (key.type != ValueType::kInt64 && key.type != ValueType::kDate) {
-        unsupported_key_type = true;
+      detected_types[ki] = col_type;
+      if (col_type == ValueType::kNull) {
+        all_keys_tuple_compatible = false;
+      }
+
+      std::shared_ptr<const RuntimeFilterGroup> group;
+      if (col_type == ValueType::kVarChar) {
+        // Fold ASCII case so probe-side CI collation never causes false drops;
+        // exact collated equality stays in the join.
+        StringRuntimeFilterBuilder str_builder(/*case_insensitive=*/true);
+        for (const PositionedRow& item : build.rows) {
+          const Value& key = item.first[bcol];
+          if (key.IsNull()) {
+            str_builder.ObserveNull();
+          } else {
+            str_builder.Observe(key.value.varchar_value);
+          }
+        }
+        group = str_builder.Build(/*allow_reject_all=*/true);
+      } else {
+        RuntimeFilterBuilder int_builder;
+        int_builder.Reserve(build.rows.size());
+        for (const PositionedRow& item : build.rows) {
+          const Value& key = item.first[bcol];
+          if (key.IsNull()) {
+            int_builder.ObserveNull();
+          } else {
+            int_builder.Observe(key.value.int_value);
+          }
+        }
+        // allow_reject_all: an empty or all-NULL build side makes this inner
+        // equi-join empty, and a RejectAll filter lets the probe scan skip
+        // everything instead of decoding rows that cannot match. Such a group
+        // has no comparison domain, so it is publishable even when no build key
+        // ever revealed the column's type.
+        group = int_builder.Build(/*allow_reject_all=*/true);
+        if (group != nullptr && !group->RejectsAll() &&
+            col_type != ValueType::kInt64 && col_type != ValueType::kDate) {
+          group.reset();
+        }
+      }
+
+      if (group == nullptr || group->empty()) {
+        continue;
+      }
+      const bool pushed =
+          probe_child->AttachRuntimeFilter(group, probe_cols[ki], col_type);
+      if (pushed) {
+        any_pushed = true;
+      } else {
+        fallback_filters.push_back(JoinState::FallbackFilter{
+            .group = group,
+            .cols = {probe_cols[ki]},
+            .types = {col_type},
+            .is_composite = false,
+            .rejects_all = group->RejectsAll(),
+        });
+      }
+      total_keys += group->DistinctKeys();
+      append_desc(group->Describe());
+      if (group->RejectsAll()) {
+        emitted_reject_all = true;
         break;
       }
-      if (key_type == ValueType::kNull) {
-        key_type = key.type;
-      } else if (key_type != key.type) {
-        // A build side mixing INT64 and DATE keys has no single int64
-        // comparison domain; leave the probe side unfiltered.
-        unsupported_key_type = true;
-        break;
+    }
+
+    // Tuple-level composite filter: eliminates cross-product false survivors
+    // when multiple key columns are correlated (mirrors OOC pipeline engine).
+    if (!emitted_reject_all && all_keys_tuple_compatible && key_count >= 2 &&
+        build.rows.size() <=
+            StringRuntimeFilterBuilder::kMaxTrackedStringKeys) {
+      StringRuntimeFilterBuilder tuple_builder(/*case_insensitive=*/false);
+      std::string tuple_buf;
+      bool tuple_ok = true;
+      for (const PositionedRow& item : build.rows) {
+        tuple_buf.clear();
+        bool any_null = false;
+        for (size_t ki = 0; ki < key_count; ++ki) {
+          const Value& v = item.first[build_cols[ki]];
+          if (v.IsNull()) {
+            any_null = true;
+            break;
+          }
+          if (detected_types[ki] == ValueType::kInt64 ||
+              detected_types[ki] == ValueType::kDate) {
+            AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
+          } else if (detected_types[ki] == ValueType::kVarChar) {
+            AppendTupleKeyString(&tuple_buf, v.value.varchar_value,
+                                 /*case_insensitive=*/true);
+          } else {
+            tuple_ok = false;
+            break;
+          }
+        }
+        if (!tuple_ok) {
+          break;
+        }
+        if (any_null) {
+          tuple_builder.ObserveNull();
+        } else {
+          tuple_builder.Observe(tuple_buf);
+        }
       }
-      builder.Observe(key.value.int_value);
-    }
-    // allow_reject_all: an empty or all-NULL build side makes this inner
-    // equi-join empty, and a RejectAll filter lets the probe scan skip
-    // everything instead of decoding rows that cannot match. Such a group has
-    // no comparison domain, so it is publishable even when no build key ever
-    // revealed the column's type.
-    if (!unsupported_key_type) {
-      group = builder.Build(/*allow_reject_all=*/true);
-      if (group != nullptr && !group->RejectsAll() &&
-          key_type != ValueType::kInt64 && key_type != ValueType::kDate) {
-        group.reset();
+      if (tuple_ok) {
+        std::shared_ptr<const RuntimeFilterGroup> tuple_rf =
+            tuple_builder.Build(/*allow_reject_all=*/true);
+        if (tuple_rf != nullptr && !tuple_rf->empty()) {
+          std::vector<bool> col_ci;
+          col_ci.reserve(key_count);
+          for (ValueType t : detected_types) {
+            col_ci.push_back(t == ValueType::kVarChar);
+          }
+          const bool pushed = probe_child->AttachCompositeRuntimeFilter(
+              tuple_rf, probe_cols, detected_types, col_ci);
+          if (pushed) {
+            any_pushed = true;
+          } else {
+            fallback_filters.push_back(JoinState::FallbackFilter{
+                .group = tuple_rf,
+                .cols = probe_cols,
+                .types = detected_types,
+                .is_composite = true,
+                .rejects_all = tuple_rf->RejectsAll(),
+            });
+          }
+          total_keys += tuple_rf->DistinctKeys();
+          append_desc("tuple(" + tuple_rf->Describe() + ")");
+        }
       }
     }
-  }
-  if (group != nullptr && !group->empty()) {
-    probe.filter_type = key_type;
-    probe.filter_rejects_all = group->RejectsAll();
-    const bool pushed =
-        probe_child->AttachRuntimeFilter(group, probe_cols[0], key_type);
-    if (pushed) {
-      dynamic_filter_published_ = true;
-    }
-    // When the probe child cannot prune, Consume applies the filter instead.
-    dynamic_filter_keys_ = group->DistinctKeys();
-    dynamic_filter_description_ = group->Describe();
-  } else {
-    group.reset();
   }
 
-  // 3) Drain the probe side, through the scan's own filter when it took one.
-  if (dynamic_filter_published_) {
-    JoinState::Consume(probe_child.get(), probe_cols, &probe);
-  } else {
-    JoinState::Consume(
-        probe_child.get(), probe_cols, &probe, group.get(),
-        group != nullptr ? std::optional<slot_t>(probe_cols[0]) : std::nullopt);
-  }
+  dynamic_filter_published_ = any_pushed;
+  dynamic_filter_keys_ = total_keys;
+  dynamic_filter_description_ = std::move(combined_desc);
+
+  // 3) Drain the probe side, through the scan's own filter when it took one
+  //    and through Consume for any unpushed fallback filters.
+  JoinState::Consume(probe_child.get(), probe_cols, &probe, fallback_filters);
   dynamic_filter_forced_build_left_ = build_left;
   dynamic_filter_probe_rows_ = probe.seen_rows;
   dynamic_filter_rejected_ = probe.filtered_rows;

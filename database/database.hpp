@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <ostream>
@@ -246,6 +247,13 @@ class Database final : public CatalogReader {
                             bool refresh_statistics = true,
                             bool non_blocking_quiescence = false);
 
+  // For exclusive construction of an unpublished database image. The table
+  // must be newly created, empty, committed and unindexed. Discard the
+  // entire private database on failure. The caller checkpoints before export.
+  using ImportRowReader = std::function<StatusOr<bool>(Row&)>;
+  Status ImportOfflineTable(TransactionContext& ctx, std::string_view name,
+                            const ImportRowReader& next);
+
   Status CompactAllTablesToTlcs();
 
   bool AutoCompactTableForAnalyze(TransactionContext& ctx,
@@ -284,6 +292,9 @@ class Database final : public CatalogReader {
   void BumpCatalogEpoch() noexcept override { BumpSchemaEpoch(); }
 
  private:
+  Status CompactTableImpl(TransactionContext& ctx, std::string_view name,
+                          bool checkpoint, bool stats, bool non_blocking,
+                          const ImportRowReader& next);
   friend class TransactionContext;
 
   // Process-global epoch base so every Database instance owns a disjoint

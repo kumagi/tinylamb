@@ -936,38 +936,25 @@ struct CompiledLSTableBlockFilter {
 
     for (const IntInterval* iv : ws->active_intervals) {
       const DirectBlockCol& col = ws->cols[iv->full_col];
-      // Unsigned subtraction represents the inclusive signed interval even
-      // when it crosses zero or touches either INT64 endpoint. Compact the
-      // selection without a data-dependent branch for every input row.
-      const auto lo = static_cast<uint64_t>(iv->lo);
-      const uint64_t width = static_cast<uint64_t>(iv->hi) - lo;
       const uint32_t count = initialized_sel ? m : n;
       uint32_t out_m = 0;
       const auto select = [&]<bool selected, bool nullable>() {
         if constexpr (!selected) {
           out_m = platform::SelectInt64ClosedRange(col.cells, count, iv->lo,
                                                    iv->hi, sel->data());
-          if constexpr (nullable) {
-            uint32_t nonnull = 0;
-            for (uint32_t i = 0; i < out_m; ++i) {
-              const uint32_t row = (*sel)[i];
-              if (!col.IsNull(row)) {
-                (*sel)[nonnull++] = row;
-              }
-            }
-            out_m = nonnull;
-          }
-          return;
+        } else {
+          out_m = platform::CompactInt64ClosedRange(col.cells, sel->data(),
+                                                    count, iv->lo, iv->hi);
         }
-        for (uint32_t idx = 0; idx < count; ++idx) {
-          const uint32_t r = selected ? (*sel)[idx] : idx;
-          const bool in_range = static_cast<uint64_t>(col.Int(r)) - lo <= width;
-          bool matches = in_range;
-          if constexpr (nullable) {
-            matches &= !col.IsNull(r);
+        if constexpr (nullable) {
+          uint32_t nonnull = 0;
+          for (uint32_t i = 0; i < out_m; ++i) {
+            const uint32_t row = (*sel)[i];
+            if (!col.IsNull(row)) {
+              (*sel)[nonnull++] = row;
+            }
           }
-          (*sel)[out_m] = r;
-          out_m += static_cast<uint32_t>(matches);
+          out_m = nonnull;
         }
       };
       if (initialized_sel) {

@@ -2376,8 +2376,7 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
       continue;
     }
     bool null_truncated = false;
-    const uint8_t* nulls_bmp =
-        chunk.CellNullBits(group, col, &null_truncated);
+    const uint8_t* nulls_bmp = chunk.CellNullBits(group, col, &null_truncated);
     auto row_is_null = [&](uint32_t row_idx) -> bool {
       if (!null_truncated && nulls_bmp == nullptr) {
         return false;
@@ -2569,8 +2568,7 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
       continue;
     }
     bool null_truncated = false;
-    const uint8_t* nulls_bmp =
-        chunk.CellNullBits(group, col, &null_truncated);
+    const uint8_t* nulls_bmp = chunk.CellNullBits(group, col, &null_truncated);
     auto row_is_null = [&](uint32_t row_idx) -> bool {
       if (!null_truncated && nulls_bmp == nullptr) {
         return false;
@@ -2756,8 +2754,7 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
       continue;
     }
     bool null_truncated = false;
-    const uint8_t* nulls_bmp =
-        chunk.CellNullBits(group, col, &null_truncated);
+    const uint8_t* nulls_bmp = chunk.CellNullBits(group, col, &null_truncated);
     auto row_is_null = [&](uint32_t row_idx) -> bool {
       if (!null_truncated && nulls_bmp == nullptr) {
         return false;
@@ -9441,11 +9438,10 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(
             if (freq[d] == 0) {
               continue;
             }
-            const int64_t key =
-                (d < ncodes)
-                    ? static_cast<int64_t>(
-                          ReadBE64(dict + (static_cast<size_t>(d) * 8)))
-                    : 0;  // clamped codes decode to raw 0
+            const int64_t key = (d < ncodes)
+                                    ? static_cast<int64_t>(ReadBE64(
+                                          dict + (static_cast<size_t>(d) * 8)))
+                                    : 0;  // clamped codes decode to raw 0
             emit(key,
                  static_cast<platform::Int128>(const_sum) *
                      static_cast<platform::Int128>(freq[d]),

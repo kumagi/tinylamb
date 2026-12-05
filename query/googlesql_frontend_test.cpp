@@ -889,4 +889,34 @@ TEST(GoogleSqlFrontendTest, SilentExitZeroBinaryIsNotAcceptedAsParse) {
   EXPECT_TRUE(blank.ast.empty());
 }
 
+TEST(GoogleSqlFrontendTest, JsonTableReportsNotImplemented) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT * FROM JSON_TABLE('{\"a\":[1,2]}', '$.a', "
+      "COLUMNS(x INT64 PATH '$'))";
+
+  const GoogleSqlParseResult result = GoogleSqlFrontend::Parse(sql);
+
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(result.not_implemented);
+  EXPECT_NE(result.error.find("JSON_TABLE"), std::string::npos) << result.error;
+  EXPECT_NE(result.error.find("not implemented"), std::string::npos)
+      << result.error;
+}
+
+TEST(GoogleSqlFrontendTest, JsonTableInsideStringOrCommentIsIgnored) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT 'JSON_TABLE(x)' AS s /* JSON_TABLE(y) */ -- JSON_TABLE(z)\n";
+
+  const GoogleSqlParseResult result = GoogleSqlFrontend::Parse(sql);
+
+  EXPECT_TRUE(result.ok) << result.error;
+  EXPECT_FALSE(result.not_implemented);
+}
+
 }  // namespace tinylamb

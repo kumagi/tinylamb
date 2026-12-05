@@ -21,6 +21,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "executor/selection_vector.hpp"
@@ -81,13 +83,28 @@ class Selection : public ExecutorBase {
   std::vector<uint8_t> jit_keep_bytes_;
   std::vector<std::vector<uint8_t>> jit_null_scratch_;
   std::vector<JitColumnInput> jit_col_inputs_;
-  struct SimdIntFilter {
-    bool enabled{false};
-    size_t column{0};
-    BinaryOperation operation{BinaryOperation::kEquals};
-    int64_t constant{0};
+  enum class SimdFilterKind : uint8_t {
+    kNone = 0,
+    kInt64Const,
+    kDoubleConst,
+    kStringConst,
+    kInt64ColCol,
+    kDoubleColCol,
+    kStringColCol,
   };
-  SimdIntFilter simd_filter_;
+  struct SimdFilter {
+    SimdFilterKind kind{SimdFilterKind::kNone};
+    size_t column{0};
+    size_t rhs_column{0};
+    ValueType expected_type{ValueType::kNull};
+    BinaryOperation operation{BinaryOperation::kEquals};
+    int64_t int_constant{0};
+    double double_constant{0.0};
+    std::string string_constant;
+  };
+  SimdFilter simd_filter_;
+  std::vector<std::string_view> simd_lhs_views_;
+  std::vector<std::string_view> simd_rhs_views_;
   size_t jit_batches_{0};
   size_t simd_batches_{0};
   size_t jit_threshold_rows_;

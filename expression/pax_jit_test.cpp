@@ -9,6 +9,8 @@
 #include <format>
 #include <map>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -671,6 +673,18 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
     EXPECT_EQ(res.count, exp_cnt) << "dbl scheme=" << name;
     EXPECT_NEAR(res.sum, exp_sum, 1e-9) << "dbl scheme=" << name;
     EXPECT_EQ(res.stats.rgs_fallback, 0U) << "dbl scheme=" << name;
+    if (scheme == PaxChunk::Scheme::kChimp128 ||
+        scheme == PaxChunk::Scheme::kAlpRdTans ||
+        scheme == PaxChunk::Scheme::kPatas) {
+      EXPECT_GT(res.stats.rgs_jit_direct_compressed, 0U)
+          << "dbl scheme=" << name;
+      EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "dbl scheme=" << name;
+    } else {
+      EXPECT_GT(
+          res.stats.rgs_jit_direct_compressed + res.stats.rgs_jit_decompressed,
+          0U)
+          << "dbl scheme=" << name;
+    }
 
     alignas(64) std::array<uint64_t, 16> mask{};
     PaxJitStats mst;
@@ -2532,6 +2546,335 @@ TEST(PaxCompressedJitTest, NativeGridZoneMapAllPassFirstPredCountStar) {
   EXPECT_EQ(agg_res.stats.rgs_fallback, 0U);
   EXPECT_EQ(rows_res.row_indices.size(), 200U);
   EXPECT_EQ(rows_res.stats.rgs_fallback, 0U);
+}
+
+TEST(PaxCompressedJitTest, ForBpWideByteWidths5To7DirectJit) {
+  if (!PaxCompressedJit::IsAvailable()) {
+    GTEST_SKIP() << "LLVM ORC JIT not enabled";
+  }
+
+  constexpr uint32_t kN = 129;
+  const std::array<uint32_t, 3> bpvs = {5, 6, 7};
+  for (uint32_t bpv : bpvs) {
+    const int64_t span = int64_t{1} << (8 * (bpv - 1) + 2);
+    std::vector<int64_t> vals(kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      vals[i] = 1000 + (static_cast<int64_t>(i % 7) * (span / 6));
+    }
+    setenv("TINYLAMB_FORCE_SCHEME", "FORBP", 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "bpv=" << bpv;
+    ASSERT_EQ(blk.subs[0].scheme, PaxChunk::Scheme::kForBp) << "bpv=" << bpv;
+    ASSERT_EQ(blk.subs[0].param, bpv) << "bpv=" << bpv;
+
+    const int64_t lo = 1000 + (span / 6);
+    const int64_t hi = 1000 + (4 * (span / 6));
+    uint64_t exp_cnt = 0;
+    __int128 exp_sum = 0;
+    for (int64_t v : vals) {
+      if (v >= lo && v <= hi) {
+        ++exp_cnt;
+        exp_sum += static_cast<__int128>(v);
+      }
+    }
+    const PaxIntRangePred pred{
+        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
+
+    const auto res = PaxCompressedJit::FilterCountSumBlock(blk, pred);
+    alignas(64) std::array<uint64_t, 16> mask{};
+    PaxJitStats mst;
+    const uint32_t alive = PaxCompressedJit::FilterMaskSubRegion(
+        blk.subs[0], pred, /*and_mode=*/false, mask.data(), &mst);
+
+    EXPECT_EQ(res.count, exp_cnt) << "bpv=" << bpv;
+    EXPECT_EQ(res.sum, exp_sum) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_fallback, 0U) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_jit_direct_compressed, 1U) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "bpv=" << bpv;
+    EXPECT_EQ(alive, exp_cnt) << "bpv=" << bpv;
+    EXPECT_EQ(mst.rgs_fallback, 0U) << "bpv=" << bpv;
+    EXPECT_EQ(mst.rgs_jit_direct_compressed, 1U) << "bpv=" << bpv;
+    EXPECT_EQ(mst.rgs_jit_decompressed, 0U) << "bpv=" << bpv;
+    EXPECT_NE(res.stats.FormatSummary().find("direct_compressed=1"),
+              std::string::npos);
+  }
+}
+
+TEST(PaxCompressedJitTest, PaxJitQueryScopeAggregatesAcrossCallsAndNesting) {
+  constexpr uint32_t kN = 128;
+  std::vector<int64_t> vals(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    vals[i] = 100 + static_cast<int64_t>(i);
+  }
+  const PaxNativeBlock blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+  const PaxIntRangePred pred{
+      .col = 0, .has_lo = true, .lo = 110, .has_hi = true, .hi = 150};
+
+  PaxJitStats outer_stats;
+  PaxJitStats inner_stats;
+  {
+    PaxJitQueryScope outer(&outer_stats);
+    PaxJitQueryScope dup_outer(&outer_stats);
+    const auto r1 = PaxCompressedJit::FilterCountSumBlock(blk, pred);
+    EXPECT_EQ(r1.count, 41U);
+    {
+      PaxJitQueryScope inner(&inner_stats);
+      const auto r2 = PaxCompressedJit::FilterCountSumBlock(blk, pred);
+      EXPECT_EQ(r2.count, 41U);
+    }
+  }
+
+  EXPECT_EQ(PaxJitQueryScope::Current(), nullptr);
+  EXPECT_EQ(outer_stats.rgs_total, 2U);
+  EXPECT_EQ(inner_stats.rgs_total, 1U);
+  EXPECT_NE(outer_stats.FormatSummary().find("rgs_total=2"), std::string::npos);
+}
+
+TEST(PaxCompressedJitTest,
+     FilterCountSumBlockDirectArmsCoverArithBp128FastPforDictAndAlp) {
+  constexpr uint32_t kN = 512;
+  std::vector<int64_t> mono(kN);
+  std::vector<int64_t> small_dict(kN);
+  std::vector<int64_t> lanes(kN);
+  std::vector<int64_t> dbl_const_bits(kN);
+  std::vector<int64_t> dbl_alp_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
+    small_dict[i] = 10 + (static_cast<int64_t>(i % 12) * 5);
+    lanes[i] = (i % 2 == 0) ? (100 + (static_cast<int64_t>(i / 2) * 5))
+                            : (5000 + (static_cast<int64_t>(i / 2) * 11));
+    const double dc = 42.5;
+    std::memcpy(&dbl_const_bits[i], &dc, sizeof(dc));
+    const double da = 10.0 + (static_cast<double>(i % 32) * 0.25);
+    std::memcpy(&dbl_alp_bits[i], &da, sizeof(da));
+  }
+
+  auto check_direct_int = [&](const char* name, PaxChunk::Scheme expected,
+                              const std::vector<int64_t>& vals, int64_t lo,
+                              int64_t hi, bool require_llvm) {
+    if (require_llvm && !PaxCompressedJit::IsAvailable()) {
+      return;
+    }
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
+    ASSERT_EQ(blk.subs[0].scheme, expected) << "scheme=" << name;
+
+    uint64_t exp_cnt = 0;
+    __int128 exp_sum = 0;
+    for (int64_t v : vals) {
+      if (v >= lo && v <= hi) {
+        ++exp_cnt;
+        exp_sum += static_cast<__int128>(v);
+      }
+    }
+    const PaxIntRangePred pred{
+        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
+
+    const auto res = PaxCompressedJit::FilterCountSumBlock(blk, pred);
+
+    EXPECT_EQ(res.count, exp_cnt) << "scheme=" << name;
+    EXPECT_EQ(res.sum, exp_sum) << "scheme=" << name;
+    EXPECT_EQ(res.stats.rgs_jit_direct_compressed, 1U) << "scheme=" << name;
+    EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "scheme=" << name;
+    EXPECT_EQ(res.stats.rgs_fallback, 0U) << "scheme=" << name;
+  };
+
+  check_direct_int("ARITH", PaxChunk::Scheme::kArith, mono, 1200, 2000, false);
+  check_direct_int("BP128", PaxChunk::Scheme::kBp128, mono, 1200, 2000, false);
+  check_direct_int("FASTPFOR", PaxChunk::Scheme::kFastPfor, mono, 1200, 2000,
+                   false);
+  check_direct_int("DELTAFASTPFOR", PaxChunk::Scheme::kDeltaFastPfor, mono,
+                   1200, 2000, false);
+  check_direct_int("DICT", PaxChunk::Scheme::kDict, small_dict, 20, 50, true);
+  check_direct_int("OPDICT", PaxChunk::Scheme::kOpDict, small_dict, 20, 50,
+                   true);
+  check_direct_int("ELIASFANO", PaxChunk::Scheme::kEliasFano, mono, 1200, 2000,
+                   true);
+  check_direct_int("LANE", PaxChunk::Scheme::kLane, lanes, 200, 5500, true);
+
+  setenv("TINYLAMB_FORCE_SCHEME", "CONST", 1);
+  const PaxNativeBlock const_dbl_blk = EncodePaxNativeNumericBlock(
+      ValueType::kDouble, false, dbl_const_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  ASSERT_EQ(const_dbl_blk.subs.size(), 1U);
+  ASSERT_EQ(const_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kConst);
+  const PaxDoubleRangePred const_dpred{.col = 0,
+                                       .has_lo = true,
+                                       .lo_inclusive = true,
+                                       .lo = 40.0,
+                                       .has_hi = true,
+                                       .hi_inclusive = true,
+                                       .hi = 45.0};
+
+  const auto const_dres =
+      PaxCompressedJit::FilterCountSumDoubleBlock(const_dbl_blk, const_dpred);
+
+  EXPECT_EQ(const_dres.count, kN);
+  EXPECT_NEAR(const_dres.sum, 42.5 * static_cast<double>(kN), 1e-9);
+  EXPECT_EQ(const_dres.stats.rgs_jit_direct_compressed, 1U);
+  EXPECT_EQ(const_dres.stats.rgs_jit_decompressed, 0U);
+  EXPECT_EQ(const_dres.stats.rgs_fallback, 0U);
+
+  if (PaxCompressedJit::IsAvailable()) {
+    setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+    const PaxNativeBlock alp_dbl_blk = EncodePaxNativeNumericBlock(
+        ValueType::kDouble, false, dbl_alp_bits, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(alp_dbl_blk.subs.size(), 1U);
+    ASSERT_EQ(alp_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kAlp);
+    const PaxDoubleRangePred alp_dpred{.col = 0,
+                                       .has_lo = true,
+                                       .lo_inclusive = true,
+                                       .lo = 12.0,
+                                       .has_hi = true,
+                                       .hi_inclusive = true,
+                                       .hi = 15.5};
+    uint64_t exp_cnt = 0;
+    double exp_sum = 0.0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      double d = 0.0;
+      std::memcpy(&d, &dbl_alp_bits[i], sizeof(d));
+      if (d >= 12.0 && d <= 15.5) {
+        ++exp_cnt;
+        exp_sum += d;
+      }
+    }
+
+    const auto alp_dres =
+        PaxCompressedJit::FilterCountSumDoubleBlock(alp_dbl_blk, alp_dpred);
+
+    EXPECT_EQ(alp_dres.count, exp_cnt);
+    EXPECT_NEAR(alp_dres.sum, exp_sum, 1e-9);
+    EXPECT_EQ(alp_dres.stats.rgs_jit_direct_compressed, 1U);
+    EXPECT_EQ(alp_dres.stats.rgs_jit_decompressed, 0U);
+    EXPECT_EQ(alp_dres.stats.rgs_fallback, 0U);
+  }
+}
+
+TEST(PaxCompressedJitTest,
+     NativeGridReusesDecodedBufferWhenPredicateAndAggShareColumn) {
+  constexpr uint32_t kN = 256;
+  std::vector<int64_t> d_bits(kN);
+  double exp_sum = 0.0;
+  uint64_t exp_cnt = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const double v = 0.01 + (static_cast<double>(i % 10) * 0.01);
+    std::memcpy(&d_bits[i], &v, sizeof(v));
+    if (v >= 0.03 && v <= 0.07) {
+      ++exp_cnt;
+      exp_sum += v;
+    }
+  }
+  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  const PaxNativeBlock blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, d_bits, {});
+  unsetenv("TINYLAMB_FORCE_SCHEME");
+  ASSERT_EQ(blk.subs.size(), 1U);
+  ASSERT_EQ(blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
+
+  const uint32_t block_rows = kN;
+  const PaxNativeColBlockRef col_ref{.owned_block = &blk};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 1,
+                           .block_rows = &block_rows,
+                           .cols = &col_ref};
+  const std::array<PaxDoubleRangePred, 1> dbl_preds = {
+      PaxDoubleRangePred{.col = 0,
+                         .has_lo = true,
+                         .lo_inclusive = true,
+                         .lo = 0.03,
+                         .has_hi = true,
+                         .hi_inclusive = true,
+                         .hi = 0.07}};
+  const PaxDoubleAggSpec agg{.shape = PaxDoubleAggShape::kSingleCol, .col0 = 0};
+
+  const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, {}, dbl_preds, {}, agg, /*threads=*/1);
+
+  EXPECT_EQ(res.count, exp_cnt);
+  EXPECT_NEAR(res.sum, exp_sum, 1e-9);
+  EXPECT_EQ(res.stats.decompressed_rows, kN);
+}
+
+TEST(PaxCompressedJitTest, GatherNumericAndMatchVarcharInSparseFastPaths) {
+  constexpr uint32_t kN = 128;
+  std::vector<int64_t> dict_vals(kN);
+  std::vector<int64_t> bmp_vals(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    dict_vals[i] = 100 + (static_cast<int64_t>(i % 8) * 10);
+    bmp_vals[i] = (i % 3 == 0) ? 7 : 99;
+  }
+  const std::array<uint32_t, 5> rows = {0, 5, 19, 64, 127};
+
+  for (const auto& [name, scheme, vals] :
+       std::vector<std::tuple<const char*, PaxChunk::Scheme,
+                              const std::vector<int64_t>*>>{
+           {"FORBP", PaxChunk::Scheme::kForBp, &dict_vals},
+           {"BITWEAVE", PaxChunk::Scheme::kBitWeave, &dict_vals},
+           {"DICT", PaxChunk::Scheme::kDict, &dict_vals},
+           {"BITMAP", PaxChunk::Scheme::kBitmap, &bmp_vals},
+       }) {
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, *vals, {});
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
+    ASSERT_EQ(blk.subs[0].scheme, scheme) << "scheme=" << name;
+
+    std::array<int64_t, 5> got{};
+    const bool ok = GatherPaxSubRegionNumeric(
+        reinterpret_cast<const char*>(blk.subs[0].bytes.data()),
+        blk.subs[0].bytes.size(), blk.subs[0].scheme, blk.subs[0].param, kN,
+        rows, got.data());
+
+    ASSERT_TRUE(ok) << "scheme=" << name;
+    for (size_t j = 0; j < rows.size(); ++j) {
+      EXPECT_EQ(got[j], (*vals)[rows[j]]) << "scheme=" << name << " j=" << j;
+    }
+  }
+
+  std::vector<uint8_t> vc_bytes;
+  std::vector<uint32_t> vc_ends;
+  vc_ends.reserve(kN);
+  const std::array<std::string_view, 4> pool = {"alpha", "beta", "gamma",
+                                                "delta"};
+  for (uint32_t i = 0; i < kN; ++i) {
+    const std::string_view sv = pool[i % pool.size()];
+    vc_bytes.insert(vc_bytes.end(), sv.begin(), sv.end());
+    vc_ends.push_back(static_cast<uint32_t>(vc_bytes.size()));
+  }
+  const std::array<std::string, 2> needles = {"alpha", "gamma"};
+
+  for (const auto& [name, scheme] :
+       std::vector<std::pair<const char*, PaxChunk::Scheme>>{
+           {"PLAIN", PaxChunk::Scheme::kPlain},
+           {"DICT", PaxChunk::Scheme::kDict},
+           {"OPDICT", PaxChunk::Scheme::kOpDict},
+       }) {
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "vc scheme=" << name;
+    ASSERT_EQ(blk.subs[0].scheme, scheme) << "vc scheme=" << name;
+
+    std::array<uint64_t, 2> mask = {0x5555555555555555ULL,
+                                    0x000000000000000FULL};
+    uint32_t alive = 0;
+    const bool ok = MatchPaxSubRegionVarcharIn(
+        reinterpret_cast<const char*>(blk.subs[0].bytes.data()),
+        blk.subs[0].bytes.size(), blk.subs[0].scheme, blk.subs[0].param, kN,
+        needles.data(), needles.size(), /*and_mode=*/true, mask.data(), &alive);
+
+    ASSERT_TRUE(ok) << "vc scheme=" << name;
+    EXPECT_EQ(alive, 34U) << "vc scheme=" << name;
+  }
 }
 
 }  // namespace

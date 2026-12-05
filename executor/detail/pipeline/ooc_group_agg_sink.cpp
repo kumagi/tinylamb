@@ -1,6 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -64,6 +66,724 @@ constexpr size_t SaturatingAddBytes(size_t a, size_t b) noexcept {
   return b > std::numeric_limits<size_t>::max() - a
              ? std::numeric_limits<size_t>::max()
              : a + b;
+}
+
+// Validity-bitmap popcount bulk path for COUNT(col): 64 rows per popcount op.
+size_t CountValidRows(const ColumnVector& col) noexcept {
+  const size_t n = col.Size();
+  if (n == 0) {
+    return 0;
+  }
+  if (col.Type() == ValueType::kNull && !col.IsHeterogeneous()) {
+    return 0;
+  }
+  const std::vector<uint64_t>& null_bitmap = col.NullBitmap();
+  if (null_bitmap.empty()) {
+    return n;
+  }
+  const size_t full_words = n / 64;
+  const size_t covered_full = std::min(full_words, null_bitmap.size());
+  size_t null_count = 0;
+  for (size_t w = 0; w < covered_full; ++w) {
+    null_count += static_cast<size_t>(std::popcount(null_bitmap[w]));
+  }
+  const size_t tail_bits = n % 64;
+  if (tail_bits != 0 && full_words < null_bitmap.size()) {
+    const uint64_t mask = (uint64_t{1} << tail_bits) - 1;
+    null_count +=
+        static_cast<size_t>(std::popcount(null_bitmap[full_words] & mask));
+  }
+  return n - null_count;
+}
+
+bool HasAnyNullInColumn(const ColumnVector& col) noexcept {
+  const size_t n = col.Size();
+  if (n == 0) {
+    return false;
+  }
+  if (col.Type() == ValueType::kNull && !col.IsHeterogeneous()) {
+    return true;
+  }
+  const std::vector<uint64_t>& null_bitmap = col.NullBitmap();
+  if (null_bitmap.empty()) {
+    return false;
+  }
+  const size_t full_words = n / 64;
+  const size_t covered_full = std::min(full_words, null_bitmap.size());
+  uint64_t any = 0;
+  for (size_t w = 0; w < covered_full; ++w) {
+    any |= null_bitmap[w];
+  }
+  if (any != 0) {
+    return true;
+  }
+  const size_t tail_bits = n % 64;
+  if (tail_bits != 0 && full_words < null_bitmap.size()) {
+    const uint64_t mask = (uint64_t{1} << tail_bits) - 1;
+    return (null_bitmap[full_words] & mask) != 0;
+  }
+  return false;
+}
+
+uint64_t ValidWordMask(const std::vector<uint64_t>& null_bitmap,
+                       size_t word_idx, size_t n) noexcept {
+  const size_t base = word_idx * 64;
+  if (base >= n) {
+    return 0;
+  }
+  const size_t rem = n - base;
+  const uint64_t domain_mask =
+      rem >= 64 ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1);
+  const uint64_t null_word =
+      word_idx < null_bitmap.size() ? null_bitmap[word_idx] : uint64_t{0};
+  return (~null_word) & domain_mask;
+}
+
+// Bulk columnar fast path for ungrouped scalar aggregates over a single
+// DataChunk without per-row Row/Value boxing. Returns true when handled; false
+// asks the caller to fall back to row-at-a-time AggregateGroupTable::Accumulate
+// for this aggregate.
+StatusOr<bool> TryBulkAccumulateUngroupedColumn(
+    const AggregateExpression* agg,
+    relational_detail::AggregateAccumulator* state, const DataChunk& input,
+    const Schema& input_schema) {
+  if (agg == nullptr || state == nullptr) {
+    return false;
+  }
+  if (state->IsDone()) {
+    return true;
+  }
+  if (agg->Distinct() || agg->HasWhereFilter() || agg->NeedsGroupContext() ||
+      agg->HasInnerGroupBy() || !agg->InnerOrderBy().empty()) {
+    return false;
+  }
+  const size_t n = input.Size();
+  if (n == 0) {
+    return true;
+  }
+  const AggregationType agg_type = agg->GetType();
+  if (agg_type == AggregationType::kCount &&
+      (agg->Child() == nullptr ||
+       (agg->Child()->Type() == TypeTag::kColumnValue &&
+        agg->Child()->AsColumnValue().GetColumnName().name == "*"))) {
+    state->count += static_cast<int64_t>(n);
+    return true;
+  }
+  if (agg->Child() == nullptr ||
+      agg->Child()->Type() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const int off =
+      input_schema.Offset(agg->Child()->AsColumnValue().GetColumnName());
+  if (off < 0 || static_cast<size_t>(off) >= input.ColumnCount()) {
+    return false;
+  }
+  const ColumnVector& col = input.ColumnAt(static_cast<size_t>(off));
+  if (col.Size() != n || col.IsHeterogeneous()) {
+    return false;
+  }
+
+  if (agg_type == AggregationType::kCount) {
+    state->count += static_cast<int64_t>(CountValidRows(col));
+    return true;
+  }
+
+  const bool is_all_null = (col.Type() == ValueType::kNull);
+  const bool has_nulls = !is_all_null && HasAnyNullInColumn(col);
+  const std::vector<uint64_t>& null_bitmap = col.NullBitmap();
+  const size_t word_count = (n + 63) / 64;
+
+  switch (agg_type) {
+    case AggregationType::kSum: {
+      if (is_all_null) {
+        return true;
+      }
+      if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+          !state->sum_is_uint64 && !state->total_is_double) {
+        if (col.IntegerData().size() < n) {
+          return false;
+        }
+        const int64_t* data = col.IntegerData().data();
+        int64_t acc = state->int_total;
+        if (!has_nulls) {
+          for (size_t r = 0; r < n; ++r) {
+            if (__builtin_add_overflow(acc, data[r], &acc)) {
+              return StatusError(StatusCode::kIsInfinity,
+                                 "integer overflow in SUM");
+            }
+          }
+          state->int_total = acc;
+          state->count += static_cast<int64_t>(n);
+          return true;
+        }
+        int64_t valid_count = 0;
+        for (size_t w = 0; w < word_count; ++w) {
+          uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+          if (valid_mask == 0) {
+            continue;
+          }
+          const size_t base = w * 64;
+          if (valid_mask == ~uint64_t{0}) {
+            for (size_t i = 0; i < 64; ++i) {
+              if (__builtin_add_overflow(acc, data[base + i], &acc)) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "integer overflow in SUM");
+              }
+            }
+            valid_count += 64;
+          } else {
+            while (valid_mask != 0) {
+              const auto bit =
+                  static_cast<size_t>(std::countr_zero(valid_mask));
+              valid_mask &= valid_mask - 1;
+              if (__builtin_add_overflow(acc, data[base + bit], &acc)) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   "integer overflow in SUM");
+              }
+              ++valid_count;
+            }
+          }
+        }
+        state->int_total = acc;
+        state->count += valid_count;
+        return true;
+      }
+      if (col.Type() == ValueType::kDouble) {
+        if (col.DoubleData().size() < n) {
+          return false;
+        }
+        const double* data = col.DoubleData().data();
+        if (!has_nulls) {
+          double s0 = 0.0;
+          double s1 = 0.0;
+          double s2 = 0.0;
+          double s3 = 0.0;
+          size_t r = 0;
+          for (; r + 4 <= n; r += 4) {
+            s0 += data[r];
+            s1 += data[r + 1];
+            s2 += data[r + 2];
+            s3 += data[r + 3];
+          }
+          double chunk_sum = (s0 + s1) + (s2 + s3);
+          for (; r < n; ++r) {
+            chunk_sum += data[r];
+          }
+          if (!std::isfinite(chunk_sum)) {
+            for (size_t i = 0; i < n; ++i) {
+              if (std::isinf(data[i])) {
+                state->sum_saw_infinite_input_ = true;
+                break;
+              }
+            }
+          }
+          state->total += chunk_sum;
+          state->total_is_double = true;
+          state->count += static_cast<int64_t>(n);
+          return true;
+        }
+        double chunk_sum = 0.0;
+        int64_t valid_count = 0;
+        bool saw_inf = false;
+        for (size_t w = 0; w < word_count; ++w) {
+          uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+          if (valid_mask == 0) {
+            continue;
+          }
+          const size_t base = w * 64;
+          if (valid_mask == ~uint64_t{0}) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (size_t i = 0; i < 64; i += 4) {
+              s0 += data[base + i];
+              s1 += data[base + i + 1];
+              s2 += data[base + i + 2];
+              s3 += data[base + i + 3];
+            }
+            const double block_sum = (s0 + s1) + (s2 + s3);
+            if (!saw_inf && !std::isfinite(block_sum)) {
+              for (size_t i = 0; i < 64; ++i) {
+                if (std::isinf(data[base + i])) {
+                  saw_inf = true;
+                  break;
+                }
+              }
+            }
+            chunk_sum += block_sum;
+            valid_count += 64;
+          } else {
+            while (valid_mask != 0) {
+              const auto bit =
+                  static_cast<size_t>(std::countr_zero(valid_mask));
+              valid_mask &= valid_mask - 1;
+              const double v = data[base + bit];
+              if (std::isinf(v)) {
+                saw_inf = true;
+              }
+              chunk_sum += v;
+              ++valid_count;
+            }
+          }
+        }
+        if (valid_count > 0) {
+          if (saw_inf) {
+            state->sum_saw_infinite_input_ = true;
+          }
+          state->total += chunk_sum;
+          state->total_is_double = true;
+          state->count += valid_count;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    case AggregationType::kAvg: {
+      if (is_all_null) {
+        return true;
+      }
+      if (col.Type() == ValueType::kDouble) {
+        if (col.DoubleData().size() < n) {
+          return false;
+        }
+        const double* data = col.DoubleData().data();
+        if (!has_nulls) {
+          double s0 = 0.0;
+          double s1 = 0.0;
+          double s2 = 0.0;
+          double s3 = 0.0;
+          size_t r = 0;
+          for (; r + 4 <= n; r += 4) {
+            s0 += data[r];
+            s1 += data[r + 1];
+            s2 += data[r + 2];
+            s3 += data[r + 3];
+          }
+          double chunk_sum = (s0 + s1) + (s2 + s3);
+          for (; r < n; ++r) {
+            chunk_sum += data[r];
+          }
+          state->total += chunk_sum;
+          state->count += static_cast<int64_t>(n);
+          return true;
+        }
+        double chunk_sum = 0.0;
+        int64_t valid_count = 0;
+        for (size_t w = 0; w < word_count; ++w) {
+          uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+          if (valid_mask == 0) {
+            continue;
+          }
+          const size_t base = w * 64;
+          if (valid_mask == ~uint64_t{0}) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (size_t i = 0; i < 64; i += 4) {
+              s0 += data[base + i];
+              s1 += data[base + i + 1];
+              s2 += data[base + i + 2];
+              s3 += data[base + i + 3];
+            }
+            chunk_sum += (s0 + s1) + (s2 + s3);
+            valid_count += 64;
+          } else {
+            while (valid_mask != 0) {
+              const auto bit =
+                  static_cast<size_t>(std::countr_zero(valid_mask));
+              valid_mask &= valid_mask - 1;
+              chunk_sum += data[base + bit];
+              ++valid_count;
+            }
+          }
+        }
+        state->total += chunk_sum;
+        state->count += valid_count;
+        return true;
+      }
+      if (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate) {
+        if (col.IntegerData().size() < n) {
+          return false;
+        }
+        const int64_t* data = col.IntegerData().data();
+        const bool is_unsigned =
+            col.IsUnsigned() && col.Type() == ValueType::kInt64;
+        auto to_double = [is_unsigned](int64_t raw) noexcept -> double {
+          return is_unsigned ? static_cast<double>(static_cast<uint64_t>(raw))
+                             : static_cast<double>(raw);
+        };
+        if (!has_nulls) {
+          double s0 = 0.0;
+          double s1 = 0.0;
+          double s2 = 0.0;
+          double s3 = 0.0;
+          size_t r = 0;
+          for (; r + 4 <= n; r += 4) {
+            s0 += to_double(data[r]);
+            s1 += to_double(data[r + 1]);
+            s2 += to_double(data[r + 2]);
+            s3 += to_double(data[r + 3]);
+          }
+          double chunk_sum = (s0 + s1) + (s2 + s3);
+          for (; r < n; ++r) {
+            chunk_sum += to_double(data[r]);
+          }
+          state->total += chunk_sum;
+          state->count += static_cast<int64_t>(n);
+          return true;
+        }
+        double chunk_sum = 0.0;
+        int64_t valid_count = 0;
+        for (size_t w = 0; w < word_count; ++w) {
+          uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+          if (valid_mask == 0) {
+            continue;
+          }
+          const size_t base = w * 64;
+          if (valid_mask == ~uint64_t{0}) {
+            double s0 = 0.0;
+            double s1 = 0.0;
+            double s2 = 0.0;
+            double s3 = 0.0;
+            for (size_t i = 0; i < 64; i += 4) {
+              s0 += to_double(data[base + i]);
+              s1 += to_double(data[base + i + 1]);
+              s2 += to_double(data[base + i + 2]);
+              s3 += to_double(data[base + i + 3]);
+            }
+            chunk_sum += (s0 + s1) + (s2 + s3);
+            valid_count += 64;
+          } else {
+            while (valid_mask != 0) {
+              const auto bit =
+                  static_cast<size_t>(std::countr_zero(valid_mask));
+              valid_mask &= valid_mask - 1;
+              chunk_sum += to_double(data[base + bit]);
+              ++valid_count;
+            }
+          }
+        }
+        state->total += chunk_sum;
+        state->count += valid_count;
+        return true;
+      }
+      return false;
+    }
+
+    case AggregationType::kMin:
+    case AggregationType::kMax: {
+      if (is_all_null) {
+        return true;
+      }
+      const bool is_min = (agg_type == AggregationType::kMin);
+      if (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate) {
+        if (col.IntegerData().size() < n) {
+          return false;
+        }
+        const int64_t* data = col.IntegerData().data();
+        if (col.IsUnsigned() && col.Type() == ValueType::kInt64) {
+          auto pick = [is_min](uint64_t a, uint64_t b) noexcept -> uint64_t {
+            return is_min ? (b < a ? b : a) : (a < b ? b : a);
+          };
+          uint64_t best = 0;
+          int64_t valid_count = 0;
+          if (!has_nulls) {
+            uint64_t m0 = static_cast<uint64_t>(data[0]);
+            uint64_t m1 = m0;
+            uint64_t m2 = m0;
+            uint64_t m3 = m0;
+            size_t r = 0;
+            for (; r + 4 <= n; r += 4) {
+              m0 = pick(m0, static_cast<uint64_t>(data[r]));
+              m1 = pick(m1, static_cast<uint64_t>(data[r + 1]));
+              m2 = pick(m2, static_cast<uint64_t>(data[r + 2]));
+              m3 = pick(m3, static_cast<uint64_t>(data[r + 3]));
+            }
+            best = pick(pick(m0, m1), pick(m2, m3));
+            for (; r < n; ++r) {
+              best = pick(best, static_cast<uint64_t>(data[r]));
+            }
+            valid_count = static_cast<int64_t>(n);
+          } else {
+            for (size_t w = 0; w < word_count; ++w) {
+              uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+              if (valid_mask == 0) {
+                continue;
+              }
+              const size_t base = w * 64;
+              if (valid_mask == ~uint64_t{0}) {
+                uint64_t m0 = static_cast<uint64_t>(data[base]);
+                uint64_t m1 = m0;
+                uint64_t m2 = m0;
+                uint64_t m3 = m0;
+                for (size_t i = 0; i < 64; i += 4) {
+                  m0 = pick(m0, static_cast<uint64_t>(data[base + i]));
+                  m1 = pick(m1, static_cast<uint64_t>(data[base + i + 1]));
+                  m2 = pick(m2, static_cast<uint64_t>(data[base + i + 2]));
+                  m3 = pick(m3, static_cast<uint64_t>(data[base + i + 3]));
+                }
+                const uint64_t block_best = pick(pick(m0, m1), pick(m2, m3));
+                best = valid_count == 0 ? block_best : pick(best, block_best);
+                valid_count += 64;
+              } else {
+                while (valid_mask != 0) {
+                  const auto bit =
+                      static_cast<size_t>(std::countr_zero(valid_mask));
+                  valid_mask &= valid_mask - 1;
+                  const auto v = static_cast<uint64_t>(data[base + bit]);
+                  best = valid_count == 0 ? v : pick(best, v);
+                  ++valid_count;
+                }
+              }
+            }
+          }
+          if (valid_count > 0) {
+            RETURN_IF_FAIL(
+                state->Add(Value(static_cast<int64_t>(best)).WithUnsigned()));
+            state->count += (valid_count - 1);
+          }
+          return true;
+        }
+        auto pick = [is_min](int64_t a, int64_t b) noexcept -> int64_t {
+          return is_min ? (b < a ? b : a) : (a < b ? b : a);
+        };
+        int64_t best = 0;
+        int64_t valid_count = 0;
+        if (!has_nulls) {
+          int64_t m0 = data[0];
+          int64_t m1 = m0;
+          int64_t m2 = m0;
+          int64_t m3 = m0;
+          size_t r = 0;
+          for (; r + 4 <= n; r += 4) {
+            m0 = pick(m0, data[r]);
+            m1 = pick(m1, data[r + 1]);
+            m2 = pick(m2, data[r + 2]);
+            m3 = pick(m3, data[r + 3]);
+          }
+          best = pick(pick(m0, m1), pick(m2, m3));
+          for (; r < n; ++r) {
+            best = pick(best, data[r]);
+          }
+          valid_count = static_cast<int64_t>(n);
+        } else {
+          for (size_t w = 0; w < word_count; ++w) {
+            uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+            if (valid_mask == 0) {
+              continue;
+            }
+            const size_t base = w * 64;
+            if (valid_mask == ~uint64_t{0}) {
+              int64_t m0 = data[base];
+              int64_t m1 = m0;
+              int64_t m2 = m0;
+              int64_t m3 = m0;
+              for (size_t i = 0; i < 64; i += 4) {
+                m0 = pick(m0, data[base + i]);
+                m1 = pick(m1, data[base + i + 1]);
+                m2 = pick(m2, data[base + i + 2]);
+                m3 = pick(m3, data[base + i + 3]);
+              }
+              const int64_t block_best = pick(pick(m0, m1), pick(m2, m3));
+              best = valid_count == 0 ? block_best : pick(best, block_best);
+              valid_count += 64;
+            } else {
+              while (valid_mask != 0) {
+                const auto bit =
+                    static_cast<size_t>(std::countr_zero(valid_mask));
+                valid_mask &= valid_mask - 1;
+                const int64_t v = data[base + bit];
+                best = valid_count == 0 ? v : pick(best, v);
+                ++valid_count;
+              }
+            }
+          }
+        }
+        if (valid_count > 0) {
+          const Value v = col.Type() == ValueType::kDate
+                              ? Value::DateFromDays(best)
+                              : Value(best);
+          RETURN_IF_FAIL(state->Add(v));
+          state->count += (valid_count - 1);
+        }
+        return true;
+      }
+      if (col.Type() == ValueType::kDouble) {
+        if (col.DoubleData().size() < n) {
+          return false;
+        }
+        const double* data = col.DoubleData().data();
+        auto pick = [is_min](double a, double b) noexcept -> double {
+          return is_min ? (b < a ? b : a) : (a < b ? b : a);
+        };
+        double best = 0.0;
+        int64_t valid_count = 0;
+        bool any_nan = false;
+        if (!has_nulls) {
+          double m0 = data[0];
+          double m1 = m0;
+          double m2 = m0;
+          double m3 = m0;
+          any_nan = std::isnan(m0);
+          size_t r = 0;
+          for (; r + 4 <= n; r += 4) {
+            const double v0 = data[r];
+            const double v1 = data[r + 1];
+            const double v2 = data[r + 2];
+            const double v3 = data[r + 3];
+            any_nan |= std::isnan(v0) || std::isnan(v1) || std::isnan(v2) ||
+                       std::isnan(v3);
+            m0 = pick(m0, v0);
+            m1 = pick(m1, v1);
+            m2 = pick(m2, v2);
+            m3 = pick(m3, v3);
+          }
+          best = pick(pick(m0, m1), pick(m2, m3));
+          for (; r < n; ++r) {
+            const double v = data[r];
+            any_nan |= std::isnan(v);
+            best = pick(best, v);
+          }
+          valid_count = static_cast<int64_t>(n);
+        } else {
+          for (size_t w = 0; w < word_count; ++w) {
+            uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+            if (valid_mask == 0) {
+              continue;
+            }
+            const size_t base = w * 64;
+            if (valid_mask == ~uint64_t{0}) {
+              double m0 = data[base];
+              double m1 = m0;
+              double m2 = m0;
+              double m3 = m0;
+              any_nan |= std::isnan(m0);
+              for (size_t i = 0; i < 64; i += 4) {
+                const double v0 = data[base + i];
+                const double v1 = data[base + i + 1];
+                const double v2 = data[base + i + 2];
+                const double v3 = data[base + i + 3];
+                any_nan |= std::isnan(v0) || std::isnan(v1) || std::isnan(v2) ||
+                           std::isnan(v3);
+                m0 = pick(m0, v0);
+                m1 = pick(m1, v1);
+                m2 = pick(m2, v2);
+                m3 = pick(m3, v3);
+              }
+              const double block_best = pick(pick(m0, m1), pick(m2, m3));
+              best = valid_count == 0 ? block_best : pick(best, block_best);
+              valid_count += 64;
+            } else {
+              while (valid_mask != 0) {
+                const auto bit =
+                    static_cast<size_t>(std::countr_zero(valid_mask));
+                valid_mask &= valid_mask - 1;
+                const double v = data[base + bit];
+                any_nan |= std::isnan(v);
+                best = valid_count == 0 ? v : pick(best, v);
+                ++valid_count;
+              }
+            }
+          }
+        }
+        if (valid_count > 0) {
+          if (any_nan) {
+            RETURN_IF_FAIL(
+                state->Add(Value(std::numeric_limits<double>::quiet_NaN())));
+          } else {
+            RETURN_IF_FAIL(state->Add(Value(best)));
+          }
+          state->count += (valid_count - 1);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    case AggregationType::kBitAnd:
+    case AggregationType::kBitOr:
+    case AggregationType::kBitXor: {
+      if (is_all_null) {
+        return true;
+      }
+      if (col.Type() != ValueType::kInt64 || col.IntegerData().size() < n) {
+        return false;
+      }
+      const int64_t* data = col.IntegerData().data();
+      auto combine = [agg_type](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        if (agg_type == AggregationType::kBitAnd) {
+          return a & b;
+        }
+        if (agg_type == AggregationType::kBitOr) {
+          return a | b;
+        }
+        return a ^ b;
+      };
+      const uint64_t identity =
+          agg_type == AggregationType::kBitAnd ? ~uint64_t{0} : uint64_t{0};
+      uint64_t acc = identity;
+      bool any_valid = false;
+      if (!has_nulls) {
+        uint64_t a0 = identity;
+        uint64_t a1 = identity;
+        uint64_t a2 = identity;
+        uint64_t a3 = identity;
+        size_t r = 0;
+        for (; r + 4 <= n; r += 4) {
+          a0 = combine(a0, static_cast<uint64_t>(data[r]));
+          a1 = combine(a1, static_cast<uint64_t>(data[r + 1]));
+          a2 = combine(a2, static_cast<uint64_t>(data[r + 2]));
+          a3 = combine(a3, static_cast<uint64_t>(data[r + 3]));
+        }
+        acc = combine(combine(a0, a1), combine(a2, a3));
+        for (; r < n; ++r) {
+          acc = combine(acc, static_cast<uint64_t>(data[r]));
+        }
+        any_valid = true;
+      } else {
+        for (size_t w = 0; w < word_count; ++w) {
+          uint64_t valid_mask = ValidWordMask(null_bitmap, w, n);
+          if (valid_mask == 0) {
+            continue;
+          }
+          const size_t base = w * 64;
+          any_valid = true;
+          if (valid_mask == ~uint64_t{0}) {
+            uint64_t a0 = identity;
+            uint64_t a1 = identity;
+            uint64_t a2 = identity;
+            uint64_t a3 = identity;
+            for (size_t i = 0; i < 64; i += 4) {
+              a0 = combine(a0, static_cast<uint64_t>(data[base + i]));
+              a1 = combine(a1, static_cast<uint64_t>(data[base + i + 1]));
+              a2 = combine(a2, static_cast<uint64_t>(data[base + i + 2]));
+              a3 = combine(a3, static_cast<uint64_t>(data[base + i + 3]));
+            }
+            acc = combine(acc, combine(combine(a0, a1), combine(a2, a3)));
+          } else {
+            while (valid_mask != 0) {
+              const auto bit =
+                  static_cast<size_t>(std::countr_zero(valid_mask));
+              valid_mask &= valid_mask - 1;
+              acc = combine(acc, static_cast<uint64_t>(data[base + bit]));
+            }
+          }
+        }
+      }
+      if (any_valid) {
+        const auto folded = static_cast<int64_t>(acc);
+        RETURN_IF_FAIL(state->Add(
+            col.IsUnsigned() ? Value(folded).WithUnsigned() : Value(folded)));
+      }
+      return true;
+    }
+
+    default:
+      return false;
+  }
 }
 
 // Returns the indices of plain DISTINCT aggregates when `aggregates` contains
@@ -1434,8 +2154,33 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     if (agg_table_->empty()) {
       RETURN_IF_FAIL(agg_table_->FindOrCreate(Row{}).GetStatus());
     }
+    if (aggregates_.empty()) {
+      return Status::kSuccess;
+    }
+    std::vector<uint8_t> handled_mask(aggregates_.size(), 0);
+    size_t handled_count = 0;
+    for (size_t a = 0; a < aggregates_.size(); ++a) {
+      if (aggregates_[a] == nullptr) {
+        handled_mask[a] = 1;
+        ++handled_count;
+        continue;
+      }
+      ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, state,
+                       agg_table_->StateFor(0, a));
+      ASSIGN_OR_RETURN(bool, handled,
+                       TryBulkAccumulateUngroupedColumn(aggregates_[a], state,
+                                                        input, input_schema_));
+      if (handled) {
+        handled_mask[a] = 1;
+        ++handled_count;
+      }
+    }
+    if (handled_count == aggregates_.size()) {
+      return Status::kSuccess;
+    }
     for (size_t r = 0; r < input.Size(); ++r) {
-      RETURN_IF_FAIL(agg_table_->Accumulate(0, input.RowAt(r)));
+      RETURN_IF_FAIL(
+          agg_table_->AccumulateExcludingMask(0, input.RowAt(r), handled_mask));
     }
     return Status::kSuccess;
   }

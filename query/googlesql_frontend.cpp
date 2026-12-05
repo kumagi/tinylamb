@@ -2494,10 +2494,9 @@ bool InjectWindowFrameExclusions(
                             std::string(matched->indent + 2, ' ') +
                                 "WindowFrameExclusion(" + site.mode + ")\n");
   }
-  std::sort(insertions.begin(), insertions.end(),
-            [](const auto& lhs, const auto& rhs) {
-              return lhs.first > rhs.first;
-            });
+  std::sort(
+      insertions.begin(), insertions.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
   for (const auto& [pos, text] : insertions) {
     if (pos == ast.size()) {
       ast.push_back('\n');

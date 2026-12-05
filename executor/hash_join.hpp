@@ -185,10 +185,13 @@ class HashJoin : public ExecutorBase, public PipelineBreaker {
   // consumes the probe side.  A probe row whose key has no build counterpart
   // cannot join, so the scan drops it before row decode.
   //
-  // Gated at run time: an inner, null-safe-free, single INT64/DATE equi-join
-  // whose probe child accepted the filter and whose build side did not spill
-  // (a spilled build side is an incomplete key domain).  Anything else falls
-  // back to the unchanged both-sides-first path.
+  // Gated at run time: an inner, null-safe-free equi-join (single or composite
+  // over INT64/DATE/VARCHAR keys) whose build side did not spill (a spilled
+  // build side is an incomplete key domain). When the probe child accepts the
+  // filter(s) via AttachRuntimeFilter / AttachCompositeRuntimeFilter, pruning
+  // happens inside the scan; otherwise the join applies them while consuming
+  // the probe side. Non-inner, null-safe, or hybrid joins keep the unchanged
+  // both-sides-first path.
   void EnableDynamicFilter(bool build_left) {
     dynamic_filter_ = true;
     dynamic_filter_build_left_ = build_left;

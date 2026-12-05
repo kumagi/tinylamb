@@ -1,6 +1,6 @@
 # ブラウザ操作からSQL接続まで
 
-以下のパスはツリー内では `/v1/projects/{p}` を省略する。ツリー集合とプールの操作は絶対パスで示す。画面とCLIは同じHTTP APIを使う。変更要求には Idempotency-Key、既存資源の条件付き更新には強いETagと If-Match を用いる。時刻はAPIではUTC、UIでは利用者の現地時刻とする。
+以下のパスはツリー内では `/v1/projects/{p}` を省略する。ツリー集合とプールの操作は絶対パスで示す。画面とCLIは同じHTTP APIを使う。変更要求には Idempotency-Key、既存資源の条件付き更新には強いETagと If-Match を用いる。時刻はAPIでは末尾ZのUTCだけを受け付け、それ以外は422 invalid_timestamp、UIでは利用者の現地時刻とする。
 
 ## 一連の操作
 
@@ -18,6 +18,8 @@
 | 「ツリーを削除」 DELETE /v1/projects/{p}（If-Match） | 管理者と対象IDを確認し、組織の一覧に削除中と表示 | 新しい起動と接続を止め、既存ジョブを収束させ、セッションとwriterを閉じる | project.json に削除予約をCAS。競合する新規のpin・公開を排除し、既受付操作を回収してから、ツリー全体の復元点・子も対象に論理削除。物理回収はGCが追跡する |
 
 ツリー削除は全ブランチと保証付き復元点に及ぶ。UIは対象数を表示する。単一の子だけを消す場合は DELETE /branches/{id} を使う。pin取得と削除予約が競合したら公開前に予約を再検査し、予約前の実行中操作が終了するまで保護を維持する。削除済みIDの墓標は再送・遅延したジョブを拒むために保持する。
+
+プレビューの手動停止は残りTTLを放棄する終了操作とする。先に接続受付を閉じ、既存読取が止まったことを確認してpreviewのpinを外す。期限到来時も同じ順序で処理する。再利用には有効なpointから新しいpreviewを作る。
 
 ## 画面が受け取る値の例
 
@@ -43,7 +45,7 @@ Content-Type: application/json
 
 202は分岐の入力と操作が耐久化された受付を示す。GET /operations/{id} またはSSEで phase を追う。「ブランチ作成済み・起動待ち」と「接続可能」を別表示にする。容量不足で作成済みの子を後から開くときは POST /branches/{id}/endpoints を使う。固定スナップショットを何度も開く導線では、保存済み復元点の位置からpointを得て同じAPIを使う。初期の空DBではgenesisを選べる。
 
-ready で返す例は `postgresql://alice@ep-123.db.example.org:5432/app?sslmode=verify-full`。画面には資格情報を除いたURIと、その利用者に許された短命のSQL資格情報の取得手段を出す。安定ホスト名は不変のendpoint ID（復元で切り替える接続名ではbinding ID）に対応する。内部IPと動的ポートは管理者の配置詳細にだけ載せる。
+ready で返す例は `postgresql://alice@ep-123.db.example.org:5432/app?sslmode=verify-full`。画面には資格情報を除いたURIと、その利用者に許された短命のSQL資格情報の取得手段を出す。ep名は固定ブランチのendpointに属し、停止・再開で維持する。分岐だけではbindingを作らず、計算を開いたときにep名を発行する。復元で追随させたい接続はbinding IDの安定ホスト名を使う。切替後も旧ep名は退避枝を指し、そのendpointの再開後に接続できる。URIの app はSQLのDB名であり、経路はTLS SNIで決める。内部IPと動的ポートは管理者の配置詳細にだけ載せる。
 
 ## 受付境界
 

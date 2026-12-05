@@ -2040,8 +2040,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "get_field requires a STRUCT");
     }
-    for (const auto& [key, text] :
-         SplitJsonObjectMembers(object.substr(1, object.size() - 2))) {
+    const auto members =
+        SplitJsonObjectMembers(object.substr(1, object.size() - 2));
+    for (const auto& [key, text] : members) {
       if (IdentifierEquals(key, field)) {
         Value parsed;
         if (!JsonTextToValue(text, &parsed)) {
@@ -2050,6 +2051,18 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
         return parsed;
       }
+    }
+    // Truly anonymous single-member objects (empty key, e.g. STRUCT(2) ->
+    // {"": 2}) expose their only value positionally, matching GoogleSQL
+    // supertype coercion in `[STRUCT(1 AS x), STRUCT(2)]` lambdas.
+    if (members.size() == 1 && members.front().first.empty() &&
+        !members.front().second.empty()) {
+      Value parsed;
+      if (!JsonTextToValue(members.front().second, &parsed)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "get_field: malformed member value");
+      }
+      return parsed;
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "field not found: " + field);
@@ -2075,8 +2088,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return TryEvaluateBinary(BinaryOperation::kAnd, lower, upper);
   }
   if (name_view == "__get_field_safe") {
-    // Field access that tolerates NULL bases and missing members by
-    // returning NULL; used for dotted references in DML predicates.
+    // Field access that tolerates NULL bases and unset proto fields by
+    // returning NULL, while rejecting genuinely missing named fields on
+    // named JSON STRUCTs so struct field access is consistent with get_field.
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "__get_field_safe requires 2 arguments");
@@ -2099,7 +2113,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (object.size() >= 2 && object.front() == '{' && object.back() == '}') {
       const auto members =
           SplitJsonObjectMembers(object.substr(1, object.size() - 2));
+      bool has_named_json_member = false;
       for (const auto& [key, text] : members) {
+        if (!key.empty() && !text.empty()) {
+          has_named_json_member = true;
+        }
         if (IdentifierEquals(key, field)) {
           Value parsed;
           if (!JsonTextToValue(text, &parsed)) {
@@ -2111,12 +2129,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       // Truly anonymous single-member objects (empty key) expose their only
       // value positionally; named single-member structs must not match typos
       // or missing field names.
-      if (members.size() == 1 && members.front().first.empty()) {
+      if (members.size() == 1 && members.front().first.empty() &&
+          !members.front().second.empty()) {
         Value parsed;
         if (!JsonTextToValue(members.front().second, &parsed)) {
           return Value();
         }
         return parsed;
+      }
+      if (has_named_json_member) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + field);
       }
     }
     // Proto text-format cells (`i1: 5 i2: 5`) carry the same field

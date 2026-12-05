@@ -817,8 +817,9 @@ TEST_F(DynamicFilterExecutorTest, NullSafeKeysNeverFilter) {
 }
 
 TEST_F(DynamicFilterExecutorTest, CompositeKeyFallsBackToThePlainHashJoin) {
-  // The runtime filter is defined over a single int64 key; a composite
-  // equi-join keeps the unchanged intake order.
+  // ConstantExecutor does not accept scan pushdown, so a composite equi-join
+  // keeps DynamicFilterPublished() == false and applies the composite filter
+  // inside the join while consuming the probe side.
   auto join = std::make_shared<HashJoin>(
       std::make_shared<ConstantExecutor>(
           std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{5})})}),
@@ -829,10 +830,110 @@ TEST_F(DynamicFilterExecutorTest, CompositeKeyFallsBackToThePlainHashJoin) {
       std::vector<slot_t>{0, 1}, HashJoinMode::kInMemory, JoinKind::kInner,
       /*worker_count=*/1, /*right_width=*/3, /*left_width=*/2);
   join->EnableDynamicFilter(/*build_left=*/true);
+
   const std::vector<Row> rows = Drain(join.get());
+
   EXPECT_EQ(join->DynamicFilterPublished(), false);
+  EXPECT_EQ(join->DynamicFilterRejected(), 1U);
   // build (k=1, tag=5) concatenated with the one matching probe row.
   EXPECT_EQ(SortedText(rows), (std::vector<std::string>{"1|5|1|5|1"}));
+}
+
+TEST_F(DynamicFilterExecutorTest, VarcharKeyReachesTheTableScan) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, vtable,
+      database_->CreateTable(
+          setup, Schema("probe_str", {Column("s", ValueType::kVarChar),
+                                      Column("v", ValueType::kInt64)})));
+  for (const auto& [key, val] : {std::pair{Value("alpha"), Value(int64_t{10})},
+                                 std::pair{Value("beta"), Value(int64_t{20})},
+                                 std::pair{Value("gamma"), Value(int64_t{30})},
+                                 std::pair{Value(), Value(int64_t{99})}}) {
+    ASSERT_SUCCESS(vtable.Insert(setup.txn_, Row({key, val})).GetStatus());
+  }
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+  TransactionContext read_ctx = database_->BeginContext();
+  auto join = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value("alpha")}), Row({Value("beta")})}),
+      std::vector<slot_t>{0}, std::make_shared<FullScan>(read_ctx.txn_, vtable),
+      std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
+      /*worker_count=*/1,
+      /*right_width=*/2, /*left_width=*/1);
+  join->EnableDynamicFilter(/*build_left=*/true);
+
+  const std::vector<Row> rows = Drain(join.get());
+
+  ASSERT_TRUE(join->DynamicFilterPublished());
+  EXPECT_EQ(join->DynamicFilterKeys(), 2U);
+  EXPECT_EQ(join->DynamicFilterProbeRows(), 2U);
+  EXPECT_EQ(SortedText(rows),
+            (std::vector<std::string>{"\"alpha\"|\"alpha\"|10",
+                                      "\"beta\"|\"beta\"|20"}));
+  EXPECT_EQ(Status::kSuccess, read_ctx.Abort());
+}
+
+TEST_F(DynamicFilterExecutorTest, VarcharKeyFallsBackToJoinWhenChildRefuses) {
+  auto join = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value("alpha")})}),
+      std::vector<slot_t>{0},
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value("alpha"), Value(int64_t{10})}),
+                           Row({Value("gamma"), Value(int64_t{30})}),
+                           Row({Value(), Value(int64_t{99})})}),
+      std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kInner,
+      /*worker_count=*/1, /*right_width=*/2, /*left_width=*/1);
+  join->EnableDynamicFilter(/*build_left=*/true);
+
+  const std::vector<Row> rows = Drain(join.get());
+
+  EXPECT_FALSE(join->DynamicFilterPublished());
+  EXPECT_EQ(join->DynamicFilterKeys(), 1U);
+  EXPECT_EQ(join->DynamicFilterRejected(), 2U);
+  EXPECT_EQ(SortedText(rows),
+            (std::vector<std::string>{"\"alpha\"|\"alpha\"|10"}));
+}
+
+TEST_F(DynamicFilterExecutorTest, CompositeIntAndVarcharKeyReachesTableScan) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, ctable,
+      database_->CreateTable(
+          setup, Schema("probe_comp", {Column("k", ValueType::kInt64),
+                                       Column("s", ValueType::kVarChar),
+                                       Column("v", ValueType::kInt64)})));
+  for (const Row& r :
+       {Row({Value(int64_t{1}), Value("a"), Value(int64_t{10})}),
+        Row({Value(int64_t{2}), Value("b"), Value(int64_t{20})}),
+        Row({Value(int64_t{1}), Value("b"), Value(int64_t{30})}),
+        Row({Value(int64_t{3}), Value("c"), Value(int64_t{40})})}) {
+    ASSERT_SUCCESS(ctable.Insert(setup.txn_, r).GetStatus());
+  }
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+  TransactionContext read_ctx = database_->BeginContext();
+  auto join = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value(int64_t{1}), Value("a")}),
+                           Row({Value(int64_t{2}), Value("b")})}),
+      std::vector<slot_t>{0, 1},
+      std::make_shared<FullScan>(read_ctx.txn_, ctable),
+      std::vector<slot_t>{0, 1}, HashJoinMode::kInMemory, JoinKind::kInner,
+      /*worker_count=*/1, /*right_width=*/3, /*left_width=*/2);
+  join->EnableDynamicFilter(/*build_left=*/true);
+
+  const std::vector<Row> rows = Drain(join.get());
+
+  ASSERT_TRUE(join->DynamicFilterPublished());
+  EXPECT_NE(join->DynamicFilterDescription().find("tuple("), std::string::npos)
+      << join->DynamicFilterDescription();
+  // Both (3,'c') and cross-product (1,'b') are pruned at the scan before join.
+  EXPECT_EQ(join->DynamicFilterProbeRows(), 2U);
+  EXPECT_EQ(SortedText(rows),
+            (std::vector<std::string>{"1|\"a\"|1|\"a\"|10",
+                                      "2|\"b\"|2|\"b\"|20"}));
+  EXPECT_EQ(Status::kSuccess, read_ctx.Abort());
 }
 
 TEST_F(DynamicFilterExecutorTest, BatchPathAgreesWithTheRowPath) {

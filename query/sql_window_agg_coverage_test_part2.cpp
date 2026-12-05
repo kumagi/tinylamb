@@ -955,22 +955,23 @@ TEST_F(ScanFilterDirectTest, DisjunctiveCrossProductAndTooWideGuard) {
     return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
                                ConstantValueExp(Value(value)));
   };
-  Expression six_way_v = eq("v", 1);
-  Expression six_way_w = eq("w", 1);
-  for (int i = 2; i <= 6; ++i) {
-    six_way_v = BinaryExpressionExp(six_way_v, BinaryOperation::kOr,
-                                    eq("v", static_cast<int64_t>(i)));
-    six_way_w = BinaryExpressionExp(six_way_w, BinaryOperation::kOr,
-                                    eq("w", static_cast<int64_t>(i)));
+  Expression twelve_way_v = eq("v", 1);
+  Expression twelve_way_w = eq("w", 1);
+  for (int i = 2; i <= 12; ++i) {
+    twelve_way_v = BinaryExpressionExp(twelve_way_v, BinaryOperation::kOr,
+                                       eq("v", static_cast<int64_t>(i)));
+    twelve_way_w = BinaryExpressionExp(twelve_way_w, BinaryOperation::kOr,
+                                       eq("w", static_cast<int64_t>(i)));
   }
-  // Two 6-way OR predicates would cross into 36 branches, exceeding
-  // kMaxDisjunctiveBranches: the second predicate falls back to residual.
-  CompiledScanFilter wide = Compile({six_way_v, six_way_w}, schema);
-  ASSERT_EQ(wide.disjunctive_branches.size(), 6U);
+  // Two 12-way OR predicates would cross into 144 branches, exceeding
+  // kMaxDisjunctiveBranches (128): the second predicate falls back to residual.
+  CompiledScanFilter wide = Compile({twelve_way_v, twelve_way_w}, schema);
+  ASSERT_EQ(wide.disjunctive_branches.size(), 12U);
   EXPECT_EQ(wide.residual.size(), 1U);
-  EXPECT_TRUE(Match(wide, Row({Value(int64_t{6}), Value(int64_t{1})}), schema));
+  EXPECT_TRUE(
+      Match(wide, Row({Value(int64_t{12}), Value(int64_t{1})}), schema));
   EXPECT_FALSE(
-      Match(wide, Row({Value(int64_t{7}), Value(int64_t{1})}), schema));
+      Match(wide, Row({Value(int64_t{13}), Value(int64_t{1})}), schema));
 
   // 3x2 = 6 branches stay within the guard and build a cross product.
   Expression three_way = BinaryExpressionExp(

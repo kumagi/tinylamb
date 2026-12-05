@@ -423,10 +423,9 @@ void FusePipelineStageOperators(PipelineGraph* graph) {
     while (i < stage.operators.size()) {
       const auto* proj_op =
           dynamic_cast<const ProjectOp*>(stage.operators[i].get());
-      if (proj_op != nullptr &&
-          TryFuseFilterProjectIntoRange(&stage.operators, i,
-                                        proj_op->Expressions(),
-                                        proj_op->InputSchema(), nullptr)) {
+      if (proj_op != nullptr && TryFuseFilterProjectIntoRange(
+                                    &stage.operators, i, proj_op->Expressions(),
+                                    proj_op->InputSchema(), nullptr)) {
         stage.operators.erase(stage.operators.begin() +
                               static_cast<std::ptrdiff_t>(i));
         continue;
@@ -1060,122 +1059,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->scan_origin = std::move(next_origin);
     }
     const Schema& src_schema = proj->GetSource()->GetSchema();
-    bool fused_filter_project = false;
-    if (!out->operators.empty() &&
-        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") ==
-            nullptr) {
-      if (const auto* filter_op =
-              dynamic_cast<const FilterOp*>(out->operators.back().get());
-          filter_op != nullptr &&
-          filter_op->InputSchema().ColumnCount() == src_schema.ColumnCount() &&
-          !proj->Columns().empty()) {
-        std::vector<size_t> proj_cols;
-        proj_cols.reserve(proj->Columns().size());
-        bool all_simple_cols = true;
-        for (const auto& named : proj->Columns()) {
-          if (!named.expression ||
-              named.expression->Type() != TypeTag::kColumnValue) {
-            all_simple_cols = false;
-            break;
-          }
-          const int off = src_schema.Offset(
-              named.expression->AsColumnValue().GetColumnName());
-          if (off < 0 ||
-              std::cmp_greater_equal(off, src_schema.ColumnCount())) {
-            all_simple_cols = false;
-            break;
-          }
-          proj_cols.push_back(static_cast<size_t>(off));
-        }
-        if (all_simple_cols) {
-          Expression pred = filter_op->Predicate();
-          Schema f_in_schema = filter_op->InputSchema();
-          out->operators.back() = std::make_shared<FusedFilterProjectOp>(
-              std::move(pred), proj->Columns(), std::move(proj_cols),
-              std::move(f_in_schema), proj->GetSchema());
-          fused_filter_project = true;
-        } else {
-          // Expression projection: gather only the columns referenced by the
-          // projection expressions for surviving rows, then evaluate
-          // expressions strictly on those surviving rows.
-          // Subqueries (`kQueryExp`) and lambdas (`kLambdaExp`) may capture
-          // outer/row columns that `TouchedColumns()` omits, so bail out of
-          // narrowing whenever any projection expression contains them.
-          auto contains_opaque_capture = [](const auto& self,
-                                            const Expression& expr) -> bool {
-            if (!expr) {
-              return false;
-            }
-            if (expr->Type() == TypeTag::kQueryExp ||
-                expr->Type() == TypeTag::kLambdaExp) {
-              return true;
-            }
-            return std::ranges::any_of(
-                ExpressionChildren(expr),
-                [&](const Expression& child) { return self(self, child); });
-          };
-          std::vector<size_t> needed_cols;
-          std::vector<std::pair<ColumnName, size_t>> touched_offsets;
-          bool all_resolved = true;
-          for (const auto& named : proj->Columns()) {
-            if (!named.expression ||
-                contains_opaque_capture(contains_opaque_capture,
-                                        named.expression)) {
-              all_resolved = false;
-              break;
-            }
-            for (const ColumnName& col_name :
-                 named.expression->TouchedColumns()) {
-              const int off = src_schema.Offset(col_name);
-              if (off < 0 ||
-                  std::cmp_greater_equal(off, src_schema.ColumnCount())) {
-                all_resolved = false;
-                break;
-              }
-              needed_cols.push_back(static_cast<size_t>(off));
-              touched_offsets.emplace_back(col_name, static_cast<size_t>(off));
-            }
-            if (!all_resolved) {
-              break;
-            }
-          }
-          if (all_resolved) {
-            std::sort(needed_cols.begin(), needed_cols.end());
-            needed_cols.erase(
-                std::unique(needed_cols.begin(), needed_cols.end()),
-                needed_cols.end());
-            if (needed_cols.size() < src_schema.ColumnCount()) {
-              std::vector<Column> narrow_cols;
-              narrow_cols.reserve(needed_cols.size());
-              for (const size_t c : needed_cols) {
-                narrow_cols.push_back(src_schema.GetColumn(c));
-              }
-              Schema narrow_schema(std::string(src_schema.Name()),
-                                   std::move(narrow_cols));
-              bool narrow_unambiguous = true;
-              for (const auto& [col_name, orig_off] : touched_offsets) {
-                const int noff = narrow_schema.Offset(col_name);
-                if (noff < 0 ||
-                    static_cast<size_t>(noff) >= needed_cols.size() ||
-                    needed_cols[static_cast<size_t>(noff)] != orig_off) {
-                  narrow_unambiguous = false;
-                  break;
-                }
-              }
-              if (narrow_unambiguous) {
-                Expression pred = filter_op->Predicate();
-                Schema f_in_schema = filter_op->InputSchema();
-                out->operators.back() = std::make_shared<FusedFilterProjectOp>(
-                    std::move(pred), proj->Columns(), std::move(needed_cols),
-                    std::move(f_in_schema), std::move(narrow_schema),
-                    proj->GetSchema(), /*evaluate_expressions=*/true);
-                fused_filter_project = true;
-              }
-            }
-          }
-        }
-      }
-    }
+    const bool fused_filter_project = TryFuseFilterProjectIntoRange(
+        &out->operators, out->operators.size(), proj->Columns(), src_schema,
+        &proj->GetSchema());
     if (!fused_filter_project) {
       out->operators.push_back(
           std::make_shared<ProjectOp>(proj->Columns(), src_schema));
@@ -1251,6 +1137,15 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   // 9. Hash Distinct (`DistinctPlan`, including `DISTINCT ON`).
   if (const auto* dist = dynamic_cast<const DistinctPlan*>(base)) {
     RETURN_IF_FAIL(LowerNode(dist->Child(), ctx, custom_hook, graph, out));
+    // When plain `DISTINCT` sits on a child that already guarantees ordering on
+    // every output column, equal rows arrive adjacent and we can deduplicate
+    // streamingly in O(1) memory without buffering unique rows in a hash sink.
+    if (!dist->HasDistinctOn() && ChildOrderedOnAllColumns(dist->Child())) {
+      out->operators.push_back(std::make_shared<AdjacentDistinctOp>());
+      out->schema = dist->GetSchema();
+      out->scan_origin.reset();
+      return Status::kSuccess;
+    }
     // DistinctPlan advertises its child's ordering (the optimizer then omits
     // the Sort enforcer, e.g. HashDistinct over an ordered IndexOnlyScan for
     // `SELECT DISTINCT a ... ORDER BY a`).  The in-memory path keeps first-
@@ -2351,14 +2246,20 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
 
   if (options.apply_post_distinct &&
       (plan == nullptr || !plan->EnforcesDistinct())) {
-    // Same contract as case 9: when no post sort follows, the caller relies
-    // on the plan's own ordering surviving the distinct, spilled or not.
-    auto dist_sink = std::make_shared<OocDistinctSink>(
-        stream.schema, options.post_distinct_key_cols, "Distinct",
-        std::vector<Expression>{},
-        options.post_sort_keys.empty() && ChildHasAnyOrder(plan));
-    RETURN_IF_FAIL(BreakWithSink(&graph, &stream, std::move(dist_sink),
-                                 "Distinct", stream.schema));
+    if (options.post_distinct_key_cols.empty() &&
+        ChildOrderedOnAllColumns(plan)) {
+      stream.operators.push_back(std::make_shared<AdjacentDistinctOp>());
+      stream.scan_origin.reset();
+    } else {
+      // Same contract as case 9: when no post sort follows, the caller relies
+      // on the plan's own ordering surviving the distinct, spilled or not.
+      auto dist_sink = std::make_shared<OocDistinctSink>(
+          stream.schema, options.post_distinct_key_cols, "Distinct",
+          std::vector<Expression>{},
+          options.post_sort_keys.empty() && ChildHasAnyOrder(plan));
+      RETURN_IF_FAIL(BreakWithSink(&graph, &stream, std::move(dist_sink),
+                                   "Distinct", stream.schema));
+    }
   }
 
   if (!options.post_sort_keys.empty()) {
@@ -2376,8 +2277,12 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   }
 
   if (!options.post_projection.empty()) {
-    stream.operators.push_back(
-        std::make_shared<ProjectOp>(options.post_projection, stream.schema));
+    if (!TryFuseFilterProjectIntoRange(
+            &stream.operators, stream.operators.size(), options.post_projection,
+            stream.schema, &options.post_projection_schema)) {
+      stream.operators.push_back(
+          std::make_shared<ProjectOp>(options.post_projection, stream.schema));
+    }
     stream.schema = options.post_projection_schema;
   }
 
@@ -2391,6 +2296,7 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
       .output_binding = nullptr,
   });
   graph.output_schema = std::move(stream.schema);
+  FusePipelineStageOperators(&graph);
 
   const bool has_blocking_stage =
       graph.stages.size() > 1 ||

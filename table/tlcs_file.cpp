@@ -1255,20 +1255,15 @@ Status FlushStagedBlock(const BlockStaging& stage,
       }
       meta.encoding = TlcsColumnEncoding::kFor;
       if (!sc.has_min_max || sc.is_unsigned) {
-        if (!sc.has_min_max && !sc.is_unsigned) {
-          // All NULL rows: zero-width constant placeholder.
-          meta.for_width = 0;
-          meta.for_base = 0;
-        } else {
-          meta.for_width = 8;
-          meta.for_base = 0;
-          RETURN_IF_FAIL(writer.AlignTo8());
-          meta.data_offset = writer.Offset();
-          meta.data_size = static_cast<uint64_t>(n) * 8ULL;
-          scratch_for.resize(static_cast<size_t>(meta.data_size));
-          Int64BufferToLe64(sc.ints.data(), n, scratch_for.data());
-          RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
-        }
+        // (!sc.has_min_max && !sc.is_unsigned) was already handled above.
+        meta.for_width = 8;
+        meta.for_base = 0;
+        RETURN_IF_FAIL(writer.AlignTo8());
+        meta.data_offset = writer.Offset();
+        meta.data_size = static_cast<uint64_t>(n) * 8ULL;
+        scratch_for.resize(static_cast<size_t>(meta.data_size));
+        Int64BufferToLe64(sc.ints.data(), n, scratch_for.data());
+        RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
         continue;
       }
       const uint64_t span =
@@ -1499,8 +1494,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
                                                      zstd_level(), &cand)) {
             consider(TlcsColumnEncoding::kZstdVarChar, cand);
           }
-          // 4. Pure-C++ PhraseTable DP shortest parse (used when Zstd is
-          //    disabled/unavailable or beats Zstd on short structured blocks).
+          // 4. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
           if (!tlcs_compression::HasZstdSupport() &&
               tlcs_compression::TryEncodeVarCharPhraseTable(
                   vc_bytes, vc_ends, nulls_ptr, n, &cand)) {
@@ -7952,10 +7946,10 @@ void PendingTlcsCommit::Abort() noexcept {
   }
 }
 
-StatusOr<PendingTlcsCommit> WriteTlcsTempFile(Transaction& txn,
-                                              const Table& table,
-                                              const TlcsFile* existing_tlcs,
-                                              const std::string& temp_path) {
+StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
+    Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
+    const std::string& temp_path,
+    const std::function<StatusOr<bool>(Row&)>& import_next) {
   if (txn.IsFailed()) {
     return Status::kConflicts;
   }
@@ -8090,7 +8084,29 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(Transaction& txn,
     const RowPage& rp = page->body.row_page;
     const page_id_t next_pid = rp.next_page_id_;
 
-    if (rp.IsColumnarStub()) {
+    if (import_next) {
+      if (existing_tlcs || rp.IsColumnarStub() || rp.RowMax() || next_pid ||
+          txn.HasPageVersionChains(pid)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "offline import needs an empty table");
+      }
+      page.PageUnlock();
+      for (;;) {
+        ASSIGN_OR_RETURN(bool, present, import_next(scratch_row));
+        if (!present) break;
+        if (scratch_row.Count() != schema.ColumnCount())
+          return Status::kInvalidArgument;
+        for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+          if (scratch_row[c].type != schema.GetColumn(c).Type())
+            return Status::kInvalidArgument;
+        }
+        RETURN_IF_FAIL(scratch_row.CheckSerializable());
+        stats_collector.AddRow(scratch_row);
+        RETURN_IF_FAIL(staging.AppendRow(scratch_row, &streaming_synopses));
+        if (staging.row_count == RowPage::kMaxColumnarRows)
+          RETURN_IF_FAIL(flush_block());
+      }
+    } else if (rp.IsColumnarStub()) {
       if (txn.HasPageVersionChains(pid) || !txn.WriteSetEmpty()) {
         return StatusError(
             StatusCode::kConflicts,

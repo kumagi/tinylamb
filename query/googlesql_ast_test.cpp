@@ -1737,4 +1737,65 @@ TEST(GoogleSqlAstTest,
       << bad_visited.GetStatus().GetMessage();
 }
 
+TEST(GoogleSqlAstTest, ParsesWindowFrameExcludeClausesAndNamedWindow) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT "
+      "SUM(x) OVER (ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING "
+      "EXCLUDE CURRENT ROW), "
+      "SUM(x) OVER (ORDER BY y RANGE BETWEEN UNBOUNDED PRECEDING AND "
+      "CURRENT ROW EXCLUDE GROUP), "
+      "SUM(x) OVER (ORDER BY y ROWS 1 PRECEDING EXCLUDE NO OTHERS), "
+      "SUM(x) OVER w, "
+      "SUM(x) OVER (w) "
+      "FROM t "
+      "WINDOW w AS (ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING "
+      "EXCLUDE TIES)";
+
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
+
+  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
+  const auto& select = dynamic_cast<const SelectStatement&>(*visited.Value());
+  ASSERT_EQ(select.SelectList().size(), 5U);
+  EXPECT_EQ(select.SelectList()[0]
+                .expression->AsWindowFunctionCallExpression()
+                .exclusion,
+            WindowFrameExclusion::kCurrentRow);
+  EXPECT_EQ(select.SelectList()[1]
+                .expression->AsWindowFunctionCallExpression()
+                .exclusion,
+            WindowFrameExclusion::kGroup);
+  EXPECT_EQ(select.SelectList()[2]
+                .expression->AsWindowFunctionCallExpression()
+                .exclusion,
+            WindowFrameExclusion::kNone);
+  EXPECT_EQ(select.SelectList()[3]
+                .expression->AsWindowFunctionCallExpression()
+                .exclusion,
+            WindowFrameExclusion::kTies);
+  EXPECT_EQ(select.SelectList()[4]
+                .expression->AsWindowFunctionCallExpression()
+                .exclusion,
+            WindowFrameExclusion::kTies);
+}
+
+TEST(GoogleSqlAstTest, RejectsWindowExcludeWithoutFrame) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT SUM(x) OVER (ORDER BY y EXCLUDE CURRENT ROW) FROM t";
+
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+
+  EXPECT_FALSE(parsed.ok);
+  EXPECT_NE(parsed.error.find("EXCLUDE"), std::string::npos) << parsed.error;
+}
+
 }  // namespace tinylamb
