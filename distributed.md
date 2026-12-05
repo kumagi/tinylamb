@@ -30,7 +30,7 @@
     `DurableLSN()/BufferedLSN()`。group commit の初期間隔は 1ms。
     idle 時は worker の待ち時間が段階的に延び、最大 100ms になる。
   - `recovery/log_record.hpp` — `LogType` 17 種。txn 毎の `prev_lsn` 逆連鎖。
-    レコードは `kCurrentVersion`(=7)と CRC32C チェックサム・長さ枠を持つ
+    レコードは `kCurrentVersion`(=8)と CRC32C チェックサム・長さ枠を持つ
     (D9、docs/wal_format.md 参照)。複製では §5.2 のヘッダ拡張を再利用する。
   - `recovery/recovery_manager.hpp` — `RecoverFrom(checkpoint_lsn, tm)` /
     `SinglePageRecovery`

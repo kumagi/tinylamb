@@ -141,6 +141,28 @@ SQL は頻出 2 文字、希少 2 文字、1 文字（頻出・希少）、全�
 - **カタログ**: 検索索引は `Table::search_indexes_`（`IndexMode::kSearchBigram`）に置く。通常の `indexes_` に入れないので、等価・範囲・index-only の経路や UNIQUE 検査が誤って使うことはない。カタログには末尾に追記する。
 - **更新**: INSERT は通常索引の後に posting を登録し、失敗時は行と通常索引を戻す。UPDATE は検索対象の列が変わったか、行が移動したときに新位置へ登録する。登録に失敗した場合は行が既に更新済みなので、トランザクションを失敗状態にしてコミットさせない。DELETE、abort の補償、slot の再利用では posting を消さない。
 - **索引経路**: `executor/detail/scan_source.cpp` の `TrySearchIndexSource`。条件は、走査述語の最上位の論理積に `SEARCH_SUBSTRING(列, 文字列リテラル)` があること。候補を行位置順に読み、表のページ鎖に載っていないページはスキップする。可視版を `Table::Read` で読み、`SEARCH_SUBSTRING` を含む走査フィルタ全体で再評価して、ヒープ順で返す。多文字の項は異なる bigram を最大 3 個交差する。読んだ posting が表の行数（最低 65,536）を超えたら全走査に戻る。EXPLAIN ANALYZE には `search_index_scans`・`search_index_candidates`・`search_index_fallbacks` を出す。`TINYLAMB_DISABLE_SEARCH_INDEX` で索引経路を止められる。
-- **まだ無いもの**: 束縛パラメータ（prepared statement）・LIMIT・統計による経路選択（いずれも全走査で正しく答える）、バッチ WAL、索引の削除と再構築。
+- **まだ無いもの**: 束縛パラメータ（prepared statement）・LIMIT・統計による経路選択（いずれも全走査で正しく答える）、索引の削除と再構築。
 - **TLCS**: 検索索引を持つ表は TLCS 圧縮（自動を含む）の対象外とする（`kNotImplemented`）。圧縮の前後で行位置が変わらないことの確認と、[ページ形式](page_format.md) への不変条件の明記が先に必要なため。
 - **テスト**: `common/fulltext_analyzer_test.cpp`（不正な UTF-8 を含む乱択参照比較と、索引が候補を漏らさないことの確認）、`query/fulltext_search_test.cpp`（索引あり・なしの表で同じ DML と検索を行う差分試験。旧スナップショット、大きな本文への UPDATE、削除と再挿入、自トランザクションの未コミット行、乱択 DML を含む）。
+
+## 実装状況（採用の順序 2: 行単位のバッチ WAL）
+
+- **WAL**: `kLsmPutBatch`（型番号 17、末尾に追加）を加え、レコードの版を 7 から 8 に上げた。payload は木 ID、共通末尾（行位置 10 バイト）、件数と長さ付きのキー先頭部。件数は 1〜4096。復号時に件数の範囲、長さ、余りバイト、昇順（重複なし）、`lsm_had_prev` が立っていないことを確かめる。詳細は [WAL 仕様](wal_format.md)。
+- **書き込み**: `PageManager::LsmInsertBatch`。メモリ上の層（memtable と確定済みの overlay）で既に生きているキーは飛ばす。sorted run にしか無いキーは空値で書き直す（空値なので結果は変わらない）。他トランザクションだけが所有する未確定キーがあれば `kConflicts` を返す。新設キーが無ければ WAL を書かない。1 行の bigram は 4096 個ごとに 1 レコードに分ける。
+- **適用**: abort、再起動時の再生、未確定書き込みの自己読み取り（ステージ済みと WAL 再読の両方）は、レコードを 1 キーずつの `kLsmPut` に展開して既存の単一キー処理を通す。commit だけは専用の `ApplyLsmPutBatchCommit` で、木のラッチを 1 回取って全キーを確定する。空値・前像なしのキーなので確定後の像は常に「生きている空値」になり、キーごとに sorted run を探さない。この最適化を許すため、`LsmInsertBatch` で書く木は空値だけを持ち、キー単位の更新・削除をしないことを API の約束にした。
+- **比較用**: `TINYLAMB_SEARCH_INDEX_SINGLE_PUT=1` で、従来どおり posting ごとに `kLsmPut` を書く。
+- **文単位の補償**: 設計案とは違い、後続チャンクの失敗や UNIQUE 違反のときに、成功済みチャンクの posting を `kLsmDelete` で消すことはしない。posting は偽陽性になるだけで、行と通常索引は従来どおり戻る。
+- **検証**: `recovery/log_record_batch_test.cpp`（往復、展開、不正な件数・順序・重複・余りバイト・`had_prev`・CRC・旧版の拒否）。`page/page_manager_test.cpp`（既存キーの読み飛ばし、他トランザクションとの競合、abort 後にキーも owner も残らないこと（WAL 再読モードを含む）、run にしかないキーの書き直し）。`query/fulltext_search_test.cpp`（ROLLBACK、途中で失敗した文、checkpoint 前後のクラッシュ再生、WAL 再読トランザクション、4096 個を超える bigram を持つ行）。
+
+### 投入の計測（thunder、RelWithDebInfo、合成データ）
+
+1 行は約 200 文字の日本語（かな＋漢字 2000 字）で、約 200 個の異なる bigram を持つ。`scripts/fts_bench/` の生成スクリプトで作り、1 トランザクションに入れる行数を変えた。値は 3 回の中央値（秒）。
+
+| 条件 | 索引なし | posting ごとに kLsmPut | kLsmPutBatch（WAL のみ） | kLsmPutBatch＋一括 commit |
+|---|---:|---:|---:|---:|
+| 5,000 行・1 行/commit | 0.10 | 2.82 | 2.26 | 2.17 |
+| 20,000 行・100 行/commit | 0.19 | 23.3 | 19.9 | 15.8 |
+
+- WAL は posting 1 件あたり約 70 バイトから約 12 バイトになる（レコード形式からの計算値）。
+- 時間はバッチ化で 23〜32% 減った。ただし索引なしと比べると、まだ 20〜80 倍遅い。計測時の CLI の同期設定では commit 1 回あたりの待ちが小さいので、WAL の量そのものは律速ではない。
+- 残りの原価は、posting 1 件ごとのメモリ上の LSM 操作（memtable の挿入と削除、確定済み overlay への挿入、run への flush）で、索引が大きくなるほど伸びる（上の 2 条件では行数 4 倍で約 7 倍。commit の粒度も違う点に注意）。posting を 1 キー 1 件で持つ限りここは減らないので、採用の順序 3 の圧縮案（同じ bigram の行位置をブロックにまとめる）で扱う。

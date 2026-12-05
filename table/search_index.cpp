@@ -8,10 +8,12 @@
 #include <utility>
 
 #include "common/fulltext_analyzer.hpp"
+#include "common/platform/process.hpp"
 #include "index/index.hpp"
 #include "index/lsm_index.hpp"
 #include "page/page_lsm_store.hpp"
 #include "page/page_manager.hpp"
+#include "recovery/log_record.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -137,13 +139,38 @@ Status AddSearchPostings(Transaction& txn, const Index& index, const Row& row,
     return StatusError(StatusCode::kInvalidArgument,
                        "search index requires a STRING column");
   }
-  const LsmIndex tree(index.Root());
+  // One kLsmPutBatch WAL record per row (per kMaxLsmBatchKeys grams): the
+  // keys share the row position as their suffix.
+  std::string suffix;
+  AppendPosition(&suffix, pos);
+  std::vector<std::string> prefixes;
   for (const std::string& gram :
        fulltext::BodyBigrams(text.value.varchar_value)) {
-    const Status status = tree.Insert(txn, SearchPostingKey(gram, pos), "");
-    if (status != Status::kSuccess && status != Status::kDuplicates) {
-      return status;
+    prefixes.push_back(GramPart(gram));
+  }
+  std::ranges::sort(prefixes);
+  // A/B baseline (docs/FulltextSearch.md): one kLsmPut per posting.
+  static const bool single_put =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SEARCH_INDEX_SINGLE_PUT") !=
+      nullptr;
+  if (single_put) {
+    const LsmIndex tree(index.Root());
+    for (const std::string& prefix : prefixes) {
+      const Status status = tree.Insert(txn, prefix + suffix, "");
+      if (status != Status::kSuccess && status != Status::kDuplicates) {
+        return status;
+      }
     }
+    return Status::kSuccess;
+  }
+  PageManager* const pm = txn.GetPageManager();
+  for (size_t begin = 0; begin < prefixes.size();
+       begin += LogRecord::kMaxLsmBatchKeys) {
+    const size_t end =
+        std::min(prefixes.size(), begin + LogRecord::kMaxLsmBatchKeys);
+    const std::vector<std::string> chunk(prefixes.begin() + begin,
+                                         prefixes.begin() + end);
+    RETURN_IF_FAIL(pm->LsmInsertBatch(txn, index.Root(), suffix, chunk));
   }
   return Status::kSuccess;
 }

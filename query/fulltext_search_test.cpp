@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -67,7 +68,8 @@ class FulltextSearchTest : public ::testing::Test {
     if (!GoogleSqlFrontend::Available()) {
       GTEST_SKIP() << "skipped";
     }
-    database_ = Database::Create("fulltext-" + RandomString()).MoveValue();
+    name_ = "fulltext-" + RandomString();
+    database_ = Database::Create(name_).MoveValue();
     context_ = std::make_unique<TransactionContext>(database_->BeginContext());
     engine_ = std::make_unique<SqlEngine>(*database_);
     for (const char* table : {"docs", "plain"}) {
@@ -100,6 +102,21 @@ class FulltextSearchTest : public ::testing::Test {
     }
   }
   void Index() { Sql("CREATE SEARCH INDEX docs_body ON docs(body);"); }
+  void Rollback() {
+    ASSERT_EQ(context_->Abort(), Status::kSuccess);
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  }
+  // Drops the open transaction, crashes without a final checkpoint and
+  // reopens from the WAL.
+  void CrashAndReopen() {
+    engine_.reset();
+    context_.reset();
+    database_->EmulateCrash();
+    database_.reset();
+    database_ = Database::Create(name_).MoveValue();
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+    engine_ = std::make_unique<SqlEngine>(*database_);
+  }
 
   std::vector<int64_t> Ids(const std::string& table, const std::string& query) {
     std::vector<int64_t> ids;
@@ -131,6 +148,7 @@ class FulltextSearchTest : public ::testing::Test {
     return out;
   }
 
+  std::string name_;
   std::unique_ptr<Database> database_;
   std::unique_ptr<TransactionContext> context_;
   std::unique_ptr<SqlEngine> engine_;
@@ -279,6 +297,128 @@ TEST_F(FulltextSearchTest, DdlErrors) {
                std::runtime_error);
   EXPECT_THROW(Sql("CREATE SEARCH INDEX docs_two ON docs(id, body);"),
                std::runtime_error);
+}
+
+TEST_F(FulltextSearchTest, RollbackRemovesUncommittedPostings) {
+  Index();
+  Commit();
+  Both("INSERT INTO $t VALUES (1, '取り消す行'), (2, '取り消す');");
+
+  Rollback();
+
+  EXPECT_EQ(Search("'取り消'"), (IdList{}));
+  Both("INSERT INTO $t VALUES (3, '取り消す行');");
+  Commit();
+  EXPECT_EQ(Search("'取り消'"), (IdList{3}));
+  EXPECT_EQ(Search("'行'"), (IdList{3}));
+}
+
+TEST_F(FulltextSearchTest, FailedStatementKeepsIndexAndTableConsistent) {
+  Index();
+  Both("INSERT INTO $t VALUES (1, '既存');");
+  Commit();
+
+  for (const char* table : {"docs", "plain"}) {
+    EXPECT_THROW(Sql(std::string("INSERT INTO ") + table +
+                     " VALUES (2, '甲乙丙'), (1, '重複キー');"),
+                 std::runtime_error);
+  }
+
+  EXPECT_EQ(Search("'甲乙'"), Ids("plain", "'甲乙'"));
+  EXPECT_EQ(Search("'重複'"), (IdList{}));
+  Commit();
+  EXPECT_EQ(Search("'甲乙'"), Ids("plain", "'甲乙'"));
+  EXPECT_EQ(Search("'既存'"), (IdList{1}));
+}
+
+TEST_F(FulltextSearchTest, CommittedPostingsSurviveCrashReplay) {
+  Index();
+  Both("INSERT INTO $t VALUES (1, '検査前の行');");
+  Commit();
+  ASSERT_TRUE(database_->WriteCheckpoint(false).HasValue());
+  Both("INSERT INTO $t VALUES (2, '検査後の行');");
+  Both("UPDATE $t SET body = '書き換えた行' WHERE id = 1;");
+  Commit();
+  Both("INSERT INTO $t VALUES (3, '未確定の行');");
+
+  CrashAndReopen();
+
+  EXPECT_EQ(Search("'行'"), (IdList{1, 2}));
+  EXPECT_EQ(Search("'検査後'"), (IdList{2}));
+  EXPECT_EQ(Search("'書き換え'"), (IdList{1}));
+  EXPECT_EQ(Search("'検査前'"), (IdList{}));
+  EXPECT_EQ(Search("'未確定'"), (IdList{}));
+}
+
+TEST_F(FulltextSearchTest, WalRereadTransactionsSeeAndUndoTheirPostings) {
+  Index();
+  Commit();
+  database_->SetWalRereadThresholdBytesForTest(1);
+  Rollback();  // the next transaction starts in WAL re-read mode
+
+  Both("INSERT INTO $t VALUES (1, '再読の行'), (2, '別の行');");
+  EXPECT_EQ(Search("'再読'"), (IdList{1}));
+  Rollback();
+  EXPECT_EQ(Search("'行'"), (IdList{}));
+  Both("INSERT INTO $t VALUES (3, '再読の行');");
+  Both("UPDATE $t SET body = '更新した行' WHERE id = 3;");
+  EXPECT_EQ(Search("'更新'"), (IdList{3}));
+  Commit();
+
+  EXPECT_EQ(Search("'行'"), (IdList{3}));
+  EXPECT_EQ(Search("'再読'"), (IdList{}));
+  CrashAndReopen();
+  EXPECT_EQ(Search("'更新'"), (IdList{3}));
+}
+
+TEST_F(FulltextSearchTest, LongBodySpansSeveralBatchRecords) {
+  Index();
+  const auto kanji = [](int offset) {
+    const auto code = static_cast<uint32_t>(0x4E00 + offset);
+    std::string utf8;
+    utf8 += static_cast<char>(0xE0 | (code >> 12));
+    utf8 += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    utf8 += static_cast<char>(0x80 | (code & 0x3F));
+    return utf8;
+  };
+  // de Bruijn sequence B(65, 2): every ordered pair of 65 characters is
+  // adjacent exactly once, i.e. 4225 distinct grams in a ~12 KiB body --
+  // more than one kLsmPutBatch record (4096 keys) holds.
+  constexpr int kAlphabet = 65;
+  std::vector<int> sequence;
+  std::vector<int> a(2 * kAlphabet + 1, 0);
+  const auto db = [&](const auto& self, int t, int p) -> void {
+    if (t > 2) {
+      if (2 % p == 0) {
+        for (int i = 1; i <= p; ++i) {
+          sequence.push_back(a[i]);
+        }
+      }
+      return;
+    }
+    a[t] = a[t - p];
+    self(self, t + 1, p);
+    for (int j = a[t - p] + 1; j < kAlphabet; ++j) {
+      a[t] = j;
+      self(self, t + 1, t);
+    }
+  };
+  db(db, 1, 1);
+  sequence.push_back(sequence.front());  // close the cycle
+  std::string body;
+  for (const int c : sequence) {
+    body += kanji(c);
+  }
+  Both("INSERT INTO $t VALUES (1, " + Quote(body) + ");");
+  Both("INSERT INTO $t VALUES (2, " + Quote(kanji(3) + kanji(5)) + ");");
+  Commit();
+
+  CrashAndReopen();
+
+  EXPECT_EQ(Search(Quote(kanji(64) + kanji(63))), (IdList{1}));
+  EXPECT_EQ(Search(Quote(kanji(0) + kanji(0) + " " + kanji(64))), (IdList{1}));
+  EXPECT_EQ(Search(Quote(kanji(3) + kanji(5))), (IdList{1, 2}));
+  EXPECT_EQ(Search(Quote(kanji(70))), (IdList{}));
 }
 
 TEST_F(FulltextSearchTest, RandomizedDmlMatchesFullScan) {
