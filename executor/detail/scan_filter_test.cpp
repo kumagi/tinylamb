@@ -1242,5 +1242,70 @@ TEST(ScanFilterTest,
   }
 }
 
+TEST(ScanFilterTest, LikeEscapedUnderscoreAndCiPatternCompileToSimple) {
+  const Schema schema("test", {Column(ColumnName("s"), ValueType::kVarChar)});
+  const Expression escaped_like =
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
+                          ConstantValueExp(Value(std::string(R"(foo\_bar%)"))));
+  const Expression ci_like = BinaryExpressionExp(
+      ColumnValueExp("s"), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("Alpha%")).WithCollation(2)));
+  const Expression ci_unescaped_underscore = BinaryExpressionExp(
+      ColumnValueExp("s"), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("a_b")).WithCollation(2)));
+
+  const CompiledScanFilter escaped_filter =
+      CompileScanFilter({escaped_like}, schema);
+  const CompiledScanFilter ci_filter = CompileScanFilter({ci_like}, schema);
+  const CompiledScanFilter bad_ci_filter =
+      CompileScanFilter({ci_unescaped_underscore}, schema);
+
+  ASSERT_EQ(escaped_filter.simple.size(), 1U);
+  EXPECT_TRUE(escaped_filter.residual.empty());
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({Value("foo_bar123")}), escaped_filter.simple[0]));
+  EXPECT_FALSE(
+      MatchSimpleCompare(Row({Value("fooXbar123")}), escaped_filter.simple[0]));
+  EXPECT_TRUE(MatchSimpleCompare(Row({Value("FOO_BAR123").WithCollation(2)}),
+                                 escaped_filter.simple[0]));
+
+  ASSERT_EQ(ci_filter.simple.size(), 1U);
+  EXPECT_TRUE(ci_filter.residual.empty());
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({Value("alpha_one")}), ci_filter.simple[0]));
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({Value("ALPHA_TWO")}), ci_filter.simple[0]));
+  EXPECT_FALSE(
+      MatchSimpleCompare(Row({Value("beta_one")}), ci_filter.simple[0]));
+
+  // Unescaped '_' with CI collation must stay on the residual error path.
+  EXPECT_TRUE(bad_ci_filter.simple.empty());
+  ASSERT_EQ(bad_ci_filter.residual.size(), 1U);
+}
+
+TEST(ScanFilterTest, WideDisjunctionCrossProductCompilesUpTo128Branches) {
+  const Schema schema("test", {Column(ColumnName("a"), ValueType::kInt64),
+                               Column(ColumnName("b"), ValueType::kInt64)});
+  auto make_or_chain = [](const char* col, int count) {
+    Expression acc =
+        BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{0})));
+    for (int i = 1; i < count; ++i) {
+      acc = BinaryExpressionExp(
+          std::move(acc), BinaryOperation::kOr,
+          BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{i}))));
+    }
+    return acc;
+  };
+  const Expression or_a = make_or_chain("a", 8);
+  const Expression or_b = make_or_chain("b", 8);
+
+  const CompiledScanFilter filter = CompileScanFilter({or_a, or_b}, schema);
+
+  EXPECT_TRUE(filter.residual.empty());
+  EXPECT_EQ(filter.disjunctive_branches.size(), 64U);
+}
+
 }  // namespace
 }  // namespace tinylamb

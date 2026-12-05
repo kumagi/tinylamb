@@ -1383,8 +1383,8 @@ void DecodeSimdForAll(const SimdForRegion& p, int64_t* out) {
     const uint64_t lanes[4] = {ReadBE64(grp), ReadBE64(grp + 8),
                                ReadBE64(grp + 16), ReadBE64(grp + 24)};
     for (uint32_t r = 0; r < rem; ++r) {
-      dst[r] = static_cast<int64_t>(
-          base_u + ((lanes[r & 3U] >> ((r >> 2) * w)) & mask));
+      dst[r] = static_cast<int64_t>(base_u +
+                                    ((lanes[r & 3U] >> ((r >> 2) * w)) & mask));
     }
   }
 }

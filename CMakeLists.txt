@@ -901,6 +901,10 @@ target_include_directories(
         PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_executable(tinylamb_import cloud/import.cpp)
+tinylamb_apply_options(tinylamb_import)
+target_link_libraries(tinylamb_import PRIVATE tinylamb::core)
+
 add_executable(tinylamb_server server/postgres_server_main.cpp)
 tinylamb_apply_options(tinylamb_server)
 target_link_libraries(tinylamb_server PRIVATE tinylamb::postgres_server)
@@ -1704,6 +1708,10 @@ endif()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME tinylamb_offline_import
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/import_test.py"
+                     "$<TARGET_FILE:tinylamb_import>")
+    set_tests_properties(tinylamb_offline_import PROPERTIES TIMEOUT 60)
     set(_comparison_py_dir "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/comparison")
     set(_comparison_py_work "${CMAKE_CURRENT_BINARY_DIR}/python-comparison-tests")
     file(MAKE_DIRECTORY "${_comparison_py_work}")

@@ -25,6 +25,7 @@
 #include <iterator>
 #include <memory>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -204,6 +205,30 @@ IndexScan::IndexScan(
       prefetch_enabled_(prefetch) {
   range_count_ = ranges.size();
   if (!ranges.empty()) {
+    if (range_count_ > 1) {
+      auto format_key = [](const std::vector<Value>& parts) -> std::string {
+        std::ostringstream ks;
+        if (parts.empty()) {
+          ks << Value();
+        } else if (parts.size() == 1) {
+          ks << parts.front();
+        } else {
+          ks << "(";
+          for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) {
+              ks << ", ";
+            }
+            ks << parts[i];
+          }
+          ks << ")";
+        }
+        return ks.str();
+      };
+      std::ostringstream bs;
+      bs << "[" << format_key(ranges.front().first) << " .. "
+         << format_key(ranges.back().second) << "]";
+      multi_range_bounds_ = bs.str();
+    }
     CompileIntegerPeeks();
     // Open the prefetch from the untouched first range before moving any of
     // the remaining ranges into pending_, so a later widening of the move
@@ -363,6 +388,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
                                reason));
       return destination->Size();
     }
+    ++rows_visited_;
     if (cond_ || lock_rows_) {
       dst = **iter_;
     } else {
@@ -370,6 +396,7 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     StepIterators();
     if (!dst.IsValid()) {
+      ++rows_skipped_invalid_;
       if (lock_rows_ && !already_reserved) {
         txn_.ReleaseWriteIntent(pointed_row);
       }
@@ -389,12 +416,14 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
         return destination->Size();
       }
       if (!pass.Value()) {
+        ++rows_filtered_residual_;
         if (lock_rows_ && !already_reserved) {
           txn_.ReleaseWriteIntent(pointed_row);
         }
         continue;
       }
     }
+    ++rows_emitted_;
     destination->Append(std::move(dst), pointed_row);
   }
   return destination->Size();
@@ -505,6 +534,9 @@ void IndexScan::Dump(std::ostream& o, int /*indent*/) const {
   if (range_count_ > 1) {
     o << "IndexScan: " << table_.GetSchema().Name() << " x" << range_count_
       << " points";
+    if (!multi_range_bounds_.empty()) {
+      o << " " << multi_range_bounds_;
+    }
   } else if (!iter_) {
     o << "IndexScan: " << table_.GetSchema().Name() << " empty";
   } else {
@@ -516,6 +548,16 @@ void IndexScan::Dump(std::ostream& o, int /*indent*/) const {
   }
   if (cond_) {
     o << " WHERE " << *cond_;
+  }
+  if (!compiled_integer_peeks_.empty()) {
+    o << " peeks=" << compiled_integer_peeks_.size();
+  }
+  if (rows_visited_ > 0 || rows_emitted_ > 0) {
+    o << " (visited=" << rows_visited_
+      << " skipped=" << (rows_skipped_invalid_ + rows_filtered_residual_)
+      << " peek_skipped=" << rows_skipped_invalid_
+      << " residual_skipped=" << rows_filtered_residual_
+      << " emitted=" << rows_emitted_ << ")";
   }
 }
 

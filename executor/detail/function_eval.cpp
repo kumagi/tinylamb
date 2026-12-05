@@ -2963,7 +2963,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (object.size() >= 2 && object.front() == '{' && object.back() == '}') {
       const auto members =
           SplitJsonObjectMembers(object.substr(1, object.size() - 2));
+      bool has_named_json_member = false;
       for (const auto& [key, text] : members) {
+        if (!key.empty() && !text.empty()) {
+          has_named_json_member = true;
+        }
         if (key.size() == field_name.size() &&
             std::equal(key.begin(), key.end(), field_name.begin(),
                        [](char lhs, char rhs) {
@@ -3004,6 +3008,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           parsed = std::move(date_decoded);
         }
         return parsed;
+      }
+      if (has_named_json_member) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + field_name);
       }
     }
     // Proto text-format cells (`value: 1`) carry the same field semantics.

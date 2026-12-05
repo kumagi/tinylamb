@@ -51,6 +51,10 @@ namespace {
 // the cumulative 20M-evaluation threshold would waste most of the scan.
 constexpr size_t kJitEarlyPromotionRows = size_t{512} * 1024;
 
+bool IsStructJson(std::string_view s) {
+  return s.size() >= 2 && s.front() == '{' && s.back() == '}';
+}
+
 BinaryOperation Flip(BinaryOperation operation) {
   switch (operation) {
     case BinaryOperation::kLessThan:
@@ -135,32 +139,100 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       exp_ && exp_->Type() == TypeTag::kBinaryExp) {
     const BinaryExpression& binary = exp_->AsBinaryExpression();
     if (IsComparison(binary.Op())) {
-      const Expression* column = &binary.Left();
-      const Expression* constant = &binary.Right();
+      const Expression* left = &binary.Left();
+      const Expression* right = &binary.Right();
       BinaryOperation operation = binary.Op();
-      if ((*column)->Type() == TypeTag::kConstantValue &&
-          (*constant)->Type() == TypeTag::kColumnValue) {
-        std::swap(column, constant);
+      if ((*left)->Type() == TypeTag::kConstantValue &&
+          (*right)->Type() == TypeTag::kColumnValue) {
+        std::swap(left, right);
         operation = Flip(operation);
       }
-      if ((*column)->Type() == TypeTag::kColumnValue &&
-          (*constant)->Type() == TypeTag::kConstantValue) {
+      if ((*left)->Type() == TypeTag::kColumnValue &&
+          (*right)->Type() == TypeTag::kConstantValue) {
         const int offset =
-            schema_.Offset((*column)->AsColumnValue().GetColumnName());
-        const Value& value = (*constant)->AsConstantValue().GetValue();
-        if (offset >= 0 &&
-            (schema_.GetColumn(static_cast<size_t>(offset)).Type() ==
-                 ValueType::kInt64 ||
-             schema_.GetColumn(static_cast<size_t>(offset)).Type() ==
-                 ValueType::kDate) &&
-            value.type ==
-                schema_.GetColumn(static_cast<size_t>(offset)).Type() &&
-            !value.IsUnsigned() &&
-            !schema_.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
-          simd_filter_ = SimdIntFilter{.enabled = true,
-                                       .column = static_cast<size_t>(offset),
-                                       .operation = operation,
-                                       .constant = value.value.int_value};
+            schema_.Offset((*left)->AsColumnValue().GetColumnName());
+        const Value& value = (*right)->AsConstantValue().GetValue();
+        if (offset >= 0) {
+          const auto col_idx = static_cast<size_t>(offset);
+          const Column& col_meta = schema_.GetColumn(col_idx);
+          const ValueType col_type = col_meta.Type();
+          if (value.type == col_type) {
+            if ((col_type == ValueType::kInt64 ||
+                 col_type == ValueType::kDate) &&
+                !value.IsUnsigned() && !col_meta.IsUnsigned()) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kInt64Const,
+                  .column = col_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+                  .int_constant = value.value.int_value,
+              };
+            } else if (col_type == ValueType::kDouble) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kDoubleConst,
+                  .column = col_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+                  .double_constant = value.value.double_value,
+              };
+            } else if (col_type == ValueType::kVarChar && !value.IsInterval() &&
+                       value.Collation() == 0 && !col_meta.IsInterval() &&
+                       col_meta.GetCollation() == 0 &&
+                       !IsStructJson(value.value.varchar_value)) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kStringConst,
+                  .column = col_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+                  .string_constant = std::string(value.value.varchar_value),
+              };
+            }
+          }
+        }
+      } else if ((*left)->Type() == TypeTag::kColumnValue &&
+                 (*right)->Type() == TypeTag::kColumnValue) {
+        const int left_offset =
+            schema_.Offset((*left)->AsColumnValue().GetColumnName());
+        const int right_offset =
+            schema_.Offset((*right)->AsColumnValue().GetColumnName());
+        if (left_offset >= 0 && right_offset >= 0) {
+          const auto lhs_idx = static_cast<size_t>(left_offset);
+          const auto rhs_idx = static_cast<size_t>(right_offset);
+          const Column& lhs_meta = schema_.GetColumn(lhs_idx);
+          const Column& rhs_meta = schema_.GetColumn(rhs_idx);
+          if (lhs_meta.Type() == rhs_meta.Type()) {
+            const ValueType col_type = lhs_meta.Type();
+            if ((col_type == ValueType::kInt64 ||
+                 col_type == ValueType::kDate) &&
+                !lhs_meta.IsUnsigned() && !rhs_meta.IsUnsigned()) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kInt64ColCol,
+                  .column = lhs_idx,
+                  .rhs_column = rhs_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+              };
+            } else if (col_type == ValueType::kDouble) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kDoubleColCol,
+                  .column = lhs_idx,
+                  .rhs_column = rhs_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+              };
+            } else if (col_type == ValueType::kVarChar &&
+                       !lhs_meta.IsInterval() && !rhs_meta.IsInterval() &&
+                       lhs_meta.GetCollation() == 0 &&
+                       rhs_meta.GetCollation() == 0) {
+              simd_filter_ = SimdFilter{
+                  .kind = SimdFilterKind::kStringColCol,
+                  .column = lhs_idx,
+                  .rhs_column = rhs_idx,
+                  .expected_type = col_type,
+                  .operation = operation,
+              };
+            }
+          }
         }
       }
     }
@@ -259,23 +331,139 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
   }
   std::optional<ColumnVector> predicates;
   rows_seen_ += input.Size();
-  if (simd_filter_.enabled && input.HasNamedLayout(schema_)) {
-    const ColumnVector& simd_column = input.ColumnAt(simd_filter_.column);
-    if (simd_column.Type() == schema_.GetColumn(simd_filter_.column).Type() &&
-        !simd_column.IsUnsigned() && !simd_column.IsHeterogeneous() &&
-        simd_column.IntegerData().size() == simd_column.Size()) {
-      ValidityBitmap mask;
-      SimdComparisonKernel::CompareInt64(
-          simd_column.IntegerData().data(), simd_column.Size(),
-          simd_filter_.operation, simd_filter_.constant, &mask);
-      const auto& null_words = simd_column.NullBitmap();
+  if (simd_filter_.kind != SimdFilterKind::kNone &&
+      input.HasNamedLayout(schema_)) {
+    const auto clear_nulls = [](ValidityBitmap* mask, const ColumnVector& col) {
+      const auto& null_words = col.NullBitmap();
       if (!null_words.empty()) {
-        auto& mask_words = mask.Words();
+        auto& mask_words = mask->Words();
         const size_t nwords = std::min(mask_words.size(), null_words.size());
         for (size_t w = 0; w < nwords; ++w) {
           mask_words[w] &= ~null_words[w];
         }
       }
+    };
+    ValidityBitmap mask;
+    bool handled = false;
+    switch (simd_filter_.kind) {
+      case SimdFilterKind::kInt64Const: {
+        const ColumnVector& col = input.ColumnAt(simd_filter_.column);
+        if (col.Type() == simd_filter_.expected_type && !col.IsUnsigned() &&
+            !col.IsHeterogeneous() && col.IntegerData().size() == col.Size()) {
+          SimdComparisonKernel::CompareInt64(col.IntegerData().data(),
+                                             col.Size(), simd_filter_.operation,
+                                             simd_filter_.int_constant, &mask);
+          clear_nulls(&mask, col);
+          handled = true;
+        }
+        break;
+      }
+      case SimdFilterKind::kDoubleConst: {
+        const ColumnVector& col = input.ColumnAt(simd_filter_.column);
+        if (col.Type() == ValueType::kDouble && !col.IsHeterogeneous() &&
+            col.DoubleData().size() == col.Size()) {
+          SimdComparisonKernel::CompareDouble(
+              col.DoubleData().data(), col.Size(), simd_filter_.operation,
+              simd_filter_.double_constant, &mask);
+          clear_nulls(&mask, col);
+          handled = true;
+        }
+        break;
+      }
+      case SimdFilterKind::kStringConst: {
+        const ColumnVector& col = input.ColumnAt(simd_filter_.column);
+        if (col.Type() == ValueType::kVarChar && !col.IsHeterogeneous() &&
+            col.ColumnCollation() == Collation::kNone &&
+            !col.HasMixedCollation() && col.StringData().size() == col.Size()) {
+          const auto& strings = col.StringData();
+          simd_lhs_views_.resize(strings.size());
+          for (size_t i = 0; i < strings.size(); ++i) {
+            simd_lhs_views_[i] = strings[i];
+          }
+          SimdComparisonKernel::CompareString(
+              simd_lhs_views_.data(), simd_lhs_views_.size(),
+              simd_filter_.operation, simd_filter_.string_constant, &mask);
+          clear_nulls(&mask, col);
+          handled = true;
+        }
+        break;
+      }
+      case SimdFilterKind::kInt64ColCol: {
+        const ColumnVector& lhs = input.ColumnAt(simd_filter_.column);
+        const ColumnVector& rhs = input.ColumnAt(simd_filter_.rhs_column);
+        if (lhs.Type() == simd_filter_.expected_type &&
+            rhs.Type() == simd_filter_.expected_type && !lhs.IsUnsigned() &&
+            !rhs.IsUnsigned() && !lhs.IsHeterogeneous() &&
+            !rhs.IsHeterogeneous() && lhs.IntegerData().size() == lhs.Size() &&
+            rhs.IntegerData().size() == rhs.Size() &&
+            lhs.Size() == rhs.Size()) {
+          SimdComparisonKernel::CompareInt64Vectors(
+              lhs.IntegerData().data(), rhs.IntegerData().data(), lhs.Size(),
+              simd_filter_.operation, &mask);
+          clear_nulls(&mask, lhs);
+          clear_nulls(&mask, rhs);
+          handled = true;
+        }
+        break;
+      }
+      case SimdFilterKind::kDoubleColCol: {
+        const ColumnVector& lhs = input.ColumnAt(simd_filter_.column);
+        const ColumnVector& rhs = input.ColumnAt(simd_filter_.rhs_column);
+        if (lhs.Type() == ValueType::kDouble &&
+            rhs.Type() == ValueType::kDouble && !lhs.IsHeterogeneous() &&
+            !rhs.IsHeterogeneous() && lhs.DoubleData().size() == lhs.Size() &&
+            rhs.DoubleData().size() == rhs.Size() && lhs.Size() == rhs.Size()) {
+          SimdComparisonKernel::CompareDoubleVectors(
+              lhs.DoubleData().data(), rhs.DoubleData().data(), lhs.Size(),
+              simd_filter_.operation, &mask);
+          clear_nulls(&mask, lhs);
+          clear_nulls(&mask, rhs);
+          handled = true;
+        }
+        break;
+      }
+      case SimdFilterKind::kStringColCol: {
+        const ColumnVector& lhs = input.ColumnAt(simd_filter_.column);
+        const ColumnVector& rhs = input.ColumnAt(simd_filter_.rhs_column);
+        if (lhs.Type() == ValueType::kVarChar &&
+            rhs.Type() == ValueType::kVarChar && !lhs.IsHeterogeneous() &&
+            !rhs.IsHeterogeneous() &&
+            lhs.ColumnCollation() == Collation::kNone &&
+            !lhs.HasMixedCollation() &&
+            rhs.ColumnCollation() == Collation::kNone &&
+            !rhs.HasMixedCollation() && lhs.StringData().size() == lhs.Size() &&
+            rhs.StringData().size() == rhs.Size() && lhs.Size() == rhs.Size()) {
+          const auto& l_strings = lhs.StringData();
+          const auto& r_strings = rhs.StringData();
+          const size_t n = l_strings.size();
+          simd_lhs_views_.resize(n);
+          simd_rhs_views_.resize(n);
+          bool has_struct_json_pair = false;
+          for (size_t i = 0; i < n; ++i) {
+            simd_lhs_views_[i] = l_strings[i];
+            simd_rhs_views_[i] = r_strings[i];
+            if (!lhs.IsNull(i) && !rhs.IsNull(i) &&
+                IsStructJson(simd_lhs_views_[i]) &&
+                IsStructJson(simd_rhs_views_[i])) {
+              has_struct_json_pair = true;
+              break;
+            }
+          }
+          if (!has_struct_json_pair) {
+            SimdComparisonKernel::CompareStringVectors(
+                simd_lhs_views_.data(), simd_rhs_views_.data(), n,
+                simd_filter_.operation, &mask);
+            clear_nulls(&mask, lhs);
+            clear_nulls(&mask, rhs);
+            handled = true;
+          }
+        }
+        break;
+      }
+      case SimdFilterKind::kNone:
+        break;
+    }
+    if (handled) {
       ++simd_batches_;
       mask.ToSelectionVector(&simd_selection_vector_);
       if (!simd_selection_vector_.Empty()) {

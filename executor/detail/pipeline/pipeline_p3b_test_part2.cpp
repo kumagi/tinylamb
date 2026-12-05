@@ -1996,7 +1996,7 @@ TEST(PipelineP3bTest, DirectOocWindowAndSetOpSkewCoverage) {
       EXPECT_EQ(out.size(), inputs.size());
     }
 
-    // Empty input + preserve_input_order + PERCENTILE_CONT error under skew.
+    // Empty input + preserve_input_order + PERCENTILE_CONT/DISC under skew.
     {
       TransactionContext txn = db->BeginContext();
       auto empty_sink = std::make_shared<OocWindowSink>(
@@ -2022,17 +2022,38 @@ TEST(PipelineP3bTest, DirectOocWindowAndSetOpSkewCoverage) {
       EXPECT_EQ(ord_st, Status::kSuccess);
       EXPECT_EQ(ord_out.size(), inputs.size());
 
-      auto pct_sink = std::make_shared<OocWindowSink>(
+      auto pct_cont_sink = std::make_shared<OocWindowSink>(
           in_schema, out_schema,
           std::vector<NamedExpression>{
               {"w",
                MakeWindowCall(
-                   "PERCENTILE_CONT", {ConstantValueExp(Value(0.5))},
+                   "PERCENTILE_CONT", {v, ConstantValueExp(Value(0.5))},
                    {WindowOrderTerm{.expression = k, .ascending = true}})}},
           /*preserve_input_order=*/false, /*spill_capable=*/true, 16ULL << 10);
-      Status pct_st;
-      (void)ExecuteSink(out_schema, inputs, pct_sink, &pct_st, nullptr, &txn);
-      EXPECT_EQ(pct_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+      Status pct_cont_st;
+      const auto pct_cont_out = ExecuteSink(out_schema, inputs, pct_cont_sink,
+                                            &pct_cont_st, nullptr, &txn);
+      ASSERT_EQ(pct_cont_st, Status::kSuccess);
+      ASSERT_EQ(pct_cont_out.size(), inputs.size());
+      EXPECT_EQ(pct_cont_out.front()[5].type, ValueType::kDouble);
+      EXPECT_DOUBLE_EQ(pct_cont_out.front()[5].value.double_value, 120.5);
+
+      auto pct_disc_sink = std::make_shared<OocWindowSink>(
+          in_schema, out_schema,
+          std::vector<NamedExpression>{
+              {"w",
+               MakeWindowCall(
+                   "PERCENTILE_DISC", {v, ConstantValueExp(Value(0.5))},
+                   {WindowOrderTerm{.expression = k, .ascending = true}})}},
+          /*preserve_input_order=*/false, /*spill_capable=*/true, 16ULL << 10);
+      Status pct_disc_st;
+      const auto pct_disc_out = ExecuteSink(out_schema, inputs, pct_disc_sink,
+                                            &pct_disc_st, nullptr, &txn);
+      ASSERT_EQ(pct_disc_st, Status::kSuccess);
+      ASSERT_EQ(pct_disc_out.size(), inputs.size());
+      EXPECT_EQ(pct_disc_out.front()[5].type, ValueType::kInt64);
+      EXPECT_EQ(pct_disc_out.front()[5].value.int_value, 121);
+
       EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
     }
   }
@@ -4319,6 +4340,191 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
 
     reopened->DeleteAll();
   }
+}
+
+TEST(PipelineP3bTest, OocGroupAggSinkUngroupedColumnarBulkPath) {
+  const std::string prefix = "p3b_bulk_agg_" + RandomString();
+  auto db_or = Database::Create(prefix);
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  {
+    TransactionContext txn = db->BeginContext();
+    const Schema in_schema("bulk_in", {Column("i", ValueType::kInt64),
+                                       Column("d", ValueType::kDouble),
+                                       Column("s", ValueType::kVarChar)});
+    const Schema out_schema(
+        "bulk_out",
+        {Column("cnt_star", ValueType::kInt64),
+         Column("cnt_i", ValueType::kInt64), Column("sum_i", ValueType::kInt64),
+         Column("avg_i", ValueType::kDouble),
+         Column("min_i", ValueType::kInt64), Column("max_i", ValueType::kInt64),
+         Column("band_i", ValueType::kInt64),
+         Column("bor_i", ValueType::kInt64),
+         Column("bxor_i", ValueType::kInt64),
+         Column("cnt_d", ValueType::kInt64),
+         Column("sum_d", ValueType::kDouble),
+         Column("avg_d", ValueType::kDouble),
+         Column("min_d", ValueType::kDouble),
+         Column("max_d", ValueType::kDouble),
+         Column("cnt_s", ValueType::kInt64)});
+
+    std::vector<Expression> agg_exps{
+        std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                              ColumnValueExp("*"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kAvg,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kMin,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kMax,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kBitAnd,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kBitOr,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kBitXor,
+                                              ColumnValueExp("i"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                              ColumnValueExp("d"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                              ColumnValueExp("d"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kAvg,
+                                              ColumnValueExp("d"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kMin,
+                                              ColumnValueExp("d"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kMax,
+                                              ColumnValueExp("d"), false),
+        std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                              ColumnValueExp("s"), false),
+    };
+
+    auto grant_or = QueryMemoryCoordinator::Global().AcquireGrant(1048576, 0);
+    ASSERT_EQ(grant_or.GetStatus(), Status::kSuccess);
+    PipelineContext pctx(&txn, grant_or.MoveValue(), 65536, {});
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema, std::vector<Expression>{}, std::move(agg_exps), out_schema);
+    ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+
+    int64_t exp_cnt_star = 0;
+    int64_t exp_cnt_i = 0;
+    int64_t exp_sum_i = 0;
+    int64_t exp_min_i = std::numeric_limits<int64_t>::max();
+    int64_t exp_max_i = std::numeric_limits<int64_t>::min();
+    int64_t exp_band_i = ~int64_t{0};
+    int64_t exp_bor_i = 0;
+    int64_t exp_bxor_i = 0;
+    int64_t exp_cnt_d = 0;
+    double exp_sum_d = 0.0;
+    double exp_min_d = std::numeric_limits<double>::infinity();
+    double exp_max_d = -std::numeric_limits<double>::infinity();
+    int64_t exp_cnt_s = 0;
+
+    DataChunk dense(in_schema, 137);
+    for (int64_t r = 0; r < 137; ++r) {
+      const int64_t iv = ((r * 7) % 50) + 1;
+      const double dv = static_cast<double>(r) * 0.5 - 10.0;
+      dense.Append(Row({Value(iv), Value(dv), Value("v" + std::to_string(r))}),
+                   RowPosition());
+      ++exp_cnt_star;
+      ++exp_cnt_i;
+      exp_sum_i += iv;
+      exp_min_i = std::min(exp_min_i, iv);
+      exp_max_i = std::max(exp_max_i, iv);
+      exp_band_i &= iv;
+      exp_bor_i |= iv;
+      exp_bxor_i ^= iv;
+      ++exp_cnt_d;
+      exp_sum_d += dv;
+      exp_min_d = std::min(exp_min_d, dv);
+      exp_max_d = std::max(exp_max_d, dv);
+      ++exp_cnt_s;
+    }
+
+    DataChunk sparse(in_schema, 200);
+    for (int64_t r = 0; r < 200; ++r) {
+      const bool null_i = (r < 64) || (r >= 128 && (r % 3 == 0));
+      const bool null_d = (r % 5 == 0);
+      const bool null_s = (r % 2 == 0);
+      const int64_t iv = (r % 19) + 3;
+      const double dv = static_cast<double>(r) * 0.25;
+      sparse.Append(
+          Row({null_i ? Value() : Value(iv), null_d ? Value() : Value(dv),
+               null_s ? Value() : Value("s" + std::to_string(r))}),
+          RowPosition());
+      ++exp_cnt_star;
+      if (!null_i) {
+        ++exp_cnt_i;
+        exp_sum_i += iv;
+        exp_min_i = std::min(exp_min_i, iv);
+        exp_max_i = std::max(exp_max_i, iv);
+        exp_band_i &= iv;
+        exp_bor_i |= iv;
+        exp_bxor_i ^= iv;
+      }
+      if (!null_d) {
+        ++exp_cnt_d;
+        exp_sum_d += dv;
+        exp_min_d = std::min(exp_min_d, dv);
+        exp_max_d = std::max(exp_max_d, dv);
+      }
+      if (!null_s) {
+        ++exp_cnt_s;
+      }
+    }
+
+    ASSERT_EQ(sink->Consume(&pctx, 0, dense), Status::kSuccess);
+    ASSERT_EQ(sink->Consume(&pctx, 0, sparse), Status::kSuccess);
+    auto out_or = sink->Finalize(&pctx);
+    ASSERT_EQ(out_or.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out_or.Value()->Open(&pctx), Status::kSuccess);
+    DataChunk res;
+    auto nb = out_or.Value()->NextBatch(&pctx, &res, 8);
+    ASSERT_EQ(nb.GetStatus(), Status::kSuccess);
+    ASSERT_TRUE(nb.Value());
+    ASSERT_EQ(res.Size(), 1U);
+
+    const Row row = res.RowAt(0);
+    EXPECT_EQ(row[0].AsInt64(), exp_cnt_star);
+    EXPECT_EQ(row[1].AsInt64(), exp_cnt_i);
+    EXPECT_EQ(row[2].AsInt64(), exp_sum_i);
+    EXPECT_DOUBLE_EQ(row[3].AsDouble(), static_cast<double>(exp_sum_i) /
+                                            static_cast<double>(exp_cnt_i));
+    EXPECT_EQ(row[4].AsInt64(), exp_min_i);
+    EXPECT_EQ(row[5].AsInt64(), exp_max_i);
+    EXPECT_EQ(row[6].AsInt64(), exp_band_i);
+    EXPECT_EQ(row[7].AsInt64(), exp_bor_i);
+    EXPECT_EQ(row[8].AsInt64(), exp_bxor_i);
+    EXPECT_EQ(row[9].AsInt64(), exp_cnt_d);
+    EXPECT_DOUBLE_EQ(row[10].AsDouble(), exp_sum_d);
+    EXPECT_DOUBLE_EQ(row[11].AsDouble(),
+                     exp_sum_d / static_cast<double>(exp_cnt_d));
+    EXPECT_DOUBLE_EQ(row[12].AsDouble(), exp_min_d);
+    EXPECT_DOUBLE_EQ(row[13].AsDouble(), exp_max_d);
+    EXPECT_EQ(row[14].AsInt64(), exp_cnt_s);
+
+    // Overflow check on INT64 SUM in the bulk path.
+    const Schema ov_in("ov_in", {Column("i", ValueType::kInt64)});
+    const Schema ov_out("ov_out", {Column("sum_i", ValueType::kInt64)});
+    std::vector<Expression> ov_aggs{std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("i"), false)};
+    auto ov_sink = std::make_shared<OocGroupAggSink>(
+        ov_in, std::vector<Expression>{}, std::move(ov_aggs), ov_out);
+    ASSERT_EQ(ov_sink->Init(&pctx, 1), Status::kSuccess);
+    DataChunk ov_chunk(ov_in, 2);
+    ov_chunk.Append(Row({Value(std::numeric_limits<int64_t>::max())}),
+                    RowPosition());
+    ov_chunk.Append(Row({Value(int64_t{1})}), RowPosition());
+    EXPECT_EQ(ov_sink->Consume(&pctx, 0, ov_chunk).GetCode(),
+              StatusCode::kIsInfinity);
+
+    EXPECT_EQ(txn.Abort(), Status::kSuccess);
+  }
+
+  db->DeleteAll();
 }
 
 }  // namespace

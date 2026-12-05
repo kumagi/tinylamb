@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/range_selection.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
 #include "executor/selection_vector.hpp"
@@ -1418,6 +1419,273 @@ TEST(PipelineOpsTest, RenameOpIsPassThrough) {
 
   EXPECT_TRUE(op.IsPassThrough());
   EXPECT_TRUE(op.IsRowPreserving());
+}
+
+TEST(SimdComparisonKernelTest, IsaOverrideParityAcrossAllSupportedTiers) {
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("scalar"), SimdIsa::kScalar);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("SSE2"), SimdIsa::kSse2);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("Avx2"), SimdIsa::kAvx2);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("avx512"), SimdIsa::kAvx512);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("neon"), SimdIsa::kNeon);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("auto"), SimdIsa::kAuto);
+  EXPECT_EQ(SimdComparisonKernel::ParseIsaName("unknown"), SimdIsa::kAuto);
+
+  const std::array<BinaryOperation, 6> ops = {
+      BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
+      BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
+      BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
+  };
+
+  constexpr size_t kCount = 135;  // Covers full 8-lane/4-lane vectors + tail.
+  std::vector<int64_t> int_lhs(kCount);
+  std::vector<int64_t> int_rhs(kCount);
+  const std::array<int64_t, 10> int_specials = {
+      std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::min() + 1,
+      -2,
+      -1,
+      0,
+      1,
+      int64_t{0x7FFFFFFF},
+      int64_t{0x80000000},
+      std::numeric_limits<int64_t>::max() - 1,
+      std::numeric_limits<int64_t>::max(),
+  };
+  for (size_t i = 0; i < kCount; ++i) {
+    int_lhs[i] = (i < int_specials.size())
+                     ? int_specials[i]
+                     : (static_cast<int64_t>(i) - 67) * 1000000003LL;
+    int_rhs[i] =
+        (i < int_specials.size())
+            ? int_specials[(i + 3) % int_specials.size()]
+            : (static_cast<int64_t>((i * 11) % 31) - 15) * 1000000003LL;
+  }
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::array<double, 10> dbl_specials = {-inf, -10.5, -0.0, 0.0, 1.5,
+                                               2.5,  10.5,  inf,  nan, -nan};
+  std::vector<double> dbl_lhs(kCount);
+  std::vector<double> dbl_rhs(kCount);
+  for (size_t i = 0; i < kCount; ++i) {
+    dbl_lhs[i] = (i < dbl_specials.size()) ? dbl_specials[i]
+                                           : (static_cast<double>(i) - 67.5);
+    dbl_rhs[i] = (i < dbl_specials.size())
+                     ? dbl_specials[(i * 3 + 1) % dbl_specials.size()]
+                     : (static_cast<double>((i * 5) % 29) - 14.0);
+  }
+
+  std::vector<std::string> str_lhs_store;
+  std::vector<std::string> str_rhs_store;
+  str_lhs_store.reserve(kCount);
+  str_rhs_store.reserve(kCount);
+  const std::array<std::string, 8> str_specials = {
+      "",
+      "a",
+      "abcdefgh",
+      "abcdefgh0",
+      "abcdefgh1",
+      std::string("abc\0def", 7),
+      std::string("abc\0deg", 7),
+      "zzzzzzzzzz",
+  };
+  for (size_t i = 0; i < kCount; ++i) {
+    str_lhs_store.push_back(i < str_specials.size()
+                                ? str_specials[i]
+                                : "abcdefgh" + std::to_string(i % 19));
+    str_rhs_store.push_back(i < str_specials.size()
+                                ? str_specials[(i + 2) % str_specials.size()]
+                                : "abcdefgh" +
+                                      std::to_string((i * 7 + 3) % 19));
+  }
+  std::vector<std::string_view> str_lhs(kCount);
+  std::vector<std::string_view> str_rhs(kCount);
+  for (size_t i = 0; i < kCount; ++i) {
+    str_lhs[i] = str_lhs_store[i];
+    str_rhs[i] = str_rhs_store[i];
+  }
+
+  const std::array<SimdIsa, 5> candidate_isas = {
+      SimdIsa::kSse2, SimdIsa::kAvx2, SimdIsa::kAvx512,
+      SimdIsa::kNeon, SimdIsa::kAuto,
+  };
+  const auto expect_equal_bitmaps = [](const ValidityBitmap& a,
+                                       const ValidityBitmap& b) {
+    ASSERT_EQ(a.Size(), b.Size());
+    for (size_t i = 0; i < a.Size(); ++i) {
+      EXPECT_EQ(a.Get(i), b.Get(i)) << "row=" << i;
+    }
+  };
+
+  for (SimdIsa isa : candidate_isas) {
+    if (isa != SimdIsa::kAuto && !SimdComparisonKernel::IsIsaSupported(isa)) {
+      continue;
+    }
+    for (BinaryOperation op : ops) {
+      ValidityBitmap scalar_i, simd_i;
+      ValidityBitmap scalar_iv, simd_iv;
+      ValidityBitmap scalar_d, simd_d;
+      ValidityBitmap scalar_d_nan, simd_d_nan;
+      ValidityBitmap scalar_dv, simd_dv;
+      ValidityBitmap scalar_s, simd_s;
+      ValidityBitmap scalar_sv, simd_sv;
+
+      {
+        ScopedSimdIsaOverride force_scalar(SimdIsa::kScalar);
+        EXPECT_EQ(SimdComparisonKernel::ActiveIsa(), SimdIsa::kScalar);
+        SimdComparisonKernel::CompareInt64(int_lhs.data(), kCount, op, 0,
+                                           &scalar_i);
+        SimdComparisonKernel::CompareInt64Vectors(
+            int_lhs.data(), int_rhs.data(), kCount, op, &scalar_iv);
+        SimdComparisonKernel::CompareDouble(dbl_lhs.data(), kCount, op, 1.5,
+                                            &scalar_d);
+        SimdComparisonKernel::CompareDouble(dbl_lhs.data(), kCount, op, nan,
+                                            &scalar_d_nan);
+        SimdComparisonKernel::CompareDoubleVectors(
+            dbl_lhs.data(), dbl_rhs.data(), kCount, op, &scalar_dv);
+        SimdComparisonKernel::CompareString(str_lhs.data(), kCount, op,
+                                            "abcdefgh", &scalar_s);
+        SimdComparisonKernel::CompareStringVectors(
+            str_lhs.data(), str_rhs.data(), kCount, op, &scalar_sv);
+      }
+
+      {
+        ScopedSimdIsaOverride force_isa(isa);
+        if (isa != SimdIsa::kAuto) {
+          EXPECT_EQ(SimdComparisonKernel::ActiveIsa(), isa);
+        }
+        SimdComparisonKernel::CompareInt64(int_lhs.data(), kCount, op, 0,
+                                           &simd_i);
+        SimdComparisonKernel::CompareInt64Vectors(
+            int_lhs.data(), int_rhs.data(), kCount, op, &simd_iv);
+        SimdComparisonKernel::CompareDouble(dbl_lhs.data(), kCount, op, 1.5,
+                                            &simd_d);
+        SimdComparisonKernel::CompareDouble(dbl_lhs.data(), kCount, op, nan,
+                                            &simd_d_nan);
+        SimdComparisonKernel::CompareDoubleVectors(
+            dbl_lhs.data(), dbl_rhs.data(), kCount, op, &simd_dv);
+        SimdComparisonKernel::CompareString(str_lhs.data(), kCount, op,
+                                            "abcdefgh", &simd_s);
+        SimdComparisonKernel::CompareStringVectors(
+            str_lhs.data(), str_rhs.data(), kCount, op, &simd_sv);
+      }
+
+      expect_equal_bitmaps(scalar_i, simd_i);
+      expect_equal_bitmaps(scalar_iv, simd_iv);
+      expect_equal_bitmaps(scalar_d, simd_d);
+      expect_equal_bitmaps(scalar_d_nan, simd_d_nan);
+      expect_equal_bitmaps(scalar_dv, simd_dv);
+      expect_equal_bitmaps(scalar_s, simd_s);
+      expect_equal_bitmaps(scalar_sv, simd_sv);
+    }
+  }
+}
+
+TEST(DataChunkTest, SelectionSimdDispatchesDoubleVarcharAndColVsCol) {
+  const Schema schema(
+      "t",
+      {Column("i1", ValueType::kInt64), Column("i2", ValueType::kInt64),
+       Column("d1", ValueType::kDouble), Column("d2", ValueType::kDouble),
+       Column("s1", ValueType::kVarChar), Column("s2", ValueType::kVarChar)});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  DataChunk input(schema, 32);
+  for (int64_t i = 0; i < 20; ++i) {
+    Value i1 = (i % 5 == 0) ? Value() : Value(i);
+    Value i2 = (i % 7 == 0) ? Value() : Value(10 - i);
+    Value d1 = (i == 1)       ? Value(nan)
+               : (i % 6 == 0) ? Value()
+                              : Value(static_cast<double>(i) * 0.5);
+    Value d2 = (i == 2) ? Value(nan) : (i % 4 == 0) ? Value() : Value(3.0);
+    Value s1 = (i % 5 == 1) ? Value() : Value("k" + std::to_string(i % 4));
+    Value s2 = (i % 6 == 2) ? Value() : Value("k2");
+    input.Append(Row({i1, i2, d1, d2, s1, s2}));
+  }
+
+  auto check_pred = [&](const Expression& pred, size_t expected_simd_batches) {
+    Selection sel(pred, schema, nullptr);
+    DataChunk out(schema, 32);
+    sel.AppendSelected(input, &out);
+
+    EXPECT_EQ(sel.SimdBatches(), expected_simd_batches);
+    std::vector<Row> expected;
+    for (size_t r = 0; r < input.Size(); ++r) {
+      const Row row = input.RowAt(r);
+      const StatusOr<Value> v = pred->TryEvaluate(row, schema);
+      ASSERT_TRUE(v.HasValue());
+      if (!v.Value().IsNull() && v.Value().Truthy()) {
+        expected.push_back(row);
+      }
+    }
+    ASSERT_EQ(out.Size(), expected.size());
+    for (size_t r = 0; r < expected.size(); ++r) {
+      EXPECT_EQ(out.RowAt(r), expected[r]);
+    }
+  };
+
+  check_pred(
+      BinaryExpressionExp(ColumnValueExp("d1"), BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(3.0))),
+      1U);
+  check_pred(
+      BinaryExpressionExp(ColumnValueExp("d1"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(3.0))),
+      1U);
+  check_pred(BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kEquals,
+                                 ConstantValueExp(Value("k2"))),
+             1U);
+  check_pred(
+      BinaryExpressionExp(ColumnValueExp("i1"), BinaryOperation::kGreaterThan,
+                          ColumnValueExp("i2")),
+      1U);
+  check_pred(
+      BinaryExpressionExp(ColumnValueExp("d1"), BinaryOperation::kNotEquals,
+                          ColumnValueExp("d2")),
+      1U);
+  check_pred(BinaryExpressionExp(ColumnValueExp("s1"),
+                                 BinaryOperation::kLessThanEquals,
+                                 ColumnValueExp("s2")),
+             1U);
+
+  // Case-insensitive collation must bypass raw binary SIMD and match folded.
+  check_pred(
+      BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("K2").WithCollation(2))),
+      0U);
+}
+
+TEST(DataChunkTest, CompactInt64ClosedRangePreservesOrderAndBoundaries) {
+  std::vector<int64_t> values(140);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<int64_t>(i) - 70;
+  }
+  values[0] = std::numeric_limits<int64_t>::min();
+  values[1] = std::numeric_limits<int64_t>::max();
+
+  std::vector<uint32_t> positions;
+  for (uint32_t i = 0; i < values.size(); i += 2) {
+    positions.push_back(i);
+  }
+  positions.push_back(1);
+  positions.push_back(3);
+
+  const int64_t lower = -20;
+  const int64_t upper = 25;
+  std::vector<uint32_t> expected;
+  for (uint32_t pos : positions) {
+    if (values[pos] >= lower && values[pos] <= upper) {
+      expected.push_back(pos);
+    }
+  }
+
+  const uint32_t out = platform::CompactInt64ClosedRange(
+      values.data(), positions.data(), static_cast<uint32_t>(positions.size()),
+      lower, upper);
+  positions.resize(out);
+
+  EXPECT_EQ(positions, expected);
+  EXPECT_EQ(platform::CompactInt64ClosedRange(values.data(), positions.data(),
+                                              out, 10, -10),
+            0U);
 }
 
 }  // namespace tinylamb

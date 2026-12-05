@@ -48,6 +48,21 @@ class Table;
 class Transaction;
 struct IntegerPeekCompare;
 
+// On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
+// Default writer reachability (with PaxNative enabled, the default):
+//   - Active default writer tags: kNarrowDict (1), kFor (2, all-NULL /
+//   fallback),
+//     kPaxNativeNumeric (12), kPaxNativeVarChar (13).
+//   - Legacy / fallback writer tags (emitted when
+//     TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1,
+//     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails;
+//     kVarCharPhraseTable also requires a non-Zstd build): kRawDouble (3),
+//     kVarChar (4), kTemporalText (5), kVarCharFrontDict (6), kBitPackedFor
+//     (7), kXorDouble (8), kVarCharPhraseTable (9), kZstdVarChar (10),
+//     kZstdNumeric (11).
+//   - kConstNull (0): legacy v3 reader-compatible tag and default ColumnMeta
+//     sentinel; the writer encodes all-NULL INT64/DATE blocks as kFor with
+//     for_width=0, while the v3 reader retains full kConstNull decoding.
 enum class TlcsColumnEncoding : uint8_t {
   kConstNull = 0,
   kNarrowDict = 1,
@@ -726,6 +741,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   };
   mutable std::array<StreamCacheShard, kStreamCacheShards> stream_cache_shards_;
   mutable std::atomic<size_t> stream_cache_bytes_{0};
+
  public:
   [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
 
@@ -774,7 +790,8 @@ struct PendingTlcsCommit {
 
 [[nodiscard]] StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
-    const std::string& temp_path);
+    const std::string& temp_path,
+    const std::function<StatusOr<bool>(Row&)>& import_next = {});
 
 [[nodiscard]] Status FinalizeTlcsTempFile(
     PendingTlcsCommit& pending, const std::vector<page_id_t>& stub_pids,

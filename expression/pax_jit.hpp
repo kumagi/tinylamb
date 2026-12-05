@@ -54,6 +54,32 @@ struct PaxJitStats {
   }
 };
 
+// Lightweight thread-local scope (mirroring OocQueryScope) that aggregates
+// PaxJitStats across PaxCompressedJit calls within a query (e.g. EXPLAIN
+// ANALYZE).
+class PaxJitQueryScope {
+ public:
+  explicit PaxJitQueryScope(PaxJitStats* stats) noexcept;
+  PaxJitQueryScope(const PaxJitQueryScope&) = delete;
+  PaxJitQueryScope& operator=(const PaxJitQueryScope&) = delete;
+  PaxJitQueryScope(PaxJitQueryScope&&) = delete;
+  PaxJitQueryScope& operator=(PaxJitQueryScope&&) = delete;
+  ~PaxJitQueryScope();
+
+  [[nodiscard]] static PaxJitStats* Current() noexcept;
+  [[nodiscard]] static PaxJitQueryScope* CurrentScope() noexcept;
+  static void Record(const PaxJitStats& stats) noexcept;
+
+  [[nodiscard]] PaxJitStats* Stats() const noexcept { return stats_; }
+  [[nodiscard]] PaxJitQueryScope* PrevScope() const noexcept {
+    return prev_scope_;
+  }
+
+ private:
+  PaxJitStats* stats_{nullptr};
+  PaxJitQueryScope* prev_scope_{nullptr};
+};
+
 enum class PaxJitOpKind : uint8_t {
   kFilterIntMask = 0,
   kFilterDoubleMask = 1,

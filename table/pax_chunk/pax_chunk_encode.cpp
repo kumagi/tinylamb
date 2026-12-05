@@ -12786,6 +12786,72 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
     }
     return true;
   }
+  if (scheme == PaxChunk::Scheme::kForBp) {
+    const auto base = static_cast<int64_t>(pax_detail::ReadBE64(region));
+    const char* payload = region + 8;
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      const char* p = payload + (static_cast<size_t>(r) * param);
+      const bool can_read_word =
+          (static_cast<size_t>(region_end - p) >= sizeof(uint64_t));
+      const uint64_t off =
+          pax_detail::ReadForByteOffset(p, param, can_read_word);
+      dst[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kBitWeave) {
+    const auto base = static_cast<int64_t>(pax_detail::ReadBE64(region));
+    const int w = static_cast<uint8_t>(region[8]);
+    const char* packed = region + 9;
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      const uint64_t off = pax_detail::UnpackBitAt(
+          packed, static_cast<uint64_t>(r) * static_cast<uint64_t>(w), w);
+      dst[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kDict ||
+      scheme == PaxChunk::Scheme::kOpDict) {
+    const uint32_t ncodes = pax_detail::ReadBE16(region);
+    const int cw = pax_detail::BitsNeeded(ncodes - 1U);
+    const size_t code_bytes =
+        ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
+    const char* codes = region + 2;
+    const char* dict = codes + code_bytes;
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      const uint64_t code = pax_detail::UnpackBitAt(
+          codes, static_cast<uint64_t>(r) * static_cast<uint64_t>(cw), cw);
+      dst[i] = (code < ncodes) ? static_cast<int64_t>(pax_detail::ReadBE64(
+                                     dict + (static_cast<size_t>(code) * 8U)))
+                               : 0;
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kBitmap) {
+    const auto tv = static_cast<int64_t>(pax_detail::ReadBE64(region));
+    const auto fv = static_cast<int64_t>(pax_detail::ReadBE64(region + 8));
+    const auto* bmp = reinterpret_cast<const uint8_t*>(region + 16);
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      dst[i] = ((bmp[r >> 3U] & (0x80U >> (r & 7U))) != 0U) ? tv : fv;
+    }
+    return true;
+  }
   for (size_t i = 0; i < row_indices.size(); ++i) {
     const uint32_t r = row_indices[i];
     if (r >= n) {
@@ -12833,6 +12899,18 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
     std::memset(mask_words, 0, nwords * sizeof(uint64_t));
     return true;
   }
+  if (and_mode) {
+    bool any_alive = false;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      if (mask_words[wi] != 0U) {
+        any_alive = true;
+        break;
+      }
+    }
+    if (!any_alive) {
+      return true;
+    }
+  }
   auto matches = [&](std::string_view sv) noexcept {
     for (size_t k = 0; k < num_needles; ++k) {
       if (sv == needles[k]) {
@@ -12841,6 +12919,150 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
     }
     return false;
   };
+  const char* region_end = region + region_len;
+  if (scheme == PaxChunk::Scheme::kConst) {
+    if (region_len < 4U) {
+      return false;
+    }
+    const uint32_t len = pax_detail::ReadBE32(region);
+    if (region_len - 4U < len) {
+      return false;
+    }
+    const std::string_view sv(region + 4, len);
+    if (!matches(sv)) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      return true;
+    }
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t rem = n - (wi * 64U);
+      const uint64_t full = (rem >= 64U) ? ~0ULL : ((uint64_t{1} << rem) - 1U);
+      const uint64_t out_w = and_mode ? (mask_words[wi] & full) : full;
+      mask_words[wi] = out_w;
+      alive += static_cast<uint32_t>(std::popcount(out_w));
+    }
+    *alive_out = alive;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kPlain) {
+    const char* p = region;
+    uint32_t alive = 0;
+    uint64_t decoded_bytes = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t base_r = wi * 64U;
+      const uint32_t wlen = std::min<uint32_t>(64U, n - base_r);
+      const uint64_t in_w = and_mode ? mask_words[wi] : ~0ULL;
+      uint64_t word = 0;
+      for (uint32_t bi = 0; bi < wlen; ++bi) {
+        if (p + 4 > region_end) {
+          return false;
+        }
+        const uint32_t len = pax_detail::ReadBE32(p);
+        p += 4;
+        if (static_cast<size_t>(region_end - p) < len) {
+          return false;
+        }
+        if (((in_w >> bi) & 1ULL) != 0U) {
+          decoded_bytes += len;
+          if (matches(std::string_view(p, len))) {
+            word |= (uint64_t{1} << bi);
+          }
+        }
+        p += len;
+      }
+      mask_words[wi] = word;
+      alive += static_cast<uint32_t>(std::popcount(word));
+    }
+    if (decompressed_bytes_out != nullptr) {
+      *decompressed_bytes_out = decoded_bytes;
+    }
+    *alive_out = alive;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kDict ||
+      scheme == PaxChunk::Scheme::kOpDict) {
+    if (region_len < 2U) {
+      return false;
+    }
+    const uint32_t ncodes = pax_detail::ReadBE16(region);
+    if (ncodes == 0U) {
+      return false;
+    }
+    const int cw = pax_detail::BitsNeeded(ncodes - 1U);
+    const size_t code_bytes =
+        ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
+    if (region_len < 2U + code_bytes) {
+      return false;
+    }
+    const char* codes = region + 2;
+    const char* p = codes + code_bytes;
+    std::vector<uint8_t> code_match(ncodes, 0);
+    bool any_code_matches = false;
+    uint64_t dict_bytes = 0;
+    for (uint32_t c = 0; c < ncodes; ++c) {
+      if (p + 4 > region_end) {
+        return false;
+      }
+      const uint32_t len = pax_detail::ReadBE32(p);
+      p += 4;
+      if (static_cast<size_t>(region_end - p) < len) {
+        return false;
+      }
+      dict_bytes += len;
+      if (matches(std::string_view(p, len))) {
+        code_match[c] = 1;
+        any_code_matches = true;
+      }
+      p += len;
+    }
+    if (decompressed_bytes_out != nullptr) {
+      *decompressed_bytes_out = dict_bytes;
+    }
+    const bool empty_matches = matches(std::string_view{});
+    if (!any_code_matches && !empty_matches) {
+      std::memset(mask_words, 0, nwords * sizeof(uint64_t));
+      return true;
+    }
+    uint32_t alive = 0;
+    for (uint32_t wi = 0; wi < nwords; ++wi) {
+      const uint32_t base_r = wi * 64U;
+      const uint32_t wlen = std::min<uint32_t>(64U, n - base_r);
+      uint64_t out_w = 0;
+      if (and_mode) {
+        uint64_t m = mask_words[wi];
+        while (m != 0U) {
+          const auto bi = static_cast<uint32_t>(std::countr_zero(m));
+          m &= m - 1U;
+          if (bi >= wlen) {
+            break;
+          }
+          const uint32_t r = base_r + bi;
+          const uint64_t code = pax_detail::UnpackBitAt(
+              codes, static_cast<uint64_t>(r) * static_cast<uint64_t>(cw), cw);
+          const bool ok =
+              (code < ncodes) ? (code_match[code] != 0U) : empty_matches;
+          if (ok) {
+            out_w |= (uint64_t{1} << bi);
+          }
+        }
+      } else {
+        for (uint32_t bi = 0; bi < wlen; ++bi) {
+          const uint32_t r = base_r + bi;
+          const uint64_t code = pax_detail::UnpackBitAt(
+              codes, static_cast<uint64_t>(r) * static_cast<uint64_t>(cw), cw);
+          const bool ok =
+              (code < ncodes) ? (code_match[code] != 0U) : empty_matches;
+          if (ok) {
+            out_w |= (uint64_t{1} << bi);
+          }
+        }
+      }
+      mask_words[wi] = out_w;
+      alive += static_cast<uint32_t>(std::popcount(out_w));
+    }
+    *alive_out = alive;
+    return true;
+  }
   std::vector<uint8_t> bytes;
   std::vector<uint32_t> ends(n, 0);
   uint32_t cursor = 0;

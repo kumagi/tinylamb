@@ -285,11 +285,19 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
       pred.constant.type == ValueType::kVarChar) {
     if ((pred.op == BinaryOperation::kLike ||
          pred.op == BinaryOperation::kNotLike) &&
-        !value.IsCaseInsensitive() && !pred.constant.IsCaseInsensitive() &&
         !HasTrailingUnescapedBackslash(pred.constant.value.varchar_value)) {
-      const bool matched = FastLikeMatch(value.value.varchar_value,
-                                         pred.constant.value.varchar_value);
-      return pred.op == BinaryOperation::kLike ? matched : !matched;
+      const std::string_view pattern = pred.constant.value.varchar_value;
+      const bool ci =
+          value.IsCaseInsensitive() || pred.constant.IsCaseInsensitive();
+      if (!ci) {
+        const bool matched = FastLikeMatch(value.value.varchar_value, pattern);
+        return pred.op == BinaryOperation::kLike ? matched : !matched;
+      }
+      if (!HasUnescapedLikeUnderscore(pattern)) {
+        const bool matched = FastLikeMatch(FoldCase(value.value.varchar_value),
+                                           FoldCase(pattern));
+        return pred.op == BinaryOperation::kLike ? matched : !matched;
+      }
     }
     StatusOr<Value> cmp = TryBinary(pred.op, value, pred.constant);
     return exact(std::move(cmp));
@@ -648,14 +656,17 @@ std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
   }
   if (is_like) {
     if (target_col.Type() != ValueType::kVarChar ||
-        compiled.constant.type != ValueType::kVarChar ||
-        compiled.constant.IsCaseInsensitive()) {
+        compiled.constant.type != ValueType::kVarChar) {
       return std::nullopt;
     }
-    // A runtime column value can carry case-insensitive collation even when
-    // its schema only says VARCHAR. LIKE with '_' can then raise an error.
+    // A runtime column value (or the pattern itself) can carry case-insensitive
+    // collation even when the schema only says VARCHAR. An unescaped '_' under
+    // CI collation raises an error in the checked evaluator, so keep patterns
+    // with unescaped '_' on the residual path to preserve 3VL error ordering.
+    // Escaped '\_' and CI patterns without unescaped '_' never raise and are
+    // safe to compile into SimpleComparePredicate.
     const std::string_view pattern = compiled.constant.value.varchar_value;
-    if (pattern.find('_') != std::string_view::npos) {
+    if (HasUnescapedLikeUnderscore(pattern)) {
       return std::nullopt;
     }
     return compiled;
@@ -785,7 +796,7 @@ namespace {
 
 // Ceiling for the AND-of-OR cross product; beyond this the OR conjunct is
 // evaluated as an ordinary residual instead of multiplying branch count.
-constexpr size_t kMaxDisjunctiveBranches = 32;
+constexpr size_t kMaxDisjunctiveBranches = 128;
 
 }  // namespace
 

@@ -5751,6 +5751,35 @@ uint32_t JitRadixKeyDoubleAgg::Accumulate(
 
 #undef TINYLAMB_JIT_CALL_BOUNDARY
 
+namespace {
+
+size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
+  const char* raw = ::tinylamb::platform::GetEnv(name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return fallback;
+  }
+  char* end = nullptr;
+  const unsigned long long parsed = std::strtoull(raw, &end, 10);
+  if (end == raw || *end != '\0') {
+    return fallback;
+  }
+  return static_cast<size_t>(parsed);
+}
+
+}  // namespace
+
+size_t JitDefaultThresholdRows() noexcept {
+  constexpr size_t kDefaultThresholdRows = 65'536;
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS",
+                                 kDefaultThresholdRows);
+}
+
+size_t JitEarlyPromotionRows() noexcept {
+  constexpr size_t kDefaultEarlyPromotionRows = 16'384;
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS",
+                                 kDefaultEarlyPromotionRows);
+}
+
 }  // namespace tinylamb
 
 #ifdef __clang__

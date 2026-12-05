@@ -855,9 +855,10 @@ Expression SubstituteUdfParameter(const std::string& path_name) {
         if (dot == std::string::npos) {
           return base;
         }
-        // Field traversal on a substituted STRUCT/PROTO base (`e.x`): safe
-        // access so anonymous struct members surface as NULL, matching the
-        // reference lambda semantics.
+        // Field traversal on a substituted STRUCT/PROTO base (`e.x`): use
+        // `__get_field_safe` so anonymous single-member structs (`{"": 2}` in
+        // `[STRUCT(1 AS x), STRUCT(2)]`) and unset proto fields keep working
+        // while missing named fields on named JSON STRUCTs are rejected.
         std::string remaining = path_name.substr(dot + 1);
         while (!remaining.empty()) {
           const size_t segment_end = remaining.find('.');
@@ -2750,11 +2751,10 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     // `GROUPS BETWEEN ...` into ROWS, evaluating peer-group frames as plain
     // row offsets (window_eval's kGroups arm was unreachable from SQL).
     const std::string frame_unit_text = UpperCopy(frame->detail);
-    parts.frame_unit = frame_unit_text.starts_with("RANGE")
-                           ? WindowFrameUnit::kRange
-                       : frame_unit_text.starts_with("GROUPS")
-                           ? WindowFrameUnit::kGroups
-                           : WindowFrameUnit::kRows;
+    parts.frame_unit =
+        frame_unit_text.starts_with("RANGE")    ? WindowFrameUnit::kRange
+        : frame_unit_text.starts_with("GROUPS") ? WindowFrameUnit::kGroups
+                                                : WindowFrameUnit::kRows;
     const auto bounds = frame->Children("WindowFrameExpr");
     // Single-bound frames (`ROWS UNBOUNDED PRECEDING`, `ROWS 3 PRECEDING`,
     // `ROWS CURRENT ROW`) mean BETWEEN <bound> AND CURRENT ROW; a FOLLOWING
@@ -2802,10 +2802,9 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
       const size_t first = exclusion_text.find_first_not_of(" \t\r\n");
       const size_t last = exclusion_text.find_last_not_of(" \t\r\n");
       const std::string_view trimmed =
-          first == std::string::npos
-              ? std::string_view{}
-              : std::string_view(exclusion_text)
-                    .substr(first, last - first + 1);
+          first == std::string::npos ? std::string_view{}
+                                     : std::string_view(exclusion_text)
+                                           .substr(first, last - first + 1);
       if (trimmed == "CURRENT ROW" || trimmed == "CURRENT_ROW") {
         parts.exclusion = WindowFrameExclusion::kCurrentRow;
       } else if (trimmed == "GROUP") {

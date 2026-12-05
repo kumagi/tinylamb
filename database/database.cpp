@@ -3017,6 +3017,25 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
                                     bool write_checkpoint,
                                     bool refresh_statistics,
                                     bool non_blocking_quiescence) {
+  return CompactTableImpl(ctx, schema_name, write_checkpoint,
+                          refresh_statistics, non_blocking_quiescence, {});
+}
+
+Status Database::ImportOfflineTable(TransactionContext& ctx,
+                                    std::string_view name,
+                                    const ImportRowReader& next) {
+  if (!next || ctx.txn_.IsReadOnly() || ctx.txn_.HasLogRecord()) {
+    return Status::kInvalidArgument;
+  }
+  return CompactTableImpl(ctx, name, false, true, false, next);
+}
+
+Status Database::CompactTableImpl(TransactionContext& ctx,
+                                  std::string_view schema_name,
+                                  bool write_checkpoint,
+                                  bool refresh_statistics,
+                                  bool non_blocking_quiescence,
+                                  const ImportRowReader& next) {
   const uint64_t before_schema_epoch = SchemaEpoch();
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   if (tbl.FirstPageId() == 0) {
@@ -3030,6 +3049,13 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
   const bool force_recompact =
       ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_TLCS_RECOMPACT") != nullptr;
   std::shared_ptr<const TlcsFile> existing_tlcs = tbl.GetBackingTlcsStore();
+  if (next) {
+    if (existing_tlcs || tbl.IndexCount() != 0) return Status::kInvalidArgument;
+    for (slot_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
+      const Column& column = tbl.GetSchema().GetColumn(i);
+      if (!column.GetConstraint().IsNothing()) return Status::kInvalidArgument;
+    }
+  }
   if (!force_recompact && existing_tlcs != nullptr &&
       existing_tlcs->FormatVersion() >= TlcsFile::kFormatVersion) {
     if (existing_tlcs->LayoutGeneration() == tbl.LayoutGeneration() &&
@@ -3101,7 +3127,7 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
 
   ASSIGN_OR_RETURN(
       PendingTlcsCommit, pending,
-      WriteTlcsTempFile(ctx.txn_, tbl, existing_tlcs.get(), temp_path));
+      WriteTlcsTempFile(ctx.txn_, tbl, existing_tlcs.get(), temp_path, next));
 
   struct ResumeTableGuard {
     std::shared_ptr<TableIncarnation> state;

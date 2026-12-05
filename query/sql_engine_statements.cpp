@@ -46,6 +46,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/pax_jit.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -4970,9 +4971,11 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
                                                        : source.alias);
   }
   OocQueryMetrics ooc_metrics;
+  PaxJitStats pax_jit_stats;
   const auto planning_start = std::chrono::steady_clock::now();
   StatusOr<Executor> prepared = [&]() -> StatusOr<Executor> {
     OocQueryScope ooc_scope(&ooc_metrics);
+    PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
     // Planning is part of EXPLAIN ANALYZE's statement budget: without a
     // deadline guard here, a complex plan could consume the whole timeout
     // before the drain loop below ever checks it.
@@ -5003,6 +5006,7 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   }
   if (explain.analyze) {
     OocQueryScope ooc_scope(&ooc_metrics);
+    PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
     // P440: the EXPLAIN path returns a raw Executor and never passes through
     // FinishPrepareWithTimeout, so this drain loop used to run the full
     // statement with neither timing nor deadline checks.  Mirror the
@@ -5135,6 +5139,9 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
            << " max_depth=" << ooc.max_partition_depth
            << " skew_fallbacks=" << ooc.skew_fallbacks
            << " reclaim_calls=" << ooc.reclaim_calls;
+    if (pax_jit_stats.rgs_total > 0) {
+      output << "\nPaxJit: " << pax_jit_stats.FormatSummary();
+    }
   }
   result_column_names_ = {"QUERY PLAN"};
   result_column_types_ = {ValueType::kVarChar};

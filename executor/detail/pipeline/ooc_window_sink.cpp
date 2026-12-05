@@ -1761,8 +1761,8 @@ class SlidingMinMax {
 // partition in memory.
 class SkewCallStream {
  public:
-  SkewCallStream(const SpillStore* store, SpillSegmentId seg_id,
-                 uint64_t total_rows, const WindowFunctionCallExpression& call,
+  SkewCallStream(SpillStore* store, SpillSegmentId seg_id, uint64_t total_rows,
+                 const WindowFunctionCallExpression& call,
                  const Schema& input_schema,
                  std::span<const slot_t> order_slots, TransactionContext* txn,
                  size_t budget_bytes, QueryMemoryGrant* grant = nullptr)
@@ -1794,11 +1794,187 @@ class SkewCallStream {
     const std::string& fn = call_.function;
 
     if (fn == "PERCENTILE_CONT" || fn == "PERCENTILE_DISC") {
-      return StatusError(
-          StatusCode::kMemoryLimitExceeded,
-          "Skewed single partition overflowed operator memory budget for "
-          "non-streaming window function: " +
-              call_.function);
+      if (call_.args.size() < 2) {
+        mode_ = Mode::kConstantValue;
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+      SegmentRowReader scan(store_, seg_id_,
+                            std::max<size_t>(4096, budget_bytes_ / 4));
+      RETURN_IF_FAIL(scan.Open());
+
+      ExternalSorter::Options opts;
+      opts.spill_store = store_;
+      opts.memory_budget_bytes = budget_bytes_;
+      opts.grant = grant_;
+      opts.keys = {OocSortKey{.column_index = 0,
+                              .ascending = true,
+                              .nulls_first = true,
+                              .collation = Collation::kNone}};
+      opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+      ExternalSorter sorter(std::move(opts));
+
+      Row first_row;
+      bool have_first = false;
+      uint64_t null_count = 0;
+      uint64_t non_null_count = 0;
+      Row r;
+      while (true) {
+        ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
+        if (!got) {
+          break;
+        }
+        if (!have_first) {
+          first_row = r;
+          have_first = true;
+        }
+        if (call_.where_filter != nullptr) {
+          ASSIGN_OR_RETURN(
+              Value, wf,
+              EvalWindowExpr(call_.where_filter, r, input_schema_, txn_));
+          if (!relational_detail::Truthy(wf)) {
+            continue;
+          }
+        }
+        ASSIGN_OR_RETURN(Value, v,
+                         EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+        if (v.IsNull()) {
+          ++null_count;
+          continue;
+        }
+        std::optional<double> parsed;
+        if (v.type == ValueType::kVarChar && !v.IsInterval()) {
+          try {
+            const std::string text(v.AsStringView());
+            size_t consumed = 0;
+            const double candidate = std::stod(text, &consumed);
+            if (consumed == text.size()) {
+              parsed = candidate;
+            }
+            // NOLINTBEGIN(bugprone-empty-catch)
+          } catch (const std::invalid_argument&) {
+            // Nonnumeric text keeps its text sort key.
+          } catch (const std::out_of_range&) {
+            // An unrepresentable number also keeps its text sort key.
+          }
+          // NOLINTEND(bugprone-empty-catch)
+        }
+        Value sort_key = parsed.has_value() ? Value(*parsed) : v;
+        Value parsed_val = parsed.has_value() ? Value(*parsed) : Value();
+        RETURN_IF_FAIL(sorter.AddRow(
+            Row({std::move(sort_key), std::move(v), std::move(parsed_val)})));
+        ++non_null_count;
+      }
+
+      const uint64_t effective_nulls = call_.respect_nulls ? null_count : 0;
+      const uint64_t total_frame_count = effective_nulls + non_null_count;
+      if (!have_first || total_frame_count == 0) {
+        mode_ = Mode::kConstantValue;
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+
+      ASSIGN_OR_RETURN(
+          Value, p_value,
+          EvalWindowExpr(call_.args[1], first_row, input_schema_, txn_));
+      if (p_value.IsNull()) {
+        mode_ = Mode::kConstantValue;
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+      double p = 0.0;
+      if (p_value.type == ValueType::kDouble) {
+        p = p_value.value.double_value;
+      } else if (p_value.type == ValueType::kInt64) {
+        p = NumericValueOf(p_value);
+      } else if (p_value.type == ValueType::kVarChar) {
+        const std::string text(p_value.value.varchar_value);
+        try {
+          size_t consumed = 0;
+          p = std::stod(text, &consumed);
+          if (consumed != text.size()) {
+            mode_ = Mode::kConstantValue;
+            const_val_ = Value();
+            return Status::kSuccess;
+          }
+        } catch (...) {
+          mode_ = Mode::kConstantValue;
+          const_val_ = Value();
+          return Status::kSuccess;
+        }
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "PERCENTILE argument must be numeric");
+      }
+      if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "PERCENTILE argument must be between 0 and 1");
+      }
+
+      const double rank = p * static_cast<double>(total_frame_count - 1);
+      const auto lo_idx = static_cast<uint64_t>(std::floor(rank));
+      const auto hi_idx = static_cast<uint64_t>(std::ceil(rank));
+
+      Value lo_val;
+      std::optional<double> lo_parsed;
+      Value hi_val;
+      std::optional<double> hi_parsed;
+      const bool need_lo =
+          (fn == "PERCENTILE_CONT") && (lo_idx >= effective_nulls);
+      const bool need_hi = (hi_idx >= effective_nulls);
+      if (need_lo || need_hi) {
+        RETURN_IF_FAIL(sorter.Finish());
+        const uint64_t lo_target = need_lo ? (lo_idx - effective_nulls) : 0;
+        const uint64_t hi_target = need_hi ? (hi_idx - effective_nulls) : 0;
+        const uint64_t stop_at = need_hi ? hi_target : lo_target;
+        Row srow;
+        uint64_t idx = 0;
+        while (idx <= stop_at) {
+          ASSIGN_OR_RETURN(bool, got, sorter.NextRow(&srow));
+          if (!got) {
+            break;
+          }
+          if (need_lo && idx == lo_target) {
+            lo_val = srow.values_[1];
+            if (!srow.values_[2].IsNull()) {
+              lo_parsed = srow.values_[2].value.double_value;
+            }
+          }
+          if (need_hi && idx == hi_target) {
+            hi_val = srow.values_[1];
+            if (!srow.values_[2].IsNull()) {
+              hi_parsed = srow.values_[2].value.double_value;
+            }
+          }
+          ++idx;
+        }
+      }
+
+      mode_ = Mode::kConstantValue;
+      if (fn == "PERCENTILE_DISC") {
+        const_val_ = std::move(hi_val);
+        return Status::kSuccess;
+      }
+      if (lo_idx == hi_idx) {
+        if (lo_val.IsNull()) {
+          const_val_ = Value();
+        } else if (lo_val.type == ValueType::kInt64 ||
+                   lo_val.type == ValueType::kDouble) {
+          const_val_ = Value(NumericValueOf(lo_val));
+        } else {
+          const_val_ = std::move(lo_val);
+        }
+        return Status::kSuccess;
+      }
+      if (lo_val.IsNull() || hi_val.IsNull()) {
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+      const double a = lo_parsed.value_or(NumericValueOf(lo_val));
+      const double b = hi_parsed.value_or(NumericValueOf(hi_val));
+      const double frac = rank - static_cast<double>(lo_idx);
+      const_val_ = Value((a * (1.0 - frac)) + (b * frac));
+      return Status::kSuccess;
     }
 
     if (fn == "ROW_NUMBER") {
@@ -3096,7 +3272,7 @@ class SkewCallStream {
     kDynamicNthRange,
   };
 
-  const SpillStore* store_;
+  SpillStore* store_;
   SpillSegmentId seg_id_;
   uint64_t total_rows_{0};
   const WindowFunctionCallExpression& call_;

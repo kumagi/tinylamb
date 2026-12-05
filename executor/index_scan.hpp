@@ -21,7 +21,9 @@
 #ifndef TINYLAMB_INDEX_SCAN_HPP
 #define TINYLAMB_INDEX_SCAN_HPP
 
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "executor/executor_base.hpp"
@@ -123,6 +125,11 @@ class IndexScan : public ExecutorBase {
   std::optional<std::vector<slot_t>> sparse_projection_;
   std::optional<Schema> projected_schema_;
   bool prefetch_enabled_{true};
+  std::string multi_range_bounds_;
+  uint64_t rows_visited_{0};
+  uint64_t rows_skipped_invalid_{0};
+  uint64_t rows_filtered_residual_{0};
+  uint64_t rows_emitted_{0};
 };
 
 // EXPLAIN-facing wrapper over an index scan executor: marks the access path
