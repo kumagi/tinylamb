@@ -1,0 +1,679 @@
+{
+  "sfs": [
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0,
+    100.0
+  ],
+  "scalable": {
+    "tpch": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.059081763,
+        "duckdb_s": 0.10949814692139626,
+        "lakeserve_s": 0.2951515589375049,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 26565567,
+        "duckdb_bytes": 57946112,
+        "lakeserve_bytes": 26640706
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.10301174499999999,
+        "duckdb_s": 0.17002921481616795,
+        "lakeserve_s": 0.3948386488482356,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 104077161,
+        "duckdb_bytes": 165425152,
+        "lakeserve_bytes": 79043033
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.20724248599999998,
+        "duckdb_s": 0.30168076348491013,
+        "lakeserve_s": 0.5860475522931665,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 270498924,
+        "duckdb_bytes": 550252544,
+        "lakeserve_bytes": 265809181
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.5572588150000001,
+        "duckdb_s": 0.6620328859426081,
+        "lakeserve_s": 0.9903809921815991,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 1055722982,
+        "duckdb_bytes": 1654927360,
+        "lakeserve_bytes": 789768923
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 1.291663771,
+        "duckdb_s": 1.66675717337057,
+        "lakeserve_s": 2.7883831881918013,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 2782259804,
+        "duckdb_bytes": 5556678656,
+        "lakeserve_bytes": 2624425824
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 4.761857648,
+        "duckdb_s": 4.891524635720998,
+        "lakeserve_s": 6.1054604346863925,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 8419087228,
+        "duckdb_bytes": 8385998848,
+        "lakeserve_bytes": 7953399829
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 20.746948003,
+        "duckdb_s": 21.01520006870851,
+        "lakeserve_s": 21.678321707528085,
+        "lakeserve_ok": 22,
+        "lakeserve_total_q": 22,
+        "tinylamb_bytes": 28384470843,
+        "duckdb_bytes": 56950796288,
+        "lakeserve_bytes": 27105486327
+      }
+    ],
+    "tpcds": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.372705539,
+        "duckdb_s": 0.6054471263196319,
+        "lakeserve_s": 2.1630552639253438,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 39863050,
+        "duckdb_bytes": 62664704,
+        "lakeserve_bytes": 43928385
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.880494224,
+        "duckdb_s": 0.8107179265934974,
+        "lakeserve_s": null,
+        "lakeserve_ok": 63,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 84652602,
+        "duckdb_bytes": 144453632,
+        "lakeserve_bytes": 114657399
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 1.596928993,
+        "duckdb_s": 1.2740511801093817,
+        "lakeserve_s": 3.7410713268909603,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 426707775,
+        "duckdb_bytes": 498348032,
+        "lakeserve_bytes": 374972992
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 2.914014722,
+        "duckdb_s": 2.1562023633159697,
+        "lakeserve_s": 5.846922222292051,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 863430433,
+        "duckdb_bytes": 1410084864,
+        "lakeserve_bytes": 1043091753
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 4.541461163,
+        "duckdb_s": 4.612730854423717,
+        "lakeserve_s": 12.510283201234415,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 4151862392,
+        "duckdb_bytes": 4934610944,
+        "lakeserve_bytes": 3303449814
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 12.803800116,
+        "duckdb_s": 11.071197495097294,
+        "lakeserve_s": 33.82160601392388,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 11375874645,
+        "duckdb_bytes": 8812507136,
+        "lakeserve_bytes": 9236225277
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 41.520425422,
+        "duckdb_s": 40.17817406030372,
+        "lakeserve_s": 234.69164928863756,
+        "lakeserve_ok": 99,
+        "lakeserve_total_q": 99,
+        "tinylamb_bytes": 37225192944,
+        "duckdb_bytes": 46730588160,
+        "lakeserve_bytes": 30219961071
+      }
+    ],
+    "clickbench": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.071887014,
+        "duckdb_s": 0.12241205177269876,
+        "lakeserve_s": 0.2828916101716459,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 13179189,
+        "duckdb_bytes": 13381632,
+        "lakeserve_bytes": 7667078
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.162802735,
+        "duckdb_s": 0.12768856761977077,
+        "lakeserve_s": 0.3332234288100153,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 59245860,
+        "duckdb_bytes": 39333888,
+        "lakeserve_bytes": 21475933
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.240383136,
+        "duckdb_s": 0.23717670794576406,
+        "lakeserve_s": 0.6096118688583374,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 137816609,
+        "duckdb_bytes": 149434368,
+        "lakeserve_bytes": 84955302
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 1.091308131,
+        "duckdb_s": 0.45659722830168903,
+        "lakeserve_s": 1.0517682707868516,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 881262687,
+        "duckdb_bytes": 848834560,
+        "lakeserve_bytes": 386892265
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 1.27126722,
+        "duckdb_s": 0.8305823039263487,
+        "lakeserve_s": 1.9825323286931962,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 1332093812,
+        "duckdb_bytes": 2396270592,
+        "lakeserve_bytes": 1046215228
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 2.473868673,
+        "duckdb_s": 1.8941751532256603,
+        "lakeserve_s": 4.0149073847569525,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 3808481604,
+        "duckdb_bytes": 6229864448,
+        "lakeserve_bytes": 2857585094
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 6.990556514,
+        "duckdb_s": 7.682282520225272,
+        "lakeserve_s": 15.671467347536236,
+        "lakeserve_ok": 43,
+        "lakeserve_total_q": 43,
+        "tinylamb_bytes": 13372488668,
+        "duckdb_bytes": 19384250368,
+        "lakeserve_bytes": 10744960229
+      }
+    ],
+    "job": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.0034536500461399555,
+        "duckdb_s": 0.00891298521310091,
+        "lakeserve_s": 0.027262665797024965,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 389048,
+        "duckdb_bytes": 3682304,
+        "lakeserve_bytes": 1051592
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.0055412601213902235,
+        "duckdb_s": 0.013292554300278425,
+        "lakeserve_s": 0.029028373071923852,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 1098748,
+        "duckdb_bytes": 4206592,
+        "lakeserve_bytes": 2115475
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.008984141983091831,
+        "duckdb_s": 0.018298034090548754,
+        "lakeserve_s": 0.04845702741295099,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 3543302,
+        "duckdb_bytes": 5517312,
+        "lakeserve_bytes": 5413838
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.01508577773347497,
+        "duckdb_s": 0.03268843539990485,
+        "lakeserve_s": 0.07933520525693893,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 10861838,
+        "duckdb_bytes": 13643776,
+        "lakeserve_bytes": 15698100
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 0.04459941084496677,
+        "duckdb_s": 0.06531234085559845,
+        "lakeserve_s": 0.16283570206724107,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 46186408,
+        "duckdb_bytes": 41955328,
+        "lakeserve_bytes": 55149600
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 0.10377251892350614,
+        "duckdb_s": 0.163501035887748,
+        "lakeserve_s": 0.3575990120880306,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 115939307,
+        "duckdb_bytes": 125579264,
+        "lakeserve_bytes": 172394849
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 0.2743526641279459,
+        "duckdb_s": 0.3694652889389545,
+        "lakeserve_s": 1.5779964430257678,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 408204788,
+        "duckdb_bytes": 454045696,
+        "lakeserve_bytes": 589167412
+      }
+    ],
+    "stats_ceb": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.002696107141673565,
+        "duckdb_s": 0.006888173753395677,
+        "lakeserve_s": 0.029142696876078844,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 180957,
+        "duckdb_bytes": 2371584,
+        "lakeserve_bytes": 577397
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.00625352468341589,
+        "duckdb_s": 0.010698242345824838,
+        "lakeserve_s": 0.03131593088619411,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 441421,
+        "duckdb_bytes": 2371584,
+        "lakeserve_bytes": 1068586
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.01106941094622016,
+        "duckdb_s": 0.017723590834066272,
+        "lakeserve_s": 0.05369838164187968,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 1424217,
+        "duckdb_bytes": 2895872,
+        "lakeserve_bytes": 2569007
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.02159831766039133,
+        "duckdb_s": 0.061635405058041215,
+        "lakeserve_s": 0.13569520227611065,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 4305193,
+        "duckdb_bytes": 5255168,
+        "lakeserve_bytes": 6498097
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 0.05436433875001967,
+        "duckdb_s": 0.1551809401717037,
+        "lakeserve_s": 0.5170880323275924,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 18945995,
+        "duckdb_bytes": 17051648,
+        "lakeserve_bytes": 21083110
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 0.1592754488810897,
+        "duckdb_s": 0.4768602792173624,
+        "lakeserve_s": 2.3023508838377893,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 48709075,
+        "duckdb_bytes": 57683968,
+        "lakeserve_bytes": 66590972
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 0.7002285516355187,
+        "duckdb_s": 2.491168182110414,
+        "lakeserve_s": 15.893050401238725,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 167262599,
+        "duckdb_bytes": 194785280,
+        "lakeserve_bytes": 232842914
+      }
+    ],
+    "h2o": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.009145358111709356,
+        "duckdb_s": 0.009191774064674973,
+        "lakeserve_s": 0.03440681891515851,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 365736,
+        "duckdb_bytes": 798720,
+        "lakeserve_bytes": 475997
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.018326892983168364,
+        "duckdb_s": 0.0165797199588269,
+        "lakeserve_s": 0.06870924378745258,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 1023220,
+        "duckdb_bytes": 1585152,
+        "lakeserve_bytes": 1104006
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.02896598633378744,
+        "duckdb_s": 0.02923832810483873,
+        "lakeserve_s": 0.05594692029990256,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 3324568,
+        "duckdb_bytes": 3944448,
+        "lakeserve_bytes": 3337813
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.03736993600614369,
+        "duckdb_s": 0.031998646911233664,
+        "lakeserve_s": 0.14753627823665738,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 9897920,
+        "duckdb_bytes": 18362368,
+        "lakeserve_bytes": 9688058
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 0.048028807155787945,
+        "duckdb_s": 0.043036617105826735,
+        "lakeserve_s": 1.1854334617964923,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 32311504,
+        "duckdb_bytes": 60043264,
+        "lakeserve_bytes": 31666224
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 0.0737432399764657,
+        "duckdb_s": 0.06788265006616712,
+        "lakeserve_s": 14.17856545606628,
+        "lakeserve_ok": 6,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 98650393,
+        "duckdb_bytes": 182988800,
+        "lakeserve_bytes": 94541960
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 0.13710758974775672,
+        "duckdb_s": 0.13915817462839186,
+        "lakeserve_s": null,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 6,
+        "tinylamb_bytes": 328748862,
+        "duckdb_bytes": 576466944,
+        "lakeserve_bytes": 314706150
+      }
+    ],
+    "ldbc_snb": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.0057190051302313805,
+        "duckdb_s": 0.015675541711971164,
+        "lakeserve_s": 0.049736392917111516,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 129125,
+        "duckdb_bytes": 2109440,
+        "lakeserve_bytes": 444749
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.010102232452481985,
+        "duckdb_s": 0.024511628784239292,
+        "lakeserve_s": 0.04373851581476629,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 308883,
+        "duckdb_bytes": 2109440,
+        "lakeserve_bytes": 863822
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.02216123859398067,
+        "duckdb_s": 0.06106569338589907,
+        "lakeserve_s": 0.07780723040923476,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 971366,
+        "duckdb_bytes": 2371584,
+        "lakeserve_bytes": 2016792
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.06270304834470153,
+        "duckdb_s": 0.18595506926067173,
+        "lakeserve_s": 0.14861527900211513,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 3105204,
+        "duckdb_bytes": 4993024,
+        "lakeserve_bytes": 5340469
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 0.21108615794219077,
+        "duckdb_s": 0.3637679913081229,
+        "lakeserve_s": 0.34241040400229394,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 14130856,
+        "duckdb_bytes": 16003072,
+        "lakeserve_bytes": 18028671
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 0.7035015139263123,
+        "duckdb_s": 0.7626652298495173,
+        "lakeserve_s": 1.1400846298784018,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 35214298,
+        "duckdb_bytes": 46936064,
+        "lakeserve_bytes": 57396816
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 2.493381403153762,
+        "duckdb_s": 10.062390252249315,
+        "lakeserve_s": 4.806968102464452,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 127551692,
+        "duckdb_bytes": 139997184,
+        "lakeserve_bytes": 199468394
+      }
+    ],
+    "bigbench": [
+      {
+        "sf": 0.1,
+        "tinylamb_s": 0.004430199041962624,
+        "duckdb_s": 0.009607728803530335,
+        "lakeserve_s": 0.019262341782450676,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 414222,
+        "duckdb_bytes": 1847296,
+        "lakeserve_bytes": 552376
+      },
+      {
+        "sf": 0.3,
+        "tinylamb_s": 0.006922944914549589,
+        "duckdb_s": 0.020992900244891644,
+        "lakeserve_s": 0.03555404976941645,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 1163000,
+        "duckdb_bytes": 2371584,
+        "lakeserve_bytes": 1136224
+      },
+      {
+        "sf": 1.0,
+        "tinylamb_s": 0.012290827929973602,
+        "duckdb_s": 0.030873351963236928,
+        "lakeserve_s": 0.053823194932192564,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 3891229,
+        "duckdb_bytes": 4468736,
+        "lakeserve_bytes": 3415627
+      },
+      {
+        "sf": 3.0,
+        "tinylamb_s": 0.03627527505159378,
+        "duckdb_s": 0.06461305217817426,
+        "lakeserve_s": 0.08640560344792902,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 12077085,
+        "duckdb_bytes": 18100224,
+        "lakeserve_bytes": 10068568
+      },
+      {
+        "sf": 10.0,
+        "tinylamb_s": 0.10043895104900002,
+        "duckdb_s": 0.1449798948597163,
+        "lakeserve_s": 0.14494684105738997,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 35485209,
+        "duckdb_bytes": 56373248,
+        "lakeserve_bytes": 34722494
+      },
+      {
+        "sf": 30.0,
+        "tinylamb_s": 0.29544004425406456,
+        "duckdb_s": 0.3752029989846051,
+        "lakeserve_s": 0.5627514782827348,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 129244359,
+        "duckdb_bytes": 170668032,
+        "lakeserve_bytes": 108934761
+      },
+      {
+        "sf": 100.0,
+        "tinylamb_s": 1.223211593227461,
+        "duckdb_s": 1.2024954943917692,
+        "lakeserve_s": 2.343586569884792,
+        "lakeserve_ok": 5,
+        "lakeserve_total_q": 5,
+        "tinylamb_bytes": 444251300,
+        "duckdb_bytes": 486813696,
+        "lakeserve_bytes": 376388258
+      }
+    ]
+  },
+  "fixed": {
+    "CostBench (Mixed)": {
+      "tinylamb_s": 0.0045165984485805635,
+      "duckdb_s": 0.00932198541704625,
+      "lakeserve_s": 0.06319496498336018,
+      "tinylamb_bytes": 19968,
+      "duckdb_bytes": 798720,
+      "lakeserve_bytes": 693759
+    },
+    "Snowflake BI (PBench 4Q)": {
+      "tinylamb_s": 0.004840636,
+      "duckdb_s": 0.032441218,
+      "lakeserve_s": 0.1718881770502776,
+      "tinylamb_bytes": 8391,
+      "duckdb_bytes": 798720,
+      "lakeserve_bytes": 19708
+    },
+    "Iceberg SQL (v2 Del 4Q)": {
+      "tinylamb_s": 0.004124322000000001,
+      "duckdb_s": 0.0062489749999999995,
+      "lakeserve_s": 0.023230657447129488,
+      "tinylamb_bytes": 45943,
+      "duckdb_bytes": 1323008,
+      "lakeserve_bytes": 96766
+    },
+    "Public BI (MLB_11 6Q)": {
+      "tinylamb_s": 0.002590108,
+      "duckdb_s": 0.010578921,
+      "lakeserve_s": 0.024579888209700584,
+      "tinylamb_bytes": 1196371,
+      "duckdb_bytes": 1847296,
+      "lakeserve_bytes": 894022
+    }
+  }
+}
