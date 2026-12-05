@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Merge TinyLamb (v4) + DuckDB 2.0.0 + Lakeserve 0.2.0 across 12 suites and plot Speed & On-Disk Size."""
+import json
+from pathlib import Path
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
+
+BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")))
+OUT_12 = BASE / "sf_scaling_12"
+LS_RES = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / "results"
+PLOT_OUT = Path(os.environ.get("PLOT_OUT", str(Path(__file__).resolve().parent)))
+
+
+def sf_tag(sf: float) -> str:
+    s = str(int(sf)) if float(sf).is_integer() else str(sf)
+    return "sf" + s.replace(".", "_")
+
+
+def sf_label(sf: float) -> str:
+    return str(int(sf)) if float(sf).is_integer() else str(sf)
+
+
+def main():
+    v4 = json.loads((OUT_12 / "summary_12suites_sf_v4.json").read_text())
+    ls_cbi = json.loads((LS_RES / "cloud_bi.json").read_text())
+
+    summary = {"sfs": v4["sfs"], "scalable": {}, "fixed": {}}
+
+    # 1. Scalable 8 suites
+    for suite in ("tpch", "tpcds", "clickbench", "job", "stats_ceb", "h2o", "ldbc_snb", "bigbench"):
+        pts = []
+        for p in v4["scalable"][suite]:
+            sf = float(p["sf"])
+            tag = sf_tag(sf)
+            rec = {
+                "sf": sf,
+                "tinylamb_s": p["tinylamb_s"],
+                "duckdb_s": p["duckdb_s"],
+                "tinylamb_bytes": p["tinylamb_bytes"],
+                "duckdb_bytes": p["duckdb_bytes"],
+            }
+            if suite in ("tpch", "tpcds", "clickbench"):
+                d = json.loads((LS_RES / suite / f"{tag}.json").read_text())
+                rec["lakeserve_s"] = d["total_s"] if d["ok"] == d["total_q"] else None
+                rec["lakeserve_ok"] = d["ok"]
+                rec["lakeserve_total_q"] = d["total_q"]
+                rec["lakeserve_bytes"] = d["bytes"]
+            else:
+                d = json.loads((LS_RES / "analytics" / f"{tag}.json").read_text())[suite]
+                rec["lakeserve_s"] = d["total_s"] if d["ok"] == d["total_q"] else None
+                rec["lakeserve_ok"] = d["ok"]
+                rec["lakeserve_total_q"] = d["total_q"]
+                rec["lakeserve_bytes"] = d["bytes"]
+                if d.get("errors"):
+                    rec["lakeserve_errors"] = d["errors"]
+            pts.append(rec)
+        summary["scalable"][suite] = pts
+
+    # 2. Fixed 4 suites
+    for label, p in v4["fixed"].items():
+        d = ls_cbi[label]
+        summary["fixed"][label] = {
+            "tinylamb_s": p["tinylamb_s"],
+            "duckdb_s": p["duckdb_s"],
+            "lakeserve_s": d["total_s"],
+            "tinylamb_bytes": p["tinylamb_bytes"],
+            "duckdb_bytes": p["duckdb_bytes"],
+            "lakeserve_bytes": d["bytes"],
+        }
+
+    (PLOT_OUT / "summary_12suites_tl_dd_ls.json").write_text(json.dumps(summary, indent=2))
+
+    print("=== SPEED @SF=100 (TinyLamb vs DuckDB vs Lakeserve) ===")
+    for suite, pts in summary["scalable"].items():
+        p = pts[-1]
+        ls_s = p["lakeserve_s"]
+        ls_str = f"{ls_s:7.3f}s ({ls_s/p['tinylamb_s']:5.2f}x)" if ls_s is not None else f"TIMEOUT ({p['lakeserve_ok']}/{p['lakeserve_total_q']})"
+        print(
+            f"{suite:10s} | TL={p['tinylamb_s']:7.3f}s | DD={p['duckdb_s']:7.3f}s ({p['duckdb_s']/p['tinylamb_s']:5.2f}x) | LS={ls_str}"
+        )
+    print("\n=== SIZE @SF=100 (TinyLamb vs DuckDB vs Lakeserve) ===")
+    for suite, pts in summary["scalable"].items():
+        p = pts[-1]
+        def fb(b):
+            return f"{b/1024**3:5.2f}GiB" if b >= 1024**3 else f"{b/1024**2:6.1f}MiB"
+        print(
+            f"{suite:10s} | TL={fb(p['tinylamb_bytes'])} | DD={fb(p['duckdb_bytes'])} ({p['duckdb_bytes']/p['tinylamb_bytes']:4.2f}x) | LS={fb(p['lakeserve_bytes'])} ({p['lakeserve_bytes']/p['tinylamb_bytes']:4.2f}x)"
+        )
+    print("\n=== FIXED 4 SUITES ===")
+    for label, v in summary["fixed"].items():
+        print(
+            f"{label:26s} | Speed: TL={v['tinylamb_s']*1000:5.2f}ms DD={v['duckdb_s']*1000:5.2f}ms LS={v['lakeserve_s']*1000:6.2f}ms | "
+            f"Size: TL={v['tinylamb_bytes']/1024:6.1f}KiB DD={v['duckdb_bytes']/1024:6.1f}KiB LS={v['lakeserve_bytes']/1024:6.1f}KiB"
+        )
+
+    # Plotting setup
+    plt.rcParams.update({
+        "font.size": 9,
+        "axes.titlesize": 10.5,
+        "axes.titleweight": "bold",
+        "axes.grid": True,
+        "grid.alpha": 0.25,
+        "grid.linestyle": "--",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+    })
+
+    C_TL = "#2563eb"  # blue
+    C_DD = "#f59e0b"  # amber
+    C_LS = "#10b981"  # emerald
+
+    scalable_specs = [
+        ("tpch", "TPC-H (22Q)"),
+        ("tpcds", "TPC-DS (99Q)"),
+        ("clickbench", "ClickBench (43Q, 100K-100M)"),
+        ("job", "JOB / IMDb (5Q)"),
+        ("stats_ceb", "STATS-CEB (5Q)"),
+        ("h2o", "H2O GroupBy (6Q)"),
+        ("ldbc_snb", "LDBC-SNB (5Q)"),
+        ("bigbench", "BigBench (5Q)"),
+    ]
+    fixed_items = list(summary["fixed"].items())
+
+    # ---------------- FIGURE 1: SPEED ----------------
+    fig1, axes1 = plt.subplots(3, 4, figsize=(21, 13.8))
+    fig1.suptitle(
+        "TinyLamb (TLCS) vs DuckDB 2.0.0 vs Lakeserve 0.2.0 (Iceberg)\n"
+        "Query Latency Across 12 Suites & Scale Factors (evo-x2, 8T pinned, 24 GiB limit, lower is faster)",
+        fontsize=13.5, fontweight="bold", y=0.985,
+    )
+
+    for idx, (key, title) in enumerate(scalable_specs):
+        ax = axes1[idx // 4, idx % 4]
+        pts = summary["scalable"][key]
+        sfs = [p["sf"] for p in pts]
+        tl_s = [max(p["tinylamb_s"], 1e-4) for p in pts]
+        dd_s = [max(p["duckdb_s"], 1e-4) for p in pts]
+        ls_pts = [(p["sf"], max(p["lakeserve_s"], 1e-4)) for p in pts if p["lakeserve_s"] is not None]
+
+        ax.plot(sfs, tl_s, "o-", color=C_TL, linewidth=2.3, markersize=6, label="TinyLamb (TLCS)", zorder=4)
+        ax.plot(sfs, dd_s, "s--", color=C_DD, linewidth=1.9, markersize=5.5, label="DuckDB 2.0.0", zorder=3)
+        if ls_pts:
+            ax.plot([x for x, _ in ls_pts], [y for _, y in ls_pts], "^-.", color=C_LS, linewidth=2.0, markersize=6, label="Lakeserve 0.2.0", zorder=2)
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xticks(sfs)
+        ax.set_xticklabels([sf_label(x) for x in sfs], fontsize=8)
+        ax.xaxis.set_minor_locator(ticker.NullLocator())
+        ax.set_title(title)
+        if idx % 4 == 0:
+            ax.set_ylabel("Total Latency (s, log)")
+        ax.set_xlabel("Scale Factor (SF)" if key != "clickbench" else "Rows Scale (0.1=100K..100=100M)")
+
+        p_last = pts[-1]
+        r_dd = p_last["duckdb_s"] / p_last["tinylamb_s"]
+        if p_last["lakeserve_s"] is not None:
+            r_ls = p_last["lakeserve_s"] / p_last["tinylamb_s"]
+            ann = (
+                f"@SF=100: TL {p_last['tinylamb_s']:.2f}s | LS {p_last['lakeserve_s']:.2f}s\n"
+                f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS"
+            )
+        else:
+            p30 = pts[-2]
+            r_ls30 = p30["lakeserve_s"] / p30["tinylamb_s"]
+            ann = (
+                f"@SF=100: TL {p_last['tinylamb_s']:.2f}s ({r_dd:.2f}x vs DD)\n"
+                f"LS @SF=30: {p30['lakeserve_s']:.1f}s ({r_ls30:.0f}x) | @SF=100: H5 >180s"
+            )
+        ax.text(
+            0.03, 0.96, ann,
+            transform=ax.transAxes, ha="left", va="top", fontsize=7.4, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.92),
+        )
+        if idx == 0:
+            ax.legend(loc="lower right", frameon=True, fontsize=8.5)
+
+    for j, (label, vals) in enumerate(fixed_items):
+        ax = axes1[2, j]
+        engs = ["TinyLamb", "DuckDB", "Lakeserve"]
+        ts = [vals["tinylamb_s"], vals["duckdb_s"], vals["lakeserve_s"]]
+        bars = ax.bar(engs, ts, color=[C_TL, C_DD, C_LS], edgecolor=["#1e3a8a", "#92400e", "#065f46"], width=0.55)
+        ax.set_ylim(0, max(ts) * 1.32)
+        for bar, v in zip(bars, ts):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2, v + max(ts) * 0.025,
+                f"{v*1000:.1f}ms" if v < 1.0 else f"{v:.2f}s",
+                ha="center", va="bottom", fontsize=8.5, fontweight="bold",
+            )
+        r_dd = vals["duckdb_s"] / vals["tinylamb_s"]
+        r_ls = vals["lakeserve_s"] / vals["tinylamb_s"]
+        ax.set_title(f"{label} [Fixed]")
+        if j == 0:
+            ax.set_ylabel("Total Latency (s)")
+        ax.text(
+            0.5, 0.95, f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS",
+            transform=ax.transAxes, ha="center", va="top", fontsize=8, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.92),
+        )
+
+    fig1.text(
+        0.5, 0.008,
+        "All 3 engines measured on evo-x2 (8 threads pinned, 24 GiB limit, UTC, 1 warmup + 3 measured medians; Lakeserve query result reuse disabled). Ratios >1.00x mean TinyLamb is faster.",
+        ha="center", fontsize=8.5, color="#475569", style="italic",
+    )
+    plt.tight_layout(rect=[0, 0.022, 1, 0.945])
+    out_speed = PLOT_OUT / "evo_x2_12suites_tl_dd_ls_speed.png"
+    plt.savefig(out_speed, dpi=160)
+    plt.close(fig1)
+    print(f"\n[plot] Saved {out_speed}", flush=True)
+
+    # ---------------- FIGURE 2: ON-DISK SIZE ----------------
+    fig2, axes2 = plt.subplots(3, 4, figsize=(21, 13.8))
+    fig2.suptitle(
+        "TinyLamb (TLCS) vs DuckDB 2.0.0 vs Lakeserve 0.2.0 (Iceberg)\n"
+        "On-Disk Storage Size Across 12 Suites & Scale Factors (evo-x2, lower is smaller)",
+        fontsize=13.5, fontweight="bold", y=0.985,
+    )
+
+    for idx, (key, title) in enumerate(scalable_specs):
+        ax = axes2[idx // 4, idx % 4]
+        pts = summary["scalable"][key]
+        sfs = [p["sf"] for p in pts]
+        tl_mb = [max(p["tinylamb_bytes"], 1) / (1024.0 * 1024.0) for p in pts]
+        dd_mb = [max(p["duckdb_bytes"], 1) / (1024.0 * 1024.0) for p in pts]
+        ls_mb = [max(p["lakeserve_bytes"], 1) / (1024.0 * 1024.0) for p in pts]
+
+        ax.plot(sfs, tl_mb, "o-", color=C_TL, linewidth=2.3, markersize=6, label="TinyLamb (TLCS)", zorder=4)
+        ax.plot(sfs, dd_mb, "s--", color=C_DD, linewidth=1.9, markersize=5.5, label="DuckDB 2.0.0", zorder=3)
+        ax.plot(sfs, ls_mb, "^-.", color=C_LS, linewidth=2.0, markersize=6, label="Lakeserve 0.2.0 (Iceberg)", zorder=2)
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xticks(sfs)
+        ax.set_xticklabels([sf_label(x) for x in sfs], fontsize=8)
+        ax.xaxis.set_minor_locator(ticker.NullLocator())
+        ax.set_title(title)
+        if idx % 4 == 0:
+            ax.set_ylabel("On-Disk Size (MiB, log)")
+        ax.set_xlabel("Scale Factor (SF)" if key != "clickbench" else "Rows Scale (0.1=100K..100=100M)")
+
+        p_last = pts[-1]
+        r_dd = p_last["duckdb_bytes"] / p_last["tinylamb_bytes"]
+        r_ls = p_last["lakeserve_bytes"] / p_last["tinylamb_bytes"]
+        def fb_short(b):
+            return f"{b/1024**3:.2f}GiB" if b >= 1024**3 else f"{b/1024**2:.1f}MiB"
+        ann = (
+            f"@SF=100: TL {fb_short(p_last['tinylamb_bytes'])} | LS {fb_short(p_last['lakeserve_bytes'])}\n"
+            f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS"
+        )
+        ax.text(
+            0.03, 0.96, ann,
+            transform=ax.transAxes, ha="left", va="top", fontsize=7.4, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.92),
+        )
+        if idx == 0:
+            ax.legend(loc="lower right", frameon=True, fontsize=8.5)
+
+    for j, (label, vals) in enumerate(fixed_items):
+        ax = axes2[2, j]
+        engs = ["TinyLamb", "DuckDB", "Lakeserve"]
+        bs = [vals["tinylamb_bytes"], vals["duckdb_bytes"], vals["lakeserve_bytes"]]
+        use_mb = max(bs) >= 1024 * 1024
+        disp = [b / (1024.0 * 1024.0) if use_mb else b / 1024.0 for b in bs]
+        unit = "MiB" if use_mb else "KiB"
+        bars = ax.bar(engs, disp, color=[C_TL, C_DD, C_LS], edgecolor=["#1e3a8a", "#92400e", "#065f46"], width=0.55)
+        ax.set_ylim(0, max(disp) * 1.30)
+        for bar, v in zip(bars, disp):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2, v + max(disp) * 0.025,
+                f"{v:.2f}{unit}" if use_mb else f"{v:.1f}{unit}",
+                ha="center", va="bottom", fontsize=8.5, fontweight="bold",
+            )
+        r_dd = vals["duckdb_bytes"] / vals["tinylamb_bytes"]
+        r_ls = vals["lakeserve_bytes"] / vals["tinylamb_bytes"]
+        ax.set_title(f"{label} [Fixed]")
+        if j == 0:
+            ax.set_ylabel(f"On-Disk Size ({unit})")
+        ax.text(
+            0.5, 0.95, f"TL: {r_dd:.2f}x vs DD | {r_ls:.2f}x vs LS",
+            transform=ax.transAxes, ha="center", va="top", fontsize=8, fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.92),
+        )
+
+    fig2.text(
+        0.5, 0.008,
+        "On-disk sizes: TinyLamb TLCS compact directory, DuckDB single-file .duckdb, Lakeserve Iceberg warehouse directory (Parquet + Iceberg metadata). Ratios >1.00x mean TinyLamb is smaller.",
+        ha="center", fontsize=8.5, color="#475569", style="italic",
+    )
+    plt.tight_layout(rect=[0, 0.022, 1, 0.945])
+    out_size = PLOT_OUT / "evo_x2_12suites_tl_dd_ls_size.png"
+    plt.savefig(out_size, dpi=160)
+    plt.close(fig2)
+    print(f"[plot] Saved {out_size}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
