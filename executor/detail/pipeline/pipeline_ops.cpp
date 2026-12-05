@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "expression/constant_value.hpp"
+
 namespace tinylamb {
 
 StatusOr<bool> ChunkVectorSource::NextBatch(PipelineContext* /*ctx*/,
@@ -136,7 +138,19 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema)
     : predicate_(std::move(predicate)),
       input_schema_(std::move(input_schema)),
       selection_(
-          std::make_unique<Selection>(predicate_, input_schema_, nullptr)) {}
+          std::make_unique<Selection>(predicate_, input_schema_, nullptr)) {
+  if (predicate_ && predicate_->Type() == TypeTag::kConstantValue) {
+    const Value& v = predicate_->AsConstantValue().GetValue();
+    if (!v.IsNull() && v.Truthy()) {
+      always_true_ = true;
+    } else {
+      always_false_ = true;
+    }
+  } else if (predicate_ && BytecodeEnabled()) {
+    bytecode_ = BytecodeCompiler::Compile(predicate_, input_schema_,
+                                          BytecodeCompiler::Context::kFilter);
+  }
+}
 
 Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
                          DataChunk* output, bool* exhausted) {
@@ -145,10 +159,78 @@ Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  output->Reset(input_schema_, input.Size());
+  const size_t n = input.Size();
+  const bool matching_width =
+      (input.ColumnCount() == input_schema_.ColumnCount());
+  if (always_false_) {
+    ++empty_batches_;
+    return Status::kSuccess;
+  }
+  if (always_true_ && matching_width) {
+    *output = input;
+    ++all_pass_batches_;
+    return Status::kSuccess;
+  }
+  if (bytecode_ && matching_width) {
+    StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
+    if (batch.HasValue()) {
+      const ColumnVector& column = batch.Value();
+      selection_vector_.clear();
+      selection_vector_.reserve(n);
+      if (column.Type() == ValueType::kInt64 && !column.IsHeterogeneous() &&
+          column.IntegerData().size() == n) {
+        const int64_t* bits = column.IntegerData().data();
+        if (column.NullBitmap().empty()) {
+          for (size_t i = 0; i < n; ++i) {
+            if (bits[i] != 0) {
+              selection_vector_.push_back(static_cast<uint32_t>(i));
+            }
+          }
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            if (!column.IsNull(i) && bits[i] != 0) {
+              selection_vector_.push_back(static_cast<uint32_t>(i));
+            }
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          const Value v = column.ValueAt(i);
+          if (!v.IsNull() && v.Truthy()) {
+            selection_vector_.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      }
+      if (selection_vector_.empty()) {
+        ++empty_batches_;
+        return Status::kSuccess;
+      }
+      if (selection_vector_.size() == n) {
+        *output = input;
+        ++all_pass_batches_;
+        return Status::kSuccess;
+      }
+      output->Reset(input_schema_, selection_vector_.size());
+      for (size_t c = 0; c < output->ColumnCount() && c < input.ColumnCount();
+           ++c) {
+        if (input.ColumnAt(c).IsHeterogeneous()) {
+          output->ColumnAt(c).SetAllowHeterogeneous(true);
+        }
+      }
+      output->AppendGather(input, selection_vector_.data(),
+                           selection_vector_.size());
+      return Status::kSuccess;
+    }
+  }
+  output->Reset(input_schema_, n);
   selection_->AppendSelected(input, output);
   if (selection_->GetStatus() != Status::kSuccess) {
     return selection_->GetStatus();
+  }
+  if (output->Empty()) {
+    ++empty_batches_;
+  } else if (output->Size() == n) {
+    ++all_pass_batches_;
   }
   return Status::kSuccess;
 }
@@ -303,8 +385,12 @@ Status LimitOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
       *exhausted = true;
     }
   }
-  for (size_t i = 0; i < take; ++i) {
-    output->AppendFrom(input, start + i);
+  if (start == 0 && take == in_rows) {
+    *output = input;
+  } else {
+    for (size_t i = 0; i < take; ++i) {
+      output->AppendFrom(input, start + i);
+    }
   }
   consumed_rows_ += take;
   emitted_ += take;

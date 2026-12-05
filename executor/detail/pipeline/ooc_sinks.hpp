@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/query_grant.hpp"
@@ -175,12 +176,32 @@ class OocGroupAggSink final : public PipelineSink {
   void SetExplainHeader(std::string header) {
     explain_header_ = std::move(header);
   }
+  void SetHavingPredicate(Expression predicate);
+  [[nodiscard]] const Expression& HavingPredicate() const noexcept {
+    return having_predicate_;
+  }
+  void SetOutputLimit(size_t limit) noexcept { output_limit_ = limit; }
+  [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
+    return output_limit_;
+  }
+  [[nodiscard]] const Schema& OutputSchema() const noexcept {
+    return output_schema_;
+  }
+  [[nodiscard]] uint64_t Int64FastKeyRows() const noexcept {
+    return int64_fast_key_rows_;
+  }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  struct DirectAggSlot {
+    bool is_count_star{false};
+    std::optional<slot_t> child_slot;
+  };
   [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
                                                  Row* canonical_out) const;
+  [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
+  void ResetInt64KeyIndex() noexcept;
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
 
@@ -191,9 +212,14 @@ class OocGroupAggSink final : public PipelineSink {
   Schema output_schema_;
   std::string label_;
   std::string explain_header_;
+  Expression having_predicate_;
+  std::vector<Expression> having_conjuncts_;
+  std::optional<size_t> output_limit_;
 
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
+  std::vector<DirectAggSlot> agg_direct_slots_;
+  bool all_aggregates_direct_{false};
   bool all_combinable_{false};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
@@ -213,6 +239,12 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> output_groups_;
 
   std::unique_ptr<AggregateGroupTable> agg_table_;
+  bool int64_key_index_active_{false};
+  bool int64_key_is_unsigned_{false};
+  ValueType int64_key_type_{ValueType::kNull};
+  std::unordered_map<int64_t, size_t> int64_group_index_;
+  std::optional<size_t> int64_null_group_id_;
+  uint64_t int64_fast_key_rows_{0};
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
   size_t flushed_groups_{0};

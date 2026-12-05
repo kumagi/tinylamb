@@ -50,6 +50,13 @@ class ParallelScan final : public ExecutorBase {
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
   void Dump(std::ostream& out, int indent) const override;
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
 
   [[nodiscard]] size_t MorselCount() const { return morsels_.size(); }
   [[nodiscard]] size_t WorkerCount() const { return worker_count_; }
@@ -126,6 +133,10 @@ class ParallelScan final : public ExecutorBase {
       const override;
 
  private:
+  [[nodiscard]] bool HasRuntimeFilters() const {
+    return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+           !composite_runtime_filters_.empty();
+  }
   [[nodiscard]] bool RejectedByIntegerMembership() const;
   void Start(size_t batch_size);
   void RunWorker(size_t batch_size, size_t worker_index);
@@ -151,6 +162,30 @@ class ParallelScan final : public ExecutorBase {
   std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
   std::unique_ptr<relational_detail::WorkerScanFilterPrograms>
       row_filter_programs_;
+
+  // Dynamic join filters attached before Start(); immutable once workers
+  // launch.
+  struct IntRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t table_col{0};
+    slot_t output_col{0};
+    ValueType type{ValueType::kInt64};
+  };
+  struct VarcharRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t table_col{0};
+    slot_t output_col{0};
+  };
+  struct CompositeRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    std::vector<slot_t> table_cols;
+    std::vector<slot_t> output_cols;
+    std::vector<ValueType> types;
+    std::vector<bool> case_insensitive;
+  };
+  std::vector<IntRuntimeFilterEntry> runtime_filters_;
+  std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
+  std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
   // Rows whose worker program raised, waiting for the context-free AST
   // re-check on the consumer thread.  Rare: guarded by deferred_mutex_.
   std::mutex deferred_mutex_;

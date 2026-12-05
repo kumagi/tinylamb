@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "expression/function_call_expression.hpp"
 #include "plan/optimizer_test.hpp"
 
 namespace tinylamb {
@@ -2460,6 +2461,251 @@ TEST_F(OptimizerTest, OuterJoinSliceKeepsLeftSideFilterAboveJoin) {
     ++count;
   }
   EXPECT_EQ(count, 100U);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest, DynamicFilterDeclinesFullDomainOverlapShape) {
+  {
+    TransactionContext setup_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        rs_->CreateTable(setup_ctx,
+                         Schema("DfDim", {Column("k", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 50; ++i) {
+      ASSERT_SUCCESS(dim.Insert(setup_ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        rs_->CreateTable(setup_ctx,
+                         Schema("DfFact", {Column("fk", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(
+          fact.Insert(setup_ctx.txn_, Row({Value(i % 50)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup_ctx.PreCommit());
+  }
+  {
+    TransactionContext stat_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "DfDim"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "DfFact"));
+    ASSERT_SUCCESS(stat_ctx.PreCommit());
+  }
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl,
+                        context.GetTable("DfDim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl,
+                        context.GetTable("DfFact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_stats,
+                        context.GetStats("DfDim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_stats,
+                        context.GetStats("DfFact"));
+  Plan dim_plan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_stats);
+  Plan fact_plan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_stats);
+
+  cascades::Memo memo;
+  (void)memo.Build({"DfDim", "DfFact"});
+  const cascades::GroupId l = memo.EnsureGroup({"DfDim"});
+  const cascades::GroupId r = memo.EnsureGroup({"DfFact"});
+  const cascades::GroupId j =
+      memo.EnsureDerivedGroup({"DfDim", "DfFact"}, "root_join");
+  const Expression predicate = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("DfDim", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("DfFact", "fk")));
+  memo.AddExpression(j, cascades::LogicalExpression{
+                            .operation = cascades::LogicalOperator::kJoin,
+                            .children = {l, r},
+                            .predicate = predicate});
+  cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
+  engine.Explore(j);
+
+  const cascades::ImplementationRule* hash_rule = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "hash_join") {
+      hash_rule = &rule;
+    }
+  }
+  ASSERT_NE(hash_rule, nullptr);
+
+  const cascades::Memo& annotated_memo = engine.GetMemo();
+  bool saw_dynamic_filter = false;
+  for (const auto& expression : annotated_memo.Get(j).expressions) {
+    if (expression.operation != cascades::LogicalOperator::kJoin ||
+        expression.children.size() != 2 ||
+        annotated_memo.Get(expression.children[1])
+            .dynamic_filter_keys.empty()) {
+      continue;
+    }
+    const std::vector<cascades::BestPlan> children{
+        cascades::BestPlan{.plan = dim_plan,
+                           .estimated_rows = 50.0,
+                           .group = expression.children[0]},
+        cascades::BestPlan{.plan = fact_plan,
+                           .estimated_rows = 50000.0,
+                           .group = expression.children[1]}};
+    const auto alternatives = hash_rule->Apply(
+        annotated_memo, j, expression, children, cascades::PhysicalProperties{},
+        cascades::RuleContext::Empty());
+    for (const auto& alternative : alternatives) {
+      const auto* product =
+          dynamic_cast<const ProductPlan*>(alternative.plan.get());
+      if (product != nullptr && product->PrefersDynamicFilter()) {
+        saw_dynamic_filter = true;
+      }
+    }
+  }
+
+  EXPECT_FALSE(saw_dynamic_filter);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest, IndexScanPushesIsNullAndLikePrefixSuffix) {
+  {
+    TransactionContext setup_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(setup_ctx,
+                         Schema("IdxExt", {Column("k", ValueType::kInt64),
+                                           Column("s", ValueType::kVarChar)})));
+    for (int64_t i = 0; i < 200; ++i) {
+      const Value k_val = (i < 2) ? Value() : Value(i);
+      const std::string s_val =
+          (i == 50) ? "alpha_mid_omega" : ("beta_" + std::to_string(i));
+      ASSERT_SUCCESS(
+          tbl.Insert(setup_ctx.txn_, Row({k_val, Value(s_val)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup_ctx, "IdxExt",
+                         IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(setup_ctx, "IdxExt",
+                         IndexSchema("idx_s", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(setup_ctx.PreCommit());
+  }
+  {
+    TransactionContext stat_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "IdxExt"));
+    ASSERT_SUCCESS(stat_ctx.PreCommit());
+  }
+  TransactionContext context = rs_->BeginContext();
+
+  QueryData null_query{
+      {"IdxExt"},
+      UnaryExpressionExp(ColumnValueExp("k"), UnaryOperation::kIsNull),
+      {NamedExpression("k"), NamedExpression("s")}};
+  ASSERT_SUCCESS(null_query.Rewrite(context));
+  const auto null_plan_or = Optimizer::Optimize(null_query, context);
+  ASSERT_EQ(null_plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream null_dump;
+  null_dump << null_plan_or.Value();
+  EXPECT_NE(null_dump.str().find("Index"), std::string::npos)
+      << null_dump.str();
+  Executor null_exec = null_plan_or.Value()->EmitExecutor(context);
+  Row row;
+  size_t null_rows = 0;
+  while (null_exec->Next(&row, nullptr)) {
+    EXPECT_TRUE(row[0].IsNull());
+    ++null_rows;
+  }
+  EXPECT_EQ(null_rows, 2U);
+
+  QueryData like_query{
+      {"IdxExt"},
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
+                          ConstantValueExp(Value("alpha%omega"))),
+      {NamedExpression("k"), NamedExpression("s")}};
+  ASSERT_SUCCESS(like_query.Rewrite(context));
+  const auto like_plan_or = Optimizer::Optimize(like_query, context);
+  ASSERT_EQ(like_plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream like_dump;
+  like_dump << like_plan_or.Value();
+  EXPECT_NE(like_dump.str().find("Index"), std::string::npos)
+      << like_dump.str();
+  Executor like_exec = like_plan_or.Value()->EmitExecutor(context);
+  size_t like_rows = 0;
+  while (like_exec->Next(&row, nullptr)) {
+    EXPECT_EQ(row[1].value.varchar_value, "alpha_mid_omega");
+    ++like_rows;
+  }
+  EXPECT_EQ(like_rows, 1U);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_ptr,
+                        context.GetTable("IdxExt"));
+  const ReboundIndexKeys rebound_null = ReboundIndexKeysFromPredicate(
+      UnaryExpressionExp(ColumnValueExp(ColumnName("IdxExt", "k")),
+                         UnaryOperation::kIsNull),
+      tbl_ptr->GetSchema(), tbl_ptr->GetIndex(0), /*want_points=*/false);
+  EXPECT_TRUE(rebound_null.begin_key.empty());
+  EXPECT_EQ(rebound_null.end_key.size(), 1U);
+  const ReboundIndexKeys rebound_like = ReboundIndexKeysFromPredicate(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("IdxExt", "s")),
+                          BinaryOperation::kLike,
+                          ConstantValueExp(Value("alpha%omega"))),
+      tbl_ptr->GetSchema(), tbl_ptr->GetIndex(1), /*want_points=*/false);
+  EXPECT_EQ(rebound_like.begin_key.size(), 1U);
+  EXPECT_EQ(rebound_like.end_key.size(), 1U);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest,
+       ExtendedPredicatePushdownOverJoinPushesLikeFunctionAndUnqualified) {
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc1, context.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, sc2, context.GetTable("Sc2"));
+
+  cascades::Memo memo;
+  memo.SetTableSchemas({{"Sc1", sc1->GetSchema()}, {"Sc2", sc2->GetSchema()}});
+  (void)memo.Build({"Sc1", "Sc2"});
+  const cascades::GroupId g1 = memo.EnsureGroup({"Sc1"});
+  const cascades::GroupId g2 = memo.EnsureGroup({"Sc2"});
+  const cascades::GroupId join_g =
+      memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "join");
+  const cascades::GroupId root =
+      memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "root_sel");
+  memo.AddExpression(join_g, cascades::LogicalExpression{
+                                 .operation = cascades::LogicalOperator::kJoin,
+                                 .children = {g1, g2},
+                                 .predicate = BinaryExpressionExp(
+                                     ColumnValueExp(ColumnName("Sc1", "c1")),
+                                     BinaryOperation::kEquals,
+                                     ColumnValueExp(ColumnName("Sc2", "d1")))});
+
+  const Expression like_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc1", "c2")), BinaryOperation::kLike,
+      ConstantValueExp(Value("c2-1%0")));
+  const Expression lower_pred = BinaryExpressionExp(
+      std::make_shared<FunctionCallExpression>(
+          "lower",
+          std::vector<Expression>{ColumnValueExp(ColumnName("Sc1", "c2"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value("c2-10")));
+  const Expression arith_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c3")),
+                          BinaryOperation::kAdd, ConstantValueExp(Value(1.0))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(20.0)));
+  const Expression unqual_pred =
+      BinaryExpressionExp(ColumnValueExp(ColumnName("", "d4")),
+                          BinaryOperation::kEquals, ConstantValueExp(Value(5)));
+  const Expression combined = BinaryExpressionExp(
+      BinaryExpressionExp(like_pred, BinaryOperation::kAnd, lower_pred),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(arith_pred, BinaryOperation::kAnd, unqual_pred));
+  memo.AddExpression(root,
+                     cascades::LogicalExpression{
+                         .operation = cascades::LogicalOperator::kSelection,
+                         .children = {join_g},
+                         .predicate = combined});
+
+  cascades::SearchEngine engine(std::move(memo), cascades::RuleSet::Default());
+  engine.Explore(root);
+
+  const cascades::Memo& out = engine.GetMemo();
+  ASSERT_NE(out.Get(g1).filter, nullptr);
+  const std::string g1_filter = out.Get(g1).filter->ToString();
+  EXPECT_NE(g1_filter.find("LIKE"), std::string::npos) << g1_filter;
+  EXPECT_NE(g1_filter.find("lower"), std::string::npos) << g1_filter;
+  EXPECT_NE(g1_filter.find("+"), std::string::npos) << g1_filter;
+  ASSERT_NE(out.Get(g2).filter, nullptr);
+  const std::string g2_filter = out.Get(g2).filter->ToString();
+  EXPECT_NE(g2_filter.find("Sc2.d4"), std::string::npos) << g2_filter;
   ASSERT_SUCCESS(context.PreCommit());
 }
 

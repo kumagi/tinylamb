@@ -2877,5 +2877,217 @@ TEST(PaxCompressedJitTest, GatherNumericAndMatchVarcharInSparseFastPaths) {
   }
 }
 
+TEST(PaxCompressedJitTest, NullableColumnsMatchScalarEvaluation) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName("id"), ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  cols.emplace_back(ColumnName("ival"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("dval"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("sval"), ValueType::kVarChar);
+  const Schema sc("nullable_pax_jit", std::move(cols), 0, 1);
+
+  constexpr size_t kRows = 2100;
+  static constexpr std::array<const char*, 5> kStrPool = {"", "alpha", "beta",
+                                                          "gamma", "delta"};
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const auto id = static_cast<int64_t>(i + 1);
+    const Value ival =
+        (i % 3 == 0) ? Value() : Value(static_cast<int64_t>(i % 201) - 100);
+    const Value dval =
+        (i % 5 == 0)
+            ? Value()
+            : Value(static_cast<double>(static_cast<int64_t>(i % 41) - 20) *
+                    0.5);
+    const Value sval = (i % 4 == 0)
+                           ? Value()
+                           : Value(std::string(kStrPool[i % kStrPool.size()]));
+    rows.emplace_back(std::vector<Value>{Value(id), ival, dval, sval});
+  }
+
+  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+
+  const PaxIntRangePred int_pred{
+      .col = 1, .has_lo = true, .lo = -25, .has_hi = true, .hi = 25};
+  uint64_t exp_int_cnt = 0;
+  __int128 exp_int_sum = 0;
+  for (const Row& r : rows) {
+    const Value& v = r[1];
+    if (!v.IsNull() && v.value.int_value >= -25 && v.value.int_value <= 25) {
+      ++exp_int_cnt;
+      exp_int_sum += static_cast<__int128>(v.value.int_value);
+    }
+  }
+
+  const auto int_res = PaxCompressedJit::FilterCountSumColumn(chunk, int_pred);
+
+  EXPECT_EQ(int_res.count, exp_int_cnt);
+  EXPECT_EQ(int_res.sum, exp_int_sum);
+  if (PaxCompressedJit::IsAvailable()) {
+    EXPECT_EQ(int_res.stats.rgs_fallback, 0U);
+  }
+
+  const PaxVarcharInPred str_pred{.col = 3, .values = {"", "alpha", "gamma"}};
+  uint64_t exp_str_cnt = 0;
+  for (const Row& r : rows) {
+    const Value& v = r[3];
+    if (!v.IsNull() &&
+        (v.value.varchar_value.empty() || v.value.varchar_value == "alpha" ||
+         v.value.varchar_value == "gamma")) {
+      ++exp_str_cnt;
+    }
+  }
+
+  const auto str_res = PaxCompressedJit::FilterCountVarcharIn(chunk, str_pred);
+
+  EXPECT_EQ(str_res.count, exp_str_cnt);
+  if (PaxCompressedJit::IsAvailable()) {
+    EXPECT_EQ(str_res.stats.rgs_fallback, 0U);
+  }
+
+  const PaxDoubleRangePred dbl_pred{
+      .col = 2, .has_lo = true, .lo = -2.0, .has_hi = true, .hi = 2.0};
+  std::vector<uint32_t> exp_rows;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const Value& iv = rows[i][1];
+    const Value& dv = rows[i][2];
+    const Value& sv = rows[i][3];
+    if (iv.IsNull() || iv.value.int_value < -25 || iv.value.int_value > 25) {
+      continue;
+    }
+    if (dv.IsNull() || dv.value.double_value < -2.0 ||
+        dv.value.double_value > 2.0) {
+      continue;
+    }
+    if (sv.IsNull() ||
+        !(sv.value.varchar_value.empty() || sv.value.varchar_value == "alpha" ||
+          sv.value.varchar_value == "gamma")) {
+      continue;
+    }
+    exp_rows.push_back(static_cast<uint32_t>(i));
+  }
+
+  const std::array<PaxIntRangePred, 1> ipreds = {int_pred};
+  const std::array<PaxDoubleRangePred, 1> dpreds = {dbl_pred};
+  const std::array<PaxVarcharInPred, 1> spreds = {str_pred};
+  const auto filt_res =
+      PaxCompressedJit::FilterRowIndices(chunk, ipreds, dpreds, spreds, 1);
+
+  EXPECT_EQ(filt_res.row_indices, exp_rows);
+  if (PaxCompressedJit::IsAvailable()) {
+    EXPECT_EQ(filt_res.stats.rgs_fallback, 0U);
+  }
+}
+
+TEST(PaxCompressedJitTest, MatchVarcharInDirectZeroFullDecodeParity) {
+  constexpr uint32_t kN = 192;
+  std::vector<std::string> strings;
+  strings.reserve(kN);
+  std::vector<uint8_t> vc_bytes;
+  std::vector<uint32_t> vc_ends;
+  vc_ends.reserve(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    std::string s;
+    if (i == 17U) {
+      s = "special-exc";
+    } else if (i == 133U) {
+      s = "";
+    } else {
+      s = std::format("order-{:04d}-us", static_cast<int>(i % 16U));
+    }
+    strings.push_back(s);
+    vc_bytes.insert(vc_bytes.end(), s.begin(), s.end());
+    vc_ends.push_back(static_cast<uint32_t>(vc_bytes.size()));
+  }
+
+  const std::vector<std::string> hit_needles = {
+      "order-0000-us", "order-0005-us", "special-exc", "", "missing-value"};
+  const std::vector<std::string> miss_needles = {"no-such-a", "no-such-b"};
+
+  auto eval_scalar = [&](const std::vector<std::string>& needles, bool and_mode,
+                         const std::array<uint64_t, 3>& init_mask) {
+    std::array<uint64_t, 3> out = {0, 0, 0};
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      const uint32_t wi = i >> 6U;
+      const uint64_t bit = uint64_t{1} << (i & 63U);
+      if (and_mode && (init_mask[wi] & bit) == 0U) {
+        continue;
+      }
+      for (const auto& needle : needles) {
+        if (strings[i] == needle) {
+          out[wi] |= bit;
+          ++cnt;
+          break;
+        }
+      }
+    }
+    return std::pair{out, cnt};
+  };
+
+  const std::array<uint64_t, 3> sparse_init = {
+      0x0002000100000021ULL, 0x0000000000000000ULL, 0x0000000000000021ULL};
+  const auto [exp_full_mask, exp_full_cnt] =
+      eval_scalar(hit_needles, /*and_mode=*/false, sparse_init);
+  const auto [exp_and_mask, exp_and_cnt] =
+      eval_scalar(hit_needles, /*and_mode=*/true, sparse_init);
+
+  for (const auto& [name, scheme] :
+       std::vector<std::pair<const char*, PaxChunk::Scheme>>{
+           {"FRONTCODE", PaxChunk::Scheme::kFrontCode},
+           {"FSST", PaxChunk::Scheme::kFsst},
+           {"DICTX", PaxChunk::Scheme::kDictX},
+           {"TEMPLATE", PaxChunk::Scheme::kTemplate},
+           {"DSTREAM", PaxChunk::Scheme::kDStream},
+       }) {
+    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    const PaxNativeBlock blk =
+        EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
+    unsetenv("TINYLAMB_FORCE_SCHEME");
+    ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
+    ASSERT_EQ(blk.subs[0].scheme, scheme) << "scheme=" << name;
+
+    std::array<uint64_t, 3> full_mask = {~0ULL, ~0ULL, ~0ULL};
+    uint32_t full_alive = 0;
+    ASSERT_TRUE(MatchPaxSubRegionVarcharIn(
+        reinterpret_cast<const char*>(blk.subs[0].bytes.data()),
+        blk.subs[0].bytes.size(), blk.subs[0].scheme, blk.subs[0].param, kN,
+        hit_needles.data(), hit_needles.size(), /*and_mode=*/false,
+        full_mask.data(), &full_alive))
+        << "scheme=" << name;
+
+    EXPECT_EQ(full_alive, exp_full_cnt) << "scheme=" << name;
+    EXPECT_EQ(full_mask, exp_full_mask) << "scheme=" << name;
+
+    std::array<uint64_t, 3> and_mask = sparse_init;
+    uint32_t and_alive = 0;
+    ASSERT_TRUE(MatchPaxSubRegionVarcharIn(
+        reinterpret_cast<const char*>(blk.subs[0].bytes.data()),
+        blk.subs[0].bytes.size(), blk.subs[0].scheme, blk.subs[0].param, kN,
+        hit_needles.data(), hit_needles.size(), /*and_mode=*/true,
+        and_mask.data(), &and_alive))
+        << "scheme=" << name;
+
+    EXPECT_EQ(and_alive, exp_and_cnt) << "scheme=" << name;
+    EXPECT_EQ(and_mask, exp_and_mask) << "scheme=" << name;
+
+    std::array<uint64_t, 3> miss_mask = {~0ULL, ~0ULL, ~0ULL};
+    uint32_t miss_alive = 123;
+    ASSERT_TRUE(MatchPaxSubRegionVarcharIn(
+        reinterpret_cast<const char*>(blk.subs[0].bytes.data()),
+        blk.subs[0].bytes.size(), blk.subs[0].scheme, blk.subs[0].param, kN,
+        miss_needles.data(), miss_needles.size(), /*and_mode=*/false,
+        miss_mask.data(), &miss_alive))
+        << "scheme=" << name;
+
+    EXPECT_EQ(miss_alive, 0U) << "scheme=" << name;
+    EXPECT_EQ(miss_mask, (std::array<uint64_t, 3>{0, 0, 0}))
+        << "scheme=" << name;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

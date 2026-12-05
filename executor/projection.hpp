@@ -35,7 +35,8 @@ namespace tinylamb {
 class Projection : public ExecutorBase {
  public:
   Projection(std::vector<NamedExpression> expressions, Schema input_schema,
-             Executor src, size_t jit_threshold_rows = 20'000'000);
+             Executor src,
+             size_t jit_threshold_rows = JitDefaultThresholdRows());
   Projection(const Projection&) = delete;
   Projection(Projection&&) = delete;
   Projection& operator=(const Projection&) = delete;
@@ -93,6 +94,7 @@ class Projection : public ExecutorBase {
   std::vector<std::vector<uint8_t>> jit_null_scratch_;
   std::vector<JitColumnInput> jit_col_inputs_;
   size_t jit_threshold_rows_;
+  size_t jit_early_promotion_rows_;
   size_t jit_batches_{0};
 };
 

@@ -41,6 +41,7 @@
 
 #include "common/platform/process.hpp"
 #include "table/tlcs_compression.hpp"
+#include "table/tlcs_import.hpp"
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -66,6 +67,7 @@
 #include "table/table_statistics.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
+#include "type/date.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -1533,6 +1535,181 @@ Status FlushStagedBlock(const BlockStaging& stage,
   }
 
   *dir_out = std::move(dir);
+  return Status::kSuccess;
+}
+
+// Run flat teams so parsing and column tasks share the same worker pool. The
+// owner drains in ordinal order; workers never mutate a file offset.
+template <typename Task>
+Status ImportTasks(size_t count, size_t workers, Task task) {
+  std::atomic<size_t> cursor{0};
+  const size_t team = std::min(workers, count);
+  std::vector<Status> errors(team, Status::kSuccess);
+  RETURN_IF_FAIL(RunParallelTasks(team, [&](size_t thread) {
+    for (;;) {
+      size_t i = cursor.fetch_add(1, std::memory_order_relaxed);
+      if (i >= count) break;
+      errors[thread] = task(i);
+      if (!errors[thread].ok()) break;
+    }
+  }));
+  for (const auto& error : errors) RETURN_IF_FAIL(error);
+  return Status::kSuccess;
+}
+
+Status CheckImportBlock(const Schema& schema, const ImportBlock& block) {
+  if (block.rows == 0 || block.rows > RowPage::kMaxColumnarRows ||
+      block.columns.size() != schema.ColumnCount())
+    return Status::kInvalidArgument;
+  for (size_t c = 0; c < block.columns.size(); ++c) {
+    const auto& col = block.columns[c];
+    if (schema.GetColumn(c).Type() == ValueType::kVarChar) {
+      if (col.ends.size() != block.rows || col.ends.back() != col.bytes.size())
+        return Status::kInvalidArgument;
+      uint32_t prev = 0;
+      for (uint32_t end : col.ends) {
+        if (end < prev || end - prev > std::numeric_limits<bin_size_t>::max())
+          return Status::kInvalidArgument;
+        prev = end;
+      }
+    } else if (col.words.size() != block.rows)
+      return Status::kInvalidArgument;
+  }
+  return Status::kSuccess;
+}
+
+void AddImportStats(const ImportColumn& col, ValueType type, slot_t c,
+                    StreamingColSynopsis& synopsis,
+                    StreamingStatsCollector& stats) {
+  if (type == ValueType::kVarChar) {
+    const char* bytes = col.bytes.empty()
+                            ? ""
+                            : reinterpret_cast<const char*>(col.bytes.data());
+    uint32_t begin = 0;
+    for (auto end : col.ends) {
+      stats.AddVarChar(c, std::string_view(bytes + begin, end - begin));
+      begin = end;
+    }
+  } else if (type == ValueType::kDouble) {
+    for (int64_t word : col.words)
+      stats.AddDouble(c, std::bit_cast<double>(word));
+  } else {
+    for (int64_t word : col.words) {
+      stats.AddInt(c, word);
+      synopsis.AddInt(word);
+    }
+  }
+}
+
+Status EncodeImportColumn(const ImportColumn& col, ValueType type,
+                          TlcsFile::ColumnMeta& meta,
+                          std::vector<uint8_t>& bytes) {
+  meta.type = type;
+  PaxColumnSchemeHint hint;
+  PaxNativeBlock packed;
+  if (type == ValueType::kVarChar) {
+    const auto n = static_cast<uint32_t>(col.ends.size());
+    const std::span<const char> text(
+        reinterpret_cast<const char*>(col.bytes.data()), col.bytes.size());
+    if (tlcs_compression::TryEncodeZstdVarChar(text, col.ends, nullptr, n,
+                                               col.bytes.size() + n * 4ULL, 1,
+                                               &bytes)) {
+      meta.encoding = TlcsColumnEncoding::kZstdVarChar;
+      return Status::kSuccess;
+    }
+    packed = EncodePaxNativeVarcharBlock(col.bytes, col.ends, {}, n, &hint);
+    meta.encoding = TlcsColumnEncoding::kPaxNativeVarChar;
+  } else {
+    if (type == ValueType::kDouble) {
+      for (auto word : col.words) {
+        const double v = std::bit_cast<double>(word);
+        if (!std::isfinite(v)) return Status::kInvalidArgument;
+        meta.min_double = std::min(meta.min_double, v);
+        meta.max_double = std::max(meta.max_double, v);
+      }
+      meta.has_double_min_max = true;
+    } else {
+      auto [lo, hi] = std::minmax_element(col.words.begin(), col.words.end());
+      if (type == ValueType::kDate &&
+          (*lo < kDateMinDays || *hi > kDateMaxDays))
+        return Status::kInvalidArgument;
+      meta.has_min_max = true;
+      meta.for_base = meta.min_int = *lo;
+      meta.max_int = *hi;
+    }
+    packed = EncodePaxNativeNumericBlock(type, false, col.words, {}, &hint);
+    meta.encoding = TlcsColumnEncoding::kPaxNativeNumeric;
+  }
+  if (!SerializePaxNativeBlock(packed, &bytes)) return Status::kCorrupt;
+  return Status::kSuccess;
+}
+
+template <typename FinishBlock>
+Status WriteImportBlocks(const TlcsImportSource& source, const Schema& schema,
+                         StreamingStatsCollector& stats,
+                         std::vector<StreamingColSynopsis>& synopses,
+                         BufferedSeqWriter& writer, FinishBlock finish) {
+  if (source.blocks > UINT32_MAX) return Status::kTooBigData;
+  const size_t workers = std::clamp(source.workers, size_t{1}, size_t{64});
+  const size_t cols = schema.ColumnCount();
+  for (slot_t c = 0; c < cols; ++c) {
+    const auto& column = schema.GetColumn(c);
+    const auto type = column.Type();
+    if ((type != ValueType::kDate && type != ValueType::kInt64 &&
+         type != ValueType::kDouble && type != ValueType::kVarChar) ||
+        column.IsUnsigned() || column.IsInterval() ||
+        column.IntegerBits() != 64)
+      return Status::kInvalidArgument;
+  }
+  // Bound live raw and encoded data independently of total input length.
+  const size_t wave = workers * 2;
+  for (size_t first = 0;;) {
+    size_t n = std::min(wave, source.blocks - first);
+    if (source.prepare) {
+      ASSIGN_OR_RETURN(size_t, available, source.prepare(first, wave));
+      if (available > n) return Status::kTooBigData;
+      n = available;
+    }
+    if (n == 0) break;
+    std::vector<ImportBlock> blocks(n);
+    RETURN_IF_FAIL(ImportTasks(n, workers, [&](size_t i) -> Status {
+      RETURN_IF_FAIL(source.read(first + i, blocks[i]));
+      return CheckImportBlock(schema, blocks[i]);
+    }));
+    std::vector<TlcsFile::BlockDirEntry> dirs(n);
+    for (size_t i = 0; i < n; ++i) {
+      dirs[i].row_count = blocks[i].rows;
+      dirs[i].columns.resize(cols);
+    }
+    std::vector<std::vector<uint8_t>> payload(n * cols);
+    // One ordered statistics pass per column preserves adjacency across
+    // blocks. Every (block,column) compression job is independent.
+    RETURN_IF_FAIL(
+        ImportTasks(cols + n * cols, workers, [&](size_t task) -> Status {
+          const size_t c = task % cols;
+          const auto type = schema.GetColumn(c).Type();
+          if (task < cols) {
+            for (const auto& block : blocks)
+              AddImportStats(block.columns[c], type, c, synopses[c], stats);
+            return Status::kSuccess;
+          }
+          const size_t i = task / cols - 1;
+          return EncodeImportColumn(blocks[i].columns[c], type,
+                                    dirs[i].columns[c], payload[i * cols + c]);
+        }));
+    for (size_t i = 0; i < n; ++i) {
+      for (size_t c = 0; c < cols; ++c) {
+        const auto& bytes = payload[i * cols + c];
+        auto& meta = dirs[i].columns[c];
+        RETURN_IF_FAIL(writer.AlignTo8());
+        meta.data_offset = writer.Offset();
+        meta.data_size = bytes.size();
+        RETURN_IF_FAIL(writer.Append(bytes.data(), bytes.size()));
+      }
+      RETURN_IF_FAIL(finish(std::move(dirs[i])));
+    }
+    first += n;
+  }
   return Status::kSuccess;
 }
 
@@ -7949,7 +8126,8 @@ void PendingTlcsCommit::Abort() noexcept {
 StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
     const std::string& temp_path,
-    const std::function<StatusOr<bool>(Row&)>& import_next) {
+    const std::function<StatusOr<bool>(Row&)>& import_next,
+    const TlcsImportSource* chunks) {
   if (txn.IsFailed()) {
     return Status::kConflicts;
   }
@@ -8084,27 +8262,41 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     const RowPage& rp = page->body.row_page;
     const page_id_t next_pid = rp.next_page_id_;
 
-    if (import_next) {
+    if (chunks || import_next) {
       if (existing_tlcs || rp.IsColumnarStub() || rp.RowMax() || next_pid ||
           txn.HasPageVersionChains(pid)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "offline import needs an empty table");
       }
       page.PageUnlock();
-      for (;;) {
-        ASSIGN_OR_RETURN(bool, present, import_next(scratch_row));
-        if (!present) break;
-        if (scratch_row.Count() != schema.ColumnCount())
-          return Status::kInvalidArgument;
-        for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
-          if (scratch_row[c].type != schema.GetColumn(c).Type())
+      if (chunks) {
+        RETURN_IF_FAIL(WriteImportBlocks(
+            *chunks, schema, stats_collector, streaming_synopses, writer,
+            [&](TlcsFile::BlockDirEntry entry) -> Status {
+              pending.block_row_counts.push_back(entry.row_count);
+              pending.total_rows += entry.row_count;
+              ++pending.block_count;
+              dir_batch.push_back(std::move(entry));
+              if (dir_batch.size() >= TlcsFile::kDirGroupSize)
+                return flush_dir_batch();
+              return Status::kSuccess;
+            }));
+      } else {
+        for (;;) {
+          ASSIGN_OR_RETURN(bool, present, import_next(scratch_row));
+          if (!present) break;
+          if (scratch_row.Count() != schema.ColumnCount())
             return Status::kInvalidArgument;
+          for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+            if (scratch_row[c].type != schema.GetColumn(c).Type())
+              return Status::kInvalidArgument;
+          }
+          RETURN_IF_FAIL(scratch_row.CheckSerializable());
+          stats_collector.AddRow(scratch_row);
+          RETURN_IF_FAIL(staging.AppendRow(scratch_row, &streaming_synopses));
+          if (staging.row_count == RowPage::kMaxColumnarRows)
+            RETURN_IF_FAIL(flush_block());
         }
-        RETURN_IF_FAIL(scratch_row.CheckSerializable());
-        stats_collector.AddRow(scratch_row);
-        RETURN_IF_FAIL(staging.AppendRow(scratch_row, &streaming_synopses));
-        if (staging.row_count == RowPage::kMaxColumnarRows)
-          RETURN_IF_FAIL(flush_block());
       }
     } else if (rp.IsColumnarStub()) {
       if (txn.HasPageVersionChains(pid) || !txn.WriteSetEmpty()) {

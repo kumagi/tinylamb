@@ -72,6 +72,13 @@ class IndexScan : public ExecutorBase {
 
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override;
   bool EnforcesIntegerPredicate(const Expression& predicate) const;
   bool TrySetProjection(const std::vector<NamedExpression>& columns,
                         const Schema& output_schema);
@@ -125,6 +132,26 @@ class IndexScan : public ExecutorBase {
   std::optional<std::vector<slot_t>> sparse_projection_;
   std::optional<Schema> projected_schema_;
   bool prefetch_enabled_{true};
+  bool started_{false};
+  struct IntRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t output_col{0};
+    ValueType type{ValueType::kInt64};
+  };
+  struct VarcharRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t output_col{0};
+  };
+  struct CompositeRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    std::vector<slot_t> output_cols;
+    std::vector<ValueType> types;
+    std::vector<bool> case_insensitive;
+  };
+  std::vector<IntRuntimeFilterEntry> runtime_filters_;
+  std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
+  std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
+  bool runtime_filter_rejects_all_{false};
   std::string multi_range_bounds_;
   uint64_t rows_visited_{0};
   uint64_t rows_skipped_invalid_{0};
@@ -147,6 +174,18 @@ class IndexSkipScanExecutor final : public ExecutorBase {
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override {
     return inner_->NextBatch(destination, max_rows);
+  }
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override {
+    return inner_->AttachRuntimeFilter(group, column, type);
+  }
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) override {
+    return inner_->AttachCompositeRuntimeFilter(group, columns, types,
+                                                case_insensitive);
   }
   void Dump(std::ostream& o, int indent) const override;
   void Explain(std::ostream& o, int indent) const override { Dump(o, indent); }

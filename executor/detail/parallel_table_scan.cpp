@@ -1023,6 +1023,15 @@ bool TryParallelTableScan(
       filter_during_scan && scan_filter != nullptr
           ? BuildIntegerPeeks(*scan_filter, projection, table.GetSchema())
           : std::vector<IntegerPeekCompare>{};
+  const auto is_exact_runtime_filter =
+      [](const RuntimeFilterGroup* rf) -> bool {
+    if (rf == nullptr) {
+      return false;
+    }
+    return rf->RejectsAll() || rf->has_dense_bits() ||
+           (rf->ExactKeys() != nullptr && rf->PartCount() == 1 &&
+            rf->Has(RuntimeFilterKind::kExactSet));
+  };
   bool prefer_direct_tlcs_stream = false;
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DIRECT_TLCS_STREAM") ==
           nullptr &&
@@ -1034,7 +1043,10 @@ bool TryParallelTableScan(
     if (filter_during_scan && scan_filter != nullptr &&
         !scan_filter->prebuilt_membership.empty()) {
       for (const auto& pm : scan_filter->prebuilt_membership) {
-        if (pm.negated || pm.runtime_filter == nullptr ||
+        const bool negated_ok =
+            !pm.negated || ((!pm.contains_null || pm.existence) &&
+                            is_exact_runtime_filter(pm.runtime_filter.get()));
+        if (!negated_ok || pm.runtime_filter == nullptr ||
             (pm.domain_type != ValueType::kInt64 &&
              pm.domain_type != ValueType::kDate)) {
           tlcs_pm_ok = false;
@@ -1689,7 +1701,10 @@ bool TryParallelTableScan(
           const auto& filtered = *filtered_opt;
           const auto pax_t1 = std::chrono::steady_clock::now();
           const size_t nsurv = filtered.row_indices.size();
-          if (nsurv * 4 <= lstable_store->total_rows) {
+          // Always reuse the already-computed surviving row indices instead
+          // of discarding them when selectivity > 1/4 and re-scanning the
+          // entire store.
+          {
             const size_t ncols = result_schema.ColumnCount();
             std::vector<slot_t> proj_to_full(ncols);
             for (size_t c = 0; c < ncols; ++c) {
@@ -1756,6 +1771,12 @@ bool TryParallelTableScan(
                   break;
                 }
                 if (cur_blk_idx != bi) {
+                  if (const Status ts =
+                          Transaction::CheckThreadStatementTimeout();
+                      ts != Status::kSuccess) {
+                    shard_err[wid] = ts;
+                    return;
+                  }
                   cur_blk = lstable_store->is_block_lazy
                                 ? lstable_store->MaterializeBlockView(
                                       bi, &scratch, needed_cols)
@@ -1782,9 +1803,14 @@ bool TryParallelTableScan(
                     continue;
                   }
                   switch (result_schema.GetColumn(c).Type()) {
-                    case ValueType::kInt64:
-                      row_vals.emplace_back(cb.IntAt(lr));
+                    case ValueType::kInt64: {
+                      Value v(cb.IntAt(lr));
+                      if (cb.is_unsigned) {
+                        v.SetUnsigned();
+                      }
+                      row_vals.push_back(std::move(v));
                       break;
+                    }
                     case ValueType::kDate:
                       row_vals.push_back(Value::DateFromDays(cb.IntAt(lr)));
                       break;
@@ -2205,6 +2231,8 @@ bool TryParallelTableScan(
   struct LSTableExtraRf {
     slot_t column{0};
     const RuntimeFilterGroup* group{nullptr};
+    bool negated{false};
+    bool allow_null{false};
   };
   std::vector<LSTableDictColFilter> lstable_dict_filters;
   std::vector<LSTableWideDictFilter> lstable_wide_filters;
@@ -2820,15 +2848,25 @@ bool TryParallelTableScan(
         const PrebuiltMembershipPredicate& pred =
             scan_filter->prebuilt_membership[mi];
         const slot_t full_col = to_full_col(pred.column);
-        if (pred.runtime_filter != nullptr && !pred.negated) {
-          if (full_col < table.GetSchema().ColumnCount()) {
+        if (pred.runtime_filter != nullptr) {
+          const bool negated_ok =
+              !pred.negated ||
+              ((!pred.contains_null || pred.existence) &&
+               is_exact_runtime_filter(pred.runtime_filter.get()));
+          if (negated_ok && full_col < table.GetSchema().ColumnCount()) {
             const Column& col = table.GetSchema().GetColumn(full_col);
             if (col.Type() == pred.domain_type &&
                 (col.Type() == ValueType::kInt64 ||
                  col.Type() == ValueType::kDate) &&
                 !col.IsUnsigned()) {
               lstable_extra_rfs.push_back(LSTableExtraRf{
-                  .column = full_col, .group = pred.runtime_filter.get()});
+                  .column = full_col,
+                  .group = pred.runtime_filter.get(),
+                  .negated = pred.negated,
+                  .allow_null =
+                      pred.negated &&
+                      (pred.existence || pred.runtime_filter->RejectsAll()),
+              });
               prebuilt_membership_covered[mi] = 1;
             }
           }
@@ -3000,8 +3038,24 @@ bool TryParallelTableScan(
         return false;
       }
       const LSTableColumnBlock& col = blk.columns[full_col];
-      return !col.IsNull(r) && col.type == pred.domain_type &&
-             !pred.runtime_filter->Reject(col.int_cells[r]);
+      if (col.IsNull(r)) {
+        if (!pred.negated) {
+          return false;
+        }
+        return pred.existence ||
+               (!pred.contains_null && pred.runtime_filter->RejectsAll());
+      }
+      if (col.type != pred.domain_type) {
+        return false;
+      }
+      const bool in_set = !pred.runtime_filter->Reject(col.int_cells[r]);
+      if (!pred.negated) {
+        return in_set;
+      }
+      if (in_set) {
+        return false;
+      }
+      return !pred.contains_null || pred.existence;
     }
     if (pred.string_values != nullptr) {
       if (pred.string_values->empty() && !pred.contains_null) {
@@ -3215,12 +3269,21 @@ bool TryParallelTableScan(
       pushed_projection == nullptr && result->rows.empty() &&
       !result->HasSpill() && result->columnar == nullptr &&
       Relation::HasAmpleMemoryBudget()) {
+    struct TlcsExtraRf {
+      slot_t col{0};
+      const RuntimeFilterGroup* rf{nullptr};
+      bool negated{false};
+      bool allow_null{false};
+    };
     bool tlcs_pm_ok = true;
-    std::vector<std::pair<slot_t, const RuntimeFilterGroup*>> tlcs_extra_rfs;
+    std::vector<TlcsExtraRf> tlcs_extra_rfs;
     if (filter_during_scan && scan_filter != nullptr &&
         !scan_filter->prebuilt_membership.empty()) {
       for (const auto& pm : scan_filter->prebuilt_membership) {
-        if (pm.negated || pm.runtime_filter == nullptr ||
+        const bool negated_ok =
+            !pm.negated || ((!pm.contains_null || pm.existence) &&
+                            is_exact_runtime_filter(pm.runtime_filter.get()));
+        if (!negated_ok || pm.runtime_filter == nullptr ||
             (pm.domain_type != ValueType::kInt64 &&
              pm.domain_type != ValueType::kDate)) {
           tlcs_pm_ok = false;
@@ -3228,7 +3291,13 @@ bool TryParallelTableScan(
         }
         const slot_t fc =
             projection != nullptr ? (*projection)[pm.column] : pm.column;
-        tlcs_extra_rfs.emplace_back(fc, pm.runtime_filter.get());
+        tlcs_extra_rfs.push_back(TlcsExtraRf{
+            .col = fc,
+            .rf = pm.runtime_filter.get(),
+            .negated = pm.negated,
+            .allow_null =
+                pm.negated && (pm.existence || pm.runtime_filter->RejectsAll()),
+        });
       }
     }
     const std::vector<NullPeekCompare> tlcs_null_peeks =
@@ -3289,9 +3358,8 @@ bool TryParallelTableScan(
         if (runtime_filter != nullptr && full_key_column.has_value()) {
           add_unique(stage1_cols, *full_key_column);
         }
-        for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
-          (void)ef_rf;
-          add_unique(stage1_cols, ef_col);
+        for (const TlcsExtraRf& ef : tlcs_extra_rfs) {
+          add_unique(stage1_cols, ef.col);
         }
         for (const IntegerPeekCompare& pk : integer_peeks) {
           add_unique(stage1_cols, pk.column);
@@ -3488,6 +3556,8 @@ bool TryParallelTableScan(
           slot_t col{0};
           const RuntimeFilterGroup* rf{nullptr};
           double est_sel{1.0};
+          bool negated{false};
+          bool allow_null{false};
         };
         std::vector<Stage1RfItem> stage1_rfs_ordered;
         {
@@ -3550,14 +3620,17 @@ bool TryParallelTableScan(
                 .rf = runtime_filter,
                 .est_sel = est_rf_sel(stage1_cols[0], runtime_filter)});
           }
-          for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
+          for (const TlcsExtraRf& ef : tlcs_extra_rfs) {
             const auto s1_idx = static_cast<size_t>(std::distance(
-                stage1_cols.begin(), std::ranges::find(stage1_cols, ef_col)));
+                stage1_cols.begin(), std::ranges::find(stage1_cols, ef.col)));
+            const double raw_sel = est_rf_sel(ef.col, ef.rf);
             stage1_rfs_ordered.push_back(
                 Stage1RfItem{.s1_idx = s1_idx,
-                             .col = ef_col,
-                             .rf = ef_rf,
-                             .est_sel = est_rf_sel(ef_col, ef_rf)});
+                             .col = ef.col,
+                             .rf = ef.rf,
+                             .est_sel = ef.negated ? (1.0 - raw_sel) : raw_sel,
+                             .negated = ef.negated,
+                             .allow_null = ef.allow_null});
           }
           std::ranges::stable_sort(
               stage1_rfs_ordered,
@@ -3569,9 +3642,8 @@ bool TryParallelTableScan(
             PaxCompressedJit::IsAvailable() && !stage1_cols.empty() &&
             (runtime_filter == nullptr || rf_has_dense);
         if (stage1_pax_jit_eligible) {
-          for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
-            (void)ef_col;
-            if (ef_rf == nullptr || !ef_rf->has_dense_bits()) {
+          for (const TlcsExtraRf& ef : tlcs_extra_rfs) {
+            if (ef.rf == nullptr || !ef.rf->has_dense_bits()) {
               stage1_pax_jit_eligible = false;
               break;
             }
@@ -3650,10 +3722,9 @@ bool TryParallelTableScan(
         std::vector<size_t> extra_rf_s1_idx;
         if (stage1_pax_jit_eligible) {
           extra_rf_s1_idx.reserve(tlcs_extra_rfs.size());
-          for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
-            (void)ef_rf;
+          for (const TlcsExtraRf& ef : tlcs_extra_rfs) {
             extra_rf_s1_idx.push_back(static_cast<size_t>(std::distance(
-                stage1_cols.begin(), std::ranges::find(stage1_cols, ef_col))));
+                stage1_cols.begin(), std::ranges::find(stage1_cols, ef.col))));
           }
         }
 
@@ -3674,9 +3745,9 @@ bool TryParallelTableScan(
               continue;
             }
             bool extra_zm_ok = true;
-            for (const auto& [ef_col, ef_rf] : tlcs_extra_rfs) {
-              if (!clean_tlcs->BlockMatchesZoneMaps(b, nullptr, ef_rf,
-                                                    ef_col)) {
+            for (const TlcsExtraRf& ef : tlcs_extra_rfs) {
+              if (!ef.negated && !clean_tlcs->BlockMatchesZoneMaps(
+                                     b, nullptr, ef.rf, ef.col)) {
                 extra_zm_ok = false;
                 break;
               }
@@ -3711,6 +3782,7 @@ bool TryParallelTableScan(
           std::vector<uint32_t> sel;
           sel.reserve(65536);
           std::vector<uint64_t> pax_mask_words;
+          std::vector<uint64_t> anti_mask_words;
           std::vector<TlcsFile::MmapPaxNativeColumn> s1_pax_cols(
               stage1_cols.size());
           std::vector<std::vector<uint8_t>> s1_data_scratch(stage1_cols.size());
@@ -4270,15 +4342,47 @@ bool TryParallelTableScan(
                       break;
                     }
                   }
-                  const RuntimeFilterGroup* ef_rf = tlcs_extra_rfs[ei].second;
+                  const TlcsExtraRf& ef = tlcs_extra_rfs[ei];
+                  const RuntimeFilterGroup* ef_rf = ef.rf;
                   const int64_t elo = ef_rf->Lo();
                   const uint64_t espan = static_cast<uint64_t>(ef_rf->Hi()) -
                                          static_cast<uint64_t>(elo) + 1ULL;
                   PaxDenseBitsetPred ef_pred{.lo = elo,
                                              .span = espan,
                                              .bits = ef_rf->dense_bits_data()};
-                  ok_jit = eval_col_dense(s1_pax_cols[s1_i], ef_pred, has_mask,
-                                          pax_mask_words.data(), &alive);
+                  if (!ef.negated) {
+                    ok_jit =
+                        eval_col_dense(s1_pax_cols[s1_i], ef_pred, has_mask,
+                                       pax_mask_words.data(), &alive);
+                  } else if (s1_pax_cols[s1_i].has_null && ef.allow_null) {
+                    // Under NOT EXISTS, NULL probe rows must survive even if
+                    // their dummy payload value collides with the dense set;
+                    // fall back to the NULL-aware Stage-1 path for this block.
+                    ok_jit = false;
+                    break;
+                  } else {
+                    anti_mask_words.resize(nwords);
+                    uint32_t anti_alive = rc;
+                    ok_jit =
+                        eval_col_dense(s1_pax_cols[s1_i], ef_pred,
+                                       /*and_mode=*/false,
+                                       anti_mask_words.data(), &anti_alive);
+                    if (ok_jit) {
+                      uint32_t new_alive = 0;
+                      for (uint32_t wi = 0; wi < nwords; ++wi) {
+                        const uint32_t rem = rc - (wi * 64);
+                        const uint64_t valid =
+                            (rem >= 64) ? ~uint64_t{0}
+                                        : ((uint64_t{1} << rem) - 1ULL);
+                        const uint64_t keep = (~anti_mask_words[wi]) & valid;
+                        pax_mask_words[wi] =
+                            has_mask ? (pax_mask_words[wi] & keep) : keep;
+                        new_alive += static_cast<uint32_t>(
+                            std::popcount(pax_mask_words[wi]));
+                      }
+                      alive = new_alive;
+                    }
+                  }
                   has_mask = true;
                 }
                 if (ok_jit && (!has_mask || alive > 0) && !all_match_peek) {
@@ -4367,7 +4471,9 @@ bool TryParallelTableScan(
                     for (size_t ei = 0;
                          null_ok && !sel.empty() && ei < extra_rf_s1_idx.size();
                          ++ei) {
-                      apply_null_mask(extra_rf_s1_idx[ei]);
+                      if (!tlcs_extra_rfs[ei].allow_null) {
+                        apply_null_mask(extra_rf_s1_idx[ei]);
+                      }
                     }
                     if (!all_match_peek) {
                       for (size_t pi = 0; null_ok && !sel.empty() &&
@@ -4415,8 +4521,8 @@ bool TryParallelTableScan(
                 // sparse-gather remaining Stage-1 columns in O(|sel|).
                 auto apply_rf_full =
                     [&](const TlcsFile::DecodedColumnChunk& col,
-                        const RuntimeFilterGroup* rf, uint32_t row_cnt,
-                        size_t* sel_n_out) {
+                        const RuntimeFilterGroup* rf, bool negated,
+                        bool allow_null, uint32_t row_cnt, size_t* sel_n_out) {
                       const int64_t* cells = col.int_cells.data();
                       size_t out_n = 0;
                       if (!col.has_null && rf->has_dense_bits()) {
@@ -4430,15 +4536,20 @@ bool TryParallelTableScan(
                           const bool hit =
                               off < span && ((bits[off >> 6] >> (off & 63)) &
                                              uint64_t{1}) != 0;
+                          const bool keep = negated ? !hit : hit;
                           sel[out_n] = r;
-                          out_n += static_cast<size_t>(hit);
+                          out_n += static_cast<size_t>(keep);
                         }
                       } else {
                         for (uint32_t r = 0; r < row_cnt; ++r) {
                           if (col.has_null && col.IsNull(r)) {
+                            if (negated && allow_null) {
+                              sel[out_n++] = r;
+                            }
                             continue;
                           }
-                          if (!rf->Reject(cells[r])) {
+                          const bool in_set = !rf->Reject(cells[r]);
+                          if (negated ? !in_set : in_set) {
                             sel[out_n++] = r;
                           }
                         }
@@ -4447,6 +4558,7 @@ bool TryParallelTableScan(
                     };
                 auto apply_rf_sel = [&](const TlcsFile::DecodedColumnChunk& col,
                                         const RuntimeFilterGroup* rf,
+                                        bool negated, bool allow_null,
                                         bool col_is_gathered,
                                         size_t* sel_n_io) {
                   const int64_t* cells = col.int_cells.data();
@@ -4464,8 +4576,9 @@ bool TryParallelTableScan(
                         const bool hit =
                             off < span &&
                             ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+                        const bool keep = negated ? !hit : hit;
                         sel[out_n] = sel[i];
-                        out_n += static_cast<size_t>(hit);
+                        out_n += static_cast<size_t>(keep);
                       }
                     } else {
                       for (size_t i = 0; i < cur_n; ++i) {
@@ -4475,8 +4588,9 @@ bool TryParallelTableScan(
                         const bool hit =
                             off < span &&
                             ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+                        const bool keep = negated ? !hit : hit;
                         sel[out_n] = r;
-                        out_n += static_cast<size_t>(hit);
+                        out_n += static_cast<size_t>(keep);
                       }
                     }
                   } else {
@@ -4484,9 +4598,13 @@ bool TryParallelTableScan(
                       const uint32_t idx =
                           col_is_gathered ? static_cast<uint32_t>(i) : sel[i];
                       if (col.has_null && col.IsNull(idx)) {
+                        if (negated && allow_null) {
+                          sel[out_n++] = sel[i];
+                        }
                         continue;
                       }
-                      if (!rf->Reject(cells[idx])) {
+                      const bool in_set = !rf->Reject(cells[idx]);
+                      if (negated ? !in_set : in_set) {
                         sel[out_n++] = sel[i];
                       }
                     }
@@ -4544,12 +4662,15 @@ bool TryParallelTableScan(
                   }
                   sel.resize(rc);
                   if (!stage1_rfs_ordered.empty()) {
-                    apply_rf_full(blk1.Column(0), stage1_rfs_ordered[0].rf, rc,
-                                  &sel_n);
+                    apply_rf_full(blk1.Column(0), stage1_rfs_ordered[0].rf,
+                                  stage1_rfs_ordered[0].negated,
+                                  stage1_rfs_ordered[0].allow_null, rc, &sel_n);
                     for (size_t ri = 1;
                          ri < stage1_rfs_ordered.size() && sel_n > 0; ++ri) {
                       apply_rf_sel(blk1.Column(0), stage1_rfs_ordered[ri].rf,
-                                   false, &sel_n);
+                                   stage1_rfs_ordered[ri].negated,
+                                   stage1_rfs_ordered[ri].allow_null, false,
+                                   &sel_n);
                     }
                   } else {
                     for (uint32_t r = 0; r < rc; ++r) {
@@ -4578,14 +4699,15 @@ bool TryParallelTableScan(
                         break;
                       }
                       sel.resize(rc);
-                      apply_rf_full(blk1.Column(item.s1_idx), item.rf, rc,
-                                    &sel_n);
+                      apply_rf_full(blk1.Column(item.s1_idx), item.rf,
+                                    item.negated, item.allow_null, rc, &sel_n);
                       has_sel = true;
                       if (sel_n == 0) {
                         break;
                       }
                     } else if (s1_full_decoded[item.s1_idx] != 0) {
-                      apply_rf_sel(blk1.Column(item.s1_idx), item.rf, false,
+                      apply_rf_sel(blk1.Column(item.s1_idx), item.rf,
+                                   item.negated, item.allow_null, false,
                                    &sel_n);
                       if (sel_n == 0) {
                         break;
@@ -4597,12 +4719,14 @@ bool TryParallelTableScan(
                               b, one_col,
                               std::span<const uint32_t>(sel.data(), sel_n),
                               table.GetSchema(), &blk_tmp, &io_scratch)) {
-                        apply_rf_sel(blk_tmp.Column(0), item.rf, true, &sel_n);
+                        apply_rf_sel(blk_tmp.Column(0), item.rf, item.negated,
+                                     item.allow_null, true, &sel_n);
                       } else {
                         if (!decode_one_s1(item.s1_idx)) {
                           return;
                         }
-                        apply_rf_sel(blk1.Column(item.s1_idx), item.rf, false,
+                        apply_rf_sel(blk1.Column(item.s1_idx), item.rf,
+                                     item.negated, item.allow_null, false,
                                      &sel_n);
                       }
                       if (sel_n == 0) {
@@ -5290,7 +5414,7 @@ bool TryParallelTableScan(
     for (auto it = lstable_extra_rfs.begin(); it != lstable_extra_rfs.end();
          ++it) {
       const auto* group = it->group;
-      if ((group == nullptr) || !group->has_dense_bits()) {
+      if (it->negated || (group == nullptr) || !group->has_dense_bits()) {
         continue;
       }
       const uint64_t span = static_cast<uint64_t>(group->Hi()) -
@@ -5394,7 +5518,8 @@ bool TryParallelTableScan(
     // yields an exact upper bound on surviving rows in O(|dict|), keeping
     // selective scans (e.g. TPC-DS Q78) on the columnar sink even when the
     // table is not sorted by the filter key.
-    auto tighten_with_dict_rf = [&](slot_t col, const RuntimeFilterGroup* rf) {
+    auto tighten_with_dict_rf = [&](slot_t col, const RuntimeFilterGroup* rf,
+                                    bool negated, bool allow_null) {
       if (rf == nullptr || col >= lstable_store->dictionaries.size()) {
         return;
       }
@@ -5407,17 +5532,23 @@ bool TryParallelTableScan(
       uint64_t exact_rows = 0;
       for (size_t code = 0; code < entries.size(); ++code) {
         const int64_t cnt = dict.code_counts[code];
-        if (cnt > 0 && !rf->Reject(entries[code])) {
+        const bool in_set = !rf->Reject(entries[code]);
+        if (cnt > 0 && (negated ? !in_set : in_set)) {
           exact_rows += static_cast<uint64_t>(cnt);
         }
+      }
+      if (negated && allow_null && dict.code_counts.size() > entries.size() &&
+          dict.code_counts[entries.size()] > 0) {
+        exact_rows += static_cast<uint64_t>(dict.code_counts[entries.size()]);
       }
       estimated_scan_rows = std::min(estimated_scan_rows, exact_rows);
     };
     if (lstable_key_column.has_value() && active_lstable_rf != nullptr) {
-      tighten_with_dict_rf(*lstable_key_column, active_lstable_rf);
+      tighten_with_dict_rf(*lstable_key_column, active_lstable_rf, false,
+                           false);
     }
     for (const LSTableExtraRf& erf : lstable_extra_rfs) {
-      tighten_with_dict_rf(erf.column, erf.group);
+      tighten_with_dict_rf(erf.column, erf.group, erf.negated, erf.allow_null);
     }
     // For non-dictionary integer columns with a membership RF (ExactSet /
     // Bloom / dense bits), take a small stratified sample across up to 4
@@ -5425,7 +5556,8 @@ bool TryParallelTableScan(
     // partkey filter on 180M-row lineitem) stay on the columnar sink instead
     // of falling back to row-by-row spilling.
     auto tighten_with_sampled_int_rf = [&](slot_t col,
-                                           const RuntimeFilterGroup* rf) {
+                                           const RuntimeFilterGroup* rf,
+                                           bool negated, bool allow_null) {
       if (rf == nullptr || lstable_store->blocks.empty() ||
           lstable_store->total_rows == 0 ||
           (!rf->has_dense_bits() && rf->ExactKeys() == nullptr &&
@@ -5464,8 +5596,15 @@ bool TryParallelTableScan(
         const size_t stride = std::max<size_t>(1, blk.row_count / 1024);
         for (size_t r = 0; r < blk.row_count; r += stride) {
           ++tested;
-          if (!kc.IsNull(r) && !rf->Reject(kc.IntAt(r))) {
-            ++accepted;
+          if (kc.IsNull(r)) {
+            if (negated && allow_null) {
+              ++accepted;
+            }
+          } else {
+            const bool in_set = !rf->Reject(kc.IntAt(r));
+            if (negated ? !in_set : in_set) {
+              ++accepted;
+            }
           }
         }
       }
@@ -5478,7 +5617,7 @@ bool TryParallelTableScan(
                 : std::max<uint64_t>(
                       4096, (mult * lstable_store->total_rows) / tested);
         estimated_scan_rows = std::min(estimated_scan_rows, est);
-      } else if (col < lstable_store->column_min_int.size() &&
+      } else if (!negated && col < lstable_store->column_min_int.size() &&
                  col < lstable_store->column_max_int.size() &&
                  lstable_store->column_min_int[col] <
                      lstable_store->column_max_int[col]) {
@@ -5499,10 +5638,12 @@ bool TryParallelTableScan(
       }
     };
     if (lstable_key_column.has_value() && active_lstable_rf != nullptr) {
-      tighten_with_sampled_int_rf(*lstable_key_column, active_lstable_rf);
+      tighten_with_sampled_int_rf(*lstable_key_column, active_lstable_rf, false,
+                                  false);
     }
     for (const LSTableExtraRf& erf : lstable_extra_rfs) {
-      tighten_with_sampled_int_rf(erf.column, erf.group);
+      tighten_with_sampled_int_rf(erf.column, erf.group, erf.negated,
+                                  erf.allow_null);
     }
   }
   const Schema& est_schema = pushed_projection != nullptr
@@ -6577,17 +6718,19 @@ bool TryParallelTableScan(
               for (const PrebuiltMembershipPredicate& pred :
                    scan_filter->prebuilt_membership) {
                 if (pred.runtime_filter != nullptr) {
-                  const slot_t full_col = to_full_col(pred.column);
-                  if (full_col < blk->columns.size()) {
-                    const LSTableColumnBlock& mcol = blk->columns[full_col];
-                    if (mcol.type == pred.domain_type &&
-                        (mcol.type == ValueType::kInt64 ||
-                         mcol.type == ValueType::kDate)) {
-                      if (!mcol.has_min_max ||
-                          pred.runtime_filter->RejectRange(mcol.min_int,
-                                                           mcol.max_int)) {
-                        zone_rejected = true;
-                        break;
+                  if (!pred.negated) {
+                    const slot_t full_col = to_full_col(pred.column);
+                    if (full_col < blk->columns.size()) {
+                      const LSTableColumnBlock& mcol = blk->columns[full_col];
+                      if (mcol.type == pred.domain_type &&
+                          (mcol.type == ValueType::kInt64 ||
+                           mcol.type == ValueType::kDate)) {
+                        if (!mcol.has_min_max ||
+                            pred.runtime_filter->RejectRange(mcol.min_int,
+                                                             mcol.max_int)) {
+                          zone_rejected = true;
+                          break;
+                        }
                       }
                     }
                   }
@@ -6746,6 +6889,8 @@ bool TryParallelTableScan(
               int64_t lo{0};
               int64_t hi{0};
               bool has_null{false};
+              bool negated{false};
+              bool allow_null{false};
               const RuntimeFilterGroup* group{nullptr};
             };
             constexpr size_t kMaxFastExtraRfs = 4;
@@ -6763,6 +6908,8 @@ bool TryParallelTableScan(
                   .lo = has_dense ? erf.group->Lo() : 0,
                   .hi = has_dense ? erf.group->Hi() : 0,
                   .has_null = ecol->has_null,
+                  .negated = erf.negated,
+                  .allow_null = erf.allow_null,
                   .group = erf.group,
               };
             }
@@ -6838,6 +6985,7 @@ bool TryParallelTableScan(
                       static_cast<uint64_t>(erf.hi) - elo_u;
                   size_t refined = 0;
                   if (!erf.has_null) {
+                    const uint64_t flip = erf.negated ? 1ULL : 0ULL;
                     for (size_t i = 0; i < out_n; ++i) {
                       const uint32_t r = out_sel[i];
                       const uint64_t off =
@@ -6848,9 +6996,9 @@ bool TryParallelTableScan(
                           static_cast<uint64_t>(in_range) &
                           ((ebits[safe_off >> 6] >> (safe_off & 63)) & 1ULL);
                       out_sel[refined] = r;
-                      refined += static_cast<size_t>(hit);
+                      refined += static_cast<size_t>(hit ^ flip);
                     }
-                  } else {
+                  } else if (!erf.negated) {
                     for (size_t i = 0; i < out_n; ++i) {
                       const uint32_t r = out_sel[i];
                       const uint64_t off =
@@ -6858,6 +7006,24 @@ bool TryParallelTableScan(
                       if (off <= espan_u &&
                           ((ebits[off >> 6] >> (off & 63)) & 1ULL) != 0 &&
                           !erf.col->IsNull(r)) {
+                        out_sel[refined++] = r;
+                      }
+                    }
+                  } else {
+                    for (size_t i = 0; i < out_n; ++i) {
+                      const uint32_t r = out_sel[i];
+                      if (erf.col->IsNull(r)) {
+                        if (erf.allow_null) {
+                          out_sel[refined++] = r;
+                        }
+                        continue;
+                      }
+                      const uint64_t off =
+                          static_cast<uint64_t>(ecells[r]) - elo_u;
+                      const bool in_set =
+                          off <= espan_u &&
+                          ((ebits[off >> 6] >> (off & 63)) & 1ULL) != 0;
+                      if (!in_set) {
                         out_sel[refined++] = r;
                       }
                     }
@@ -7277,23 +7443,25 @@ bool TryParallelTableScan(
                 for (size_t ei = 0; ei < fast_extra_rf_count; ++ei) {
                   const BlockExtraRf& erf = block_extra_rfs[ei];
                   if (erf.has_null && erf.col->IsNull(r)) [[unlikely]] {
-                    extra_ok = false;
-                    break;
+                    if (!erf.negated || !erf.allow_null) {
+                      extra_ok = false;
+                      break;
+                    }
+                    continue;
                   }
                   const int64_t kv = erf.col->int_cells[r];
+                  bool in_set = false;
                   if (erf.dense_bits != nullptr) {
-                    if (kv < erf.lo || kv > erf.hi) {
-                      extra_ok = false;
-                      break;
+                    if (kv >= erf.lo && kv <= erf.hi) {
+                      const uint64_t off = static_cast<uint64_t>(kv) -
+                                           static_cast<uint64_t>(erf.lo);
+                      in_set = (erf.dense_bits[off >> 6] &
+                                (uint64_t{1} << (off & 63))) != 0;
                     }
-                    const uint64_t off = static_cast<uint64_t>(kv) -
-                                         static_cast<uint64_t>(erf.lo);
-                    if ((erf.dense_bits[off >> 6] &
-                         (uint64_t{1} << (off & 63))) == 0) {
-                      extra_ok = false;
-                      break;
-                    }
-                  } else if (erf.group->Reject(kv)) {
+                  } else {
+                    in_set = !erf.group->Reject(kv);
+                  }
+                  if (erf.negated ? in_set : !in_set) {
                     extra_ok = false;
                     break;
                   }
@@ -7304,8 +7472,15 @@ bool TryParallelTableScan(
                        ei < lstable_extra_rfs.size(); ++ei) {
                     const LSTableExtraRf& erf = lstable_extra_rfs[ei];
                     const LSTableColumnBlock& ecol = blk->columns[erf.column];
-                    if ((ecol.has_null && ecol.IsNull(r)) ||
-                        erf.group->Reject(ecol.int_cells[r])) {
+                    if (ecol.has_null && ecol.IsNull(r)) {
+                      if (!erf.negated || !erf.allow_null) {
+                        extra_ok = false;
+                        break;
+                      }
+                      continue;
+                    }
+                    const bool in_set = !erf.group->Reject(ecol.int_cells[r]);
+                    if (erf.negated ? in_set : !in_set) {
                       extra_ok = false;
                       break;
                     }

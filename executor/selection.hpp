@@ -39,7 +39,7 @@ class ExpressionBase;
 class Selection : public ExecutorBase {
  public:
   Selection(Expression exp, Schema schema, Executor src,
-            size_t jit_threshold_rows = 20'000'000);
+            size_t jit_threshold_rows = JitDefaultThresholdRows());
   Selection(const Selection&) = delete;
   Selection(Selection&&) = delete;
   Selection& operator=(const Selection&) = delete;
@@ -108,6 +108,7 @@ class Selection : public ExecutorBase {
   size_t jit_batches_{0};
   size_t simd_batches_{0};
   size_t jit_threshold_rows_;
+  size_t jit_early_promotion_rows_;
   size_t rows_seen_{0};
   size_t rows_selected_{0};
   // Surviving row indices of the current input batch; reused across batches

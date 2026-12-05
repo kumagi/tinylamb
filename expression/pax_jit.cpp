@@ -100,6 +100,62 @@ inline uint32_t PopcountMaskWords(const uint64_t* words,
   }
   return alive;
 }
+
+constexpr uint8_t ReverseByte8(uint8_t b) noexcept {
+  b = static_cast<uint8_t>(((b & 0xF0U) >> 4U) | ((b & 0x0FU) << 4U));
+  b = static_cast<uint8_t>(((b & 0xCCU) >> 2U) | ((b & 0x33U) << 2U));
+  b = static_cast<uint8_t>(((b & 0xAAU) >> 1U) | ((b & 0x55U) << 1U));
+  return b;
+}
+
+constexpr std::array<uint8_t, 256> MakeBitRevTable() noexcept {
+  std::array<uint8_t, 256> t{};
+  for (uint32_t i = 0; i < 256U; ++i) {
+    t[i] = ReverseByte8(static_cast<uint8_t>(i));
+  }
+  return t;
+}
+
+inline constexpr std::array<uint8_t, 256> kBitRevTable = MakeBitRevTable();
+
+// Applies a PaxChunk cell's MSB-first null bitmap (`bit i == 1` => row i is
+// NULL) to LSB-first `mask_words` (`bit i == 1` => row i is selected),
+// clearing NULL rows (`mask_words[w] &= valid_word`) and returning popcount.
+inline uint32_t ApplyCellNonNullMask(uint32_t n, const uint8_t* null_bmp,
+                                     uint64_t* mask_words) noexcept {
+  const uint32_t nwords = (n + 63U) / 64U;
+  if (null_bmp != nullptr) {
+    const size_t nbytes = (static_cast<size_t>(n) + 7U) / 8U;
+    for (size_t byte = 0; byte < nbytes; ++byte) {
+      const auto shift = static_cast<unsigned>(8U * (byte & 7U));
+      mask_words[byte >> 3U] &=
+          ~(static_cast<uint64_t>(kBitRevTable[null_bmp[byte]]) << shift);
+    }
+  }
+  if ((n & 63U) != 0U && nwords > 0U) {
+    mask_words[nwords - 1] &= (uint64_t{1} << (n & 63U)) - 1ULL;
+  }
+  return PopcountMaskWords(mask_words, nwords);
+}
+
+inline uint32_t CountCellNonNullRows(uint32_t n,
+                                     const uint8_t* null_bmp) noexcept {
+  if (null_bmp == nullptr) {
+    return n;
+  }
+  uint32_t nulls = 0;
+  const uint32_t full_bytes = n >> 3U;
+  for (uint32_t byte = 0; byte < full_bytes; ++byte) {
+    nulls += static_cast<uint32_t>(std::popcount(null_bmp[byte]));
+  }
+  const uint32_t rem = n & 7U;
+  if (rem != 0U) {
+    const auto tail_mask = static_cast<uint8_t>(0xFFU << (8U - rem));
+    nulls += static_cast<uint32_t>(
+        std::popcount(static_cast<uint8_t>(null_bmp[full_bytes] & tail_mask)));
+  }
+  return n - nulls;
+}
 using pax_detail::BitsNeeded;
 using pax_detail::ReadBE16;
 using pax_detail::ReadBE32;
@@ -4786,8 +4842,20 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
     return PopcountMaskWords(mask_words, nwords);
   }
 
+  bool null_truncated = false;
+  const uint8_t* null_bmp =
+      chunk.CellHasNull(g, pred.col)
+          ? chunk.CellNullBits(g, pred.col, &null_truncated)
+          : nullptr;
+  auto finish_mask = [&](uint32_t alive) noexcept -> uint32_t {
+    if (null_bmp != nullptr && alive > 0U) {
+      return ApplyCellNonNullMask(n, null_bmp, mask_words);
+    }
+    return alive;
+  };
+
 #ifdef TINYLAMB_HAS_LLVM
-  if (!chunk.CellHasNull(g, pred.col)) {
+  if (!null_truncated) {
     const RegionSlice reg = GetRegionSlice(chunk, g, pred.col);
     if (reg.scheme == PaxChunk::Scheme::kConst && reg.Size() >= 8) {
       const auto v = static_cast<int64_t>(ReadBE64(reg.begin));
@@ -4801,9 +4869,9 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
           const uint32_t rem = n - (w * 64);
           mask_words[w] = (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
         }
-        return n;
+        return finish_mask(n);
       }
-      return PopcountMaskWords(mask_words, nwords);
+      return finish_mask(PopcountMaskWords(mask_words, nwords));
     }
 
     if (reg.scheme == PaxChunk::Scheme::kBitWeave && reg.Size() >= 9) {
@@ -4824,17 +4892,18 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
               mask_words[wi] =
                   (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
             }
-            return n;
+            return finish_mask(n);
           }
-          return PopcountMaskWords(mask_words, nwords);
+          return finish_mask(PopcountMaskWords(mask_words, nwords));
         }
         if (proj == 2) {
           if (auto fn =
                   GetBitWeaveMaskKernel(w, and_mode, &stats->compile_ms)) {
             const size_t payload_bytes = reg.Size() - 9;
             const uint32_t safe_n = SafeBitUnpackCount(payload_bytes, n, w);
-            return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n,
-                      safe_n, u_lo, u_hi - u_lo, mask_words);
+            return finish_mask(
+                fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
+                   u_lo, u_hi - u_lo, mask_words));
           }
         }
       }
@@ -4859,7 +4928,7 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
         if (auto fn =
                 GetDict64MaskKernel(pd.cw, and_mode, &stats->compile_ms)) {
           const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-          return fn(pd.codes, n, safe_n, pass_mask, mask_words);
+          return finish_mask(fn(pd.codes, n, safe_n, pass_mask, mask_words));
         }
       }
     }
@@ -4867,8 +4936,8 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
     if (reg.scheme == PaxChunk::Scheme::kPlain &&
         reg.Size() >= static_cast<size_t>(n) * 8) {
       if (auto fn = GetPlainMaskKernel(and_mode, &stats->compile_ms)) {
-        return fn(reinterpret_cast<const uint8_t*>(reg.begin), n, r.lo, r.hi,
-                  mask_words);
+        return finish_mask(fn(reinterpret_cast<const uint8_t*>(reg.begin), n,
+                              r.lo, r.hi, mask_words));
       }
     }
 
@@ -4891,15 +4960,15 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
             mask_words[wi] =
                 (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
           }
-          return n;
+          return finish_mask(n);
         }
-        return PopcountMaskWords(mask_words, nwords);
+        return finish_mask(PopcountMaskWords(mask_words, nwords));
       }
       if (proj == 2) {
         if (auto fn =
                 GetForBpMaskKernel(reg.param, and_mode, &stats->compile_ms)) {
-          return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
-                    u_hi - u_lo, mask_words);
+          return finish_mask(fn(reinterpret_cast<const uint8_t*>(reg.begin + 8),
+                                n, u_lo, u_hi - u_lo, mask_words));
         }
       }
     }
@@ -4921,14 +4990,14 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
             mask_words[wi] =
                 (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
           }
-          return n;
+          return finish_mask(n);
         }
-        return PopcountMaskWords(mask_words, nwords);
+        return finish_mask(PopcountMaskWords(mask_words, nwords));
       }
       if (auto fn = GetBitmapMaskKernel(/*invert=*/!tok, and_mode,
                                         &stats->compile_ms)) {
-        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n,
-                  mask_words);
+        return finish_mask(fn(reinterpret_cast<const uint8_t*>(reg.begin + 16),
+                              n, mask_words));
       }
     }
 
@@ -4938,9 +5007,9 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
         RecordDecompressedJit(stats, reg.scheme, PaxJitOpKind::kFilterIntMask,
                               n, static_cast<uint64_t>(n) * sizeof(int64_t),
                               /*bump_executed=*/false);
-        return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
-                  static_cast<uint32_t>(reg.scheme), reg.param, n, r.lo, r.hi,
-                  mask_words);
+        return finish_mask(fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
+                              static_cast<uint32_t>(reg.scheme), reg.param, n,
+                              r.lo, r.hi, mask_words));
       }
     }
   }
@@ -4961,6 +5030,9 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
     const uint32_t wlen = std::min<uint32_t>(64, n - base_r);
     uint64_t word = 0;
     for (uint32_t bi = 0; bi < wlen; ++bi) {
+      if (null_truncated && chunk.IsCellNull(g, pred.col, base_r + bi)) {
+        continue;
+      }
       const int64_t v = (*fallback_buf)[base_r + bi];
       if (v >= r.lo && v <= r.hi) {
         word |= (uint64_t{1} << bi);
@@ -4970,7 +5042,7 @@ uint32_t EvalIntPredToMask(const PaxChunk& chunk, uint32_t g,
     mask_words[wi] = out_w;
     alive += static_cast<uint32_t>(std::popcount(out_w));
   }
-  return alive;
+  return finish_mask(alive);
 }
 
 uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
@@ -4983,8 +5055,20 @@ uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
     return 0;
   }
 
+  bool null_truncated = false;
+  const uint8_t* null_bmp =
+      chunk.CellHasNull(g, pred.col)
+          ? chunk.CellNullBits(g, pred.col, &null_truncated)
+          : nullptr;
+  auto finish_mask = [&](uint32_t alive) noexcept -> uint32_t {
+    if (null_bmp != nullptr && alive > 0U) {
+      return ApplyCellNonNullMask(n, null_bmp, mask_words);
+    }
+    return alive;
+  };
+
 #ifdef TINYLAMB_HAS_LLVM
-  if (!chunk.CellHasNull(g, pred.col)) {
+  if (!null_truncated) {
     const RegionSlice reg = GetRegionSlice(chunk, g, pred.col);
     if (reg.scheme == PaxChunk::Scheme::kOpDict ||
         reg.scheme == PaxChunk::Scheme::kDict) {
@@ -5011,14 +5095,14 @@ uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
               mask_words[wi] =
                   (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
             }
-            return n;
+            return finish_mask(n);
           }
-          return PopcountMaskWords(mask_words, nwords);
+          return finish_mask(PopcountMaskWords(mask_words, nwords));
         }
         if (auto fn =
                 GetDict64MaskKernel(pd.cw, and_mode, &stats->compile_ms)) {
           const uint32_t safe_n = SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-          return fn(pd.codes, n, safe_n, pass_mask, mask_words);
+          return finish_mask(fn(pd.codes, n, safe_n, pass_mask, mask_words));
         }
       }
     }
@@ -5044,9 +5128,9 @@ uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
             mask_words[wi] =
                 (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
           }
-          return n;
+          return finish_mask(n);
         }
-        return PopcountMaskWords(mask_words, nwords);
+        return finish_mask(PopcountMaskWords(mask_words, nwords));
       }
     }
 
@@ -5063,7 +5147,7 @@ uint32_t EvalVarcharInToMask(const PaxChunk& chunk, uint32_t g,
         RecordDecompressedJit(stats, reg.scheme,
                               PaxJitOpKind::kFilterVarcharInMask, n,
                               decomp_bytes, /*bump_executed=*/false);
-        return alive;
+        return finish_mask(alive);
       }
     }
   }
@@ -5541,16 +5625,83 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumColumn(
           continue;
         }
       }
+    } else {
+      bool null_truncated = false;
+      const uint8_t* null_bmp =
+          chunk.CellNullBits(g, pred.col, &null_truncated);
+      if (!null_truncated && null_bmp != nullptr) {
+        alignas(64) std::array<uint64_t, 16> stack_mask{};
+        std::vector<uint64_t> heap_mask;
+        uint64_t* mask_ptr = stack_mask.data();
+        const uint32_t nwords = (n + 63U) / 64U;
+        if (nwords > stack_mask.size()) {
+          heap_mask.resize(nwords, 0);
+          mask_ptr = heap_mask.data();
+        }
+        const uint32_t alive =
+            EvalIntPredToMask(chunk, g, pred, r, /*and_mode=*/false, mask_ptr,
+                              &res.stats, &fallback_buf);
+        if (alive == 0U) {
+          ++res.stats.rgs_pruned_empty;
+          continue;
+        }
+        const RegionSlice reg = GetRegionSlice(chunk, g, pred.col);
+        CompressedColDesc d0{};
+        std::array<int64_t, 64> dict0{};
+        if (PrepareCompressedCol(reg, &d0, &dict0)) {
+          auto k = GetCompressedMonoAggKernel(
+              /*mode=*/0, d0.kind, d0.width, ColReadKind::kConst, 0,
+              /*all_inside=*/false, &res.stats.compile_ms);
+          if (k && k->fn_ptr != nullptr) {
+            const auto fn = reinterpret_cast<SparseMonoAggFn>(k->fn_ptr);
+            int64_t slo = 0, shi = 0;
+            fn(mask_ptr, n, d0.payload, d0.base, d0.safe_n, d0.dict_vals,
+               nullptr, 0, 0, nullptr, 1, 0, &slo, &shi);
+            res.count += alive;
+            res.sum += CombineI128(slo, shi);
+            ++res.stats.rgs_jit_executed;
+            continue;
+          }
+        }
+        fallback_buf.resize(n);
+        chunk.DecodeInt64ColumnRg(pred.col, g, fallback_buf.data());
+        res.count += alive;
+        for (uint32_t wi = 0; wi < nwords; ++wi) {
+          uint64_t w = mask_ptr[wi];
+          while (w != 0U) {
+            const auto bi = static_cast<uint32_t>(std::countr_zero(w));
+            w &= w - 1U;
+            res.sum += static_cast<__int128>(fallback_buf[(wi * 64U) + bi]);
+          }
+        }
+        RecordDecompressedJit(&res.stats, reg.scheme,
+                              PaxJitOpKind::kFilterCountSumInt, n,
+                              static_cast<uint64_t>(n) * sizeof(int64_t));
+        continue;
+      }
     }
 #endif
 
     // Verified fallback
+    bool null_truncated = false;
+    const uint8_t* null_bmp =
+        chunk.CellHasNull(g, pred.col)
+            ? chunk.CellNullBits(g, pred.col, &null_truncated)
+            : nullptr;
     RecordFallbackDecomp(&res.stats, GetRegionSlice(chunk, g, pred.col).scheme,
                          PaxJitOpKind::kFilterCountSumInt, n,
                          static_cast<uint64_t>(n) * sizeof(int64_t));
     fallback_buf.resize(n);
     chunk.DecodeInt64ColumnRg(pred.col, g, fallback_buf.data());
     for (uint32_t i = 0; i < n; ++i) {
+      if (null_bmp != nullptr &&
+          ((static_cast<unsigned>(null_bmp[i >> 3U]) >> (7U - (i & 7U))) &
+           1U) != 0U) {
+        continue;
+      }
+      if (null_truncated && chunk.IsCellNull(g, pred.col, i)) {
+        continue;
+      }
       const int64_t v = fallback_buf[i];
       if (v >= r.lo && v <= r.hi) {
         ++res.count;
@@ -5579,7 +5730,12 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountVarcharIn(
     }
 
 #ifdef TINYLAMB_HAS_LLVM
-    if (!chunk.CellHasNull(g, pred.col)) {
+    bool null_truncated = false;
+    const uint8_t* null_bmp =
+        chunk.CellHasNull(g, pred.col)
+            ? chunk.CellNullBits(g, pred.col, &null_truncated)
+            : nullptr;
+    if (!null_truncated) {
       const RegionSlice reg = GetRegionSlice(chunk, g, pred.col);
       if (reg.scheme == PaxChunk::Scheme::kOpDict ||
           reg.scheme == PaxChunk::Scheme::kDict) {
@@ -5599,16 +5755,44 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountVarcharIn(
             ++res.stats.rgs_pruned_empty;
             continue;
           }
-          auto k =
-              GetDict64FilterSumKernel(pd.cw, false, &res.stats.compile_ms);
-          if (k && k->fn_ptr != nullptr) {
-            const auto fn = reinterpret_cast<Dict64FilterSumFn>(k->fn_ptr);
-            const uint32_t safe_n =
-                SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-            int64_t dummy = 0;
-            res.count += fn(pd.codes, n, safe_n, pass_mask, nullptr, &dummy);
-            ++res.stats.rgs_jit_executed;
-            continue;
+          if (null_bmp == nullptr) {
+            auto k =
+                GetDict64FilterSumKernel(pd.cw, false, &res.stats.compile_ms);
+            if (k && k->fn_ptr != nullptr) {
+              const auto fn = reinterpret_cast<Dict64FilterSumFn>(k->fn_ptr);
+              const uint32_t safe_n =
+                  SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
+              int64_t dummy = 0;
+              res.count += fn(pd.codes, n, safe_n, pass_mask, nullptr, &dummy);
+              ++res.stats.rgs_jit_executed;
+              continue;
+            }
+          } else {
+            if (pass_mask == ((uint64_t{1} << pd.ncodes) - 1ULL)) {
+              res.count += CountCellNonNullRows(n, null_bmp);
+              ++res.stats.rgs_jit_executed;
+              continue;
+            }
+            if (auto fn = GetDict64MaskKernel(pd.cw, /*and_mode=*/false,
+                                              &res.stats.compile_ms)) {
+              alignas(64) std::array<uint64_t, 16> stack_mask{};
+              std::vector<uint64_t> heap_mask;
+              uint64_t* mask_ptr = stack_mask.data();
+              const uint32_t nwords = (n + 63U) / 64U;
+              if (nwords > stack_mask.size()) {
+                heap_mask.resize(nwords, 0);
+                mask_ptr = heap_mask.data();
+              }
+              const uint32_t safe_n =
+                  SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
+              const uint32_t raw_alive =
+                  fn(pd.codes, n, safe_n, pass_mask, mask_ptr);
+              res.count += (raw_alive > 0U)
+                               ? ApplyCellNonNullMask(n, null_bmp, mask_ptr)
+                               : 0U;
+              ++res.stats.rgs_jit_executed;
+              continue;
+            }
           }
         }
       }
@@ -5624,7 +5808,8 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountVarcharIn(
             }
           }
           if (hit) {
-            res.count += n;
+            res.count +=
+                (null_bmp != nullptr) ? CountCellNonNullRows(n, null_bmp) : n;
           }
           ++res.stats.rgs_jit_executed;
           continue;
@@ -5635,10 +5820,15 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountVarcharIn(
                                                       &res.stats.compile_ms)) {
           alignas(64) std::array<uint64_t, 16> tmp_mask{};
           uint64_t decomp_bytes = 0;
-          res.count += fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
-                          static_cast<uint32_t>(reg.scheme), reg.param, n,
-                          pred.values.data(), pred.values.size(),
-                          tmp_mask.data(), &decomp_bytes);
+          uint32_t alive =
+              fn(&MatchPaxSubRegionVarcharIn, reg.begin, reg.Size(),
+                 static_cast<uint32_t>(reg.scheme), reg.param, n,
+                 pred.values.data(), pred.values.size(), tmp_mask.data(),
+                 &decomp_bytes);
+          if (null_bmp != nullptr && alive > 0U) {
+            alive = ApplyCellNonNullMask(n, null_bmp, tmp_mask.data());
+          }
+          res.count += alive;
           RecordDecompressedJit(&res.stats, reg.scheme,
                                 PaxJitOpKind::kFilterVarcharInMask, n,
                                 decomp_bytes);
@@ -6120,7 +6310,18 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
                               std::vector<int64_t>* fallback_buf) {
   const uint32_t n = chunk.GetFooter().row_counts[g];
   const uint32_t nwords = (n + 63) / 64;
-  if (!chunk.CellHasNull(g, pred.col)) {
+  bool null_truncated = false;
+  const uint8_t* null_bmp =
+      chunk.CellHasNull(g, pred.col)
+          ? chunk.CellNullBits(g, pred.col, &null_truncated)
+          : nullptr;
+  auto finish_mask = [&](uint32_t alive) noexcept -> uint32_t {
+    if (null_bmp != nullptr && alive > 0U) {
+      return ApplyCellNonNullMask(n, null_bmp, mask_words);
+    }
+    return alive;
+  };
+  if (!null_truncated) {
     const RegionSlice reg = GetRegionSlice(chunk, g, pred.col);
     const auto alp = ParseZeroExcAlp(reg);
     if (alp.valid) {
@@ -6142,9 +6343,9 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
               mask_words[wi] =
                   (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
             }
-            return n;
+            return finish_mask(n);
           }
-          return PopcountMaskWords(mask_words, nwords);
+          return finish_mask(PopcountMaskWords(mask_words, nwords));
         }
         if (alp.backend == PaxChunk::Scheme::kBitWeave &&
             alp.inner.Size() >= 9) {
@@ -6166,17 +6367,18 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
                   mask_words[wi] =
                       (rem >= 64) ? ~0ULL : ((uint64_t{1} << rem) - 1ULL);
                 }
-                return n;
+                return finish_mask(n);
               }
-              return PopcountMaskWords(mask_words, nwords);
+              return finish_mask(PopcountMaskWords(mask_words, nwords));
             }
             if (proj == 2) {
               if (auto fn =
                       GetBitWeaveMaskKernel(w, and_mode, &stats->compile_ms)) {
                 const size_t payload_bytes = alp.inner.Size() - 9;
                 const uint32_t safe_n = SafeBitUnpackCount(payload_bytes, n, w);
-                return fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9),
-                          n, safe_n, u_lo, u_hi - u_lo, mask_words);
+                return finish_mask(
+                    fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9), n,
+                       safe_n, u_lo, u_hi - u_lo, mask_words));
               }
             }
           }
@@ -6201,7 +6403,8 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
                     GetDict64MaskKernel(pd.cw, and_mode, &stats->compile_ms)) {
               const uint32_t safe_n =
                   SafeBitUnpackCount(pd.codes_bytes, n, pd.cw);
-              return fn(pd.codes, n, safe_n, pass_mask, mask_words);
+              return finish_mask(
+                  fn(pd.codes, n, safe_n, pass_mask, mask_words));
             }
           }
         }
@@ -6219,9 +6422,9 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
                               PaxJitOpKind::kFilterDoubleMask, n,
                               static_cast<uint64_t>(n) * sizeof(double),
                               /*bump_executed=*/false);
-        return fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
-                  static_cast<uint32_t>(reg.scheme), reg.param, n, pred.lo,
-                  pred.hi, mask_words);
+        return finish_mask(fn(&DecodePaxSubRegionNumeric, reg.begin, reg.Size(),
+                              static_cast<uint32_t>(reg.scheme), reg.param, n,
+                              pred.lo, pred.hi, mask_words));
       }
     }
 #endif
@@ -6239,6 +6442,9 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
     const uint32_t wlen = std::min<uint32_t>(64, n - base_r);
     uint64_t word = 0;
     for (uint32_t bi = 0; bi < wlen; ++bi) {
+      if (null_truncated && chunk.IsCellNull(g, pred.col, base_r + bi)) {
+        continue;
+      }
       double v = 0.0;
       std::memcpy(&v, &(*fallback_buf)[base_r + bi], sizeof(v));
       const bool lo_ok =
@@ -6253,7 +6459,7 @@ uint32_t EvalDoublePredToMask(const PaxChunk& chunk, uint32_t g,
     mask_words[wi] = out_w;
     alive += static_cast<uint32_t>(std::popcount(out_w));
   }
-  return alive;
+  return finish_mask(alive);
 }
 
 // Sparse/dense compressed kAlp DOUBLE scalar aggregate JIT kernel.

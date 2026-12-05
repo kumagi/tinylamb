@@ -3569,17 +3569,39 @@ Status EvalInMemoryPartitionGroup(TransactionContext* txn,
   // full-row copy of the whole partition just to strip the trailing
   // sequence/partition/order prefix columns.
   static const relational_detail::CteMap kEmptyCtes;
-  std::vector<Value> out_vals;
-  for (const OocWindowSink::CallSpec& call : group.calls) {
+  if (group.calls.size() == 1) {
+    std::vector<Value> out_vals;
     RETURN_IF_FAIL(relational_detail::ComputeOneWindow(
-        *txn, *call.expr, *part_rows, input_schema, nullptr, kEmptyCtes,
-        &out_vals));
+        *txn, *group.calls[0].expr, *part_rows, input_schema, nullptr,
+        kEmptyCtes, &out_vals));
     if (out_vals.size() != part_rows->size()) {
       return StatusError(StatusCode::kUnknown, "window output width mismatch");
     }
-    const size_t target_slot = input_width + call.output_idx;
+    const size_t target_slot = input_width + group.calls[0].output_idx;
     for (size_t r = 0; r < part_rows->size(); ++r) {
       (*part_rows)[r].values_[target_slot] = std::move(out_vals[r]);
+    }
+    return Status::kSuccess;
+  }
+  std::vector<const WindowFunctionCallExpression*> calls;
+  calls.reserve(group.calls.size());
+  for (const OocWindowSink::CallSpec& call : group.calls) {
+    calls.push_back(call.expr);
+  }
+  std::vector<std::vector<Value>> computed_cols;
+  RETURN_IF_FAIL(relational_detail::ComputeWindowColumns(
+      *txn, calls, *part_rows, input_schema, nullptr, kEmptyCtes,
+      &computed_cols));
+  if (computed_cols.size() != group.calls.size()) {
+    return StatusError(StatusCode::kUnknown, "window output width mismatch");
+  }
+  for (size_t c = 0; c < group.calls.size(); ++c) {
+    if (computed_cols[c].size() != part_rows->size()) {
+      return StatusError(StatusCode::kUnknown, "window output width mismatch");
+    }
+    const size_t target_slot = input_width + group.calls[c].output_idx;
+    for (size_t r = 0; r < part_rows->size(); ++r) {
+      (*part_rows)[r].values_[target_slot] = std::move(computed_cols[c][r]);
     }
   }
   return Status::kSuccess;
@@ -4568,9 +4590,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
             StatusCode::kInvalidArgument,
             "OocWindowSink requires non-null TransactionContext");
       }
-      for (const NamedExpression& item : outputs_) {
+      if (outputs_.size() == 1) {
         const WindowFunctionCallExpression& call =
-            item.expression->AsWindowFunctionCallExpression();
+            outputs_[0].expression->AsWindowFunctionCallExpression();
         std::vector<Value> computed;
         RETURN_IF_FAIL(relational_detail::ComputeOneWindow(
             *ctx->txn, call, in_mem_rows_, input_schema_, nullptr, kEmptyCtes,
@@ -4581,6 +4603,34 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
         }
         for (size_t i = 0; i < in_mem_rows_.size(); ++i) {
           in_mem_rows_[i].values_.push_back(std::move(computed[i]));
+        }
+      } else {
+        std::vector<const WindowFunctionCallExpression*> calls;
+        calls.reserve(outputs_.size());
+        for (const NamedExpression& item : outputs_) {
+          calls.push_back(&item.expression->AsWindowFunctionCallExpression());
+        }
+        std::vector<std::vector<Value>> computed_cols;
+        RETURN_IF_FAIL(relational_detail::ComputeWindowColumns(
+            *ctx->txn, calls, in_mem_rows_, input_schema_, nullptr, kEmptyCtes,
+            &computed_cols));
+        if (computed_cols.size() != outputs_.size()) {
+          return StatusError(StatusCode::kUnknown,
+                             "window output width mismatch");
+        }
+        for (const auto& col : computed_cols) {
+          if (col.size() != in_mem_rows_.size()) {
+            return StatusError(StatusCode::kUnknown,
+                               "window output width mismatch");
+          }
+        }
+        const size_t target_width =
+            input_schema_.ColumnCount() + outputs_.size();
+        for (size_t i = 0; i < in_mem_rows_.size(); ++i) {
+          in_mem_rows_[i].values_.reserve(target_width);
+          for (size_t c = 0; c < computed_cols.size(); ++c) {
+            in_mem_rows_[i].values_.push_back(std::move(computed_cols[c][i]));
+          }
         }
       }
     }

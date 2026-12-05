@@ -31,6 +31,7 @@
 #include "executor/values.hpp"
 #include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/jit.hpp"
@@ -1008,6 +1009,39 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
       }
     }
+    if (!enforced && out->operators.empty() && sel->Predicate() != nullptr) {
+      if (const auto* deferred =
+              dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
+        if (const auto stage_id = deferred->UpstreamStageId();
+            stage_id.has_value() && *stage_id < graph->stages.size()) {
+          if (auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
+                  graph->stages[*stage_id].sink.get());
+              agg_sink != nullptr && !agg_sink->OutputLimit().has_value()) {
+            const Schema& src_schema = sel->Src()->GetSchema();
+            const Schema& agg_schema = agg_sink->OutputSchema();
+            bool schema_matches =
+                (src_schema.ColumnCount() == agg_schema.ColumnCount());
+            for (size_t i = 0; schema_matches && i < src_schema.ColumnCount();
+                 ++i) {
+              if (src_schema.GetColumn(i).Name() !=
+                  agg_schema.GetColumn(i).Name()) {
+                schema_matches = false;
+              }
+            }
+            if (schema_matches) {
+              Expression combined =
+                  agg_sink->HavingPredicate()
+                      ? BinaryExpressionExp(agg_sink->HavingPredicate(),
+                                            BinaryOperation::kAnd,
+                                            sel->Predicate())
+                      : sel->Predicate();
+              agg_sink->SetHavingPredicate(std::move(combined));
+              enforced = true;
+            }
+          }
+        }
+      }
+    }
     if (!enforced) {
       out->operators.push_back(std::make_shared<FilterOp>(
           sel->Predicate(), sel->Src()->GetSchema()));
@@ -1075,6 +1109,22 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     RETURN_IF_FAIL(LowerNode(lim->Src(), ctx, custom_hook, graph, out));
     // LimitCount() == 0 is the unbounded sentinel used for OFFSET-only plans.
     const bool has_limit = (lim->LimitCount() > 0);
+    if (has_limit && lim->LimitOffset() == 0 && out->operators.empty()) {
+      if (const auto* deferred =
+              dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
+        if (const auto stage_id = deferred->UpstreamStageId();
+            stage_id.has_value() && *stage_id < graph->stages.size()) {
+          if (auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
+                  graph->stages[*stage_id].sink.get())) {
+            const size_t effective_limit =
+                agg_sink->OutputLimit().has_value()
+                    ? std::min(*agg_sink->OutputLimit(), lim->LimitCount())
+                    : lim->LimitCount();
+            agg_sink->SetOutputLimit(effective_limit);
+          }
+        }
+      }
+    }
     out->operators.push_back(std::make_shared<LimitOp>(
         lim->LimitCount(), lim->LimitOffset(), has_limit));
     out->schema = lim->GetSchema();
@@ -1257,6 +1307,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           agg->Child()->GetSchema(), group_key_exprs, std::move(agg_owners),
           agg_schema, agg->StrategyName());
       sink->SetExplainHeader(agg->ToString());
+      if (agg->Having()) {
+        sink->SetHavingPredicate(agg->Having());
+      }
       RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sink),
                                    agg->StrategyName(), agg_schema));
 
@@ -1287,10 +1340,6 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                      "AggregateOrder", agg_schema));
       }
 
-      if (agg->Having()) {
-        out->operators.push_back(
-            std::make_shared<FilterOp>(agg->Having(), agg_schema));
-      }
       out->schema = agg_schema;
       return Status::kSuccess;
     }

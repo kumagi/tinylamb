@@ -2388,6 +2388,20 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
       CompileScanFilter(effective_predicates, relation->schema, &compile_env);
   RETURN_IF_FAIL(relation->FinishSpill());
   RETURN_IF_FAIL(relation->GetStatus());
+  if (scan_filter.compile_decided_reject) {
+    Relation filtered(context.execution_runtime());
+    filtered.schema = relation->schema;
+    CopyExecutionStats(&filtered, *relation);
+    RETURN_IF_FAIL(filtered.FinishSpill());
+    RETURN_IF_FAIL(filtered.GetStatus());
+    *relation = std::move(filtered);
+    if (context.execution_runtime() != nullptr) {
+      context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
+    }
+    return Status::kSuccess;
+  }
+  const CompiledScanFilter* serial_filter = &scan_filter;
+  CompiledScanFilter residual_only;
   if (scan_filter.residual.empty() || scan_filter.residual_bytecode) {
     Relation filtered(context.execution_runtime());
     filtered.schema = relation->schema;
@@ -2415,26 +2429,26 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
     prefiltered.schema = relation->schema;
     CopyExecutionStats(&prefiltered, *relation);
     Status pre_error{Status::kSuccess};
-    if (!TryParallelFilterRows(context, *relation, non_residual,
-                               relation->schema, outer, ctes, nullptr,
-                               &prefiltered, &pre_error, relation)) {
-      RETURN_IF_FAIL(relation->EnsureRowsMaterialized());
-      ColumnLookupCache pre_lookup;
-      Status pre_iter = relation->ForEachRow([&](const Row& row) {
-        if (!pre_error.ok()) {
-          return;
+    if (TryParallelFilterRows(context, *relation, non_residual,
+                              relation->schema, outer, ctes, nullptr,
+                              &prefiltered, &pre_error, relation)) {
+      RETURN_IF_FAIL(pre_error);
+      RETURN_IF_FAIL(prefiltered.FinishSpill());
+      RETURN_IF_FAIL(prefiltered.GetStatus());
+      *relation = std::move(prefiltered);
+      if (relation->TotalRows() == 0) {
+        if (context.execution_runtime() != nullptr) {
+          context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
         }
-        if (MatchScanFilter(row, relation->schema, non_residual, outer, context,
-                            ctes, &pre_error, &pre_lookup)) {
-          prefiltered.AddRow(row);
-        }
-      });
-      RETURN_IF_FAIL(pre_iter);
+        return Status::kSuccess;
+      }
+      // Compiled conjuncts already passed cleanly in the parallel prefilter;
+      // evaluate only the remaining residual predicates in the serial pass.
+      residual_only.residual = scan_filter.residual;
+      residual_only.needs_unsigned_tagging = scan_filter.needs_unsigned_tagging;
+      residual_only.unsigned_columns = scan_filter.unsigned_columns;
+      serial_filter = &residual_only;
     }
-    RETURN_IF_FAIL(pre_error);
-    RETURN_IF_FAIL(prefiltered.FinishSpill());
-    RETURN_IF_FAIL(prefiltered.GetStatus());
-    *relation = std::move(prefiltered);
   }
   RETURN_IF_FAIL(relation->EnsureRowsMaterialized());
   Relation filtered(context.execution_runtime());
@@ -2453,7 +2467,7 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
       if (!eval_error.ok()) {
         return;
       }
-      if (MatchScanFilter(row, relation->schema, scan_filter, outer, context,
+      if (MatchScanFilter(row, relation->schema, *serial_filter, outer, context,
                           ctes, &eval_error, &lookup_cache)) {
         filtered.AddRow(row);
       }
