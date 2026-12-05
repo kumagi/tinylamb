@@ -1673,15 +1673,60 @@ TEST(CascadesTest, DynamicFilterPushdownJoinSkipsMultiRelationProbe) {
 
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(root);
+  bool saw_multi_rel_bloom = false;
   for (const auto& expr : search.GetMemo().Get(root).expressions) {
     if (expr.operation != LogicalOperator::kJoin || expr.children.size() != 2) {
       continue;
     }
     const Group& probe = search.GetMemo().Get(expr.children[1]);
-    if (probe.relations.size() == 1) {
-      continue;  // commutativity-derived single-relation alternative
+    if (probe.relations.size() >= 2 && !probe.dynamic_filter_keys.empty()) {
+      saw_multi_rel_bloom = true;
+      EXPECT_TRUE(probe.tag.starts_with("bloom_probe:"));
     }
-    EXPECT_TRUE(probe.dynamic_filter_keys.empty()) << probe.tag;
+  }
+  EXPECT_TRUE(saw_multi_rel_bloom);
+}
+
+TEST(CascadesTest, DynamicFilterPushdownJoinSkipsMultiRelationOuterJoinProbe) {
+  Memo memo;
+  (void)memo.Build({"t1", "t2", "t3"});
+  const GroupId g1 = memo.EnsureGroup({"t1"});
+  const GroupId g2 = memo.EnsureGroup({"t2"});
+  const GroupId g3 = memo.EnsureGroup({"t3"});
+  memo.AddExpression(g1, LogicalExpression{.operation = LogicalOperator::kScan,
+                                           .table = "t1"});
+  memo.AddExpression(g2, LogicalExpression{.operation = LogicalOperator::kScan,
+                                           .table = "t2"});
+  memo.AddExpression(g3, LogicalExpression{.operation = LogicalOperator::kScan,
+                                           .table = "t3"});
+
+  const GroupId g23 = memo.EnsureDerivedGroup({"t2", "t3"}, "outer_probe");
+  memo.AddExpression(
+      g23, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                             .children = {g2, g3},
+                             .predicate = BinaryExpressionExp(
+                                 ColumnValueExp(ColumnName("t2", "id")),
+                                 BinaryOperation::kEquals,
+                                 ColumnValueExp(ColumnName("t3", "id")))});
+  const GroupId root = memo.EnsureDerivedGroup({"t1", "t2", "t3"}, "root");
+  memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {g1, g23},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("t1", "id")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("t2", "id")))});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(root);
+  for (const auto& expr : search.GetMemo().Get(root).expressions) {
+    if (expr.operation != LogicalOperator::kJoin || expr.children.size() != 2) {
+      continue;
+    }
+    const Group& probe = search.GetMemo().Get(expr.children[1]);
+    if (probe.relations.size() >= 2) {
+      EXPECT_TRUE(probe.dynamic_filter_keys.empty()) << probe.tag;
+    }
   }
 }
 

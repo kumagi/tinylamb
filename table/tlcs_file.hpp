@@ -283,6 +283,28 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // eviction loop is reachable without driving global memory pressure.
   static void ResetDecodeCallsForTest();
   [[nodiscard]] static uint64_t DecodeCallsForTest();
+
+  static constexpr size_t kTelemetryMaxColumns = 64;
+  struct ColumnAccessCounters {
+    uint64_t block_decode_calls{0};
+    uint64_t block_decoded_rows{0};
+    uint64_t block_decoded_bytes{0};
+    uint64_t point_decode_calls{0};
+    uint64_t point_decoded_rows{0};
+    uint64_t point_decoded_bytes{0};
+    uint64_t raw_region_reads{0};
+    uint64_t raw_region_bytes{0};
+
+    [[nodiscard]] uint64_t TotalAccesses() const noexcept {
+      return block_decode_calls + point_decode_calls + raw_region_reads;
+    }
+  };
+  struct ColumnAccessTelemetry {
+    std::array<ColumnAccessCounters, kTelemetryMaxColumns> by_col{};
+  };
+  static void ResetColumnAccessTelemetry() noexcept;
+  [[nodiscard]] static ColumnAccessTelemetry
+  GetColumnAccessTelemetry() noexcept;
   [[nodiscard]] uint64_t CachedEncodedBlocksForTest() const;
   size_t EvictDecodedCacheForTest(size_t target_bytes) const noexcept {
     return EvictDecodedCacheForReclaim(target_bytes);

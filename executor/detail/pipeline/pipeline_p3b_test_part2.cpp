@@ -20,6 +20,7 @@
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -28,6 +29,8 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
+#include "executor/full_scan.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -35,8 +38,12 @@
 #include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "query/statement.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -3422,6 +3429,20 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
+  // Collect table statistics so the Cascades optimizer knows `fact` is much
+  // larger than `dim_comp`/`dim1`/`dim2` and enables dynamic filter pushdown.
+  auto analyze_tables = [&](std::initializer_list<const char*> names) {
+    TransactionContext actx = db->BeginContext();
+    for (const char* tname : names) {
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+      TableStatistics ts(tbl.GetSchema());
+      ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+      ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+    }
+    ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+  };
+  analyze_tables({"fact", "dim_comp", "dim1", "dim2"});
+
   SqlEngine eng(*db);
   auto run_scalar = [&](const std::string& sql) -> std::vector<Row> {
     TransactionContext rctx = db->BeginReadOnlyContext();
@@ -3462,6 +3483,30 @@ TEST(PipelineP3bTest,
         ++want_mixed_cnt;
       }
     }
+    ResetRuntimeFilterPushdownTelemetry();
+    const auto mixed_id_rows = run_scalar(
+        "SELECT f.id FROM fact f INNER JOIN dim_comp d "
+        "ON f.k1 = d.k1 AND f.skey = d.skey");
+    EXPECT_EQ(static_cast<int64_t>(mixed_id_rows.size()), want_mixed_cnt);
+    const auto mixed_tel = GetRuntimeFilterPushdownTelemetry();
+    bool saw_mixed_str = false;
+    bool saw_mixed_comp = false;
+    uint64_t mixed_rejected = 0;
+    for (const auto& r : mixed_tel) {
+      if (r.table_name == "fact") {
+        if (r.is_string) {
+          saw_mixed_str = true;
+        }
+        if (r.is_composite) {
+          saw_mixed_comp = true;
+        }
+        mixed_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_TRUE(saw_mixed_str);
+    EXPECT_TRUE(saw_mixed_comp);
+    EXPECT_GT(mixed_rejected, 0U);
+
     const auto mixed_rows = run_scalar(
         "SELECT COUNT(*) FROM fact f INNER JOIN dim_comp d "
         "ON f.k1 = d.k1 AND f.skey = d.skey");
@@ -3469,7 +3514,8 @@ TEST(PipelineP3bTest,
     EXPECT_EQ(mixed_rows[0][0].AsInt64(), want_mixed_cnt);
   }
 
-  // 2. String-key inner join
+  // 2. String-key inner join: verify pushdown reaches `fact.skey` and rejects
+  // non-matching probe rows at the scan.
   {
     int64_t want_str_cnt = 0;
     for (int64_t i = 0; i < kFactRows; ++i) {
@@ -3477,6 +3523,24 @@ TEST(PipelineP3bTest,
         ++want_str_cnt;
       }
     }
+    ResetRuntimeFilterPushdownTelemetry();
+    const auto id_rows = run_scalar(
+        "SELECT f.id FROM fact f INNER JOIN dim_comp d ON f.skey = d.skey");
+    EXPECT_EQ(static_cast<int64_t>(id_rows.size()), want_str_cnt);
+
+    const auto tel = GetRuntimeFilterPushdownTelemetry();
+    bool saw_fact_skey = false;
+    uint64_t str_rejected = 0;
+    for (const auto& r : tel) {
+      if (r.table_name == "fact" && r.is_string && r.columns.size() == 1 &&
+          r.columns[0] == 3U) {
+        saw_fact_skey = true;
+        str_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_TRUE(saw_fact_skey);
+    EXPECT_EQ(str_rejected, static_cast<uint64_t>(kFactRows - want_str_cnt));
+
     const auto rows = run_scalar(
         "SELECT COUNT(*) FROM fact f INNER JOIN dim_comp d "
         "ON f.skey = d.skey");
@@ -3484,7 +3548,8 @@ TEST(PipelineP3bTest,
     EXPECT_EQ(rows[0][0].AsInt64(), want_str_cnt);
   }
 
-  // 3. 3-table chain join: (fact JOIN dim1) JOIN dim2
+  // 3. 3-table chain join: (fact JOIN dim1) JOIN dim2 — verify BOTH dim1 and
+  // dim2 push dynamic filters down to `fact` (`k1` col 1 and `k2` col 2).
   {
     int64_t want_chain_cnt = 0;
     int64_t want_chain_sum = 0;
@@ -3496,6 +3561,28 @@ TEST(PipelineP3bTest,
         want_chain_sum += (i * 3) + (k1 * 10) + (k2 * 100);
       }
     }
+    ResetRuntimeFilterPushdownTelemetry();
+    const auto id_rows = run_scalar(
+        "SELECT f.id, d1.tag, d2.tag FROM fact f "
+        "INNER JOIN dim1 d1 ON f.k1 = d1.id "
+        "INNER JOIN dim2 d2 ON f.k2 = d2.id");
+    EXPECT_EQ(static_cast<int64_t>(id_rows.size()), want_chain_cnt);
+
+    const auto tel = GetRuntimeFilterPushdownTelemetry();
+    std::unordered_set<slot_t> fact_cols_pushed;
+    uint64_t chain_rejected = 0;
+    for (const auto& r : tel) {
+      if (r.table_name == "fact") {
+        for (const slot_t c : r.columns) {
+          fact_cols_pushed.insert(c);
+        }
+        chain_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_TRUE(fact_cols_pushed.contains(1U));
+    EXPECT_TRUE(fact_cols_pushed.contains(2U));
+    EXPECT_GT(chain_rejected, 0U);
+
     const auto rows = run_scalar(
         "SELECT COUNT(*), SUM(f.payload + d1.tag + d2.tag) "
         "FROM fact f "
@@ -3504,6 +3591,79 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(rows.size(), 1U);
     EXPECT_EQ(rows[0][0].AsInt64(), want_chain_cnt);
     EXPECT_EQ(rows[0][1].AsInt64(), want_chain_sum);
+  }
+
+  // 3b. Correlated composite key: per-column sets accept every probe row, so
+  // only the tuple-level composite filter rejects the cross-product rows.
+  {
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_TRUE(eng.Execute(ctx, "CREATE TABLE corr_dim (a INT64, b INT64);")
+                      .HasValue());
+      ASSERT_TRUE(
+          eng.Execute(ctx,
+                      "CREATE TABLE corr_fact (id INT64 PRIMARY KEY, a INT64, "
+                      "b INT64);")
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, cdim, db->GetTable(ctx, "corr_dim"));
+      ASSERT_EQ(
+          cdim.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+              .GetStatus(),
+          Status::kSuccess);
+      ASSERT_EQ(
+          cdim.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+              .GetStatus(),
+          Status::kSuccess);
+      ASSIGN_OR_ASSERT_FAIL(Table, cfact, db->GetTable(ctx, "corr_fact"));
+      ASSERT_EQ(cfact
+                    .Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{1}),
+                                           Value(int64_t{10})}))
+                    .GetStatus(),
+                Status::kSuccess);
+      ASSERT_EQ(cfact
+                    .Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{2}),
+                                           Value(int64_t{20})}))
+                    .GetStatus(),
+                Status::kSuccess);
+      for (int64_t i = 0; i < 200; ++i) {
+        const int64_t a = (i % 2 == 0) ? 1 : 2;
+        const int64_t b = (i % 2 == 0) ? 20 : 10;
+        ASSERT_EQ(
+            cfact.Insert(ctx.txn_, Row({Value(i + 2), Value(a), Value(b)}))
+                .GetStatus(),
+            Status::kSuccess);
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    analyze_tables({"corr_dim", "corr_fact"});
+
+    ResetRuntimeFilterPushdownTelemetry();
+    const auto id_rows = run_scalar(
+        "SELECT f.id FROM corr_fact f INNER JOIN corr_dim d "
+        "ON f.a = d.a AND f.b = d.b");
+    EXPECT_EQ(id_rows.size(), 2U);
+
+    const auto tel = GetRuntimeFilterPushdownTelemetry();
+    uint64_t comp_rejected = 0;
+    bool saw_comp = false;
+    for (const auto& r : tel) {
+      if (r.table_name == "corr_fact" && r.is_composite) {
+        saw_comp = true;
+        comp_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_TRUE(saw_comp);
+    EXPECT_EQ(comp_rejected, 200U);
+
+    const auto rows = run_scalar(
+        "SELECT COUNT(*) FROM corr_fact f INNER JOIN corr_dim d "
+        "ON f.a = d.a AND f.b = d.b");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].AsInt64(), 2);
   }
 
   // 4a. Safety regression: Outer join preserved rows
@@ -3555,6 +3715,604 @@ TEST(PipelineP3bTest,
   }
 
   db->DeleteAll();
+}
+
+TEST(PipelineP3bTest,
+     FusedFilterExpressionProjectionGathersOnlyNeededColsAndPreservesErrors) {
+  const std::string prefix = "p3b_fused_expr_proj_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+
+  std::vector<Column> cols = {
+      Column("k", ValueType::kInt64), Column("a", ValueType::kInt64),
+      Column("b", ValueType::kInt64), Column("x", ValueType::kInt64)};
+  for (int i = 0; i < 6; ++i) {
+    cols.emplace_back("pad_" + std::to_string(i), ValueType::kVarChar);
+  }
+  const Schema wide_schema("wide_t", cols);
+  constexpr int64_t kRows = 200;
+  const std::string wide_str(256, 'W');
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, wide_schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      std::vector<Value> row_vals;
+      row_vals.reserve(cols.size());
+      row_vals.emplace_back(i);
+      // 25% NULLs in `a` to verify NULL propagation.
+      row_vals.emplace_back((i % 4 == 0) ? Value() : Value(i * 10));
+      row_vals.emplace_back(Value(i + 3));
+      // Rejected rows (i < 100) have x = 0 so `1 / x` would error if evaluated
+      // before filtering.
+      row_vals.emplace_back(Value(i < 100 ? int64_t{0} : (i - 99)));
+      for (int p = 0; p < 6; ++p) {
+        row_vals.emplace_back(wide_str + std::to_string(i));
+      }
+      ASSERT_EQ(tbl.Insert(ctx.txn_, Row(row_vals)).GetStatus(),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  // Verify PipelineLowering emits FusedFilterProjectOp gathering only 2 of 10
+  // columns for `SELECT a + b FROM wide_t WHERE k >= 100`.
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "wide_t"));
+    const TableStatistics ts(wide_schema);
+    Plan scan = std::make_shared<FullScanPlan>(tbl, ts);
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp("k"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{100})));
+    Plan sel = std::make_shared<SelectionPlan>(scan, pred, ts);
+    Expression expr_ab = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+    Plan proj = std::make_shared<ProjectionPlan>(
+        sel, std::vector<NamedExpression>{{"s", expr_ab}});
+
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(proj, rctx));
+
+    bool found_fused_expr = false;
+    for (const auto& stage : graph.stages) {
+      for (const auto& op : stage.operators) {
+        if (const auto* ffp =
+                dynamic_cast<const FusedFilterProjectOp*>(op.get());
+            ffp != nullptr && ffp->EvaluatesExpressions()) {
+          found_fused_expr = true;
+          EXPECT_EQ(ffp->InputSchema().ColumnCount(), 10U);
+          EXPECT_EQ(ffp->GatheredColumnCount(), 2U);
+        }
+      }
+    }
+    EXPECT_TRUE(found_fused_expr);
+  }
+
+  SqlEngine eng(*db);
+  // Sweep selectivities: 0%, 5%, 50%, 100% with NULLs in `a`.
+  for (const int64_t threshold :
+       {int64_t{200}, int64_t{190}, int64_t{100}, int64_t{0}}) {
+    int64_t want_rows = 0;
+    int64_t want_non_null = 0;
+    int64_t want_sum = 0;
+    for (int64_t i = threshold; i < kRows; ++i) {
+      ++want_rows;
+      if (i % 4 != 0) {
+        ++want_non_null;
+        want_sum += (i * 10) + (i + 3);
+      }
+    }
+
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, qr,
+        eng.Execute(rctx, "SELECT a + b FROM wide_t WHERE k >= " +
+                              std::to_string(threshold)));
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_EQ(qr.GetStatus(), Status::kSuccess) << "threshold=" << threshold;
+    EXPECT_EQ(static_cast<int64_t>(rows.size()), want_rows);
+    int64_t got_non_null = 0;
+    int64_t got_sum = 0;
+    for (const Row& r : rows) {
+      if (!r[0].IsNull()) {
+        ++got_non_null;
+        got_sum += r[0].AsInt64();
+      }
+    }
+    EXPECT_EQ(got_non_null, want_non_null);
+    EXPECT_EQ(got_sum, want_sum);
+  }
+
+  // Rejected rows have x = 0: `WHERE x > 0` MUST NOT raise div-by-zero.
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, qr,
+        eng.Execute(rctx, "SELECT 1000 / x FROM wide_t WHERE x > 0"));
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_EQ(qr.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(rows.size(), 100U);
+  }
+
+  // Surviving row has x = 0: `WHERE k >= 0` MUST raise div-by-zero.
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    auto qr_or = eng.Execute(rctx, "SELECT 1000 / x FROM wide_t WHERE k >= 0");
+    if (qr_or.HasValue()) {
+      (void)qr_or.Value().Collect();
+      EXPECT_NE(qr_or.Value().GetStatus(), Status::kSuccess);
+    } else {
+      EXPECT_NE(qr_or.GetStatus(), Status::kSuccess);
+    }
+  }
+
+  // Zero-column expression projection (constant only).
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, qr,
+        eng.Execute(rctx, "SELECT 1 + 2 FROM wide_t WHERE k >= 195"));
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_EQ(qr.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 5U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[0].AsInt64(), 3);
+    }
+  }
+
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest,
+     StringAndCompositeDynamicFilterPreserveProbeOnlyCiCollation) {
+  const std::string prefix = "p3b_probe_ci_rf_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema b_schema(
+      "b_ci", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("s", ValueType::kVarChar)});
+  const Schema p_schema(
+      "p_ci", {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+               Column("s", ValueType::kVarChar)});
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, btbl, db->CreateTable(ctx, b_schema));
+    ASSERT_EQ(btbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                         Value(std::string("ABC"))}))
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(btbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{20}),
+                                         Value(std::string("DEF"))}))
+                  .GetStatus(),
+              Status::kSuccess);
+
+    ASSIGN_OR_ASSERT_FAIL(Table, ptbl, db->CreateTable(ctx, p_schema));
+    ASSERT_EQ(ptbl.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{10}),
+                                         Value(std::string("abc"))}))
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(ptbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{20}),
+                                         Value(std::string("def"))}))
+                  .GetStatus(),
+              Status::kSuccess);
+    for (int64_t i = 2; i < 200; ++i) {
+      ASSERT_EQ(ptbl.Insert(ctx.txn_,
+                            Row({Value(i), Value(int64_t{10 + (i % 2) * 10}),
+                                 Value("other_" + std::to_string(i))}))
+                    .GetStatus(),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  // Operator that tags probe column 2 (`s`) as case-insensitive (`und:ci`),
+  // reproducing the runtime collation promotion after scan.
+  class TagProbeCiOp final : public PipelineOperator {
+   public:
+    explicit TagProbeCiOp(Schema schema) : schema_(std::move(schema)) {}
+    Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
+                   DataChunk* output, bool* /*exhausted*/) override {
+      output->Reset(schema_, input.Size());
+      for (size_t r = 0; r < input.Size(); ++r) {
+        Row row = input.RowAt(r);
+        if (row.Count() > 2 && row[2].type == ValueType::kVarChar) {
+          row[2].SetCollation(2);
+        }
+        output->Append(std::move(row), input.PositionAt(r));
+      }
+      return Status::kSuccess;
+    }
+    [[nodiscard]] std::string Describe() const override { return "TagProbeCi"; }
+
+   private:
+    Schema schema_;
+  };
+
+  auto run_join = [&](bool composite, bool enable_rf, bool tag_probe_ci) {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    auto btbl = db->GetTable(rctx, "b_ci").MoveValue();
+    auto ptbl = db->GetTable(rctx, "p_ci").MoveValue();
+    const TableStatistics bts(b_schema);
+    const TableStatistics pts(p_schema);
+    auto b_src = std::make_shared<StreamingExecutorSource>(
+        std::make_shared<FullScan>(rctx.txn_, btbl), "b_ci");
+    auto p_src = std::make_shared<StreamingExecutorSource>(
+        std::make_shared<FullScan>(rctx.txn_, ptbl), "p_ci");
+
+    OocHashJoinSpec spec;
+    spec.left_schema = b_schema;
+    spec.right_schema = p_schema;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = true;
+    spec.dynamic_filter = enable_rf;
+    if (composite) {
+      spec.left_cols = {1, 2};
+      spec.right_cols = {1, 2};
+      spec.key_null_safe = {false, false};
+      if (enable_rf) {
+        spec.runtime_filter_probe_target = p_src;
+        spec.runtime_filter_bindings = {
+            {.key_index = 0,
+             .probe_leaf_col = 1,
+             .probe_type = ValueType::kInt64},
+            {.key_index = 1,
+             .probe_leaf_col = 2,
+             .probe_type = ValueType::kVarChar},
+        };
+      }
+    } else {
+      spec.left_cols = {2};
+      spec.right_cols = {2};
+      spec.key_null_safe = {false};
+      if (enable_rf) {
+        spec.runtime_filter_probe_target = p_src;
+        spec.runtime_filter_probe_col = 2;
+        spec.runtime_filter_probe_type = ValueType::kVarChar;
+      }
+    }
+
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto bsink = std::make_shared<OocHashBuildSink>(jctx, "HashBuildLeft");
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
+    if (tag_probe_ci) {
+      probe_ops.push_back(std::make_shared<TagProbeCiOp>(p_schema));
+    }
+    auto psrc = std::make_shared<OocAdaptiveHashProbeSource>(
+        jctx, p_src, std::move(probe_ops), "HashJoin");
+
+    PipelineGraph g;
+    g.output_schema = b_schema + p_schema;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "build",
+        .source = b_src,
+        .operators = {},
+        .sink = bsink,
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "probe",
+        .source = psrc,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    PipelineExecutor exec(&rctx, std::move(g));
+    std::vector<int64_t> matched_probe_ids;
+    DataChunk chunk;
+    while (exec.NextBatch(&chunk) > 0) {
+      for (size_t r = 0; r < chunk.Size(); ++r) {
+        matched_probe_ids.push_back(chunk.RowAt(r)[3].AsInt64());
+      }
+    }
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    std::sort(matched_probe_ids.begin(), matched_probe_ids.end());
+    return matched_probe_ids;
+  };
+
+  for (const bool composite : {false, true}) {
+    // Probe-only CI collation: dynamic filter ON must match OFF exactly.
+    const auto want = run_join(composite, /*enable_rf=*/false,
+                               /*tag_probe_ci=*/true);
+    EXPECT_EQ(want, (std::vector<int64_t>{0, 1})) << "composite=" << composite;
+
+    ResetRuntimeFilterPushdownTelemetry();
+    const auto got = run_join(composite, /*enable_rf=*/true,
+                              /*tag_probe_ci=*/true);
+    EXPECT_EQ(got, want) << "composite=" << composite;
+
+    const auto tel = GetRuntimeFilterPushdownTelemetry();
+    uint64_t total_rejected = 0;
+    for (const auto& r : tel) {
+      if (r.table_name == "p_ci") {
+        total_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_GE(total_rejected, 198U) << "composite=" << composite;
+
+    // Binary probe: exact binary semantics still reject 'abc'/'def' in join.
+    const auto bin_got = run_join(composite, /*enable_rf=*/true,
+                                  /*tag_probe_ci=*/false);
+    EXPECT_TRUE(bin_got.empty()) << "composite=" << composite;
+  }
+
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, InnerBuildDerivedKeyPushdownInThreeTableChain) {
+  const std::string prefix = "p3b_inner_build_pt_" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    SqlEngine eng(*db);
+    ASSERT_TRUE(
+        eng.Execute(ctx, "CREATE TABLE f3 (id INT64, d1_id INT64, val INT64)")
+            .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(ctx,
+                    "CREATE TABLE d1_mid (id INT64, d2_id INT64, tag INT64)")
+            .HasValue());
+    ASSERT_TRUE(
+        eng.Execute(ctx, "CREATE TABLE d2_top (id INT64, label VARCHAR)")
+            .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  constexpr int64_t kFactRows = 2000;
+  constexpr int64_t kMidRows = 200;
+  constexpr int64_t kTopRows = 5;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, f3, db->GetTable(ctx, "f3"));
+    for (int64_t i = 0; i < kFactRows; ++i) {
+      ASSERT_EQ(f3.Insert(ctx.txn_,
+                          Row({Value(i), Value(i % kMidRows), Value(i * 2)}))
+                    .GetStatus(),
+                Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, d1, db->GetTable(ctx, "d1_mid"));
+    for (int64_t i = 0; i < kMidRows; ++i) {
+      ASSERT_EQ(
+          d1.Insert(ctx.txn_, Row({Value(i), Value(i % 100), Value(i * 10)}))
+              .GetStatus(),
+          Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, d2, db->GetTable(ctx, "d2_top"));
+    for (int64_t i = 0; i < kTopRows; ++i) {
+      ASSERT_EQ(d2.Insert(ctx.txn_,
+                          Row({Value(i), Value("top_" + std::to_string(i))}))
+                    .GetStatus(),
+                Status::kSuccess);
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    TransactionContext actx = db->BeginContext();
+    for (const char* tname : {"f3", "d1_mid", "d2_top"}) {
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+      TableStatistics ts(tbl.GetSchema());
+      ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+      ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+    }
+    ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+  }
+
+  // Expected rows: f3.d1_id = d1.id (0..199) and d1.d2_id = d2.id (0..4).
+  // Each d1 row with (id % 100) < 5 matches (10 rows out of 200), and each
+  // matches 10 rows of f3 -> 100 output rows.
+  SqlEngine eng(*db);
+  ResetRuntimeFilterPushdownTelemetry();
+  {
+    TransactionContext rctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, qr,
+        eng.Execute(rctx,
+                    "SELECT f.id, d1.tag, d2.label "
+                    "FROM f3 f "
+                    "INNER JOIN d1_mid d1 ON f.d1_id = d1.id "
+                    "INNER JOIN d2_top d2 ON d1.d2_id = d2.id"));
+    const std::vector<Row> rows = qr.Collect();
+    ASSERT_EQ(qr.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(rows.size(), 100U);
+  }
+
+  const auto tel = GetRuntimeFilterPushdownTelemetry();
+  bool saw_d1_pushdown = false;
+  uint64_t d1_rejected = 0;
+  for (const auto& r : tel) {
+    if (r.table_name == "d1_mid") {
+      for (const slot_t c : r.columns) {
+        if (c == 1U) {
+          saw_d1_pushdown = true;
+        }
+      }
+      d1_rejected += r.rejected_rows;
+    }
+  }
+  EXPECT_TRUE(saw_d1_pushdown);
+  EXPECT_EQ(d1_rejected, static_cast<uint64_t>(kMidRows - 10));
+
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
+  constexpr int64_t kDim = 20;
+  constexpr size_t kPayloadLen = 512;
+  auto make_payload = [](int64_t idx) {
+    std::string s(kPayloadLen, '\0');
+    uint64_t x = static_cast<uint64_t>(idx) * 0x9E3779B97F4A7C15ULL + 12345ULL;
+    for (size_t i = 0; i < kPayloadLen; ++i) {
+      x ^= x >> 12;
+      x ^= x << 25;
+      x ^= x >> 27;
+      s[i] = static_cast<char>('!' + ((x * 0x2545F4914F6CDD1DULL) % 90U));
+    }
+    return s;
+  };
+
+  struct ScopedEnv {
+    std::string name;
+    bool had_prev{false};
+    std::string prev;
+    ScopedEnv(const char* n, const char* val) : name(n) {
+      if (const char* p = std::getenv(n)) {
+        had_prev = true;
+        prev = p;
+      }
+      if (val != nullptr) {
+        setenv(n, val, 1);
+      } else {
+        unsetenv(n);
+      }
+    }
+    ~ScopedEnv() {
+      if (had_prev) {
+        setenv(name.c_str(), prev.c_str(), 1);
+      } else {
+        unsetenv(name.c_str());
+      }
+    }
+  };
+
+  // Run both a point-readable TLCS encoding (uncompressed `kVarChar`: storage
+  // point-decodes ONLY the 20 scattered surviving rows) and a block-compressed
+  // encoding (default compression: storage accounts the 400-row block decode
+  // separately while row materialization still touches only surviving rows).
+  for (const bool point_readable : {true, false}) {
+    SCOPED_TRACE(point_readable ? "point_readable_varchar"
+                                : "block_compressed_varchar");
+    ScopedEnv force_stub("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+    ScopedEnv comp_env("TINYLAMB_DISABLE_TLCS_COMPRESSION",
+                       point_readable ? "1" : nullptr);
+
+    const std::string prefix = "p3b_comp_tuple_mat_" + RandomString();
+    {
+      std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+      {
+        TransactionContext ctx = db->BeginContext();
+        SqlEngine eng(*db);
+        ASSERT_TRUE(eng.Execute(ctx,
+                                "CREATE TABLE fact_comp (k1 INT64, k2 VARCHAR, "
+                                "payload VARCHAR, val DOUBLE)")
+                        .HasValue());
+        ASSERT_TRUE(
+            eng.Execute(ctx, "CREATE TABLE dim_comp (k1 INT64, k2 VARCHAR)")
+                .HasValue());
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(ctx, "fact_comp"));
+        for (int64_t a = 0; a < kDim; ++a) {
+          for (int64_t b = 0; b < kDim; ++b) {
+            const int64_t row_id = (a * kDim) + b;
+            ASSERT_EQ(
+                fact.Insert(ctx.txn_,
+                            Row({Value(a), Value("g" + std::to_string(b)),
+                                 Value(make_payload(row_id)),
+                                 Value(100.0 +
+                                       (static_cast<double>(row_id) * 0.375))}))
+                    .GetStatus(),
+                Status::kSuccess);
+          }
+        }
+        ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(ctx, "dim_comp"));
+        for (int64_t i = 0; i < kDim; ++i) {
+          ASSERT_EQ(dim.Insert(ctx.txn_,
+                               Row({Value(i), Value("g" + std::to_string(i))}))
+                        .GetStatus(),
+                    Status::kSuccess);
+        }
+        ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext actx = db->BeginContext();
+        for (const char* tname : {"fact_comp", "dim_comp"}) {
+          ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(actx, tname));
+          TableStatistics ts(tbl.GetSchema());
+          ASSERT_EQ(ts.Update(actx.txn_, tbl), Status::kSuccess);
+          ASSERT_EQ(db->UpdateStatistics(actx, tname, ts), Status::kSuccess);
+        }
+        ASSERT_EQ(actx.PreCommit(), Status::kSuccess);
+      }
+
+      {
+        TransactionContext cctx = db->BeginContext();
+        ASSERT_EQ(db->CompactTableToTlcs(cctx, "fact_comp"), Status::kSuccess);
+        ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+      }
+      ASSERT_EQ(db->WriteCheckpoint().GetStatus(), Status::kSuccess);
+    }
+
+    std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
+    SqlEngine eng(*reopened);
+    ResetRuntimeFilterPushdownTelemetry();
+    FullScanIterator::ResetMaterializeTelemetry();
+    TlcsFile::ResetColumnAccessTelemetry();
+    {
+      TransactionContext rctx = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, qr,
+                            eng.Execute(rctx,
+                                        "SELECT f.k1, f.k2, f.payload, f.val "
+                                        "FROM fact_comp f "
+                                        "INNER JOIN dim_comp d "
+                                        "  ON f.k1 = d.k1 AND f.k2 = d.k2 "
+                                        "ORDER BY f.k1"));
+      const std::vector<Row> rows = qr.Collect();
+      ASSERT_EQ(qr.GetStatus(), Status::kSuccess);
+      ASSERT_EQ(rows.size(), static_cast<size_t>(kDim));
+      for (int64_t i = 0; i < kDim; ++i) {
+        const int64_t row_id = (i * kDim) + i;
+        EXPECT_EQ(rows[static_cast<size_t>(i)][0].AsInt64(), i);
+        EXPECT_EQ(rows[static_cast<size_t>(i)][1].value.varchar_value,
+                  "g" + std::to_string(i));
+        EXPECT_EQ(rows[static_cast<size_t>(i)][2].value.varchar_value,
+                  make_payload(row_id));
+        EXPECT_DOUBLE_EQ(rows[static_cast<size_t>(i)][3].AsDouble(),
+                         100.0 + (static_cast<double>(row_id) * 0.375));
+      }
+    }
+
+    const auto rf_tel = GetRuntimeFilterPushdownTelemetry();
+    uint64_t composite_rejected = 0;
+    for (const auto& r : rf_tel) {
+      if (r.table_name == "fact_comp" && r.is_composite) {
+        composite_rejected += r.rejected_rows;
+      }
+    }
+    EXPECT_EQ(composite_rejected, static_cast<uint64_t>((kDim * kDim) - kDim));
+
+    const auto mat_tel = FullScanIterator::GetMaterializeTelemetry();
+    EXPECT_GE(mat_tel.materialized_rows, static_cast<uint64_t>(kDim));
+    EXPECT_LE(mat_tel.materialized_rows, static_cast<uint64_t>(2 * kDim));
+    EXPECT_LT(mat_tel.materialized_varchar_bytes,
+              static_cast<uint64_t>(kDim) * (kPayloadLen + 32U));
+
+    const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetry();
+    const auto& col2 = tlcs_tel.by_col[2];
+    const auto& col3 = tlcs_tel.by_col[3];
+    if (point_readable) {
+      EXPECT_EQ(col2.block_decoded_rows, 0U);
+      EXPECT_EQ(col2.point_decoded_rows, static_cast<uint64_t>(kDim));
+      EXPECT_EQ(col2.point_decoded_bytes,
+                static_cast<uint64_t>(kDim) * kPayloadLen);
+      EXPECT_EQ(col3.block_decoded_rows, 0U);
+      EXPECT_EQ(col3.point_decoded_rows, static_cast<uint64_t>(kDim));
+      EXPECT_EQ(col3.point_decoded_bytes,
+                static_cast<uint64_t>(kDim) * sizeof(double));
+    } else {
+      EXPECT_EQ(col2.block_decoded_rows, static_cast<uint64_t>(kDim * kDim));
+      EXPECT_EQ(col2.point_decoded_rows, 0U);
+    }
+
+    reopened->DeleteAll();
+  }
 }
 
 }  // namespace

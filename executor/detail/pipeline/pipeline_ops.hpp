@@ -153,15 +153,25 @@ class ProjectOp final : public PipelineOperator {
   std::unique_ptr<Projection> projection_;
 };
 
-// Fused Selection + pure-column Projection operator: evaluates the predicate
-// over the input chunk and gathers only the projected columns directly into
-// the output chunk, avoiding an intermediate full-width DataChunk copy.
+// Fused Selection + Projection operator:
+// - Pure-column mode (`evaluate_expressions == false`): evaluates the predicate
+//   and gathers only `projected_cols` directly into `output`.
+// - Expression mode (`evaluate_expressions == true`): evaluates the predicate,
+//   gathers only the columns referenced by `expressions` (`projected_cols` /
+//   `narrow_schema`) for surviving rows, and evaluates `expressions` strictly
+//   on those surviving rows (preserving SQL error semantics for rejected rows).
 class FusedFilterProjectOp final : public PipelineOperator {
  public:
   FusedFilterProjectOp(Expression predicate,
                        std::vector<NamedExpression> expressions,
                        std::vector<size_t> projected_cols, Schema input_schema,
                        Schema output_schema);
+
+  FusedFilterProjectOp(Expression predicate,
+                       std::vector<NamedExpression> expressions,
+                       std::vector<size_t> needed_cols, Schema input_schema,
+                       Schema narrow_schema, Schema output_schema,
+                       bool evaluate_expressions);
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
@@ -178,6 +188,12 @@ class FusedFilterProjectOp final : public PipelineOperator {
   [[nodiscard]] const Schema& InputSchema() const noexcept {
     return input_schema_;
   }
+  [[nodiscard]] size_t GatheredColumnCount() const noexcept {
+    return projected_cols_.size();
+  }
+  [[nodiscard]] bool EvaluatesExpressions() const noexcept {
+    return evaluate_expressions_;
+  }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
@@ -185,7 +201,9 @@ class FusedFilterProjectOp final : public PipelineOperator {
   std::vector<NamedExpression> expressions_;
   std::vector<size_t> projected_cols_;
   Schema input_schema_;
+  Schema narrow_schema_;
   Schema output_schema_;
+  bool evaluate_expressions_{false};
   std::unique_ptr<Selection> selection_;
   std::unique_ptr<Projection> projection_;
 };

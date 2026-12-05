@@ -85,6 +85,17 @@ class ExecutorBase {
     return false;
   }
 
+  virtual bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group,
+      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+      const std::vector<bool>& case_insensitive) {
+    (void)group;
+    (void)columns;
+    (void)types;
+    (void)case_insensitive;
+    return false;
+  }
+
   // Returns exact visible row count in O(1) without scanning when this executor
   // is an unfiltered clean full-table scan with an intact snapshot store.
   [[nodiscard]] virtual std::optional<uint64_t> TryExactUnfilteredRowCount()

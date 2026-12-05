@@ -121,12 +121,19 @@ bool TryClassifyAggregate(const AggregateExpression* agg,
     }
   }
 
-  // Unwrap identity or numeric widening cast to FLOAT64 for SUM/AVG(CAST(int AS
-  // FLOAT64)).
+  // Unwrap identity or numeric widening cast to FLOAT64 for AVG(CAST(int AS
+  // FLOAT64)) and identity FLOAT64 cast for SUM(CAST(double_expr AS FLOAT64)).
   Expression leaf = child;
-  if (at == AggregationType::kAvg && leaf->Type() == TypeTag::kCastExp &&
-      leaf->AsCastExpression().TargetValueType() == ValueType::kDouble) {
-    leaf = leaf->AsCastExpression().Child();
+  if (leaf->Type() == TypeTag::kCastExp &&
+      leaf->AsCastExpression().TargetValueType() == ValueType::kDouble &&
+      leaf->AsCastExpression().Child() != nullptr) {
+    const Expression& cast_child = leaf->AsCastExpression().Child();
+    if (at == AggregationType::kAvg ||
+        (at == AggregationType::kSum &&
+         cast_child->ResultType(qualified_schema).GetType() ==
+             TypeTag::kDouble)) {
+      leaf = cast_child;
+    }
   }
   if (!distinct &&
       (at == AggregationType::kSum || at == AggregationType::kAvg) && leaf &&

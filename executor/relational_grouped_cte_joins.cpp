@@ -2436,6 +2436,28 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
           case BinaryOperation::kMultiply:
             k = FactExprOp::Kind::kMul;
             break;
+          case BinaryOperation::kDivide: {
+            // Only permit floating-point division by a finite, non-zero
+            // constant so divide-by-zero and integer truncation cannot diverge
+            // from canonical SQL evaluation.
+            if (!be.Right() || be.Right()->Type() != TypeTag::kConstantValue) {
+              return -1;
+            }
+            const Value& rv = be.Right()->AsConstantValue().GetValue();
+            if (rv.IsNull() || rv.IsUnsigned() ||
+                (rv.type != ValueType::kDouble &&
+                 rv.type != ValueType::kInt64)) {
+              return -1;
+            }
+            const double rd = rv.type == ValueType::kDouble
+                                  ? rv.value.double_value
+                                  : static_cast<double>(rv.value.int_value);
+            if (!std::isfinite(rd) || rd == 0.0) {
+              return -1;
+            }
+            k = FactExprOp::Kind::kDiv;
+            break;
+          }
           default:
             return -1;
         }
@@ -2443,6 +2465,24 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         const int16_t r = self(be.Right(), self);
         if (l < 0 || r < 0 || cs.expr_ops.size() >= 32) {
           return -1;
+        }
+        if (k == FactExprOp::Kind::kDiv) {
+          // Ensure at least one operand is DOUBLE (not int/int truncating div).
+          bool has_double = be.Right()->AsConstantValue().GetValue().type ==
+                            ValueType::kDouble;
+          auto subtree_has_double = [&](int16_t node_id, auto& rec) -> bool {
+            const FactExprOp& op = cs.expr_ops[static_cast<size_t>(node_id)];
+            if (op.kind == FactExprOp::Kind::kCol) {
+              return op.col_is_double;
+            }
+            if (op.kind == FactExprOp::Kind::kConst) {
+              return false;
+            }
+            return rec(op.left, rec) || rec(op.right, rec);
+          };
+          if (!has_double && !subtree_has_double(l, subtree_has_double)) {
+            return -1;
+          }
         }
         const auto id = static_cast<int16_t>(cs.expr_ops.size());
         cs.expr_ops.push_back(FactExprOp{.kind = k, .left = l, .right = r});

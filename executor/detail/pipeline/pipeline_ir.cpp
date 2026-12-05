@@ -85,6 +85,14 @@ bool StreamingExecutorSource::AttachRuntimeFilter(
   return exec_ && exec_->AttachRuntimeFilter(group, column, type);
 }
 
+bool StreamingExecutorSource::AttachCompositeRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group,
+    const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+    const std::vector<bool>& case_insensitive) {
+  return exec_ && exec_->AttachCompositeRuntimeFilter(group, columns, types,
+                                                      case_insensitive);
+}
+
 std::optional<uint64_t> StreamingExecutorSource::TryExactUnfilteredRowCount(
     PipelineContext* /*ctx*/) const {
   return exec_ ? exec_->TryExactUnfilteredRowCount() : std::nullopt;
@@ -492,6 +500,34 @@ bool PipelineExecutor::AttachRuntimeFilter(
     return false;
   }
   return only.source->AttachRuntimeFilter(group, column, type);
+}
+
+bool PipelineExecutor::AttachCompositeRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group,
+    const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
+    const std::vector<bool>& case_insensitive) {
+  auto operators_preserve_slots =
+      [](const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
+        return std::ranges::none_of(ops, [](const auto& op) {
+          return op != nullptr && (op->Describe() == "Projection" ||
+                                   op->Describe() == "FusedFilterProject");
+        });
+      };
+  if (root_source_ != nullptr) {
+    return graph_.stages.size() <= 1 && operators_preserve_slots(root_ops_) &&
+           root_source_->AttachCompositeRuntimeFilter(group, columns, types,
+                                                      case_insensitive);
+  }
+  if (graph_.stages.size() != 1) {
+    return false;
+  }
+  PipelineStage& only = graph_.stages.front();
+  if (only.sink != nullptr || !only.source ||
+      !operators_preserve_slots(only.operators)) {
+    return false;
+  }
+  return only.source->AttachCompositeRuntimeFilter(group, columns, types,
+                                                   case_insensitive);
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {

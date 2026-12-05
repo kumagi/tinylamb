@@ -1111,6 +1111,7 @@ namespace {
 struct AtomicFullPaxRebuildTelemetry {
   std::atomic<uint64_t> rebuild_count{0};
   std::atomic<uint64_t> cache_hit_count{0};
+  std::atomic<uint64_t> cache_miss_count{0};
   std::atomic<uint64_t> existing_pax_reuse{0};
   std::atomic<uint64_t> rebuilt_rows{0};
   std::atomic<uint64_t> rebuilt_bytes{0};
@@ -1129,6 +1130,7 @@ LSTableStore::GetFullPaxRebuildTelemetry() noexcept {
   return FullPaxRebuildTelemetry{
       .rebuild_count = s.rebuild_count.load(std::memory_order_relaxed),
       .cache_hit_count = s.cache_hit_count.load(std::memory_order_relaxed),
+      .cache_miss_count = s.cache_miss_count.load(std::memory_order_relaxed),
       .existing_pax_reuse =
           s.existing_pax_reuse.load(std::memory_order_relaxed),
       .rebuilt_rows = s.rebuilt_rows.load(std::memory_order_relaxed),
@@ -1140,16 +1142,19 @@ void LSTableStore::ResetFullPaxRebuildTelemetry() noexcept {
   auto& s = FullPaxRebuildStats();
   s.rebuild_count.store(0, std::memory_order_relaxed);
   s.cache_hit_count.store(0, std::memory_order_relaxed);
+  s.cache_miss_count.store(0, std::memory_order_relaxed);
   s.existing_pax_reuse.store(0, std::memory_order_relaxed);
   s.rebuilt_rows.store(0, std::memory_order_relaxed);
   s.rebuilt_bytes.store(0, std::memory_order_relaxed);
 }
 
-std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
-    const Schema& table_schema) const {
+std::shared_ptr<const PaxChunk> LSTableStore::TryGetCachedFullPaxChunk() const {
   if (full_pax_ready_.load(std::memory_order_acquire)) {
     if (full_pax_chunk_ != nullptr) {
       FullPaxRebuildStats().cache_hit_count.fetch_add(
+          1, std::memory_order_relaxed);
+    } else {
+      FullPaxRebuildStats().cache_miss_count.fetch_add(
           1, std::memory_order_relaxed);
     }
     return full_pax_chunk_;
@@ -1162,6 +1167,20 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
     FullPaxRebuildStats().existing_pax_reuse.fetch_add(
         1, std::memory_order_relaxed);
     return pax_chunk;
+  }
+  FullPaxRebuildStats().cache_miss_count.fetch_add(1,
+                                                   std::memory_order_relaxed);
+  return nullptr;
+}
+
+std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
+    const Schema& table_schema) const {
+  if (auto cached = TryGetCachedFullPaxChunk()) {
+    return cached;
+  }
+  if (full_pax_ready_.load(std::memory_order_acquire) ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr) {
+    return nullptr;
   }
   uint64_t max_full_pax_rows = 10000000;
   if (const char* env_max =

@@ -1846,6 +1846,18 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       if (!cast.Child() || !CompileNode(cast.Child(), schema, program)) {
         return false;
       }
+      if (cast.TargetValueType() == ValueType::kDouble &&
+          (upper_target == "FLOAT64" || upper_target == "DOUBLE") &&
+          !program->Instructions().empty()) {
+        const BytecodeInstruction& last = program->Instructions().back();
+        if (last.opcode == BytecodeOp::kBinaryDouble &&
+            (last.binary == BinaryOperation::kAdd ||
+             last.binary == BinaryOperation::kSubtract ||
+             last.binary == BinaryOperation::kMultiply ||
+             last.binary == BinaryOperation::kDivide)) {
+          return true;
+        }
+      }
       uint16_t cast_offset = 0;
       if (!program->AddCast({.target_type_name = cast.TargetTypeName(),
                              .target_value_type = cast.TargetValueType(),

@@ -42,11 +42,14 @@
 #ifndef TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 #define TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -228,7 +231,9 @@ class RuntimeFilterGroup final {
                      std::vector<uint64_t> prebuilt_dense_bits, int64_t lo,
                      int64_t hi);
 
-  [[nodiscard]] bool empty() const { return parts_.empty(); }
+  [[nodiscard]] bool empty() const {
+    return parts_.empty() && !has_string_filter_;
+  }
   [[nodiscard]] bool Reject(int64_t key) const noexcept {
     if (reject_all_) [[unlikely]] {
       return true;
@@ -339,13 +344,33 @@ class RuntimeFilterGroup final {
   [[nodiscard]] bool Has(RuntimeFilterKind kind) const;
   // True when the group rejects unconditionally (the build side contributed no
   // comparable key at all). Such a filter has no comparison domain, so a
-  // consumer may bind it to any INT64/DATE column regardless of the build
-  // side's declared type.
+  // consumer may bind it to any INT64/DATE/VARCHAR column regardless of the
+  // build side's declared type.
   [[nodiscard]] bool RejectsAll() const { return reject_all_; }
+  [[nodiscard]] bool HasStringFilter() const noexcept {
+    return has_string_filter_;
+  }
+  [[nodiscard]] bool StringCaseInsensitive() const noexcept {
+    return string_case_insensitive_;
+  }
+  [[nodiscard]] bool RejectString(std::string_view key) const noexcept;
+  void RecordRejected(uint64_t n = 1) const noexcept {
+    rejected_rows_.fetch_add(n, std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t RejectedRows() const noexcept {
+    return rejected_rows_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] size_t DistinctKeys() const;
   [[nodiscard]] size_t MemoryBytes() const;
   // Stable, order-independent summary for EXPLAIN / rule fingerprints.
   [[nodiscard]] std::string Describe() const;
+
+  // Constructs a string/byte-key runtime filter (exact set or Bloom).
+  [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup>
+  FromStringExact(std::unordered_set<std::string> exact, bool case_insensitive);
+  [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup>
+  FromStringBloom(std::vector<uint64_t> bits, size_t bit_count,
+                  size_t distinct_keys, bool case_insensitive);
 
  private:
   // `parts_` is immutable after construction and holds heap-allocated filters;
@@ -361,7 +386,101 @@ class RuntimeFilterGroup final {
   bool has_bounds_{false};
   bool has_dense_bits_{false};
   bool reject_all_{false};
+  bool has_string_filter_{false};
+  bool string_case_insensitive_{false};
+  bool string_use_bloom_{false};
+  std::unordered_set<std::string> string_exact_;
+  std::vector<uint64_t> string_bloom_bits_;
+  size_t string_bloom_mask_{0};
+  size_t string_distinct_keys_{0};
+  mutable std::atomic<uint64_t> rejected_rows_{0};
 };
+
+// Collation- and NULL-aware string (or canonical composite-tuple byte) runtime
+// filter builder.
+class StringRuntimeFilterBuilder {
+ public:
+  static constexpr size_t kMaxExactStringKeys = 4096;
+  static constexpr size_t kMaxTrackedStringKeys = 65536;
+
+  explicit StringRuntimeFilterBuilder(bool case_insensitive = false)
+      : case_insensitive_(case_insensitive) {}
+
+  void Observe(std::string_view key);
+  void ObserveNull();
+  [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
+  [[nodiscard]] size_t DistinctKeys() const noexcept { return keys_.size(); }
+
+  [[nodiscard]] std::shared_ptr<const RuntimeFilterGroup> Build(
+      bool allow_reject_all = false) const;
+
+ private:
+  bool case_insensitive_{false};
+  bool saw_null_{false};
+  bool overflowed_{false};
+  size_t observations_{0};
+  std::unordered_set<std::string> keys_;
+};
+
+// Lightweight pushdown telemetry for verifying which scan(s), column(s), and
+// how many probe rows were actually rejected by pushed dynamic filters.
+struct RuntimeFilterPushdownRecord {
+  std::string table_name;
+  std::vector<slot_t> columns;
+  bool is_string{false};
+  bool is_composite{false};
+  size_t distinct_keys{0};
+  uint64_t rejected_rows{0};
+};
+
+void RecordRuntimeFilterPushdown(
+    std::string table_name, std::vector<slot_t> columns, bool is_string,
+    bool is_composite, std::shared_ptr<const RuntimeFilterGroup> group);
+[[nodiscard]] std::vector<RuntimeFilterPushdownRecord>
+GetRuntimeFilterPushdownTelemetry();
+void ResetRuntimeFilterPushdownTelemetry();
+
+// Canonical tuple-key serialization helpers shared by build-side composite
+// runtime filter creation and probe-side scan evaluation.
+inline void AppendTupleKeyInt64(std::string* buf, int64_t v) {
+  const auto u = static_cast<uint64_t>(v);
+  const char bytes[8] = {
+      static_cast<char>(u & 0xFFU),
+      static_cast<char>((u >> 8) & 0xFFU),
+      static_cast<char>((u >> 16) & 0xFFU),
+      static_cast<char>((u >> 24) & 0xFFU),
+      static_cast<char>((u >> 32) & 0xFFU),
+      static_cast<char>((u >> 40) & 0xFFU),
+      static_cast<char>((u >> 48) & 0xFFU),
+      static_cast<char>((u >> 56) & 0xFFU),
+  };
+  buf->append(bytes, 8);
+}
+
+inline void AppendTupleKeyString(std::string* buf, std::string_view s,
+                                 bool case_insensitive) {
+  const auto len = static_cast<uint32_t>(s.size());
+  const char hdr[4] = {
+      static_cast<char>(len & 0xFFU),
+      static_cast<char>((len >> 8) & 0xFFU),
+      static_cast<char>((len >> 16) & 0xFFU),
+      static_cast<char>((len >> 24) & 0xFFU),
+  };
+  buf->append(hdr, 4);
+  if (!case_insensitive) {
+    buf->append(s.data(), s.size());
+    return;
+  }
+  const size_t base = buf->size();
+  buf->resize(base + s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    auto ch = static_cast<unsigned char>(s[i]);
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<unsigned char>(ch + ('a' - 'A'));
+    }
+    (*buf)[base + i] = static_cast<char>(ch);
+  }
+}
 
 // Ingests build-side key observations and picks the cheapest sound filter.
 //

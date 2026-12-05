@@ -199,15 +199,27 @@ FusedFilterProjectOp::FusedFilterProjectOp(
     Expression predicate, std::vector<NamedExpression> expressions,
     std::vector<size_t> projected_cols, Schema input_schema,
     Schema output_schema)
+    : FusedFilterProjectOp(std::move(predicate), std::move(expressions),
+                           std::move(projected_cols), std::move(input_schema),
+                           Schema("", {}), std::move(output_schema),
+                           /*evaluate_expressions=*/false) {}
+
+FusedFilterProjectOp::FusedFilterProjectOp(
+    Expression predicate, std::vector<NamedExpression> expressions,
+    std::vector<size_t> needed_cols, Schema input_schema, Schema narrow_schema,
+    Schema output_schema, bool evaluate_expressions)
     : predicate_(std::move(predicate)),
       expressions_(std::move(expressions)),
-      projected_cols_(std::move(projected_cols)),
+      projected_cols_(std::move(needed_cols)),
       input_schema_(std::move(input_schema)),
+      narrow_schema_(std::move(narrow_schema)),
       output_schema_(std::move(output_schema)),
+      evaluate_expressions_(evaluate_expressions),
       selection_(
           std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
-      projection_(
-          std::make_unique<Projection>(expressions_, input_schema_, nullptr)) {}
+      projection_(std::make_unique<Projection>(
+          expressions_, evaluate_expressions_ ? narrow_schema_ : input_schema_,
+          nullptr)) {}
 
 Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
                                      const DataChunk& input, DataChunk* output,
@@ -217,10 +229,26 @@ Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  output->Reset(output_schema_, input.Size());
-  selection_->AppendSelectedProjected(input, projected_cols_, output);
+  if (!evaluate_expressions_) {
+    output->Reset(output_schema_, input.Size());
+    selection_->AppendSelectedProjected(input, projected_cols_, output);
+    if (selection_->GetStatus() != Status::kSuccess) {
+      return selection_->GetStatus();
+    }
+    return Status::kSuccess;
+  }
+  DataChunk narrow;
+  narrow.Reset(narrow_schema_, input.Size());
+  selection_->AppendSelectedProjected(input, projected_cols_, &narrow);
   if (selection_->GetStatus() != Status::kSuccess) {
     return selection_->GetStatus();
+  }
+  if (narrow.Empty()) {
+    return Status::kSuccess;
+  }
+  projection_->ProjectChunk(narrow, output);
+  if (projection_->GetStatus() != Status::kSuccess) {
+    return projection_->GetStatus();
   }
   return Status::kSuccess;
 }

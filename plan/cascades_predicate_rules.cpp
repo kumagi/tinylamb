@@ -324,8 +324,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
       "dynamic_filter_pushdown_join", Join(Any("build"), Any("probe")),
       [](const Bindings& bindings, Memo& memo, GroupId group,
          const LogicalExpression& expression) {
-        if (memo.Get(group).tag.find("bloom") != std::string::npos ||
-            memo.Get(group).relations.size() != 2) {
+        if (memo.Get(group).relations.size() < 2) {
           return;
         }
         if (!expression.predicate || !*expression.predicate) {
@@ -342,14 +341,36 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
         }
         const std::vector<std::string> probe_rels =
             memo.Get(probe_id).relations;
-        if (probe_rels.size() != 1 || memo.Get(probe_id).sample_barrier ||
-            !std::ranges::any_of(memo.Get(probe_id).expressions,
-                                 [&](const LogicalExpression& candidate) {
-                                   return candidate.operation ==
-                                              LogicalOperator::kScan &&
-                                          candidate.table == probe_rels.front();
-                                 })) {
+        if (probe_rels.empty() || memo.Get(probe_id).sample_barrier) {
           return;
+        }
+        std::vector<LogicalExpression> probe_seed_exprs;
+        if (probe_rels.size() == 1) {
+          const bool has_scan = std::ranges::any_of(
+              memo.Get(probe_id).expressions,
+              [&](const LogicalExpression& candidate) {
+                return candidate.operation == LogicalOperator::kScan &&
+                       candidate.table == probe_rels.front();
+              });
+          if (!has_scan) {
+            return;
+          }
+          probe_seed_exprs.push_back(
+              LogicalExpression{.operation = LogicalOperator::kScan,
+                                .table = probe_rels.front()});
+        } else {
+          // Multi-table probe (3+ table join chain): only propagate through
+          // inner/semi joins so outer/anti preserved rows are never dropped.
+          for (const LogicalExpression& candidate :
+               memo.Get(probe_id).expressions) {
+            if (candidate.operation == LogicalOperator::kJoin ||
+                candidate.operation == LogicalOperator::kSemiJoin) {
+              probe_seed_exprs.push_back(candidate);
+            }
+          }
+          if (probe_seed_exprs.empty()) {
+            return;
+          }
         }
         std::vector<ColumnName> bloom_keys;
         for (const Expression& conjunct :
@@ -413,10 +434,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           // range filter over. The executor picks the shape (exact set,
           // min/max, Bloom) from the build domain it observes at run time.
           memo.Get(filtered_probe).dynamic_filter_keys = bloom_keys;
-          memo.AddExpression(
-              filtered_probe,
-              LogicalExpression{.operation = LogicalOperator::kScan,
-                                .table = probe_rels.front()});
+          for (const LogicalExpression& seed : probe_seed_exprs) {
+            memo.AddExpression(filtered_probe, seed);
+          }
           LogicalExpression rewritten = expression;
           rewritten.children[1] = filtered_probe;
           memo.AddExpression(group, std::move(rewritten));

@@ -609,5 +609,138 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsSharedChildMultiDistinctInO1Ram) {
   EXPECT_EQ(rows[0][3].AsInt64(), kDistinctVals * 3);
 }
 
+TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctInO1Ram) {
+  const Schema in_schema(
+      "t", {Column("g", ValueType::kInt64), Column("t", ValueType::kVarChar),
+            Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("g", ValueType::kInt64), Column("ct", ValueType::kInt64),
+       Column("sv", ValueType::kInt64), Column("mv", ValueType::kInt64)});
+  std::vector<Expression> group_keys = {ColumnValueExp("g")};
+  std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("t"),
+                             /*distinct=*/true),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"),
+                             /*distinct=*/true),
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v"),
+                             /*distinct=*/false),
+  };
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(16384, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(in_schema, std::move(group_keys), std::move(aggs),
+                       out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  constexpr int64_t kDistinctPerGroup = 350;
+  for (int rep = 0; rep < 2; ++rep) {
+    DataChunk chunk;
+    chunk.Initialize(in_schema, kDistinctPerGroup * 2 + 1);
+    for (int64_t g = 1; g <= 2; ++g) {
+      for (int64_t i = 1; i <= kDistinctPerGroup; ++i) {
+        chunk.Append(Row({Value(g), Value("str_" + std::to_string(i)),
+                          Value(g * 1000 + i)}));
+      }
+    }
+    chunk.Append(Row({Value(int64_t{3}), Value(), Value()}));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(out_src->Open(&ctx));
+  std::vector<Row> rows;
+  DataChunk out_chunk;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    if (!has) {
+      break;
+    }
+    for (size_t r = 0; r < out_chunk.Size(); ++r) {
+      rows.push_back(out_chunk.RowAt(r));
+    }
+  }
+
+  std::ranges::sort(rows, [](const Row& a, const Row& b) {
+    return a[0].AsInt64() < b[0].AsInt64();
+  });
+  ASSERT_EQ(rows.size(), 3U);
+  for (int64_t g = 1; g <= 2; ++g) {
+    const Row& r = rows[static_cast<size_t>(g - 1)];
+    EXPECT_EQ(r[0].AsInt64(), g);
+    EXPECT_EQ(r[1].AsInt64(), kDistinctPerGroup);
+    const int64_t want_sum = kDistinctPerGroup * g * 1000 +
+                             kDistinctPerGroup * (kDistinctPerGroup + 1) / 2;
+    EXPECT_EQ(r[2].AsInt64(), want_sum);
+    EXPECT_EQ(r[3].AsInt64(), g * 1000 + kDistinctPerGroup);
+  }
+  EXPECT_EQ(rows[2][0].AsInt64(), 3);
+  EXPECT_EQ(rows[2][1].AsInt64(), 0);
+  EXPECT_TRUE(rows[2][2].IsNull());
+  EXPECT_TRUE(rows[2][3].IsNull());
+}
+
+TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctAllNullGroup) {
+  const Schema in_schema(
+      "t", {Column("g", ValueType::kInt64), Column("t", ValueType::kVarChar),
+            Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("g", ValueType::kInt64), Column("ct", ValueType::kInt64),
+              Column("sv", ValueType::kInt64)});
+  std::vector<Expression> group_keys = {ColumnValueExp("g")};
+  std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("t"),
+                             /*distinct=*/true),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"),
+                             /*distinct=*/true),
+  };
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(16384, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(in_schema, std::move(group_keys), std::move(aggs),
+                       out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  constexpr int64_t kDistinctVals = 400;
+  DataChunk chunk;
+  chunk.Initialize(in_schema, kDistinctVals + 2);
+  for (int64_t i = 1; i <= kDistinctVals; ++i) {
+    chunk.Append(Row(
+        {Value(int64_t{1}), Value("payload_" + std::to_string(i)), Value(i)}));
+  }
+  chunk.Append(Row({Value(int64_t{2}), Value(), Value()}));
+  chunk.Append(Row({Value(int64_t{2}), Value(), Value()}));
+  ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(out_src->Open(&ctx));
+  std::vector<Row> rows;
+  DataChunk out_chunk;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    if (!has) {
+      break;
+    }
+    for (size_t r = 0; r < out_chunk.Size(); ++r) {
+      rows.push_back(out_chunk.RowAt(r));
+    }
+  }
+
+  std::ranges::sort(rows, [](const Row& a, const Row& b) {
+    return a[0].AsInt64() < b[0].AsInt64();
+  });
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(rows[0][1].AsInt64(), kDistinctVals);
+  EXPECT_EQ(rows[0][2].AsInt64(), kDistinctVals * (kDistinctVals + 1) / 2);
+  EXPECT_EQ(rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(rows[1][1].AsInt64(), 0);
+  EXPECT_TRUE(rows[1][2].IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb

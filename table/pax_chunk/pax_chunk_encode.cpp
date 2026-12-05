@@ -5032,10 +5032,9 @@ EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
       const uint32_t start = b * kDeltaFastPforBlockRows;
       const uint32_t rows = std::min(kDeltaFastPforBlockRows, n - start);
       const uint32_t deltas_n = rows - 1U;
-      planned_bytes +=
-          ((deltas_n + 7U) / 8U) +
-          (((static_cast<size_t>(deltas_n) * plan[b].w) + 7) / 8) +
-          (static_cast<size_t>(plan[b].nexc) * 8);
+      planned_bytes += ((deltas_n + 7U) / 8U) +
+                       (((static_cast<size_t>(deltas_n) * plan[b].w) + 7) / 8) +
+                       (static_cast<size_t>(plan[b].nexc) * 8);
       if (planned_bytes > budget) {
         return {};
       }
@@ -12421,6 +12420,183 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
   return pos == raw.size() && row_base == expected_rows;
 }
 
+bool IsPaxSchemeFastRandomAccess(PaxChunk::Scheme sc) noexcept {
+  switch (sc) {
+    case PaxChunk::Scheme::kPlain:
+    case PaxChunk::Scheme::kConst:
+    case PaxChunk::Scheme::kForBp:
+    case PaxChunk::Scheme::kBitWeave:
+    case PaxChunk::Scheme::kDict:
+    case PaxChunk::Scheme::kOpDict:
+    case PaxChunk::Scheme::kAlp:
+    case PaxChunk::Scheme::kArith:
+    case PaxChunk::Scheme::kLane:
+    case PaxChunk::Scheme::kMod:
+    case PaxChunk::Scheme::kBitmap:
+    case PaxChunk::Scheme::kPfor:
+    case PaxChunk::Scheme::kRleIdx:
+    case PaxChunk::Scheme::kTopk:
+    case PaxChunk::Scheme::kPla:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsPaxSubRegionFastRandomAccess(const char* region, size_t region_len,
+                                    PaxChunk::Scheme scheme, uint32_t n,
+                                    uint32_t alive) noexcept {
+  if (n == 0 || alive == 0 || alive >= n) {
+    return false;
+  }
+  if (scheme == PaxChunk::Scheme::kAlp) {
+    if (region == nullptr || region_len < 4) {
+      return false;
+    }
+    const int exp = static_cast<uint8_t>(region[0]);
+    const auto backend =
+        static_cast<PaxChunk::Scheme>(static_cast<uint8_t>(region[1]));
+    const uint32_t nexc = pax_detail::ReadBE16(region + 2);
+    if (exp > 18 || nexc > n ||
+        region_len < 4 + (static_cast<size_t>(nexc) * 10)) {
+      return false;
+    }
+    // Backend-aware ALP gather crossover (calibrated at n=1024):
+    // - kConst: SIMD batch fill is very fast; gather wins only at very low
+    //   selectivity (< 6.25%, e.g. alive=8 even with nexc=256).
+    // - kDict: gather beats batch below ~33% selectivity.
+    // - kBitWeave: gather beats batch below ~50% selectivity (even at high
+    //   exception counts because exception hits skip inner bit unpacking).
+    // - kRle / others: sequential inner scan -> always batch decode.
+    switch (backend) {
+      case PaxChunk::Scheme::kConst:
+        return alive * 16 < n;
+      case PaxChunk::Scheme::kDict:
+        return alive * 3 < n;
+      case PaxChunk::Scheme::kBitWeave:
+        return alive * 2 < n;
+      default:
+        return false;
+    }
+  }
+  if (alive * 4 >= n) {
+    return false;
+  }
+  return IsPaxSchemeFastRandomAccess(scheme);
+}
+
+bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
+                               PaxChunk::Scheme scheme, uint32_t param,
+                               uint32_t n,
+                               std::span<const uint32_t> row_indices,
+                               int64_t* dst) {
+  if (row_indices.empty()) {
+    return true;
+  }
+  if (region == nullptr || dst == nullptr ||
+      !IsPaxSchemeFastRandomAccess(scheme)) {
+    return false;
+  }
+  const char* region_end = region + region_len;
+  if (scheme == PaxChunk::Scheme::kConst) {
+    if (region_len < 8) {
+      return false;
+    }
+    const auto v = static_cast<int64_t>(pax_detail::ReadBE64(region));
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      dst[i] = v;
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kPlain) {
+    if (region_len < static_cast<size_t>(n) * 8) {
+      return false;
+    }
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      dst[i] = static_cast<int64_t>(pax_detail::ReadBE64(region + (r * 8)));
+    }
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kAlp) {
+    if (region_len < 4) {
+      return false;
+    }
+    const int exp = static_cast<uint8_t>(region[0]);
+    const auto backend =
+        static_cast<PaxChunk::Scheme>(static_cast<uint8_t>(region[1]));
+    const uint32_t nexc = pax_detail::ReadBE16(region + 2);
+    if (exp > 18 || nexc > n ||
+        region_len < 4 + (static_cast<size_t>(nexc) * 10) ||
+        (backend != PaxChunk::Scheme::kConst &&
+         backend != PaxChunk::Scheme::kDict &&
+         backend != PaxChunk::Scheme::kBitWeave)) {
+      return false;
+    }
+    const char* exc = region + 4;
+    const char* inner = exc + (static_cast<size_t>(nexc) * 10);
+    const double factor = pax_detail::AlpFactorOf(exp);
+    const bool is_const_inner = (backend == PaxChunk::Scheme::kConst);
+    int64_t const_bits = 0;
+    if (is_const_inner) {
+      if (inner + 8 > region_end) {
+        return false;
+      }
+      const auto m = static_cast<int64_t>(pax_detail::ReadBE64(inner));
+      const double back = static_cast<double>(m) / factor;
+      uint64_t bits = 0;
+      std::memcpy(&bits, &back, sizeof(bits));
+      const_bits = static_cast<int64_t>(bits);
+    }
+    // Single-pass merge between ascending `row_indices` and sorted exceptions:
+    // O(alive + nexc) instead of O(alive * nexc).
+    uint32_t ek = 0;
+    uint32_t prev_r = 0;
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const uint32_t r = row_indices[i];
+      if (r >= n) {
+        return false;
+      }
+      if (i > 0 && r < prev_r) {
+        ek = 0;
+      }
+      prev_r = r;
+      while (ek < nexc &&
+             pax_detail::ReadBE16(exc + (static_cast<size_t>(ek) * 10)) < r) {
+        ++ek;
+      }
+      if (ek < nexc &&
+          pax_detail::ReadBE16(exc + (static_cast<size_t>(ek) * 10)) == r) {
+        dst[i] = static_cast<int64_t>(
+            pax_detail::ReadBE64(exc + (static_cast<size_t>(ek) * 10) + 2));
+        continue;
+      }
+      if (is_const_inner) {
+        dst[i] = const_bits;
+        continue;
+      }
+      const int64_t m =
+          pax_detail::Int64RegionAt(inner, backend, 0, n, r, region_end);
+      const double back = static_cast<double>(m) / factor;
+      uint64_t bits = 0;
+      std::memcpy(&bits, &back, sizeof(bits));
+      dst[i] = static_cast<int64_t>(bits);
+    }
+    return true;
+  }
+  for (size_t i = 0; i < row_indices.size(); ++i) {
+    const uint32_t r = row_indices[i];
+    if (r >= n) {
+      return false;
+    }
+    dst[i] = pax_detail::Int64RegionAt(region, scheme, param, n, r, region_end);
+  }
+  return true;
+}
+
 bool DecodePaxSubRegionNumeric(const char* region, size_t region_len,
                                PaxChunk::Scheme scheme, uint32_t param,
                                uint32_t n, int64_t* dst) {
@@ -12438,7 +12614,11 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
                                 PaxChunk::Scheme scheme, uint32_t param,
                                 uint32_t n, const std::string* needles,
                                 size_t num_needles, bool and_mode,
-                                uint64_t* mask_words, uint32_t* alive_out) {
+                                uint64_t* mask_words, uint32_t* alive_out,
+                                uint64_t* decompressed_bytes_out) {
+  if (decompressed_bytes_out != nullptr) {
+    *decompressed_bytes_out = 0;
+  }
   if (alive_out == nullptr) {
     return false;
   }
@@ -12469,6 +12649,9 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
                                        param, n, nullptr, 0, &bytes, &ends,
                                        /*lengths_only=*/false, &cursor)) {
     return false;
+  }
+  if (decompressed_bytes_out != nullptr) {
+    *decompressed_bytes_out = static_cast<uint64_t>(bytes.size());
   }
   uint32_t alive = 0;
   for (uint32_t wi = 0; wi < nwords; ++wi) {

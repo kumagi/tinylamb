@@ -1135,6 +1135,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       }
     }
   } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
+             (spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
+              (spec.kind == JoinKind::kRightOuter && !spec.build_left) ||
+              (spec.kind == JoinKind::kLeftOuter && spec.build_left)) &&
+             build_cols.size() == 1 && spec.runtime_filter_probe_target &&
+             spec.runtime_filter_probe_col.has_value() &&
+             spec.runtime_filter_probe_type == ValueType::kVarChar) {
+    const slot_t bcol = build_cols[0];
+    // Probe-side values may carry runtime case-insensitive collation tags that
+    // are only observed when rows reach the join (after the scan). Always fold
+    // ASCII case in the pushed scan filter so it stays a sound superset and
+    // never drops a valid CI match; exact collated equality stays in the join.
+    StringRuntimeFilterBuilder str_builder(/*case_insensitive=*/true);
+    bool str_compatible = true;
+    for (const Row& row : join_ctx_->build_rows) {
+      if (bcol >= row.Count()) {
+        str_compatible = false;
+        break;
+      }
+      const Value& v = row[bcol];
+      if (v.IsNull()) {
+        str_builder.ObserveNull();
+        continue;
+      }
+      if (v.type != ValueType::kVarChar || v.IsInterval()) {
+        str_compatible = false;
+        break;
+      }
+      str_builder.Observe(v.value.varchar_value);
+    }
+    if (str_compatible) {
+      std::shared_ptr<const RuntimeFilterGroup> rf =
+          str_builder.Build(/*allow_reject_all=*/true);
+      if (rf != nullptr && !rf->empty()) {
+        const bool pushed =
+            spec.runtime_filter_probe_target->AttachRuntimeFilter(
+                rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
+        join_ctx_->dynamic_filter_published = pushed;
+        join_ctx_->dynamic_filter_keys = rf->DistinctKeys();
+        join_ctx_->dynamic_filter_description = rf->Describe();
+      }
+    }
+  } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
              spec.kind == JoinKind::kInner && build_cols.size() > 1 &&
              spec.runtime_filter_probe_target &&
              !spec.runtime_filter_bindings.empty()) {
@@ -1146,6 +1188,49 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         continue;
       }
       const slot_t bcol = build_cols[binding.key_index];
+      const auto& target = binding.probe_target
+                               ? binding.probe_target
+                               : spec.runtime_filter_probe_target;
+      if (!target) {
+        continue;
+      }
+      if (binding.probe_type == ValueType::kVarChar) {
+        // Fold ASCII case so probe-only CI collation never causes false drops.
+        StringRuntimeFilterBuilder str_builder(/*case_insensitive=*/true);
+        bool str_compatible = true;
+        for (const Row& row : join_ctx_->build_rows) {
+          if (bcol >= row.Count()) {
+            str_compatible = false;
+            break;
+          }
+          const Value& v = row[bcol];
+          if (v.IsNull()) {
+            str_builder.ObserveNull();
+            continue;
+          }
+          if (v.type != ValueType::kVarChar || v.IsInterval()) {
+            str_compatible = false;
+            break;
+          }
+          str_builder.Observe(v.value.varchar_value);
+        }
+        if (!str_compatible) {
+          continue;
+        }
+        std::shared_ptr<const RuntimeFilterGroup> rf =
+            str_builder.Build(/*allow_reject_all=*/true);
+        if (rf != nullptr && !rf->empty() &&
+            target->AttachRuntimeFilter(rf, binding.probe_leaf_col,
+                                        ValueType::kVarChar)) {
+          any_pushed = true;
+          total_keys += rf->DistinctKeys();
+          if (!combined_desc.empty()) {
+            combined_desc += "+";
+          }
+          combined_desc += rf->Describe();
+        }
+        continue;
+      }
       RuntimeFilterBuilder comp_builder;
       comp_builder.Reserve(join_ctx_->build_rows.size());
       ValueType comp_type = ValueType::kNull;
@@ -1187,14 +1272,112 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       if (rf != nullptr && !rf->empty() &&
           (rf->RejectsAll() || effective_type == ValueType::kInt64 ||
            effective_type == ValueType::kDate)) {
-        if (spec.runtime_filter_probe_target->AttachRuntimeFilter(
-                rf, binding.probe_leaf_col, effective_type)) {
+        if (target->AttachRuntimeFilter(rf, binding.probe_leaf_col,
+                                        effective_type)) {
           any_pushed = true;
           total_keys += rf->DistinctKeys();
           if (!combined_desc.empty()) {
             combined_desc += "+";
           }
           combined_desc += rf->Describe();
+        }
+      }
+    }
+    // Tuple-level composite filter: eliminates cross-product false survivors
+    // when multiple key columns targeting the SAME leaf scan are correlated.
+    if (spec.runtime_filter_bindings.size() >= 2 &&
+        join_ctx_->build_rows.size() <=
+            StringRuntimeFilterBuilder::kMaxTrackedStringKeys) {
+      const auto& primary_target =
+          spec.runtime_filter_bindings[0].probe_target
+              ? spec.runtime_filter_bindings[0].probe_target
+              : spec.runtime_filter_probe_target;
+      bool same_target = (primary_target != nullptr);
+      for (const auto& b : spec.runtime_filter_bindings) {
+        const auto& bt =
+            b.probe_target ? b.probe_target : spec.runtime_filter_probe_target;
+        if (bt != primary_target) {
+          same_target = false;
+          break;
+        }
+      }
+      if (same_target) {
+        std::vector<slot_t> t_probe_cols;
+        std::vector<ValueType> t_probe_types;
+        std::vector<bool> t_probe_ci;
+        t_probe_cols.reserve(spec.runtime_filter_bindings.size());
+        t_probe_types.reserve(spec.runtime_filter_bindings.size());
+        t_probe_ci.reserve(spec.runtime_filter_bindings.size());
+        for (const auto& b : spec.runtime_filter_bindings) {
+          if (b.key_index >= build_cols.size()) {
+            continue;
+          }
+          t_probe_cols.push_back(b.probe_leaf_col);
+          t_probe_types.push_back(b.probe_type);
+          t_probe_ci.push_back(b.probe_type == ValueType::kVarChar);
+        }
+        if (t_probe_cols.size() >= 2) {
+          StringRuntimeFilterBuilder tuple_builder(/*case_insensitive=*/false);
+          std::string tuple_buf;
+          bool tuple_ok = true;
+          for (const Row& row : join_ctx_->build_rows) {
+            tuple_buf.clear();
+            bool any_null = false;
+            for (size_t bi = 0; bi < spec.runtime_filter_bindings.size();
+                 ++bi) {
+              const auto& b = spec.runtime_filter_bindings[bi];
+              if (b.key_index >= build_cols.size()) {
+                continue;
+              }
+              const slot_t bcol = build_cols[b.key_index];
+              if (bcol >= row.Count()) {
+                tuple_ok = false;
+                break;
+              }
+              const Value& v = row[bcol];
+              if (v.IsNull()) {
+                any_null = true;
+                break;
+              }
+              if (v.IsUnsigned()) {
+                tuple_ok = false;
+                break;
+              }
+              if ((b.probe_type == ValueType::kInt64 ||
+                   b.probe_type == ValueType::kDate) &&
+                  v.type == b.probe_type) {
+                AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
+              } else if (b.probe_type == ValueType::kVarChar &&
+                         v.type == ValueType::kVarChar && !v.IsInterval()) {
+                AppendTupleKeyString(&tuple_buf, v.value.varchar_value,
+                                     /*case_insensitive=*/true);
+              } else {
+                tuple_ok = false;
+                break;
+              }
+            }
+            if (!tuple_ok) {
+              break;
+            }
+            if (any_null) {
+              tuple_builder.ObserveNull();
+            } else {
+              tuple_builder.Observe(tuple_buf);
+            }
+          }
+          if (tuple_ok) {
+            std::shared_ptr<const RuntimeFilterGroup> tuple_rf =
+                tuple_builder.Build(/*allow_reject_all=*/true);
+            if (tuple_rf != nullptr && !tuple_rf->empty() &&
+                primary_target->AttachCompositeRuntimeFilter(
+                    tuple_rf, t_probe_cols, t_probe_types, t_probe_ci)) {
+              any_pushed = true;
+              if (!combined_desc.empty()) {
+                combined_desc += "+";
+              }
+              combined_desc += "tuple(" + tuple_rf->Describe() + ")";
+            }
+          }
         }
       }
     }

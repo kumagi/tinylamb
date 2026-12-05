@@ -14,12 +14,39 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
 namespace {
 
 uint64_t HashGroupKeyRow(const Row& key) { return std::hash<Row>{}(key); }
+
+// Matches ExternalSorter's default ascending OocSortKey ordering over
+// canonicalized group keys (ExtractKeyFromRaw).
+int CompareCanonicalGroupKeys(const Row& lhs, const Row& rhs) {
+  static const SortKeyOrder kDefaultOrder{};
+  const size_t n = std::min(lhs.Count(), rhs.Count());
+  for (size_t i = 0; i < n; ++i) {
+    const bool lhs_null = lhs[i].IsNull();
+    const bool rhs_null = rhs[i].IsNull();
+    if (lhs_null || rhs_null) {
+      if (lhs_null == rhs_null) {
+        continue;
+      }
+      return kDefaultOrder.NullsFirst() ? (lhs_null ? -1 : 1)
+                                        : (lhs_null ? 1 : -1);
+    }
+    const int cmp = kDefaultOrder.Compare(lhs[i], rhs[i]);
+    if (cmp != 0) {
+      return cmp;
+    }
+  }
+  if (lhs.Count() != rhs.Count()) {
+    return lhs.Count() < rhs.Count() ? -1 : 1;
+  }
+  return 0;
+}
 
 // Saturating add for per-group byte accounting: an extreme cardinality must
 // not wrap accounted_bytes below the budget so that kTooBigData still fires.
@@ -190,6 +217,17 @@ class
           }
         }
         return true;
+      }
+
+      if (multi_distinct_grouped_ != nullptr) {
+        RETURN_IF_FAIL(PumpMultiDistinctGrouped(out, max_rows));
+        if (!out->Empty()) {
+          if (output_groups_ != nullptr) {
+            output_groups_->fetch_add(out->Size(), std::memory_order_relaxed);
+          }
+          return true;
+        }
+        continue;
       }
 
       if (skew_sorter_ != nullptr) {
@@ -366,6 +404,7 @@ class
     active_table_.reset();
     active_table_cursor_ = 0;
     multi_distinct_ready_row_.reset();
+    multi_distinct_grouped_.reset();
     skew_table_.reset();
     skew_sorter_.reset();
     if (leaf_grant_cache_.has_value()) {
@@ -385,15 +424,159 @@ class
     return b;
   }
 
-  // O(1)-memory fallback for ungrouped (global) skew leaves that combine
-  // multiple DISTINCT aggregates over DIFFERENT child expressions (e.g.
+  struct MultiDistinctGroupedState {
+    struct DistinctStream {
+      std::vector<size_t> agg_indices;
+      std::unique_ptr<ExternalSorter> sorter;
+      Row head_row;
+      Row head_key;
+      bool has_head{false};
+    };
+    std::vector<std::shared_ptr<AggregateExpression>> stripped_owners;
+    std::vector<const AggregateExpression*> table_aggs;
+    std::vector<uint8_t> distinct_skip_mask;
+    size_t raw_width{0};
+
+    std::unique_ptr<ExternalSorter> non_distinct_sorter;
+    Row non_distinct_head_row;
+    Row non_distinct_head_key;
+    bool non_distinct_has_head{false};
+
+    std::vector<DistinctStream> distinct_streams;
+  };
+
+  Status AdvanceMultiDistinctNonDistinct(MultiDistinctGroupedState* st) const {
+    if (st->non_distinct_sorter == nullptr) {
+      st->non_distinct_has_head = false;
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(
+        bool, has,
+        st->non_distinct_sorter->NextRow(&st->non_distinct_head_row));
+    if (!has) {
+      st->non_distinct_has_head = false;
+      st->non_distinct_sorter.reset();
+      return Status::kSuccess;
+    }
+    const size_t gcnt = group_keys_.size();
+    if (st->non_distinct_head_row.Count() != st->raw_width + gcnt) {
+      return StatusError(StatusCode::kCorrupt,
+                         "multi-distinct grouped skew row width mismatch");
+    }
+    auto begin = st->non_distinct_head_row.values_.begin() +
+                 static_cast<ptrdiff_t>(st->raw_width);
+    st->non_distinct_head_key.values_.assign(
+        begin, begin + static_cast<ptrdiff_t>(gcnt));
+    st->non_distinct_head_row.values_.resize(st->raw_width);
+    st->non_distinct_has_head = true;
+    return Status::kSuccess;
+  }
+
+  Status AdvanceMultiDistinctStream(
+      MultiDistinctGroupedState::DistinctStream* ds) const {
+    if (ds->sorter == nullptr) {
+      ds->has_head = false;
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(bool, has, ds->sorter->NextRow(&ds->head_row));
+    if (!has) {
+      ds->has_head = false;
+      ds->sorter.reset();
+      return Status::kSuccess;
+    }
+    const size_t gcnt = group_keys_.size();
+    if (ds->head_row.Count() != gcnt + 1) {
+      return StatusError(StatusCode::kCorrupt,
+                         "multi-distinct grouped distinct row width mismatch");
+    }
+    ds->head_key.values_.assign(
+        ds->head_row.values_.begin(),
+        ds->head_row.values_.begin() + static_cast<ptrdiff_t>(gcnt));
+    ds->has_head = true;
+    return Status::kSuccess;
+  }
+
+  Status PumpMultiDistinctGrouped(DataChunk* out, size_t max_rows) {
+    MultiDistinctGroupedState* st = multi_distinct_grouped_.get();
+    const size_t gcnt = group_keys_.size();
+    while (out->Size() < max_rows) {
+      const Row* min_key = nullptr;
+      if (st->non_distinct_has_head) {
+        min_key = &st->non_distinct_head_key;
+      }
+      for (const auto& ds : st->distinct_streams) {
+        if (!ds.has_head) {
+          continue;
+        }
+        if (min_key == nullptr ||
+            CompareCanonicalGroupKeys(ds.head_key, *min_key) < 0) {
+          min_key = &ds.head_key;
+        }
+      }
+      if (min_key == nullptr) {
+        multi_distinct_grouped_.reset();
+        break;
+      }
+
+      const Row cur_key = *min_key;
+      AggregateGroupTable table(&input_schema_, &st->table_aggs);
+      ASSIGN_OR_RETURN(size_t, gid, table.FindOrCreate(cur_key));
+      (void)gid;
+
+      while (st->non_distinct_has_head &&
+             CompareCanonicalGroupKeys(st->non_distinct_head_key, cur_key) ==
+                 0) {
+        RETURN_IF_FAIL(table.AccumulateExcludingMask(
+            0, st->non_distinct_head_row, st->distinct_skip_mask));
+        RETURN_IF_FAIL(AdvanceMultiDistinctNonDistinct(st));
+      }
+
+      for (auto& ds : st->distinct_streams) {
+        bool have_prev = false;
+        Value prev_val;
+        while (ds.has_head &&
+               CompareCanonicalGroupKeys(ds.head_key, cur_key) == 0) {
+          const Value dval = ds.head_row[gcnt];
+          if (!dval.IsNull()) {
+            if (!have_prev ||
+                !relational_detail::DistinctValueEqual{}(prev_val, dval)) {
+              prev_val = dval;
+              have_prev = true;
+              if (budget_bytes_ > 0 &&
+                  EstimateValueMemoryBytes(prev_val) > budget_bytes_) {
+                return StatusError(
+                    StatusCode::kTooBigData,
+                    "Single aggregate group exceeds operator memory budget");
+              }
+              for (const size_t idx : ds.agg_indices) {
+                ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, acc,
+                                 table.StateFor(0, idx));
+                RETURN_IF_FAIL(acc->Add(dval));
+              }
+            }
+          }
+          RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
+        }
+      }
+
+      ASSIGN_OR_RETURN(Row, finished, table.Finish(0));
+      out->Append(std::move(finished));
+    }
+    return Status::kSuccess;
+  }
+
+  // O(1)-memory-per-group fallback for skew leaves that combine multiple
+  // DISTINCT aggregates over DIFFERENT child expressions (e.g.
   // COUNT(DISTINCT a.t), SUM(DISTINCT a.v), plus arbitrary non-DISTINCT
   // non-collection siblings). Each distinct child group gets its own
   // ExternalSorter pass over the already-spilled leaf, so resident state stays
   // bounded by budget_bytes_ even when the distinct cardinality exceeds it.
-  StatusOr<bool> TryRunMultiDistinctGlobalSkewLeaf(const PartitionLeaf& leaf) {
-    if (!group_keys_.empty() || partial_mode_ || has_collection_agg_ ||
-        !has_distinct_state_agg_ || UseSingleCountDistinctSort()) {
+  // For ungrouped (global) leaves, each sorter is built and consumed
+  // sequentially; for grouped leaves, sorters are built sequentially sorted by
+  // (group_keys_, [distinct_val]) and lock-step merged one group at a time.
+  StatusOr<bool> TryStartMultiDistinctSkewLeaf(const PartitionLeaf& leaf) {
+    if (partial_mode_ || has_collection_agg_ || !has_distinct_state_agg_ ||
+        UseSingleCountDistinctSort()) {
       return false;
     }
     struct DistinctChildGroup {
@@ -459,35 +642,183 @@ class
       return false;
     }
 
-    auto table =
-        std::make_unique<AggregateGroupTable>(&input_schema_, &table_aggs);
-    bool any_row = false;
-    if (non_distinct_count > 0) {
-      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-          store_, leaf, [&](Row&& raw) -> Status {
-            if (!any_row) {
-              ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
-              (void)gid;
-              any_row = true;
+    if (group_keys_.empty()) {
+      auto table =
+          std::make_unique<AggregateGroupTable>(&input_schema_, &table_aggs);
+      bool any_row = false;
+      if (non_distinct_count > 0) {
+        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+            store_, leaf, [&](Row&& raw) -> Status {
+              if (!any_row) {
+                ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
+                (void)gid;
+                any_row = true;
+              }
+              return table->AccumulateExcludingMask(0, raw, distinct_skip_mask);
+            }));
+      }
+
+      for (const DistinctChildGroup& dg : distinct_groups) {
+        ExternalSorter::Options opts;
+        opts.spill_store = store_;
+        opts.memory_budget_bytes = budget_bytes_;
+        opts.grant = grant_;
+        opts.keys = {OocSortKey{.column_index = 0}};
+        ExternalSorter sorter(std::move(opts));
+        RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+            store_, leaf, [&](Row&& raw) -> Status {
+              if (!any_row) {
+                ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
+                (void)gid;
+                any_row = true;
+              }
+              Value dv;
+              if (dg.slot.has_value() && *dg.slot < raw.Count()) {
+                dv = raw[*dg.slot];
+              } else {
+                ASSIGN_OR_RETURN(
+                    Value, ev, EvalRowExpression(dg.child, input_schema_, raw));
+                dv = std::move(ev);
+              }
+              if (dv.IsNull()) {
+                return Status::kSuccess;
+              }
+              Row single;
+              single.values_.push_back(
+                  relational_detail::CanonicalDistinctValue(dv));
+              return sorter.AddRow(std::move(single));
+            }));
+        RETURN_IF_FAIL(sorter.Finish());
+        bool have_prev = false;
+        Value prev_val;
+        Row sorted_row;
+        while (true) {
+          ASSIGN_OR_RETURN(bool, has, sorter.NextRow(&sorted_row));
+          if (!has) {
+            break;
+          }
+          if (sorted_row.Count() == 0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "multi-distinct skew spill row empty");
+          }
+          const Value& dval = sorted_row[0];
+          if (dval.IsNull()) {
+            continue;
+          }
+          if (!have_prev ||
+              !relational_detail::DistinctValueEqual{}(prev_val, dval)) {
+            prev_val = dval;
+            have_prev = true;
+            if (budget_bytes_ > 0 &&
+                EstimateValueMemoryBytes(prev_val) > budget_bytes_) {
+              return StatusError(
+                  StatusCode::kTooBigData,
+                  "Single aggregate group exceeds operator memory budget");
             }
-            return table->AccumulateExcludingMask(0, raw, distinct_skip_mask);
-          }));
+            for (const size_t idx : dg.agg_indices) {
+              ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, state,
+                               table->StateFor(0, idx));
+              RETURN_IF_FAIL(state->Add(dval));
+            }
+          }
+        }
+      }
+
+      leaves_.DropLeaf(leaf_idx_ - 1);
+      if (any_row) {
+        ASSIGN_OR_RETURN(Row, finished, table->Finish(0));
+        multi_distinct_ready_row_ = std::move(finished);
+      }
+      return true;
     }
 
-    for (const DistinctChildGroup& dg : distinct_groups) {
-      ExternalSorter::Options opts;
-      opts.spill_store = store_;
-      opts.memory_budget_bytes = budget_bytes_;
-      opts.grant = grant_;
-      opts.keys = {OocSortKey{.column_index = 0}};
-      ExternalSorter sorter(std::move(opts));
+    // Grouped multi-distinct skew leaf: build one ExternalSorter per distinct
+    // child (sorted by group_keys_ + distinct_val) and an optional
+    // non-distinct sorter (sorted by group_keys_), sequentially so run builds
+    // don't compete for memory, then lock-step merge one group at a time.
+    const size_t gcnt = group_keys_.size();
+    const size_t max_slot = std::numeric_limits<slot_t>::max();
+    if (gcnt > max_slot) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "multi-distinct sort key column index out of range");
+    }
+    const size_t num_sorters =
+        distinct_groups.size() + static_cast<size_t>(non_distinct_count > 0);
+    const size_t per_sorter_budget =
+        budget_bytes_ > 0 ? std::max<size_t>(4096, budget_bytes_ / num_sorters)
+                          : 0;
+
+    auto state = std::make_unique<MultiDistinctGroupedState>();
+    state->stripped_owners = std::move(stripped_owners);
+    state->table_aggs = std::move(table_aggs);
+    state->distinct_skip_mask = std::move(distinct_skip_mask);
+
+    if (non_distinct_count > 0) {
+      auto build_nd_sorter = [&](size_t raw_width) -> Status {
+        if (raw_width > max_slot || gcnt - 1 > max_slot - raw_width) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "sort key column index out of range");
+        }
+        std::vector<OocSortKey> keys;
+        keys.reserve(gcnt);
+        for (size_t i = 0; i < gcnt; ++i) {
+          keys.push_back(
+              OocSortKey{.column_index = static_cast<slot_t>(raw_width + i)});
+        }
+        ExternalSorter::Options opts;
+        opts.spill_store = store_;
+        opts.memory_budget_bytes = per_sorter_budget;
+        opts.grant = grant_;
+        opts.keys = std::move(keys);
+        state->non_distinct_sorter =
+            std::make_unique<ExternalSorter>(std::move(opts));
+        return Status::kSuccess;
+      };
+      state->raw_width = input_schema_.ColumnCount();
+      RETURN_IF_FAIL(build_nd_sorter(state->raw_width));
+      bool first_row = true;
       RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
           store_, leaf, [&](Row&& raw) -> Status {
-            if (!any_row) {
-              ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(Row{}));
-              (void)gid;
-              any_row = true;
+            if (raw.Count() != state->raw_width) {
+              if (!first_row) {
+                return StatusError(
+                    StatusCode::kCorrupt,
+                    "inconsistent raw aggregate spill row width");
+              }
+              state->raw_width = raw.Count();
+              RETURN_IF_FAIL(build_nd_sorter(state->raw_width));
             }
+            first_row = false;
+            ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+            raw.values_.reserve(raw.Count() + gcnt);
+            for (const Value& kv : key.values_) {
+              raw.values_.push_back(kv);
+            }
+            return state->non_distinct_sorter->AddRow(std::move(raw));
+          }));
+      RETURN_IF_FAIL(state->non_distinct_sorter->Finish());
+    }
+
+    state->distinct_streams.reserve(distinct_groups.size());
+    for (size_t d = 0; d < distinct_groups.size(); ++d) {
+      const DistinctChildGroup& dg = distinct_groups[d];
+      // When there is no non-distinct sorter, keep NULL distinct values in the
+      // first distinct stream so groups whose distinct inputs are all NULL are
+      // still emitted with COUNT=0 / SUM=NULL / AVG=NULL.
+      const bool preserve_null_groups = (non_distinct_count == 0 && d == 0);
+      std::vector<OocSortKey> keys;
+      keys.reserve(gcnt + 1);
+      for (size_t i = 0; i < gcnt + 1; ++i) {
+        keys.push_back(OocSortKey{.column_index = static_cast<slot_t>(i)});
+      }
+      ExternalSorter::Options opts;
+      opts.spill_store = store_;
+      opts.memory_budget_bytes = per_sorter_budget;
+      opts.grant = grant_;
+      opts.keys = std::move(keys);
+      auto sorter = std::make_unique<ExternalSorter>(std::move(opts));
+      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+          store_, leaf, [&](Row&& raw) -> Status {
             Value dv;
             if (dg.slot.has_value() && *dg.slot < raw.Count()) {
               dv = raw[*dg.slot];
@@ -496,55 +827,30 @@ class
                                EvalRowExpression(dg.child, input_schema_, raw));
               dv = std::move(ev);
             }
-            if (dv.IsNull()) {
+            if (dv.IsNull() && !preserve_null_groups) {
               return Status::kSuccess;
             }
-            Row single;
-            single.values_.push_back(
-                relational_detail::CanonicalDistinctValue(dv));
-            return sorter.AddRow(std::move(single));
+            ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+            key.values_.reserve(gcnt + 1);
+            key.values_.push_back(
+                dv.IsNull() ? Value()
+                            : relational_detail::CanonicalDistinctValue(dv));
+            return sorter->AddRow(std::move(key));
           }));
-      RETURN_IF_FAIL(sorter.Finish());
-      bool have_prev = false;
-      Value prev_val;
-      Row sorted_row;
-      while (true) {
-        ASSIGN_OR_RETURN(bool, has, sorter.NextRow(&sorted_row));
-        if (!has) {
-          break;
-        }
-        if (sorted_row.Count() == 0) {
-          return StatusError(StatusCode::kCorrupt,
-                             "multi-distinct skew spill row empty");
-        }
-        const Value& dval = sorted_row[0];
-        if (dval.IsNull()) {
-          continue;
-        }
-        if (!have_prev ||
-            !relational_detail::DistinctValueEqual{}(prev_val, dval)) {
-          prev_val = dval;
-          have_prev = true;
-          if (budget_bytes_ > 0 &&
-              EstimateValueMemoryBytes(prev_val) > budget_bytes_) {
-            return StatusError(
-                StatusCode::kTooBigData,
-                "Single aggregate group exceeds operator memory budget");
-          }
-          for (const size_t idx : dg.agg_indices) {
-            ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, state,
-                             table->StateFor(0, idx));
-            RETURN_IF_FAIL(state->Add(dval));
-          }
-        }
-      }
+      RETURN_IF_FAIL(sorter->Finish());
+      state->distinct_streams.push_back(
+          MultiDistinctGroupedState::DistinctStream{
+              .agg_indices = dg.agg_indices,
+              .sorter = std::move(sorter),
+          });
     }
 
     leaves_.DropLeaf(leaf_idx_ - 1);
-    if (any_row) {
-      ASSIGN_OR_RETURN(Row, finished, table->Finish(0));
-      multi_distinct_ready_row_ = std::move(finished);
+    RETURN_IF_FAIL(AdvanceMultiDistinctNonDistinct(state.get()));
+    for (auto& ds : state->distinct_streams) {
+      RETURN_IF_FAIL(AdvanceMultiDistinctStream(&ds));
     }
+    multi_distinct_grouped_ = std::move(state);
     return true;
   }
 
@@ -553,7 +859,7 @@ class
       leaf_grant_cache_->ReleaseAll();
     }
     ASSIGN_OR_RETURN(bool, handled_multi_distinct,
-                     TryRunMultiDistinctGlobalSkewLeaf(leaf));
+                     TryStartMultiDistinctSkewLeaf(leaf));
     if (handled_multi_distinct) {
       return Status::kSuccess;
     }
@@ -840,6 +1146,7 @@ class
   std::unique_ptr<AggregateGroupTable> active_table_;
   size_t active_table_cursor_{0};
   std::optional<Row> multi_distinct_ready_row_;
+  std::unique_ptr<MultiDistinctGroupedState> multi_distinct_grouped_;
 
   std::unique_ptr<ExternalSorter> skew_sorter_;
   std::unique_ptr<AggregateGroupTable> skew_table_;

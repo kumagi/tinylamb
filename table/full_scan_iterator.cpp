@@ -457,6 +457,7 @@ StatusOr<bool> FullScanIterator::PassesExtraRuntimeFilters(
             row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
             table_->GetSchema(), filter.column));
     if (!value || filter.group->Reject(*value)) {
+      filter.group->RecordRejected();
       return false;
     }
   }
@@ -667,6 +668,9 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
                                              ? runtime_filter_->Reject(*key)
                                              : !key_filter_->contains(*key));
           if (rejected) {
+            if (runtime_filter_ != nullptr) {
+              runtime_filter_->RecordRejected();
+            }
             if (lock_rows_ && !already_reserved) {
               txn_->ReleaseWriteIntent(pos_);
             }
@@ -1206,10 +1210,12 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
               const uint64_t off = static_cast<uint64_t>(key) - rf_lo_u;
               if (off > rf_span_u ||
                   ((rf_bits[off >> 6] >> (off & 63)) & uint64_t{1}) == 0) {
+                runtime_filter_->RecordRejected();
                 ++pos_.slot;
                 continue;
               }
             } else if (runtime_filter_->Reject(key)) {
+              runtime_filter_->RecordRejected();
               ++pos_.slot;
               continue;
             }
@@ -1231,10 +1237,12 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                 if (off > span_u ||
                     ((erf.group->dense_bits_data()[off >> 6] >> (off & 63)) &
                      uint64_t{1}) == 0) {
+                  erf.group->RecordRejected();
                   extra_rejected = true;
                   break;
                 }
               } else if (erf.group->Reject(ekey)) {
+                erf.group->RecordRejected();
                 extra_rejected = true;
                 break;
               }
@@ -1573,6 +1581,83 @@ void FullScanIterator::AddExtraRuntimeFilter(const RuntimeFilterGroup* group,
   ReseekWithRuntimeFilters();
 }
 
+namespace {
+std::atomic<uint64_t> g_materialized_rows{0};
+std::atomic<uint64_t> g_materialized_varchar_bytes{0};
+}  // namespace
+
+void FullScanIterator::ResetMaterializeTelemetry() noexcept {
+  g_materialized_rows.store(0, std::memory_order_relaxed);
+  g_materialized_varchar_bytes.store(0, std::memory_order_relaxed);
+}
+
+FullScanIterator::MaterializeTelemetry
+FullScanIterator::GetMaterializeTelemetry() noexcept {
+  return MaterializeTelemetry{
+      .materialized_rows = g_materialized_rows.load(std::memory_order_relaxed),
+      .materialized_varchar_bytes =
+          g_materialized_varchar_bytes.load(std::memory_order_relaxed),
+  };
+}
+
+void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
+                                               slot_t column) {
+  if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
+      varchar_runtime_filters_.size() >= 7) {
+    return;
+  }
+  const Schema& schema = table_->GetSchema();
+  if (column >= schema.ColumnCount() ||
+      schema.GetColumn(column).Type() != ValueType::kVarChar) {
+    return;
+  }
+  varchar_runtime_filters_.push_back(
+      ExtraRuntimeFilter{.group = group, .column = column});
+  if (EnforcesVarcharRuntimeFilters()) {
+    ReseekWithRuntimeFilters();
+  }
+}
+
+bool FullScanIterator::EnforcesVarcharRuntimeFilters() const noexcept {
+  return lstable_store_ != nullptr ||
+         stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
+}
+
+void FullScanIterator::AddCompositeRuntimeFilter(
+    const RuntimeFilterGroup* group, std::vector<slot_t> columns,
+    std::vector<uint8_t> case_insensitive) {
+  if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
+      columns.size() < 2 || columns.size() != case_insensitive.size() ||
+      composite_runtime_filters_.size() >= 7) {
+    return;
+  }
+  const Schema& schema = table_->GetSchema();
+  for (const slot_t col : columns) {
+    if (col >= schema.ColumnCount()) {
+      return;
+    }
+    const Column& cdef = schema.GetColumn(col);
+    if (cdef.IsUnsigned() ||
+        (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kVarChar)) {
+      return;
+    }
+  }
+  composite_runtime_filters_.push_back(CompositeRuntimeFilter{
+      .group = group,
+      .columns = std::move(columns),
+      .case_insensitive = std::move(case_insensitive),
+  });
+  if (EnforcesCompositeRuntimeFilters()) {
+    ReseekWithRuntimeFilters();
+  }
+}
+
+bool FullScanIterator::EnforcesCompositeRuntimeFilters() const noexcept {
+  return lstable_store_ != nullptr ||
+         stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
+}
+
 void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
                                         slot_t column, ValueType type) {
   const RuntimeFilterGroup* accepted =
@@ -1707,6 +1792,9 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
                               ? runtime_filter_->Reject(key)
                               : !key_filter_->contains(key);
     if (rejected) {
+      if (runtime_filter_ != nullptr) {
+        runtime_filter_->RecordRejected();
+      }
       return false;
     }
   }
@@ -1718,6 +1806,49 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
     if (col.IsNull(row) ||
         (col.type != ValueType::kInt64 && col.type != ValueType::kDate) ||
         filter.group->Reject(col.IntAt(row))) {
+      filter.group->RecordRejected();
+      return false;
+    }
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (!blk.columns.Contains(vf.column)) {
+      return false;
+    }
+    const LSTableColumnBlock& col = blk.columns[vf.column];
+    if (col.IsNull(row) || col.type != ValueType::kVarChar ||
+        vf.group->RejectString(col.VarcharAt(row))) {
+      vf.group->RecordRejected();
+      return false;
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    composite_tuple_scratch_.clear();
+    bool any_null = false;
+    bool type_ok = true;
+    for (size_t i = 0; i < cf.columns.size(); ++i) {
+      const slot_t c = cf.columns[i];
+      if (!blk.columns.Contains(c)) {
+        type_ok = false;
+        break;
+      }
+      const LSTableColumnBlock& col = blk.columns[c];
+      if (col.IsNull(row)) {
+        any_null = true;
+        break;
+      }
+      if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+        AppendTupleKeyInt64(&composite_tuple_scratch_, col.IntAt(row));
+      } else if (col.type == ValueType::kVarChar) {
+        AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
+                             cf.case_insensitive[i] != 0);
+      } else {
+        type_ok = false;
+        break;
+      }
+    }
+    if (any_null ||
+        (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+      cf.group->RecordRejected();
       return false;
     }
   }
@@ -1742,7 +1873,8 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
 
 bool FullScanIterator::LSTableBlockAllRowsMatch(
     const LSTablePageBlock& blk) const noexcept {
-  if (!extra_runtime_filters_.empty() ||
+  if (!extra_runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+      !composite_runtime_filters_.empty() ||
       ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
        key_column_.has_value())) {
     return false;
@@ -1877,14 +2009,19 @@ void FullScanIterator::EnsureLSTableRowMaterialized() const {
         current_row_.values_[k] = Value(d);
         break;
       }
-      case ValueType::kVarChar:
-        current_row_.values_[k] = Value(std::string(col.VarcharAt(r)));
+      case ValueType::kVarChar: {
+        const std::string_view sv = col.VarcharAt(r);
+        g_materialized_varchar_bytes.fetch_add(sv.size(),
+                                               std::memory_order_relaxed);
+        current_row_.values_[k] = Value(std::string(sv));
         break;
+      }
       default:
         current_row_.values_[k] = Value();
         break;
     }
   }
+  g_materialized_rows.fetch_add(1, std::memory_order_relaxed);
   lstable_row_materialized_ = true;
 }
 
@@ -2296,7 +2433,8 @@ bool FullScanIterator::AdvanceFromStubPage() {
 
 bool FullScanIterator::StubBlockAllRowsMatch(
     const TlcsFile& tlcs, uint32_t block_idx) const noexcept {
-  if (!extra_runtime_filters_.empty() ||
+  if (!extra_runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+      !composite_runtime_filters_.empty() ||
       ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
        key_column_.has_value())) {
     return false;
@@ -2313,7 +2451,8 @@ void FullScanIterator::GatherStubFilterCols(bool include_keep_cols,
   const Schema& schema = table_->GetSchema();
   const slot_t ncols = schema.ColumnCount();
   out->reserve((include_keep_cols ? typed_keep_slots_.size() : 0) + 1 +
-               extra_runtime_filters_.size() +
+               extra_runtime_filters_.size() + varchar_runtime_filters_.size() +
+               (composite_runtime_filters_.size() * 2) +
                (peek_compares_ != nullptr ? peek_compares_->size() : 0));
   if (include_keep_cols) {
     out->insert(out->end(), typed_keep_slots_.begin(), typed_keep_slots_.end());
@@ -2324,6 +2463,18 @@ void FullScanIterator::GatherStubFilterCols(bool include_keep_cols,
   }
   for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
     out->push_back(filter.column);
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (vf.column < ncols) {
+      out->push_back(vf.column);
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    for (const slot_t c : cf.columns) {
+      if (c < ncols) {
+        out->push_back(c);
+      }
+    }
   }
   if (peek_compares_ != nullptr) {
     for (const IntegerPeekCompare& pred : *peek_compares_) {
@@ -2337,7 +2488,8 @@ void FullScanIterator::GatherStubFilterCols(bool include_keep_cols,
 }
 
 bool FullScanIterator::EnsureStubBlockColumns(
-    uint32_t block_idx, page_id_t pid, std::span<const slot_t> columns) const {
+    uint32_t block_idx, page_id_t pid, std::span<const slot_t> columns,
+    std::span<const uint32_t> surviving_rows) const {
   const auto& tlcs = EnsureBackingTlcs();
   if (tlcs == nullptr) {
     status_ = StatusError(StatusCode::kNotExists,
@@ -2393,9 +2545,10 @@ bool FullScanIterator::EnsureStubBlockColumns(
     delta.columns.push_back(std::move(stub_cache_->free_chunks.back()));
     stub_cache_->free_chunks.pop_back();
   }
-  const Status ds = tlcs->DecodeBlockColumns(
+  const Status ds = tlcs->DecodeBlockColumnsWithOptions(
       block_idx, missing, table_->GetSchema(), &delta,
-      /*materialize_dict_ints=*/true, &stub_cache_->io_scratch);
+      /*materialize_dict_ints=*/true, &stub_cache_->io_scratch, {},
+      /*read_projected_streams_directly=*/false, surviving_rows);
   if (!ds.ok()) {
     status_ = ds;
     return false;
@@ -2599,6 +2752,76 @@ void FullScanIterator::ComputeStubBlockMatches() {
       return;
     }
   }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (vf.column >= stub_cache_->col_chunk_idx.size()) {
+      stub_match_rows_.clear();
+      return;
+    }
+    const slot_t chunk_idx = stub_cache_->col_chunk_idx[vf.column];
+    if (chunk_idx >= stub_cache_->block.columns.size()) {
+      stub_match_rows_.clear();
+      return;
+    }
+    const TlcsFile::DecodedColumnChunk& col =
+        stub_cache_->block.columns[chunk_idx];
+    if (col.type != ValueType::kVarChar) {
+      stub_match_rows_.clear();
+      return;
+    }
+    apply_pred([&](uint32_t r) noexcept {
+      if (col.IsNull(r) || vf.group->RejectString(col.VarcharAt(r))) {
+        vf.group->RecordRejected();
+        return false;
+      }
+      return true;
+    });
+    if (stub_match_rows_.empty()) {
+      return;
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    apply_pred([&](uint32_t r) noexcept {
+      composite_tuple_scratch_.clear();
+      bool any_null = false;
+      bool type_ok = true;
+      for (size_t i = 0; i < cf.columns.size(); ++i) {
+        const slot_t c = cf.columns[i];
+        if (c >= stub_cache_->col_chunk_idx.size()) {
+          type_ok = false;
+          break;
+        }
+        const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
+        if (chunk_idx >= stub_cache_->block.columns.size()) {
+          type_ok = false;
+          break;
+        }
+        const TlcsFile::DecodedColumnChunk& col =
+            stub_cache_->block.columns[chunk_idx];
+        if (col.IsNull(r)) {
+          any_null = true;
+          break;
+        }
+        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+          AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[r]);
+        } else if (col.type == ValueType::kVarChar) {
+          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(r),
+                               cf.case_insensitive[i] != 0);
+        } else {
+          type_ok = false;
+          break;
+        }
+      }
+      if (any_null ||
+          (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+        cf.group->RecordRejected();
+        return false;
+      }
+      return true;
+    });
+    if (stub_match_rows_.empty()) {
+      return;
+    }
+  }
 
   if (!initialized) {
     stub_match_rows_.resize(rc);
@@ -2633,6 +2856,9 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
                               ? runtime_filter_->Reject(key)
                               : !key_filter_->contains(key);
     if (rejected) {
+      if (runtime_filter_ != nullptr) {
+        runtime_filter_->RecordRejected();
+      }
       return false;
     }
   }
@@ -2648,6 +2874,58 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
     if (col.IsNull(row) ||
         (col.type != ValueType::kInt64 && col.type != ValueType::kDate) ||
         filter.group->Reject(col.int_cells[row])) {
+      filter.group->RecordRejected();
+      return false;
+    }
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (vf.column >= stub_cache_->col_chunk_idx.size()) {
+      return false;
+    }
+    const slot_t chunk_idx = stub_cache_->col_chunk_idx[vf.column];
+    if (chunk_idx >= stub_cache_->block.columns.size()) {
+      return false;
+    }
+    const auto& col = stub_cache_->block.columns[chunk_idx];
+    if (col.IsNull(row) || col.type != ValueType::kVarChar ||
+        vf.group->RejectString(col.VarcharAt(row))) {
+      vf.group->RecordRejected();
+      return false;
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    composite_tuple_scratch_.clear();
+    bool any_null = false;
+    bool type_ok = true;
+    for (size_t i = 0; i < cf.columns.size(); ++i) {
+      const slot_t c = cf.columns[i];
+      if (c >= stub_cache_->col_chunk_idx.size()) {
+        type_ok = false;
+        break;
+      }
+      const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
+      if (chunk_idx >= stub_cache_->block.columns.size()) {
+        type_ok = false;
+        break;
+      }
+      const auto& col = stub_cache_->block.columns[chunk_idx];
+      if (col.IsNull(row)) {
+        any_null = true;
+        break;
+      }
+      if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+        AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[row]);
+      } else if (col.type == ValueType::kVarChar) {
+        AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
+                             cf.case_insensitive[i] != 0);
+      } else {
+        type_ok = false;
+        break;
+      }
+    }
+    if (any_null ||
+        (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+      cf.group->RecordRejected();
       return false;
     }
   }
@@ -2695,7 +2973,13 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
       cols[c] = c;
     }
   }
-  if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id, cols)) {
+  const std::span<const uint32_t> surviving_rows =
+      (stub_matches_computed_ && !stub_match_rows_.empty() &&
+       stub_match_rows_.size() < stub_block_row_count_)
+          ? std::span<const uint32_t>(stub_match_rows_)
+          : std::span<const uint32_t>{};
+  if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id, cols,
+                              surviving_rows)) {
     pos_.page_id = ~0ULL;
     current_row_.Clear();
     stub_row_materialized_ = true;
@@ -2728,14 +3012,19 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
         current_row_.values_[k] = Value(d);
         break;
       }
-      case ValueType::kVarChar:
-        current_row_.values_[k] = Value(std::string(col.VarcharAt(r)));
+      case ValueType::kVarChar: {
+        const std::string_view sv = col.VarcharAt(r);
+        g_materialized_varchar_bytes.fetch_add(sv.size(),
+                                               std::memory_order_relaxed);
+        current_row_.values_[k] = Value(std::string(sv));
         break;
+      }
       default:
         current_row_.values_[k] = Value();
         break;
     }
   }
+  g_materialized_rows.fetch_add(1, std::memory_order_relaxed);
   stub_row_materialized_ = true;
 }
 
@@ -2786,14 +3075,14 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
       return 0;
     }
     if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id,
-                                typed_keep_slots_)) {
+                                typed_keep_slots_, stub_match_rows_)) {
       pos_.page_id = ~0ULL;
       ClearStubBlockState();
       return 0;
     }
   } else {
     if (!EnsureStubBlockColumns(stub_block_idx_, pos_.page_id,
-                                typed_keep_slots_)) {
+                                typed_keep_slots_, stub_match_rows_)) {
       pos_.page_id = ~0ULL;
       ClearStubBlockState();
       return 0;
