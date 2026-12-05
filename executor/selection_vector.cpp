@@ -6,12 +6,250 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
 
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TINYLAMB_SELVEC_X86 1
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace tinylamb {
+
+namespace {
+
+#ifdef TINYLAMB_SELVEC_X86
+bool HasAvx2() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+bool HasAvx512Vl() {
+  static const bool supported =
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl");
+  return supported;
+}
+
+__attribute__((target("avx2"))) void BitwiseAndWordsAvx2(const uint64_t* a,
+                                                         const uint64_t* b,
+                                                         uint64_t* dst,
+                                                         size_t count) {
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{3};
+  for (; i < vec_end; i += 4) {
+    const __m256i va =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    const __m256i vb =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                        _mm256_and_si256(va, vb));
+  }
+  for (; i < count; ++i) {
+    dst[i] = a[i] & b[i];
+  }
+}
+
+__attribute__((target("avx2"))) void BitwiseOrWordsAvx2(const uint64_t* a,
+                                                        const uint64_t* b,
+                                                        uint64_t* dst,
+                                                        size_t count) {
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{3};
+  for (; i < vec_end; i += 4) {
+    const __m256i va =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    const __m256i vb =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                        _mm256_or_si256(va, vb));
+  }
+  for (; i < count; ++i) {
+    dst[i] = a[i] | b[i];
+  }
+}
+
+__attribute__((target("avx2"))) void BitwiseNotWordsAvx2(const uint64_t* src,
+                                                         uint64_t* dst,
+                                                         size_t count) {
+  const __m256i ones = _mm256_set1_epi64x(-1);
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{3};
+  for (; i < vec_end; i += 4) {
+    const __m256i v =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                        _mm256_xor_si256(v, ones));
+  }
+  for (; i < count; ++i) {
+    dst[i] = ~src[i];
+  }
+}
+
+__attribute__((target("avx512f,avx512vl"))) size_t ToSelectionVectorAvx512(
+    const uint64_t* words, size_t word_count, size_t size, uint32_t* out) {
+  const __m256i offsets = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  size_t out_pos = 0;
+  for (size_t word_idx = 0; word_idx < word_count; ++word_idx) {
+    const size_t base = word_idx * 64;
+    if (base >= size) {
+      break;
+    }
+    uint64_t w = words[word_idx];
+    const size_t valid_bits = std::min<size_t>(64, size - base);
+    if (valid_bits < 64) {
+      w &= (uint64_t{1} << valid_bits) - 1ULL;
+    }
+    if (w == 0) {
+      continue;
+    }
+    if (w == ~uint64_t{0} && valid_bits == 64) {
+      const auto b = static_cast<uint32_t>(base);
+      for (uint32_t j = 0; j < 64; j += 8) {
+        const __m256i pos = _mm256_add_epi32(
+            offsets, _mm256_set1_epi32(std::bit_cast<int32_t>(b + j)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + out_pos), pos);
+        out_pos += 8;
+      }
+      continue;
+    }
+    const auto b = static_cast<uint32_t>(base);
+    for (uint32_t j = 0; j < 64 && w != 0; j += 8, w >>= 8) {
+      const auto mask = static_cast<__mmask8>(w & 0xFFU);
+      if (mask == 0) {
+        continue;
+      }
+      const __m256i pos = _mm256_add_epi32(
+          offsets, _mm256_set1_epi32(std::bit_cast<int32_t>(b + j)));
+      _mm256_mask_compressstoreu_epi32(out + out_pos, mask, pos);
+      out_pos +=
+          static_cast<size_t>(std::popcount(static_cast<uint32_t>(mask)));
+    }
+  }
+  return out_pos;
+}
+
+__attribute__((target("avx512f,avx512vl"))) size_t
+RankScatterAvx512(const uint64_t* words, size_t word_count, size_t size,
+                  const uint32_t* src, uint32_t* dst) {
+  size_t out_pos = 0;
+  for (size_t word_idx = 0; word_idx < word_count; ++word_idx) {
+    const size_t base = word_idx * 64;
+    if (base >= size) {
+      break;
+    }
+    uint64_t w = words[word_idx];
+    const size_t valid_bits = std::min<size_t>(64, size - base);
+    if (valid_bits < 64) {
+      w &= (uint64_t{1} << valid_bits) - 1ULL;
+    }
+    if (w == 0) {
+      continue;
+    }
+    if (w == ~uint64_t{0} && valid_bits == 64) {
+      std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
+      out_pos += 64;
+      continue;
+    }
+    size_t j = 0;
+    const size_t vec_bits = valid_bits & ~size_t{7};
+    for (; j < vec_bits && w != 0; j += 8, w >>= 8) {
+      const auto mask = static_cast<__mmask8>(w & 0xFFU);
+      if (mask == 0) {
+        continue;
+      }
+      const __m256i vals =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + base + j));
+      _mm256_mask_compressstoreu_epi32(dst + out_pos, mask, vals);
+      out_pos +=
+          static_cast<size_t>(std::popcount(static_cast<uint32_t>(mask)));
+    }
+    while (w != 0) {
+      const int bit = std::countr_zero(w);
+      dst[out_pos++] = src[base + j + static_cast<size_t>(bit)];
+      w &= w - 1;
+    }
+  }
+  return out_pos;
+}
+#endif
+
+void BitwiseAndWords(const uint64_t* a, const uint64_t* b, uint64_t* dst,
+                     size_t count) {
+#ifdef TINYLAMB_SELVEC_X86
+  if (count >= 4 && HasAvx2()) {
+    BitwiseAndWordsAvx2(a, b, dst, count);
+    return;
+  }
+#elif defined(__aarch64__)
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{1};
+  for (; i < vec_end; i += 2) {
+    vst1q_u64(dst + i, vandq_u64(vld1q_u64(a + i), vld1q_u64(b + i)));
+  }
+  for (; i < count; ++i) {
+    dst[i] = a[i] & b[i];
+  }
+  return;
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = a[i] & b[i];
+  }
+}
+
+void BitwiseOrWords(const uint64_t* a, const uint64_t* b, uint64_t* dst,
+                    size_t count) {
+#ifdef TINYLAMB_SELVEC_X86
+  if (count >= 4 && HasAvx2()) {
+    BitwiseOrWordsAvx2(a, b, dst, count);
+    return;
+  }
+#elif defined(__aarch64__)
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{1};
+  for (; i < vec_end; i += 2) {
+    vst1q_u64(dst + i, vorrq_u64(vld1q_u64(a + i), vld1q_u64(b + i)));
+  }
+  for (; i < count; ++i) {
+    dst[i] = a[i] | b[i];
+  }
+  return;
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = a[i] | b[i];
+  }
+}
+
+void BitwiseNotWords(const uint64_t* src, uint64_t* dst, size_t count) {
+#ifdef TINYLAMB_SELVEC_X86
+  if (count >= 4 && HasAvx2()) {
+    BitwiseNotWordsAvx2(src, dst, count);
+    return;
+  }
+#elif defined(__aarch64__)
+  size_t i = 0;
+  const size_t vec_end = count & ~size_t{1};
+  for (; i < vec_end; i += 2) {
+    const uint32x4_t v = vreinterpretq_u32_u64(vld1q_u64(src + i));
+    vst1q_u64(dst + i, vreinterpretq_u64_u32(vmvnq_u32(v)));
+  }
+  for (; i < count; ++i) {
+    dst[i] = ~src[i];
+  }
+  return;
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = ~src[i];
+  }
+}
+
+}  // namespace
 
 ValidityBitmap::ValidityBitmap(size_t count, bool default_val) : size_(count) {
   Reset(count, default_val);
@@ -70,9 +308,21 @@ void ValidityBitmap::MaskTrailingBits() {
 }
 
 size_t ValidityBitmap::CountValid() const {
-  size_t count = 0;
-  for (uint64_t w : words_) {
-    count += static_cast<size_t>(std::popcount(w));
+  size_t c0 = 0;
+  size_t c1 = 0;
+  size_t c2 = 0;
+  size_t c3 = 0;
+  const size_t n = words_.size();
+  const size_t unrolled = n & ~size_t{3};
+  for (size_t i = 0; i < unrolled; i += 4) {
+    c0 += static_cast<size_t>(std::popcount(words_[i]));
+    c1 += static_cast<size_t>(std::popcount(words_[i + 1]));
+    c2 += static_cast<size_t>(std::popcount(words_[i + 2]));
+    c3 += static_cast<size_t>(std::popcount(words_[i + 3]));
+  }
+  size_t count = (c0 + c1) + (c2 + c3);
+  for (size_t i = unrolled; i < n; ++i) {
+    count += static_cast<size_t>(std::popcount(words_[i]));
   }
   return count;
 }
@@ -80,11 +330,12 @@ size_t ValidityBitmap::CountValid() const {
 ValidityBitmap ValidityBitmap::BitwiseAnd(const ValidityBitmap& other) const {
   const size_t min_size = std::min(size_, other.size_);
   const size_t word_count = (min_size + 63) / 64;
-  std::vector<uint64_t> result(word_count);
+  std::vector<uint64_t> result(word_count, 0);
   const size_t available_words =
       std::min({word_count, words_.size(), other.words_.size()});
-  for (size_t i = 0; i < available_words; ++i) {
-    result[i] = words_[i] & other.words_[i];
+  if (available_words > 0) {
+    BitwiseAndWords(words_.data(), other.words_.data(), result.data(),
+                    available_words);
   }
   ValidityBitmap res(std::move(result), min_size);
   return res;
@@ -94,7 +345,12 @@ ValidityBitmap ValidityBitmap::BitwiseOr(const ValidityBitmap& other) const {
   const size_t max_size = std::max(size_, other.size_);
   const size_t word_count = (max_size + 63) / 64;
   std::vector<uint64_t> result(word_count, 0);
-  for (size_t i = 0; i < word_count; ++i) {
+  const size_t common =
+      std::min({word_count, words_.size(), other.words_.size()});
+  if (common > 0) {
+    BitwiseOrWords(words_.data(), other.words_.data(), result.data(), common);
+  }
+  for (size_t i = common; i < word_count; ++i) {
     const uint64_t w1 = i < words_.size() ? words_[i] : 0;
     const uint64_t w2 = i < other.words_.size() ? other.words_[i] : 0;
     result[i] = w1 | w2;
@@ -105,20 +361,45 @@ ValidityBitmap ValidityBitmap::BitwiseOr(const ValidityBitmap& other) const {
 
 ValidityBitmap ValidityBitmap::BitwiseNot() const {
   std::vector<uint64_t> result(words_.size());
-  for (size_t i = 0; i < words_.size(); ++i) {
-    result[i] = ~words_[i];
+  if (!words_.empty()) {
+    BitwiseNotWords(words_.data(), result.data(), words_.size());
   }
   ValidityBitmap res(std::move(result), size_);
   return res;
 }
 
 ValidityBitmap& ValidityBitmap::operator&=(const ValidityBitmap& other) {
-  *this = BitwiseAnd(other);
+  const size_t min_size = std::min(size_, other.size_);
+  const size_t word_count = (min_size + 63) / 64;
+  const size_t available_words =
+      std::min({word_count, words_.size(), other.words_.size()});
+  words_.resize(word_count, 0);
+  if (available_words > 0) {
+    BitwiseAndWords(words_.data(), other.words_.data(), words_.data(),
+                    available_words);
+  }
+  for (size_t i = available_words; i < word_count; ++i) {
+    words_[i] = 0;
+  }
+  size_ = min_size;
+  MaskTrailingBits();
   return *this;
 }
 
 ValidityBitmap& ValidityBitmap::operator|=(const ValidityBitmap& other) {
-  *this = BitwiseOr(other);
+  const size_t max_size = std::max(size_, other.size_);
+  const size_t word_count = (max_size + 63) / 64;
+  const size_t old_words = words_.size();
+  words_.resize(word_count, 0);
+  const size_t common = std::min({word_count, old_words, other.words_.size()});
+  if (common > 0) {
+    BitwiseOrWords(words_.data(), other.words_.data(), words_.data(), common);
+  }
+  for (size_t i = common; i < word_count && i < other.words_.size(); ++i) {
+    words_[i] |= other.words_[i];
+  }
+  size_ = max_size;
+  MaskTrailingBits();
   return *this;
 }
 
@@ -127,25 +408,51 @@ void ValidityBitmap::ToSelectionVector(SelectionVector* sel) const {
     return;
   }
   sel->Clear();
-  sel->Reserve(CountValid());
+  if (size_ == 0 || words_.empty()) {
+    return;
+  }
+  const size_t total_valid = CountValid();
+  if (total_valid == 0) {
+    return;
+  }
+  sel->Resize(total_valid);
+  uint32_t* out = sel->Data();
+  size_t out_pos = 0;
+#ifdef TINYLAMB_SELVEC_X86
+  if (HasAvx512Vl()) {
+    out_pos = ToSelectionVectorAvx512(words_.data(), words_.size(), size_, out);
+    sel->Resize(out_pos);
+    return;
+  }
+#endif
   for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
-    uint64_t w = words_[word_idx];
     const size_t base = word_idx * 64;
-    if (w == ~uint64_t{0} && base + 64 <= size_) {
+    if (base >= size_) {
+      break;
+    }
+    uint64_t w = words_[word_idx];
+    const size_t valid_bits = std::min<size_t>(64, size_ - base);
+    if (valid_bits < 64) {
+      w &= (uint64_t{1} << valid_bits) - 1ULL;
+    }
+    if (w == 0) {
+      continue;
+    }
+    if (w == ~uint64_t{0} && valid_bits == 64) {
+      const auto b = static_cast<uint32_t>(base);
       for (uint32_t i = 0; i < 64; ++i) {
-        sel->PushBack(static_cast<uint32_t>(base) + i);
+        out[out_pos + i] = b + i;
       }
+      out_pos += 64;
       continue;
     }
     while (w != 0) {
       const int bit = std::countr_zero(w);
-      const size_t index = base + static_cast<size_t>(bit);
-      if (index < size_) {
-        sel->PushBack(static_cast<uint32_t>(index));
-      }
+      out[out_pos++] = static_cast<uint32_t>(base + static_cast<size_t>(bit));
       w &= w - 1;  // Clear lowest set bit
     }
   }
+  sel->Resize(out_pos);
 }
 
 void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
@@ -203,9 +510,14 @@ void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
 }
 
 size_t ValidityBitmap::RankScatter(const uint32_t* src, uint32_t* dst) const {
-  if (src == nullptr || dst == nullptr || size_ == 0) {
+  if (src == nullptr || dst == nullptr || size_ == 0 || words_.empty()) {
     return 0;
   }
+#ifdef TINYLAMB_SELVEC_X86
+  if (HasAvx512Vl()) {
+    return RankScatterAvx512(words_.data(), words_.size(), size_, src, dst);
+  }
+#endif
   size_t out_pos = 0;
   for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
     const size_t base = word_idx * 64;
@@ -216,6 +528,14 @@ size_t ValidityBitmap::RankScatter(const uint32_t* src, uint32_t* dst) const {
     const size_t valid_bits = std::min<size_t>(64, size_ - base);
     if (valid_bits < 64) {
       w &= (uint64_t{1} << valid_bits) - 1ULL;
+    }
+    if (w == 0) {
+      continue;
+    }
+    if (w == ~uint64_t{0} && valid_bits == 64) {
+      std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
+      out_pos += 64;
+      continue;
     }
     while (w != 0) {
       const int bit = std::countr_zero(w);

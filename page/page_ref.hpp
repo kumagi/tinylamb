@@ -22,6 +22,7 @@
 #include <mutex>
 #include <ostream>
 #include <shared_mutex>
+#include <utility>
 
 namespace tinylamb {
 
@@ -74,22 +75,20 @@ class PageRef final {
   PageRef(const PageRef&) = delete;
   PageRef(PageRef&& o) noexcept
       : owner_(std::move(o.owner_)),
-        page_(o.page_),
+        page_(std::exchange(o.page_, nullptr)),
         exclusive_page_lock_(std::move(o.exclusive_page_lock_)),
-        shared_page_lock_(std::move(o.shared_page_lock_)) {
-    o.page_ = nullptr;
-  }
+        shared_latch_mutex_(std::exchange(o.shared_latch_mutex_, nullptr)) {}
   PageRef& operator=(const PageRef&) = delete;
   PageRef& operator=(PageRef&& o) noexcept {
     if (this != &o) {
-      if (page_ != nullptr) {
+      if (page_ != nullptr || shared_latch_mutex_ != nullptr ||
+          exclusive_page_lock_.owns_lock()) {
         PageUnlock();
       }
       owner_ = std::move(o.owner_);
-      page_ = o.page_;
+      page_ = std::exchange(o.page_, nullptr);
       exclusive_page_lock_ = std::move(o.exclusive_page_lock_);
-      shared_page_lock_ = std::move(o.shared_page_lock_);
-      o.page_ = nullptr;
+      shared_latch_mutex_ = std::exchange(o.shared_latch_mutex_, nullptr);
     }
     return *this;
   }
@@ -103,7 +102,7 @@ class PageRef final {
   std::shared_ptr<Page> owner_;
   Page* page_{nullptr};
   std::unique_lock<std::shared_mutex> exclusive_page_lock_;
-  std::shared_lock<std::shared_mutex> shared_page_lock_;
+  std::shared_mutex* shared_latch_mutex_{nullptr};
 };
 
 }  // namespace tinylamb

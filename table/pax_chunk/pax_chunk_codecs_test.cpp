@@ -2239,5 +2239,85 @@ TEST(PaxChunkCodecsTest, DecodeInt64AllRejectsRleUint32WrapAndTruncatedXor) {
   }
 }
 
+TEST(PaxChunkCodecsTest, GatherPaxSubRegionNumericRejectsMalformedRegions) {
+  std::array<uint32_t, 2> rows{0, 1};
+  std::array<int64_t, 2> out{0, 0};
+  const std::array<char, 4> short_buf{};
+
+  EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
+                                         Scheme::kForBp, 9, 4, rows,
+                                         out.data()));
+  EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
+                                         Scheme::kDict, 4, 4, rows,
+                                         out.data()));
+  EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
+                                         Scheme::kBitWeave, 8, 4, rows,
+                                         out.data()));
+  EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
+                                         Scheme::kPfor, 8, 4, rows,
+                                         out.data()));
+}
+
+TEST(PaxChunkCodecsTest, ForcePlainZeroIsPresenceConsistentAcrossEncode) {
+  ScopedEnvVar force_plain("TINYLAMB_FORCE_PLAIN", "0");
+  std::vector<int64_t> vals(64, 42);
+
+  const PaxNativeBlock blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+
+  ASSERT_EQ(blk.subs.size(), 1U);
+  EXPECT_EQ(blk.subs[0].scheme, Scheme::kPlain);
+}
+
+TEST(PaxChunkCodecsTest, EncodeBlockCoversVarcharDictConstAndDoubleIntSchemes) {
+  const std::vector<std::string> same(8, "hello");
+  const std::vector<std::string> low_card{"a", "b", "a", "b",
+                                          "a", "b", "a", "b"};
+  const std::vector<uint64_t> const_bits(8, 0x3FF0000000000000ULL);
+
+  const auto vc = codec_benchmark::EncodeVarcharBlock(Scheme::kConst, same);
+  const auto vd = codec_benchmark::EncodeVarcharBlock(Scheme::kDict, low_card);
+  const auto vo =
+      codec_benchmark::EncodeVarcharBlock(Scheme::kOpDict, low_card);
+  const auto dc =
+      codec_benchmark::EncodeDoubleBitsBlock(Scheme::kConst, const_bits);
+
+  ASSERT_TRUE(vc.has_value());
+  EXPECT_EQ(vc->scheme, Scheme::kConst);
+  ASSERT_TRUE(vd.has_value());
+  EXPECT_EQ(vd->scheme, Scheme::kDict);
+  ASSERT_TRUE(vo.has_value());
+  EXPECT_EQ(vo->scheme, Scheme::kOpDict);
+  ASSERT_TRUE(dc.has_value());
+  EXPECT_EQ(dc->scheme, Scheme::kConst);
+  EXPECT_EQ(dc->kind, codec_benchmark::ValueKind::kDoubleBits);
+}
+
+TEST(PaxChunkCodecsTest, PaxNativeDecodeRejectsNumericVarcharTypeConfusion) {
+  const std::vector<int64_t> nums{10, 20, 10, 20};
+  const PaxNativeBlock num_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, nums, {});
+  std::vector<uint8_t> num_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(num_blk, &num_raw));
+
+  const std::vector<uint8_t> vbytes{'a', 'b', 'a', 'b'};
+  const std::vector<uint32_t> vends{1, 2, 3, 4};
+  const PaxNativeBlock str_blk =
+      EncodePaxNativeVarcharBlock(vbytes, vends, {}, 4);
+  std::vector<uint8_t> str_raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(str_blk, &str_raw));
+
+  std::vector<uint8_t> out_bytes;
+  std::vector<uint32_t> out_ends;
+  std::array<int64_t, 4> out_nums{};
+
+  EXPECT_FALSE(
+      DecodePaxNativeVarcharBlock(num_blk, nullptr, 4, &out_bytes, &out_ends));
+  EXPECT_FALSE(
+      DecodePaxNativeVarcharBytes(num_raw, nullptr, 4, &out_bytes, &out_ends));
+  EXPECT_FALSE(DecodePaxNativeNumericBlock(str_blk, 4, out_nums.data()));
+  EXPECT_FALSE(DecodePaxNativeNumericBytes(str_raw, 4, out_nums.data()));
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -135,6 +135,35 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
           Volatility::kVolatile) {
     return true;
   }
+  if (expression->Type() == TypeTag::kAggregateExp) {
+    const auto& aggregate = expression->AsAggregateExpression();
+    if (ContainsVolatileCall(aggregate.Child())) {
+      return true;
+    }
+    if (aggregate.HasWhereFilter() &&
+        ContainsVolatileCall(aggregate.WhereFilter())) {
+      return true;
+    }
+    if (aggregate.HavingCondition() &&
+        ContainsVolatileCall(aggregate.HavingCondition())) {
+      return true;
+    }
+    for (const auto& term : aggregate.InnerOrderBy()) {
+      if (term.expression && ContainsVolatileCall(term.expression)) {
+        return true;
+      }
+    }
+    if (aggregate.SecondaryArg() &&
+        ContainsVolatileCall(aggregate.SecondaryArg())) {
+      return true;
+    }
+    for (const Expression& arg : aggregate.TrailingArgs()) {
+      if (ContainsVolatileCall(arg)) {
+        return true;
+      }
+    }
+    return std::ranges::any_of(aggregate.InnerGroupBy(), ContainsVolatileCall);
+  }
   return std::ranges::any_of(ExpressionChildren(expression),
                              ContainsVolatileCall);
 }
@@ -217,11 +246,9 @@ Value EvaluateJsonFunction(std::string_view func_name,
     }
     return Value::Array(std::move(elems), "STRING");
   }
-  if (cur->type == json_doc::JVal::kNull) {
-    return {};
-  }
   if (name == "json_value" || name == "json_extract_scalar") {
-    if (cur->type == json_doc::JVal::kArr ||
+    if (cur->type == json_doc::JVal::kNull ||
+        cur->type == json_doc::JVal::kArr ||
         cur->type == json_doc::JVal::kObj) {
       return {};
     }
@@ -1064,7 +1091,8 @@ bool StaticallyInt64(const Expression& expression) {
   }
 }
 
-bool StaticallyNonNumeric(const Expression& expression) {
+bool StaticallyNonNumeric(  // NOLINT(misc-no-recursion)
+    const Expression& expression) {
   if (!expression) {
     return false;
   }
@@ -1072,6 +1100,44 @@ bool StaticallyNonNumeric(const Expression& expression) {
     const Value& val = expression->AsConstantValue().GetValue();
     return !val.IsNull() && val.type != ValueType::kInt64 &&
            val.type != ValueType::kDouble;
+  }
+  // Mixed-type CASE or conditional wrappers can return TypeTag::kInvalid when
+  // one branch is non-numeric (e.g. DATE or VARCHAR) and another is INT64.
+  // Inspect their value branches so numeric-only rewrites never drop the
+  // runtime type error on the non-numeric branch.
+  if (expression->Type() == TypeTag::kCaseExp) {
+    const auto& c = expression->AsCaseExpression();
+    for (const auto& [cond, result] : c.when_clauses_) {
+      (void)cond;
+      if (StaticallyNonNumeric(result)) {
+        return true;
+      }
+    }
+    if (c.else_clause_ && StaticallyNonNumeric(c.else_clause_)) {
+      return true;
+    }
+  }
+  if (expression->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expression->AsFunctionCallExpression();
+    const std::string& name = fn.FuncName();
+    if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
+        name == "least" || name == "iferror") {
+      if (std::ranges::any_of(fn.Args(), [](const Expression& arg) {
+            return StaticallyNonNumeric(arg);
+          })) {
+        return true;
+      }
+    } else if ((name == "nullif" || name == "nulliferror") &&
+               !fn.Args().empty()) {
+      if (StaticallyNonNumeric(fn.Args()[0])) {
+        return true;
+      }
+    } else if (name == "if" && fn.Args().size() >= 3) {
+      if (StaticallyNonNumeric(fn.Args()[1]) ||
+          StaticallyNonNumeric(fn.Args()[2])) {
+        return true;
+      }
+    }
   }
   try {
     const Schema* schema = ActiveRewriteSchema();
@@ -1087,6 +1153,43 @@ bool StaticallyNonNumeric(const Expression& expression) {
     // boolean heuristics permissive for the same reason.
     return false;
   }
+}
+
+bool ContainsUnsignedOperand(  // NOLINT(misc-no-recursion)
+    const Expression& expression, const Schema& schema) {
+  if (!expression) {
+    return false;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kColumnValue: {
+      const int offset =
+          schema.Offset(expression->AsColumnValue().GetColumnName());
+      return offset >= 0 && schema.GetColumn(offset).IsUnsigned();
+    }
+    case TypeTag::kConstantValue:
+      return expression->AsConstantValue().GetValue().IsUnsigned();
+    case TypeTag::kCastExp: {
+      std::string upper = expression->AsCastExpression().TargetTypeName();
+      for (char& ch : upper) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      }
+      return upper.starts_with("UINT");
+    }
+    default:
+      for (const Expression& ch : ExpressionChildren(expression)) {
+        if (ContainsUnsignedOperand(ch, schema)) {
+          return true;
+        }
+      }
+      return false;
+  }
+}
+
+bool MayBeUnsigned(const Expression& expression) {
+  const Schema empty_schema;
+  const Schema* schema = ActiveRewriteSchema();
+  return ContainsUnsignedOperand(expression,
+                                 schema != nullptr ? *schema : empty_schema);
 }
 
 bool StaticallyNumeric(const Expression& expression) {
@@ -1204,26 +1307,71 @@ bool StaticallyNonBoolean(const Expression& expression) {
   if (expression->Type() == TypeTag::kFunctionCallExp) {
     const std::string& name = expression->AsFunctionCallExpression().FuncName();
     static const std::unordered_set<std::string> kNonBooleanFuncs = {
-        "abs",           "sign",     "round",       "trunc",
-        "truncate",      "ceil",     "ceiling",     "floor",
-        "safe_negate",   "mod",      "safe_add",    "safe_subtract",
-        "safe_multiply", "length",   "char_length", "character_length",
-        "byte_length",   "strpos",   "instr",       "div",
-        "__bit_and",     "__bit_or", "__bit_xor",   "__shift_left",
+        "abs",
+        "sign",
+        "round",
+        "trunc",
+        "truncate",
+        "ceil",
+        "ceiling",
+        "floor",
+        "safe_negate",
+        "mod",
+        "safe_add",
+        "safe_subtract",
+        "safe_multiply",
+        "safe_divide",
+        "length",
+        "char_length",
+        "character_length",
+        "byte_length",
+        "octet_length",
+        "bit_count",
+        "edit_distance",
+        "strpos",
+        "byte_strpos",
+        "instr",
+        "ascii",
+        "unicode",
+        "regexp_instr",
+        "byte_regexp_instr",
+        "farm_fingerprint",
+        "lax_int64",
+        "lax_uint64",
+        "lax_float64",
+        "date_diff",
+        "datetime_diff",
+        "timestamp_diff",
+        "time_diff",
+        "array_length",
+        "cardinality",
+        "json_int64",
+        "int64",
+        "div",
+        "__bit_and",
+        "__bit_or",
+        "__bit_xor",
+        "__shift_left",
         "__shift_right"};
-    if (kNonBooleanFuncs.contains(name) || name.starts_with("extract_")) {
+    if (kNonBooleanFuncs.contains(name) || name.starts_with("extract_") ||
+        name.starts_with("unix_")) {
       return true;
     }
     if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
-        name == "least") {
+        name == "least" || name == "iferror") {
       return std::ranges::any_of(
           expression->AsFunctionCallExpression().Args(),
           [](const Expression& arg) { return StaticallyNonBoolean(arg); });
     }
-    if (name == "nullif" &&
+    if ((name == "nullif" || name == "nulliferror") &&
         !expression->AsFunctionCallExpression().Args().empty()) {
       return StaticallyNonBoolean(
           expression->AsFunctionCallExpression().Args()[0]);
+    }
+    if (name == "if" &&
+        expression->AsFunctionCallExpression().Args().size() >= 3) {
+      const auto& args = expression->AsFunctionCallExpression().Args();
+      return StaticallyNonBoolean(args[1]) || StaticallyNonBoolean(args[2]);
     }
   }
   if (expression->Type() == TypeTag::kCastExp) {
@@ -1851,12 +1999,44 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               }
               return self(self, inner.else_clause_);
             }
+            if (node->Type() == TypeTag::kBinaryExp) {
+              const auto& bin = node->AsBinaryExpression();
+              switch (bin.Op()) {
+                case BinaryOperation::kAdd:
+                case BinaryOperation::kSubtract:
+                case BinaryOperation::kMultiply:
+                case BinaryOperation::kDivide:
+                case BinaryOperation::kModulo:
+                case BinaryOperation::kShiftLeft:
+                case BinaryOperation::kShiftRight:
+                  return self(self, bin.Left()) && self(self, bin.Right());
+                default:
+                  break;
+              }
+            }
+            if (node->Type() == TypeTag::kUnaryExp) {
+              const auto& un = node->AsUnaryExpression();
+              if (un.Op() == UnaryOperation::kMinus ||
+                  un.Op() == UnaryOperation::kBitwiseNot) {
+                return self(self, un.Child());
+              }
+            }
             if (node->Type() == TypeTag::kFunctionCallExp) {
               const auto& fn = node->AsFunctionCallExpression();
-              if (fn.FuncName() == "coalesce" || fn.FuncName() == "ifnull") {
+              const std::string& fn_name = fn.FuncName();
+              if (fn_name == "coalesce" || fn_name == "ifnull" ||
+                  fn_name == "greatest" || fn_name == "least" ||
+                  fn_name == "iferror") {
                 return std::ranges::all_of(
                     fn.Args(),
                     [&](const Expression& arg) { return self(self, arg); });
+              }
+              if ((fn_name == "nullif" || fn_name == "nulliferror") &&
+                  !fn.Args().empty()) {
+                return self(self, fn.Args()[0]);
+              }
+              if (fn_name == "if" && fn.Args().size() >= 3) {
+                return self(self, fn.Args()[1]) && self(self, fn.Args()[2]);
               }
             }
             const TypeTag t = safe_type(node);
@@ -2199,7 +2379,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         Binary(BinaryOperation::kAdd, Any("left"),
                Is(TypeTag::kConstantValue, "right")),
         [](const Expression&, const ExpressionBindings& bindings) {
-          if (StaticallyNonNumeric(bindings.at("left"))) {
+          if (StaticallyNonNumeric(bindings.at("left")) ||
+              MayBeUnsigned(bindings.at("left"))) {
             return Expression{};
           }
           const std::optional<int64_t> value =
@@ -2218,7 +2399,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         Binary(BinaryOperation::kSubtract, Any("left"),
                Is(TypeTag::kConstantValue, "right")),
         [](const Expression&, const ExpressionBindings& bindings) {
-          if (StaticallyNonNumeric(bindings.at("left"))) {
+          if (StaticallyNonNumeric(bindings.at("left")) ||
+              MayBeUnsigned(bindings.at("left"))) {
             return Expression{};
           }
           const std::optional<int64_t> value =
@@ -2244,10 +2426,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             const Value value = candidate->AsConstantValue().GetValue();
             return !value.IsUnsigned() && value.value.int_value == -1;
           };
-          if (is_negative_one(left) && StaticallyNumeric(right)) {
+          if (is_negative_one(left) && !IsConstant(right) &&
+              StaticallyNumeric(right) && !MayBeUnsigned(right)) {
             return UnaryExpressionExp(right, UnaryOperation::kMinus);
           }
-          if (is_negative_one(right) && StaticallyNumeric(left)) {
+          if (is_negative_one(right) && !IsConstant(left) &&
+              StaticallyNumeric(left) && !MayBeUnsigned(left)) {
             return UnaryExpressionExp(left, UnaryOperation::kMinus);
           }
           return Expression{};
@@ -5046,36 +5230,6 @@ bool IsInt64Constant(const Expression& expression, int64_t* value) {
 // distributive (rounding), so folding it would change results. Sign absorption
 // and repeated-addend doubling, by contrast, are exact for doubles too and
 // are allowed there (IsNumericOperand below accepts kBigInt or kDouble).
-bool ContainsUnsignedOperand(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const Schema& schema) {
-  if (!expression) {
-    return false;
-  }
-  switch (expression->Type()) {
-    case TypeTag::kColumnValue: {
-      const int offset =
-          schema.Offset(expression->AsColumnValue().GetColumnName());
-      return offset >= 0 && schema.GetColumn(offset).IsUnsigned();
-    }
-    case TypeTag::kConstantValue:
-      return expression->AsConstantValue().GetValue().IsUnsigned();
-    case TypeTag::kCastExp: {
-      std::string upper = expression->AsCastExpression().TargetTypeName();
-      for (char& ch : upper) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-      }
-      return upper.starts_with("UINT");
-    }
-    default:
-      for (const Expression& ch : ExpressionChildren(expression)) {
-        if (ContainsUnsignedOperand(ch, schema)) {
-          return true;
-        }
-      }
-      return false;
-  }
-}
-
 bool IsInt64Column(const Expression& expression, const Schema& schema) {
   if (!expression || expression->Type() != TypeTag::kColumnValue) {
     return false;

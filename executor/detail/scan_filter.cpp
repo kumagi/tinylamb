@@ -1416,9 +1416,20 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             std::vector<Table::ScanMorsel> morsels;
             size_t worker_count = 0;
             Status morsel_status = Status::kSuccess;
+            // Hold an outer table lease across BuildScanMorsels and all worker
+            // BeginMorselScan calls so a concurrent DROP cannot commit between
+            // morsels (#38446).
+            std::optional<TableLease> scan_lease;
             if (!parallel_membership_disabled && reserve_members >= 65536) {
-              morsels = table.Value()->BuildScanMorsels(context.txn_, 8,
-                                                        &morsel_status);
+              StatusOr<TableLease> lease_or =
+                  table.Value()->AcquireLease(context.txn_.ID());
+              if (!lease_or.HasValue()) {
+                overflow = true;
+              } else {
+                scan_lease.emplace(std::move(lease_or.Value()));
+                morsels = table.Value()->BuildScanMorsels(context.txn_, 8,
+                                                          &morsel_status);
+              }
               if (morsel_status != Status::kSuccess) {
                 overflow = true;
               } else if (morsels.size() >= 4) {

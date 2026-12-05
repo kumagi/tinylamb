@@ -438,4 +438,21 @@ TEST_F(CliMainTest, ClosedStderrDoesNotCorruptDatabase) {
 #endif
 }
 
+TEST_F(CliMainTest, SupportsBeginCommitRollbackAndStripsUtf8Bom) {
+  std::string out;
+  std::string err;
+
+  const int code = RunCli(
+      "\xEF\xBB\xBF"
+      "CREATE TABLE t (k INT64);"
+      "BEGIN; INSERT INTO t VALUES (1); COMMIT;"
+      "BEGIN; INSERT INTO t VALUES (2); ROLLBACK;"
+      "SELECT k FROM t ORDER BY k;",
+      &out, &err);
+
+  EXPECT_EQ(code, 0) << err;
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+  EXPECT_EQ(out.find("[2]"), std::string::npos) << out;
+}
+
 }  // namespace

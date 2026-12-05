@@ -1032,5 +1032,34 @@ TEST_F(QueueTableTest, CommittedRowSurvivesGcThenUnstagedIntent) {
   ASSERT_EQ(reader.PreCommit(), Status::kSuccess);
 }
 
+TEST(WriteIntentWaitTest, HolderAbortGraceAnchoredToAbortStart) {
+  const std::string log_name = "intent_wait-test-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  CHECK(logger_holder != nullptr);
+  Logger& logger = *logger_holder;
+  TransactionManager tm(nullptr, &logger, nullptr);
+  tm.SetWriteIntentWaitLimit(std::chrono::seconds(10));
+
+  const RowPosition contested(74, 5);
+  Transaction holder = tm.Begin();
+  ASSERT_TRUE(holder.AddWriteSet(contested));
+
+  bool waiter_acquired = false;
+  std::thread waiter([&] {
+    Transaction t2 = tm.Begin();
+    waiter_acquired = t2.AddWriteSet(contested);
+    EXPECT_EQ(tm.Abort(t2), Status::kSuccess);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  holder.MarkAbortStarted();
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  ASSERT_EQ(tm.Abort(holder), Status::kSuccess);
+  waiter.join();
+
+  EXPECT_TRUE(waiter_acquired);
+  RemoveLogAndSegments(log_name);
+}
+
 }  // namespace
 }  // namespace tinylamb

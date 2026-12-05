@@ -291,325 +291,28 @@ StatusOr<int> FindColumnCached(const Schema& schema, const ColumnName& name,
 // format.  The helpers below resolve remaining path segments against those
 // encodings so a single Lookup covers plain columns and nested fields.
 
-std::string TrimFieldToken(std::string_view s) {
-  size_t begin = 0;
-  size_t end = s.size();
-  while (begin < end &&
-         (std::isspace(static_cast<unsigned char>(s[begin])) != 0)) {
-    ++begin;
-  }
-  while (end > begin &&
-         (std::isspace(static_cast<unsigned char>(s[end - 1])) != 0)) {
-    --end;
-  }
-  return std::string(s.substr(begin, end - begin));
-}
-
-Value ScalarFromText(std::string_view raw) {
-  std::string token = TrimFieldToken(raw);
-  if (token == "null" || token.empty()) {
-    return {};
-  }
-  if (token == "true") {
-    return Value(int64_t{1});
-  }
-  if (token == "false") {
-    return Value(int64_t{0});
-  }
-  if (token.front() == '"' && token.back() == '"' && token.size() >= 2) {
-    const std::string unquoted = token.substr(1, token.size() - 2);
-    constexpr std::string_view kDateMarker = "__tinylamb_date__:";
-    if (unquoted.starts_with(kDateMarker)) {
-      return Value::Date(unquoted.substr(kDateMarker.size()));
-    }
-    return Value(std::string(unquoted));
-  }
-  if (token.front() == '{' && token.back() == '}') {
-    return Value(std::move(token));  // nested struct stays encoded
-  }
-  // Non-finite doubles encode as bare identifier tokens (std::to_string
-  // output); recognize them before the generic string fallback.
-  if (token == "inf" || token == "+inf" || token == "infinity" ||
-      token == "+infinity") {
-    return Value(std::numeric_limits<double>::infinity());
-  }
-  if (token == "-inf" || token == "-infinity") {
-    return Value(-std::numeric_limits<double>::infinity());
-  }
-  if (token == "nan" || token == "+nan" || token == "-nan") {
-    return Value(std::numeric_limits<double>::quiet_NaN());
-  }
-  if (token.find('.') != std::string::npos ||
-      token.find('e') != std::string::npos ||
-      token.find('E') != std::string::npos) {
-    try {
-      return Value(std::stod(token));
-    } catch (const std::exception& error) {
-      (void)error;
-    }
-  }
-  try {
-    return Value(static_cast<int64_t>(std::stoll(token)));
-  } catch (...) {
-    return Value(std::move(token));
-  }
-}
-
-std::string InferElementSqlType(const std::vector<Value>& elements) {
-  for (const Value& element : elements) {
-    if (element.IsNull()) {
-      continue;
-    }
-    switch (element.type) {
-      case ValueType::kInt64:
-        return "INT64";
-      case ValueType::kDouble:
-        return "DOUBLE";
-      case ValueType::kVarChar:
-        return "STRING";
-      default:
-        return {};
-    }
-  }
-  return "INT64";
-}
-
-// Extracts `key` from a JSON object string.  Returns false when the object
-// has no such key.  Array values become Value arrays.
-bool JsonExtractField(std::string_view json, std::string_view key, Value* out) {
+// Extracts `key` from a JSON object string using the canonical member splitter
+// and decoder (case-insensitive identifier match, whitespace-tolerant, full
+// JSON string unescaping).
+StatusOr<bool> JsonExtractField(std::string_view json, std::string_view key,
+                                Value* out) {
   if (json.size() < 2 || json.front() != '{' || json.back() != '}') {
     return false;
   }
-  // Build the search key on the stack for typical short field names; only
-  // unusually long keys fall back to a heap allocation.
-  char needle_buf[256];  // NOLINT(modernize-avoid-c-arrays)
-  std::string needle_owned;
-  std::string_view needle;
-  if (key.size() + 3 <= sizeof(needle_buf)) {
-    needle_buf[0] = '"';
-    std::memcpy(needle_buf + 1, key.data(), key.size());
-    needle_buf[key.size() + 1] = '"';
-    needle_buf[key.size() + 2] = ':';
-    needle = std::string_view(needle_buf, key.size() + 3);
-  } else {
-    needle_owned = "\"" + std::string(key) + "\":";
-    needle = needle_owned;
-  }
-  auto top_level_prefix = [](std::string_view text) {
-    int depth = 0;
-    bool in_string = false;
-    for (size_t k = 0; k < text.size(); ++k) {
-      char c = text[k];
-      if (in_string) {
-        if (c == '\\') {
-          ++k;
-          continue;
-        }
-        if (c == '"') {
-          in_string = false;
-        }
-        continue;
-      }
-      if (c == '"') {
-        in_string = true;
-        continue;
-      }
-      if (c == '{' || c == '[') {
-        ++depth;
-      }
-      if (c == '}' || c == ']') {
-        --depth;
-      }
-      if (depth < 0) {
-        return false;
-      }
+  for (const auto& [member_key, text] :
+       SplitJsonObjectMembers(std::string(json.substr(1, json.size() - 2)))) {
+    if (!IdentifierEquals(member_key, key)) {
+      continue;
     }
-    return depth == 0 && !in_string;
-  };
-  size_t search_from = 1;
-  size_t pos = 0;
-  while ((pos = json.find(needle, search_from)) != std::string_view::npos &&
-         !top_level_prefix(json.substr(1, pos - 1))) {
-    search_from = pos + 1;
-  }
-  if (pos == std::string_view::npos ||
-      !top_level_prefix(json.substr(1, pos - 1))) {
-    return false;
-  }
-  size_t value_start = pos + needle.size();
-  while (value_start < json.size() &&
-         (std::isspace(static_cast<unsigned char>(json[value_start])) != 0)) {
-    ++value_start;
-  }
-  size_t value_end = 0;
-  size_t raw_begin = value_start;
-  if (json[value_start] == '"') {
-    value_end = value_start + 1;
-    while (value_end < json.size() && json[value_end] != '"') {
-      if (json[value_end] == '\\') {
-        ++value_end;
-      }
-      ++value_end;
+    Value parsed;
+    if (!JsonTextToValue(text, &parsed)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "get_field: malformed member value");
     }
-    ++value_end;
-  } else if (json[value_start] == '{' || json[value_start] == '[' ||
-             (json.size() - value_start > 6 &&
-              json.compare(value_start, 6, "ARRAY<") == 0)) {
-    // Bracketed JSON array/object, or an encoded ARRAY<T>[...] struct field
-    // (Value::AsString text).  Consume through the matching close of the
-    // first opening bracket so embedded commas cannot truncate the value.
-    size_t scan = value_start;
-    if (json[scan] == 'A') {
-      const size_t bracket = json.find('[', scan);
-      if (bracket == std::string_view::npos) {
-        return false;
-      }
-      scan = bracket;
-    }
-    const char open = json[scan];
-    const char close = open == '{' ? '}' : ']';
-    int nest = 0;
-    bool str = false;
-    value_end = scan;
-    for (; value_end < json.size(); ++value_end) {
-      char c = json[value_end];
-      if (str) {
-        if (c == '\\' && value_end + 1 < json.size()) {
-          ++value_end;
-          continue;
-        }
-        if (c == '"') {
-          str = false;
-        }
-        continue;
-      }
-      if (c == '"') {
-        str = true;
-        continue;
-      }
-      if (c == open) {
-        ++nest;
-      } else if (c == close) {
-        --nest;
-        if (nest == 0) {
-          ++value_end;
-          break;
-        }
-      }
-    }
-  } else {
-    value_end = value_start;
-    while (value_end < json.size() && json[value_end] != ',' &&
-           json[value_end] != '}') {
-      ++value_end;
-    }
-  }
-  std::string_view raw = json.substr(raw_begin, value_end - raw_begin);
-  // Struct constructors encode array-valued fields with Value::AsString(),
-  // i.e. "ARRAY<ELEMENT_TYPE>[e0, e1, ...]".  Decode those into real arrays
-  // so downstream UNNEST / field traversal sees array values.
-  if (raw.size() > 6 && raw.starts_with("ARRAY<")) {
-    const size_t bracket = raw.find('[');
-    if (bracket != std::string_view::npos && raw.back() == ']') {
-      std::string_view inner =
-          raw.substr(bracket + 1, raw.size() - bracket - 2);
-      std::vector<Value> elements;
-      elements.reserve(inner.size());
-      const std::string element_type_name(raw.substr(6, raw.find(">[") - 6));
-      auto parse_element = [&](std::string_view token) {
-        if (element_type_name == "DATE") {
-          return Value::Date(TrimFieldToken(token));
-        }
-        return ScalarFromText(token);
-      };
-      int nest = 0;
-      bool str = false;
-      size_t start = 0;
-      for (size_t k = 0; k < inner.size(); ++k) {
-        char d = inner[k];
-        if (str) {
-          if (d == '\\') {
-            ++k;
-            continue;
-          }
-          if (d == '"') {
-            str = false;
-          }
-          continue;
-        }
-        if (d == '"') {
-          str = true;
-          continue;
-        }
-        if (d == '{' || d == '[' || d == '(') {
-          ++nest;
-          continue;
-        }
-        if (d == '}' || d == ']' || d == ')') {
-          if (nest > 0) {
-            --nest;
-          }
-          continue;
-        }
-        if (d == ',' && nest == 0) {
-          elements.push_back(parse_element(inner.substr(start, k - start)));
-          start = k + 1;
-        }
-      }
-      if (!inner.empty()) {
-        elements.push_back(parse_element(inner.substr(start)));
-      }
-      const std::string element_type = InferElementSqlType(elements);
-      *out = Value::Array(std::move(elements), element_type);
-      return true;
-    }
-  }
-  if (!raw.empty() && raw.front() == '[') {
-    // Split top-level elements and decode each.
-    std::string_view inner = raw.substr(1, raw.size() > 1 ? raw.size() - 2 : 0);
-    std::vector<Value> elements;
-    elements.reserve(inner.size());
-    int nest = 0;
-    bool str = false;
-    size_t start = 0;
-    for (size_t k = 0; k < inner.size(); ++k) {
-      char d = inner[k];
-      if (str) {
-        if (d == '\\') {
-          ++k;
-          continue;
-        }
-        if (d == '"') {
-          str = false;
-        }
-        continue;
-      }
-      if (d == '"') {
-        str = true;
-        continue;
-      }
-      if (d == '{' || d == '[') {
-        ++nest;
-        continue;
-      }
-      if (d == '}' || d == ']') {
-        --nest;
-        continue;
-      }
-      if (d == ',' && nest == 0) {
-        elements.push_back(ScalarFromText(inner.substr(start, k - start)));
-        start = k + 1;
-      }
-    }
-    if (!inner.empty()) {
-      elements.push_back(ScalarFromText(inner.substr(start)));
-    }
-    const std::string element_type = InferElementSqlType(elements);
-    *out = Value::Array(std::move(elements), element_type);
+    *out = std::move(parsed);
     return true;
   }
-  *out = ScalarFromText(raw);
-  return true;
+  return false;
 }
 
 // Proto text field reads (scalar / repeated / nested / has_ pseudo fields,
@@ -623,15 +326,24 @@ StatusOr<Value> TryResolveFieldPath(const Value& base,
     if (current.IsNull()) {
       return Value();
     }
+    if (current.type == ValueType::kArray) {
+      ASSIGN_OR_RETURN(
+          Value, flattened,
+          FunctionCallExp("get_field", {ConstantValueExp(current),
+                                        ConstantValueExp(Value(std::string(field)))})
+              ->TryEvaluate(Row(), Schema()));
+      current = std::move(flattened);
+      continue;
+    }
     if (current.type != ValueType::kVarChar) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "cannot access field " + field + " of a non-struct value");
     }
     const std::string_view text(current.value.varchar_value);
-    bool resolved = JsonExtractField(text, field, &current) ||
-                    TryProtoTextGetField(text, field, &current);
-    if (!resolved) {
+    ASSIGN_OR_RETURN(bool, json_resolved,
+                     JsonExtractField(text, field, &current));
+    if (!json_resolved && !TryProtoTextGetField(text, field, &current)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "field " + field + " not found");
     }
@@ -1407,8 +1119,22 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
       if (owned.empty()) {
         // Relational-path scans (INSERT ... SELECT and other routes outside
         // the QueryData rewriter) carry no per-column relation identity.
-        // When the alias names none of this scope's columns either, it still
-        // denotes the whole row as a struct.
+        // Only fall back to whole-row STRUCT resolution when no column carries
+        // a relation qualifier AND the schema name itself matches `name.name`.
+        // Otherwise an unresolved identifier (e.g. a column dropped by a
+        // derived table projection) must fail lookup instead of returning the
+        // entire row as a STRUCT.
+        bool any_qualified = false;
+        for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+          if (!schema.GetColumn(i).Name().schema.empty()) {
+            any_qualified = true;
+            break;
+          }
+        }
+        if (any_qualified || schema.Name().empty() ||
+            !IdentifierEquals(schema.Name(), name.name)) {
+          continue;
+        }
         bool names_a_column = false;
         for (size_t i = 0; i < schema.ColumnCount(); ++i) {
           if (IdentifierEquals(schema.GetColumn(i).Name().name, name.name)) {
@@ -1480,7 +1206,9 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
           continue;
         }
         Value field;
-        if (JsonExtractField(text, name.name, &field)) {
+        ASSIGN_OR_RETURN(bool, found,
+                         JsonExtractField(text, name.name, &field));
+        if (found) {
           return field;
         }
       }

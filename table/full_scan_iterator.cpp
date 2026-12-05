@@ -134,6 +134,7 @@ struct FullScanIterator::StubBlockCache {
   std::vector<TlcsFile::DecodedColumnChunk> free_chunks;
   std::vector<slot_t> col_chunk_idx;
   std::vector<uint8_t> io_scratch;
+  bool has_sparse_cols{false};
 };
 
 FullScanIterator::~FullScanIterator() = default;
@@ -762,7 +763,7 @@ void FullScanIterator::SeekVisibleRow() {
       return;
     }
     if (!stub_matches_computed_) {
-      ComputeStubBlockMatches();
+      ComputeStubBlockMatches(pos_.slot);
     }
     while (stub_match_cursor_ < stub_match_rows_.size() &&
            stub_match_rows_[stub_match_cursor_] < pos_.slot) {
@@ -1688,10 +1689,16 @@ void FullScanIterator::ReseekWithRuntimeFilters() {
     return;
   }
   if (!lock_rows_ && stub_block_idx_ != LSTableStore::kInvalidBlockIndex) {
+    if (stub_cache_ != nullptr && stub_cache_->has_sparse_cols) {
+      stub_cache_->block.pid = 0;
+      stub_cache_->block.block_index = LSTableStore::kInvalidBlockIndex;
+      stub_cache_->has_sparse_cols = false;
+    }
     stub_zone_maps_pass_ = false;
     stub_all_rows_match_ = -1;
     stub_matches_computed_ = false;
     stub_match_cursor_ = 0;
+    stub_row_materialized_ = false;
     SeekVisibleRow();
     return;
   }
@@ -1824,30 +1831,41 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
   for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
     composite_tuple_scratch_.clear();
     bool any_null = false;
-    bool type_ok = true;
+    bool oom_fail_open = false;
     for (size_t i = 0; i < cf.columns.size(); ++i) {
       const slot_t c = cf.columns[i];
       if (!blk.columns.Contains(c)) {
-        type_ok = false;
-        break;
+        cf.group->RecordRejected();
+        return false;
       }
       const LSTableColumnBlock& col = blk.columns[c];
       if (col.IsNull(row)) {
         any_null = true;
         break;
       }
-      if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-        AppendTupleKeyInt64(&composite_tuple_scratch_, col.IntAt(row));
-      } else if (col.type == ValueType::kVarChar) {
-        AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
-                             cf.case_insensitive[i] != 0);
-      } else {
-        type_ok = false;
+      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate &&
+          col.type != ValueType::kVarChar) {
+        cf.group->RecordRejected();
+        return false;
+      }
+      try {
+        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+          AppendTupleKeyInt64(&composite_tuple_scratch_, col.IntAt(row));
+        } else {
+          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
+                               cf.case_insensitive[i] != 0);
+        }
+      } catch (...) {
+        // Fail-open on OOM so the row passes to downstream join recheck rather
+        // than terminating inside noexcept.
+        oom_fail_open = true;
         break;
       }
     }
-    if (any_null ||
-        (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+    if (oom_fail_open) {
+      continue;
+    }
+    if (any_null || cf.group->RejectString(composite_tuple_scratch_)) {
       cf.group->RecordRejected();
       return false;
     }
@@ -2523,6 +2541,7 @@ bool FullScanIterator::EnsureStubBlockColumns(
     stub_cache_->block.columns.clear();
     std::fill(stub_cache_->col_chunk_idx.begin(),
               stub_cache_->col_chunk_idx.end(), kNoChunk);
+    stub_cache_->has_sparse_cols = false;
   }
   std::vector<slot_t> missing;
   missing.reserve(columns.size());
@@ -2553,6 +2572,9 @@ bool FullScanIterator::EnsureStubBlockColumns(
     status_ = ds;
     return false;
   }
+  if (!surviving_rows.empty()) {
+    stub_cache_->has_sparse_cols = true;
+  }
   stub_cache_->block.row_count = delta.row_count;
   for (size_t i = 0; i < delta.column_ids.size(); ++i) {
     const slot_t cid = delta.column_ids[i];
@@ -2574,22 +2596,23 @@ bool FullScanIterator::EnsureStubBlockColumns(
 
 // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
 //   (filterColumnAtATime_eq_row_at_a_time)
-void FullScanIterator::ComputeStubBlockMatches() {
+void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
   stub_match_rows_.clear();
   stub_match_cursor_ = 0;
   stub_matches_computed_ = true;
-  if (stub_cache_ == nullptr || stub_block_row_count_ == 0) {
+  if (stub_cache_ == nullptr || start_row >= stub_block_row_count_) {
     return;
   }
   const uint32_t rc = stub_block_row_count_;
+  const uint32_t initial_count = rc - start_row;
   bool initialized = false;
 
   auto apply_pred = [&](auto&& fn) {
     if (!initialized) {
-      stub_match_rows_.resize(rc);
+      stub_match_rows_.resize(initial_count);
       uint32_t* out = stub_match_rows_.data();
       size_t k = 0;
-      for (uint32_t r = 0; r < rc; ++r) {
+      for (uint32_t r = start_row; r < rc; ++r) {
         out[k] = r;
         k += static_cast<size_t>(fn(r));
       }
@@ -2610,19 +2633,29 @@ void FullScanIterator::ComputeStubBlockMatches() {
 
   auto run_runtime_filter = [&](slot_t col_idx, const RuntimeFilterGroup* rf,
                                 const std::unordered_set<int64_t>* kf) {
+    const size_t before = initialized ? stub_match_rows_.size() : initial_count;
     if (col_idx >= stub_cache_->col_chunk_idx.size()) {
       stub_match_rows_.clear();
+      if (rf != nullptr && before > 0) {
+        rf->RecordRejected(before);
+      }
       return false;
     }
     const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
     if (chunk_idx >= stub_cache_->block.columns.size()) {
       stub_match_rows_.clear();
+      if (rf != nullptr && before > 0) {
+        rf->RecordRejected(before);
+      }
       return false;
     }
     const TlcsFile::DecodedColumnChunk& col =
         stub_cache_->block.columns[chunk_idx];
     if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
       stub_match_rows_.clear();
+      if (rf != nullptr && before > 0) {
+        rf->RecordRejected(before);
+      }
       return false;
     }
     const int64_t* cells = col.int_cells.data();
@@ -2666,6 +2699,9 @@ void FullScanIterator::ComputeStubBlockMatches() {
           return !col.IsNull(r) && kf->contains(cells[r]);
         });
       }
+    }
+    if (rf != nullptr && before > stub_match_rows_.size()) {
+      rf->RecordRejected(before - stub_match_rows_.size());
     }
     return !stub_match_rows_.empty();
   };
@@ -2780,39 +2816,58 @@ void FullScanIterator::ComputeStubBlockMatches() {
     }
   }
   for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    const size_t before = initialized ? stub_match_rows_.size() : initial_count;
+    bool cols_valid = true;
+    for (const slot_t c : cf.columns) {
+      if (c >= stub_cache_->col_chunk_idx.size()) {
+        cols_valid = false;
+        break;
+      }
+      const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
+      if (chunk_idx >= stub_cache_->block.columns.size()) {
+        cols_valid = false;
+        break;
+      }
+      const ValueType t = stub_cache_->block.columns[chunk_idx].type;
+      if (t != ValueType::kInt64 && t != ValueType::kDate &&
+          t != ValueType::kVarChar) {
+        cols_valid = false;
+        break;
+      }
+    }
+    if (!cols_valid) {
+      stub_match_rows_.clear();
+      if (before > 0) {
+        cf.group->RecordRejected(before);
+      }
+      return;
+    }
     apply_pred([&](uint32_t r) noexcept {
       composite_tuple_scratch_.clear();
       bool any_null = false;
-      bool type_ok = true;
       for (size_t i = 0; i < cf.columns.size(); ++i) {
         const slot_t c = cf.columns[i];
-        if (c >= stub_cache_->col_chunk_idx.size()) {
-          type_ok = false;
-          break;
-        }
         const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
-        if (chunk_idx >= stub_cache_->block.columns.size()) {
-          type_ok = false;
-          break;
-        }
         const TlcsFile::DecodedColumnChunk& col =
             stub_cache_->block.columns[chunk_idx];
         if (col.IsNull(r)) {
           any_null = true;
           break;
         }
-        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-          AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[r]);
-        } else if (col.type == ValueType::kVarChar) {
-          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(r),
-                               cf.case_insensitive[i] != 0);
-        } else {
-          type_ok = false;
-          break;
+        try {
+          if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+            AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[r]);
+          } else {
+            AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(r),
+                                 cf.case_insensitive[i] != 0);
+          }
+        } catch (...) {
+          // Fail-open on OOM so the row passes to downstream join recheck
+          // rather than terminating inside noexcept.
+          return true;
         }
       }
-      if (any_null ||
-          (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+      if (any_null || cf.group->RejectString(composite_tuple_scratch_)) {
         cf.group->RecordRejected();
         return false;
       }
@@ -2824,9 +2879,9 @@ void FullScanIterator::ComputeStubBlockMatches() {
   }
 
   if (!initialized) {
-    stub_match_rows_.resize(rc);
-    for (uint32_t r = 0; r < rc; ++r) {
-      stub_match_rows_[r] = r;
+    stub_match_rows_.resize(initial_count);
+    for (uint32_t r = start_row; r < rc; ++r) {
+      stub_match_rows_[r - start_row] = r;
     }
   }
 }
@@ -2896,35 +2951,46 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
   for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
     composite_tuple_scratch_.clear();
     bool any_null = false;
-    bool type_ok = true;
+    bool oom_fail_open = false;
     for (size_t i = 0; i < cf.columns.size(); ++i) {
       const slot_t c = cf.columns[i];
       if (c >= stub_cache_->col_chunk_idx.size()) {
-        type_ok = false;
-        break;
+        cf.group->RecordRejected();
+        return false;
       }
       const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
       if (chunk_idx >= stub_cache_->block.columns.size()) {
-        type_ok = false;
-        break;
+        cf.group->RecordRejected();
+        return false;
       }
       const auto& col = stub_cache_->block.columns[chunk_idx];
       if (col.IsNull(row)) {
         any_null = true;
         break;
       }
-      if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-        AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[row]);
-      } else if (col.type == ValueType::kVarChar) {
-        AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
-                             cf.case_insensitive[i] != 0);
-      } else {
-        type_ok = false;
+      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate &&
+          col.type != ValueType::kVarChar) {
+        cf.group->RecordRejected();
+        return false;
+      }
+      try {
+        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+          AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[row]);
+        } else {
+          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
+                               cf.case_insensitive[i] != 0);
+        }
+      } catch (...) {
+        // Fail-open on OOM so the row passes to downstream join recheck rather
+        // than terminating inside noexcept.
+        oom_fail_open = true;
         break;
       }
     }
-    if (any_null ||
-        (type_ok && cf.group->RejectString(composite_tuple_scratch_))) {
+    if (oom_fail_open) {
+      continue;
+    }
+    if (any_null || cf.group->RejectString(composite_tuple_scratch_)) {
       cf.group->RecordRejected();
       return false;
     }
@@ -3062,7 +3128,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
         ClearStubBlockState();
         return 0;
       }
-      ComputeStubBlockMatches();
+      ComputeStubBlockMatches(pos_.slot);
     }
     while (stub_match_cursor_ < stub_match_rows_.size() &&
            stub_match_rows_[stub_match_cursor_] < pos_.slot) {

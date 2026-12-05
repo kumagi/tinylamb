@@ -296,24 +296,18 @@ TEST_F(ArrayCompareTest, NullElementPropagationMatchesNullSemantics) {
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[1, NULL] < ARRAY[1, NULL, 0]"),
             (std::vector<std::string>{"1"}));
-  // A NULL element compared against a non-NULL element is incomparable:
-  // TryLess reports a type mismatch.  The error may surface at Prepare
-  // (constant folding) or during execution; both routes must agree it is
-  // not a successful result.
-  for (const bool relational : {false, true}) {
-    engine_->SetForceRelationalFallback(relational);
-    StatusOr<Executor> prepared =
-        engine_->Prepare(*context_, "SELECT ARRAY[NULL] < ARRAY[1]");
-    bool ok = prepared.HasValue();
-    if (ok) {
-      Row row;
-      while (prepared.Value()->Next(&row, nullptr)) {
-      }
-      ok = prepared.Value()->GetStatus() == Status::kSuccess;
-    }
-    EXPECT_FALSE(ok);
-  }
-  engine_->SetForceRelationalFallback(false);
+  // A NULL element compared against a non-NULL element follows ORDER BY
+  // NULLS FIRST semantics (NULL < non-NULL), agreeing with CompareForOrderBy
+  // on both execution routes.
+  EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
+                            "SELECT ARRAY[NULL] < ARRAY[1]"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
+                            "SELECT ARRAY[1, NULL] < ARRAY[1, 2]"),
+            (std::vector<std::string>{"1"}));
+  EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
+                            "SELECT ARRAY[1] < ARRAY[NULL]"),
+            (std::vector<std::string>{"0"}));
 }
 
 }  // namespace tinylamb

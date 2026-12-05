@@ -162,7 +162,17 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
       const bool nulls_first = key_orders_[i].NullsFirst();
       return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
-    const int cmp = key_orders_[i].Compare(lhs[col_idx], rhs[col_idx]);
+    int cmp = 0;
+    if (options_.keys[i].ignore_collation_tags &&
+        lhs[col_idx].type == ValueType::kVarChar &&
+        rhs[col_idx].type == ValueType::kVarChar &&
+        !lhs[col_idx].IsInterval() && !rhs[col_idx].IsInterval()) {
+      const int raw = lhs[col_idx].value.varchar_value.compare(
+          rhs[col_idx].value.varchar_value);
+      cmp = key_orders_[i].Ascending() ? raw : -raw;
+    } else {
+      cmp = key_orders_[i].Compare(lhs[col_idx], rhs[col_idx]);
+    }
     if (cmp != 0) {
       return cmp;
     }
@@ -336,7 +346,17 @@ int ExternalSorter::CompareKeyCells(const MergeStream& lhs,
       const bool nulls_first = key_orders_[i].NullsFirst();
       return nulls_first ? (lhs_null ? -1 : 1) : (lhs_null ? 1 : -1);
     }
-    const int cmp = key_orders_[i].Compare(lhs.key_cells[i], rhs.key_cells[i]);
+    int cmp = 0;
+    if (options_.keys[i].ignore_collation_tags &&
+        lhs.key_cells[i].type == ValueType::kVarChar &&
+        rhs.key_cells[i].type == ValueType::kVarChar &&
+        !lhs.key_cells[i].IsInterval() && !rhs.key_cells[i].IsInterval()) {
+      const int raw = lhs.key_cells[i].value.varchar_value.compare(
+          rhs.key_cells[i].value.varchar_value);
+      cmp = key_orders_[i].Ascending() ? raw : -raw;
+    } else {
+      cmp = key_orders_[i].Compare(lhs.key_cells[i], rhs.key_cells[i]);
+    }
     if (cmp != 0) {
       return cmp;
     }
@@ -683,6 +703,9 @@ Status ExternalSorter::AddRow(Row&& row) {
     return Status::kSuccess;
   }
   for (size_t i = 0; i < key_orders_.size(); ++i) {
+    if (options_.keys[i].ignore_collation_tags) {
+      continue;
+    }
     const size_t col = options_.keys[i].column_index;
     if (col < row.Count()) {
       RETURN_IF_FAIL(key_orders_[i].Observe(row[col]));

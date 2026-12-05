@@ -92,6 +92,7 @@ struct ExplainRequest {
   bool analyze{false};
   bool pipeline{false};
   std::string_view query;
+  std::string error;
 };
 
 std::optional<ExplainRequest> ParseExplain(std::string_view sql);

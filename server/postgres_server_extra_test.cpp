@@ -1793,16 +1793,24 @@ TEST(PostgresServerExtraTest,
   exec_rest.append("p_bounded", 10);
   pgwire::AppendUint32(&exec_rest, 0);
 
+  // Wrap in an explicit transaction so the suspended portal survives Sync
+  // (PostgreSQL §54.2.4 closes implicit-transaction portals on Sync).
+  ASSERT_TRUE(SendAll(fd, QueryMessage("BEGIN")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'T');
+
   ASSERT_TRUE(SendAll(fd, frame('P', parse_body) + frame('B', bind_bounded) +
                               frame('E', exec_ten) + frame('S', {})));
   const std::string bounded_reply = ReadUntilReady(fd);
-  EXPECT_EQ(ReadyForQueryStatus(bounded_reply), 'I');
+  EXPECT_EQ(ReadyForQueryStatus(bounded_reply), 'T');
   EXPECT_NE(bounded_reply.find('s'), std::string::npos);
 
   ASSERT_TRUE(SendAll(fd, frame('E', exec_rest) + frame('S', {})));
   const std::string unbounded_reply = ReadUntilReady(fd);
-  EXPECT_EQ(ReadyForQueryStatus(unbounded_reply), 'I');
+  EXPECT_EQ(ReadyForQueryStatus(unbounded_reply), 'T');
   EXPECT_NE(unbounded_reply.find("SELECT 601"), std::string::npos);
+
+  ASSERT_TRUE(SendAll(fd, QueryMessage("COMMIT")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
 
   close(fd);
 }
@@ -1856,6 +1864,9 @@ TEST(PostgresServerExtraTest,
   const std::string dup_parse = ReadUntilReady(fd);
   EXPECT_NE(dup_parse.find("42P05"), std::string::npos) << dup_parse;
 
+  ASSERT_TRUE(SendAll(fd, QueryMessage("BEGIN;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'T');
+
   ASSERT_TRUE(SendAll(fd, bind_msg("p1", "s1") + frame('S', {})));
   const std::string first_bind = ReadUntilReady(fd);
   ASSERT_EQ(first_bind.find("ERROR"), std::string::npos) << first_bind;
@@ -1863,6 +1874,9 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(SendAll(fd, bind_msg("p1", "s1") + frame('S', {})));
   const std::string dup_bind = ReadUntilReady(fd);
   EXPECT_NE(dup_bind.find("42P03"), std::string::npos) << dup_bind;
+
+  ASSERT_TRUE(SendAll(fd, QueryMessage("ROLLBACK;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
 
   ASSERT_TRUE(SendAll(fd, parse_msg("", "SELECT 1") +
                               parse_msg("", "SELECT 2") + bind_msg("", "") +
@@ -3650,11 +3664,14 @@ TEST(PostgresServerExtraTest,
                               make_bind("p3", "s2", {}) + frame('S', {})));
   EXPECT_NE(ReadUntilReady(fd).find("53200"), std::string::npos);
 
-  ASSERT_TRUE(SendAll(fd, make_bind("p1", "s2", {}) + frame('S', {})));
+  ASSERT_TRUE(SendAll(fd, make_bind("p1", "s2", {}) +
+                              make_bind("p1", "s2", {}) + frame('S', {})));
   EXPECT_NE(ReadUntilReady(fd).find("42P03"), std::string::npos);
 
   // Close 'P' on p2, Close 'S' on s2 (cascades p1), then verify 34000 on p1.
-  ASSERT_TRUE(SendAll(fd, make_close('P', "p2") + make_close('S', "s2") +
+  ASSERT_TRUE(SendAll(fd, make_bind("p1", "s2", {}) +
+                              make_bind("p2", "s2", {}) +
+                              make_close('P', "p2") + make_close('S', "s2") +
                               make_exec("p1") + frame('S', {})));
   EXPECT_NE(ReadUntilReady(fd).find("34000"), std::string::npos);
 
@@ -4185,6 +4202,9 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(SendAll(c1, QueryMessage("CREATE TABLE wc_small (k INT64);")));
   ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
 
+  ASSERT_TRUE(SendAll(c1, QueryMessage("BEGIN;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'T');
+
   ASSERT_TRUE(SendAll(
       c1, make_parse("si1", "INSERT INTO wc_small VALUES (1)") +
               make_bind("pi1", "si1") + make_exec("pi1", 0) +
@@ -4197,6 +4217,9 @@ TEST(PostgresServerExtraTest,
                               make_exec("pw", 5000) + frame('S', {})));
   const std::string exhaust_deferred = ReadUntilReady(c1);
   EXPECT_NE(exhaust_deferred.find("SELECT 3000"), std::string::npos);
+
+  ASSERT_TRUE(SendAll(c1, QueryMessage("COMMIT;")));
+  ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(c1)), 'I');
 
   ASSERT_TRUE(SendAll(
       c1, make_bind("pi3", "si1") + make_exec("pi3", 0) +

@@ -86,16 +86,7 @@ Collation ResolveCollation(const Value& left, const Value& right) {
 // folds only ASCII letters; non-ASCII Unicode case pairs (e.g. Ä/ä, Σ/σ)
 // compare as distinct. Document this explicitly so callers do not assume
 // full Unicode simple case folding from the collation name.
-std::string FoldCaseForCollation(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    const auto uc = static_cast<unsigned char>(c);
-    out.push_back(uc >= 'A' && uc <= 'Z' ? static_cast<char>(uc - 'A' + 'a')
-                                         : c);
-  }
-  return out;
-}
+std::string FoldCaseForCollation(std::string_view s) { return AsciiToLower(s); }
 
 Value ApplyCollation(const Value& value, Collation collation) {
   if (collation != Collation::kCaseInsensitive ||
@@ -151,19 +142,26 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
     }
   }
   if (case_insensitive) {
-    // T4487: fold per-byte during the comparison instead of materializing
-    // two scratch strings per call -- this comparator runs O(n log n) times
-    // from TopN WITH TIES, columnar TLCS scans and ExternalSorter merges.
-    // FoldCaseForCollation is a per-byte ASCII map, so byte-wise folded
-    // lexicographic comparison is identical to folding both sides first.
-    const auto fold = [](char c) {
-      const auto uc = static_cast<unsigned char>(c);
-      return uc >= 'A' && uc <= 'Z' ? static_cast<char>(uc - 'A' + 'a') : c;
-    };
+    // T4487: fold 8 bytes at a time via SWAR during the comparison instead of
+    // materializing scratch strings or comparing byte-by-byte.
     const size_t n = std::min(left.size(), right.size());
-    for (size_t i = 0; i < n; ++i) {
-      const auto lc = static_cast<unsigned char>(fold(left[i]));
-      const auto rc = static_cast<unsigned char>(fold(right[i]));
+    size_t i = 0;
+    const char* const lp = left.data();
+    const char* const rp = right.data();
+    for (; i + 8 <= n; i += 8) {
+      uint64_t lw = 0;
+      uint64_t rw = 0;
+      std::memcpy(&lw, lp + i, sizeof(lw));
+      std::memcpy(&rw, rp + i, sizeof(rw));
+      lw = AsciiToLowerWord(lw);
+      rw = AsciiToLowerWord(rw);
+      if (lw != rw) {
+        break;
+      }
+    }
+    for (; i < n; ++i) {
+      const auto lc = static_cast<unsigned char>(AsciiToLower(lp[i]));
+      const auto rc = static_cast<unsigned char>(AsciiToLower(rp[i]));
       // unsigned ordering matches std::string's memcmp semantics for bytes
       // >= 0x80 (non-ASCII inputs rely on it -- see CollationTest).
       if (lc != rc) {

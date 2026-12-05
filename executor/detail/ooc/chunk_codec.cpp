@@ -39,7 +39,7 @@ constexpr uint8_t kFlagFallbackValues = 1U << 2;
 constexpr uint8_t kFlagHasNulls = 1U << 3;
 constexpr unsigned kCollationShift = 5;
 constexpr uint8_t kCollationMask = 0x03U;
-constexpr uint32_t kMaxFrameRows = 1U << 22;
+constexpr uint32_t kMaxFrameRows = 1U << 16;
 
 }  // namespace
 
@@ -411,6 +411,18 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
         ints_scratch.resize(row_count);
         std::memcpy(ints_scratch.data(), src->data(), bytes);
         src->remove_prefix(bytes);
+        if (vt == ValueType::kDate) {
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+              continue;
+            }
+            const int64_t days = ints_scratch[r];
+            if (Value::DateFromDays(days).DateDays() != days) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "out-of-range DATE in DataChunk frame");
+            }
+          }
+        }
         col.AppendIntBatch(vt, is_unsigned, ints_scratch.data(), nulls_ptr,
                            row_count, zm);
         break;

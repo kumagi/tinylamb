@@ -547,6 +547,9 @@ class TransactionManager {
   // aborting holder instead of riding the full wait limit -- see
   // Transaction::MarkAbortStarted.
   [[nodiscard]] bool IsAborting(txn_id_t id) const;
+  // Returns steady_clock nanoseconds when |id| started aborting, or 0 if |id|
+  // is not registered or has not started aborting.
+  [[nodiscard]] int64_t AbortStartedNs(txn_id_t id) const;
   // True while |id| is registered and has not flipped to kCommitted (still
   // running, or aborting).  Such a transaction has no published commit
   // timestamp, so none of its writes is visible to any live snapshot: the

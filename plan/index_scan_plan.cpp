@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -426,21 +427,54 @@ bool IndexScanPlan::IsOrderedBy(
   return true;
 }
 
+namespace {
+
+void WriteIndexKeyTuple(std::ostream& o, const std::vector<Value>& key) {
+  if (key.size() == 1) {
+    o << key.front();
+    return;
+  }
+  o << "(";
+  for (size_t i = 0; i < key.size(); ++i) {
+    if (i > 0) {
+      o << ", ";
+    }
+    o << key[i];
+  }
+  o << ")";
+}
+
+}  // namespace
+
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
   o << "IndexScan: " << table_.GetSchema().Name();
   if (!point_ranges_.empty()) {
     o << " x" << point_ranges_.size() << " points";
+  } else if (!begin_key_.empty() || !end_key_.empty()) {
+    o << " [";
+    if (!begin_key_.empty()) {
+      WriteIndexKeyTuple(o, begin_key_);
+    } else {
+      o << "-inf";
+    }
+    o << "..";
+    if (!end_key_.empty()) {
+      WriteIndexKeyTuple(o, end_key_);
+    } else {
+      o << "+inf";
+    }
+    o << "]";
+  }
+  if (!ascending_) {
+    o << " reverse";
   }
   o << " (estimated rows: " << AccessRowCount() << ")";
 }
 
 std::string IndexScanPlan::ToString() const {
-  std::string s = "IndexScan: " + std::string(table_.GetSchema().Name());
-  if (!point_ranges_.empty()) {
-    s += " x" + std::to_string(point_ranges_.size()) + " points";
-  }
-  s += " (estimated rows: " + std::to_string(AccessRowCount()) + ")";
-  return s;
+  std::ostringstream oss;
+  Dump(oss, 0);
+  return oss.str();
 }
 
 void IndexSkipScanPlan::Dump(std::ostream& o, int indent) const {

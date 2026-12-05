@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fresh 32T / 24 GiB benchmark of TinyLamb (v4) and DuckDB 2.0.0 across all 12 suites on evo-x2."""
+import argparse
 import json
 import os
 import shutil
@@ -8,42 +9,60 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-import duckdb
 
 THREADS = 32
-os.sched_setaffinity(0, set(range(THREADS)))
-os.environ["TZ"] = "UTC"
-time.tzset()
 
 BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")))
 OUT_ROOT = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / "results_32t"
 TL_OUT = OUT_ROOT / "tinylamb"
 DD_OUT = OUT_ROOT / "duckdb"
-TL_OUT.mkdir(parents=True, exist_ok=True)
-DD_OUT.mkdir(parents=True, exist_ok=True)
 
 PY_BIN = Path(sys.executable)
 TL_CMP = Path(os.environ.get("TINYLAMB_TPCDS_COMPARE", str(BASE / "bin/v4/tinylamb_tpcds_compare")))
 TL_SRV = Path(os.environ.get("TINYLAMB_SERVER", str(BASE / "bin/v4/tinylamb_server")))
-
-os.environ["LD_LIBRARY_PATH"] = str(BASE / "bin") + (
-    ":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""
-)
-os.environ["TINYLAMB_GOOGLESQL_BIN"] = str(BASE / "bin/execute_query")
-os.environ["TINYLAMB_MEMORY_LIMIT_BYTES"] = "25769803776"
-os.environ["TINYLAMB_COLUMNAR_CACHE_BYTES"] = "25769803776"
 TMP_DIR = BASE / "sf_scaling_12/tmp"
-TMP_DIR.mkdir(parents=True, exist_ok=True)
-os.environ["TINYLAMB_TEMP"] = str(TMP_DIR)
-os.environ["TMPDIR"] = str(TMP_DIR)
 
-sys.path.insert(0, str(BASE))
-sys.path.insert(0, str(BASE / "comparison"))
-import tpcds
-import analytics_bench as ab
+duckdb = None
+tpcds = None
+ab = None
 
 SFS = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 FAMS = ["job", "stats_ceb", "h2o", "ldbc_snb", "bigbench"]
+
+
+def _init_runtime(threads: int):
+    global duckdb, tpcds, ab
+    os.environ["TZ"] = "UTC"
+    if hasattr(time, "tzset"):
+        time.tzset()
+    if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+        try:
+            avail = sorted(os.sched_getaffinity(0))
+            if avail:
+                os.sched_setaffinity(0, set(avail[: max(1, min(threads, len(avail)))]))
+        except OSError:
+            pass
+    TL_OUT.mkdir(parents=True, exist_ok=True)
+    DD_OUT.mkdir(parents=True, exist_ok=True)
+    os.environ["LD_LIBRARY_PATH"] = str(BASE / "bin") + (
+        ":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""
+    )
+    os.environ["TINYLAMB_GOOGLESQL_BIN"] = str(BASE / "bin/execute_query")
+    os.environ["TINYLAMB_MEMORY_LIMIT_BYTES"] = "25769803776"
+    os.environ["TINYLAMB_COLUMNAR_CACHE_BYTES"] = "25769803776"
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    os.environ["TINYLAMB_TEMP"] = str(TMP_DIR)
+    os.environ["TMPDIR"] = str(TMP_DIR)
+    if str(BASE) not in sys.path:
+        sys.path.insert(0, str(BASE))
+    if str(BASE / "comparison") not in sys.path:
+        sys.path.insert(0, str(BASE / "comparison"))
+    import duckdb as _duckdb
+    import tpcds as _tpcds
+    import analytics_bench as _ab
+    duckdb = _duckdb
+    tpcds = _tpcds
+    ab = _ab
 
 
 def sf_tag(sf: float) -> str:
@@ -148,6 +167,12 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
 
 
 def main():
+    global THREADS
+    ap = argparse.ArgumentParser(description="Benchmark TinyLamb and DuckDB across 12 suites at 32T / 24 GiB.")
+    ap.add_argument("--threads", type=int, default=THREADS)
+    args = ap.parse_args()
+    THREADS = args.threads
+    _init_runtime(THREADS)
     t_all = time.monotonic()
 
     # 1. TPC-H, TPC-DS, ClickBench for TinyLamb (v4, 32T) and DuckDB (2.0.0, 32T)

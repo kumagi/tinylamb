@@ -61,7 +61,7 @@ class Iterator {
     iter_->AddVarcharRuntimeFilter(group, column);
   }
   [[nodiscard]] bool EnforcesVarcharRuntimeFilters() const noexcept {
-    return iter_->EnforcesVarcharRuntimeFilters();
+    return iter_ != nullptr && iter_->EnforcesVarcharRuntimeFilters();
   }
   void AddCompositeRuntimeFilter(const RuntimeFilterGroup* group,
                                  std::vector<slot_t> columns,
@@ -70,7 +70,7 @@ class Iterator {
                                      std::move(case_insensitive));
   }
   [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept {
-    return iter_->EnforcesCompositeRuntimeFilters();
+    return iter_ != nullptr && iter_->EnforcesCompositeRuntimeFilters();
   }
   // Typed batch decode; 0 means exhausted or unsupported (check GetStatus()).
   size_t DecodeNextTypedBatch(TypedCellBatch* batch, size_t max_rows) {

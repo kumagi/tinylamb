@@ -21,7 +21,7 @@ Q81で見つかった、列形式の結合集約におけるNULL／大きな整�
 
 [最終結果](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate08/summary.json)・
 [クエリ別の時間](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate08/latency.png)・
-[再測定結果](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate07/summary.json)。
+[再測定結果](../../build/benchmarks/tpcds-sf1-sequential-20261117/gate07/summary.json)（本文書内の `build/` 配下リンクは `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。
 各実行ディレクトリにバイナリ、ソース差分、入力ハッシュ、全サンプルと回答を保存した。
 関連CTest 351件、Python 9件、layering / OOC invariantsのチェックは通過。
 10分のOOCファズ（1,311セッション、157,604チェック）では21種類の失敗を検出した。

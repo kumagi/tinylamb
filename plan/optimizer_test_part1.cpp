@@ -606,6 +606,33 @@ TEST_F(OptimizerTest, LikeSuffixDoesNotInventAnIndexRange) {
   ASSERT_SUCCESS(context.PreCommit());
 }
 
+TEST_F(OptimizerTest, LikeMidWildcardUsesLeadingPrefixIndexRange) {
+  QueryData query{
+      {"Sc2"},
+      BinaryExpressionExp(ColumnValueExp("d3"), BinaryOperation::kLike,
+                          ConstantValueExp(Value("d3-1%%"))),
+      {NamedExpression("d3")}};
+  TransactionContext context = rs_->BeginContext();
+  ASSERT_SUCCESS(query.Rewrite(context));
+
+  const auto plan_or = Optimizer::Optimize(query, context);
+  ASSERT_EQ(plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream dump;
+  dump << plan_or.Value();
+  EXPECT_NE(dump.str().find("Index"), std::string::npos) << dump.str();
+
+  Executor executor = plan_or.Value()->EmitExecutor(context);
+  Row row;
+  size_t rows = 0;
+  while (executor->Next(&row, nullptr)) {
+    ASSERT_EQ(row[0].type, ValueType::kVarChar);
+    EXPECT_EQ(row[0].value.varchar_value, "d3-1");
+    ++rows;
+  }
+  EXPECT_EQ(rows, 20U);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
 TEST_F(OptimizerTest, OrderByLiteralIsRemovedBeforeSortAndTopNPlanning) {
   QueryData query{{"Sc1"}, nullptr, {NamedExpression("c1")}};
   query.order_expressions_ = {ConstantValueExp(Value(1))};
@@ -1658,9 +1685,9 @@ TEST_F(OptimizerTest, HashJoinPreferredOverCrossProductForEquiJoin) {
 // The physical half of the dynamic filter contract: the implementation rule
 // turns the logical probe-key annotation into a marker on the hash-join
 // ProductPlan, but only for a shape the filter can actually pay for -- an
-// inner, non null-safe, single INT64/DATE equi-join whose build side is
-// materially smaller than the probe side. Everything else keeps the plain hash
-// join.
+// inner, non null-safe equi-join with at least one signed INT64/DATE/VARCHAR
+// key whose build side is materially smaller than the probe side. Everything
+// else keeps the plain hash join.
 TEST_F(OptimizerTest, DynamicFilterMarkerFollowsTheAnnotatedProfitableShape) {
   QueryData query{
       {"Sc1", "Sc2"},

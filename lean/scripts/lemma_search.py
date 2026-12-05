@@ -193,6 +193,11 @@ def score_row(row, qcsig, qtoks, name_hint):
     return score_candidate(name, csig, ctoks, qcsig, qtoks, name_hint)
 
 
+VALID_KINDS = frozenset({
+    'theorem', 'def', 'axiom', 'inductive', 'ctor', 'rec', 'opaque', 'quot', 'all',
+})
+
+
 def main():
     args = sys.argv[1:]
     top = 15
@@ -206,22 +211,47 @@ def main():
     i = 0
     while i < len(args):
         a = args[i]
-        if a == '--top' and i + 1 < len(args):
-            top = int(args[i + 1]); i += 2
+        if a == '--':
+            query_parts.extend(args[i + 1:])
+            break
+        elif a == '--top':
+            if i + 1 >= len(args):
+                sys.exit('error: --top requires an integer argument')
+            try:
+                top = int(args[i + 1])
+            except ValueError:
+                sys.exit(f'error: invalid --top value: {args[i + 1]!r}')
+            i += 2
         elif a == '--exact':
             exact_only = True; i += 1
-        elif a == '--name' and i + 1 < len(args):
+        elif a == '--name':
+            if i + 1 >= len(args):
+                sys.exit('error: --name requires a value')
             name_q = args[i + 1]; i += 2
-        elif a == '--contains' and i + 1 < len(args):
+        elif a == '--contains':
+            if i + 1 >= len(args):
+                sys.exit('error: --contains requires a value')
             contains.append(args[i + 1]); i += 2
-        elif a == '--kind' and i + 1 < len(args):
+        elif a == '--kind':
+            if i + 1 >= len(args):
+                sys.exit('error: --kind requires a value')
             raw_kinds = [k.strip() for k in args[i + 1].split(',') if k.strip()]
-            kinds = 'all' if (not raw_kinds or 'all' in raw_kinds) else raw_kinds
+            if not raw_kinds:
+                sys.exit('error: --kind requires at least one kind')
+            invalid = [k for k in raw_kinds if k not in VALID_KINDS]
+            if invalid:
+                sys.exit(
+                    f"error: unknown --kind value(s): {', '.join(invalid)} "
+                    f"(valid: {', '.join(sorted(VALID_KINDS))})"
+                )
+            kinds = 'all' if 'all' in raw_kinds else raw_kinds
             i += 2
         elif a == '--private':
             include_private = True; i += 1
         elif a == '--all':
             include_all = True; kinds = 'all'; include_private = True; i += 1
+        elif a.startswith('-'):
+            sys.exit(f'error: unknown option: {a}')
         else:
             query_parts.append(a); i += 1
     query = ' '.join(query_parts).strip()

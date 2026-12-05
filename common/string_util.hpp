@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string>
@@ -68,14 +70,66 @@ template <typename T>
   return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
+// Branchless SWAR ASCII A-Z -> a-z over 8 packed bytes. Non-ASCII bytes
+// (>= 0x80) have their high bit set and are left untouched.
+[[nodiscard]] constexpr uint64_t AsciiToLowerWord(uint64_t w) noexcept {
+  constexpr uint64_t kHighBits = 0x8080808080808080ULL;
+  constexpr uint64_t kLowMask = 0x7F7F7F7F7F7F7F7FULL;
+  const uint64_t not_high = (~w) & kHighBits;
+  const uint64_t w_lo = w & kLowMask;
+  // For 0 <= b <= 0x7F: (b + 0x3F) has bit 7 set iff b >= 0x41 ('A'),
+  // and (0xDA - b) has bit 7 set iff b <= 0x5A ('Z'). Neither overflows
+  // across byte boundaries.
+  const uint64_t ge_a = (w_lo + 0x3F3F3F3F3F3F3F3FULL) & kHighBits;
+  const uint64_t le_z = (0xDADADADADADADADAULL - w_lo) & kHighBits;
+  const uint64_t is_upper = not_high & ge_a & le_z;
+  return w | (is_upper >> 2);
+}
+
+// SWAR UTF-8 code point counter: counts non-continuation bytes ((b & 0xC0) !=
+// 0x80) 8 bytes at a time via popcount.
+[[nodiscard]] inline int64_t Utf8CodePointCountSwar(
+    std::string_view s) noexcept {
+  const char* p = s.data();
+  size_t n = s.size();
+  size_t cont_bytes = 0;
+  constexpr uint64_t kHighBits = 0x8080808080808080ULL;
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, sizeof(w));
+    // Bit 7 of each lane is 1 iff the byte matches 10xxxxxx.
+    const uint64_t cont = (w & kHighBits) & (~(w << 1) & kHighBits);
+    cont_bytes += static_cast<size_t>(std::popcount(cont));
+    p += 8;
+    n -= 8;
+  }
+  while (n-- > 0) {
+    cont_bytes += static_cast<size_t>(
+        (static_cast<unsigned char>(*p++) & 0xC0U) == 0x80U);
+  }
+  return static_cast<int64_t>(s.size() - cont_bytes);
+}
+
 [[nodiscard]] constexpr char AsciiToUpper(char c) noexcept {
   return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
 }
 
 [[nodiscard]] inline std::string AsciiToLower(std::string_view text) {
-  std::string out(text);
-  for (char& c : out) {
-    c = AsciiToLower(c);
+  std::string out(text.size(), '\0');
+  const char* src = text.data();
+  char* dst = out.data();
+  size_t n = text.size();
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, src, sizeof(w));
+    w = AsciiToLowerWord(w);
+    std::memcpy(dst, &w, sizeof(w));
+    src += 8;
+    dst += 8;
+    n -= 8;
+  }
+  while (n-- > 0) {
+    *dst++ = AsciiToLower(*src++);
   }
   return out;
 }

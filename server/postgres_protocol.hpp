@@ -170,9 +170,10 @@ std::string NegotiateProtocolVersion(
 // hundreds of MB of transient strings.
 inline constexpr size_t kMaxSqlStatements = 100000;
 
-StatusOr<std::vector<std::string>> SplitSqlStatements(std::string_view sql);
+StatusOr<std::vector<std::string>> SplitSqlStatements(
+    std::string_view sql, size_t max_statements = kMaxSqlStatements);
 StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
-    std::string_view sql);
+    std::string_view sql, size_t max_statements = kMaxSqlStatements);
 
 }  // namespace tinylamb::pgwire
 

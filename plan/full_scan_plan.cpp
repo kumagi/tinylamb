@@ -20,10 +20,12 @@
 #include <cstddef>
 #include <limits>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "common/constants.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/column_value.hpp"
@@ -235,6 +237,22 @@ void FullScanPlan::Dump(std::ostream& o, int indent) const {
   if (max_rows_ != std::numeric_limits<size_t>::max()) {
     o << ", max rows: " << max_rows_;
   }
+  if (!peek_compares_.empty()) {
+    o << ", peek: [";
+    for (size_t i = 0; i < peek_compares_.size(); ++i) {
+      if (i > 0) {
+        o << ", ";
+      }
+      const IntegerPeekCompare& peek = peek_compares_[i];
+      if (peek.column < table_.GetSchema().ColumnCount()) {
+        o << table_.GetSchema().GetColumn(peek.column).Name().name;
+      } else {
+        o << "#" << peek.column;
+      }
+      o << " " << ::tinylamb::ToString(peek.op) << " " << peek.constant;
+    }
+    o << "]";
+  }
   const slot_t clustered = ClusteredColumn();
   if (clustered != kNoClusteredColumn) {
     o << ", clustered order: "
@@ -244,22 +262,9 @@ void FullScanPlan::Dump(std::ostream& o, int indent) const {
 }
 
 std::string FullScanPlan::ToString() const {
-  std::string result = "FullScan: " + std::string(table_.GetSchema().Name()) +
-                       "(estimated rows: " + std::to_string(AccessRowCount());
-  if (projection_.has_value()) {
-    result += ", columns=" + std::to_string(projection_->size()) + "/" +
-              std::to_string(table_.GetSchema().ColumnCount());
-  }
-  if (max_rows_ != std::numeric_limits<size_t>::max()) {
-    result += ", max rows: " + std::to_string(max_rows_);
-  }
-  const slot_t clustered = ClusteredColumn();
-  if (clustered != kNoClusteredColumn) {
-    result += ", clustered order: " +
-              std::string(table_.GetSchema().GetColumn(clustered).Name().name) +
-              " ASC";
-  }
-  return result + ")";
+  std::ostringstream oss;
+  Dump(oss, 0);
+  return oss.str();
 }
 
 }  // namespace tinylamb

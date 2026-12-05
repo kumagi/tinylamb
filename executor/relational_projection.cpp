@@ -5260,24 +5260,91 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
       ContainsAggregate(statement.Having());
   if (statement.Distinct() && statement.HasDistinctOn() && !is_grouped_stmt) {
     // Evaluate DISTINCT ON against the pre-projection input schema whenever
-    // its key expressions (and any ORDER BY terms) resolve there, so keys
-    // omitted from the SELECT list (e.g. `SELECT DISTINCT ON (k) v FROM t
-    // ORDER BY k`) are never evaluated against the narrower projected schema.
+    // its key expressions (and any ORDER BY terms, after resolving SELECT-list
+    // aliases) resolve there, so keys omitted from the SELECT list (e.g.
+    // `SELECT DISTINCT ON (k) v FROM t ORDER BY k`) are never evaluated against
+    // the narrower projected schema — while ORDER BY names shadowed by a
+    // SELECT alias (e.g. `SELECT DISTINCT ON (k) k, -adj AS adj FROM dt ORDER
+    // BY k, adj`) bind to the alias expression instead of the input column.
+    auto find_select_alias = [&](const std::string& col_name) -> Expression {
+      for (const NamedExpression& proj : statement.SelectList()) {
+        if (!proj.name.empty() && SameSqlIdentifier(proj.name, col_name)) {
+          return proj.expression;
+        }
+      }
+      return nullptr;
+    };
+    bool distinct_key_shadowed = false;
     std::vector<SelectStatement::OrderByTerm> distinct_terms;
     distinct_terms.reserve(statement.DistinctOn().size());
     for (const Expression& expr : statement.DistinctOn()) {
+      if (expr && expr->Type() == TypeTag::kColumnValue &&
+          expr->AsColumnValue().GetColumnName().schema.empty()) {
+        if (const Expression alias_expr =
+                find_select_alias(expr->AsColumnValue().GetColumnName().name);
+            alias_expr != nullptr &&
+            alias_expr->ToString() != expr->ToString()) {
+          distinct_key_shadowed = true;
+          break;
+        }
+      }
       distinct_terms.push_back(SelectStatement::OrderByTerm{
           .expression = expr, .ascending = true, .nulls_first = std::nullopt});
     }
+    bool has_unresolved_ordinal = false;
+    std::vector<SelectStatement::OrderByTerm> pre_order;
+    pre_order.reserve(statement.OrderBy().size());
+    for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
+      SelectStatement::OrderByTerm resolved_term = term;
+      if (!resolved_term.ordinal_resolved && resolved_term.expression) {
+        if (AsCollatedOrdinal(resolved_term.expression).has_value()) {
+          has_unresolved_ordinal = true;
+          break;
+        }
+        if (resolved_term.expression->Type() == TypeTag::kConstantValue &&
+            dynamic_cast<const ParameterSlot*>(
+                resolved_term.expression.get()) == nullptr) {
+          const Value& v =
+              resolved_term.expression->AsConstantValue().GetValue();
+          if (v.type == ValueType::kInt64 && !v.IsNull()) {
+            has_unresolved_ordinal = true;
+            break;
+          }
+        }
+        Expression unwrapped = resolved_term.expression;
+        if (unwrapped->Type() == TypeTag::kFunctionCallExp) {
+          const auto& call = unwrapped->AsFunctionCallExpression();
+          if (call.FuncName() == "collate" && call.Args().size() == 2 &&
+              call.Args()[0] != nullptr) {
+            unwrapped = call.Args()[0];
+          }
+        }
+        if (unwrapped->Type() == TypeTag::kColumnValue &&
+            unwrapped->AsColumnValue().GetColumnName().schema.empty()) {
+          if (const Expression alias_expr = find_select_alias(
+                  unwrapped->AsColumnValue().GetColumnName().name);
+              alias_expr != nullptr) {
+            resolved_term.expression =
+                ReapplyCollation(alias_expr, resolved_term.expression);
+            resolved_term.ordinal_resolved = true;
+          }
+        }
+      }
+      pre_order.push_back(std::move(resolved_term));
+    }
     const bool keys_on_input =
+        !distinct_key_shadowed &&
         OrderByResolvableOnSchema(distinct_terms, input.schema);
     const bool order_on_input =
-        statement.OrderBy().empty() ||
-        OrderByResolvableOnSchema(statement.OrderBy(), input.schema);
+        !has_unresolved_ordinal &&
+        (pre_order.empty() ||
+         OrderByResolvableOnSchema(pre_order, input.schema));
     if (keys_on_input && order_on_input) {
-      if (!statement.OrderBy().empty()) {
+      if (!pre_order.empty()) {
+        SelectStatement pre_stmt = statement;
+        pre_stmt.SetOrderBy(std::move(pre_order));
         RETURN_IF_FAIL(
-            ApplyOrderBy(context, statement, &input, outer, ctes, false));
+            ApplyOrderBy(context, pre_stmt, &input, outer, ctes, false));
       }
       ASSIGN_OR_RETURN(Relation, deduped,
                        (DistinctOf(std::move(input), statement.DistinctOn(),

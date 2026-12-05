@@ -1386,20 +1386,61 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
         return;
       }
       for (const Expression& filter_conjunct : SplitConjuncts(from_filter)) {
-        if (!filter_conjunct ||
-            filter_conjunct->Type() != TypeTag::kBinaryExp) {
+        if (!filter_conjunct) {
+          continue;
+        }
+        if (filter_conjunct->Type() == TypeTag::kInExp) {
+          const auto& in = filter_conjunct->AsInExpression();
+          if (in.child_ && in.child_->Type() == TypeTag::kColumnValue &&
+              !in.list_.empty() &&
+              in.child_->AsColumnValue().GetColumnName() == from &&
+              std::ranges::all_of(in.list_, [](const Expression& item) {
+                return item && item->Type() == TypeTag::kConstantValue;
+              })) {
+            memo.MergeScanFilter(memo.EnsureGroup({to.schema}),
+                                 InExpressionExp(ColumnValueExp(to), in.list_));
+          }
+          continue;
+        }
+        if (filter_conjunct->Type() == TypeTag::kUnaryExp) {
+          const auto& unary = filter_conjunct->AsUnaryExpression();
+          if (unary.Op() == UnaryOperation::kIsNotNull && unary.Child() &&
+              unary.Child()->Type() == TypeTag::kColumnValue &&
+              unary.Child()->AsColumnValue().GetColumnName() == from) {
+            memo.MergeScanFilter(
+                memo.EnsureGroup({to.schema}),
+                UnaryExpressionExp(ColumnValueExp(to),
+                                   UnaryOperation::kIsNotNull));
+          }
+          continue;
+        }
+        if (filter_conjunct->Type() != TypeTag::kBinaryExp) {
           continue;
         }
         const auto& f_bin = filter_conjunct->AsBinaryExpression();
         const BinaryOperation op = f_bin.Op();
+        if (!f_bin.Left() || !f_bin.Right()) {
+          continue;
+        }
+        if (op == BinaryOperation::kLike) {
+          if (f_bin.Left()->Type() == TypeTag::kColumnValue &&
+              f_bin.Right()->Type() == TypeTag::kConstantValue &&
+              f_bin.Left()->AsColumnValue().GetColumnName() == from) {
+            const Value& pattern = f_bin.Right()->AsConstantValue().GetValue();
+            if (!pattern.IsNull() && pattern.type == ValueType::kVarChar) {
+              memo.MergeScanFilter(
+                  memo.EnsureGroup({to.schema}),
+                  BinaryExpressionExp(ColumnValueExp(to),
+                                      BinaryOperation::kLike, f_bin.Right()));
+            }
+          }
+          continue;
+        }
         if (op != BinaryOperation::kNotEquals &&
             op != BinaryOperation::kLessThan &&
             op != BinaryOperation::kLessThanEquals &&
             op != BinaryOperation::kGreaterThan &&
             op != BinaryOperation::kGreaterThanEquals) {
-          continue;
-        }
-        if (!f_bin.Left() || !f_bin.Right()) {
           continue;
         }
         if (f_bin.Left()->Type() == TypeTag::kColumnValue &&
@@ -7524,12 +7565,82 @@ const RuleSet& RuleSet::Default() {
             }
           }
           std::unordered_set<std::string> inferred_texts;
+          const auto emit_for_class = [&](const ColumnName& col_name,
+                                          const auto& make_expr) {
+            const std::string col_str = col_name.ToString();
+            const auto found = member_node.find(col_str);
+            if (found == member_node.end()) {
+              return;
+            }
+            const size_t root = find_root(found->second);
+            for (const auto& [member, node] : member_node) {
+              if (member == col_str || find_root(node) != root) {
+                continue;
+              }
+              Expression inferred = make_expr(ColumnName(member));
+              std::string text = inferred->ToString();
+              if (known_texts.insert(text).second &&
+                  inferred_texts.insert(std::move(text)).second) {
+                new_inferred.push_back(std::move(inferred));
+              }
+            }
+          };
           for (const auto& conjunct : existing_conjuncts) {
-            if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+            if (!conjunct) {
+              continue;
+            }
+            if (conjunct->Type() == TypeTag::kInExp) {
+              const auto& in = conjunct->AsInExpression();
+              if (in.child_ && in.child_->Type() == TypeTag::kColumnValue &&
+                  !in.list_.empty() &&
+                  std::ranges::all_of(in.list_, [](const Expression& item) {
+                    return item && item->Type() == TypeTag::kConstantValue;
+                  })) {
+                emit_for_class(in.child_->AsColumnValue().GetColumnName(),
+                               [&](const ColumnName& member) {
+                                 return InExpressionExp(ColumnValueExp(member),
+                                                        in.list_);
+                               });
+              }
+              continue;
+            }
+            if (conjunct->Type() == TypeTag::kUnaryExp) {
+              const auto& unary = conjunct->AsUnaryExpression();
+              if (unary.Op() == UnaryOperation::kIsNotNull && unary.Child() &&
+                  unary.Child()->Type() == TypeTag::kColumnValue) {
+                emit_for_class(unary.Child()->AsColumnValue().GetColumnName(),
+                               [](const ColumnName& member) {
+                                 return UnaryExpressionExp(
+                                     ColumnValueExp(member),
+                                     UnaryOperation::kIsNotNull);
+                               });
+              }
+              continue;
+            }
+            if (conjunct->Type() != TypeTag::kBinaryExp) {
               continue;
             }
             const auto& bin = conjunct->AsBinaryExpression();
             const auto op = bin.Op();
+            if (!bin.Left() || !bin.Right()) {
+              continue;
+            }
+            if (op == BinaryOperation::kLike) {
+              if (bin.Left()->Type() == TypeTag::kColumnValue &&
+                  bin.Right()->Type() == TypeTag::kConstantValue) {
+                const Value& pattern =
+                    bin.Right()->AsConstantValue().GetValue();
+                if (!pattern.IsNull() && pattern.type == ValueType::kVarChar) {
+                  emit_for_class(bin.Left()->AsColumnValue().GetColumnName(),
+                                 [&](const ColumnName& member) {
+                                   return BinaryExpressionExp(
+                                       ColumnValueExp(member),
+                                       BinaryOperation::kLike, bin.Right());
+                                 });
+                }
+              }
+              continue;
+            }
             if (op != BinaryOperation::kEquals &&
                 op != BinaryOperation::kNotEquals &&
                 op != BinaryOperation::kGreaterThan &&
@@ -7554,30 +7665,15 @@ const RuleSet& RuleSet::Default() {
             if (!col_expr || !const_expr) {
               continue;
             }
-
-            const auto& col_name = (*col_expr)->AsColumnValue().GetColumnName();
-            const std::string col_str = col_name.ToString();
-            const auto found = member_node.find(col_str);
-            if (found == member_node.end()) {
-              continue;
-            }
-            const size_t root = find_root(found->second);
-            for (const auto& [member, node] : member_node) {
-              if (member == col_str || find_root(node) != root) {
-                continue;
-              }
-              Expression inferred_bin =
-                  col_on_left
-                      ? BinaryExpressionExp(ColumnValueExp(ColumnName(member)),
-                                            op, *const_expr)
-                      : BinaryExpressionExp(*const_expr, op,
-                                            ColumnValueExp(ColumnName(member)));
-              std::string text = inferred_bin->ToString();
-              if (known_texts.insert(text).second &&
-                  inferred_texts.insert(std::move(text)).second) {
-                new_inferred.push_back(std::move(inferred_bin));
-              }
-            }
+            emit_for_class(
+                (*col_expr)->AsColumnValue().GetColumnName(),
+                [&](const ColumnName& member) {
+                  return col_on_left
+                             ? BinaryExpressionExp(ColumnValueExp(member), op,
+                                                   *const_expr)
+                             : BinaryExpressionExp(*const_expr, op,
+                                                   ColumnValueExp(member));
+                });
           }
 
           if (!new_inferred.empty()) {

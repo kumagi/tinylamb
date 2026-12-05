@@ -65,6 +65,7 @@
 #include "page/row_position.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -1728,6 +1729,33 @@ TEST(GroupedAggregateTest, ReplayBufferIsChargedAgainstMemoryBudget) {
   ASSERT_EQ(generous_out.status, Status::kSuccess);
   EXPECT_FALSE(generous_exec->Spilled());
   EXPECT_EQ(tight_out.rows, generous_out.rows);
+}
+
+TEST(GroupedAggregateTest, StreamAggregateMergesMixedCollationTagPeers) {
+  Value ci_a("A");
+  ci_a.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{1}), ci_a, Value(10.0)}),
+      Row({Value(int64_t{2}), Value("a"), Value(20.0)}),
+      Row({Value(int64_t{3}), Value("b"), Value(5.0)}),
+  };
+  GroupedAggregateOptions opts;
+  opts.require_ordered_input = true;
+  auto stream = std::make_shared<StreamAggregateExecutor>(
+      std::make_shared<ConstantExecutor>(rows), InputSchema(),
+      std::vector<NamedExpression>{{"name", Name()}},
+      std::vector<NamedExpression>{CountStar(), Sum(V())}, nullptr, opts);
+
+  const Collected out = Collect(stream);
+
+  ASSERT_EQ(out.status, Status::kSuccess);
+  ASSERT_EQ(out.rows.size(), 2U);
+  EXPECT_EQ(out.rows[0][0].value.varchar_value, "a");
+  EXPECT_EQ(out.rows[0][1].AsInt64(), 2);
+  EXPECT_DOUBLE_EQ(out.rows[0][2].AsDouble(), 30.0);
+  EXPECT_EQ(out.rows[1][0].value.varchar_value, "b");
+  EXPECT_EQ(out.rows[1][1].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(out.rows[1][2].AsDouble(), 5.0);
 }
 
 }  // namespace tinylamb

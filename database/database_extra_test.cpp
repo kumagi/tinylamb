@@ -1328,4 +1328,52 @@ TEST_F(DatabaseExtraTest, ViewCteUnnestWildcardAndIdempotentCompactPaths) {
   }
 }
 
+TEST_F(DatabaseExtraTest, OperationsAfterDeleteAllAreSafe) {
+  db_->DeleteAll();
+
+  db_->EmulateCrash();
+  auto ckpt = db_->WriteCheckpoint();
+  EXPECT_FALSE(ckpt.HasValue());
+  std::ostringstream oss;
+  oss << *db_;
+  EXPECT_NE(oss.str().find("<null>"), std::string::npos);
+}
+
+TEST_F(DatabaseExtraTest, UncommittedRenameDoesNotSplitIncarnation) {
+  Schema schema("incarn_t", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext reader1 = db_->BeginContext();
+  auto tbl_before = db_->GetTable(reader1, "incarn_t");
+  ASSERT_TRUE(tbl_before.HasValue());
+  {
+    auto lease = tbl_before.Value().AcquireLease(reader1.txn_.ID());
+    ASSERT_TRUE(lease.HasValue());
+
+    TransactionContext renamer = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(renamer, "incarn_t", "incarn_t2"));
+
+    TransactionContext reader2 = db_->BeginContext();
+    auto tbl_during = db_->GetTable(reader2, "incarn_t");
+    ASSERT_TRUE(tbl_during.HasValue());
+    EXPECT_EQ(tbl_before.Value().LayoutGeneration(),
+              tbl_during.Value().LayoutGeneration());
+
+    ASSERT_SUCCESS(renamer.Abort());
+    ASSERT_SUCCESS(reader2.PreCommit());
+
+    TransactionContext dropper = db_->BeginContext();
+    auto tbl_after = db_->GetTable(dropper, "incarn_t");
+    ASSERT_TRUE(tbl_after.HasValue());
+    EXPECT_EQ(tbl_before.Value().LayoutGeneration(),
+              tbl_after.Value().LayoutGeneration());
+    ASSERT_SUCCESS(dropper.PreCommit());
+  }
+  ASSERT_SUCCESS(reader1.PreCommit());
+}
+
 }  // namespace tinylamb

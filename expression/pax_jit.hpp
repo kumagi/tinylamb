@@ -41,6 +41,17 @@ struct PaxJitStats {
     decompressed_bytes += other.decompressed_bytes;
     compile_ms += other.compile_ms;
   }
+
+  [[nodiscard]] std::string FormatSummary() const {
+    return "rgs_total=" + std::to_string(rgs_total) +
+           " direct_compressed=" + std::to_string(rgs_jit_direct_compressed) +
+           " decompressed_jit=" + std::to_string(rgs_jit_decompressed) +
+           " pruned_empty=" + std::to_string(rgs_pruned_empty) +
+           " pruned_full=" + std::to_string(rgs_pruned_full) +
+           " fallback=" + std::to_string(rgs_fallback) +
+           " decompressed_rows=" + std::to_string(decompressed_rows) +
+           " decompressed_bytes=" + std::to_string(decompressed_bytes);
+  }
 };
 
 enum class PaxJitOpKind : uint8_t {

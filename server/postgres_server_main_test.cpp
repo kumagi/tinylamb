@@ -1,11 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef _WIN32
-#include <array>
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <csignal>
 #endif
 
@@ -75,10 +75,19 @@ TEST(PostgresServerMainTest, RejectsInvalidFlagsAndHandlesHelp) {
   EXPECT_EQ(RunServerCommand(exe, {db, "--max-connections", "0"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {db, "--max-connections", "99999"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {db, "--idle-timeout", "9999999"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {"--force", "--port", "0"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {"--forse"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {"", "--port", "0"}), 2);
   EXPECT_EQ(
       RunServerCommand(exe, {"/nonexistent_tinylamb_dir_xyz/bad_db", "--host",
                              "invalid.host.name.invalid", "--port", "0"}),
       1);
+
+  const std::string bad_host_db =
+      "srv_main_badhost_" + std::to_string(tinylamb::platform::GetPid());
+  EXPECT_EQ(RunServerCommand(exe, {bad_host_db, "--host", "", "--port", "0"}),
+            1);
+  EXPECT_FALSE(std::filesystem::exists(bad_host_db + ".db"));
 }
 
 TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {

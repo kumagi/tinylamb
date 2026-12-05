@@ -34,6 +34,8 @@
 #if defined(__linux__)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #endif
 
@@ -41,14 +43,43 @@ namespace tinylamb {
 
 namespace detail {
 
+[[nodiscard]] inline const std::array<std::array<uint32_t, 256>, 8>&
+Crc32CSlicingTables() noexcept {
+  static const auto tables = [] {
+    std::array<std::array<uint32_t, 256>, 8> t{};
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int bit = 0; bit < 8; ++bit) {
+        c = (c >> 1) ^ (0x82f63b78U & (-(c & 1U)));
+      }
+      t[0][i] = c;
+    }
+    for (size_t slice = 1; slice < 8; ++slice) {
+      for (uint32_t i = 0; i < 256; ++i) {
+        const uint32_t prev = t[slice - 1][i];
+        t[slice][i] = (prev >> 8) ^ t[0][prev & 0xffU];
+      }
+    }
+    return t;
+  }();
+  return tables;
+}
+
 [[nodiscard]] inline uint32_t Crc32CRawSoftware(uint32_t crc,
                                                 std::span<const uint8_t> data) {
-  for (uint8_t byte : data) {
-    crc ^= byte;
-    for (int bit = 0; bit < 8; ++bit) {
-      const uint32_t mask = -(crc & 1U);
-      crc = (crc >> 1) ^ (0x82f63b78U & mask);
-    }
+  const auto& t = Crc32CSlicingTables();
+  const uint8_t* p = data.data();
+  size_t n = data.size();
+  while (n >= 8) {
+    crc = t[7][(crc ^ p[0]) & 0xffU] ^ t[6][((crc >> 8) ^ p[1]) & 0xffU] ^
+          t[5][((crc >> 16) ^ p[2]) & 0xffU] ^
+          t[4][((crc >> 24) ^ p[3]) & 0xffU] ^ t[3][p[4]] ^ t[2][p[5]] ^
+          t[1][p[6]] ^ t[0][p[7]];
+    p += 8;
+    n -= 8;
+  }
+  while (n-- > 0) {
+    crc = (crc >> 8) ^ t[0][(crc ^ *p++) & 0xffU];
   }
   return crc;
 }
@@ -341,6 +372,19 @@ struct AdvanceByteTable {
 #endif
 #elif defined(__aarch64__) && defined(__linux__) && defined(HWCAP_CRC32)
   static const bool supported = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  return supported;
+#elif defined(__aarch64__) && defined(__APPLE__)
+  static const bool supported = [] {
+#if defined(__ARM_FEATURE_CRC32)
+    return true;
+#else
+    int val = 0;
+    size_t size = sizeof(val);
+    return sysctlbyname("hw.optional.armv8_crc32", &val, &size, nullptr, 0) ==
+               0 &&
+           val != 0;
+#endif
+  }();
   return supported;
 #else
   return false;

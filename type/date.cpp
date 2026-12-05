@@ -256,6 +256,31 @@ StatusOr<std::string> TryFormatDateDays(int64_t days) {
   return std::string(buffer.data());
 }
 
+std::string FormatDateDaysForDisplay(int64_t days) {
+  StatusOr<std::string> formatted = TryFormatDateDays(days);
+  if (formatted.HasValue()) {
+    return formatted.MoveValue();
+  }
+  StatusOr<sys_days> sd = ToSysDays(days);
+  if (sd.HasValue()) {
+    const year_month_day ymd{sd.Value()};
+    const int y = static_cast<int>(ymd.year());
+    if (y <= 0) {
+      // PostgreSQL proleptic Gregorian text format: astronomical year 0 is
+      // 1 BC, -1 is 2 BC, matching the binary wire encoding of `pg_days`.
+      const int bc_year = 1 - y;
+      std::array<char, 24> buffer{};
+      const int written =
+          std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u BC",
+                        bc_year, unsigned(ymd.month()), unsigned(ymd.day()));
+      if (written > 0 && static_cast<size_t>(written) < buffer.size()) {
+        return std::string(buffer.data(), static_cast<size_t>(written));
+      }
+    }
+  }
+  return "DATE(" + std::to_string(days) + ")";
+}
+
 StatusOr<int64_t> TryAddDateIntervalDays(int64_t days, int64_t amount,
                                          std::string_view unit) {
   using namespace std::chrono;

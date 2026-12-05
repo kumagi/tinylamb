@@ -89,6 +89,7 @@ TEST(FragmentTombstoneAuditTest, NonInt64KeyTombstoneIsRejectedNotEmitted) {
              Column(ColumnName{"", "v"}, ValueType::kInt64)},
             0, 0);
   MemTable mt(sc);
+  mt.SetGlobalVersionMode(true);
   const Row live({Value("a"), Value(int64_t{1})});
   ASSERT_EQ(mt.Put(live), Status::kSuccess);
   ASSERT_EQ(mt.Delete(live.EncodeKeyMemcomparableFormat(sc)), Status::kSuccess);
@@ -482,7 +483,8 @@ TEST_F(FragmentAuditTest,
   wasm_distinct.aggregate = Aggregate{
       .kind = AggregateKind::kApproxCountDistinct, .col = 1, .terms = {}};
 
-  const CostReport est = Estimate(Runtime::kWasm, {artifacts[0]}, wasm_distinct);
+  const CostReport est =
+      Estimate(Runtime::kWasm, {artifacts[0]}, wasm_distinct);
   const StatusOr<ExecResult> exec =
       Execute(Runtime::kWasm, {artifacts[0]}, wasm_distinct, schema_);
 
@@ -571,9 +573,8 @@ TEST_F(FragmentAuditTest,
   footer.col_maxs = {10, 5, 0};
   footer.col_modes = {5, 5, 0};
   PaxChunk chunk(std::vector<char>(32, 0), std::move(footer));
-  ArtifactRef art{.kind = ArtifactRef::Kind::kChunk,
-                  .chunk = &chunk,
-                  .schema = &schema_};
+  ArtifactRef art{
+      .kind = ArtifactRef::Kind::kChunk, .chunk = &chunk, .schema = &schema_};
 
   Conjunct str_eq{.kind = ConjunctKind::kCompare,
                   .col = 2,
@@ -602,15 +603,14 @@ TEST_F(FragmentAuditTest,
       fuzz::MakeRun({Row({Value(1), Value(10), Value("old")})}, schema_, 1);
   const SortedRun new_run =
       fuzz::MakeRun({Row({Value(1), Value(99), Value("new")})}, schema_, 1);
-  const std::vector<ArtifactRef> gen_arts{
-      {.kind = ArtifactRef::Kind::kRun,
-       .run = &old_run,
-       .generation = 1,
-       .schema = &schema_},
-      {.kind = ArtifactRef::Kind::kRun,
-       .run = &new_run,
-       .generation = 2,
-       .schema = &schema_}};
+  const std::vector<ArtifactRef> gen_arts{{.kind = ArtifactRef::Kind::kRun,
+                                           .run = &old_run,
+                                           .generation = 1,
+                                           .schema = &schema_},
+                                          {.kind = ArtifactRef::Kind::kRun,
+                                           .run = &new_run,
+                                           .generation = 2,
+                                           .schema = &schema_}};
   Fragment agg_frag;
   agg_frag.aggregate =
       Aggregate{.kind = AggregateKind::kSum, .col = 1, .terms = {}};
@@ -645,7 +645,8 @@ TEST_F(FragmentAuditTest, EstimateAndMultiColumnProjectionCoverArtifactKinds) {
   point_frag.access = AccessMode::kPoint;
   point_frag.point_key = 3;
   point_frag.top_k = TopKSpec{.col = 0, .k = 1, .descending = false};
-  const CostReport point_est = Estimate(Runtime::kNative, artifacts, point_frag);
+  const CostReport point_est =
+      Estimate(Runtime::kNative, artifacts, point_frag);
   EXPECT_EQ(point_est.coverage, Coverage::kFull);
   EXPECT_EQ(point_est.output_kind, OutputKind::kTopK);
 }
@@ -655,9 +656,9 @@ TEST_F(FragmentAuditTest,
   auto artifacts = Artifacts();
   ASSERT_EQ(artifacts.size(), 3U);
 
-  const Schema mixed("m", {Column("k", ValueType::kInt64),
-                           Column("v", ValueType::kInt64),
-                           Column("s", ValueType::kVarChar)});
+  const Schema mixed(
+      "m", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
   const std::vector<Row> rows{
       Row({Value(1), Value(10), Value("alpha")}),
       Row({Value(2), Value(), Value("beta")}),
@@ -840,8 +841,133 @@ TEST_F(FragmentAuditTest,
     agg.kind = AggregateKind::kCountStar;
     mvcc_bound.aggregate = std::move(agg);
   }
-  const CostReport mvcc_est = Estimate(Runtime::kNative, mixed_arts, mvcc_bound);
-  EXPECT_EQ(mvcc_est.coverage, Coverage::kFull);
+  const CostReport mvcc_est =
+      Estimate(Runtime::kNative, mixed_arts, mvcc_bound);
+  EXPECT_EQ(mvcc_est.coverage, Coverage::kNone);
+}
+
+TEST(FragmentCompositeAuditTest,
+     RejectsNewerChunkShadowingOlderRunToPreventTombstoneResurrection) {
+  const Schema sc("chunk_tombstone", {Column("k", ValueType::kInt64),
+                                      Column("v", ValueType::kInt64)});
+  const SortedRun old_run = fuzz::MakeRun({Row({Value(1), Value(100)})}, sc, 1);
+  MemTable mt(sc);
+  mt.SetGlobalVersionMode(true);
+  const Row r1({Value(1), Value(100)});
+  ASSERT_EQ(mt.Put(r1), Status::kSuccess);
+  ASSERT_EQ(mt.Delete(r1.EncodeKeyMemcomparableFormat(sc)), Status::kSuccess);
+  std::vector<char> blob;
+  std::vector<uint32_t> key_offs;
+  std::vector<uint32_t> row_offs;
+  std::vector<uint8_t> deleted;
+  size_t gen = 0;
+  ASSERT_EQ(mt.Sync(&blob, &key_offs, &row_offs, &gen, &deleted),
+            Status::kSuccess);
+  std::vector<SortedRun::Entry> entries;
+  for (size_t i = 0; i < key_offs.size(); ++i) {
+    entries.emplace_back(key_offs[i], row_offs[i], deleted[i] != 0);
+  }
+  const SortedRun tomb_run(std::move(blob), std::move(entries), 2);
+  auto chunk_or = PaxChunk::BuildFromSortedRun(tomb_run, sc, false);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk tomb_chunk = std::move(chunk_or.Value());
+
+  const ArtifactSet mixed{
+      {.kind = ArtifactRef::Kind::kRun,
+       .run = &old_run,
+       .generation = 5,
+       .schema = &sc},
+      {.kind = ArtifactRef::Kind::kChunk,
+       .chunk = &tomb_chunk,
+       .generation = 10,
+       .schema = &sc},
+  };
+  Fragment frag;
+  frag.aggregate = Aggregate{.kind = AggregateKind::kCountStar, .col = 0};
+
+  const CostReport est = Estimate(Runtime::kNative, mixed, frag);
+  const StatusOr<ExecResult> exec = Execute(Runtime::kNative, mixed, frag, sc);
+
+  EXPECT_EQ(est.coverage, Coverage::kNone);
+  ASSERT_TRUE(exec.HasValue());
+  EXPECT_TRUE(exec.Value().rejected);
+  EXPECT_EQ(exec.Value().coverage, Coverage::kNone);
+  EXPECT_EQ(exec.Value().status.GetCode(), StatusCode::kNotImplemented);
+}
+
+TEST(FragmentCompositeAuditTest,
+     EqualGenerationTombstoneWinsRegardlessOfArtifactOrder) {
+  const Schema sc("eq_gen", {Column("k", ValueType::kInt64),
+                             Column("v", ValueType::kInt64)});
+  const Row r1({Value(1), Value(100)});
+  const SortedRun live_run = fuzz::MakeRun({r1}, sc, 1);
+  MemTable mt(sc);
+  mt.SetGlobalVersionMode(true);
+  ASSERT_EQ(mt.Put(r1), Status::kSuccess);
+  ASSERT_EQ(mt.Delete(r1.EncodeKeyMemcomparableFormat(sc)), Status::kSuccess);
+  const auto mem_snap = mt.Snapshot();
+
+  const ArtifactRef run_ref{.kind = ArtifactRef::Kind::kRun,
+                            .run = &live_run,
+                            .generation = 5,
+                            .schema = &sc};
+  const ArtifactRef mem_ref{.kind = ArtifactRef::Kind::kMemSnapshot,
+                            .mem_rows = &mem_snap,
+                            .generation = 5,
+                            .schema = &sc};
+  Fragment frag;
+  frag.aggregate = Aggregate{.kind = AggregateKind::kCountStar, .col = 0};
+
+  const StatusOr<ExecResult> run_first =
+      Execute(Runtime::kNative, {run_ref, mem_ref}, frag, sc);
+  const StatusOr<ExecResult> mem_first =
+      Execute(Runtime::kNative, {mem_ref, run_ref}, frag, sc);
+
+  ASSERT_TRUE(run_first.HasValue());
+  ASSERT_TRUE(mem_first.HasValue());
+  EXPECT_FALSE(run_first.Value().rejected);
+  EXPECT_FALSE(mem_first.Value().rejected);
+  EXPECT_EQ(run_first.Value().scalar_value, 0);
+  EXPECT_EQ(mem_first.Value().scalar_value, 0);
+}
+
+TEST(FragmentCompositeAuditTest,
+     RejectsUnboundedMemSnapshotWithEntriesNewerThanReadVersion) {
+  const Schema sc("mvcc_mem", {Column("k", ValueType::kInt64),
+                               Column("v", ValueType::kInt64)});
+  MemTable mt(sc);
+  mt.SetGlobalVersionMode(true);
+  ASSERT_EQ(mt.Put(Row({Value(1), Value(100)})), Status::kSuccess);
+  const auto bounded_snap = mt.Snapshot(mt.Snapshot().front().second.version);
+  const uint64_t v1 = bounded_snap.front().second.version;
+  ASSERT_EQ(mt.Put(Row({Value(1), Value(200)})), Status::kSuccess);
+  const auto unbounded_snap = mt.Snapshot();
+
+  Fragment frag;
+  frag.read_version = v1;
+  frag.aggregate = Aggregate{.kind = AggregateKind::kSum, .col = 1};
+
+  const ArtifactRef unbounded_ref{.kind = ArtifactRef::Kind::kMemSnapshot,
+                                  .mem_rows = &unbounded_snap,
+                                  .generation = 0,
+                                  .schema = &sc};
+  const ArtifactRef bounded_ref{.kind = ArtifactRef::Kind::kMemSnapshot,
+                                .mem_rows = &bounded_snap,
+                                .generation = 0,
+                                .schema = &sc};
+
+  const StatusOr<ExecResult> bad =
+      Execute(Runtime::kNative, {unbounded_ref}, frag, sc);
+  const StatusOr<ExecResult> good =
+      Execute(Runtime::kNative, {bounded_ref}, frag, sc);
+
+  ASSERT_TRUE(bad.HasValue());
+  EXPECT_TRUE(bad.Value().rejected);
+  EXPECT_EQ(bad.Value().coverage, Coverage::kNone);
+  ASSERT_TRUE(good.HasValue());
+  EXPECT_FALSE(good.Value().rejected);
+  EXPECT_EQ(good.Value().coverage, Coverage::kFull);
+  EXPECT_EQ(good.Value().scalar_value, 100);
 }
 
 }  // namespace

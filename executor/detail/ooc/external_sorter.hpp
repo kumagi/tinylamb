@@ -24,6 +24,11 @@ struct OocSortKey {
   bool ascending{true};
   std::optional<bool> nulls_first{std::nullopt};
   Collation collation{Collation::kNone};
+  // When true, skip ORDER BY mixed-collation validation and compare
+  // non-interval VARCHAR values by raw bytes regardless of collation tag.
+  // Used by internal GROUP BY / DISTINCT skew sorters whose keys are already
+  // canonicalized via CanonicalDistinctValue (folded CI + binary byte peers).
+  bool ignore_collation_tags{false};
 };
 
 // Bounded-memory external K-way merge sorter and Top-N operator over `Row`s

@@ -5979,9 +5979,9 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
     // (shared) body, which preserves its row multiset by construction; the
     // map entry itself is never disturbed, so every return path below keeps
     // a complete map and the abort path is identical to never having tried.
-    // Single-use bodies additionally get outer filters pushed in (TODO.md
-    // item 2a): the copy is narrowed, never the mapped body, and the outer
-    // filter stays as the residual.
+    // Single-use bodies additionally get outer filters pushed in: the copy is
+    // narrowed, never the mapped body, and the outer filter stays as the
+    // residual.
     auto restricted =
         relational_detail::PushSingleUseCtePredicates(ctx, *outer, name);
     if (!restricted) {

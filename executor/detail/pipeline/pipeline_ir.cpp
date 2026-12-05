@@ -253,6 +253,9 @@ Status PipelineExecutor::ApplyOperators(
     if (chunk->Empty()) {
       break;
     }
+    if (op->IsPassThrough()) {
+      continue;
+    }
     scratch_chunk_.Reset();
     RETURN_IF_FAIL(op->Process(ctx_.get(), *chunk, &scratch_chunk_, exhausted));
     // Swap rather than move so `scratch_chunk_` keeps the consumed chunk's
@@ -484,7 +487,8 @@ bool PipelineExecutor::AttachRuntimeFilter(
   auto operators_preserve_slots =
       [](const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
         return std::ranges::none_of(ops, [](const auto& op) {
-          return op != nullptr && op->Describe() == "Projection";
+          return op != nullptr && (op->Describe() == "Projection" ||
+                                   op->Describe() == "FusedFilterProject");
         });
       };
   if (root_source_ != nullptr) {

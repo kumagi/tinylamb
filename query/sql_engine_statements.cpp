@@ -699,7 +699,8 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
           (keyword.size() + 1 < input->size() &&
            ((next == '/' && (*input)[keyword.size() + 1] == '*') ||
             (next == '-' && (*input)[keyword.size() + 1] == '-')));
-      if (!std::isspace(next) && next != ';' && !comment_boundary) {
+      if (!std::isspace(next) && next != ';' && next != '(' &&
+          !comment_boundary) {
         return false;
       }
     }
@@ -711,14 +712,111 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
   if (!consume(&remainder, "EXPLAIN")) {
     return std::nullopt;
   }
-  bool analyze = consume(&remainder, "ANALYZE");
-  bool pipeline = consume(&remainder, "PIPELINE");
-  if (!analyze && !pipeline) {  // NOLINT(bugprone-branch-clone) reviewed
-                                // intentional pattern
-    // Also accept the reversed keyword order EXPLAIN PIPELINE ANALYZE.
+  bool analyze = false;
+  bool pipeline = false;
+  remainder = trim(remainder);
+  // PostgreSQL-style parenthesized options: EXPLAIN (ANALYZE [TRUE|FALSE], ...)
+  // Distinguish from a parenthesized query such as EXPLAIN (SELECT 1) or
+  // EXPLAIN ((SELECT 1)) by peeking at the first token inside '('.
+  auto read_word = [](std::string_view* input) {
+    size_t len = 0;
+    while (len < input->size() &&
+           (std::isalnum(static_cast<unsigned char>((*input)[len])) ||
+            (*input)[len] == '_')) {
+      ++len;
+    }
+    std::string word;
+    word.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      word.push_back(static_cast<char>(
+          std::toupper(static_cast<unsigned char>((*input)[i]))));
+    }
+    input->remove_prefix(len);
+    return word;
+  };
+  bool parsed_parenthesized_options = false;
+  if (!remainder.empty() && remainder.front() == '(') {
+    std::string_view inner = remainder.substr(1);
+    inner = trim(inner);
+    std::string_view peek = inner;
+    const std::string first_word = read_word(&peek);
+    const bool is_parenthesized_query =
+        (!inner.empty() && inner.front() == '(') || first_word == "SELECT" ||
+        first_word == "WITH";
+    if (!is_parenthesized_query) {
+      parsed_parenthesized_options = true;
+      bool saw_option = false;
+      for (;;) {
+        inner = trim(inner);
+        if (inner.empty()) {
+          return ExplainRequest{.error = "unterminated EXPLAIN option list"};
+        }
+        if (inner.front() == ')') {
+          if (!saw_option) {
+            return ExplainRequest{.error = "empty EXPLAIN option list"};
+          }
+          inner.remove_prefix(1);
+          remainder = inner;
+          break;
+        }
+        const std::string option = read_word(&inner);
+        if (option.empty()) {
+          return ExplainRequest{.error = "invalid EXPLAIN option list"};
+        }
+        saw_option = true;
+        inner = trim(inner);
+        bool flag_value = true;
+        if (!inner.empty() && inner.front() != ',' && inner.front() != ')') {
+          const std::string value = read_word(&inner);
+          if (value == "TRUE" || value == "ON" || value == "1") {
+            flag_value = true;
+          } else if (value == "FALSE" || value == "OFF" || value == "0") {
+            flag_value = false;
+          } else if (option == "ANALYZE" || option == "PIPELINE") {
+            return ExplainRequest{
+                .error = "invalid boolean value for EXPLAIN option '" + option +
+                         "'"};
+          } else {
+            return ExplainRequest{.error = "EXPLAIN option '" + option +
+                                           "' is not supported"};
+          }
+        }
+        if (option == "ANALYZE") {
+          analyze = flag_value;
+        } else if (option == "PIPELINE") {
+          pipeline = flag_value;
+        } else {
+          return ExplainRequest{.error = "EXPLAIN option '" + option +
+                                         "' is not supported"};
+        }
+        inner = trim(inner);
+        if (!inner.empty() && inner.front() == ',') {
+          inner.remove_prefix(1);
+          inner = trim(inner);
+          if (!inner.empty() && inner.front() == ')') {
+            return ExplainRequest{.error = "invalid EXPLAIN option list"};
+          }
+          continue;
+        }
+        if (!inner.empty() && inner.front() == ')') {
+          inner.remove_prefix(1);
+          remainder = inner;
+          break;
+        }
+        return ExplainRequest{.error = "invalid EXPLAIN option list"};
+      }
+    }
+  }
+  if (!parsed_parenthesized_options) {
     analyze = consume(&remainder, "ANALYZE");
-  } else if (pipeline && !analyze) {
-    analyze = consume(&remainder, "ANALYZE");
+    pipeline = consume(&remainder, "PIPELINE");
+    if (!analyze && !pipeline) {  // NOLINT(bugprone-branch-clone) reviewed
+                                  // intentional pattern
+      // Also accept the reversed keyword order EXPLAIN PIPELINE ANALYZE.
+      analyze = consume(&remainder, "ANALYZE");
+    } else if (pipeline && !analyze) {
+      analyze = consume(&remainder, "ANALYZE");
+    }
   }
   remainder = trim(remainder);
   if (remainder.empty()) {
@@ -4939,11 +5037,13 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
     }
     if (const auto* pipe = dynamic_cast<const PipelineExecutor*>(root_exec)) {
       output << "\n" << pipe->ExplainPipeline();
-      // The join-elimination annotation below must look at the complete
-      // rendering: a table may be named only in the pipeline explanation.
-      body = output.str();
-      body_lower = AsciiToLower(body);
+    } else {
+      output << "\nPipeline: (not lowered to pipeline executor)";
     }
+    // The join-elimination annotation below must look at the complete
+    // rendering: a table may be named only in the pipeline explanation.
+    body = output.str();
+    body_lower = AsciiToLower(body);
   }
   // An INNER-join FROM relation that vanished from a non-empty plan was
   // removed by provably-unused foreign-key join elimination. LEFT-join

@@ -59,6 +59,7 @@ EngineOutcome RunScalar(Database& db, TransactionContext& ctx,
   engine.SetForceRelationalFallback(force_relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
+    outcome.error = result.GetStatus().GetMessage();
     return outcome;  // rejected: ran stays false
   }
   try {
@@ -230,7 +231,21 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
             "SELECT " + generated.sql + " FROM _one_row WHERE dummy = 1;";
         const EngineOutcome rel_engine =
             RunScalar(db, ctx, rel_sql, /*force_relational=*/true);
-        if (rel_engine.ran) {
+        if (!rel_engine.ran) {
+          if (!reference.threw) {
+            t.actual += " | rel_engine=rejected(" + rel_engine.error + ")";
+            t.failure =
+                t.failure.empty()
+                    ? "relational engine rejected expression accepted by "
+                      "default engine"
+                    : t.failure + " + relational engine rejected";
+            report +=
+                "[EXPR-RELATIONAL-ENGINE PREPARE MISMATCH]\n  sql: " + rel_sql +
+                "\n  sexpr: " + t.sexpr +
+                "\n  reference(AST): " + DescribeReference(reference) +
+                "\n  actual(relational): rejected: " + rel_engine.error + "\n";
+          }
+        } else {
           const bool rel_agrees =
               (reference.threw && rel_engine.threw) ||
               (!reference.threw && !rel_engine.threw &&
@@ -1104,6 +1119,24 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
     if (ast_threw) {
       return "";
     }
+    SqlEngine rel_engine(db);
+    rel_engine.SetForceRelationalFallback(true);
+    StatusOr<QueryResult> rel_qr = rel_engine.Execute(read_ctx, sql);
+    if (rel_qr.HasValue()) {
+      report +=
+          "[ROW PREDICATE PREPARE MISMATCH]\n"
+          "  Query SQL:  " +
+          sql +
+          "\n"
+          "  Default:    rejected (" +
+          qr.GetStatus().GetMessage() +
+          ")\n"
+          "  Relational: accepted\n";
+      t.failure =
+          "row predicate prepare mismatch (default rejected, relational "
+          "accepted)";
+      return report;
+    }
     if (verbose) {
       std::cerr << "[row_expr_fuzz][skip] engine rejected: " << sql << "\n";
     }
@@ -1198,7 +1231,19 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
     SqlEngine rel_engine(db);
     rel_engine.SetForceRelationalFallback(true);
     StatusOr<QueryResult> rel_qr = rel_engine.Execute(read_ctx, sql);
-    if (rel_qr.HasValue()) {
+    if (!rel_qr.HasValue()) {
+      report +=
+          "[RELATIONAL ENGINE PREPARE MISMATCH]\n"
+          "  Query SQL:  " +
+          sql +
+          "\n"
+          "  Default:    succeeded\n"
+          "  Relational: rejected (" +
+          rel_qr.GetStatus().GetMessage() + ")\n";
+      t.failure = "relational engine rejected query accepted by default engine";
+      return report;
+    }
+    {
       std::vector<int64_t> rel_ids;
       Row r;
       while (rel_qr.Value().Next(&r)) {

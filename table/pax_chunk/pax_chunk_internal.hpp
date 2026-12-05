@@ -47,6 +47,9 @@
 #if defined(__AVX2__) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "common/constants.hpp"
 #include "common/crc32c.hpp"

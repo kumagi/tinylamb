@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "common/platform/range_selection.hpp"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 
@@ -100,6 +101,44 @@ SelectAvx512(const int64_t* values, uint32_t count, int64_t lower,
   return selected;
 }
 template <bool lower_inclusive, bool upper_inclusive>
+__attribute__((target("avx2"))) uint32_t
+CompactDoubleAvx2(const int64_t* values, uint32_t* positions, uint32_t count,
+                  double lower, double upper) {
+  const __m256d lo = _mm256_set1_pd(lower);
+  const __m256d hi = _mm256_set1_pd(upper);
+  uint32_t out = 0;
+  uint32_t i = 0;
+  const uint32_t end = count & ~uint32_t{3};
+  for (; i < end; i += 4) {
+    const std::array<uint32_t, 4> rows{positions[i], positions[i + 1],
+                                       positions[i + 2], positions[i + 3]};
+    const __m256d v = _mm256_set_pd(std::bit_cast<double>(values[rows[3]]),
+                                    std::bit_cast<double>(values[rows[2]]),
+                                    std::bit_cast<double>(values[rows[1]]),
+                                    std::bit_cast<double>(values[rows[0]]));
+    const __m256d ge =
+        _mm256_cmp_pd(v, lo, lower_inclusive ? _CMP_GE_OQ : _CMP_GT_OQ);
+    const __m256d le =
+        _mm256_cmp_pd(v, hi, upper_inclusive ? _CMP_LE_OQ : _CMP_LT_OQ);
+    uint32_t mask =
+        static_cast<uint32_t>(_mm256_movemask_pd(_mm256_and_pd(ge, le)));
+    while (mask != 0) {
+      positions[out++] = rows[std::countr_zero(mask)];
+      mask &= mask - 1;
+    }
+  }
+  for (; i < count; ++i) {
+    const uint32_t row = positions[i];
+    const auto v = std::bit_cast<double>(values[row]);
+    if ((lower_inclusive ? v >= lower : v > lower) &&
+        (upper_inclusive ? v <= upper : v < upper)) {
+      positions[out++] = row;
+    }
+  }
+  return out;
+}
+
+template <bool lower_inclusive, bool upper_inclusive>
 __attribute__((target("avx512f,avx512vl"))) uint32_t
 CompactDoubleAvx512(const int64_t* values, uint32_t* positions, uint32_t count,
                     double lower, double upper) {
@@ -171,6 +210,11 @@ uint32_t CompactDoubleRange(const int64_t* values, uint32_t* positions,
       return Kernels{
           {CompactDoubleAvx512<false, false>, CompactDoubleAvx512<false, true>,
            CompactDoubleAvx512<true, false>, CompactDoubleAvx512<true, true>}};
+    }
+    if (__builtin_cpu_supports("avx2")) {
+      return Kernels{
+          {CompactDoubleAvx2<false, false>, CompactDoubleAvx2<false, true>,
+           CompactDoubleAvx2<true, false>, CompactDoubleAvx2<true, true>}};
     }
 #endif
     return Kernels{

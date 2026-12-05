@@ -86,6 +86,282 @@ void UpdateZoneMapFrom(const ColumnVector& column, size_t index,
   }
 }
 
+void UpdateZoneMapRange(const ColumnVector& column, size_t offset, size_t count,
+                        ZoneMap* zone_map) {
+  if (count == 0) {
+    return;
+  }
+  if (column.IsHeterogeneous() ||
+      (column.Type() == ValueType::kInt64 && column.IsUnsigned()) ||
+      (column.Type() == ValueType::kVarChar &&
+       column.ColumnCollation() != Collation::kNone) ||
+      column.Type() == ValueType::kArray) {
+    for (size_t i = 0; i < count; ++i) {
+      UpdateZoneMapFrom(column, offset + i, zone_map);
+    }
+    return;
+  }
+  if (column.Type() == ValueType::kNull) {
+    zone_map->AddNulls(count);
+    return;
+  }
+  bool any_null_word = false;
+  for (uint64_t w : column.NullBitmap()) {
+    if (w != 0) {
+      any_null_word = true;
+      break;
+    }
+  }
+  if (column.Type() == ValueType::kInt64 || column.Type() == ValueType::kDate) {
+    const int64_t* data = column.IntegerData().data() + offset;
+    size_t null_cnt = 0;
+    size_t non_null = 0;
+    int64_t mn = 0;
+    int64_t mx = 0;
+    if (!any_null_word) {
+      mn = mx = data[0];
+      for (size_t i = 1; i < count; ++i) {
+        mn = std::min(mn, data[i]);
+        mx = std::max(mx, data[i]);
+      }
+      non_null = count;
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        if (column.IsNull(offset + i)) {
+          ++null_cnt;
+          continue;
+        }
+        const int64_t v = data[i];
+        if (non_null == 0) {
+          mn = mx = v;
+        } else {
+          mn = std::min(mn, v);
+          mx = std::max(mx, v);
+        }
+        ++non_null;
+      }
+    }
+    if (non_null > 0) {
+      if (column.Type() == ValueType::kDate) {
+        zone_map->AddDateRange(mn, mx, non_null);
+      } else {
+        zone_map->AddIntRange(mn, mx, non_null);
+      }
+    }
+    if (null_cnt > 0) {
+      zone_map->AddNulls(null_cnt);
+    }
+    return;
+  }
+  if (column.Type() == ValueType::kDouble) {
+    const double* data = column.DoubleData().data() + offset;
+    size_t null_cnt = 0;
+    size_t non_null = 0;
+    double mn = 0.0;
+    double mx = 0.0;
+    bool has_bounds = false;
+    bool saw_nan = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (any_null_word && column.IsNull(offset + i)) {
+        ++null_cnt;
+        continue;
+      }
+      const double v = data[i];
+      if (std::isnan(v)) {
+        saw_nan = true;
+      } else if (!has_bounds) {
+        mn = mx = v;
+        has_bounds = true;
+      } else {
+        if (v < mn) {
+          mn = v;
+        }
+        if (v > mx) {
+          mx = v;
+        }
+      }
+      ++non_null;
+    }
+    if (non_null > 0) {
+      zone_map->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
+    }
+    if (null_cnt > 0) {
+      zone_map->AddNulls(null_cnt);
+    }
+    return;
+  }
+  // kVarChar with binary collation.
+  const std::string* data = column.StringData().data() + offset;
+  size_t null_cnt = 0;
+  size_t non_null = 0;
+  std::string_view mn;
+  std::string_view mx;
+  for (size_t i = 0; i < count; ++i) {
+    if (any_null_word && column.IsNull(offset + i)) {
+      ++null_cnt;
+      continue;
+    }
+    const std::string_view v = data[i];
+    if (non_null == 0) {
+      mn = mx = v;
+    } else {
+      if (v < mn) {
+        mn = v;
+      }
+      if (v > mx) {
+        mx = v;
+      }
+    }
+    ++non_null;
+  }
+  if (non_null > 0) {
+    zone_map->AddStringRange(mn, mx, non_null);
+  }
+  if (null_cnt > 0) {
+    zone_map->AddNulls(null_cnt);
+  }
+}
+
+void UpdateZoneMapGather(const ColumnVector& column, const uint32_t* selection,
+                         size_t count, ZoneMap* zone_map) {
+  if (count == 0) {
+    return;
+  }
+  if (column.IsHeterogeneous() ||
+      (column.Type() == ValueType::kInt64 && column.IsUnsigned()) ||
+      (column.Type() == ValueType::kVarChar &&
+       column.ColumnCollation() != Collation::kNone) ||
+      column.Type() == ValueType::kArray) {
+    for (size_t i = 0; i < count; ++i) {
+      UpdateZoneMapFrom(column, selection[i], zone_map);
+    }
+    return;
+  }
+  if (column.Type() == ValueType::kNull) {
+    zone_map->AddNulls(count);
+    return;
+  }
+  bool any_null_word = false;
+  for (uint64_t w : column.NullBitmap()) {
+    if (w != 0) {
+      any_null_word = true;
+      break;
+    }
+  }
+  if (column.Type() == ValueType::kInt64 || column.Type() == ValueType::kDate) {
+    const int64_t* data = column.IntegerData().data();
+    size_t null_cnt = 0;
+    size_t non_null = 0;
+    int64_t mn = 0;
+    int64_t mx = 0;
+    if (!any_null_word) {
+      mn = mx = data[selection[0]];
+      for (size_t i = 1; i < count; ++i) {
+        const int64_t v = data[selection[i]];
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+      }
+      non_null = count;
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t row = selection[i];
+        if (column.IsNull(row)) {
+          ++null_cnt;
+          continue;
+        }
+        const int64_t v = data[row];
+        if (non_null == 0) {
+          mn = mx = v;
+        } else {
+          mn = std::min(mn, v);
+          mx = std::max(mx, v);
+        }
+        ++non_null;
+      }
+    }
+    if (non_null > 0) {
+      if (column.Type() == ValueType::kDate) {
+        zone_map->AddDateRange(mn, mx, non_null);
+      } else {
+        zone_map->AddIntRange(mn, mx, non_null);
+      }
+    }
+    if (null_cnt > 0) {
+      zone_map->AddNulls(null_cnt);
+    }
+    return;
+  }
+  if (column.Type() == ValueType::kDouble) {
+    const double* data = column.DoubleData().data();
+    size_t null_cnt = 0;
+    size_t non_null = 0;
+    double mn = 0.0;
+    double mx = 0.0;
+    bool has_bounds = false;
+    bool saw_nan = false;
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t row = selection[i];
+      if (any_null_word && column.IsNull(row)) {
+        ++null_cnt;
+        continue;
+      }
+      const double v = data[row];
+      if (std::isnan(v)) {
+        saw_nan = true;
+      } else if (!has_bounds) {
+        mn = mx = v;
+        has_bounds = true;
+      } else {
+        if (v < mn) {
+          mn = v;
+        }
+        if (v > mx) {
+          mx = v;
+        }
+      }
+      ++non_null;
+    }
+    if (non_null > 0) {
+      zone_map->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
+    }
+    if (null_cnt > 0) {
+      zone_map->AddNulls(null_cnt);
+    }
+    return;
+  }
+  // kVarChar with binary collation.
+  const std::string* data = column.StringData().data();
+  size_t null_cnt = 0;
+  size_t non_null = 0;
+  std::string_view mn;
+  std::string_view mx;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t row = selection[i];
+    if (any_null_word && column.IsNull(row)) {
+      ++null_cnt;
+      continue;
+    }
+    const std::string_view v = data[row];
+    if (non_null == 0) {
+      mn = mx = v;
+    } else {
+      if (v < mn) {
+        mn = v;
+      }
+      if (v > mx) {
+        mx = v;
+      }
+    }
+    ++non_null;
+  }
+  if (non_null > 0) {
+    zone_map->AddStringRange(mn, mx, non_null);
+  }
+  if (null_cnt > 0) {
+    zone_map->AddNulls(null_cnt);
+  }
+}
+
 Value AggregateBitHeterogeneous(const ColumnVector& col,
                                 const SelectionVector* sel, BitAggKind op,
                                 uint64_t init) {
@@ -495,6 +771,199 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
       break;
   }
   size_ = old_size + n;
+}
+
+void ColumnVector::AppendSlice(const ColumnVector& source, size_t offset,
+                               size_t count) {
+  if (count == 0) {
+    return;
+  }
+  assert(offset + count <= source.size_ &&
+         "ColumnVector::AppendSlice out of range");
+  if (&source == this || source.IsHeterogeneous() || heterogeneous_) {
+    for (size_t i = 0; i < count; ++i) {
+      Append(source.ValueAt(offset + i));
+    }
+    return;
+  }
+  if (source.type_ == ValueType::kNull) {
+    AppendNullBatch(count);
+    return;
+  }
+  const bool collation_compatible =
+      type_ != ValueType::kVarChar || !observed_collation_ ||
+      (!source.HasMixedCollation() && source.ColumnCollation() == collation_);
+  const bool unsigned_compatible =
+      type_ != ValueType::kInt64 || size_ == 0 || unsigned_ == source.unsigned_;
+  const bool type_compatible =
+      type_ == ValueType::kNull || type_ == source.type_;
+  if (!type_compatible || !unsigned_compatible || !collation_compatible) {
+    for (size_t i = 0; i < count; ++i) {
+      AppendFrom(source, offset + i);
+    }
+    return;
+  }
+  if (type_ == ValueType::kNull) {
+    type_ = source.type_;
+    unsigned_ = source.unsigned_;
+    MaterializeInferredStorage();
+  } else if (type_ == ValueType::kInt64 && size_ == 0) {
+    unsigned_ = source.unsigned_;
+  }
+  const size_t old_size = size_;
+  null_bitmap_.resize((old_size + count + 63) / 64, 0);
+  if (!source.null_bitmap_.empty()) {
+    if ((old_size % 64) == 0 && (offset % 64) == 0) {
+      const size_t dst_word = old_size / 64;
+      const size_t src_word_base = offset / 64;
+      const size_t words_to_copy = (count + 63) / 64;
+      for (size_t w = 0;
+           w < words_to_copy && src_word_base + w < source.null_bitmap_.size();
+           ++w) {
+        null_bitmap_[dst_word + w] = source.null_bitmap_[src_word_base + w];
+      }
+      if ((count % 64) != 0 &&
+          dst_word + words_to_copy - 1 < null_bitmap_.size()) {
+        const uint64_t mask = (uint64_t{1} << (count % 64)) - 1ULL;
+        null_bitmap_[dst_word + words_to_copy - 1] &= mask;
+      }
+    } else {
+      const size_t first_src_word = offset / 64;
+      const size_t last_src_word = (offset + count - 1) / 64;
+      bool has_null = false;
+      for (size_t w = first_src_word;
+           w <= last_src_word && w < source.null_bitmap_.size(); ++w) {
+        if (source.null_bitmap_[w] != 0) {
+          has_null = true;
+          break;
+        }
+      }
+      if (has_null) {
+        for (size_t i = 0; i < count; ++i) {
+          if (source.IsNull(offset + i)) {
+            EnsureNullBit(old_size + i, true);
+          }
+        }
+      }
+    }
+  }
+  const auto begin_off = static_cast<ptrdiff_t>(offset);
+  const auto end_off = static_cast<ptrdiff_t>(offset + count);
+  switch (type_) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+      integers_.insert(integers_.end(), source.integers_.begin() + begin_off,
+                       source.integers_.begin() + end_off);
+      break;
+    case ValueType::kDouble:
+      doubles_.insert(doubles_.end(), source.doubles_.begin() + begin_off,
+                      source.doubles_.begin() + end_off);
+      break;
+    case ValueType::kVarChar:
+      strings_.insert(strings_.end(), source.strings_.begin() + begin_off,
+                      source.strings_.begin() + end_off);
+      ObserveSourceCollation(source);
+      break;
+    case ValueType::kArray:
+      nested_.insert(nested_.end(), source.nested_.begin() + begin_off,
+                     source.nested_.begin() + end_off);
+      break;
+    case ValueType::kNull:
+      break;
+  }
+  size_ = old_size + count;
+}
+
+void ColumnVector::AppendGatherFrom(const ColumnVector& source,
+                                    const uint32_t* selection, size_t count) {
+  if (count == 0) {
+    return;
+  }
+  if (&source == this || source.IsHeterogeneous() || heterogeneous_) {
+    for (size_t i = 0; i < count; ++i) {
+      Append(source.ValueAt(selection[i]));
+    }
+    return;
+  }
+  if (source.type_ == ValueType::kNull) {
+    AppendNullBatch(count);
+    return;
+  }
+  const bool collation_compatible =
+      type_ != ValueType::kVarChar || !observed_collation_ ||
+      (!source.HasMixedCollation() && source.ColumnCollation() == collation_);
+  const bool unsigned_compatible =
+      type_ != ValueType::kInt64 || size_ == 0 || unsigned_ == source.unsigned_;
+  const bool type_compatible =
+      type_ == ValueType::kNull || type_ == source.type_;
+  if (!type_compatible || !unsigned_compatible || !collation_compatible) {
+    for (size_t i = 0; i < count; ++i) {
+      AppendFrom(source, selection[i]);
+    }
+    return;
+  }
+  if (type_ == ValueType::kNull) {
+    type_ = source.type_;
+    unsigned_ = source.unsigned_;
+    MaterializeInferredStorage();
+  } else if (type_ == ValueType::kInt64 && size_ == 0) {
+    unsigned_ = source.unsigned_;
+  }
+  const size_t old_size = size_;
+  null_bitmap_.resize((old_size + count + 63) / 64, 0);
+  bool src_has_nulls = false;
+  for (uint64_t w : source.null_bitmap_) {
+    if (w != 0) {
+      src_has_nulls = true;
+      break;
+    }
+  }
+  if (src_has_nulls) {
+    for (size_t i = 0; i < count; ++i) {
+      if (source.IsNull(selection[i])) {
+        EnsureNullBit(old_size + i, true);
+      }
+    }
+  }
+  switch (type_) {
+    case ValueType::kInt64:
+    case ValueType::kDate: {
+      integers_.resize(old_size + count);
+      int64_t* dst = integers_.data() + old_size;
+      const int64_t* src = source.integers_.data();
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = src[selection[i]];
+      }
+      break;
+    }
+    case ValueType::kDouble: {
+      doubles_.resize(old_size + count);
+      double* dst = doubles_.data() + old_size;
+      const double* src = source.doubles_.data();
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = src[selection[i]];
+      }
+      break;
+    }
+    case ValueType::kVarChar: {
+      strings_.reserve(old_size + count);
+      for (size_t i = 0; i < count; ++i) {
+        strings_.push_back(source.strings_[selection[i]]);
+      }
+      ObserveSourceCollation(source);
+      break;
+    }
+    case ValueType::kArray: {
+      nested_.reserve(old_size + count);
+      for (size_t i = 0; i < count; ++i) {
+        nested_.push_back(source.nested_[selection[i]]);
+      }
+      break;
+    }
+    case ValueType::kNull:
+      break;
+  }
+  size_ = old_size + count;
 }
 
 void ColumnVector::AppendBoolBatch(const uint8_t* bits, size_t count) {
@@ -1229,16 +1698,85 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   if (ColumnCount() != source.ColumnCount()) {
     CHECK_MSG(false, "data chunk width mismatch");
   }
-  for (size_t i = 0; i < count; ++i) {
-    const size_t row_index = selection[i];
+  if (count == 0) {
+    return;
+  }
+  bool single_contiguous =
+      (selection[count - 1] >= selection[0]) &&
+      (static_cast<size_t>(selection[count - 1] - selection[0]) == count - 1);
+  if (single_contiguous) {
+    for (size_t i = 1; i < count; ++i) {
+      if (selection[i] != selection[i - 1] + 1) {
+        single_contiguous = false;
+        break;
+      }
+    }
+  }
+  if (single_contiguous) {
+    const size_t start = selection[0];
+    const bool full_chunk = (start == 0 && count == source.Size());
     for (size_t c = 0; c < columns_.size(); ++c) {
       const ColumnVector& column = source.ColumnAt(c);
-      columns_[c].AppendFrom(column, row_index);
-      UpdateZoneMapFrom(column, row_index, &zone_maps_[c]);
+      columns_[c].AppendSlice(column, start, count);
+      if (full_chunk && source.ZoneMapAt(c).Initialized()) {
+        zone_maps_[c].Merge(source.ZoneMapAt(c));
+      } else {
+        UpdateZoneMapRange(column, start, count, &zone_maps_[c]);
+      }
     }
-    positions_.push_back(source.PositionAt(row_index));
-    ++size_;
+    if (start + count <= source.positions_.size()) {
+      positions_.insert(
+          positions_.end(),
+          source.positions_.begin() + static_cast<ptrdiff_t>(start),
+          source.positions_.begin() + static_cast<ptrdiff_t>(start + count));
+    } else {
+      positions_.reserve(positions_.size() + count);
+      for (size_t i = 0; i < count; ++i) {
+        positions_.push_back(source.PositionAt(start + i));
+      }
+    }
+    size_ += count;
+    return;
   }
+  struct Run {
+    uint32_t start;
+    uint32_t len;
+  };
+  std::vector<Run> runs;
+  if (count >= 8) {
+    runs.reserve(count / 4);
+    size_t i = 0;
+    while (i < count) {
+      const uint32_t start = selection[i];
+      uint32_t len = 1;
+      while (i + len < count && selection[i + len] == start + len) {
+        ++len;
+      }
+      runs.push_back(Run{start, len});
+      i += len;
+    }
+  }
+  if (!runs.empty() && runs.size() * 4 <= count) {
+    for (size_t c = 0; c < columns_.size(); ++c) {
+      const ColumnVector& column = source.ColumnAt(c);
+      columns_[c].Reserve(columns_[c].Size() + count);
+      for (const Run& r : runs) {
+        columns_[c].AppendSlice(column, r.start, r.len);
+        UpdateZoneMapRange(column, r.start, r.len, &zone_maps_[c]);
+      }
+    }
+  } else {
+    for (size_t c = 0; c < columns_.size(); ++c) {
+      const ColumnVector& column = source.ColumnAt(c);
+      columns_[c].AppendGatherFrom(column, selection, count);
+      UpdateZoneMapGather(column, selection, count, &zone_maps_[c]);
+    }
+  }
+  positions_.reserve(positions_.size() + count);
+  for (size_t i = 0; i < count; ++i) {
+    positions_.push_back(source.PositionAt(selection[i]));
+  }
+  size_ += count;
 }
 
 void DataChunk::AppendGatherProjected(const DataChunk& source,
@@ -1274,16 +1812,86 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
   if (ColumnCount() != projected_cols.size()) {
     CHECK_MSG(false, "data chunk projected width mismatch");
   }
-  for (size_t i = 0; i < count; ++i) {
-    const size_t row_index = selection[i];
+  if (count == 0) {
+    return;
+  }
+  bool single_contiguous =
+      (selection[count - 1] >= selection[0]) &&
+      (static_cast<size_t>(selection[count - 1] - selection[0]) == count - 1);
+  if (single_contiguous) {
+    for (size_t i = 1; i < count; ++i) {
+      if (selection[i] != selection[i - 1] + 1) {
+        single_contiguous = false;
+        break;
+      }
+    }
+  }
+  if (single_contiguous) {
+    const size_t start = selection[0];
+    const bool full_chunk = (start == 0 && count == source.Size());
+    for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
+      const size_t src_c = projected_cols[dst_c];
+      const ColumnVector& column = source.ColumnAt(src_c);
+      columns_[dst_c].AppendSlice(column, start, count);
+      if (full_chunk && source.ZoneMapAt(src_c).Initialized()) {
+        zone_maps_[dst_c].Merge(source.ZoneMapAt(src_c));
+      } else {
+        UpdateZoneMapRange(column, start, count, &zone_maps_[dst_c]);
+      }
+    }
+    if (start + count <= source.positions_.size()) {
+      positions_.insert(
+          positions_.end(),
+          source.positions_.begin() + static_cast<ptrdiff_t>(start),
+          source.positions_.begin() + static_cast<ptrdiff_t>(start + count));
+    } else {
+      positions_.reserve(positions_.size() + count);
+      for (size_t i = 0; i < count; ++i) {
+        positions_.push_back(source.PositionAt(start + i));
+      }
+    }
+    size_ += count;
+    return;
+  }
+  struct Run {
+    uint32_t start;
+    uint32_t len;
+  };
+  std::vector<Run> runs;
+  if (count >= 8) {
+    runs.reserve(count / 4);
+    size_t i = 0;
+    while (i < count) {
+      const uint32_t start = selection[i];
+      uint32_t len = 1;
+      while (i + len < count && selection[i + len] == start + len) {
+        ++len;
+      }
+      runs.push_back(Run{start, len});
+      i += len;
+    }
+  }
+  if (!runs.empty() && runs.size() * 4 <= count) {
     for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
       const ColumnVector& column = source.ColumnAt(projected_cols[dst_c]);
-      columns_[dst_c].AppendFrom(column, row_index);
-      UpdateZoneMapFrom(column, row_index, &zone_maps_[dst_c]);
+      columns_[dst_c].Reserve(columns_[dst_c].Size() + count);
+      for (const Run& r : runs) {
+        columns_[dst_c].AppendSlice(column, r.start, r.len);
+        UpdateZoneMapRange(column, r.start, r.len, &zone_maps_[dst_c]);
+      }
     }
-    positions_.push_back(source.PositionAt(row_index));
-    ++size_;
+  } else {
+    for (size_t dst_c = 0; dst_c < projected_cols.size(); ++dst_c) {
+      const ColumnVector& column = source.ColumnAt(projected_cols[dst_c]);
+      columns_[dst_c].AppendGatherFrom(column, selection, count);
+      UpdateZoneMapGather(column, selection, count, &zone_maps_[dst_c]);
+    }
   }
+  positions_.reserve(positions_.size() + count);
+  for (size_t i = 0; i < count; ++i) {
+    positions_.push_back(source.PositionAt(selection[i]));
+  }
+  size_ += count;
 }
 
 Row DataChunk::RowAt(size_t row_index) const {

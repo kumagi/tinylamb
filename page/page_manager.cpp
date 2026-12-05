@@ -2720,6 +2720,7 @@ Status PageManager::EnsureRecoveryStubHydrated(page_id_t pid, lsn_t lsn,
                                                bool* skip_out) {
   *skip_out = false;
   ColumnarStubHydrator hydrator;
+  slot_t expected_rows = 0;
   {
     std::scoped_lock lk(blocks_mu_);
     if (ShouldSkipRecoveryByDestroyFloorLocked(pid, lsn)) {
@@ -2739,6 +2740,7 @@ Status PageManager::EnsureRecoveryStubHydrated(page_id_t pid, lsn_t lsn,
       *skip_out = true;
       return Status::kSuccess;
     }
+    expected_rows = rp.RowCount();
     std::scoped_lock hlk(stub_hydrator_mu_);
     hydrator = stub_hydrator_;
   }
@@ -2747,7 +2749,14 @@ Status PageManager::EnsureRecoveryStubHydrated(page_id_t pid, lsn_t lsn,
                        "columnar stub page encountered during WAL replay "
                        "without stub hydrator");
   }
-  ASSIGN_OR_RETURN(std::vector<std::string>, encoded_rows, hydrator(pid));
+  ASSIGN_OR_RETURN(std::vector<std::string>, encoded_rows,
+                   hydrator(pid, expected_rows));
+  if (encoded_rows.size() != expected_rows) {
+    return StatusError(StatusCode::kCorrupt,
+                       "backing tlcs block row count does not match columnar "
+                       "stub for page " +
+                           std::to_string(pid));
+  }
   return HydrateColumnarStubPage(pid, std::move(encoded_rows));
 }
 
@@ -3078,6 +3087,11 @@ PageManager::ReplaceTableChainWithColumnarStubs(
   pids.reserve(target_count);
   std::vector<uint64_t> retired_overlays;
   retired_overlays.reserve(old_pids.size());
+
+  // Prevent a concurrent fuzzy checkpoint from straddling this chain rewrite
+  // and emitting a mixed row-page/columnar-stub snapshot. Acquired strictly
+  // before Page::Latch() and blocks_mu_.
+  std::unique_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
 
   std::vector<std::shared_ptr<Page>> old_pages(old_pids.size());
   {
@@ -4652,6 +4666,10 @@ void PageManager::ApplyTransactionAbort(txn_id_t txn_id,
 }
 
 Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
+  // Hold shared across the fuzzy checkpoint scan + block emission so
+  // ReplaceTableChainWithColumnarStubs cannot interleave between pid batches
+  // and split a table chain into mixed row pages and columnar stubs.
+  std::shared_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
   unpersisted_committed_ops_.store(0, std::memory_order_relaxed);
   const txn_id_t persisted_max_txn =
       max_committed_txn_id_.load(std::memory_order_acquire);

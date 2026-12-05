@@ -1843,6 +1843,10 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     return finish(StatusError(view_status.GetCode(), last_error_));
   }
   const std::optional<ExplainRequest> explain = ParseExplain(sql);
+  if (explain && !explain->error.empty()) {
+    last_error_ = explain->error;
+    return finish(StatusError(StatusCode::kInvalidArgument, last_error_));
+  }
   const std::string_view query_sql = explain ? explain->query : sql;
   if (explain && query_sql.empty()) {
     last_error_ = "EXPLAIN requires a query";
@@ -1975,6 +1979,9 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
       last_parse_failure_retryable_ = parsed.retryable;
       last_parse_input_offset_ =
           explain ? static_cast<size_t>(query_sql.data() - sql.data()) : 0;
+      if (parsed.not_implemented) {
+        return finish(Status::kNotImplemented);
+      }
       // Syntax rejections are client errors; kUnknown hid that from wire
       // status mapping (pgwire reported them like internal faults).
       return finish(Status::kInvalidArgument);
@@ -3341,6 +3348,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
       std::string alias;
       std::string offset_alias;
       std::vector<std::string> direct_columns;
+      bool has_flattened_struct{false};
     };
     std::vector<UnnestAliasInfo> unnest_aliases;
     for (const SelectSource& source : select.Sources()) {
@@ -3349,9 +3357,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
         info.alias = source.alias.empty() ? "unnest" : source.alias;
         info.offset_alias = source.offset_alias;
         const Schema shape = InferUnnestOutputSchema(source, ctx);
+        bool has_dotted = false;
+        bool has_field_col = false;
         for (size_t i = 0; i < shape.ColumnCount(); ++i) {
-          info.direct_columns.push_back(shape.GetColumn(i).Name().name);
+          const std::string& col = shape.GetColumn(i).Name().name;
+          info.direct_columns.push_back(col);
+          if (col.find('.') != std::string::npos) {
+            has_dotted = true;
+          } else if (!IdentifierEquals(col, info.alias) &&
+                     (info.offset_alias.empty() ||
+                      !IdentifierEquals(col, info.offset_alias))) {
+            has_field_col = true;
+          }
         }
+        info.has_flattened_struct = !has_dotted && has_field_col;
         unnest_aliases.push_back(std::move(info));
       }
     }
@@ -3364,27 +3383,37 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
         if (expression->Type() == TypeTag::kColumnValue) {
           const ColumnName& column =
               expression->AsColumnValue().GetColumnName();
-          const bool matches_alias =
-              !column.schema.empty() && column.schema != "*" &&
-              column.name != "*" &&
-              std::any_of(
-                  unnest_aliases.begin(), unnest_aliases.end(),
-                  [&](const UnnestAliasInfo& info) {
-                    if (!IdentifierEquals(info.alias, column.schema) ||
-                        IdentifierEquals(info.alias, column.name) ||
-                        (!info.offset_alias.empty() &&
-                         IdentifierEquals(info.offset_alias, column.name))) {
-                      return false;
-                    }
-                    return !std::any_of(
-                        info.direct_columns.begin(), info.direct_columns.end(),
-                        [&](const std::string& name) {
-                          return IdentifierEquals(name, column.name);
-                        });
+          const UnnestAliasInfo* matched_alias = nullptr;
+          if (!column.schema.empty() && column.schema != "*" &&
+              column.name != "*") {
+            for (const UnnestAliasInfo& info : unnest_aliases) {
+              if (!IdentifierEquals(info.alias, column.schema) ||
+                  IdentifierEquals(info.alias, column.name) ||
+                  (!info.offset_alias.empty() &&
+                   IdentifierEquals(info.offset_alias, column.name))) {
+                continue;
+              }
+              const bool is_direct = std::any_of(
+                  info.direct_columns.begin(), info.direct_columns.end(),
+                  [&](const std::string& name) {
+                    return IdentifierEquals(name, column.name);
                   });
-          if (matches_alias) {
+              if (!is_direct) {
+                matched_alias = &info;
+                break;
+              }
+            }
+          }
+          if (matched_alias != nullptr) {
+            // For a flattened STRUCT UNNEST whose fields are already known,
+            // missing fields must error (matching WHERE and direct struct
+            // access) rather than silently evaluating to NULL. Dynamic/proto
+            // UNNESTs keep __get_field_safe so unset proto fields stay NULL.
+            const char* accessor = matched_alias->has_flattened_struct
+                                       ? "get_field"
+                                       : "__get_field_safe";
             return FunctionCallExp(
-                "__get_field_safe",
+                accessor,
                 {ColumnValueExp(ColumnName(column.schema, column.schema)),
                  ConstantValueExp(Value(std::string(column.name)))});
           }
@@ -4071,6 +4100,170 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return table.GetStatus();
     }
   }
+  // Drop empty `* EXCEPT(...)` items on single-base-table queries/branches when
+  // the EXCEPT list covers every column of the table and other select items
+  // remain (e.g. UNPIVOT consuming all input columns). Without this, the
+  // relational star expander rejects the 0-column star as an unknown relation.
+  {
+    const auto prune_full_except_stars = [&](auto& self,
+                                             SelectStatement* stmt) -> void {
+      if (stmt == nullptr) {
+        return;
+      }
+      if (stmt->Sources().size() == 1 && stmt->SelectList().size() > 1) {
+        const SelectSource& src = stmt->Sources()[0];
+        if (!src.table.empty() && src.query == nullptr && !src.unnest) {
+          StatusOr<std::shared_ptr<Table>> tbl = ctx.GetTable(src.table);
+          if (tbl.HasValue()) {
+            const Schema& schema = tbl.Value()->GetSchema();
+            std::unordered_set<std::string> schema_cols;
+            schema_cols.reserve(schema.ColumnCount());
+            for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+              schema_cols.insert(AsciiToLower(schema.GetColumn(i).Name().name));
+            }
+            bool modified = false;
+            std::vector<NamedExpression> kept;
+            kept.reserve(stmt->SelectList().size());
+            for (const NamedExpression& item : stmt->SelectList()) {
+              bool drop_empty_star = false;
+              if (item.name.empty() && item.expression &&
+                  item.expression->Type() == TypeTag::kColumnValue &&
+                  item.expression->AsColumnValue().GetColumnName().name ==
+                      "*" &&
+                  item.expression->AsColumnValue()
+                      .GetColumnName()
+                      .schema.empty() &&
+                  item.star_modifiers &&
+                  item.star_modifiers->replace_items.empty() &&
+                  !item.star_modifiers->except_columns.empty() &&
+                  !schema_cols.empty()) {
+                std::unordered_set<std::string> matched_except;
+                bool all_except_valid = true;
+                for (const std::string& ex :
+                     item.star_modifiers->except_columns) {
+                  const std::string lower_ex = AsciiToLower(ex);
+                  if (!schema_cols.contains(lower_ex)) {
+                    all_except_valid = false;
+                    break;
+                  }
+                  matched_except.insert(lower_ex);
+                }
+                if (all_except_valid &&
+                    matched_except.size() == schema_cols.size()) {
+                  drop_empty_star = true;
+                }
+              }
+              if (drop_empty_star) {
+                modified = true;
+              } else {
+                kept.push_back(item);
+              }
+            }
+            if (modified && !kept.empty()) {
+              stmt->SetSelectList(std::move(kept));
+            }
+          }
+        }
+      }
+      for (const SelectSource& src : stmt->Sources()) {
+        if (src.query != nullptr) {
+          self(self, src.query.get());
+        }
+      }
+      for (const std::shared_ptr<SelectStatement>& branch : stmt->UnionAll()) {
+        self(self, branch.get());
+      }
+      if (const auto& tree = stmt->GetSetOperationTree(); tree != nullptr) {
+        self(self, tree->first.get());
+        for (const std::shared_ptr<SelectStatement>& branch : tree->branches) {
+          self(self, branch.get());
+        }
+      }
+    };
+    prune_full_except_stars(prune_full_except_stars, select.get());
+  }
+  // GROUP BY ALL with an unexpanded `*` (e.g. `SELECT *, COUNT(*) FROM g
+  // GROUP BY ALL`): expand `*` against bound FROM schemas here and populate
+  // GroupBy with every non-aggregate, non-window, non-constant output item.
+  if (select->IsGroupByAll() && !select->Sources().empty()) {
+    const bool all_plain_tables =
+        std::ranges::all_of(select->Sources(), [](const SelectSource& source) {
+          return !source.table.empty() && source.query == nullptr &&
+                 !source.unnest;
+        });
+    if (all_plain_tables) {
+      const bool single_source = select->Sources().size() == 1;
+      std::vector<NamedExpression> expanded;
+      bool expansion_ok = true;
+      for (const NamedExpression& item : select->SelectList()) {
+        if (item.expression &&
+            item.expression->Type() == TypeTag::kColumnValue &&
+            item.expression->AsColumnValue().GetColumnName().name == "*") {
+          const std::string& qualifier =
+              item.expression->AsColumnValue().GetColumnName().schema;
+          std::unordered_set<std::string> resolved_except;
+          std::unordered_set<std::string> resolved_replace;
+          for (const SelectSource& source : select->Sources()) {
+            const std::string& relation =
+                source.alias.empty() ? source.table : source.alias;
+            if (!qualifier.empty() && !IdentifierEquals(relation, qualifier) &&
+                !IdentifierEquals(source.table, qualifier)) {
+              continue;
+            }
+            StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+            if (!table.HasValue()) {
+              expansion_ok = false;
+              break;
+            }
+            const Schema& source_schema = table.Value()->GetSchema();
+            if (item.star_modifiers) {
+              ExpandStarWithModifiers(item, relation, source_schema, &expanded,
+                                      &resolved_except, &resolved_replace);
+            } else {
+              for (size_t i = 0; i < source_schema.ColumnCount(); ++i) {
+                const std::string& col_name =
+                    source_schema.GetColumn(i).Name().name;
+                expanded.emplace_back(
+                    col_name,
+                    ColumnValueExp(single_source
+                                       ? ColumnName(col_name)
+                                       : ColumnName(relation, col_name)));
+              }
+            }
+          }
+          if (!expansion_ok) {
+            break;
+          }
+          if (item.star_modifiers &&
+              (resolved_except.size() !=
+                   item.star_modifiers->except_columns.size() ||
+               resolved_replace.size() !=
+                   item.star_modifiers->replace_items.size())) {
+            last_error_ =
+                "star modifier column not present in any FROM relation";
+            return Status::kInvalidArgument;
+          }
+          continue;
+        }
+        expanded.push_back(item);
+      }
+      if (expansion_ok && !expanded.empty()) {
+        std::vector<Expression> group_keys;
+        group_keys.reserve(expanded.size());
+        for (const NamedExpression& item : expanded) {
+          if (item.expression &&
+              !relational_detail::ContainsAggregate(item.expression) &&
+              item.expression->Type() != TypeTag::kWindowFunctionExp &&
+              item.expression->Type() != TypeTag::kConstantValue) {
+            group_keys.push_back(item.expression);
+          }
+        }
+        select->SetSelectList(std::move(expanded));
+        select->SetGroupBy(std::move(group_keys));
+        select->SetGroupByAll(false);
+      }
+    }
+  }
   result_column_names_.reserve(select->SelectList().size());
   for (const NamedExpression& item : select->SelectList()) {
     // Expand `*` (and `t.*`, respecting `EXCEPT` modifiers) to the resolved
@@ -4398,7 +4591,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   (void)MergeCompatibleUnionBranches(select.get(), ctx);
   if (!select->UnionAll().empty() && !has_value_table_operand &&
       select->WithQueries().empty() && sources_setop_safe) {
-    if (relational_detail::CanUseExactIntegerGroupingSets(ctx, *select)) {
+    bool has_non_positional_match = select->UnionByName();
+    for (size_t i = 0;
+         !has_non_positional_match && i < select->UnionAll().size(); ++i) {
+      const SetOperationMatch match = select->MatchFor(i);
+      if (match.by_name || match.corresponding || !match.columns.empty()) {
+        has_non_positional_match = true;
+      }
+    }
+    if (has_non_positional_match ||
+        relational_detail::CanUseExactIntegerGroupingSets(ctx, *select)) {
       return emit_relational();
     }
     return ExecuteSetOperation(*select, ctx);

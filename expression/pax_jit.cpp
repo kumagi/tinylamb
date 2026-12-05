@@ -53,6 +53,53 @@ namespace tinylamb {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline bool HasAvx512Vpopcntdq() noexcept {
+  static const bool kHas = __builtin_cpu_supports("avx512f") &&
+                           __builtin_cpu_supports("avx512vpopcntdq");
+  return kHas;
+}
+
+__attribute__((target("avx512f,avx512vpopcntdq"))) uint32_t
+PopcountMaskWordsAvx512(const uint64_t* words, uint32_t n_words) noexcept {
+  __m512i acc = _mm512_setzero_si512();
+  uint32_t i = 0;
+  for (; i + 8 <= n_words; i += 8) {
+    const __m512i v = _mm512_loadu_si512(words + i);
+    acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(v));
+  }
+  alignas(64) std::array<uint64_t, 8> lanes{};
+  _mm512_store_si512(lanes.data(), acc);
+  uint64_t total = lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] +
+                   lanes[5] + lanes[6] + lanes[7];
+  for (; i < n_words; ++i) {
+    total += static_cast<uint64_t>(std::popcount(words[i]));
+  }
+  return static_cast<uint32_t>(total);
+}
+#endif
+
+inline uint32_t PopcountMaskWords(const uint64_t* words,
+                                  uint32_t n_words) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (n_words >= 8 && HasAvx512Vpopcntdq()) {
+    return PopcountMaskWordsAvx512(words, n_words);
+  }
+#endif
+  uint32_t alive = 0;
+  uint32_t i = 0;
+  for (; i + 4 <= n_words; i += 4) {
+    alive += static_cast<uint32_t>(std::popcount(words[i])) +
+             static_cast<uint32_t>(std::popcount(words[i + 1])) +
+             static_cast<uint32_t>(std::popcount(words[i + 2])) +
+             static_cast<uint32_t>(std::popcount(words[i + 3]));
+  }
+  for (; i < n_words; ++i) {
+    alive += static_cast<uint32_t>(std::popcount(words[i]));
+  }
+  return alive;
+}
 using pax_detail::BitsNeeded;
 using pax_detail::ReadBE16;
 using pax_detail::ReadBE32;
@@ -231,15 +278,22 @@ struct RegionSlice {
 
 RegionSlice GetRegionSlice(const PaxChunk& chunk, uint32_t g,
                            slot_t col) noexcept {
+  RegionSlice s;
   const auto& f = chunk.GetFooter();
-  const auto& data = chunk.Data();
+  if (g >= f.row_counts.size() || col >= f.column_count) {
+    return s;
+  }
   const size_t idx = (static_cast<size_t>(g) * f.column_count) + col;
+  if (idx >= f.column_offsets.size() || idx >= f.encodings.size() ||
+      idx >= f.params.size()) {
+    return s;
+  }
+  const auto& data = chunk.Data();
   const uint32_t start = f.column_offsets[idx];
   const size_t data_end = chunk.UncompressedRegionSize();
   const uint32_t stop = (idx + 1 < f.column_offsets.size())
                             ? f.column_offsets[idx + 1]
                             : static_cast<uint32_t>(data_end);
-  RegionSlice s;
   if (start <= stop && stop <= data.size()) {
     s.begin = data.data() + start;
     s.end = data.data() + stop;
@@ -9062,6 +9116,8 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
         }
       }
       if (!ok) {
+        ++w.stats.rgs_total;
+        ++w.stats.rgs_fallback;
         continue;
       }
       if (nsubs == 0) {
@@ -9073,14 +9129,32 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
 
       for (size_t si = 0; si < nsubs; ++si) {
         uint32_t n = 0;
-        if (!agg0_subs.empty()) {
+        if (!agg0_subs.empty() && si < agg0_subs.size()) {
           n = agg0_subs[si].rows;
-        } else if (!int_subs.empty() && !int_subs[0].empty()) {
-          n = int_subs[0][si].rows;
-        } else if (!dbl_subs.empty() && !dbl_subs[0].empty()) {
-          n = dbl_subs[0][si].rows;
-        } else if (!str_subs.empty() && !str_subs[0].empty()) {
-          n = str_subs[0][si].rows;
+        }
+        if (n == 0) {
+          for (const auto& subs : int_subs) {
+            if (si < subs.size()) {
+              n = subs[si].rows;
+              break;
+            }
+          }
+        }
+        if (n == 0) {
+          for (const auto& subs : dbl_subs) {
+            if (si < subs.size()) {
+              n = subs[si].rows;
+              break;
+            }
+          }
+        }
+        if (n == 0) {
+          for (const auto& subs : str_subs) {
+            if (si < subs.size()) {
+              n = subs[si].rows;
+              break;
+            }
+          }
         }
         if (n == 0) {
           continue;
@@ -9207,6 +9281,7 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
         }
         const std::span<const uint32_t> surv_span(surv_idx.data(), surv_cnt);
 
+        bool decode_failed = false;
         auto decode_or_gather = [&](const RegionSlice& sub, bool try_sparse,
                                     int64_t* dst, bool bump_rg) -> bool {
           if (try_sparse &&
@@ -9218,8 +9293,15 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
                 /*bump_executed=*/false, bump_rg);
             return true;
           }
-          (void)DecodePaxSubRegionNumeric(sub.begin, sub.Size(), sub.scheme,
-                                          sub.param, n, dst);
+          if (!DecodePaxSubRegionNumeric(sub.begin, sub.Size(), sub.scheme,
+                                         sub.param, n, dst)) {
+            decode_failed = true;
+            RecordFallbackDecomp(&w.stats, sub.scheme,
+                                 PaxJitOpKind::kFusedDoubleAgg, n,
+                                 static_cast<uint64_t>(n) * sizeof(double),
+                                 /*bump_rg=*/true);
+            return false;
+          }
           RecordDecompressedJit(&w.stats, sub.scheme,
                                 PaxJitOpKind::kFusedDoubleAgg, n,
                                 static_cast<uint64_t>(n) * sizeof(double),
@@ -9229,12 +9311,17 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
 
         const bool g0 =
             decode_or_gather(agg0_subs[si], c0_sparse, b0.data(), true);
-        const bool g1 = has_c1 ? decode_or_gather(agg1_subs[si], c1_sparse,
-                                                  b1.data(), false)
-                               : false;
-        const bool g2 = has_c2 ? decode_or_gather(agg2_subs[si], c2_sparse,
-                                                  b2.data(), false)
-                               : false;
+        const bool g1 =
+            (!decode_failed && has_c1)
+                ? decode_or_gather(agg1_subs[si], c1_sparse, b1.data(), false)
+                : false;
+        const bool g2 =
+            (!decode_failed && has_c2)
+                ? decode_or_gather(agg2_subs[si], c2_sparse, b2.data(), false)
+                : false;
+        if (decode_failed) {
+          continue;
+        }
 
         auto eval_vals = [&](int64_t raw0, int64_t raw1,
                              int64_t raw2) noexcept -> double {
@@ -9475,6 +9562,8 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
         }
       }
       if (!ok) {
+        ++w.stats.rgs_total;
+        ++w.stats.rgs_fallback;
         continue;
       }
       if (nsubs == 0) {
@@ -9490,12 +9579,27 @@ PaxJitFilterRowsResult PaxCompressedJit::FilterRowIndicesNativeGrid(
       uint32_t sub_base = blk_starts[bi];
       for (size_t si = 0; si < nsubs; ++si) {
         uint32_t n = 0;
-        if (!int_subs.empty() && !int_subs[0].empty()) {
-          n = int_subs[0][si].rows;
-        } else if (!dbl_subs.empty() && !dbl_subs[0].empty()) {
-          n = dbl_subs[0][si].rows;
-        } else if (!str_subs.empty() && !str_subs[0].empty()) {
-          n = str_subs[0][si].rows;
+        for (const auto& subs : int_subs) {
+          if (si < subs.size()) {
+            n = subs[si].rows;
+            break;
+          }
+        }
+        if (n == 0) {
+          for (const auto& subs : dbl_subs) {
+            if (si < subs.size()) {
+              n = subs[si].rows;
+              break;
+            }
+          }
+        }
+        if (n == 0) {
+          for (const auto& subs : str_subs) {
+            if (si < subs.size()) {
+              n = subs[si].rows;
+              break;
+            }
+          }
         }
         if (n == 0) {
           continue;
@@ -10751,7 +10855,7 @@ struct ColSubCursor {
           }
         }
       }
-      // Other 67-scheme sub-region: decode single <=2048-row sub-region on
+      // Other 68-scheme sub-region: decode single <=2048-row sub-region on
       // stack.
       if (DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
                                     reg->param, sub_n, tmp_vals->data())) {
@@ -11284,7 +11388,7 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
   }
 
   // General compressed-domain 2048-row sub-region lockstep path:
-  // Supports ALL 67 schemes + kFor + kNarrowDict + ALP compressed-mantissa
+  // Supports ALL 68 schemes + kFor + kNarrowDict + ALP compressed-mantissa
   // DOUBLE aggregation with zero full-table materialization.
   std::vector<uint8_t> nb_fk0, nb_fk1, nb_loc;
   std::array<std::vector<uint8_t>, Star2DimAggSpec::kMaxExtraDims> nb_ex;
@@ -11329,7 +11433,7 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
   }
 
   // Local-range-first fast path for DS_INV at SF=1 & SF=10 (all encodings:
-  // kBitWeave via branchless LLVM ORC JIT, kFor, or any 67-scheme). Filters
+  // kBitWeave via branchless LLVM ORC JIT, kFor, or any 68-scheme). Filters
   // ~60% of rows BEFORE touching fk0/fk1, then evaluates fk0/fk1 (with
   // zero-payload kArith and division-free magic-multiply kLane!) only on the
   // surviving ~40%.

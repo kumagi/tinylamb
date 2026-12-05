@@ -85,6 +85,11 @@ def main() -> None:
             continue
         names.append(name)
 
+    if not names:
+        raise SystemExit(
+            f"upstream directory {api} returned no matching *.test files; "
+            "refusing to prune local corpus")
+
     wanted = set(names)
 
     stage_root = Path(tempfile.mkdtemp(prefix=".googlesql-fetch-", dir=out))

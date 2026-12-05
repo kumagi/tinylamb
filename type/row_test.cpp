@@ -412,4 +412,57 @@ TEST(RowTest, TryDeserializeSparse_ReusedRow_ClearsUnprojectedSlots) {
   EXPECT_TRUE(reused[2].IsNull());
 }
 
+TEST(RowTest, TryDeserializeSparsePreservesSchemaCollation) {
+  Column id_col("id", ValueType::kInt64);
+  Column name_col("name", ValueType::kVarChar);
+  name_col.SetCollation(2);
+  Schema schema("t", {id_col, name_col});
+
+  const Row source({Value(int64_t{7}), Value("Alpha")});
+  std::vector<char> buf(source.Size());
+  source.Serialize(buf.data());
+
+  Row sparse;
+  ASSERT_TRUE(sparse.TryDeserializeSparse(buf.data(), schema, {1}).HasValue());
+  EXPECT_TRUE(sparse[0].IsNull());
+  EXPECT_EQ(sparse[1].Collation(), 2);
+  EXPECT_EQ(sparse[1].value.varchar_value, "Alpha");
+
+  const Row null_source({Value(), Value("Beta")});
+  std::vector<char> null_buf(null_source.Size());
+  null_source.Serialize(null_buf.data());
+
+  Row sparse_null;
+  ASSERT_TRUE(sparse_null.TryDeserializeSparse(null_buf.data(), schema, {1})
+                  .HasValue());
+  EXPECT_TRUE(sparse_null[0].IsNull());
+  EXPECT_EQ(sparse_null[1].Collation(), 2);
+  EXPECT_EQ(sparse_null[1].value.varchar_value, "Beta");
+}
+
+TEST(RowTest, TryDeserializePlannedFixedWidthFourPlusColumnsRoundTrip) {
+  Schema schema(
+      "t", {Column("c0", ValueType::kInt64), Column("c1", ValueType::kDouble),
+            Column("c2", ValueType::kDate), Column("c3", ValueType::kInt64),
+            Column("c4", ValueType::kDouble)});
+  const Row source({Value(int64_t{-1234567890123LL}), Value(3.25),
+                    Value::DateFromDays(20000), Value(int64_t{42}),
+                    Value(-0.125)});
+  std::vector<char> buf(source.Size());
+  source.Serialize(buf.data());
+
+  RowDecodePlan plan;
+  plan.stored_count = 5;
+  plan.kept_count = 5;
+  plan.stored_types = {ValueType::kInt64, ValueType::kDouble, ValueType::kDate,
+                       ValueType::kInt64, ValueType::kDouble};
+  plan.stored_slot = {0, 1, 2, 3, 4};
+  plan.slot_unsigned.assign(5, 0);
+  plan.slot_interval.assign(5, 0);
+  plan.all_fixed = true;
+  Row decoded;
+  ASSERT_TRUE(decoded.TryDeserializePlanned(buf.data(), plan).HasValue());
+  EXPECT_EQ(decoded, source);
+}
+
 }  // namespace tinylamb

@@ -348,7 +348,7 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] const std::shared_ptr<const TlcsFile>& EnsureBackingTlcs()
       const;
   void ClearStubBlockState();
-  void ComputeStubBlockMatches();
+  void ComputeStubBlockMatches(uint32_t start_row = 0);
   [[nodiscard]] bool TryEnterStubPage();
   [[nodiscard]] bool AdvanceFromStubPage();
   [[nodiscard]] bool StubBlockAllRowsMatch(const TlcsFile& tlcs,

@@ -217,7 +217,10 @@ struct ArtifactRef {
   Kind kind = Kind::kChunk;
   const PaxChunk* chunk = nullptr;
   const SortedRun* run = nullptr;
-  // MemTable::Snapshot() output (already collapsed to newest-wins per key).
+  // MemTable::Snapshot(read_version) output (collapsed to newest-wins per key
+  // at or below Fragment::read_version; unbounded MemTable::Snapshot() drops
+  // older_versions during collapse and is rejected if any entry has
+  // version > Fragment::read_version).
   const std::vector<std::pair<std::string, RowEntry>>* mem_rows = nullptr;
   // LSM generation of the artifact. The newest generation wins on a key
   // collision; a tombstone hides the whole key group.

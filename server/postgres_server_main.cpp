@@ -14,9 +14,16 @@
 #include <string_view>
 #include <thread>
 
+#include "common/platform/os.hpp"
 #include "common/platform/process.hpp"
-#include "recovery/recovery_manager.hpp"
 #include "server/postgres_server.hpp"
+
+#ifdef TINYLAMB_OS_POSIX
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -74,20 +81,46 @@ bool ParseUnsigned(std::string_view input, unsigned long* result) {
   return true;
 }
 
+bool SanitizeStandardFds() {
+#ifdef TINYLAMB_OS_POSIX
+  for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+    if (::fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
+      const int flags = (fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
+      int null_fd = -1;
+      do {
+        null_fd = ::open("/dev/null", flags);
+      } while (null_fd < 0 && errno == EINTR);
+      if (null_fd < 0) {
+        return false;
+      }
+      if (null_fd != fd) {
+        int dup_rc = -1;
+        do {
+          dup_rc = ::dup2(null_fd, fd);
+        } while (dup_rc < 0 && errno == EINTR);
+        ::close(null_fd);
+        if (dup_rc < 0) {
+          return false;
+        }
+      }
+    }
+  }
+#endif
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!SanitizeStandardFds()) {
+    std::cerr << "failed to sanitize closed standard file descriptors\n";
+    return 1;
+  }
   if (argc < 2) {
     Usage(std::cerr);
     return 2;
   }
-  // argv[1] is the database file; recognize --help/-h before it is consumed
-  // as a filename (the flag loop below starts at argv[2]).
-  if (const std::string_view first(argv[1]);
-      first == "--help" || first == "-h") {
-    Usage(std::cout);
-    return 0;
-  }
+  std::string database_path;
   tinylamb::PostgresServerOptions options;
   bool max_connections_from_cli = false;
   if (const char* env_password =
@@ -95,8 +128,17 @@ int main(int argc, char** argv) {
       env_password != nullptr && env_password[0] != '\0') {
     options.password = env_password;
   }
-  for (int i = 2; i < argc; ++i) {
+  for (int i = 1; i < argc; ++i) {
     const std::string_view argument(argv[i]);
+    if (argument == "--help" || argument == "-h") {
+      Usage(std::cout);
+      std::cout.flush();
+      if (!std::cout.good()) {
+        std::cerr << "failed to write help output to standard output\n";
+        return 1;
+      }
+      return 0;
+    }
     if (argument == "--host" && i + 1 < argc) {
       options.listen_address = argv[++i];
     } else if (argument == "--port" && i + 1 < argc) {
@@ -137,17 +179,29 @@ int main(int argc, char** argv) {
       options.allow_unauthenticated_remote = true;
     } else if (argument == "--force") {
       // Truncate a torn/unparsable WAL tail to its intact prefix instead of
-      // treating the corruption as fatal (the default).
-      tinylamb::RecoveryManager::SetTornTailTruncationAllowed(true);
+      // treating the corruption as fatal (the default). Applied inside
+      // PostgresServer::Listen() after listener/auth validation succeeds.
       options.force_recovery = true;
-    } else if (argument == "--help") {
-      Usage(std::cout);
-      return 0;
-    } else {
+    } else if (argument.empty()) {
+      std::cerr << "invalid empty database path\n";
+      Usage(std::cerr);
+      return 2;
+    } else if (argument.front() == '-') {
       std::cerr << "unknown argument: " << argument << '\n';
       Usage(std::cerr);
       return 2;
+    } else if (database_path.empty()) {
+      database_path = std::string(argument);
+    } else {
+      std::cerr << "unexpected extra argument: " << argument << '\n';
+      Usage(std::cerr);
+      return 2;
     }
+  }
+  if (database_path.empty()) {
+    std::cerr << "missing database file argument\n";
+    Usage(std::cerr);
+    return 2;
   }
   // Connection cap can be preset through the environment; the command line
   // flag overrides it. Connections beyond the limit are shed on accept.
@@ -189,7 +243,13 @@ int main(int argc, char** argv) {
       if (sigwait(&sigset, &sig) != 0) {
         continue;
       }
-      if (sig == SIGUSR1 || watcher_exiting.load(std::memory_order_acquire)) {
+      if (sig == SIGUSR1) {
+        if (watcher_exiting.load(std::memory_order_acquire)) {
+          break;
+        }
+        continue;
+      }
+      if (watcher_exiting.load(std::memory_order_acquire)) {
         break;
       }
       if (sig == SIGINT || sig == SIGTERM) {
@@ -223,9 +283,9 @@ int main(int argc, char** argv) {
     return 1;
   }
 #endif
-  // The constructor opens (and recovers) the database; a startup failure is
-  // reported by Listen() below instead of terminating the process.
-  instance = std::make_unique<tinylamb::PostgresServer>(argv[1], options);
+  // Listen() validates the listen address and auth policy before opening (and
+  // possibly force-recovering) the database.
+  instance = std::make_unique<tinylamb::PostgresServer>(database_path, options);
   std::string error;
   if (!instance->Listen(&error)) {
     std::cerr << "server startup failed: " << error << '\n';
@@ -239,6 +299,12 @@ int main(int argc, char** argv) {
             << options.listen_address << ':' << instance->BoundPort()
             << " with " << instance->ReadWorkerCount() << " read workers\n"
             << std::flush;
+  if (!std::cout.good()) {
+    std::cerr << "failed to write startup banner to standard output\n";
+    server.store(nullptr, std::memory_order_release);
+    instance->RequestStop();
+    return 1;
+  }
   const int result = instance->Run(&error);
   server.store(nullptr, std::memory_order_release);
 #ifndef TINYLAMB_OS_POSIX

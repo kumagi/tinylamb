@@ -53,6 +53,10 @@ class OracleError(Exception):
     pass
 
 
+class ParseError(OracleError):
+    pass
+
+
 class Unknown(Exception):
     pass
 
@@ -199,29 +203,36 @@ def logic(op, a, b):
 
 
 def like_match(value, pattern):
-    # Iterative matcher for % (any run) and _ (exactly one char).
+    # Two-pointer iterative matcher for % (any run) and _ (exactly one char).
+    # O(len(value) * len(pattern)) worst-case time, O(1) space.
     if is_null(value) or is_null(pattern):
         return Null("bool")
     if not isinstance(value, str) or not isinstance(pattern, str):
         raise OracleError("LIKE requires strings")
 
-    def rec(si, pi):
-        while pi < len(pattern):
-            c = pattern[pi]
-            if c == "%":
-                for k in range(len(value) - si, -1, -1):
-                    if rec(si + k, pi + 1):
-                        return True
-                return False
-            if si >= len(value):
-                return False
-            if c != "_" and c != value[si]:
-                return False
+    si = 0
+    pi = 0
+    star_pi = -1
+    star_si = 0
+    vlen = len(value)
+    plen = len(pattern)
+    while si < vlen:
+        if pi < plen and pattern[pi] == "%":
+            star_pi = pi
+            star_si = si
+            pi += 1
+        elif pi < plen and (pattern[pi] == "_" or pattern[pi] == value[si]):
             si += 1
             pi += 1
-        return si == len(value)
-
-    return rec(0, 0)
+        elif star_pi != -1:
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
+        else:
+            return False
+    while pi < plen and pattern[pi] == "%":
+        pi += 1
+    return pi == plen
 
 
 def eval_in(target, items):
@@ -467,7 +478,9 @@ def eval_node(node):
         lf, rf = to_float(l), to_float(r)
         res = (lf + rf if op == "safe_add" else lf - rf
                if op == "safe_subtract" else lf * rf)
-        return Null("float") if math.isinf(res) or math.isnan(res) else res
+        if math.isfinite(lf) and math.isfinite(rf) and not math.isfinite(res):
+            return Null("float")
+        return res
     if op == "safe_negate":
         a = eval_node(node[1])
         if is_null(a):
@@ -580,9 +593,10 @@ def eval_node(node):
         if rf == 0.0:
             if op == "safe_divide":
                 return Null("float")
-            if lf == 0.0:
+            if lf == 0.0 or math.isnan(lf):
                 return float("nan")
-            return math.copysign(float("inf"), lf)
+            sign = math.copysign(1.0, lf) * math.copysign(1.0, rf)
+            return math.copysign(float("inf"), sign)
         res = lf / rf
         if (op == "safe_divide" and math.isfinite(lf) and math.isfinite(rf) and
                 (math.isinf(res) or math.isnan(res))):
@@ -923,7 +937,7 @@ def tokenize(text):
             continue
         m = TOKEN_RE.match(text, pos)
         if not m:
-            raise OracleError("tokenize error at: " + text[pos:])
+            raise ParseError("tokenize error at: " + text[pos:])
         tokens.append(m.group(1))
         pos = m.end()
     return tokens
@@ -932,6 +946,8 @@ def tokenize(text):
 def parse_operand(tokens, pos):
     # Parses one operand, wrapping bare atoms into typed literal nodes so
     # the evaluator never sees an ambiguous raw atom.
+    if pos >= len(tokens):
+        raise ParseError("unexpected end of input")
     tok = tokens[pos]
     if tok == "(":
         return parse_list(tokens, pos)
@@ -953,34 +969,34 @@ def parse_operand(tokens, pos):
         return ["b", False], pos + 1
     if tok in ("int", "float", "bool", "string"):
         return tok, pos + 1  # type-name payload of (n ...)
-    raise OracleError("unexpected atom: " + tok)
+    raise ParseError("unexpected atom: " + tok)
 
 
 def parse_list(tokens, pos):
     def peek(p):
         if p >= len(tokens):
-            raise OracleError("unterminated list")
+            raise ParseError("unterminated list")
         return tokens[p]
 
     if peek(pos) != "(":
-        raise OracleError("expected '('")
+        raise ParseError("expected '('")
     pos += 1
     if peek(pos) == "(":
         # Branch pair (cond val) used by case: not an application.
         cond, pos = parse_operand(tokens, pos)
         val, pos = parse_operand(tokens, pos)
         if peek(pos) != ")":
-            raise OracleError("malformed branch pair")
+            raise ParseError("malformed branch pair")
         return ["pair", cond, val], pos + 1
     if peek(pos) == ")":
-        raise OracleError("expected operator")
+        raise ParseError("expected operator")
     op = tokens[pos]
     pos += 1
     if op in ("i", "f", "b", "s", "n"):
         # Literal constructor: the payload is raw, not a typed operand.
         payload, pos = parse_literal_payload(tokens, pos, op)
         if peek(pos) != ")":
-            raise OracleError("malformed literal")
+            raise ParseError("malformed literal")
         return [op, payload], pos + 1
     items = [op]
     while peek(pos) != ")":
@@ -992,26 +1008,26 @@ def parse_list(tokens, pos):
 def parse_literal_payload(tokens, pos, op):
     import math
     if pos >= len(tokens):
-        raise OracleError("unterminated literal")
+        raise ParseError("unterminated literal")
     tok = tokens[pos]
     if op == "n":
         if tok not in ("int", "float", "bool", "string"):
-            raise OracleError("bad null type: " + tok)
+            raise ParseError("bad null type: " + tok)
         return tok, pos + 1
     if op == "s":
         if not tok.startswith("'"):
-            raise OracleError("bad string literal: " + tok)
+            raise ParseError("bad string literal: " + tok)
         return tok[1:-1].replace("''", "'"), pos + 1
     if op == "b":
         if tok == "true":
             return True, pos + 1
         if tok == "false":
             return False, pos + 1
-        raise OracleError("bad bool literal: " + tok)
+        raise ParseError("bad bool literal: " + tok)
     if op == "i":
         if re.fullmatch(r"-?\d+", tok):
             return int(tok), pos + 1
-        raise OracleError("bad int literal: " + tok)
+        raise ParseError("bad int literal: " + tok)
     if op == "f":
         if tok == "nan":
             return math.nan, pos + 1
@@ -1022,8 +1038,8 @@ def parse_literal_payload(tokens, pos, op):
         try:
             return float(tok), pos + 1
         except ValueError:
-            raise OracleError("bad float literal: " + tok)
-    raise OracleError("unknown literal: " + op)
+            raise ParseError("bad float literal: " + tok)
+    raise ParseError("unknown literal: " + op)
 
 
 def parse(tokens, pos=0):
@@ -1036,8 +1052,13 @@ def normalize(node):
 
 
 def evaluate(text):
-    node = normalize(parse(tokenize(text.strip()))[0])
-    return render(eval_node(node))
+    tokens = tokenize(text.strip())
+    if not tokens:
+        raise ParseError("empty expression")
+    node, pos = parse(tokens, 0)
+    if pos != len(tokens):
+        raise ParseError("trailing tokens: " + " ".join(tokens[pos:]))
+    return render(eval_node(normalize(node)))
 
 
 def values_match(actual_rendered, expected):
@@ -1082,14 +1103,107 @@ def values_match(actual_rendered, expected):
         return False
 
 
+def _quote_paren_state(text):
+    """Return (in_quote, paren_depth) after scanning SQL single-quoted strings."""
+    in_quote = False
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "'":
+                in_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        i += 1
+    return in_quote, depth
+
+
+def _split_tsv_respecting_quotes(line):
+    """Split a TSV record on tabs outside single-quoted string literals."""
+    parts = []
+    buf = []
+    in_quote = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_quote = False
+        else:
+            if ch == "'":
+                in_quote = True
+                buf.append(ch)
+            elif ch == "\t":
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _join_multiline_records(lines):
+    """Join lines that continue an open single-quoted string literal."""
+    records = []
+    buf = None
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if buf is not None:
+            buf += "\n" + line
+            in_quote, _ = _quote_paren_state(buf)
+            if not in_quote:
+                records.append(buf)
+                buf = None
+            continue
+        if not line or line.startswith("--"):
+            records.append(line)
+            continue
+        in_quote, _ = _quote_paren_state(line)
+        if in_quote:
+            buf = line
+        else:
+            records.append(line)
+    if buf is not None:
+        records.append(buf)
+    return records
+
+
 def extract_sexprs(lines):
     cases = []
-    for line in lines:
-        line = line.rstrip("\n")
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i].rstrip("\n")
+        i += 1
         if line.startswith("-- sexpr: "):
-            cases.append(line[len("-- sexpr: "):])
+            buf = line[len("-- sexpr: "):]
         elif line and not line.startswith("--") and line.startswith("("):
-            cases.append(line)
+            buf = line
+        else:
+            continue
+        in_quote, depth = _quote_paren_state(buf)
+        while (in_quote or depth > 0) and i < n:
+            buf += "\n" + lines[i].rstrip("\n")
+            i += 1
+            in_quote, depth = _quote_paren_state(buf)
+        cases.append(buf)
     return cases
 
 
@@ -1103,19 +1217,26 @@ def main(argv):
         lines = sys.stdin.readlines()
     # Batch cross-check mode: TSV lines "sexpr<TAB>expected" (e.g. dumped
     # from the C++ generator) are verified pairwise instead of printed.
-    # Checked first: corpus lines start with a seed, not "(".
-    paired = [line for line in lines
-              if line and not line.startswith("--") and "\t" in line]
+    # Tabs inside single-quoted string literals do not trigger paired mode.
+    records = _join_multiline_records(lines)
+    paired = []
+    for rec in records:
+        if rec and not rec.startswith("--"):
+            parts = _split_tsv_respecting_quotes(rec)
+            if len(parts) > 1:
+                paired.append((rec, parts))
     if paired:
         bad = 0
-        for line in paired:
+        for rec, parts in paired:
             # Accepts "sexpr<TAB>expected" and "seed<TAB>sexpr<TAB>expected".
-            parts = line.rstrip("\n").split("\t")
             if len(parts) == 3:
                 _, sexpr, expected = parts
             elif len(parts) == 2:
                 sexpr, expected = parts
             else:
+                print(f"ERROR\tmalformed paired line (expected 2 or 3 columns, "
+                      f"got {len(parts)}): {rec}", file=sys.stderr)
+                bad = 1
                 continue
             expected = expected.strip()
             try:
@@ -1146,6 +1267,9 @@ def main(argv):
             print("OK " + evaluate(sexpr))
         except Unknown as e:
             print("UNKNOWN " + str(e))
+        except ParseError as e:
+            print("ERROR " + str(e))
+            failed = 1
         except OracleError as e:
             print("ERROR " + str(e))
         except Exception as e:  # noqa: BLE001 -- oracle must not crash

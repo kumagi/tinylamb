@@ -464,6 +464,12 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       }
       ++pos;
     }
+    bool seen_y = false;
+    bool seen_m = false;
+    bool seen_d = false;
+    bool seen_h = false;
+    bool seen_min = false;
+    bool seen_sec = false;
     while (pos < s.size()) {
       if (s[pos] == 'T' || s[pos] == 't') {
         // ISO 8601 has a single date/time separator.  A second 'T' (e.g.
@@ -527,10 +533,22 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       sign = 1;
       if (!in_time) {
         if (desig == 'Y') {
+          if (seen_y) {
+            return fail("'" + s + "': duplicate 'Y' in ISO 8601 interval");
+          }
+          seen_y = true;
           parsed_y = static_cast<int64_t>(val);
         } else if (desig == 'M') {
+          if (seen_m) {
+            return fail("'" + s + "': duplicate 'M' in ISO 8601 interval");
+          }
+          seen_m = true;
           parsed_m = static_cast<int64_t>(val);
         } else if (desig == 'D') {
+          if (seen_d) {
+            return fail("'" + s + "': duplicate 'D' in ISO 8601 interval");
+          }
+          seen_d = true;
           parsed_d = static_cast<int64_t>(val);
         } else {
           return fail("'" + s + "': Unexpected '" + std::string(1, desig) +
@@ -538,10 +556,22 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
         }
       } else {
         if (desig == 'H') {
+          if (seen_h) {
+            return fail("'" + s + "': duplicate 'H' in ISO 8601 interval");
+          }
+          seen_h = true;
           parsed_h = static_cast<int64_t>(val);
         } else if (desig == 'M') {
+          if (seen_min) {
+            return fail("'" + s + "': duplicate 'M' in ISO 8601 interval");
+          }
+          seen_min = true;
           parsed_min = static_cast<int64_t>(val);
         } else if (desig == 'S') {
+          if (seen_sec) {
+            return fail("'" + s + "': duplicate 'S' in ISO 8601 interval");
+          }
+          seen_sec = true;
           parsed_sec = val;
         } else {
           return fail("'" + s + "': Unexpected '" + std::string(1, desig) +
@@ -1001,6 +1031,14 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
           } else {
             iv.months = checked_add(iv.months, val);
           }
+        } else if (u.find(" to ") != std::string::npos &&
+                   parts[0].find('-', 1) == std::string::npos &&
+                   parts[1].find(':') == std::string::npos) {
+          // A unit range with two bare integers whose span is not 2 (e.g.
+          // "1 2" YEAR TO DAY or "1 2" MONTH TO HOUR) must not fall through
+          // to the generic (months, days) interpretation and reinterpret the
+          // leading unit.
+          return fail("'" + s + "': Value does not match INTERVAL " + u);
         } else if (parts[0].find('-') != std::string::npos ||
                    parts[1].find(':') != std::string::npos) {
           iv.days = checked_add(iv.days, val);

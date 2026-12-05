@@ -13,7 +13,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | Variable | Meaning |
 | --- | --- |
 | `TINYLAMB_PAGE_POOL_BYTES` | Retired (ignored no-op): replaced by `TINYLAMB_MEMORY_LIMIT_BYTES` / `TINYLAMB_BUFFER_POOL_BYTES`. |
-| `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` | Override byte threshold above which `TlcsFile` uses paged `platform::Pread` + bounded LRU cache instead of mmap resident storage (default `min(ColumnarPoolLimit() / 2, 1 GiB)`). |
+| `TINYLAMB_TLCS_MMAP_LIMIT_BYTES` | Byte threshold above which `TlcsFile` uses paged `platform::Pread` + bounded LRU cache instead of mmap resident storage (`table/tlcs_file.cpp`). Effective cap is `min(EffectiveColumnarPoolMaxBytes() / 2, env.value_or(1 GiB))` where `EffectiveColumnarPoolMaxBytes() = min(ColumnarPoolLimit(), EffectivePoolMaxBytes(kColumnar))`; values exceeding `EffectiveColumnarPoolMaxBytes() / 2` are capped to that half-pool limit. |
 | `TINYLAMB_DISABLE_TLCS_STREAM_CACHE` | Presence-based A/B hatch (`table/tlcs_file.cpp`, `TlcsFile::StreamBlockCacheLimitBytes`): when set to any value (including `0` or empty string), returns `0` and disables the TLCS stream block cache. |
 | `TINYLAMB_TLCS_STREAM_CACHE_BYTES` | Decimal byte cap parsed with `std::strtoull` for the TLCS stream block cache (`table/tlcs_file.cpp`, `TlcsFile::StreamBlockCacheLimitBytes`). Bounded by the active `kColumnar` pool limit (`min(ColumnarPoolLimit(), EffectivePoolMaxBytes(kColumnar))`); default is `min(col_limit, 80% of physical RAM)`. Ignored when `TINYLAMB_DISABLE_TLCS_STREAM_CACHE` is set or `AlwaysSpillEnabled()` is active (both force `0`). |
 | `TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ` | Use coalesced windows by default for paged TLCS projections. Explicit direct reads still use their requested mode. |
@@ -34,7 +34,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_STATEMENT_TIMEOUT_MS` | Default per-statement timeout in milliseconds (default `0` = disabled; also configurable via `Transaction::SetStatementTimeout`). |
 | `TINYLAMB_DEADLOCK_POLICY` | Benchmark/test deadlock policy: `wait_die`, `wound_wait`, `deadlock_detect`/`detect`, or unset for engine default. |
 | `TINYLAMB_DISABLE_INDEX_RESERVATION` | Index undo-space diagnostic modes: `0`=on (default), `1`=off, `2`=no shared map, `3`=no per-transaction vector, `4`=registration on with admission discount off, `5`=discount on with tree drain retry off. |
-| `TINYLAMB_INTENT_NO_PROGRESS_RESET` | Presence-based (any value, including `=0`, enables): restores the entry-time write-intent deadline instead of the default no-progress reset. |
+| `TINYLAMB_INTENT_NO_PROGRESS_RESET` | Enabled when set to a nonempty value other than `"0"` (`transaction/transaction_manager.cpp`): restores the entry-time write-intent deadline instead of the default no-progress reset; unset, empty, or `"0"` keeps the default. |
 
 ## Executor / planner A-B hatches (aggregation)
 
@@ -152,8 +152,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_TEMP` | Directory for legacy `SpillFile` / `ProcessMemoryBudget::ResolveTempDirectory()` (default `std::filesystem::temp_directory_path()` unless registered DB directory overrides). |
 | `TINYLAMB_TEMP_DIR` | Override directory specifically checked by `SpillStore` (`common/spill/spill_store.cpp`). |
 | `TINYLAMB_MEMORY_LIMIT_BYTES` | Process-wide limit for tracked storage + columnar + query + tx memory (`ProcessMemoryBudget`). Default 16 GiB (min supported 1 GiB); `0` disables the limit; `auto` scales to half of physical memory (min 16 GiB) and lifts the fixed 4 GiB storage / 8 GiB columnar cache caps. See [ADR 0003](adr/0003-memory-budget-thresholds.md). |
-| `TINYLAMB_BUFFER_POOL_BYTES` | Cap for the storage pool (resident row pages). Default `min(4 GiB, limit / 4)`. |
-| `TINYLAMB_COLUMNAR_CACHE_BYTES` | Cap for the columnar cache pool. Default `min(8 GiB, limit / 2)`; the shared soft limit and other pools' floors further constrain reservations. |
+| `TINYLAMB_BUFFER_POOL_BYTES` | Cap for the storage pool (resident row pages). Default `min(4 GiB, limit / 4)` when `TINYLAMB_MEMORY_LIMIT_BYTES` is positive (`limit / 4` under `auto`, or fixed `4 GiB` when `TINYLAMB_MEMORY_LIMIT_BYTES=0`). |
+| `TINYLAMB_COLUMNAR_CACHE_BYTES` | Cap for the columnar cache pool. Default `min(8 GiB, limit / 2)` when `TINYLAMB_MEMORY_LIMIT_BYTES` is positive (`limit / 2` under `auto`, or fixed `8 GiB` when `TINYLAMB_MEMORY_LIMIT_BYTES=0`); the shared soft limit and other pools' floors further constrain reservations. |
 | `TINYLAMB_STORAGE_FLOOR_PCT` | Minimum `M_t` percentage guaranteed for `storage` pool (default `25`). |
 | `TINYLAMB_QUERY_FLOOR_PCT` | Minimum `M_t` percentage guaranteed for `query` pool (default `25`). |
 | `TINYLAMB_TX_FLOOR_PCT` | Minimum `M_t` percentage guaranteed for `tx` pool (default `5`). |
@@ -212,7 +212,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_EXPR_REGRESSION_DIR` | Directory of expression-oracle fuzzer regression `.test` cases replayed by `ExprOracleFuzzer.ReplayRegressionDir` (`query/expr_oracle_fuzzer_test.cpp`). |
 | `TINYLAMB_FORCE_COLOR` | If present, enables colored log output even when stderr is redirected. |
 | `TINYLAMB_LOG_LEVEL` | Minimum log level at process startup (default: TRACE). Accepts TRACE, DEBUG, USER, INFO, NOTICE, WARN, ERROR, ALERT, and FATAL, case-insensitively. |
-| `TINYLAMB_PIPELINE_METRICS` | If present, enables optional pipeline timing metrics. |
 | `TINYLAMB_PLANCACHE_REGRESSION_DIR` | Directory of SQL plan-cache fuzzer regression cases to replay. |
 
 | Variable | Meaning |
@@ -258,14 +257,14 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_LEX_DIM_PREFIX_TOPK` | Presence-based A/B hatch: disable lexicographic dimension-prefix Top-K fast path in `executor/relational_ordered_limits.cpp`. |
 | `TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG` | Presence-based A/B hatch: disable local-dictionary two-stage aggregation fast path. |
 | `TINYLAMB_DISABLE_MARKET_SHARE_ROUTES` | Presence-based A/B hatch: disable market-share specialized routes in `executor/relational_market_share.cpp`. |
-| `TINYLAMB_DISABLE_NTH_NON_NULL_FRAME` | Presence-based A/B hatch: disable rank-indexed `NTH_VALUE ... IGNORE NULLS` frame evaluation. |
+| `TINYLAMB_DISABLE_NTH_NON_NULL_FRAME` | Disable rank-indexed `NTH_VALUE ... IGNORE NULLS` frame evaluation when set to a nonempty value not starting with `0` (`executor/detail/window_eval.cpp`); unset, empty, or `0`-prefixed keeps it enabled. |
 | `TINYLAMB_DISABLE_ORDERED_FETCH` | Presence-based A/B hatch: disable ordered-fetch fast path. |
-| `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Presence-based A/B hatch: disable packed order-key encoding. |
+| `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Disable packed order-key encoding when set to a nonempty value not starting with `0` (`executor/detail/ooc/external_sorter.cpp`, `executor/sort.cpp`); unset, empty, or `0`-prefixed keeps it enabled. |
 | `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Presence-based A/B hatch: disable post-join dead-column pruning in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD` | Presence-based A/B hatch: disable promo-return threshold fast path. |
 | `TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY` | Disable correlated `ANY`/`ALL` range-summary rewrite when set to a non-empty value not starting with `0` (e.g. `1`); unset, empty, or `0` keeps it enabled. |
 | `TINYLAMB_DISABLE_RADIX_SORT` | Presence-based A/B hatch: disable radix sort fast path. |
-| `TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX` | Presence-based A/B hatch: disable persistent range-distinct index fast path. |
+| `TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX` | Disable persistent range-distinct index fast path when set to a nonempty value not starting with `0` (`executor/detail/window_eval.cpp`); unset, empty, or `0`-prefixed keeps it enabled. |
 | `TINYLAMB_DISABLE_REBUCKET_ORDERS` | Presence-based A/B hatch: disable rebucket-orders optimization. |
 | `TINYLAMB_DISABLE_RECIPROCAL_DIVMOD` | Presence-based A/B hatch: disable reciprocal-multiply division/modulo optimization in `expression/bytecode.cpp`. |
 | `TINYLAMB_DISABLE_RETIRE_WITNESS` | Presence-based A/B hatch: disable witness-count retirement optimization. |
@@ -325,6 +324,14 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_PARSE_CACHE_SIZE` | Total parse-cache capacity, divided across 16 shards; values below 16 are ignored. |
 | `TINYLAMB_SMALL_HASH_IDX` | Use two hash slots per PAX row instead of four, rounded up to a power of two. |
 | `TINYLAMB_VALDBG` | PAX validation diagnostics. |
+| `TINYLAMB_DISABLE_FUSED_FILTER_PROJECT` | Presence-based A/B hatch: disable fusing a trailing simple column `ProjectOp` into the preceding `FilterOp` during pipeline lowering (`executor/pipeline_lowering.cpp`). |
+| `TINYLAMB_DISABLE_PAX_JIT` | Presence-based A/B hatch: disable PAX compressed JIT execution and full-`PaxChunk` JIT reuse/build (`executor/detail/parallel_table_scan.cpp`, `executor/detail/typed_stream_aggregate_direct.cpp`, `table/lstable_bridge.cpp`). |
+| `TINYLAMB_PAX_JIT_MIN_ROWS` | Unsigned integer minimum table row count to engage PAX compressed JIT (default `4096`; `executor/detail/parallel_table_scan.cpp`, `executor/detail/typed_stream_aggregate_direct.cpp`). |
+| `TINYLAMB_PAX_JIT_THREADS` | Integer worker thread count for PAX compressed JIT (parsed with `std::atoi`, clamped to `>= 1`; `executor/detail/parallel_table_scan.cpp`, `executor/detail/typed_stream_aggregate_direct.cpp`). |
+| `TINYLAMB_PAX_JIT_MAX_ROWS` | Unsigned integer maximum table row count allowed when building a full `PaxChunk` for PAX JIT (default `10000000`; `table/lstable_bridge.cpp`). |
+| `TINYLAMB_DISABLE_PAX_NATIVE_ENCODING` | Disable PAX native column encoding in `table/lstable_bridge.cpp` and `table/tlcs_file.cpp`; PAX native encoding is used only when unset or exactly `"0"`. |
+| `TINYLAMB_DISABLE_ROLLUP_PREFIX_TOPK` | Presence-based A/B hatch (cached once per process): disable the rollup partition-prefix Top-K fast path (`executor/relational_ordered_limits.cpp`). |
+| `TINYLAMB_DEBUG_ROLLUP_PREFIX` | Presence-based diagnostic: print `[rollup-prefix] bail=<tag>` to stderr when the rollup partition-prefix Top-K fast path bails out (`executor/relational_ordered_limits.cpp`). |
 
 ## Remote fuzzing and cross-build
 
@@ -358,4 +365,4 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 `plan/optimizer.cpp`); the reader was removed in #1701, so it now has no C++
 reader at all and should be treated as a fully removed name.
 
-Retired names removed from the active inventory: `TINYLAMB_ALLOW_TMP_PARSER_SHIM`, `TINYLAMB_BPT_CONC_FUZZ_SEED`, `TINYLAMB_CHECKPOINT_FLUSH_MS`, `TINYLAMB_CORRUPT_TAIL_PROBE`, `TINYLAMB_CRC_BITFLIP_PROBE`, `TINYLAMB_DISABLE_ANCHOR_VOID`, `TINYLAMB_DISABLE_EXACT_GID_PARTIALS`, `TINYLAMB_DISABLE_EXACT_MOMENT_FUSION`, `TINYLAMB_DISABLE_FUSED_WORKER_POOL`, `TINYLAMB_DISABLE_ORDERED_STAT_PARTITIONS`, `TINYLAMB_DISABLE_PARALLEL_JOIN_RELEASE`, `TINYLAMB_DISABLE_PARALLEL_WINDOW_EMIT`, `TINYLAMB_DISABLE_READBUF_NOINIT`, `TINYLAMB_DISABLE_REDO_REINSERT_FLOOR`, `TINYLAMB_DISABLE_SEPARATOR_SWEEP`, `TINYLAMB_DISABLE_SPARSE_JOIN_RESIDUAL`, `TINYLAMB_DISABLE_STREAM_GROUPED_JOIN`, `TINYLAMB_RECOVERY_TRACE`, `TINYLAMB_RECOVERY_WORKERS`, `TINYLAMB_TEST_UNDO_STOP_AFTER`, `TINYLAMB_TRY_EXACT_ROLLUP`, `TINYLAMB_TRY_SHARED_GROUPING_SETS`, `TINYLAMB_WAL_FREE_WARN_BYTES`. They have no current C++ readers. `TINYLAMB_PAGE_POOL_BYTES` is listed above as retired-but-tolerated: no C++ code reads it.
+Retired names removed from the active inventory: `TINYLAMB_ALLOW_TMP_PARSER_SHIM`, `TINYLAMB_BPT_CONC_FUZZ_SEED`, `TINYLAMB_CHECKPOINT_FLUSH_MS`, `TINYLAMB_CORRUPT_TAIL_PROBE`, `TINYLAMB_CRC_BITFLIP_PROBE`, `TINYLAMB_DISABLE_ANCHOR_VOID`, `TINYLAMB_DISABLE_EXACT_GID_PARTIALS`, `TINYLAMB_DISABLE_EXACT_MOMENT_FUSION`, `TINYLAMB_DISABLE_FUSED_WORKER_POOL`, `TINYLAMB_DISABLE_ORDERED_STAT_PARTITIONS`, `TINYLAMB_DISABLE_PARALLEL_JOIN_RELEASE`, `TINYLAMB_DISABLE_PARALLEL_WINDOW_EMIT`, `TINYLAMB_DISABLE_READBUF_NOINIT`, `TINYLAMB_DISABLE_REDO_REINSERT_FLOOR`, `TINYLAMB_DISABLE_SEPARATOR_SWEEP`, `TINYLAMB_DISABLE_SPARSE_JOIN_RESIDUAL`, `TINYLAMB_DISABLE_STREAM_GROUPED_JOIN`, `TINYLAMB_PIPELINE_METRICS`, `TINYLAMB_RECOVERY_TRACE`, `TINYLAMB_RECOVERY_WORKERS`, `TINYLAMB_TEST_UNDO_STOP_AFTER`, `TINYLAMB_TRY_EXACT_ROLLUP`, `TINYLAMB_TRY_SHARED_GROUPING_SETS`, `TINYLAMB_WAL_FREE_WARN_BYTES`. They have no current C++ readers. `TINYLAMB_PAGE_POOL_BYTES` is listed above as retired-but-tolerated: no C++ code reads it.

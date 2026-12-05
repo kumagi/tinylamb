@@ -218,9 +218,9 @@ std::vector<std::pair<std::string, RowEntry>> MemTable::SnapshotShard(
       }
     }
     if (visible != nullptr) {
-      out.emplace_back(std::string(it.Key()),
-                       RowEntry(visible->row, visible->is_deleted,
-                                visible->version));
+      out.emplace_back(
+          std::string(it.Key()),
+          RowEntry(visible->row, visible->is_deleted, visible->version));
     }
     it.Next();
     if (dupes_other) {
@@ -461,7 +461,7 @@ Status MemTable::Sync(std::vector<char>* blob_out,
                       std::vector<uint32_t>* key_run_out,
                       std::vector<uint32_t>* row_run_out,
                       size_t* generation_out,
-                      std::vector<uint8_t>* deleted_out) {
+                      std::vector<uint8_t>* deleted_out) try {
   // One drain across all shards at a time; concurrent Sync waits for the
   // current flush to finish entirely (matches previous external contract).
   std::scoped_lock flush_lk(flush_mutex_);
@@ -674,6 +674,20 @@ Status MemTable::Sync(std::vector<char>* blob_out,
   }
   *generation_out = global_version_mode_ ? NextGlobalVersion() : generation_++;
   return Status::kSuccess;
+} catch (...) {
+  if (blob_out != nullptr) {
+    blob_out->clear();
+  }
+  if (key_run_out != nullptr) {
+    key_run_out->clear();
+  }
+  if (row_run_out != nullptr) {
+    row_run_out->clear();
+  }
+  if (deleted_out != nullptr) {
+    deleted_out->clear();
+  }
+  return StatusFromCurrentException("memtable sync failed");
 }
 
 }  // namespace tinylamb

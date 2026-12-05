@@ -843,6 +843,19 @@ bool DecodeRle8All(const char* r, uint32_t n, uint32_t param, const char* end,
   return true;
 }
 
+inline bool PaxHasBmi2() noexcept {
+#if defined(__BMI2__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool kHas = __builtin_cpu_supports("bmi2");
+  return kHas;
+#else
+  return true;
+#endif
+#else
+  return false;
+#endif
+}
+
 bool DecodeByteSliceAll(const char* region, uint32_t n, const char* end,
                         int64_t* out) {
   if (region == nullptr || end == nullptr || end < region || out == nullptr) {
@@ -862,23 +875,25 @@ bool DecodeByteSliceAll(const char* region, uint32_t n, const char* end,
   }
   std::fill(out, out + n, int64_t{0});
   uint32_t row = 0;
-#ifdef __BMI2__
-  constexpr uint64_t kLaneBits = 0x0101010101010101ULL;
-  for (; row + 8 <= n; row += 8) {
-    const size_t byte = row >> 3;
-    for (uint32_t base = 0; base < width; base += 8) {
-      uint64_t packed = 0;
-      const uint32_t lanes = std::min(8U, width - base);
-      for (uint32_t lane = 0; lane < lanes; ++lane) {
-        const size_t offset =
-            1 + (static_cast<size_t>(base + lane) * stride) + byte;
-        packed |= static_cast<uint64_t>(static_cast<uint8_t>(region[offset]))
-                  << (lane * 8);
-      }
-      const uint64_t target = 0xffULL << base;
-      for (uint32_t lane = 0; lane < 8; ++lane) {
-        const uint64_t value = _pext_u64(packed, kLaneBits << (7U - lane));
-        out[row + lane] |= static_cast<int64_t>(_pdep_u64(value, target));
+#if defined(__BMI2__)
+  if (PaxHasBmi2()) {
+    constexpr uint64_t kLaneBits = 0x0101010101010101ULL;
+    for (; row + 8 <= n; row += 8) {
+      const size_t byte = row >> 3;
+      for (uint32_t base = 0; base < width; base += 8) {
+        uint64_t packed = 0;
+        const uint32_t lanes = std::min(8U, width - base);
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          const size_t offset =
+              1 + (static_cast<size_t>(base + lane) * stride) + byte;
+          packed |= static_cast<uint64_t>(static_cast<uint8_t>(region[offset]))
+                    << (lane * 8);
+        }
+        const uint64_t target = 0xffULL << base;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+          const uint64_t value = _pext_u64(packed, kLaneBits << (7U - lane));
+          out[row + lane] |= static_cast<int64_t>(_pdep_u64(value, target));
+        }
       }
     }
   }
@@ -1286,18 +1301,91 @@ int64_t SimdForValueAt(const SimdForRegion& p, uint32_t idx) {
 }
 
 void DecodeSimdForAll(const SimdForRegion& p, int64_t* out) {
+  if (p.n == 0) {
+    return;
+  }
   const uint32_t w = p.w;
-  const uint64_t gv = SimdForGroupValues(w);
+  const uint32_t per_lane = SimdForPerLane(w);
+  const uint32_t gv = kSimdForLanes * per_lane;
   const auto base_u = static_cast<uint64_t>(p.base);
   const uint64_t mask = SimdForMask(w);
-  for (uint32_t idx = 0; idx < p.n; ++idx) {
-    const auto g = static_cast<uint32_t>(idx / gv);
-    const auto r = static_cast<uint32_t>(idx % gv);
-    const char* lane = p.groups +
-                       (static_cast<size_t>(g) * kSimdForGroupBytes) +
-                       (static_cast<size_t>(r & 3U) * 8U);
-    const uint64_t word = ReadBE64(lane);
-    out[idx] = static_cast<int64_t>(base_u + ((word >> ((r >> 2) * w)) & mask));
+  const uint32_t full_groups = p.n / gv;
+  const uint32_t rem = p.n % gv;
+
+#ifdef __AVX2__
+  const __m256i bswap =
+      _mm256_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7,
+                       6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+  const __m256i mask_v = _mm256_set1_epi64x(static_cast<long long>(mask));
+  const __m256i base_v = _mm256_set1_epi64x(p.base);
+  const __m128i shift_v = _mm_cvtsi32_si128(static_cast<int>(w));
+  for (uint32_t g = 0; g < full_groups; ++g) {
+    const char* grp = p.groups + (static_cast<size_t>(g) * kSimdForGroupBytes);
+    int64_t* dst = out + (static_cast<size_t>(g) * gv);
+    __m256i cur = _mm256_shuffle_epi8(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(grp)), bswap);
+    for (uint32_t slot = 0; slot < per_lane; ++slot) {
+      const __m256i d = _mm256_and_si256(cur, mask_v);
+      const __m256i v = _mm256_add_epi64(d, base_v);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (slot * 4U)), v);
+      if (slot + 1 < per_lane) {
+        cur = _mm256_srl_epi64(cur, shift_v);
+      }
+    }
+  }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  const uint64x2_t mask_v = vdupq_n_u64(mask);
+  const uint64x2_t base_v = vdupq_n_u64(base_u);
+  const int64x2_t rshift_v = vdupq_n_s64(-static_cast<int64_t>(w));
+  for (uint32_t g = 0; g < full_groups; ++g) {
+    const char* grp = p.groups + (static_cast<size_t>(g) * kSimdForGroupBytes);
+    int64_t* dst = out + (static_cast<size_t>(g) * gv);
+    uint64x2_t cur0 = vreinterpretq_u64_u8(
+        vrev64q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(grp))));
+    uint64x2_t cur1 = vreinterpretq_u64_u8(
+        vrev64q_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(grp + 16))));
+    for (uint32_t slot = 0; slot < per_lane; ++slot) {
+      const uint64x2_t v0 = vaddq_u64(vandq_u64(cur0, mask_v), base_v);
+      const uint64x2_t v1 = vaddq_u64(vandq_u64(cur1, mask_v), base_v);
+      vst1q_s64(dst + (slot * 4U), vreinterpretq_s64_u64(v0));
+      vst1q_s64(dst + (slot * 4U) + 2, vreinterpretq_s64_u64(v1));
+      if (slot + 1 < per_lane) {
+        cur0 = vshlq_u64(cur0, rshift_v);
+        cur1 = vshlq_u64(cur1, rshift_v);
+      }
+    }
+  }
+#else
+  for (uint32_t g = 0; g < full_groups; ++g) {
+    const char* grp = p.groups + (static_cast<size_t>(g) * kSimdForGroupBytes);
+    int64_t* dst = out + (static_cast<size_t>(g) * gv);
+    uint64_t lanes[4] = {ReadBE64(grp), ReadBE64(grp + 8), ReadBE64(grp + 16),
+                         ReadBE64(grp + 24)};
+    for (uint32_t slot = 0; slot < per_lane; ++slot) {
+      dst[(slot * 4U) + 0] = static_cast<int64_t>(base_u + (lanes[0] & mask));
+      dst[(slot * 4U) + 1] = static_cast<int64_t>(base_u + (lanes[1] & mask));
+      dst[(slot * 4U) + 2] = static_cast<int64_t>(base_u + (lanes[2] & mask));
+      dst[(slot * 4U) + 3] = static_cast<int64_t>(base_u + (lanes[3] & mask));
+      if (slot + 1 < per_lane) {
+        lanes[0] >>= w;
+        lanes[1] >>= w;
+        lanes[2] >>= w;
+        lanes[3] >>= w;
+      }
+    }
+  }
+#endif
+
+  if (rem > 0) {
+    const char* grp =
+        p.groups + (static_cast<size_t>(full_groups) * kSimdForGroupBytes);
+    int64_t* dst = out + (static_cast<size_t>(full_groups) * gv);
+    const uint64_t lanes[4] = {ReadBE64(grp), ReadBE64(grp + 8),
+                               ReadBE64(grp + 16), ReadBE64(grp + 24)};
+    for (uint32_t r = 0; r < rem; ++r) {
+      dst[r] = static_cast<int64_t>(
+          base_u + ((lanes[r & 3U] >> ((r >> 2) * w)) & mask));
+    }
   }
 }
 
@@ -1498,10 +1586,12 @@ uint64_t BitRev64(uint64_t x) {
 // position q sits at bit q, so one pdep+tzcnt names it; the portable
 // fallback clears the k highest set bits one at a time (same answer).
 uint64_t SelectFromWord(uint64_t word, uint64_t k) {
-#ifdef __BMI2__
-  return static_cast<uint64_t>(
-      __builtin_ctzll(_pdep_u64(1ULL << k, BitRev64(word))));
-#else
+#if defined(__BMI2__)
+  if (PaxHasBmi2()) {
+    return static_cast<uint64_t>(
+        __builtin_ctzll(_pdep_u64(1ULL << k, BitRev64(word))));
+  }
+#endif
   uint64_t x = word;
   while (k > 0) {
     const int hi = 63 - __builtin_clzll(x);
@@ -1509,7 +1599,6 @@ uint64_t SelectFromWord(uint64_t word, uint64_t k) {
     --k;
   }
   return static_cast<uint64_t>(__builtin_clzll(x));
-#endif
 }
 
 // Directory-guided variant (see definition): same answer, jumps to the
@@ -1542,7 +1631,13 @@ uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B) {
 uint32_t PopcountBits(const char* b, uint32_t p) {
   const uint32_t full = p >> 3;
   uint32_t cnt = 0;
-  for (uint32_t i = 0; i < full; ++i) {
+  uint32_t i = 0;
+  for (; i + 8 <= full; i += 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, b + i, 8);
+    cnt += static_cast<uint32_t>(__builtin_popcountll(w));
+  }
+  for (; i < full; ++i) {
     cnt += static_cast<uint32_t>(__builtin_popcount(
         static_cast<unsigned int>(static_cast<uint8_t>(b[i]))));
   }
@@ -1552,9 +1647,8 @@ uint32_t PopcountBits(const char* b, uint32_t p) {
   // byte past the bitmap (unconditional read = latent OOB).
   if (rem != 0) {
     const auto last = static_cast<uint8_t>(b[full]);
-    for (uint32_t i = 0; i < rem; ++i) {
-      cnt += static_cast<uint32_t>((last >> (7 - i)) & 1);
-    }
+    cnt += static_cast<uint32_t>(
+        __builtin_popcount(static_cast<unsigned int>(last >> (8U - rem))));
   }
   return cnt;
 }
@@ -1604,11 +1698,16 @@ bool ParseWaveletRRegion(const char* r, uint32_t n, uint32_t param,
   for (uint32_t level = 0; level < width; ++level) {
     const char* bitmap = p.bitmaps + (static_cast<size_t>(level) * stride);
     const char* table = p.ranks + (static_cast<size_t>(level) * rank_count * 2);
+    uint32_t running = 0;
+    uint32_t prev_pos = 0;
     for (uint32_t block = 0; block < rank_count; ++block) {
       const uint32_t position =
           block * kWaveletRRankEvery >= n ? n : block * kWaveletRRankEvery;
-      if (ReadBE16(table + (static_cast<size_t>(block) * 2)) !=
-          PopcountBits(bitmap, position)) {
+      if (position > prev_pos) {
+        running += PopcountBits(bitmap + (prev_pos >> 3), position - prev_pos);
+        prev_pos = position;
+      }
+      if (ReadBE16(table + (static_cast<size_t>(block) * 2)) != running) {
         return false;
       }
     }
@@ -1627,16 +1726,15 @@ uint32_t WaveletRRankOne(const WaveletRRegion& p, uint32_t level,
   const uint32_t offset = position - start;
   const uint32_t words = offset / 64;
   for (uint32_t i = 0; i < words; ++i) {
-    rank += static_cast<uint32_t>(__builtin_popcountll(
-        ReadBE64(bitmap + (start / 8) + (static_cast<size_t>(i) * 8))));
+    uint64_t w = 0;
+    std::memcpy(&w, bitmap + (start / 8) + (static_cast<size_t>(i) * 8), 8);
+    rank += static_cast<uint32_t>(__builtin_popcountll(w));
   }
   const uint32_t bits = offset & 63U;
   if (bits != 0) {
     const char* partial =
         bitmap + (start / 8) + (static_cast<size_t>(words) * 8);
-    for (uint32_t i = 0; i < bits; ++i) {
-      rank += static_cast<uint8_t>(partial[i >> 3] >> (7U - (i & 7U))) & 1U;
-    }
+    rank += PopcountBits(partial, bits);
   }
   return rank;
 }
@@ -5074,7 +5172,7 @@ void DecodeBp128Block(const Bp128Region& region, uint32_t block,
     DecodeBp128Block64(decoded, output);
     return;
   }
-  if (decoded.width != 0 && decoded.width <= 32) {
+  if (PaxHasBmi2() && decoded.width != 0 && decoded.width <= 32) {
     const uint32_t width = decoded.width;
     const uint32_t lanes = width <= 8 ? 4 : 2;
     const uint64_t field_mask = (1ULL << width) - 1ULL;

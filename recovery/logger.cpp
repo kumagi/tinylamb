@@ -1612,35 +1612,41 @@ void Logger::SetRecycleBoundaryValidator(std::function<bool(lsn_t)> validator) {
 }
 
 lsn_t Logger::RecycleUpTo(lsn_t floor) {
-  std::scoped_lock segment_guard(segment_mu_);
   lsn_t recycled_to = 0;
-  // Snapshot the live segment index once: the flush worker may roll to a
-  // fresh segment concurrently, and that segment is never a recycle
-  // candidate (its records sit above any floor the checkpoint computed).
-  const uint64_t highest_deletable = current_segment_;
+  uint64_t start_segment = 0;
+  uint64_t highest_deletable = 0;
+  std::function<bool(lsn_t)> validator;
+  {
+    std::scoped_lock segment_guard(segment_mu_);
+    // Snapshot the live segment range and validator once, then release
+    // segment_mu_ before running the validator or filesystem I/O. The
+    // boundary validator may read through RecoveryManager -> WaitForDurable,
+    // which waits on LoggerWork (which needs segment_mu_ to flush and advance
+    // DurableLSN). Holding segment_mu_ across the validator would deadlock.
+    start_segment = lowest_segment_;
+    highest_deletable = current_segment_;
+    validator = recycle_boundary_validator_;
+  }
   std::error_code ec;
   // Start at the retained start, not at 0: every index below lowest_segment_
-  // was removed by an earlier recycle (or never existed), and re-walking
-  // that prefix would make checkpoint cost grow with the total WAL history
-  // ever written while holding segment_mu_ -- the mutex the WAL writer takes
-  // for every segment lookup.
-  for (uint64_t index = lowest_segment_; index < highest_deletable; ++index) {
+  // was removed by an earlier recycle (or never existed).
+  for (uint64_t index = start_segment; index < highest_deletable; ++index) {
     // Whole-segment rule: a segment is removable only when every byte it can
     // hold sits below the floor, i.e. its end ((index+1) * segment_size) is
     // at or below `floor`.
-    if (static_cast<lsn_t>(index + 1) * static_cast<lsn_t>(segment_size_) >
-        floor) {
+    const lsn_t next_segment_start =
+        static_cast<lsn_t>(index + 1) * static_cast<lsn_t>(segment_size_);
+    if (next_segment_start > floor) {
       break;
     }
     // Record-boundary rule: the next segment's first byte becomes the
     // retained start, so it must begin a record. A record straddling the
     // (index, index+1) boundary keeps its head in segment (index); while it
     // lives, segment (index) cannot be removed.
-    if (recycle_boundary_validator_) {
+    if (validator) {
       bool boundary_ok = false;
       try {
-        boundary_ok = recycle_boundary_validator_(
-            static_cast<lsn_t>(index + 1) * static_cast<lsn_t>(segment_size_));
+        boundary_ok = validator(next_segment_start);
       } catch (const std::exception& ex) {
         LOG(WARN) << "WAL recycle boundary validation failed at segment "
                   << (index + 1) << ": " << ex.what();
@@ -1678,17 +1684,26 @@ lsn_t Logger::RecycleUpTo(lsn_t floor) {
     if (!segment_exists) {
       // Already gone (earlier recycle or external cleanup): keep the cursor
       // honest so this index is never re-scanned.
-      lowest_segment_ = index + 1;
+      std::scoped_lock segment_guard(segment_mu_);
+      lowest_segment_ = std::max(lowest_segment_, index + 1);
       continue;
     }
     if (!std::filesystem::remove(path, ec) || ec) {
+      std::error_code recheck_ec;
+      if (!std::filesystem::exists(path, recheck_ec) && !recheck_ec) {
+        std::scoped_lock segment_guard(segment_mu_);
+        lowest_segment_ = std::max(lowest_segment_, index + 1);
+        continue;
+      }
       LOG(WARN) << "Failed to recycle WAL segment " << path.string() << ": "
                 << ec.message();
       break;  // Keep the tail contiguous: never create a hole.
     }
-    recycled_to =
-        static_cast<lsn_t>(index + 1) * static_cast<lsn_t>(segment_size_);
-    lowest_segment_ = index + 1;
+    recycled_to = next_segment_start;
+    {
+      std::scoped_lock segment_guard(segment_mu_);
+      lowest_segment_ = std::max(lowest_segment_, index + 1);
+    }
   }
   if (recycled_to != 0) {
     const Status directory_status = SyncDirectoryOf(base_path_);

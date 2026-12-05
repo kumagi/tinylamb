@@ -170,9 +170,12 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
   };
   bool tlcs_scanned = false;
   std::vector<TlcsRecoveryEntry> tlcs_entries;
+  std::vector<TlcsRecoveryEntry> tlcs_backup_entries;
   storage->pm_->SetColumnarStubHydrator(
-      [db_path = dbname_str + ".db", &tlcs_scanned,
-       &tlcs_entries](page_id_t pid) -> StatusOr<std::vector<std::string>> {
+      [db_path = dbname_str + ".db", &tlcs_scanned, &tlcs_entries,
+       &tlcs_backup_entries](
+          page_id_t pid,
+          slot_t expected_rows) -> StatusOr<std::vector<std::string>> {
         if (!tlcs_scanned) {
           tlcs_scanned = true;
           const std::filesystem::path p(db_path);
@@ -201,9 +204,22 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
               continue;
             }
             const std::string suffix = fname.substr(prefix.size());
-            if (suffix.empty() || !std::ranges::all_of(suffix, [](char c) {
-                  return c >= '0' && c <= '9';
-                })) {
+            const auto all_digits = [](std::string_view s) {
+              return !s.empty() && std::ranges::all_of(s, [](char c) {
+                return c >= '0' && c <= '9';
+              });
+            };
+            bool is_primary = all_digits(suffix);
+            bool is_backup = false;
+            if (!is_primary) {
+              const size_t bak_pos = suffix.find(".bak.");
+              if (bak_pos != std::string::npos) {
+                is_backup =
+                    all_digits(std::string_view(suffix).substr(0, bak_pos)) &&
+                    all_digits(std::string_view(suffix).substr(bak_pos + 5));
+              }
+            }
+            if (!is_primary && !is_backup) {
               it.increment(ec);
               if (ec) {
                 return StatusError(
@@ -217,7 +233,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
                 TlcsFile::OpenWithStoredSchema(entry.path().string(),
                                                &file_schema);
             if (opened.HasValue()) {
-              tlcs_entries.push_back(TlcsRecoveryEntry{
+              auto& target = is_primary ? tlcs_entries : tlcs_backup_entries;
+              target.push_back(TlcsRecoveryEntry{
                   .file = opened.MoveValue(),
                   .schema = std::move(file_schema),
               });
@@ -234,22 +251,43 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
             }
           }
         }
-        for (const TlcsRecoveryEntry& item : tlcs_entries) {
-          if (item.file->FindBlockIndex(pid) !=
-              LSTableStore::kInvalidBlockIndex) {
+        const auto try_hydrate_from =
+            [&](const std::vector<TlcsRecoveryEntry>& pool)
+            -> std::optional<StatusOr<std::vector<std::string>>> {
+          for (const TlcsRecoveryEntry& item : pool) {
+            const uint32_t bidx = item.file->FindBlockIndex(pid);
+            if (bidx == LSTableStore::kInvalidBlockIndex) {
+              continue;
+            }
+            StatusOr<uint32_t> rc = item.file->BlockRowCount(bidx);
+            if (!rc.HasValue() || rc.Value() != expected_rows) {
+              continue;
+            }
             std::vector<std::string> rows;
-            RETURN_IF_FAIL(item.file->DecodeBlockEncodedRowsByPid(
-                pid, item.schema, &rows));
+            Status st =
+                item.file->DecodeBlockEncodedRowsByPid(pid, item.schema, &rows);
+            if (!st.ok()) {
+              return st;
+            }
             return rows;
           }
+          return std::nullopt;
+        };
+        if (auto res = try_hydrate_from(tlcs_entries); res.has_value()) {
+          return std::move(*res);
+        }
+        if (auto res = try_hydrate_from(tlcs_backup_entries); res.has_value()) {
+          return std::move(*res);
         }
         return StatusError(
             StatusCode::kNotExists,
-            "no backing tlcs file covers stub page " + std::to_string(pid));
+            "no backing tlcs file covers stub page " + std::to_string(pid) +
+                " with expected row count " + std::to_string(expected_rows));
       });
   const Status recovered = storage->rm_->RecoverFrom(0, storage->tm_.get());
   storage->pm_->SetColumnarStubHydrator({});
   tlcs_entries.clear();
+  tlcs_backup_entries.clear();
   if (recovered != Status::kSuccess) {
     storage->pm_->GetPool()->DropAllPages();
     return recovered;

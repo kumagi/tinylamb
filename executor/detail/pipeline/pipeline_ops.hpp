@@ -208,10 +208,10 @@ class FusedFilterProjectOp final : public PipelineOperator {
   std::unique_ptr<Projection> projection_;
 };
 
-// Metadata pass-through preserving alias boundaries in EXPLAIN trees.
-// Copies the DataChunk (column buffers and payloads are deep-copied), so it
-// is not zero-copy; the copy is the price of handing downstream stages an
-// independent batch.
+// Metadata-only pass-through preserving alias boundaries in EXPLAIN trees.
+// PipelineExecutor::ApplyOperators skips IsPassThrough() operators without
+// copying the DataChunk or disturbing scratch_chunk_ buffer reuse; Process()
+// retains the copy fallback for any direct caller.
 class RenameOp final : public PipelineOperator {
  public:
   RenameOp(std::string physical, std::string relation)
@@ -224,6 +224,7 @@ class RenameOp final : public PipelineOperator {
   }
   [[nodiscard]] std::string Describe() const override { return "Rename"; }
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
+  [[nodiscard]] bool IsPassThrough() const noexcept override { return true; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:

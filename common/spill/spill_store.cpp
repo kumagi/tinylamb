@@ -294,7 +294,10 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
 
     const size_t limit_bytes = EffectiveTempLimitBytes();
     if (limit_bytes > 0) {
-      const uint64_t limit_blocks = limit_bytes / kBlockSize;
+      // Round up to whole blocks so a positive limit below kBlockSize (or not
+      // aligned to kBlockSize) grants at least the blocks needed to hold it
+      // rather than silently truncating to zero capacity.
+      const uint64_t limit_blocks = ((limit_bytes - 1) / kBlockSize) + 1;
       const uint64_t accounted_blocks = active_blocks_ + leaked_blocks_;
       if (accounted_blocks > limit_blocks ||
           needed_blocks > limit_blocks - accounted_blocks) {

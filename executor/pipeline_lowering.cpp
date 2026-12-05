@@ -2,6 +2,7 @@
 #include "executor/pipeline_lowering.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -64,6 +65,7 @@
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "plan/zigzag_join_plan.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 namespace {
@@ -198,6 +200,240 @@ bool ChildHasAnyOrder(const Plan& child) {
     }
   }
   return false;
+}
+
+// Returns true when `child` guarantees binary-collated ordering across every
+// output column (in any column permutation / direction), so equal rows are
+// adjacent and plain `DISTINCT` can stream in O(1) memory via
+// `AdjacentDistinctOp`.
+bool ChildOrderedOnAllColumns(const Plan& child) {
+  if (!child || child->OrderCollation() != Collation::kBinary) {
+    return false;
+  }
+  const Schema& schema = child->GetSchema();
+  const size_t n = schema.ColumnCount();
+  if (n == 0 || n > 16) {
+    return false;
+  }
+  std::vector<Expression> col_exprs;
+  col_exprs.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const ColumnName& name = schema.GetColumn(i).Name();
+    if (schema.Offset(name) != static_cast<int>(i)) {
+      return false;
+    }
+    col_exprs.push_back(ColumnValueExp(name));
+  }
+  std::vector<bool> used(n, false);
+  std::vector<Expression> exprs;
+  std::vector<bool> dirs;
+  exprs.reserve(n);
+  dirs.reserve(n);
+  for (size_t step = 0; step < n; ++step) {
+    bool matched = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (used[i]) {
+        continue;
+      }
+      exprs.push_back(col_exprs[i]);
+      dirs.push_back(true);
+      if (child->IsOrderedBy(exprs, dirs)) {
+        used[i] = true;
+        matched = true;
+        break;
+      }
+      dirs.back() = false;
+      if (child->IsOrderedBy(exprs, dirs)) {
+        used[i] = true;
+        matched = true;
+        break;
+      }
+      exprs.pop_back();
+      dirs.pop_back();
+    }
+    if (!matched) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ContainsOpaqueCapture(  // NOLINT(misc-no-recursion)
+    const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kQueryExp ||
+      expr->Type() == TypeTag::kLambdaExp) {
+    return true;
+  }
+  return std::ranges::any_of(ExpressionChildren(expr), ContainsOpaqueCapture);
+}
+
+Schema BuildSimpleProjectionSchema(
+    const Schema& src_schema, const std::vector<NamedExpression>& projections,
+    const std::vector<size_t>& proj_cols) {
+  std::vector<Column> cols;
+  cols.reserve(projections.size());
+  for (size_t i = 0; i < projections.size(); ++i) {
+    const Column& source = src_schema.GetColumn(proj_cols[i]);
+    if (projections[i].name.empty()) {
+      cols.push_back(source);
+    } else {
+      Column out(projections[i].name);
+      out.SetType(source.Type());
+      out.SetUnsigned(source.IsUnsigned());
+      cols.push_back(std::move(out));
+    }
+  }
+  return Schema("", std::move(cols));
+}
+
+bool TryFuseFilterProjectIntoRange(
+    std::vector<std::shared_ptr<PipelineOperator>>* operators, size_t end_idx,
+    const std::vector<NamedExpression>& projections, const Schema& src_schema,
+    const Schema* out_schema_opt) {
+  if (end_idx == 0 || projections.empty() ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") !=
+          nullptr) {
+    return false;
+  }
+  // Walk backward across layout-preserving boundaries (`RenameOp`, and
+  // `LimitOp` for pure-column projections only) to locate a fusible `FilterOp`.
+  size_t filter_idx = end_idx;
+  bool crossed_limit = false;
+  for (size_t i = end_idx; i > 0; --i) {
+    const auto* op = (*operators)[i - 1].get();
+    if (dynamic_cast<const RenameOp*>(op) != nullptr) {
+      continue;
+    }
+    if (dynamic_cast<const LimitOp*>(op) != nullptr) {
+      crossed_limit = true;
+      continue;
+    }
+    if (dynamic_cast<const FilterOp*>(op) != nullptr) {
+      filter_idx = i - 1;
+    }
+    break;
+  }
+  if (filter_idx == end_idx) {
+    return false;
+  }
+  const auto* filter_op =
+      static_cast<const FilterOp*>((*operators)[filter_idx].get());
+  if (filter_op->InputSchema().ColumnCount() != src_schema.ColumnCount()) {
+    return false;
+  }
+
+  std::vector<size_t> proj_cols;
+  proj_cols.reserve(projections.size());
+  bool all_simple_cols = true;
+  for (const auto& named : projections) {
+    if (!named.expression ||
+        named.expression->Type() != TypeTag::kColumnValue) {
+      all_simple_cols = false;
+      break;
+    }
+    const int off =
+        src_schema.Offset(named.expression->AsColumnValue().GetColumnName());
+    if (off < 0 || std::cmp_greater_equal(off, src_schema.ColumnCount())) {
+      all_simple_cols = false;
+      break;
+    }
+    proj_cols.push_back(static_cast<size_t>(off));
+  }
+  if (all_simple_cols) {
+    Expression pred = filter_op->Predicate();
+    Schema f_in_schema = filter_op->InputSchema();
+    Schema out_schema =
+        out_schema_opt != nullptr
+            ? *out_schema_opt
+            : BuildSimpleProjectionSchema(src_schema, projections, proj_cols);
+    (*operators)[filter_idx] = std::make_shared<FusedFilterProjectOp>(
+        std::move(pred), projections, std::move(proj_cols),
+        std::move(f_in_schema), std::move(out_schema));
+    return true;
+  }
+
+  // Expression projections cannot safely cross a `LimitOp`: evaluating
+  // fallible expressions on rows past the limit would alter SQL error
+  // semantics.
+  if (crossed_limit) {
+    return false;
+  }
+
+  // Expression projection: gather only the columns referenced by the
+  // projection expressions for surviving rows, then evaluate expressions
+  // strictly on those surviving rows. Subqueries (`kQueryExp`) and lambdas
+  // (`kLambdaExp`) may capture outer/row columns that `TouchedColumns()` omits,
+  // so bail out of narrowing whenever any projection expression contains them.
+  std::vector<size_t> needed_cols;
+  std::vector<std::pair<ColumnName, size_t>> touched_offsets;
+  for (const auto& named : projections) {
+    if (!named.expression || ContainsOpaqueCapture(named.expression)) {
+      return false;
+    }
+    for (const ColumnName& col_name : named.expression->TouchedColumns()) {
+      const int off = src_schema.Offset(col_name);
+      if (off < 0 || std::cmp_greater_equal(off, src_schema.ColumnCount())) {
+        return false;
+      }
+      needed_cols.push_back(static_cast<size_t>(off));
+      touched_offsets.emplace_back(col_name, static_cast<size_t>(off));
+    }
+  }
+  std::sort(needed_cols.begin(), needed_cols.end());
+  needed_cols.erase(std::unique(needed_cols.begin(), needed_cols.end()),
+                    needed_cols.end());
+  if (needed_cols.size() >= src_schema.ColumnCount()) {
+    return false;
+  }
+  std::vector<Column> narrow_cols;
+  narrow_cols.reserve(needed_cols.size());
+  for (const size_t c : needed_cols) {
+    narrow_cols.push_back(src_schema.GetColumn(c));
+  }
+  Schema narrow_schema(std::string(src_schema.Name()), std::move(narrow_cols));
+  for (const auto& [col_name, orig_off] : touched_offsets) {
+    const int noff = narrow_schema.Offset(col_name);
+    if (noff < 0 || static_cast<size_t>(noff) >= needed_cols.size() ||
+        needed_cols[static_cast<size_t>(noff)] != orig_off) {
+      return false;
+    }
+  }
+  Expression pred = filter_op->Predicate();
+  Schema f_in_schema = filter_op->InputSchema();
+  Schema out_schema =
+      out_schema_opt != nullptr ? *out_schema_opt : Schema("", {});
+  (*operators)[filter_idx] = std::make_shared<FusedFilterProjectOp>(
+      std::move(pred), projections, std::move(needed_cols),
+      std::move(f_in_schema), std::move(narrow_schema), std::move(out_schema),
+      /*evaluate_expressions=*/true);
+  return true;
+}
+
+void FusePipelineStageOperators(PipelineGraph* graph) {
+  if (graph == nullptr ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT") !=
+          nullptr) {
+    return;
+  }
+  for (PipelineStage& stage : graph->stages) {
+    size_t i = 0;
+    while (i < stage.operators.size()) {
+      const auto* proj_op =
+          dynamic_cast<const ProjectOp*>(stage.operators[i].get());
+      if (proj_op != nullptr &&
+          TryFuseFilterProjectIntoRange(&stage.operators, i,
+                                        proj_op->Expressions(),
+                                        proj_op->InputSchema(), nullptr)) {
+        stage.operators.erase(stage.operators.begin() +
+                              static_cast<std::ptrdiff_t>(i));
+        continue;
+      }
+      ++i;
+    }
+  }
 }
 
 const Index* ZigZagIndexOf(const Plan& plan) {
@@ -862,11 +1098,29 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           // Expression projection: gather only the columns referenced by the
           // projection expressions for surviving rows, then evaluate
           // expressions strictly on those surviving rows.
+          // Subqueries (`kQueryExp`) and lambdas (`kLambdaExp`) may capture
+          // outer/row columns that `TouchedColumns()` omits, so bail out of
+          // narrowing whenever any projection expression contains them.
+          auto contains_opaque_capture = [](const auto& self,
+                                            const Expression& expr) -> bool {
+            if (!expr) {
+              return false;
+            }
+            if (expr->Type() == TypeTag::kQueryExp ||
+                expr->Type() == TypeTag::kLambdaExp) {
+              return true;
+            }
+            return std::ranges::any_of(
+                ExpressionChildren(expr),
+                [&](const Expression& child) { return self(self, child); });
+          };
           std::vector<size_t> needed_cols;
           std::vector<std::pair<ColumnName, size_t>> touched_offsets;
           bool all_resolved = true;
           for (const auto& named : proj->Columns()) {
-            if (!named.expression) {
+            if (!named.expression ||
+                contains_opaque_capture(contains_opaque_capture,
+                                        named.expression)) {
               all_resolved = false;
               break;
             }

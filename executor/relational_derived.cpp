@@ -76,6 +76,144 @@ bool IsIdentityDerived(const SelectStatement& statement) {
       });
 }
 
+// Identity-derived flattening replaces `FROM (SELECT col1, ... FROM base) s`
+// with `FROM base AS s`. That is only sound when every column reference in the
+// parent query names a column actually projected by `derived`; otherwise
+// columns dropped by `derived` (e.g. `base.v` in `SELECT v FROM (SELECT k FROM
+// base) s`) would silently leak through instead of failing lookup (or
+// resolving to an outer correlated scope).
+bool ParentOnlyReferencesDerivedOutputs(const SelectStatement& statement,
+                                        const SelectSource& source,
+                                        const SelectStatement& derived) {
+  auto to_lower = [](std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+  };
+  std::unordered_set<std::string> derived_outputs;
+  derived_outputs.reserve(derived.SelectList().size());
+  for (const NamedExpression& item : derived.SelectList()) {
+    if (!item.expression || item.expression->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const std::string& output_name =
+        item.name.empty()
+            ? item.expression->AsColumnValue().GetColumnName().name
+            : item.name;
+    derived_outputs.insert(to_lower(output_name));
+  }
+  std::unordered_set<std::string> select_aliases;
+  select_aliases.reserve(statement.SelectList().size());
+  for (const NamedExpression& item : statement.SelectList()) {
+    if (!item.name.empty()) {
+      select_aliases.insert(to_lower(item.name));
+    }
+  }
+  auto check_expr = [&](const Expression& root, bool allow_select_aliases) {
+    if (!root) {
+      return true;
+    }
+    std::vector<Expression> stack{root};
+    while (!stack.empty()) {
+      Expression node = std::move(stack.back());
+      stack.pop_back();
+      if (!node) {
+        continue;
+      }
+      if (node->Type() == TypeTag::kQueryExp ||
+          node->Type() == TypeTag::kWindowFunctionExp) {
+        return false;
+      }
+      if (node->Type() == TypeTag::kColumnValue) {
+        const ColumnName& col = node->AsColumnValue().GetColumnName();
+        if (col.name == "*") {
+          return false;
+        }
+        const size_t dot = col.name.find('.');
+        const std::string base =
+            to_lower(dot == std::string::npos
+                         ? std::string_view(col.name)
+                         : std::string_view(col.name).substr(0, dot));
+        if (!col.schema.empty()) {
+          if (source.alias.empty() ||
+              !IdentifierEquals(col.schema, source.alias) ||
+              !derived_outputs.contains(base)) {
+            return false;
+          }
+        } else if (!derived_outputs.contains(base) &&
+                   !(allow_select_aliases && select_aliases.contains(base))) {
+          return false;
+        }
+        continue;
+      }
+      if (node->Type() == TypeTag::kAggregateExp) {
+        const AggregateExpression& agg = node->AsAggregateExpression();
+        if (!IsCountStar(agg) && agg.Child()) {
+          stack.push_back(agg.Child());
+        }
+        if (agg.Having() != AggregateHavingModifier::kNone &&
+            agg.HavingCondition()) {
+          stack.push_back(agg.HavingCondition());
+        }
+        if (agg.HasWhereFilter() && agg.WhereFilter()) {
+          stack.push_back(agg.WhereFilter());
+        }
+        if (agg.SecondaryArg()) {
+          stack.push_back(agg.SecondaryArg());
+        }
+        for (const Expression& arg : agg.TrailingArgs()) {
+          stack.push_back(arg);
+        }
+        for (const WindowOrderTerm& term : agg.InnerOrderBy()) {
+          stack.push_back(term.expression);
+        }
+        if (agg.HasInnerGroupBy()) {
+          for (const Expression& key : agg.InnerGroupBy()) {
+            stack.push_back(key);
+          }
+        }
+        continue;
+      }
+      for (const Expression& child : ExpressionChildren(node)) {
+        stack.push_back(child);
+      }
+    }
+    return true;
+  };
+  for (const NamedExpression& item : statement.SelectList()) {
+    if (!check_expr(item.expression, /*allow_select_aliases=*/false)) {
+      return false;
+    }
+  }
+  if (!check_expr(statement.WhereClause(), /*allow_select_aliases=*/false)) {
+    return false;
+  }
+  for (const Expression& expr : statement.DistinctOn()) {
+    if (!check_expr(expr, /*allow_select_aliases=*/true)) {
+      return false;
+    }
+  }
+  for (const Expression& expr : statement.GroupBy()) {
+    if (!check_expr(expr, /*allow_select_aliases=*/true)) {
+      return false;
+    }
+  }
+  if (!check_expr(statement.Having(), /*allow_select_aliases=*/true)) {
+    return false;
+  }
+  if (!check_expr(statement.Qualify(), /*allow_select_aliases=*/true)) {
+    return false;
+  }
+  for (const auto& term : statement.OrderBy()) {
+    if (!check_expr(term.expression, /*allow_select_aliases=*/true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool IsDeterministicProjectionExpression(  // NOLINT(misc-no-recursion)
     const Expression& expression) {
   if (!expression) {
@@ -975,7 +1113,8 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
       statement.SelectList(), [&](const NamedExpression& item) {
         return references_star(item.expression);
       });
-  if (!parent_has_star && IsIdentityDerived(derived)) {
+  if (!parent_has_star && IsIdentityDerived(derived) &&
+      ParentOnlyReferencesDerivedOutputs(statement, source, derived)) {
     SelectSource merged = derived.Sources()[0];
     if (source.sample && merged.sample) {
       return nullptr;

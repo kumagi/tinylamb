@@ -650,14 +650,19 @@ FAMILY_BY_KEY = {f.key: f for f in FAMILIES}
 # Answer comparison (multiset, tolerant floats)
 # --------------------------------------------------------------------------
 
+_NAN_SENTINEL = ("__nan__",)
+
+
 def cell_equal(a, b):
     if a is None or b is None:
         return a is b
     if isinstance(a, bool) or isinstance(b, bool):
-        return a == b
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
     if isinstance(a, int) and isinstance(b, int):
         return a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if math.isnan(a) and math.isnan(b):
+            return True
         return math.isclose(a, b, rel_tol=1e-7, abs_tol=0.01)
     return a == b
 
@@ -669,7 +674,29 @@ def _quantized(row):
     0.01-wide rounding bucket always satisfy it.  A differing bucket only
     means "try the slower exact path", never a false pass.
     """
-    return tuple(round(cell, 2) if isinstance(cell, float) else cell for cell in row)
+    out = []
+    for cell in row:
+        if isinstance(cell, bool):
+            out.append(("bool", cell))
+        elif isinstance(cell, float):
+            out.append(_NAN_SENTINEL if math.isnan(cell) else round(cell, 2))
+        else:
+            out.append(cell)
+    return tuple(out)
+
+
+def _exact_key(row):
+    out = []
+    for cell in row:
+        if isinstance(cell, bool):
+            out.append(("bool", cell))
+        elif isinstance(cell, float):
+            out.append(_NAN_SENTINEL if math.isnan(cell) else ("num", cell))
+        elif isinstance(cell, int):
+            out.append(("num", cell))
+        else:
+            out.append((type(cell).__name__, cell))
+    return tuple(out)
 
 
 def compare_rows(a, b):
@@ -679,15 +706,50 @@ def compare_rows(a, b):
     from collections import Counter
     if Counter(map(_quantized, a)) == Counter(map(_quantized, b)):
         return None
-    # Fallback for float results that straddle a quantization boundary.
-    unused = list(b)
+    # Remove exact matches first, then solve maximum bipartite matching on
+    # remaining rows so float values straddling a rounding boundary are matched
+    # cleanly without greedy false rejections.
+    b_counts = Counter(map(_exact_key, b))
+    rem_a = []
     for row in a:
-        for i, other in enumerate(unused):
-            if len(row) == len(other) and all(cell_equal(x, y) for x, y in zip(row, other)):
-                unused.pop(i)
-                break
+        key = _exact_key(row)
+        if b_counts[key] > 0:
+            b_counts[key] -= 1
         else:
-            return f"unmatched row {row!r}"
+            rem_a.append(row)
+    a_counts = Counter(map(_exact_key, a))
+    rem_b = []
+    for row in b:
+        key = _exact_key(row)
+        if a_counts[key] > 0:
+            a_counts[key] -= 1
+        else:
+            rem_b.append(row)
+    n = len(rem_a)
+    if n == 0:
+        return None
+    adj = [
+        [
+            j for j, other in enumerate(rem_b)
+            if len(row) == len(other) and all(cell_equal(x, y) for x, y in zip(row, other))
+        ]
+        for row in rem_a
+    ]
+    match_b = [-1] * n
+
+    def _dfs(u, seen):
+        for v in adj[u]:
+            if seen[v]:
+                continue
+            seen[v] = True
+            if match_b[v] == -1 or _dfs(match_b[v], seen):
+                match_b[v] = u
+                return True
+        return False
+
+    for u in range(n):
+        if not adj[u] or not _dfs(u, [False] * n):
+            return f"unmatched row {rem_a[u]!r}"
     return None
 
 
@@ -705,6 +767,7 @@ class DuckDBEngine:
     def __init__(self, args, work):
         self.path = getattr(args, "duckdb_path", None) or (work / "duckdb.duckdb")
         self.threads = args.threads
+        self.timeout = getattr(args, "timeout", None)
         self.conn = None
 
     def available(self):
@@ -729,8 +792,30 @@ class DuckDBEngine:
             f"(FORMAT CSV, HEADER TRUE, NULL '\\N')")
 
     def query(self, sql):
-        cur = self.conn.execute(sql)
-        return cur.fetchall()
+        timer = None
+        timed_out = False
+        if self.timeout and self.timeout > 0:
+            import threading
+            def _interrupt():
+                nonlocal timed_out
+                timed_out = True
+                try:
+                    self.conn.interrupt()
+                except Exception:
+                    pass
+            timer = threading.Timer(self.timeout, _interrupt)
+            timer.daemon = True
+            timer.start()
+        try:
+            cur = self.conn.execute(sql)
+            return cur.fetchall()
+        except Exception as exc:
+            if timed_out:
+                raise TimeoutError(f"DuckDB query timed out after {self.timeout}s") from exc
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     def version(self):
         import duckdb
@@ -1043,9 +1128,35 @@ class TinylambEngine:
             flush()
 
     def query(self, sql):
-        with self.conn.cursor() as cur:
-            cur.execute(sql)
-            return cur.fetchall()
+        timeout = getattr(self.args, "timeout", None)
+        if not timeout or timeout <= 0:
+            with self.conn.cursor() as cur:
+                cur.execute(sql)
+                return cur.fetchall()
+        import threading
+        result = []
+        error = []
+
+        def _run():
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute(sql)
+                    result.append(cur.fetchall())
+            except Exception as exc:
+                error.append(exc)
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive():
+            try:
+                self.conn.cancel()
+            except Exception:
+                pass
+            raise TimeoutError(f"tinylamb query timed out after {timeout}s")
+        if error:
+            raise error[0]
+        return result[0]
 
     def version(self):
         with self.conn.cursor() as cur:
@@ -1203,9 +1314,12 @@ def run_benchmark(args, out):
                 mismatch = None
                 ok = [v for v in per_engine.values() if v["status"] == "ok"]
                 if len(ok) > 1:
-                    base = ok[0]
-                    for other in ok[1:]:
-                        mismatch = compare_rows(base["answer"], other["answer"])
+                    for i in range(len(ok)):
+                        for j in range(i + 1, len(ok)):
+                            diff = compare_rows(ok[i]["answer"], ok[j]["answer"])
+                            if diff:
+                                mismatch = f"{ok[i]['engine']} vs {ok[j]['engine']}: {diff}"
+                                break
                         if mismatch:
                             break
                 for value in per_engine.values():
@@ -1446,8 +1560,12 @@ def main(argv=None):
         return 0
     if not args.output:
         parser.error("--output is required (or use --report / --generate-only)")
-    if args.scale <= 0 or args.repeats < 1 or args.warmup < 0 or args.threads < 1:
-        parser.error("positive --scale/--repeats/--threads and nonnegative --warmup required")
+    if args.scale <= 0 or args.repeats < 1 or args.warmup < 0 or args.threads < 1 or args.timeout <= 0:
+        parser.error("positive --scale/--repeats/--threads/--timeout and nonnegative --warmup required")
+    if len(set(args.families)) != len(args.families):
+        parser.error(f"duplicate entries in --families: {args.families}")
+    if len(set(args.engines)) != len(args.engines):
+        parser.error(f"duplicate entries in --engines: {args.engines}")
     if args.clickhouse_url is None:
         args.clickhouse_url = f"http://127.0.0.1:{args.clickhouse_http_port}"
     if args.clickhouse_http_port == args.clickhouse_native_port or \

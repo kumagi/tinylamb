@@ -286,10 +286,22 @@ def duration(call, *args):
 
 
 def validate(actual, expected):
-    # PG simple protocol can return INT64 as text. Compare NULL separately.
-    def normalize(rows):
-        return [tuple(None if v is None else str(v) for v in row) for row in rows]
-    if normalize(actual) != normalize(expected):
+    def _coerce(v):
+        if isinstance(v, Decimal):
+            return int(v) if v == int(v) else float(v)
+        return v
+
+    def _rows_equal(lhs, rhs):
+        if len(lhs) != len(rhs):
+            return False
+        for a_row, e_row in zip(lhs, rhs):
+            if len(a_row) != len(e_row):
+                return False
+            if not all(ab.cell_equal(_coerce(a), _coerce(e)) for a, e in zip(a_row, e_row)):
+                return False
+        return True
+
+    if not _rows_equal(actual, expected):
         raise ValueError(f"result mismatch: got {actual[:3]}, expected {expected[:3]} "
                          f"({len(actual)}/{len(expected)} rows)")
 

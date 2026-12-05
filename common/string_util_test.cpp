@@ -214,6 +214,22 @@ TEST(StringUtilTest, AsciiCaseConversion) {
   EXPECT_EQ(AsciiToUpper("Select_123_From"), "SELECT_123_FROM");
   EXPECT_EQ(AsciiToLower(""), "");
   EXPECT_EQ(AsciiToUpper(""), "");
+
+  // Non-ASCII bytes (>= 0x80) and boundary ASCII bytes ('@', '[') must stay
+  // untouched across SWAR 8-byte chunks and scalar tails.
+  const std::string mixed =
+      "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abc\xC3\x84\xC1\xFF"
+      "0123456789";
+  const std::string expected =
+      "@abcdefghijklmnopqrstuvwxyz[\\]^_`abc\xC3\x84\xC1\xFF"
+      "0123456789";
+  EXPECT_EQ(AsciiToLower(mixed), expected);
+
+  EXPECT_EQ(Utf8CodePointCountSwar(""), 0);
+  EXPECT_EQ(Utf8CodePointCountSwar("hello world!"), 12);
+  EXPECT_EQ(Utf8CodePointCountSwar("prefix_\xE6\x97\xA5\xE6\x9C\xAC_suffix"),
+            16);
+  EXPECT_EQ(Utf8CodePointCountSwar("a\xF0\x9F\x98\x80\xC3\xA9z"), 4);
 }
 
 TEST(StringUtilTest, IdentifierEquals) {

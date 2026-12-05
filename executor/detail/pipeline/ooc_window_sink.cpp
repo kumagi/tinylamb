@@ -1271,6 +1271,7 @@ class StreamingWindowAggState {
     sum_is_uint64_ = false;
     double_sum_ = 0.0;
     bit_acc_ = 0;
+    bit_unsigned_count_ = 0;
     nth_seen_ = 0;
     best_val_ = Value();
     first_val_ = Value();
@@ -1454,6 +1455,9 @@ class StreamingWindowAggState {
         return StatusError(StatusCode::kInvalidArgument,
                            fn_ + " requires an integer argument");
       }
+      if (v.IsUnsigned()) {
+        ++bit_unsigned_count_;
+      }
       // Per-bit population counters make the aggregate O(1) removable: bit b
       // of BIT_AND is set iff every non-null argument has it, i.e.
       // bit_ones_[b] == non_null_count_; BIT_OR iff bit_ones_[b] > 0.
@@ -1467,6 +1471,9 @@ class StreamingWindowAggState {
       if (v.type != ValueType::kInt64) {
         return StatusError(StatusCode::kInvalidArgument,
                            fn_ + " requires an integer argument");
+      }
+      if (v.IsUnsigned()) {
+        ++bit_unsigned_count_;
       }
       bit_acc_ ^= v.value.int_value;
       return Status::kSuccess;
@@ -1522,6 +1529,9 @@ class StreamingWindowAggState {
         return StatusError(StatusCode::kInvalidArgument,
                            fn_ + " requires an integer argument");
       }
+      if (v.IsUnsigned() && bit_unsigned_count_ > 0) {
+        --bit_unsigned_count_;
+      }
       bit_acc_ ^= v.value.int_value;
       return Status::kSuccess;
     }
@@ -1529,6 +1539,9 @@ class StreamingWindowAggState {
       if (v.type != ValueType::kInt64) {
         return StatusError(StatusCode::kInvalidArgument,
                            fn_ + " requires an integer argument");
+      }
+      if (v.IsUnsigned() && bit_unsigned_count_ > 0) {
+        --bit_unsigned_count_;
       }
       const auto bits = static_cast<uint64_t>(v.value.int_value);
       for (size_t b = 0; b < bit_ones_.size(); ++b) {
@@ -1598,10 +1611,15 @@ class StreamingWindowAggState {
                                           : bit_ones_[b] > 0;
         acc |= static_cast<uint64_t>(set ? 1 : 0) << b;
       }
-      return Value(static_cast<int64_t>(acc));
+      Value res(static_cast<int64_t>(acc));
+      return bit_unsigned_count_ > 0 ? res.WithUnsigned() : res;
     }
     if (fn_ == "BIT_XOR") {
-      return non_null_count_ > 0 ? Value(bit_acc_) : Value();
+      if (non_null_count_ <= 0) {
+        return {};
+      }
+      Value res(bit_acc_);
+      return bit_unsigned_count_ > 0 ? res.WithUnsigned() : res;
     }
     return {};
   }
@@ -1636,6 +1654,7 @@ class StreamingWindowAggState {
   bool sum_is_uint64_{false};
   double double_sum_{0.0};
   int64_t bit_acc_{0};
+  int64_t bit_unsigned_count_{0};
   size_t nth_target_{1};
   size_t nth_seen_{0};
   Value best_val_;

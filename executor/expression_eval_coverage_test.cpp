@@ -296,4 +296,94 @@ TEST_F(ExpressionEvalSqlTest, StructValueAccess) {
       Value(R"({"m":1,"n":1})"));
 }
 
+TEST_F(ExpressionEvalSqlTest, DateAddAstParity) {
+  ExpectScalar(
+      "SELECT CAST(DATE_ADD(DATE '9999-12-31', INTERVAL 1 DAY) AS STRING)",
+      Value("10000-01-01"));
+  ExpectScalar("SELECT DATE_ADD('9999-12-31', INTERVAL 1 DAY)",
+               Value("10000-01-01"));
+  ExpectScalar(
+      "SELECT CAST(DATE_ADD(DATE '9999-12-31', INTERVAL 1 MONTH) AS STRING)",
+      Value("10000-01-31"));
+  ExpectError("SELECT DATE_ADD(' 2024-01-01 ', INTERVAL 1 DAY)");
+  ExpectError("SELECT DATE_ADD(DATE '2024-01-31', INTERVAL 1 HOUR)");
+  ExpectError("SELECT DATE_SUB(DATE '2024-01-31', INTERVAL 1 MINUTE)");
+}
+
+TEST_F(ExpressionEvalSqlTest, WindowFrameNavigationWhereFilter) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE wnav (x INT64, y INT64)");
+  RunSql(engine_.get(), context_.get(),
+      "INSERT INTO wnav VALUES (10, 1), (20, 2), (30, 3), (40, 4)");
+
+  const auto rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT y, "
+      "FIRST_VALUE(x WHERE y > 1) OVER "
+      "(ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), "
+      "LAST_VALUE(x WHERE y < 4) OVER "
+      "(ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), "
+      "NTH_VALUE(x, 2 WHERE y > 2) OVER "
+      "(ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+      "FROM wnav ORDER BY y");
+
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{20}));
+  EXPECT_EQ(rows[1][1], Value(int64_t{20}));
+  EXPECT_EQ(rows[2][1], Value(int64_t{20}));
+  EXPECT_EQ(rows[3][1], Value(int64_t{30}));
+  EXPECT_EQ(rows[0][2], Value(int64_t{20}));
+  EXPECT_EQ(rows[3][2], Value(int64_t{30}));
+  EXPECT_EQ(rows[0][3], Value(int64_t{40}));
+  EXPECT_EQ(rows[3][3], Value(int64_t{40}));
+  ExpectError(
+      "SELECT FIRST_VALUE(x WHERE 10 / (y - 2) > 0) OVER "
+      "(ORDER BY y ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wnav");
+}
+
+TEST_F(ExpressionEvalSqlTest, DerivedSourceColumnScoping) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE dbase (k INT64, v VARCHAR)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO dbase VALUES (1, 'a'), (2, 'b')");
+
+  ExpectScalar("SELECT k FROM (SELECT k FROM dbase) s ORDER BY k LIMIT 1",
+               Value(int64_t{1}));
+  ExpectError("SELECT v FROM (SELECT k FROM dbase) s");
+  ExpectError("SELECT s.v FROM (SELECT k FROM dbase) s");
+  ExpectError("SELECT k FROM (SELECT k AS kk FROM dbase) s");
+  ExpectError("WITH c AS (SELECT k FROM dbase) SELECT v FROM c");
+}
+
+TEST_F(ExpressionEvalSqlTest, DerivedFieldPathAndArrayStruct) {
+  ExpectScalar("SELECT x.A FROM (SELECT STRUCT(1 AS a) AS x)",
+               Value(int64_t{1}));
+  ExpectScalar("SELECT x.a FROM (SELECT STRUCT('a\"b' AS a) AS x)",
+               Value("a\"b"));
+  ExpectScalar("SELECT v.a FROM (SELECT CAST('{\"a\" : 1}' AS STRING) AS v)",
+               Value(int64_t{1}));
+  ExpectScalar("SELECT s.a FROM (SELECT [STRUCT(1 AS a), STRUCT(2 AS a)] AS s)",
+               Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64"));
+}
+
+TEST_F(ExpressionEvalSqlTest, ArrayConcatAndAggElementTypes) {
+  ExpectError("SELECT ARRAY_CONCAT([1], ['a'])");
+  ExpectError("SELECT ARRAY_CONCAT(ARRAY<STRING>['a'], ARRAY<BYTES>[b'b'])");
+  ExpectError(
+      "SELECT ARRAY_CONCAT_AGG(x) FROM "
+      "(SELECT [1] AS x UNION ALL SELECT ['a'] AS x)");
+  ExpectScalar("SELECT ARRAY_CONCAT(['a'], [])",
+               Value::Array({Value("a")}, "STRING"));
+
+  ExpectScalar(
+      "SELECT ARRAY_AGG(x) = [CAST(NULL AS INT64)] "
+      "FROM (SELECT CAST(NULL AS INT64) AS x)",
+      Value(true));
+  ExpectScalar(
+      "SELECT ARRAY_AGG(arr) = [[1], [2]] "
+      "FROM (SELECT [1] AS arr UNION ALL SELECT [2] AS arr)",
+      Value(true));
+
+  ExpectError(
+      "SELECT ELEMENTWISE_SUM(arr) FROM "
+      "(SELECT ['hello'] AS arr UNION ALL SELECT ['x'] AS arr)");
+}
+
 }  // namespace tinylamb

@@ -16,3 +16,7 @@ root = "Main"
 
 [[lean_lib]]
 name = "CheckProofs"
+
+[[lean_lib]]
+name = "flock"
+globs = ["flock.+"]

@@ -1186,6 +1186,48 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     for (char& c : unit) {
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
+    if (name_view == "date_add" || name_view == "date_sub") {
+      // Match AST AddOrSubInterval (expression/function_call_expression.cpp):
+      // strict DATE parsing (no surrounding whitespace), full DATE domain
+      // via TryAddDateIntervalDays (not clamped to 1..9999), and reject
+      // sub-day units instead of truncating them.
+      if (!interval.RawAmount().empty()) {
+        const IntervalValue& iv = interval.GetIntervalValue();
+        if (unit == "year" || unit == "years" || unit == "quarter" ||
+            unit == "quarters" || unit == "month" || unit == "months") {
+          raw_amount = iv.months;
+          unit = "month";
+        } else if (unit == "week" || unit == "weeks" || unit == "day" ||
+                   unit == "days") {
+          raw_amount = iv.days;
+          unit = "day";
+        }
+      }
+      if (is_sub) {
+        if (raw_amount == std::numeric_limits<int64_t>::min()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              std::string(name_view) + " interval amount out of range");
+        }
+        raw_amount = -raw_amount;
+      }
+      if (base.type != ValueType::kDate && base.type != ValueType::kVarChar) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(name_view) + " requires DATE or VARCHAR operand");
+      }
+      ASSIGN_OR_RETURN(int64_t, days,
+                       base.type == ValueType::kDate
+                           ? StatusOr<int64_t>(base.DateDays())
+                           : TryParseDateDays(base.value.varchar_value));
+      ASSIGN_OR_RETURN(int64_t, result,
+                       TryAddDateIntervalDays(days, raw_amount, unit));
+      if (base.type == ValueType::kDate) {
+        return Value::DateFromDays(result);
+      }
+      ASSIGN_OR_RETURN(std::string, text, TryFormatDateDays(result));
+      return Value(std::move(text));
+    }
     if (!interval.RawAmount().empty()) {
       const IntervalValue& iv = interval.GetIntervalValue();
       if (unit == "year" || unit == "years" || unit == "quarter" ||
@@ -1224,7 +1266,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
       ct = NanosToCivilTime(ns);
     }
-    const bool is_date = (name_view == "date_add" || name_view == "date_sub");
 
     if (unit == "year" || unit == "years" || unit == "quarter" ||
         unit == "quarters" || unit == "month" || unit == "months") {
@@ -1263,19 +1304,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       ct.day = static_cast<int>(target_d);
       if (ct.year < 1 || ct.year > 9999) {
         return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
-      }
-      if (is_date) {
-        if (base.type == ValueType::kDate) {
-          std::chrono::year_month_day ymd{
-              year{ct.year}, month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          return Value::DateFromDays(
-              std::chrono::sys_days{ymd}.time_since_epoch().count());
-        }
-        std::array<char, 32> buf{};
-        (void)snprintf(buf.data(), buf.size(), "%04d-%02d-%02d", ct.year,
-                       ct.month, ct.day);
-        return Value(std::string(buf.data()));
       }
       if (is_timestamp) {
         ASSIGN_OR_RETURN(int, tz_offset_sec,
@@ -1381,20 +1409,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
 
     if (res_ct.year < 1 || res_ct.year > 9999) {
       return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
-    }
-    if (is_date) {
-      std::chrono::year_month_day ymd{
-          std::chrono::year{res_ct.year},
-          std::chrono::month{static_cast<unsigned>(res_ct.month)},
-          std::chrono::day{static_cast<unsigned>(res_ct.day)}};
-      if (base.type == ValueType::kDate) {
-        return Value::DateFromDays(
-            std::chrono::sys_days{ymd}.time_since_epoch().count());
-      }
-      std::array<char, 32> buf{};
-      (void)snprintf(buf.data(), buf.size(), "%04d-%02d-%02d", res_ct.year,
-                     res_ct.month, res_ct.day);
-      return Value(std::string(buf.data()));
     }
     if (is_timestamp) {
       platform::Int128 ns =
@@ -7166,9 +7180,62 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "ARRAY_CONCAT requires at least 1 argument");
     }
+    auto canonical_elem_type = [](std::string_view type) -> std::string {
+      std::string upper(type);
+      for (char& c : upper) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      }
+      const size_t paren = upper.find('(');
+      const std::string_view bare =
+          paren == std::string_view::npos
+              ? std::string_view(upper)
+              : std::string_view(upper).substr(0, paren);
+      if (bare == "DOUBLE" || bare == "FLOAT" || bare == "FLOAT32" ||
+          bare == "FLOAT64" || bare == "REAL") {
+        return "FLOAT64";
+      }
+      if (bare == "BIGINT" || bare == "INT64" || bare == "INT" ||
+          bare == "INTEGER" || bare == "INT32" || bare == "INT16" ||
+          bare == "SMALLINT" || bare == "INT8" || bare == "TINYINT") {
+        return "INT64";
+      }
+      if (bare == "VARCHAR" || bare == "TEXT" || bare == "CHAR" ||
+          bare == "STRING") {
+        return "STRING";
+      }
+      if (bare == "BOOLEAN" || bare == "BOOL") {
+        return "BOOL";
+      }
+      return upper;
+    };
+    auto infer_from_elements =
+        [](const std::vector<Value>& elems) -> std::string {
+      for (const Value& el : elems) {
+        if (el.IsNull()) {
+          continue;
+        }
+        switch (el.type) {
+          case ValueType::kInt64:
+            return el.IsUnsigned() ? "UINT64" : "INT64";
+          case ValueType::kDouble:
+            return "FLOAT64";
+          case ValueType::kVarChar:
+            return el.IsInterval() ? "INTERVAL" : "STRING";
+          case ValueType::kDate:
+            return "DATE";
+          case ValueType::kArray:
+            return "ARRAY<" + el.ArrayElementSqlType() + ">";
+          default:
+            return "";
+        }
+      }
+      return "";
+    };
     std::vector<Value> merged;
     merged.reserve(arguments.size());
     std::string element_type;
+    std::string canonical_type;
+    bool has_non_empty_type = false;
     for (const Value& arr : arguments) {
       if (arr.IsNull()) {
         return Value();
@@ -7177,10 +7244,28 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return StatusError(StatusCode::kInvalidArgument,
                            "ARRAY_CONCAT requires ARRAY arguments");
       }
-      if (element_type.empty()) {
-        element_type = arr.ArrayElementSqlType();
-      }
       const auto& elements = arr.ArrayElements();
+      std::string arr_type = arr.ArrayElementSqlType();
+      if (arr_type.empty() && !elements.empty()) {
+        arr_type = infer_from_elements(elements);
+      }
+      if (!elements.empty()) {
+        if (!arr_type.empty()) {
+          std::string arr_canon = canonical_elem_type(arr_type);
+          if (!has_non_empty_type) {
+            element_type = arr_type;
+            canonical_type = std::move(arr_canon);
+            has_non_empty_type = true;
+          } else if (canonical_type != arr_canon) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "ARRAY_CONCAT arguments must have matching element types");
+          }
+        }
+      } else if (!has_non_empty_type && element_type.empty() &&
+                 !arr_type.empty()) {
+        element_type = arr_type;
+      }
       merged.insert(merged.end(), elements.begin(), elements.end());
     }
     return Value::Array(std::move(merged), std::move(element_type));

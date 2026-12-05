@@ -1372,6 +1372,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                 primary_target->AttachCompositeRuntimeFilter(
                     tuple_rf, t_probe_cols, t_probe_types, t_probe_ci)) {
               any_pushed = true;
+              total_keys += tuple_rf->DistinctKeys();
               if (!combined_desc.empty()) {
                 combined_desc += "+";
               }

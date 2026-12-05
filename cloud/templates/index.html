@@ -1,0 +1,979 @@
+<!doctype html>
+<html lang="ja" data-theme="system">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>Tinylamb Cloud</title>
+<script>
+  // 描画前にテーマを確定させ、ちらつきを防ぐ
+  try {
+    const t = localStorage.getItem("tl-theme");
+    if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  } catch {}
+</script>
+<style>
+  /* ---------- テーマ ---------- */
+  :root {
+    --radius: 12px;
+    --radius-sm: 8px;
+    --font: "Inter", "Noto Sans JP", system-ui, -apple-system, "Segoe UI", "Hiragino Sans", sans-serif;
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+    --ease: cubic-bezier(.2, .7, .2, 1);
+  }
+  :root, [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f5f7f5;
+    --bg-grad: radial-gradient(1200px 500px at 10% -10%, #dff3e8 0%, transparent 60%);
+    --surface: #ffffff;
+    --surface-2: #f3f6f4;
+    --surface-3: #e9eeea;
+    --border: #e1e7e2;
+    --border-strong: #c9d3cc;
+    --text: #15201a;
+    --muted: #5c6b62;
+    --faint: #8a978f;
+    --accent: #17885a;
+    --accent-hover: #12744c;
+    --accent-soft: #e2f4ea;
+    --accent-text: #0f6a44;
+    --on-accent: #ffffff;
+    --danger: #c9372c;
+    --danger-soft: #fdecea;
+    --warn: #b26a00;
+    --warn-soft: #fff4dc;
+    --info: #2f6fd6;
+    --info-soft: #e7effc;
+    --shadow: 0 1px 2px rgba(16, 32, 24, .05), 0 4px 16px rgba(16, 32, 24, .05);
+    --shadow-lg: 0 10px 40px rgba(16, 32, 24, .18);
+    --code-bg: #f1f4f2;
+  }
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0c110e;
+    --bg-grad: radial-gradient(1200px 500px at 10% -10%, #123323 0%, transparent 60%);
+    --surface: #131a16;
+    --surface-2: #18211c;
+    --surface-3: #1f2a24;
+    --border: #233029;
+    --border-strong: #31413a;
+    --text: #e4ebe6;
+    --muted: #97a69d;
+    --faint: #6b7a71;
+    --accent: #3fcf8e;
+    --accent-hover: #5ad9a0;
+    --accent-soft: #143524;
+    --accent-text: #6fe0aa;
+    --on-accent: #06210f;
+    --danger: #ff6b5e;
+    --danger-soft: #3a1714;
+    --warn: #f0b44c;
+    --warn-soft: #3a2a0d;
+    --info: #7aa7ff;
+    --info-soft: #172744;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+    --shadow-lg: 0 16px 50px rgba(0, 0, 0, .6);
+    --code-bg: #0f1512;
+  }
+  @media (prefers-color-scheme: dark) {
+    [data-theme="system"] {
+      color-scheme: dark;
+      --bg: #0c110e;
+      --bg-grad: radial-gradient(1200px 500px at 10% -10%, #123323 0%, transparent 60%);
+      --surface: #131a16;
+      --surface-2: #18211c;
+      --surface-3: #1f2a24;
+      --border: #233029;
+      --border-strong: #31413a;
+      --text: #e4ebe6;
+      --muted: #97a69d;
+      --faint: #6b7a71;
+      --accent: #3fcf8e;
+      --accent-hover: #5ad9a0;
+      --accent-soft: #143524;
+      --accent-text: #6fe0aa;
+      --on-accent: #06210f;
+      --danger: #ff6b5e;
+      --danger-soft: #3a1714;
+      --warn: #f0b44c;
+      --warn-soft: #3a2a0d;
+      --info: #7aa7ff;
+      --info-soft: #172744;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 4px 16px rgba(0, 0, 0, .25);
+      --shadow-lg: 0 16px 50px rgba(0, 0, 0, .6);
+      --code-bg: #0f1512;
+    }
+  }
+
+  /* ---------- 基本 ---------- */
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg-grad), var(--bg);
+    background-attachment: fixed;
+    color: var(--text);
+    font: 14px/1.55 var(--font);
+    -webkit-font-smoothing: antialiased;
+    transition: background-color .25s var(--ease), color .25s var(--ease);
+  }
+  h1, h2, h3 { margin: 0; letter-spacing: -.01em; }
+  code, pre, textarea.mono { font-family: var(--mono); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  .i { width: 16px; height: 16px; flex: none; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+  /* ---------- ヘッダ ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 24px;
+    background: color-mix(in srgb, var(--bg) 78%, transparent);
+    backdrop-filter: saturate(1.4) blur(12px);
+    -webkit-backdrop-filter: saturate(1.4) blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { white-space: nowrap; display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; }
+  .brand svg { width: 28px; height: 28px; }
+  .brand small { font-weight: 500; color: var(--muted); font-size: 12px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 99px; }
+  .spacer { flex: 1; }
+  .seg {
+    display: inline-flex; padding: 3px; gap: 2px;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .seg button {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 0; background: transparent; color: var(--muted);
+    padding: 5px 10px; border-radius: 7px; font: inherit; font-size: 12.5px; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .seg svg { width: 15px; height: 15px; }
+  @media (max-width: 640px) { .seg .lbl { display: none; } main .stats { grid-template-columns: 1fr 1fr; } }
+
+  /* ---------- レイアウト ---------- */
+  .layout {
+    display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 24px;
+    max-width: 1440px; margin: 0 auto; padding: 24px;
+  }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; padding: 16px; } .topbar { padding: 10px 16px; } .brand small { display: none; } }
+  aside { display: flex; flex-direction: column; gap: 16px; }
+  @media (min-width: 901px) { aside { position: sticky; top: 76px; align-self: start; max-height: calc(100vh - 100px); overflow: auto; } }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  .card-h { display: flex; align-items: center; gap: 8px; padding: 14px 16px 10px; }
+  .card-h h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  .card-b { padding: 4px 8px 10px; }
+  .count { font-size: 11.5px; color: var(--faint); background: var(--surface-2); border-radius: 99px; padding: 1px 7px; }
+
+  /* ---------- ボタン ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    font: inherit; font-size: 13px; font-weight: 550; line-height: 1;
+    padding: 8px 12px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+    cursor: pointer; white-space: nowrap;
+    transition: background .15s, border-color .15s, color .15s, transform .05s;
+  }
+  .btn:hover { background: var(--surface-2); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: progress; }
+  .btn svg { width: 15px; height: 15px; flex: none; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
+  .btn.danger { color: var(--danger); }
+  .btn.danger:hover { background: var(--danger-soft); border-color: var(--danger); }
+  .btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+  .btn.sm { padding: 6px 9px; font-size: 12.5px; }
+  .btn.icon { padding: 7px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* ---------- サイドバー ---------- */
+  .tree-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+  .tree-list button {
+    width: 100%; display: flex; align-items: center; gap: 10px; text-align: left;
+    border: 0; background: transparent; color: var(--text); font: inherit;
+    padding: 9px 10px; border-radius: var(--radius-sm); cursor: pointer;
+  }
+  .tree-list button:hover { background: var(--surface-2); }
+  .tree-list button[aria-current="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .tree-list .ico { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--surface-3); color: var(--muted); font-size: 12px; font-weight: 700; flex: none; }
+  .tree-list button[aria-current="true"] .ico { background: var(--accent); color: var(--on-accent); }
+  .tree-list .meta { font-size: 11.5px; color: var(--faint); font-weight: 400; }
+  .tree-list .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty-s { color: var(--faint); font-size: 13px; padding: 8px 10px; }
+
+  .host { padding: 8px 10px; border-radius: var(--radius-sm); }
+  .host + .host { border-top: 1px dashed var(--border); }
+  .host-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+  .host-top code { color: var(--text); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .host-top span { color: var(--muted); flex: none; }
+
+  /* ---------- メーター ---------- */
+  .meter { height: 6px; border-radius: 99px; background: var(--surface-3); overflow: hidden; margin-top: 6px; }
+  .meter > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s var(--ease); }
+  .meter.warn > i { background: var(--warn); }
+  .meter.bad > i { background: var(--danger); }
+
+  /* ---------- メイン ---------- */
+  main { min-width: 0; display: flex; flex-direction: column; gap: 20px; }
+  .hero { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+  .hero h1 { font-size: 26px; font-weight: 700; }
+  .hero .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .hero .sub code { font-size: 12px; }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .stat { padding: 14px 16px; }
+  .stat .k { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .stat .k svg { width: 14px; height: 14px; }
+  .stat .v { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+  .stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .stat .hint { font-size: 12px; color: var(--faint); margin-top: 2px; }
+
+  .section-h { display: flex; align-items: center; gap: 10px; margin: 6px 2px 10px; }
+  .section-h .i { width: 18px; height: 18px; color: var(--muted); }
+  .section-h h2 { font-size: 16px; font-weight: 650; }
+
+  /* ---------- ブランチ ---------- */
+  .branches { display: flex; flex-direction: column; gap: 10px; }
+  .branch { padding: 14px 16px; position: relative; transition: border-color .2s; }
+  .branch.running { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+  .branch .depth-line { position: absolute; left: -14px; top: 0; bottom: 0; width: 2px; background: var(--border-strong); border-radius: 2px; }
+  .b-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .b-name { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .b-name .parent { color: var(--faint); font-weight: 500; font-size: 13px; }
+  .b-name svg { width: 16px; height: 16px; color: var(--muted); }
+  .b-head .btns { margin-left: auto; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 99px;
+    background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+  }
+  .pill svg { width: 12px; height: 12px; }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill.on { background: var(--accent-soft); color: var(--accent-text); border-color: transparent; }
+  .pill.on .dot { box-shadow: 0 0 0 0 currentColor; animation: pulse 2s infinite; }
+  .pill.ro { background: var(--info-soft); color: var(--info); border-color: transparent; }
+  .pill.exp { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .pill.pin { background: var(--accent-soft); color: var(--accent-text); border-color: transparent; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+  .uri {
+    display: flex; align-items: center; gap: 8px; margin-top: 12px;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 6px 6px 6px 12px;
+  }
+  .uri code { flex: 1; font-size: 12.5px; overflow-x: auto; white-space: nowrap; scrollbar-width: thin; color: var(--text); }
+
+  .tabs { display: flex; gap: 4px; margin-top: 12px; border-bottom: 1px solid var(--border); }
+  .tabs button {
+    border: 0; background: transparent; font: inherit; font-size: 13px; color: var(--muted);
+    padding: 8px 10px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .tabs button:hover { color: var(--text); }
+  .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .tabs svg { width: 14px; height: 14px; }
+  .panel { padding-top: 12px; }
+  .panel[hidden] { display: none; }
+
+  textarea.sql {
+    display: block; width: 100%; min-height: 96px; resize: vertical;
+    font-size: 13px; line-height: 1.5; padding: 10px 12px;
+    background: var(--code-bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+  }
+  textarea.sql:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .run-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .kbd { font-family: var(--mono); font-size: 11px; color: var(--faint); border: 1px solid var(--border); border-bottom-width: 2px; padding: 1px 5px; border-radius: 4px; }
+  .result { margin-top: 10px; }
+  .result .tag { font-size: 12px; color: var(--muted); margin-top: 6px; display: flex; gap: 8px; align-items: center; }
+  .tbl-wrap { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; font-family: var(--mono); }
+  th, td { padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--surface-2); font-weight: 600; color: var(--muted); font-family: var(--font); font-size: 12px; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--surface-2); }
+  td.null { color: var(--faint); font-style: italic; }
+  .err {
+    background: var(--danger-soft); color: var(--danger); border-radius: var(--radius-sm);
+    padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+
+  input[type="text"], input[type="number"], input[type="datetime-local"], select {
+    font: inherit; font-size: 13.5px; color: var(--text);
+    background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 8px 10px; min-width: 0;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .tt-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .resolved { margin-top: 10px; }
+
+  /* ---------- タイムライン ---------- */
+  .timeline { list-style: none; margin: 0; padding: 4px 16px 8px; position: relative; }
+  .timeline::before { content: ""; position: absolute; left: 27px; top: 18px; bottom: 18px; width: 2px; background: var(--border); }
+  .pt { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 10px 0; }
+  .pt + .pt { border-top: 1px solid var(--border); }
+  .pt .node { width: 12px; height: 12px; margin: 5px 0 0 6px; border-radius: 50%; background: var(--surface); border: 2px solid var(--border-strong); position: relative; z-index: 1; }
+  .pt.pinned .node { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
+  .pt .t { font-weight: 600; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .pt .m { color: var(--muted); font-size: 12px; margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pt .m code { font-size: 11.5px; color: var(--faint); }
+  .pt .btns { justify-content: flex-end; }
+  @media (max-width: 700px) { .pt { grid-template-columns: 24px 1fr; } .pt .btns { grid-column: 2; justify-content: flex-start; } }
+  .resolved .pt { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; grid-template-columns: minmax(0, 1fr) auto; background: var(--surface-2); }
+  .resolved .pt .node { display: none; }
+  .resolved .timeline { padding: 0; }
+  .resolved .timeline::before { display: none; }
+
+  .more { display: flex; justify-content: center; padding: 4px 0 12px; }
+
+  /* ---------- 空状態 ---------- */
+  .empty { text-align: center; padding: 64px 24px; }
+  .empty svg { width: 64px; height: 64px; color: var(--accent); opacity: .85; }
+  .empty h2 { font-size: 20px; margin: 12px 0 6px; }
+  .empty p { color: var(--muted); margin: 0 0 18px; }
+
+  /* ---------- スケルトン ---------- */
+  .skel { background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2)); background-size: 200% 100%; animation: shimmer 1.2s infinite; border-radius: 8px; }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+
+  /* ---------- ダイアログ ---------- */
+  dialog {
+    border: 1px solid var(--border); border-radius: 16px; padding: 0;
+    background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg);
+    width: min(460px, calc(100vw - 32px));
+  }
+  dialog::backdrop { background: rgba(5, 12, 8, .45); backdrop-filter: blur(3px); }
+  dialog[open] { animation: pop .18s var(--ease); }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.98); } }
+  dialog form { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  dialog h3 { font-size: 17px; }
+  dialog .desc { color: var(--muted); margin: -6px 0 0; font-size: 13px; }
+  dialog label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 550; }
+  dialog label .help { font-weight: 400; color: var(--faint); font-size: 12px; }
+  dialog label input, dialog label select { width: 100%; }
+  dialog label.check { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px; cursor: pointer; }
+  dialog label.check input { width: auto; margin: 0; }
+  dialog label.check .help { flex-basis: 100%; margin-left: 22px; }
+  dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+  /* ---------- トースト ---------- */
+  #toasts { position: fixed; right: 20px; bottom: 20px; z-index: 50; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; }
+  .toast {
+    pointer-events: auto; display: flex; align-items: flex-start; gap: 10px;
+    max-width: min(440px, calc(100vw - 40px));
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-left: 4px solid var(--accent); border-radius: 10px; box-shadow: var(--shadow-lg);
+    padding: 10px 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+    animation: slide .2s var(--ease);
+  }
+  .toast.error { border-left-color: var(--danger); }
+  .toast.busy { border-left-color: var(--info); }
+  .toast svg { width: 16px; height: 16px; flex: none; margin-top: 1px; }
+  .toast.error svg { color: var(--danger); }
+  .toast.ok svg { color: var(--accent); }
+  .toast.busy svg { color: var(--info); animation: spin 1s linear infinite; }
+  @keyframes slide { from { opacity: 0; transform: translateY(8px); } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .progress { position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 60; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  .progress.on { opacity: 1; }
+  .progress::after { content: ""; position: absolute; inset: 0; width: 40%; background: var(--accent); animation: indet 1s var(--ease) infinite; }
+  @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
+
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="9" fill="var(--accent)" />
+      <g fill="var(--on-accent)">
+        <circle cx="12" cy="14" r="4.2" /><circle cx="18" cy="12.5" r="4.6" /><circle cx="21.5" cy="17" r="3.8" /><circle cx="14.5" cy="18.5" r="4.2" />
+      </g>
+      <g stroke="var(--on-accent)" stroke-width="2" stroke-linecap="round"><path d="M13 22v3.5M19 22v3.5" /></g>
+    </svg>
+    Tinylamb Cloud <small>管理コンソール</small>
+  </div>
+  <div class="spacer"></div>
+  <button class="btn ghost icon" id="reload" title="更新 (R)" aria-label="更新"></button>
+  <div class="seg" role="group" aria-label="テーマ" id="theme"></div>
+</header>
+
+<div class="layout">
+  <aside>
+    <section class="card">
+      <div class="card-h"><h2>ツリー</h2><span class="count" id="treeCount">0</span><span class="spacer"></span>
+        <button class="btn sm primary" id="newTree"></button></div>
+      <div class="card-b"><ul class="tree-list" id="trees"></ul></div>
+    </section>
+    <section class="card">
+      <div class="card-h"><h2>EC2 プール</h2><span class="count" id="hostCount">0</span><span class="spacer"></span>
+        <button class="btn sm" id="newHost"></button></div>
+      <div class="card-b" id="hosts"></div>
+    </section>
+  </aside>
+  <main id="tree" aria-live="polite"></main>
+</div>
+
+<div id="toasts" role="status" aria-live="polite"></div>
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+
+<script>
+"use strict";
+let state, selected;
+const openKeys = new Set();         // 再描画をまたいで開閉状態を覚える
+const tabKeys = new Map();
+const sqlDrafts = new Map();
+const el = (id) => document.getElementById(id);
+
+/* ---------- アイコン ---------- */
+const ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  monitor: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  branch: '<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 7.5v9M18 10.5c0 4-6 3-11 6"/>',
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  broom: '<path d="M19 3 9.5 12.5M7 11l6 6M3 21c2-1 3.5-3 4-6l6 6c-3 .5-5 2-6 4"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>',
+  loader: '<path d="M12 3a9 9 0 1 0 9 9"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  pin: '<path d="M12 17v5M9 3h6l-1 6 4 4H6l4-4z"/>',
+  unpin: '<path d="M12 17v5M9 3h6l-1 6 4 4H6l4-4zM3 3l18 18"/>',
+  camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+  db: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  hdd: '<path d="M3 13h18l-2.5-7h-13z"/><rect x="3" y="13" width="18" height="6" rx="2"/><path d="M7 16h.01"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
+  sheep: '<circle cx="9" cy="11" r="4"/><circle cx="15" cy="10" r="4.5"/><circle cx="17" cy="15" r="3.5"/><circle cx="11" cy="15.5" r="4"/><path d="M10 19.5V22M15 19v3"/>',
+};
+function icon(name) {
+  const t = document.createElement("template");
+  t.innerHTML = '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[name] + "</svg>";
+  return t.content.firstChild;
+}
+
+/* ---------- DOM ヘルパ（テキストは必ず textContent 経由） ---------- */
+function h(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n[k] = v;
+    else if (k in n && typeof v !== "string") n[k] = v;
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) n.append(c instanceof Node ? c : String(c));
+  return n;
+}
+function button(label, fn, { cls = "", ic, title } = {}) {
+  const b = h("button", { class: "btn " + cls, type: "button", title }, ic && icon(ic), label);
+  if (fn) b.onclick = () => run(fn, b);
+  return b;
+}
+
+/* ---------- 書式 ---------- */
+function bytes(n) {
+  if (n == null) return "∞";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let i = 0, v = Number(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0) : v) + " " + u[i];
+}
+function bytesParts(n) { const s = bytes(n).split(" "); return [s[0], s[1] || ""]; }
+function duration(sec) {
+  if (sec == null) return "無期限";
+  sec = Number(sec);
+  const units = [["日", 86400], ["時間", 3600], ["分", 60], ["秒", 1]];
+  for (const [u, s] of units) if (sec >= s && sec % s === 0) return sec / s + " " + u;
+  for (const [u, s] of units) if (sec >= s) return (sec / s).toFixed(1) + " " + u;
+  return sec + " 秒";
+}
+const rtf = new Intl.RelativeTimeFormat("ja", { numeric: "auto" });
+function ago(iso) {
+  const d = (new Date(iso) - Date.now()) / 1000, a = Math.abs(d);
+  if (a < 60) return rtf.format(Math.round(d), "second");
+  if (a < 3600) return rtf.format(Math.round(d / 60), "minute");
+  if (a < 86400) return rtf.format(Math.round(d / 3600), "hour");
+  return rtf.format(Math.round(d / 86400), "day");
+}
+const fmt = (iso) => new Date(iso).toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const short = (id) => String(id).slice(0, 8);
+
+/* ---------- テーマ ---------- */
+const THEMES = [["system", "monitor", "システム"], ["light", "sun", "ライト"], ["dark", "moon", "ダーク"]];
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try { t === "system" ? localStorage.removeItem("tl-theme") : localStorage.setItem("tl-theme", t); } catch {}
+  for (const b of el("theme").children) b.setAttribute("aria-pressed", b.dataset.v === t);
+}
+for (const [v, ic, label] of THEMES) {
+  const b = h("button", { type: "button", "data-v": v, title: label + "テーマ", onclick: () => setTheme(v) }, icon(ic), h("span", { class: "lbl" }, label));
+  el("theme").append(b);
+}
+setTheme(document.documentElement.dataset.theme || "system");
+
+/* ---------- トースト ---------- */
+function toast(msg, kind = "ok", ms = 3200) {
+  const t = h("div", { class: "toast " + kind }, icon(kind === "error" ? "alert" : kind === "busy" ? "loader" : "check"), h("div", null, msg));
+  el("toasts").append(t);
+  if (ms) setTimeout(() => t.remove(), kind === "error" ? Math.max(ms, 7000) : ms);
+  return t;
+}
+
+/* ---------- ダイアログ（prompt / confirm の置き換え） ---------- */
+class Cancelled extends Error { constructor() { super("操作を取り消しました"); } }
+function ask({ title, desc, fields = [], ok = "OK", danger = false }) {
+  const dlg = el("dlg"), form = el("dlgForm");
+  const inputs = fields.map((f) => {
+    const help = h("span", { class: "help" }, f.help || "");
+    if (f.type === "checkbox") {
+      const inp = h("input", { type: "checkbox", name: f.name, checked: Boolean(f.value) });
+      return [f, inp, h("label", { class: "check" }, inp, h("span", null, f.label), f.help ? help : null)];
+    }
+    if (f.type === "select") {
+      const inp = h("select", { name: f.name }, ...(f.options || []).map((o) => h("option", { value: o.value, selected: o.value === f.value }, o.label)));
+      return [f, inp, h("label", null, f.label, inp, help)];
+    }
+    const inp = h("input", {
+      type: f.type || "text", name: f.name, value: f.value ?? "", placeholder: f.placeholder || "",
+      required: f.required !== false && !f.optional, min: f.type === "number" ? 0 : null, step: f.type === "number" ? 1 : null,
+      autocomplete: "off",
+    });
+    if (f.preview) { const upd = () => (help.textContent = (f.help ? f.help + " — " : "") + f.preview(inp.value)); inp.oninput = upd; upd(); }
+    return [f, inp, h("label", null, f.label, inp, help)];
+  });
+  form.replaceChildren(
+    h("h3", null, title),
+    desc && h("p", { class: "desc" }, desc),
+    ...inputs.map((x) => x[2]),
+    h("div", { class: "actions" },
+      h("button", { class: "btn ghost", value: "cancel", formnovalidate: true }, "キャンセル"),
+      h("button", { class: "btn " + (danger ? "danger-solid" : "primary"), value: "ok" }, ok)),
+  );
+  return new Promise((resolve, reject) => {
+    dlg.onclose = () => {
+      if (dlg.returnValue !== "ok") return reject(new Cancelled());
+      const out = {};
+      for (const [f, inp] of inputs) {
+        if (f.type === "checkbox") {
+          out[f.name] = inp.checked;
+        } else if (f.type === "select") {
+          out[f.name] = inp.value;
+        } else {
+          const s = inp.value.trim();
+          if (f.type === "number") {
+            if (!s) out[f.name] = null;
+            else {
+              const n = Number(s);
+              if (!Number.isSafeInteger(n) || n < 0) return reject(Error("非負整数を入力してください"));
+              out[f.name] = n;
+            }
+          } else out[f.name] = s;
+        }
+      }
+      resolve(out);
+    };
+    dlg.returnValue = "";
+    dlg.showModal();
+    (inputs[0]?.[1] || form.querySelector(".actions .btn:last-child")).focus();
+    inputs[0]?.[1].select?.();
+  });
+}
+const askName = async (label, value = "", title) => (await ask({ title: title || label, fields: [{ name: "v", label, value }], ok: "決定" })).v;
+const confirmDanger = (title, desc, ok = "削除") => ask({ title, desc, ok, danger: true });
+
+/* ---------- API ---------- */
+async function api(path, data = {}, method = "POST") {
+  const r = await fetch("/api/" + path, {
+    method,
+    headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+    body: JSON.stringify(data),
+  });
+  if (!r.ok) {
+    let t = await r.text();
+    try { t = JSON.parse(t).error; } catch {}
+    throw Error((t || r.status + " " + r.statusText).slice(0, 500));
+  }
+  return r.json();
+}
+let busy = 0;
+function setBusy(d) { busy += d; el("progress").classList.toggle("on", busy > 0); }
+async function run(fn, btn, okMsg) {
+  if (btn) btn.disabled = true;
+  setBusy(1);
+  try {
+    await fn();
+    await refresh();
+    if (okMsg) toast(okMsg);
+  } catch (e) {
+    if (!(e instanceof Cancelled)) toast(e.message, "error");
+  } finally {
+    setBusy(-1);
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
+
+/* ---------- 状態取得 ---------- */
+async function refresh() {
+  const r = await fetch("/api/state");
+  if (!r.ok) throw Error("管理情報を取得できません（" + r.status + "）");
+  state = await r.json();
+  if (!state.projects.some((p) => p.id === selected)) {
+    const fromHash = decodeURIComponent(location.hash.slice(1));
+    selected = state.projects.some((p) => p.id === fromHash) ? fromHash : state.projects[0]?.id;
+  }
+  draw();
+}
+function select(id) {
+  selected = id;
+  history.replaceState(null, "", "#" + id);
+  draw();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+window.addEventListener("hashchange", () => {
+  const id = decodeURIComponent(location.hash.slice(1));
+  if (state?.projects.some((p) => p.id === id) && id !== selected) { selected = id; draw(); }
+});
+
+el("reload").append(icon("refresh"));
+el("reload").onclick = (e) => run(async () => {}, e.currentTarget, "最新の状態を取得しました");
+el("newTree").append(icon("plus"), "作成");
+el("newTree").onclick = (e) => run(async () => {
+  const name = await askName("ツリー名", "", "新しいツリー");
+  selected = (await api("projects", { name })).id;
+  history.replaceState(null, "", "#" + selected);
+}, e.currentTarget, "ツリーを作成しました");
+el("newHost").append(icon("plus"), "追加");
+el("newHost").onclick = (e) => run(() => api("hosts"), e.currentTarget, "ホストを追加しました");
+document.addEventListener("keydown", (e) => {
+  if (e.key === "r" && !e.metaKey && !e.ctrlKey && !e.altKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) && !el("dlg").open) el("reload").click();
+});
+
+/* ---------- 描画 ---------- */
+function draw() {
+  drawSidebar();
+  const root = el("tree");
+  const p = state.projects.find((x) => x.id === selected);
+  if (!p) {
+    root.replaceChildren(h("section", { class: "card empty" }, icon("sheep"),
+      h("h2", null, "まだツリーがありません"),
+      h("p", null, "ツリーを作ると空のDBと main ブランチが用意されます。"),
+      button("最初のツリーを作成", null, { cls: "primary", ic: "plus" })));
+    root.querySelector(".empty .btn").onclick = () => el("newTree").click();
+    return;
+  }
+  const bs = state.branches.filter((b) => b.project === p.id);
+  const pts = state.points.filter((x) => x.project === p.id);
+  root.replaceChildren(drawHero(p, bs), drawStats(p, bs, pts), drawBranches(p, bs), drawHistory(p, pts, bs));
+}
+
+function drawSidebar() {
+  el("treeCount").textContent = state.projects.length;
+  el("trees").replaceChildren(...(state.projects.length ? state.projects.map((p) => {
+    const bs = state.branches.filter((b) => b.project === p.id);
+    const live = bs.filter((b) => b.host).length;
+    return h("li", null, h("button", { type: "button", "aria-current": p.id === selected ? "true" : "false", onclick: () => select(p.id) },
+      h("span", { class: "ico" }, (p.name.trim()[0] || "?").toUpperCase()),
+      h("span", { style: "min-width:0" }, h("div", { class: "nm" }, p.name), h("div", { class: "meta" }, `${bs.length} ブランチ · ${live} 稼働`))));
+  }) : [h("li", { class: "empty-s" }, "ツリーはまだありません")]));
+
+  el("hostCount").textContent = state.hosts.length;
+  el("hosts").replaceChildren(...(state.hosts.length ? state.hosts.map((x) => {
+    const ratio = x.slots ? x.used / x.slots : 0;
+    return h("div", { class: "host" },
+      h("div", { class: "host-top" }, h("code", { title: x.id }, x.instance_id), h("span", null, `${x.used} / ${x.slots} 枠`)),
+      h("div", { class: "meter " + (ratio >= 1 ? "bad" : ratio >= .75 ? "warn" : "") }, h("i", { style: `width:${Math.min(100, ratio * 100)}%` })));
+  }) : [h("div", { class: "empty-s" }, "ホストがありません。追加すると枝を起動できます。")]));
+}
+
+function drawHero(p, bs) {
+  return h("div", { class: "hero" },
+    h("div", null, h("h1", null, p.name), h("div", { class: "sub" }, "ツリー ", h("code", { title: p.id }, short(p.id)))),
+    h("div", { class: "spacer" }),
+    h("div", { class: "btns" },
+      button("設定", async () => {
+        const v = await ask({
+          title: "ツリーの設定", desc: "空欄は無制限。WAL 容量目標と履歴保持期間で、各枝の履歴の左端が調整されます。", ok: "保存",
+          fields: [
+            { name: "name", label: "ツリー名", value: p.name },
+            { name: "wal_limit", label: "WAL 容量目標（バイト）", type: "number", value: p.wal_limit, optional: true, placeholder: "無制限", preview: (s) => (s.trim() ? bytes(Number(s)) : "無制限") },
+            { name: "history_seconds", label: "履歴保持（秒）", type: "number", value: p.history_seconds, optional: true, placeholder: "無期限", preview: (s) => (s.trim() ? duration(Number(s)) : "無期限") },
+          ],
+        });
+        await api("projects/" + p.id, v, "PATCH");
+      }, { ic: "gear" }),
+      button("GC", () => api("projects/" + p.id + "/gc"), { ic: "broom", title: "保持範囲外の履歴を回収" }),
+      button("削除", async () => {
+        await confirmDanger(`「${p.name}」を削除しますか？`, `${bs.length} 個のブランチと全履歴・復元点が削除されます。この操作は取り消せません。`, "ツリーを削除");
+        await api("projects/" + p.id, {}, "DELETE");
+        selected = null;
+      }, { cls: "danger", ic: "trash" })));
+}
+
+function stat(ic, k, v, unit, hint, meter) {
+  return h("div", { class: "card stat" },
+    h("div", { class: "k" }, icon(ic), k),
+    h("div", { class: "v" }, v, unit && h("small", null, unit)),
+    meter, hint && h("div", { class: "hint" }, hint));
+}
+function drawStats(p, bs, pts) {
+  const [wv, wu] = bytesParts(p.wal_bytes);
+  const [sv, su] = bytesParts(p.snapshot_bytes);
+  let walMeter = null;
+  if (p.wal_limit != null) {
+    const r = p.wal_limit ? p.wal_bytes / p.wal_limit : 1;
+    walMeter = h("div", { class: "meter " + (r >= 1 ? "bad" : r >= .8 ? "warn" : "") }, h("i", { style: `width:${Math.min(100, r * 100)}%` }));
+  }
+  const live = bs.filter((b) => b.host).length;
+  return h("div", { class: "stats" },
+    stat("db", "WAL", wv, wu, "目標 " + (p.wal_limit == null ? "無制限" : bytes(p.wal_limit)), walMeter),
+    stat("hdd", "スナップショット", sv, su, null),
+    stat("clock", "履歴保持", duration(p.history_seconds), null, null),
+    stat("branch", "ブランチ", bs.length, null, `${live} 稼働中 · 復元点 ${pts.filter((x) => x.label).length}`));
+}
+
+function orderBranches(bs) {
+  // 親子関係で並べ、深さを付ける
+  const kids = new Map(), ids = new Set(bs.map((b) => b.id)), out = [];
+  for (const b of bs) { const k = ids.has(b.parent) ? b.parent : null; (kids.get(k) || kids.set(k, []).get(k)).push(b); }
+  const seen = new Set();
+  const walk = (k, d) => { for (const b of kids.get(k) || []) { if (seen.has(b.id)) continue; seen.add(b.id); out.push([b, d]); walk(b.id, d + 1); } };
+  walk(null, 0);
+  for (const b of bs) if (!seen.has(b.id)) out.push([b, 0]); // 循環などで辿れなかった枝
+  return out;
+}
+
+function drawBranches(p, bs) {
+  const wrap = h("section", null, h("div", { class: "section-h" }, icon("branch"), h("h2", null, "ブランチ"), h("span", { class: "count" }, bs.length)));
+  const list = h("div", { class: "branches" });
+  wrap.append(list);
+  for (const [b, depth] of orderBranches(bs)) list.append(drawBranch(b, bs, depth));
+  if (!bs.length) list.append(h("div", { class: "card empty-s", style: "padding:16px" }, "ブランチがありません"));
+  return wrap;
+}
+
+function drawBranch(b, bs, depth) {
+  const parent = bs.find((x) => x.id === b.parent);
+  const op = (v, d) => api("branches/" + b.id + "/" + v, d);
+  const card = h("article", { class: "card branch" + (b.host ? " running" : ""), style: depth ? `margin-left:${Math.min(depth, 4) * 22}px` : null },
+    depth ? h("span", { class: "depth-line" }) : null);
+
+  const pills = [
+    b.host ? h("span", { class: "pill on", title: "稼働ホスト" }, h("span", { class: "dot" }), b.host) : h("span", { class: "pill" }, h("span", { class: "dot" }), "停止中"),
+    b.readonly ? h("span", { class: "pill ro" }, icon("eye"), "読み取り専用") : null,
+    b.expires_at ? h("span", { class: "pill exp", title: fmt(b.expires_at) }, "期限 " + ago(b.expires_at)) : null,
+  ];
+  card.append(h("div", { class: "b-head" },
+    h("div", { class: "b-name" }, parent && h("span", { class: "parent" }, parent.name + " →"), b.name),
+    ...pills,
+    h("div", { class: "btns" },
+      button(b.host ? "停止" : "起動", () => op(b.host ? "stop" : "start"), { cls: "sm" + (b.host ? "" : " primary"), ic: b.host ? "stop" : "play" }),
+      button("", async () => {
+        await confirmDanger(`ブランチ「${b.name}」を削除しますか？`, "このブランチの接続名は使えなくなります。");
+        await op("delete");
+      }, { cls: "sm ghost danger icon", ic: "trash", title: "ブランチを削除" }))));
+
+  if (b.host) {
+    const uri = `postgresql://cloud@${state.sql_host}:${state.sql_port}/${b.route}?sslmode=verify-full`;
+    const copy = h("button", { class: "btn sm ghost icon", type: "button", title: "コピー", "aria-label": "接続URIをコピー" }, icon("copy"));
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(uri); copy.replaceChildren(icon("check")); setTimeout(() => copy.replaceChildren(icon("copy")), 1500); }
+      catch { toast("クリップボードにコピーできませんでした", "error"); }
+    };
+    card.append(h("div", { class: "uri" }, h("code", null, uri), copy));
+  }
+
+  // タブ: SQL / 時点
+  const tabs = [];
+  if (b.host) tabs.push(["sql", "terminal", "SQL を実行", () => sqlPanel(b)]);
+  tabs.push(["time", "history", "履歴の時刻を指定", () => timePanel(b, bs)]);
+  const key = b.id, cur = tabKeys.get(key);
+  const bar = h("div", { class: "tabs", role: "tablist" });
+  const panels = h("div");
+  for (const [k, ic, label, make] of tabs) {
+    const t = h("button", { type: "button", role: "tab", "aria-selected": cur === k ? "true" : "false" }, icon(ic), label);
+    t.onclick = () => { tabKeys.set(key, tabKeys.get(key) === k ? null : k); renderPanel(); };
+    bar.append(t);
+  }
+  function renderPanel() {
+    const c = tabKeys.get(key);
+    [...bar.children].forEach((t, i) => t.setAttribute("aria-selected", tabs[i][0] === c ? "true" : "false"));
+    const tab = tabs.find((t) => t[0] === c);
+    panels.replaceChildren(tab ? h("div", { class: "panel", role: "tabpanel" }, tab[3]()) : "");
+    if (tab?.[0] === "sql") panels.querySelector("textarea")?.focus();
+  }
+  card.append(bar, panels);
+  renderPanel();
+  return card;
+}
+
+function sqlPanel(b) {
+  const q = h("textarea", { class: "sql mono", spellcheck: "false", "aria-label": "SQL" });
+  q.value = sqlDrafts.get(b.id) ?? "SELECT 1";
+  q.oninput = () => sqlDrafts.set(b.id, q.value);
+  const result = h("div", { class: "result" });
+  const submit = h("button", { class: "btn primary sm", type: "button" }, icon("play"), "実行");
+  const exec = async () => {
+    submit.disabled = true;
+    setBusy(1);
+    const t0 = performance.now();
+    try {
+      const r = await api("sql/" + b.route, { sql: q.value });
+      const ms = Math.round(performance.now() - t0);
+      const parts = [];
+      if (r.columns.length) {
+        parts.push(h("div", { class: "tbl-wrap" }, h("table", null,
+          h("thead", null, h("tr", null, r.columns.map((c) => h("th", null, c)))),
+          h("tbody", null, r.rows.map((row) => h("tr", null, row.map((x) => (x == null ? h("td", { class: "null" }, "NULL") : h("td", null, x)))))))));
+      }
+      const shown = r.rows.length, total = r.total ?? shown;
+      parts.push(h("div", { class: "tag" }, h("span", { class: "pill on" }, r.tag), `${total} 行${total > shown ? `（先頭 ${shown} 行を表示）` : ""}`, "·", `${ms} ms`));
+      result.replaceChildren(...parts);
+    } catch (e) {
+      result.replaceChildren(h("div", { class: "err" }, e.message));
+    } finally {
+      submit.disabled = false;
+      setBusy(-1);
+    }
+  };
+  submit.onclick = exec;
+  q.onkeydown = (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); exec(); } };
+  return h("div", null, q, h("div", { class: "run-row" }, submit, h("span", { class: "kbd" }, "Ctrl"), h("span", { class: "kbd" }, "Enter")), result);
+}
+
+function timePanel(b, bs) {
+  const when = h("input", { type: "datetime-local", step: "0.001", "aria-label": "時刻" });
+  const d = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+  when.value = d.toISOString().slice(0, 19);
+  const resolved = h("div", { class: "resolved" });
+  const search = h("button", { class: "btn sm primary", type: "button" }, icon("clock"), "時点を開く");
+  search.onclick = async () => {
+    if (!when.value) return;
+    search.disabled = true;
+    try {
+      const pt = await api("branches/" + b.id + "/resolve", { at: new Date(when.value).toISOString() });
+      resolved.replaceChildren(h("ol", { class: "timeline" }, pointRow(pt, b, bs)));
+    } catch (e) {
+      resolved.replaceChildren(h("div", { class: "err" }, e.message));
+    } finally { search.disabled = false; }
+  };
+  return h("div", null,
+    h("div", { class: "tt-row" }, when, search, h("span", { class: "kbd", title: "ブラウザの現地時刻で指定し、UTC に変換して送信します" }, Intl.DateTimeFormat().resolvedOptions().timeZone)),
+    resolved);
+}
+
+function drawHistory(p, pts, bs) {
+  const totalCount = p.point_count ?? pts.length;
+  const wrap = h("section", null, h("div", { class: "section-h" }, icon("history"), h("h2", null, "コミット履歴・復元点"), h("span", { class: "count" }, totalCount)));
+  const card = h("div", { class: "card" });
+  wrap.append(card);
+  if (!pts.length) { card.append(h("div", { class: "empty-s", style: "padding:16px" }, "履歴はまだありません")); return wrap; }
+  const LIMIT = 30, showAll = openKeys.has("history-all");
+  const list = h("ol", { class: "timeline" }, (showAll ? pts : pts.slice(0, LIMIT)).map((pt) => pointRow(pt, bs.find((x) => x.id === pt.origin), bs)));
+  card.append(list);
+  if (pts.length > LIMIT) {
+    card.append(h("div", { class: "more" }, h("button", { class: "btn sm ghost", type: "button", onclick: () => { showAll ? openKeys.delete("history-all") : openKeys.add("history-all"); draw(); } },
+      showAll ? "折りたたむ" : `さらに ${pts.length - LIMIT} 件を表示`)));
+  }
+  return wrap;
+}
+
+function hasFreeSlot() {
+  return state.hosts.some((x) => x.used < x.slots);
+}
+
+function pointRow(pt, b, bs) {
+  const act = (v, d) => api("points/" + pt.id + "/" + v, d);
+  const writable = (bs || (b ? [b] : [])).filter((x) => !x.readonly);
+  const defaultTarget = b && !b.readonly ? b : writable[0];
+  const actions = h("div", { class: "btns" },
+    button("分岐", async () => {
+      const free = hasFreeSlot();
+      const v = await ask({
+        title: "この時点から分岐", ok: "分岐を作成",
+        fields: [
+          { name: "name", label: "新しい枝の名前" },
+          { name: "start", label: "作成後に起動する", type: "checkbox", value: free, help: free ? "" : "プールに空き枠がないため、停止状態で作成できます" },
+        ],
+      });
+      await act("fork", { name: v.name, start: v.start });
+    }, { cls: "sm", ic: "branch" }),
+    button("覗く", async () => {
+      const free = hasFreeSlot();
+      const v = await ask({
+        title: "この時点を覗く", desc: "読み取り専用のプレビュー枝を作り、期限が来ると自動で削除されます。", ok: "プレビューを作成",
+        fields: [
+          { name: "name", label: "プレビュー名" },
+          { name: "ttl_seconds", label: "期限（秒）", type: "number", value: 3600, help: "1〜86400", preview: (s) => duration(Number(s) || 0) },
+          { name: "start", label: "作成後に起動する", type: "checkbox", value: free, help: free ? "" : "プールに空き枠がないため、停止状態で作成できます" },
+        ],
+      });
+      await act("preview", { name: v.name, ttl_seconds: v.ttl_seconds ?? 3600, start: v.start });
+    }, { cls: "sm", ic: "eye" }),
+    pt.label
+      ? button("固定を解除", () => act("unpin"), { cls: "sm ghost", ic: "unpin" })
+      : button("復元点に", async () => act("pin", { name: await askName("復元点名", "", "復元点として保存") }), { cls: "sm", ic: "pin" }),
+    pt.label ? button("スナップショット", () => act("snapshot", {}), { cls: "sm", ic: "camera", title: "この復元点のスナップショットを作成" }) : null,
+    defaultTarget ? button("戻す", async () => {
+      const fields = [];
+      if (!b || b.readonly) {
+        fields.push({
+          name: "branch",
+          label: "復元先のブランチ",
+          type: "select",
+          value: defaultTarget.id,
+          options: writable.map((x) => ({ value: x.id, label: x.name })),
+        });
+      }
+      fields.push({ name: "preserve_as", label: "現在の状態の退避名", value: defaultTarget.name + "-before-restore" });
+      const v = await ask({
+        title: b && !b.readonly ? `「${b.name}」をこの時点に戻す` : "この時点に戻す",
+        desc: "現在の状態は別名の枝として退避され、接続名はこの時点の新しい枝を指すようになります。",
+        ok: "この時点に戻す",
+        danger: true,
+        fields,
+      });
+      const targetId = v.branch || defaultTarget.id;
+      await api("branches/" + targetId + "/restore", { point: pt.id, preserve_as: v.preserve_as });
+    }, { cls: "sm danger", ic: "undo", title: "この時点に戻す" }) : null);
+
+  return h("li", { class: "pt" + (pt.label ? " pinned" : "") },
+    h("span", { class: "node" }),
+    h("div", null,
+      h("div", { class: "t" }, pt.label ? [h("span", { class: "pill pin" }, icon("pin"), pt.label)] : null, h("span", { title: fmt(pt.created) }, fmt(pt.created))),
+      h("div", { class: "m" }, h("span", null, ago(pt.created)), "·", h("span", null, b?.name ?? short(pt.origin)), "·", h("code", { title: pt.id }, short(pt.id)))),
+    actions);
+}
+
+/* ---------- 起動 ---------- */
+el("tree").append(
+  h("div", { class: "skel", style: "height:40px;width:40%" }),
+  h("div", { class: "stats" }, [1, 2, 3, 4].map(() => h("div", { class: "skel", style: "height:92px" }))),
+  h("div", { class: "skel", style: "height:120px" }),
+  h("div", { class: "skel", style: "height:240px" }));
+run(async () => {});
+</script>
+</body>
+</html>

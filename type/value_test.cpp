@@ -1607,8 +1607,14 @@ TEST(ValueTest, TryCompare_WithArrays_IncomparableElementsReturnStatusError) {
   Value mixed = Value::Array({Value("text"), Value(int64_t{1})}, "INT64");
 
   EXPECT_NO_THROW({
-    EXPECT_FALSE(with_null.TryLess(plain).HasValue());
-    EXPECT_FALSE(with_null.TryGreater(plain).HasValue());
+    ASSERT_TRUE(with_null.TryLess(plain).HasValue());
+    EXPECT_TRUE(with_null.TryLess(plain).Value());
+    ASSERT_TRUE(with_null.TryGreater(plain).HasValue());
+    EXPECT_FALSE(with_null.TryGreater(plain).Value());
+    ASSERT_TRUE(plain.TryLess(with_null).HasValue());
+    EXPECT_FALSE(plain.TryLess(with_null).Value());
+    ASSERT_TRUE(plain.TryGreater(with_null).HasValue());
+    EXPECT_TRUE(plain.TryGreater(with_null).Value());
     EXPECT_FALSE(mixed.TryLess(plain).HasValue());
     EXPECT_FALSE(mixed.TryGreater(plain).HasValue());
   });

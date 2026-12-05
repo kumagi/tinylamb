@@ -616,9 +616,17 @@ bool ParseRow(std::string_view line, const TableSpec& table, tinylamb::Row* row,
       case FieldKind::kString:
         values.emplace_back(std::string(fields[i]));
         break;
-      case FieldKind::kDate:
-        values.push_back(tinylamb::Value::Date(fields[i]));
+      case FieldKind::kDate: {
+        tinylamb::StatusOr<tinylamb::Value> date =
+            tinylamb::Value::TryDate(fields[i]);
+        if (!date.HasValue()) {
+          *error = std::string(table.name) + " invalid date at column " +
+                   std::to_string(i + 1) + ": " + date.GetStatus().GetMessage();
+          return false;
+        }
+        values.push_back(date.MoveValue());
         break;
+      }
     }
   }
   *row = tinylamb::Row(std::move(values));
@@ -744,8 +752,17 @@ bool LoadAllTables(tinylamb::Database& database, const Options& options,
       }
       const Clock::time_point begin = Clock::now();
       std::string local_error;
-      if (!LoadTable(database, options, Tables()[index], row_counts[index],
-                     &local_error, &output_mutex)) {
+      bool loaded = false;
+      try {
+        loaded = LoadTable(database, options, Tables()[index],
+                           row_counts[index], &local_error, &output_mutex);
+      } catch (const std::exception& exception) {
+        local_error =
+            std::string(Tables()[index].name) + ": " + exception.what();
+      } catch (...) {
+        local_error = std::string(Tables()[index].name) + ": unknown exception";
+      }
+      if (!loaded) {
         failed.store(true, std::memory_order_relaxed);
         std::scoped_lock lock(error_mutex);
         if (first_error.empty()) {
@@ -923,6 +940,14 @@ bool RunQuery(tinylamb::Database& database, size_t query, double scale_factor,
     return false;
   } catch (...) {
     *error = "Q" + std::to_string(query) + ": unknown exception while draining";
+    static_cast<void>(
+        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
+                           // rollback preserves the primary error.
+    return false;
+  }
+  if (const tinylamb::Status status = result.Value().GetStatus();
+      status != tinylamb::Status::kSuccess) {
+    *error = "Q" + std::to_string(query) + ": " + status.GetMessage();
     static_cast<void>(
         context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
                            // rollback preserves the primary error.

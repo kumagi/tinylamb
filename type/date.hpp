@@ -19,6 +19,10 @@ inline constexpr int64_t kDateMaxDays = 11000000;
 
 [[nodiscard]] StatusOr<int64_t> TryParseDateDays(std::string_view date);
 [[nodiscard]] StatusOr<std::string> TryFormatDateDays(int64_t days);
+// Formats any representable DATE day count for display/wire text, using
+// PostgreSQL's `%04d-%02u-%02u BC` notation for non-positive years instead of
+// leaking an internal `DATE(days)` fallback.
+[[nodiscard]] std::string FormatDateDaysForDisplay(int64_t days);
 [[nodiscard]] StatusOr<int64_t> TryAddDateIntervalDays(int64_t days,
                                                        int64_t amount,
                                                        std::string_view unit);

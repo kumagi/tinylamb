@@ -7,6 +7,10 @@ reader compare the observable rows or values of modeled SQL plans.
 
 open TinylambOpt
 
+private def assertCheck (label : String) (ok : Bool) : IO Unit := do
+  unless ok do
+    throw (IO.userError s!"demo assertion failed: {label}")
+
 /-- `lake exe demo` でターミナルから実行できる具体例デモ。
     （定理自体は `lake build` 時点で「無限通りの全入力」に対して数学的に証明済みですが、
       実際にどんな行データでバグが起き・どう防がれるかを目で見るための実行ファイルです） -/
@@ -405,3 +409,34 @@ def main : IO Unit := do
   let cb12Surv := cb12Blk.filter (fun s => s != "")
   let cb12AllGt := cb12Surv.all (fun s => s > "cat")
   IO.println s!"  ✅ CB-12 ボトム元除外下界 (cutoff=cat): 生存行={repr cb12Surv}, 全要素 > cat = {cb12AllGt}"
+
+  -- Verify all demo invariants so `lake exe demo` exits non-zero on regression.
+  assertCheck "or_to_union" (orig.length == tinylambVerified.length && orig.all (fun r => orig.count r == tinylambVerified.count r))
+  assertCheck "outer_to_anti_join" (slowOuterPlan == fastAggressivePlan)
+  assertCheck "mn_join_add_sum" (trueAddSum == verifiedAddSum)
+  assertCheck "mn_join_mul_sum" (trueMulSum == verifiedMulSum)
+  assertCheck "left_outer_preagg" (origLeft == verifiedLeft)
+  assertCheck "idempotent_semi_join" (origIdemInner == fastIdemSemi)
+  assertCheck "idempotent_left_elim" (origIdemLeft == fastIdemNoJoin)
+  assertCheck "having_left_to_inner" (outerHaving == innerHaving)
+  assertCheck "bug1a_repaired" (!repairedRejectsNulls badIn)
+  assertCheck "bug1b_repaired" (!repairedRejectsNulls badSub)
+  assertCheck "bug2_repaired" (!repairedPinsRightPk .rightPk .rightCol)
+  assertCheck "bug4_repaired" (!newBug4)
+  assertCheck "bug_m1c_repaired" b1cNew
+  assertCheck "bug_m3a_repaired" b3aNew
+  assertCheck "bug_m5_ieee53" b5Eq
+  assertCheck "int64_overflow_trap" (ovBug != ovBad)
+  assertCheck "tpcds_q65" (q65Orig == q65Win)
+  assertCheck "tpcds_q97" (q97Orig == q97Fast)
+  assertCheck "cb18_fiber" cb18AllExact
+  assertCheck "cb23_late_agg" (cb23Eager == cb23Late)
+  assertCheck "cb40_case_split" (cb40Orig == cb40Split)
+  assertCheck "tpch_q19" (tpch19Slow == tpch19Fast)
+  assertCheck "tpch_q13" (tpch13Slow == tpch13Fast)
+  assertCheck "tpch_q18" (tpch18Orig == tpch18Abs)
+  assertCheck "tpch_q15" (tpch15OrigNull == tpch15SafeNull)
+  assertCheck "tpch_q20" (tpch20CorrSum == tpch20InnerSum)
+  assertCheck "cb7_heavy_hitter" (u1P == u1F && u2P == u2F)
+  assertCheck "cb9_affine_sum" (cb9Direct == cb9Affine && cb9EmptyDirect == cb9EmptyAffine)
+  assertCheck "cb12_bottom_prune" cb12AllGt

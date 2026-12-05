@@ -143,46 +143,35 @@ void AdviseHugePages(void* ptr, size_t bytes) noexcept {
 // test can prove repeat encoded reads never re-decode.
 std::atomic<uint64_t> g_tlcs_decode_calls{0};
 
-struct AtomicColumnAccessCounters {
-  std::atomic<uint64_t> block_decode_calls{0};
-  std::atomic<uint64_t> block_decoded_rows{0};
-  std::atomic<uint64_t> block_decoded_bytes{0};
-  std::atomic<uint64_t> point_decode_calls{0};
-  std::atomic<uint64_t> point_decoded_rows{0};
-  std::atomic<uint64_t> point_decoded_bytes{0};
-  std::atomic<uint64_t> raw_region_reads{0};
-  std::atomic<uint64_t> raw_region_bytes{0};
-};
-std::array<AtomicColumnAccessCounters, TlcsFile::kTelemetryMaxColumns>
-    g_tlcs_col_access{};
+std::mutex g_tlcs_col_access_mu;
+TlcsFile::ColumnAccessTelemetry g_tlcs_col_access{};
+
+TlcsFile::ColumnAccessCounters& TelemetryBucketLocked(slot_t col) noexcept {
+  return col < TlcsFile::kTelemetryMaxColumns ? g_tlcs_col_access.by_col[col]
+                                              : g_tlcs_col_access.overflow;
+}
 
 void RecordTlcsBlockDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
-  if (col >= TlcsFile::kTelemetryMaxColumns) {
-    return;
-  }
-  auto& c = g_tlcs_col_access[col];
-  c.block_decode_calls.fetch_add(1, std::memory_order_relaxed);
-  c.block_decoded_rows.fetch_add(rows, std::memory_order_relaxed);
-  c.block_decoded_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  std::scoped_lock lk(g_tlcs_col_access_mu);
+  auto& c = TelemetryBucketLocked(col);
+  c.block_decode_calls += 1;
+  c.block_decoded_rows += rows;
+  c.block_decoded_bytes += bytes;
 }
 
 void RecordTlcsPointDecode(slot_t col, uint64_t rows, uint64_t bytes) noexcept {
-  if (col >= TlcsFile::kTelemetryMaxColumns) {
-    return;
-  }
-  auto& c = g_tlcs_col_access[col];
-  c.point_decode_calls.fetch_add(1, std::memory_order_relaxed);
-  c.point_decoded_rows.fetch_add(rows, std::memory_order_relaxed);
-  c.point_decoded_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  std::scoped_lock lk(g_tlcs_col_access_mu);
+  auto& c = TelemetryBucketLocked(col);
+  c.point_decode_calls += 1;
+  c.point_decoded_rows += rows;
+  c.point_decoded_bytes += bytes;
 }
 
 void RecordTlcsRawRegionRead(slot_t col, uint64_t bytes) noexcept {
-  if (col >= TlcsFile::kTelemetryMaxColumns) {
-    return;
-  }
-  auto& c = g_tlcs_col_access[col];
-  c.raw_region_reads.fetch_add(1, std::memory_order_relaxed);
-  c.raw_region_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  std::scoped_lock lk(g_tlcs_col_access_mu);
+  auto& c = TelemetryBucketLocked(col);
+  c.raw_region_reads += 1;
+  c.raw_region_bytes += bytes;
 }
 
 size_t DirCacheLimitBytes() noexcept {
@@ -2883,10 +2872,22 @@ size_t TlcsFile::StreamBlockCacheLimitBytes() noexcept {
   if (const char* env =
           ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_STREAM_CACHE_BYTES");
       env != nullptr && *env != '\0') {
-    char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(env, &end, 10);
-    if (end != env && *end == '\0') {
-      cap = std::min<size_t>(static_cast<size_t>(parsed), col_limit);
+    std::string_view text(env);
+    const size_t start = text.find_first_not_of(" \t\n\r\v\f");
+    if (start != std::string_view::npos) {
+      text.remove_prefix(start);
+      const size_t last = text.find_last_not_of(" \t\n\r\v\f");
+      text = text.substr(0, last + 1);
+      if (text.starts_with('+')) {
+        text.remove_prefix(1);
+      }
+      uint64_t parsed = 0;
+      const auto [end, err] =
+          std::from_chars(text.data(), text.data() + text.size(), parsed);
+      if (err == std::errc{} && end == text.data() + text.size()) {
+        cap = static_cast<size_t>(
+            std::min<uint64_t>(parsed, static_cast<uint64_t>(col_limit)));
+      }
     }
   }
   return cap;
@@ -5024,6 +5025,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
             i < varchar_lengths_only.size() && varchar_lengths_only[i] != 0;
         if (lengths_only) {
           chunk.varchar_bytes.clear();
+          RecordTlcsBlockDecode(cid, n, 0);
         } else if (!varchar_rows.empty() &&
                    (have_mmap ||
                     varchar_rows.size() <= meta.data_size / 4096) &&
@@ -5165,6 +5167,27 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
                 read_slice(meta.data_offset, meta.data_size, raw.data()));
           }
           enc = raw;
+        }
+        if (meta.encoding == TlcsColumnEncoding::kPaxNativeNumeric &&
+            !varchar_rows.empty()) {
+          std::vector<int64_t> gathered(varchar_rows.size());
+          uint64_t point_rows = 0;
+          uint64_t block_rows = 0;
+          if (GatherPaxNativeNumericBytes(enc, n, varchar_rows, gathered.data(),
+                                          &point_rows, &block_rows)) {
+            for (size_t j = 0; j < varchar_rows.size(); ++j) {
+              chunk.int_cells[varchar_rows[j]] = gathered[j];
+            }
+            if (point_rows > 0) {
+              RecordTlcsPointDecode(cid, point_rows,
+                                    point_rows * sizeof(int64_t));
+            }
+            if (block_rows > 0) {
+              RecordTlcsBlockDecode(cid, block_rows,
+                                    block_rows * sizeof(int64_t));
+            }
+            break;
+          }
         }
         if (!DecodeCompressedNumericPayload(meta, enc, n,
                                             chunk.int_cells.data())) {
@@ -5760,42 +5783,13 @@ uint64_t TlcsFile::DecodeCallsForTest() {
 }
 
 void TlcsFile::ResetColumnAccessTelemetry() noexcept {
-  for (auto& c : g_tlcs_col_access) {
-    c.block_decode_calls.store(0, std::memory_order_relaxed);
-    c.block_decoded_rows.store(0, std::memory_order_relaxed);
-    c.block_decoded_bytes.store(0, std::memory_order_relaxed);
-    c.point_decode_calls.store(0, std::memory_order_relaxed);
-    c.point_decoded_rows.store(0, std::memory_order_relaxed);
-    c.point_decoded_bytes.store(0, std::memory_order_relaxed);
-    c.raw_region_reads.store(0, std::memory_order_relaxed);
-    c.raw_region_bytes.store(0, std::memory_order_relaxed);
-  }
+  std::scoped_lock lk(g_tlcs_col_access_mu);
+  g_tlcs_col_access = ColumnAccessTelemetry{};
 }
 
 TlcsFile::ColumnAccessTelemetry TlcsFile::GetColumnAccessTelemetry() noexcept {
-  ColumnAccessTelemetry out;
-  for (size_t i = 0; i < kTelemetryMaxColumns; ++i) {
-    const auto& src = g_tlcs_col_access[i];
-    out.by_col[i] = ColumnAccessCounters{
-        .block_decode_calls =
-            src.block_decode_calls.load(std::memory_order_relaxed),
-        .block_decoded_rows =
-            src.block_decoded_rows.load(std::memory_order_relaxed),
-        .block_decoded_bytes =
-            src.block_decoded_bytes.load(std::memory_order_relaxed),
-        .point_decode_calls =
-            src.point_decode_calls.load(std::memory_order_relaxed),
-        .point_decoded_rows =
-            src.point_decoded_rows.load(std::memory_order_relaxed),
-        .point_decoded_bytes =
-            src.point_decoded_bytes.load(std::memory_order_relaxed),
-        .raw_region_reads =
-            src.raw_region_reads.load(std::memory_order_relaxed),
-        .raw_region_bytes =
-            src.raw_region_bytes.load(std::memory_order_relaxed),
-    };
-  }
-  return out;
+  std::scoped_lock lk(g_tlcs_col_access_mu);
+  return g_tlcs_col_access;
 }
 
 uint64_t TlcsFile::CachedEncodedBlocksForTest() const {
@@ -6134,7 +6128,6 @@ TlcsFile::BuildColumnCacheEntries(
     if (c >= column_count_) {
       return result;
     }
-    RecordTlcsRawRegionRead(c, 0);
   }
   std::vector<std::shared_ptr<const DirGroup>> groups;
   if (!LoadAllDirGroups(&groups)) {
@@ -6344,6 +6337,8 @@ TlcsFile::BuildColumnCacheEntries(
           io_failed.store(true, std::memory_order_relaxed);
           return Status::kIOError;
         }
+        const ColumnMeta& sm = src_b.columns[c];
+        RecordTlcsRawRegionRead(c, sm.data_size + sm.aux_size + sm.nulls_size);
       }
     }
     return Status::kSuccess;
@@ -6409,7 +6404,6 @@ TlcsFile::BuildLazyColumnCacheEntries(
     if (c >= column_count_) {
       return result;
     }
-    RecordTlcsRawRegionRead(c, 0);
   }
   std::vector<std::shared_ptr<const DirGroup>> groups;
   if (!LoadAllDirGroups(&groups)) {
@@ -6586,7 +6580,6 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     n = src_b.row_count;
   }
   const ColumnMeta& sm = *sm_ptr;
-  RecordTlcsRawRegionRead(col, sm.data_size + sm.aux_size + sm.nulls_size);
   // File-controlled metadata: every consumer below trusts these sizes
   // against the row count, so reject payloads that cannot hold n rows of the
   // declared encoding before any span, Pread or memcpy touches them.
@@ -6617,6 +6610,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     default:
       break;
   }
+  RecordTlcsRawRegionRead(col, sm.data_size + sm.aux_size + sm.nulls_size);
   const uint8_t* base =
       (entry.backing_mmap != nullptr && entry.backing_mmap->IsValid())
           ? entry.backing_mmap->Data()

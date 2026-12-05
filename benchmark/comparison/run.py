@@ -10,6 +10,7 @@ import datetime
 import hashlib
 import importlib.metadata
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -353,12 +354,29 @@ class Stack:
                 self.process.wait()
         if self.log:
             self.log.close()
-        for name in self.names:
-            with (self.output / f"{name}.log").open("w") as log:
-                subprocess.run(["docker", "logs", name], stdout=log,
-                               stderr=subprocess.STDOUT)
-            subprocess.run(["docker", "rm", "-fv", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.temporary.cleanup()
+        try:
+            for name in self.names:
+                try:
+                    with (self.output / f"{name}.log").open("w") as log:
+                        proc = subprocess.run(["docker", "logs", name], stdout=log,
+                                              stderr=subprocess.STDOUT)
+                    if proc.returncode != 0:
+                        print(f"warning: docker logs {name} exited with {proc.returncode}",
+                              file=sys.stderr)
+                except OSError as error:
+                    print(f"warning: docker logs {name} failed: {error}", file=sys.stderr)
+                try:
+                    proc = subprocess.run(["docker", "rm", "-fv", name],
+                                          stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.PIPE, text=True)
+                    if proc.returncode != 0:
+                        detail = (proc.stderr or "").strip()
+                        print(f"warning: docker rm -fv {name} exited with {proc.returncode}"
+                              + (f": {detail}" if detail else ""), file=sys.stderr)
+                except OSError as error:
+                    print(f"warning: docker rm -fv {name} failed: {error}", file=sys.stderr)
+        finally:
+            self.temporary.cleanup()
 
 
 def load_rows(client, table, rows, batch_size=500):
@@ -450,19 +468,35 @@ def query_child(engine, ports, sql, timeout, repeats, output, explain_analyze=Fa
             result = client.execute(sql)
             times.append((time.perf_counter() - start) * 1000)
             stable &= equivalent(first, result)
+        plan = None
+        explain_error = None
         try:
             plan = client.execute("EXPLAIN " + sql)
         except Exception as error:
-            plan = [[str(error)]]
+            explain_error = str(error)
         actual_plan = None
+        actual_plan_error = None
         if explain_analyze and engine == "tinylamb":
             try:
                 actual_plan = client.execute("EXPLAIN ANALYZE " + sql)
             except Exception as error:
-                actual_plan = [[str(error)]]
-        output.put({"actual_plan": actual_plan, "status": "ok", "first_ms": first_ms, "samples_ms": times,
-                    "median_ms": statistics.median(times), "stable": stable,
-                    "result": first, "result_sha256": fingerprint(first), "plan": plan})
+                actual_plan_error = str(error)
+        errors = []
+        if explain_error is not None:
+            errors.append(f"EXPLAIN failed: {explain_error}")
+        if actual_plan_error is not None:
+            errors.append(f"EXPLAIN ANALYZE failed: {actual_plan_error}")
+        payload = {"actual_plan": actual_plan, "status": "error" if errors else "ok",
+                   "first_ms": first_ms, "samples_ms": times,
+                   "median_ms": statistics.median(times), "stable": stable,
+                   "result": first, "result_sha256": fingerprint(first), "plan": plan}
+        if explain_error is not None:
+            payload["explain_error"] = explain_error
+        if actual_plan_error is not None:
+            payload["actual_plan_error"] = actual_plan_error
+        if errors:
+            payload["error"] = "; ".join(errors)
+        output.put(payload)
     except Exception as error:
         output.put({"status": "error", "error": str(error)})
     finally:
@@ -503,7 +537,7 @@ def run_olap(stack, args, output, rows, queries, suite):
             detail = output / "query-details"
             detail.mkdir(exist_ok=True)
             path = detail / f"{suite}-{rows}-{name}-{engine}.json"
-            path.write_text(json.dumps({key: result[key] for key in ("result", "plan", "actual_plan") if key in result}, default=str, ensure_ascii=False, indent=2))
+            path.write_text(json.dumps({key: result[key] for key in ("result", "plan", "actual_plan", "explain_error", "actual_plan_error") if key in result}, default=str, ensure_ascii=False, indent=2))
             result["detail"] = str(path.relative_to(output))
             append_json(output / "results.jsonl", {k: v for k, v in result.items() if k not in ("result", "plan", "actual_plan")})
             print(f"{suite} {rows} {name} {engine}: {result.get('median_ms', result['status'])} correct={result['correct']}", flush=True)
@@ -530,7 +564,7 @@ def validate_read_result(name, result, statements, account_rows, sales_rows, rol
             expected = [(100000 * (min(high, account_rows - 1) - max(low, 0) + 1),)]
             if not equivalent(result, expected):
                 raise ResultMismatch("incorrect range aggregate result")
-        if role == "reader" and sales_rows % account_rows == 0:
+        if role == "reader" and sales_rows % account_rows == 0 and math.gcd(7919, account_rows) == 1:
             if sum(row[1] for row in result) != sales_rows * 100000:
                 raise ResultMismatch("HTAP snapshot violates conserved balance")
     except ResultMismatch:

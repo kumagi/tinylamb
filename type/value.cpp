@@ -1012,12 +1012,8 @@ std::string FormatDoubleShortest(double value) {
         return std::to_string(static_cast<uint64_t>(value.int_value));
       }
       return std::to_string(value.int_value);
-    case ValueType::kDate: {
-      StatusOr<std::string> formatted = TryFormatDateDays(value.int_value);
-      return formatted.HasValue()
-                 ? formatted.MoveValue()
-                 : ("DATE(" + std::to_string(value.int_value) + ")");
-    }
+    case ValueType::kDate:
+      return FormatDateDaysForDisplay(value.int_value);
     case ValueType::kVarChar: {
       std::string escaped;
       escaped.reserve(value.varchar_value.size() + 2);
@@ -1595,9 +1591,15 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
     }
     case static_cast<uint8_t>(ValueType::kDate): {
       decoded.type = ValueType::kDate;
+      int64_t days = 0;
       ASSIGN_OR_RETURN(size_t, len,
-                       DecodeMemcomparableFormatInteger(
-                           cursor, end, &decoded.value.int_value));
+                       DecodeMemcomparableFormatInteger(cursor, end, &days));
+      if (days < kDateMinDays || days > kDateMaxDays) {
+        return StatusError(
+            StatusCode::kCorrupt,
+            "corrupt memcomparable date: day count out of range");
+      }
+      decoded.value.int_value = days;
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kVarChar): {
@@ -1804,6 +1806,12 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
         if (lhs_elements[i] == rhs_elements[i]) {
           continue;
         }
+        // Align NULL-element ordering with CompareForOrderBy (NULLS FIRST) so
+        // scalar array comparisons do not fail with a type-mismatch error on
+        // arrays that ORDER BY sorts cleanly.
+        if (lhs_elements[i].IsNull() || rhs_elements[i].IsNull()) {
+          return lhs_elements[i].IsNull();
+        }
         return lhs_elements[i].TryLess(rhs_elements[i]);
       }
       return lhs_elements.size() < rhs_elements.size();
@@ -1881,6 +1889,9 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
       for (size_t i = 0; i < common; ++i) {
         if (lhs_elements[i] == rhs_elements[i]) {
           continue;
+        }
+        if (lhs_elements[i].IsNull() || rhs_elements[i].IsNull()) {
+          return rhs_elements[i].IsNull();
         }
         return lhs_elements[i].TryGreater(rhs_elements[i]);
       }
@@ -2331,9 +2342,19 @@ Decoder& operator>>(Decoder& e, Value& v) {
       // paths agree. IsUnsigned()/CollationOf() already ignore tags on NULL.
       break;
     case tinylamb::ValueType::kInt64:
-    case tinylamb::ValueType::kDate:
       e >> v.value.int_value;
       break;
+    case tinylamb::ValueType::kDate: {
+      int64_t days = 0;
+      e >> days;
+      if (e.Failed() || days < kDateMinDays || days > kDateMaxDays) {
+        v = Value{};
+        e.Fail();
+        return e;
+      }
+      v.value.int_value = days;
+      break;
+    }
     case tinylamb::ValueType::kVarChar:
       e >> v.owned_data.Mutable();
       v.value.varchar_value = v.owned_data;
@@ -2388,8 +2409,15 @@ uint64_t std::hash<tinylamb::Value>::operator()(
     case tinylamb::ValueType::kNull:
       return 0x9e3779b97f4a7c15ULL;
     case tinylamb::ValueType::kInt64:
-    case tinylamb::ValueType::kDate:
-      return std::hash<int64_t>()(v.value.int_value);
+    case tinylamb::ValueType::kDate: {
+      // Mix integer keys so power-of-2 hash tables do not suffer from
+      // libstdc++'s identity std::hash<int64_t> on strided keys.
+      auto h = static_cast<uint64_t>(v.value.int_value);
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdULL;
+      h ^= h >> 33;
+      return h;
+    }
     case tinylamb::ValueType::kVarChar:
       if (v.IsInterval()) {
         const auto interval =

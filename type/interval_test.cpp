@@ -507,4 +507,28 @@ TEST(IntervalTest, FractionalLiteralsIgnoreAmbientLcNumeric) {
   EXPECT_FALSE(comma_hms.HasValue());
 }
 
+TEST(IntervalTest, RejectsDuplicateIsoDesignatorsAndShortUnitRanges) {
+  EXPECT_FALSE(IntervalValue::TryParse("P1Y2Y").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("P1M2M").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("P1D2D").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("PT1H2H").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("PT1M2M").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("PT1S2S").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("P1DT2H3H").HasValue());
+
+  EXPECT_FALSE(IntervalValue::TryParse("1 2", "year to day").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("1 2", "month to hour").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("1 2", "month to second").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("1 2", "year to second").HasValue());
+  EXPECT_FALSE(IntervalValue::TryParse("-1 2", "year to day").HasValue());
+
+  // Valid single-part and exact-part forms remain accepted.
+  EXPECT_EQ(IntervalValue::TryParse("1", "year to day").MoveValue(),
+            Iv(12, 0, 0));
+  EXPECT_EQ(IntervalValue::TryParse("1 2 3", "year to day").MoveValue(),
+            Iv(14, 3, 0));
+  EXPECT_EQ(IntervalValue::TryParse("1-2 3", "year to day").MoveValue(),
+            Iv(14, 3, 0));
+}
+
 }  // namespace tinylamb

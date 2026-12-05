@@ -2484,7 +2484,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
       },
       LogicalOperator::kTopN));
 
-  // or_to_union (TODO.md item 4a): Selection(OR(d0, d1)) over a
+  // or_to_union: Selection(OR(d0, d1)) over a
   // relation set gains a UNION ALL alternative: UnionAll(Selection(d0),
   // Selection(d1)). Each branch can then use its own index range while
   // IS TRUE partition predicates preserve the OR multiset even when the

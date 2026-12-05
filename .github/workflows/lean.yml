@@ -15,9 +15,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y elan
       - run: lake build
         working-directory: lean
+      - run: lake exe demo
+        working-directory: lean
       - run: lake env lean CheckProofs.lean
         working-directory: lean
       - run: lake build TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs
         working-directory: lean
       - run: bash scripts/verify_lean_goals.sh
+        working-directory: lean
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
         working-directory: lean

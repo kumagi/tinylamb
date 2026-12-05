@@ -94,6 +94,10 @@ bool FullScan::AttachRuntimeFilter(
     if (column >= output_schema_.ColumnCount()) {
       return false;
     }
+    constexpr size_t kMaxVarcharRuntimeFilters = 7;
+    if (varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
+      return false;
+    }
     varchar_runtime_filters_.push_back(
         VarcharRuntimeFilterEntry{.group = group, .output_col = column});
     iter_.AddVarcharRuntimeFilter(group.get(), table_column);
@@ -168,6 +172,10 @@ bool FullScan::AttachCompositeRuntimeFilter(
       return false;
     }
     table_cols.push_back(tcol);
+  }
+  constexpr size_t kMaxCompositeRuntimeFilters = 7;
+  if (composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
+    return false;
   }
   std::vector<uint8_t> ci_flags;
   ci_flags.reserve(case_insensitive.size());
@@ -350,8 +358,11 @@ std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {
   std::scoped_lock lock(state_mutex_);
   if (started_ || lock_rows_ ||
       max_rows_ != std::numeric_limits<size_t>::max() ||
-      runtime_filter_ != nullptr || txn_ == nullptr || table_ == nullptr ||
-      txn_->IsFailed() || !(txn_->IsReadOnly() || txn_->WriteSetEmpty()) ||
+      runtime_filter_ != nullptr || !extra_runtime_filters_.empty() ||
+      !varchar_runtime_filters_.empty() ||
+      !composite_runtime_filters_.empty() || txn_ == nullptr ||
+      table_ == nullptr || txn_->IsFailed() ||
+      !(txn_->IsReadOnly() || txn_->WriteSetEmpty()) ||
       txn_->HasAnyPageVersionChains() || table_->RowsRewrittenInPlace()) {
     return std::nullopt;
   }

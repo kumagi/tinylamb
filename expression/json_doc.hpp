@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -132,12 +133,19 @@ inline void SkipWs(std::string_view& s) {
 }
 
 inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
-                                        bool* closed = nullptr) {
+                                        bool* closed = nullptr,
+                                        bool* valid = nullptr) {
   std::string res;
   if (closed != nullptr) {
     *closed = false;
   }
+  if (valid != nullptr) {
+    *valid = true;
+  }
   if (s.empty() || s.front() != quote) {
+    if (valid != nullptr) {
+      *valid = false;
+    }
     return res;
   }
   s.remove_prefix(1);
@@ -150,7 +158,13 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
       }
       break;
     }
-    if (c == '\\' && !s.empty()) {
+    if (c == '\\') {
+      if (s.empty()) {
+        if (valid != nullptr) {
+          *valid = false;
+        }
+        break;
+      }
       char esc = s.front();
       s.remove_prefix(1);
       if (esc == 'n') {
@@ -163,6 +177,9 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
         res += '\b';
       } else if (esc == 'f') {
         res += '\f';
+      } else if (esc == '"' || esc == '\\' || esc == '/' ||
+                 (quote == '\'' && esc == '\'')) {
+        res += esc;
       } else if (esc == 'u') {
         // \uXXXX (with UTF-16 surrogate pairs) -> UTF-8, as the validator
         // accepts; appending "u0041" literally corrupted the value.
@@ -190,6 +207,9 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
         };
         uint32_t code = 0;
         if (!hex4(&code)) {
+          if (valid != nullptr) {
+            *valid = false;
+          }
           res += esc;
           continue;
         }
@@ -205,6 +225,9 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
           }
         }
         if (code >= 0xD800 && code <= 0xDFFF) {
+          if (valid != nullptr) {
+            *valid = false;
+          }
           code = 0xFFFD;
         }
         if (code < 0x80) {
@@ -223,6 +246,9 @@ inline std::string ParseJsonStringToken(std::string_view& s, char quote = '"',
           res.push_back(static_cast<char>(0x80 | (code & 0x3FU)));
         }
       } else {
+        if (valid != nullptr) {
+          *valid = false;
+        }
         res += esc;
       }
     } else {
@@ -306,6 +332,7 @@ inline JVal ParseJsonSimple(std::string_view& s, size_t depth) {
     s.remove_prefix(1);
     v.type = JVal::kObj;
     SkipWs(s);
+    std::unordered_map<std::string, size_t> key_index;
     while (!s.empty() && s.front() != '}') {
       SkipWs(s);
       // SkipWs can consume the last characters, so re-check before front().
@@ -319,8 +346,36 @@ inline JVal ParseJsonSimple(std::string_view& s, size_t depth) {
         SkipWs(s);
       }
       JVal child = ParseJsonSimple(s, depth + 1);
-      v.obj.emplace_back(std::move(key),
-                         std::make_shared<JVal>(std::move(child)));
+      auto child_ptr = std::make_shared<JVal>(std::move(child));
+      // Deduplicate duplicate object keys with last-wins semantics so
+      // extraction, JSON_KEYS, JSON_SET, JSON_REMOVE, and canonical output
+      // agree and match JS/PostgreSQL/BigQuery interoperability.
+      if (!key_index.empty()) {
+        if (const auto it = key_index.find(key); it != key_index.end()) {
+          v.obj[it->second].second = std::move(child_ptr);
+        } else {
+          key_index.emplace(key, v.obj.size());
+          v.obj.emplace_back(std::move(key), std::move(child_ptr));
+        }
+      } else {
+        bool replaced = false;
+        for (auto& [existing_key, existing_val] : v.obj) {
+          if (existing_key == key) {
+            existing_val = std::move(child_ptr);
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) {
+          v.obj.emplace_back(std::move(key), std::move(child_ptr));
+          if (v.obj.size() >= 16) {
+            key_index.reserve(v.obj.size() * 2);
+            for (size_t i = 0; i < v.obj.size(); ++i) {
+              key_index.emplace(v.obj[i].first, i);
+            }
+          }
+        }
+      }
       SkipWs(s);
       if (!s.empty() && s.front() == ',') {
         s.remove_prefix(1);
@@ -408,8 +463,9 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
       std::string key;
       if (!path.empty() && path.front() == '"') {
         bool closed = false;
-        key = ParseJsonStringToken(path, '"', &closed);
-        if (!closed) {
+        bool valid = true;
+        key = ParseJsonStringToken(path, '"', &closed, &valid);
+        if (!closed || !valid) {
           return std::nullopt;
         }
       } else {
@@ -417,9 +473,9 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
           key += path.front();
           path.remove_prefix(1);
         }
-      }
-      if (key.empty()) {
-        return std::nullopt;
+        if (key.empty()) {
+          return std::nullopt;
+        }
       }
       segments.push_back(PathSegment{.is_index = false, .key = std::move(key)});
     } else if (path.front() == '[') {
@@ -427,9 +483,11 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
       SkipWs(path);
       if (!path.empty() && (path.front() == '"' || path.front() == '\'')) {
         const char quote = path.front();
-        std::string key = ParseJsonStringToken(path, quote);
+        bool closed = false;
+        bool valid = true;
+        std::string key = ParseJsonStringToken(path, quote, &closed, &valid);
         SkipWs(path);
-        if (path.empty() || path.front() != ']' || key.empty()) {
+        if (!closed || !valid || path.empty() || path.front() != ']') {
           return std::nullopt;
         }
         path.remove_prefix(1);
@@ -779,10 +837,11 @@ inline std::optional<bool> ParseBoolText(std::string_view text) {
 }  // namespace lax
 
 // LAX_INT64: numbers truncate toward zero, numeric strings parse, booleans
-// become 1/0, everything else (including unparsable input) yields NULL.
+// become 1/0, non-finite / out-of-range / unparsable inputs yield NULL.
 inline Value LaxToInt64(const JVal& v) {
-  auto try_parse_exact_int64 =
-      [](std::string_view sv) -> std::optional<int64_t> {
+  enum class ExactIntStatus : uint8_t { kOk, kOutOfRange, kNotInt };
+  auto try_parse_exact_int64 = [](std::string_view sv,
+                                  int64_t* out) -> ExactIntStatus {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
                            sv.front() == '\n' || sv.front() == '\r')) {
       sv.remove_prefix(1);
@@ -792,45 +851,55 @@ inline Value LaxToInt64(const JVal& v) {
       sv.remove_suffix(1);
     }
     if (sv.empty()) {
-      return std::nullopt;
+      return ExactIntStatus::kNotInt;
     }
     if (sv.front() == '+') {
       sv.remove_prefix(1);
       if (sv.empty()) {
-        return std::nullopt;
+        return ExactIntStatus::kNotInt;
       }
     }
     int64_t exact = 0;
     const auto [ptr, ec] =
         std::from_chars(sv.data(), sv.data() + sv.size(), exact);
-    if (ec == std::errc() && ptr == sv.data() + sv.size()) {
-      return exact;
+    if (ptr == sv.data() + sv.size()) {
+      if (ec == std::errc()) {
+        *out = exact;
+        return ExactIntStatus::kOk;
+      }
+      if (ec == std::errc::result_out_of_range) {
+        return ExactIntStatus::kOutOfRange;
+      }
     }
-    return std::nullopt;
+    return ExactIntStatus::kNotInt;
   };
   switch (v.type) {
     case JVal::kNum: {
       if (!v.raw.empty()) {
-        if (const auto exact = try_parse_exact_int64(v.raw);
-            exact.has_value()) {
-          return Value(*exact);
+        int64_t exact = 0;
+        const ExactIntStatus st = try_parse_exact_int64(v.raw, &exact);
+        if (st == ExactIntStatus::kOk) {
+          return Value(exact);
+        }
+        if (st == ExactIntStatus::kOutOfRange) {
+          return {};
         }
       }
       const double d = v.num;
-      if (std::isnan(d)) {
+      if (!std::isfinite(d) || d >= 9223372036854775808.0 ||
+          d < -9223372036854775808.0) {
         return {};
-      }
-      if (d >= 9223372036854775807.0) {
-        return Value(std::numeric_limits<int64_t>::max());
-      }
-      if (d <= -9223372036854775808.0) {
-        return Value(std::numeric_limits<int64_t>::min());
       }
       return Value(static_cast<int64_t>(d));
     }
     case JVal::kStr: {
-      if (const auto exact = try_parse_exact_int64(v.str); exact.has_value()) {
-        return Value(*exact);
+      int64_t exact = 0;
+      const ExactIntStatus st = try_parse_exact_int64(v.str, &exact);
+      if (st == ExactIntStatus::kOk) {
+        return Value(exact);
+      }
+      if (st == ExactIntStatus::kOutOfRange) {
+        return {};
       }
       const std::optional<double> parsed = lax::ParseNumberText(v.str);
       if (!parsed) {
@@ -845,11 +914,14 @@ inline Value LaxToInt64(const JVal& v) {
   }
 }
 
-// LAX_FLOAT64: numbers pass through, numeric strings parse, booleans become
-// 1.0/0.0, everything else yields NULL.
+// LAX_FLOAT64: numbers pass through (non-finite yields NULL), numeric strings
+// parse, booleans become 1.0/0.0, everything else yields NULL.
 inline Value LaxToDouble(const JVal& v) {
   switch (v.type) {
     case JVal::kNum:
+      if (!std::isfinite(v.num)) {
+        return {};
+      }
       return Value(v.num);
     case JVal::kStr: {
       const std::optional<double> parsed = lax::ParseNumberText(v.str);
@@ -865,13 +937,17 @@ inline Value LaxToDouble(const JVal& v) {
   }
 }
 
-// LAX_BOOL: booleans pass through, non-zero numbers are true, "true"/"false"
-// strings (and numeric strings) convert, everything else yields NULL.
+// LAX_BOOL: booleans pass through, finite non-zero numbers are true,
+// "true"/"false" strings (and numeric strings) convert, everything else yields
+// NULL.
 inline Value LaxToBool(const JVal& v) {
   switch (v.type) {
     case JVal::kBool:
       return Value(v.b ? int64_t{1} : int64_t{0});
     case JVal::kNum:
+      if (!std::isfinite(v.num)) {
+        return {};
+      }
       return Value(v.num != 0.0 ? int64_t{1} : int64_t{0});
     case JVal::kStr: {
       if (const std::optional<bool> flag = lax::ParseBoolText(v.str)) {
@@ -1165,6 +1241,9 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
     // JSON form directly instead of round-tripping through TextOf.
     std::optional<JVal> root;
     if (arguments[0].type == ValueType::kVarChar) {
+      if (!json_text::IsValid(arguments[0].value.varchar_value)) {
+        return Value();  // the LAX family never errors on malformed input
+      }
       // Parsed scalar spellings borrow the input. The argument lives through
       // the LAX conversion, including LAX_STRING's copy of the raw text.
       root = ParseDocument(arguments[0].value.varchar_value);

@@ -43,6 +43,7 @@
 #include "expression/column_value.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
+#include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
@@ -181,6 +182,22 @@ void FeedChunks(PipelineContext* ctx, PipelineSink* sink,
   }
 }
 
+size_t EstimateRowsBytes(const std::vector<Row>& rows) {
+  size_t total = 0;
+  for (const Row& r : rows) {
+    total += EstimateRowMemoryBytes(r);
+  }
+  return total;
+}
+
+size_t EstimateSerializedBytes(const std::vector<std::string>& rows) {
+  size_t total = 0;
+  for (const std::string& s : rows) {
+    total += s.size();
+  }
+  return total;
+}
+
 }  // namespace
 }  // namespace tinylamb
 
@@ -229,7 +246,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const size_t offset =
         has_limit ? fdp.ConsumeIntegralInRange<size_t>(0, 15) : 0;
 
-    auto run_sort = [&](size_t grant_bytes) {
+    auto run_sort = [&](size_t grant_bytes, uint64_t* spilled_bytes = nullptr) {
       auto ctx = MakeCtx(dir, grant_bytes);
       std::vector<OocSortSink::KeySpec> keys;
       OocSortSink::KeySpec k0;
@@ -255,19 +272,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       assert(src.HasValue());
       auto out = DrainSource(ctx.get(), src.Value(), /*sort_rows=*/false);
       src.Value().reset();
-      assert(ctx->spill_store.Stats().current_active_bytes == 0);
+      const auto stats = ctx->spill_store.Stats();
+      assert(stats.current_active_bytes == 0);
+      if (spilled_bytes != nullptr) {
+        *spilled_bytes = stats.bytes_written;
+      }
       return out;
     };
 
     auto expected = run_sort(64ULL * 1024 * 1024);
-    auto actual = run_sort(tight_budget);
+    uint64_t tight_spilled_bytes = 0;
+    auto actual = run_sort(tight_budget, &tight_spilled_bytes);
     assert(actual == expected);
+    if (!has_limit && EstimateRowsBytes(rows) > tight_budget * 4U) {
+      assert(tight_spilled_bytes > 0);
+    }
   } else if (op == 1) {
     // OocDistinctSink: full-row or key-col DISTINCT
     const bool full_row = fdp.ConsumeBool();
     std::vector<slot_t> key_cols =
         full_row ? std::vector<slot_t>{} : std::vector<slot_t>{0, 1};
-    auto run_distinct = [&](size_t grant_bytes) {
+    auto run_distinct = [&](size_t grant_bytes,
+                            uint64_t* spilled_bytes = nullptr) {
       auto ctx = MakeCtx(dir, grant_bytes);
       OocDistinctSink sink(schema, key_cols);
       assert(sink.Init(ctx.get(), 1) == Status::kSuccess);
@@ -276,17 +302,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       assert(src.HasValue());
       auto out = DrainSource(ctx.get(), src.Value(), /*sort_rows=*/true);
       src.Value().reset();
-      assert(ctx->spill_store.Stats().current_active_bytes == 0);
+      const auto stats = ctx->spill_store.Stats();
+      assert(stats.current_active_bytes == 0);
+      if (spilled_bytes != nullptr) {
+        *spilled_bytes = stats.bytes_written;
+      }
       return out;
     };
     auto expected = run_distinct(64ULL * 1024 * 1024);
-    auto actual = run_distinct(tight_budget);
+    uint64_t tight_spilled_bytes = 0;
+    auto actual = run_distinct(tight_budget, &tight_spilled_bytes);
     assert(actual == expected);
+    if (EstimateSerializedBytes(expected) > tight_budget * 4U) {
+      assert(tight_spilled_bytes > 0);
+    }
   } else if (op == 2) {
     // OocGroupAggSink: GROUP BY k, COUNT(*), SUM(v), MIN(v), MAX(v),
     // COUNT(DISTINCT v)
     const bool with_distinct = fdp.ConsumeBool();
-    auto run_agg = [&](size_t grant_bytes) {
+    auto run_agg = [&](size_t grant_bytes, uint64_t* spilled_bytes = nullptr) {
       auto ctx = MakeCtx(dir, grant_bytes);
       std::vector<Expression> group_keys = {ColumnValueExp("k")};
       std::vector<Expression> aggs = {
@@ -315,12 +349,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       assert(src.HasValue());
       auto out = DrainSource(ctx.get(), src.Value(), /*sort_rows=*/true);
       src.Value().reset();
-      assert(ctx->spill_store.Stats().current_active_bytes == 0);
+      const auto stats = ctx->spill_store.Stats();
+      assert(stats.current_active_bytes == 0);
+      if (spilled_bytes != nullptr) {
+        *spilled_bytes = stats.bytes_written;
+      }
       return out;
     };
     auto expected = run_agg(64ULL * 1024 * 1024);
-    auto actual = run_agg(tight_budget);
+    uint64_t tight_spilled_bytes = 0;
+    auto actual = run_agg(tight_budget, &tight_spilled_bytes);
     assert(actual == expected);
+    if (EstimateSerializedBytes(expected) > tight_budget * 4U) {
+      assert(tight_spilled_bytes > 0);
+    }
   } else if (op == 3) {
     // OocHashBuildSink + OocAdaptiveHashProbeSource across JoinKinds
     const int nright = fdp.ConsumeIntegralInRange<int>(1, 200);
@@ -332,7 +374,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const bool null_safe = fdp.ConsumeBool();
     const bool build_left = fdp.ConsumeBool();
 
-    auto run_join = [&](size_t grant_bytes) {
+    const auto& build_rows = build_left ? rows : right_rows;
+    const auto& probe_rows = build_left ? right_rows : rows;
+    auto run_join = [&](size_t grant_bytes, uint64_t* spilled_bytes = nullptr) {
       auto ctx = MakeCtx(dir, grant_bytes);
       OocHashJoinSpec spec;
       spec.left_cols = {0};
@@ -346,8 +390,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
       OocHashBuildSink build_sink(jctx);
       assert(build_sink.Init(ctx.get(), 1) == Status::kSuccess);
-      const auto& build_rows = build_left ? rows : right_rows;
-      const auto& probe_rows = build_left ? right_rows : rows;
       FeedChunks(ctx.get(), &build_sink, types, build_rows, batch_size);
       auto build_done = build_sink.Finalize(ctx.get());
       assert(build_done.HasValue());
@@ -358,13 +400,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       auto out = DrainSource(ctx.get(), join_src, /*sort_rows=*/true);
       join_src.reset();
       jctx.reset();
-      assert(ctx->spill_store.Stats().current_active_bytes == 0);
+      const auto stats = ctx->spill_store.Stats();
+      assert(stats.current_active_bytes == 0);
+      if (spilled_bytes != nullptr) {
+        *spilled_bytes = stats.bytes_written;
+      }
       return out;
     };
 
     auto expected = run_join(64ULL * 1024 * 1024);
-    auto actual = run_join(tight_budget);
+    uint64_t tight_spilled_bytes = 0;
+    auto actual = run_join(tight_budget, &tight_spilled_bytes);
     assert(actual == expected);
+    if (EstimateRowsBytes(build_rows) > tight_budget * 4U) {
+      assert(tight_spilled_bytes > 0);
+    }
   } else {
     // OocSetOpCoordinator: UNION, INTERSECT [ALL], EXCEPT [ALL]
     const int nright = fdp.ConsumeIntegralInRange<int>(1, 200);
@@ -376,7 +426,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const SetOperationKind kind =
         kinds[fdp.ConsumeIntegralInRange<size_t>(0, 4)];
 
-    auto run_setop = [&](size_t grant_bytes) {
+    auto run_setop = [&](size_t grant_bytes,
+                         uint64_t* spilled_bytes = nullptr) {
       auto ctx = MakeCtx(dir, grant_bytes);
       auto coord = std::make_shared<OocSetOpCoordinator>(
           kind, schema, std::vector<Schema>{schema, schema});
@@ -392,13 +443,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       auto out = DrainSource(ctx.get(), src.Value(), /*sort_rows=*/true);
       src.Value().reset();
       coord.reset();
-      assert(ctx->spill_store.Stats().current_active_bytes == 0);
+      const auto stats = ctx->spill_store.Stats();
+      assert(stats.current_active_bytes == 0);
+      if (spilled_bytes != nullptr) {
+        *spilled_bytes = stats.bytes_written;
+      }
       return out;
     };
 
     auto expected = run_setop(64ULL * 1024 * 1024);
-    auto actual = run_setop(tight_budget);
+    uint64_t tight_spilled_bytes = 0;
+    auto actual = run_setop(tight_budget, &tight_spilled_bytes);
     assert(actual == expected);
+    if (EstimateSerializedBytes(expected) > tight_budget * 4U) {
+      assert(tight_spilled_bytes > 0);
+    }
   }
 
   assert(ProcessMemoryBudget::Global().QueryUsed() == query_used_before);

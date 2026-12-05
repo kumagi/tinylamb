@@ -602,6 +602,7 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
     result->SetDistinctOn(std::move(d_on));
   }
   result->SetWithTies(select.WithTies());
+  result->SetGroupByAll(select.IsGroupByAll());
   for (size_t branch_index = 0; branch_index < select.UnionAll().size();
        ++branch_index) {
     const SetOperationKind kind =
@@ -3566,10 +3567,12 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
         }
       }
       if (has_unexpanded_star) {
-        // GROUP BY ALL with SELECT * groups by every expanded column. Leave
-        // the grouping list empty here; the star-expanding route materializes
-        // the full schema and derives the effective grouping from all columns.
+        // GROUP BY ALL with SELECT * groups by every expanded non-aggregate
+        // column. Leave the grouping list empty here and mark group_by_all so
+        // SqlEngine::PrepareStatement expands `*` and populates the grouping
+        // keys once FROM schemas are bound.
         expressions.clear();
+        statement->SetGroupByAll(true);
       }
       statement->SetGroupBy(std::move(expressions));
     } else {
@@ -4076,6 +4079,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreateFunction(
       std::shared_ptr<GoogleSqlAstNode> default_expr = nullptr;
       for (const auto& child : parameter->children) {
         if (child->kind != "Identifier" && child->kind != "SimpleType" &&
+            child->kind != "ArrayType" && child->kind != "StructType" &&
+            child->kind != "RangeType" && child->kind != "MapType" &&
+            child->kind != "FunctionType" &&
             child->kind != "TemplatedParameterType" &&
             child->kind != "Location") {
           default_expr = CloneAstNode(*child);

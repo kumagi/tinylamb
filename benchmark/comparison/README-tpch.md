@@ -58,7 +58,9 @@ of answers and every median within the 2× limit:
 
 [gate04](../../build/quality/tpch-performance-20261117/gate04/summary.json)
 and [gate05](../../build/quality/tpch-performance-20261117/gate05/summary.json)
-retain all samples, answers, input hashes, the binary, and source snapshots.
+retain all samples, answers, input hashes, the binary, and source snapshots
+(note: all `build/` links in this document point to gitignored local measurement
+artifacts that are not present in a fresh clone).
 The related 306 C++ tests, 10 Python tests, layering check, and OOC invariant
 check passed.
 

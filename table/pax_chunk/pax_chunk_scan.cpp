@@ -1834,10 +1834,12 @@ bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
 
 }  // namespace codec_benchmark
 
-StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(
-    const char* region, Scheme s, uint32_t param, uint32_t n,
-    const uint8_t* null_bmp, CompareOp op, int64_t lit,
-    const char* region_end) {
+StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(const char* region,
+                                                     Scheme s, uint32_t param,
+                                                     uint32_t n,
+                                                     const uint8_t* null_bmp,
+                                                     CompareOp op, int64_t lit,
+                                                     const char* region_end) {
   if (n == 0) {
     return 0;
   }
@@ -2196,15 +2198,13 @@ inline bool HasAvx512Dq() {
 // Clang ignores `#pragma GCC target` outright -- it warns "unknown pragma
 // ignored" and then compiles the intrinsics with NO ISA feature, so every
 // _mm512_* use fails with "requires target feature 'avx512f'" and the library
-// does not build. clang is this project's default compiler and what CI builds,
-// and the same file already uses the attribute form on DecodePlainAvx512, so
-// the pragma region (kept for GCC) and the attribute (honoured by clang) are
-// complementary: same ISA switch, same HasAvx512()/HasAvx512Dq() runtime
-// gate, no behaviour difference between the two compilers. On a
-// `template <...>` head the attribute goes AFTER the template parameter list,
-// which is the only position where it applies to the body.
-#define TINYLAMB_AVX512_TARGET \
-  __attribute__((target("avx512f,avx512bw,avx512vl")))
+// does not build. clang is this project's default compiler and what CI builds
+// (see also DecodePlainAvx512 in pax_chunk_aggregate.cpp), so the pragma
+// region (kept for GCC) and the attribute (honoured by clang) are
+// complementary: same ISA switch, same HasAvx512Dq() runtime gate, no
+// behaviour difference between the two compilers. On a `template <...>` head
+// the attribute goes AFTER the template parameter list, which is the only
+// position where it applies to the body.
 #define TINYLAMB_AVX512DQ_TARGET \
   __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
 
@@ -2278,7 +2278,8 @@ inline void Xor8HashBucketsAvx512(const uint64_t* keys, size_t n, uint32_t seed,
     }
     alignas(64) std::array<uint32_t, 16> t0{};
     alignas(64) std::array<uint32_t, 16> t1{};
-    alignas(64) std::array<uint32_t, 16> t2{};  // 64B stores need the full register
+    alignas(64) std::array<uint32_t, 16>
+        t2{};  // 64B stores need the full register
     _mm512_storeu_si512(static_cast<void*>(t0.data()), b0);
     _mm512_storeu_si512(static_cast<void*>(t1.data()), b1);
     _mm512_storeu_si512(static_cast<void*>(t2.data()), b2);
@@ -5706,8 +5707,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
   // In format v2, the trailing 8 bytes of the footer are the data/footer
   // CRC32C words; optional and mandatory sections must end before sections_end
   // so no hostile section can overlap the CRC trailer.
-  const uint64_t sections_end =
-      (fmtver >= 2) ? (footer_size - 8) : footer_size;
+  const uint64_t sections_end = (fmtver >= 2) ? (footer_size - 8) : footer_size;
   const uint64_t rg = rd(footer_off + 12, 4);
   const uint64_t cc = rd(footer_off + 16, 2);
   const uint64_t kci = rd(footer_off + 18, 2);
@@ -5778,7 +5778,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
     // miss, bad param, or a header that disagrees with the stored inner
     // param. Lockstep with WASM inner_extent.
     auto inner_extent = [&](uint64_t ioff, uint64_t avail, uint64_t ischeme,
-                            uint64_t iprm, uint64_t cnt) -> uint64_t {
+                            uint64_t iprm, uint64_t cnt,
+                            bool allow_pfor = false) -> uint64_t {
       switch (ischeme) {
         case 0:  // PLAIN: cnt x 8B
           return cnt * 8;
@@ -5827,7 +5828,7 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           return 9 + ((cnt * iprm + 7) / 8);
         }
         case 16: {  // PFOR: [base 8B][w u8][nexc u16][cnt x w bits][exc]
-          if (iprm == 0 || iprm > 64) {
+          if (!allow_pfor || iprm == 0 || iprm > 64) {
             return UINT64_MAX;
           }
           if (avail >= 11 && rd8(ioff + 8) != iprm) {
@@ -8750,7 +8751,8 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           const uint64_t avail = off + have - inner_off;
-          const uint64_t ineed = inner_extent(inner_off, avail, 16, prm, n - 2);
+          const uint64_t ineed = inner_extent(inner_off, avail, 16, prm, n - 2,
+                                              /*allow_pfor=*/true);
           if (ineed == UINT64_MAX || ineed > avail) {
             trace(154, ineed);
             return w;

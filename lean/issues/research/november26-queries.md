@@ -8,7 +8,7 @@
 
 「新規」は前回どちらにも負けなかったクエリ。「継続」は前回も少なくとも一方に負けたクエリ。各提出型は SQL 内の特定の演算を扱い、計測項目は仮説が効くかを見分けるために選んだ。整数はオーバーフローのない算術、順序キーは照合順と同点処理を含む。非 NULL・一意性・順序・正確な割り切れ方などの条件を使う経路ではそれを確認し、丸め・評価エラー・適用条件が合わない区画を通常経路に戻す。
 
-測定元は [TPC-H](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/tpch/results.jsonl)、[TPC-DS](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/tpcds/results.jsonl)、[ClickBench](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/clickbench/results.jsonl)、[派生分析](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/analytics/results.jsonl)、[クラウド・BI](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/cloud_bi/measurements.json)。前回の個別案は[11月25日の対応表](benchmark-rematch-ledger.md)にある。
+測定元は [TPC-H](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/tpch/results.jsonl)、[TPC-DS](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/tpcds/results.jsonl)、[ClickBench](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/clickbench/results.jsonl)、[派生分析](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/analytics/results.jsonl)、[クラウド・BI](../../../build/benchmarks/three-db-sf10-20261122/after-ed-cb-20261126/cloud_bi/measurements.json)（`build/` 配下は `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。前回の個別案は[11月25日の対応表](benchmark-rematch-ledger.md)にある。
 
 ## 実データで確かめた境界
 

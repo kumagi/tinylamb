@@ -13,11 +13,12 @@
 
 | 撤去した登録 | 理由と残す経路 |
 |---|---|
-| `aggregate_join_transpose` | 同型の eager 変換とともに撤去。通常の JOIN 後の集約は維持。 |
+| `aggregate_join_transpose` | 同型の eager 変換（`eager_aggregation_over_join`）とともに撤去。通常の JOIN 後の集約は維持。 |
 | `aggregate_projection_merge` | 射影の別名や計算式を代入せず射影を除去していた。入力列削減は出力射影を保持する push_projection_through_aggregation。 |
 | `apply_to_join` | 二子 Apply 専用だが SQL は一子 Apply + relational_statement を生成する。SQL の実際の decorrelation と unary Apply の経路を維持し、架空の二子変換を撤去。 |
 | `count_star_without_group_rewrite` | 定数表という名前で実表を再走査し COUNT を計算していた。通常の aggregation と index-only scan で扱う。 |
 | `decorrelate_aggregate_apply` | 二子 Apply 専用だが SQL は一子 Apply + relational_statement を生成する。SQL の実際の decorrelation と unary Apply の経路を維持し、架空の二子変換を撤去。 |
+| `eager_aggregation_over_join` | 同型の `aggregate_join_transpose` とともに撤去。通常の JOIN 後の集約は維持。 |
 | `filter_pull_up_for_extreme_selectivity` | 選択性を読まず、意味の異なるサイトが同じ派生タグを共有する。 |
 | `greedy_join_order_fallback` | Memo 初期構築の GreedyConnectedSplit と重複。初期分割に絞り込み後の行数を接続する。 |
 | `grouping_sets_expansion` | grouping_sets は単一 GROUP BY のキー列ベクトル。二列の GROUP BY を二つの grouping set と誤解する変換を撤去。SQL の GROUPING SETS 展開は継続。 |

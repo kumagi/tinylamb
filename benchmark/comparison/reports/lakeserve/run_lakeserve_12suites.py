@@ -13,32 +13,50 @@ import tempfile
 import time
 from pathlib import Path
 
-import duckdb
-
-os.sched_setaffinity(0, set(range(8)))
-os.environ["TZ"] = "UTC"
-time.tzset()
-
 BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")))
 LS_ROOT = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench")))
 LS_BIN = Path(os.environ.get("LAKESERVE_BIN", str(LS_ROOT / "lakeserve/target/release/lakeserve")))
 OUT_DIR = LS_ROOT / "results"
 WORK_ROOT = LS_ROOT / "work"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
 COMPARISON_DIR = Path(os.environ.get("COMPARISON_DIR", str(Path(__file__).resolve().parents[2])))
-sys.path.insert(0, str(COMPARISON_DIR))
-sys.path.insert(0, str(BASE / "comparison"))
-import analytics_bench as ab
-import cloud_bi_bench as cbi
 
-FAMILIES_BY_KEY = {f.key: f for f in ab.FAMILIES}
+duckdb = None
+ab = None
+cbi = None
+FAMILIES_BY_KEY = {}
 
 ALL_SFS = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 THREADS = 8
 HTTP_PORT = 15280
 SC_PORT = 15202
+
+
+def _init_runtime(threads: int):
+    global duckdb, ab, cbi, FAMILIES_BY_KEY
+    os.environ["TZ"] = "UTC"
+    if hasattr(time, "tzset"):
+        time.tzset()
+    if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+        try:
+            avail = sorted(os.sched_getaffinity(0))
+            if avail:
+                os.sched_setaffinity(0, set(avail[: max(1, min(threads, len(avail)))]))
+        except OSError:
+            pass
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    if str(COMPARISON_DIR) not in sys.path:
+        sys.path.insert(0, str(COMPARISON_DIR))
+    if str(BASE / "comparison") not in sys.path:
+        sys.path.insert(0, str(BASE / "comparison"))
+    import duckdb as _duckdb
+    import analytics_bench as _ab
+    import cloud_bi_bench as _cbi
+    duckdb = _duckdb
+    ab = _ab
+    cbi = _cbi
+    FAMILIES_BY_KEY = {f.key: f for f in ab.FAMILIES}
 
 
 def sf_tag(sf: float) -> str:
@@ -107,38 +125,45 @@ class LakeserveServer:
             "enabled = false\n"
         )
         self.log_f = (self.data_dir / "server.log").open("w")
-        self.proc = subprocess.Popen(
-            [
-                str(LS_BIN),
-                "start",
-                "--config", str(cfg),
-                "--data-dir", str(self.data_dir),
-                "--address", f"127.0.0.1:{self.sc_port}",
-                "--http-address", f"127.0.0.1:{self.http_port}",
-            ],
-            stdout=self.log_f,
-            stderr=subprocess.STDOUT,
-        )
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            try:
-                res = self.query("SELECT 1", timeout=5.0)
-                if "rows" in res:
-                    return self
-            except Exception:
-                time.sleep(0.15)
-        raise RuntimeError(f"Lakeserve failed to start; see {self.data_dir / 'server.log'}")
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    str(LS_BIN),
+                    "start",
+                    "--config", str(cfg),
+                    "--data-dir", str(self.data_dir),
+                    "--address", f"127.0.0.1:{self.sc_port}",
+                    "--http-address", f"127.0.0.1:{self.http_port}",
+                ],
+                stdout=self.log_f,
+                stderr=subprocess.STDOUT,
+            )
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                try:
+                    res = self.query("SELECT 1", timeout=5.0)
+                    if "rows" in res:
+                        return self
+                except Exception:
+                    time.sleep(0.15)
+            raise RuntimeError(f"Lakeserve failed to start; see {self.data_dir / 'server.log'}")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, *exc):
         if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
+            self.proc = None
         if self.log_f is not None:
             self.log_f.close()
+            self.log_f = None
 
     def query(self, sql: str, timeout: float = 300.0) -> dict:
         payload = {"sql": sql}
@@ -216,8 +241,9 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
         out_path = suite_dir / f"{tag}.json"
         if out_path.exists():
             d = json.loads(out_path.read_text())
-            print(f"[ls:{suite}] SF={sf_label(sf):4s} (cached): {d['total_s']:.3f}s ({d['ok']}/{n_q}), size={d['bytes']/1024**2:.2f}MiB", flush=True)
-            continue
+            if d.get("threads", 8) == THREADS:
+                print(f"[ls:{suite}] SF={sf_label(sf):4s} (cached): {d['total_s']:.3f}s ({d['ok']}/{n_q}), size={d['bytes']/1024**2:.2f}MiB", flush=True)
+                continue
         db_path = duck_cb_db(sf) if suite == "clickbench" else duck_tpc_db(suite, sf)
         pq_dir = WORK_ROOT / f"pq_{suite}_{tag}"
         ls_dir = WORK_ROOT / f"ls_{suite}_{tag}"
@@ -248,7 +274,7 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
             shutil.rmtree(ls_dir, ignore_errors=True)
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        rec = {"sf": sf, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "errors": errors}
+        rec = {"sf": sf, "threads": THREADS, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "errors": errors}
         out_path.write_text(json.dumps(rec, indent=2))
         print(f"[ls:{suite}] SF={sf_label(sf):4s}: {tot:.3f}s ({ok}/{n_q}), size={wh_bytes/1024**2:.2f}MiB", flush=True)
         if errors:
@@ -270,8 +296,10 @@ def bench_analytics(sfs: list[float]):
         out_path = ana_dir / f"{tag}.json"
         if out_path.exists():
             d = json.loads(out_path.read_text())
-            print(f"[ls:analytics] SF={sf_label(sf):4s} (cached): " + " | ".join(f"{f}={d[f]['total_s']:.3f}s({d[f]['ok']})" for f in fams), flush=True)
-            continue
+            cached_threads = d[fams[0]].get("threads", 8) if fams and fams[0] in d else 8
+            if cached_threads == THREADS:
+                print(f"[ls:analytics] SF={sf_label(sf):4s} (cached): " + " | ".join(f"{f}={d[f]['total_s']:.3f}s({d[f]['ok']})" for f in fams), flush=True)
+                continue
         ds_root = BASE / "sf_scaling_12/analytics" / tag / "dataset"
         tmp_gen = None
         if not ds_root.exists():
@@ -328,6 +356,7 @@ def bench_analytics(sfs: list[float]):
                 ok = sum(1 for v in per_q.values() if v is not None)
                 tot = sum(v for v in per_q.values() if v is not None) / 1000.0
                 sf_res[fam] = {
+                    "threads": THREADS,
                     "total_s": tot,
                     "ok": ok,
                     "total_q": len(spec.queries),
@@ -357,8 +386,10 @@ def bench_cloud_bi():
     out_path = OUT_DIR / "cloud_bi.json"
     if out_path.exists():
         d = json.loads(out_path.read_text())
-        print(f"[ls:cloud_bi] (cached): {json.dumps({k: round(v['total_s']*1000, 2) for k, v in d.items()})}", flush=True)
-        return
+        first_val = next(iter(d.values()), {})
+        if first_val.get("threads", 8) == THREADS:
+            print(f"[ls:cloud_bi] (cached): {json.dumps({k: round(v['total_s']*1000, 2) for k, v in d.items()})}", flush=True)
+            return
 
     cache = Path.home() / ".cache/tinylamb-cloud-bi"
     if not cache.exists():
@@ -413,7 +444,7 @@ def bench_cloud_bi():
 
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        res[label] = {"total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "errors": errors}
+        res[label] = {"threads": THREADS, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "errors": errors}
         print(f"[ls:cloud_bi] {label:26s}: {tot*1000:.2f}ms ({ok}/{len(cases)}), size={wh_bytes/1024:.1f}KiB", flush=True)
         if errors:
             for k, v in errors.items():
@@ -444,7 +475,7 @@ def bench_cloud_bi():
             recs = cbi.mixed(_Adapter())
             wh_bytes = srv.warehouse_bytes()
             tot = sum(statistics.median(r["ms"]) for r in recs if r.get("ms")) / 1000.0
-            res["CostBench (Mixed)"] = {"total_s": tot, "ok": len(recs), "total_q": len(recs), "bytes": wh_bytes, "records": recs}
+            res["CostBench (Mixed)"] = {"threads": THREADS, "total_s": tot, "ok": len(recs), "total_q": len(recs), "bytes": wh_bytes, "records": recs}
             print(f"[ls:cloud_bi] {'CostBench (Mixed)':26s}: {tot*1000:.2f}ms, size={wh_bytes/1024:.1f}KiB", flush=True)
     finally:
         shutil.rmtree(ls_dir, ignore_errors=True)
@@ -462,10 +493,11 @@ def main():
     args = ap.parse_args()
     global THREADS, OUT_DIR
     THREADS = args.threads
-    os.sched_setaffinity(0, set(range(THREADS)))
     if args.out_dir:
         OUT_DIR = Path(args.out_dir)
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
+    elif THREADS != 8:
+        OUT_DIR = LS_ROOT / f"results_{THREADS}t"
+    _init_runtime(THREADS)
 
     sfs = [0.1] if args.smoke else (args.sfs if args.sfs else ALL_SFS)
     t0 = time.monotonic()
