@@ -168,6 +168,10 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       out_col.SetIntegerBits(col.IntegerBits());
       out_col.SetInterval(col.IsInterval());
       out_col.SetTextDomain(col.GetTextDomain());
+      out_col.SetCollation(col.GetCollation());
+      out_col.SetDeclaredNumericKind(col.GetDeclaredNumericKind());
+      out_col.SetNumericParameters(col.NumericPrecision(), col.NumericScale());
+      out_col.SetMaxLength(col.MaxLength());
       out_cols_schema.push_back(std::move(out_col));
     }
   }
