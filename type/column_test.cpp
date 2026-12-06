@@ -197,4 +197,98 @@ TEST(ColumnTest, CollationAndWithConstraintSurviveSerialization) {
   cleared.SetType(ValueType::kInt64);
   EXPECT_EQ(cleared.GetCollation(), 0U);
 }
+
+TEST(ColumnTest, TypeParametersAndFloat32SurviveSerializationAndValidate) {
+  // FLOAT32 metadata, rounding, overflow, serialization, and hash.
+  Column f32("f", ValueType::kDouble);
+  f32.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+  EXPECT_TRUE(f32.IsFloat32());
+  EXPECT_TRUE(f32.NeedsWriteValidation());
+  EXPECT_EQ(f32.CastTargetTypeName(), "FLOAT32");
+  SerializeDeserializeTest(f32);
+
+  Column f64("f", ValueType::kDouble);
+  EXPECT_NE(f32, f64);
+  EXPECT_NE(std::hash<Column>{}(f32), std::hash<Column>{}(f64));
+
+  Value v_f32(1.234567890123456);
+  EXPECT_EQ(f32.ValidateAndCoerceValue(&v_f32), Status::kSuccess);
+  EXPECT_DOUBLE_EQ(v_f32.value.double_value,
+                   static_cast<double>(static_cast<float>(1.234567890123456)));
+
+  Value v_f32_ovf(1e40);
+  EXPECT_EQ(f32.ValidateAndCoerceValue(&v_f32_ovf).GetCode(),
+            StatusCode::kIsInfinity);
+
+  // NUMERIC(5, 2) metadata, rounding, overflow, NaN/Inf rejection.
+  Column num("n", ValueType::kDouble);
+  num.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  num.SetNumericParameters(5, 2);
+  EXPECT_TRUE(num.NeedsWriteValidation());
+  EXPECT_EQ(num.CastTargetTypeName(), "NUMERIC(5,2)");
+  SerializeDeserializeTest(num);
+
+  Value v_num(12.346);
+  EXPECT_EQ(num.ValidateAndCoerceValue(&v_num), Status::kSuccess);
+  EXPECT_DOUBLE_EQ(v_num.value.double_value, 12.35);
+
+  Value v_num_ovf(1000.0);
+  EXPECT_EQ(num.ValidateAndCoerceValue(&v_num_ovf).GetCode(),
+            StatusCode::kIsInfinity);
+
+  Value v_num_nan(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_EQ(num.ValidateAndCoerceValue(&v_num_nan).GetCode(),
+            StatusCode::kIsInfinity);
+
+  // BIGNUMERIC(MAX, 3) metadata and scale rounding.
+  Column bignum("bn", ValueType::kDouble);
+  bignum.SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
+  bignum.SetNumericParameters(0, 3);
+  EXPECT_EQ(bignum.CastTargetTypeName(), "BIGNUMERIC(MAX,3)");
+  SerializeDeserializeTest(bignum);
+
+  Value v_bn(1.23456);
+  EXPECT_EQ(bignum.ValidateAndCoerceValue(&v_bn), Status::kSuccess);
+  EXPECT_DOUBLE_EQ(v_bn.value.double_value, 1.235);
+
+  // STRING(3) enforces UTF-8 code-point count.
+  Column str3("s", ValueType::kVarChar);
+  str3.SetMaxLength(3);
+  EXPECT_TRUE(str3.NeedsWriteValidation());
+  EXPECT_EQ(str3.CastTargetTypeName(), "STRING(3)");
+  SerializeDeserializeTest(str3);
+
+  Value v_utf8_ok("あいう");
+  EXPECT_EQ(str3.ValidateAndCoerceValue(&v_utf8_ok), Status::kSuccess);
+  Value v_utf8_bad("あいうえ");
+  EXPECT_EQ(str3.ValidateAndCoerceValue(&v_utf8_bad).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  // BYTES(4) enforces raw byte length.
+  Column bytes4("b", ValueType::kBytes);
+  bytes4.SetMaxLength(4);
+  EXPECT_TRUE(bytes4.NeedsWriteValidation());
+  EXPECT_EQ(bytes4.CastTargetTypeName(), "BYTES(4)");
+  SerializeDeserializeTest(bytes4);
+
+  Value v_bytes_ok = Value::Bytes(std::string("\x00\x01\x02\x03", 4));
+  EXPECT_EQ(bytes4.ValidateAndCoerceValue(&v_bytes_ok), Status::kSuccess);
+  Value v_bytes_bad = Value::Bytes(std::string("12345", 5));
+  EXPECT_EQ(bytes4.ValidateAndCoerceValue(&v_bytes_bad).GetCode(),
+            StatusCode::kInvalidArgument);
+}
+
+TEST(ColumnTest, CorruptColumnDecoderRejectsInvalidMetadata) {
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << ColumnName("", "bad") << static_cast<uint8_t>(ValueType::kDouble)
+      << static_cast<uint8_t>(0x80U)
+      << static_cast<uint8_t>(0)  // invalid integer_bits for kDouble
+      << static_cast<uint64_t>(0) << static_cast<uint8_t>(0)
+      << Column::kUnspecifiedNumericScale << Constraint();
+  Decoder dec(ss);
+  Column out;
+  dec >> out;
+  EXPECT_TRUE(dec.Failed());
+}
 }  // namespace tinylamb

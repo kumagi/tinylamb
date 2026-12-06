@@ -1798,4 +1798,74 @@ TEST(GoogleSqlAstTest, RejectsWindowExcludeWithoutFrame) {
   EXPECT_NE(parsed.error.find("EXCLUDE"), std::string::npos) << parsed.error;
 }
 
+TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string valid_sql =
+      "CREATE TABLE tp("
+      "f FLOAT32 DEFAULT 1.234567890123456, "
+      "s STRING(5) DEFAULT 'hello', "
+      "sm STRING(MAX), "
+      "b BYTES(4), "
+      "n NUMERIC(10, 2) DEFAULT 12.346, "
+      "bn BIGNUMERIC(MAX, 4)"
+      ")";
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(valid_sql);
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
+  auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), valid_sql);
+  ASSERT_TRUE(stmt.HasValue()) << stmt.GetStatus().GetMessage();
+  const auto& create = dynamic_cast<const CreateTableStatement&>(*stmt.Value());
+  ASSERT_EQ(create.Columns().size(), 6U);
+
+  EXPECT_TRUE(create.Columns()[0].IsFloat32());
+  EXPECT_EQ(create.Columns()[0].GetConstraint().ctype, Constraint::kDefault);
+  EXPECT_DOUBLE_EQ(
+      create.Columns()[0].GetConstraint().value.value.double_value,
+      static_cast<double>(static_cast<float>(1.234567890123456)));
+
+  EXPECT_EQ(create.Columns()[1].MaxLength(), 5U);
+  EXPECT_EQ(create.Columns()[2].MaxLength(), 0U);
+  EXPECT_EQ(create.Columns()[3].Type(), ValueType::kBytes);
+  EXPECT_EQ(create.Columns()[3].MaxLength(), 4U);
+
+  EXPECT_EQ(create.Columns()[4].GetDeclaredNumericKind(),
+            DeclaredNumericKind::kNumeric);
+  EXPECT_EQ(create.Columns()[4].NumericPrecision(), 10U);
+  EXPECT_EQ(create.Columns()[4].NumericScale(), 2U);
+  EXPECT_DOUBLE_EQ(create.Columns()[4].GetConstraint().value.value.double_value,
+                   12.35);
+
+  EXPECT_EQ(create.Columns()[5].GetDeclaredNumericKind(),
+            DeclaredNumericKind::kBigNumeric);
+  EXPECT_EQ(create.Columns()[5].NumericPrecision(), 0U);
+  EXPECT_EQ(create.Columns()[5].NumericScale(), 4U);
+
+  // Invalid type parameter declarations must be rejected at CREATE TABLE time.
+  const std::vector<std::string> invalid_ddls = {
+      "CREATE TABLE bad1(s STRING(0))",
+      "CREATE TABLE bad2(b BYTES(0))",
+      "CREATE TABLE bad3(n NUMERIC(40, 2))",
+      "CREATE TABLE bad4(n NUMERIC(5, 6))",
+      "CREATE TABLE bad5(n NUMERIC(MAX))",
+      "CREATE TABLE bad6(x INT64(10))",
+      "CREATE TABLE bad7(f FLOAT32(5))",
+      "CREATE TABLE bad8(d DATE(8))",
+      "CREATE TABLE bad9(s STRING(3) DEFAULT 'toolong')",
+      "CREATE TABLE bad10(n NUMERIC(3, 1) DEFAULT 100.0)",
+  };
+  for (const std::string& ddl : invalid_ddls) {
+    GoogleSqlParseResult p = GoogleSqlFrontend::Parse(ddl);
+    if (!p.ok) {
+      continue;  // Parser itself rejected it.
+    }
+    auto p_ast = GoogleSqlAstParser::Parse(p.ast);
+    ASSERT_TRUE(p_ast.HasValue()) << p_ast.GetStatus().GetMessage();
+    auto res = GoogleSqlAstVisitor::Visit(*p_ast.Value(), ddl);
+    EXPECT_FALSE(res.HasValue()) << "Expected failure for: " << ddl;
+  }
+}
+
 }  // namespace tinylamb

@@ -396,6 +396,7 @@ struct CompiledPlan {
   struct SelectShape {
     std::vector<std::string> column_names;
     std::vector<ValueType> column_types;
+    std::vector<Column> columns;
     std::vector<Expression> order_expressions;
     std::vector<bool> order_ascending;
     // Parallels order_expressions; absent entries mean the engine default.

@@ -683,8 +683,18 @@ std::vector<ValueType> SchemaColumnTypes(const Schema& schema) {
   return types;
 }
 
+std::vector<Column> SchemaColumns(const Schema& schema) {
+  std::vector<Column> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    cols.push_back(schema.GetColumn(i));
+  }
+  return cols;
+}
+
 Executor WithPlanExplain(Executor executor, Plan plan,
-                         std::vector<ValueType>* output_types) {
+                         std::vector<ValueType>* output_types,
+                         std::vector<Column>* output_columns) {
   if (executor == nullptr || plan == nullptr) {
     return executor;
   }
@@ -693,6 +703,9 @@ Executor WithPlanExplain(Executor executor, Plan plan,
     // them before `plan` moves into the explain wrapper so wire consumers
     // (e.g. pgwire RowDescription) see real types even for empty results.
     *output_types = SchemaColumnTypes(plan->GetSchema());
+  }
+  if (output_columns != nullptr) {
+    *output_columns = SchemaColumns(plan->GetSchema());
   }
   return std::make_shared<PlannedExplainExecutor>(std::move(executor),
                                                   std::move(plan));
@@ -1163,39 +1176,11 @@ std::optional<Executor> ServeCompiledInsert(TransactionContext& ctx,
       evaluated = std::move(reordered);
     }
     for (size_t i = 0; i < evaluated.size(); ++i) {
-      // Same coercion rules as the legacy INSERT path so behavior is
-      // identical for every parameter combination.
+      // Same coercion and type-parameter validation rules as the legacy INSERT
+      // path so behavior is identical for every parameter combination.
       const auto& col = shape.schema.GetColumn(i);
       const ValueType expected = col.Type();
-      if (ValidateNarrowInteger(col, evaluated[i]) != Status::kSuccess) {
-        // The slow path re-validates and surfaces the diagnostic.
-        return std::nullopt;
-      }
-      if (col.IsUnsigned()) {
-        if (!evaluated[i].IsNull()) {
-          if (evaluated[i].type != ValueType::kInt64) {
-            return std::nullopt;
-          }
-          if (!evaluated[i].IsUnsigned() && evaluated[i].value.int_value < 0) {
-            return std::nullopt;
-          }
-          evaluated[i] = evaluated[i].WithUnsigned();
-        }
-        continue;
-      }
-      if (evaluated[i].IsNull() || evaluated[i].type == expected) {
-        continue;
-      }
-      if (expected == ValueType::kDouble &&
-          evaluated[i].type == ValueType::kInt64) {
-        evaluated[i] =
-            evaluated[i].IsUnsigned()
-                ? Value(static_cast<double>(
-                      static_cast<uint64_t>(evaluated[i].value.int_value)))
-                : Value(static_cast<double>(evaluated[i].value.int_value));
-        continue;
-      }
-      if (expected == ValueType::kDate &&
+      if (!evaluated[i].IsNull() && expected == ValueType::kDate &&
           evaluated[i].type == ValueType::kVarChar) {
         StatusOr<Value> parsed =
             Value::TryDate(evaluated[i].value.varchar_value);
@@ -1203,9 +1188,14 @@ std::optional<Executor> ServeCompiledInsert(TransactionContext& ctx,
           return std::nullopt;
         }
         evaluated[i] = parsed.MoveValue();
-        continue;
       }
-      return std::nullopt;  // Legacy path reports the precise error.
+      if (col.ValidateAndCoerceValue(&evaluated[i]) != Status::kSuccess) {
+        // The slow path re-validates and surfaces the diagnostic.
+        return std::nullopt;
+      }
+      if (!evaluated[i].IsNull() && evaluated[i].type != expected) {
+        return std::nullopt;  // Legacy path reports the precise error.
+      }
     }
     rows.emplace_back(std::move(evaluated));
   }
@@ -2359,6 +2349,14 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
           Value, value,
           (relational_detail::TryEvaluate(expression, scope, nullptr, ctx,
                                           relational_detail::CteMap{})));
+      const Column& col = schema.GetColumn(static_cast<slot_t>(target_index));
+      if (!value.IsNull() && col.Type() == ValueType::kDate &&
+          value.type == ValueType::kVarChar) {
+        ASSIGN_OR_RETURN(Value, parsed,
+                         Value::TryDate(value.value.varchar_value));
+        value = std::move(parsed);
+      }
+      RETURN_IF_FAIL(col.ValidateAndCoerceValue(&value));
       updated.values_[static_cast<size_t>(target_index)] = std::move(value);
     }
     return updated;
@@ -2400,6 +2398,14 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                        (relational_detail::TryEvaluate(
                            action.insert_values[i], scope, nullptr, ctx,
                            relational_detail::CteMap{})));
+      const Column& col = schema.GetColumn(static_cast<slot_t>(offset));
+      if (!value.IsNull() && col.Type() == ValueType::kDate &&
+          value.type == ValueType::kVarChar) {
+        ASSIGN_OR_RETURN(Value, parsed,
+                         Value::TryDate(value.value.varchar_value));
+        value = std::move(parsed);
+      }
+      RETURN_IF_FAIL(col.ValidateAndCoerceValue(&value));
       values[offset] = std::move(value);
       specified[offset] = true;
     }
@@ -3486,6 +3492,11 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
         columns.emplace_back(col_name, vtype, constraint);
         columns.back().SetIntegerBits(schema_column.IntegerBits());
         columns.back().SetUnsigned(schema_column.IsUnsigned());
+        columns.back().SetDeclaredNumericKind(
+            schema_column.GetDeclaredNumericKind());
+        columns.back().SetMaxLength(schema_column.MaxLength());
+        columns.back().SetNumericParameters(schema_column.NumericPrecision(),
+                                            schema_column.NumericScale());
         columns.back().SetTextDomain(schema_column.GetTextDomain());
         columns.back().SetCollation(schema_column.GetCollation());
         columns.back().SetInterval(
@@ -3526,15 +3537,13 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       for (size_t i = 0; i < row.Count() && i < columns.size(); ++i) {
         Value& cell = row.values_[i];
         const ValueType target = columns[i].Type();
-        if (cell.IsNull() || cell.type == target ||
-            target == ValueType::kNull) {
+        if (cell.IsNull() || target == ValueType::kNull) {
           continue;
         }
-        if (target == ValueType::kDouble && cell.type == ValueType::kInt64) {
-          cell = Value(cell.IsUnsigned()
-                           ? static_cast<double>(
-                                 static_cast<uint64_t>(cell.value.int_value))
-                           : static_cast<double>(cell.value.int_value));
+        if (Status st = columns[i].ValidateAndCoerceValue(&cell);
+            st != Status::kSuccess) {
+          last_error_ = st.GetMessage();
+          return st;
         }
       }
       RETURN_IF_FAIL(table.Insert(ctx.txn_, row).GetStatus());
@@ -3757,42 +3766,8 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
     for (size_t i = 0; i < row.values_.size(); ++i) {
       const auto& col = table->GetSchema().GetColumn(i);
       const ValueType expected = col.Type();
-      if (Status st_ni = ValidateNarrowInteger(col, row[i]);
-          st_ni != Status::kSuccess) {
-        // Preserve the storage/MVCC status code (e.g. kOutOfRange) so the
-        // caller can still distinguish retryable errors from input errors.
-        last_error_ = st_ni.GetMessage();
-        return st_ni;
-      }
-      if (col.IsUnsigned()) {
-        if (!row[i].IsNull()) {
-          if (row[i].type != ValueType::kInt64) {
-            last_error_ = "INSERT type mismatch for column " + col.Name().name;
-            return Status::kInvalidArgument;
-          }
-          if (!row[i].IsUnsigned() && row[i].value.int_value < 0) {
-            last_error_ =
-                "assignment out of range for column " + col.Name().name;
-            return Status::kInvalidArgument;
-          }
-          row[i] = row[i].WithUnsigned();
-        }
-        continue;
-      }
-      if (row[i].IsNull() || row[i].type == expected) {
-        continue;
-      }
-      if (expected == ValueType::kDouble && row[i].type == ValueType::kInt64) {
-        // T3699: unsigned values store two's-complement bits in int_value;
-        // a plain cast turned >= 2^63 into a negative double (UINT64_MAX
-        // landed as -1.0). Mirror the unsigned-aware branch above.
-        row[i] = row[i].IsUnsigned()
-                     ? Value(static_cast<double>(
-                           static_cast<uint64_t>(row[i].value.int_value)))
-                     : Value(static_cast<double>(row[i].value.int_value));
-        continue;
-      }
-      if (expected == ValueType::kDate && row[i].type == ValueType::kVarChar) {
+      if (!row[i].IsNull() && expected == ValueType::kDate &&
+          row[i].type == ValueType::kVarChar) {
         StatusOr<Value> parsed = Value::TryDate(row[i].value.varchar_value);
         if (!parsed.HasValue()) {
           last_error_ = "invalid DATE value for column " + col.Name().name;
@@ -3802,10 +3777,16 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
           return Status(Status::kInvalidArgument, last_error_);
         }
         row[i] = parsed.MoveValue();
-        continue;
       }
-      last_error_ = "INSERT type mismatch for column " + col.Name().name;
-      return Status::kInvalidArgument;
+      if (Status st = col.ValidateAndCoerceValue(&row[i]);
+          st != Status::kSuccess) {
+        last_error_ = st.GetMessage();
+        return st;
+      }
+      if (!row[i].IsNull() && row[i].type != expected) {
+        last_error_ = "INSERT type mismatch for column " + col.Name().name;
+        return Status::kInvalidArgument;
+      }
     }
   }
   // Compiled-plan fill: build the parametric INSERT artifact. Bindable
@@ -4330,21 +4311,12 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
            IdentifierEquals(target.name, column.Name().name)) &&
           (target.schema.empty() || target.schema == update.TableName())) {
         expression = set_clause[j].second;
-        // Narrow / unsigned integer columns re-validate the assigned
-        // value through a CAST to the declared width. Decide from the
-        // column metadata (as INSERT does via IntegerValueFits), never
-        // from substrings of the column NAME: an INT64 column called
-        // point32 is not an INT32.
-        if (column.Type() == ValueType::kInt64 &&
-            (column.IsUnsigned() ||
-             (column.IntegerBits() != 0 && column.IntegerBits() < 64))) {
-          const unsigned bits =
-              column.IntegerBits() == 0 ? 64U : column.IntegerBits();
-          const std::string target_type =
-              std::string(column.IsUnsigned() ? "UINT" : "INT") +
-              std::to_string(bits);
-          expression = std::make_shared<CastExpression>(std::move(expression),
-                                                        target_type, false);
+        // Narrow/unsigned integers, FLOAT32, NUMERIC/BIGNUMERIC, and
+        // parameterized STRING(N)/BYTES(N) columns re-validate and coerce the
+        // assigned value through a CAST to the declared type.
+        if (column.NeedsWriteValidation()) {
+          expression = std::make_shared<CastExpression>(
+              std::move(expression), column.CastTargetTypeName(), false);
         }
         applied[j] = true;
         break;
@@ -5505,6 +5477,7 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   }
   result_column_names_ = {"QUERY PLAN"};
   result_column_types_ = {ValueType::kVarChar};
+  result_columns_.clear();
   return Executor(
       std::make_shared<ConstantExecutor>(ExplainRows(output.str())));
 }

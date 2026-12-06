@@ -487,7 +487,8 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
   return out;
 }
 
-Status TryAppendBinaryValue(std::string* wire_out, const Value& value) {
+Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
+                            uint32_t pg_type_oid = 0) {
   if (value.IsNull()) {
     AppendUint32(wire_out, std::numeric_limits<uint32_t>::max());
     return Status::kSuccess;
@@ -503,6 +504,12 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value) {
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.int_value));
       return Status::kSuccess;
     case ValueType::kDouble:
+      if (pg_type_oid == 700) {
+        const auto f = static_cast<float>(value.value.double_value);
+        AppendUint32(wire_out, 4);
+        AppendUint32(wire_out, std::bit_cast<uint32_t>(f));
+        return Status::kSuccess;
+      }
       AppendUint32(wire_out, 8);
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.double_value));
       return Status::kSuccess;
@@ -1151,10 +1158,16 @@ std::string RowDescription(const std::vector<ColumnDescription>& columns,
     AppendCString(&payload, safe_name);
     AppendUint32(&payload, 0);  // Not tied to a pg_catalog table OID.
     AppendUint16(&payload, 0);
-    const PgType type = ToPgType(column.type);
-    AppendUint32(&payload, type.oid);
-    AppendUint16(&payload, std::bit_cast<uint16_t>(type.length));
-    AppendUint32(&payload, std::numeric_limits<uint32_t>::max());
+    const PgType fallback = ToPgType(column.type);
+    const uint32_t oid =
+        column.pg_type_oid != 0 ? column.pg_type_oid : fallback.oid;
+    const int16_t len =
+        column.pg_type_oid != 0 ? column.pg_type_length : fallback.length;
+    const int32_t typmod =
+        column.pg_type_oid != 0 ? column.pg_type_modifier : -1;
+    AppendUint32(&payload, oid);
+    AppendUint16(&payload, std::bit_cast<uint16_t>(len));
+    AppendUint32(&payload, std::bit_cast<uint32_t>(typmod));
     AppendUint16(&payload, ResolveColumnFormat(result_formats, i));
   }
   return Message('T', payload);
@@ -1170,8 +1183,9 @@ StatusOr<std::string> TryRowDescription(
   return RowDescription(columns, result_formats);
 }
 
-StatusOr<std::string> TryDataRow(const Row& row,
-                                 const std::vector<uint16_t>& result_formats) {
+StatusOr<std::string> TryDataRow(
+    const Row& row, const std::vector<uint16_t>& result_formats,
+    const std::vector<ColumnDescription>& columns) {
   if (row.values_.size() > std::numeric_limits<uint16_t>::max()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "too many values for PostgreSQL protocol");
@@ -1185,7 +1199,9 @@ StatusOr<std::string> TryDataRow(const Row& row,
       continue;
     }
     if (ResolveColumnFormat(result_formats, i) == 1) {
-      RETURN_IF_FAIL(TryAppendBinaryValue(&payload, value));
+      const uint32_t col_oid =
+          i < columns.size() ? columns[i].pg_type_oid : 0;
+      RETURN_IF_FAIL(TryAppendBinaryValue(&payload, value, col_oid));
       continue;
     }
     // PostgreSQL text values cannot contain NUL: clients read PQgetvalue as a
@@ -1207,8 +1223,9 @@ StatusOr<std::string> TryDataRow(const Row& row,
 }
 
 std::string DataRow(const Row& row,
-                    const std::vector<uint16_t>& result_formats) {
-  StatusOr<std::string> encoded = TryDataRow(row, result_formats);
+                    const std::vector<uint16_t>& result_formats,
+                    const std::vector<ColumnDescription>& columns) {
+  StatusOr<std::string> encoded = TryDataRow(row, result_formats, columns);
   CHECK_MSG(encoded.HasValue(), encoded.GetStatus().GetMessage());
   return encoded.MoveValue();
 }
@@ -1216,9 +1233,10 @@ std::string DataRow(const Row& row,
 // Lean proof:
 // lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
 // (sound)
-Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
-                              size_t row_idx,
-                              const std::vector<uint16_t>& result_formats) {
+Status AppendDataRowFromChunk(
+    std::string* wire_out, const DataChunk& chunk, size_t row_idx,
+    const std::vector<uint16_t>& result_formats,
+    const std::vector<ColumnDescription>& columns) {
   if (wire_out == nullptr || row_idx >= chunk.Size()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid DataChunk row index for PostgreSQL DataRow");
@@ -1275,6 +1293,8 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
     }
     const uint16_t fmt = ResolveColumnFormat(result_formats, c);
     if (fmt == 1) {
+      const uint32_t col_oid =
+          c < columns.size() ? columns[c].pg_type_oid : 0;
       if (!col.IsHeterogeneous()) {
         switch (col.Type()) {
           case ValueType::kInt64: {
@@ -1286,6 +1306,14 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             continue;
           }
           case ValueType::kDouble: {
+            if (col_oid == 700) {
+              const auto f = static_cast<float>(col.DoubleData()[row_idx]);
+              std::array<char, 8> cell{};
+              WriteBe32(cell.data(), 4);
+              WriteBe32(cell.data() + 4, std::bit_cast<uint32_t>(f));
+              wire_out->append(cell.data(), cell.size());
+              continue;
+            }
             std::array<char, 12> cell{};
             WriteBe32(cell.data(), 8);
             WriteBe64(cell.data() + 4,
@@ -1314,7 +1342,7 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
         }
       }
       const Status bin_st =
-          TryAppendBinaryValue(wire_out, col.ValueAt(row_idx));
+          TryAppendBinaryValue(wire_out, col.ValueAt(row_idx), col_oid);
       if (bin_st != Status::kSuccess) {
         wire_out->resize(frame_start);
         return bin_st;
@@ -1450,11 +1478,11 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
   return Status::kSuccess;
 }
 
-Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
-                               size_t row_begin, size_t row_end,
-                               size_t max_bytes,
-                               const std::vector<uint16_t>& result_formats,
-                               size_t* rows_written) {
+Status AppendDataRowsFromChunk(
+    std::string* wire_out, const DataChunk& chunk, size_t row_begin,
+    size_t row_end, size_t max_bytes,
+    const std::vector<uint16_t>& result_formats, size_t* rows_written,
+    const std::vector<ColumnDescription>& columns) {
   if (wire_out == nullptr || rows_written == nullptr || row_begin > row_end ||
       row_end > chunk.Size()) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -1508,6 +1536,10 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;
       case ValueType::kDouble:
+        if (c < columns.size() && columns[c].pg_type_oid == 700) {
+          all_fixed_binary = false;
+          break;
+        }
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;
       case ValueType::kDate:
@@ -1573,7 +1605,8 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
     if (*rows_written > 0 && max_bytes > 0 && wire_out->size() >= max_bytes) {
       break;
     }
-    RETURN_IF_FAIL(AppendDataRowFromChunk(wire_out, chunk, r, result_formats));
+    RETURN_IF_FAIL(
+        AppendDataRowFromChunk(wire_out, chunk, r, result_formats, columns));
     ++(*rows_written);
   }
   return Status::kSuccess;

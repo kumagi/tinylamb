@@ -1254,4 +1254,79 @@ TEST(PostgresProtocolTest, BytesUsesByteaOidAndStandardHexOrBinaryEncoding) {
   EXPECT_EQ(bin_row.substr(11, 4), raw);
 }
 
+TEST(PostgresProtocolTest, RowDescriptionTypeParametersAndFloat4BinaryEncoding) {
+  const int32_t numeric_10_2_typmod = ((10 << 16) | 2) + 4;
+  const std::vector<ColumnDescription> cols = {
+      {.name = "f",
+       .type = ValueType::kDouble,
+       .pg_type_oid = 700,
+       .pg_type_length = 4,
+       .pg_type_modifier = -1},
+      {.name = "n",
+       .type = ValueType::kDouble,
+       .pg_type_oid = 1700,
+       .pg_type_length = -1,
+       .pg_type_modifier = numeric_10_2_typmod},
+      {.name = "s",
+       .type = ValueType::kVarChar,
+       .pg_type_oid = 1043,
+       .pg_type_length = -1,
+       .pg_type_modifier = 5 + 4},
+  };
+  const std::string desc = RowDescription(cols, {1, 0, 0});
+  ASSERT_EQ(desc[0], 'T');
+  ASSERT_EQ(ReadUint16(desc, 5).Value(), 3U);
+
+  size_t off = 7;
+  auto skip_cstr = [&](std::string_view buf) {
+    const size_t nul = buf.find('\0', off);
+    off = nul + 1;
+  };
+  // Column 0: float4 (OID 700, len 4, typmod -1, format 1)
+  skip_cstr(desc);
+  off += 6;  // table_oid(4) + attr_num(2)
+  EXPECT_EQ(ReadUint32(desc, off).Value(), 700U);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), 4);
+  EXPECT_EQ(std::bit_cast<int32_t>(ReadUint32(desc, off + 6).Value()), -1);
+  EXPECT_EQ(ReadUint16(desc, off + 10).Value(), 1U);
+  off += 12;
+
+  // Column 1: numeric(10, 2) (OID 1700, len -1, typmod ((10<<16)|2)+4)
+  skip_cstr(desc);
+  off += 6;
+  EXPECT_EQ(ReadUint32(desc, off).Value(), 1700U);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), -1);
+  EXPECT_EQ(std::bit_cast<int32_t>(ReadUint32(desc, off + 6).Value()),
+            numeric_10_2_typmod);
+  off += 12;
+
+  // Column 2: varchar(5) (OID 1043, len -1, typmod 9)
+  skip_cstr(desc);
+  off += 6;
+  EXPECT_EQ(ReadUint32(desc, off).Value(), 1043U);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), -1);
+  EXPECT_EQ(std::bit_cast<int32_t>(ReadUint32(desc, off + 6).Value()), 9);
+
+  // Binary DataRow for float4 emits 4-byte IEEE-754 big-endian float.
+  const float expected_f = 1.5F;
+  const std::string bin_row =
+      DataRow(Row({Value(static_cast<double>(expected_f))}), {1}, {cols[0]});
+  ASSERT_EQ(ReadUint16(bin_row, 5).Value(), 1U);
+  ASSERT_EQ(ReadUint32(bin_row, 7).Value(), 4U);
+  const uint32_t bits = ReadUint32(bin_row, 11).Value();
+  EXPECT_FLOAT_EQ(std::bit_cast<float>(bits), expected_f);
+
+  // Columnar DataChunk path also emits 4-byte float4 in binary mode.
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kDouble});
+  chunk.Append(Row({Value(static_cast<double>(expected_f))}));
+  std::string chunk_wire;
+  size_t written = 0;
+  ASSERT_EQ(AppendDataRowsFromChunk(&chunk_wire, chunk, 0, 1, 0, {1}, &written,
+                                    {cols[0]}),
+            Status::kSuccess);
+  EXPECT_EQ(written, 1U);
+  EXPECT_EQ(chunk_wire, bin_row);
+}
+
 }  // namespace tinylamb::pgwire

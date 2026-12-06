@@ -2161,8 +2161,14 @@ StatusOr<std::string> SqlTypeFromAst(
         std::string params;
         params.reserve(child->children.size());
         for (const auto& param : child->children) {
-          if (param->kind == "IntLiteral" || param->kind == "Identifier" ||
-              param->kind == "StringLiteral") {
+          if (param->kind == "MaxLiteral") {
+            if (!params.empty()) {
+              params += ", ";
+            }
+            params += "MAX";
+          } else if (param->kind == "IntLiteral" ||
+                     param->kind == "Identifier" ||
+                     param->kind == "StringLiteral") {
             if (!params.empty()) {
               params += ", ";
             }

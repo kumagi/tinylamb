@@ -355,7 +355,8 @@ StatusOr<QueryResult> SqlEngine::Execute(TransactionContext& ctx,
       return prepared.GetStatus();
     }
     return QueryResult(std::move(prepared.Value()), last_statement_type_,
-                       result_column_names_, result_column_types_);
+                       result_column_names_, result_column_types_,
+                       result_columns_);
   } catch (const std::exception& e) {
     last_error_ = e.what();
     return Status(Status::kUnknown, last_error_);
@@ -1817,6 +1818,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   last_query_is_literal_constant_ = false;
   result_column_names_.clear();
   result_column_types_.clear();
+  result_columns_.clear();
   shared_grouping_cores_.clear();
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
@@ -1863,6 +1865,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
       // column as text, leaving typed JDBC clients unable to read `rows`.
       result_column_types_ = {ValueType::kVarChar, ValueType::kVarChar,
                               ValueType::kInt64};
+      result_columns_.clear();
       StatusOr<Executor> executed = ExecuteAnalyze(*database_, ctx, *analyze);
       if (!executed.HasValue()) {
         // P709: LastError() is printed verbatim by the CLI and the server
@@ -2179,6 +2182,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     // handled by the relational route, where CTEs are already in scope.
     result_column_names_.clear();
     result_column_types_.clear();
+    result_columns_.clear();
     StatusOr<Executor> prepared =
         PrepareStatement(ctx, std::make_unique<SelectStatement>(*term));
     if (!prepared.HasValue()) {
@@ -2330,6 +2334,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
   // in the QueryResult (pgwire RowDescription follows it).
   result_column_names_ = output_names;
   result_column_types_ = std::move(output_types);
+  result_columns_.clear();
 
   Executor executor = std::make_shared<ConstantExecutor>(std::move(combined));
   if (!select.OrderBy().empty()) {
@@ -2818,11 +2823,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       ASSIGN_OR_RETURN(Executor, pipe_exec,
                        PipelineLowering::LowerToExecutor(relational_plan, ctx));
       return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
-                             &result_column_types_);
+                             &result_column_types_, &result_columns_);
     }
     Executor executor = relational_plan->EmitExecutor(ctx);
     return WithPlanExplain(std::move(executor), std::move(relational_plan),
-                           &result_column_types_);
+                           &result_column_types_, &result_columns_);
   };
   const bool force_ooc_pipeline =
       !grouped_route_relational ||
@@ -2851,7 +2856,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         Executor exec =
             std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
         return WithPlanExplain(std::move(exec), std::move(explain_target),
-                               &result_column_types_);
+                               &result_column_types_, &result_columns_);
       }
     }
   }
@@ -2904,11 +2909,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         ASSIGN_OR_RETURN(Executor, pipe_exec,
                          PipelineLowering::LowerToExecutor(plan, ctx));
         return WithPlanExplain(std::move(pipe_exec), std::move(plan),
-                               &result_column_types_);
+                               &result_column_types_, &result_columns_);
       }
       Executor executor = plan->EmitExecutor(ctx);
       return WithPlanExplain(std::move(executor), std::move(plan),
-                             &result_column_types_);
+                             &result_column_types_, &result_columns_);
     }
   }
   Plan finish = std::make_shared<GroupByPlan>(
@@ -2931,17 +2936,17 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         Executor exec =
             std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));
         return WithPlanExplain(std::move(exec), std::move(finish),
-                               &result_column_types_);
+                               &result_column_types_, &result_columns_);
       }
     }
     ASSIGN_OR_RETURN(Executor, pipe_exec,
                      PipelineLowering::LowerToExecutor(finish, ctx));
     return WithPlanExplain(std::move(pipe_exec), std::move(finish),
-                           &result_column_types_);
+                           &result_column_types_, &result_columns_);
   }
   PlanBase& finish_ref = *finish;
   return WithPlanExplain(finish_ref.EmitExecutor(ctx), std::move(finish),
-                         &result_column_types_);
+                         &result_column_types_, &result_columns_);
 }
 
 namespace {
@@ -3247,7 +3252,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
     finish->SetExplainInfo(core_plan->ExplainInfo());
     PlanBase& finish_ref = *finish;
     return WithPlanExplain(finish_ref.EmitExecutor(ctx), std::move(finish),
-                           &result_column_types_);
+                           &result_column_types_, &result_columns_);
   }
 
   bool has_star = false;
@@ -3327,6 +3332,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
     }
     result_column_names_.clear();
     result_column_types_.clear();
+    result_columns_.clear();
     result_column_names_.reserve(projection_items.size());
     for (const NamedExpression& item : projection_items) {
       result_column_names_.push_back(item.name);
@@ -3648,7 +3654,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
     }
   }
   return WithPlanExplain(std::move(executor), std::move(explain_plan),
-                         &result_column_types_);
+                         &result_column_types_, &result_columns_);
 }
 
 StatusOr<Executor> SqlEngine::PrepareStatement(
@@ -4384,12 +4390,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       ASSIGN_OR_RETURN(Executor, pipe_exec,
                        PipelineLowering::LowerToExecutor(relational_plan, ctx));
       return WithPlanExplain(std::move(pipe_exec), std::move(relational_plan),
-                             &result_column_types_);
+                             &result_column_types_, &result_columns_);
     }
     PlanBase& relational_ref = *relational_plan;
     Executor emitted = relational_ref.EmitExecutor(ctx);
     return WithPlanExplain(std::move(emitted), std::move(relational_plan),
-                           &result_column_types_);
+                           &result_column_types_, &result_columns_);
   };
   const bool sampled_relational_source =
       std::ranges::any_of(select->Sources(), [](const SelectSource& source) {
@@ -4440,7 +4446,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       }
       Executor empty = plan->EmitExecutor(ctx);
       return WithPlanExplain(std::move(empty), std::move(plan),
-                             &result_column_types_);
+                             &result_column_types_, &result_columns_);
     }
 
     ASSIGN_OR_RETURN(Executor, validated, emit_relational());
@@ -5223,6 +5229,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       result_column_names_.clear();
       if (has_table_sample) {
         result_column_types_.clear();
+        result_columns_.clear();
       }
       result_column_names_.reserve(query.select_.size());
       for (const NamedExpression& item : query.select_) {
@@ -5624,8 +5631,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     executor = pipe_or.MoveValue();
   }
   result_column_types_ = SchemaColumnTypes(plan->GetSchema());
+  result_columns_ = SchemaColumns(plan->GetSchema());
   if (result_column_types_.size() > visible_columns) {
     result_column_types_.resize(visible_columns);
+  }
+  if (result_columns_.size() > visible_columns) {
+    result_columns_.resize(visible_columns);
   }
   if (result_column_types_.size() == result_column_names_.size()) {
     for (size_t column = 0; column < result_column_types_.size(); ++column) {
@@ -5644,6 +5655,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     auto shape = std::make_shared<CompiledPlan::SelectShape>();
     shape->column_names = result_column_names_;
     shape->column_types = result_column_types_;
+    shape->columns = result_columns_;
     // The ordering must be captured from the values the executor tail was
     // actually built from (`ordering_keys`, the same reference
     // LowerSelectPlanExecutor received above), not from the optimizer's
@@ -5908,6 +5920,7 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
         last_statement_type_ = StatementType::kSelect;
         result_column_names_ = compiled->select_shape->column_names;
         result_column_types_ = compiled->select_shape->column_types;
+        result_columns_ = compiled->select_shape->columns;
         PlanCacheStats().replays.fetch_add(1, std::memory_order_relaxed);
         Executor timed = std::make_shared<TimedSelectReuse>(
             std::move(*served), fingerprint, compiled);
