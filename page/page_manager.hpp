@@ -346,6 +346,22 @@ class PageManager {
   // LSM-Tree Index operations (arbitrary key and value sizes).
   Status LsmInsert(Transaction& txn, page_id_t tree_id, std::string_view key,
                    std::string_view value);
+  // Puts the empty-valued keys prefixes[i] + suffix under ONE kLsmPutBatch
+  // WAL record (`prefixes` sorted, unique, at most
+  // LogRecord::kMaxLsmBatchKeys). Keys already live in memory (this
+  // transaction's or committed) are skipped; a key only a sorted run holds is
+  // written again, which is an idempotent overwrite for an empty value. A key
+  // owned only by other running transactions is a conflict (its owner may
+  // still abort and take it away). A tree written through this call must hold
+  // only empty values and see no per-key update/delete (search-index posting
+  // trees): its commit (ApplyLsmPutBatchCommit) trusts that a sorted run
+  // never holds a different value for the key.
+  // `*inserted` (optional) receives the number of keys written; zero writes
+  // no WAL.
+  Status LsmInsertBatch(Transaction& txn, page_id_t tree_id,
+                        std::string_view suffix,
+                        const std::vector<std::string>& prefixes,
+                        size_t* inserted = nullptr);
   Status LsmUpdate(Transaction& txn, page_id_t tree_id, std::string_view key,
                    std::string_view value);
   Status LsmDelete(Transaction& txn, page_id_t tree_id, std::string_view key);
@@ -367,6 +383,27 @@ class PageManager {
   std::unique_ptr<LsmScanCursor> OpenLsmScanCursor(
       page_id_t tree_id, std::string_view begin, std::string_view end,
       const Transaction* reader = nullptr) const;
+  // Approximate entry count of [begin, end] (inclusive; empty `end` means
+  // unbounded above) without decoding a run block. Memory overlays are
+  // counted entry by entry; each disk run adds the entry counts of the blocks
+  // the range overlaps, counting a block the range may only partly cover
+  // (the first and the last one) as half. Tombstones, versions shadowed by a
+  // newer source and other transactions' uncommitted keys are counted too,
+  // so this ranks ranges by size; it is not a visible-row count. Counting
+  // stops once the total reaches `cap`.
+  // Moves whenever a page is allocated or destroyed or a row page's next
+  // link is set or undone, after the change: a cache of a table's page chain
+  // built between two equal reads of it is still exact (Table::ChainOrdinals).
+  [[nodiscard]] uint64_t RowChainEpoch() const noexcept {
+    return row_chain_epoch_.load(std::memory_order_acquire);
+  }
+  void NoteRowChainChange() noexcept {
+    row_chain_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  [[nodiscard]] size_t LsmEstimateRangeCount(page_id_t tree_id,
+                                             std::string_view begin,
+                                             std::string_view end,
+                                             size_t cap) const;
   Status LsmDestroy(Transaction& txn, page_id_t tree_id);
 
   // Transaction lifecycle hooks (commit baseline promotion & in-memory undo).
@@ -382,6 +419,10 @@ class PageManager {
                                       TransactionCommitState* state);
   void FinishTransactionCommit(txn_id_t txn_id,
                                const TransactionCommitState& state);
+  // kLsmPutBatch commit: the effect of one kLsmPut commit per key.
+  Status ApplyLsmPutBatchCommit(txn_id_t txn_id, lsn_t commit_lsn,
+                                const LogRecord& r,
+                                TransactionCommitState* state);
   Status ApplyTransactionCommit(txn_id_t txn_id, lsn_t commit_lsn,
                                 const std::vector<LogRecord>& records);
 
@@ -443,6 +484,9 @@ class PageManager {
   // Test hook: clears all manager state, including indexes and spill state.
   void DropAllPages() { DropAllState(); }
   Status FlushAllPagesForTest() { return WriteFuzzyCheckpoint(0); }
+  // Uncommitted LSM bookkeeping left on `tree_id`: memtable entries plus
+  // active uncommitted operations. Zero once every writer has finished.
+  [[nodiscard]] size_t LsmUncommittedStateForTest(page_id_t tree_id) const;
   void FlushLsmBuffersForTest(page_id_t hint_tree_id) {
     MaybeFlushLsmWriteBuffers(hint_tree_id);
   }
@@ -627,6 +671,7 @@ class PageManager {
   mutable std::mutex eviction_mu_;
   std::deque<page_id_t> eviction_fifo_;
   std::atomic<size_t> resident_bytes_{0};
+  std::atomic<uint64_t> row_chain_epoch_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};
   std::atomic<size_t> resident_untracked_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};

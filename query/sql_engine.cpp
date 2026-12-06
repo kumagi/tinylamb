@@ -50,6 +50,7 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/search_predicate.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -753,6 +754,58 @@ bool StatisticalAggregateOnlyRelational(const Expression& expression) {
 }
 
 }  // namespace
+
+// True when a WHERE conjunct can be answered by a search index of one of
+// the statement's plain table sources: SEARCH_SUBSTRING, or a LIKE whose
+// literal fragments give a search query. Only the relational route's scan
+// source (TrySearchIndexSource) reads search indexes; the Cascades plan
+// would scan the whole table for them. The test is on the statement's shape
+// only (not the bound pattern, not TINYLAMB_DISABLE_SEARCH_INDEX): the
+// compiled-plan cache keys a template like `body LIKE ?` by shape, so a
+// Cascades plan filled for one pattern would otherwise be replayed, as a
+// full scan, for every later pattern.
+bool WhereUsesSearchIndex(const SelectStatement& select,
+                          TransactionContext& ctx) {
+  if (!select.WhereClause() || select.Sources().empty()) {
+    return false;
+  }
+  for (const Expression& conjunct : SplitConjuncts(select.WhereClause())) {
+    const std::optional<relational_detail::SearchIndexPredicate> matched =
+        relational_detail::MatchSearchIndexPredicate(conjunct,
+                                                     /*shape_only=*/true);
+    if (!matched) {
+      continue;
+    }
+    for (const SelectSource& source : select.Sources()) {
+      if (source.table.empty() || source.query != nullptr || source.unnest) {
+        continue;
+      }
+      if (!matched->column.schema.empty() &&
+          !IdentifierEquals(matched->column.schema, source.alias) &&
+          !IdentifierEquals(matched->column.schema, source.table)) {
+        continue;
+      }
+      StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+      if (!table.HasValue() || table.Value()->SearchIndexCount() == 0) {
+        continue;
+      }
+      const Schema& schema = table.Value()->GetSchema();
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        if (!IdentifierEquals(schema.GetColumn(i).Name().name,
+                              matched->column.name) ||
+            (!matched->exact && schema.GetColumn(i).GetCollation() != 0)) {
+          continue;
+        }
+        for (size_t k = 0; k < table.Value()->SearchIndexCount(); ++k) {
+          if (table.Value()->GetSearchIndex(k).sc_.key_.front() == i) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
 
 bool PostRewriteNeedsRelational(const SelectStatement& select,
                                 const LiftedCtes* lifted = nullptr,
@@ -4605,6 +4658,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return emit_relational();
     }
     return ExecuteSetOperation(*select, ctx);
+  }
+  // Search-index predicates (SEARCH_SUBSTRING, LIKE) are read only by the
+  // relational route's scan source; route them there before the grouped
+  // bridge and the Cascades paths below take the statement.
+  if (!force_relational_fallback_ && !for_update && !has_table_sample &&
+      !select->AsStruct() && WhereUsesSearchIndex(*select, ctx)) {
+    return emit_relational();
   }
   // Self-joins expose the same base relation under two aliases.
   // GROUP BY / HAVING / aggregate statements: the Cascades-optimized

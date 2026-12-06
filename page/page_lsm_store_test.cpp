@@ -4,10 +4,15 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
+#include <vector>
 
+#include "common/crc32c.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 
@@ -80,6 +85,116 @@ TEST(LsmRunWriterTest, RejectsEntryLargerThanReadableBlock) {
   EXPECT_EQ(result, Status::kTooBigData);
   EXPECT_TRUE(blocks.empty());
   EXPECT_EQ(offset, 0U);
+}
+
+struct TempRunFile {  // NOLINT(cppcoreguidelines-special-member-functions):
+                      // scope-owned cleanup.
+  int fd = platform::OpenUnlinkedTempFile();
+  ~TempRunFile() {
+    if (fd >= 0) {
+      platform::CloseFile(fd);
+    }
+  }
+};
+
+// Prefix-shared keys, LSNs that go down as well as up, tombstones, empty and
+// non-empty values, and enough entries to span several blocks all survive the
+// v2 block encoding, read back through the cursor and through Find.
+TEST(LsmRunWriterTest, PrefixCompressedBlocksRoundTrip) {
+  TempRunFile run;
+  ASSERT_GE(run.fd, 0);
+  std::vector<LsmRunEntry> entries;
+  for (int i = 0; i < 5000; ++i) {
+    char key[32];
+    std::snprintf(key, sizeof(key), "gram%02d|%08d", i / 700, i * 7);
+    entries.push_back(LsmRunEntry{
+        .key = key,
+        .value = i % 3 == 0 ? std::string() : std::string(i % 5, 'v'),
+        .deleted = i % 11 == 0,
+        .committed_lsn = static_cast<lsn_t>(1000000 - (i * 37 % 5000) * 3),
+    });
+  }
+  entries.push_back(LsmRunEntry{.key = "gram99|dup", .committed_lsn = 9});
+  entries.push_back(LsmRunEntry{.key = "gram99|dup", .committed_lsn = 3});
+  std::mutex file_mu;
+  uint64_t end = 0, count = 0;
+  bool tombstones = false;
+  std::vector<LsmRunBlockMeta> blocks;
+  size_t next = 0;
+
+  ASSERT_EQ(WriteLsmRunStream(
+                run.fd, file_mu, &end,
+                [&](LsmRunEntry* entry) {
+                  if (next == entries.size()) {
+                    return false;
+                  }
+                  *entry = entries[next++];
+                  return true;
+                },
+                &blocks, &count, &tombstones),
+            Status::kSuccess);
+
+  EXPECT_EQ(count, entries.size());
+  EXPECT_TRUE(tombstones);
+  EXPECT_GT(blocks.size(), 4U);         // the per-block entry cap splits them
+  EXPECT_LT(end, entries.size() * 20);  // well under the v1 ~37 B/entry
+  LsmBlockCache cache;
+  LsmRunCursor cursor(run.fd, file_mu, cache, /*run_id=*/7, blocks,
+                      /*cache_limit_bytes=*/8 << 20, /*populate_cache=*/true);
+  ASSERT_EQ(cursor.SeekToFirst(), Status::kSuccess);
+  for (const LsmRunEntry& expected : entries) {
+    ASSERT_TRUE(cursor.Valid());
+    const LsmRunEntry& got = cursor.Current();
+    ASSERT_EQ(got.key, expected.key);
+    ASSERT_EQ(got.value, expected.value);
+    ASSERT_EQ(got.deleted, expected.deleted);
+    ASSERT_EQ(got.committed_lsn, expected.committed_lsn);
+    ASSERT_EQ(cursor.Next(), Status::kSuccess);
+  }
+  EXPECT_FALSE(cursor.Valid());
+  ASSERT_EQ(cursor.Seek("gram03|"), Status::kSuccess);
+  ASSERT_TRUE(cursor.Valid());
+  EXPECT_EQ(cursor.Current().key, entries[2100].key);
+}
+
+TEST(LsmRunWriterTest, CorruptPrefixCompressedBlockIsRejected) {
+  TempRunFile run;
+  ASSERT_GE(run.fd, 0);
+  std::mutex file_mu;
+  uint64_t end = 0, count = 0;
+  bool tombstones = false;
+  std::vector<LsmRunBlockMeta> blocks;
+  int next = 0;
+  ASSERT_EQ(WriteLsmRunStream(
+                run.fd, file_mu, &end,
+                [&](LsmRunEntry* entry) {
+                  if (next == 3) {
+                    return false;
+                  }
+                  *entry = LsmRunEntry{.key = "key" + std::to_string(next++)};
+                  return true;
+                },
+                &blocks, &count, &tombstones),
+            Status::kSuccess);
+  ASSERT_EQ(blocks.size(), 1U);
+  // Claim a longer shared prefix than the previous key has, then reseal the
+  // CRC so only the structural check can reject it.
+  std::string raw(blocks[0].length, '\0');
+  ASSERT_EQ(platform::Pread(run.fd, raw.data(), raw.size(),
+                            static_cast<int64_t>(blocks[0].offset)),
+            static_cast<ssize_t>(raw.size()));
+  const size_t second_entry = 8 + 1 + 1 + 4 + 1 + 1;  // header + entry 0
+  raw[second_entry] = 0x7F;
+  const uint32_t crc = Crc32C(raw.data(), raw.size() - sizeof(uint32_t));
+  std::memcpy(raw.data() + raw.size() - sizeof(uint32_t), &crc, sizeof(crc));
+  ASSERT_EQ(platform::Pwrite(run.fd, raw.data(), raw.size(),
+                             static_cast<int64_t>(blocks[0].offset)),
+            static_cast<ssize_t>(raw.size()));
+
+  LsmBlockCache cache;
+  EXPECT_EQ(cache.GetOrLoad(run.fd, file_mu, 1, 0, blocks[0], 1 << 20, false)
+                .GetStatus(),
+            Status::kCorrupt);
 }
 
 TEST(LsmBlockCacheTest, AllocationFailureReturnsStatusAndLeavesCacheUsable) {

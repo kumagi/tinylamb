@@ -742,7 +742,8 @@ std::string EncodeStructMemberText(const Value& value) {
   if (value.IsNull()) {
     return "null";
   }
-  if (value.type == ValueType::kVarChar) {
+  // BYTES members are stored like STRING ones (b"..." is not JSON).
+  if (value.type == ValueType::kVarChar || value.type == ValueType::kBytes) {
     // Same escaping as EncodeStructJson so a CAST round-trip yields text the
     // canonical decoder (and StructJsonCompare) reads back identically.
     std::string out = "\"";
@@ -908,8 +909,8 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     return {ValueType::kBytes, TypeTag::kBytes};
   }
   if (upper == "STRING" || upper == "VARCHAR" || upper == "TEXT" ||
-      upper == "JSON" || upper == "DATETIME" ||
-      upper == "TIMESTAMP" || upper == "TIME" || upper == "INTERVAL" ||
+      upper == "JSON" || upper == "DATETIME" || upper == "TIMESTAMP" ||
+      upper == "TIME" || upper == "INTERVAL" ||
       upper.find("PB") != std::string::npos ||
       upper.find("PROTO") != std::string::npos) {
     return {ValueType::kVarChar, TypeTag::kVarChar};

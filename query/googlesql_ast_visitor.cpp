@@ -4651,7 +4651,8 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
     const auto paths = root.Children("PathExpression");
     const auto* items = root.Child("IndexItemList");
     if (paths.size() != 2 || items == nullptr || items->children.empty() ||
-        (!root.detail.empty() && root.detail != "UNIQUE")) {
+        (!root.detail.empty() && root.detail != "UNIQUE" &&
+         root.detail != "SEARCH")) {
       return AstError<std::unique_ptr<Statement>>(
           "CREATE INDEX requires an ordinary column index");
     }
@@ -4710,9 +4711,11 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
       }
     }
     const bool unique = root.detail == "UNIQUE";
+    const bool search = root.detail == "SEARCH";
     std::vector<std::string> expected =
-        unique ? std::vector<std::string>{"CREATE", "UNIQUE", "INDEX"}
-               : std::vector<std::string>{"CREATE", "INDEX"};
+        unique   ? std::vector<std::string>{"CREATE", "UNIQUE", "INDEX"}
+        : search ? std::vector<std::string>{"CREATE", "SEARCH", "INDEX"}
+                 : std::vector<std::string>{"CREATE", "INDEX"};
     const bool if_not_exists = words.size() == expected.size() + 3;
     if (if_not_exists) {
       expected.insert(expected.end(), {"IF", "NOT", "EXISTS"});
@@ -4751,11 +4754,16 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
         storing.push_back(std::move(column));
       }
     }
+    if (search && (keys.size() != 1 || !storing.empty())) {
+      // docs/FulltextSearch.md: the first version indexes one STRING column.
+      return AstError<std::unique_ptr<Statement>>(
+          "CREATE SEARCH INDEX supports exactly one column");
+    }
     ASSIGN_OR_RETURN(std::string, name, Path(*paths[0]));
     ASSIGN_OR_RETURN(std::string, table, Path(*paths[1]));
     return std::make_unique<CreateIndexStatement>(
         std::move(name), std::move(table), std::move(keys), std::move(storing),
-        unique, if_not_exists);
+        unique, if_not_exists, search);
   }
   if (root.kind == "CreateFunctionStatement" ||
       root.kind == "CreateTableFunctionStatement") {

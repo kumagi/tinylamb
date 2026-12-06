@@ -7551,6 +7551,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     return ExecuteFunction(name, arguments);
   }
 
+  // SEARCH_SUBSTRING is single-sourced in the expression layer as well: the
+  // analyzer it shares with the search index is the ground truth.
+  if (name_view == "search_substring") {
+    return ExecuteFunction(name, arguments);
+  }
+
   if (name_view == "generate_date_array") {
     if (call.Args().size() < 2 || call.Args().size() > 3 ||
         arguments.size() < 2 || arguments.size() > 3) {

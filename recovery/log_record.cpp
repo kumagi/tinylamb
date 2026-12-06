@@ -23,6 +23,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/crc32c.hpp"
 #include "common/log_message.hpp"
@@ -71,6 +72,45 @@ bool ReadString32(const char* src, size_t max_bytes, size_t* offset,
   out->assign(src + *offset, len);
   *offset += len;
   return true;
+}
+// kLsmPutBatch prefix list: u32 count, then per key u16 length + bytes.
+// Validates the count bound and that the full keys strictly ascend.
+bool DecodeBatchPrefixes(std::string_view packed, std::string_view suffix,
+                         std::vector<std::string_view>* prefixes) {
+  prefixes->clear();
+  if (packed.size() < sizeof(uint32_t)) {
+    return false;
+  }
+  const uint32_t count = ReadU32(packed.data());
+  if (count == 0 || count > LogRecord::kMaxLsmBatchKeys) {
+    return false;
+  }
+  size_t off = sizeof(uint32_t);
+  std::string previous;
+  std::string current;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (off + sizeof(uint16_t) > packed.size()) {
+      return false;
+    }
+    const auto length = static_cast<size_t>(
+        static_cast<unsigned char>(packed[off]) |
+        (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
+         << 8U));
+    off += sizeof(uint16_t);
+    if (off + length > packed.size()) {
+      return false;
+    }
+    const std::string_view prefix = packed.substr(off, length);
+    off += length;
+    current.assign(prefix);
+    current.append(suffix);
+    if (i > 0 && !(previous < current)) {
+      return false;
+    }
+    previous.swap(current);
+    prefixes->push_back(prefix);
+  }
+  return off == packed.size();
 }
 }  // namespace
 
@@ -184,6 +224,73 @@ LogRecord LogRecord::LsmDestroyLogRecord(lsn_t prev, txn_id_t txn,
   return ret;
 }
 
+LogRecord LogRecord::LsmPutBatchLogRecord(
+    lsn_t prev, txn_id_t txn, page_id_t tree_id, std::string_view suffix,
+    const std::vector<std::string>& prefixes) {
+  LogRecord ret(prev, txn, LogType::kLsmPutBatch);
+  ret.pid = tree_id;
+  ret.key.assign(suffix);
+  size_t bytes = sizeof(uint32_t);
+  for (const std::string& prefix : prefixes) {
+    bytes += sizeof(uint16_t) + prefix.size();
+  }
+  ret.redo_data.reserve(bytes);
+  char count[sizeof(uint32_t)];
+  WriteU32(count, static_cast<uint32_t>(prefixes.size()));
+  ret.redo_data.append(count, sizeof(count));
+  for (const std::string& prefix : prefixes) {
+    ret.redo_data.push_back(static_cast<char>(prefix.size() & 0xFFU));
+    ret.redo_data.push_back(static_cast<char>((prefix.size() >> 8U) & 0xFFU));
+    ret.redo_data.append(prefix);
+  }
+  return ret;
+}
+
+std::vector<std::string> LogRecord::LsmBatchKeys() const {
+  std::vector<std::string> keys;
+  std::vector<std::string_view> prefixes;
+  if (type != LogType::kLsmPutBatch ||
+      !DecodeBatchPrefixes(redo_data, key, &prefixes)) {
+    return keys;
+  }
+  keys.reserve(prefixes.size());
+  for (const std::string_view prefix : prefixes) {
+    std::string full(prefix);
+    full.append(key);
+    keys.push_back(std::move(full));
+  }
+  return keys;
+}
+
+bool LogRecord::LsmBatchContainsKey(std::string_view full_key) const {
+  if (type != LogType::kLsmPutBatch || full_key.size() < key.size() ||
+      full_key.substr(full_key.size() - key.size()) != key) {
+    return false;
+  }
+  std::vector<std::string_view> prefixes;
+  if (!DecodeBatchPrefixes(redo_data, key, &prefixes)) {
+    return false;
+  }
+  const std::string_view wanted =
+      full_key.substr(0, full_key.size() - key.size());
+  for (const std::string_view prefix : prefixes) {
+    if (prefix == wanted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::vector<LogRecord> LogRecord::ExpandLsmPutBatch() const {
+  std::vector<LogRecord> records;
+  for (std::string& full : LsmBatchKeys()) {
+    LogRecord put = LsmPutLogRecord(prev_lsn, owner, pid, full, {});
+    put.record_lsn = record_lsn;
+    records.push_back(std::move(put));
+  }
+  return records;
+}
+
 size_t LogRecord::Size() const {
   size_t payload = 0;
   switch (type) {
@@ -221,6 +328,9 @@ size_t LogRecord::Size() const {
       break;
     case LogType::kLsmDelete:
       payload = sizeof(page_id_t) + 4 + key.size() + 4 + undo_data.size();
+      break;
+    case LogType::kLsmPutBatch:
+      payload = sizeof(page_id_t) + 4 + key.size() + 4 + redo_data.size();
       break;
   }
   return kHeaderBytes + payload + kTrailerBytes;
@@ -297,6 +407,11 @@ void LogRecord::SerializeTo(std::string* dst) const {
       WriteString32(buf, &off, key);
       WriteString32(buf, &off, undo_data);
       break;
+    case LogType::kLsmPutBatch:
+      off += SerializePID(buf + off, pid);
+      WriteString32(buf, &off, key);
+      WriteString32(buf, &off, redo_data);
+      break;
   }
 
   // The CRC lives in the fixed trailer slot derived from Size(), not at
@@ -366,8 +481,7 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
   off += DeserializePID(src + off, &prev_lsn);
   off += DeserializeU64(src + off, &owner);
   const auto raw_type = static_cast<uint8_t>(src[off++]);
-  if (raw_type == 0 ||
-      raw_type > static_cast<uint8_t>(LogType::kEndCheckpoint)) {
+  if (raw_type == 0 || raw_type > static_cast<uint8_t>(LogType::kLsmPutBatch)) {
     return fail();
   }
   type = static_cast<LogType>(raw_type);
@@ -460,6 +574,23 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
         return fail();
       }
       break;
+    case LogType::kLsmPutBatch: {
+      if (off + sizeof(page_id_t) > body_end) {
+        return fail();
+      }
+      off += DeserializePID(src + off, &pid);
+      if (!ReadString32(src, body_end, &off, &key) ||
+          !ReadString32(src, body_end, &off, &redo_data)) {
+        return fail();
+      }
+      // Count, lengths, order and duplicates are checked before any
+      // consumer can apply the record.
+      std::vector<std::string_view> prefixes;
+      if (lsm_had_prev || !DecodeBatchPrefixes(redo_data, key, &prefixes)) {
+        return fail();
+      }
+      break;
+    }
   }
 
   if (off != body_end) {
@@ -504,6 +635,8 @@ const char* LogTypeName(LogType type) {
       return "kBeginCheckpoint";
     case LogType::kEndCheckpoint:
       return "kEndCheckpoint";
+    case LogType::kLsmPutBatch:
+      return "kLsmPutBatch";
   }
   return "kInvalid";
 }

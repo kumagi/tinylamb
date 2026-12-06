@@ -45,6 +45,9 @@ std::ostream& operator<<(std::ostream& o, const IndexMode& mode) {
     case IndexMode::kVersionedUnique:
       o << "VersionedUnique";
       return o;
+    case IndexMode::kSearchBigram:
+      o << "SearchBigram";
+      return o;
   }
   // T2116 (same site as P938): a mode decoded from a corrupt record falls
   // outside the enum; the old switch emitted NOTHING and the dump read

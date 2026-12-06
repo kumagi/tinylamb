@@ -1035,9 +1035,10 @@ TEST_F(RelationalFunctionSweepTest, StringFunctionsUseLargeUnsignedArguments) {
   };
   for (const auto& call : std::vector<ExpectedCall>{
            {"left", {text, huge}, text},
-           {"byte_right", {text, huge}, text},
-           {"byte_substr", {text, huge}, Value("")},
-           {"byte_substr", {text, Value(2), huge}, Value("bc")},
+           // The BYTE_* family returns BYTES even for a STRING argument.
+           {"byte_right", {text, huge}, Value::Bytes("abc")},
+           {"byte_substr", {text, huge}, Value::Bytes("")},
+           {"byte_substr", {text, Value(2), huge}, Value::Bytes("bc")},
            {"substr", {text, Value(2), huge}, Value("bc")},
            {"instr", {text, Value("b"), huge}, Value(0)},
            {"split_substr",

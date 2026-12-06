@@ -3183,13 +3183,13 @@ TEST(TlcsFileTest,
         std::string ts = "2024-02-03 11:22:" + sec;
         ts_val = Value(std::move(ts));
       }
-      // Uniform 255-byte alphabet (>80 bytes) prevents Zstd/FrontDict and
-      // forces raw kVarChar encoding.
+      // Uniform 127-byte ASCII alphabet (>80 bytes; STRING must be valid
+      // UTF-8) prevents Zstd/FrontDict and forces raw kVarChar encoding.
       std::string raw_s;
       raw_s.reserve(96);
       for (int k = 0; k < 96; ++k) {
         const uint64_t h = splitmix(static_cast<uint64_t>((r * 131) + k));
-        raw_s.push_back(static_cast<char>(1 + (h % 255)));
+        raw_s.push_back(static_cast<char>(1 + (h % 127)));
       }
       const uint64_t bits =
           (0x3ffULL << 52) | (splitmix(static_cast<uint64_t>(r + 7)) >> 12);
