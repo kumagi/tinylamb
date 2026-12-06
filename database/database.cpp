@@ -2926,6 +2926,91 @@ void Database::EmulateCrash() {
   }
 }
 
+OutOfLineStore* Database::GetOutOfLineStore() noexcept {
+  return (storage_ != nullptr && storage_->pm_ != nullptr)
+             ? &storage_->pm_->GetOutOfLineStore()
+             : nullptr;
+}
+
+const OutOfLineStore* Database::GetOutOfLineStore() const noexcept {
+  return (storage_ != nullptr && storage_->pm_ != nullptr)
+             ? &storage_->pm_->GetOutOfLineStore()
+             : nullptr;
+}
+
+StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
+    size_t move_budget_bytes,
+    const std::unordered_set<uint64_t>& extra_pinned_segments) {
+  if (storage_ == nullptr || storage_->pm_ == nullptr ||
+      storage_->cm_ == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "database storage is closed");
+  }
+  // 1. Mark all OutOfLineValueIds reachable from committed rows of every
+  //    catalog table (including evicted blocks faulted in via GetPage).
+  std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live_ids;
+  {
+    TransactionContext ctx = BeginReadOnlyContext();
+    ASSIGN_OR_RETURN(std::vector<std::string>, tables, ListTables(ctx));
+    for (const std::string& tname : tables) {
+      StatusOr<std::shared_ptr<Table>> tbl_or = ctx.GetTable(tname);
+      if (!tbl_or.HasValue()) {
+        if (tbl_or.GetStatus() == Status::kNotExists) {
+          continue;
+        }
+        return tbl_or.GetStatus();
+      }
+      const std::shared_ptr<Table>& tbl = tbl_or.Value();
+      page_id_t pid = tbl->FirstPageId();
+      while (pid != 0) {
+        ASSIGN_OR_RETURN(PageRef, ref,
+                         storage_->pm_->GetPage(pid, /*read_only=*/true));
+        if (ref.IsNull()) {
+          break;
+        }
+        const RowPage& rp = ref->body.row_page;
+        if (!rp.IsColumnarStub()) {
+          const PackedSlots& committed = rp.CommittedPacked();
+          for (slot_t s = 0; s < committed.size(); ++s) {
+            if (committed.EmptySlot(s)) {
+              continue;
+            }
+            const std::string_view img = committed.View(s);
+            if (!Row::HasOutOfLineRefs(img)) {
+              continue;
+            }
+            ASSIGN_OR_RETURN(std::vector<OutOfLineRef>, refs,
+                             Row::ExtractOutOfLineRefs(img, tbl->GetSchema()));
+            for (const OutOfLineRef& r : refs) {
+              live_ids.insert(r.id);
+            }
+          }
+        }
+        pid = rp.committed_next_page_id_ != 0 ? rp.committed_next_page_id_
+                                              : rp.next_page_id_;
+      }
+    }
+  }
+
+  // 2. Drop dead entries, drop empty unpinned sealed segments, and selectively
+  //    compact low-liveness segments (0 < L <= S/4) within move_budget_bytes.
+  ASSIGN_OR_RETURN(OutOfLineGcResult, gc_res,
+                   storage_->pm_->GetOutOfLineStore().CompactForGc(
+                       live_ids, move_budget_bytes, extra_pinned_segments));
+
+  // 3. Atomically publish a full checkpoint containing the updated directory
+  //    and re-anchoring WAL before unlinking any unreachable segments.
+  ASSIGN_OR_RETURN(lsn_t, ckpt_lsn,
+                   WriteCheckpoint(/*allow_auto_compaction=*/false));
+  (void)ckpt_lsn;
+
+  // 4. Unlink segments no longer referenced by the published directory or any
+  //    active generation pin.
+  storage_->pm_->GetOutOfLineStore().UnlinkReclaimableSegments(
+      gc_res.reclaimable_segment_ids);
+  return gc_res;
+}
+
 StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
   if (storage_ == nullptr || storage_->cm_ == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,

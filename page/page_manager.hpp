@@ -40,6 +40,7 @@
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
+#include "page/out_of_line_store.hpp"
 #include "page/page.hpp"
 #include "page/page_lsm_store.hpp"
 #include "page/page_ref.hpp"
@@ -514,6 +515,15 @@ class PageManager {
     return o;
   }
 
+  [[nodiscard]] OutOfLineStore& GetOutOfLineStore() noexcept {
+    return ool_store_;
+  }
+  [[nodiscard]] const OutOfLineStore& GetOutOfLineStore() const noexcept {
+    return ool_store_;
+  }
+  void CommitOutOfLineValues(txn_id_t txn_id) { ool_store_.CommitTxn(txn_id); }
+  void AbortOutOfLineValues(txn_id_t txn_id) { ool_store_.AbortTxn(txn_id); }
+
  private:
   PageManager(std::string db_name, int lock_fd);
 
@@ -786,6 +796,7 @@ class PageManager {
   std::unordered_map<page_id_t, PendingTailLink> unpublished_tail_pages_;
   std::atomic<uint64_t> tail_wait_count_{0};
   std::atomic<uint64_t> tail_wait_ns_{0};
+  OutOfLineStore ool_store_;
 };
 
 }  // namespace tinylamb

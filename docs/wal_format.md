@@ -29,16 +29,17 @@ snapshot and recycling no WAL) when the WAL is empty (`snap_lsn == 0`).
 Otherwise it chooses `min(buffered_end_at_capture, oldest_active_first_lsn)`,
 waits for WAL durability, and persists committed row/LSM state with that replay
 anchor in `<db>.db`.
-The snapshot magic is `TLSMCKP1`, version 4. It has no DPT/ATT and no checkpoint
+The snapshot magic is `TLSMCKP1`, version 5 (includes the out-of-line blob store directory). It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
 allows whole WAL segments below the anchor to be recycled. There is no
 full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).
 
-## Record version 8
+## Record version 9
 
-Only `LogRecord::kCurrentVersion = 8` is accepted. Versions 1–6 from the retired
+Only `LogRecord::kCurrentVersion = 9` is accepted (v9 adds `kValueChunk` and
+`kValueSeal` for out-of-line BYTES/VARCHAR values). Versions 1–8 from earlier
 storage implementation are rejected, not transparently upgraded. Version 8
 added `kLsmPutBatch` (below); a version-7 WAL is not read, and a version-7
 binary fails its version check on a version-8 record instead of decoding it

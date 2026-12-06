@@ -1381,7 +1381,7 @@ TEST_F(PageManagerTest, CompactNonResidentDirectoryAndRejectsV3Checkpoint) {
   {
     uint32_t ver = 0;
     std::memcpy(&ver, ckpt_bytes.data() + ver_pos, sizeof(ver));
-    ASSERT_EQ(ver, 4U);
+    ASSERT_EQ(ver, 5U);
   }
   const std::string bad_path = prefix_ + ".db.v3";
   const uint32_t v3 = 3;

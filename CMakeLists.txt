@@ -467,6 +467,7 @@ tinylamb_add_layer(tinylamb_type
 tinylamb_add_layer(tinylamb_page
         ALIAS tinylamb::page
         SOURCES
+        page/out_of_line_store.cpp
         page/page.cpp
         page/page_lsm_store.cpp
         page/row_page.cpp
@@ -1492,6 +1493,7 @@ add_simple_test(common/util_extra_test.cpp)
 add_simple_test(plan/plan_extra_test.cpp)
 add_simple_test(executor/executor_extra_test.cpp)
 add_simple_test(database/database_extra_test.cpp)
+add_simple_test(database/out_of_line_storage_test.cpp)
 add_simple_test(transaction/transaction_extra_test.cpp)
 add_simple_test(transaction/index_key_history_test.cpp)
 add_simple_test(query/sql_function_coverage_test.cpp)

@@ -317,6 +317,126 @@ const Row* CanonicalizeIntSignForSchema(const Schema& schema, const Row* row,
   return scratch;
 }
 
+bool IsOutOfLineCandidateColumn(const Column& col, const Value& val) noexcept {
+  if (val.IsNull()) {
+    return false;
+  }
+  if (col.Type() == ValueType::kBytes) {
+    return val.type == ValueType::kBytes && !val.value.varchar_value.empty();
+  }
+  if (col.Type() == ValueType::kVarChar && !col.IsInterval()) {
+    return val.type == ValueType::kVarChar && !val.IsInterval() &&
+           !val.value.varchar_value.empty();
+  }
+  return false;
+}
+
+// Decides which BYTES/VARCHAR columns go out-of-line according to
+// docs/out_of_line_storage.md:
+//   1. Any eligible column > kOutOfLineInlineMaxBytes (65,535 B) is placed
+//      out-of-line unconditionally.
+//   2. While the serialized row exceeds the empty RowPage budget
+//      (RowPage::kBlockBudgetBytes - RowPage::kSlotEntryBytes), spill the
+//      remaining eligible column with the largest net byte savings
+//      (tie-breaking by lowest column slot).
+//   3. If still over budget, return kTooBigData before writing any blobs.
+//   4. On UPDATE, unchanged out-of-line columns reuse their existing
+//      OutOfLineValueId without writing new chunks or WAL records.
+Status SerializeRowWithOutOfLinePlacement(
+    Transaction& txn, const Schema& schema, const Row& row,
+    const std::vector<OutOfLineRef>* reuse_refs, const Row* before_row,
+    std::string* out_image) {
+  constexpr size_t kEmptyBlockRowBudget =
+      RowPage::kBlockBudgetBytes - RowPage::kSlotEntryBytes;
+
+  std::vector<slot_t> chosen;
+  std::vector<std::pair<size_t, slot_t>> spillable;  // (value_len, col_slot)
+  for (slot_t i = 0; i < schema.ColumnCount() && i < row.values_.size(); ++i) {
+    if (!IsOutOfLineCandidateColumn(schema.GetColumn(i), row[i])) {
+      continue;
+    }
+    const size_t len = row[i].value.varchar_value.size();
+    if (len > kOutOfLineInlineMaxBytes) {
+      chosen.push_back(i);
+    } else if (len + sizeof(bin_size_t) > OutOfLineRef::kWireBytes) {
+      spillable.emplace_back(len, i);
+    }
+  }
+
+  auto build_placeholder_refs = [&]() {
+    std::ranges::sort(chosen);
+    std::vector<OutOfLineRef> placeholders;
+    placeholders.reserve(chosen.size());
+    for (const slot_t col : chosen) {
+      OutOfLineRef r;
+      r.column = col;
+      r.logical_length = row[col].value.varchar_value.size();
+      placeholders.push_back(r);
+    }
+    return placeholders;
+  };
+
+  size_t cur_size = row.SizeWithOutOfLine(build_placeholder_refs());
+  if (cur_size > kEmptyBlockRowBudget && !spillable.empty()) {
+    // Largest byte savings first; tie-break by ascending column slot.
+    std::ranges::sort(spillable, [](const auto& a, const auto& b) {
+      if (a.first != b.first) {
+        return a.first > b.first;
+      }
+      return a.second < b.second;
+    });
+    for (const auto& [len, col] : spillable) {
+      if (cur_size <= kEmptyBlockRowBudget) {
+        break;
+      }
+      chosen.push_back(col);
+      cur_size = row.SizeWithOutOfLine(build_placeholder_refs());
+    }
+  }
+
+  if (cur_size > kEmptyBlockRowBudget) {
+    return StatusError(StatusCode::kTooBigData,
+                       "row exceeds empty block budget even with out-of-line "
+                       "placement");
+  }
+
+  if (chosen.empty()) {
+    RETURN_IF_FAIL(row.CheckSerializable());
+    out_image->assign(row.Size(), '\0');
+    row.Serialize(out_image->data());
+    return Status::kSuccess;
+  }
+
+  std::ranges::sort(chosen);
+  std::vector<OutOfLineRef> refs;
+  refs.reserve(chosen.size());
+  for (const slot_t col : chosen) {
+    const std::string_view payload = row[col].value.varchar_value;
+    bool reused = false;
+    if (reuse_refs != nullptr && before_row != nullptr &&
+        col < before_row->values_.size() && (*before_row)[col] == row[col]) {
+      for (const OutOfLineRef& prev : *reuse_refs) {
+        if (prev.column == col && prev.logical_length == payload.size()) {
+          refs.push_back(prev);
+          reused = true;
+          break;
+        }
+      }
+    }
+    if (!reused) {
+      ASSIGN_OR_RETURN(OutOfLineValueId, id, txn.WriteOutOfLineValue(payload));
+      refs.push_back(OutOfLineRef{
+          .column = col,
+          .id = id,
+          .logical_length = payload.size(),
+      });
+    }
+  }
+  out_image->assign(row.SizeWithOutOfLine(refs), '\0');
+  row.SerializeWithOutOfLine(refs, out_image->data());
+  return Status::kSuccess;
+}
+
 // Best-effort compensations run after the primary failure is already decided;
 // their own failures must stay observable instead of vanishing into
 // std::ignore, or heap/index divergence goes undiagnosed.
@@ -445,10 +565,13 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   PageManager* const page_manager = txn.GetPageManager();
   RETURN_IF_FAIL(CheckRowConstraints(input_row));
-  RETURN_IF_FAIL(input_row.CheckSerializable());
+  RETURN_IF_FAIL(input_row.CheckLogicalSerializable(schema_));
   Row canonical_buf;
   const Row& row =
       *CanonicalizeIntSignForSchema(schema_, &input_row, &canonical_buf);
+  std::string serialized_row;
+  RETURN_IF_FAIL(SerializeRowWithOutOfLinePlacement(txn, schema_, row, nullptr,
+                                                    nullptr, &serialized_row));
   const page_id_t cached_tail =
       page_manager->GetTableTailFor(txn.ID(), first_pid_, last_pid_);
   ASSIGN_OR_RETURN(PageRef, ref, page_manager->GetPage(cached_tail));
@@ -467,8 +590,6 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
     return StatusError(StatusCode::kCorrupt, "table head page is unreadable: " +
                                                  std::to_string(first_pid_));
   }
-  std::string serialized_row(row.Size(), '\0');
-  row.Serialize(serialized_row.data());
   txn.DebugSetPhase("rowpage-insert");
   StatusOr<slot_t> pos = ref->Insert(txn, serialized_row);
   txn.DebugSetPhase(nullptr);
@@ -908,7 +1029,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   RETURN_IF_FAIL(CheckRowConstraints(input_row));
   // Reject unserializable rows before the before-image read and per-index
   // diff below: a failing batch otherwise pays that work for every row.
-  RETURN_IF_FAIL(input_row.CheckSerializable());
+  RETURN_IF_FAIL(input_row.CheckLogicalSerializable(schema_));
   Row canonical_buf;
   const Row& row =
       *CanonicalizeIntSignForSchema(schema_, &input_row, &canonical_buf);
@@ -929,19 +1050,11 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   // (zero columns; a real slot read never yields zero columns) means "no
   // hint" and takes the regular read below.
   std::string original_image;
-  if (original_row.values_.empty() ||
-      original_row.values_.size() != schema_.ColumnCount() ||
-      original_row.CheckSerializable() != Status::kSuccess) {
-    StatusOr<Row> visible = Read(txn, pos);
-    RETURN_IF_FAIL(contextualize(visible.GetStatus(), "before-image read"));
-    original_row = visible.MoveValue();
-  } else {
-    // Verify caller-supplied before-image against the visible slot bytes so a
-    // stale hint can never drive index maintenance or physical restore with
-    // the wrong image. Matching hints still skip Row deserialization and keep
-    // |original_image| ready for compensation.
-    RETURN_IF_FAIL(txn.GetPageManager()->CheckTableTailPage(
-        txn.ID(), first_pid_, pos.page_id));
+  std::vector<OutOfLineRef> original_ool_refs;
+  {
+    // Inspect the raw visible slot bytes once so out-of-line UPDATE can reuse
+    // unchanged OutOfLineValueIds and keep `original_image` exact for
+    // compensation.
     ASSIGN_OR_RETURN(PageRef, check_page,
                      txn.GetPageManager()->GetPage(pos.page_id, true));
     if (check_page.IsNull()) {
@@ -957,19 +1070,52 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
           check_page->Read(txn, pos.slot);
       RETURN_IF_FAIL(
           contextualize(visible_bytes.GetStatus(), "before-image read"));
-      original_image.resize(original_row.Size());
-      std::ignore = original_row.Serialize(original_image.data());
-      if (visible_bytes.Value() != original_image) {
+      const bool has_ool = Row::HasOutOfLineRefs(visible_bytes.Value());
+      if (has_ool) {
+        original_image.assign(visible_bytes.Value());
+        check_page.PageUnlock();
+        ASSIGN_OR_RETURN(std::vector<OutOfLineRef>, parsed_refs,
+                         Row::ExtractOutOfLineRefs(original_image, schema_));
+        original_ool_refs = std::move(parsed_refs);
+        if (original_row.values_.empty() ||
+            original_row.values_.size() != schema_.ColumnCount()) {
+          const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+          Row actual;
+          ASSIGN_OR_RETURN(size_t, consumed,
+                           actual.TryDeserializeWithResolver(
+                               original_image, schema_, &resolver));
+          (void)consumed;
+          original_row = std::move(actual);
+        }
+      } else if (original_row.values_.empty() ||
+                 original_row.values_.size() != schema_.ColumnCount() ||
+                 original_row.CheckSerializable() != Status::kSuccess) {
+        original_image.assign(visible_bytes.Value());
+        check_page.PageUnlock();
         Row actual;
         ASSIGN_OR_RETURN(
             size_t, consumed,
             actual.TryDeserialize(
-                visible_bytes.Value()
+                original_image
                     .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
                 schema_));
         (void)consumed;
         original_row = std::move(actual);
-        original_image.assign(visible_bytes.Value());
+      } else {
+        original_image.resize(original_row.Size());
+        std::ignore = original_row.Serialize(original_image.data());
+        if (visible_bytes.Value() != original_image) {
+          Row actual;
+          ASSIGN_OR_RETURN(
+              size_t, consumed,
+              actual.TryDeserialize(
+                  visible_bytes.Value()
+                      .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                  schema_));
+          (void)consumed;
+          original_row = std::move(actual);
+          original_image.assign(visible_bytes.Value());
+        }
       }
     }
   }
@@ -1034,6 +1180,11 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   if (!txn.AddWriteSet(new_pos)) {
     return contextualize(txn.LastWriteSetFailureStatus(), "write intent");
   }
+  std::string serialized_row;
+  RETURN_IF_FAIL(SerializeRowWithOutOfLinePlacement(
+      txn, schema_, row,
+      original_ool_refs.empty() ? nullptr : &original_ool_refs, &original_row,
+      &serialized_row));
   ASSIGN_OR_RETURN(PageRef, page,
                    txn.GetPageManager()->GetPage(new_pos.page_id));
   if (page.IsNull()) {
@@ -1042,8 +1193,6 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
         "update target page is unreadable: " + std::to_string(new_pos.page_id));
   }
   txn.DebugSetPhase("rowpage-update");
-  std::string serialized_row(row.Size(), '\0');
-  row.Serialize(serialized_row.data());
   // Best-effort compensations: a failed index mutation must not leave applied
   // entries behind (old keys deleted / new keys partially inserted).
   const auto reinstate_old_keys = [&](size_t count, const RowPosition& at) {
@@ -1388,12 +1537,38 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
   const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
-  ASSIGN_OR_RETURN(Row, original_row, Read(txn, pos));
-  // Read before reserving the intent, then install the old image as the
-  // chain's base version: concurrent readers must keep seeing this row
-  // between the intent reservation and the physical delete.
-  std::string delete_image(original_row.Size(), '\0');
-  original_row.Serialize(delete_image.data());
+  // Capture the raw visible slot bytes before reserving the write intent so
+  // out-of-line rows preserve their compact reference image in MVCC base
+  // versions (and >64 KiB values never run through the 16-bit inline codec).
+  std::string delete_image;
+  Row original_row;
+  {
+    ASSIGN_OR_RETURN(PageRef, read_page,
+                     txn.GetPageManager()->GetPage(pos.page_id, true));
+    if (read_page.IsNull()) {
+      return Status::kNotExists;
+    }
+    ASSIGN_OR_RETURN(std::string_view, raw_img, read_page->Read(txn, pos.slot));
+    delete_image.assign(raw_img);
+    read_page.PageUnlock();
+    if (!indexes_.empty()) {
+      if (Row::HasOutOfLineRefs(delete_image)) {
+        const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+        ASSIGN_OR_RETURN(size_t, consumed,
+                         original_row.TryDeserializeWithResolver(
+                             delete_image, schema_, &resolver));
+        (void)consumed;
+      } else {
+        ASSIGN_OR_RETURN(
+            size_t, consumed,
+            original_row.TryDeserialize(
+                delete_image
+                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                schema_));
+        (void)consumed;
+      }
+    }
+  }
   if (!txn.AddWriteSet(pos, delete_image)) {
     return txn.LastWriteSetFailureStatus();
   }
@@ -1504,6 +1679,18 @@ StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {
   }
   ASSIGN_OR_RETURN(std::string_view, read_row, page->Read(txn, pos.slot));
   Row result;
+  if (Row::HasOutOfLineRefs(read_row)) {
+    // Copy the small physical row image and release the page content latch
+    // BEFORE reading chunks from OutOfLineStore (lock-order invariant).
+    const std::string owned_image(read_row);
+    const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+    page.PageUnlock();
+    ASSIGN_OR_RETURN(
+        size_t, consumed,
+        result.TryDeserializeWithResolver(owned_image, schema_, &resolver));
+    (void)consumed;
+    return result;
+  }
   // Length-prefixed row image from a checksummed page: consumed by offsets,
   // never as a C string. Use the Status-returning decoder so a corrupt image
   // becomes kCorrupt instead of throwing across this StatusOr boundary.
@@ -1556,6 +1743,16 @@ StatusOr<Row> Table::ReadLatest(Transaction& txn, RowPosition pos) const {
     return Status::kNotExists;
   }
   Row result;
+  if (Row::HasOutOfLineRefs(read_row)) {
+    const std::string owned_image(read_row);
+    const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+    page.PageUnlock();
+    ASSIGN_OR_RETURN(
+        size_t, consumed,
+        result.TryDeserializeWithResolver(owned_image, schema_, &resolver));
+    (void)consumed;
+    return result;
+  }
   // MVCC version payloads come from WAL/spill replay and may be corrupt;
   // report kCorrupt through StatusOr instead of letting the throwing decoder
   // escape this boundary.

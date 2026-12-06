@@ -25,6 +25,7 @@
 
 #include "common/exc_shim.hpp"
 #include "common/status_or.hpp"
+#include "type/out_of_line_ref.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -77,22 +78,49 @@ struct Row {
   // are length-prefixed with 16 bits and the column count carries a flag
   // bit).
   [[nodiscard]] Status CheckSerializable() const;
+  // Logical persistence check allowing out-of-line BYTES / non-interval VARCHAR
+  // columns above the 16-bit inline limit.
+  [[nodiscard]] Status CheckLogicalSerializable(const Schema& sc) const;
+  // True when a serialized row image carries the out-of-line extension flag.
+  [[nodiscard]] static bool HasOutOfLineRefs(std::string_view image) noexcept;
+  // Parses and validates the out-of-line reference table from a bounded row
+  // image (returns an empty vector for inline-only rows).
+  [[nodiscard]] static StatusOr<std::vector<OutOfLineRef>> ExtractOutOfLineRefs(
+      std::string_view image, const Schema& sc);
+  [[nodiscard]] size_t SizeWithOutOfLine(
+      const std::vector<OutOfLineRef>& refs) const;
+  // Serializes the row omitting inline payloads for columns listed in `refs`
+  // (which must be strictly ascending by column slot, non-null, and non-empty).
+  size_t SerializeWithOutOfLine(const std::vector<OutOfLineRef>& refs,
+                                char* dst) const;
   size_t Serialize(char* dst) const;
   [[nodiscard]] StatusOr<size_t> TryDeserialize(const char* src,
                                                 const Schema& sc);
+  [[nodiscard]] StatusOr<size_t> TryDeserializeWithResolver(
+      std::string_view src, const Schema& sc,
+      const OutOfLineResolver* resolver);
   // Storage column slots must be strictly ascending (no duplicates) and in
   // range.
   [[nodiscard]] StatusOr<size_t> TryDeserializeProjected(
       const char* src, const Schema& sc, const std::vector<slot_t>& columns);
+  [[nodiscard]] StatusOr<size_t> TryDeserializeProjectedWithResolver(
+      std::string_view src, const Schema& sc,
+      const std::vector<slot_t>& columns, const OutOfLineResolver* resolver);
   // Like TryDeserializeProjected, but places each decoded column at its
   // original full-schema offset (leaving unprojected slots NULL) and stops
   // once the last requested column has been decoded.
   [[nodiscard]] StatusOr<size_t> TryDeserializeSparse(
       const char* src, const Schema& sc, const std::vector<slot_t>& columns);
+  [[nodiscard]] StatusOr<size_t> TryDeserializeSparseWithResolver(
+      std::string_view src, const Schema& sc,
+      const std::vector<slot_t>& columns, const OutOfLineResolver* resolver);
   // Projected decode against a precomputed RowDecodePlan (same image
   // contract and slot-reuse behavior as TryDeserializeProjected).
   [[nodiscard]] StatusOr<size_t> TryDeserializePlanned(
       const char* src, const RowDecodePlan& plan);
+  [[nodiscard]] StatusOr<size_t> TryDeserializePlannedWithResolver(
+      std::string_view src, const RowDecodePlan& plan,
+      const OutOfLineResolver* resolver);
   // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
   size_t Deserialize(const char* src, const Schema& sc) {
     return ExcShimUnwrap(TryDeserialize(src, sc), "Row::Deserialize");

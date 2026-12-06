@@ -244,6 +244,21 @@ class Database final : public CatalogReader {
   // from.
   StatusOr<lsn_t> WriteCheckpoint(bool allow_auto_compaction = true);
 
+  // Access the DB's chunked out-of-line value store (for stats, pins, tuning,
+  // and verification). Returns nullptr if storage is closed.
+  [[nodiscard]] OutOfLineStore* GetOutOfLineStore() noexcept;
+  [[nodiscard]] const OutOfLineStore* GetOutOfLineStore() const noexcept;
+
+  // Quiescent mark & selective segment compaction GC for out-of-line values
+  // (docs/out_of_line_storage.md). Marks all OutOfLineValueIds reachable from
+  // committed rows of every catalog table, drops empty sealed unpinned
+  // segments, compacts low-liveness segments (0 < L <= S/4) up to
+  // `move_budget_bytes`, publishes a full checkpoint, and unlinks unreachable
+  // unpinned segments.
+  StatusOr<OutOfLineGcResult> CollectOutOfLineGarbage(
+      size_t move_budget_bytes = OutOfLineStore::kDefaultGcMoveBudget,
+      const std::unordered_set<uint64_t>& extra_pinned_segments = {});
+
   // Compacts `schema_name`'s committed RowPage chain into an immutable `.tlcs`
   // columnar file alongside `<db>.db` and replaces the in-memory pages with
   // columnar stub pages bound to the backing `TlcsFile`.

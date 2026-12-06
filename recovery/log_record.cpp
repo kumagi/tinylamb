@@ -290,6 +290,49 @@ std::vector<LogRecord> LogRecord::ExpandLsmPutBatch() const {
   return records;
 }
 
+LogRecord LogRecord::ValueChunkLogRecord(lsn_t prev, txn_id_t txn,
+                                         std::string_view value_id_bytes,
+                                         uint32_t chunk_no,
+                                         std::string_view payload) {
+  LogRecord ret(prev, txn, LogType::kValueChunk);
+  ret.pid = chunk_no;
+  ret.key.assign(value_id_bytes);
+  ret.redo_data.assign(payload);
+  return ret;
+}
+
+LogRecord LogRecord::ValueSealLogRecord(lsn_t prev, txn_id_t txn,
+                                        std::string_view value_id_bytes,
+                                        uint64_t total_length,
+                                        uint32_t chunk_size,
+                                        uint32_t chunk_count,
+                                        uint32_t whole_crc32c) {
+  LogRecord ret(prev, txn, LogType::kValueSeal);
+  ret.key.assign(value_id_bytes);
+  ret.redo_data.resize(20);
+  char* p = ret.redo_data.data();
+  std::memcpy(p, &total_length, sizeof(total_length));
+  std::memcpy(p + 8, &chunk_size, sizeof(chunk_size));
+  std::memcpy(p + 12, &chunk_count, sizeof(chunk_count));
+  std::memcpy(p + 16, &whole_crc32c, sizeof(whole_crc32c));
+  return ret;
+}
+
+bool LogRecord::DecodeValueSeal(uint64_t* total_length, uint32_t* chunk_size,
+                                uint32_t* chunk_count,
+                                uint32_t* whole_crc32c) const {
+  if (type != LogType::kValueSeal || key.size() != 16 ||
+      redo_data.size() != 20) {
+    return false;
+  }
+  const char* p = redo_data.data();
+  std::memcpy(total_length, p, sizeof(*total_length));
+  std::memcpy(chunk_size, p + 8, sizeof(*chunk_size));
+  std::memcpy(chunk_count, p + 12, sizeof(*chunk_count));
+  std::memcpy(whole_crc32c, p + 16, sizeof(*whole_crc32c));
+  return true;
+}
+
 size_t LogRecord::Size() const {
   size_t payload = 0;
   switch (type) {
@@ -330,6 +373,12 @@ size_t LogRecord::Size() const {
       break;
     case LogType::kLsmPutBatch:
       payload = sizeof(page_id_t) + 4 + key.size() + 4 + redo_data.size();
+      break;
+    case LogType::kValueChunk:
+      payload = sizeof(page_id_t) + 4 + key.size() + 4 + redo_data.size();
+      break;
+    case LogType::kValueSeal:
+      payload = 4 + key.size() + 4 + redo_data.size();
       break;
   }
   return kHeaderBytes + payload + kTrailerBytes;
@@ -411,6 +460,15 @@ void LogRecord::SerializeTo(std::string* dst) const {
       WriteString32(buf, &off, key);
       WriteString32(buf, &off, redo_data);
       break;
+    case LogType::kValueChunk:
+      off += SerializePID(buf + off, pid);
+      WriteString32(buf, &off, key);
+      WriteString32(buf, &off, redo_data);
+      break;
+    case LogType::kValueSeal:
+      WriteString32(buf, &off, key);
+      WriteString32(buf, &off, redo_data);
+      break;
   }
 
   // The CRC lives in the fixed trailer slot derived from Size(), not at
@@ -480,7 +538,7 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
   off += DeserializePID(src + off, &prev_lsn);
   off += DeserializeU64(src + off, &owner);
   const auto raw_type = static_cast<uint8_t>(src[off++]);
-  if (raw_type == 0 || raw_type > static_cast<uint8_t>(LogType::kLsmPutBatch)) {
+  if (raw_type == 0 || raw_type > static_cast<uint8_t>(LogType::kValueSeal)) {
     return fail();
   }
   type = static_cast<LogType>(raw_type);
@@ -590,6 +648,23 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
       }
       break;
     }
+    case LogType::kValueChunk:
+      if (off + sizeof(page_id_t) > body_end) {
+        return fail();
+      }
+      off += DeserializePID(src + off, &pid);
+      if (!ReadString32(src, body_end, &off, &key) ||
+          !ReadString32(src, body_end, &off, &redo_data) || key.size() != 16) {
+        return fail();
+      }
+      break;
+    case LogType::kValueSeal:
+      if (!ReadString32(src, body_end, &off, &key) ||
+          !ReadString32(src, body_end, &off, &redo_data) || key.size() != 16 ||
+          redo_data.size() != 20) {
+        return fail();
+      }
+      break;
   }
 
   if (off != body_end) {
@@ -636,6 +711,10 @@ const char* LogTypeName(LogType type) {
       return "kEndCheckpoint";
     case LogType::kLsmPutBatch:
       return "kLsmPutBatch";
+    case LogType::kValueChunk:
+      return "kValueChunk";
+    case LogType::kValueSeal:
+      return "kValueSeal";
   }
   return "kInvalid";
 }

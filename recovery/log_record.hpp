@@ -52,6 +52,12 @@ enum class LogType : uint8_t {
   // the record's LSN. Equivalent to one kLsmPut per key with had_prev=false;
   // every consumer expands it (LogRecord::ExpandLsmPutBatch).
   kLsmPutBatch,
+  // Out-of-line BYTES/VARCHAR value chunk (key=16B value_id, pid=chunk_no,
+  // redo_data=chunk payload).
+  kValueChunk,
+  // Out-of-line BYTES/VARCHAR value seal (key=16B value_id, redo_data=20B
+  // packed {total_length:u64, chunk_size:u32, chunk_count:u32, crc32c:u32}).
+  kValueSeal,
 };
 
 // T2115: symbolic name for dumps / DEBUG logs.  A raw uint8 left every
@@ -63,7 +69,7 @@ enum class LogType : uint8_t {
 // Logical LSM & block mutation record for WAL persistence and fuzzy recovery.
 struct LogRecord {
   static constexpr uint16_t kLogRecordMagic = 0x4C53;  // "LS"
-  static constexpr uint16_t kCurrentVersion = 8;
+  static constexpr uint16_t kCurrentVersion = 9;
   // Upper bound on keys in one kLsmPutBatch record; writers split above it.
   static constexpr size_t kMaxLsmBatchKeys = 4096;
 
@@ -128,6 +134,17 @@ struct LogRecord {
   [[nodiscard]] bool LsmBatchContainsKey(std::string_view full_key) const;
   // The equivalent kLsmPut records (same owner, prev_lsn, record_lsn, tree).
   [[nodiscard]] std::vector<LogRecord> ExpandLsmPutBatch() const;
+  [[nodiscard]] static LogRecord ValueChunkLogRecord(
+      lsn_t prev, txn_id_t txn, std::string_view value_id_bytes,
+      uint32_t chunk_no, std::string_view payload);
+  [[nodiscard]] static LogRecord ValueSealLogRecord(
+      lsn_t prev, txn_id_t txn, std::string_view value_id_bytes,
+      uint64_t total_length, uint32_t chunk_size, uint32_t chunk_count,
+      uint32_t whole_crc32c);
+  [[nodiscard]] bool DecodeValueSeal(uint64_t* total_length,
+                                     uint32_t* chunk_size,
+                                     uint32_t* chunk_count,
+                                     uint32_t* whole_crc32c) const;
 
   [[nodiscard]] size_t Size() const;
   [[nodiscard]] std::string Serialize() const;

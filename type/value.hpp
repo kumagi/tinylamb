@@ -277,8 +277,8 @@ class Value {
   // aggregate folds.  A scalar overwrite leaves any stale owned_data
   // payload in place: it stays unreachable behind the type tag (bounded to
   // one old payload per slot) and the implicit destructor releases it.
-#define TINYLAMB_VALUE_SCALAR(t)                                         \
-  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes &&             \
+#define TINYLAMB_VALUE_SCALAR(t)                             \
+  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes && \
    (t) != ValueType::kArray)
   [[gnu::always_inline]] Value(const Value& o) : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
@@ -352,9 +352,14 @@ class Value {
   [[nodiscard]] bool Truthy() const;
 
   [[nodiscard]] size_t Size() const;
-  // True when this value's image fits the on-disk widths (VARCHAR length is
-  // prefixed with bin_size_t).  Row::CheckSerializable applies it per column.
+  // True when this value's image fits the inline on-disk widths (VARCHAR/BYTES
+  // length is prefixed with bin_size_t).  Row::CheckSerializable applies it per
+  // column.
   [[nodiscard]] Status CheckSerializable() const;
+  // Logical persistence check allowing top-level BYTES and non-interval
+  // VARCHAR values up to kMaxOutOfLineValueBytes (64 MiB) for out-of-line
+  // storage, while keeping inline limits for all other types and nested values.
+  [[nodiscard]] Status CheckLogicalSerializable() const;
   // Maximum supported ARRAY nesting depth. All persistence/read paths
   // (row page, spill, memcomparable) must agree; writing deeper is rejected.
   static constexpr size_t kMaxArrayNestingDepth = 32;

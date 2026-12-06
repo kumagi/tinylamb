@@ -773,6 +773,9 @@ Status TransactionManager::PreCommit(Transaction& txn,
       } catch (...) {  // NOLINT(bugprone-empty-catch)
         // Logged/fail-stopped above when it matters; keep releasing state.
       }
+      if (page_manager_ != nullptr) {
+        page_manager_->AbortOutOfLineValues(txn.ID());
+      }
       try {
         ForgetTransaction(txn);
       } catch (...) {  // NOLINT(bugprone-empty-catch)
@@ -786,6 +789,11 @@ Status TransactionManager::PreCommit(Transaction& txn,
       }
       txn.recycled_page_allocations_.clear();
       NotePublishedCommitLsn(commit_end);
+      // Promote pending out-of-line values BEFORE row versions become visible
+      // to other transactions so every newly visible reference is resolvable.
+      if (page_manager_ != nullptr) {
+        page_manager_->CommitOutOfLineValues(txn.ID());
+      }
       const Status applied =
           ApplyTransactionCommitRecords(txn, commit_start, commit_end);
       Status published = applied == Status::kSuccess
@@ -1057,6 +1065,9 @@ Status TransactionManager::Abort(Transaction& txn) {
       fail_stop_.store(true, std::memory_order_release);
     }
     AbortVersions(txn);
+    if (page_manager_ != nullptr) {
+      page_manager_->AbortOutOfLineValues(txn.ID());
+    }
     if (txn.HasLogRecord() && logger_ != nullptr) {
       LogRecord abort_log =
           LogRecord::AbortLogRecord(txn.prev_lsn_, txn.txn_id_);
