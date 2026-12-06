@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -251,12 +252,20 @@ class TableIncarnation {
     }
     {
       std::scoped_lock lock(vector_index_mu_);
-      for (auto& [name, graph] : vector_index_graphs_) {
-        if (graph) {
-          dropped.push_back(std::move(graph));
+      for (auto& [name, entry] : vector_index_graphs_) {
+        if (entry.graph) {
+          dropped.push_back(std::move(entry.graph));
         }
       }
       vector_index_graphs_.clear();
+      vector_deltas_.clear();
+      vector_delta_overflow_gen_ = 0;
+      for (auto& [col, reader] : split_vector_readers_) {
+        if (reader) {
+          dropped.push_back(std::move(reader));
+        }
+      }
+      split_vector_readers_.clear();
     }
   }
 
@@ -591,20 +600,122 @@ class TableIncarnation {
     // mmap unmap do not block a concurrent reclaim hook.
   }
 
+  static constexpr size_t kMaxVectorDeltaEntries = 8192;
+
+  void EnableVectorDeltaTracking() noexcept {
+    has_vector_index_.store(true, std::memory_order_release);
+  }
+  [[nodiscard]] bool HasVectorIndex() const noexcept {
+    return has_vector_index_.load(std::memory_order_acquire);
+  }
+  void RecordVectorDelta(uint64_t gen, page_id_t page_id, slot_t slot,
+                         txn_id_t txn_id = 0) {
+    std::scoped_lock lock(vector_index_mu_);
+    if (vector_deltas_.size() >= kMaxVectorDeltaEntries) {
+      vector_delta_overflow_gen_ =
+          std::max(vector_delta_overflow_gen_, vector_deltas_.front().gen);
+      vector_deltas_.pop_front();
+    }
+    vector_deltas_.push_back(VectorDeltaEntry{
+        .gen = gen, .txn_id = txn_id, .page_id = page_id, .slot = slot});
+  }
+  // Collects all modified (page_id, slot) pairs with generation > since_gen
+  // (plus any recorded writes by viewer_txn_id when non-zero). Returns false
+  // if the bounded delta log overflowed and the caller must fall back to a
+  // full scan.
+  [[nodiscard]] bool CollectVectorDeltas(
+      uint64_t since_gen, std::vector<std::pair<page_id_t, slot_t>>* out,
+      txn_id_t viewer_txn_id = 0) const {
+    out->clear();
+    if (since_gen == 0) {
+      return false;
+    }
+    std::scoped_lock lock(vector_index_mu_);
+    if (since_gen < vector_delta_overflow_gen_) {
+      return false;
+    }
+    if (viewer_txn_id != 0 && vector_delta_overflow_gen_ != 0) {
+      return false;
+    }
+    for (const VectorDeltaEntry& entry : vector_deltas_) {
+      if (entry.gen > since_gen ||
+          (viewer_txn_id != 0 && entry.txn_id == viewer_txn_id)) {
+        out->emplace_back(entry.page_id, entry.slot);
+      }
+    }
+    return true;
+  }
+
   [[nodiscard]] std::shared_ptr<const void> GetVectorIndexGraphRaw(
-      const std::string& name) const {
+      const std::string& name, uint64_t* built_generation_out = nullptr) const {
     std::scoped_lock lock(vector_index_mu_);
     auto it = vector_index_graphs_.find(name);
-    return it == vector_index_graphs_.end() ? nullptr : it->second;
+    if (it == vector_index_graphs_.end()) {
+      if (built_generation_out != nullptr) {
+        *built_generation_out = 0;
+      }
+      return nullptr;
+    }
+    if (built_generation_out != nullptr) {
+      *built_generation_out = it->second.built_generation;
+    }
+    return it->second.graph;
   }
   void SetVectorIndexGraphRaw(std::string name,
-                              std::shared_ptr<const void> graph) {
+                              std::shared_ptr<const void> graph,
+                              uint64_t built_generation = 0) {
+    if (graph != nullptr) {
+      has_vector_index_.store(true, std::memory_order_release);
+    }
     std::shared_ptr<const void> old;
     {
       std::scoped_lock lock(vector_index_mu_);
       auto& slot = vector_index_graphs_[std::move(name)];
-      old = std::move(slot);
-      slot = std::move(graph);
+      old = std::move(slot.graph);
+      slot.graph = std::move(graph);
+      slot.built_generation = built_generation;
+    }
+  }
+
+  void SetSplitVectorPrefix(std::string prefix) {
+    std::scoped_lock lock(vector_index_mu_);
+    split_vector_prefix_ = std::move(prefix);
+  }
+  [[nodiscard]] std::string SplitVectorPrefix() const {
+    std::scoped_lock lock(vector_index_mu_);
+    return split_vector_prefix_;
+  }
+  void SetSplitVectorBuiltGen(uint64_t gen) noexcept {
+    split_vector_built_gen_.store(gen, std::memory_order_release);
+  }
+  [[nodiscard]] uint64_t SplitVectorBuiltGen() const noexcept {
+    return split_vector_built_gen_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::shared_ptr<const void> GetSplitVectorReaderRaw(
+      uint32_t col) const {
+    std::scoped_lock lock(vector_index_mu_);
+    auto it = split_vector_readers_.find(col);
+    return it == split_vector_readers_.end() ? nullptr : it->second;
+  }
+  void SetSplitVectorReaderRaw(uint32_t col,
+                               std::shared_ptr<const void> reader) {
+    std::shared_ptr<const void> old;
+    {
+      std::scoped_lock lock(vector_index_mu_);
+      auto it = split_vector_readers_.find(col);
+      if (!reader) {
+        if (it != split_vector_readers_.end()) {
+          old = std::move(it->second);
+          split_vector_readers_.erase(it);
+        }
+        return;
+      }
+      if (it == split_vector_readers_.end()) {
+        split_vector_readers_.emplace(col, std::move(reader));
+      } else {
+        old = std::move(it->second);
+        it->second = std::move(reader);
+      }
     }
   }
 
@@ -809,9 +920,26 @@ class TableIncarnation {
   std::shared_ptr<const void> backing_tlcs_store_;
   std::shared_ptr<const void> clean_page_directory_;
   std::shared_ptr<const void> chain_ordinals_;
+  struct VectorIndexGraphEntry {
+    std::shared_ptr<const void> graph;
+    uint64_t built_generation{0};
+  };
+  struct VectorDeltaEntry {
+    uint64_t gen{0};
+    txn_id_t txn_id{0};
+    page_id_t page_id{0};
+    slot_t slot{0};
+  };
+
   mutable std::mutex vector_index_mu_;
-  std::unordered_map<std::string, std::shared_ptr<const void>>
-      vector_index_graphs_;
+  std::atomic<bool> has_vector_index_{false};
+  std::unordered_map<std::string, VectorIndexGraphEntry> vector_index_graphs_;
+  std::deque<VectorDeltaEntry> vector_deltas_;
+  uint64_t vector_delta_overflow_gen_{0};
+  std::string split_vector_prefix_;
+  std::atomic<uint64_t> split_vector_built_gen_{0};
+  std::unordered_map<uint32_t, std::shared_ptr<const void>>
+      split_vector_readers_;
 };
 
 class TableLease {

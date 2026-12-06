@@ -17,19 +17,170 @@
 #include "executor/full_scan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <ostream>
 #include <utility>
 
+#include "common/platform/process.hpp"
 #include "executor/data_chunk.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/function_call_expression.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
+
+bool TryExtractCosineRangeFilter(const Expression& expr, const Schema& schema,
+                                 CosineRangeFilter* out) {
+  if (expr == nullptr || out == nullptr) {
+    return false;
+  }
+  std::vector<Expression> stack;
+  stack.push_back(expr);
+  const Row empty_row;
+  const Schema empty_schema("", {});
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur == nullptr || cur->NodeKind() != TypeTag::kBinaryExp) {
+      continue;
+    }
+    const auto* bin = dynamic_cast<const BinaryExpression*>(cur.get());
+    if (bin == nullptr) {
+      continue;
+    }
+    if (bin->Op() == BinaryOperation::kAnd) {
+      if (bin->Right() != nullptr) {
+        stack.push_back(bin->Right());
+      }
+      if (bin->Left() != nullptr) {
+        stack.push_back(bin->Left());
+      }
+      continue;
+    }
+    Expression func_expr;
+    Expression thresh_expr;
+    bool strict_less = false;
+    if (bin->Op() == BinaryOperation::kLessThan ||
+        bin->Op() == BinaryOperation::kLessThanEquals) {
+      func_expr = bin->Left();
+      thresh_expr = bin->Right();
+      strict_less = (bin->Op() == BinaryOperation::kLessThan);
+    } else if (bin->Op() == BinaryOperation::kGreaterThan ||
+               bin->Op() == BinaryOperation::kGreaterThanEquals) {
+      func_expr = bin->Right();
+      thresh_expr = bin->Left();
+      strict_less = (bin->Op() == BinaryOperation::kGreaterThan);
+    } else {
+      continue;
+    }
+    if (func_expr == nullptr || thresh_expr == nullptr ||
+        func_expr->NodeKind() != TypeTag::kFunctionCallExp) {
+      continue;
+    }
+    const auto* fn =
+        dynamic_cast<const FunctionCallExpression*>(func_expr.get());
+    if (fn == nullptr || fn->FuncName() != "cosine_distance" ||
+        fn->Args().size() != 2) {
+      continue;
+    }
+    if (!thresh_expr->TouchedColumns().empty()) {
+      continue;
+    }
+    StatusOr<Value> thresh_or =
+        thresh_expr->TryEvaluate(empty_row, empty_schema);
+    if (!thresh_or.HasValue() || thresh_or.Value().IsNull()) {
+      continue;
+    }
+    const Value& tv = thresh_or.Value();
+    double threshold = 0.0;
+    if (tv.type == ValueType::kDouble) {
+      threshold = tv.value.double_value;
+    } else if (tv.type == ValueType::kInt64) {
+      threshold =
+          tv.IsUnsigned()
+              ? static_cast<double>(static_cast<uint64_t>(tv.value.int_value))
+              : static_cast<double>(tv.value.int_value);
+    } else {
+      continue;
+    }
+    if (std::isnan(threshold)) {
+      continue;
+    }
+    const Expression& arg0 = fn->Args()[0];
+    const Expression& arg1 = fn->Args()[1];
+    if (arg0 == nullptr || arg1 == nullptr) {
+      continue;
+    }
+    const ColumnValue* col_val = nullptr;
+    Expression vec_expr;
+    if (arg0->NodeKind() == TypeTag::kColumnValue &&
+        arg1->TouchedColumns().empty()) {
+      col_val = dynamic_cast<const ColumnValue*>(arg0.get());
+      vec_expr = arg1;
+    } else if (arg1->NodeKind() == TypeTag::kColumnValue &&
+               arg0->TouchedColumns().empty()) {
+      col_val = dynamic_cast<const ColumnValue*>(arg1.get());
+      vec_expr = arg0;
+    } else {
+      continue;
+    }
+    if (col_val == nullptr || vec_expr == nullptr) {
+      continue;
+    }
+    const int offset = schema.Offset(col_val->GetColumnName());
+    if (offset < 0 || static_cast<size_t>(offset) >= schema.ColumnCount()) {
+      continue;
+    }
+    const auto schema_col = static_cast<slot_t>(offset);
+    const Column& col_def = schema.GetColumn(schema_col);
+    if (!col_def.IsVector()) {
+      continue;
+    }
+    StatusOr<Value> vec_or = vec_expr->TryEvaluate(empty_row, empty_schema);
+    if (!vec_or.HasValue() || vec_or.Value().IsNull() ||
+        !vec_or.Value().IsVector()) {
+      continue;
+    }
+    uint16_t dim = 0;
+    std::vector<float> query;
+    if (!DecodeVectorPayload(vec_or.Value().value.varchar_value, &dim, &query)
+             .ok()) {
+      continue;
+    }
+    if (dim != col_def.VectorDimension()) {
+      continue;
+    }
+    out->schema_col = schema_col;
+    out->query = std::move(query);
+    out->threshold = threshold;
+    out->strict_less = strict_less;
+    return true;
+  }
+  return false;
+}
+
+void FullScan::SetVectorRangeFilter(slot_t table_col, std::vector<float> query,
+                                    double threshold, bool strict_less) {
+  std::scoped_lock lock(state_mutex_);
+  if (started_) {
+    return;
+  }
+  vector_range_filter_ = VectorRangeFilter{
+      .table_col = table_col,
+      .query = std::move(query),
+      .threshold = threshold,
+      .strict_less = strict_less,
+  };
+}
+
 FullScan::FullScan(Transaction& txn, const Table& table, size_t max_rows,
                    bool lock_rows, bool wait_for_write_intent,
                    std::optional<ColumnName> clustered_order,
@@ -196,12 +347,14 @@ bool FullScan::AttachCompositeRuntimeFilter(
 }
 
 size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
+  bool first_batch = false;
   {
     std::scoped_lock lock(state_mutex_);
     if (typed_folded_) {
       destination->Reset();
       return 0;
     }
+    first_batch = !started_;
     started_ = true;
   }
   const size_t remaining = max_rows_ - std::min(emitted_, max_rows_);
@@ -209,6 +362,45 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(output_schema_, batch_limit);
   if (batch_limit == 0 || !ok()) {
     return 0;
+  }
+  if (first_batch && vector_range_filter_.has_value() && !lock_rows_ &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
+          nullptr) {
+    const VectorRangeFilter& f = *vector_range_filter_;
+    StatusOr<bool> used = table_->TrySplitVectorRangeScan(
+        *txn_, f.table_col, f.query, f.threshold, f.strict_less,
+        &split_matched_rows_);
+    if (!used.HasValue()) {
+      FailWith(used.GetStatus());
+      destination->Reset();
+      return 0;
+    }
+    if (used.Value()) {
+      using_split_vector_rows_ = true;
+      split_matched_cursor_ = 0;
+    }
+  }
+  if (using_split_vector_rows_) {
+    while (split_matched_cursor_ < split_matched_rows_.size() &&
+           emitted_ < max_rows_ && destination->Size() < batch_limit) {
+      Row& full_row = split_matched_rows_[split_matched_cursor_++];
+      if (projection_.has_value()) {
+        std::vector<Value> projected_vals;
+        projected_vals.reserve(projection_->size());
+        for (const slot_t slot : *projection_) {
+          if (slot < full_row.Count()) {
+            projected_vals.push_back(std::move(full_row[slot]));
+          } else {
+            projected_vals.emplace_back();
+          }
+        }
+        destination->Append(Row(std::move(projected_vals)), RowPosition{});
+      } else {
+        destination->Append(std::move(full_row), RowPosition{});
+      }
+      ++emitted_;
+    }
+    return destination->Size();
   }
   std::string tuple_buf;
   while (iter_.IsValid() && emitted_ < max_rows_ &&
@@ -281,7 +473,8 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
 StatusOr<bool> FullScan::TryFoldTypedBatches(
     const std::function<Status(size_t, const TypedCellBatch&)>& consume) {
   std::scoped_lock lock(state_mutex_);
-  if (started_ || !varchar_runtime_filters_.empty() ||
+  if (started_ || vector_range_filter_.has_value() ||
+      !varchar_runtime_filters_.empty() ||
       !composite_runtime_filters_.empty()) {
     return false;
   }
@@ -356,7 +549,7 @@ StatusOr<ExecResult> FullScan::ExecuteLSTableFragment(const Fragment& fragment,
 
 std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {
   std::scoped_lock lock(state_mutex_);
-  if (started_ || lock_rows_ ||
+  if (started_ || lock_rows_ || vector_range_filter_.has_value() ||
       max_rows_ != std::numeric_limits<size_t>::max() ||
       runtime_filter_ != nullptr || !extra_runtime_filters_.empty() ||
       !varchar_runtime_filters_.empty() ||

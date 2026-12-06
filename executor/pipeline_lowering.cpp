@@ -1148,6 +1148,88 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
 
   // 3. Filter (`SelectionPlan`).
   if (const auto* sel = dynamic_cast<const SelectionPlan*>(base)) {
+    if (!sel->ChildAppliesPredicate() &&
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
+            nullptr) {
+      Plan scan_plan_ref = sel->Src();
+      const PlanBase* scan_node = scan_plan_ref.get();
+      if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(scan_node);
+          rn != nullptr && rn->GetSource() != nullptr) {
+        scan_plan_ref = rn->GetSource();
+        scan_node = scan_plan_ref.get();
+      }
+      if (const auto* fsp = dynamic_cast<const FullScanPlan*>(scan_node);
+          fsp != nullptr && fsp->ScanSource() != nullptr) {
+        CosineRangeFilter vrf;
+        if (TryExtractCosineRangeFilter(sel->Predicate(),
+                                        sel->Src()->GetSchema(), &vrf)) {
+          slot_t table_col = vrf.schema_col;
+          bool col_valid = true;
+          if (fsp->Projection().has_value()) {
+            if (vrf.schema_col < fsp->Projection()->size()) {
+              table_col = (*fsp->Projection())[vrf.schema_col];
+            } else {
+              col_valid = false;
+            }
+          }
+          if (col_valid) {
+            auto build_split_scan =
+                [src_plan = scan_plan_ref, table_col, query = vrf.query,
+                 threshold = vrf.threshold, strict_less = vrf.strict_less](
+                    TransactionContext& tctx) -> Executor {
+              const auto* scan_plan =
+                  dynamic_cast<const FullScanPlan*>(src_plan.get());
+              const slot_t clustered = scan_plan->ClusteredColumn();
+              std::optional<ColumnName> clustered_order;
+              if (clustered != kNoClusteredColumn) {
+                clustered_order = scan_plan->ScanSource()
+                                      ->GetSchema()
+                                      .GetColumn(clustered)
+                                      .Name();
+              }
+              auto full_scan = std::make_shared<FullScan>(
+                  tctx.txn_, *scan_plan->ScanSource(), scan_plan->MaxRows(),
+                  /*lock_rows=*/false, /*wait_for_write_intent=*/true,
+                  std::move(clustered_order), scan_plan->Projection());
+              full_scan->SetVectorRangeFilter(table_col, query, threshold,
+                                              strict_less);
+              return full_scan;
+            };
+            Executor leaf_exec = build_split_scan(ctx);
+            StreamingExecutorSource::ResetFactory reset_factory =
+                [build_split_scan](PipelineContext* pctx) -> Executor {
+              if (pctx == nullptr || pctx->txn == nullptr) {
+                return nullptr;
+              }
+              return build_split_scan(*pctx->txn);
+            };
+            auto src = std::make_shared<StreamingExecutorSource>(
+                std::move(leaf_exec), sel->Src()->ToString(),
+                std::move(reset_factory));
+            out->source = src;
+            out->operators.clear();
+            out->schema = sel->Src()->GetSchema();
+            out->scan_origin.reset();
+            if (SupportsScanFilterOrigin(fsp)) {
+              LoweredStream::ScanOrigin origin;
+              origin.leaves.push_back(LoweredStream::LeafRef{
+                  .leaf_source = std::move(src), .leaf_schema = out->schema});
+              origin.output_to_leaf_idx.assign(out->schema.ColumnCount(), 0U);
+              origin.output_to_leaf_col.reserve(out->schema.ColumnCount());
+              for (size_t i = 0; i < out->schema.ColumnCount(); ++i) {
+                origin.output_to_leaf_col.push_back(
+                    out->schema.GetColumn(i).Name());
+              }
+              out->scan_origin = std::move(origin);
+            }
+            out->operators.push_back(std::make_shared<FilterOp>(
+                sel->Predicate(), sel->Src()->GetSchema()));
+            out->schema = sel->GetSchema();
+            return Status::kSuccess;
+          }
+        }
+      }
+    }
     RETURN_IF_FAIL(LowerNode(sel->Src(), ctx, custom_hook, graph, out));
     bool enforced = sel->ChildAppliesPredicate();
     if (!enforced && out->operators.empty()) {

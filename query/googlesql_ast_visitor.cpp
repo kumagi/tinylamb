@@ -1249,6 +1249,128 @@ StatusOr<SelectSource> VisitTableSource(
       }
       return source;
     }
+    if (Lower(function_name) == "vector_search") {
+      if (node.Child("SampleClause") != nullptr) {
+        return AstError<SelectSource>(
+            "TABLESAMPLE is not valid directly on VECTOR_SEARCH");
+      }
+      VectorSearchSpec spec;
+      size_t positional = 0;
+      for (const GoogleSqlAstNode* argument : node.Children("TVFArgument")) {
+        const GoogleSqlAstNode* arg_node = nullptr;
+        for (const auto& child : argument->children) {
+          if (child->kind != "Location") {
+            arg_node = child.get();
+            break;
+          }
+        }
+        if (arg_node == nullptr) {
+          return AstError<SelectSource>("VECTOR_SEARCH has an empty argument");
+        }
+        std::string param_name;
+        if (arg_node->kind == "NamedArgument") {
+          const GoogleSqlAstNode* name_node = arg_node->Child("Identifier");
+          if (name_node == nullptr) {
+            return AstError<SelectSource>(
+                "VECTOR_SEARCH named argument without name");
+          }
+          ASSIGN_OR_RETURN(std::string, pname, (Identifier(*name_node)));
+          param_name = Lower(std::move(pname));
+          const GoogleSqlAstNode* val_node = nullptr;
+          for (const auto& child : arg_node->children) {
+            if (child->kind != "Location" && child->kind != "Identifier") {
+              val_node = child.get();
+              break;
+            }
+          }
+          if (val_node == nullptr) {
+            return AstError<SelectSource>("VECTOR_SEARCH argument " +
+                                          param_name + " is empty");
+          }
+          arg_node = val_node;
+        }
+        auto extract_string =
+            [&](const GoogleSqlAstNode& n) -> StatusOr<std::string> {
+          if (n.kind != "StringLiteral") {
+            return AstError<std::string>(
+                "VECTOR_SEARCH expected string literal");
+          }
+          ASSIGN_OR_RETURN(Expression, e, (VisitExpression(n)));
+          if (!e || e->Type() != TypeTag::kConstantValue ||
+              e->AsConstantValue().GetValue().type != ValueType::kVarChar) {
+            return AstError<std::string>(
+                "VECTOR_SEARCH expected string literal");
+          }
+          return std::string(
+              e->AsConstantValue().GetValue().value.varchar_value);
+        };
+
+        if (param_name == "base_table" ||
+            (param_name.empty() && positional == 0)) {
+          if (arg_node->kind != "TableClause") {
+            return AstError<SelectSource>(
+                "VECTOR_SEARCH first argument must be TABLE <table_name>");
+          }
+          const GoogleSqlAstNode* tbl_path = arg_node->Child("PathExpression");
+          if (tbl_path == nullptr) {
+            return AstError<SelectSource>(
+                "VECTOR_SEARCH TABLE argument missing table name");
+          }
+          ASSIGN_OR_RETURN(std::string, tname, (Path(*tbl_path)));
+          spec.table = std::move(tname);
+          if (param_name.empty()) {
+            ++positional;
+          }
+        } else if (param_name == "column_to_search" || param_name == "column" ||
+                   (param_name.empty() && positional == 1)) {
+          ASSIGN_OR_RETURN(std::string, cname, (extract_string(*arg_node)));
+          spec.column = std::move(cname);
+          if (param_name.empty()) {
+            ++positional;
+          }
+        } else if (param_name == "query_value" || param_name == "query" ||
+                   (param_name.empty() && positional == 2)) {
+          ASSIGN_OR_RETURN(Expression, qexpr, (VisitExpression(*arg_node)));
+          spec.query = std::move(qexpr);
+          if (param_name.empty()) {
+            ++positional;
+          }
+        } else if (param_name == "top_k" ||
+                   (param_name.empty() && positional == 3)) {
+          ASSIGN_OR_RETURN(Expression, kexpr, (VisitExpression(*arg_node)));
+          spec.top_k = std::move(kexpr);
+          if (param_name.empty()) {
+            ++positional;
+          }
+        } else if (param_name == "ef_search" ||
+                   (param_name.empty() && positional == 4)) {
+          ASSIGN_OR_RETURN(Expression, efexpr, (VisitExpression(*arg_node)));
+          spec.ef_search = std::move(efexpr);
+          if (param_name.empty()) {
+            ++positional;
+          }
+        } else if (param_name == "index_name" || param_name == "index") {
+          ASSIGN_OR_RETURN(std::string, iname, (extract_string(*arg_node)));
+          spec.index_name = std::move(iname);
+        } else {
+          return AstError<SelectSource>(
+              "VECTOR_SEARCH unknown or extra argument: " + param_name);
+        }
+      }
+      if (spec.table.empty() || spec.column.empty() || spec.query == nullptr) {
+        return AstError<SelectSource>(
+            "VECTOR_SEARCH requires (TABLE <table>, '<column>', <query>)");
+      }
+      if (!spec.top_k) {
+        spec.top_k = ConstantValueExp(Value(int64_t{10}));
+      }
+      if (!spec.ef_search) {
+        spec.ef_search = ConstantValueExp(Value(int64_t{0}));
+      }
+      source.table = spec.table;
+      source.vector_search = std::move(spec);
+      return source;
+    }
     const SqlUdf* tvf_found = FindUdf(Lower(function_name));
     if (tvf_found == nullptr) {
       return AstError<SelectSource>("unknown table function " + function_name);

@@ -78,6 +78,15 @@ struct SetOperationMatch {
 
 enum class JoinType : uint8_t { kCross, kInner, kLeft, kRight, kFull };
 
+struct VectorSearchSpec {
+  std::string table;
+  std::string column;
+  Expression query;
+  Expression top_k;
+  Expression ef_search;
+  std::string index_name;
+};
+
 struct SelectSource {
   SelectSource() = default;
   SelectSource(std::string in_table, std::string in_alias,
@@ -108,6 +117,7 @@ struct SelectSource {
   // star expansion coalesce them (see Lookup / relational projection).
   std::vector<std::string> using_columns;
   std::optional<TableSampleSpec> sample;
+  std::optional<VectorSearchSpec> vector_search;
 };
 
 // There is deliberately no kExplain here: EXPLAIN [ANALYZE] (and its

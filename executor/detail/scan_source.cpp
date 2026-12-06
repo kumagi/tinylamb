@@ -2208,7 +2208,74 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                filter_view, outer, ctes, &result, &eval_error, tuple_filter,
                allow_scan_columnar, scan_pushed_proj, &pushed_proj_applied));
       RETURN_IF_FAIL(eval_error);
-      if (!parallel_ok) {
+      bool handled_by_split_vector = false;
+      if (!parallel_ok && effective_filter_during_scan &&
+          scan_predicates != nullptr && !scan_predicates->empty() &&
+          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
+              nullptr) {
+        CosineRangeFilter vrf;
+        bool found_vrf = false;
+        for (const Expression& pred : *scan_predicates) {
+          if (TryExtractCosineRangeFilter(pred, table_schema, &vrf)) {
+            found_vrf = true;
+            break;
+          }
+        }
+        if (found_vrf) {
+          std::vector<Row> split_rows;
+          ASSIGN_OR_RETURN(bool, used_split,
+                           table.Value()->TrySplitVectorRangeScan(
+                               context.txn_, vrf.schema_col, vrf.query,
+                               vrf.threshold, vrf.strict_less, &split_rows));
+          if (used_split) {
+            handled_by_split_vector = true;
+            for (const Row& full_row : split_rows) {
+              Row projected_row;
+              const Row* row_ptr = &full_row;
+              if (projection != nullptr && !projection->empty()) {
+                std::vector<Value> vals;
+                vals.reserve(projection->size());
+                for (const slot_t s : *projection) {
+                  vals.push_back(full_row[s]);
+                }
+                projected_row = Row(std::move(vals));
+                row_ptr = &projected_row;
+              }
+              if (context.execution_runtime() != nullptr) {
+                ++context.execution_runtime()->scan_rows;
+                context.execution_runtime()->scan_values_available +=
+                    table_schema.ColumnCount();
+                context.execution_runtime()->scan_values_decoded +=
+                    result.schema.ColumnCount();
+              }
+              bool matches = true;
+              if (int_runtime_filter != nullptr &&
+                  int_runtime_filter->enabled() &&
+                  int_runtime_filter->column < row_ptr->Count()) {
+                const Value& key = (*row_ptr)[int_runtime_filter->column];
+                if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
+                                               key.IsNull(),
+                                               key.value.int_value)) {
+                  matches = false;
+                }
+              }
+              if (matches) {
+                matches = MatchScanFilter(*row_ptr, filter_view, scan_filter,
+                                          outer, context, ctes, &eval_error);
+                RETURN_IF_FAIL(eval_error);
+              }
+              if (matches) {
+                result.AddRow(Row(*row_ptr));
+                if (context.execution_runtime() != nullptr) {
+                  ++context.execution_runtime()->scan_output_rows;
+                }
+              }
+            }
+            RETURN_IF_FAIL(eval_error);
+          }
+        }
+      }
+      if (!parallel_ok && !handled_by_split_vector) {
         // The canonical row predicate still decides every survivor. Signed
         // INT64/DATE peeks reject known misses before allocating and decoding
         // projected Rows, using the same schema/type guard as typed scans.

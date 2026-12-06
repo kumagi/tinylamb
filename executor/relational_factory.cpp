@@ -262,6 +262,46 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
 }
 
 Executor SelectionPlan::EmitExecutor(TransactionContext& ctx) const {
+  if (!ChildAppliesPredicate() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
+          nullptr) {
+    const PlanBase* scan_node = src_.get();
+    if (const auto* rn = dynamic_cast<const RelationRenamePlan*>(scan_node);
+        rn != nullptr && rn->GetSource() != nullptr) {
+      scan_node = rn->GetSource().get();
+    }
+    if (const auto* fsp = dynamic_cast<const FullScanPlan*>(scan_node);
+        fsp != nullptr && fsp->ScanSource() != nullptr) {
+      CosineRangeFilter vrf;
+      if (TryExtractCosineRangeFilter(exp_, src_->GetSchema(), &vrf)) {
+        slot_t table_col = vrf.schema_col;
+        bool col_valid = true;
+        if (fsp->Projection().has_value()) {
+          if (vrf.schema_col < fsp->Projection()->size()) {
+            table_col = (*fsp->Projection())[vrf.schema_col];
+          } else {
+            col_valid = false;
+          }
+        }
+        if (col_valid) {
+          const slot_t clustered = fsp->ClusteredColumn();
+          std::optional<ColumnName> clustered_order;
+          if (clustered != kNoClusteredColumn) {
+            clustered_order =
+                fsp->ScanSource()->GetSchema().GetColumn(clustered).Name();
+          }
+          auto full_scan = std::make_shared<FullScan>(
+              ctx.txn_, *fsp->ScanSource(), fsp->MaxRows(),
+              /*lock_rows=*/false, /*wait_for_write_intent=*/true,
+              std::move(clustered_order), fsp->Projection());
+          full_scan->SetVectorRangeFilter(table_col, std::move(vrf.query),
+                                          vrf.threshold, vrf.strict_less);
+          return std::make_shared<Selection>(exp_, src_->GetSchema(),
+                                             std::move(full_scan));
+        }
+      }
+    }
+  }
   Executor src = src_->EmitExecutor(ctx);
   if (ChildAppliesPredicate()) {
     return src;

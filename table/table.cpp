@@ -80,6 +80,21 @@ void Table::NoteRowMutationEnd(Transaction& txn) const {
   }
 }
 
+void Table::RecordVectorDeltas(const Transaction& txn,
+                               const RowPosition* positions,
+                               size_t count) const {
+  if (incarnation_state_ == nullptr || !incarnation_state_->HasVectorIndex() ||
+      positions == nullptr || count == 0) {
+    return;
+  }
+  const uint64_t gen = incarnation_state_->LayoutGeneration();
+  const txn_id_t txn_id = txn.ID();
+  for (size_t i = 0; i < count; ++i) {
+    incarnation_state_->RecordVectorDelta(gen, positions[i].page_id,
+                                          positions[i].slot, txn_id);
+  }
+}
+
 Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   const auto out_of_range = [width = schema_.ColumnCount()](slot_t column) {
     return column >= width;
@@ -340,6 +355,9 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
     }
   }
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  if (incarnation_state_ != nullptr) {
+    incarnation_state_->EnableVectorDeltaTracking();
+  }
   const uint64_t generation = LayoutGeneration();
   const slot_t col_slot = idx.key_[0];
   const uint16_t dim = col.VectorDimension();
@@ -366,7 +384,8 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
   };
   vector_indexes_.push_back(std::move(entry));
   if (incarnation_state_ != nullptr) {
-    incarnation_state_->SetVectorIndexGraphRaw(idx.name_, std::move(graph));
+    incarnation_state_->SetVectorIndexGraphRaw(idx.name_, std::move(graph),
+                                               generation);
   }
   return Status::kSuccess;
 }
@@ -395,13 +414,23 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   const slot_t col_slot = entry->sc.key_[0];
 
+  uint64_t built_generation = entry->generation;
   std::shared_ptr<const HnswIndex> graph = entry->graph;
   if (!graph && incarnation_state_ != nullptr) {
+    uint64_t cached_generation = 0;
     graph = std::static_pointer_cast<const HnswIndex>(
-        incarnation_state_->GetVectorIndexGraphRaw(entry->sc.name_));
+        incarnation_state_->GetVectorIndexGraphRaw(entry->sc.name_,
+                                                   &cached_generation));
+    if (graph && cached_generation != 0) {
+      built_generation = cached_generation;
+    }
   }
   bool rebuilt_now = false;
   if (!graph) {
+    if (incarnation_state_ != nullptr) {
+      incarnation_state_->EnableVectorDeltaTracking();
+    }
+    const uint64_t rebuild_generation = LayoutGeneration();
     std::vector<std::pair<RowPosition, std::string>> rows;
     Iterator it = BeginFullScan(txn);
     while (it.IsValid()) {
@@ -417,15 +446,31 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, built,
                      HnswIndex::Build(entry->dim, rows, entry->params));
     graph = built;
+    built_generation = rebuild_generation;
     if (incarnation_state_ != nullptr) {
-      incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph);
+      incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
+                                                 rebuild_generation);
     }
     rebuilt_now = true;
   }
 
+  auto is_invisible_read_status = [&](const Status& st,
+                                      RowPosition pos) -> bool {
+    if (st == Status::kNotExists) {
+      return true;
+    }
+    return st == Status::kConflicts && txn.GetPageManager() != nullptr &&
+           txn.GetPageManager()->TailPageInvisibleToSnapshot(txn, first_pid_,
+                                                             pos.page_id);
+  };
+
   std::unordered_map<RowPosition, std::pair<Row, double>> candidate_cache;
   std::unordered_set<RowPosition> rejected_positions;
+  Status read_error = Status::kSuccess;
   const auto is_visible = [&](RowPosition pos) -> bool {
+    if (read_error != Status::kSuccess) {
+      return false;
+    }
     if (candidate_cache.contains(pos)) {
       return true;
     }
@@ -434,6 +479,9 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     }
     StatusOr<Row> row_or = Read(txn, pos);
     if (!row_or.HasValue()) {
+      if (!is_invisible_read_status(row_or.GetStatus(), pos)) {
+        read_error = row_or.GetStatus();
+      }
       rejected_positions.insert(pos);
       return false;
     }
@@ -449,7 +497,12 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     }
     StatusOr<double> dist_or =
         VectorCosineDistance(row[col_slot].value.varchar_value, query_payload);
-    if (!dist_or.HasValue() || std::isnan(dist_or.Value())) {
+    if (!dist_or.HasValue()) {
+      read_error = dist_or.GetStatus();
+      rejected_positions.insert(pos);
+      return false;
+    }
+    if (std::isnan(dist_or.Value())) {
       rejected_positions.insert(pos);
       return false;
     }
@@ -461,76 +514,234 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
   std::vector<HnswHit> hits;
   RETURN_IF_FAIL(
       graph->Search(query_payload, k, ef_search, is_visible, &hits, stats));
-
-  std::unordered_map<RowPosition, std::pair<Row, double>> merged;
-  merged.reserve(hits.size());
-  for (const HnswHit& hit : hits) {
-    auto it = candidate_cache.find(hit.pos);
-    if (it != candidate_cache.end()) {
-      merged.emplace(hit.pos, std::move(it->second));
-    }
-  }
-
-  // Cover delta rows inserted/updated since the graph generation was built,
-  // or uncommitted writes in the current transaction.
-  const bool need_delta_scan =
-      !rebuilt_now && (LayoutGeneration() != entry->generation ||
-                       RowsRewrittenInPlace() || !txn.IsReadOnly());
-  if (need_delta_scan) {
-    const bool check_rewritten = RowsRewrittenInPlace();
-    Iterator it = BeginFullScan(txn);
-    while (it.IsValid()) {
-      const RowPosition pos = it.Position();
-      if (!merged.contains(pos) &&
-          (check_rewritten || !graph->ContainsPosition(pos))) {
-        const Row& row = *it;
-        if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
-            row[col_slot].IsVector() && (!predicate || predicate(row))) {
-          StatusOr<double> dist_or = VectorCosineDistance(
-              row[col_slot].value.varchar_value, query_payload);
-          if (dist_or.HasValue() && !std::isnan(dist_or.Value())) {
-            merged.emplace(pos, std::make_pair(row, dist_or.Value()));
-          }
-        }
-      }
-      ++it;
-    }
-    RETURN_IF_FAIL(it.GetStatus());
-  }
+  RETURN_IF_FAIL(read_error);
 
   struct RankedCandidate {
     RowPosition pos;
     Row row;
     double distance{0.0};
   };
-  std::vector<RankedCandidate> ranked;
-  ranked.reserve(merged.size());
-  for (auto& [pos, entry_val] : merged) {
-    ranked.push_back(RankedCandidate{
-        .pos = pos,
-        .row = std::move(entry_val.first),
-        .distance = entry_val.second,
-    });
+  const auto better = [](const RankedCandidate& a, const RankedCandidate& b) {
+    if (a.distance != b.distance) {
+      return a.distance < b.distance;
+    }
+    if (a.pos.page_id != b.pos.page_id) {
+      return a.pos.page_id < b.pos.page_id;
+    }
+    return a.pos.slot < b.pos.slot;
+  };
+  std::vector<RankedCandidate> top_k;
+  top_k.reserve(k + 1);
+  std::unordered_set<RowPosition> seen_positions;
+  seen_positions.reserve(hits.size());
+  const auto push_candidate = [&](RowPosition pos, Row row, double dist) {
+    if (!seen_positions.insert(pos).second) {
+      return;
+    }
+    RankedCandidate cand{.pos = pos, .row = std::move(row), .distance = dist};
+    if (top_k.size() < k) {
+      top_k.push_back(std::move(cand));
+      std::push_heap(top_k.begin(), top_k.end(), better);
+    } else if (better(cand, top_k.front())) {
+      std::pop_heap(top_k.begin(), top_k.end(), better);
+      top_k.back() = std::move(cand);
+      std::push_heap(top_k.begin(), top_k.end(), better);
+    }
+  };
+  for (const HnswHit& hit : hits) {
+    auto it = candidate_cache.find(hit.pos);
+    if (it != candidate_cache.end()) {
+      push_candidate(hit.pos, std::move(it->second.first), it->second.second);
+    }
   }
-  std::ranges::sort(ranked,
-                    [](const RankedCandidate& a, const RankedCandidate& b) {
-                      if (a.distance != b.distance) {
-                        return a.distance < b.distance;
-                      }
-                      if (a.pos.page_id != b.pos.page_id) {
-                        return a.pos.page_id < b.pos.page_id;
-                      }
-                      return a.pos.slot < b.pos.slot;
-                    });
-  if (ranked.size() > k) {
-    ranked.resize(k);
+
+  // Cover delta rows inserted/updated since the graph generation was built,
+  // or uncommitted writes in the current transaction.
+  const bool need_delta_scan =
+      !rebuilt_now &&
+      (LayoutGeneration() != built_generation || !txn.WriteSetEmpty());
+  if (need_delta_scan) {
+    const txn_id_t viewer_txn_id = txn.WriteSetEmpty() ? 0 : txn.ID();
+    std::vector<std::pair<page_id_t, slot_t>> delta_positions;
+    const bool delta_ok =
+        incarnation_state_ != nullptr &&
+        incarnation_state_->CollectVectorDeltas(
+            built_generation, &delta_positions, viewer_txn_id);
+    if (delta_ok) {
+      for (const auto& [page_id, slot] : delta_positions) {
+        const RowPosition pos(page_id, slot);
+        if (seen_positions.contains(pos) || rejected_positions.contains(pos)) {
+          continue;
+        }
+        if (stats != nullptr) {
+          ++stats->delta_rows_scanned;
+        }
+        auto cached_it = candidate_cache.find(pos);
+        if (cached_it != candidate_cache.end()) {
+          push_candidate(pos, std::move(cached_it->second.first),
+                         cached_it->second.second);
+          continue;
+        }
+        StatusOr<Row> row_or = Read(txn, pos);
+        if (!row_or.HasValue()) {
+          if (is_invisible_read_status(row_or.GetStatus(), pos)) {
+            rejected_positions.insert(pos);
+            continue;
+          }
+          return row_or.GetStatus();
+        }
+        Row row = row_or.MoveValue();
+        if (col_slot >= row.values_.size() || row[col_slot].IsNull() ||
+            !row[col_slot].IsVector() || (predicate && !predicate(row))) {
+          rejected_positions.insert(pos);
+          continue;
+        }
+        if (stats != nullptr) {
+          ++stats->distance_computations;
+        }
+        StatusOr<double> dist_or = VectorCosineDistance(
+            row[col_slot].value.varchar_value, query_payload);
+        if (!dist_or.HasValue()) {
+          return dist_or.GetStatus();
+        }
+        if (!std::isnan(dist_or.Value())) {
+          push_candidate(pos, std::move(row), dist_or.Value());
+        }
+      }
+    } else {
+      if (stats != nullptr) {
+        stats->used_full_scan_fallback = true;
+      }
+      const bool check_rewritten = RowsRewrittenInPlace();
+      Iterator it = BeginFullScan(txn);
+      while (it.IsValid()) {
+        const RowPosition pos = it.Position();
+        if (!seen_positions.contains(pos) &&
+            !rejected_positions.contains(pos) &&
+            (check_rewritten || !graph->ContainsPosition(pos))) {
+          if (stats != nullptr) {
+            ++stats->delta_rows_scanned;
+          }
+          auto cached_it = candidate_cache.find(pos);
+          if (cached_it != candidate_cache.end()) {
+            push_candidate(pos, std::move(cached_it->second.first),
+                           cached_it->second.second);
+          } else {
+            const Row& row = *it;
+            if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
+                row[col_slot].IsVector() && (!predicate || predicate(row))) {
+              if (stats != nullptr) {
+                ++stats->distance_computations;
+              }
+              StatusOr<double> dist_or = VectorCosineDistance(
+                  row[col_slot].value.varchar_value, query_payload);
+              if (!dist_or.HasValue()) {
+                return dist_or.GetStatus();
+              }
+              if (!std::isnan(dist_or.Value())) {
+                push_candidate(pos, row, dist_or.Value());
+              }
+            }
+          }
+        }
+        ++it;
+      }
+      RETURN_IF_FAIL(it.GetStatus());
+    }
   }
+
+  std::sort_heap(top_k.begin(), top_k.end(), better);
   std::vector<std::pair<Row, double>> result;
-  result.reserve(ranked.size());
-  for (auto& cand : ranked) {
+  result.reserve(top_k.size());
+  for (auto& cand : top_k) {
     result.emplace_back(std::move(cand.row), cand.distance);
   }
   return result;
+}
+
+namespace {
+thread_local SplitVectorScanStats last_split_vector_scan_stats_{};
+}  // namespace
+
+SplitVectorScanStats Table::LastSplitVectorScanStats() {
+  return last_split_vector_scan_stats_;
+}
+
+void Table::ResetLastSplitVectorScanStats() {
+  last_split_vector_scan_stats_ = SplitVectorScanStats{};
+}
+
+StatusOr<bool> Table::TrySplitVectorRangeScan(
+    Transaction& txn, slot_t col_idx, std::span<const float> query,
+    double threshold, bool strict_less, std::vector<Row>* matched_rows,
+    SplitVectorScanStats* stats) const {
+  if (matched_rows == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "matched_rows must not be null");
+  }
+  matched_rows->clear();
+  if (col_idx >= schema_.ColumnCount() ||
+      !schema_.GetColumn(col_idx).IsVector()) {
+    return false;
+  }
+  if (incarnation_state_ == nullptr) {
+    return false;
+  }
+  const std::string prefix = incarnation_state_->SplitVectorPrefix();
+  if (prefix.empty()) {
+    return false;
+  }
+  const uint64_t built_gen = incarnation_state_->SplitVectorBuiltGen();
+  if (built_gen == std::numeric_limits<uint64_t>::max() ||
+      incarnation_state_->LayoutGeneration() != built_gen ||
+      incarnation_state_->RowsRewrittenInPlace() || !txn.WriteSetEmpty()) {
+    return false;
+  }
+  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  std::shared_ptr<const SplitVectorFileReader> reader =
+      std::static_pointer_cast<const SplitVectorFileReader>(
+          incarnation_state_->GetSplitVectorReaderRaw(
+              static_cast<uint32_t>(col_idx)));
+  if (!reader) {
+    const std::string path = prefix + std::to_string(col_idx);
+    StatusOr<SplitVectorFileReader> opened = SplitVectorFileReader::Open(path);
+    if (!opened.HasValue()) {
+      if (opened.GetStatus() == Status::kNotExists) {
+        return false;
+      }
+      return opened.GetStatus();
+    }
+    reader = std::make_shared<SplitVectorFileReader>(opened.MoveValue());
+    incarnation_state_->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                reader);
+  }
+  std::vector<std::pair<uint64_t, uint32_t>> matched_keys;
+  SplitVectorScanStats local_stats{};
+  RETURN_IF_FAIL(reader->FilterRange(query, threshold, strict_less,
+                                     &matched_keys, &local_stats));
+  if (incarnation_state_->LayoutGeneration() != built_gen ||
+      incarnation_state_->RowsRewrittenInPlace()) {
+    matched_rows->clear();
+    return false;
+  }
+  last_split_vector_scan_stats_ = local_stats;
+  if (stats != nullptr) {
+    *stats = local_stats;
+  }
+  matched_rows->reserve(matched_keys.size());
+  for (const auto& [page_id, slot] : matched_keys) {
+    const RowPosition pos(static_cast<page_id_t>(page_id),
+                          static_cast<slot_t>(slot));
+    StatusOr<Row> row_or = Read(txn, pos);
+    if (!row_or.HasValue()) {
+      if (row_or.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      return row_or.GetStatus();
+    }
+    matched_rows->push_back(row_or.MoveValue());
+  }
+  return true;
 }
 
 namespace {
@@ -829,7 +1040,7 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
   // is what makes a concurrent ANALYZE unable to certify the chain: the row
   // this call appends may commit after the ANALYZE's snapshot yet still be
   // visible to a later reader.
-  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/false);
+  RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/false);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   PageManager* const page_manager = txn.GetPageManager();
   RETURN_IF_FAIL(CheckRowConstraints(input_row));
@@ -1138,6 +1349,7 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
       return status;
     }
   }
+  mutation.RecordVectorDelta(rp);
   return rp;
 }
 
@@ -1283,7 +1495,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   // relocates the row to another page and deletes the old slot. The rewrite
   // latch is latched conservatively in both cases so no clustering proof can
   // outlive a changed physical row (see Table::RowsRewrittenInPlace).
-  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
+  RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
   StatusOr<TableLease> acquired = AcquireLease(txn.ID());
   if (!acquired.HasValue()) {
     return contextualize(acquired.GetStatus(), "lease");
@@ -1526,6 +1738,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   Status s = page->Update(txn, new_pos.slot, serialized_row);
   txn.DebugSetPhase(nullptr);
   if (s == Status::kSuccess && indexes_unchanged) {
+    mutation.RecordVectorDelta(new_pos);
     return new_pos;
   }
   if (s == Status::kSuccess) {
@@ -1570,6 +1783,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
           restore_status == Status::kSuccess ? failure : restore_status,
           "in-place index update");
     }
+    mutation.RecordVectorDelta(new_pos);
     return new_pos;
   }
   if (s != Status::kNoSpace) {
@@ -1796,13 +2010,17 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
         restore_status == Status::kSuccess ? failure : restore_status,
         "relocation index update");
   }
+  mutation.RecordVectorDelta(pos);
+  if (new_pos != pos) {
+    mutation.RecordVectorDelta(new_pos);
+  }
   return new_pos;
 }
 Status Table::Delete(Transaction& txn, RowPosition pos) {
   // A DELETE vacates the slot for a later reuse, so the row an older snapshot
   // still resolves and the row a later INSERT may put in the hole differ; the
   // rewrite latch covers both (see Table::RowsRewrittenInPlace).
-  const RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
+  RowMutationScope mutation(*this, txn, /*rewrites_in_place=*/true);
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pos.page_id));
   // Capture the raw visible slot bytes before reserving the write intent so
@@ -1902,6 +2120,7 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
       txn.MarkFailed();
       return reg_status;
     }
+    mutation.RecordVectorDelta(pos);
     return Status::kSuccess;
   }
   if (delete_status != Status::kSuccess && !indexes_.empty()) {
@@ -1910,6 +2129,9 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
     // acquires AcquireIndexWriteGuard / blocks_mu_ / PageRef).
     source_page.PageUnlock();
     reinstate_indexes();
+  }
+  if (delete_status == Status::kSuccess) {
+    mutation.RecordVectorDelta(pos);
   }
   return delete_status;
 }

@@ -58,6 +58,7 @@
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -79,6 +80,286 @@ constexpr size_t kMaxPreAuthInputBytes = 10000 + 4;
 // defers the chunk until the queue drains instead of letting this cap drop
 // the bytes and tear the connection down silently (P4601).
 constexpr size_t kMaxQueuedOutputBytes = 4U << 20;  // 4 MiB
+
+// Inline virtual pg_catalog.pg_type table so PostgreSQL / pgvector drivers can
+// dynamically resolve built-in and VECTOR type OIDs (issue #38876).
+std::string PgTypeVirtualSubquery() {
+  return "(SELECT 16 AS oid, 'bool' AS typname, 1 AS typlen, 'b' AS typtype, "
+         "'B' AS typcategory, 1000 AS typarray, 0 AS typelem, "
+         "11 AS typnamespace "
+         "UNION ALL SELECT 17, 'bytea', -1, 'b', 'U', 1001, 0, 11 "
+         "UNION ALL SELECT 20, 'int8', 8, 'b', 'N', 1016, 0, 11 "
+         "UNION ALL SELECT 21, 'int2', 2, 'b', 'N', 1005, 0, 11 "
+         "UNION ALL SELECT 23, 'int4', 4, 'b', 'N', 1007, 0, 11 "
+         "UNION ALL SELECT 25, 'text', -1, 'b', 'S', 1009, 0, 11 "
+         "UNION ALL SELECT 700, 'float4', 4, 'b', 'N', 1021, 0, 11 "
+         "UNION ALL SELECT 701, 'float8', 8, 'b', 'N', 1022, 0, 11 "
+         "UNION ALL SELECT 1042, 'bpchar', -1, 'b', 'S', 1014, 0, 11 "
+         "UNION ALL SELECT 1043, 'varchar', -1, 'b', 'S', 1015, 0, 11 "
+         "UNION ALL SELECT 1082, 'date', 4, 'b', 'D', 1182, 0, 11 "
+         "UNION ALL SELECT 1700, 'numeric', -1, 'b', 'N', 1231, 0, 11 "
+         "UNION ALL SELECT " +
+         std::to_string(pgwire::kPgVectorTypeOid) +
+         ", 'vector', -1, 'b', 'U', 0, 0, 2200)";
+}
+
+bool ContainsAsciiCaseInsensitive(std::string_view haystack,
+                                  std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0; j < needle.size(); ++j) {
+      if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+          std::tolower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsSqlIdentChar(char ch) {
+  return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+}
+
+bool IsPgTypeAliasFollowup(std::string_view sql, size_t pos) {
+  while (pos < sql.size() &&
+         std::isspace(static_cast<unsigned char>(sql[pos])) != 0) {
+    ++pos;
+  }
+  if (pos >= sql.size() ||
+      (std::isalpha(static_cast<unsigned char>(sql[pos])) == 0 &&
+       sql[pos] != '_')) {
+    return false;
+  }
+  size_t end = pos + 1;
+  while (end < sql.size() && IsSqlIdentChar(sql[end])) {
+    ++end;
+  }
+  std::string word;
+  word.reserve(end - pos);
+  for (size_t k = pos; k < end; ++k) {
+    word.push_back(
+        static_cast<char>(std::toupper(static_cast<unsigned char>(sql[k]))));
+  }
+  static constexpr std::string_view kNonAliasKeywords[] = {
+      "WHERE",  "ORDER",     "GROUP",  "HAVING",  "LIMIT", "OFFSET",
+      "UNION",  "INTERSECT", "EXCEPT", "JOIN",    "INNER", "LEFT",
+      "RIGHT",  "FULL",      "CROSS",  "NATURAL", "ON",    "USING",
+      "WINDOW", "QUALIFY",   "FOR",    "FETCH",   "SET",   "VALUES",
+  };
+  for (const std::string_view kw : kNonAliasKeywords) {
+    if (word == kw) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
+  if (!ContainsAsciiCaseInsensitive(sql, "pg_type")) {
+    return std::nullopt;
+  }
+  const std::string subquery = PgTypeVirtualSubquery();
+  std::string out;
+  out.reserve(sql.size() + subquery.size());
+  bool rewritten = false;
+  bool in_single = false;
+  bool in_double = false;
+  bool in_backtick = false;
+  bool in_line_comment = false;
+  int block_comment_depth = 0;
+  std::string prev_word;
+  for (size_t i = 0; i < sql.size();) {
+    const char ch = sql[i];
+    if (in_line_comment) {
+      out.push_back(ch);
+      if (ch == '\n' || ch == '\r') {
+        in_line_comment = false;
+      }
+      ++i;
+      continue;
+    }
+    if (block_comment_depth > 0) {
+      out.push_back(ch);
+      if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+        out.push_back('*');
+        i += 2;
+        ++block_comment_depth;
+      } else if (ch == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+        out.push_back('/');
+        i += 2;
+        --block_comment_depth;
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    if (in_single) {
+      out.push_back(ch);
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(sql[i + 1]);
+        i += 2;
+      } else if (ch == '\'') {
+        if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+          out.push_back('\'');
+          i += 2;
+        } else {
+          in_single = false;
+          ++i;
+        }
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    if (in_double) {
+      out.push_back(ch);
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(sql[i + 1]);
+        i += 2;
+      } else if (ch == '"') {
+        if (i + 1 < sql.size() && sql[i + 1] == '"') {
+          out.push_back('"');
+          i += 2;
+        } else {
+          in_double = false;
+          ++i;
+        }
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    if (in_backtick) {
+      out.push_back(ch);
+      if (ch == '\\' && i + 1 < sql.size()) {
+        out.push_back(sql[i + 1]);
+        i += 2;
+      } else if (ch == '`') {
+        in_backtick = false;
+        ++i;
+      } else {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      out.append("--");
+      i += 2;
+      in_line_comment = true;
+      continue;
+    }
+    if (ch == '#') {
+      out.push_back(ch);
+      ++i;
+      in_line_comment = true;
+      continue;
+    }
+    if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      out.append("/*");
+      i += 2;
+      block_comment_depth = 1;
+      continue;
+    }
+    if (ch == '\'') {
+      out.push_back(ch);
+      in_single = true;
+      prev_word.clear();
+      ++i;
+      continue;
+    }
+    if (ch == '"') {
+      out.push_back(ch);
+      in_double = true;
+      prev_word.clear();
+      ++i;
+      continue;
+    }
+    if (ch == '`') {
+      out.push_back(ch);
+      in_backtick = true;
+      prev_word.clear();
+      ++i;
+      continue;
+    }
+    if (std::isalpha(static_cast<unsigned char>(ch)) != 0 || ch == '_') {
+      size_t end = i + 1;
+      while (end < sql.size() && IsSqlIdentChar(sql[end])) {
+        ++end;
+      }
+      std::string upper;
+      upper.reserve(end - i);
+      for (size_t k = i; k < end; ++k) {
+        upper.push_back(static_cast<char>(
+            std::toupper(static_cast<unsigned char>(sql[k]))));
+      }
+      if (upper == "PG_CATALOG" && end < sql.size() && sql[end] == '.') {
+        size_t p2 = end + 1;
+        size_t e2 = p2;
+        while (e2 < sql.size() && IsSqlIdentChar(sql[e2])) {
+          ++e2;
+        }
+        std::string upper2;
+        upper2.reserve(e2 - p2);
+        for (size_t k = p2; k < e2; ++k) {
+          upper2.push_back(static_cast<char>(
+              std::toupper(static_cast<unsigned char>(sql[k]))));
+        }
+        if (upper2 == "PG_TYPE" && (e2 == sql.size() || sql[e2] != '.')) {
+          out.append(subquery);
+          if (!IsPgTypeAliasFollowup(sql, e2)) {
+            out.append(" AS pg_type");
+          }
+          rewritten = true;
+          prev_word = "PG_TYPE";
+          i = e2;
+          continue;
+        }
+      }
+      if (upper == "PG_TYPE" && (prev_word == "FROM" || prev_word == "JOIN") &&
+          (end == sql.size() || sql[end] != '.')) {
+        out.append(subquery);
+        if (!IsPgTypeAliasFollowup(sql, end)) {
+          out.append(" AS pg_type");
+        }
+        rewritten = true;
+        prev_word = "PG_TYPE";
+        i = end;
+        continue;
+      }
+      out.append(sql.substr(i, end - i));
+      prev_word = std::move(upper);
+      i = end;
+      continue;
+    }
+    if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+      prev_word.clear();
+    }
+    out.push_back(ch);
+    ++i;
+  }
+  if (!rewritten) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
+                                       TransactionContext& ctx,
+                                       std::string_view sql) {
+  if (const std::optional<std::string> rewritten = RewritePgCatalogQueries(sql);
+      rewritten.has_value()) {
+    return engine.Execute(ctx, *rewritten);
+  }
+  return engine.Execute(ctx, sql);
+}
 
 // Keep the socket working set on one CPU while SQL workers and background
 // storage threads retain the caller's entire allowed CPU set. Changing the
@@ -2874,7 +3155,8 @@ class PostgresServer::
               ctx = owned_txn.get();
             }
             SqlEngine engine(*database_);
-            StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
+            StatusOr<QueryResult> executed =
+                ExecuteServerSql(engine, *ctx, probe_sql);
             if (!executed.HasValue()) {
               const std::string error =
                   engine.LastError().empty()
@@ -3010,7 +3292,8 @@ class PostgresServer::
           bool format_mismatch = false;
           size_t col_count = 0;
           {
-            StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
+            StatusOr<QueryResult> executed =
+                ExecuteServerSql(engine, *ctx, probe_sql);
             if (executed.HasValue()) {
               const QueryResult& result = executed.Value();
               if (result.Statement() &&
@@ -3168,7 +3451,8 @@ class PostgresServer::
           ctx = owned_txn.get();
         }
         SqlEngine engine(*database_);
-        StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
+        StatusOr<QueryResult> executed =
+            ExecuteServerSql(engine, *ctx, probe_sql);
         if (!executed.HasValue()) {
           const std::string error = engine.LastError().empty()
                                         ? StatusMessage(executed.GetStatus())
@@ -3289,7 +3573,8 @@ class PostgresServer::
       SqlEngine engine(*database_);
       // Prepare only (never pull rows via NextBatch): PostgreSQL Describe('P')
       // must return metadata without executing the query or acquiring locks.
-      StatusOr<QueryResult> executed = engine.Execute(*ctx, probe_sql);
+      StatusOr<QueryResult> executed =
+          ExecuteServerSql(engine, *ctx, probe_sql);
       if (!executed.HasValue()) {
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
@@ -3974,7 +4259,8 @@ class PostgresServer::
       ScopedUdfSessionScope udf_scope(client.id);
       ScopedPreparedPlanSession plan_cache_scope(client.plan_cache.get());
       SqlEngine engine(*database_);
-      StatusOr<QueryResult> executed = engine.Execute(*context, stmt.text);
+      StatusOr<QueryResult> executed =
+          ExecuteServerSql(engine, *context, stmt.text);
       if (!executed.HasValue()) {
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
@@ -4461,7 +4747,7 @@ class PostgresServer::
       SqlEngine& engine = (pooled_engine != nullptr)
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
-      StatusOr<QueryResult> executed = engine.Execute(*context, sql);
+      StatusOr<QueryResult> executed = ExecuteServerSql(engine, *context, sql);
       if (!executed.HasValue()) {
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
@@ -4691,9 +4977,29 @@ class PostgresServer::
           } else {
             columns[i].pg_type_modifier = -1;
           }
+        } else if (col.IsVector()) {
+          columns[i].pg_type_oid = pgwire::kPgVectorTypeOid;  // vector
+          columns[i].pg_type_length = -1;
+          columns[i].pg_type_modifier =
+              col.VectorDimension() > 0
+                  ? static_cast<int32_t>(col.VectorDimension())
+                  : -1;
         } else if (col.Type() == ValueType::kBytes) {
           columns[i].pg_type_oid = 17;  // bytea
           columns[i].pg_type_length = -1;
+          columns[i].pg_type_modifier = -1;
+        }
+      }
+      if ((columns[i].pg_type_oid == 0 || columns[i].pg_type_oid == 17) &&
+          i < sample.values_.size() && sample[i].IsVector()) {
+        columns[i].pg_type_oid = pgwire::kPgVectorTypeOid;
+        columns[i].pg_type_length = -1;
+        uint16_t dim = 0;
+        if (PeekVectorDimension(sample[i].value.varchar_value, &dim) ==
+                Status::kSuccess &&
+            dim > 0) {
+          columns[i].pg_type_modifier = static_cast<int32_t>(dim);
+        } else {
           columns[i].pg_type_modifier = -1;
         }
       }
@@ -5205,7 +5511,7 @@ class PostgresServer::
       try {
         SqlEngine engine(*database_);
         StatusOr<QueryResult> executed =
-            engine.Execute(*context, statement.text);
+            ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
           const std::string error = engine.LastError().empty()
                                         ? StatusMessage(executed.GetStatus())
@@ -5692,6 +5998,8 @@ class PostgresServer::
       case 1042:  // bpchar
       case 1043:  // varchar
         return std::string();
+      case pgwire::kPgVectorTypeOid:  // vector
+        return std::string("[0]");
       default:
         if (has_untyped != nullptr) {
           *has_untyped = true;
@@ -6769,7 +7077,7 @@ class PostgresServer::
                                 ? *pooled_engine
                                 : local_engine.emplace(*database_);
         StatusOr<QueryResult> executed =
-            engine.Execute(*context, statement.text);
+            ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
           const std::string error = engine.LastError().empty()
                                         ? StatusMessage(executed.GetStatus())

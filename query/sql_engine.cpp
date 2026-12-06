@@ -61,6 +61,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/relational.hpp"
+#include "executor/selection.hpp"
 #include "executor/set_operation.hpp"
 #include "executor/skip_scan_distinct.hpp"
 #include "executor/sort.hpp"
@@ -108,6 +109,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -121,6 +123,30 @@ thread_local bool tls_sql_runtime_profiling = false;
 thread_local SqlRuntimeStats tls_sql_runtime_stats;
 // Compliance-driver switch; production paths never enable it.
 thread_local bool compliance_primary_key_mode = false;
+
+std::optional<uint16_t> ExtractCastVectorDimension(
+    const Expression& expression) {
+  if (!expression || expression->Type() != TypeTag::kFunctionCallExp) {
+    return std::nullopt;
+  }
+  const auto& call = expression->AsFunctionCallExpression();
+  if (call.FuncName() != "__cast_vector" || call.Args().size() != 2) {
+    return std::nullopt;
+  }
+  const Expression& dim_arg = call.Args()[1];
+  if (!dim_arg || dim_arg->Type() != TypeTag::kConstantValue) {
+    return std::nullopt;
+  }
+  const Value& dim_val = dim_arg->AsConstantValue().GetValue();
+  if (dim_val.type != ValueType::kInt64) {
+    return std::nullopt;
+  }
+  const int64_t dim = dim_val.value.int_value;
+  if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+    return std::nullopt;
+  }
+  return static_cast<uint16_t>(dim);
+}
 
 // kNotImplemented is the optimizer's routine "shape outside my slices"
 // signal and the relational fallback is the documented safety net for it.
@@ -2140,6 +2166,12 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     // constant), so keep such statements out of the template cache.
     templated.templatable = false;
   }
+  if (statement->Type() == StatementType::kSelect &&
+      std::ranges::any_of(
+          dynamic_cast<const SelectStatement&>(*statement).Sources(),
+          [](const SelectSource& s) { return s.vector_search.has_value(); })) {
+    templated.templatable = false;
+  }
   if (templated.templatable && !cache_hit && catalog_clean &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
       database_->SchemaEpoch() == template_epoch &&
@@ -3840,6 +3872,295 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
   }
   auto select = std::shared_ptr<SelectStatement>(std::move(select_statement));
+  if (select->Sources().size() == 1 &&
+      select->Sources().front().vector_search.has_value()) {
+    const SelectSource& src = select->Sources().front();
+    const VectorSearchSpec& spec = *src.vector_search;
+    ASSIGN_OR_RETURN(std::shared_ptr<Table>, table_ptr,
+                     ctx.GetTable(spec.table));
+    const Table& table = *table_ptr;
+    const Schema& base_schema = table.GetSchema();
+    int col_idx = -1;
+    for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+      if (AsciiToLower(base_schema.GetColumn(i).Name().name) ==
+          AsciiToLower(spec.column)) {
+        col_idx = static_cast<int>(i);
+        break;
+      }
+    }
+    if (col_idx < 0) {
+      last_error_ = "VECTOR_SEARCH: column not found: " + spec.column;
+      return StatusError(StatusCode::kNotExists, last_error_);
+    }
+    const Column& vec_col = base_schema.GetColumn(col_idx);
+    if (!vec_col.IsVector()) {
+      last_error_ = "VECTOR_SEARCH: column is not VECTOR: " + spec.column;
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+    std::string index_name = spec.index_name;
+    if (index_name.empty()) {
+      const auto* found = table.FindVectorIndexForColumn(col_idx);
+      if (found == nullptr) {
+        last_error_ = "VECTOR_SEARCH: no vector index found on " + spec.table +
+                      "(" + spec.column + ")";
+        return StatusError(StatusCode::kNotExists, last_error_);
+      }
+      index_name = found->sc.name_;
+    } else if (table.FindVectorIndex(index_name) == nullptr) {
+      last_error_ = "VECTOR_SEARCH: vector index not found: " + index_name;
+      return StatusError(StatusCode::kNotExists, last_error_);
+    }
+
+    Value q_val;
+    try {
+      q_val = spec.query->Evaluate(Row{}, Schema("", {}));
+    } catch (const std::exception& e) {
+      last_error_ = std::string("VECTOR_SEARCH query error: ") + e.what();
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+    if (q_val.IsNull() || !q_val.IsVector()) {
+      last_error_ = "VECTOR_SEARCH query must evaluate to a non-NULL VECTOR";
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+    uint16_t q_dim = 0;
+    RETURN_IF_FAIL(PeekVectorDimension(q_val.value.varchar_value, &q_dim));
+    if (q_dim != vec_col.VectorDimension()) {
+      last_error_ = "VECTOR_SEARCH query dimension mismatch";
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+
+    Value k_val = spec.top_k->Evaluate(Row{}, Schema("", {}));
+    if (k_val.IsNull() || k_val.type != ValueType::kInt64 ||
+        k_val.value.int_value < 0) {
+      last_error_ = "VECTOR_SEARCH top_k must be a non-negative integer";
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+    Value ef_val = spec.ef_search->Evaluate(Row{}, Schema("", {}));
+    if (ef_val.IsNull() || ef_val.type != ValueType::kInt64 ||
+        ef_val.value.int_value < 0) {
+      last_error_ = "VECTOR_SEARCH ef_search must be a non-negative integer";
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
+    const auto top_k = static_cast<size_t>(k_val.value.int_value);
+    const auto ef_search = static_cast<size_t>(ef_val.value.int_value);
+
+    std::vector<Column> source_cols;
+    source_cols.reserve(base_schema.ColumnCount() + 1);
+    for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+      source_cols.push_back(base_schema.GetColumn(i));
+    }
+    source_cols.emplace_back("distance", ValueType::kDouble);
+    Schema source_schema(src.alias.empty() ? spec.table : src.alias,
+                         std::move(source_cols));
+
+    auto expr_references_distance = [&](const auto& self,
+                                        const Expression& e) -> bool {
+      if (!e) {
+        return false;
+      }
+      if (e->Type() == TypeTag::kColumnValue) {
+        return AsciiToLower(e->AsColumnValue().GetColumnName().name) ==
+               "distance";
+      }
+      for (const auto& ch : ExpressionChildren(e)) {
+        if (self(self, ch)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    Expression pushed_where;
+    Expression post_where;
+    if (select->WhereClause()) {
+      if (expr_references_distance(expr_references_distance,
+                                   select->WhereClause())) {
+        post_where = select->WhereClause();
+      } else {
+        pushed_where = select->WhereClause();
+      }
+    }
+
+    class VectorIndexScanExecutor final : public ExecutorBase {
+     public:
+      VectorIndexScanExecutor(Transaction& txn, Table table,
+                              std::string table_name, std::string index_name,
+                              std::string column_name,
+                              std::string query_payload, size_t top_k,
+                              size_t ef_search, Schema output_schema,
+                              Expression pushed_predicate)
+          : txn_(&txn),
+            table_(std::move(table)),
+            table_name_(std::move(table_name)),
+            index_name_(std::move(index_name)),
+            column_name_(std::move(column_name)),
+            query_payload_(std::move(query_payload)),
+            top_k_(top_k),
+            ef_search_(ef_search),
+            output_schema_(std::move(output_schema)),
+            pushed_predicate_(std::move(pushed_predicate)) {}
+
+      size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+        destination->Reset(output_schema_);
+        if (max_rows == 0) {
+          return 0;
+        }
+        if (!executed_) {
+          executed_ = true;
+          std::function<bool(const Row&)> pred_fn;
+          if (pushed_predicate_) {
+            const Schema& tbl_schema = table_.GetSchema();
+            pred_fn = [this, &tbl_schema](const Row& row) -> bool {
+              try {
+                const Value v = pushed_predicate_->Evaluate(row, tbl_schema);
+                return !v.IsNull() && v.type == ValueType::kInt64 &&
+                       v.value.int_value != 0;
+              } catch (const std::exception&) {
+                return false;
+              }
+            };
+          }
+          auto hits_or = table_.VectorSearch(*txn_, index_name_, query_payload_,
+                                             top_k_, ef_search_, pred_fn);
+          if (!hits_or.HasValue()) {
+            FailWith(hits_or.GetStatus());
+            return 0;
+          }
+          const size_t base_cols = table_.GetSchema().ColumnCount();
+          rows_.reserve(hits_or.Value().size());
+          for (auto& [row, dist] : hits_or.Value()) {
+            std::vector<Value> vals;
+            vals.reserve(base_cols + 1);
+            for (size_t i = 0; i < base_cols; ++i) {
+              vals.push_back(row[i]);
+            }
+            vals.emplace_back(dist);
+            rows_.emplace_back(std::move(vals));
+          }
+        }
+        size_t count = 0;
+        while (cursor_ < rows_.size() && count < max_rows) {
+          destination->Append(rows_[cursor_++]);
+          ++count;
+        }
+        return count;
+      }
+
+      void Dump(std::ostream& o, int indent) const override {
+        o << Indent(indent) << "VectorIndexScan(table=" << table_name_
+          << ", index=" << index_name_ << ", column=" << column_name_
+          << ", top_k=" << top_k_ << ", ef_search=" << ef_search_
+          << ", approx=true)";
+      }
+
+     private:
+      Transaction* txn_;
+      Table table_;
+      std::string table_name_;
+      std::string index_name_;
+      std::string column_name_;
+      std::string query_payload_;
+      size_t top_k_;
+      size_t ef_search_;
+      Schema output_schema_;
+      Expression pushed_predicate_;
+      bool executed_{false};
+      std::vector<Row> rows_;
+      size_t cursor_{0};
+    };
+
+    Executor exec = std::make_shared<VectorIndexScanExecutor>(
+        ctx.txn_, table, spec.table, index_name, spec.column,
+        std::string(q_val.value.varchar_value), top_k, ef_search, source_schema,
+        pushed_where);
+
+    if (post_where) {
+      exec = std::make_shared<Selection>(post_where, source_schema,
+                                         std::move(exec));
+    }
+
+    if (!select->OrderBy().empty()) {
+      std::vector<SortExecutor::Key> keys;
+      keys.reserve(select->OrderBy().size());
+      for (const auto& ord : select->OrderBy()) {
+        SortExecutor::Key k;
+        k.expression = ord.expression;
+        k.ascending = ord.ascending;
+        k.nulls_first = ord.nulls_first;
+        keys.push_back(std::move(k));
+      }
+      exec = std::make_shared<SortExecutor>(std::move(exec), source_schema,
+                                            std::move(keys));
+    }
+
+    std::vector<NamedExpression> proj_exprs;
+    result_column_names_.clear();
+    result_column_types_.clear();
+    result_columns_.clear();
+
+    if (select->SelectList().empty() ||
+        (select->SelectList().size() == 1 &&
+         select->SelectList().front().expression == nullptr)) {
+      for (size_t i = 0; i < source_schema.ColumnCount(); ++i) {
+        const Column& c = source_schema.GetColumn(i);
+        proj_exprs.emplace_back(c.Name().name);
+        result_column_names_.push_back(c.Name().name);
+        result_column_types_.push_back(c.Type());
+        result_columns_.push_back(c);
+      }
+    } else {
+      for (const NamedExpression& item : select->SelectList()) {
+        if (!item.expression) {
+          for (size_t i = 0; i < source_schema.ColumnCount(); ++i) {
+            const Column& c = source_schema.GetColumn(i);
+            proj_exprs.emplace_back(c.Name().name);
+            result_column_names_.push_back(c.Name().name);
+            result_column_types_.push_back(c.Type());
+            result_columns_.push_back(c);
+          }
+          continue;
+        }
+        proj_exprs.push_back(item);
+        std::string out_name = item.name;
+        ValueType out_type = ValueType::kNull;
+        Column out_col(out_name, ValueType::kNull);
+        if (item.expression->Type() == TypeTag::kColumnValue) {
+          const std::string col_ref =
+              item.expression->AsColumnValue().GetColumnName().name;
+          if (out_name.empty()) {
+            out_name = col_ref;
+          }
+          for (size_t i = 0; i < source_schema.ColumnCount(); ++i) {
+            if (AsciiToLower(source_schema.GetColumn(i).Name().name) ==
+                AsciiToLower(col_ref)) {
+              out_col = source_schema.GetColumn(i);
+              out_type = out_col.Type();
+              break;
+            }
+          }
+        } else {
+          out_type = ValueType::kNull;
+          out_col = Column(out_name, out_type);
+        }
+        result_column_names_.push_back(out_name);
+        result_column_types_.push_back(out_type);
+        result_columns_.push_back(out_col);
+      }
+      exec = std::make_shared<Projection>(std::move(proj_exprs), source_schema,
+                                          std::move(exec));
+    }
+
+    if (select->HasLimit() || select->Offset() > 0) {
+      const size_t lim = select->HasLimit()
+                             ? static_cast<size_t>(select->Limit())
+                             : std::numeric_limits<size_t>::max();
+      exec = std::make_shared<LimitExecutor>(
+          std::move(exec), lim, static_cast<size_t>(select->Offset()));
+    }
+
+    last_statement_type_ = StatementType::kSelect;
+    return exec;
+  }
   // SELECT ... FOR UPDATE locks the rows its scan visits, which is the DML
   // source contract (`require_row_position` -> scan `lock_rows`): one base
   // table, no join, no aggregate/window/set-op/CTE/derived source.  A join
@@ -4462,10 +4783,39 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
     std::vector<Column> columns;
     columns.reserve(result_column_names_.size());
+    std::shared_ptr<Table> single_tbl;
+    if (select->Sources().size() == 1 &&
+        !select->Sources().front().table.empty()) {
+      auto tbl_or = ctx.GetTable(select->Sources().front().table);
+      if (tbl_or.HasValue()) {
+        single_tbl = tbl_or.MoveValue();
+      }
+    }
     for (size_t i = 0; i < result_column_names_.size(); ++i) {
       // Relational plans have no bound projection schema at this point,
       // but a CAST declares its output type even when the value is NULL.
       columns.emplace_back(result_column_names_[i], declared_cast_type(i));
+      if (result_column_names_.size() == select->SelectList().size()) {
+        const Expression& expr = select->SelectList()[i].expression;
+        if (const std::optional<uint16_t> dim =
+                ExtractCastVectorDimension(expr);
+            dim.has_value()) {
+          columns.back().SetType(ValueType::kBytes);
+          columns.back().SetVectorDimension(*dim);
+        } else if (single_tbl != nullptr && expr != nullptr &&
+                   expr->Type() == TypeTag::kColumnValue) {
+          const std::string col_ref =
+              expr->AsColumnValue().GetColumnName().name;
+          const Schema& tbl_schema = single_tbl->GetSchema();
+          for (size_t c = 0; c < tbl_schema.ColumnCount(); ++c) {
+            if (AsciiToLower(tbl_schema.GetColumn(c).Name().name) ==
+                AsciiToLower(col_ref)) {
+              columns.back() = tbl_schema.GetColumn(c);
+              break;
+            }
+          }
+        }
+      }
     }
     StatusOr<Plan> optimized = Optimizer::OptimizeRelational(
         select, Schema("", std::move(columns)), ctx);
@@ -4547,8 +4897,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         }
       }
       Executor empty = plan->EmitExecutor(ctx);
-      return WithPlanExplain(std::move(empty), std::move(plan),
-                             &result_column_types_, &result_columns_);
+      Executor wrapped =
+          WithPlanExplain(std::move(empty), std::move(plan),
+                          &result_column_types_, &result_columns_);
+      if (result_column_names_.size() == select->SelectList().size() &&
+          result_columns_.size() == select->SelectList().size() &&
+          result_column_types_.size() == select->SelectList().size()) {
+        std::shared_ptr<Table> single_tbl;
+        if (select->Sources().size() == 1 &&
+            !select->Sources().front().table.empty()) {
+          auto tbl_or = ctx.GetTable(select->Sources().front().table);
+          if (tbl_or.HasValue()) {
+            single_tbl = tbl_or.MoveValue();
+          }
+        }
+        for (size_t i = 0; i < select->SelectList().size(); ++i) {
+          const Expression& expr = select->SelectList()[i].expression;
+          if (!result_columns_[i].IsVector()) {
+            if (const std::optional<uint16_t> dim =
+                    ExtractCastVectorDimension(expr);
+                dim.has_value()) {
+              result_column_types_[i] = ValueType::kBytes;
+              result_columns_[i].SetType(ValueType::kBytes);
+              result_columns_[i].SetVectorDimension(*dim);
+            } else if (single_tbl != nullptr && expr != nullptr &&
+                       expr->Type() == TypeTag::kColumnValue) {
+              const std::string col_ref =
+                  expr->AsColumnValue().GetColumnName().name;
+              const Schema& tbl_schema = single_tbl->GetSchema();
+              for (size_t c = 0; c < tbl_schema.ColumnCount(); ++c) {
+                if (AsciiToLower(tbl_schema.GetColumn(c).Name().name) ==
+                    AsciiToLower(col_ref)) {
+                  result_columns_[i] = tbl_schema.GetColumn(c);
+                  result_column_types_[i] = tbl_schema.GetColumn(c).Type();
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      return wrapped;
     }
 
     ASSIGN_OR_RETURN(Executor, validated, emit_relational());
@@ -5816,6 +6205,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         // Keep the declaration even if the optimizer folded CAST(NULL)
         // or a failing SAFE_CAST to an untyped NULL.
         result_column_types_[column] = declared_cast_type(column);
+      }
+      if (result_column_names_.size() == select->SelectList().size() &&
+          column < result_columns_.size() &&
+          !result_columns_[column].IsVector()) {
+        if (const std::optional<uint16_t> dim = ExtractCastVectorDimension(
+                select->SelectList()[column].expression);
+            dim.has_value()) {
+          result_column_types_[column] = ValueType::kBytes;
+          result_columns_[column].SetType(ValueType::kBytes);
+          result_columns_[column].SetVectorDimension(*dim);
+        }
       }
     }
   }

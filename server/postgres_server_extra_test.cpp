@@ -39,6 +39,7 @@
 #include "server/postgres_server.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -5186,6 +5187,302 @@ TEST(PostgresServerExtraTest,
 
   EXPECT_EQ(reply.find("ERROR"), std::string::npos) << reply;
   EXPECT_NE(reply.find("QUERY PLAN"), std::string::npos) << reply;
+}
+
+TEST(PostgresServerExtraTest, VectorOidPgTypeAndExtendedQueryWireFormats) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path =
+      "./postgres_server_vector_oid_" + RandomString() + ".db";
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::jthread server_thread([&] {
+      std::string run_error;
+      server.Run(&run_error);
+    });
+    StopGuard stop_guard(&server);
+
+    const int fd = ConnectClient(server.BoundPort());
+    ASSERT_GE(fd, 0);
+    FdGuard fd_guard(fd);
+
+    auto run = [&](std::string_view sql) {
+      EXPECT_TRUE(SendAll(fd, QueryMessage(std::string(sql))));
+      return ReadUntilReady(fd);
+    };
+
+    const auto frame = [](char type, const std::string& body) {
+      std::string msg(1, type);
+      pgwire::AppendUint32(&msg, static_cast<uint32_t>(4 + body.size()));
+      msg += body;
+      return msg;
+    };
+
+    struct WireColDesc {
+      std::string name;
+      uint32_t oid{0};
+      int16_t len{0};
+      int32_t typmod{-1};
+      uint16_t format{0};
+    };
+
+    auto parse_row_desc = [&](std::string_view reply) {
+      std::vector<WireColDesc> cols;
+      size_t pos = 0;
+      while (pos + 5 <= reply.size()) {
+        const char tag = reply[pos];
+        const uint32_t len = pgwire::ReadUint32(reply, pos + 1).Value();
+        if (tag == 'T') {
+          const std::string_view row_desc = reply.substr(pos, len + 1);
+          const uint16_t count = pgwire::ReadUint16(row_desc, 5).Value();
+          size_t off = 7;
+          for (uint16_t i = 0; i < count; ++i) {
+            const size_t nul = row_desc.find('\0', off);
+            EXPECT_NE(nul, std::string_view::npos);
+            WireColDesc col;
+            col.name = std::string(row_desc.substr(off, nul - off));
+            off = nul + 1 + 6;  // skip NUL + table_oid(4) + attr_num(2)
+            col.oid = pgwire::ReadUint32(row_desc, off).Value();
+            col.len = std::bit_cast<int16_t>(
+                pgwire::ReadUint16(row_desc, off + 4).Value());
+            col.typmod = std::bit_cast<int32_t>(
+                pgwire::ReadUint32(row_desc, off + 6).Value());
+            col.format = pgwire::ReadUint16(row_desc, off + 10).Value();
+            off += 12;
+            cols.push_back(std::move(col));
+          }
+          break;
+        }
+        pos += static_cast<size_t>(len) + 1;
+      }
+      return cols;
+    };
+
+    auto parse_data_rows = [&](std::string_view reply) {
+      std::vector<std::vector<std::optional<std::string>>> rows;
+      size_t pos = 0;
+      while (pos + 5 <= reply.size()) {
+        const char tag = reply[pos];
+        const uint32_t len = pgwire::ReadUint32(reply, pos + 1).Value();
+        if (tag == 'D') {
+          const std::string_view msg = reply.substr(pos, len + 1);
+          const uint16_t count = pgwire::ReadUint16(msg, 5).Value();
+          size_t off = 7;
+          std::vector<std::optional<std::string>> row;
+          row.reserve(count);
+          for (uint16_t i = 0; i < count; ++i) {
+            const int32_t cell_len =
+                std::bit_cast<int32_t>(pgwire::ReadUint32(msg, off).Value());
+            off += 4;
+            if (cell_len == -1) {
+              row.emplace_back(std::nullopt);
+            } else {
+              row.emplace_back(
+                  std::string(msg.substr(off, static_cast<size_t>(cell_len))));
+              off += static_cast<size_t>(cell_len);
+            }
+          }
+          rows.push_back(std::move(row));
+        }
+        pos += static_cast<size_t>(len) + 1;
+      }
+      return rows;
+    };
+
+    // 1. pg_catalog.pg_type lookup for 'vector' returns kPgVectorTypeOid.
+    const std::string pg_type_reply =
+        run("SELECT oid, typname FROM pg_catalog.pg_type "
+            "WHERE typname = 'vector'");
+    ASSERT_EQ(ReadyForQueryStatus(pg_type_reply), 'I');
+    const auto pg_type_rows = parse_data_rows(pg_type_reply);
+    ASSERT_EQ(pg_type_rows.size(), 1U);
+    ASSERT_EQ(pg_type_rows[0].size(), 2U);
+    EXPECT_EQ(pg_type_rows[0][0], std::to_string(pgwire::kPgVectorTypeOid));
+    EXPECT_EQ(pg_type_rows[0][1], "vector");
+
+    // 2. Table with VECTOR(3) and plain BYTES (bytea) columns side by side.
+    ASSERT_EQ(ReadyForQueryStatus(
+                  run("CREATE TABLE vec_pg(id INT64, v VECTOR(3), b BYTES)")),
+              'I');
+    ASSERT_EQ(ReadyForQueryStatus(
+                  run("INSERT INTO vec_pg VALUES "
+                      "(1, CAST([1.0, 2.0, 3.0] AS VECTOR(3)), b'ab'), "
+                      "(2, NULL, b'cd')")),
+              'I');
+
+    const std::string simple_reply =
+        run("SELECT v, CAST([1.0, 2.0] AS VECTOR(2)), b FROM vec_pg "
+            "ORDER BY id");
+    ASSERT_EQ(ReadyForQueryStatus(simple_reply), 'I');
+    const auto simple_cols = parse_row_desc(simple_reply);
+    ASSERT_EQ(simple_cols.size(), 3U);
+    EXPECT_EQ(simple_cols[0].oid, pgwire::kPgVectorTypeOid);
+    EXPECT_EQ(simple_cols[0].len, -1);
+    EXPECT_EQ(simple_cols[0].typmod, 3);
+    EXPECT_EQ(simple_cols[1].oid, pgwire::kPgVectorTypeOid);
+    EXPECT_EQ(simple_cols[1].len, -1);
+    EXPECT_EQ(simple_cols[1].typmod, 2);
+    EXPECT_EQ(simple_cols[2].oid, 17U);  // bytea
+    EXPECT_EQ(simple_cols[2].len, -1);
+    EXPECT_EQ(simple_cols[2].typmod, -1);
+
+    // 3. Extended Query Describe('S') on VECTOR(3), CAST(... AS VECTOR(2)),
+    //    and BYTES reports the same OIDs and typmods without pulling rows.
+    std::string parse_desc = "s_vec_desc";
+    parse_desc.push_back('\0');
+    parse_desc += "SELECT v, CAST([1.0, 2.0] AS VECTOR(2)), b FROM vec_pg";
+    parse_desc.push_back('\0');
+    pgwire::AppendUint16(&parse_desc, 0);
+
+    std::string desc_stmt = "S";
+    desc_stmt += "s_vec_desc";
+    desc_stmt.push_back('\0');
+
+    ASSERT_TRUE(SendAll(
+        fd, frame('P', parse_desc) + frame('D', desc_stmt) + frame('S', {})));
+    const std::string desc_reply = ReadUntilReady(fd);
+    ASSERT_EQ(ReadyForQueryStatus(desc_reply), 'I');
+    const auto desc_cols = parse_row_desc(desc_reply);
+    ASSERT_EQ(desc_cols.size(), 3U);
+    EXPECT_EQ(desc_cols[0].oid, pgwire::kPgVectorTypeOid);
+    EXPECT_EQ(desc_cols[0].typmod, 3);
+    EXPECT_EQ(desc_cols[1].oid, pgwire::kPgVectorTypeOid);
+    EXPECT_EQ(desc_cols[1].typmod, 2);
+    EXPECT_EQ(desc_cols[2].oid, 17U);
+    EXPECT_EQ(desc_cols[2].typmod, -1);
+
+    // 4. Extended Query Parse + Bind + Describe('P') + Execute with text
+    //    parameter (format=0) and text result format (format=0).
+    std::string parse_ins = "s_vec_ins";
+    parse_ins.push_back('\0');
+    parse_ins += "INSERT INTO vec_pg VALUES ($1, $2, b'ef')";
+    parse_ins.push_back('\0');
+    pgwire::AppendUint16(&parse_ins, 2);
+    pgwire::AppendUint32(&parse_ins, 20);  // int8
+    pgwire::AppendUint32(&parse_ins, pgwire::kPgVectorTypeOid);
+
+    std::string bind_text;
+    bind_text.push_back('\0');  // unnamed portal
+    bind_text += "s_vec_ins";
+    bind_text.push_back('\0');
+    pgwire::AppendUint16(&bind_text, 2);
+    pgwire::AppendUint16(&bind_text, 0);  // text param 1
+    pgwire::AppendUint16(&bind_text, 0);  // text param 2
+    pgwire::AppendUint16(&bind_text, 2);
+    pgwire::AppendUint32(&bind_text, 1);
+    bind_text += "3";
+    const std::string vec_text_param = "[1.5,-2.25,3]";
+    pgwire::AppendUint32(&bind_text,
+                         static_cast<uint32_t>(vec_text_param.size()));
+    bind_text += vec_text_param;
+    pgwire::AppendUint16(&bind_text, 0);  // all text results
+
+    std::string exec_unnamed;
+    exec_unnamed.push_back('\0');
+    pgwire::AppendUint32(&exec_unnamed, 0);
+
+    ASSERT_TRUE(SendAll(fd, frame('P', parse_ins) + frame('B', bind_text) +
+                                frame('E', exec_unnamed) + frame('S', {})));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+
+    // 5. Extended Query Bind with binary vector parameter (format=1) + binary
+    //    result format (format=1), including NULL vector and mixed bytea.
+    const std::array<float, 3> bin_elems = {0.5F, -1.25F, 4.0F};
+    std::string bin_payload;
+    ASSERT_EQ(EncodeVectorPayload(bin_elems, &bin_payload), Status::kSuccess);
+    std::string bin_wire;
+    ASSERT_EQ(EncodeVectorPgBinary(bin_payload, &bin_wire), Status::kSuccess);
+
+    std::string bind_bin;
+    bind_bin.push_back('\0');
+    bind_bin += "s_vec_ins";
+    bind_bin.push_back('\0');
+    pgwire::AppendUint16(&bind_bin, 2);
+    pgwire::AppendUint16(&bind_bin, 0);  // text int8
+    pgwire::AppendUint16(&bind_bin, 1);  // binary vector
+    pgwire::AppendUint16(&bind_bin, 2);
+    pgwire::AppendUint32(&bind_bin, 1);
+    bind_bin += "4";
+    pgwire::AppendUint32(&bind_bin, static_cast<uint32_t>(bin_wire.size()));
+    bind_bin += bin_wire;
+    pgwire::AppendUint16(&bind_bin, 0);
+
+    ASSERT_TRUE(SendAll(
+        fd, frame('B', bind_bin) + frame('E', exec_unnamed) + frame('S', {})));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+
+    // Query back rows 2 (NULL vector), 3 (text-bound), 4 (binary-bound) in
+    // binary result format alongside bytea.
+    std::string parse_sel = "s_vec_sel";
+    parse_sel.push_back('\0');
+    parse_sel += "SELECT v, b FROM vec_pg WHERE id >= 2 ORDER BY id";
+    parse_sel.push_back('\0');
+    pgwire::AppendUint16(&parse_sel, 0);
+
+    std::string bind_sel_bin;
+    bind_sel_bin.push_back('\0');
+    bind_sel_bin += "s_vec_sel";
+    bind_sel_bin.push_back('\0');
+    pgwire::AppendUint16(&bind_sel_bin, 0);  // 0 param formats
+    pgwire::AppendUint16(&bind_sel_bin, 0);  // 0 params
+    pgwire::AppendUint16(&bind_sel_bin, 1);  // 1 result format broadcast
+    pgwire::AppendUint16(&bind_sel_bin, 1);  // binary
+
+    std::string desc_portal = "P";
+    desc_portal.push_back('\0');
+
+    ASSERT_TRUE(SendAll(fd, frame('P', parse_sel) + frame('B', bind_sel_bin) +
+                                frame('D', desc_portal) +
+                                frame('E', exec_unnamed) + frame('S', {})));
+    const std::string bin_reply = ReadUntilReady(fd);
+    ASSERT_EQ(ReadyForQueryStatus(bin_reply), 'I');
+
+    const auto bin_cols = parse_row_desc(bin_reply);
+    ASSERT_EQ(bin_cols.size(), 2U);
+    EXPECT_EQ(bin_cols[0].oid, pgwire::kPgVectorTypeOid);
+    EXPECT_EQ(bin_cols[0].typmod, 3);
+    EXPECT_EQ(bin_cols[0].format, 1U);
+    EXPECT_EQ(bin_cols[1].oid, 17U);
+    EXPECT_EQ(bin_cols[1].typmod, -1);
+    EXPECT_EQ(bin_cols[1].format, 1U);
+
+    const auto bin_rows = parse_data_rows(bin_reply);
+    ASSERT_EQ(bin_rows.size(), 3U);
+
+    // Row id=2: NULL vector (-1 length) + raw bytea "cd".
+    EXPECT_FALSE(bin_rows[0][0].has_value());
+    ASSERT_TRUE(bin_rows[0][1].has_value());
+    EXPECT_EQ(*bin_rows[0][1], "cd");
+
+    // Row id=3: text-inserted [1.5, -2.25, 3.0] decoded from pgvector binary.
+    ASSERT_TRUE(bin_rows[1][0].has_value());
+    std::string decoded_payload;
+    ASSERT_EQ(DecodeVectorPgBinary(*bin_rows[1][0], 3, &decoded_payload),
+              Status::kSuccess);
+    uint16_t dim = 0;
+    std::vector<float> elems;
+    ASSERT_EQ(DecodeVectorPayload(decoded_payload, &dim, &elems),
+              Status::kSuccess);
+    ASSERT_EQ(dim, 3U);
+    EXPECT_FLOAT_EQ(elems[0], 1.5F);
+    EXPECT_FLOAT_EQ(elems[1], -2.25F);
+    EXPECT_FLOAT_EQ(elems[2], 3.0F);
+    EXPECT_EQ(*bin_rows[1][1], "ef");
+
+    // Row id=4: binary-inserted [0.5, -1.25, 4.0] round-trips bit-exact.
+    ASSERT_TRUE(bin_rows[2][0].has_value());
+    EXPECT_EQ(*bin_rows[2][0], bin_wire);
+    EXPECT_EQ(*bin_rows[2][1], "ef");
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
 }
 
 }  // namespace tinylamb

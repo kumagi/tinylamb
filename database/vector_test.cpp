@@ -22,6 +22,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -32,9 +33,14 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
 #include "index/hnsw_index.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "table/vector_statistics.hpp"
 #include "type/value.hpp"
 
@@ -489,6 +495,369 @@ TEST_F(VectorSqlTest, CreateVectorIndexHnswSearchAndMvccVisibility) {
       EXPECT_NE(row[0].value.int_value, exact[0].second);
     }
   }
+}
+
+TEST(SplitVectorBlockTest, Fp32SquaredUnderflowAndExtremeValuesMatchReference) {
+  std::string tiny = MakePayload({1e-30f});
+  std::vector<std::optional<std::string_view>> rows = {tiny};
+  auto blk_or = SplitVectorBlock::Build(1, rows);
+  ASSERT_TRUE(blk_or.HasValue()) << blk_or.GetStatus();
+
+  std::vector<float> q_tiny = {1e-30f};
+  auto exact_d = VectorCosineDistance(tiny, MakePayload(q_tiny));
+  ASSERT_TRUE(exact_d.HasValue());
+  EXPECT_TRUE(std::isnan(exact_d.Value()));
+
+  std::vector<uint32_t> matched;
+  SplitVectorScanStats stats;
+  ASSERT_EQ(blk_or.Value().FilterRange(q_tiny, 0.2, &matched, &stats),
+            Status::kSuccess);
+  EXPECT_TRUE(matched.empty());
+  EXPECT_EQ(stats.decided_by_hi_only, 0);
+  EXPECT_EQ(stats.reconstructed_rows, 1);
+
+  std::vector<std::string> mixed_storage = {
+      MakePayload({1e-30f}),
+      MakePayload({std::numeric_limits<float>::denorm_min()}),
+      MakePayload({1e-20f}),
+      MakePayload({1.0f}),
+      MakePayload({-1.0f}),
+      MakePayload({1e20f}),
+  };
+  std::vector<std::optional<std::string_view>> mixed_rows;
+  for (const auto& s : mixed_storage) {
+    mixed_rows.emplace_back(std::string_view(s));
+  }
+  auto mixed_blk = SplitVectorBlock::Build(1, mixed_rows);
+  ASSERT_TRUE(mixed_blk.HasValue());
+
+  std::vector<std::vector<float>> queries = {
+      {1e-30f}, {1e-20f}, {1.0f}, {1e20f}};
+  for (const auto& q : queries) {
+    std::string qp = MakePayload(q);
+    std::vector<double> dists;
+    std::vector<double> thresholds = {0.0, 0.2, 1.0, 2.0};
+    for (const auto& s : mixed_storage) {
+      auto d = VectorCosineDistance(s, qp);
+      ASSERT_TRUE(d.HasValue());
+      dists.push_back(d.Value());
+      if (!std::isnan(d.Value())) {
+        thresholds.push_back(std::nextafter(d.Value(), 0.0));
+        thresholds.push_back(d.Value());
+        thresholds.push_back(std::nextafter(d.Value(), 2.0));
+      }
+    }
+    for (double t : thresholds) {
+      std::vector<uint32_t> expected;
+      for (uint32_t i = 0; i < dists.size(); ++i) {
+        if (!std::isnan(dists[i]) && dists[i] <= t) {
+          expected.push_back(i);
+        }
+      }
+      std::vector<uint32_t> actual;
+      ASSERT_EQ(mixed_blk.Value().FilterRange(q, t, &actual), Status::kSuccess);
+      EXPECT_EQ(actual, expected);
+    }
+  }
+}
+
+TEST_F(VectorSqlTest, VectorSearchTvfSqlExplainFilterAndExactSeparation) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE items (id INT64, tag INT64, v VECTOR(4))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO items VALUES "
+                   "(1, 1, CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4))), "
+                   "(2, 2, CAST([0.9, 0.1, 0.0, 0.0] AS VECTOR(4))), "
+                   "(3, 1, CAST([0.0, 1.0, 0.0, 0.0] AS VECTOR(4))), "
+                   "(4, 2, CAST([-1.0, 0.0, 0.0, 0.0] AS VECTOR(4)))")
+                  .HasValue());
+  ASSERT_TRUE(Exec("CREATE VECTOR INDEX items_v_idx ON items(v)").HasValue());
+
+  auto res = Exec(
+      "SELECT id, distance FROM VECTOR_SEARCH("
+      "TABLE items, 'v', CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 2)");
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  ASSERT_EQ(res.Value().size(), 2);
+  EXPECT_EQ(res.Value()[0][0].value.int_value, 1);
+  EXPECT_NEAR(res.Value()[0][1].value.double_value, 0.0, 1e-6);
+  EXPECT_EQ(res.Value()[1][0].value.int_value, 2);
+
+  auto filtered = Exec(
+      "SELECT id FROM VECTOR_SEARCH("
+      "TABLE items, 'v', CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 5) "
+      "WHERE tag = 2");
+  ASSERT_TRUE(filtered.HasValue()) << filtered.GetStatus();
+  ASSERT_EQ(filtered.Value().size(), 2);
+  EXPECT_EQ(filtered.Value()[0][0].value.int_value, 2);
+  EXPECT_EQ(filtered.Value()[1][0].value.int_value, 4);
+
+  auto explain_approx = Exec(
+      "EXPLAIN SELECT id, distance FROM VECTOR_SEARCH("
+      "TABLE items, 'v', CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 2)");
+  ASSERT_TRUE(explain_approx.HasValue()) << explain_approx.GetStatus();
+  std::string approx_plan;
+  for (const auto& r : explain_approx.Value()) {
+    approx_plan += r[0].value.varchar_value;
+    approx_plan += "\n";
+  }
+  EXPECT_NE(approx_plan.find("VectorIndexScan"), std::string::npos)
+      << approx_plan;
+  EXPECT_NE(approx_plan.find("approx=true"), std::string::npos) << approx_plan;
+
+  auto explain_exact = Exec(
+      "EXPLAIN SELECT id FROM items "
+      "ORDER BY COSINE_DISTANCE(v, CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4))) "
+      "LIMIT 2");
+  ASSERT_TRUE(explain_exact.HasValue()) << explain_exact.GetStatus();
+  std::string exact_plan;
+  for (const auto& r : explain_exact.Value()) {
+    exact_plan += r[0].value.varchar_value;
+    exact_plan += "\n";
+  }
+  EXPECT_EQ(exact_plan.find("VectorIndexScan"), std::string::npos)
+      << exact_plan;
+}
+
+TEST_F(VectorSqlTest, PersistentSplitVectorScanMatchesReferenceAfterReopen) {
+  constexpr uint16_t kDim = 32;
+  ASSERT_TRUE(Exec("CREATE TABLE emb (id INT64, v VECTOR(32))").HasValue());
+
+  std::mt19937 rng(99);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> q(kDim, 0.0f);
+  q[0] = 1.0f;
+
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "emb");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (int64_t id = 1; id <= 80; ++id) {
+      std::vector<float> v(kDim);
+      for (uint16_t d = 0; d < kDim; ++d) {
+        v[d] = dist(rng);
+      }
+      if (id == 1) {
+        std::fill(v.begin(), v.end(), 1e-30f);
+      } else if (id == 2) {
+        std::fill(v.begin(), v.end(), 0.0f);
+      } else if (id == 3) {
+        std::fill(v.begin(), v.end(), 0.0f);
+        v[0] = 0.8f;
+        v[1] = 0.6f;
+      }
+      Row row({Value(id), Value::VectorFromPayload(MakePayload(v))});
+      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+    }
+    Row null_row({Value(int64_t{81}), Value()});
+    ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, null_row).HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  db_.reset();
+
+  auto reopened = Database::Create(db_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db_ = std::move(reopened.Value());
+
+  auto q_text = FormatVectorText(MakePayload(q));
+  ASSERT_TRUE(q_text.HasValue());
+  const std::string sql_ids =
+      "SELECT id FROM emb WHERE COSINE_DISTANCE(v, CAST('" + q_text.Value() +
+      "' AS VECTOR(32))) <= 0.2 ORDER BY id";
+  const std::string sql_cnt =
+      "SELECT COUNT(*) FROM emb WHERE COSINE_DISTANCE(v, CAST('" +
+      q_text.Value() + "' AS VECTOR(32))) <= 0.2";
+
+  Table::ResetLastSplitVectorScanStats();
+  auto split_ids = Exec(sql_ids);
+  ASSERT_TRUE(split_ids.HasValue()) << split_ids.GetStatus();
+  const SplitVectorScanStats stats = Table::LastSplitVectorScanStats();
+  EXPECT_EQ(stats.rows_scanned, 81);
+  EXPECT_GT(stats.decided_by_hi_only, 0);
+  EXPECT_GT(stats.reconstructed_rows, 0);
+  EXPECT_LT(stats.lo_bytes_read,
+            static_cast<uint64_t>(81) * kDim * sizeof(uint16_t));
+
+  auto split_cnt = Exec(sql_cnt);
+  ASSERT_TRUE(split_cnt.HasValue()) << split_cnt.GetStatus();
+
+  ::setenv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", "1", 1);
+  auto ref_ids = Exec(sql_ids);
+  auto ref_cnt = Exec(sql_cnt);
+  ::unsetenv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN");
+
+  ASSERT_TRUE(ref_ids.HasValue()) << ref_ids.GetStatus();
+  ASSERT_TRUE(ref_cnt.HasValue()) << ref_cnt.GetStatus();
+  EXPECT_EQ(split_cnt.Value()[0][0].value.int_value,
+            ref_cnt.Value()[0][0].value.int_value);
+  ASSERT_EQ(split_ids.Value().size(), ref_ids.Value().size());
+  for (size_t i = 0; i < split_ids.Value().size(); ++i) {
+    EXPECT_EQ(split_ids.Value()[i][0].value.int_value,
+              ref_ids.Value()[i][0].value.int_value);
+  }
+}
+
+TEST_F(VectorSqlTest, AnalyzePersistsVectorStatsAndGuidesPlannerSelectivity) {
+  constexpr uint16_t kDim = 8;
+  ASSERT_TRUE(Exec("CREATE TABLE clus (id INT64, v VECTOR(8))").HasValue());
+
+  std::mt19937 rng(314);
+  std::normal_distribution<float> noise(0.0f, 0.03f);
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "clus");
+    ASSERT_TRUE(tbl_or.HasValue());
+    int64_t id = 1;
+    for (int c = 0; c < 4; ++c) {
+      for (int i = 0; i < 30; ++i) {
+        std::vector<float> v(kDim, 0.0f);
+        v[c] = 1.0f;
+        for (uint16_t d = 0; d < kDim; ++d) {
+          v[d] += noise(rng);
+        }
+        Row row({Value(id++), Value::VectorFromPayload(MakePayload(v))});
+        ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+      }
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  ASSERT_TRUE(Exec("ANALYZE clus").HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  db_.reset();
+
+  auto reopened = Database::Create(db_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db_ = std::move(reopened.Value());
+
+  auto ctx = db_->BeginContext();
+  auto tbl_or = db_->GetTable(ctx, "clus");
+  ASSERT_TRUE(tbl_or.HasValue());
+  auto stats_or = db_->GetStatistics(ctx, "clus");
+  ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
+
+  const auto& col_stats = stats_or.Value().Column(1);
+  ASSERT_TRUE(col_stats.VectorStats().has_value());
+  EXPECT_LE(col_stats.VectorStats()->SerializedBytes(),
+            VectorColumnStatistics::kDefaultByteBudget);
+
+  std::vector<float> q(kDim, 0.0f);
+  q[0] = 1.0f;
+  Expression pred_tight = BinaryExpressionExp(
+      FunctionCallExp(
+          "cosine_distance",
+          {ColumnValueExp("v"),
+           ConstantValueExp(Value::VectorFromPayload(MakePayload(q)))}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(0.05)));
+  Expression pred_wide = BinaryExpressionExp(
+      FunctionCallExp(
+          "cosine_distance",
+          {ColumnValueExp("v"),
+           ConstantValueExp(Value::VectorFromPayload(MakePayload(q)))}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(1.5)));
+  const double sel_tight = stats_or.Value().EstimateSelectivity(
+      tbl_or.Value().GetSchema(), pred_tight);
+  const double sel_wide = stats_or.Value().EstimateSelectivity(
+      tbl_or.Value().GetSchema(), pred_wide);
+  EXPECT_GT(sel_tight, 0.05);
+  EXPECT_LT(sel_tight, 0.6);
+  EXPECT_GT(sel_wide, sel_tight);
+
+  Expression pred_unknown = BinaryExpressionExp(
+      FunctionCallExp("cosine_distance",
+                      {ColumnValueExp("v"), ColumnValueExp("v")}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(0.2)));
+  const double sel_fallback = stats_or.Value().EstimateSelectivity(
+      tbl_or.Value().GetSchema(), pred_unknown);
+  EXPECT_FALSE(std::isnan(sel_fallback));
+  EXPECT_GE(sel_fallback, 0.0);
+  EXPECT_LE(sel_fallback, 1.0);
+}
+
+TEST_F(VectorSqlTest, HnswDeltaSearchAvoidsFullScanOnSmallMutation) {
+  constexpr uint16_t kDim = 8;
+  ASSERT_TRUE(Exec("CREATE TABLE big_docs (id INT64, v VECTOR(8))").HasValue());
+
+  std::mt19937 rng(777);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<RowPosition> positions;
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "big_docs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (int64_t id = 1; id <= 400; ++id) {
+      std::vector<float> v(kDim);
+      for (uint16_t d = 0; d < kDim; ++d) {
+        v[d] = dist(rng);
+      }
+      Row row({Value(id), Value::VectorFromPayload(MakePayload(v))});
+      auto pos_or = tbl_or.Value().Insert(ctx.txn_, row);
+      ASSERT_TRUE(pos_or.HasValue());
+      positions.push_back(pos_or.Value());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX big_docs_v_idx ON big_docs(v)").HasValue());
+
+  std::vector<float> q_vec(kDim, 0.0f);
+  q_vec[0] = 1.0f;
+  std::string q_payload = MakePayload(q_vec);
+
+  auto old_snap = db_->BeginContext();
+
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "big_docs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    Row updated({Value(int64_t{1}), Value::VectorFromPayload(q_payload)});
+    ASSERT_TRUE(
+        tbl_or.Value().Update(ctx.txn_, positions[0], updated).HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "big_docs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    HnswSearchStats stats;
+    auto hits = tbl_or.Value().VectorSearch(ctx.txn_, "big_docs_v_idx",
+                                            q_payload, 5, 32, nullptr, &stats);
+    ASSERT_TRUE(hits.HasValue()) << hits.GetStatus();
+    ASSERT_EQ(hits.Value().size(), 5);
+    EXPECT_EQ(hits.Value()[0].first[0].value.int_value, 1);
+    EXPECT_FALSE(stats.used_full_scan_fallback);
+    EXPECT_LE(stats.delta_rows_scanned, 4);
+  }
+
+  {
+    auto tbl_or = db_->GetTable(old_snap, "big_docs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto old_hits = tbl_or.Value().VectorSearch(old_snap.txn_, "big_docs_v_idx",
+                                                q_payload, 5, 32);
+    ASSERT_TRUE(old_hits.HasValue());
+    ASSERT_EQ(old_hits.Value().size(), 5);
+    EXPECT_GT(old_hits.Value()[0].second, 1e-6);
+  }
+}
+
+TEST_F(VectorSqlTest, HnswVectorSearchPropagatesDistanceError) {
+  ASSERT_TRUE(Exec("CREATE TABLE err_docs (id INT64, v VECTOR(4))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO err_docs VALUES "
+                   "(1, CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)))")
+                  .HasValue());
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX err_docs_v_idx ON err_docs(v)").HasValue());
+
+  auto ctx = db_->BeginContext();
+  auto tbl_or = db_->GetTable(ctx, "err_docs");
+  ASSERT_TRUE(tbl_or.HasValue());
+  std::string wrong_dim_query = MakePayload({1.0f, 0.0f});
+  auto res = tbl_or.Value().VectorSearch(ctx.txn_, "err_docs_v_idx",
+                                         wrong_dim_query, 3, 16);
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
 }  // namespace

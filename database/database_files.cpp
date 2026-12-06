@@ -110,6 +110,7 @@ bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
   const std::string base_blocks = p.filename().string() + ".blocks.";
   const std::string base_lsm = p.filename().string() + ".lsm.";
   const std::string base_blob = p.filename().string() + ".blob.";
+  const std::string base_vsplit = p.filename().string() + ".vsplit.";
   const std::string exact_tlcs = p.filename().string() + ".tlcs";
   const std::string base_tlcs = exact_tlcs + ".";
   constexpr int kMaxAttempts = 3;
@@ -133,8 +134,8 @@ bool RemoveCompanionStorageFiles(const std::string& db_file_path) {
       const std::filesystem::path entry_path = it->path();
       const std::string fname = entry_path.filename().string();
       if (fname.starts_with(base_blocks) || fname.starts_with(base_lsm) ||
-          fname.starts_with(base_blob) || fname == exact_tlcs ||
-          fname.starts_with(base_tlcs)) {
+          fname.starts_with(base_blob) || fname.starts_with(base_vsplit) ||
+          fname == exact_tlcs || fname.starts_with(base_tlcs)) {
         std::error_code remove_ec;
         std::filesystem::remove(entry_path, remove_ec);
         if (remove_ec) {
@@ -220,11 +221,13 @@ void Database::RemoveCreatedDatabaseFiles(
     const std::string db_blocks = stem + ".db.blocks.";
     const std::string db_lsm = stem + ".db.lsm.";
     const std::string db_blob = stem + ".db.blob.";
+    const std::string db_vsplit = stem + ".db.vsplit.";
     const std::string db_tlcs_exact = stem + ".db.tlcs";
     const std::string db_tlcs = db_tlcs_exact + ".";
     const std::string raw_blocks = stem + ".blocks.";
     const std::string raw_lsm = stem + ".lsm.";
     const std::string raw_blob = stem + ".blob.";
+    const std::string raw_vsplit = stem + ".vsplit.";
     const std::string raw_tlcs_exact = stem + ".tlcs";
     const std::string raw_tlcs = raw_tlcs_exact + ".";
     const std::string wal_prefix = stem + ".log.";
@@ -240,9 +243,10 @@ void Database::RemoveCreatedDatabaseFiles(
                               [](char c) { return c >= '0' && c <= '9'; });
       if (is_wal_seg || fname.starts_with(db_blocks) ||
           fname.starts_with(db_lsm) || fname.starts_with(db_blob) ||
-          fname == db_tlcs_exact || fname.starts_with(db_tlcs) ||
-          fname.starts_with(raw_blocks) || fname.starts_with(raw_lsm) ||
-          fname.starts_with(raw_blob) || fname == raw_tlcs_exact ||
+          fname.starts_with(db_vsplit) || fname == db_tlcs_exact ||
+          fname.starts_with(db_tlcs) || fname.starts_with(raw_blocks) ||
+          fname.starts_with(raw_lsm) || fname.starts_with(raw_blob) ||
+          fname.starts_with(raw_vsplit) || fname == raw_tlcs_exact ||
           fname.starts_with(raw_tlcs)) {
         std::error_code remove_ec;
         std::filesystem::remove(entry_path, remove_ec);

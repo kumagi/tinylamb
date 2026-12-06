@@ -17,6 +17,7 @@
 #include "table/table_statistics.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -53,16 +54,19 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
 
-// TLSTATS + v3. v3 appends the table's row-layout generation (the clustering
-// proof stamp); v2 payloads are still readable and simply carry no proof.
+// TLSTATS + v4. v4 appends per-column optional VectorColumnStatistics; v3
+// appends the table's row-layout generation (the clustering proof stamp); v2
+// payloads are still readable and simply carry no proof or vector stats.
 // The trailing 0x02 byte is a historical marker; the authoritative version
-// is kStatisticsVersion (currently 3), carried as an explicit field.
+// is kStatisticsVersion (currently 4), carried as an explicit field.
 constexpr uint64_t kStatisticsMagic = 0x544C535441545302ULL;
-constexpr uint64_t kStatisticsVersion = 3;
+constexpr uint64_t kStatisticsVersion = 4;
+constexpr uint64_t kStatisticsVersionV3 = 3;
 constexpr uint64_t kStatisticsVersionWithoutProof = 2;
 // Shared by encoder and decoder so a record we write can always be read back.
 constexpr uint64_t kMaxStatisticsColumns = 4096;
@@ -713,6 +717,227 @@ bool ValueSatisfies(const Value& value, BinaryOperation operation,
   }
 }
 
+std::optional<double> ExtractNumericConstant(const Expression& expr) {
+  if (!expr || !expr->TouchedColumns().empty()) {
+    return std::nullopt;
+  }
+  StatusOr<Value> val_or = expr->TryEvaluate(Row(), Schema());
+  if (!val_or.HasValue()) {
+    return std::nullopt;
+  }
+  const Value& val = val_or.Value();
+  if (val.IsNull()) {
+    return std::nullopt;
+  }
+  if (val.type == ValueType::kDouble) {
+    if (std::isnan(val.value.double_value)) {
+      return std::nullopt;
+    }
+    return val.value.double_value;
+  }
+  if (val.type == ValueType::kInt64) {
+    return val.IsUnsigned()
+               ? static_cast<double>(static_cast<uint64_t>(val.value.int_value))
+               : static_cast<double>(val.value.int_value);
+  }
+  return std::nullopt;
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\n' || sv.front() == '\r')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\n' || sv.back() == '\r')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+std::vector<std::string_view> SplitTopLevelArgs(std::string_view text) {
+  std::vector<std::string_view> args;
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  bool in_quotes = false;
+  bool escaped = false;
+  size_t start = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (in_quotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_quotes = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_quotes = true;
+    } else if (c == '(') {
+      ++paren_depth;
+    } else if (c == ')') {
+      if (paren_depth == 0) {
+        return {};
+      }
+      --paren_depth;
+    } else if (c == '[') {
+      ++bracket_depth;
+    } else if (c == ']') {
+      if (bracket_depth == 0) {
+        return {};
+      }
+      --bracket_depth;
+    } else if (c == ',' && paren_depth == 0 && bracket_depth == 0) {
+      args.push_back(TrimAsciiWhitespace(text.substr(start, i - start)));
+      start = i + 1;
+    }
+  }
+  if (in_quotes || paren_depth != 0 || bracket_depth != 0) {
+    return {};
+  }
+  args.push_back(TrimAsciiWhitespace(text.substr(start)));
+  return args;
+}
+
+bool ParseQueryVectorArg(std::string_view arg, uint16_t expected_dim,
+                         std::vector<float>* out_vec) {
+  auto parse_bracket_text = [&](std::string_view bracket_text) -> bool {
+    std::string payload;
+    if (ParseVectorText(bracket_text, expected_dim, &payload) !=
+        Status::kSuccess) {
+      return false;
+    }
+    uint16_t decoded_dim = 0;
+    if (DecodeVectorPayload(payload, &decoded_dim, out_vec) !=
+            Status::kSuccess ||
+        decoded_dim != expected_dim) {
+      return false;
+    }
+    return true;
+  };
+
+  arg = TrimAsciiWhitespace(arg);
+  if (arg.size() >= 2 && arg.front() == '[' && arg.back() == ']') {
+    return parse_bracket_text(arg);
+  }
+  constexpr std::string_view kCastPrefix = "__cast_vector(";
+  if (arg.starts_with(kCastPrefix) && arg.ends_with(")")) {
+    std::string_view inner = arg;
+    inner.remove_prefix(kCastPrefix.size());
+    inner.remove_suffix(1);
+    const std::vector<std::string_view> cast_args = SplitTopLevelArgs(inner);
+    if (cast_args.size() != 2) {
+      return false;
+    }
+    uint64_t parsed_dim = 0;
+    const auto [ptr, ec] =
+        std::from_chars(cast_args[1].data(),
+                        cast_args[1].data() + cast_args[1].size(), parsed_dim);
+    if (ec != std::errc() || ptr != cast_args[1].data() + cast_args[1].size() ||
+        parsed_dim != expected_dim) {
+      return false;
+    }
+    const std::string_view val_arg = cast_args[0];
+    if (val_arg.size() >= 2 && val_arg.front() == '[' &&
+        val_arg.back() == ']') {
+      return parse_bracket_text(val_arg);
+    }
+    if (val_arg.size() >= 2 && val_arg.front() == '"' &&
+        val_arg.back() == '"') {
+      std::string unquoted;
+      unquoted.reserve(val_arg.size() - 2);
+      bool escaped = false;
+      for (size_t i = 1; i + 1 < val_arg.size(); ++i) {
+        const char c = val_arg[i];
+        if (escaped) {
+          unquoted.push_back(c);
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else {
+          unquoted.push_back(c);
+        }
+      }
+      if (escaped) {
+        return false;
+      }
+      return parse_bracket_text(unquoted);
+    }
+  }
+  return false;
+}
+
+std::optional<double> TryEstimateCosineDistancePredicate(
+    const TableStatistics& table, const Schema& schema,
+    const Expression& fn_expr, BinaryOperation op,
+    const Expression& threshold_expr) {
+  const bool is_upper_bound = op == BinaryOperation::kLessThan ||
+                              op == BinaryOperation::kLessThanEquals;
+  const bool is_lower_bound = op == BinaryOperation::kGreaterThan ||
+                              op == BinaryOperation::kGreaterThanEquals;
+  if (!is_upper_bound && !is_lower_bound) {
+    return std::nullopt;
+  }
+  if (!fn_expr || fn_expr->Type() != TypeTag::kFunctionCallExp) {
+    return std::nullopt;
+  }
+  const std::optional<double> threshold =
+      ExtractNumericConstant(threshold_expr);
+  if (!threshold.has_value()) {
+    return std::nullopt;
+  }
+  const auto touched = fn_expr->TouchedColumns();
+  if (touched.size() != 1) {
+    return std::nullopt;
+  }
+  const ColumnName& col_name = *touched.begin();
+  const int offset = ResolveStatsColumn(table, schema, col_name);
+  if (offset < 0) {
+    return std::nullopt;
+  }
+  const ColumnStats& col_stats = table.Column(static_cast<size_t>(offset));
+  if (!col_stats.VectorStats().has_value()) {
+    return std::nullopt;
+  }
+  const VectorColumnStatistics& vs = *col_stats.VectorStats();
+  const std::string printed = fn_expr->ToString();
+  constexpr std::string_view kCosinePrefix = "cosine_distance(";
+  if (!printed.starts_with(kCosinePrefix) || !printed.ends_with(")")) {
+    return std::nullopt;
+  }
+  std::string_view inner(printed);
+  inner.remove_prefix(kCosinePrefix.size());
+  inner.remove_suffix(1);
+  const std::vector<std::string_view> args = SplitTopLevelArgs(inner);
+  if (args.size() != 2) {
+    return std::nullopt;
+  }
+  const std::string col_str = col_name.ToString();
+  std::string_view vec_arg;
+  if (args[0] == col_str) {
+    vec_arg = args[1];
+  } else if (args[1] == col_str) {
+    vec_arg = args[0];
+  } else {
+    return std::nullopt;
+  }
+  std::vector<float> q_vec;
+  if (!ParseQueryVectorArg(vec_arg, vs.dim, &q_vec)) {
+    return std::nullopt;
+  }
+  const double est = vs.EstimateCosineRangeSelectivity(q_vec, *threshold);
+  if (!std::isfinite(est)) {
+    return std::nullopt;
+  }
+  if (is_upper_bound) {
+    return std::clamp(est, 0.0, 1.0);
+  }
+  return std::clamp(1.0 - est, 0.0, 1.0);
+}
+
 // Recursion mirrors the expression tree structure by design: each node type
 // combines the selectivity estimates of its children.
 double EstimatePredicate(const TableStatistics& table,
@@ -896,6 +1121,19 @@ double EstimatePredicate(const TableStatistics& table,
                                   static_cast<double>(table.Rows()));
     return ClampProbability(both_non_null / static_cast<double>(max_distinct));
   }
+  if (const std::optional<double> cosine_sel =
+          TryEstimateCosineDistancePredicate(table, schema, binary.Left(),
+                                             binary.Op(), binary.Right());
+      cosine_sel.has_value()) {
+    return *cosine_sel;
+  }
+  if (const std::optional<double> cosine_sel =
+          TryEstimateCosineDistancePredicate(table, schema, binary.Right(),
+                                             ReverseComparison(binary.Op()),
+                                             binary.Left());
+      cosine_sel.has_value()) {
+    return *cosine_sel;
+  }
   return 0.25;
 }
 
@@ -954,7 +1192,43 @@ ColumnStats ColumnStats::UntransformedPrior() const {
   prior.lowest_values_.clear();
   prior.highest_values_.clear();
   prior.most_common_values_.clear();
+  prior.vector_stats_.reset();
   return prior;
+}
+
+bool ColumnStats::operator==(const ColumnStats& other) const {
+  if (type_ != other.type_ || non_null_count_ != other.non_null_count_ ||
+      null_count_ != other.null_count_ ||
+      distinct_count_ != other.distinct_count_ ||
+      histogram_ != other.histogram_ ||
+      lowest_values_ != other.lowest_values_ ||
+      highest_values_ != other.highest_values_ ||
+      most_common_values_ != other.most_common_values_ ||
+      correlation_ != other.correlation_ ||
+      vector_stats_.has_value() != other.vector_stats_.has_value()) {
+    return false;
+  }
+  if (!vector_stats_.has_value()) {
+    return true;
+  }
+  const VectorColumnStatistics& a = *vector_stats_;
+  const VectorColumnStatistics& b = *other.vector_stats_;
+  if (a.dim != b.dim || a.total_rows != b.total_rows ||
+      a.null_count != b.null_count || a.zero_count != b.zero_count ||
+      a.sample_count != b.sample_count ||
+      a.centroids.size() != b.centroids.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.centroids.size(); ++i) {
+    const VectorCentroidStats& ca = a.centroids[i];
+    const VectorCentroidStats& cb = b.centroids[i];
+    if (ca.center != cb.center || ca.count != cb.count ||
+        ca.max_euclid_dist != cb.max_euclid_dist ||
+        ca.hist_bins != cb.hist_bins) {
+      return false;
+    }
+  }
+  return true;
 }
 
 double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
@@ -1278,9 +1552,23 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
   ViewStreambuf buffer(encoded);
   std::istream stream(&buffer);
   Decoder decoder(stream);
-  std::vector<ColumnStats> columns;
-  decoder >> columns;
-  if (decoder.Failed() || !decoder.AtEnd() || columns.size() != column_count) {
+  uint64_t count = 0;
+  decoder >> count;
+  if (decoder.Failed() || count != column_count ||
+      count > kMaxStatisticsColumns) {
+    return std::nullopt;
+  }
+  std::vector<ColumnStats> columns(static_cast<size_t>(count));
+  for (ColumnStats& column : columns) {
+    column.DecodeFixedFields(decoder);
+    double correlation = 1.0;
+    decoder >> correlation;
+    if (decoder.Failed() || !std::isfinite(correlation)) {
+      return std::nullopt;
+    }
+    column.correlation_ = std::clamp(correlation, 0.0, 1.0);
+  }
+  if (decoder.Failed() || !decoder.AtEnd()) {
     return std::nullopt;
   }
   return columns;
@@ -1300,6 +1588,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     }
     auto decoded = DecodeTlcsColumnStats(encoded, schema.ColumnCount());
     if (decoded && target.LayoutGeneration() == generation) {
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        if (schema.GetColumn(i).IsVector() && total_rows > 0 &&
+            !(*decoded)[i].VectorStats().has_value()) {
+          return false;
+        }
+      }
       row_count_ = static_cast<size_t>(total_rows);
       stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(*decoded));
       layout_generation_ = generation;
@@ -1323,8 +1617,14 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   }
   std::vector<ColumnCollector> collectors;
   collectors.reserve(schema.ColumnCount());
+  std::vector<bool> is_vector_col(schema.ColumnCount(), false);
+  std::vector<std::vector<std::optional<std::string>>> vector_payload_storage(
+      schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     collectors.emplace_back(schema.GetColumn(i).Type());
+    if (schema.GetColumn(i).IsVector()) {
+      is_vector_col[i] = true;
+    }
   }
 
   // Collect into locals first so any malformed row leaves the previous
@@ -1349,6 +1649,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     ++scanned_rows;
     for (size_t i = 0; i < collectors.size(); ++i) {
       collectors[i].Add(row[i]);
+      if (is_vector_col[i]) {
+        if (row[i].IsNull()) {
+          vector_payload_storage[i].push_back(std::nullopt);
+        } else {
+          vector_payload_storage[i].emplace_back(row[i].value.varchar_value);
+        }
+      }
     }
   }
   // A scan that stopped on an error would otherwise persist partial counts
@@ -1370,6 +1677,23 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     stats.highest_values_ = std::move(collected.highest);
     stats.most_common_values_ = std::move(collected.most_common);
     stats.correlation_ = collected.correlation;
+    if (is_vector_col[i] && !vector_payload_storage[i].empty()) {
+      std::vector<std::optional<std::string_view>> payload_views;
+      payload_views.reserve(vector_payload_storage[i].size());
+      for (const auto& payload : vector_payload_storage[i]) {
+        if (payload.has_value()) {
+          payload_views.emplace_back(*payload);
+        } else {
+          payload_views.emplace_back(std::nullopt);
+        }
+      }
+      StatusOr<VectorColumnStatistics> vs_or = VectorColumnStatistics::Build(
+          schema.GetColumn(i).VectorDimension(), payload_views,
+          VectorColumnStatistics::kDefaultByteBudget);
+      if (vs_or.HasValue()) {
+        stats.vector_stats_ = vs_or.MoveValue();
+      }
+    }
     rebuilt.push_back(std::move(stats));
   }
   row_count_ = scanned_rows;
@@ -1607,6 +1931,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
         stats.lowest_values_.clear();
         stats.highest_values_.clear();
         stats.most_common_values_.clear();
+        stats.vector_stats_.reset();
         break;
       case NullConstraint::kMustBeNull:
         // Every surviving row is NULL in this column.
@@ -1617,6 +1942,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
         stats.lowest_values_.clear();
         stats.highest_values_.clear();
         stats.most_common_values_.clear();
+        stats.vector_stats_.reset();
         break;
       case NullConstraint::kMustBeNonNull:
         // Every surviving row is non-NULL in this column; renormalize the
@@ -1632,6 +1958,7 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
           stats.lowest_values_.clear();
           stats.highest_values_.clear();
           stats.most_common_values_.clear();
+          stats.vector_stats_.reset();
         } else {
           const double non_null_scale =
               std::min(1.0, static_cast<double>(result.row_count_) /
@@ -1745,12 +2072,22 @@ Decoder& operator>>(Decoder& decoder, HistogramBucket& bucket) {
   return decoder;
 }
 
+void ColumnStats::EncodeFixedFieldsAndCorrelation(Encoder& encoder) const {
+  encoder << type_ << static_cast<uint64_t>(non_null_count_)
+          << static_cast<uint64_t>(null_count_)
+          << static_cast<uint64_t>(distinct_count_) << histogram_
+          << lowest_values_ << highest_values_ << most_common_values_
+          << correlation_;
+}
+
 Encoder& operator<<(Encoder& encoder, const ColumnStats& stats) {
-  encoder << stats.type_ << static_cast<uint64_t>(stats.non_null_count_)
-          << static_cast<uint64_t>(stats.null_count_)
-          << static_cast<uint64_t>(stats.distinct_count_) << stats.histogram_
-          << stats.lowest_values_ << stats.highest_values_
-          << stats.most_common_values_ << stats.correlation_;
+  stats.EncodeFixedFieldsAndCorrelation(encoder);
+  if (stats.vector_stats_.has_value()) {
+    std::string blob;
+    if (stats.vector_stats_->Serialize(&blob) == Status::kSuccess) {
+      encoder << blob;
+    }
+  }
   return encoder;
 }
 
@@ -1771,6 +2108,7 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   // keep them readable with the neutral (fully clustered) default.  AtEnd
   // is the right probe here because the ColumnStats IS the whole payload.
   stats.correlation_ = 1.0;
+  stats.vector_stats_.reset();
   if (!decoder.AtEnd()) {
     double correlation = 1.0;
     decoder >> correlation;
@@ -1782,6 +2120,19 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
         stats.correlation_ = std::clamp(correlation, 0.0, 1.0);
       }
     }
+    if (!decoder.Failed() && !decoder.AtEnd()) {
+      std::string blob;
+      decoder >> blob;
+      if (!decoder.Failed()) {
+        StatusOr<VectorColumnStatistics> vs_or =
+            VectorColumnStatistics::Deserialize(blob);
+        if (!vs_or.HasValue()) {
+          decoder.Fail();
+        } else {
+          stats.vector_stats_ = vs_or.MoveValue();
+        }
+      }
+    }
   }
   return decoder;
 }
@@ -1790,8 +2141,22 @@ Encoder& operator<<(Encoder& encoder, const TableStatistics& stats) {
   // Callers must keep stats_->size() <= kMaxStatisticsColumns: the decoder
   // enforces that bound on readback and Encoder has no failure channel.
   encoder << kStatisticsMagic << kStatisticsVersion
-          << static_cast<uint64_t>(stats.row_count_) << *stats.stats_
-          << stats.layout_generation_;
+          << static_cast<uint64_t>(stats.row_count_)
+          << static_cast<uint64_t>(stats.stats_->size());
+  for (const ColumnStats& column : *stats.stats_) {
+    column.EncodeFixedFieldsAndCorrelation(encoder);
+    if (column.vector_stats_.has_value()) {
+      std::string blob;
+      if (column.vector_stats_->Serialize(&blob) == Status::kSuccess) {
+        encoder << true << blob;
+      } else {
+        encoder << false;
+      }
+    } else {
+      encoder << false;
+    }
+  }
+  encoder << stats.layout_generation_;
   return encoder;
 }
 
@@ -1802,7 +2167,7 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     uint64_t version = 0;
     uint64_t rows = 0;
     decoder >> version;
-    if (version != kStatisticsVersion &&
+    if (version != kStatisticsVersion && version != kStatisticsVersionV3 &&
         version != kStatisticsVersionWithoutProof) {
       decoder.Fail();
       return decoder;
@@ -1810,9 +2175,10 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     decoder >> rows;
     stats.row_count_ = rows;
     // stats_ is a vector<ColumnStats>, but whether each element carries the
-    // correlation tail depends on the record version: v3 writes it per
-    // column, v2 does not.  Decode the elements here so the flag reaches
-    // every column -- the generic vector decode cannot carry it, and the
+    // correlation tail and optional VectorColumnStatistics depends on the
+    // record version: v4 writes both, v3 writes correlation only, v2 writes
+    // neither.  Decode the elements here so the version flags reach every
+    // column -- the generic vector decode cannot carry them, and the
     // per-column AtEnd() probe only works when a ColumnStats is the whole
     // payload (inside the vector it sees later columns' bytes, and for the
     // last column it sees layout_generation_).
@@ -1824,14 +2190,12 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     }
     stats.stats_ = std::make_shared<std::vector<ColumnStats>>();
     stats.stats_->resize(static_cast<size_t>(column_count));
-    // v3 writes the correlation tail per column; v2 does not.  Read it
-    // explicitly per element -- AtEnd() inside operator>> would see the
-    // remaining columns (and, for the last one, layout_generation_) rather
-    // than this column's own fields.
-    const bool has_correlation = version == kStatisticsVersion;
+    const bool has_correlation = version >= kStatisticsVersionV3;
+    const bool has_vector_stats = version >= kStatisticsVersion;
     for (ColumnStats& column : *stats.stats_) {
       column.DecodeFixedFields(decoder);
       column.correlation_ = 1.0;
+      column.vector_stats_.reset();
       if (has_correlation) {
         double correlation = 1.0;
         decoder >> correlation;
@@ -1844,11 +2208,28 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
           }
         }
       }
+      if (has_vector_stats && !decoder.Failed()) {
+        bool present = false;
+        decoder >> present;
+        if (!decoder.Failed() && present) {
+          std::string blob;
+          decoder >> blob;
+          if (!decoder.Failed()) {
+            StatusOr<VectorColumnStatistics> vs_or =
+                VectorColumnStatistics::Deserialize(blob);
+            if (!vs_or.HasValue()) {
+              decoder.Fail();
+            } else {
+              column.vector_stats_ = vs_or.MoveValue();
+            }
+          }
+        }
+      }
     }
     // A v2 record predates the proof stamp; it describes whatever the chain
     // looked like in an earlier process, so it certifies nothing.
     stats.layout_generation_ = 0;
-    if (version == kStatisticsVersion) {
+    if (version >= kStatisticsVersionV3 && !decoder.Failed()) {
       uint64_t generation = 0;
       decoder >> generation;
       if (!decoder.Failed()) {

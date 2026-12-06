@@ -478,4 +478,21 @@ bool ComparePositional(BinaryOperation op, const Left& left,
 
 }  // namespace tinylamb::relational_detail
 
+namespace tinylamb {
+
+struct CosineRangeFilter {
+  slot_t schema_col{0};
+  std::vector<float> query;
+  double threshold{0.0};
+  bool strict_less{false};
+};
+
+// Inspects top-level AND conjuncts of `expr` for
+// `COSINE_DISTANCE(col, const_vec) <= r` / `< r` (and flipped forms).
+[[nodiscard]] bool TryExtractCosineRangeFilter(const Expression& expr,
+                                               const Schema& schema,
+                                               CosineRangeFilter* out);
+
+}  // namespace tinylamb
+
 #endif  // TINYLAMB_EXECUTOR_DETAIL_SCAN_FILTER_HPP
