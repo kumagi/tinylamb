@@ -27,8 +27,8 @@ run_audit() {
   fi
 }
 
-echo "[0/5] build default targets (TinylambOpt, demo, CheckProofs) and run demo"
-run_build TinylambOpt demo CheckProofs
+echo "[0/5] build default targets (TinylambOpt, demo, CheckProofs, CheckAllGoals) and run demo"
+run_build TinylambOpt demo CheckProofs CheckAllGoals
 lake exe demo > /dev/null
 
 echo "[1/5] build StorageExecution proof aggregation"
