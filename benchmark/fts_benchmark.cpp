@@ -114,6 +114,7 @@ struct Options {
   size_t repeat = 5;
   std::string db = "fts_bench";
   bool keep = false;
+  std::string only;  // run only queries with this label (profiling)
 };
 
 std::vector<tinylamb::Row> Run(tinylamb::SqlEngine& engine,
@@ -198,6 +199,8 @@ int main(int argc, char** argv) {
       options.db = next();
     } else if (arg == "--keep") {
       options.keep = true;
+    } else if (arg == "--only") {
+      options.only = next();
     } else {
       std::cerr << "unknown argument " << arg << "\n";
       return 2;
@@ -307,6 +310,9 @@ int main(int argc, char** argv) {
     return text.substr(begin, end - begin);
   };
   for (const Query& query : queries) {
+    if (!options.only.empty() && query.label != options.only) {
+      continue;
+    }
     const std::string sql =
         "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '" + query.text +
         "')";
