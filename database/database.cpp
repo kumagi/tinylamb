@@ -2583,6 +2583,35 @@ Status Database::CreateIndex(TransactionContext& ctx,
   return Status::kSuccess;
 }
 
+Status Database::CreateVectorIndex(TransactionContext& ctx,
+                                   std::string_view schema_name,
+                                   const IndexSchema& idx,
+                                   const HnswParams& params) {
+  if (idx.name_.size() > std::numeric_limits<bin_size_t>::max()) {
+    return StatusError(StatusCode::kTooBigData,
+                       "index name too long to encode");
+  }
+  std::scoped_lock lock(catalog_mu_);
+  ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
+  const std::string canonical(tbl.GetSchema().Name());
+  tbl.incarnation_ = SchemaEpoch();
+  RETURN_IF_FAIL(tbl.CreateVectorIndex(ctx.txn_, idx, params));
+  ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
+  if (const Status st = catalog_.Update(ctx.txn_, canonical, encoded);
+      !st.ok()) {
+    MarkCatalogMutated(ctx);
+    return st;
+  }
+  {
+    std::scoped_lock cache_lock(ctx.CacheMutex());
+    EraseCaseVariants(ctx.tables_, canonical);
+    ctx.tables_[AsciiToLower(canonical)] =
+        std::make_shared<Table>(std::move(tbl));
+  }
+  MarkCatalogMutated(ctx);
+  return Status::kSuccess;
+}
+
 // #1100: see declaration.  Locking is kept strictly inside the per-database
 // incarnation map; TableIncarnation::IsLive takes its own lock afterwards
 // (docs/lock_order.md: no nesting between the two).

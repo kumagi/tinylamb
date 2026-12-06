@@ -253,7 +253,7 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
   RETURN_IF_FAIL(src->ReadPod(&tag));
   const auto vt = static_cast<ValueType>(tag & 0x07U);
   const uint8_t collation = (tag >> 3) & 0x07U;
-  if (collation > 4) {
+  if (collation > 5) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt collation tag in row spill stream");
   }

@@ -198,7 +198,7 @@ Status ParseExtendedRowHeaderBounded(
 }
 
 Status ResolveOutOfLineValue(const OutOfLineRef& ref, ValueType vt,
-                             uint8_t collation,
+                             uint8_t collation, bool is_vector,
                              const OutOfLineResolver* resolver, Value* dst) {
   if (resolver == nullptr) {
     return StatusError(
@@ -213,6 +213,9 @@ Status ResolveOutOfLineValue(const OutOfLineRef& ref, ValueType vt,
   }
   if (vt == ValueType::kBytes) {
     dst->CopyFromBytesView(payload);
+    if (is_vector) {
+      dst->SetVector();
+    }
   } else {
     dst->CopyFromStringView(payload);
     if (collation != 0) {
@@ -417,9 +420,9 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
       continue;
     }
     if (ref_idx < refs.size() && refs[ref_idx].column == i) {
-      RETURN_IF_FAIL(ResolveOutOfLineValue(refs[ref_idx], columns[i].Type(),
-                                           columns[i].GetCollation(), resolver,
-                                           &values_[i]));
+      RETURN_IF_FAIL(ResolveOutOfLineValue(
+          refs[ref_idx], columns[i].Type(), columns[i].GetCollation(),
+          columns[i].IsVector(), resolver, &values_[i]));
       ++ref_idx;
       continue;
     }
@@ -499,7 +502,7 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
         // Only resolve out-of-line payloads for projected columns!
         RETURN_IF_FAIL(ResolveOutOfLineValue(
             refs[ref_idx], schema_cols[i].Type(), schema_cols[i].GetCollation(),
-            resolver, &values_[kept_idx++]));
+            schema_cols[i].IsVector(), resolver, &values_[kept_idx++]));
       }
       ++ref_idx;
       continue;
@@ -521,6 +524,9 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
       if (schema_cols[i].GetCollation() != 0 &&
           dst.type == ValueType::kVarChar && !dst.IsNull()) {
         dst.SetCollation(schema_cols[i].GetCollation());
+      }
+      if (schema_cols[i].IsVector() && dst.type == ValueType::kBytes) {
+        dst.SetVector();
       }
       ++kept_idx;
     } else {
@@ -580,7 +586,7 @@ StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
       if (keep) {
         RETURN_IF_FAIL(ResolveOutOfLineValue(
             refs[ref_idx], schema_cols[i].Type(), schema_cols[i].GetCollation(),
-            resolver, &values_[i]));
+            schema_cols[i].IsVector(), resolver, &values_[i]));
         ++kept_idx;
       }
       ++ref_idx;
@@ -603,6 +609,9 @@ StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
       if (schema_cols[i].GetCollation() != 0 &&
           dst.type == ValueType::kVarChar && !dst.IsNull()) {
         dst.SetCollation(schema_cols[i].GetCollation());
+      }
+      if (schema_cols[i].IsVector() && dst.type == ValueType::kBytes) {
+        dst.SetVector();
       }
       ++kept_idx;
     } else {
@@ -657,8 +666,11 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
       if (keep) {
         const uint8_t coll =
             plan.has_collation ? plan.slot_collation[dst_slot] : 0;
+        const bool is_vec =
+            plan.has_vector && dst_slot < plan.slot_vector.size() &&
+            plan.slot_vector[dst_slot] != 0;
         RETURN_IF_FAIL(ResolveOutOfLineValue(refs[ref_idx],
-                                             plan.stored_types[i], coll,
+                                             plan.stored_types[i], coll, is_vec,
                                              resolver, &values_[dst_slot]));
         --remaining;
       }
@@ -684,6 +696,10 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
       if (plan.has_collation && plan.slot_collation[dst_slot] != 0 &&
           dst.type == ValueType::kVarChar && !dst.IsNull()) {
         dst.SetCollation(plan.slot_collation[dst_slot]);
+      }
+      if (plan.has_vector && dst_slot < plan.slot_vector.size() &&
+          plan.slot_vector[dst_slot] != 0 && dst.type == ValueType::kBytes) {
+        dst.SetVector();
       }
       --remaining;
     } else {
@@ -748,6 +764,9 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
           values_[i].type == ValueType::kVarChar && !values_[i].IsNull()) {
         values_[i].SetCollation(columns[i].GetCollation());
       }
+      if (columns[i].IsVector() && values_[i].type == ValueType::kBytes) {
+        values_[i].SetVector();
+      }
     }
   } else {
     for (slot_t i = 0; i < count; ++i) {
@@ -766,6 +785,9 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
       if (columns[i].GetCollation() != 0 &&
           values_[i].type == ValueType::kVarChar && !values_[i].IsNull()) {
         values_[i].SetCollation(columns[i].GetCollation());
+      }
+      if (columns[i].IsVector() && values_[i].type == ValueType::kBytes) {
+        values_[i].SetVector();
       }
     }
   }
@@ -866,6 +888,9 @@ StatusOr<size_t> Row::TryDeserializeProjected(
           value.type == ValueType::kVarChar && !value.IsNull()) {
         value.SetCollation(schema_columns[i].GetCollation());
       }
+      if (schema_columns[i].IsVector() && value.type == ValueType::kBytes) {
+        value.SetVector();
+      }
       ++projection;
     } else {
       if (const size_t fixed = FixedSerializedSize(type); fixed != 0)
@@ -913,6 +938,9 @@ StatusOr<size_t> Row::TryDeserializeProjected(
       if (schema_columns[i].GetCollation() != 0 &&
           value.type == ValueType::kVarChar && !value.IsNull()) {
         value.SetCollation(schema_columns[i].GetCollation());
+      }
+      if (schema_columns[i].IsVector() && value.type == ValueType::kBytes) {
+        value.SetVector();
       }
       ++projection;
     } else {
@@ -1019,6 +1047,9 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
           value.type == ValueType::kVarChar && !value.IsNull()) {
         value.SetCollation(schema_columns[i].GetCollation());
       }
+      if (schema_columns[i].IsVector() && value.type == ValueType::kBytes) {
+        value.SetVector();
+      }
       ++projection;
     } else {
       if (!values_[i].IsNull()) {
@@ -1065,6 +1096,9 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
       if (schema_columns[i].GetCollation() != 0 &&
           value.type == ValueType::kVarChar && !value.IsNull()) {
         value.SetCollation(schema_columns[i].GetCollation());
+      }
+      if (schema_columns[i].IsVector() && value.type == ValueType::kBytes) {
+        value.SetVector();
       }
       ++projection;
     } else {
@@ -1262,6 +1296,10 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
         value.type == ValueType::kVarChar && !value.IsNull()) {
       value.SetCollation(plan.slot_collation[slot]);
     }
+    if (plan.has_vector && slot < plan.slot_vector.size() &&
+        plan.slot_vector[slot] != 0 && value.type == ValueType::kBytes) {
+      value.SetVector();
+    }
   }
   for (; i < count; ++i) {
     const size_t slot = slots[i];
@@ -1311,6 +1349,10 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
     if (plan.has_collation && plan.slot_collation[slot] != 0 &&
         value.type == ValueType::kVarChar && !value.IsNull()) {
       value.SetCollation(plan.slot_collation[slot]);
+    }
+    if (plan.has_vector && slot < plan.slot_vector.size() &&
+        plan.slot_vector[slot] != 0 && value.type == ValueType::kBytes) {
+      value.SetVector();
     }
   }
   return static_cast<size_t>(src - original_offset);

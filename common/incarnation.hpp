@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -247,6 +248,15 @@ class TableIncarnation {
         dropped.push_back(std::move(chain_ordinals_));
       }
       old_tlcs = std::move(backing_tlcs_store_);
+    }
+    {
+      std::scoped_lock lock(vector_index_mu_);
+      for (auto& [name, graph] : vector_index_graphs_) {
+        if (graph) {
+          dropped.push_back(std::move(graph));
+        }
+      }
+      vector_index_graphs_.clear();
     }
   }
 
@@ -581,6 +591,23 @@ class TableIncarnation {
     // mmap unmap do not block a concurrent reclaim hook.
   }
 
+  [[nodiscard]] std::shared_ptr<const void> GetVectorIndexGraphRaw(
+      const std::string& name) const {
+    std::scoped_lock lock(vector_index_mu_);
+    auto it = vector_index_graphs_.find(name);
+    return it == vector_index_graphs_.end() ? nullptr : it->second;
+  }
+  void SetVectorIndexGraphRaw(std::string name,
+                              std::shared_ptr<const void> graph) {
+    std::shared_ptr<const void> old;
+    {
+      std::scoped_lock lock(vector_index_mu_);
+      auto& slot = vector_index_graphs_[std::move(name)];
+      old = std::move(slot);
+      slot = std::move(graph);
+    }
+  }
+
  private:
   static uint64_t NextGlobalColumnarTouch() noexcept {
     static std::atomic<uint64_t> global_clock{1};
@@ -782,6 +809,9 @@ class TableIncarnation {
   std::shared_ptr<const void> backing_tlcs_store_;
   std::shared_ptr<const void> clean_page_directory_;
   std::shared_ptr<const void> chain_ordinals_;
+  mutable std::mutex vector_index_mu_;
+  std::unordered_map<std::string, std::shared_ptr<const void>>
+      vector_index_graphs_;
 };
 
 class TableLease {

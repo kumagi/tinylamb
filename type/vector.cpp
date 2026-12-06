@@ -1,0 +1,578 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "type/vector.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+
+namespace tinylamb {
+namespace {
+
+uint16_t ReadU16LE(const char* p) noexcept {
+  return static_cast<uint16_t>(static_cast<unsigned char>(p[0]) |
+                               (static_cast<unsigned>(static_cast<unsigned char>(p[1])) << 8U));
+}
+
+void WriteU16LE(char* p, uint16_t v) noexcept {
+  p[0] = static_cast<char>(v & 0xFFU);
+  p[1] = static_cast<char>((v >> 8U) & 0xFFU);
+}
+
+uint32_t ReadU32LE(const char* p) noexcept {
+  uint32_t v = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    v |= static_cast<uint32_t>(static_cast<unsigned char>(p[i])) << (8U * i);
+  }
+  return v;
+}
+
+void WriteU32LE(char* p, uint32_t v) noexcept {
+  for (size_t i = 0; i < 4; ++i) {
+    p[i] = static_cast<char>((v >> (8U * i)) & 0xFFU);
+  }
+}
+
+uint16_t ReadU16BE(const char* p) noexcept {
+  return static_cast<uint16_t>(
+      (static_cast<unsigned>(static_cast<unsigned char>(p[0])) << 8U) |
+      static_cast<unsigned char>(p[1]));
+}
+
+void WriteU16BE(char* p, uint16_t v) noexcept {
+  p[0] = static_cast<char>((v >> 8U) & 0xFFU);
+  p[1] = static_cast<char>(v & 0xFFU);
+}
+
+uint32_t ReadU32BE(const char* p) noexcept {
+  return (static_cast<uint32_t>(static_cast<unsigned char>(p[0])) << 24U) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[1])) << 16U) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(p[2])) << 8U) |
+         static_cast<uint32_t>(static_cast<unsigned char>(p[3]));
+}
+
+void WriteU32BE(char* p, uint32_t v) noexcept {
+  p[0] = static_cast<char>((v >> 24U) & 0xFFU);
+  p[1] = static_cast<char>((v >> 16U) & 0xFFU);
+  p[2] = static_cast<char>((v >> 8U) & 0xFFU);
+  p[3] = static_cast<char>(v & 0xFFU);
+}
+
+void SkipSpaces(std::string_view* sv) noexcept {
+  while (!sv->empty() &&
+         std::isspace(static_cast<unsigned char>(sv->front())) != 0) {
+    sv->remove_prefix(1);
+  }
+}
+
+}  // namespace
+
+Status EncodeVectorPayload(std::span<const float> elems, std::string* out) {
+  if (elems.empty() || elems.size() > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension must be between 1 and " +
+                           std::to_string(kMaxVectorDimension));
+  }
+  const auto dim = static_cast<uint16_t>(elems.size());
+  out->resize(VectorPayloadBytes(dim));
+  char* dst = out->data();
+  WriteU16LE(dst, dim);
+  dst += sizeof(uint16_t);
+  for (const float f : elems) {
+    if (!std::isfinite(f)) {
+      out->clear();
+      return StatusError(StatusCode::kInvalidArgument,
+                         "vector elements must be finite");
+    }
+    WriteU32LE(dst, std::bit_cast<uint32_t>(f));
+    dst += sizeof(uint32_t);
+  }
+  return Status::kSuccess;
+}
+
+Status PeekVectorDimension(std::string_view raw, uint16_t* out_dim) {
+  if (raw.size() < sizeof(uint16_t)) {
+    return StatusError(StatusCode::kCorrupt, "truncated vector payload");
+  }
+  const uint16_t dim = ReadU16LE(raw.data());
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kCorrupt, "invalid vector dimension");
+  }
+  if (raw.size() != VectorPayloadBytes(dim)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "vector payload byte length mismatch");
+  }
+  if (out_dim != nullptr) {
+    *out_dim = dim;
+  }
+  return Status::kSuccess;
+}
+
+Status DecodeVectorPayload(std::string_view raw, uint16_t* out_dim,
+                           std::vector<float>* out_elems) {
+  uint16_t dim = 0;
+  RETURN_IF_FAIL(PeekVectorDimension(raw, &dim));
+  const char* p = raw.data() + sizeof(uint16_t);
+  out_elems->resize(dim);
+  for (uint16_t i = 0; i < dim; ++i) {
+    const float f = std::bit_cast<float>(ReadU32LE(p));
+    if (!std::isfinite(f)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "non-finite element in stored vector payload");
+    }
+    (*out_elems)[i] = f;
+    p += sizeof(uint32_t);
+  }
+  if (out_dim != nullptr) {
+    *out_dim = dim;
+  }
+  return Status::kSuccess;
+}
+
+Status ParseVectorText(std::string_view text,
+                       std::optional<uint16_t> expected_dim,
+                       std::string* out_payload) {
+  SkipSpaces(&text);
+  if (text.empty() || text.front() != '[') {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector text must start with '['");
+  }
+  text.remove_prefix(1);
+  SkipSpaces(&text);
+  if (text.empty() || text.front() == ']') {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector must have at least 1 dimension");
+  }
+  std::vector<float> elems;
+  if (expected_dim.has_value()) {
+    elems.reserve(*expected_dim);
+  }
+  while (true) {
+    SkipSpaces(&text);
+    const size_t sep = text.find_first_of(",]");
+    if (sep == std::string_view::npos) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unterminated vector text literal");
+    }
+    std::string_view token = text.substr(0, sep);
+    while (!token.empty() &&
+           std::isspace(static_cast<unsigned char>(token.back())) != 0) {
+      token.remove_suffix(1);
+    }
+    if (token.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "empty element in vector literal");
+    }
+    const std::string token_str(token);
+    errno = 0;
+    char* end_ptr = nullptr;
+    const float val = std::strtof(token_str.c_str(), &end_ptr);
+    if (end_ptr != token_str.c_str() + token_str.size() || !std::isfinite(val) ||
+        (errno == ERANGE && std::isinf(val))) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid or non-finite vector element: " + token_str);
+    }
+    if (elems.size() >= kMaxVectorDimension) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "vector dimension exceeds maximum (" +
+                             std::to_string(kMaxVectorDimension) + ")");
+    }
+    elems.push_back(val);
+    const char delim = text[sep];
+    text.remove_prefix(sep + 1);
+    if (delim == ']') {
+      break;
+    }
+  }
+  SkipSpaces(&text);
+  if (!text.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "trailing characters after vector literal");
+  }
+  if (expected_dim.has_value() && elems.size() != *expected_dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension mismatch: expected " +
+                           std::to_string(*expected_dim) + ", got " +
+                           std::to_string(elems.size()));
+  }
+  return EncodeVectorPayload(elems, out_payload);
+}
+
+StatusOr<std::string> FormatVectorText(std::string_view payload) {
+  uint16_t dim = 0;
+  std::vector<float> elems;
+  RETURN_IF_FAIL(DecodeVectorPayload(payload, &dim, &elems));
+  std::ostringstream os;
+  os << '[';
+  for (uint16_t i = 0; i < dim; ++i) {
+    if (i > 0) {
+      os << ',';
+    }
+    os << std::setprecision(9) << elems[i];
+  }
+  os << ']';
+  return os.str();
+}
+
+Status EncodeVectorPgBinary(std::string_view payload, std::string* out) {
+  uint16_t dim = 0;
+  std::vector<float> elems;
+  RETURN_IF_FAIL(DecodeVectorPayload(payload, &dim, &elems));
+  // pgvector binary: [int16 dim BE][int16 unused=0 BE][float4[dim] BE]
+  out->resize(4 + (static_cast<size_t>(dim) * sizeof(uint32_t)));
+  char* dst = out->data();
+  WriteU16BE(dst, dim);
+  WriteU16BE(dst + 2, 0);
+  dst += 4;
+  for (uint16_t i = 0; i < dim; ++i) {
+    WriteU32BE(dst, std::bit_cast<uint32_t>(elems[i]));
+    dst += 4;
+  }
+  return Status::kSuccess;
+}
+
+Status DecodeVectorPgBinary(std::string_view wire,
+                            std::optional<uint16_t> expected_dim,
+                            std::string* out_payload) {
+  if (wire.size() < 4) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "truncated pgvector binary payload");
+  }
+  const uint16_t dim = ReadU16BE(wire.data());
+  const uint16_t unused = ReadU16BE(wire.data() + 2);
+  if (unused != 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "non-zero reserved field in pgvector binary payload");
+  }
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid dimension in pgvector binary payload");
+  }
+  if (expected_dim.has_value() && dim != *expected_dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "pgvector binary dimension mismatch");
+  }
+  if (wire.size() != 4 + (static_cast<size_t>(dim) * sizeof(uint32_t))) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "pgvector binary payload byte length mismatch");
+  }
+  std::vector<float> elems(dim);
+  const char* p = wire.data() + 4;
+  for (uint16_t i = 0; i < dim; ++i) {
+    const float f = std::bit_cast<float>(ReadU32BE(p));
+    if (!std::isfinite(f)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "non-finite element in pgvector binary payload");
+    }
+    elems[i] = f;
+    p += 4;
+  }
+  return EncodeVectorPayload(elems, out_payload);
+}
+
+StatusOr<double> VectorCosineDistanceRaw(std::span<const float> a,
+                                         std::span<const float> b) {
+  if (a.size() != b.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "different vector dimensions: " +
+                           std::to_string(a.size()) + " and " +
+                           std::to_string(b.size()));
+  }
+  if (a.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension must be positive");
+  }
+  // pgvector reference kernel (vector_cosine_distance in vector.c):
+  // accumulates dot, norma, normb in float, computes double similarity,
+  // clamps to [-1.0, 1.0], returns 1.0 - similarity (NaN for zero vector).
+  float dot = 0.0f;
+  float norm_a = 0.0f;
+  float norm_b = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) {
+    dot += a[i] * b[i];
+    norm_a += a[i] * a[i];
+    norm_b += b[i] * b[i];
+  }
+  const double denom =
+      std::sqrt(static_cast<double>(norm_a) * static_cast<double>(norm_b));
+  if (denom == 0.0 || !std::isfinite(denom) || !std::isfinite(dot)) {
+    if (norm_a == 0.0f || norm_b == 0.0f) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    // Fallback to double accumulation if float squares overflowed to +inf
+    // for extreme finite binary32 values.
+    double d_dot = 0.0;
+    double d_na = 0.0;
+    double d_nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const double ai = static_cast<double>(a[i]);
+      const double bi = static_cast<double>(b[i]);
+      d_dot += ai * bi;
+      d_na += ai * ai;
+      d_nb += bi * bi;
+    }
+    const double d_denom = std::sqrt(d_na) * std::sqrt(d_nb);
+    if (d_denom == 0.0) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    double sim = d_dot / d_denom;
+    sim = std::clamp(sim, -1.0, 1.0);
+    return 1.0 - sim;
+  }
+  double sim = static_cast<double>(dot) / denom;
+  sim = std::clamp(sim, -1.0, 1.0);
+  return 1.0 - sim;
+}
+
+StatusOr<double> VectorCosineDistance(std::string_view a_payload,
+                                      std::string_view b_payload) {
+  uint16_t dim_a = 0;
+  uint16_t dim_b = 0;
+  std::vector<float> a;
+  std::vector<float> b;
+  RETURN_IF_FAIL(DecodeVectorPayload(a_payload, &dim_a, &a));
+  RETURN_IF_FAIL(DecodeVectorPayload(b_payload, &dim_b, &b));
+  return VectorCosineDistanceRaw(a, b);
+}
+
+// --- SplitVectorBlock (Reversible FP32 hi/lo 16-bit split) ---
+
+StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
+    uint16_t dim,
+    const std::vector<std::optional<std::string_view>>& payloads) {
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid vector dimension for SplitVectorBlock");
+  }
+  SplitVectorBlock blk;
+  blk.dim = dim;
+  blk.row_count = static_cast<uint32_t>(payloads.size());
+  blk.nulls.assign(blk.row_count, 0);
+  blk.is_zero.assign(blk.row_count, 0);
+  blk.hi_stream.assign(static_cast<size_t>(blk.row_count) * dim, 0);
+  blk.lo_stream.assign(static_cast<size_t>(blk.row_count) * dim, 0);
+  blk.norm_lo.assign(blk.row_count, 0.0);
+  blk.norm_hi.assign(blk.row_count, 0.0);
+  blk.err_bound.assign(blk.row_count, 0.0);
+
+  bool all_lo_zero = true;
+  std::vector<float> elems;
+  for (uint32_t r = 0; r < blk.row_count; ++r) {
+    if (!payloads[r].has_value()) {
+      blk.nulls[r] = 1;
+      continue;
+    }
+    uint16_t row_dim = 0;
+    RETURN_IF_FAIL(DecodeVectorPayload(*payloads[r], &row_dim, &elems));
+    if (row_dim != dim) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row vector dimension mismatch in SplitVectorBlock");
+    }
+    const size_t base = static_cast<size_t>(r) * dim;
+    double norm_sq = 0.0;
+    double err_sq = 0.0;
+    for (uint16_t j = 0; j < dim; ++j) {
+      const uint32_t bits = std::bit_cast<uint32_t>(elems[j]);
+      const auto hi = static_cast<uint16_t>(bits >> 16U);
+      const auto lo = static_cast<uint16_t>(bits & 0xFFFFU);
+      blk.hi_stream[base + j] = hi;
+      blk.lo_stream[base + j] = lo;
+      if (lo != 0) {
+        all_lo_zero = false;
+      }
+      const float h_val =
+          std::bit_cast<float>(static_cast<uint32_t>(hi) << 16U);
+      const double v_d = static_cast<double>(elems[j]);
+      const double diff = v_d - static_cast<double>(h_val);
+      norm_sq += v_d * v_d;
+      err_sq += diff * diff;
+    }
+    if (norm_sq == 0.0) {
+      blk.is_zero[r] = 1;
+      continue;
+    }
+    const double nrm = std::sqrt(norm_sq);
+    // Outward-rounded norm interval covering float-accumulation rounding.
+    const double rel_margin =
+        static_cast<double>(dim + 4) * 1.1920929e-7 + 1e-6;
+    blk.norm_lo[r] = std::max(0.0, nrm * (1.0 - rel_margin));
+    blk.norm_hi[r] = nrm * (1.0 + rel_margin);
+    blk.err_bound[r] = std::sqrt(err_sq) * (1.0 + 1e-9);
+  }
+  blk.lo_all_zero = all_lo_zero;
+  if (all_lo_zero) {
+    blk.lo_stream.clear();
+    blk.lo_stream.shrink_to_fit();
+  }
+  return blk;
+}
+
+Status SplitVectorBlock::ReconstructRow(uint32_t row_idx,
+                                        std::string* out_payload) const {
+  if (row_idx >= row_count || nulls[row_idx] != 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot reconstruct NULL or out-of-range vector row");
+  }
+  out_payload->resize(VectorPayloadBytes(dim));
+  char* dst = out_payload->data();
+  WriteU16LE(dst, dim);
+  dst += sizeof(uint16_t);
+  const size_t base = static_cast<size_t>(row_idx) * dim;
+  for (uint16_t j = 0; j < dim; ++j) {
+    const uint32_t hi = static_cast<uint32_t>(hi_stream[base + j]) << 16U;
+    const uint32_t lo =
+        lo_all_zero ? 0U : static_cast<uint32_t>(lo_stream[base + j]);
+    WriteU32LE(dst, hi | lo);
+    dst += sizeof(uint32_t);
+  }
+  return Status::kSuccess;
+}
+
+bool SplitVectorBlock::CosineDistanceInterval(uint32_t row_idx,
+                                              std::span<const float> q,
+                                              double q_norm, double* out_lo,
+                                              double* out_hi) const {
+  if (row_idx >= row_count || nulls[row_idx] != 0 || is_zero[row_idx] != 0 ||
+      q.size() != dim || q_norm <= 0.0 || !std::isfinite(q_norm)) {
+    return false;
+  }
+  const double n_lo = norm_lo[row_idx];
+  const double n_hi = norm_hi[row_idx];
+  if (n_lo <= 0.0 || !std::isfinite(n_lo) || !std::isfinite(n_hi)) {
+    return false;
+  }
+  const size_t base = static_cast<size_t>(row_idx) * dim;
+  double h_dot_q = 0.0;
+  for (uint16_t j = 0; j < dim; ++j) {
+    const float h_val =
+        std::bit_cast<float>(static_cast<uint32_t>(hi_stream[base + j]) << 16U);
+    h_dot_q += static_cast<double>(h_val) * static_cast<double>(q[j]);
+  }
+  if (!std::isfinite(h_dot_q)) {
+    return false;
+  }
+  // Cauchy-Schwarz error + conservative float-accumulation rounding slack.
+  const double fp_slack =
+      (static_cast<double>(dim + 8) * 1.1920929e-7) * n_hi * q_norm;
+  const double margin = (err_bound[row_idx] * q_norm) + fp_slack;
+  const double dot_lo = h_dot_q - margin;
+  const double dot_hi = h_dot_q + margin;
+
+  const double q_lo = q_norm * (1.0 - (static_cast<double>(dim + 4) * 1.1920929e-7 + 1e-6));
+  const double q_hi = q_norm * (1.0 + (static_cast<double>(dim + 4) * 1.1920929e-7 + 1e-6));
+  const double denom_lo = n_lo * q_lo;
+  const double denom_hi = n_hi * q_hi;
+  if (denom_lo <= 0.0 || !std::isfinite(denom_hi)) {
+    return false;
+  }
+
+  // Divide [dot_lo, dot_hi] by [denom_lo, denom_hi] conservatively.
+  const double sim_hi =
+      std::clamp(dot_hi >= 0.0 ? (dot_hi / denom_lo) : (dot_hi / denom_hi),
+                 -1.0, 1.0);
+  const double sim_lo =
+      std::clamp(dot_lo >= 0.0 ? (dot_lo / denom_hi) : (dot_lo / denom_lo),
+                 -1.0, 1.0);
+  *out_lo = std::max(0.0, 1.0 - sim_hi);
+  *out_hi = std::min(2.0, 1.0 - sim_lo);
+  return std::isfinite(*out_lo) && std::isfinite(*out_hi) &&
+         *out_lo <= *out_hi;
+}
+
+Status SplitVectorBlock::FilterRange(std::span<const float> q, double threshold,
+                                     std::vector<uint32_t>* matched_rows,
+                                     SplitVectorScanStats* stats) const {
+  if (q.size() != dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "query vector dimension mismatch");
+  }
+  matched_rows->clear();
+  if (std::isnan(threshold)) {
+    return Status::kSuccess;
+  }
+  double q_norm_sq = 0.0;
+  for (const float v : q) {
+    if (!std::isfinite(v)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "query vector contains non-finite value");
+    }
+    q_norm_sq += static_cast<double>(v) * static_cast<double>(v);
+  }
+  const double q_norm = std::sqrt(q_norm_sq);
+
+  std::string q_payload;
+  RETURN_IF_FAIL(EncodeVectorPayload(q, &q_payload));
+  std::string recon_payload;
+  const uint64_t hi_row_bytes = static_cast<uint64_t>(dim) * sizeof(uint16_t);
+  const uint64_t lo_row_bytes =
+      lo_all_zero ? 0ULL : static_cast<uint64_t>(dim) * sizeof(uint16_t);
+
+  for (uint32_t r = 0; r < row_count; ++r) {
+    if (stats != nullptr) {
+      ++stats->rows_scanned;
+    }
+    if (nulls[r] != 0 || is_zero[r] != 0 || q_norm == 0.0) {
+      if (stats != nullptr) {
+        ++stats->null_or_zero_rows;
+      }
+      continue;
+    }
+    double lo = 0.0;
+    double hi = 2.0;
+    if (stats != nullptr) {
+      stats->hi_bytes_read += hi_row_bytes;
+    }
+    if (CosineDistanceInterval(r, q, q_norm, &lo, &hi)) {
+      if (hi <= threshold) {
+        matched_rows->push_back(r);
+        if (stats != nullptr) {
+          ++stats->decided_by_hi_only;
+          ++stats->accepted_by_hi_only;
+        }
+        continue;
+      }
+      if (lo > threshold) {
+        if (stats != nullptr) {
+          ++stats->decided_by_hi_only;
+          ++stats->rejected_by_hi_only;
+        }
+        continue;
+      }
+    }
+    // Boundary row or unsafe denominator: read lo_stream, reconstruct exact
+    // FP32 bits, and evaluate the exact reference cosine distance kernel.
+    RETURN_IF_FAIL(ReconstructRow(r, &recon_payload));
+    if (stats != nullptr) {
+      ++stats->reconstructed_rows;
+      stats->lo_bytes_read += lo_row_bytes;
+    }
+    ASSIGN_OR_RETURN(double, dist, VectorCosineDistance(recon_payload, q_payload));
+    if (!std::isnan(dist) && dist <= threshold) {
+      matched_rows->push_back(r);
+    }
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace tinylamb

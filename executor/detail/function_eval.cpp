@@ -1598,7 +1598,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     arguments.push_back(std::move(argument_value));
   }
 
-  if (name_view == "round" || name_view == "__between") {
+  if (name_view == "round" || name_view == "__between" ||
+      name_view == "__cast_vector" || name_view == "cosine_distance") {
     return ExecuteFunction(name, arguments);
   }
   if (name_view == "__pipe_concat") {

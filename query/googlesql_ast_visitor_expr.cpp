@@ -72,6 +72,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -4492,6 +4493,41 @@ StatusOr<Expression> VisitExpression(
     if (node.children.size() < 2) {
       return AstError<Expression>(
           "GoogleSQL AST: CAST without operand or type");
+    }
+    if (node.children[1]->kind == "SimpleType") {
+      if (const GoogleSqlAstNode* type_path =
+              node.children[1]->Child("PathExpression");
+          type_path != nullptr) {
+        ASSIGN_OR_RETURN(std::string, path_name, (Path(*type_path)));
+        if (UpperCopy(std::move(path_name)) == "VECTOR") {
+          const GoogleSqlAstNode* type_params =
+              node.children[1]->Child("TypeParameterList");
+          std::vector<const GoogleSqlAstNode*> params;
+          if (type_params != nullptr) {
+            for (const auto& c : type_params->children) {
+              if (c->kind != "Location") {
+                params.push_back(c.get());
+              }
+            }
+          }
+          if (params.size() != 1 || params[0]->kind != "IntLiteral") {
+            return AstError<Expression>(
+                "GoogleSQL AST: VECTOR cast requires a single integer "
+                "dimension VECTOR(n)");
+          }
+          ASSIGN_OR_RETURN(int64_t, dim, (ParseIntLiteral(*params[0])));
+          if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+            return AstError<Expression>(
+                "GoogleSQL AST: VECTOR dimension out of range (1.." +
+                std::to_string(kMaxVectorDimension) + ")");
+          }
+          ASSIGN_OR_RETURN(Expression, inner_expr,
+                           (VisitExpression(*node.children[0])));
+          return FunctionCallExp(
+              "__cast_vector",
+              {std::move(inner_expr), ConstantValueExp(Value(int64_t{dim}))});
+        }
+      }
     }
     const bool safe_cast_target =
         node.detail.find("return_null_on_error=true") != std::string::npos;
