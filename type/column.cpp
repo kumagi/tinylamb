@@ -62,6 +62,13 @@ std::ostream& operator<<(std::ostream& o, const Column& c) {
   if (!c.constraint_.IsNothing()) {
     o << "(" << c.constraint_ << ")";
   }
+  if (c.not_null_ && c.constraint_.ctype != Constraint::kNotNull &&
+      c.constraint_.ctype != Constraint::kPrimaryKey) {
+    o << "(NOT NULL)";
+  }
+  if (c.default_value_.has_value()) {
+    o << "(DEFAULT " << *c.default_value_ << ")";
+  }
   return o;
 }
 
@@ -270,8 +277,14 @@ Encoder& operator<<(Encoder& a, const Column& c) {
   flags |= static_cast<uint8_t>((c.collation_ & 0x03U) << 4U);
   flags |= static_cast<uint8_t>((static_cast<uint8_t>(c.numeric_kind_) & 0x03U)
                                 << 6U);
+  const uint8_t attr_flags =
+      static_cast<uint8_t>((c.not_null_ ? 0x01U : 0U) |
+                           (c.default_value_.has_value() ? 0x02U : 0U));
   a << c.col_name_ << raw_type << flags << c.integer_bits_ << c.max_length_
-    << c.numeric_precision_ << c.numeric_scale_ << c.constraint_;
+    << c.numeric_precision_ << c.numeric_scale_ << c.constraint_ << attr_flags;
+  if (c.default_value_.has_value()) {
+    a << *c.default_value_;
+  }
   return a;
 }
 
@@ -282,8 +295,19 @@ Decoder& operator>>(Decoder& e, Column& c) {
   uint64_t max_length = 0;
   uint8_t numeric_precision = 0;
   uint8_t numeric_scale = Column::kUnspecifiedNumericScale;
+  uint8_t attr_flags = 0;
   e >> c.col_name_ >> raw_type >> flags >> integer_bits >> max_length >>
-      numeric_precision >> numeric_scale >> c.constraint_;
+      numeric_precision >> numeric_scale >> c.constraint_ >> attr_flags;
+  const bool attr_not_null = (attr_flags & 0x01U) != 0U;
+  const bool attr_has_default = (attr_flags & 0x02U) != 0U;
+  std::optional<Value> decoded_default;
+  if (attr_has_default) {
+    Value v;
+    e >> v;
+    if (!v.IsNull()) {
+      decoded_default = std::move(v);
+    }
+  }
 
   const bool is_unsigned = (flags & 0x01U) != 0U;
   const bool is_interval = (flags & 0x02U) != 0U;
@@ -359,6 +383,9 @@ Decoder& operator>>(Decoder& e, Column& c) {
     }
   }
 
+  if ((attr_flags & ~0x03U) != 0U) {
+    valid = false;
+  }
   if (!valid) {
     // Corrupted persisted schema: sticky decoder failure so the enclosing
     // Schema/Table decode surfaces kCorrupt instead of a throw.
@@ -373,6 +400,8 @@ Decoder& operator>>(Decoder& e, Column& c) {
     c.max_length_ = 0;
     c.numeric_precision_ = 0;
     c.numeric_scale_ = Column::kUnspecifiedNumericScale;
+    c.not_null_ = false;
+    c.default_value_.reset();
     return e;
   }
 
@@ -386,6 +415,8 @@ Decoder& operator>>(Decoder& e, Column& c) {
   c.max_length_ = max_length;
   c.numeric_precision_ = numeric_precision;
   c.numeric_scale_ = numeric_scale;
+  c.not_null_ = attr_not_null;
+  c.default_value_ = std::move(decoded_default);
   return e;
 }
 
@@ -443,7 +474,8 @@ uint64_t std::hash<tinylamb::Column>::operator()(
     result ^= h + 0x9e3779b97f4a7c15ULL + (result << 6) + (result >> 2);
   };
   combine(std::hash<tinylamb::ValueType>()(c.Type()));
-  combine((c.IsUnsigned() ? 1U : 0U) | (c.IsInterval() ? 2U : 0U));
+  combine((c.IsUnsigned() ? 1U : 0U) | (c.IsInterval() ? 2U : 0U) |
+          (c.IsNotNull() ? 4U : 0U) | (c.HasDefault() ? 8U : 0U));
   combine(std::hash<uint8_t>()(c.IntegerBits()));
   combine(static_cast<uint64_t>(c.GetTextDomain()));
   combine(std::hash<uint8_t>()(c.GetCollation()));
@@ -452,5 +484,8 @@ uint64_t std::hash<tinylamb::Column>::operator()(
   combine(std::hash<uint8_t>()(c.NumericPrecision()));
   combine(std::hash<uint8_t>()(c.NumericScale()));
   combine(std::hash<tinylamb::Constraint>()(c.GetConstraint()));
+  if (const auto def = c.DefaultValue(); def.has_value()) {
+    combine(std::hash<tinylamb::Value>()(*def));
+  }
   return result;
 }

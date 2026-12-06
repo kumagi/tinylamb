@@ -3188,7 +3188,8 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     }
     for (slot_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
       const Column& column = tbl.GetSchema().GetColumn(i);
-      if (!column.GetConstraint().IsNothing()) {
+      if (!column.GetConstraint().IsNothing() || column.IsNotNull() ||
+          column.HasDefault()) {
         return Status::kInvalidArgument;
       }
     }

@@ -364,10 +364,7 @@ Status Table::CheckRowConstraints(const Row& row) const {
                          "assignment out of range for column " +
                              schema_.GetColumn(i).Name().name);
     }
-    const Constraint::ConstraintType type =
-        schema_.GetColumn(i).GetConstraint().ctype;
-    if ((type == Constraint::kNotNull || type == Constraint::kPrimaryKey) &&
-        row[i].IsNull()) {
+    if (schema_.GetColumn(i).IsNotNull() && row[i].IsNull()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "NULL value in non-nullable column " +
                              std::string(schema_.GetColumn(i).Name().name));

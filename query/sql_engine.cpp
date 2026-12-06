@@ -974,10 +974,7 @@ bool ProjectionContainsUniqueKey(const Plan& plan,
     // single row per projected key and DISTINCT must not be dropped.
     const bool all_not_null =
         std::ranges::all_of(index.sc_.key_, [&](slot_t key) {
-          const Constraint::ConstraintType ctype =
-              table->GetSchema().GetColumn(key).GetConstraint().ctype;
-          return ctype == Constraint::kNotNull ||
-                 ctype == Constraint::kPrimaryKey;
+          return table->GetSchema().GetColumn(key).IsNotNull();
         });
     if (all_not_null && std::ranges::all_of(index.sc_.key_, [&](slot_t key) {
           return projected.contains(key);

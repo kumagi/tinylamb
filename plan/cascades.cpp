@@ -1343,11 +1343,7 @@ bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
   if (offset < 0) {
     return false;
   }
-  const Constraint::ConstraintType ctype =
-      found->second.GetColumn(static_cast<size_t>(offset))
-          .GetConstraint()
-          .ctype;
-  return ctype == Constraint::kNotNull || ctype == Constraint::kPrimaryKey;
+  return found->second.GetColumn(static_cast<size_t>(offset)).IsNotNull();
 }
 
 void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
@@ -1965,7 +1961,8 @@ std::string LogicalExpression::Fingerprint() const {
     for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
       const auto& col = output_schema.GetColumn(i);
       out << col.Name().ToString() << ':' << static_cast<int>(col.Type()) << ':'
-          << static_cast<int>(col.GetConstraint().ctype) << ';';
+          << static_cast<int>(col.GetConstraint().ctype) << ':'
+          << (col.IsNotNull() ? 1 : 0) << ';';
     }
   }
   // For kAggregation, AddExpression promotes a partition_by-only spelling to
@@ -3131,7 +3128,8 @@ std::string WindowNodeIdentity(const LogicalExpression& window) {
     const std::string text =
         column.Name().ToString() + ':' +
         std::to_string(static_cast<int>(column.Type())) + ':' +
-        std::to_string(static_cast<int>(column.GetConstraint().ctype));
+        std::to_string(static_cast<int>(column.GetConstraint().ctype)) + ':' +
+        (column.IsNotNull() ? "1" : "0");
     AppendInteger(out, text.size());
     out.push_back('/');
     out.append(text);

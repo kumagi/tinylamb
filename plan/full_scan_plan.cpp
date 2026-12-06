@@ -50,9 +50,7 @@ bool CatalogKeyCandidate(const Table& table, slot_t column) {
   if (column >= schema.ColumnCount()) {
     return false;
   }
-  const Constraint::ConstraintType ctype =
-      schema.GetColumn(column).GetConstraint().ctype;
-  if (ctype != Constraint::kNotNull && ctype != Constraint::kPrimaryKey) {
+  if (!schema.GetColumn(column).IsNotNull()) {
     return false;
   }
   for (size_t offset = 0; offset < table.IndexCount(); ++offset) {

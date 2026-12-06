@@ -364,19 +364,25 @@ TEST_F(ForeignKeyTest, ConstraintSurvivesCatalogRoundTrip) {
 }
 
 TEST_F(ForeignKeyTest,
-       RejectsCombiningForeignKeyWithDefaultOrPrimaryKeyOnSameColumn) {
+       CombinesForeignKeyWithDefaultAndRejectsPrimaryKeyOnSameColumn) {
   ExpectOk(engine_.get(), context_.get(),
            "CREATE TABLE fk_base (id BIGINT PRIMARY KEY)");
-  // Combining DEFAULT with FOREIGN KEY on the same column would overwrite the
-  // single Column::constraint_ slot; must be rejected at DDL time.
-  const std::string err_default =
-      ExpectThrow(engine_.get(), context_.get(),
-                  "CREATE TABLE fk_bad_def (id BIGINT PRIMARY KEY, "
-                  "pid BIGINT DEFAULT 1 REFERENCES fk_base(id))");
-  EXPECT_FALSE(err_default.empty());
+  // DEFAULT lives in its own Column attribute, so DEFAULT + FOREIGN KEY works
+  // and enforces referential integrity on both defaulted and explicit values.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_def (id BIGINT PRIMARY KEY, "
+           "pid BIGINT DEFAULT 1 REFERENCES fk_base(id))");
+  // Parent key 1 does not exist yet: omitted pid substitutes 1 and is rejected.
+  ExpectViolation(engine_.get(), context_.get(),
+                  "INSERT INTO fk_def (id) VALUES (10)");
+  ExpectOk(engine_.get(), context_.get(), "INSERT INTO fk_base VALUES (1)");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO fk_def (id) VALUES (10)");
+  ExpectViolation(engine_.get(), context_.get(),
+                  "INSERT INTO fk_def VALUES (11, 999)");
 
-  // Combining PRIMARY KEY with FOREIGN KEY on the same column must also be
-  // rejected instead of silently dropping PRIMARY KEY / NOT NULL semantics.
+  // Combining PRIMARY KEY with FOREIGN KEY on the same column must still be
+  // rejected because both occupy Column::constraint_.
   const std::string err_pk =
       ExpectThrow(engine_.get(), context_.get(),
                   "CREATE TABLE fk_bad_pk ("
@@ -384,21 +390,30 @@ TEST_F(ForeignKeyTest,
   EXPECT_FALSE(err_pk.empty());
 }
 
-TEST_F(ForeignKeyTest, RejectsCombiningForeignKeyWithNotNullOnSameColumn) {
+TEST_F(ForeignKeyTest, CombinesForeignKeyWithNotNullOnSameColumn) {
   ExpectOk(engine_.get(), context_.get(),
            "CREATE TABLE fk_base (id BIGINT PRIMARY KEY)");
-  // NOT NULL cannot share the single Column::constraint_ slot with FOREIGN
-  // KEY.  Rejecting the combination explicitly prevents the NOT NULL slot
-  // from being silently overwritten by kForeign (which would let NULL rows
-  // through Table::CheckRowConstraints).
-  for (const char* sql :
-       {"CREATE TABLE fk_nn_col (pid BIGINT NOT NULL REFERENCES fk_base(id))",
-        "CREATE TABLE fk_nn_tbl (pid BIGINT NOT NULL, "
-        "FOREIGN KEY (pid) REFERENCES fk_base(id))"}) {
-    const std::string err = ExpectThrow(engine_.get(), context_.get(), sql);
-    EXPECT_FALSE(err.empty()) << sql;
-    EXPECT_NE(err.find("cannot combine"), std::string::npos)
-        << sql << " :: " << err;
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO fk_base VALUES (10)");
+  // NOT NULL lives in its own Column attribute independent of the FK
+  // constraint slot, so both column-level and table-level FK declarations
+  // enforce both NOT NULL and referential integrity simultaneously.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_nn_col (pid BIGINT NOT NULL REFERENCES fk_base(id))");
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE fk_nn_tbl (pid BIGINT NOT NULL, "
+           "FOREIGN KEY (pid) REFERENCES fk_base(id))");
+  for (const char* tbl : {"fk_nn_col", "fk_nn_tbl"}) {
+    ExpectOk(engine_.get(), context_.get(),
+             std::string("INSERT INTO ") + tbl + " VALUES (10)");
+    EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                             std::string("INSERT INTO ") + tbl +
+                                 " VALUES (NULL)")
+                     .empty());
+    EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                             std::string("INSERT INTO ") + tbl +
+                                 " VALUES (999)")
+                     .empty());
   }
 }
 

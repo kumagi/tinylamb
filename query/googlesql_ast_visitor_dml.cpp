@@ -1707,16 +1707,13 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (attrs != nullptr) {
         if (attrs->Child("PrimaryKeyColumnAttribute") != nullptr &&
             attrs->detail.find("NOT ENFORCED") == std::string::npos) {
-          columns.back() = columns.back().WithConstraint(
-              Constraint(Constraint::kPrimaryKey));
+          columns.back() = columns.back()
+                               .WithNotNull(true)
+                               .WithConstraint(
+                                   Constraint(Constraint::kPrimaryKey));
         }
-        // PRIMARY KEY already enforces non-NULL in CheckRowConstraints.
-        // Otherwise NOT NULL occupies the single constraint slot. DEFAULT
-        // and FOREIGN KEY processing below reject a conflicting occupied slot.
-        if (attrs->Child("NotNullColumnAttribute") != nullptr &&
-            columns.back().GetConstraint().ctype == Constraint::kNothing) {
-          columns.back() =
-              columns.back().WithConstraint(Constraint(Constraint::kNotNull));
+        if (attrs->Child("NotNullColumnAttribute") != nullptr) {
+          columns.back().SetNotNull(true);
         }
         for (const GoogleSqlAstNode* attr :
              attrs->Children("ForeignKeyColumnAttribute")) {
@@ -1732,19 +1729,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
           foreign_keys.push_back(std::move(h_fk));
         }
       }
-      // The DEFAULT rides the column's reserved constraint slot
-      // (Constraint::kDefault with the constant as the payload value), so
-      // catalog persistence needs no new schema plumbing.  A column that
-      // already carries PRIMARY KEY / FOREIGN KEY in the slot rejects the
-      // combination explicitly instead of silently losing one side.
       if (column_default.has_value()) {
-        if (columns.back().GetConstraint().ctype != Constraint::kNothing) {
-          return AstError<std::unique_ptr<Statement>>(
-              "column " + columns.back().Name().name +
-              " cannot combine DEFAULT with its existing constraint");
-        }
-        columns.back() = columns.back().WithConstraint(
-            Constraint(Constraint::kDefault, *column_default));
+        columns.back().SetDefaultValue(*column_default);
       }
     }
     // Table-level PRIMARY KEY (k): a single-column key rides the same
@@ -1792,17 +1778,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             return AstError<std::unique_ptr<Statement>>(
                 "PRIMARY KEY column not found: " + kc);
           }
-          const Constraint::ConstraintType existing =
-              target->GetConstraint().ctype;
-          if (existing != Constraint::kNothing &&
-              existing != Constraint::kNotNull) {
-            return AstError<std::unique_ptr<Statement>>(
-                "column " + target->Name().name +
-                " cannot combine PRIMARY KEY with its existing constraint");
-          }
-          if (existing == Constraint::kNothing) {
-            *target = target->WithConstraint(Constraint(Constraint::kNotNull));
-          }
+          target->SetNotNull(true);
         }
         composite_primary_key = std::move(key_columns);
         continue;
@@ -1816,6 +1792,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       }
       const Constraint::ConstraintType existing = target->GetConstraint().ctype;
       if (existing == Constraint::kPrimaryKey) {
+        target->SetNotNull(true);
         continue;
       }
       if (existing != Constraint::kNothing &&
@@ -1824,7 +1801,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             "column " + target->Name().name +
             " cannot combine PRIMARY KEY with its existing constraint");
       }
-      *target = target->WithConstraint(Constraint(Constraint::kPrimaryKey));
+      *target = target->WithNotNull(true).WithConstraint(
+          Constraint(Constraint::kPrimaryKey));
     }
     for (const GoogleSqlAstNode* fk : elements->Children("ForeignKey")) {
       if (fk->detail.find("NOT ENFORCED") != std::string::npos) {
@@ -1865,11 +1843,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
           return AstError<std::unique_ptr<Statement>>(
               "GoogleSQL AST: column has two FOREIGN KEY constraints");
         }
-        // The single constraint slot cannot also carry NOT NULL. Reject the
-        // combination explicitly instead of silently replacing kNotNull with
-        // kForeign (which would let NULL rows through CheckRowConstraints).
-        // PRIMARY KEY is subsumed into kPrimaryKey by the loop above and is
-        // rejected here as well.
+        // NOT NULL and DEFAULT live in independent Column fields, so only
+        // conflicting single-slot constraints (e.g. PRIMARY KEY) are rejected.
         if (col.GetConstraint().ctype != Constraint::kNothing) {
           return AstError<std::unique_ptr<Statement>>(
               "column " + col.Name().name +

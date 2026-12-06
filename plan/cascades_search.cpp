@@ -401,12 +401,10 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
           const std::string name = column.Name().schema.empty()
                                        ? expr.table + "." + column.Name().name
                                        : column.Name().ToString();
-          const auto constraint = column.GetConstraint().ctype;
-          if (constraint == Constraint::kPrimaryKey) {
+          if (column.GetConstraint().ctype == Constraint::kPrimaryKey) {
             primary_key.insert(name);
           }
-          if (constraint == Constraint::kPrimaryKey ||
-              constraint == Constraint::kNotNull) {
+          if (column.IsNotNull()) {
             props.not_null_columns.insert(name);
           }
         }
