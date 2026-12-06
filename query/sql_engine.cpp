@@ -1834,6 +1834,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     return FinishPrepareWithTimeout(ctx.txn_, std::move(result),
                                     wrote_during_prepare, &last_error_);
   };
+  ScopedActiveTempTableDb active_temp_db(database_->CatalogInstanceId());
   // Persisted views expand at FROM-reference time in the visitor, so the
   // session registry must be current before the statement is visited.
   const Status view_status = EnsureViewsRegistered(ctx);

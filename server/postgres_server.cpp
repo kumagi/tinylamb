@@ -7211,16 +7211,8 @@ class PostgresServer::
     EndOpenBlockDdl(found->second);
     EndExtendedImplicitDdl(found->second);
     CleanupActiveStream(found->second);
-    {
-      // These registries are thread-local on the event-loop thread; clean up
-      // unconditionally on disconnect (not only when session_has_temp_objects
-      // is set) so persistent-view or empty outer-map entries keyed by this
-      // connection id cannot accumulate over server lifetime.
-      ScopedUdfSessionScope udf_scope(found->second.id);
-      PurgeUdfSessionDefinitions(found->second.id);
-      ClearSessionRegistries();
-    }
-    if (found->second.transaction && !read_workers_.empty()) {
+    if (found->second.transaction && !read_workers_.empty() &&
+        !found->second.session_has_temp_objects) {
       CloseTransactionPortals(found->second);
       auto session = std::make_unique<Client>(fd, found->second.id, 0, false);
       session->transaction = std::move(found->second.transaction);
@@ -7230,7 +7222,55 @@ class PostgresServer::
       // ownership moved to the worker's session; ProcessReadCompletions /
       // StopReadWorkers / PublishReadCompletion release both via
       // ScheduleSessionCleanup / EndOpenBlockDdl.
+      // Sessions with temp objects run exclusively on the event-loop thread,
+      // so aborting synchronously here fires TempTableTxnUndoHook and releases
+      // table leases before we drop the session's committed TEMP TABLEs.
       AbortOpenTransaction(found->second);
+    }
+    {
+      // These registries are thread-local on the event-loop thread; clean up
+      // unconditionally on disconnect (not only when session_has_temp_objects
+      // is set) so persistent-view or empty outer-map entries keyed by this
+      // connection id cannot accumulate over server lifetime.
+      ScopedUdfSessionScope udf_scope(found->second.id);
+      if (database_ != nullptr) {
+        std::vector<std::string> temp_tables =
+            CollectAndClearSessionTempTables(database_->CatalogInstanceId());
+        if (!temp_tables.empty()) {
+          try {
+            TransactionContext cleanup_ctx = database_->BeginContext();
+            bool progress = true;
+            while (!temp_tables.empty() && progress) {
+              progress = false;
+              std::vector<std::string> remaining;
+              for (const std::string& phys_name : temp_tables) {
+                const Status st = database_->DropTable(cleanup_ctx, phys_name);
+                if (st == Status::kSuccess || st == Status::kNotExists) {
+                  progress = true;
+                } else if (st == Status::kConflicts) {
+                  remaining.push_back(phys_name);
+                } else {
+                  LOG(WARN) << "failed to drop session temp table "
+                            << phys_name << ": " << StatusMessage(st);
+                }
+              }
+              temp_tables = std::move(remaining);
+            }
+            const Status commit_st = cleanup_ctx.PreCommit();
+            if (commit_st != Status::kSuccess) {
+              LOG(WARN) << "failed to commit session temp table cleanup: "
+                        << StatusMessage(commit_st);
+            }
+          } catch (const std::exception& e) {
+            LOG(WARN) << "exception during session temp table cleanup: "
+                      << e.what();
+          } catch (...) {
+            LOG(WARN) << "unknown exception during session temp table cleanup";
+          }
+        }
+      }
+      PurgeUdfSessionDefinitions(found->second.id);
+      ClearSessionRegistries();
     }
     if (!poller_.Remove(fd)) {
       LOG(WARN) << ErrnoMessage("poller.Remove on client close");
@@ -7379,13 +7419,18 @@ bool PostgresServer::RegistersTempObject(std::string_view sql) {
     }
     ++index;
   }
-  // "CREATE TEMP VIEW" / "CREATE TEMPORARY AGGREGATE FUNCTION ..." /
-  // "CREATE PUBLIC/PRIVATE ..." land in the same thread-local tables; skip the
-  // scope/visibility modifiers.
+  // "CREATE TEMP TABLE" / "CREATE TEMP VIEW" / "CREATE TEMPORARY AGGREGATE
+  // FUNCTION ..." / "CREATE PUBLIC/PRIVATE ..." land in the same thread-local
+  // registries; track TEMP/TEMPORARY and skip scope/visibility modifiers.
+  bool saw_temp = false;
   while (index < count && (IdentifierEquals(words[index], "TEMP") ||
                            IdentifierEquals(words[index], "TEMPORARY") ||
                            IdentifierEquals(words[index], "PUBLIC") ||
                            IdentifierEquals(words[index], "PRIVATE"))) {
+    if (IdentifierEquals(words[index], "TEMP") ||
+        IdentifierEquals(words[index], "TEMPORARY")) {
+      saw_temp = true;
+    }
     ++index;
   }
   if (index < count && IdentifierEquals(words[index], "AGGREGATE")) {
@@ -7402,8 +7447,13 @@ bool PostgresServer::RegistersTempObject(std::string_view sql) {
       IdentifierEquals(words[index], "TYPE")) {
     return true;
   }
-  return IdentifierEquals(words[index], "TABLE") && index + 1 < count &&
-         IdentifierEquals(words[index + 1], "FUNCTION");
+  if (IdentifierEquals(words[index], "TABLE")) {
+    if (saw_temp) {
+      return true;
+    }
+    return index + 1 < count && IdentifierEquals(words[index + 1], "FUNCTION");
+  }
+  return false;
 }
 
 bool PostgresServer::Listen(std::string* error) { return impl_->Listen(error); }

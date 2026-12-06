@@ -295,42 +295,50 @@ class CreateIndexStatement : public Statement {
 class CreateTableStatement : public Statement {
  public:
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
-                       bool if_not_exists = false, bool or_replace = false)
+                       bool if_not_exists = false, bool or_replace = false,
+                       bool is_temp = false)
       : Statement(StatementType::kCreateTable),
         table_name_(std::move(table_name)),
         columns_(std::move(columns)),
         if_not_exists_(if_not_exists),
-        or_replace_(or_replace) {}
+        or_replace_(or_replace),
+        is_temp_(is_temp) {}
 
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
                        std::vector<ForeignKeyDef> foreign_keys,
-                       bool if_not_exists = false, bool or_replace = false)
+                       bool if_not_exists = false, bool or_replace = false,
+                       bool is_temp = false)
       : Statement(StatementType::kCreateTable),
         table_name_(std::move(table_name)),
         columns_(std::move(columns)),
         foreign_keys_(std::move(foreign_keys)),
         if_not_exists_(if_not_exists),
-        or_replace_(or_replace) {}
+        or_replace_(or_replace),
+        is_temp_(is_temp) {}
 
   CreateTableStatement(std::string table_name,
                        std::shared_ptr<SelectStatement> as_query,
-                       bool if_not_exists = false, bool or_replace = false)
+                       bool if_not_exists = false, bool or_replace = false,
+                       bool is_temp = false)
       : Statement(StatementType::kCreateTable),
         table_name_(std::move(table_name)),
         as_query_(std::move(as_query)),
         if_not_exists_(if_not_exists),
-        or_replace_(or_replace) {}
+        or_replace_(or_replace),
+        is_temp_(is_temp) {}
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
                        std::vector<ForeignKeyDef> foreign_keys,
                        std::shared_ptr<SelectStatement> as_query,
-                       bool if_not_exists = false, bool or_replace = false)
+                       bool if_not_exists = false, bool or_replace = false,
+                       bool is_temp = false)
       : Statement(StatementType::kCreateTable),
         table_name_(std::move(table_name)),
         columns_(std::move(columns)),
         foreign_keys_(std::move(foreign_keys)),
         as_query_(std::move(as_query)),
         if_not_exists_(if_not_exists),
-        or_replace_(or_replace) {}
+        or_replace_(or_replace),
+        is_temp_(is_temp) {}
 
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] const std::vector<Column>& Columns() const { return columns_; }
@@ -343,6 +351,7 @@ class CreateTableStatement : public Statement {
   [[nodiscard]] bool IsAsSelect() const { return as_query_ != nullptr; }
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
   [[nodiscard]] bool OrReplace() const { return or_replace_; }
+  [[nodiscard]] bool IsTemp() const { return is_temp_; }
 
   // P557/596: storage-engine name from `CREATE TABLE ... ENGINE=...` /
   // `USING ...` / `OPTIONS (engine=...)` (frontend-normalized).  The visitor
@@ -361,6 +370,9 @@ class CreateTableStatement : public Statement {
 
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_;
+    if (is_temp_) {
+      o << " temp";
+    }
     if (if_not_exists_) {
       o << " if_not_exists";
     }
@@ -411,6 +423,7 @@ class CreateTableStatement : public Statement {
   std::shared_ptr<SelectStatement> as_query_;
   bool if_not_exists_ = false;
   bool or_replace_ = false;
+  bool is_temp_ = false;
   std::string engine_;
   std::vector<std::string> primary_key_columns_;
 };
