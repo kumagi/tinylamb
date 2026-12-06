@@ -26,9 +26,12 @@ constexpr char kGramTag = '\x02';
 constexpr size_t kGramBytes = 8;
 constexpr size_t kGramPartBytes = 1 + kGramBytes + 1;
 constexpr size_t kPositionBytes = sizeof(uint64_t) + sizeof(uint16_t);
-// Distinct grams intersected per multi-unit term; the rest of the term is
-// confirmed by re-evaluating SEARCH_SUBSTRING on the candidate row.
-constexpr size_t kMaxGramsPerTerm = 3;
+// Lists are read in ascending order of their estimated length, and reading
+// stops once the next list is kReadRatio times longer than the candidates
+// left: a posting costs about 0.1 us to read, a candidate about 1 us to
+// fetch and recheck, so a longer list cannot pay for itself any more.
+// Unread lists only leave false positives, which the recheck removes.
+constexpr size_t kReadRatio = 8;
 
 std::string GramPart(std::string_view gram) {
   std::string part(kGramPartBytes, '\0');
@@ -97,23 +100,41 @@ std::vector<RowPosition> Intersect(const std::vector<RowPosition>& a,
   return result;
 }
 
-// Grams to intersect for one multi-unit term: distinct, spread over the term.
-std::vector<std::string> ChooseGrams(std::vector<std::string> grams) {
-  std::vector<std::string> distinct;
-  for (std::string& gram : grams) {
-    if (std::ranges::find(distinct, gram) == distinct.end()) {
-      distinct.push_back(std::move(gram));
+// One posting list of a query: the postings of one gram, or of every gram
+// that begins with one unit (a one-unit term). Every list must hold a row
+// for the row to match, so any subset of the lists gives a superset.
+struct PostingList {
+  std::string begin;
+  std::string end;
+  // Gram-prefix lists are ordered by gram first, not by row position.
+  bool unit_prefix{false};
+  size_t estimate{0};
+};
+
+std::vector<PostingList> QueryLists(std::string_view query) {
+  std::vector<PostingList> lists;
+  for (const std::string& term : fulltext::SplitTerms(query)) {
+    if (fulltext::UnitCount(term) == 1) {
+      // Every occurrence of the unit starts some gram, including the
+      // (unit, segment end) gram, so one prefix range covers them all.
+      std::string begin = std::string(1, kGramTag) + term;
+      std::string end =
+          begin + std::string(kGramPartBytes + kPositionBytes, '\xFF');
+      lists.push_back({.begin = std::move(begin),
+                       .end = std::move(end),
+                       .unit_prefix = true});
+      continue;
+    }
+    for (const std::string& gram : fulltext::TermBigrams(term)) {
+      const std::string part = GramPart(gram);
+      lists.push_back({.begin = part + std::string(kPositionBytes, '\0'),
+                       .end = part + std::string(kPositionBytes, '\xFF')});
     }
   }
-  if (distinct.size() <= kMaxGramsPerTerm) {
-    return distinct;
-  }
-  std::vector<std::string> chosen;
-  for (size_t i = 0; i < kMaxGramsPerTerm; ++i) {
-    chosen.push_back(
-        distinct[i * (distinct.size() - 1) / (kMaxGramsPerTerm - 1)]);
-  }
-  return chosen;
+  std::ranges::sort(lists, {}, &PostingList::begin);
+  const auto duplicates = std::ranges::unique(lists, {}, &PostingList::begin);
+  lists.erase(duplicates.begin(), duplicates.end());
+  return lists;
 }
 
 }  // namespace
@@ -180,52 +201,53 @@ StatusOr<SearchCandidates> CollectSearchCandidates(Transaction& txn,
                                                    std::string_view query,
                                                    size_t posting_budget) {
   SearchCandidates result;
-  bool first = true;
-  for (const std::string& term : fulltext::SplitTerms(query)) {
-    std::vector<RowPosition> term_positions;
-    if (fulltext::UnitCount(term) == 1) {
-      // Every occurrence of the unit starts some gram, including the
-      // (unit, segment end) gram, so one prefix range covers them all.
-      const std::string begin = std::string(1, kGramTag) + term;
-      const std::string end =
-          begin + std::string(kGramPartBytes + kPositionBytes, '\xFF');
-      ASSIGN_OR_RETURN(bool, complete,
-                       ReadPostings(txn, index, begin, end, posting_budget,
-                                    &result.postings_read, &term_positions));
-      if (!complete) {
+  std::vector<PostingList> lists = QueryLists(query);
+  result.lists_total = lists.size();
+  if (lists.empty()) {
+    return result;
+  }
+  // Zoekt-style choice (docs/FulltextSearch.md): the LSM block metadata
+  // sizes every list before any posting is read, so the rarest lists go
+  // first and the long ones are usually never read.
+  const PageManager* pm = txn.GetPageManager();
+  for (PostingList& list : lists) {
+    list.estimate = pm->LsmEstimateRangeCount(index.Root(), list.begin,
+                                              list.end, posting_budget + 1);
+  }
+  std::ranges::stable_sort(lists, {}, &PostingList::estimate);
+  for (const PostingList& list : lists) {
+    if (result.lists_read > 0 &&
+        (result.positions.empty() ||
+         list.estimate > kReadRatio * result.positions.size())) {
+      break;  // the rest are longer still (sorted by estimate)
+    }
+    std::vector<RowPosition> positions;
+    ASSIGN_OR_RETURN(
+        bool, complete,
+        ReadPostings(txn, index, list.begin, list.end, posting_budget,
+                     &result.postings_read, &positions));
+    if (!complete) {
+      if (result.lists_read == 0) {
         result.over_budget = true;
         return result;
       }
-      std::ranges::sort(term_positions, PositionLess);
-      const auto duplicates = std::ranges::unique(term_positions);
-      term_positions.erase(duplicates.begin(), duplicates.end());
-    } else {
-      bool first_gram = true;
-      for (const std::string& gram : ChooseGrams(fulltext::TermBigrams(term))) {
-        const std::string part = GramPart(gram);
-        std::vector<RowPosition> gram_positions;
-        ASSIGN_OR_RETURN(
-            bool, complete,
-            ReadPostings(txn, index, part + std::string(kPositionBytes, '\0'),
-                         part + std::string(kPositionBytes, '\xFF'),
-                         posting_budget, &result.postings_read,
-                         &gram_positions));
-        if (!complete) {
-          result.over_budget = true;
-          return result;
-        }
-        term_positions = first_gram ? std::move(gram_positions)
-                                    : Intersect(term_positions, gram_positions);
-        first_gram = false;
-        if (term_positions.empty()) {
-          break;
-        }
-      }
+      break;  // the candidates so far are still a superset
     }
-    result.positions = first ? std::move(term_positions)
-                             : Intersect(result.positions, term_positions);
-    first = false;
-    if (result.positions.empty()) {
+    if (list.unit_prefix) {
+      std::ranges::sort(positions, PositionLess);
+      const auto duplicates = std::ranges::unique(positions);
+      positions.erase(duplicates.begin(), duplicates.end());
+    }
+    const size_t before = result.positions.size();
+    result.positions = result.lists_read == 0
+                           ? std::move(positions)
+                           : Intersect(result.positions, positions);
+    ++result.lists_read;
+    if (result.lists_read > 1 &&
+        result.positions.size() * kReadRatio > before * (kReadRatio - 1)) {
+      // This list removed under 1/kReadRatio of the candidates; the longer
+      // ones left are rarely more selective (e.g. the grams of one common
+      // word all occur together).
       break;
     }
   }

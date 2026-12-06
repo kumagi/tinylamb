@@ -857,12 +857,14 @@ void LsmBlockCache::Clear() noexcept {
 LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
                            uint64_t run_id,
                            std::span<const LsmRunBlockMeta> blocks,
-                           size_t cache_limit_bytes, bool populate_cache)
+                           size_t cache_limit_bytes, bool populate_cache,
+                           uint32_t first_block)
     : fd_(fd),
       file_mu_(file_mu),
       cache_(cache),
       run_id_(run_id),
       blocks_(blocks),
+      first_block_(first_block),
       cache_limit_bytes_(cache_limit_bytes),
       populate_cache_(populate_cache) {}
 
@@ -875,7 +877,8 @@ Status LsmRunCursor::LoadBlock(size_t bidx) {
   }
   ASSIGN_OR_RETURN(
       std::shared_ptr<const DecodedLsmBlock>, decoded,
-      cache_.GetOrLoad(fd_, file_mu_, run_id_, static_cast<uint32_t>(bidx),
+      cache_.GetOrLoad(fd_, file_mu_, run_id_,
+                       first_block_ + static_cast<uint32_t>(bidx),
                        blocks_[bidx], cache_limit_bytes_, populate_cache_));
   block_ = std::move(decoded);
   block_idx_ = bidx;
