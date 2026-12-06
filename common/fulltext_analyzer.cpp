@@ -229,6 +229,48 @@ std::vector<std::string> TermBigrams(std::string_view folded_term) {
   return bigrams;
 }
 
+bool IsWellFormedUtf8(std::string_view text) {
+  for (size_t pos = 0; pos < text.size();) {
+    const size_t length = UnitLength(text, pos);
+    if (length == 1 && static_cast<unsigned char>(text[pos]) >= 0x80) {
+      return false;
+    }
+    pos += length;
+  }
+  return true;
+}
+
+std::optional<std::string> LikePatternSearchQuery(std::string_view pattern) {
+  std::string query;
+  std::string fragment;
+  const auto flush = [&] {
+    if (!fragment.empty() && IsWellFormedUtf8(fragment)) {
+      query += fragment;
+      query += ' ';
+    }
+    fragment.clear();
+  };
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (c == '\\' && i + 1 == pattern.size()) {
+      // LIKE rejects a trailing escape; leave that error to the scan.
+      return std::nullopt;
+    }
+    if (c == '\\' && i + 1 < pattern.size()) {
+      fragment.push_back(pattern[++i]);
+    } else if (c == '%' || c == '_') {
+      flush();
+    } else {
+      fragment.push_back(c);
+    }
+  }
+  flush();
+  if (SplitTerms(query).empty()) {
+    return std::nullopt;
+  }
+  return query;
+}
+
 size_t UnitCount(std::string_view text) {
   size_t count = 0;
   for (size_t pos = 0; pos < text.size(); pos += UnitLength(text, pos)) {
