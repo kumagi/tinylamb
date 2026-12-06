@@ -860,5 +860,86 @@ TEST_F(VectorSqlTest, HnswVectorSearchPropagatesDistanceError) {
   EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(HnswIndexRegressionTest, RejectsOverflowMAndMaliciousDeserializeHeader) {
+  HnswParams bad_params;
+  bad_params.m = 32768;
+  auto build_or = HnswIndex::Build(2, {}, bad_params);
+  EXPECT_FALSE(build_or.HasValue());
+  EXPECT_EQ(build_or.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  std::string forged(54, '\0');
+  uint32_t magic = HnswIndex::kFormatMagic;
+  uint32_t ver = HnswIndex::kFormatVersion;
+  uint16_t dim = 2;
+  uint16_t m = 16;
+  uint16_t ef_c = 64;
+  uint16_t ef_s = 32;
+  uint64_t seed = 42;
+  uint32_t entry = 0;
+  uint32_t max_lvl = 1;
+  uint32_t huge_count = 100000000U;
+  char* p = forged.data();
+  std::memcpy(p, &magic, 4);
+  p += 4;
+  std::memcpy(p, &ver, 4);
+  p += 4;
+  std::memcpy(p, &dim, 2);
+  p += 2;
+  std::memcpy(p, &m, 2);
+  p += 2;
+  std::memcpy(p, &ef_c, 2);
+  p += 2;
+  std::memcpy(p, &ef_s, 2);
+  p += 2;
+  std::memcpy(p, &seed, 8);
+  p += 8;
+  std::memcpy(p, &entry, 4);
+  p += 4;
+  std::memcpy(p, &max_lvl, 4);
+  p += 4;
+  std::memcpy(p, &huge_count, 4);
+  auto deser = HnswIndex::Deserialize(forged);
+  EXPECT_FALSE(deser.HasValue());
+  EXPECT_EQ(deser.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(VectorStatisticsTest, ZeroSampleCapAndFp32UnderflowZeroCount) {
+  std::string tiny = MakePayload({1e-30f, 0.0f});
+  std::string unit = MakePayload({1.0f, 0.0f});
+  std::vector<std::optional<std::string_view>> rows = {tiny, unit};
+
+  auto zero_cap = VectorColumnStatistics::Build(
+      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 0);
+  ASSERT_TRUE(zero_cap.HasValue()) << zero_cap.GetStatus();
+  EXPECT_EQ(zero_cap.Value().total_rows, 2);
+  EXPECT_EQ(zero_cap.Value().zero_count, 1);
+  EXPECT_TRUE(zero_cap.Value().centroids.empty());
+
+  auto stats = VectorColumnStatistics::Build(
+      2, rows, VectorColumnStatistics::kDefaultByteBudget, 42, 16);
+  ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
+  EXPECT_EQ(stats.Value().zero_count, 1);
+  std::vector<float> opp = {-1.0f, 0.0f};
+  EXPECT_DOUBLE_EQ(stats.Value().EstimateCosineRangeSelectivity(opp, 0.01),
+                   0.0);
+}
+
+TEST_F(VectorSqlTest, SafeCastVectorReturnsNullOnInvalidInput) {
+  auto ok = Exec("SELECT SAFE_CAST([1.0, 2.0] AS VECTOR(2))");
+  ASSERT_TRUE(ok.HasValue()) << ok.GetStatus();
+  ASSERT_EQ(ok.Value().size(), 1);
+  EXPECT_TRUE(ok.Value()[0][0].IsVector());
+
+  auto bad_dim = Exec("SELECT SAFE_CAST([1.0] AS VECTOR(2))");
+  ASSERT_TRUE(bad_dim.HasValue()) << bad_dim.GetStatus();
+  ASSERT_EQ(bad_dim.Value().size(), 1);
+  EXPECT_TRUE(bad_dim.Value()[0][0].IsNull());
+
+  auto bad_text = Exec("SELECT SAFE_CAST('[NaN, 1.0]' AS VECTOR(2))");
+  ASSERT_TRUE(bad_text.HasValue()) << bad_text.GetStatus();
+  ASSERT_EQ(bad_text.Value().size(), 1);
+  EXPECT_TRUE(bad_text.Value()[0][0].IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb

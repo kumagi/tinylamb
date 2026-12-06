@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_INDEX_HNSW_INDEX_HPP
 #define TINYLAMB_INDEX_HNSW_INDEX_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -63,6 +64,8 @@ class HnswIndex {
  public:
   static constexpr uint32_t kFormatMagic = 0x57534E48U;  // "HNSW"
   static constexpr uint32_t kFormatVersion = 1;
+  static constexpr uint16_t kMaxM = 1024;
+  static constexpr uint32_t kMaxLevel = 64;
 
   [[nodiscard]] static StatusOr<std::shared_ptr<HnswIndex>> Build(
       uint16_t dim,
@@ -103,12 +106,38 @@ class HnswIndex {
     }
   };
 
+  struct VisitedTable {
+    std::vector<uint32_t> stamps;
+    uint32_t current_stamp{0};
+
+    void ResetForSearch(size_t node_count) {
+      if (stamps.size() < node_count) {
+        stamps.resize(node_count, 0);
+      }
+      if (++current_stamp == 0) {
+        std::ranges::fill(stamps, 0);
+        current_stamp = 1;
+      }
+    }
+
+    [[nodiscard]] bool IsVisited(uint32_t node_id) const noexcept {
+      return stamps[node_id] == current_stamp;
+    }
+
+    void MarkVisited(uint32_t node_id) noexcept {
+      stamps[node_id] = current_stamp;
+    }
+  };
+
   [[nodiscard]] double DistanceToNode(std::span<const float> query,
                                       uint32_t node_id,
                                       HnswSearchStats* stats) const;
   [[nodiscard]] std::vector<std::pair<double, uint32_t>> SearchLayer(
       std::span<const float> query, uint32_t entry_id, size_t ef,
-      uint32_t layer, HnswSearchStats* stats) const;
+      uint32_t layer, VisitedTable* visited, HnswSearchStats* stats) const;
+  [[nodiscard]] std::vector<uint32_t> SelectNeighborsHeuristic(
+      std::vector<std::pair<double, uint32_t>> candidates,
+      size_t max_links) const;
 
   uint16_t dim_{0};
   HnswParams params_{};

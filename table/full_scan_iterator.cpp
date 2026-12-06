@@ -1372,7 +1372,8 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
             batch->cells[base + k] =
                 std::bit_cast<int64_t>(v.value.double_value);
             break;
-          case ValueType::kVarChar: {
+          case ValueType::kVarChar:
+          case ValueType::kBytes: {
             const size_t varchar_slot = typed_varchar_slot_[k];
             auto& bytes = batch->varchar_bytes[varchar_slot];
             const auto sv = v.value.varchar_value;
@@ -2141,6 +2142,10 @@ void FullScanIterator::EnsureLSTableRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value::Bytes(sv);
+        if (col_idx < table_->schema_.ColumnCount() &&
+            table_->schema_.GetColumn(col_idx).IsVector()) {
+          current_row_.values_[k].SetVector();
+        }
         break;
       }
       default:
@@ -3199,6 +3204,10 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value::Bytes(sv);
+        if (col_idx < table_->schema_.ColumnCount() &&
+            table_->schema_.GetColumn(col_idx).IsVector()) {
+          current_row_.values_[k].SetVector();
+        }
         break;
       }
       default:

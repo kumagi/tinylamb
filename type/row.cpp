@@ -442,6 +442,9 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
         values_[i].type == ValueType::kVarChar && !values_[i].IsNull()) {
       values_[i].SetCollation(columns[i].GetCollation());
     }
+    if (columns[i].IsVector() && values_[i].type == ValueType::kBytes) {
+      values_[i].SetVector();
+    }
   }
   const auto total_consumed = static_cast<size_t>(src - base);
   if (total_consumed != src_view.size()) {
@@ -666,9 +669,9 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
       if (keep) {
         const uint8_t coll =
             plan.has_collation ? plan.slot_collation[dst_slot] : 0;
-        const bool is_vec =
-            plan.has_vector && dst_slot < plan.slot_vector.size() &&
-            plan.slot_vector[dst_slot] != 0;
+        const bool is_vec = plan.has_vector &&
+                            dst_slot < plan.slot_vector.size() &&
+                            plan.slot_vector[dst_slot] != 0;
         RETURN_IF_FAIL(ResolveOutOfLineValue(refs[ref_idx],
                                              plan.stored_types[i], coll, is_vec,
                                              resolver, &values_[dst_slot]));
@@ -719,6 +722,11 @@ StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
   slot_t encoded_count = 0;
   src += DeserializeSlot(src, &encoded_count);
+  if (encoded_count == kRowExtHeaderSentinel) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "out-of-line row image requires an OutOfLineResolver to materialize");
+  }
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   // The stored image always carries every schema column; a forged count
@@ -812,6 +820,11 @@ StatusOr<size_t> Row::TryDeserializeProjected(
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
   slot_t encoded_count = 0;
   src += DeserializeSlot(src, &encoded_count);
+  if (encoded_count == kRowExtHeaderSentinel) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "out-of-line row image requires an OutOfLineResolver to materialize");
+  }
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   // Projected reads still walk the full stored image to skip unkept columns,
@@ -976,6 +989,11 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
   slot_t encoded_count = 0;
   src += DeserializeSlot(src, &encoded_count);
+  if (encoded_count == kRowExtHeaderSentinel) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "out-of-line row image requires an OutOfLineResolver to materialize");
+  }
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   if (count != sc.ColumnCount()) {
@@ -1150,6 +1168,11 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
   slot_t encoded_count = 0;
   src += DeserializeSlot(src, &encoded_count);
+  if (encoded_count == kRowExtHeaderSentinel) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "out-of-line row image requires an OutOfLineResolver to materialize");
+  }
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   // Same image contract as TryDeserializeProjected: projected reads still
@@ -1659,6 +1682,10 @@ size_t Row::DeserializeBounded(const char* src, size_t max_len,
   // Folding the checks into the decode would let a corrupt image read past
   // the buffer; Peek's result is the validated decoded byte count we return.
   const size_t need = PeekSerializedSize(src, max_len, sc);
+  if (HasOutOfLineRefs(std::string_view(src, need))) {
+    throw std::invalid_argument(
+        "out-of-line row image requires an OutOfLineResolver to materialize");
+  }
   const auto decoded = TryDeserialize(src, sc);
   if (!decoded.HasValue()) {
     throw std::runtime_error(decoded.GetStatus().GetMessage());

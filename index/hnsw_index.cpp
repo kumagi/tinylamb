@@ -71,15 +71,15 @@ double HnswIndex::DistanceToNode(std::span<const float> query, uint32_t node_id,
 
 std::vector<std::pair<double, uint32_t>> HnswIndex::SearchLayer(
     std::span<const float> query, uint32_t entry_id, size_t ef, uint32_t layer,
-    HnswSearchStats* stats) const {
+    VisitedTable* visited, HnswSearchStats* stats) const {
   // Min-heap of candidates to explore (closest first).
   using Pair = std::pair<double, uint32_t>;
   std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> candidates;
   // Max-heap of current best results (farthest on top for O(1) eviction).
   std::priority_queue<Pair> results;
 
-  std::vector<uint8_t> visited(nodes_.size(), 0);
-  visited[entry_id] = 1;
+  visited->ResetForSearch(nodes_.size());
+  visited->MarkVisited(entry_id);
   const double entry_dist = DistanceToNode(query, entry_id, stats);
   if (stats != nullptr) {
     ++stats->nodes_visited;
@@ -98,10 +98,10 @@ std::vector<std::pair<double, uint32_t>> HnswIndex::SearchLayer(
       continue;
     }
     for (const uint32_t nbr : node.neighbors[layer]) {
-      if (visited[nbr] != 0) {
+      if (visited->IsVisited(nbr)) {
         continue;
       }
-      visited[nbr] = 1;
+      visited->MarkVisited(nbr);
       if (stats != nullptr) {
         ++stats->nodes_visited;
       }
@@ -136,6 +136,56 @@ std::vector<std::pair<double, uint32_t>> HnswIndex::SearchLayer(
   return out;
 }
 
+std::vector<uint32_t> HnswIndex::SelectNeighborsHeuristic(
+    std::vector<std::pair<double, uint32_t>> candidates,
+    size_t max_links) const {
+  if (candidates.empty() || max_links == 0) {
+    return {};
+  }
+  std::ranges::sort(candidates);
+  if (candidates.size() <= max_links) {
+    std::vector<uint32_t> out;
+    out.reserve(candidates.size());
+    for (const auto& [dist, id] : candidates) {
+      out.push_back(id);
+    }
+    return out;
+  }
+
+  // Malkov & Yashunin Algorithm 4 (SELECT-NEIGHBORS-HEURISTIC) with
+  // keepPrunedConnections backfill to preserve graph connectivity.
+  std::vector<uint32_t> selected;
+  selected.reserve(max_links);
+  std::vector<uint32_t> discarded;
+  discarded.reserve(candidates.size());
+
+  for (const auto& [cand_dist, cand_id] : candidates) {
+    if (selected.size() >= max_links) {
+      break;
+    }
+    bool good = true;
+    for (const uint32_t sel_id : selected) {
+      if (DistanceToNode(nodes_[cand_id].vec, sel_id, nullptr) <= cand_dist) {
+        good = false;
+        break;
+      }
+    }
+    if (good) {
+      selected.push_back(cand_id);
+    } else {
+      discarded.push_back(cand_id);
+    }
+  }
+
+  for (const uint32_t disc_id : discarded) {
+    if (selected.size() >= max_links) {
+      break;
+    }
+    selected.push_back(disc_id);
+  }
+  return selected;
+}
+
 StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     uint16_t dim, const std::vector<std::pair<RowPosition, std::string>>& rows,
     const HnswParams& params) {
@@ -143,16 +193,16 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid HNSW vector dimension");
   }
-  if (params.m < 2) {
+  if (params.m < 2 || params.m > kMaxM) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "HNSW M parameter must be >= 2");
+                       "HNSW M parameter must be in [2, 1024]");
   }
   auto idx = std::make_shared<HnswIndex>();
   idx->dim_ = dim;
   idx->params_ = params;
 
-  const uint16_t m_max = params.m;
-  const uint16_t m_max0 = static_cast<uint16_t>(params.m * 2);
+  const size_t m_max = static_cast<size_t>(params.m);
+  const size_t m_max0 = static_cast<size_t>(params.m) * 2;
   const double level_mult = 1.0 / std::log(static_cast<double>(params.m));
   const size_t ef_c = std::max<size_t>(params.ef_construction, params.m);
 
@@ -160,6 +210,8 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
   std::uniform_real_distribution<double> uni(1e-9, 1.0);
 
   idx->nodes_.reserve(rows.size());
+  VisitedTable visited;
+  visited.stamps.resize(rows.size(), 0);
   for (const auto& [pos, payload] : rows) {
     uint16_t row_dim = 0;
     std::vector<float> vec;
@@ -216,33 +268,32 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     const uint32_t top_insert = std::min(level, idx->max_level_);
     for (int l = static_cast<int>(top_insert); l >= 0; --l) {
       const auto ul = static_cast<uint32_t>(l);
-      auto found =
-          idx->SearchLayer(idx->nodes_[new_id].vec, curr, ef_c, ul, nullptr);
+      auto found = idx->SearchLayer(idx->nodes_[new_id].vec, curr, ef_c, ul,
+                                    &visited, nullptr);
       const size_t max_links = (ul == 0) ? m_max0 : m_max;
-      const size_t take = std::min(found.size(), max_links);
-      auto& new_nbrs = idx->nodes_[new_id].neighbors[ul];
-      new_nbrs.reserve(take);
-      for (size_t i = 0; i < take; ++i) {
-        const uint32_t nbr = found[i].second;
-        if (nbr == new_id) {
-          continue;
+      std::vector<std::pair<double, uint32_t>> filtered;
+      filtered.reserve(found.size());
+      for (const auto& item : found) {
+        if (item.second != new_id) {
+          filtered.push_back(item);
         }
+      }
+      auto selected =
+          idx->SelectNeighborsHeuristic(std::move(filtered), max_links);
+      auto& new_nbrs = idx->nodes_[new_id].neighbors[ul];
+      new_nbrs.reserve(selected.size());
+      for (const uint32_t nbr : selected) {
         new_nbrs.push_back(nbr);
         auto& rev = idx->nodes_[nbr].neighbors[ul];
         rev.push_back(new_id);
         if (rev.size() > max_links) {
-          // Prune farthest neighbors of `nbr` to maintain degree bound.
           std::vector<std::pair<double, uint32_t>> scored;
           scored.reserve(rev.size());
           for (const uint32_t cand : rev) {
             scored.emplace_back(
                 idx->DistanceToNode(idx->nodes_[nbr].vec, cand, nullptr), cand);
           }
-          std::ranges::sort(scored);
-          rev.clear();
-          for (size_t j = 0; j < max_links; ++j) {
-            rev.push_back(scored[j].second);
-          }
+          rev = idx->SelectNeighborsHeuristic(std::move(scored), max_links);
         }
       }
       if (!found.empty()) {
@@ -305,8 +356,11 @@ Status HnswIndex::Search(std::string_view query_payload, size_t k,
   const size_t max_ef =
       std::min(nodes_.size(), std::max<size_t>(ef * 4, k * 4));
   std::vector<HnswHit> visible_hits;
+  VisitedTable visited;
+  visited.stamps.resize(nodes_.size(), 0);
   while (true) {
-    auto candidates = SearchLayer(query, curr, ef, /*layer=*/0, stats);
+    auto candidates =
+        SearchLayer(query, curr, ef, /*layer=*/0, &visited, stats);
     visible_hits.clear();
     for (const auto& [dist, nid] : candidates) {
       const RowPosition pos = nodes_[nid].pos;
@@ -371,15 +425,22 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
   if (!ReadPod(&data, &magic) || magic != kFormatMagic ||
       !ReadPod(&data, &version) || version != kFormatVersion ||
       !ReadPod(&data, &dim) || dim == 0 || dim > kMaxVectorDimension ||
-      !ReadPod(&data, &params.m) || params.m < 2 ||
+      !ReadPod(&data, &params.m) || params.m < 2 || params.m > kMaxM ||
       !ReadPod(&data, &params.ef_construction) ||
       !ReadPod(&data, &params.ef_search) || !ReadPod(&data, &params.seed) ||
       !ReadPod(&data, &entry) || !ReadPod(&data, &max_lvl) ||
-      !ReadPod(&data, &count)) {
+      max_lvl > kMaxLevel || !ReadPod(&data, &count)) {
     return StatusError(StatusCode::kCorrupt, "corrupt HNSW header");
   }
   if (count > 0 && entry >= count) {
     return StatusError(StatusCode::kCorrupt, "HNSW entry_point out of range");
+  }
+  const size_t min_node_bytes = sizeof(page_id_t) + sizeof(slot_t) +
+                                static_cast<size_t>(dim) * sizeof(float) +
+                                2 * sizeof(uint32_t);
+  if (static_cast<size_t>(count) > data.size() / min_node_bytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "HNSW node count exceeds remaining bytes");
   }
   auto idx = std::make_shared<HnswIndex>();
   idx->dim_ = dim;
@@ -391,6 +452,9 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
     Node n;
     if (!ReadPod(&data, &n.pos.page_id) || !ReadPod(&data, &n.pos.slot)) {
       return StatusError(StatusCode::kCorrupt, "truncated HNSW node header");
+    }
+    if (data.size() < static_cast<size_t>(dim) * sizeof(uint32_t)) {
+      return StatusError(StatusCode::kCorrupt, "truncated HNSW vector");
     }
     n.vec.resize(dim);
     for (uint16_t j = 0; j < dim; ++j) {
@@ -404,13 +468,15 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
       }
     }
     uint32_t nlayers = 0;
-    if (!ReadPod(&data, &nlayers) || nlayers == 0 || nlayers > max_lvl + 1) {
+    if (!ReadPod(&data, &nlayers) || nlayers == 0 || nlayers > max_lvl + 1 ||
+        static_cast<size_t>(nlayers) > data.size() / sizeof(uint32_t)) {
       return StatusError(StatusCode::kCorrupt, "invalid HNSW layer count");
     }
     n.neighbors.resize(nlayers);
     for (uint32_t l = 0; l < nlayers; ++l) {
       uint32_t deg = 0;
-      if (!ReadPod(&data, &deg) || deg > count) {
+      if (!ReadPod(&data, &deg) || deg > count ||
+          static_cast<size_t>(deg) > data.size() / sizeof(uint32_t)) {
         return StatusError(StatusCode::kCorrupt, "invalid HNSW degree");
       }
       n.neighbors[l].resize(deg);

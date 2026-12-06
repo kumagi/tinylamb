@@ -66,6 +66,23 @@ struct VectorColumnStatistics {
       size_t byte_budget = kDefaultByteBudget, uint64_t seed = 42,
       size_t max_sample_rows = 4096);
 
+  // Streaming two-pass builder (O(dim) per-row memory after bounded sampling):
+  // 1. `BuildCentroidsFromSample` learns fixed FP32 unit-sphere centroids
+  //    within `byte_budget` from a bounded reservoir of non-null payloads.
+  // 2. `AccumulateRow` streams all rows to compute exact `total_rows`,
+  //    `null_count`, `zero_count`, per-centroid `count`, and `max_euclid_dist`.
+  // 3. `AccumulateHistogramRow` streams all rows once more (when centroids are
+  //    non-empty) to populate exact 8-bin distance histograms using the
+  //    finalized `max_euclid_dist`.
+  [[nodiscard]] static StatusOr<VectorColumnStatistics>
+  BuildCentroidsFromSample(uint16_t dim,
+                           const std::vector<std::string>& sample_payloads,
+                           size_t byte_budget = kDefaultByteBudget,
+                           uint64_t seed = 42);
+  [[nodiscard]] Status AccumulateRow(std::optional<std::string_view> payload);
+  [[nodiscard]] Status AccumulateHistogramRow(
+      std::optional<std::string_view> payload);
+
   // Estimates selectivity in [0.0, 1.0] for `COSINE_DISTANCE(v, q) <= r`
   // using unit-sphere Euclidean radius `sqrt(2 * r)` and cluster/bin overlap.
   [[nodiscard]] double EstimateCosineRangeSelectivity(

@@ -47,10 +47,14 @@ bool ReadPod(std::string_view* src, T* out) noexcept {
 
 bool NormalizeUnit(std::span<const float> in, std::vector<float>* out) {
   double norm_sq = 0.0;
+  float norm_sq_f = 0.0f;
   for (const float x : in) {
     norm_sq += static_cast<double>(x) * static_cast<double>(x);
+    norm_sq_f += x * x;
   }
-  if (norm_sq == 0.0 || !std::isfinite(norm_sq)) {
+  // Treat vectors whose FP32 squared norm underflows to 0.0f as zero vectors,
+  // matching `VectorCosineDistanceRaw` returning NaN when FP32 norm is 0.0f.
+  if (norm_sq == 0.0 || norm_sq_f == 0.0f || !std::isfinite(norm_sq)) {
     return false;
   }
   const double inv = 1.0 / std::sqrt(norm_sq);
@@ -76,15 +80,243 @@ size_t PerCentroidBytes(uint16_t dim) noexcept {
          (VectorCentroidStats::kHistogramBins * sizeof(uint64_t));
 }
 
+std::vector<std::vector<float>> LearnCentroids(
+    uint16_t dim, const std::vector<std::vector<float>>& sample_vecs,
+    size_t max_k_by_budget, std::mt19937_64* rng) {
+  if (sample_vecs.empty() || max_k_by_budget == 0) {
+    return {};
+  }
+  const size_t k = std::min({max_k_by_budget, sample_vecs.size(), size_t{64}});
+
+  // K-means++ initialization on unit sphere.
+  std::vector<std::vector<float>> centers;
+  centers.reserve(k);
+  centers.push_back(sample_vecs[0]);
+  std::vector<double> min_d2(sample_vecs.size(),
+                             std::numeric_limits<double>::max());
+  for (size_t c = 1; c < k; ++c) {
+    double sum_d2 = 0.0;
+    for (size_t s = 0; s < sample_vecs.size(); ++s) {
+      const double d = EuclidDist(sample_vecs[s], centers.back());
+      min_d2[s] = std::min(min_d2[s], d * d);
+      sum_d2 += min_d2[s];
+    }
+    if (sum_d2 <= 0.0) {
+      break;
+    }
+    std::uniform_real_distribution<double> pick(0.0, sum_d2);
+    const double target = pick(*rng);
+    double acc = 0.0;
+    size_t chosen = sample_vecs.size() - 1;
+    for (size_t s = 0; s < sample_vecs.size(); ++s) {
+      acc += min_d2[s];
+      if (acc >= target) {
+        chosen = s;
+        break;
+      }
+    }
+    centers.push_back(sample_vecs[chosen]);
+  }
+
+  // E-means / spherical Lloyd iterations (bounded iterations, re-seeding any
+  // empty cluster with the farthest sample point).
+  const size_t actual_k = centers.size();
+  std::vector<size_t> assign(sample_vecs.size(), 0);
+  std::vector<std::vector<double>> accum(actual_k,
+                                         std::vector<double>(dim, 0.0));
+  std::vector<size_t> counts(actual_k, 0);
+  for (int iter = 0; iter < 10; ++iter) {
+    for (size_t c = 0; c < actual_k; ++c) {
+      std::fill(accum[c].begin(), accum[c].end(), 0.0);
+      counts[c] = 0;
+    }
+    bool changed = false;
+    size_t farthest_s = 0;
+    double farthest_d = -1.0;
+    for (size_t s = 0; s < sample_vecs.size(); ++s) {
+      const auto& v = sample_vecs[s];
+      size_t best_c = 0;
+      double best_d = EuclidDist(v, centers[0]);
+      for (size_t c = 1; c < actual_k; ++c) {
+        const double d = EuclidDist(v, centers[c]);
+        if (d < best_d) {
+          best_d = d;
+          best_c = c;
+        }
+      }
+      if (best_d > farthest_d) {
+        farthest_d = best_d;
+        farthest_s = s;
+      }
+      if (assign[s] != best_c) {
+        assign[s] = best_c;
+        changed = true;
+      }
+      ++counts[best_c];
+      for (uint16_t j = 0; j < dim; ++j) {
+        accum[best_c][j] += static_cast<double>(v[j]);
+      }
+    }
+    for (size_t c = 0; c < actual_k; ++c) {
+      if (counts[c] == 0) {
+        centers[c] = sample_vecs[farthest_s];
+        continue;
+      }
+      std::vector<float> raw(dim);
+      for (uint16_t j = 0; j < dim; ++j) {
+        raw[j] =
+            static_cast<float>(accum[c][j] / static_cast<double>(counts[c]));
+      }
+      std::vector<float> norm_c;
+      if (NormalizeUnit(raw, &norm_c)) {
+        centers[c] = std::move(norm_c);
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  return centers;
+}
+
 }  // namespace
 
 size_t VectorColumnStatistics::SerializedBytes() const noexcept {
   return kHeaderBytes + (centroids.size() * PerCentroidBytes(dim));
 }
 
+StatusOr<VectorColumnStatistics>
+VectorColumnStatistics::BuildCentroidsFromSample(
+    uint16_t dim, const std::vector<std::string>& sample_payloads,
+    size_t byte_budget, uint64_t seed) {
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid dimension for VectorColumnStatistics");
+  }
+  VectorColumnStatistics stats;
+  stats.dim = dim;
+
+  std::vector<std::vector<float>> sample_vecs;
+  sample_vecs.reserve(sample_payloads.size());
+  std::vector<float> tmp;
+  for (const std::string& payload : sample_payloads) {
+    uint16_t rdim = 0;
+    RETURN_IF_FAIL(DecodeVectorPayload(payload, &rdim, &tmp));
+    if (rdim != dim) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "vector dimension mismatch in statistics build");
+    }
+    std::vector<float> u;
+    if (!NormalizeUnit(tmp, &u)) {
+      continue;
+    }
+    sample_vecs.push_back(std::move(u));
+  }
+
+  if (sample_vecs.empty() || byte_budget <= kHeaderBytes) {
+    return stats;
+  }
+  const size_t per_c = PerCentroidBytes(dim);
+  const size_t max_k_by_budget = (byte_budget - kHeaderBytes) / per_c;
+  if (max_k_by_budget == 0) {
+    return stats;
+  }
+  stats.sample_count = sample_vecs.size();
+  std::mt19937_64 rng(seed);
+  std::vector<std::vector<float>> centers =
+      LearnCentroids(dim, sample_vecs, max_k_by_budget, &rng);
+  stats.centroids.resize(centers.size());
+  for (size_t c = 0; c < centers.size(); ++c) {
+    stats.centroids[c].center = std::move(centers[c]);
+  }
+  return stats;
+}
+
+Status VectorColumnStatistics::AccumulateRow(
+    std::optional<std::string_view> payload) {
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid dimension for VectorColumnStatistics");
+  }
+  if (!payload.has_value()) {
+    ++total_rows;
+    ++null_count;
+    return Status::kSuccess;
+  }
+  uint16_t rdim = 0;
+  std::vector<float> tmp;
+  RETURN_IF_FAIL(DecodeVectorPayload(*payload, &rdim, &tmp));
+  if (rdim != dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension mismatch in statistics accumulate");
+  }
+  ++total_rows;
+  std::vector<float> u;
+  if (!NormalizeUnit(tmp, &u)) {
+    ++zero_count;
+    return Status::kSuccess;
+  }
+  if (centroids.empty()) {
+    return Status::kSuccess;
+  }
+  size_t best_c = 0;
+  double best_d = EuclidDist(u, centroids[0].center);
+  for (size_t c = 1; c < centroids.size(); ++c) {
+    const double d = EuclidDist(u, centroids[c].center);
+    if (d < best_d) {
+      best_d = d;
+      best_c = c;
+    }
+  }
+  auto& cs = centroids[best_c];
+  ++cs.count;
+  cs.max_euclid_dist = std::max(cs.max_euclid_dist, best_d);
+  return Status::kSuccess;
+}
+
+Status VectorColumnStatistics::AccumulateHistogramRow(
+    std::optional<std::string_view> payload) {
+  if (dim == 0 || dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid dimension for VectorColumnStatistics");
+  }
+  if (!payload.has_value() || centroids.empty()) {
+    return Status::kSuccess;
+  }
+  uint16_t rdim = 0;
+  std::vector<float> tmp;
+  RETURN_IF_FAIL(DecodeVectorPayload(*payload, &rdim, &tmp));
+  if (rdim != dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension mismatch in statistics accumulate");
+  }
+  std::vector<float> u;
+  if (!NormalizeUnit(tmp, &u)) {
+    return Status::kSuccess;
+  }
+  size_t best_c = 0;
+  double best_d = EuclidDist(u, centroids[0].center);
+  for (size_t c = 1; c < centroids.size(); ++c) {
+    const double d = EuclidDist(u, centroids[c].center);
+    if (d < best_d) {
+      best_d = d;
+      best_c = c;
+    }
+  }
+  auto& cs = centroids[best_c];
+  size_t bin = 0;
+  if (cs.max_euclid_dist > 0.0) {
+    const double frac = std::clamp(best_d / cs.max_euclid_dist, 0.0, 1.0);
+    bin = std::min<size_t>(
+        VectorCentroidStats::kHistogramBins - 1,
+        static_cast<size_t>(frac * VectorCentroidStats::kHistogramBins));
+  }
+  ++cs.hist_bins[bin];
+  return Status::kSuccess;
+}
+
 StatusOr<VectorColumnStatistics> VectorColumnStatistics::Build(
-    uint16_t dim,
-    const std::vector<std::optional<std::string_view>>& payloads,
+    uint16_t dim, const std::vector<std::optional<std::string_view>>& payloads,
     size_t byte_budget, uint64_t seed, size_t max_sample_rows) {
   if (dim == 0 || dim > kMaxVectorDimension) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -116,7 +348,8 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Build(
     unit_vecs.push_back(std::move(u));
   }
 
-  if (unit_vecs.empty() || byte_budget <= kHeaderBytes) {
+  if (unit_vecs.empty() || byte_budget <= kHeaderBytes ||
+      max_sample_rows == 0) {
     return stats;
   }
   const size_t per_c = PerCentroidBytes(dim);
@@ -124,108 +357,29 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Build(
   if (max_k_by_budget == 0) {
     return stats;
   }
-  // Small tables use fewer centroids; cap at budget and valid row count.
-  const size_t k = std::min({max_k_by_budget, unit_vecs.size(), size_t{64}});
 
   // Reservoir-style deterministic sample for centroid learning.
   std::mt19937_64 rng(seed);
-  std::vector<size_t> sample_idx(unit_vecs.size());
-  for (size_t i = 0; i < unit_vecs.size(); ++i) {
-    sample_idx[i] = i;
-  }
-  if (sample_idx.size() > max_sample_rows) {
+  std::vector<std::vector<float>> sample_vecs;
+  if (unit_vecs.size() > max_sample_rows) {
+    std::vector<size_t> sample_idx(unit_vecs.size());
+    for (size_t i = 0; i < unit_vecs.size(); ++i) {
+      sample_idx[i] = i;
+    }
     std::shuffle(sample_idx.begin(), sample_idx.end(), rng);
     sample_idx.resize(max_sample_rows);
+    sample_vecs.reserve(sample_idx.size());
+    for (const size_t idx : sample_idx) {
+      sample_vecs.push_back(unit_vecs[idx]);
+    }
+  } else {
+    sample_vecs = unit_vecs;
   }
-  stats.sample_count = sample_idx.size();
+  stats.sample_count = sample_vecs.size();
 
-  // K-means++ initialization on unit sphere.
-  std::vector<std::vector<float>> centers;
-  centers.reserve(k);
-  centers.push_back(unit_vecs[sample_idx[0]]);
-  std::vector<double> min_d2(sample_idx.size(),
-                             std::numeric_limits<double>::max());
-  for (size_t c = 1; c < k; ++c) {
-    double sum_d2 = 0.0;
-    for (size_t s = 0; s < sample_idx.size(); ++s) {
-      const double d = EuclidDist(unit_vecs[sample_idx[s]], centers.back());
-      min_d2[s] = std::min(min_d2[s], d * d);
-      sum_d2 += min_d2[s];
-    }
-    if (sum_d2 <= 0.0) {
-      break;
-    }
-    std::uniform_real_distribution<double> pick(0.0, sum_d2);
-    const double target = pick(rng);
-    double acc = 0.0;
-    size_t chosen = sample_idx.size() - 1;
-    for (size_t s = 0; s < sample_idx.size(); ++s) {
-      acc += min_d2[s];
-      if (acc >= target) {
-        chosen = s;
-        break;
-      }
-    }
-    centers.push_back(unit_vecs[sample_idx[chosen]]);
-  }
-
-  // E-means / spherical Lloyd iterations (bounded iterations, re-seeding any
-  // empty cluster with the farthest sample point).
+  std::vector<std::vector<float>> centers =
+      LearnCentroids(dim, sample_vecs, max_k_by_budget, &rng);
   const size_t actual_k = centers.size();
-  std::vector<size_t> assign(sample_idx.size(), 0);
-  std::vector<std::vector<double>> accum(actual_k, std::vector<double>(dim, 0.0));
-  std::vector<size_t> counts(actual_k, 0);
-  for (int iter = 0; iter < 10; ++iter) {
-    for (size_t c = 0; c < actual_k; ++c) {
-      std::fill(accum[c].begin(), accum[c].end(), 0.0);
-      counts[c] = 0;
-    }
-    bool changed = false;
-    size_t farthest_s = 0;
-    double farthest_d = -1.0;
-    for (size_t s = 0; s < sample_idx.size(); ++s) {
-      const auto& v = unit_vecs[sample_idx[s]];
-      size_t best_c = 0;
-      double best_d = EuclidDist(v, centers[0]);
-      for (size_t c = 1; c < actual_k; ++c) {
-        const double d = EuclidDist(v, centers[c]);
-        if (d < best_d) {
-          best_d = d;
-          best_c = c;
-        }
-      }
-      if (best_d > farthest_d) {
-        farthest_d = best_d;
-        farthest_s = s;
-      }
-      if (assign[s] != best_c) {
-        assign[s] = best_c;
-        changed = true;
-      }
-      ++counts[best_c];
-      for (uint16_t j = 0; j < dim; ++j) {
-        accum[best_c][j] += static_cast<double>(v[j]);
-      }
-    }
-    for (size_t c = 0; c < actual_k; ++c) {
-      if (counts[c] == 0) {
-        centers[c] = unit_vecs[sample_idx[farthest_s]];
-        continue;
-      }
-      std::vector<float> raw(dim);
-      for (uint16_t j = 0; j < dim; ++j) {
-        raw[j] = static_cast<float>(accum[c][j] /
-                                    static_cast<double>(counts[c]));
-      }
-      std::vector<float> norm_c;
-      if (NormalizeUnit(raw, &norm_c)) {
-        centers[c] = std::move(norm_c);
-      }
-    }
-    if (!changed) {
-      break;
-    }
-  }
 
   // Fix FP32 centroids, then assign ALL visible non-zero rows to compute exact
   // per-centroid counts, max Euclidean radii, and 8-bin distance histograms.
@@ -315,12 +469,15 @@ double VectorColumnStatistics::EstimateCosineRangeSelectivity(
       const double r_hi = static_cast<double>(b + 1) * bin_w;
       if (d_qc + r_hi <= query_radius) {
         estimated_matches += static_cast<double>(cs.hist_bins[b]);
-      } else if (d_qc - r_hi <= query_radius && d_qc + r_lo >= -query_radius) {
-        // Fractional overlap estimate across the shell [r_lo, r_hi].
-        const double r_mid = 0.5 * (r_lo + r_hi);
-        const double span = std::max(1e-9, 2.0 * r_mid);
+      } else if (r_lo <= d_qc + query_radius && r_hi >= d_qc - query_radius) {
+        // Fractional overlap estimate across the shell [r_lo, r_hi], using the
+        // triangle inequality |d_qc - r| <= query_radius.
+        const double overlap_lo = std::max(r_lo, d_qc - query_radius);
+        const double overlap_hi = std::min(r_hi, d_qc + query_radius);
         const double inside =
-            std::clamp((query_radius - (d_qc - r_mid)) / span, 0.0, 1.0);
+            bin_w > 0.0
+                ? std::clamp((overlap_hi - overlap_lo) / bin_w, 0.0, 1.0)
+                : 0.0;
         estimated_matches += static_cast<double>(cs.hist_bins[b]) * inside;
       }
     }
@@ -368,7 +525,8 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Deserialize(
     return StatusError(StatusCode::kCorrupt,
                        "corrupt VectorColumnStatistics header");
   }
-  if (data.size() != static_cast<size_t>(ncentroids) * PerCentroidBytes(s.dim)) {
+  if (data.size() !=
+      static_cast<size_t>(ncentroids) * PerCentroidBytes(s.dim)) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt VectorColumnStatistics payload length");
   }
