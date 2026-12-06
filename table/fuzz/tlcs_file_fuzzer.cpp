@@ -14,13 +14,15 @@
  * limitations under the License.
  */
 
-#include <array>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -82,8 +84,8 @@ void FuzzCorruptTlcsBytes(const uint8_t* data, size_t size) {
       std::ignore = file.DecodeBlockColumns(b, cols, stored_schema, &decoded);
     }
   }
-  Schema dummy("t", {Column("a", ValueType::kInt64),
-                     Column("b", ValueType::kVarChar)});
+  Schema dummy(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar)});
   auto res2 = TlcsFile::Open(path, dummy);
   if (res2.HasValue()) {
     TlcsFile::DecodedBlock decoded;
@@ -133,10 +135,9 @@ void FuzzTlcsRoundTrip(FuzzedDataProvider& fdp) {
   auto db = db_res.MoveValue();
   db->SetSynchronousCommit(true);
 
-  Schema schema("t", {Column("i", ValueType::kInt64),
-                      Column("d", ValueType::kDouble),
-                      Column("s", ValueType::kVarChar),
-                      Column("dt", ValueType::kDate)});
+  Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
   {
     TransactionContext ctx = db->BeginContext();
     if (!db->CreateTable(ctx, schema).HasValue()) {
@@ -261,8 +262,13 @@ void FuzzTlcsRoundTrip(FuzzedDataProvider& fdp) {
       break;
     }
   }
-  if (!tlcs || tlcs->BlockCount() == 0) {
-    return;
+  if (ec || !tlcs || tlcs->BlockCount() == 0) {
+    std::fprintf(stderr,
+                 "tlcs_file_fuzzer: expected non-empty .tlcs. file after "
+                 "successful compaction (ec=%s, found=%d, blocks=%u)\n",
+                 ec.message().c_str(), static_cast<int>(tlcs != nullptr),
+                 tlcs ? tlcs->BlockCount() : 0U);
+    std::abort();
   }
 
   // Zone-map no-false-negative invariant check on column 0 (INT64) and 3 (DATE)

@@ -470,8 +470,41 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   order_keys.reserve(select.OrderBy().size());
   for (size_t i = 0; i < select.OrderBy().size(); ++i) {
     const auto& term = select.OrderBy()[i];
+    Expression ord_source = term.expression;
+    if (!term.ordinal_resolved && ord_source) {
+      if (ord_source->Type() == TypeTag::kConstantValue) {
+        const Value& val = ord_source->AsConstantValue().GetValue();
+        if (val.type == ValueType::kInt64) {
+          if (val.value.int_value < 1 ||
+              static_cast<size_t>(val.value.int_value) >
+                  select.SelectList().size() ||
+              !select.SelectList()[static_cast<size_t>(val.value.int_value - 1)]
+                   .expression) {
+            return std::optional<PipelineGraph>(std::nullopt);
+          }
+          ord_source = ReapplyCollation(
+              select.SelectList()[static_cast<size_t>(val.value.int_value - 1)]
+                  .expression,
+              ord_source);
+        }
+      } else if (const std::optional<CollatedOrdinal> collated =
+                     AsCollatedOrdinal(ord_source);
+                 collated.has_value()) {
+        if (collated->ordinal < 1 ||
+            static_cast<size_t>(collated->ordinal) >
+                select.SelectList().size() ||
+            !select.SelectList()[static_cast<size_t>(collated->ordinal - 1)]
+                 .expression) {
+          return std::optional<PipelineGraph>(std::nullopt);
+        }
+        ord_source = ApplyCollationSpec(
+            select.SelectList()[static_cast<size_t>(collated->ordinal - 1)]
+                .expression,
+            collated->spec);
+      }
+    }
     Expression ord_rewritten = rewriter.Rewrite(
-        expand_aliases(expand_aliases, sub_alias(term.expression), 0));
+        expand_aliases(expand_aliases, sub_alias(ord_source), 0));
     if (alias_expand_overflow || !rewriter.valid) {
       return std::optional<PipelineGraph>(std::nullopt);
     }
@@ -480,7 +513,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     // expression first (keeping the original as a fallback).
     Collation ord_collation = CollationOfExpression(ord_rewritten);
     if (ord_collation == Collation::kNone) {
-      ord_collation = CollationOfExpression(term.expression);
+      ord_collation = CollationOfExpression(ord_source);
     }
     std::string col_name = "__tinylamb_ord_" + std::to_string(i);
     while (reserved_names.contains(col_name)) {

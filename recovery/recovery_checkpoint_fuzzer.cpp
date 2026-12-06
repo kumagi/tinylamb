@@ -280,31 +280,44 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                                                : std::filesystem::path(".");
       const std::string log_prefix = db_path.filename().string() + ".log";
       std::error_code ec;
+      std::vector<std::filesystem::path> segments;
       for (const auto& entry :
            std::filesystem::directory_iterator(parent, ec)) {
         const std::string fname = entry.path().filename().string();
         if ((fname == log_prefix || fname.starts_with(log_prefix + ".")) &&
             fname.find(".meta") == std::string::npos) {
-          const auto sz = std::filesystem::file_size(entry.path(), ec);
-          if (!ec && sz > 0) {
-            if (fdp.ConsumeBool()) {
-              const auto new_sz =
-                  fdp.ConsumeIntegralInRange<uint64_t>(0, sz - 1);
-              std::filesystem::resize_file(entry.path(), new_sz, ec);
-            } else {
-              std::fstream fs(entry.path(),
-                              std::ios::in | std::ios::out | std::ios::binary);
-              if (fs.is_open()) {
-                const auto off =
-                    fdp.ConsumeIntegralInRange<uint64_t>(0, sz - 1);
-                fs.seekp(static_cast<std::streamoff>(off));
-                const char byte =
-                    static_cast<char>(fdp.ConsumeIntegral<uint8_t>());
-                fs.write(&byte, 1);
-              }
-            }
-          }
-          break;
+          segments.push_back(entry.path());
+        }
+      }
+      if (ec || segments.empty()) {
+        return 0;
+      }
+      std::sort(segments.begin(), segments.end());
+      const std::filesystem::path& target =
+          segments[fdp.ConsumeIntegralInRange<size_t>(0, segments.size() - 1)];
+      const auto sz = std::filesystem::file_size(target, ec);
+      if (ec || sz == 0) {
+        return 0;
+      }
+      if (fdp.ConsumeBool()) {
+        const auto new_sz = fdp.ConsumeIntegralInRange<uint64_t>(0, sz - 1);
+        std::filesystem::resize_file(target, new_sz, ec);
+        if (ec) {
+          return 0;
+        }
+      } else {
+        std::fstream fs(target,
+                        std::ios::in | std::ios::out | std::ios::binary);
+        if (!fs.is_open()) {
+          return 0;
+        }
+        const auto off = fdp.ConsumeIntegralInRange<uint64_t>(0, sz - 1);
+        fs.seekp(static_cast<std::streamoff>(off));
+        const char byte = static_cast<char>(fdp.ConsumeIntegral<uint8_t>());
+        fs.write(&byte, 1);
+        fs.flush();
+        if (!fs.good()) {
+          return 0;
         }
       }
       auto reopened = Database::Create(scoped.name(), /*wal_sync_ms=*/1);

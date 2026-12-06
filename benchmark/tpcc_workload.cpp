@@ -480,7 +480,7 @@ Status TpccWorkload::Initialize(Database& database, const TpccScale& scale,
     return status;
   }
 
-  auto open_tables = [&](TransactionContext& context)
+  auto open_tables = [&](TransactionContext & context)
                          ->StatusOr<std::array<std::shared_ptr<Table>,
                                                kTpccTables.size()>> {
     std::array<std::shared_ptr<Table>, kTpccTables.size()> tables;
@@ -503,6 +503,7 @@ Status TpccWorkload::Initialize(Database& database, const TpccScale& scale,
   };
   const TpccNurand nurand = TpccNurand::FromSeed(seed);
 
+  std::vector<double> item_prices(static_cast<size_t>(scale.items) + 1, 0.0);
   {
     TransactionContext item_context = database.BeginContext();
     StatusOr<std::array<std::shared_ptr<Table>, kTpccTables.size()>> tables =
@@ -518,10 +519,11 @@ Status TpccWorkload::Initialize(Database& database, const TpccScale& scale,
     };
     for (int item_id = 1; item_id <= scale.items; ++item_id) {
       const bool original = load_random(1, 10) == 1;
+      const double price = static_cast<double>(load_random(100, 10000)) / 100.0;
+      item_prices[static_cast<size_t>(item_id)] = price;
       status = insert(
           4, Row({Value(item_id), Value("Item#" + std::to_string(item_id)),
-                  Value(static_cast<double>(load_random(100, 10000)) / 100.0),
-                  Value(original ? "ORIGINAL" : "DATA")}));
+                  Value(price), Value(original ? "ORIGINAL" : "DATA")}));
       if (status != Status::kSuccess) {
         break;
       }
@@ -628,13 +630,19 @@ Status TpccWorkload::Initialize(Database& database, const TpccScale& scale,
         for (int line = 1; status == Status::kSuccess && line <= line_count;
              ++line) {
           const int item_id = load_random(1, scale.items);
-          // TPC-C 4.3.3.1: a pre-loaded (already delivered) order line has
-          // OL_AMOUNT = 0.00; the 5.00 unit price applies to new orders only.
+          // TPC-C 4.3.3.1: delivered order lines have OL_QUANTITY = 5 and
+          // OL_AMOUNT = 0.00; queued (undelivered) order lines carry a random
+          // quantity in [1..10] and OL_AMOUNT = quantity * i_price.
+          const int quantity = queued ? load_random(1, 10) : 5;
+          const double amount =
+              queued ? static_cast<double>(quantity) *
+                           item_prices[static_cast<size_t>(item_id)]
+                     : 0.0;
           status = insert(
               8, Row({Value(warehouse_id), Value(district_id), Value(order_id),
                       Value(line), Value(item_id), Value(warehouse_id),
-                      queued ? Value() : Value("2026-01-01 00:00:00"), Value(5),
-                      Value(0.0)}));
+                      queued ? Value() : Value("2026-01-01 00:00:00"),
+                      Value(quantity), Value(amount)}));
         }
       }
     }

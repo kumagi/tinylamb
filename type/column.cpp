@@ -27,6 +27,7 @@
 
 #include "column_name.hpp"
 #include "common/encoder.hpp"
+#include "common/fulltext_analyzer.hpp"
 #include "common/log_message.hpp"
 #include "constraint.hpp"
 #include "value_type.hpp"
@@ -36,13 +37,7 @@ namespace tinylamb {
 namespace {
 
 size_t CountUtf8CodePoints(std::string_view text) {
-  size_t count = 0;
-  for (const char ch : text) {
-    if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
-      ++count;
-    }
-  }
-  return count;
+  return fulltext::UnitCount(text);
 }
 
 }  // namespace
@@ -166,11 +161,10 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
   }
   if (type_ == ValueType::kDouble) {
     if (value->type == ValueType::kInt64) {
-      const double promoted =
-          value->IsUnsigned()
-              ? static_cast<double>(
-                    static_cast<uint64_t>(value->value.int_value))
-              : static_cast<double>(value->value.int_value);
+      const double promoted = value->IsUnsigned()
+                                  ? static_cast<double>(static_cast<uint64_t>(
+                                        value->value.int_value))
+                                  : static_cast<double>(value->value.int_value);
       *value = Value(promoted);
     }
     if (value->type != ValueType::kDouble) {
@@ -239,12 +233,11 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
       value->type == ValueType::kVarChar) {
     const size_t code_points = CountUtf8CodePoints(value->value.varchar_value);
     if (code_points > max_length_) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "STRING(" + std::to_string(max_length_) +
-                             ") has maximum length " +
-                             std::to_string(max_length_) +
-                             " but got a value with length " +
-                             std::to_string(code_points));
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "STRING(" + std::to_string(max_length_) + ") has maximum length " +
+              std::to_string(max_length_) + " but got a value with length " +
+              std::to_string(code_points));
     }
     return Status::kSuccess;
   }
@@ -252,12 +245,11 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
       value->type == ValueType::kBytes) {
     const size_t byte_len = value->value.varchar_value.size();
     if (byte_len > max_length_) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "BYTES(" + std::to_string(max_length_) +
-                             ") has maximum length " +
-                             std::to_string(max_length_) +
-                             " but got a value with length " +
-                             std::to_string(byte_len));
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "BYTES(" + std::to_string(max_length_) + ") has maximum length " +
+              std::to_string(max_length_) + " but got a value with length " +
+              std::to_string(byte_len));
     }
     return Status::kSuccess;
   }
@@ -276,9 +268,8 @@ Encoder& operator<<(Encoder& a, const Column& c) {
   flags |= static_cast<uint8_t>((static_cast<uint8_t>(c.text_domain_) & 0x03U)
                                 << 2U);
   flags |= static_cast<uint8_t>((c.collation_ & 0x03U) << 4U);
-  flags |=
-      static_cast<uint8_t>((static_cast<uint8_t>(c.numeric_kind_) & 0x03U)
-                           << 6U);
+  flags |= static_cast<uint8_t>((static_cast<uint8_t>(c.numeric_kind_) & 0x03U)
+                                << 6U);
   a << c.col_name_ << raw_type << flags << c.integer_bits_ << c.max_length_
     << c.numeric_precision_ << c.numeric_scale_ << c.constraint_;
   return a;
@@ -296,9 +287,9 @@ Decoder& operator>>(Decoder& e, Column& c) {
 
   const bool is_unsigned = (flags & 0x01U) != 0U;
   const bool is_interval = (flags & 0x02U) != 0U;
-  const uint8_t raw_text_domain = static_cast<uint8_t>((flags >> 2U) & 0x03U);
-  const uint8_t raw_collation = static_cast<uint8_t>((flags >> 4U) & 0x03U);
-  const uint8_t raw_numeric_kind = static_cast<uint8_t>((flags >> 6U) & 0x03U);
+  const auto raw_text_domain = static_cast<uint8_t>((flags >> 2U) & 0x03U);
+  const auto raw_collation = static_cast<uint8_t>((flags >> 4U) & 0x03U);
+  const auto raw_numeric_kind = static_cast<uint8_t>((flags >> 6U) & 0x03U);
 
   const bool is_int64 = raw_type == static_cast<uint8_t>(ValueType::kInt64);
   const bool is_double = raw_type == static_cast<uint8_t>(ValueType::kDouble);
@@ -338,7 +329,9 @@ Decoder& operator>>(Decoder& e, Column& c) {
   if (max_length != 0 && !supports_length) {
     valid = false;
   }
-  const auto kind = static_cast<DeclaredNumericKind>(raw_numeric_kind);
+  const auto kind = raw_numeric_kind <= 3
+                        ? static_cast<DeclaredNumericKind>(raw_numeric_kind)
+                        : DeclaredNumericKind::kNone;
   if (kind == DeclaredNumericKind::kNone ||
       kind == DeclaredNumericKind::kFloat32) {
     if (numeric_precision != 0 ||
@@ -393,6 +386,51 @@ Decoder& operator>>(Decoder& e, Column& c) {
   c.max_length_ = max_length;
   c.numeric_precision_ = numeric_precision;
   c.numeric_scale_ = numeric_scale;
+  return e;
+}
+
+Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
+  uint8_t encoded_type = 0;
+  e >> c.col_name_ >> encoded_type >> c.constraint_;
+  c.interval_ = (encoded_type & 0x08U) != 0U;
+  const uint8_t raw_type = encoded_type & 0x07U;
+  const bool is_int64 = raw_type == static_cast<uint8_t>(ValueType::kInt64);
+  const bool is_varchar = raw_type == static_cast<uint8_t>(ValueType::kVarChar);
+  const bool has_bit7 = (encoded_type & 0x80U) != 0U;
+  const bool has_text_domain = (encoded_type & 0x40U) != 0U;
+  const uint8_t width = (encoded_type >> 4U) & 0x03U;
+  const uint8_t decoded_collation =
+      is_varchar && !c.interval_
+          ? static_cast<uint8_t>((has_bit7 ? 1U : 0U) |
+                                 ((encoded_type & 0x20U) != 0U ? 2U : 0U))
+          : 0;
+  c.unsigned_ = is_int64 && has_bit7;
+  c.integer_bits_ =
+      !is_int64 || width == 0 ? 64 : static_cast<uint8_t>(4U << width);
+  c.text_domain_ = TextDomain::kUnspecified;
+  c.collation_ = 0;
+  c.numeric_kind_ = DeclaredNumericKind::kNone;
+  c.max_length_ = 0;
+  c.numeric_precision_ = 0;
+  c.numeric_scale_ = Column::kUnspecifiedNumericScale;
+  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) ||
+      (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
+      (decoded_collation > 2) ||
+      (has_text_domain && (!is_varchar || c.interval_)) ||
+      (c.interval_ && (!is_varchar || width != 0 || has_bit7)) ||
+      (width != 0 && !is_int64 && (!is_varchar || c.interval_)) ||
+      (is_varchar && !c.interval_ && (width & 0x01U) != 0U &&
+       !has_text_domain)) {
+    e.Fail();
+    c.type_ = ValueType::kNull;
+    return e;
+  }
+  c.type_ = static_cast<ValueType>(raw_type);
+  if (has_text_domain) {
+    c.text_domain_ =
+        (width & 0x01U) != 0U ? TextDomain::kTimestamp : TextDomain::kString;
+  }
+  c.collation_ = decoded_collation;
   return e;
 }
 

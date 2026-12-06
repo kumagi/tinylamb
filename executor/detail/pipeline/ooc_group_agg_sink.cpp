@@ -586,7 +586,7 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
           uint64_t best = 0;
           int64_t valid_count = 0;
           if (!has_nulls) {
-            uint64_t m0 = static_cast<uint64_t>(data[0]);
+            auto m0 = static_cast<uint64_t>(data[0]);
             uint64_t m1 = m0;
             uint64_t m2 = m0;
             uint64_t m3 = m0;
@@ -610,7 +610,7 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
               }
               const size_t base = w * 64;
               if (valid_mask == ~uint64_t{0}) {
-                uint64_t m0 = static_cast<uint64_t>(data[base]);
+                auto m0 = static_cast<uint64_t>(data[base]);
                 uint64_t m1 = m0;
                 uint64_t m2 = m0;
                 uint64_t m3 = m0;
@@ -1709,6 +1709,8 @@ class
           MultiDistinctGroupedState::DistinctStream{
               .agg_indices = dg.agg_indices,
               .sorter = std::move(sorter),
+              .head_row = {},
+              .head_key = {},
           });
     }
 

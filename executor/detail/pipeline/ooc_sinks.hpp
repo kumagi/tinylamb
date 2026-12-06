@@ -1204,6 +1204,10 @@ class OocBandJoinSource final : public PipelineSource {
                     Schema residual_schema, JoinKind kind, size_t left_width,
                     size_t right_width, Schema output_schema);
   ~OocBandJoinSource() override;
+  OocBandJoinSource(const OocBandJoinSource&) = delete;
+  OocBandJoinSource& operator=(const OocBandJoinSource&) = delete;
+  OocBandJoinSource(OocBandJoinSource&&) = delete;
+  OocBandJoinSource& operator=(OocBandJoinSource&&) = delete;
 
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,

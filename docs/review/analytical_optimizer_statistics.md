@@ -44,7 +44,7 @@ FROM members JOIN messages USING (fid)
 ORDER BY n DESC
 ```
 
-既存の factorized join には、文字列キーのエンコード費を避けるため、3〜5 表の明示的な INNER JOIN と複数 GROUP BY キーの組み合わせを制限する分岐があり、コメントに L2 と B3 が挙がっている。ここで条件を一律に緩めると、もともと型付き実行が安い B3 まで遅くなり得る。フィルタ後の頻出キーごとの積、先行集約後の組数、キー表現の費用で両経路を比較する。最初の A/B は L2 と B3 を対にし、展開した組数・エンコードバイト・ソート時間を記録する。[実行器の分岐](../../executor/detail/build_input.cpp)・[既存の先行集約ルール](../../plan/cascades_aggregate_rules.cpp)
+既存の factorized join には、文字列キーのエンコード費を避けるため、3〜16 表の明示的な INNER JOIN 対象（`non_absorbed_count >= 3 && non_absorbed_count <= 16`）のうち 6 表未満では GROUP BY キー数 2 以下（`non_absorbed_count >= 6 || group_keys.size() <= 2`）に制限する分岐があり、コメントに L2 と B3 が挙がっている。ここで条件を一律に緩めると、もともと型付き実行が安い B3 まで遅くなり得る。フィルタ後の頻出キーごとの積、先行集約後の組数、キー表現の費用で両経路を比較する。最初の A/B は L2 と B3 を対にし、展開した組数・エンコードバイト・ソート時間を記録する。[実行器の分岐](../../executor/detail/build_input.cpp)・[既存の先行集約ルール](../../plan/cascades_aggregate_rules.cpp)
 
 ### 3. H2O H2・H4 では複合 NDV を集約方式の選択へ渡す
 

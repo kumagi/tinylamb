@@ -87,7 +87,7 @@ def main() -> None:
 
     if not names:
         raise SystemExit(
-            f"upstream directory {api} returned no matching *.test files; "
+            f"upstream directory {repo} returned no matching *.test files; "
             "refusing to prune local corpus")
 
     wanted = set(names)

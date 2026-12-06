@@ -333,7 +333,16 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
     }
   }
   if (checkpoint_interval != 0) {
-    storage->cm_->Start();
+    try {
+      storage->cm_->Start();
+    } catch (const std::exception& ex) {
+      return StatusError(
+          StatusCode::kIOError,
+          std::string("CheckpointManager start failed: ") + ex.what());
+    } catch (...) {
+      return StatusError(StatusCode::kIOError,
+                         "CheckpointManager start failed");
+    }
   }
   return storage;
 }

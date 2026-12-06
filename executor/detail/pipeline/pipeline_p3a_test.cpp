@@ -637,11 +637,11 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctInO1Ram) {
   constexpr int64_t kDistinctPerGroup = 350;
   for (int rep = 0; rep < 2; ++rep) {
     DataChunk chunk;
-    chunk.Initialize(in_schema, kDistinctPerGroup * 2 + 1);
+    chunk.Initialize(in_schema, (kDistinctPerGroup * 2) + 1);
     for (int64_t g = 1; g <= 2; ++g) {
       for (int64_t i = 1; i <= kDistinctPerGroup; ++i) {
         chunk.Append(Row({Value(g), Value("str_" + std::to_string(i)),
-                          Value(g * 1000 + i)}));
+                          Value((g * 1000) + i)}));
       }
     }
     chunk.Append(Row({Value(int64_t{3}), Value(), Value()}));
@@ -671,10 +671,10 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctInO1Ram) {
     const Row& r = rows[static_cast<size_t>(g - 1)];
     EXPECT_EQ(r[0].AsInt64(), g);
     EXPECT_EQ(r[1].AsInt64(), kDistinctPerGroup);
-    const int64_t want_sum = kDistinctPerGroup * g * 1000 +
-                             kDistinctPerGroup * (kDistinctPerGroup + 1) / 2;
+    const int64_t want_sum = (kDistinctPerGroup * g * 1000) +
+                             (kDistinctPerGroup * (kDistinctPerGroup + 1) / 2);
     EXPECT_EQ(r[2].AsInt64(), want_sum);
-    EXPECT_EQ(r[3].AsInt64(), g * 1000 + kDistinctPerGroup);
+    EXPECT_EQ(r[3].AsInt64(), (g * 1000) + kDistinctPerGroup);
   }
   EXPECT_EQ(rows[2][0].AsInt64(), 3);
   EXPECT_EQ(rows[2][1].AsInt64(), 0);

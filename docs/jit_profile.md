@@ -15,9 +15,9 @@
 ## 実装上の注意(2026-08-24 レビュー反映)
 
 - 本稿は測定記録。昇格判定は静的ヒューリスティクス(プロファイラによる動的判定は未実装)。
-- 適用対象と閾値: Selection/Projection/Aggregation 各エグゼキュータ単位。累積2000万行に加え「512K行×満幅バッチ」での早期昇格条件を追加(selection.cpp kJitEarlyPromotionRows)。
-- filter JIT の形状: 単一列 vs INT64定数の二項比較(bytecode 3命令)のみ。列対列・複合式は対象外。
-- SUM kernel は非並列 AggregationExecutor 専用(推定32768行以上は ParallelAggregation へ迂回し JIT 非対応)。
+- 適用対象と閾値: Selection/Projection/Aggregation 各エグゼキュータ単位。現行の既定昇格閾値は `JitDefaultThresholdRows()` = 65,536 行（`TINYLAMB_JIT_THRESHOLD_ROWS`）、および満幅（1,024 行）バッチ時の早期昇格 `JitEarlyPromotionRows()` = 16,384 行（`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）（旧既定の 2,000 万行 / 512K 行から引き下げ済み）。
+- filter JIT の形状: 狭い `JitInt64Kernels::CompileFilter` カーネルは単一列 vs INT64 定数の二項比較（bytecode 3 命令）のみだが、`Selection` は加えて `JitBranchlessProgram::Compile` でプログラム全体を branchless コンパイルし、列対列比較や複合 `AND`/`OR`/`CASE`/`IN`/`IS [NOT] DISTINCT FROM` 等もフィルタ JIT で実行する。
+- SUM kernel は非並列 `AggregationExecutor` 専用。推定 32,768 行以上（`kParallelAggregationMinRows`）で `ParallelAggregationExecutor` へ迂回する条件は `!integer_columns` 等を含むため、scan 直上の単純な符号付き `INT64` 単一列 `SUM` は意図的に直列 `AggregationExecutor`（JIT SUM 適格）に留まる。
 - フォールバック階層: JIT → bytecode → 式ツリー評価。JIT/bytecode以前にゾーンマップ pruning(BatchMayMatch, NULL count==0 判定)が効く。
 - break_even 約2097万は測定グリッド最大点(LLVM ORC compile 約2.36ms、測定環境依存)。
 
@@ -123,7 +123,7 @@ inputs, spill and unsupported shapes use the ordinary pipeline.
 the equality of the ordered streams, including duplicate chains and
 projection at the hit, and checks the hash and lane-mask arithmetic.
 
-`tinylamb_expression_jit_benchmark --hash-probe` used 1,048,576 input
+The historical `tinylamb_expression_jit_benchmark --hash-probe` harness (flag removed from current `benchmark/expression_jit_benchmark.cpp`, which now only accepts `--rebuild`, `--cache-dir`, `--data-dir`, and a positional data directory) used 1,048,576 input
 rows in tiles of 1,024 on a Ryzen 9 9950X3D. The medians below exclude
 LLVM compilation and include the sampler in the automatic route. Both
 routes produced the same ordered result checksum as the scalar reference
@@ -174,7 +174,7 @@ that fail the guard use the ordinary filter and projection operators.
 The Lean model is in
 [`FusedAggregateJit.lean`](../lean/TinylambOpt/FusedAggregateJit.lean).
 
-`tinylamb_expression_jit_benchmark --fusion` compares two generated fused
+The historical `tinylamb_expression_jit_benchmark --fusion` harness (flag removed from current `benchmark/expression_jit_benchmark.cpp`) compares two generated fused
 loops with three split baselines. Both fused loops vectorized to eight
 INT64 lanes on an AMD Ryzen 9 9950X3D. The selected version loads payloads
 unconditionally and masks the contribution. The other version lets LLVM
@@ -247,16 +247,23 @@ answers. Results, runner and frozen binary are in
 ## 2026-11-20: TLCS literal search and row selection
 
 For a positive bytewise `LIKE '%literal%'`, TLCS can use an ORC kernel
-specialized to the literal. It compares 32 first and last bytes together,
-then verifies the earliest candidate exactly. The scan maps each hit to the
+specialized to the literal. On x86-64 with AVX-512BW (for 2–8 byte literals,
+unless `TINYLAMB_DISABLE_FULL_LITERAL_MASK_JIT` is set), a 64-lane full-literal
+mask path checks all bytes of the needle simultaneously and returns the first
+match directly without a separate verification loop; otherwise a 32-lane path
+compares 32 first and last bytes together and verifies the earliest candidate
+exactly. The scan maps each hit to the
 first exclusive row end above it, rejects boundary-crossing and NULL hits,
 and advances to the next row. The grouped and Top-N paths can use the same
 selection before decoding payload columns.
 
 The kernel admits 2–16 byte literals and is prepared for TLCS files with at
-least 128 blocks. Its process cache is bounded to 32 literals. Dictionary
-blocks, payloads with inconsistent offsets and blocks with more than 64 hit
-rows use the native path. Set `TINYLAMB_DISABLE_LITERAL_SEARCH_JIT=1` for the
+least 128 blocks. Its process cache is bounded to 32 literals. Decoded
+dictionary chunks also call `precheck.kernel->Find` per dictionary entry
+(combined with LCP reuse) before filtering rows by code table, and the row
+selection loop accumulates all hit rows without a `> 64` hit-row fallback gate.
+Payloads with inconsistent offsets fall back to the native path. Set
+`TINYLAMB_DISABLE_LITERAL_SEARCH_JIT=1` for the
 native comparison with the same binary. The Lean model is in
 [`PhysicalJitFusion.lean`](../lean/TinylambOpt/PhysicalJitFusion.lean).
 
@@ -428,7 +435,9 @@ performance have not been established by these measurements.
 Clang's function-type sanitizer probes eight bytes before an indirect call
 target for its type header. LLVM ORC functions do not carry that header and may
 start at the beginning of an executable mapping. Disable only the `function`
-sanitizer on the five JIT invocation wrappers; other ASan/UBSan checks and
+sanitizer on the JIT invocation wrappers (`TINYLAMB_JIT_CALL_BOUNDARY` in
+`expression/jit.cpp`, originally five wrappers and currently 25 ORC call
+boundaries); other ASan/UBSan checks and
 checked arithmetic remain enabled. The former invalid header probe is absent
 in the saved disassembly; all eight JIT and 233 executor tests pass under
 ASan/UBSan. `final-validation.json` records the complete final validation.
@@ -660,8 +669,10 @@ scratch row per worker, and sends only WHERE survivors to the ordinary finish
 path. A one-to-many match is consumed immediately, including combinations across
 multiple build tables; there is no complete intermediate join-output vector.
 
-The current gates require LEFT equality joins with signed INT64 keys, numeric
-payloads, and a restricted total numeric predicate language. NULL keys never
+The current gates accept LEFT equality joins as well as 2-source FULL equality
+joins (`sources.size() == 2 && i == 1`), with signed INT64, DATE, or binary
+VARCHAR keys, numeric payloads, and a restricted total numeric predicate
+language. NULL keys never
 match. No-match rows are NULL-extended unless a proven all-unmatched-rejecting
 predicate permits omission. Unsupported domains/shapes retain the general
 route; no query names, fixture values or known answers are matched. Aggregate

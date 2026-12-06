@@ -47,6 +47,8 @@ class GoogleSqlFrontend {
   // eviction test prove the cache stays bounded instead of only checking that
   // a fresh statement still parses.
   [[nodiscard]] static size_t CachedStatementCountForTest();
+  // Test hook: pure parser for TINYLAMB_PARSE_CACHE_SIZE -> per-shard cap.
+  [[nodiscard]] static size_t ParseCachePerShardLimitForTest(const char* env);
 };
 
 }  // namespace tinylamb

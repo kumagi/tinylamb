@@ -1406,17 +1406,19 @@ Status Logger::TruncateTo(lsn_t valid_end) {
     return StatusError(StatusCode::kCorrupt,
                        "WAL truncation is below the retained segment start");
   }
-  if (dst_ >= 0) {
-    platform::CloseFile(dst_);
-    dst_ = -1;
-  }
-
   const uint64_t tail_index = SegmentIndex(valid_end, segment_size_);
   bool any_segment = false;
+  // Scan before closing dst_ so a directory scan failure leaves the append fd
+  // intact instead of stranding a zombie logger with dst_ == -1 and failed_
+  // unset.
   ASSIGN_OR_RETURN(uint64_t, highest,
                    FindHighestSegment(base_path_, &any_segment));
   if (!any_segment) {
     highest = 0;
+  }
+  if (dst_ >= 0) {
+    platform::CloseFile(dst_);
+    dst_ = -1;
   }
   for (uint64_t index = tail_index + 1; index <= highest; ++index) {
     const std::filesystem::path path = SegmentPath(base_path_, index);

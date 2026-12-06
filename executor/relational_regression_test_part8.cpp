@@ -1495,7 +1495,9 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
       std::optional<relational_detail::Relation>, rebucketed,
       relational_detail::TryExecuteRebucketLeftJoinHist(reader, *select, {}));
 
-  ASSERT_TRUE(rebucketed);
+  if (!rebucketed.has_value()) {
+    FAIL();
+  }
   EXPECT_EQ(rebucketed->rows, canonical_rows);
 }
 

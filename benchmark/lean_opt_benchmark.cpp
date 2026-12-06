@@ -2,10 +2,13 @@
 // Comparative OFF-vs-ON benchmark spanning all 24 integrated Lean optimization
 // workloads (25 proofs) under lean/TinylambOpt/.
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -15,6 +18,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -128,18 +132,68 @@ std::vector<std::string> CollectSortedRows(SqlEngine& engine,
   return out;
 }
 
-size_t CountRows(SqlEngine& engine, TransactionContext& ctx,
-                 const std::string& sql) {
+struct RowDigest {
+  size_t count = 0;
+  uint64_t hash = 0;
+  bool operator==(const RowDigest& o) const = default;
+};
+
+uint64_t HashRowValues(const Row& row) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < row.Count(); ++i) {
+    const Value& v = row[i];
+    h ^= static_cast<uint64_t>(v.type);
+    h *= 1099511628211ULL;
+    if (v.IsNull()) {
+      h ^= 0x9e3779b97f4a7c15ULL;
+    } else if (v.type == ValueType::kInt64) {
+      h ^= static_cast<uint64_t>(v.value.int_value);
+    } else if (v.type == ValueType::kDouble) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, &v.value.double_value, sizeof(bits));
+      h ^= bits;
+    } else if (v.type == ValueType::kVarChar) {
+      for (unsigned char c : v.value.varchar_value) {
+        h ^= c;
+        h *= 1099511628211ULL;
+      }
+    } else {
+      for (unsigned char c : v.AsString()) {
+        h ^= c;
+        h *= 1099511628211ULL;
+      }
+    }
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+bool HasOrderBy(std::string_view sql) {
+  std::string upper(sql);
+  for (char& ch : upper) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  return upper.find("ORDER BY") != std::string::npos;
+}
+
+RowDigest CountAndHashRows(SqlEngine& engine, TransactionContext& ctx,
+                           const std::string& sql, bool order_sensitive) {
   auto res = engine.Execute(ctx, sql);
   if (!res.HasValue()) {
     std::cerr << "Query failed: " << sql << "\nErr: " << engine.LastError()
               << "\nStatus: " << res.GetStatus() << "\n";
     AbortWithCleanup();
   }
-  size_t count = 0;
+  RowDigest digest;
   Row row;
   while (res.Value().Next(&row)) {
-    ++count;
+    ++digest.count;
+    const uint64_t rh = HashRowValues(row);
+    if (order_sensitive) {
+      digest.hash = (digest.hash * 1099511628211ULL) ^ rh;
+    } else {
+      digest.hash += rh;
+    }
     row = Row();
   }
   if (res.Value().GetStatus() != Status::kSuccess) {
@@ -147,7 +201,7 @@ size_t CountRows(SqlEngine& engine, TransactionContext& ctx,
               << "\nStatus: " << res.Value().GetStatus() << "\n";
     AbortWithCleanup();
   }
-  return count;
+  return digest;
 }
 
 template <typename Fn>
@@ -241,7 +295,18 @@ std::string JsonEscape(std::string_view s) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      std::cout << "usage: lean_opt_benchmark\n"
+                   "Runs Lean-verified optimizer parity and latency A/B "
+                   "benchmarks.\n";
+      return 0;
+    }
+    std::cerr << "unknown argument: " << arg << "\n";
+    return 2;
+  }
   const std::string db_path =
       (std::filesystem::temp_directory_path() /
        ("lean_opt_bench_" +
@@ -863,7 +928,8 @@ int main() {
   SqlEngine engine(*db);
 
   for (const WorkloadSpec& spec : workloads) {
-    auto measure_mode = [&](bool disable, std::vector<std::string>* out_rows) {
+    const bool order_sensitive = HasOrderBy(spec.sql);
+    auto set_mode = [&](bool disable) {
       ResetOptFlags(workloads);
       if (disable) {
         static_cast<void>(platform::SetEnv(spec.disable_env.c_str(), "1", 1));
@@ -872,47 +938,73 @@ int main() {
         PreparedPlanCache::Instance().Clear();
         CurrentCompiledPlans().clear();
       }
-      if (spec.print_explain && !disable) {
-        const auto exp =
-            CollectRowsUnsorted(engine, read_ctx, "EXPLAIN " + spec.sql);
-        std::cout << "\n[EXPLAIN " << spec.name << " ON]:\n";
-        for (const auto& line : exp) {
-          std::cout << "  " << line << "\n";
-        }
-      }
-      // 1 warmup iteration (outside timing)
-      *out_rows = CollectSortedRows(engine, read_ctx, spec.sql);
-      std::vector<double> samples;
-      samples.reserve(5);
-      for (int it = 0; it < 5; ++it) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const size_t cur_rows = CountRows(engine, read_ctx, spec.sql);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (cur_rows != out_rows->size()) {
-          std::cerr << "Self-inconsistency within mode for " << spec.name
-                    << "\n";
-          AbortWithCleanup();
-        }
-        const double ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        samples.push_back(ms);
-      }
-      return Median(std::move(samples));
     };
 
-    std::vector<std::string> off_rows;
-    std::vector<std::string> on_rows;
-    const double off_ms = measure_mode(true, &off_rows);
-    const double on_ms = measure_mode(false, &on_rows);
-    ResetOptFlags(workloads);
+    // Warmup & full-row parity collection (preserve order for ORDER BY
+    // queries).
+    set_mode(true);
+    const std::vector<std::string> off_rows =
+        order_sensitive ? CollectRowsUnsorted(engine, read_ctx, spec.sql)
+                        : CollectSortedRows(engine, read_ctx, spec.sql);
+    const RowDigest expected_off =
+        CountAndHashRows(engine, read_ctx, spec.sql, order_sensitive);
 
-    const bool parity = (off_rows == on_rows);
+    set_mode(false);
+    const std::vector<std::string> on_rows =
+        order_sensitive ? CollectRowsUnsorted(engine, read_ctx, spec.sql)
+                        : CollectSortedRows(engine, read_ctx, spec.sql);
+    const RowDigest expected_on =
+        CountAndHashRows(engine, read_ctx, spec.sql, order_sensitive);
+
+    const bool parity = (off_rows == on_rows) && (expected_off == expected_on);
     if (!parity) {
       std::cerr << "PARITY MISMATCH in " << spec.name
                 << " off_rows=" << off_rows.size()
                 << " on_rows=" << on_rows.size() << "\n";
       return 2;
     }
+
+    // Interleave OFF/ON across iterations (alternating first mode) to cancel
+    // monotonic CPU/cache/allocator drift.
+    std::vector<double> off_samples;
+    std::vector<double> on_samples;
+    off_samples.reserve(5);
+    on_samples.reserve(5);
+    for (int it = 0; it < 5; ++it) {
+      const std::array<bool, 2> order = (it % 2 == 0)
+                                            ? std::array<bool, 2>{true, false}
+                                            : std::array<bool, 2>{false, true};
+      for (const bool disable : order) {
+        set_mode(disable);
+        const auto t0 = std::chrono::steady_clock::now();
+        const RowDigest cur =
+            CountAndHashRows(engine, read_ctx, spec.sql, order_sensitive);
+        const auto t1 = std::chrono::steady_clock::now();
+        const RowDigest& expected = disable ? expected_off : expected_on;
+        if (!(cur == expected)) {
+          std::cerr << "Self-inconsistency within mode for " << spec.name
+                    << "\n";
+          AbortWithCleanup();
+        }
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        (disable ? off_samples : on_samples).push_back(ms);
+      }
+    }
+
+    if (spec.print_explain) {
+      set_mode(false);
+      const auto exp =
+          CollectRowsUnsorted(engine, read_ctx, "EXPLAIN " + spec.sql);
+      std::cout << "\n[EXPLAIN " << spec.name << " ON]:\n";
+      for (const auto& line : exp) {
+        std::cout << "  " << line << "\n";
+      }
+    }
+    ResetOptFlags(workloads);
+
+    const double off_ms = Median(std::move(off_samples));
+    const double on_ms = Median(std::move(on_samples));
 
     WorkloadResult res;
     res.spec = spec;

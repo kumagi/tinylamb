@@ -61,7 +61,7 @@ __attribute__((target("avx2"))) slot_t DecodeFixedNoNullAvx2(
       _mm256_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7,
                        6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
   slot_t i = 0;
-  const slot_t vec_end = static_cast<slot_t>(count & ~slot_t{3});
+  const auto vec_end = static_cast<slot_t>(count & ~slot_t{3});
   for (; i < vec_end; i = static_cast<slot_t>(i + 4)) {
     const __m256i raw = _mm256_loadu_si256(
         reinterpret_cast<const __m256i*>(src + (i * sizeof(uint64_t))));
@@ -106,9 +106,8 @@ size_t Row::Serialize(char* dst) const {
     memset(dst, 0, bitmap_size);
     for (size_t i = 0; i < values_.size(); ++i) {
       if (values_[i].IsNull()) {
-        dst[i / 8] |= static_cast<char>(
-            1U << (i % 8));  // NOLINT(bugprone-narrowing-conversions): byte
-                             // mask fits in the low byte.
+        dst[i / 8] = static_cast<char>(static_cast<unsigned char>(dst[i / 8]) |
+                                       (1U << (i % 8)));
       }
     }
     dst += bitmap_size;
@@ -527,6 +526,25 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
 
 StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
                                             const RowDecodePlan& plan) {
+  if (plan.stored_types.size() < plan.stored_count ||
+      plan.stored_slot.size() < plan.stored_count) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "row decode plan stored vectors shorter than stored_count");
+  }
+  if ((plan.has_unsigned && plan.slot_unsigned.size() < plan.kept_count) ||
+      (plan.has_interval && plan.slot_interval.size() < plan.kept_count) ||
+      (plan.has_collation && plan.slot_collation.size() < plan.kept_count)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "row decode plan tag vector shorter than kept_count");
+  }
+  for (slot_t i = 0; i < plan.stored_count; ++i) {
+    const size_t slot = plan.stored_slot[i];
+    if (slot != RowDecodePlan::kNoSlot && slot >= plan.kept_count) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row decode plan slot index out of range");
+    }
+  }
   const char* const original_offset = src;
   constexpr slot_t kNullBitmapFlag = slot_t{1} << 15;
   slot_t encoded_count = 0;
@@ -666,13 +684,16 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       }
       src += consumed;
     }
-    if (slot != RowDecodePlan::kNoSlot && plan.slot_unsigned[slot] != 0 &&
+    if (plan.has_unsigned && plan.slot_unsigned[slot] != 0 &&
         value.type == ValueType::kInt64) {
       value.SetUnsigned();
     }
-    if (slot != RowDecodePlan::kNoSlot && plan.has_interval &&
-        plan.slot_interval[slot] != 0 && !value.IsNull()) {
+    if (plan.has_interval && plan.slot_interval[slot] != 0 && !value.IsNull()) {
       value.SetInterval();
+    }
+    if (plan.has_collation && plan.slot_collation[slot] != 0 &&
+        value.type == ValueType::kVarChar && !value.IsNull()) {
+      value.SetCollation(plan.slot_collation[slot]);
     }
   }
   for (; i < count; ++i) {
@@ -713,13 +734,16 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       }
       src += consumed;
     }
-    if (slot != RowDecodePlan::kNoSlot && plan.slot_unsigned[slot] != 0 &&
+    if (plan.has_unsigned && plan.slot_unsigned[slot] != 0 &&
         value.type == ValueType::kInt64) {
       value.SetUnsigned();
     }
-    if (slot != RowDecodePlan::kNoSlot && plan.has_interval &&
-        plan.slot_interval[slot] != 0 && !value.IsNull()) {
+    if (plan.has_interval && plan.slot_interval[slot] != 0 && !value.IsNull()) {
       value.SetInterval();
+    }
+    if (plan.has_collation && plan.slot_collation[slot] != 0 &&
+        value.type == ValueType::kVarChar && !value.IsNull()) {
+      value.SetCollation(plan.slot_collation[slot]);
     }
   }
   return static_cast<size_t>(src - original_offset);

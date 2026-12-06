@@ -355,105 +355,117 @@ void TransactionManager::DeadlockDetectorLoop() {
             analyzed_generation) {
       continue;
     }
-    analyzed_generation = wait_for_generation_.load(std::memory_order_acquire);
-    // Snapshot the current forward wait-for map (waiter -> holder) under the
-    // mutex, then analyze without it. Each waiter has out-degree <= 1
-    // (functional graph), so tracking per-pass visitation state makes the
-    // cycle walk below O(V + E) = O(V) with each node visited at most once.
-    waits_for.clear();
-    {
-      std::scoped_lock g(wait_for_mu_);
-      const uint64_t snap_gen =
-          wait_for_generation_.load(std::memory_order_acquire);
-      waits_for.reserve(wait_for_edges_.size());
-      for (const auto& [w, e] : wait_for_edges_) {
-        waits_for.emplace(
-            w, WaitSnapshotEdge{.holder = e.holder,
-                                .window = WaitEdgeWindow{.start = e.since_gen,
-                                                         .end = snap_gen}});
+    const uint64_t next_generation =
+        wait_for_generation_.load(std::memory_order_acquire);
+    try {
+      // Snapshot the current forward wait-for map (waiter -> holder) under the
+      // mutex, then analyze without it. Each waiter has out-degree <= 1
+      // (functional graph), so tracking per-pass visitation state makes the
+      // cycle walk below O(V + E) = O(V) with each node visited at most once.
+      waits_for.clear();
+      {
+        std::scoped_lock g(wait_for_mu_);
+        const uint64_t snap_gen =
+            wait_for_generation_.load(std::memory_order_acquire);
+        waits_for.reserve(wait_for_edges_.size());
+        for (const auto& [w, e] : wait_for_edges_) {
+          waits_for.emplace(
+              w, WaitSnapshotEdge{.holder = e.holder,
+                                  .window = WaitEdgeWindow{.start = e.since_gen,
+                                                           .end = snap_gen}});
+        }
       }
-    }
-    if (waits_for.empty()) {
-      continue;
-    }
-    // For every unvisited waiter, walk the forward chain (waiter -> holder ->
-    // ...). Hitting a node on the current path (state == 1) identifies the
-    // unique cycle reachable from this component; hitting an already-finished
-    // node (state == 2) means its outgoing chain was already analyzed. Wound
-    // the maximum-id (youngest) participant of each simultaneous cycle.
-    node_state.clear();
-    node_state.reserve(waits_for.size());
-    already_wounded.clear();
-    const size_t max_hops = waits_for.size() + 1;
-    for (const auto& [start, _] : waits_for) {
-      if (node_state.contains(start)) {
+      if (waits_for.empty()) {
+        analyzed_generation = next_generation;
         continue;
       }
-      path.clear();
-      txn_id_t cur = start;
-      bool found_cycle = false;
-      for (size_t safety = 0; safety < max_hops; ++safety) {
-        const auto [state_it, inserted] = node_state.emplace(cur, uint8_t{1});
-        if (!inserted) {
-          if (state_it->second == 1) {
-            // Found a cycle on the current path. Mark all walked nodes
-            // finished, then truncate path to the cycle members only.
-            for (const txn_id_t n : path) {
-              node_state[n] = 2;
+      // For every unvisited waiter, walk the forward chain (waiter -> holder ->
+      // ...). Hitting a node on the current path (state == 1) identifies the
+      // unique cycle reachable from this component; hitting an already-finished
+      // node (state == 2) means its outgoing chain was already analyzed. Wound
+      // the maximum-id (youngest) participant of each simultaneous cycle.
+      node_state.clear();
+      node_state.reserve(waits_for.size());
+      already_wounded.clear();
+      const size_t max_hops = waits_for.size() + 1;
+      for (const auto& [start, _] : waits_for) {
+        if (node_state.contains(start)) {
+          continue;
+        }
+        path.clear();
+        txn_id_t cur = start;
+        bool found_cycle = false;
+        for (size_t safety = 0; safety < max_hops; ++safety) {
+          const auto [state_it, inserted] = node_state.emplace(cur, uint8_t{1});
+          if (!inserted) {
+            if (state_it->second == 1) {
+              // Found a cycle on the current path. Mark all walked nodes
+              // finished, then truncate path to the cycle members only.
+              for (const txn_id_t n : path) {
+                node_state[n] = 2;
+              }
+              auto dup = std::find(path.begin(), path.end(), cur);
+              if (dup != path.end()) {
+                path.erase(path.begin(), dup);
+                found_cycle = true;
+              }
             }
-            auto dup = std::find(path.begin(), path.end(), cur);
-            if (dup != path.end()) {
-              path.erase(path.begin(), dup);
-              found_cycle = true;
-            }
+            break;
           }
-          break;
+          path.push_back(cur);
+          // cur is waiting for someone; follow the forward edge (waiter ->
+          // holder).
+          const auto it = waits_for.find(cur);
+          if (it == waits_for.end()) {
+            break;  // cur is not waiting; no follow-on.
+          }
+          cur = it->second.holder;
         }
-        path.push_back(cur);
-        // cur is waiting for someone; follow the forward edge (waiter ->
-        // holder).
-        const auto it = waits_for.find(cur);
-        if (it == waits_for.end()) {
-          break;  // cur is not waiting; no follow-on.
+        if (!found_cycle) {
+          for (const txn_id_t n : path) {
+            node_state[n] = 2;
+          }
+          continue;
         }
-        cur = it->second.holder;
+        cycle_windows.clear();
+        cycle_windows.reserve(path.size());
+        for (const txn_id_t member : path) {
+          const auto wit = waits_for.find(member);
+          if (wit != waits_for.end()) {
+            cycle_windows.push_back(wit->second.window);
+          }
+        }
+        if (!IsSimultaneousWaitCycle(cycle_windows)) {
+          continue;
+        }
+        txn_id_t victim = *std::max_element(path.begin(), path.end());
+        if (already_wounded.insert(victim).second) {
+          std::scoped_lock registry_lock(transaction_table_lock);
+          auto found = active_transactions_.find(victim);
+          if (found != active_transactions_.end() && found->second != nullptr) {
+            found->second->Wound();
+          }
+          // Wound() only flips a flag: sleepers blocked in
+          // AcquireWriteIntent's cv wait (possibly on a DIFFERENT shard than
+          // the wounded holder's) never wake from the flag alone. Broadcast
+          // every shard so the victim's own wait and every waiter blocked
+          // behind the victim re-evaluate their predicates promptly.
+          for (VersionShard& shard : version_shards_) {
+            shard.write_intent_released.notify_all();
+          }
+          if (page_manager_ != nullptr) {
+            page_manager_->NotifyTableTailWaiters();
+          }
+        }
       }
-      if (!found_cycle) {
-        for (const txn_id_t n : path) {
-          node_state[n] = 2;
-        }
-        continue;
-      }
-      cycle_windows.clear();
-      cycle_windows.reserve(path.size());
-      for (const txn_id_t member : path) {
-        const auto wit = waits_for.find(member);
-        if (wit != waits_for.end()) {
-          cycle_windows.push_back(wit->second.window);
-        }
-      }
-      if (!IsSimultaneousWaitCycle(cycle_windows)) {
-        continue;
-      }
-      txn_id_t victim = *std::max_element(path.begin(), path.end());
-      if (already_wounded.insert(victim).second) {
-        std::scoped_lock registry_lock(transaction_table_lock);
-        auto found = active_transactions_.find(victim);
-        if (found != active_transactions_.end() && found->second != nullptr) {
-          found->second->Wound();
-        }
-        // Wound() only flips a flag: sleepers blocked in
-        // AcquireWriteIntent's cv wait (possibly on a DIFFERENT shard than
-        // the wounded holder's) never wake from the flag alone. Broadcast
-        // every shard so the victim's own wait and every waiter blocked
-        // behind the victim re-evaluate their predicates promptly.
-        for (VersionShard& shard : version_shards_) {
-          shard.write_intent_released.notify_all();
-        }
-        if (page_manager_ != nullptr) {
-          page_manager_->NotifyTableTailWaiters();
-        }
-      }
+      analyzed_generation = next_generation;
+    } catch (const std::exception& ex) {
+      LOG(WARN) << "DeadlockDetectorLoop: analysis pass failed: " << ex.what();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } catch (...) {
+      LOG(WARN) << "DeadlockDetectorLoop: analysis pass failed with unknown "
+                   "exception";
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
 }
@@ -598,7 +610,8 @@ Status TransactionManager::PreCommit(Transaction& txn,
   }
   std::unique_lock<std::shared_mutex> ddl_layout_guard;
   std::shared_lock<std::shared_mutex> dml_layout_guard;
-  if (!txn.layout_generation_checks_.empty()) {
+  if (!txn.layout_generation_checks_.empty() ||
+      !txn.live_incarnation_checks_.empty()) {
     ddl_layout_guard = std::unique_lock<std::shared_mutex>(layout_commit_mu_);
   } else if (!txn.mutated_incarnations_.empty()) {
     dml_layout_guard = std::shared_lock<std::shared_mutex>(layout_commit_mu_);
@@ -612,13 +625,12 @@ Status TransactionManager::PreCommit(Transaction& txn,
     }
   };
   auto layout_generation_stale = [&]() {
-    for (const auto& check : txn.layout_generation_checks_) {
-      if (check.incarnation != nullptr &&
-          check.incarnation->LayoutGeneration() != check.expected_generation) {
-        return true;
-      }
-    }
-    return false;
+    return std::ranges::any_of(txn.layout_generation_checks_,
+                               [](const auto& check) {
+                                 return check.incarnation != nullptr &&
+                                        check.incarnation->LayoutGeneration() !=
+                                            check.expected_generation;
+                               });
   };
   if (layout_generation_stale()) {
     release_layout_guards();
@@ -627,6 +639,18 @@ Status TransactionManager::PreCommit(Transaction& txn,
                ? StatusError(StatusCode::kConflicts,
                              "table was modified before CREATE INDEX "
                              "committed; retry")
+               : abort_status;
+  }
+  const bool incarnation_dropped =
+      std::ranges::any_of(txn.live_incarnation_checks_, [&](const auto& inc) {
+        return inc != nullptr && !inc->IsLiveOrDroppedBy(txn.ID());
+      });
+  if (incarnation_dropped) {
+    release_layout_guards();
+    const Status abort_status = Abort(txn);
+    return abort_status == Status::kSuccess
+               ? StatusError(StatusCode::kConflicts,
+                             "table was dropped before DDL committed")
                : abort_status;
   }
   // txn.IsFinished() is already reported as kRuntimeError above; no second
@@ -812,11 +836,13 @@ Status TransactionManager::PreCommit(Transaction& txn,
       txn.SetStatus(TransactionStatus::kCommitted);
       try {
         RemoveWaitForEdgesOf(txn.ID());
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                       // during fail-stop without allocating
       }
       try {
         AbortVersions(txn);
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                       // during fail-stop without allocating
       }
       ForgetTransaction(txn);
       // P2995: keep the causal code (bad_alloc -> kNoSpace) instead of
@@ -829,11 +855,13 @@ Status TransactionManager::PreCommit(Transaction& txn,
       txn.SetStatus(TransactionStatus::kCommitted);
       try {
         RemoveWaitForEdgesOf(txn.ID());
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                       // during fail-stop without allocating
       }
       try {
         AbortVersions(txn);
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                       // during fail-stop without allocating
       }
       ForgetTransaction(txn);
       return StatusError(StatusCode::kRuntimeError,
@@ -857,7 +885,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
       const auto wait_start = measure ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
       durable = WaitForWalDurable(commit_end);
-      if (measure && durable == Status::kSuccess) {
+      if (measure) {
         wal_wait_count_.fetch_add(1, std::memory_order_relaxed);
         wal_wait_ns_.fetch_add(
             static_cast<uint64_t>(
@@ -991,7 +1019,10 @@ Status TransactionManager::Abort(Transaction& txn) {
     // like the recovery_ != nullptr branch below.
     Status undo_error = Status::kSuccess;
     try {
-      ApplyTransactionAbortRecords(txn);
+      undo_error = ApplyTransactionAbortRecords(txn);
+      if (undo_error != Status::kSuccess && page_manager_ != nullptr) {
+        fail_stop_.store(true, std::memory_order_release);
+      }
     } catch (...) {
       undo_error = StatusError(StatusCode::kRuntimeError,
                                "abort undo threw without recovery");
@@ -1021,7 +1052,10 @@ Status TransactionManager::Abort(Transaction& txn) {
   Status undo_status = Status::kSuccess;
   try {
     txn.DebugSetPhase("abort-undo-walk");
-    ApplyTransactionAbortRecords(txn);
+    undo_status = ApplyTransactionAbortRecords(txn);
+    if (undo_status != Status::kSuccess && page_manager_ != nullptr) {
+      fail_stop_.store(true, std::memory_order_release);
+    }
     AbortVersions(txn);
     if (txn.HasLogRecord() && logger_ != nullptr) {
       LogRecord abort_log =
@@ -1034,7 +1068,9 @@ Status TransactionManager::Abort(Transaction& txn) {
         txn.prev_lsn_ = appended.MoveValue();
         txn.SetStatus(TransactionStatus::kAborted);
       } else {
-        undo_status = appended.GetStatus();
+        if (undo_status == Status::kSuccess) {
+          undo_status = appended.GetStatus();
+        }
         if (page_manager_ != nullptr && recovery_ != nullptr) {
           fail_stop_.store(true, std::memory_order_release);
         }
@@ -1209,7 +1245,7 @@ bool TransactionManager::AcquireWriteIntent(
   // TINYLAMB_INTENT_NO_PROGRESS_RESET=1 restores the entry-time deadline
   // (diagnostic A/B: the escape hatch then counts wall clock from the first
   // wait, aborting deep-but-moving queues).
-  static const bool kProgressResetDisabled = ProgressResetDisabledFromEnv();
+  const bool progress_reset_disabled = ProgressResetDisabledFromEnv();
   auto check_holder_progress = [&]() -> bool {
     const txn_id_t current = holder_id();
     if (current != observed_holder) {
@@ -1218,7 +1254,7 @@ bool TransactionManager::AcquireWriteIntent(
           current != txn.ID()) {
         AddWaitForEdge(txn.ID(), current, rp);
       }
-      if (!kProgressResetDisabled) {
+      if (!progress_reset_disabled) {
         wait_begin = std::chrono::steady_clock::now();
         intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
         if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
@@ -1798,7 +1834,7 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     }
     return found->second.pending->owner == txn.ID();
   };
-  static const bool kProgressResetDisabled = ProgressResetDisabledFromEnv();
+  const bool progress_reset_disabled = ProgressResetDisabledFromEnv();
   txn.DebugSetPhase("unique-intent-wait");
   while (!available()) {
     const txn_id_t current = holder_id();
@@ -1807,7 +1843,7 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
       if (current != 0 && current != txn.ID()) {
         AddWaitForEdge(txn.ID(), current, rp);
       }
-      if (!kProgressResetDisabled) {
+      if (!progress_reset_disabled) {
         wait_begin = std::chrono::steady_clock::now();
         intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
         if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
@@ -2087,12 +2123,14 @@ TransactionRuntimeStats TransactionManager::RuntimeStats() const {
   }
   size_t active = 0;
   uint64_t oldest_snapshot = 0;
+  bool has_snapshot = false;
   {
     std::scoped_lock lk(transaction_table_lock);
     active = active_transactions_.size();
     for (const auto& [id, snapshot] : active_snapshots_) {
-      if (oldest_snapshot == 0 || snapshot < oldest_snapshot) {
+      if (!has_snapshot || snapshot < oldest_snapshot) {
         oldest_snapshot = snapshot;
+        has_snapshot = true;
       }
     }
   }
@@ -2798,8 +2836,7 @@ TransactionManager::IndexReadGuard::IndexReadGuard(std::shared_mutex& mutex)
   // lock-order inversions and writer-queued deadlocks.
   bool holds_higher = false;
   for (const auto& entry : tls_held_index_read_gates) {
-    if (entry.second > 0 &&
-        std::less<const std::shared_mutex*>()(&mutex, entry.first)) {
+    if (entry.second > 0 && std::less<>()(&mutex, entry.first)) {
       holds_higher = true;
       break;
     }
@@ -3056,7 +3093,7 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
           return Status::kSuccess;
         } catch (const std::bad_alloc&) {
           if (retried_bad_alloc) {
-            return Status::kNoSpace;
+            return Status::kMemoryLimitExceeded;
           }
           retried_bad_alloc = true;
           LOG(ERROR) << "commit publication hit bad_alloc at entry " << next
@@ -3718,33 +3755,40 @@ bool TransactionManager::ReadWalRecordAt(lsn_t lsn, LogRecord* dst,
   return false;
 }
 
-void TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
+Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
   if (page_manager_ == nullptr) {
     txn.staged_records_.clear();
     txn.staged_charge_.ReleaseAll();
     txn.staged_bytes_ = 0;
     txn.wal_reread_mode_ = false;
-    return;
+    return Status::kSuccess;
   }
   if (!txn.IsWalRereadMode()) {
+    Status undo_status = Status::kSuccess;
     if (!txn.staged_records_.empty()) {
-      page_manager_->ApplyTransactionAbort(txn.ID(), txn.staged_records_);
+      undo_status =
+          page_manager_->ApplyTransactionAbort(txn.ID(), txn.staged_records_);
     }
     txn.staged_records_.clear();
     txn.staged_charge_.ReleaseAll();
     txn.staged_bytes_ = 0;
-    return;
+    return undo_status;
   }
   page_manager_->BeginTransactionAbort(txn.ID());
   lsn_t cur = txn.PrevLSN();
   const lsn_t first = txn.FirstLSN();
   LogRecord record;
+  Status first_err = Status::kSuccess;
   while (txn.HasLogRecord() && cur >= first) {
     size_t bytes_read = 0;
     if (!ReadWalRecordAt(cur, &record, &bytes_read)) {
       LOG(ERROR) << "WAL re-read abort failed reading record at LSN " << cur
                  << " for txn " << txn.ID();
       fail_stop_.store(true, std::memory_order_release);
+      if (first_err == Status::kSuccess) {
+        first_err = StatusError(StatusCode::kCorrupt,
+                                "WAL re-read abort failed reading record");
+      }
       break;
     }
     RecordWalRereadBytes(bytes_read);
@@ -3752,7 +3796,11 @@ void TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
         record.type != LogType::kCommit && record.type != LogType::kAbort &&
         record.type != LogType::kBeginCheckpoint &&
         record.type != LogType::kEndCheckpoint) {
-      page_manager_->ApplyTransactionAbortRecord(txn.ID(), record);
+      const Status s =
+          page_manager_->ApplyTransactionAbortRecord(txn.ID(), record);
+      if (s != Status::kSuccess && first_err == Status::kSuccess) {
+        first_err = s;
+      }
     }
     // LSN 0 is a valid first record. The transaction's explicit first LSN,
     // not a zero predecessor, identifies the end of its chain. A corrupt
@@ -3769,6 +3817,7 @@ void TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
   txn.staged_charge_.ReleaseAll();
   txn.staged_bytes_ = 0;
   txn.wal_reread_mode_ = false;
+  return first_err;
 }
 
 bool TransactionManager::WalkWalRecordsForward(

@@ -773,12 +773,16 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
         if (spec.prefix_op == PrefixOp::kSum ||
             spec.prefix_op == PrefixOp::kAvg) {
           int64_t total = 0;
+          double avg_total = 0.0;
           int64_t count = 0;
           const bool is_avg = (spec.prefix_op == PrefixOp::kAvg);
           const bool ok = run_prefix(
               [&](uint32_t r) {
                 if (!src.IsNull(r)) {
-                  if (__builtin_add_overflow(total, src.vals[r], &total)) {
+                  if (is_avg) {
+                    avg_total += static_cast<double>(src.vals[r]);
+                  } else if (__builtin_add_overflow(total, src.vals[r],
+                                                    &total)) {
                     first_overflow_win = std::min(first_overflow_win, w);
                     return false;
                   }
@@ -791,8 +795,7 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                   dst_null[r] = 1;
                   local_any_null[w] = 1;
                 } else if (is_avg) {
-                  out_doubles[w][r] =
-                      static_cast<double>(total) / static_cast<double>(count);
+                  out_doubles[w][r] = avg_total / static_cast<double>(count);
                 } else {
                   out_ints[w][r] = total;
                 }
@@ -1200,17 +1203,17 @@ StatusOr<std::optional<Relation>> TryComputeFlatColumnarWindows(
                 cnt += w_cnt[wk][s];
               }
               if (cnt > 0) {
-                if (tot < static_cast<platform::Int128>(
-                              std::numeric_limits<int64_t>::min()) ||
-                    tot > static_cast<platform::Int128>(
-                              std::numeric_limits<int64_t>::max())) {
-                  return StatusError(StatusCode::kIsInfinity,
-                                     "integer overflow in " + spec.fn_name);
-                }
                 if (is_avg) {
-                  slot_dbl[s] = static_cast<double>(static_cast<int64_t>(tot)) /
-                                static_cast<double>(cnt);
+                  slot_dbl[s] =
+                      static_cast<double>(tot) / static_cast<double>(cnt);
                 } else {
+                  if (tot < static_cast<platform::Int128>(
+                                std::numeric_limits<int64_t>::min()) ||
+                      tot > static_cast<platform::Int128>(
+                                std::numeric_limits<int64_t>::max())) {
+                    return StatusError(StatusCode::kIsInfinity,
+                                       "integer overflow in " + spec.fn_name);
+                  }
                   slot_i64[s] = static_cast<int64_t>(tot);
                 }
                 slot_null[s] = 0;
@@ -2442,8 +2445,35 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
           } else {
             const auto& src = int_cols[ac.typed_idx];
             uint8_t* dst_null = out_nulls[w].data();
-            if (sp.prefix_op == PrefixOp::kSum ||
-                sp.prefix_op == PrefixOp::kAvg) {
+            if (sp.prefix_op == PrefixOp::kAvg) {
+              std::vector<double> sums(num_parts, 0.0);
+              std::vector<int64_t> cnts(num_parts, 0);
+              for (size_t i = 0; i < shard_rows; ++i) {
+                const uint32_t r = item_row[i];
+                if (!src.IsNull(r)) {
+                  const uint32_t p = item_part[i];
+                  sums[p] += static_cast<double>(src.vals[r]);
+                  ++cnts[p];
+                }
+              }
+              double* dst = out_doubles[w].data();
+              std::vector<double> avgs(num_parts, 0.0);
+              for (size_t p = 0; p < num_parts; ++p) {
+                if (cnts[p] > 0) {
+                  avgs[p] = sums[p] / static_cast<double>(cnts[p]);
+                }
+              }
+              for (size_t i = 0; i < shard_rows; ++i) {
+                const uint32_t r = item_row[i];
+                const uint32_t p = item_part[i];
+                if (cnts[p] == 0) {
+                  dst_null[r] = 1;
+                  (*local_any_null)[w] = 1;
+                } else {
+                  dst[r] = avgs[p];
+                }
+              }
+            } else if (sp.prefix_op == PrefixOp::kSum) {
               std::vector<int64_t> sums(num_parts, 0);
               std::vector<int64_t> cnts(num_parts, 0);
               for (size_t i = 0; i < shard_rows; ++i) {
@@ -2457,36 +2487,15 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                   ++cnts[p];
                 }
               }
-              if (sp.prefix_op == PrefixOp::kAvg) {
-                double* dst = out_doubles[w].data();
-                std::vector<double> avgs(num_parts, 0.0);
-                for (size_t p = 0; p < num_parts; ++p) {
-                  if (cnts[p] > 0) {
-                    avgs[p] = static_cast<double>(sums[p]) /
-                              static_cast<double>(cnts[p]);
-                  }
-                }
-                for (size_t i = 0; i < shard_rows; ++i) {
-                  const uint32_t r = item_row[i];
-                  const uint32_t p = item_part[i];
-                  if (cnts[p] == 0) {
-                    dst_null[r] = 1;
-                    (*local_any_null)[w] = 1;
-                  } else {
-                    dst[r] = avgs[p];
-                  }
-                }
-              } else {
-                int64_t* dst = out_ints[w].data();
-                for (size_t i = 0; i < shard_rows; ++i) {
-                  const uint32_t r = item_row[i];
-                  const uint32_t p = item_part[i];
-                  if (cnts[p] == 0) {
-                    dst_null[r] = 1;
-                    (*local_any_null)[w] = 1;
-                  } else {
-                    dst[r] = sums[p];
-                  }
+              int64_t* dst = out_ints[w].data();
+              for (size_t i = 0; i < shard_rows; ++i) {
+                const uint32_t r = item_row[i];
+                const uint32_t p = item_part[i];
+                if (cnts[p] == 0) {
+                  dst_null[r] = 1;
+                  (*local_any_null)[w] = 1;
+                } else {
+                  dst[r] = sums[p];
                 }
               }
             } else {
@@ -2780,12 +2789,16 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
             if (sp.prefix_op == PrefixOp::kSum ||
                 sp.prefix_op == PrefixOp::kAvg) {
               int64_t total = 0;
+              double avg_total = 0.0;
               int64_t count = 0;
               const bool is_avg = (sp.prefix_op == PrefixOp::kAvg);
               const bool ok = run_prefix(
                   [&](uint32_t r) {
                     if (!src.IsNull(r)) {
-                      if (__builtin_add_overflow(total, src.vals[r], &total)) {
+                      if (is_avg) {
+                        avg_total += static_cast<double>(src.vals[r]);
+                      } else if (__builtin_add_overflow(total, src.vals[r],
+                                                        &total)) {
                         int_overflowed.store(true, std::memory_order_relaxed);
                         return false;
                       }
@@ -2798,8 +2811,8 @@ StatusOr<std::optional<Relation>> TryComputeMultiKeyColumnarWindows(
                       dst_null[r] = 1;
                       (*local_any_null)[w] = 1;
                     } else if (is_avg) {
-                      out_doubles[w][r] = static_cast<double>(total) /
-                                          static_cast<double>(count);
+                      out_doubles[w][r] =
+                          avg_total / static_cast<double>(count);
                     } else {
                       out_ints[w][r] = total;
                     }

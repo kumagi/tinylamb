@@ -74,9 +74,7 @@ struct SealedWriteTx {
   __int128 peak = 0;
   for (const int64_t delta : steps) {
     cur += static_cast<__int128>(delta);
-    if (cur > peak) {
-      peak = cur;
-    }
+    peak = std::max(peak, cur);
   }
   if (peak <= 0) {
     return 0;

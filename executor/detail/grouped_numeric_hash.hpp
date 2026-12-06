@@ -181,7 +181,7 @@ class GroupedNumericHash {
   template <typename Fn>
   void Matches(std::span<const Value> probe, std::span<const size_t> keys,
                Fn&& consume) const {
-    if (!Supported() || keys.size() != keys_.size()) {
+    if (!Supported() || heads_.empty() || keys.size() != keys_.size()) {
       return;
     }
     for (size_t key : keys) {
@@ -233,7 +233,7 @@ class GroupedNumericHash {
   struct WorkerArena {
     // Charges die last, after the chunks they account for.
     std::vector<std::shared_ptr<QueryMemoryCharge>> charges;
-    std::vector<std::unique_ptr<char[]>> chunks;
+    std::vector<std::vector<char>> chunks;
     char* cur{nullptr};
     size_t remaining{0};
 
@@ -250,8 +250,8 @@ class GroupedNumericHash {
         if (!charge) {
           return nullptr;
         }
-        auto buf = std::make_unique<char[]>(alloc_size);
-        cur = buf.get();
+        std::vector<char> buf(alloc_size);
+        cur = buf.data();
         remaining = alloc_size;
         charges.push_back(std::move(charge));
         chunks.push_back(std::move(buf));
@@ -319,6 +319,7 @@ class GroupedNumericHash {
   }
 
   StatusOr<bool> Begin(const Schema& schema, size_t rows, size_t workers) {
+    supported_.store(false, std::memory_order_relaxed);
     width_ = schema.ColumnCount();
     if (width_ == 0 || width_ > 32 || rows >= kEnd || keys_.empty()) {
       return false;
@@ -361,12 +362,13 @@ class GroupedNumericHash {
     }
     heads_.assign(buckets, kEnd);
     mask_ = buckets - 1;
+    supported_.store(true, std::memory_order_relaxed);
     return true;
   }
 
   Status Push(size_t worker, size_t first, std::span<const Value> cells) {
-    if (cells.size() % width_ != 0 || first > Size() ||
-        cells.size() / width_ > Size() - first) {
+    if (width_ == 0 || heads_.empty() || cells.size() % width_ != 0 ||
+        first > Size() || cells.size() / width_ > Size() - first) {
       return Status::kInvalidArgument;
     }
     if (worker >= worker_arenas_.size()) {

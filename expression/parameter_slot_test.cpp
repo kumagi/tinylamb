@@ -375,15 +375,14 @@ TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
   EXPECT_FALSE(SameQuerySubtrees(arr1, arr2));
 
   std::vector<Expression> collected;
-  Expression slot = std::make_shared<ParameterSlot>(0, Value(1));
+  auto slot = std::make_shared<ParameterSlot>(0, Value(1));
   Expression agg_with_slot = build_agg(slot, ConstantValueExp(Value(true)));
   EXPECT_TRUE(ContainsParameterSlot(agg_with_slot));
   CollectParameterSlots(&agg_with_slot, &collected);
   EXPECT_EQ(collected.size(), 1U);
   auto pv = std::make_shared<const PreparedValues>(
       std::vector<Value>{Value(int64_t{99})});
-  const Expression rebound =
-      static_cast<const ParameterSlot*>(slot.get())->Rebind(pv);
+  const Expression rebound = slot->Rebind(pv);
   EXPECT_EQ(rebound->Evaluate(Row({}), Schema()), Value(int64_t{99}));
 
   const Expression agg_literal = build_agg(ConstantValueExp(Value(int64_t{7})),
@@ -443,6 +442,16 @@ TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
   std::vector<Expression> win_slots;
   CollectParameterSlots(&win_expr, &win_slots);
   EXPECT_EQ(win_slots.size(), 6U);
+}
+
+TEST(ParameterSlotTest, BytesParameterSlotReportsBytesType) {
+  ParameterSlot slot(0, Value::Bytes("abc"));
+
+  EXPECT_EQ(slot.ResultType(Schema{}).GetType(), TypeTag::kBytes);
+
+  slot.Bind(Value::Bytes("x"));
+
+  EXPECT_EQ(slot.ResultType(Schema{}).GetType(), TypeTag::kBytes);
 }
 
 }  // namespace tinylamb

@@ -676,4 +676,32 @@ TEST(ProtoTextParseTest, EscapesAbsentTypedDefaultsAndExtensionsCoverBranches) {
   }
 }
 
+TEST(ProtoTextParseTest, RepeatedListSyntaxAndOctalUnicodeEscapes) {
+  std::vector<ProtoTextEntry> entries;
+  ParseOrDie("repeated_int32_val: [1, 2, 3]", &entries);
+
+  ASSERT_EQ(entries.size(), 3U);
+  EXPECT_EQ(entries[0].name, "repeated_int32_val");
+  EXPECT_EQ(entries[0].text, "1");
+  EXPECT_EQ(entries[1].text, "2");
+  EXPECT_EQ(entries[2].text, "3");
+
+  std::vector<ProtoTextEntry> empty_entries;
+  ASSERT_TRUE(ParseProtoTextEntries("repeated_int32_val: []", &empty_entries));
+  EXPECT_TRUE(empty_entries.empty());
+
+  Value octal_val;
+  ASSERT_TRUE(TryProtoTextExtractField(R"(int64_val: 1 string_val: "\101\102")",
+                                       "string_val", &octal_val)
+                  .HasValue());
+  EXPECT_EQ(octal_val, Value("AB"));
+
+  Value unicode_val;
+  ASSERT_TRUE(
+      TryProtoTextExtractField(R"(int64_val: 1 string_val: "\u20ac\U0001F600")",
+                               "string_val", &unicode_val)
+          .HasValue());
+  EXPECT_EQ(unicode_val, Value("\xe2\x82\xac\xf0\x9f\x98\x80"));
+}
+
 }  // namespace tinylamb

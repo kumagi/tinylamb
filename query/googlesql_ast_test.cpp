@@ -1822,9 +1822,8 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
 
   EXPECT_TRUE(create.Columns()[0].IsFloat32());
   EXPECT_EQ(create.Columns()[0].GetConstraint().ctype, Constraint::kDefault);
-  EXPECT_DOUBLE_EQ(
-      create.Columns()[0].GetConstraint().value.value.double_value,
-      static_cast<double>(static_cast<float>(1.234567890123456)));
+  EXPECT_DOUBLE_EQ(create.Columns()[0].GetConstraint().value.value.double_value,
+                   static_cast<double>(static_cast<float>(1.234567890123456)));
 
   EXPECT_EQ(create.Columns()[1].MaxLength(), 5U);
   EXPECT_EQ(create.Columns()[2].MaxLength(), 0U);
@@ -1866,6 +1865,33 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
     auto res = GoogleSqlAstVisitor::Visit(*p_ast.Value(), ddl);
     EXPECT_FALSE(res.HasValue()) << "Expected failure for: " << ddl;
   }
+}
+
+TEST(GoogleSqlAstTest, ParseCacheSizeRejectsLeadingWhitespaceSignsAndOverflow) {
+  const size_t default_per_shard =
+      GoogleSqlFrontend::ParseCachePerShardLimitForTest(nullptr);
+  if (default_per_shard == 0) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest(""),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("-1"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest(" -1"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("\t-1"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("+64"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest(" 64"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("15"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest(
+                "99999999999999999999999999999999"),
+            default_per_shard);
+  EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("64"), 4U);
 }
 
 }  // namespace tinylamb

@@ -327,6 +327,14 @@ int main(int argc, char** argv) {
   uint64_t seed = 20260819;
   bool trace_sql = false, use_mysql = false, transport_test = false;
   int transaction_only = -1;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      std::cout << "usage: tpcc_tcp_benchmark --port N [--clients N] "
+                   "[--seconds N] [--warmup N] [--seed N] ...\n";
+      return 0;
+    }
+  }
   if ((argc - 1) % 2 != 0) {
     return 2;  // every option needs a value
   }

@@ -66,8 +66,8 @@ TEST(SortedDistinctRunsTest, FailedAbsorbPreservesBothInputs) {
   // Failed Absorb preserves the rvalue input so the test can verify retry.
   EXPECT_FALSE(left.Absorb(std::move(right)).ok());
   left.SetFailNextMergeForTest(false);
-  // NOLINTNEXTLINE(bugprone-use-after-move): failed Absorb preserves this
-  // input.
+  // Failed Absorb preserves this input.
+  // NOLINTNEXTLINE(bugprone-use-after-move)
   ASSERT_SUCCESS(left.Absorb(std::move(right)));
   std::vector<uint64_t> actual;
   ASSERT_SUCCESS(left.ForEach([&](uint64_t v) { actual.push_back(v); }));

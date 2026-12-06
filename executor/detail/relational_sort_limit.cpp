@@ -98,11 +98,11 @@ Column ProjectionExpressionColumn(std::string_view name,
         if (ch < '0' || ch > '9') {
           return false;
         }
-        const uint64_t d = static_cast<uint64_t>(ch - '0');
+        const auto d = static_cast<uint64_t>(ch - '0');
         if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) {
           return false;
         }
-        v = v * 10 + d;
+        v = (v * 10) + d;
       }
       *out = v;
       return true;
@@ -131,19 +131,17 @@ Column ProjectionExpressionColumn(std::string_view name,
       result.SetIntegerBits(32);
     } else if (base == "float32" || base == "float" || base == "real") {
       result.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
-    } else if (base == "numeric" || base == "decimal" ||
-               base == "bignumeric") {
+    } else if (base == "numeric" || base == "decimal" || base == "bignumeric") {
       const bool is_big = (base == "bignumeric");
       result.SetDeclaredNumericKind(is_big ? DeclaredNumericKind::kBigNumeric
                                            : DeclaredNumericKind::kNumeric);
       if (!params.empty()) {
         const size_t comma = params.find(',');
-        const std::string_view p_sv =
-            trim(comma == std::string_view::npos ? params
-                                                 : params.substr(0, comma));
-        const std::string_view s_sv =
-            comma == std::string_view::npos ? std::string_view{}
-                                            : trim(params.substr(comma + 1));
+        const std::string_view p_sv = trim(
+            comma == std::string_view::npos ? params : params.substr(0, comma));
+        const std::string_view s_sv = comma == std::string_view::npos
+                                          ? std::string_view{}
+                                          : trim(params.substr(comma + 1));
         uint64_t p = 0;
         const bool p_is_max = (p_sv == "max");
         if ((p_is_max && is_big) ||
@@ -1573,7 +1571,7 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
           if (select_output_pos[i].has_value() &&
               !select_list[i].name.empty() &&
               IdentifierEquals(select_list[i].name, name)) {
-            spec.output_col = *select_output_pos[i];
+            spec.output_col = select_output_pos[i];
             spec.use_explicit_collation = has_explicit_collation;
             spec.collation = explicit_collation;
             break;
@@ -1586,7 +1584,7 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
           if (select_output_pos[i].has_value() &&
               select_list[i].expression != nullptr &&
               select_list[i].expression->ToString() == unwrapped_str) {
-            spec.output_col = *select_output_pos[i];
+            spec.output_col = select_output_pos[i];
             spec.use_explicit_collation = has_explicit_collation;
             spec.collation = explicit_collation;
             break;

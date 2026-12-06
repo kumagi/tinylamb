@@ -27,7 +27,7 @@
 |---|---|---|---|
 | D1 | 実装完了 | 2026-09-02 | WAL enqueue latch をレコード完了まで保持する |
 | D2 | 実装完了 | 2026-09-02 | redo/undoを論理的に冪等化する |
-| D3 | 旧実装（退役済み） | 2026-09-02 | DestroyPage redo で FreePage 化し、free list を再構築する（現行は BoundedFreeIdSet / rebuild-free 経路） |
+| D3 | 旧実装（退役済み） | 2026-11-11 更新 | DestroyPage redo で FreePage 化し、free list を再構築する（現行は BoundedFreeIdSet / rebuild-free 経路へ移行済み） |
 | D4 | 実装完了 | 2026-09-02 | WAL順序と外部可視化を分離し、公開前に依存LSNを耐久化する |
 | D5 | 実装完了 | 2026-09-02 | Cascades ルールを強固な前提ゲートで保護し、定期棚卸しする |
 | D6 | 実装完了 | 2026-09-02 | ルート適用、重複集合、最終結果fallbackを併用する |
@@ -35,7 +35,7 @@
 | D8 | 実装完了 | 2026-09-02 | null-safe / RIGHT / FULL を含む spill 対応 hybrid join を実装する |
 | D9 | 実装完了（旧形式互換は撤退） | 2026-11-19 更新 | WAL レコード末尾に CRC32C を追加し、現行 version 8 のみ受理する（2026-12 に kLsmPutBatch で 7→8） |
 | D10 | 旧方式を廃止・snapshot/WAL 復元へ置換 | 2026-11-11 更新 | PageManager が committed 状態を永続化する |
-| D11 | 旧 B+Tree 実装の記録 | 2026-09-02 | root lift-up の前提を厳密化し、subtree を再接続してから回収する |
+| D11 | 旧 B+Tree 実装の記録（退役済み） | 2026-11-11 更新 | 旧 B+Tree の root lift-up 記録（現行 LSM 索引 `index/lsm_index.*` にはルート縮退・foster 機構なし） |
 
 決定者は本タスクのプロジェクトオーナーによる指示とする。決定を実装へ落とす
 際は、決定IDをコミットメッセージ、テスト名、関連ドキュメントに付ける。
@@ -114,32 +114,36 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   検証入口は `recovery/recovery_manager.cpp`、`recovery/recovery_manager_test.cpp`、
   `docs/recovery_invariants.md` を参照。
 
-### 守る不変条件
+### 守る不変条件（現行方式）
 
-- 行削除、index entry削除、行挿入、separator操作は、適用済み状態への再適用で
-  row count、slot、separator、foster link を壊さない。
-- 空slot・不存在keyへのundoは成功するno-opとする。
-- redoが物理変更を伴わなくても、対象ページの論理状態が期待状態なら成功とする。
-- page LSN の値だけを冪等性の根拠にしない。CLR、元レコード、再起動後の再生順が
-  変わっても論理結果を保つ。
-- 破損したページや不正な対象を「正常なno-op」として隠さない。対象の不存在が
-  期待されるundoと、形式破損・構造破損を区別する。
+現行の復旧は `kCommit` を持つトランザクションのみを再適用する2パス走査であり、
+再起動時 UNDO フェーズや旧 B+Tree（separator / foster link / leaf・branch CLR）は
+存在しない（`docs/recovery_invariants.md` 参照）。
 
-### 受け入れ条件
+- 適用済みの行操作・LSM 索引操作・ページ割当/破棄を再適用しても、committed
+  slot/link/entry LSN と allocation state により新しいスナップショット状態を
+  巻き戻さず、行内容・構造整合性を壊さない。
+- redo が物理変更を伴わなくても、対象ページの論理状態が期待状態なら成功とする。
+- 実行時 Abort の巻き戻しは空 slot・不存在 key への取り消しを安全に処理し、
+  破損したページや形式破損・構造破損とは区別して失敗を隠さない。
 
-1. loser INSERT/DELETEを含むDBをクラッシュさせ、`RecoverFrom`、flush、再起動、
-   `RecoverFrom`を2〜3回実行して、RowCount、行内容、索引の構造整合性が毎回
-   一致する。
-2. leaf と branch の削除・挿入CLRを同じログへ再適用しても、構造検査が成功する。
-3. 再適用で物理変更が発生しないケースを成功として検証する。
+（旧 B+Tree 時代の separator / foster link / leaf・branch CLR に関する受け入れ条件は
+旧実装の撤去に伴い歴史的記録となった。現行の受け入れ条件は `RecoverFrom` の
+繰り返し実行および `RecoveryManagerTest` / `table_fuzzer` による冪等・整合性検証とする。）
 
 ---
 
 ## D3. `kSystemDestroyPage` redo
 
-**決定記録**
+**現行方式（2026-11-11 更新・変更注記）**
 
-- 状態: 承認済み
+- 変更日: 2026-11-11（PagePool / B+Tree 廃止に伴う退役、2026-12-06 注記追記）
+- 変更理由: `PagePool` およびオンディスク `kFreePage` free list / B+Tree ページ構造を廃止し、`PageManager` のインメモリ管理と `<db>.db` スナップショット + WAL リプレイへ移行したため。
+- 移行手順: 旧 `kFreePage` 走査による free list 再構築は撤去し、現行の `kSystemDestroyPage` redo は `blocks_.erase` + `free_ids_.Insert(r.pid)`（`BoundedFreeIdSet`）とリカバリ時の生存ページ集合からの空き ID 再構築（rebuild-free 経路）へ置き換えた（free page ヘッダ初期化やページ範囲走査は行わない；詳細は [docs/page_format.md](page_format.md)・[docs/recovery_invariants.md](recovery_invariants.md) を参照）。以下の旧決定記録・不変条件・受け入れ条件は歴史的記録であり、現行の義務ではない。
+
+**旧決定記録**
+
+- 状態: 退役済み（旧実装・2026-09-02 承認）
 - 決定日: 2026-09-02
 - 決定（旧実装・退役済み）: `kSystemDestroyPage` のredoは対象ページを `kFreePage` として初期化し、
   リカバリ完了時にページ範囲を走査して free list を再構築していた。現行コードには `kFreePage`
@@ -149,7 +153,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - 実装範囲: `recovery/recovery_manager.cpp`、`page/page_manager.cpp`、free list、
   `DROP TABLE` とB+Tree node reclaimのリカバリテスト。
 
-### 守る不変条件
+### 守る不変条件（旧実装・歴史的記録）
 
 - DestroyPage redo後のページは、有効なfree page headerを持つ。
 - free list に含まれるページは、catalog、table、index、DPTから生存ページとして
@@ -159,7 +163,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - free list とメタページの内容が矛盾した場合は、生存ページ参照を保護した上で
   走査結果を基準に再構築する。
 
-### 受け入れ条件
+### 受け入れ条件（旧実装・歴史的記録）
 
 1. テーブル作成、DROP、クラッシュ、`RecoverFrom`、再オープンを行い、対象ページが
    free listへ戻り、次の割り当てで再利用できる。
@@ -204,7 +208,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - commit LSNの順序は、依存先のcommit LSNより前にならない。
 - `synchronous_commit` の設定は自身のcommit待機を制御できるが、ユーザーへ返す
   結果が依存するcommitの耐久化バリアを無効化しない。
-- checkpointはコメント中のトランザクション状態や prev LSN を永続化しない。
+- checkpointは実行中（アクティブ）のトランザクション状態（active-txn table）や prev LSN を永続化しない。
   現行の不変条件は docs/recovery_invariants.md / docs/wal_format.md を参照。
 
 ### 受け入れ条件
@@ -357,11 +361,11 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - 状態: 承認済み
 - 決定日: 2026-09-02
 - 決定: WALレコード末尾にCRC32Cを追加し、形式versionを更新する。リーダーは旧形式を
-  CRCなし形式として読み取る計画だったが、旧ストレージ実装の撤去に伴い
-  version 7 (CRC 付き) のみを受理する fail-closed に変更した
-  (`docs/wal_format.md`)。
+  CRCなし形式として読み取る計画だったが、旧ストレージ実装の撤去に伴い現行
+  version のみを受理する fail-closed に変更した（当初 v7、2026-12 に
+  `kLsmPutBatch` 追加で現行 version 8 へ更新、`docs/wal_format.md`）。
 - 理由: レコード内部のビット劣化をtail以外でも検出し、破損したレコード以降を
-  検出した時点で再生を停止する。CRC のない旧形式（v1〜v6）は拒否する。
+  検出した時点で再生を停止する。旧形式（CRC のない v1〜v6 および v7）は拒否する。
 - 実装範囲: `recovery/log_record.cpp/.hpp`、`recovery/logger.cpp`、
   `recovery/recovery_manager.cpp`、`docs/wal_format.md`、形式互換テスト。
 
@@ -370,7 +374,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - CRCの対象範囲は、CRCフィールド自身を除く完全なレコードバイト列で固定する。
 - magic、version、length、payload、CRCを検証してからレコードを適用する。
 - 中間レコードのCRC不一致は、その位置を有効なログ末尾として扱い、後続を再生しない。
-- 現行 version (7) だけを受理し、旧 version と CRC 欠損はともに拒否する。
+- 現行 version (8) だけを受理し、旧 version（v1〜v7）と CRC 欠損はともに拒否する。
 - CRC計算結果は既存の`common/crc32c.hpp`と一致する。
 
 ### 受け入れ条件
@@ -414,21 +418,26 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 
 ---
 
-## D11. B+Tree root lift-up
+## D11. B+Tree root lift-up（退役済み・歴史的記録）
 
-**決定記録**
+**現行方式（2026-11-11 更新・変更注記）**
 
-- 状態: 承認済み
+- 変更日: 2026-11-11（B+Tree 廃止・LSM 索引へ置換、2026-12-06 注記追記）
+- 変更理由: ページ単位の B+Tree（foster chain / separator / root lift-up）を廃止し、`PageManager` 上の MemTable + immutable sorted runs による LSM-Tree 索引（`index/lsm_index.*`）へ置き換えたため。
+- 移行手順: 旧 B+Tree 実装（`b_plus_tree.*`）を撤去し、`LsmIndex` を `PageManager` の LSM 操作への薄いラッパーとして実装した（`root_` はツリー ID であり、`BPlusTree` は `LsmIndex` の型エイリアスのみ）。現行の `index/lsm_index.*` にルート縮退・foster chain・ページ回収 lift-up 機構は存在しない。以下の旧決定記録・不変条件・受け入れ条件 1〜3 はすべて旧 B+Tree 時代の歴史的記録であり、現行の義務や未達項目ではない。
+
+**旧決定記録**
+
+- 状態: 退役済み（旧 B+Tree 実装・2026-09-02 承認）
 - 決定日: 2026-09-02
-- 決定: root lift-upは前提条件が成立した場合だけ実行する。lift時はnext pageの
+- 決定（旧実装）: root lift-upは前提条件が成立した場合だけ実行していた。lift時はnext pageの
   separatorとsubtreeをroot側へ正しく付け替え、旧ページが到達不能になったことを
-  確認してから回収する。
+  確認してから回収していた。
 - 理由: foster chainを壊してsubtreeを孤児化する誤ったliftを防ぎ、既存の削除・挿入・
-  前後走査の構造を維持する。
-- 実装範囲: LSM 索引 (`index/lsm_index.*`) のルート縮退・ページ回収、
-  索引の構造検査を用いた回帰・fuzzテスト。
+  前後走査の構造を維持するため。
+- 旧実装範囲: 旧 B+Tree 実装のルート縮退・ページ回収、索引の構造検査を用いた回帰・fuzzテスト（現行の `index/lsm_index.*` は対象外）。
 
-### 守る不変条件
+### 旧不変条件（歴史的記録・現行コード非適用）
 
 - lift前に、root高さ、foster状態、separator範囲、child数がlift条件を満たす。
 - lift後の全subtreeがrootから辿れる。separator順序とchild範囲が一致する。
@@ -436,14 +445,14 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - 空branchや負のslot indexを有効なpage IDとして扱わない。
 - 前方・後方フルスキャン、挿入、削除、再均衡後の検索結果が一致する。
 
-### 受け入れ条件
+### 旧受け入れ条件（歴史的記録・現行コード非適用）
 
 1. 【歴史的記録】当時は `DISABLED_LiftUpBranchOrphansSiblingRows` を有効化して
    成功させることを受け入れ条件とした。B+Tree 廃止に伴い現行ツリーにはこの
    テストは存在しない(:45 の注記を参照)。
-2. 1葉1行相当のサイズでrandom insert/deleteを1万回行い、構造検査と前後スキャンが
+2. 【歴史的記録】1葉1行相当のサイズでrandom insert/deleteを1万回行い、構造検査と前後スキャンが
    期待集合と一致する。
-3. lift前後で到達可能ページ、free list、max page countが整合する。
+3. 【歴史的記録】lift前後で到達可能ページ、free list、max page countが整合する。
 
 ---
 

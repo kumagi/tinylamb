@@ -10,11 +10,35 @@ from analyze import ENGINES, olap_table, oltp_tables
 
 class AnalyzeTest(unittest.TestCase):
     def test_optional_backends_selected_independently(self):
+        expected_labels = {
+            'tinylamb': 'tinylamb',
+            'postgresql': 'PostgreSQL',
+            'mysql': 'MySQL',
+            'oracle': 'Oracle Free',
+            'duckdb': 'DuckDB',
+        }
+        expected_colors = {
+            'tinylamb': '#d67824',
+            'postgresql': '#326690',
+            'mysql': '#38866a',
+            'oracle': '#b74738',
+            'duckdb': '#927200',
+        }
         for optional in (['duckdb'], ['oracle'], ['oracle', 'duckdb']):
             engines, labels, colors = analyze.selected_engines([{'engine': e} for e in [*ENGINES, *optional]])
             self.assertEqual(engines, (*ENGINES, *optional))
-            self.assertEqual(len(engines), len(labels))
-            self.assertEqual(len(engines), len(colors))
+            self.assertEqual(labels, tuple(expected_labels[e] for e in engines))
+            self.assertEqual(colors, tuple(expected_colors[e] for e in engines))
+
+    def test_duplicate_olap_record_raises(self):
+        records = [
+            dict(kind='olap', suite='micro', rows=10000, workload='count', engine='tinylamb',
+                 status='ok', median_ms=1.0, correct=True),
+            dict(kind='olap', suite='micro', rows=10000, workload='count', engine='tinylamb',
+                 status='ok', median_ms=999.0, correct=True),
+        ]
+        with self.assertRaises(ValueError):
+            olap_table(records, 'micro', 10000)
 
     def test_four_engine_table_keeps_oracle_and_invalid_results(self):
         engines = (*ENGINES, 'oracle')

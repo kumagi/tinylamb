@@ -238,4 +238,29 @@ Decoder& operator>>(Decoder& e, Schema& sc) {
   return e;
 }
 
+Decoder& DecodeLegacySchema(Decoder& e, Schema& sc) {
+  sc.identity_ = Schema::NextLookupIdentity();
+  sc.key_column_index_ = 0;
+  sc.schema_version_ = 0;
+  e >> sc.name_;
+  uint64_t size = 0;
+  e >> size;
+  sc.columns_.clear();
+  if (e.Failed() || size > kMaxSerializedVectorElements ||
+      size > Schema::kMaxColumns) {
+    e.Fail();
+    sc.RefreshDerived();
+    return e;
+  }
+  sc.columns_.resize(static_cast<size_t>(size));
+  for (uint64_t i = 0; i < size; ++i) {
+    DecodeLegacyColumn(e, sc.columns_[i]);
+    if (e.Failed()) {
+      break;
+    }
+  }
+  sc.RefreshDerived();
+  return e;
+}
+
 }  // namespace tinylamb

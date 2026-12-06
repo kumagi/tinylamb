@@ -63,9 +63,7 @@ condition before the next WHEN. This preserves `TryPickBranch` semantics
 exactly: a NULL condition never takes its branch, a raising condition aborts
 the whole CASE in evaluation order, and no match yields ELSE-or-NULL. Branch
 types must unify (CaseExpression::ResultType kInvalid fails Compile, as
-before — such shapes stay on the AST evaluator). The fast interpreter supports the lowering's jumps and Pop operations; VARCHAR/DATE kernels delegate to canonical scalar evaluation. The
-null-check/truthiness unary family (IS [NOT] NULL, IS [NOT] TRUE/FALSE) is
-type-agnostic on both legs and compiles for any operand type. Coverage:
+before — such shapes stay on the AST evaluator). The fast interpreter supports the lowering's jumps and Pop operations; VARCHAR/DATE kernels delegate to canonical scalar evaluation. The `IS [NOT] NULL` unary ops are type-agnostic on both legs; `IS [NOT] TRUE/FALSE` compile into the same `kUnaryInt64` opcode for any operand type, but at evaluation time both the bytecode VM and AST require the `INT64` `BOOL` carrier (or `NULL`) and return `kInvalidArgument` for non-BOOL operands. Coverage:
 `bytecode_test.cpp` (`SearchedCase_*`) and `differential_test.cpp`.
 
 The VARCHAR/DATE fast kernels only cover non-collated, non-interval operands:
@@ -82,7 +80,9 @@ rejected shape.
 three-valued OR accumulator and every candidate compares against a `kDup`
 copy of it (the earlier OR-of-equalities expansion re-evaluated the child
 per candidate, diverging on volatile or erroring children and in emitted
-program size). Per item: `JumpIfTrue -> TAIL; Dup(1); <item_i>; Eq_i; Or`,
+program size). For the first item (`i == 0`): `Dup(0); <item_0>; Eq_0` (no
+`JumpIfTrue` or trailing `Or`); for each subsequent item (`i > 0`):
+`JumpIfTrue -> TAIL; Dup(1); <item_i>; Eq_i; Or`,
 with all `JumpIfTrue`s landing on the shared `TAIL: Pop(1)` that drops the
 child under the final result — a truthy equality skips later candidates and
 their errors exactly like the AST's early return. `kPop` takes the depth of
@@ -131,11 +131,11 @@ bytecode programs:
 | Kernel | Bytecode shape | Notes |
 | --- | --- | --- |
 | INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
-| Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `CASE`, `COALESCE`, `IS [NOT] NULL`, arithmetic, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Selection uses it for any signed-INT64 layout. |
+| Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
-| SUM | aggregate over INT64 column | Serial `AggregationExecutor` only (`executor/aggregation.cpp`); inputs estimated at >= 32,768 rows route to `ParallelAggregationExecutor`, which does not use JIT SUM (see `docs/jit_profile.md`). |
+| SUM | aggregate over INT64 column | Serial `AggregationExecutor` only (`executor/aggregation.cpp`). `ParallelAggregationExecutor` requires `effective_rows >= 32,768` **and** `!integer_columns` (among other gates in `executor/relational_factory.cpp`), so canonical non-DISTINCT signed-INT64 column `SUM` over a scan intentionally stays on serial `AggregationExecutor` and remains JIT-SUM eligible (see `docs/jit_profile.md`). |
 
-Promotion rules (e.g. Selection waits until ~20M rows seen) live in executor
+Promotion rules (default: `JitDefaultThresholdRows()` = 65,536 rows, or early promotion at `JitEarlyPromotionRows()` = 16,384 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an
 existing bytecode program**, not against ad-hoc AST rewrites.
 

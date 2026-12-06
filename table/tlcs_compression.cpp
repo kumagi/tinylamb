@@ -913,18 +913,21 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
     const uint32_t* const dlens = dict_lens.data();
     BitReader reader(encoded, pos);
     const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
-    uint32_t total = 0;
+    uint64_t total = 0;
     for (uint32_t r = 0; r < n; ++r) {
       const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
       if (nulls != nullptr && nulls[r] != 0) {
-        ends_dst[r] = total;
+        ends_dst[r] = static_cast<uint32_t>(total);
         continue;
       }
       if (id >= dict_size) {
         return false;
       }
       total += dlens[id];
-      ends_dst[r] = total;
+      if (total > std::numeric_limits<uint32_t>::max()) {
+        return false;
+      }
+      ends_dst[r] = static_cast<uint32_t>(total);
     }
     return true;
   }
@@ -1026,6 +1029,10 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
     ids_dst[r] = id;
     const uint32_t d_begin = id == 0 ? 0U : dends[id - 1];
     total_bytes += dends[id] - d_begin;
+    if (total_bytes > std::numeric_limits<uint32_t>::max()) {
+      dict_bytes.TrimIfLarge();
+      return false;
+    }
     ends_dst[r] = static_cast<uint32_t>(total_bytes);
   }
 
@@ -1754,7 +1761,7 @@ bool DecodeVarCharPhraseTableImpl(std::span<const uint8_t> encoded,
     bytes_out->reserve(encoded.size() * 2U);
   }
   ends_out->resize(n);
-  uint32_t total = 0;
+  uint64_t total = 0;
   for (uint32_t r = 0; r < n; ++r) {
     uint32_t enc_len = 0;
     if (!ReadVarU32(encoded, &pos, &enc_len) ||
@@ -1764,7 +1771,7 @@ bool DecodeVarCharPhraseTableImpl(std::span<const uint8_t> encoded,
     const size_t row_end = pos + enc_len;
     if (nulls != nullptr && nulls[r] != 0) {
       pos = row_end;
-      (*ends_out)[r] = total;
+      (*ends_out)[r] = static_cast<uint32_t>(total);
       continue;
     }
     while (pos < row_end) {
@@ -1774,6 +1781,9 @@ bool DecodeVarCharPhraseTableImpl(std::span<const uint8_t> encoded,
           return false;
         }
         const uint8_t lit = encoded[pos++];
+        if (total >= std::numeric_limits<uint32_t>::max()) {
+          return false;
+        }
         if (!lengths_only) {
           bytes_out->push_back(static_cast<ByteT>(lit));
         }
@@ -1783,15 +1793,18 @@ bool DecodeVarCharPhraseTableImpl(std::span<const uint8_t> encoded,
           return false;
         }
         const std::string_view sv = phrases[tok];
+        if (total + sv.size() > std::numeric_limits<uint32_t>::max()) {
+          return false;
+        }
         if (!lengths_only) {
           const size_t cur = bytes_out->size();
           bytes_out->resize(cur + sv.size());
           std::memcpy(bytes_out->data() + cur, sv.data(), sv.size());
         }
-        total += static_cast<uint32_t>(sv.size());
+        total += sv.size();
       }
     }
-    (*ends_out)[r] = total;
+    (*ends_out)[r] = static_cast<uint32_t>(total);
   }
   return pos == encoded.size();
 }
@@ -2192,6 +2205,9 @@ bool MatchZstdVarCharUnpackedContains(
   }
   const uint8_t* const base = packed.data();
   const size_t packed_size = packed.size();
+  if (base == nullptr) {
+    return packed_size == 0 && n == 0;
+  }
   const size_t nlen = needle.size();
   // Lean proof:
   // lean/TinylambOpt/ResearchProofs/ClickstreamLayout/Goal_Exec_ConcatSearch.lean

@@ -3520,19 +3520,16 @@ bool SchemaFreePlannerExprSafe(  // NOLINT(misc-no-recursion)
       if (!SchemaFreePlannerExprSafe(memo, in.child_)) {
         return false;
       }
-      for (const Expression& item : in.list_) {
+      return std::ranges::all_of(in.list_, [&](const Expression& item) {
         if (!SchemaFreePlannerExprSafe(memo, item)) {
           return false;
         }
-        if (in.child_->Type() == TypeTag::kColumnValue &&
-            item->Type() == TypeTag::kConstantValue &&
-            !PlannerComparisonTypesCompatible(
-                memo, in.child_->AsColumnValue().GetColumnName(),
-                item->AsConstantValue().GetValue())) {
-          return false;
-        }
-      }
-      return true;
+        return in.child_->Type() != TypeTag::kColumnValue ||
+               item->Type() != TypeTag::kConstantValue ||
+               PlannerComparisonTypesCompatible(
+                   memo, in.child_->AsColumnValue().GetColumnName(),
+                   item->AsConstantValue().GetValue());
+      });
     }
     case TypeTag::kBinaryExp: {
       const auto& bin = expression->AsBinaryExpression();
@@ -4436,7 +4433,7 @@ const RuleSet& RuleSet::Default() {
             if (!rewritten || !*rewritten) {
               continue;
             }
-            const auto rewritten_predicate = *rewritten;
+            const auto& rewritten_predicate = *rewritten;
             const GroupId input = projection.children[0];
             const GroupId filtered = memo.EnsureDerivedGroup(
                 memo.Get(input).relations,
@@ -6187,15 +6184,9 @@ const RuleSet& RuleSet::Default() {
                   return false;
               }
             }
-            for (const Expression& child : ExpressionChildren(
-                     expr)) {  // NOLINT(readability-use-anyofallof):
-                               // recursive short-circuit walk.
-
-              if (!self(self, child)) {
-                return false;
-              }
-            }
-            return true;
+            return std::ranges::all_of(
+                ExpressionChildren(expr),
+                [&](const Expression& child) { return self(self, child); });
           };
           const auto order_insensitive = [&](const LogicalExpression& agg) {
             if (agg.predicate && *agg.predicate &&

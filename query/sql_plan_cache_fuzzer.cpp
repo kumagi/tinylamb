@@ -220,7 +220,7 @@ bool BuildDatabase(const std::vector<std::string>& setup, ScopedDb* out,
   }
   if (out == nullptr || !*out) {
     if (out != nullptr) {
-      const Status st = out->last_reopen_status();
+      const Status& st = out->last_reopen_status();
       const std::string text = ToString(st);
       if (st == Status::kNoSpace || IsHostDiskSpaceError(text)) {
         if (disk_space_error != nullptr) {

@@ -194,7 +194,7 @@ class LsmRunStreamWriter {
     }
     // Upper bound of the v2 encoding (four maximal varints + bytes).
     const size_t entry_bytes =
-        kEntryOverhead + (3 * 10) + e.key.size() + e.value.size();
+        kEntryOverhead + (size_t{3} * 10) + e.key.size() + e.value.size();
     // Readers use lower_bound on block last_keys; an unsorted producer would
     // silently break Find/Seek. Catch it at the primitive boundary.
     if (has_prev_key_ && e.key < prev_key_) {
@@ -234,7 +234,7 @@ class LsmRunStreamWriter {
     }
     AppendVarint(&block_buf_, shared);
     AppendVarint(&block_buf_, e.key.size() - shared);
-    block_buf_.append(e.key, shared, std::string::npos);
+    block_buf_.append(e.key, shared);
     AppendVarint(&block_buf_, e.value.size());
     block_buf_.append(e.value);
     const auto lsn = static_cast<int64_t>(e.committed_lsn);
@@ -1012,6 +1012,7 @@ Status MergeLsmSourcesToFd(
     LsmRunEntry winner_entry;
     if (winner_src == mem_source_id) {
       winner_entry = std::move(mem_cur);
+      mem_cur = LsmRunEntry{};
     } else {
       winner_entry = cursors[winner_src].Current();
     }

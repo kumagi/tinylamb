@@ -24,9 +24,9 @@ bool Identifier(const std::string& s) {
 
 template <class T>
 bool Parse(std::string_view field, T& result) {
-  const char* end = field.data() + field.size();
-  const auto parsed = std::from_chars(field.data(), end, result);
-  return parsed.ec == std::errc{} && parsed.ptr == end;
+  const auto [ptr, ec] =
+      std::from_chars(field.data(), field.data() + field.size(), result);
+  return ec == std::errc{} && ptr == field.data() + field.size();
 }
 
 StatusOr<Value> Cell(std::string_view field, ValueType type) {
@@ -36,13 +36,17 @@ StatusOr<Value> Cell(std::string_view field, ValueType type) {
     case ValueType::kDate:
       return Value::TryDate(field);
     case ValueType::kInt64: {
-      int64_t value;
-      if (Parse(field, value)) return Value(value);
+      int64_t value = 0;
+      if (Parse(field, value)) {
+        return Value(value);
+      }
       break;
     }
     case ValueType::kDouble: {
-      double value;
-      if (Parse(field, value) && std::isfinite(value)) return Value(value);
+      double value = 0.0;
+      if (Parse(field, value) && std::isfinite(value)) {
+        return Value(value);
+      }
       break;
     }
     default:
@@ -53,19 +57,23 @@ StatusOr<Value> Cell(std::string_view field, ValueType type) {
 
 Status AppendField(std::string_view field, ValueType type, ImportColumn& dest) {
   if (type == ValueType::kVarChar) {
-    if (field.size() > std::numeric_limits<bin_size_t>::max())
+    if (field.size() > std::numeric_limits<bin_size_t>::max()) {
       return Status::kTooBigData;
+    }
     dest.bytes.insert(dest.bytes.end(), field.begin(), field.end());
     dest.ends.push_back(static_cast<uint32_t>(dest.bytes.size()));
     return Status::kSuccess;
   }
-  int64_t word;
+  int64_t word = 0;
   if (type == ValueType::kInt64) {
-    if (!Parse(field, word)) return Status::kInvalidArgument;
-  } else if (type == ValueType::kDouble) {
-    double value;
-    if (!Parse(field, value) || !std::isfinite(value))
+    if (!Parse(field, word)) {
       return Status::kInvalidArgument;
+    }
+  } else if (type == ValueType::kDouble) {
+    double value = 0.0;
+    if (!Parse(field, value) || !std::isfinite(value)) {
+      return Status::kInvalidArgument;
+    }
     word = std::bit_cast<int64_t>(value);
   } else {
     ASSIGN_OR_RETURN(int64_t, days, TryParseDateDays(field));
@@ -86,10 +94,11 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
   block.rows = range.rows;
   block.columns.resize(schema.ColumnCount());
   for (size_t c = 0; c < block.columns.size(); ++c) {
-    if (schema.GetColumn(c).Type() == ValueType::kVarChar)
+    if (schema.GetColumn(c).Type() == ValueType::kVarChar) {
       block.columns[c].ends.reserve(range.rows);
-    else
+    } else {
       block.columns[c].words.reserve(range.rows);
+    }
   }
   std::string_view text = range.text;
   for (uint32_t r = 0; r < range.rows; ++r) {
@@ -99,17 +108,20 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
     for (size_t c = 0; c < block.columns.size(); ++c) {
       auto end = row.find('|');
       Status status = Status::kInvalidArgument;
-      if ((end == row.npos) == (c + 1 == block.columns.size())) {
+      if ((end == std::string_view::npos) == (c + 1 == block.columns.size())) {
         status = AppendField(row.substr(0, end), schema.GetColumn(c).Type(),
                              block.columns[c]);
       }
-      if (!status.ok())
+      if (!status.ok()) {
         return StatusError(status.GetCode(),
                            "invalid field in " + std::string(schema.Name()) +
                                " at row " +
                                std::to_string(range.first_row + r + 1) +
                                ", column " + std::to_string(c + 1));
-      if (end != row.npos) row.remove_prefix(end + 1);
+      }
+      if (end != std::string_view::npos) {
+        row.remove_prefix(end + 1);
+      }
     }
   }
   return Status::kSuccess;
@@ -118,9 +130,11 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
 Status LoadParallel(Database& db, const fs::path& input, const Schema& schema,
                     uint64_t expected, size_t jobs) {
   std::ifstream file(input, std::ios::binary);
-  if (!file) return Status::kIOError;
-  constexpr size_t chunk_bytes = 4 * 1024 * 1024;
-  std::vector<char> buffer(1024 * 1024);
+  if (!file) {
+    return Status::kIOError;
+  }
+  constexpr size_t chunk_bytes = size_t{4} * 1024 * 1024;
+  std::vector<char> buffer(size_t{1024} * 1024);
   std::string_view unread;
   std::vector<InputRange> ranges;
   uint64_t total = 0;
@@ -129,21 +143,24 @@ Status LoadParallel(Database& db, const fs::path& input, const Schema& schema,
     ranges.clear();
     wave_first = first;
     while (ranges.size() < capacity) {
-      InputRange range{{}, total, 0};
+      InputRange range{.text = {}, .first_row = total, .rows = 0};
       bool terminated = true;
       while (range.rows < RowPage::kMaxColumnarRows) {
         if (unread.empty()) {
-          file.read(buffer.data(), buffer.size());
-          if (file.bad() || (file.fail() && !file.eof()))
+          file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+          if (file.bad() || (file.fail() && !file.eof())) {
             return Status::kIOError;
+          }
           unread = {buffer.data(), static_cast<size_t>(file.gcount())};
           if (unread.empty()) {
-            if (!terminated)
+            if (!terminated) {
               return StatusError(StatusCode::kInvalidArgument,
                                  "unterminated row");
-            if (total != expected)
+            }
+            if (total != expected) {
               return StatusError(StatusCode::kInvalidArgument,
                                  "row count mismatch");
+            }
             break;
           }
         }
@@ -152,35 +169,43 @@ Status LoadParallel(Database& db, const fs::path& input, const Schema& schema,
         size_t used = 0;
         while (used < unread.size()) {
           const size_t lf = unread.find('\n', used);
-          terminated = lf != unread.npos;
+          terminated = lf != std::string_view::npos;
           if (!terminated) {
             used = unread.size();
             break;
           }
           used = lf + 1;
           ++range.rows;
-          if (total == expected)
+          if (total == expected) {
             return StatusError(StatusCode::kInvalidArgument, "extra row");
+          }
           ++total;
           if (range.rows == RowPage::kMaxColumnarRows ||
-              range.text.size() + used >= chunk_bytes)
+              range.text.size() + used >= chunk_bytes) {
             break;
+          }
         }
         range.text.append(unread.substr(0, used));
         unread.remove_prefix(used);
-        if (terminated && range.text.size() >= chunk_bytes) break;
+        if (terminated && range.text.size() >= chunk_bytes) {
+          break;
+        }
       }
-      if (range.rows == 0) break;
+      if (range.rows == 0) {
+        break;
+      }
       ranges.push_back(std::move(range));
     }
     return ranges.size();
   };
-  TlcsImportSource chunks{UINT32_MAX, jobs,
-                          [&](size_t i, ImportBlock& block) {
-                            return ReadBlock(ranges[i - wave_first], schema,
-                                             block);
-                          },
-                          prepare};
+  TlcsImportSource chunks{.blocks = UINT32_MAX,
+                          .workers = jobs,
+                          .read =
+                              [&](size_t i, ImportBlock& block) {
+                                return ReadBlock(ranges[i - wave_first], schema,
+                                                 block);
+                              },
+                          .prepare = prepare};
   auto ctx = db.BeginContext();
   RETURN_IF_FAIL(db.ImportOfflineTable(ctx, schema.Name(), chunks));
   return ctx.PreCommit();
@@ -193,33 +218,44 @@ Status LoadTable(Database& db, const fs::path& input, const Schema& schema,
     RETURN_IF_FAIL(db.CreateTable(ctx, schema).GetStatus());
     RETURN_IF_FAIL(ctx.PreCommit());
   }
-  if (jobs > 1) return LoadParallel(db, input, schema, expected, jobs);
+  if (jobs > 1) {
+    return LoadParallel(db, input, schema, expected, jobs);
+  }
   std::ifstream file(input, std::ios::binary);
-  if (!file) return Status::kIOError;
+  if (!file) {
+    return Status::kIOError;
+  }
   uint64_t count = 0;
   std::string line;
   auto next = [&](Row& row) -> StatusOr<bool> {
     if (!std::getline(file, line)) {
-      if (file.bad() || !file.eof()) return Status::kIOError;
-      if (count != expected)
+      if (file.bad() || !file.eof()) {
+        return Status::kIOError;
+      }
+      if (count != expected) {
         return StatusError(StatusCode::kInvalidArgument, "row count mismatch");
+      }
       return false;
     }
-    if (++count > expected || file.eof())
+    if (++count > expected || file.eof()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "extra or unterminated row");
+    }
     row.values_.clear();
     std::string_view remaining(line);
     for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
       auto end = remaining.find('|');
-      if ((end == remaining.npos) != (c + 1 == schema.ColumnCount()))
+      if ((end == std::string_view::npos) != (c + 1 == schema.ColumnCount())) {
         return StatusError(StatusCode::kInvalidArgument,
                            "field count mismatch");
+      }
       ASSIGN_OR_RETURN(
           Value, value,
           Cell(remaining.substr(0, end), schema.GetColumn(c).Type()));
       row.values_.push_back(std::move(value));
-      if (end != remaining.npos) remaining.remove_prefix(end + 1);
+      if (end != std::string_view::npos) {
+        remaining.remove_prefix(end + 1);
+      }
     }
     return true;
   };
@@ -234,7 +270,9 @@ Status LoadTable(Database& db, const fs::path& input, const Schema& schema,
 
 Status Build(const fs::path& input, const fs::path& output, size_t jobs) {
   std::ifstream spec(input / "schema.txt");
-  if (!spec) return Status::kIOError;
+  if (!spec) {
+    return Status::kIOError;
+  }
   ASSIGN_OR_RETURN(std::unique_ptr<Database>, db,
                    Database::Create((output / "data").string()));
   std::string line;
@@ -242,37 +280,45 @@ Status Build(const fs::path& input, const fs::path& output, size_t jobs) {
   while (std::getline(spec, line)) {
     std::istringstream fields(line);
     std::string name, count, column, kind;
-    uint64_t expected;
+    uint64_t expected = 0;
     if (!(fields >> name >> count) || !Identifier(name) ||
-        !Parse(count, expected))
+        !Parse(count, expected)) {
       return Status::kInvalidArgument;
+    }
     std::vector<Column> columns;
     std::unordered_set<std::string> names;
     while (fields >> column) {
       if (!(fields >> kind) || !Identifier(column) ||
-          !names.insert(column).second)
+          !names.insert(column).second) {
         return Status::kInvalidArgument;
-      ValueType type;
-      if (kind == "I")
+      }
+      ValueType type{};
+      if (kind == "I") {
         type = ValueType::kInt64;
-      else if (kind == "F")
+      } else if (kind == "F") {
         type = ValueType::kDouble;
-      else if (kind == "S")
+      } else if (kind == "S") {
         type = ValueType::kVarChar;
-      else if (kind == "D")
+      } else if (kind == "D") {
         type = ValueType::kDate;
-      else
+      } else {
         return Status::kInvalidArgument;
+      }
       columns.emplace_back(std::string_view(column), type);
-      if (kind == "S") columns.back().SetTextDomain(TextDomain::kString);
+      if (kind == "S") {
+        columns.back().SetTextDomain(TextDomain::kString);
+      }
     }
-    if (columns.empty() || columns.size() > Schema::kMaxColumns)
+    if (columns.empty() || columns.size() > Schema::kMaxColumns) {
       return Status::kInvalidArgument;
+    }
     RETURN_IF_FAIL(LoadTable(*db, input / (name + ".tbl"),
                              Schema(name, std::move(columns)), expected, jobs));
     ++tables;
   }
-  if (spec.bad() || !tables) return Status::kInvalidArgument;
+  if (spec.bad() || tables == 0) {
+    return Status::kInvalidArgument;
+  }
   return db->WriteCheckpoint(false).GetStatus();
 }
 }  // namespace
@@ -301,9 +347,16 @@ int main(int argc, char** argv) {
     }
     struct Cleanup {
       fs::path path;
+      explicit Cleanup(fs::path p) : path(std::move(p)) {}
+      Cleanup(const Cleanup&) = delete;
+      Cleanup& operator=(const Cleanup&) = delete;
+      Cleanup(Cleanup&&) = delete;
+      Cleanup& operator=(Cleanup&&) = delete;
       ~Cleanup() {
         std::error_code ec;
-        if (!path.empty()) fs::remove_all(path, ec);
+        if (!path.empty()) {
+          fs::remove_all(path, ec);
+        }
       }
     } cleanup{staging};
     auto status = tinylamb::Build(argv[1], staging, jobs);

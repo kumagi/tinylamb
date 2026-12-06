@@ -47,8 +47,12 @@ bool IsInt64Column(const Schema& sc, slot_t col) {
 }
 
 bool IsVarcharColumn(const Schema& sc, slot_t col) {
-  return col < sc.ColumnCount() &&
-         sc.GetColumn(col).Type() == ValueType::kVarChar;
+  if (col >= sc.ColumnCount()) {
+    return false;
+  }
+  const Column& c = sc.GetColumn(col);
+  return c.Type() == ValueType::kVarChar && c.GetCollation() == 0 &&
+         !c.IsInterval();
 }
 
 // The literal domain must match the column's declared type. A decimal
@@ -877,11 +881,11 @@ void ScanRun(const SortedRun& run, const Schema& sc, const Fragment& frag,
               ? run.Size()
               : run.LowerBound(MemcomparableInt64KeyOf(*frag.range_hi + 1));
   }
-  if (frag.access == AccessMode::kPoint) {
-    begin = run.LowerBound(MemcomparableInt64KeyOf(*frag.point_key));
-    end = *frag.point_key == INT64_MAX
-              ? run.Size()
-              : run.LowerBound(MemcomparableInt64KeyOf(*frag.point_key + 1));
+  if (frag.access == AccessMode::kPoint && frag.point_key.has_value()) {
+    const int64_t pk = *frag.point_key;
+    begin = run.LowerBound(MemcomparableInt64KeyOf(pk));
+    end = pk == INT64_MAX ? run.Size()
+                          : run.LowerBound(MemcomparableInt64KeyOf(pk + 1));
   }
   state->bytes_touched += run.Blob().size();
   Row decoded;
@@ -1973,6 +1977,11 @@ CostReport Estimate(Runtime runtime, const ArtifactSet& artifacts,
     report.rows_proved_pass = report.rows_in;
     report.rows_unknown = 0;
   }
+  if (!IsInt64Column(sc, sc.KeyColumnIndex()) && artifacts.size() > 1) {
+    report.coverage = Coverage::kNone;
+    report.duplicate_elimination = DuplicateElimination::kNotAccounted;
+    return report;
+  }
   if (residual.empty()) {
     report.coverage = Coverage::kFull;
     // Execute folds duplicates only when the key column decodes as int64
@@ -2125,8 +2134,18 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     }
     const Schema& art_sc =
         (artifacts[0].schema != nullptr) ? *artifacts[0].schema : schema;
-    const std::vector<TopKEntry> entries = TopKColumn(
-        *artifacts[0].chunk, spec.col, spec.k, spec.descending, &art_sc);
+    bool topk_ok = true;
+    const std::vector<TopKEntry> entries =
+        TopKColumn(*artifacts[0].chunk, spec.col, spec.k, spec.descending,
+                   &art_sc, nullptr, &topk_ok);
+    if (!topk_ok) {
+      result.rejected = true;
+      result.coverage = Coverage::kNone;
+      result.status =
+          StatusError(StatusCode::kCorruption,
+                      "TopK fragment encountered corrupt column data");
+      return result;
+    }
     result.top_k = entries;
     result.output_rows = entries.size();
     result.coverage = Coverage::kFull;
@@ -2189,6 +2208,29 @@ StatusOr<ExecResult> Execute(Runtime runtime, const ArtifactSet& artifacts,
     result.coverage = Coverage::kNone;
     result.status = StatusError(StatusCode::kCorruption,
                                 "fragment scan encountered corrupt row data");
+    return result;
+  }
+  // Without an int64 key, ResolveDuplicates cannot match updated versions or
+  // tombstones across multiple artifacts. Serving both versions as a proved
+  // full-coverage result would double-count updated rows; reject instead.
+  if (!state.key_dedup_possible && artifacts.size() > 1) {
+    result.rejected = true;
+    result.coverage = Coverage::kNone;
+    result.status = StatusError(
+        StatusCode::kNotImplemented,
+        "fragment multi-artifact deduplication requires an int64 key column");
+    return result;
+  }
+  // A keyless row (NULL int64 key) also cannot participate in cross-artifact
+  // duplicate resolution.
+  if (state.key_dedup_possible && artifacts.size() > 1 &&
+      std::any_of(state.rows.begin(), state.rows.end(),
+                  [](const SurvivingRow& r) { return !r.has_key; })) {
+    result.rejected = true;
+    result.coverage = Coverage::kNone;
+    result.status = StatusError(
+        StatusCode::kNotImplemented,
+        "fragment multi-artifact deduplication cannot resolve keyless rows");
     return result;
   }
   // A tombstone hides its whole key group. Without an int64 key the scan

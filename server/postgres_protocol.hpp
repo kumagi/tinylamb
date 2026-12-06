@@ -173,7 +173,8 @@ std::string NegotiateProtocolVersion(
 // Cap on the statements one split emits, bounding what a single 16 MiB Q
 // message can make the splitter allocate (`a;a;a;...` is ~8M non-empty
 // one-character statements). Overflow returns kInvalidArgument instead of
-// hundreds of MB of transient strings.
+// hundreds of MB of transient strings. Passing max_statements = 0 disables
+// the cap (unlimited).
 inline constexpr size_t kMaxSqlStatements = 100000;
 
 StatusOr<std::vector<std::string>> SplitSqlStatements(

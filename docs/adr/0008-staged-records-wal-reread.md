@@ -1,6 +1,6 @@
 # 大きなトランザクションはログの写しを捨てて WAL から読み戻す
 
-Status: accepted（2026-11-16 決定、2026-11-17 P6a 実装済み: `transaction/transaction*.{hpp,cpp}`、既定 4 MiB）
+Status: accepted（2026-11-16 決定、2026-11-17 P6a 実装済み: `transaction/transaction*.{hpp,cpp}`、設定既定 4 MiB・`kTx` プール上限の 1/4（下限 4 KiB）で動的クランプ）
 決定者: ユーザーの委任による Claude の判断
 関連: [`ooca-v2.md`](../../ooca-v2.md) §4 D6、[recovery invariants](../recovery_invariants.md)
 
@@ -45,8 +45,11 @@ Status: accepted（2026-11-16 決定、2026-11-17 P6a 実装済み: `transaction
 
 - 実行時 Abort が WAL を読むようになる。`recovery_invariants.md` の
   「Runtime abort and replay」節は実装時に更新済み（WAL の prev_lsn 鎖を後ろ向きに読む記述へ）。
-- しきい値の初期値は 4 MiB とし、`tx` プールの予約から払う
-  （[ADR 0003](0003-memory-budget-thresholds.md)）。
+- しきい値の設定既定値は 4 MiB とし、`tx` プールの予約から払う
+  （[ADR 0003](0003-memory-budget-thresholds.md)）。実行時の実効しきい値
+  （`TransactionManager::EffectiveWalRereadThresholdBytes`）は、有効な `kTx`
+  プール上限がある場合は `min(configured, max(4 KiB, EffectivePoolMaxBytes(kTx) / 4))`
+  に動的にクランプされるため、小さいプールでは 4 MiB 未満でも WAL 読み戻しモードに入る。
 - 読み戻しモードに入った回数と読み戻したバイト数を統計に出す。
 
 ## 採用条件

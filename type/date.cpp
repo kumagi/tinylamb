@@ -274,7 +274,7 @@ std::string FormatDateDaysForDisplay(int64_t days) {
           std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u BC",
                         bc_year, unsigned(ymd.month()), unsigned(ymd.day()));
       if (written > 0 && static_cast<size_t>(written) < buffer.size()) {
-        return std::string(buffer.data(), static_cast<size_t>(written));
+        return {buffer.data(), static_cast<size_t>(written)};
       }
     }
   }

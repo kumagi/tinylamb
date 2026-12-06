@@ -1119,7 +1119,7 @@ class TableDropFinishHook final : public TransactionFinishHook {
       if (on_commit_erase_) {
         try {
           on_commit_erase_();
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
         }
       }
       if (!tlcs_path_.empty()) {
@@ -1179,7 +1179,7 @@ class CreateTableFinishHook final : public TransactionFinishHook {
     if (status == TransactionStatus::kAborted && on_abort_) {
       try {
         on_abort_();
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
       }
     }
   }
@@ -1236,6 +1236,40 @@ bool Deserialize(std::string_view from, Deserializable* dst) {
   // eofbit alone is fine (payload fully consumed); failbit/badbit mean a
   // short read or an oversized length field.
   return !ss.fail();
+}
+
+bool Deserialize(std::string_view from, Table* dst) {
+  {
+    std::stringstream ss;
+    ss.write(from.data(), static_cast<std::streamsize>(from.size()));
+    ss.seekg(0);
+    Decoder ext(ss);
+    Table decoded;
+    try {
+      ext >> decoded;
+      if (!ss.fail() && ext.AtEnd()) {
+        *dst = std::move(decoded);
+        return true;
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  {
+    std::stringstream ss;
+    ss.write(from.data(), static_cast<std::streamsize>(from.size()));
+    ss.seekg(0);
+    Decoder ext(ss);
+    Table decoded;
+    try {
+      DecodeLegacyTable(ext, decoded);
+      if (!ss.fail() && ext.AtEnd()) {
+        *dst = std::move(decoded);
+        return true;
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  return false;
 }
 
 constexpr uint64_t kStatisticsMetaMagic =
@@ -1308,6 +1342,7 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 void Database::MarkCatalogMutated(TransactionContext& ctx) {
   ctx.txn_.MarkCatalogDirty();
 }
@@ -1637,7 +1672,7 @@ Status Database::DropTable(TransactionContext& ctx,
     }
     RETURN_IF_FAIL(iter.GetStatus());
     incarnation = tbl.incarnation_state_;
-    if (incarnation == nullptr || !incarnation->BeginDrop()) {
+    if (incarnation == nullptr || !incarnation->BeginDrop(ctx.txn_.ID())) {
       return Status::kConflicts;
     }
     const std::string tlcs_path =
@@ -1867,8 +1902,10 @@ Status WriteViewIndex(BPlusTree& functions, TransactionContext& ctx,
       ctx.txn_, std::string(Database::kViewIndexKey), EncodeViewIndex(names));
   if (inserted != Status::kSuccess) {
     if (previous_record.has_value()) {
-      (void)functions.Insert(ctx.txn_, std::string(Database::kViewIndexKey),
-                             std::string(*previous_record));
+      const Status ignored =
+          functions.Insert(ctx.txn_, std::string(Database::kViewIndexKey),
+                           std::string(*previous_record));
+      static_cast<void>(ignored);
     }
     return inserted;
   }
@@ -1941,11 +1978,16 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   if (existing != Status::kSuccess && existing != Status::kNotExists) {
     if (index_changed) {
       if (previous_index.has_value()) {
-        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
-        (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
-                                std::string(*previous_index));
+        const Status del_ignored =
+            functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        const Status ins_ignored = functions_.Insert(
+            ctx.txn_, std::string(kViewIndexKey), std::string(*previous_index));
+        static_cast<void>(del_ignored);
+        static_cast<void>(ins_ignored);
       } else {
-        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        const Status del_ignored =
+            functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        static_cast<void>(del_ignored);
       }
       MarkCatalogMutated(ctx);
     }
@@ -1954,15 +1996,22 @@ Status Database::PutViewDefinition(TransactionContext& ctx,
   Status inserted = functions_.Insert(ctx.txn_, key, std::string(query_text));
   if (inserted != Status::kSuccess) {
     if (existing_view.HasValue()) {
-      (void)functions_.Insert(ctx.txn_, key, existing_view.Value());
+      const Status restore_ignored =
+          functions_.Insert(ctx.txn_, key, existing_view.Value());
+      static_cast<void>(restore_ignored);
     }
     if (index_changed) {
       if (previous_index.has_value()) {
-        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
-        (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
-                                std::string(*previous_index));
+        const Status del_ignored =
+            functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        const Status ins_ignored = functions_.Insert(
+            ctx.txn_, std::string(kViewIndexKey), std::string(*previous_index));
+        static_cast<void>(del_ignored);
+        static_cast<void>(ins_ignored);
       } else {
-        (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        const Status del_ignored =
+            functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+        static_cast<void>(del_ignored);
       }
     }
     MarkCatalogMutated(ctx);
@@ -2018,9 +2067,12 @@ Status Database::DeleteViewDefinition(TransactionContext& ctx,
   Status deleted = functions_.Delete(ctx.txn_, ViewKey(name));
   if (deleted != Status::kSuccess && deleted != Status::kNotExists) {
     if (erased > 0 && previous_index.has_value()) {
-      (void)functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
-      (void)functions_.Insert(ctx.txn_, std::string(kViewIndexKey),
-                              std::string(*previous_index));
+      const Status del_ignored =
+          functions_.Delete(ctx.txn_, std::string(kViewIndexKey));
+      const Status ins_ignored = functions_.Insert(
+          ctx.txn_, std::string(kViewIndexKey), std::string(*previous_index));
+      static_cast<void>(del_ignored);
+      static_cast<void>(ins_ignored);
     }
     MarkCatalogMutated(ctx);
     return deleted;
@@ -2060,6 +2112,18 @@ Status Database::RenameTable(TransactionContext& ctx,
     // stable; nothing to move.
     return Status::kSuccess;
   }
+  // Reject renaming a table whose drop is already in flight and keep a
+  // short-lived lease across RenameTable so DropTable cannot quiesce
+  // mid-rename. Registering the incarnation for PreCommit liveness verification
+  // prevents a later DropTable from committing before this transaction and
+  // letting our target catalog entry resurrect freed pages.
+  StatusOr<TableLease> rename_lease = tbl.AcquireLease(ctx.txn_.ID());
+  if (!rename_lease.HasValue()) {
+    return StatusError(
+        StatusCode::kConflicts,
+        "cannot rename table " + canonical + " because it is being dropped");
+  }
+  ctx.txn_.AddLiveIncarnationCheck(tbl.incarnation_state_);
   // Target existence must be checked case-insensitively (same reasoning as
   // CreateTable).
   {
@@ -2144,9 +2208,12 @@ Status Database::RenameTable(TransactionContext& ctx,
         return def.GetStatus();
       }
       if (ViewSqlReferencesTable(def.Value(), canonical)) {
-        return StatusError(StatusCode::kConflicts,
-                           "cannot rename table " + canonical +
-                               " because view " + view_name + " references it");
+        std::string msg = "cannot rename table ";
+        msg += canonical;
+        msg += " because view ";
+        msg += view_name;
+        msg += " references it";
+        return StatusError(StatusCode::kConflicts, std::move(msg));
       }
     }
   }
@@ -2347,9 +2414,8 @@ Status Database::RenameTable(TransactionContext& ctx,
                 db_->table_incarnations_.erase(new_it);
               }
             }
-            db_->table_incarnations_[old_name_] = incarnation_;
           }
-        } catch (...) {
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
         }
       }
 
@@ -3084,7 +3150,7 @@ Status Database::ImportOfflineTable(TransactionContext& ctx,
 Status Database::ImportOfflineTable(TransactionContext& ctx,
                                     std::string_view name,
                                     const TlcsImportSource& source) {
-  if (!source.read || !source.workers || ctx.txn_.IsReadOnly() ||
+  if (!source.read || source.workers == 0 || ctx.txn_.IsReadOnly() ||
       ctx.txn_.HasLogRecord()) {
     return Status::kInvalidArgument;
   }
@@ -3116,11 +3182,15 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   const bool force_recompact =
       ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_TLCS_RECOMPACT") != nullptr;
   std::shared_ptr<const TlcsFile> existing_tlcs = tbl.GetBackingTlcsStore();
-  if (next || chunks) {
-    if (existing_tlcs || tbl.IndexCount() != 0) return Status::kInvalidArgument;
+  if (next || chunks != nullptr) {
+    if (existing_tlcs || tbl.IndexCount() != 0) {
+      return Status::kInvalidArgument;
+    }
     for (slot_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
       const Column& column = tbl.GetSchema().GetColumn(i);
-      if (!column.GetConstraint().IsNothing()) return Status::kInvalidArgument;
+      if (!column.GetConstraint().IsNothing()) {
+        return Status::kInvalidArgument;
+      }
     }
   }
   if (!force_recompact && existing_tlcs != nullptr &&
@@ -3498,6 +3568,12 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     std::string backup_path;
     bool has_backup{false};
     Action action{Action::kRevert};
+    ExistingTlcsBackupGuard(std::string final_p, std::string backup_p)
+        : final_path(std::move(final_p)), backup_path(std::move(backup_p)) {}
+    ExistingTlcsBackupGuard(const ExistingTlcsBackupGuard&) = delete;
+    ExistingTlcsBackupGuard& operator=(const ExistingTlcsBackupGuard&) = delete;
+    ExistingTlcsBackupGuard(ExistingTlcsBackupGuard&&) = delete;
+    ExistingTlcsBackupGuard& operator=(ExistingTlcsBackupGuard&&) = delete;
     ~ExistingTlcsBackupGuard() {
       if (!has_backup) {
         return;
@@ -3509,7 +3585,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
         std::filesystem::rename(backup_path, final_path, ec);
       }
     }
-  } backup_guard{.final_path = final_path, .backup_path = backup_path};
+  } backup_guard(final_path, backup_path);
   {
     std::error_code exists_ec;
     if (std::filesystem::exists(final_path, exists_ec)) {

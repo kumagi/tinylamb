@@ -336,6 +336,7 @@ Schema AggregationPlan::GenerateSchema() const {
         }
       } catch (const std::exception&) {
         // Keep the legacy Int64 default when argument type resolution throws.
+        type = ValueType::kInt64;
       }
     }
     columns.emplace_back(agg.name, type);

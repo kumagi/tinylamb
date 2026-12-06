@@ -107,7 +107,11 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
       default:
         return std::nullopt;
     }
-    cols.emplace_back(ColumnName(std::string(c.Name().name)), vt);
+    Column col(ColumnName(std::string(c.Name().name)), vt);
+    col.SetInterval(c.IsInterval());
+    col.SetCollation(c.GetCollation());
+    col.SetTextDomain(c.GetTextDomain());
+    cols.push_back(std::move(col));
   }
   return Schema(std::string(schema.Name()), std::move(cols));
 }
@@ -1341,7 +1345,7 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         index.emplace_back(key_off, row_off, false);
       }
     }
-    if (static_cast<uint64_t>(row_id) == total_rows) {
+    if (std::cmp_equal(row_id, total_rows)) {
       const uint64_t serialized_bytes = blob.size();
       SortedRun run(std::move(blob), std::move(index),
                     layout_generation.load(std::memory_order_relaxed));

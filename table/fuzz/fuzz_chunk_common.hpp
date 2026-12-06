@@ -524,6 +524,36 @@ inline bool DeserializeRoundTrips(const PaxChunk& src, const Schema& sc) {
       a.hash_idx_log2 != b.hash_idx_log2 || a.pgm_eps != b.pgm_eps) {
     return false;
   }
+  for (size_t i = 0; i < a.inv_index.size(); ++i) {
+    const auto& ca = a.inv_index[i];
+    const auto& cb = b.inv_index[i];
+    if (ca.group != cb.group || ca.column != cb.column ||
+        ca.postings.size() != cb.postings.size()) {
+      return false;
+    }
+    for (size_t j = 0; j < ca.postings.size(); ++j) {
+      if (ca.postings[j].value != cb.postings[j].value ||
+          ca.postings[j].rows != cb.postings[j].rows) {
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < a.xor_cells.size(); ++i) {
+    const auto& xa = a.xor_cells[i];
+    const auto& xb = b.xor_cells[i];
+    if (xa.group != xb.group || xa.column != xb.column || xa.seed != xb.seed ||
+        xa.table != xb.table) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.pgm_segments.size(); ++i) {
+    const auto& pa = a.pgm_segments[i];
+    const auto& pb = b.pgm_segments[i];
+    if (pa.key != pb.key || pa.pos != pb.pos ||
+        std::memcmp(&pa.slope, &pb.slope, sizeof(double)) != 0) {
+      return false;
+    }
+  }
   for (size_t i = 0; i < src.TotalRowCount(); ++i) {
     auto ra = src.ReadRow(i, sc);
     auto rb = d.ReadRow(i, sc);

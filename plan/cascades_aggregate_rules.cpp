@@ -1864,11 +1864,15 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                 // both relations.
                 const std::vector<std::string> out_rels =
                     memo.Get(group).relations;
-                const GroupId win_base = memo.EnsureDerivedGroup(
-                    out_rels,
-                    "self_join_win_base:" + std::to_string(s_rel.size()) + ":" +
-                        s_rel + ":" + GroupIdsTag({s_id, agg_id}) +
-                        shared_table);
+                std::string win_base_tag = "self_join_win_base:";
+                win_base_tag += std::to_string(s_rel.size());
+                win_base_tag += ':';
+                win_base_tag += s_rel;
+                win_base_tag += ':';
+                win_base_tag += GroupIdsTag({s_id, agg_id});
+                win_base_tag += shared_table;
+                const GroupId win_base =
+                    memo.EnsureDerivedGroup(out_rels, win_base_tag);
                 if (win_base == group || win_base == s_id ||
                     win_base == agg_id) {
                   continue;

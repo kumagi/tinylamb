@@ -143,6 +143,9 @@ inline uint16_t ReadBE16(const char* p) {
 }
 
 inline uint64_t ReadBE64(const char* p) {
+  if (p == nullptr) {
+    return 0;
+  }
   uint64_t v{};
   memcpy(&v, p, sizeof(uint64_t));
   return be64toh(v);
@@ -1608,6 +1611,8 @@ uint64_t WaveletRPrefixCount(const WaveletRRegion& p, uint64_t bound,
                              bool inclusive);
 uint64_t WaveletRSumRange(const WaveletRRegion& p, uint32_t level,
                           uint32_t left, uint32_t right);
+platform::Int128 WaveletRSumRange128(const WaveletRRegion& p, uint32_t level,
+                                     uint32_t left, uint32_t right);
 uint64_t WaveletRRangeSum(const WaveletRRegion& p, uint32_t level,
                           uint32_t left, uint32_t right, uint64_t prefix,
                           uint32_t remaining, uint64_t low, uint64_t high);

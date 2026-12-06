@@ -359,7 +359,7 @@ fragment F × 1   E2.Source@W0 → FinalTopK(total DESC, 10) → pgwire
 
 ### 不変シャードのHNSWを並列探索する
 
-設計案。近似 top-k を明示したクエリは、対象シャードの HNSW を並列に探索し、コーディネータの Gather で最終順位を決める。通常の距離条件と厳密 top-k は同じ分担・集約を使い、各担当で可逆な列データに対する厳密検索を行う。距離関数、圧縮状態での判定、近似検索の契約は[ベクトル検索の設計](../VectorSearch.md)に従う。
+設計案。近似 top-k を明示したクエリは、対象シャードの HNSW を並列に探索し、コーディネータの Gather で最終順位を決める。通常の距離条件と厳密 top-k は同じ分担・集約を使い、各担当で可逆な列データに対する厳密検索を行う。距離関数、圧縮状態での判定、近似検索の契約は[ベクトル検索の設計](../vector.md)に従う。
 
 **配置。** 固定マニフェストが論理シャード、索引世代、その世代が覆う行と固定点までの差分を識別する。HNSW はシャードごとに構築する。例えば32シャードを8台で読むなら各4個、16台なら各2個を割り当てられる。台数変更は担当とキャッシュの配置を変えるだけでよい。グラフと距離計算用の元の FP32 ベクトルを担当ノードで一緒にキャッシュし、辺をたどるたびに S3 や別ワーカーを読む費用を避ける。テナント条件などで対象シャードを証明できれば配布前に絞る。初版では残る全シャードを対象とし、e-means の中心による探索先の絞り込みは、シャード単位の取りこぼしを伴う追加の近似として別途評価する。
 
@@ -712,7 +712,7 @@ python3 cloud/flock/publish.py images BUCKET capabilities.json --endpoint "$S3_E
 `capabilities.json` は1時間有効。再発行は同じ画像ディレクトリを指定して新しい出力ファイルに書く。
 
 各workerホストの同一ディレクトリに `tinylamb_worker`、`node.py`、`join.py`、`join_task.py`、
-`protocol.py`、`exchange.py`、`tpch.py`、`benchmark/tpch_queries.hpp`、S3のCA証明書を置く。
+`protocol.py`、`exchange.py`、`block_frames.py`、`tpch.py`、`benchmark/tpch_queries.hpp`、S3のCA証明書を置く。
 各workerには一時鍵と証明書を作るOpenSSL CLI、ビルドと互換のLLVMランタイムとGoogleSQLの `execute_query` が必要。
 Thunder上の `cluster.json` にはrank順で起動コマンドを書く。配置先を
 `~/flock` とした例を示す。
@@ -781,6 +781,8 @@ python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot join-cap.js
 
 ## 12スイートの固定スナップショット読取
 
+[SF=3相当での2台Flock・単機の比較と266問のクエリ別実測](flock-sf3-benchmark.md)も参照。
+
 2026-12-06、Thunderをコーディネータ、evo-x2をrank 0、stroboをrank 1として、stroboのS3に公開した画像で266件の結果を照合した。対象はリポジトリの比較ベンチマークが採用しているクエリと派生ワークロード。TPC-HはSF=1、TPC-DSはSF=0.1、ClickBenchは10万行を使った。
 
 | スイート | 照合件数 | workerで部分集約（うちJOIN付き） | 分散スキャン後にrank 0でSQLを完結 |
@@ -805,9 +807,9 @@ CostBenchは13バッチ投入済みの固定状態を作り、各バッチのref
 1. 作成者が書き込みとプロセスを停止したDBのprefix、SQLファイル群、rank数を指定する。作成器はDBのコピーを開き、SQLのスコープを解決し、実表の出現箇所から統計行数が最大のものを駆動入力に選ぶ。各rank画像に、固定した参照表と、元の走査順の通番をrank数で割った余りがそのrankに等しい駆動行を保存する。重複行とNULLもそのまま割り当てる。カタログのSQL・型の出所・map/reduceと画像のSHA-256をマニフェストに格納する。
 2. 単純なグループキーとマージ可能な `COUNT`・`SUM`・`MIN`・`MAX` には、各rankが担当行のフィルタ・集約を実行する。対応する明示的な内部結合では、駆動側の自rank分と参照側の完全なコピーをローカルでJOINしてから集約する。例えばJOB J5は両rankがそれぞれ部分COUNTを1行返し、rank 0が合計する。グループの最終順位とLIMITはマージ後に判定する。
 3. その他の形では、駆動入力の一つの出現箇所を交換用の表に置き換える。各rankが担当行の必要列をネイティブ表イテレータから読み、rank 0がその和集合で残りのSQLを実行する。別名、CTE、同じ表の他の参照は元のスコープを保つ。TPC-DS Q6の場合、各rankが `store_sales` の144,232行ずつから顧客・商品・販売日のキーを送り、rank 0で相関を含む条件、JOIN、州別COUNTを評価する。
-4. ワーカーは同一バイナリ・little endianであることを開始前に照合する。ネイティブの型付き行ブロックを既存のTLS交換フレームにbase64で格納する。rank 0は受信ブロックをローカル一時ファイルへ順次書き、各送信元のEndまで受け取ってから専用DB内の一時表を構築する。コーディネータは全rankの終了、送受信件数・バイト数、`map_rows` の合計と `gather_rows` の一致を確認して最終結果を返す。
+4. ワーカーは同一バイナリ・little endianであることを開始前に照合する。両端がバイナリGatherに対応する場合はTLS上で型付きRowBlockを直接送り、旧peerとの通信はbase64を使う。新しく発行するカタログでは、rank 0のExchangeSourceが受信中にRowBlockを復号する。マニフェストの列配置と固定snapshotの型で列バッチを作り、その文だけで参照できるリレーションとしてexecutorに渡す。各送信元のEndが揃うと最終SQLがJOIN・集約・ウィンドウなどを実行する。Q10のmembership照合は同じスキャンに載る追加の演算である。コーディネータは全rankの終了、送受信件数・バイト数、`map_rows` の合計と `gather_rows` の一致を確認して最終結果を返す。
 
-この経路の容量見積りには、参照表を含むrank画像、rank 0のスプール、一時表とそのWALを含める。特にTPC-DSの99問ではJOIN・ソート・ウィンドウの計算がrank 0に集中する。今回の照合から速度向上や大規模入力でのスケール効率は推定できない。既存のシャード専用画像では両側shuffle・broadcast JOINを選べる。カタログ経路で多段JOINをその経路へ自動変換する機能は今後の課題。
+容量見積りには参照表を含むrank画像、rank 0の列バッチと最終SQLの作業領域を含める。受信リレーションが演算子のメモリ予算を超える場合はexecutorのspillを使い、応答の `exchange_input_spilled` に記録する。旧マニフェストで使う受信スプールと一時TLCSの経路は引き続き利用できる。特にTPC-DSの99問ではJOIN・ソート・ウィンドウの計算がrank 0に集中する。今回の照合から速度向上や大規模入力でのスケール効率は推定できない。既存のシャード専用画像では両側shuffle・broadcast JOINを選べる。カタログ経路で多段JOINをその経路へ自動変換する機能は今後の課題。
 
 ### 再現
 

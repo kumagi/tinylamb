@@ -178,5 +178,17 @@ TEST(FulltextAnalyzerTest, RandomizedAgreesWithReferenceAndIndexCovers) {
   }
 }
 
+TEST(FulltextAnalyzerTest, SeparatorLengthGuardsOutOfBoundsPosition) {
+  const std::string_view text = " a";
+
+  const size_t at_end = SeparatorLength(text, text.size());
+  const size_t past_end = SeparatorLength(text, text.size() + 5);
+  const size_t empty_zero = SeparatorLength("", 0);
+
+  EXPECT_EQ(at_end, 0U);
+  EXPECT_EQ(past_end, 0U);
+  EXPECT_EQ(empty_zero, 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb::fulltext

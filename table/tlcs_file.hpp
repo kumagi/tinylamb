@@ -828,6 +828,10 @@ struct PendingTlcsCommit {
                                               const TlcsFile* existing_tlcs,
                                               const std::string& final_path);
 
+// Parses TINYLAMB_TLCS_ZSTD_LEVEL ("1".."19"); returns the default (3) for
+// null, empty, signed, whitespace-padded, non-numeric, or out-of-range strings.
+[[nodiscard]] int ParseTlcsZstdLevel(const char* env) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_TABLE_TLCS_FILE_HPP

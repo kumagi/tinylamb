@@ -103,6 +103,7 @@ class Schema {
   friend std::ostream& operator<<(std::ostream& o, const Schema& s);
   friend Encoder& operator<<(Encoder& a, const Schema& sc);
   friend Decoder& operator>>(Decoder& e, Schema& sc);
+  friend Decoder& DecodeLegacySchema(Decoder& e, Schema& sc);
 
  private:
   static std::uint64_t NextLookupIdentity();

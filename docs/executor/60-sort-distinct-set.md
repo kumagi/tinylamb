@@ -14,7 +14,7 @@
 
 浮動小数点では、内部表現の異なるすべての `NaN` を一つの同値キーへ正規化し、`-0.0` と `+0.0` も同値にする。配列は要素の辞書式順序で比較する。符号なし整数は符号付き整数へ変換せず、本来の数値領域で比較する。
 
-ただし、`NaN` と通常値の相対位置は、現在の三つの処理で一致していない。`SortExecutor` のバイト列符号化は、昇順で `NaN` を非 NULL 値の先頭に置く。共通の `CompareForOrderBy` を使う Top-N と `PdqSort` は、昇順で `NaN` をすべての非 `NULL` 通常値より前に置く。`MergeAppendExecutor` の一部は、浮動小数点の大小演算を直接使う。この比較では、`NaN` と任意の数値のどちらも他方より小さくない。このため、`NaN` を含む入力では、物理方式によって相対順が異なる。
+`NaN` と通常値の相対位置もすべての経路で統一されている。`SortExecutor` の `SortKeyEncoder`（`executor/sort.cpp`）と `CompareForOrderBy`（`type/value.cpp`）、および `SortKeyOrder` を使う `TopNExecutor`・`PdqSort`・`MergeAppendExecutor` はいずれも昇順で `NULL < NaN < その他のすべての非 NULL 値`（降順はその逆）を実装しており、物理方式が違っても `NaN` を含む入力の相対順は一致する。
 
 ## 1.1 照合順序（collation）
 
@@ -128,7 +128,7 @@ Top-N の浮動小数点比較には `CompareForOrderBy` を使う。`NULL` の�
 
 `NULL` の配置、昇順と降順、すべての `NaN` の同値化には、共通の `ORDER BY` 比較を使う。昇順では `NaN` を通常値より前に置く。
 
-`IncrementalSortExecutor` が接尾キーの区間を整列するときなどに利用する。
+現在はユニットテストからのみ呼び出されており、本番の実行経路には呼出側を持たない（`IncrementalSortExecutor` の接尾キー区間整列には §5 のとおりスピル可能な `SortExecutor` を用いる）。
 
 ## 7. `DistinctExecutor`
 

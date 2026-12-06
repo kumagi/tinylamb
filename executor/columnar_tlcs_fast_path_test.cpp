@@ -221,9 +221,12 @@ TEST_P(TlcsBlockAggregateTest, TwoDictionaryKeysShareArithmeticMeasures) {
       false, "", std::chrono::steady_clock::now());
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows, expected);
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, expected);
 }
 
 TEST_P(TlcsBlockAggregateTest, DenseIntegerGroupsFoldSingleArithmeticMeasure) {
@@ -287,11 +290,14 @@ TEST_P(TlcsBlockAggregateTest, DenseIntegerGroupsFoldSingleArithmeticMeasure) {
     SCOPED_TRACE(i);
     auto& result = results[i];
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
     const std::vector<Row> expected{Row({Value(0), cases[i].even}),
                                     Row({Value(1), cases[i].odd})};
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -342,13 +348,19 @@ TEST_P(TlcsBlockAggregateTest, PackedIntegerKeysKeepLimitPlusOffsetCandidates) {
       nullptr, nullptr, false, "", std::chrono::steady_clock::now());
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows, expected);
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, expected);
   ASSERT_TRUE(counts.HasValue()) << counts.GetStatus();
-  ASSERT_TRUE(counts.Value().has_value());
-  ASSERT_SUCCESS(counts.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(counts.Value()->rows, expected_counts);
+  auto& counts_opt = counts.Value();
+  if (!counts_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(counts_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(counts_opt->rows, expected_counts);
 }
 
 TEST_P(TlcsBlockAggregateTest, ScalarAndDictionaryMeasuresShareNonNullInputs) {
@@ -427,9 +439,12 @@ TEST_P(TlcsBlockAggregateTest, ScalarAndDictionaryMeasuresShareNonNullInputs) {
                               aggregates, predicates);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
   }
 }
 
@@ -499,9 +514,12 @@ TEST_F(TlcsRowsTest, ScalarMetadataFoldsConstantsDatesAndWideIntegers) {
                               aggregates, {}, having, &runtime, "scalar");
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
     ASSERT_TRUE(runtime.base_relations.contains("scalar"));
     EXPECT_EQ(runtime.base_relations.at("scalar")->schema, schema);
   }
@@ -586,9 +604,12 @@ TEST_F(SparseTlcsGroupsTest, CountTopNOrdersNullsKeysAndCounts) {
         RunTlcsFold(context, statement, *table.Value(), schema_, aggregates);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
   }
 }
 
@@ -631,9 +652,12 @@ TEST_F(SparseTlcsGroupsTest, AverageByteLengthExcludesNullsInEachGroup) {
       RunTlcsFold(context, statement, *table.Value(), schema_, aggregates);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows, expected);
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, expected);
 }
 
 TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
@@ -721,9 +745,12 @@ TEST_F(TlcsRowsTest, PackedDateAndSignedKeyGroupsKeepDistinctPairs) {
                               aggregates, {keep}, {}, &runtime, "pairs");
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
     EXPECT_GT(runtime.scan_rows, 0U);
     ASSERT_TRUE(runtime.base_relations.contains("pairs"));
     EXPECT_EQ(runtime.base_relations.at("pairs")->schema, schema);
@@ -804,9 +831,12 @@ TEST_F(TlcsRowsTest, TimestampGroupsKeepNullsAndFoldSecondsIntoMinutes) {
             RunTlcsFold(context, statement, *table.Value(), schema, aggregates);
 
         ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-        ASSERT_TRUE(result.Value().has_value());
-        ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-        EXPECT_EQ(result.Value()->rows, expected);
+        auto& result_opt = result.Value();
+        if (!result_opt.has_value()) {
+          FAIL();
+        }
+        ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+        EXPECT_EQ(result_opt->rows, expected);
       }
     }
   }
@@ -891,9 +921,12 @@ TEST_F(SparseTlcsGroupsTest,
                               aggregates, {upper}, having);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
   }
 }
 
@@ -978,9 +1011,12 @@ TEST_F(TlcsRowsTest, BlockMonotonicTopNCombinesRunsAcrossBlockBoundaries) {
                               aggregates, {}, having);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
   }
 }
 
@@ -1241,7 +1277,9 @@ void RunKeyFiberLimitTest(
       relational_detail::partitioned_detail::
           TryRunKeyFiberUnorderedLimitAggregate(req, projection));
 
-  ASSERT_TRUE(result);
+  if (!result.has_value()) {
+    FAIL();
+  }
   ASSERT_SUCCESS(result->EnsureRowsMaterialized());
   ASSERT_EQ(result->rows.size(), stmt.Offset() + stmt.Limit());
   const auto block0 = std::span<const Row>(rows).first(kBlockRows);

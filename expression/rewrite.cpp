@@ -2054,13 +2054,11 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               return Expression{};
             }
             simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
-          } else if (!orig_is_double && simp_is_double) {
-            return Expression{};
-          } else if (orig_type == TypeTag::kInvalid &&
-                     simp_type != TypeTag::kInvalid) {
-            return Expression{};
-          } else if (orig_type != TypeTag::kInvalid &&
-                     simp_type == TypeTag::kInvalid && !simp_is_null_const) {
+          } else if ((!orig_is_double && simp_is_double) ||
+                     (orig_type == TypeTag::kInvalid &&
+                      simp_type != TypeTag::kInvalid) ||
+                     (orig_type != TypeTag::kInvalid &&
+                      simp_type == TypeTag::kInvalid && !simp_is_null_const)) {
             return Expression{};
           } else if (simp_is_null_const && orig_type != TypeTag::kInvalid) {
             // Folding a typed CASE (e.g. CASE WHEN FALSE THEN x ELSE NULL END)

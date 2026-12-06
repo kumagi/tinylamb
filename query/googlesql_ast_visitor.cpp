@@ -648,6 +648,12 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
   if (select.UnionDistinct()) {
     result->MarkUnionDistinct(select.UnionByName());
   }
+  if (select.HasExplicitMatches()) {
+    result->SetExplicitMatches(true);
+  }
+  if (!select.GroupByOrdinals().empty()) {
+    result->SetGroupByOrdinals(select.GroupByOrdinals());
+  }
   for (const auto& [name, query] : select.WithQueries()) {
     auto bound_query = SubstituteInSelect(*query, bindings);
     if (select.IsRecursiveWith(name)) {
@@ -2033,6 +2039,7 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
             "pipe set operations combine the pipe input with one operand");
       }
       SetOperationKind kind = SetOperationKind::kUnionAll;
+      SetOperationMatch match;
       if (const GoogleSqlAstNode* metadata =
               pipe.Child("SetOperationMetadata")) {
         const std::string type_text =
@@ -2056,6 +2063,27 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
           // A bare UNION (no ALL) is UNION DISTINCT.
           kind = SetOperationKind::kUnion;
         }
+        if (const GoogleSqlAstNode* match_node =
+                metadata->Child("SetOperationColumnMatchMode")) {
+          const std::string match_text = UpperCopy(SliceSource(match_node));
+          if (match_text.find("CORRESPONDING") != std::string::npos &&
+              match_text.find("STRICT") == std::string::npos &&
+              match_text.find("BY NAME") == std::string::npos) {
+            match.corresponding = true;
+          } else {
+            match.by_name = true;
+          }
+          if (const GoogleSqlAstNode* list_node =
+                  metadata->Child("ExpressionList")) {
+            for (const auto& child : list_node->children) {
+              if (child->kind != "Identifier") {
+                continue;
+              }
+              ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*child)));
+              match.columns.push_back(std::move(col_name));
+            }
+          }
+        }
       }
       ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, hvpipe_branch,
                        (VisitQuery(*operands[0])));
@@ -2065,7 +2093,9 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
                        (ResolvePipeInputItems(
                            statement, wrapper->Sources().front().alias, 0)));
       wrapper->SetSelectList(std::move(hvpipe_items));
-      wrapper->AddSetOperation(kind, std::move(hvpipe_branch));
+      wrapper->AddSetOperation(kind, std::move(hvpipe_branch),
+                               std::move(match));
+      wrapper->SetExplicitMatches(true);
       statement = std::move(wrapper);
     } else if (pipe.kind == "PipeDrop" || pipe.kind == "PipeRename" ||
                pipe.kind == "PipeSet" || pipe.kind == "PipeExtend" ||
@@ -2355,10 +2385,10 @@ std::optional<std::string> FirstSessionTempTableReference(
     return std::nullopt;
   }
   std::unordered_set<std::string> shadowed_ctes;
-  return FirstUnshadowedTableRef(
-      node, &shadowed_ctes, [&](const std::string& lowered) {
-        return temp_tables->contains(lowered);
-      });
+  return FirstUnshadowedTableRef(node, &shadowed_ctes,
+                                 [&](const std::string& lowered) {
+                                   return temp_tables->contains(lowered);
+                                 });
 }
 
 bool AstReferencesTable(const GoogleSqlAstNode& node,
@@ -2578,6 +2608,7 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
           branches.push_back(branch);
           first_stmt->AddSetOperation(kind, std::move(branch), match);
         }
+        first_stmt->SetExplicitMatches(true);
         // Keep explicit parenthesized groups available to the relational
         // executor.  The legacy vectors above intentionally remain populated
         // because the optimizer and SQL-template binder still consume them,
@@ -2585,8 +2616,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
         // `(A UNION ALL B) INTERSECT C`.
         const auto needs_scope = [](const SelectStatement& operand) {
           return operand.GetSetOperationTree() != nullptr ||
-                 operand.HasLimit() || operand.Offset() != 0 ||
-                 !operand.OrderBy().empty() || operand.WithTies();
+                 !operand.UnionAll().empty() || operand.HasLimit() ||
+                 operand.Offset() != 0 || !operand.OrderBy().empty() ||
+                 operand.WithTies();
         };
         bool has_grouped_operand = needs_scope(*first_operand);
         for (const auto& branch : branches) {
@@ -3344,13 +3376,48 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
                   {ReapplyCollation(projections[ordinal - 1].expression,
                                     parsed.expression),
                    parsed.ascending, parsed.nulls_first,
-                   /*ordinal_resolved=*/true});
+                   /*ordinal_resolved=*/true,
+                   /*resolved_ordinal=*/ordinal});
             }
             continue;
           }
           return AstError<std::shared_ptr<SelectStatement>>(
               "GoogleSQL AST: ORDER BY ordinal out of range");
         }
+      } else if (const std::optional<CollatedOrdinal> collated =
+                     AsCollatedOrdinal(parsed.expression);
+                 collated.has_value()) {
+        const bool has_unexpanded_star =
+            std::ranges::any_of(projections, [](const NamedExpression& item) {
+              return IsUnexpandedStar(item.expression);
+            });
+        if (has_unexpanded_star) {
+          order_by.push_back({std::move(parsed.expression), parsed.ascending,
+                              parsed.nulls_first});
+          continue;
+        }
+        if (collated->ordinal >= 1 &&
+            static_cast<size_t>(collated->ordinal) <= projections.size() &&
+            projections[static_cast<size_t>(collated->ordinal - 1)]
+                .expression) {
+          const auto ordinal = static_cast<size_t>(collated->ordinal);
+          if (AmbiguousOrderByName(projections,
+                                   projections[ordinal - 1].expression)
+                  .has_value()) {
+            order_by.push_back({std::move(parsed.expression), parsed.ascending,
+                                parsed.nulls_first});
+          } else {
+            order_by.push_back(
+                {ApplyCollationSpec(projections[ordinal - 1].expression,
+                                    collated->spec),
+                 parsed.ascending, parsed.nulls_first,
+                 /*ordinal_resolved=*/true,
+                 /*resolved_ordinal=*/ordinal});
+          }
+          continue;
+        }
+        return AstError<std::shared_ptr<SelectStatement>>(
+            "GoogleSQL AST: ORDER BY ordinal out of range");
       }
       if (const std::optional<std::string> name =
               AmbiguousOrderByName(projections, parsed.expression);
@@ -3625,7 +3692,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
       // constructors contribute lists of sets that combine as a cross
       // product (`GROUP BY a, ROLLUP(b)` == GROUPING SETS ((a,b), (a))).
       std::vector<Expression> plain_expressions;
+      std::vector<size_t> plain_ordinals;
       plain_expressions.reserve(group->Children("GroupingItem").size());
+      plain_ordinals.reserve(group->Children("GroupingItem").size());
       std::vector<std::vector<std::vector<Expression>>> constructor_sets;
       constexpr size_t kMaxGroupingSetBranches = 64;
       // Expands one `Rollup`/`Cube` AST node into its grouping-key sets:
@@ -3742,8 +3811,14 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
           constructor_sets.push_back(std::move(sets));
           continue;
         }
+        size_t resolved_ordinal = 0;
+        if (term.kind == "IntLiteral") {
+          ASSIGN_OR_RETURN(uint64_t, ord_val, (ParseUnsignedLiteral(term)));
+          resolved_ordinal = static_cast<size_t>(ord_val);
+        }
         ASSIGN_OR_RETURN(Expression, resolved, (resolve_grouping_term(term)));
         plain_expressions.push_back(std::move(resolved));
+        plain_ordinals.push_back(resolved_ordinal);
       }
       if (!constructor_sets.empty()) {
         size_t branch_count = 1;
@@ -3781,6 +3856,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
           statement->SetGroupAll(true);
         }
         statement->SetGroupBy(std::move(expressions));
+        if (std::ranges::any_of(plain_ordinals,
+                                [](size_t ord) { return ord > 0; })) {
+          statement->SetGroupByOrdinals(std::move(plain_ordinals));
+        }
       }
     }
   }

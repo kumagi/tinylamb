@@ -346,10 +346,12 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateIntersectCount(
     if (a_val_t != ValueType::kDate && a_val_t != ValueType::kInt64) {
       return std::optional<Relation>{};
     }
-    if (bschemas[*dimB_i].GetColumn(info.dimB_c1).Type() !=
-            ValueType::kVarChar ||
-        bschemas[*dimB_i].GetColumn(info.dimB_c2).Type() !=
-            ValueType::kVarChar) {
+    const Column& dimb_col1 = bschemas[*dimB_i].GetColumn(info.dimB_c1);
+    const Column& dimb_col2 = bschemas[*dimB_i].GetColumn(info.dimB_c2);
+    if (dimb_col1.Type() != ValueType::kVarChar ||
+        dimb_col2.Type() != ValueType::kVarChar ||
+        dimb_col1.GetCollation() > 1 || dimb_col2.GetCollation() > 1 ||
+        dimb_col1.IsInterval() || dimb_col2.IsInterval()) {
       return std::optional<Relation>{};
     }
 

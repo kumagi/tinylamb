@@ -45,7 +45,7 @@ NULL 対応反結合は `x NOT IN (S)` の三値論理を直接表す。
 
 右側を実体化した後は行を一つずつ返すが、最初の行を返す前に右側をすべて読む。合成した行には一意の物理位置を定められないため、位置を返さない。
 
-右入力の失敗は状態に記録するものの、失敗前に右行を取得していれば、その行を使った部分的な直積を返すことがある。この場合も状態は失敗のままである。左入力が停止した理由は自身の状態へ転送しない。
+右入力の実体化（`TableConstruct`）で失敗またはメモリ予算超過が発生した場合は `FailWithChildOf(*right_)` / `FailWith` でエラーを記録し、`NextBatch` は先頭の `GetStatus() != Status::kSuccess` 判定で即座に 0 行を返すため、部分的な直積は返さない。左入力の読み取り終了時も `FailWithChildOf(*left_)` で左子のエラー状態を自身の状態へ伝播する。
 
 ## 3. `NestedLoopJoin`（独立実装は存在しない）
 
@@ -252,7 +252,7 @@ I/O または復号に失敗すると、最初のエラーを保持し、部分�
 
 出力には外側行の位置を付ける。外側入力はストリーミングで処理するが、各外側行に対する内側の結果は実体化する。相関実行の費用は、おおむね `Σ inner_cost(outer_i)` である。非相関化、索引利用、相関キーごとの結果保存を利用できない場合は、外側行ごとに内側の処理を繰り返すため費用が大きくなる。
 
-相関問い合わせの実行失敗と述語の評価失敗は、最初のエラーとして状態に記録する。一方、外側の実行器と非相関 `inner_exec` については、末尾まで読んだ後に子の状態を確認しない。非相関の内側入力が途中で失敗した場合も、それまでに得た行を保存済みの結果として再利用する。この経路へ渡す子の成功は、上位の境界で保証する必要がある。
+相関問い合わせの実行失敗と述語の評価失敗は、最初のエラーとして状態に記録する。外側入力の読み取り終了時は `FailWithChildOf(*outer_exec_)` で左子の失敗を伝播し、非相関 `inner_exec` も末尾まで読んだ後に `inner_exec_->GetStatus() != Status::kSuccess` を検査し、失敗していれば結果をキャッシュせず `FailWith` でエラーを返す。
 
 ## 11. `AsOfJoin`
 
@@ -368,12 +368,7 @@ identity を先に決め、右表の payload を後の `LateMaterializePayload` 
 
 ### 14.3 資源と fallback
 
-候補配列は一つの左キーについてだけ生存し、1,000,000 候補を超えた
-「spill しない重複 probe」は `kNotImplemented` で拒否する。`SpillFile`、
-hybrid hash、array payload には lowering しない。実装規則は
-wide な payload と小さい右 build side を優先し、既存 hash / index join
-が同程度ならそちらを残す。実行時に右索引の read set が stale と分かった
-場合は factory が述語付き `NestedLoopJoin` へ fallback する。
+候補配列は一つの左キーに対して `kCandidateChunkSize`（4096 件）単位のチャンクでストリーミング読み込みするため、高重複キーでも候補数のハード上限による `kNotImplemented` 拒否は行わない。`SpillFile`、hybrid hash、array payload には lowering しない。実装規則は wide な payload と小さい右 build side を優先し、既存 hash / index join が同程度ならそちらを残す。実行時に右索引の read set が stale と分かった場合は factory が述語付き `NestedLoopJoin` へ fallback する。
 
 回帰は `executor/late_materialization_join_test.cpp`（NULL、重複、空、
 unique、error、batch、rowid、row position、stale index）、

@@ -328,7 +328,11 @@ void HandleClient(int client_fd, const std::string& expected_token,
     if (!readable || g_stop_requested.load(std::memory_order_acquire)) {
       break;
     }
-    if (!distcomp::RecvFrame(client_fd, req)) {
+    const auto frame_deadline =
+        authenticated ? std::optional<std::chrono::steady_clock::time_point>{}
+                      : std::optional<std::chrono::steady_clock::time_point>{
+                            auth_deadline};
+    if (!distcomp::RecvFrame(client_fd, req, frame_deadline)) {
       break;
     }
     const auto* p = reinterpret_cast<const uint8_t*>(req.data());

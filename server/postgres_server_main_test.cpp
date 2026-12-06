@@ -75,6 +75,9 @@ TEST(PostgresServerMainTest, RejectsInvalidFlagsAndHandlesHelp) {
   EXPECT_EQ(RunServerCommand(exe, {db, "--max-connections", "0"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {db, "--max-connections", "99999"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {db, "--idle-timeout", "9999999"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--port"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--port=70000"}), 2);
+  EXPECT_EQ(RunServerCommand(exe, {db, "--idle-timeout=9999999"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {"--force", "--port", "0"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {"--forse"}), 2);
   EXPECT_EQ(RunServerCommand(exe, {"", "--port", "0"}), 2);
@@ -103,10 +106,11 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     const pid_t pid = ::fork();
     ASSERT_GE(pid, 0);
     if (pid == 0) {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
       ::setenv("TINYLAMB_MAX_CONNECTIONS", "0", 1);
-      char* argv[] = {const_cast<char*>(exe.c_str()),
-                      const_cast<char*>(db.c_str()), nullptr};
-      ::execv(exe.c_str(), argv);
+      std::array<char*, 3> argv = {const_cast<char*>(exe.c_str()),
+                                   const_cast<char*>(db.c_str()), nullptr};
+      ::execv(exe.c_str(), argv.data());
       ::_exit(127);
     }
     int st = 0;
@@ -124,7 +128,9 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     ::close(pipefd[0]);
     ::dup2(pipefd[1], STDOUT_FILENO);
     ::close(pipefd[1]);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
     ::setenv("TINYLAMB_SERVER_PASSWORD", "testpw", 1);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
     ::setenv("TINYLAMB_MAX_CONNECTIONS", "8", 1);
     std::vector<std::string> args = {
         exe.string(),
@@ -164,9 +170,7 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
     if (n > 0) {
       banner.append(buf.data(), static_cast<size_t>(n));
-    } else if (n == 0) {
-      break;
-    } else if (errno != EINTR) {
+    } else if (n == 0 || errno != EINTR) {
       break;
     }
   }

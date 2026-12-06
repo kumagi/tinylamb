@@ -194,10 +194,11 @@ std::optional<int64_t> ScalarInt(Database& db, TransactionContext& ctx,
     return std::nullopt;
   }
   const Value& value = (*rows)[0][0];
-  if (value.IsNull()) {
-    return 0;
-  }
-  if (value.type != ValueType::kInt64) {
+  if (value.IsNull() || value.type != ValueType::kInt64) {
+    if (error != nullptr) {
+      *error = value.IsNull() ? "expected non-null INT64 count, got NULL"
+                              : "expected INT64 count, got non-INT64";
+    }
     return std::nullopt;
   }
   return value.value.int_value;

@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 184 ファイル（基礎編 7、第 2 部 175 [論理解説 93・実装解説 46・式個別 36]、管理文書 2。2026-11-23 照合）の原稿を作成済み。現行コードの登録数は 97 論理・46 物理ルールで、解説ファイル数とは一致しない。
+進捗サマリ: 全 184 ファイル（基礎編 7、第 2 部 175 [論理解説 93・実装解説 46・式個別 36]、管理文書 2。2026-11-23 照合）の原稿を作成済み。現行コードの登録数は 100 論理・46 物理ルールで、解説ファイル数とは一致しない。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -49,7 +49,7 @@
 - [limit_prefix_ordered_window](part2-rules/logical/limit_prefix_ordered_window.md)
 - [json_family_constant_fold](part2-rules/expression/json_family_constant_fold.md)
 
-### 論理 Rule(97 本)
+### 論理 Rule(100 本)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
@@ -150,6 +150,9 @@
 | `outer_to_anti_join_through_inner_join` | 現行登録 | 未執筆 |
 | `self_join_agg_to_window` | 現行登録 | 未執筆 |
 | `eager_distinct_fact_keys_before_join` | 現行登録 | 未執筆 |
+| `limit_push_through_proven_one_to_one_join` | 現行登録 | 未執筆 |
+| `push_extended_selection_over_join` | 現行登録 | 未執筆 |
+| `push_extended_selection_through_aggregation` | 現行登録 | 未執筆 |
 
 ### 実装 Rule(46 本)
 

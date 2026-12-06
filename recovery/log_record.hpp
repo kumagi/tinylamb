@@ -114,9 +114,11 @@ struct LogRecord {
   [[nodiscard]] static LogRecord LsmDestroyLogRecord(lsn_t prev, txn_id_t txn,
                                                      page_id_t tree_id);
   // kLsmPutBatch: every key is prefixes[i] + suffix. `prefixes` must make
-  // the full keys strictly ascending and hold 1..kMaxLsmBatchKeys entries.
+  // the full keys strictly ascending, hold 1..kMaxLsmBatchKeys entries, and
+  // each prefix must be <= kMaxLsmBatchPrefixBytes (16-bit length prefix).
   // The suffix travels in `key`, the length-prefixed prefixes in
   // `redo_data`.
+  static constexpr size_t kMaxLsmBatchPrefixBytes = 65535;
   [[nodiscard]] static LogRecord LsmPutBatchLogRecord(
       lsn_t prev, txn_id_t txn, page_id_t tree_id, std::string_view suffix,
       const std::vector<std::string>& prefixes);

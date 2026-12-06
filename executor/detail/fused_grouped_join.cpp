@@ -6031,7 +6031,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       !layout.use_split_key_gid && !layout.packed_2x32_group_key &&
       all_direct_group_keys && key_programs.size() == 1 &&
       key_shapes[0].direct_column >= 0 &&
-      static_cast<size_t>(key_shapes[0].direct_column) < left_width &&
+      std::cmp_less(key_shapes[0].direct_column, left_width) &&
       static_cast<size_t>(key_shapes[0].direct_column) <
           deferred_left_probe->projection.size() &&
       def_pk_groups.empty() && join_type == JoinType::kInner &&

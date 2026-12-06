@@ -51,6 +51,16 @@ if [[ ! "${OOC_JOBS}" =~ ^[0-9]+$ ]]; then
   echo "TINYLAMB_FUZZ_OOC_JOBS must be a non-negative integer" >&2
   exit 2
 fi
+if [[ ! "${SLICE_SECONDS}" =~ ^[1-9][0-9]*$ ]] || (( SLICE_SECONDS < 10 )); then
+  echo "TINYLAMB_FUZZ_SLICE_SECONDS must be an integer >= 10 (got '${SLICE_SECONDS}')" >&2
+  exit 2
+fi
+for _var in OOC_SLICE_SECONDS OOC_SESSION_SECONDS OOC_MAX_TRACES OOC_MINIMIZE_SECONDS OOC_OP_TIMEOUT; do
+  if [[ ! "${!_var}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "${_var} must be a positive integer (got '${!_var}')" >&2
+    exit 2
+  fi
+done
 
 mkdir -p \
   "${CAMPAIGN_DIR}/findings/raw/crashes" \
@@ -156,7 +166,14 @@ ensure_zygote() {
     for sock_suffix in "" "_1" "_2" "_3" "_4" "_5"; do
       local sock_path="/tmp/googlesql_zygote${sock_suffix}.sock"
       local sock_arg_pattern="--zygote_sock=/tmp/googlesql_zygote${sock_suffix}\.sock([[:space:]]|$)"
-      if ! pgrep -f "${sock_arg_pattern}" >/dev/null 2>&1; then
+      local healthy=0
+      if pgrep -f "${sock_arg_pattern}" >/dev/null 2>&1 && [[ -S "${sock_path}" ]]; then
+        if python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2.0); s.connect(sys.argv[1]); s.close()' "${sock_path}" 2>/dev/null; then
+          healthy=1
+        fi
+      fi
+      if [[ "${healthy}" -eq 0 ]]; then
+        pkill -TERM -f "${sock_arg_pattern}" 2>/dev/null || true
         rm -f "${sock_path}"
         GOOGLESQL_ZYGOTE_SOCK="${sock_path}" \
           nohup /tmp/execute_query.real --mode=parse --zygote_sock="${sock_path}" - \
@@ -616,6 +633,10 @@ cleanup_supervisor() {
   sync_tmpfs_to_campaign
   python3 "${REPO_DIR}/scripts/fuzz_collector.py" --campaign-dir "${CAMPAIGN_DIR}" >/dev/null 2>&1 ||
     log_warn "cleanup_supervisor: fuzz_collector.py failed"
+  if [[ -f "${CAMPAIGN_DIR}/supervisor.pid" ]] &&
+     [[ "$(cat -- "${CAMPAIGN_DIR}/supervisor.pid" 2>/dev/null || true)" == "$$" ]]; then
+    rm -f -- "${CAMPAIGN_DIR}/supervisor.pid"
+  fi
   exit 0
 }
 

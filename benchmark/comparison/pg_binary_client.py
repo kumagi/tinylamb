@@ -52,6 +52,7 @@ class PgExtendedBinaryClient:
         self.sock.sendall(struct.pack("!II", 8 + len(params), 196608) + params)
         self._buf = bytearray()
         self._pos = 0
+        self._poisoned = False
         while True:
             tag, _, _ = self._next_msg()
             if tag == 90:  # 'Z' ReadyForQuery
@@ -86,7 +87,27 @@ class PgExtendedBinaryClient:
         self._pos = end
         return tag, start, end
 
+    def _poison(self):
+        self._poisoned = True
+        self._buf.clear()
+        self._pos = 0
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
     def query(self, sql: str):
+        if self._poisoned:
+            raise RuntimeError(
+                "PgExtendedBinaryClient connection is poisoned after prior error"
+            )
+        try:
+            return self._query_unchecked(sql)
+        except BaseException:
+            self._poison()
+            raise
+
+    def _query_unchecked(self, sql: str):
         # Pipeline Parse("") + Bind("", "", result_formats=[1]) + Execute("", 0) + Sync
         p_body = b"\x00" + sql.encode("utf-8") + b"\x00\x00\x00"
         b_body = b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01"

@@ -155,17 +155,35 @@ TxnControlKind ClassifyTransactionControl(std::string_view sql) {
     }
     if (sql[i] == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
       i += 2;
-      while (i < sql.size() && sql[i] != '\n') {
+      while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
+        ++i;
+      }
+      continue;
+    }
+    if (sql[i] == '#') {
+      ++i;
+      while (i < sql.size() && sql[i] != '\n' && sql[i] != '\r') {
         ++i;
       }
       continue;
     }
     if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
       i += 2;
-      while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
-        ++i;
+      int depth = 1;
+      while (i + 1 < sql.size() && depth > 0) {
+        if (sql[i] == '/' && sql[i + 1] == '*') {
+          ++depth;
+          i += 2;
+        } else if (sql[i] == '*' && sql[i + 1] == '/') {
+          --depth;
+          i += 2;
+        } else {
+          ++i;
+        }
       }
-      i = (i + 1 < sql.size()) ? i + 2 : sql.size();
+      if (depth > 0) {
+        i = sql.size();
+      }
       continue;
     }
     if (std::isalpha(static_cast<unsigned char>(sql[i])) != 0) {
@@ -335,8 +353,11 @@ int main(int argc, char** argv) {
                      "standard output is closed\n";
         return 1;
       }
-      std::cout << "usage: tinylamb [--force] <database-file> < input.sql\n"
-                << "  --force  truncate a torn WAL tail instead of failing\n";
+      std::cout << "usage: tinylamb [--force] [-h|--help] <database-file> < "
+                   "input.sql\n"
+                << "  --force       truncate a torn WAL tail instead of "
+                   "failing\n"
+                << "  -h, --help    show this help message and exit\n";
       std::cout.flush();
       if (!std::cout.good()) {
         std::cerr << "failed to write help output to standard output\n";
@@ -535,7 +556,8 @@ int main(int argc, char** argv) {
                       : database.BeginContext();
         has_statements_in_txn = false;
       } else if (txn_ctrl == TxnControlKind::kBeginReadOnly) {
-        (void)context.Abort();
+        const tinylamb::Status abort_status = context.Abort();
+        static_cast<void>(abort_status);
         context = database.BeginReadOnlyContext();
       }
       in_explicit_txn = true;
@@ -630,7 +652,8 @@ int main(int argc, char** argv) {
       return 1;
     }
   } else {
-    (void)context.Abort();
+    const tinylamb::Status abort_status = context.Abort();
+    static_cast<void>(abort_status);
   }
   // A SIGINT delivered while PreCommit was blocked on the durability barrier
   // (or while the buffered result was being written) cannot undo the commit

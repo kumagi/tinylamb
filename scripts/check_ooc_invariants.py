@@ -63,10 +63,14 @@ PATTERNS = {
 GRANT_BLIND_DIRS = ("executor/detail/ooc/", "executor/detail/pipeline/")
 
 ROW_ACCUMULATOR = re.compile(
-    r"\b(?:std::vector<\s*(?:Row|DataChunk)\s*>|DataChunk)\s+[A-Za-z_]\w*\s*[;{=]")
+    r"\b(?:std::(?:vector|deque)<\s*(?:std::(?:vector|deque)<\s*)?"
+    r"(?:Row|DataChunk)\s*>?(?:\s*>)?|DataChunk)\s+[A-Za-z_]\w*\s*[;{=\[]")
+ROW_ALIAS = re.compile(
+    r"\busing\s+([A-Za-z_]\w*)\s*=\s*"
+    r"std::(?:vector|deque)<\s*(?:std::(?:vector|deque)<\s*)?(?:Row|DataChunk)\s*>")
 BUDGET_VOCAB = re.compile(
     r"TryConsume|LocalBatchCache|QueryMemoryGrant|QueryMemoryBudget|"
-    r"memory_budget|ReserveForced|\bReserve\s*\(|budget", re.IGNORECASE)
+    r"memory_budget|ReserveForced|\bReserve\s*\(", re.IGNORECASE)
 
 # Exact per-(relative_path, category) upper bounds for existing P0 legacy/infra
 # occurrences. Shrink these numbers toward zero as P1-P6 migrate callers.
@@ -86,6 +90,7 @@ DEFAULT_ALLOWLIST = {
     ("executor/hash_join.cpp", "read_all_rows"): 17,
     ("executor/set_operation.cpp", "read_all_rows"): 1,
     ("executor/window.cpp", "read_all_rows"): 1,
+    ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter
 }
 
 
@@ -103,6 +108,9 @@ def is_scanned_file(rel: Path) -> bool:
 
 
 def strip_comments_and_strings(text: str) -> str:
+  # Apply C++ phase 2 line splicing first so backslash-newline inside tokens
+  # (e.g. ReserveFor\\\nced(1)) cannot evade pattern matching.
+  text = re.sub(r"\\\r?\n", "", text)
   # Preserve newlines while blanking // line comments, /* */ comments, and "".
   out = []
   i = 0
@@ -237,6 +245,9 @@ def scan_repo(root: Path) -> Counter:
     if any(rel_s.startswith(d) for d in GRANT_BLIND_DIRS):
       if not BUDGET_VOCAB.search(content):
         n = len(ROW_ACCUMULATOR.findall(content))
+        for alias in ROW_ALIAS.findall(content):
+          n += len(re.findall(
+              rf"\b{re.escape(alias)}\s+[A-Za-z_]\w*\s*[;{{=\[]", content))
         if n:
           counts[(rel_s, "grant_blind_rows")] += n
   return counts

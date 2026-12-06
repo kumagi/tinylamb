@@ -440,6 +440,45 @@ TEST_F(DatabaseExtraTest, OfflineImportReopensAcrossTlcsBlocks) {
   EXPECT_EQ(rows[0], (Row{Value(count), Value(count * (count + 1) / 2)}));
 }
 
+TEST_F(DatabaseExtraTest, OfflineRowImportPreservesNullsAcrossReopen) {
+  {
+    auto ctx = db_->BeginContext();
+    Schema schema("nullable_input", {Column("id", ValueType::kInt64),
+                                     Column("s", ValueType::kVarChar)});
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  std::vector<Row> input{Row{Value(), Value("a")}, Row{Value(7), Value()},
+                         Row{Value(), Value()}};
+  size_t index = 0;
+
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->ImportOfflineTable(ctx, "nullable_input",
+                                           [&](Row& row) -> StatusOr<bool> {
+                                             if (index == input.size())
+                                               return false;
+                                             row = input[index++];
+                                             return true;
+                                           }));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->WriteCheckpoint(false).HasValue());
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  auto ctx = db_->BeginReadOnlyContext();
+  SqlEngine reopened(*db_);
+  std::vector<Row> rows;
+  ASSERT_TRUE(RunStatement(&reopened, &ctx,
+                           "SELECT COUNT(*), COUNT(id), COUNT(s), SUM(id) "
+                           "FROM nullable_input",
+                           &rows))
+      << reopened.LastError();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front(), (Row{Value(3), Value(1), Value(1), Value(7)}));
+}
+
 TEST_F(DatabaseExtraTest, ParallelOfflineImportReopensInBlockOrder) {
   constexpr size_t blocks = 11;
   {
@@ -453,7 +492,9 @@ TEST_F(DatabaseExtraTest, ParallelOfflineImportReopensInBlockOrder) {
   {
     auto ctx = db_->BeginContext();
     TlcsImportSource source{
-        blocks, 2, [](size_t i, ImportBlock& block) {
+        .blocks = blocks,
+        .workers = 2,
+        .read = [](size_t i, ImportBlock& block) {
           block.rows = 2;
           block.columns.resize(2);
           block.columns[0].words = {static_cast<int64_t>(i), -1};
@@ -961,8 +1002,9 @@ TEST_F(DatabaseExtraTest, TransactionContextStandaloneAndCatalogReaderPaths) {
   TransactionContext ctx = db_->BeginContext();
   EXPECT_EQ(ctx.execution_runtime(), nullptr);
   {
-    auto* fake_rt =
-        reinterpret_cast<relational_detail::ExecutionRuntime*>(uintptr_t{1});
+    int dummy_runtime_storage = 0;
+    auto* fake_rt = reinterpret_cast<relational_detail::ExecutionRuntime*>(
+        &dummy_runtime_storage);
     TransactionContext::ScopedRuntimeOverride override_guard(ctx, fake_rt);
     EXPECT_EQ(ctx.execution_runtime(), fake_rt);
   }
@@ -1006,6 +1048,8 @@ TEST_F(DatabaseExtraTest, ViewSqlTokenizerStorageEnvAndCatalogLifecyclePaths) {
     }
     EnvGuard(const EnvGuard&) = delete;
     EnvGuard& operator=(const EnvGuard&) = delete;
+    EnvGuard(EnvGuard&&) = delete;
+    EnvGuard& operator=(EnvGuard&&) = delete;
     ~EnvGuard() {
       if (prev.has_value()) {
         ::tinylamb::platform::SetEnv(name, prev->c_str(), 1);
@@ -1453,6 +1497,66 @@ TEST_F(DatabaseExtraTest, UncommittedRenameDoesNotSplitIncarnation) {
     ASSERT_SUCCESS(dropper.PreCommit());
   }
   ASSERT_SUCCESS(reader1.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, RenameDoesNotResurrectTableDroppedConcurrently) {
+  Schema schema("race_t", {Column("id", ValueType::kInt64)});
+  std::shared_ptr<TableIncarnation> inc;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    auto created = db_->CreateTable(ctx, schema);
+    ASSERT_TRUE(created.HasValue());
+    inc = created.Value().IncarnationState();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Case 1: RenameTable rejects a table whose drop is already pending.
+  {
+    TransactionContext dropper = db_->BeginContext();
+    ASSERT_TRUE(inc->BeginDrop(dropper.txn_.ID()));
+    TransactionContext renamer = db_->BeginContext();
+
+    const Status rename_status = db_->RenameTable(renamer, "race_t", "race_q");
+
+    EXPECT_EQ(rename_status.GetCode(), StatusCode::kConflicts);
+    ASSERT_SUCCESS(renamer.Abort());
+    inc->AbortDrop();
+    ASSERT_SUCCESS(dropper.Abort());
+  }
+
+  // Case 2: If a table is dropped after RenameTable buffered its catalog
+  // entries, PreCommit must abort the rename instead of resurrecting the table.
+  TransactionContext renamer = db_->BeginContext();
+  ASSERT_SUCCESS(db_->RenameTable(renamer, "race_t", "race_q"));
+  TransactionContext dropper = db_->BeginContext();
+  ASSERT_TRUE(inc->BeginDrop(dropper.txn_.ID()));
+  inc->CommitDrop();
+
+  const Status commit_status = renamer.PreCommit();
+
+  EXPECT_EQ(commit_status.GetCode(), StatusCode::kConflicts);
+  ASSERT_SUCCESS(dropper.Abort());
+  TransactionContext verify = db_->BeginContext();
+  EXPECT_EQ(db_->GetTable(verify, "race_q").GetStatus().GetCode(),
+            StatusCode::kNotExists);
+  ASSERT_SUCCESS(verify.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, SameTxnCreateAndRenameAbortClearsGhostIncarnation) {
+  Schema schema("ghost_t", {Column("id", ValueType::kInt64)});
+  std::shared_ptr<TableIncarnation> created_inc;
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    auto created = db_->CreateTable(ctx, schema);
+    ASSERT_TRUE(created.HasValue());
+    created_inc = created.Value().IncarnationState();
+    ASSERT_SUCCESS(db_->RenameTable(ctx, "ghost_t", "ghost_u"));
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  EXPECT_FALSE(db_->IsCurrentIncarnation("ghost_t", created_inc));
+  EXPECT_FALSE(db_->IsCurrentIncarnation("ghost_u", created_inc));
 }
 
 }  // namespace tinylamb

@@ -531,5 +531,34 @@ TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
   }
 }
 
+TEST(TlcsCompressionTest, FrontDictRejectsUint32TotalBytesOverflow) {
+  auto append_varu32 = [](std::vector<uint8_t>* out, uint32_t v) {
+    while (v >= 0x80U) {
+      out->push_back(static_cast<uint8_t>((v & 0x7FU) | 0x80U));
+      v >>= 7;
+    }
+    out->push_back(static_cast<uint8_t>(v));
+  };
+  constexpr uint32_t kEntryLen = 200'000U;
+  constexpr uint32_t kRows = 32'768U;  // 200,000 * 32,768 > 2^32
+  std::vector<uint8_t> encoded;
+  append_varu32(&encoded, 1U);         // dict_size = 1
+  encoded.push_back(0U);               // bw = 0 (all rows use entry 0)
+  append_varu32(&encoded, 0U);         // prefix_len = 0
+  append_varu32(&encoded, kEntryLen);  // suffix_len = 200,000
+  encoded.resize(encoded.size() + kEntryLen, static_cast<uint8_t>('a'));
+
+  std::vector<uint8_t> out_bytes;
+  std::vector<uint32_t> out_ends;
+
+  const bool len_ok = DecodeVarCharFrontDictBytes(
+      encoded, nullptr, kRows, &out_bytes, &out_ends, /*lengths_only=*/true);
+  const bool full_ok = DecodeVarCharFrontDictBytes(
+      encoded, nullptr, kRows, &out_bytes, &out_ends, /*lengths_only=*/false);
+
+  EXPECT_FALSE(len_ok);
+  EXPECT_FALSE(full_ok);
+}
+
 }  // namespace
 }  // namespace tinylamb::tlcs_compression

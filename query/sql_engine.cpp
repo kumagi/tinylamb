@@ -151,13 +151,18 @@ bool SqlEngine::CompliancePrimaryKeyMode() {
   return compliance_primary_key_mode;
 }
 
-bool QueryResult::Next(Row* row) { return executor_->Next(row, nullptr); }
+bool QueryResult::Next(Row* row) {
+  return executor_ ? executor_->Next(row, nullptr) : false;
+}
 
 size_t QueryResult::NextBatch(DataChunk* chunk, size_t max_rows) {
   return executor_ ? executor_->NextBatchDraining(chunk, max_rows) : 0;
 }
 
 size_t QueryResult::ForEach(const std::function<void(const Row&)>& sink) {
+  if (!executor_) {
+    return 0;
+  }
   size_t rows = 0;
   DataChunk chunk;
   while (true) {
@@ -176,6 +181,9 @@ size_t QueryResult::ForEach(const std::function<void(const Row&)>& sink) {
 }
 
 size_t QueryResult::Drain() {
+  if (!executor_) {
+    return 0;
+  }
   size_t rows = 0;
   DataChunk chunk;
   while (true) {
@@ -213,7 +221,9 @@ int64_t QueryResult::AffectedRows() {
 }
 
 void QueryResult::Dump(std::ostream& output, int indent) const {
-  executor_->Dump(output, indent);
+  if (executor_) {
+    executor_->Dump(output, indent);
+  }
 }
 
 Status SqlEngine::EnsureViewsRegistered(TransactionContext& ctx) {
@@ -1011,6 +1021,8 @@ class RetainedExecutor final : public ExecutorBase {
     }
     ActiveExecutorLease(const ActiveExecutorLease&) = delete;
     ActiveExecutorLease& operator=(const ActiveExecutorLease&) = delete;
+    ActiveExecutorLease(ActiveExecutorLease&&) = delete;
+    ActiveExecutorLease& operator=(ActiveExecutorLease&&) = delete;
   };
   // Members are destroyed in reverse declaration order: tear down the
   // borrowing executor before releasing the active-executor lease and the
@@ -1865,6 +1877,7 @@ std::optional<int64_t> ConstantIntegerOrdinal(  // NOLINT(misc-no-recursion)
 StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
                                       std::string_view sql) {
   last_error_.clear();
+  last_dml_table_.clear();
   last_parse_input_offset_.reset();
   last_parse_failure_retryable_ = false;
   last_statement_type_.reset();
@@ -1919,14 +1932,19 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
       result_column_types_ = {ValueType::kVarChar, ValueType::kVarChar,
                               ValueType::kInt64};
       result_columns_.clear();
-      StatusOr<Executor> executed = ExecuteAnalyze(*database_, ctx, *analyze);
-      if (!executed.HasValue()) {
-        // P709: LastError() is printed verbatim by the CLI and the server
-        // error path; a fixed "ANALYZE failed" string hid which table or
-        // reason tripped the statement.
-        last_error_ = "ANALYZE failed: " + executed.GetStatus().GetMessage();
+      try {
+        StatusOr<Executor> executed = ExecuteAnalyze(*database_, ctx, *analyze);
+        if (!executed.HasValue()) {
+          // P709: LastError() is printed verbatim by the CLI and the server
+          // error path; a fixed "ANALYZE failed" string hid which table or
+          // reason tripped the statement.
+          last_error_ = "ANALYZE failed: " + executed.GetStatus().GetMessage();
+        }
+        return finish(std::move(executed));
+      } catch (const std::exception& error) {
+        last_error_ = error.what();
+        return finish(Status::kUnknown);
       }
-      return finish(std::move(executed));
     }
   }
 
@@ -2157,6 +2175,8 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // StatusOr contract: runtime errors surface as Status values, never as
   // escaping C++ exceptions.
   try {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        ctx.txn_.StatementDeadlineNs());
     StatusOr<Executor> result = PrepareStatement(ctx, std::move(statement));
     if (plan_profile2) {
       LOG(INFO) << "plan-profile: prepare-statement="
@@ -2254,6 +2274,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     std::vector<Row> rows;
     DataChunk batch;
     while (prepared.Value()->NextBatch(&batch) != 0) {
+      if (ctx.txn_.HasStatementTimeout()) {
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      }
       // T4751: batch sizes are known before the copy loop; reserving to
       // rows.size() + batch.Size() per batch drops the geometric regrowth
       // (and the Row-vector moves it entails) to zero.
@@ -3583,6 +3606,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
     }
   }
 
+  if (select.Distinct() && needs_hidden_order_columns) {
+    // Memo kDistinct deduplicates over the full projection schema, which would
+    // include the hidden `$order*` carriers and leave duplicate visible rows.
+    return Status::kNotImplemented;
+  }
+
   const cascades::GroupId proj_group =
       memo.EnsureDerivedGroup(current_relations, "projection");
   memo.AddExpression(proj_group,
@@ -3633,6 +3662,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
                          });
       current_group = sort_group;
     }
+  }
+
+  if (select.HasLimit() && select.Limit() == 0) {
+    // LimitPlan treats limit_count == 0 as the "no limit (OFFSET only)"
+    // sentinel; fall back to the relational route so LIMIT 0 returns 0 rows.
+    return Status::kNotImplemented;
   }
 
   if ((select.HasLimit() || select.Offset() != 0) &&
@@ -4462,9 +4497,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if (select->HasLimit() && select->Limit() == 0) {
     const SelectSource* source =
         select->Sources().size() == 1 ? &select->Sources().front() : nullptr;
+    const bool for_update_zero_limit_ok =
+        !for_update ||
+        (!select->Distinct() && select->GroupBy().empty() &&
+         !select->Having() && !select->Qualify() &&
+         select->WithQueries().empty() && !select->HasDistinctOn() &&
+         select->UnionAll().empty() &&
+         select->GetSetOperationTree() == nullptr);
     if (source != nullptr && !source->table.empty() && !source->sample &&
-        !source->join_condition && !for_update && !select->IsGroupAll() &&
-        !select->AsStruct() && !PostRewriteNeedsRelational(*select) &&
+        !source->join_condition && for_update_zero_limit_ok &&
+        !select->IsGroupAll() && !select->AsStruct() &&
+        !PostRewriteNeedsRelational(*select) &&
         CanBindZeroLimitExpression(select->WhereClause()) &&
         std::ranges::all_of(select->SelectList(),
                             [](const auto& item) {
@@ -4543,6 +4586,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                   [](const SelectSource& s) { return s.is_lateral; });
   const bool lateral_join_needs_relational =
       has_lateral &&
+      std::any_of(select->Sources().begin(), select->Sources().end(),
+                  [](const SelectSource& s) {
+                    return !s.using_columns.empty() ||
+                           s.join_type == JoinType::kLeft ||
+                           s.join_type == JoinType::kRight ||
+                           s.join_type == JoinType::kFull ||
+                           s.join_condition != nullptr || s.from_nested_join;
+                  });
+  const bool has_recursive_cte = std::any_of(
+      select->WithQueries().begin(), select->WithQueries().end(),
+      [&](const auto& pair) { return select->IsRecursiveWith(pair.first); });
+  const bool recursive_join_needs_relational =
+      has_recursive_cte &&
       std::any_of(select->Sources().begin(), select->Sources().end(),
                   [](const SelectSource& s) {
                     return !s.using_columns.empty() ||
@@ -4742,9 +4798,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
                           [&](const NamedExpression& item) {
                             return touches_query_expression(item.expression);
                           });
-  const bool has_recursive_cte = std::any_of(
-      select->WithQueries().begin(), select->WithQueries().end(),
-      [&](const auto& pair) { return select->IsRecursiveWith(pair.first); });
   const bool has_plain_cte = std::any_of(
       select->WithQueries().begin(), select->WithQueries().end(),
       [&](const auto& pair) { return !select->IsRecursiveWith(pair.first); });
@@ -4781,8 +4834,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if ((has_unnest || has_lateral ||
        (has_recursive_cte && !has_plain_cte && !touches_query)) &&
       !unnest_join_needs_relational && !lateral_join_needs_relational &&
-      !select_list_touches_query && !select->Qualify() &&
-      !select->HasDistinctOn() && !select->WithTies() &&
+      !recursive_join_needs_relational && !select_list_touches_query &&
+      !select->Qualify() && !select->HasDistinctOn() && !select->WithTies() &&
       !relational_detail::HasWindowFunctions(*select)) {
     StatusOr<Executor> unnest_exec = ExecuteUnnestSelect(*select, ctx);
     if (unnest_exec.HasValue()) {
@@ -5020,14 +5073,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     slotted_joins.push_back(literal_slots.Apply(source.join_condition));
   }
   const Expression slotted_where = literal_slots.Apply(select->WhereClause());
-  for (const Expression& key : select->GroupBy()) {
-    (void)literal_slots.Apply(key);
+  const auto& group_ordinals = select->GroupByOrdinals();
+  for (size_t i = 0; i < select->GroupBy().size(); ++i) {
+    const size_t ord = i < group_ordinals.size() ? group_ordinals[i] : 0;
+    if (ord > 0) {
+      if (literal_slots.ok && literal_slots.parameters != nullptr) {
+        if (literal_slots.cursor < literal_slots.parameters->size() &&
+            (*literal_slots.parameters)[literal_slots.cursor].type ==
+                ValueType::kInt64 &&
+            (*literal_slots.parameters)[literal_slots.cursor].value.int_value ==
+                static_cast<int64_t>(ord)) {
+          ++literal_slots.cursor;
+        } else {
+          literal_slots.ok = false;
+        }
+      }
+      continue;
+    }
+    (void)literal_slots.Apply(select->GroupBy()[i]);
   }
   (void)literal_slots.Apply(select->Having());
   const Expression slotted_qualify = literal_slots.Apply(select->Qualify());
   std::vector<Expression> slotted_order;
   slotted_order.reserve(select->OrderBy().size());
   for (const auto& term : select->OrderBy()) {
+    if (term.ordinal_resolved && term.resolved_ordinal > 0) {
+      if (literal_slots.ok && literal_slots.parameters != nullptr) {
+        if (literal_slots.cursor < literal_slots.parameters->size() &&
+            (*literal_slots.parameters)[literal_slots.cursor].type ==
+                ValueType::kInt64 &&
+            (*literal_slots.parameters)[literal_slots.cursor].value.int_value ==
+                static_cast<int64_t>(term.resolved_ordinal) &&
+            term.resolved_ordinal <= slotted_select.size()) {
+          ++literal_slots.cursor;
+          slotted_order.push_back(slotted_select[term.resolved_ordinal - 1]);
+          continue;
+        }
+        literal_slots.ok = false;
+      }
+      slotted_order.push_back(term.expression);
+      continue;
+    }
     slotted_order.push_back(literal_slots.Apply(term.expression));
   }
   const bool use_sql_slots = literal_slots.Complete();
@@ -5332,6 +5418,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       const std::optional<int64_t> ordinal_value =
           ConstantIntegerOrdinal(expression);
       if (!ordinal_value.has_value()) {
+        if (const std::optional<CollatedOrdinal> collated =
+                AsCollatedOrdinal(expression);
+            collated.has_value()) {
+          if (collated->ordinal < 1 ||
+              static_cast<size_t>(collated->ordinal) > query.select_.size()) {
+            last_error_ = "ORDER BY ordinal out of range";
+            return Status::kInvalidArgument;
+          }
+          const Expression& target =
+              query.select_[static_cast<size_t>(collated->ordinal - 1)]
+                  .expression;
+          if (target &&
+              !(target->Type() == TypeTag::kColumnValue &&
+                target->AsColumnValue().GetColumnName().name == "*")) {
+            order.expression = ApplyCollationSpec(target, collated->spec);
+            order.ordinal_resolved = true;
+            resolved_ordinal_here[i] = true;
+            orders_changed = true;
+          }
+        }
         continue;
       }
       if (*ordinal_value < 1) {

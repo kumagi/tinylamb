@@ -163,7 +163,8 @@ UNIT
       # Fallback if systemd user bus is unavailable
       if [[ -f \"${REMOTE_CAMPAIGN_Q}/supervisor.pid\" ]] &&
          pid=\$(cat -- \"${REMOTE_CAMPAIGN_Q}/supervisor.pid\") &&
-         [[ \$pid =~ ^[1-9][0-9]*\$ ]] && kill -0 \"\$pid\" 2>/dev/null; then
+         [[ \$pid =~ ^[1-9][0-9]*\$ ]] && kill -0 \"\$pid\" 2>/dev/null &&
+         ps -p \"\$pid\" -o args= 2>/dev/null | grep -Fq \"remote_fuzz_supervisor.sh\"; then
         echo \"Supervisor already running with PID \$pid\"
       else
         nohup ${REMOTE_ROOT_Q}/scripts/remote_fuzz_supervisor.sh >>${REMOTE_CAMPAIGN_Q}/logs/supervisor.log 2>&1 &
@@ -191,7 +192,8 @@ if [[ -f "$root/.fuzz_campaign/supervisor.pid" ]]; then
   # read returns 1 at EOF when the file lacks a trailing newline, yet the
   # pid is still assigned; it is validated before use below.
   read -r pid < "$root/.fuzz_campaign/supervisor.pid" || true
-  if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+  if [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+     ps -p "$pid" -o args= 2>/dev/null | grep -Fq "remote_fuzz_supervisor.sh"; then
     kill -TERM "$pid" 2>/dev/null || true
   fi
 fi
@@ -227,7 +229,8 @@ cmd_status() {
       echo "Service: tinylamb-fuzz.service (ACTIVE)"
     elif [[ -f "$campaign/supervisor.pid" ]] &&
          pid=$(cat -- "$campaign/supervisor.pid") &&
-         kill -0 "$pid" 2>/dev/null; then
+         [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null &&
+         ps -p "$pid" -o args= 2>/dev/null | grep -Fq "remote_fuzz_supervisor.sh"; then
       echo "Service: background supervisor PID $pid (ACTIVE)"
     else
       echo "Service: INACTIVE"

@@ -71,7 +71,7 @@ struct PhysicalProperties {
       properties.sort_nulls_first = query.order_nulls_first_;
     }
   }
-  if (query.limit_count_ != 0 || query.limit_offset_ != 0) {
+  if (query.limit_count_ != 0) {
     properties.limit_hint =
         query.limit_offset_ >
                 std::numeric_limits<size_t>::max() - query.limit_count_
@@ -81,7 +81,7 @@ struct PhysicalProperties {
 ```
 
 - **単純列による ORDER BY のみ要求化される**: ソートキーが単一の列参照である場合のみ `properties.ordering` に設定されます。計算式（`ORDER BY a + b` など）が含まれる場合は物理要求としては下位へ伝播させず、最上位のソート演算子（SortExecutor）に解決を委ねる。
-- **`limit_hint` の計算**: `limit_offset_ + limit_count_` を算出することで、クエリ全体として読み出す必要のある最大行数を下位へ伝達します。
+- **`limit_hint` の計算**: `limit_count_ != 0` のときのみ `limit_offset_ + limit_count_` を算出して最大読み出し行数を下位へ伝達します（`OFFSET` のみで `LIMIT` なしのときは無制限のまま `SIZE_MAX` を維持）。
 
 ## 50-3. `RequiredChildProperties` — 親ノードから子ノードへの要求変換
 
@@ -97,12 +97,14 @@ struct PhysicalProperties {
 ```cpp
     case LogicalOperator::kJoin:
       if (expression.children.size() == 1) {
-        return {required};
+        PhysicalProperties child = required;
+        child.limit_hint = std::numeric_limits<size_t>::max();
+        return {child};
       }
       return {PhysicalProperties{}, PhysicalProperties{}};
 ```
 結合処理は一般に入力行の順序を保存しないため、親の順序要求を子ノードへ
-渡しません。ソート済み入力を必要とする MergeJoin は、実装 Rule の中で
+渡しません（単一子の退化形では順序要求を引き継ぎつつ `limit_hint` を消去します）。ソート済み入力を必要とする MergeJoin は、実装 Rule の中で
 適切な子プランを選びます。
 
 **3. 集約演算子**:
@@ -113,12 +115,33 @@ struct PhysicalProperties {
 集約は入力行をまとめ直すため、入力の順序と物理行位置を出力へ引き継ぎません。
 RequiredChildProperties は順序・行位置などの親要求を子へ渡さず、空の要求を返します。ただし探索側は別途、グルーピング列や window-style partition 列に沿った ordered child property も候補に加えて比較し、sort aggregate などで活用できます。
 
-**4. 単項のフィルタ・変形演算子**:
+**4. 単項のフィルタ・変形演算子および `kLimit`**:
 ```cpp
+    case LogicalOperator::kLimit: {
+      PhysicalProperties child = required;
+      if (expression.limit_count == 0) {
+        child.limit_hint = std::numeric_limits<size_t>::max();
+      } else {
+        const size_t effective_count =
+            std::min(expression.limit_count, required.limit_hint);
+        child.limit_hint =
+            expression.limit_offset >
+                    std::numeric_limits<size_t>::max() - effective_count
+                ? std::numeric_limits<size_t>::max()
+                : expression.limit_offset + effective_count;
+      }
+      return {child};
+    }
     case LogicalOperator::kSelection:
-      return {required};
+    case LogicalOperator::kDistinct:
+    case LogicalOperator::kWindow:
+    case LogicalOperator::kUnnest: {
+      PhysicalProperties child = required;
+      child.limit_hint = std::numeric_limits<size_t>::max();
+      return {child};
+    }
 ```
-`kSelection` や `kLimit` などの演算子は、行の相対順序を変更せずに通過させるため、親ノードの物理要求をそのまま子ノードへ伝達します。
+`kSelection`・`kDistinct`・`kWindow`・`kUnnest` は行の相対順序を保つため親の順序要求を子へ伝達しますが、子の走査が `limit_hint` で早期打ち切りされるとフィルタや重複除去後に必要な行数が不足するため、`limit_hint` は `max`（無制限）へ消去します。`kLimit` は `limit_count == 0`（OFFSET のみ）では無制限とし、有限の `limit_count` がある場合は `limit_offset + min(limit_count, required.limit_hint)` で子要求の `limit_hint` を上限化します。
 
 **5. 集合演算子**:
 ```cpp

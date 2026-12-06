@@ -64,10 +64,9 @@ class Iterator {
     return iter_ != nullptr && iter_->EnforcesVarcharRuntimeFilters();
   }
   void AddCompositeRuntimeFilter(const RuntimeFilterGroup* group,
-                                 std::vector<slot_t> columns,
-                                 std::vector<uint8_t> case_insensitive) {
-    iter_->AddCompositeRuntimeFilter(group, std::move(columns),
-                                     std::move(case_insensitive));
+                                 const std::vector<slot_t>& columns,
+                                 const std::vector<uint8_t>& case_insensitive) {
+    iter_->AddCompositeRuntimeFilter(group, columns, case_insensitive);
   }
   [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept {
     return iter_ != nullptr && iter_->EnforcesCompositeRuntimeFilters();

@@ -291,7 +291,7 @@ bool Relation::HasAmpleMemoryBudget() {
 
 size_t Relation::MaxResidentRelationBytes() noexcept {
   const size_t rem = QueryMemoryBudget::Global().Remaining();
-  if (rem == static_cast<size_t>(-1)) {
+  if (rem == std::numeric_limits<size_t>::max()) {
     return size_t{2} << 30;
   }
   if (rem <= (size_t{256} << 20)) {
@@ -356,7 +356,7 @@ void Relation::EnsureSpill() {
     extra_spills.push_back(std::move(generation));
     spilled_rows_ += rows.size();
     ClearRelationRows(rows);
-    rows.shrink_to_fit();
+    decltype(rows){}.swap(rows);
     ReleaseCharge();
   }
   if (spill && spill_tail_) {
@@ -392,7 +392,7 @@ void Relation::EnsureSpill() {
   }
   spilled_rows_ += rows.size();
   ClearRelationRows(rows);
-  rows.shrink_to_fit();
+  decltype(rows){}.swap(rows);
   ReleaseCharge();
   spill_tail_ = std::make_shared<SpillFile>();
 }
@@ -835,7 +835,7 @@ Status Relation::TakeRowAndSpillBacking(
   RETURN_IF_FAIL(FinishSpill());
   out_rows->swap(rows);
   ClearRelationRows(rows);
-  rows.shrink_to_fit();
+  decltype(rows){}.swap(rows);
   out_spills->clear();
   auto append_spill = [&](std::shared_ptr<SpillFile>& f) {
     if (f && f->Count() > 0) {
@@ -859,7 +859,7 @@ Status Relation::TakeRowAndSpillBacking(
 void Relation::ResetContents() {
   uniform_cell_types = false;
   ClearRelationRows(rows);
-  rows.shrink_to_fit();
+  decltype(rows){}.swap(rows);
   columnar.reset();
   spill.reset();
   extra_spills.clear();

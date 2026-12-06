@@ -62,10 +62,13 @@ def main():
     # 2. Fixed 4 suites
     for label, p in v4["fixed"].items():
         d = ls_cbi[label]
+        complete_ls = (d.get("ok") == d.get("total_q")) if "ok" in d and "total_q" in d else True
         summary["fixed"][label] = {
             "tinylamb_s": p["tinylamb_s"],
             "duckdb_s": p["duckdb_s"],
-            "lakeserve_s": d["total_s"],
+            "lakeserve_s": d["total_s"] if complete_ls else None,
+            "lakeserve_ok": d.get("ok"),
+            "lakeserve_total_q": d.get("total_q"),
             "tinylamb_bytes": p["tinylamb_bytes"],
             "duckdb_bytes": p["duckdb_bytes"],
             "lakeserve_bytes": d["bytes"],

@@ -35,11 +35,12 @@ Named results include `keyBits_subset_sigOfKeys`, `bloom_block_intersection_soun
   the implementation decision: when the compatibility flag is false the
   skip decision is false and the block is read in full.
 
-  C++ realization: common/runtime_filter.hpp.  The C++ code must compare
-  bit width, seed, hash/normalization identity (or a version tag) before
-  applying the filter, and must treat NULL keys separately; a NULL-safe
-  equality join also needs an independent "contains NULL" flag, because
-  an empty signature does NOT exclude NULL = NULL (boundary theorem).
+  C++ realization: `executor/zone_map.hpp` (`BlockBloomSignature{seed, words, has_null}`
+  and `HashKey(seed, key)` with second probe `seed ^ 0x9e3779b97f4a7c15ULL`) and
+  `executor/zone_map.cpp` (`CanSkipBlockByBloomIntersection`).  The C++ code
+  compares `seed`, `words.size()`, and (for NULL-safe equality) `has_null` before
+  testing bitwise intersection, because an empty signature does NOT exclude
+  NULL = NULL (boundary theorem).
 -/
 
 namespace TinylambOpt.BloomBlockIntersection

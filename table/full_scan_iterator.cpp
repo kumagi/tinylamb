@@ -357,7 +357,7 @@ FullScanIterator::PeekOutcome FullScanIterator::PeekIntegerPlanned(
         return {
             .kind = PeekOutcome::Kind::kError, .value = 0, .status = status};
       }
-      if (consumed > static_cast<size_t>(row_end - payload)) {
+      if (std::cmp_greater(consumed, row_end - payload)) {
         return {
             .kind = PeekOutcome::Kind::kError,
             .value = 0,
@@ -365,7 +365,7 @@ FullScanIterator::PeekOutcome FullScanIterator::PeekIntegerPlanned(
       }
     }
     payload += consumed;
-    if (skip.fixed_after > static_cast<size_t>(row_end - payload)) {
+    if (std::cmp_greater(skip.fixed_after, row_end - payload)) {
       return {
           .kind = PeekOutcome::Kind::kError,
           .value = 0,
@@ -1011,20 +1011,25 @@ void FullScanIterator::BuildTypedDecodePlan() {
     if (keep && (schema.GetColumn(i).IsInterval() ||
                  schema.GetColumn(i).GetCollation() != 0 ||
                  (type != ValueType::kInt64 && type != ValueType::kDate &&
-                  type != ValueType::kDouble && type != ValueType::kVarChar))) {
+                  type != ValueType::kDouble && type != ValueType::kVarChar &&
+                  type != ValueType::kBytes))) {
       // ARRAY (and any future variable-shape type) has no cell payload; the
       // caller falls back to the Row loop when projected.
       typed_keep_slots_.clear();
+      typed_slot_types_.clear();
+      typed_slot_unsigned_.clear();
+      typed_varchar_slot_.clear();
       return;
     }
     if (keep) {
+      const bool is_var_bytes =
+          type == ValueType::kVarChar || type == ValueType::kBytes;
       typed_keep_slots_.push_back(i);
       typed_slot_types_.push_back(type);
       typed_slot_unsigned_.push_back(schema.GetColumn(i).IsUnsigned() &&
                                      type == ValueType::kInt64);
-      typed_varchar_slot_.push_back(
-          type == ValueType::kVarChar ? varchar_ordinal : SIZE_MAX);
-      if (type == ValueType::kVarChar) {
+      typed_varchar_slot_.push_back(is_var_bytes ? varchar_ordinal : SIZE_MAX);
+      if (is_var_bytes) {
         ++varchar_ordinal;
       }
       ++kept_cursor;
@@ -1322,7 +1327,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     const char* bitmap = nullptr;
     if (has_null) {
       const size_t bitmap_bytes = (stored_count + 7) / 8;
-      if (static_cast<size_t>(row_end - cursor) < bitmap_bytes) {
+      if (std::cmp_less(row_end - cursor, bitmap_bytes)) {
         status_ = StatusError(StatusCode::kCorrupt, "truncated row nullmap");
         pos_.page_id = ~0ULL;
         batch->rows = count;
@@ -1341,7 +1346,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     size_t kept_cursor = 0;
     slot_t i = 0;
     if (const_prefix) {
-      if (static_cast<size_t>(row_end - payload) < typed_const_prefix_end_) {
+      if (std::cmp_less(row_end - payload, typed_const_prefix_end_)) {
         status_ = StatusError(StatusCode::kCorrupt, "truncated row prefix");
         pos_.page_id = ~0ULL;
         batch->rows = count;
@@ -1423,7 +1428,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
         const size_t skipped =
             Value::SkipSerializedInto(cursor, type, &skip_error);
         if (skip_error != Status::kSuccess ||
-            skipped > static_cast<size_t>(row_end - cursor)) [[unlikely]] {
+            std::cmp_greater(skipped, row_end - cursor)) [[unlikely]] {
           status_ =
               skip_error != Status::kSuccess
                   ? skip_error
@@ -1477,7 +1482,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           bin_size_t length = 0;
           DeserializeU16(cursor, &length);
           cursor += sizeof(length);
-          if (static_cast<size_t>(row_end - cursor) < length) {
+          if (std::cmp_less(row_end - cursor, length)) {
             status_ = StatusError(StatusCode::kCorrupt,
                                   "truncated row varchar payload");
             pos_.page_id = ~0ULL;
@@ -1628,8 +1633,8 @@ bool FullScanIterator::EnforcesVarcharRuntimeFilters() const noexcept {
 }
 
 void FullScanIterator::AddCompositeRuntimeFilter(
-    const RuntimeFilterGroup* group, std::vector<slot_t> columns,
-    std::vector<uint8_t> case_insensitive) {
+    const RuntimeFilterGroup* group, const std::vector<slot_t>& columns,
+    const std::vector<uint8_t>& case_insensitive) {
   if (group == nullptr || (!group->HasStringFilter() && !group->RejectsAll()) ||
       columns.size() < 2 || columns.size() != case_insensitive.size() ||
       composite_runtime_filters_.size() >= 7) {
@@ -1649,8 +1654,8 @@ void FullScanIterator::AddCompositeRuntimeFilter(
   }
   composite_runtime_filters_.push_back(CompositeRuntimeFilter{
       .group = group,
-      .columns = std::move(columns),
-      .case_insensitive = std::move(case_insensitive),
+      .columns = columns,
+      .case_insensitive = case_insensitive,
   });
   if (EnforcesCompositeRuntimeFilters()) {
     ReseekWithRuntimeFilters();

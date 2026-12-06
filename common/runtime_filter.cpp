@@ -672,7 +672,7 @@ bool RuntimeFilterGroup::RejectString(std::string_view key) const noexcept {
   }
   try {
     const std::string folded = FoldStringKey(key, string_case_insensitive_);
-    return string_exact_.find(folded) == string_exact_.end();
+    return !string_exact_.contains(folded);
   } catch (...) {
     return false;
   }

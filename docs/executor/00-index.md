@@ -37,10 +37,11 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 | `FullScan` | 可視な表行を順次走査する | [表の全走査](30-scan-source.md#2-fullscan表の全走査) |
 | `ParallelScan` | ワーカー w がモーセル w, w+W, w+2W, … を担当する（W はワーカー数） | [並列走査](30-scan-source.md#4-parallelscan並列表走査) |
 | `IndexScan` | キー範囲を順方向または逆方向に読む | [索引走査](30-scan-source.md#5-indexscan範囲索引走査) |
+| `ParallelIndexScan` | 大規模な単一範囲の昇順索引走査をキー分割モーセルで並列化し、順序を保って返す | [並列索引走査](30-scan-source.md#51-parallelindexscan並列索引走査) |
 | `IndexOnlyScan` | 索引キーと付加列から出力を組み立てる | [索引のみ走査](30-scan-source.md#6-indexonlyscan索引のみ走査) |
 | `BitmapIndexScan` | 索引条件を物理行位置集合へ変換する（`ExecutorBase` ではなく `ScanPositions()` を持つ補助クラス） | [ビットマップ走査](30-scan-source.md#7-bitmapindexscan-と-bitmapheapscan) |
 | `BitmapHeapScan` | 行位置集合を並べ、表から行を再検査する | [ビットマップ走査](30-scan-source.md#7-bitmapindexscan-と-bitmapheapscan) |
-| `MultiIndexCoveringScan` | 複数索引範囲を行位置で交差させ索引像から行を組み立てる | [複数索引被覆走査](30-scan-source.md#14-multiindexcoveringscan複数索引被覆走査) |
+| `MultiIndexCoveringScan` | 複数索引範囲を行位置で交差させ索引像から行を組み立てる（版チェーンあり時はヒープへフォールバック） | [複数索引被覆走査](30-scan-source.md#14-multiindexcoveringscan複数索引被覆走査) |
 | `TableSampleExecutor` | `TABLESAMPLE` の確率・リザーバ・系統サンプル行を返す | [表サンプル](30-scan-source.md#15-tablesampleexecutor表サンプル) |
 | `SkipScanDistinct` | 索引上で重複キー区間を飛び越える | [スキップ走査](30-scan-source.md#9-skipscandistinct-と-indexskipscanexecutor) |
 | `SkipScanDistinctExecutor` | `SkipScanDistinct` の公開別名 | [スキップ走査](30-scan-source.md#9-skipscandistinct-と-indexskipscanexecutor) |
@@ -121,4 +122,4 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 
 `DataChunk`、`ColumnVector`、`SelectionVector`、`ZoneMap`、`SimdComparisonKernel`、`ProcessMemoryBudget`、`QueryMemoryCoordinator` / `QueryMemoryGrant`、`SpillStore`、`ExternalSorter`、`RecursivePartitioner`、`SpillableStore`、`PipelineLowering`、`ColumnarTlcsScanExecutor`（旧経路用の `SpillFile`、`QueryMemoryBudget`、`PipelineBreaker` も残存）は、物理演算子・パイプライン低下・メモリ予算・スピル実行を支える基盤部品である。既定のパイプライン実行経路は [実行モデル](10-execution-model.md#12-パイプライン実行と-ooc-シンク現在の既定経路)、実行時資源は [データ表現と実行時資源](20-data-runtime.md) で説明する。
 
-辞書を使う型付き集約関数と `PdqSort` は要求駆動型の演算子ではなく、実行経路から利用されるカーネルである。それぞれ[集約](70-aggregation.md#9-dictionarybatchaggregation)と[整列](60-sort-distinct-set.md#6-pdqsort)で説明する。
+辞書を使う型付き集約関数と `PdqSort` は要求駆動型の演算子ではなく補助カーネルである（`PdqSort` は現在テスト専用）。それぞれ[集約](70-aggregation.md#9-dictionarybatchaggregation)と[整列](60-sort-distinct-set.md#6-pdqsort)で説明する。

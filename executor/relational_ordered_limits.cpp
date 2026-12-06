@@ -791,8 +791,20 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
   // Walk down `sources[*drv_idx].query` (0..3 single-source wrapper hops) to
   // the deepest grouped/base query, verifying every window is partitioned by
   // the tracked key and every GROUP BY contains the tracked key.
-  auto check_windows_partitioned = [](const Expression& root,
-                                      std::string_view key_nm) -> bool {
+  auto col_matches_tracked = [](const ColumnName& cn, const ColumnName& tracked,
+                                bool multi_source) -> bool {
+    if (!IdentifierEquals(cn.name, tracked.name)) {
+      return false;
+    }
+    if (multi_source) {
+      return IdentifierEquals(cn.schema, tracked.schema);
+    }
+    return cn.schema.empty() || tracked.schema.empty() ||
+           IdentifierEquals(cn.schema, tracked.schema);
+  };
+  auto check_windows_partitioned = [&](const Expression& root,
+                                       const ColumnName& key_cn,
+                                       bool multi_source) -> bool {
     if (!root) {
       return true;
     }
@@ -808,8 +820,8 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
         const bool has_part =
             std::ranges::any_of(wf.partition_by, [&](const Expression& pe) {
               return pe && pe->Type() == TypeTag::kColumnValue &&
-                     IdentifierEquals(pe->AsColumnValue().GetColumnName().name,
-                                      key_nm);
+                     col_matches_tracked(pe->AsColumnValue().GetColumnName(),
+                                         key_cn, multi_source);
             });
         if (!has_part) {
           return false;
@@ -855,22 +867,23 @@ StatusOr<std::optional<Relation>> TryExecuteLexicographicDimPrefixTopK(
     if (!mapped_cn || mapped_cn->name.empty() || mapped_cn->name == "*") {
       return std::optional<Relation>{};
     }
-    // All windows on this level must be partitioned by `mapped_cn->name`.
+    const bool multi_source = cur->Sources().size() > 1;
+    // All windows on this level must be partitioned by `*mapped_cn`.
     for (const NamedExpression& it : cur->SelectList()) {
-      if (!check_windows_partitioned(it.expression, mapped_cn->name)) {
+      if (!check_windows_partitioned(it.expression, *mapped_cn, multi_source)) {
         return std::optional<Relation>{};
       }
     }
-    if (!check_windows_partitioned(cur->Qualify(), mapped_cn->name)) {
+    if (!check_windows_partitioned(cur->Qualify(), *mapped_cn, multi_source)) {
       return std::optional<Relation>{};
     }
-    // If this level has GROUP BY, `mapped_cn->name` must be a GROUP BY key.
+    // If this level has GROUP BY, `*mapped_cn` must be a GROUP BY key.
     if (!cur->GroupBy().empty()) {
       const bool in_gby =
           std::ranges::any_of(cur->GroupBy(), [&](const Expression& gk) {
             return gk && gk->Type() == TypeTag::kColumnValue &&
-                   IdentifierEquals(gk->AsColumnValue().GetColumnName().name,
-                                    mapped_cn->name);
+                   col_matches_tracked(gk->AsColumnValue().GetColumnName(),
+                                       *mapped_cn, multi_source);
           });
       if (!in_gby) {
         return std::optional<Relation>{};
@@ -1158,7 +1171,7 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
       ::tinylamb::platform::GetEnv("TINYLAMB_DEBUG_ROLLUP_PREFIX") != nullptr;
   auto bail = [&](const char* tag) -> std::optional<Relation> {
     if (debug_rp) {
-      std::fprintf(stderr, "[rollup-prefix] bail=%s\n", tag);
+      (void)std::fprintf(stderr, "[rollup-prefix] bail=%s\n", tag);
     }
     return std::optional<Relation>{};
   };
@@ -1515,6 +1528,53 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
     } else if (ke->Type() == TypeTag::kColumnValue &&
                IdentifierEquals(ke->AsColumnValue().GetColumnName().name,
                                 base_key_col.name)) {
+      if (bi > 0) {
+        const auto& b_sources = br.Sources();
+        if (b_sources.size() < 2) {
+          return bail("L1475");
+        }
+        bool found_same_dim = false;
+        for (size_t si = 0; si < b_sources.size(); ++si) {
+          const SelectSource& s = b_sources[si];
+          if (s.unnest || s.is_lateral || s.sample ||
+              !s.using_columns.empty() || s.from_nested_join ||
+              (si > 0 && s.join_type != JoinType::kInner &&
+               s.join_type != JoinType::kCross)) {
+            return bail("L1476");
+          }
+          if (s.query != nullptr) {
+            for (size_t c = 0; c < s.query->SelectList().size(); ++c) {
+              if (IdentifierEquals(ProjectionName(s.query->SelectList()[c], c),
+                                   base_key_col.name)) {
+                return bail("L1477");
+              }
+            }
+            continue;
+          }
+          if (s.table.empty() ||
+              inherited_ctes.contains(AsciiToLower(s.table))) {
+            return bail("L1478");
+          }
+          auto tbl_or = context.GetTable(s.table);
+          if (!tbl_or.HasValue() || !tbl_or.Value()) {
+            return bail("L1479");
+          }
+          const Schema& sc = tbl_or.Value()->GetSchema();
+          for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+            if (IdentifierEquals(sc.GetColumn(c).Name().name,
+                                 base_key_col.name)) {
+              if (found_same_dim ||
+                  !IdentifierEquals(s.table, b0_sources[*dim_src_idx].table)) {
+                return bail("L1480");
+              }
+              found_same_dim = true;
+            }
+          }
+        }
+        if (!found_same_dim) {
+          return bail("L1481");
+        }
+      }
       const bool in_gby =
           std::ranges::any_of(br.GroupBy(), [&](const Expression& g) {
             return g && g->Type() == TypeTag::kColumnValue &&
@@ -1527,8 +1587,9 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
       keyed_branches.push_back(bi);
     } else {
       if (debug_rp) {
-        std::fprintf(stderr, "[rollup-prefix] L1488 bi=%zu ke=%s gby=%zu\n", bi,
-                     ke->ToString().c_str(), br.GroupBy().size());
+        (void)std::fprintf(stderr,
+                           "[rollup-prefix] L1488 bi=%zu ke=%s gby=%zu\n", bi,
+                           ke->ToString().c_str(), br.GroupBy().size());
       }
       return bail("L1488");
     }
@@ -1624,17 +1685,22 @@ StatusOr<std::optional<Relation>> TryExecuteRollupPartitionPrefixTopK(
                                ? (statement.Limit() + statement.Offset())
                                : std::numeric_limits<size_t>::max();
   if (debug_rp) {
-    std::fprintf(stderr,
-                 "[rollup-prefix] fired bands=%zu want=%zu one_hop=%d "
-                 "keyed=%zu grand=%zu\n",
-                 bands.size(), want_rows, one_hop ? 1 : 0,
-                 keyed_branches.size(), grand_total_branches.size());
+    (void)std::fprintf(stderr,
+                       "[rollup-prefix] fired bands=%zu want=%zu one_hop=%d "
+                       "keyed=%zu grand=%zu\n",
+                       bands.size(), want_rows, one_hop ? 1 : 0,
+                       keyed_branches.size(), grand_total_branches.size());
   }
   ++rollup_prefix_depth;
   struct DepthReset {
-    int* p;
+    int* p{nullptr};
+    explicit DepthReset(int* ptr) : p(ptr) {}
+    DepthReset(const DepthReset&) = delete;
+    DepthReset& operator=(const DepthReset&) = delete;
+    DepthReset(DepthReset&&) = delete;
+    DepthReset& operator=(DepthReset&&) = delete;
     ~DepthReset() { --(*p); }
-  } reset{&rollup_prefix_depth};
+  } reset(&rollup_prefix_depth);
 
   Relation combined(context.execution_runtime());
   bool have_schema = false;

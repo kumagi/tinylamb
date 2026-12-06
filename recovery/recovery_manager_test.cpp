@@ -518,10 +518,9 @@ TEST(LogRecordDumpTest, RendersTypeNameAndSuppressesSentinelLocation) {
   EXPECT_EQ(oss.str(), "{prev:3 txn:4 type:kInsertRow pid:7 slot:2}");
 
   oss.str("");
-  oss << LogRecord(
-      5, 6,
-      static_cast<LogType>(
-          200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const auto invalid_log_type = static_cast<LogType>(200);
+  oss << LogRecord(5, 6, invalid_log_type);
   EXPECT_EQ(oss.str(), "{prev:5 txn:6 type:kInvalid}");
 
   for (const LogRecord& rec : {
@@ -771,6 +770,11 @@ TEST_F(RecoveryManagerTest, TornTailRejectionAndLoggerTruncationRepair) {
 
   RecoveryManager::SetTornTailTruncationAllowed(true);
   struct ResetTornFlag {
+    ResetTornFlag() = default;
+    ResetTornFlag(const ResetTornFlag&) = delete;
+    ResetTornFlag& operator=(const ResetTornFlag&) = delete;
+    ResetTornFlag(ResetTornFlag&&) = delete;
+    ResetTornFlag& operator=(ResetTornFlag&&) = delete;
     ~ResetTornFlag() { RecoveryManager::SetTornTailTruncationAllowed(false); }
   } reset_flag;
   {
@@ -872,6 +876,11 @@ TEST_F(RecoveryManagerTest, RejectsInvalidCheckpointAnchorsAndSuspectTornTail) {
 
     RecoveryManager::SetTornTailTruncationAllowed(true);
     struct ResetTornFlag {
+      ResetTornFlag() = default;
+      ResetTornFlag(const ResetTornFlag&) = delete;
+      ResetTornFlag& operator=(const ResetTornFlag&) = delete;
+      ResetTornFlag(ResetTornFlag&&) = delete;
+      ResetTornFlag& operator=(ResetTornFlag&&) = delete;
       ~ResetTornFlag() { RecoveryManager::SetTornTailTruncationAllowed(false); }
     } reset_flag;
     RecoveryManager rm(prefix + ".log", pm->GetPool(), kSeg);
@@ -967,6 +976,11 @@ TEST_F(RecoveryManagerTest,
   }
   {
     struct ResetMem {
+      ResetMem() = default;
+      ResetMem(const ResetMem&) = delete;
+      ResetMem& operator=(const ResetMem&) = delete;
+      ResetMem(ResetMem&&) = delete;
+      ResetMem& operator=(ResetMem&&) = delete;
       ~ResetMem() {
         ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(0);
       }

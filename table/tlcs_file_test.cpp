@@ -2762,7 +2762,8 @@ TEST(TlcsFileTest, SparseVarcharForWidthsAndPointRowDecodePaths) {
       std::string rand_s;
       rand_s.reserve(140);
       for (int c = 0; c < 140; ++c) {
-        rand_s.push_back(static_cast<char>('!' + ((i * 31 + c * 17) % 90)));
+        rand_s.push_back(static_cast<char>(
+            '!' + (((i * 31) + (static_cast<int64_t>(c) * 17)) % 90)));
       }
       const int64_t big8 =
           (i % 2 == 0) ? (int64_t{1} << 50) + i : -(int64_t{1} << 50) - i;
@@ -3195,7 +3196,9 @@ TEST(TlcsFileTest,
           (0x3ffULL << 52) | (splitmix(static_cast<uint64_t>(r + 7)) >> 12);
       double raw_d = 0.0;
       std::memcpy(&raw_d, &bits, sizeof(double));
-      Value dict_d = (r % 3 == 0) ? Value() : Value(1.25 * ((r % 2) + 1));
+      Value dict_d = (r % 3 == 0)
+                         ? Value()
+                         : Value(1.25 * static_cast<double>((r % 2) + 1));
       Value d_nn(1.5 + static_cast<double>(r % 3));
       ASSERT_TRUE(
           tbl.Insert(ctx.txn_, Row({std::move(id_val), std::move(ts_val),
@@ -3357,14 +3360,14 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
                             : (5000 + (static_cast<int64_t>(i / 2) * 11));
     pla_vals[i] = (i < kN / 2)
                       ? (100 + (static_cast<int64_t>(i) * 3))
-                      : (4000 + (static_cast<int64_t>(i - kN / 2) * 11));
+                      : (4000 + (static_cast<int64_t>(i - (kN / 2)) * 11));
     mod_vals[i] = (7 + (static_cast<int64_t>(i) * 11)) % 53;
     if (i % 12 == 0) {
       sparse_vals[i] = 100 + static_cast<int64_t>(i);
       sparse_nulls[i] = 0;
     }
     dbl_vals[i] = static_cast<double>(100 + (i % 97)) / 10.0;
-    sfor_dbl_vals[i] = 1024.0 + static_cast<double>((i / 64) * 64) +
+    sfor_dbl_vals[i] = 1024.0 + static_cast<double>(i - (i % 64)) +
                        (static_cast<double>(i % 64) * 0.0001);
     vc_vals[i] = "https://example.org/order_" +
                  std::to_string(1000 + (i % 120)) + "/item";
@@ -3559,13 +3562,12 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
         ASSERT_SUCCESS(ctx.PreCommit());
       }
 
-      setenv("TINYLAMB_FORCE_SCHEME", sc.name, 1);
       {
+        ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", sc.name);
         TransactionContext ctx = db->BeginContext();
         ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, tname));
         ASSERT_SUCCESS(ctx.PreCommit());
       }
-      unsetenv("TINYLAMB_FORCE_SCHEME");
 
       verify_stored_scheme(*db, tname, sc.name, sc.expected);
 
@@ -3711,7 +3713,7 @@ TEST(TlcsFileTest, AdaptiveSchemeSelectionExcludesWaveletR) {
     skewed[i] = (i % 17 == 0) ? (200 + static_cast<int64_t>(i % 7)) : 42;
   }
 
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", nullptr);
   for (const auto* vals : {&mono, &runs, &skewed}) {
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, *vals, {});
@@ -3719,10 +3721,10 @@ TEST(TlcsFileTest, AdaptiveSchemeSelectionExcludesWaveletR) {
     EXPECT_NE(blk.subs[0].scheme, PaxChunk::Scheme::kWaveletR);
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "WAVELETR", 1);
+  force_scheme.Set("WAVELETR");
   const PaxNativeBlock forced_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  force_scheme.Set(nullptr);
   ASSERT_EQ(forced_blk.subs.size(), 1U);
   EXPECT_EQ(forced_blk.subs[0].scheme, PaxChunk::Scheme::kWaveletR);
 }
@@ -3743,37 +3745,9 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   // aggregate and parallel scan. With TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1
   // on a heap-backed table, `all_native` fails and `TryGetCachedFullPaxChunk()`
   // is invoked directly by SQL execution.
-  struct EnvGuard {
-    explicit EnvGuard(const char* min_rows_val) {
-      if (const char* prev = std::getenv("TINYLAMB_PAX_JIT_MIN_ROWS")) {
-        had_prev_min = true;
-        prev_min = prev;
-      }
-      if (const char* prev =
-              std::getenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING")) {
-        had_prev_disable = true;
-        prev_disable = prev;
-      }
-      setenv("TINYLAMB_PAX_JIT_MIN_ROWS", min_rows_val, 1);
-      setenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", "1", 1);
-    }
-    ~EnvGuard() {
-      if (had_prev_min) {
-        setenv("TINYLAMB_PAX_JIT_MIN_ROWS", prev_min.c_str(), 1);
-      } else {
-        unsetenv("TINYLAMB_PAX_JIT_MIN_ROWS");
-      }
-      if (had_prev_disable) {
-        setenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", prev_disable.c_str(), 1);
-      } else {
-        unsetenv("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING");
-      }
-    }
-    bool had_prev_min = false;
-    bool had_prev_disable = false;
-    std::string prev_min;
-    std::string prev_disable;
-  } env_guard("64");
+  ScopedEnvVar min_rows_guard("TINYLAMB_PAX_JIT_MIN_ROWS", "64");
+  ScopedEnvVar disable_native_guard("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING",
+                                    "1");
 
   std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
   size_t total_payload_bytes = 0;
@@ -3956,24 +3930,7 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
   // calls and ZERO prior scans: the very first SQL is the aggregate itself.
   // Disable resident file mmap so `ColumnarPeak()` reflects actual allocated
   // column buffers rather than the whole `.tlcs` file's virtual mapping size.
-  struct MmapGuard {
-    MmapGuard() {
-      if (const char* p = std::getenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES")) {
-        had_prev = true;
-        prev = p;
-      }
-      setenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0", 1);
-    }
-    ~MmapGuard() {
-      if (had_prev) {
-        setenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", prev.c_str(), 1);
-      } else {
-        unsetenv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES");
-      }
-    }
-    bool had_prev = false;
-    std::string prev;
-  } mmap_guard;
+  ScopedEnvVar mmap_guard("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
 
   std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
   SqlEngine engine(*reopened);
@@ -4042,7 +3999,7 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
   constexpr int64_t kRows = 1024;
   std::vector<double> vals(kRows);
   for (int64_t i = 0; i < kRows; ++i) {
-    vals[i] = 1.23456789 + static_cast<double>(i) * 0.13;
+    vals[i] = 1.23456789 + (static_cast<double>(i) * 0.13);
   }
 
   {
@@ -4057,33 +4014,14 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
             tbl.Insert(ctx.txn_, Row({Value(i), Value(vals[i])})).GetStatus());
       }
       ASSERT_SUCCESS(ctx.PreCommit());
-      setenv("TINYLAMB_FORCE_SCHEME", scheme_env, 1);
+      ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", scheme_env);
       ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
-      unsetenv("TINYLAMB_FORCE_SCHEME");
     };
     create_and_load("t_plain", "PLAIN");
     create_and_load("t_chimp", "CHIMP");
   }
 
-  struct SparseEnvGuard {
-    explicit SparseEnvGuard(const char* val) {
-      const char* prev = std::getenv("TINYLAMB_PAX_JIT_MIN_ROWS");
-      if (prev != nullptr) {
-        had_prev = true;
-        prev_val = prev;
-      }
-      setenv("TINYLAMB_PAX_JIT_MIN_ROWS", val, 1);
-    }
-    ~SparseEnvGuard() {
-      if (had_prev) {
-        setenv("TINYLAMB_PAX_JIT_MIN_ROWS", prev_val.c_str(), 1);
-      } else {
-        unsetenv("TINYLAMB_PAX_JIT_MIN_ROWS");
-      }
-    }
-    bool had_prev = false;
-    std::string prev_val;
-  } env_guard("64");
+  ScopedEnvVar env_guard("TINYLAMB_PAX_JIT_MIN_ROWS", "64");
 
   std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
   SqlEngine engine(*reopened);
@@ -4340,17 +4278,15 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesVarcharBlocksByBoundsAndLike) {
       std::string s = "alpha_" +
                       std::string(40, static_cast<char>('a' + (i % 4))) + "_" +
                       std::to_string(i);
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
-              .GetStatus());
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
+                         .GetStatus());
     }
     for (int64_t i = 64; i < 128; ++i) {
       std::string s = "omega_" +
                       std::string(40, static_cast<char>('a' + (i % 4))) + "_" +
                       std::to_string(i);
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
-              .GetStatus());
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
+                         .GetStatus());
     }
     ASSERT_SUCCESS(ctx.PreCommit());
   }
@@ -4394,6 +4330,144 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesVarcharBlocksByBoundsAndLike) {
     EXPECT_LT(alpha_hits, tlcs->BlockCount());
   }
   (void)eq_miss;
+
+  tlcs.reset();
+  std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
+  cleanup->DeleteAll();
+}
+
+TEST(TlcsFileTest, ParseTlcsZstdLevelRejectsMalformedValues) {
+  EXPECT_EQ(ParseTlcsZstdLevel(nullptr), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel(""), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("1"), 1);
+  EXPECT_EQ(ParseTlcsZstdLevel("19"), 19);
+  EXPECT_EQ(ParseTlcsZstdLevel("0"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("20"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("5abc"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("19x"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel(" 7"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("+7"), 3);
+  EXPECT_EQ(ParseTlcsZstdLevel("-1"), 3);
+}
+
+TEST(TlcsFileTest, BlockMatchesZoneMapsSkipsCollatedAndTimestampVarchar) {
+  const std::string prefix = "vzm_guard-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(1);
+  const Schema ci_schema("vzm_ci", {Column("k", ValueType::kInt64), ci_col,
+                                    Column("ts", ValueType::kVarChar)});
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, ci_schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "vzm_ci"));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i), Value("ABC"),
+                                            Value("2024-01-01 00:00:00+00")}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "vzm_ci"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  Schema stored_schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<TlcsFile>, tlcs,
+      TlcsFile::OpenWithStoredSchema(tlcs_path, &stored_schema));
+  ASSERT_GE(tlcs->BlockCount(), 1U);
+  const std::vector<VarcharPeekCompare> ci_eq = {
+      {.column = 1, .op = BinaryOperation::kEquals, .constant = "abc"}};
+  const std::vector<VarcharPeekCompare> ts_eq = {
+      {.column = 2,
+       .op = BinaryOperation::kEquals,
+       .constant = "2024-01-01T00:00:00Z"}};
+
+  const bool ci_kept = tlcs->BlockMatchesZoneMaps(
+      0, nullptr, nullptr, std::nullopt, &ci_eq, &ci_schema);
+  const bool ts_kept = tlcs->BlockMatchesZoneMaps(
+      0, nullptr, nullptr, std::nullopt, &ts_eq, &ci_schema);
+  const bool no_schema_kept = tlcs->BlockMatchesZoneMaps(
+      0, nullptr, nullptr, std::nullopt, &ci_eq, nullptr);
+
+  EXPECT_TRUE(ci_kept);
+  EXPECT_TRUE(ts_kept);
+  EXPECT_TRUE(no_schema_kept);
+
+  tlcs.reset();
+  std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
+  cleanup->DeleteAll();
+}
+
+TEST(TlcsFileTest, DecodeBlockRejectsCorruptRawVarcharEnds) {
+  const std::string prefix = "vends_corrupt-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("vends_tbl", {Column("k", ValueType::kInt64),
+                                    Column("s", ValueType::kVarChar)});
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "vends_tbl"));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 300; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row({Value(i), Value("row_" + std::to_string(i))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "vends_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  uint64_t aux_off = 0;
+  {
+    Schema stored_schema;
+    ASSIGN_OR_ASSERT_FAIL(
+        std::shared_ptr<TlcsFile>, tlcs,
+        TlcsFile::OpenWithStoredSchema(tlcs_path, &stored_schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, grp,
+                          tlcs->GetDirGroup(0));
+    ASSERT_EQ(grp->blocks[0].columns[1].encoding, TlcsColumnEncoding::kVarChar);
+    aux_off = grp->blocks[0].columns[1].aux_offset;
+  }
+  // Corrupt the first varchar_ends entry to exceed data_size.
+  {
+    std::fstream f(tlcs_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    const uint32_t bad_end = 0x7FFFFFFFU;
+    f.seekp(static_cast<std::streamoff>(aux_off));
+    f.write(reinterpret_cast<const char*>(&bad_end), sizeof(bad_end));
+    f.flush();
+  }
+  ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  Schema stored_schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<TlcsFile>, tlcs,
+      TlcsFile::OpenWithStoredSchema(tlcs_path, &stored_schema));
+  const std::vector<slot_t> cols = {0, 1};
+  TlcsFile::DecodedBlock decoded;
+
+  const Status s = tlcs->DecodeBlockColumns(0, cols, stored_schema, &decoded);
+
+  EXPECT_EQ(s.GetCode(), StatusCode::kCorrupt);
 
   tlcs.reset();
   std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();

@@ -1038,7 +1038,7 @@ std::string FormatDoubleShortest(double value) {
       return escaped;
     }
     case ValueType::kBytes: {
-      static constexpr char kHex[] = "0123456789abcdef";
+      static constexpr std::string_view kHex = "0123456789abcdef";
       std::string out;
       out.reserve(value.varchar_value.size() + 3);
       out += "b\"";
@@ -1435,7 +1435,8 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
       }
       return EncodeMemcomparableFormatVarchar(value.varchar_value);
     case ValueType::kBytes: {
-      std::string encoded = EncodeMemcomparableFormatVarchar(value.varchar_value);
+      std::string encoded =
+          EncodeMemcomparableFormatVarchar(value.varchar_value);
       encoded[0] = static_cast<char>(kMemcomparableBytes);
       return encoded;
     }
@@ -1541,7 +1542,8 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
       }
       return EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
     case ValueType::kBytes: {
-      const size_t n = EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
+      const size_t n =
+          EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
       dst[0] = static_cast<char>(kMemcomparableBytes);
       return n;
     }
@@ -1705,8 +1707,8 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       // Bounded scan: a corrupt image without a terminator must not walk off
       // the key buffer, and the cap matches CheckSerializable / encode.
       while (p != end && *p != '\0') {
-        if (static_cast<size_t>(p - type_begin) >=
-            std::numeric_limits<bin_size_t>::max()) {
+        if (std::cmp_greater_equal(p - type_begin,
+                                   std::numeric_limits<bin_size_t>::max())) {
           return StatusError(StatusCode::kCorrupt,
                              "corrupt memcomparable array type name");
         }

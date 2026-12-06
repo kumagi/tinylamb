@@ -9,9 +9,10 @@ Current implementation, verified against `recovery/log_record.cpp`,
 file) and segment `index >= 1` to `<db>.log.<index>` with a zero-padded
 20-digit index. The ordinary segment size is 16 MiB;
 `TINYLAMB_LOG_SEGMENT_BYTES` can request another size. Persisted
-`<db>.log.meta` geometry is authoritative once a numbered series exists (a
-different requested size is warned about and ignored); a numbered series
-without metadata fails closed. Absolute LSNs map to `index = lsn / segment_size`
+`<db>.log.meta` geometry is authoritative once a numbered series exists or when
+metadata version 2 (`fixed_size`) is active — even if only the base segment
+exists (a different requested size is warned about and ignored); a numbered
+series without metadata fails closed. Absolute LSNs map to `index = lsn / segment_size`
 and `offset = lsn % segment_size`; recycling never renumbers them. Metadata uses
 big-endian fields and CRC32C and is published through a synced temporary file
 and rename. Base-file legacy migration concerns segment layout; it does not add
@@ -23,9 +24,11 @@ record at its start. Legacy segments use zero padding; fixed-file segments use
 the framed logical end. Readers retain boundary-spanning reads for migrated
 logs, and recycling validates the next retained record boundary.
 
-`CheckpointManager::WriteCheckpoint` chooses
-`min(buffered_end_at_capture, oldest_active_first_lsn)`, waits for WAL durability,
-and persists committed row/LSM state with that replay anchor in `<db>.db`.
+`CheckpointManager::WriteCheckpoint` returns `0` as a no-op (writing no
+snapshot and recycling no WAL) when the WAL is empty (`snap_lsn == 0`).
+Otherwise it chooses `min(buffered_end_at_capture, oldest_active_first_lsn)`,
+waits for WAL durability, and persists committed row/LSM state with that replay
+anchor in `<db>.db`.
 The snapshot magic is `TLSMCKP1`, version 4. It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
 allows whole WAL segments below the anchor to be recycled. There is no
@@ -84,11 +87,14 @@ LSN. The packed prefixes are a native-endian uint32 count (1–4096) followed,
 per key, by a little-endian uint16 length and the prefix bytes; key *i* is
 prefix *i* followed by the suffix. Decoding rejects a count out of range,
 lengths past the payload, trailing bytes, and full keys that are not strictly
-ascending (so no duplicates). Commit, abort, restart replay and the
-pending-write lookups (staged records and WAL re-read alike) expand the record
-into those `kLsmPut`s and run the single-key code, so the two forms cannot
-diverge. The writer (`PageManager::LsmInsertBatch`, used for search-index
-postings, docs/FulltextSearch.md) logs only keys that are not live in memory
+ascending (so no duplicates). Abort, restart replay, and the pending-write
+lookups (staged records and WAL re-read alike) expand the record into those
+`kLsmPut`s and run the single-key code. Commit takes a dedicated fast path
+(`PageManager::ApplyLsmPutBatchCommit`) under one tree latch that installs
+empty-valued committed entries directly and checks only the in-memory overlays
+(`committed_mem` and `immutable_mem`, not sorted runs) for the existing
+committed LSN, relying on the empty-value contract of `LsmInsertBatch`. The
+writer (`PageManager::LsmInsertBatch`, used for search-index postings, docs/FulltextSearch.md) logs only keys that are not live in memory
 (memtable and committed overlays; a key only a sorted run holds is written
 again, an idempotent overwrite for an empty value), skips the record entirely
 when there are none, and reports a conflict when a key is held only by other
@@ -135,8 +141,11 @@ C14 introduces an opt-in fixed-file series; see
 Its S-byte LSN data area is followed by two 32-byte CRC32C logical-end slots.
 The physical S+64 bytes never mean S+64 bytes of WAL records. A successful
 fdatasync covers both data and the new logical end before DurableLSN advances.
-Both slots and physical length must validate; the older valid slot is never
-an automatic fallback after damage. A damaged frame requires explicit force,
+Both slots and physical length must validate, except that a zero-length segment
+file (crash residue between file creation and frame materialization) is treated
+as empty-and-valid and re-initialized without explicit force on reopen or
+segment roll; the older valid slot is never an automatic fallback after damage.
+A damaged frame requires explicit force,
 which scans the available data area for a CRC-valid prefix before truncating.
 Every byte below a framed logical end is data: zero tails there cannot use
 the legacy never-written-region exemption. Existing version-1 series retain

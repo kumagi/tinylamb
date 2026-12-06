@@ -1391,5 +1391,148 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(rows[0][3], Value(-14));
 }
 
+TEST_F(RelationalRegressionTest, WindowAvgInt64PrefixDoesNotOverflow) {
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT AVG(v) OVER () FROM UNNEST([9223372036854775807, 1]) AS v;");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0].type, ValueType::kDouble);
+  EXPECT_NEAR(rows[0][0].value.double_value, 4.611686018427388e18, 1e12);
+}
+
+TEST_F(RelationalRegressionTest, WindowApproxCountDistinctAndModeFoldCiPeers) {
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT APPROX_COUNT_DISTINCT(COLLATE(s, 'und:ci')) OVER () AS acd, "
+      "       MODE(COLLATE(s, 'und:ci')) OVER () AS m "
+      "FROM UNNEST(['a', 'A', 'b']) AS s;");
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{2}));
+  EXPECT_TRUE(rows[0][1].AsStringView() == "a" ||
+              rows[0][1].AsStringView() == "A");
+}
+
+TEST_F(RelationalRegressionTest, UnionAllLimitCapRespectsDerivedOrderBy) {
+  const auto rows = RelationalRun(*rs_,
+                                  "SELECT v FROM ("
+                                  "  SELECT v FROM UNNEST([100, 99, 1]) AS v "
+                                  "  UNION ALL "
+                                  "  SELECT v FROM UNNEST([50, 51]) AS v "
+                                  "  ORDER BY v"
+                                  ") s LIMIT 2;");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{50}));
+}
+
+TEST_F(RelationalRegressionTest,
+       IdentityDerivedFlattenDoesNotExposeHavingAliasToBaseColumn) {
+  {
+    auto setup = rs_->BeginContext();
+    const Schema sc("HavingBase", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(10), Value(0)})).HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1), Value(100)})).HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT k AS v, COUNT(*) AS c FROM (SELECT k FROM HavingBase) s "
+      "GROUP BY k HAVING v > 5;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+}
+
+TEST_F(RelationalRegressionTest,
+       ProjectionDerivedFlattenPreservesOrderBySelectAlias) {
+  {
+    auto setup = rs_->BeginContext();
+    const Schema sc("OrderAliasBase", {Column("a", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1)})).HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(2)})).HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT -s.b AS b FROM (SELECT t.a AS b FROM OrderAliasBase t) s "
+      "ORDER BY b LIMIT 1;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{-2}));
+}
+
+TEST_F(RelationalRegressionTest,
+       GenericDerivedPushdownDoesNotPushBelowImplicitAggregate) {
+  {
+    auto setup = rs_->BeginContext();
+    const Schema sc("ImpAggBase", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1)})).HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1)})).HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(2)})).HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto rows =
+      RelationalRun(*rs_,
+                    "SELECT c FROM (SELECT k, COUNT(*) AS c FROM ImpAggBase) s "
+                    "WHERE s.k = 1;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{3}));
+}
+
+TEST_F(RelationalRegressionTest,
+       PreProjectionDistinctOnHandlesExprAliasShadowing) {
+  {
+    auto setup = rs_->BeginContext();
+    const Schema sc("DistOnBase", {Column("k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64),
+                                   Column("x", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1), Value(10), Value(100)}))
+                    .HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(1), Value(20), Value(100)}))
+                    .HasValue());
+    ASSERT_TRUE(tbl.Insert(setup.txn_, Row({Value(2), Value(30), Value(200)}))
+                    .HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT DISTINCT ON (x + 1) k, -v AS x FROM DistOnBase ORDER BY k, x;");
+
+  ASSERT_EQ(rows.size(), 3U);
+}
+
+TEST_F(RelationalRegressionTest,
+       RecursiveCteInvalidatesSharedExistsBuildsAcrossRounds) {
+  const auto rows =
+      RelationalRun(*rs_,
+                    "WITH RECURSIVE r AS ("
+                    "  SELECT 1 AS x, 5000 AS y, 0 AS w "
+                    "  UNION ALL SELECT 3, 100, 0 "
+                    "  UNION ALL SELECT 5, 100, 0 "
+                    "  UNION ALL "
+                    "  SELECT r.x + 2, 100, 0 FROM r "
+                    "  WHERE r.x <= 7 AND EXISTS ("
+                    "    SELECT 1 FROM r s WHERE s.x = r.x AND s.y > r.w"
+                    "  )"
+                    ") SELECT x FROM r ORDER BY x;");
+
+  ASSERT_FALSE(rows.empty());
+  EXPECT_EQ(rows.back()[0], Value(int64_t{9}));
+}
+
 }  // namespace
 }  // namespace tinylamb

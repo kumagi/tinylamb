@@ -1786,7 +1786,7 @@ class SlidingMinMax {
     } else if (window.args[0]->Type() == TypeTag::kColumnValue) {
       const int off =
           input_schema.Offset(window.args[0]->AsColumnValue().GetColumnName());
-      if (off >= 0 && static_cast<size_t>(off) < input_schema.ColumnCount()) {
+      if (off >= 0 && std::cmp_less(off, input_schema.ColumnCount())) {
         const Column& col = input_schema.GetColumn(static_cast<size_t>(off));
         switch (col.Type()) {
           case ValueType::kInt64:
@@ -1950,7 +1950,7 @@ class CollectionWindowAggState {
           first_delim_val_ = std::move(delim);
           first_delim_seq_ = seq;
           if (storage_mode_ == StorageMode::kDirectString &&
-              !(has_limit_ && limit_ == 0)) {
+              (!has_limit_ || limit_ != 0)) {
             RETURN_IF_FAIL(ValidateStringAggDelimiter(
                 first_delim_val_, has_delimiter_arg_, &resolved_direct_delim_));
           }
@@ -2138,10 +2138,7 @@ class CollectionWindowAggState {
         if (!reverse_order_) {
           elems = direct_arr_;
         } else {
-          elems.reserve(direct_arr_.size());
-          for (auto it = direct_arr_.rbegin(); it != direct_arr_.rend(); ++it) {
-            elems.push_back(*it);
-          }
+          elems.assign(direct_arr_.rbegin(), direct_arr_.rend());
         }
         std::string elem_type =
             InferWindowArrayElementType(window_, input_schema_, elems);
@@ -4074,7 +4071,7 @@ class SkewCallStream {
     return prefix_agg_->AddRow(row);
   }
 
-  StatusOr<Value> PrefixResult() const {
+  [[nodiscard]] StatusOr<Value> PrefixResult() const {
     if (prefix_collection_agg_ != nullptr) {
       return prefix_collection_agg_->Result();
     }
@@ -4795,6 +4792,10 @@ class SkewCallStream {
 
   Status EvalMinMaxWindow(uint64_t target_lo, uint64_t target_hi,
                           Value* val_out) {
+    if (!minmax_.has_value()) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "minmax window state uninitialized");
+    }
     minmax_hi_pushed_ = std::max(minmax_hi_pushed_, target_lo);
     while (minmax_hi_pushed_ <= target_hi &&
            minmax_hi_pushed_ < deque_hi_loaded_) {
@@ -5803,8 +5804,8 @@ Status EvaluateWindowOutputsOnRows(TransactionContext& txn,
   const size_t target_width = input_schema.ColumnCount() + outputs.size();
   for (size_t i = 0; i < rows->size(); ++i) {
     (*rows)[i].values_.reserve(target_width);
-    for (size_t c = 0; c < computed_cols.size(); ++c) {
-      (*rows)[i].values_.push_back(std::move(computed_cols[c][i]));
+    for (auto& col : computed_cols) {
+      (*rows)[i].values_.push_back(std::move(col[i]));
     }
   }
   return Status::kSuccess;
@@ -6338,17 +6339,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   // lose the input sorter.
   bool restore_stage0_on_exit = true;
   struct Stage0RestoreGuard {
-    std::unique_ptr<ExternalSorter>* dst;
-    std::unique_ptr<ExternalSorter>* cur;
-    bool* active;
+    std::unique_ptr<ExternalSorter>* dst{nullptr};
+    std::unique_ptr<ExternalSorter>* cur{nullptr};
+    bool* active{nullptr};
+    Stage0RestoreGuard(std::unique_ptr<ExternalSorter>* d,
+                       std::unique_ptr<ExternalSorter>* c, bool* a)
+        : dst(d), cur(c), active(a) {}
+    Stage0RestoreGuard(const Stage0RestoreGuard&) = delete;
+    Stage0RestoreGuard& operator=(const Stage0RestoreGuard&) = delete;
+    Stage0RestoreGuard(Stage0RestoreGuard&&) = delete;
+    Stage0RestoreGuard& operator=(Stage0RestoreGuard&&) = delete;
     ~Stage0RestoreGuard() {
       if (*active && *cur != nullptr && *dst == nullptr) {
         *dst = std::move(*cur);
       }
     }
-  } stage0_guard{.dst = &stage0_sorter_,
-                 .cur = &cur_sorter,
-                 .active = &restore_stage0_on_exit};
+  } stage0_guard(&stage0_sorter_, &cur_sorter, &restore_stage0_on_exit);
   if (cur_sorter->Spilled()) {
     runtime_spilled_->store(true, std::memory_order_relaxed);
   }

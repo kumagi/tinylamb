@@ -591,6 +591,7 @@ TEST(SqlOocFuzzer, HandWrittenTraceHolds) {
 }
 
 // Every committed regression file must keep holding.
+namespace {
 std::vector<std::string> RegressionFileNames() {
   const char* dir = platform::GetEnv("TINYLAMB_OOC_REGRESSION_DIR");
   if (dir == nullptr ||
@@ -614,6 +615,7 @@ std::vector<std::string> RegressionFileNames() {
   std::ranges::sort(names);
   return names;
 }
+}  // namespace
 
 class OocCommittedRegressionTest
     : public ::testing::TestWithParam<std::string> {};

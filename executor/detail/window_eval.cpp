@@ -1489,15 +1489,16 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     std::vector<Value> unique;
     unique.reserve(non_null.size());
     for (const Value& candidate : non_null) {
+      Value canonical = CanonicalDistinctValue(candidate);
       bool duplicate = false;
       for (const Value& kept : unique) {
-        if (ValuesEqual(candidate, kept)) {
+        if (DistinctValueEqual{}(kept, canonical)) {
           duplicate = true;
           break;
         }
       }
       if (!duplicate) {
-        unique.push_back(candidate);
+        unique.push_back(std::move(canonical));
       }
     }
     return Value(static_cast<int64_t>(unique.size()));
@@ -2029,12 +2030,17 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     // Most frequent non-NULL frame value; ties keep the first value to
     // reach the maximum count (same deterministic choice as the grouped
     // accumulator).
+    std::vector<Value> canonical;
+    canonical.reserve(non_null.size());
+    for (const Value& v : non_null) {
+      canonical.push_back(CanonicalDistinctValue(v));
+    }
     Value best;
     int64_t best_count = -1;
     for (size_t i = 0; i < non_null.size(); ++i) {
       int64_t seen = 0;
       for (size_t j = 0; j <= i; ++j) {
-        if (ValuesEqual(non_null[j], non_null[i])) {
+        if (DistinctValueEqual{}(canonical[j], canonical[i])) {
           ++seen;
         }
       }
@@ -3593,6 +3599,7 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
                                   PrefixFrameMode mode, EmitFn&& emit) {
   if constexpr (kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg) {
     int64_t total = 0;
+    double avg_total = 0.0;
     int64_t count = 0;
     const size_t m = ordered.size();
     auto advance = [&](size_t row_idx, size_t next_k, Status* err) {
@@ -3605,7 +3612,9 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
           return false;
         }
       }
-      if (__builtin_add_overflow(total, v.value.int_value, &total)) {
+      if constexpr (kOp == PrefixOp::kAvg) {
+        avg_total += static_cast<double>(v.value.int_value);
+      } else if (__builtin_add_overflow(total, v.value.int_value, &total)) {
         if constexpr (!kUniform) {
           for (size_t rem_k = next_k; rem_k < m; ++rem_k) {
             const Value& rem = rows[ordered[rem_k]][slot];
@@ -3627,7 +3636,7 @@ StatusOr<bool> ComputeInt64Prefix(const std::string& fn,
         return Value();
       }
       if constexpr (kOp == PrefixOp::kAvg) {
-        return Value(static_cast<double>(total) / static_cast<double>(count));
+        return Value(avg_total / static_cast<double>(count));
       } else {
         return Value(total);
       }
@@ -3771,6 +3780,8 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       if (numeric) {
         if (numeric_type == ValueType::kDouble) {
           double_total += value.value.double_value;
+        } else if (op == PrefixOp::kAvg) {
+          double_total += static_cast<double>(value.value.int_value);
         } else if (__builtin_add_overflow(int_total, value.value.int_value,
                                           &int_total)) {
           while (consumed < m) {
@@ -3843,10 +3854,7 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
       }
     } else if (count != 0) {
       if (op == PrefixOp::kAvg) {
-        emit(ordered[k], Value((numeric_type == ValueType::kDouble
-                                    ? double_total
-                                    : static_cast<double>(int_total)) /
-                               static_cast<double>(count)));
+        emit(ordered[k], Value(double_total / static_cast<double>(count)));
       } else {
         emit(ordered[k], numeric_type == ValueType::kDouble
                              ? Value(double_total)
@@ -4826,6 +4834,8 @@ static StatusOr<bool> TryComputeRangeDistinctIndex(
   return true;
 }
 
+namespace {
+
 StatusOr<Value> EvalFrameNavigationAt(
     const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
     std::span<const size_t> ordered, const WindowOrderValues& order_values,
@@ -4980,6 +4990,8 @@ StatusOr<Value> EvalFrameNavigationAt(
   }
   return selected;
 }
+
+}  // namespace
 
 Status ComputeOneWindowImpl(TransactionContext& context,
                             const WindowFunctionCallExpression& window,

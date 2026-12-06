@@ -38,8 +38,6 @@ std::vector<std::string> ListTestFiles(const std::string& dir) {
   return files;
 }
 
-}  // namespace
-
 void RunSeededJoinRange(uint32_t first_seed, uint32_t end_seed) {
   int queries = 0;
   int left_joins = 0;
@@ -77,6 +75,8 @@ bool JoinItersEnvValid(uint32_t* out = nullptr) {
   }
   return false;
 }
+
+}  // namespace
 
 TEST(SqlJoinFuzzer, SeededJoinsMatchMirror) {
   uint32_t end_seed = 8;

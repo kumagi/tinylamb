@@ -31,7 +31,10 @@ FAMS = ["job", "stats_ceb", "h2o", "ldbc_snb", "bigbench"]
 
 
 def _init_runtime(threads: int):
-    global duckdb, tpcds, ab
+    global duckdb, tpcds, ab, OUT_ROOT, TL_OUT, DD_OUT
+    OUT_ROOT = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / f"results_{threads}t"
+    TL_OUT = OUT_ROOT / "tinylamb"
+    DD_OUT = OUT_ROOT / "duckdb"
     os.environ["TZ"] = "UTC"
     if hasattr(time, "tzset"):
         time.tzset()
@@ -107,9 +110,43 @@ def duck_cb_db(sf: float) -> Path:
     return BASE / "sf_scaling_12/clickbench" / sf_tag(sf) / "reference.duckdb"
 
 
-def bench_tl_worker(cache_path: Path, tl_db: Path, q_dir: Path, n_q: int, timeout_s: int):
-    if cache_path.exists():
+def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Path, n_q: int) -> dict:
+    meta = {
+        "threads": threads,
+        "db": str(db_path.resolve()),
+        "q_dir": str(q_dir.resolve()),
+        "n_q": n_q,
+    }
+    if binary_path is not None and binary_path.exists():
+        st = binary_path.stat()
+        meta["binary"] = str(binary_path.resolve())
+        meta["binary_size"] = st.st_size
+        meta["binary_mtime_ns"] = st.st_mtime_ns
+    return meta
+
+
+def _load_valid_cache(cache_path: Path, expected_meta: dict):
+    meta_path = cache_path.with_suffix(".meta.json")
+    if not cache_path.exists() or not meta_path.exists():
+        return None
+    try:
+        if json.loads(meta_path.read_text()) != expected_meta:
+            return None
         return json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _save_cache(cache_path: Path, data: dict, meta: dict):
+    cache_path.write_text(json.dumps(data, indent=2))
+    cache_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2))
+
+
+def bench_tl_worker(cache_path: Path, tl_db: Path, q_dir: Path, n_q: int, timeout_s: int):
+    meta = _cache_meta(THREADS, TL_CMP, tl_db, q_dir, n_q)
+    cached = _load_valid_cache(cache_path, meta)
+    if cached is not None:
+        return cached
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = cache_path.with_suffix(".log").open("w")
     worker = tpcds.Worker([str(TL_CMP), str(tl_db), "--serve", str(q_dir), str(THREADS)], log_f, timeout_s)
@@ -128,13 +165,16 @@ def bench_tl_worker(cache_path: Path, tl_db: Path, q_dir: Path, n_q: int, timeou
     finally:
         worker.close()
         log_f.close()
-    cache_path.write_text(json.dumps(res, indent=2))
+    _save_cache(cache_path, res, meta)
     return res
 
 
 def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
-    if cache_path.exists():
-        return json.loads(cache_path.read_text())
+    meta = _cache_meta(THREADS, None, db_path, q_dir, n_q)
+    meta["duckdb_version"] = getattr(duckdb, "__version__", None)
+    cached = _load_valid_cache(cache_path, meta)
+    if cached is not None:
+        return cached
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(db_path), read_only=True)
     con.execute(f"SET threads={THREADS}")
@@ -162,7 +202,7 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
                 res[str(q)] = None
     finally:
         con.close()
-    cache_path.write_text(json.dumps(res, indent=2))
+    _save_cache(cache_path, res, meta)
     return res
 
 
@@ -193,7 +233,7 @@ def main():
             dd_res = bench_dd_db(DD_OUT / suite / f"{tag}.json", dd_db, dd_qdir, n_q)
             dd_tot = sum(v for v in dd_res.values() if v is not None) / 1000.0
             dd_ok = sum(1 for v in dd_res.values() if v is not None)
-            print(f"[32T:{suite:10s}] SF={sf_label(sf):4s} | TL={tl_tot:7.3f}s ({tl_ok}/{n_q}) | DD={dd_tot:7.3f}s ({dd_ok}/{n_q})", flush=True)
+            print(f"[{THREADS}T:{suite:10s}] SF={sf_label(sf):4s} | TL={tl_tot:7.3f}s ({tl_ok}/{n_q}) | DD={dd_tot:7.3f}s ({dd_ok}/{n_q})", flush=True)
 
     # 2. Analytics 5 suites (SF=0.1..100) for TinyLamb + DuckDB at 32T
     for sf in SFS:
@@ -229,20 +269,26 @@ def main():
                     ft[r["family"]] += r["median_ms"] / 1000.0
             print(f"[32T:analytics:{eng:8s}] SF={sf_label(sf):4s}: " + " | ".join(f"{f}={ft[f]:.3f}s" for f in FAMS), flush=True)
 
-    # 3. Cloud BI 4 fixed suites for TinyLamb + DuckDB at 32T
+    # 3. Cloud BI 4 fixed suites for TinyLamb + DuckDB at THREADS
     cbi_meas = OUT_ROOT / "cloud_bi" / "measurements.json"
-    if not cbi_meas.exists():
+    cbi_complete = False
+    if cbi_meas.exists():
+        try:
+            cbi_complete = json.loads(cbi_meas.read_text()).get("complete") is True
+        except (OSError, ValueError):
+            cbi_complete = False
+    if not cbi_complete:
         cbi_dir = OUT_ROOT / "cloud_bi"
         if cbi_dir.exists():
             shutil.rmtree(cbi_dir)
-        print("[32T:cloud_bi] Running 4 Cloud/BI suites TL+DD...", flush=True)
+        print(f"[{THREADS}T:cloud_bi] Running 4 Cloud/BI suites TL+DD...", flush=True)
         subprocess.run(
             [str(PY_BIN), str(BASE / "comparison/cloud_bi_bench.py"),
              "--output", str(cbi_dir), "--engines", "tinylamb", "duckdb",
              "--threads", str(THREADS), "--repeats", "3", "--server", str(TL_SRV)],
             check=True, env=os.environ,
         )
-    print(f"[32T:TL+DD DONE] elapsed={time.monotonic() - t_all:.1f}s", flush=True)
+    print(f"[{THREADS}T:TL+DD DONE] elapsed={time.monotonic() - t_all:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

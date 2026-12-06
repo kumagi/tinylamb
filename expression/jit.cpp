@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1621,8 +1622,7 @@ std::optional<JitGroupHash> JitGroupHash::Compile() {
     return std::nullopt;
   }
   const std::scoped_lock lock(jit_cache_mutex);
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime JIT
-  // owner.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): process-lifetime.
   static auto* const owner = new std::unique_ptr<llvm::orc::LLJIT>;
   static HashFn compiled = nullptr;
   if (compiled != nullptr) {
@@ -2189,6 +2189,8 @@ struct ValidatedProgram {
           case UnaryOperation::kNot:
           case UnaryOperation::kBitwiseNot:
             break;
+          default:
+            return std::nullopt;
         }
         break;
       case BytecodeOp::kAbs:
@@ -5759,12 +5761,14 @@ namespace {
 
 size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
   const char* raw = ::tinylamb::platform::GetEnv(name);
-  if (raw == nullptr || raw[0] == '\0') {
+  if (raw == nullptr || raw[0] < '0' || raw[0] > '9') {
     return fallback;
   }
   char* end = nullptr;
+  errno = 0;
   const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (end == raw || *end != '\0') {
+  if (errno != 0 || end == raw || *end != '\0' ||
+      !std::in_range<size_t>(parsed)) {
     return fallback;
   }
   return static_cast<size_t>(parsed);

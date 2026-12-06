@@ -123,7 +123,10 @@ TEST(PaxChunkCodecsTest, ExactRegionDecompressionChecksInputAndOutputLengths) {
 TEST(PaxChunkCodecsTest, OrderedDictionaryRangeFoldKeepsMaskOffsetAndBounds) {
   const std::array<int64_t, 7> values{30, -4, 0, -4, 18, 30, 0};
   const auto block = codec_benchmark::EncodeInt64Block(Scheme::kOpDict, values);
-  ASSERT_TRUE(block.has_value());
+  if (!block.has_value()) {
+    FAIL() << "EncodeInt64Block returned nullopt";
+    return;
+  }
   std::array<uint64_t, 2> mask{1, 0};
   std::array<uint64_t, 1> too_short{};
   uint64_t selected = 0;
@@ -131,14 +134,14 @@ TEST(PaxChunkCodecsTest, OrderedDictionaryRangeFoldKeepsMaskOffsetAndBounds) {
   uint64_t empty = 7;
   uint64_t unused = 0;
 
-  const bool masked =
-      codec_benchmark::OpDictRangeFold(*block, -4, 18, 62, mask, &selected);
-  const bool counted =
-      codec_benchmark::OpDictRangeFold(*block, -3, 31, 0, {}, &count_only);
+  const bool masked = codec_benchmark::OpDictRangeFold(block.value(), -4, 18,
+                                                       62, mask, &selected);
+  const bool counted = codec_benchmark::OpDictRangeFold(block.value(), -3, 31,
+                                                        0, {}, &count_only);
   const bool inverted =
-      codec_benchmark::OpDictRangeFold(*block, 18, 0, 62, mask, &empty);
-  const bool short_mask =
-      codec_benchmark::OpDictRangeFold(*block, -4, 18, 62, too_short, &unused);
+      codec_benchmark::OpDictRangeFold(block.value(), 18, 0, 62, mask, &empty);
+  const bool short_mask = codec_benchmark::OpDictRangeFold(
+      block.value(), -4, 18, 62, too_short, &unused);
 
   ASSERT_TRUE(masked);
   EXPECT_EQ(selected, 4U);
@@ -1425,12 +1428,12 @@ class PaxIntegerScanTest : public ::testing::TestWithParam<IntegerScanCodec> {
     footer.encodings = {static_cast<uint8_t>(encoded.scheme)};
     footer.params = {encoded.param};
     encoded.buf.resize(encoded.buf.size() + 4);
-    chunk_.emplace(std::move(encoded.buf), std::move(footer));
+    chunk_ = PaxChunk(std::move(encoded.buf), std::move(footer));
   }
 
   const Schema schema_{"encoded_scan", {Column("value", ValueType::kInt64)}};
   std::vector<int64_t> values_;
-  std::optional<PaxChunk> chunk_;
+  PaxChunk chunk_;
 };
 
 TEST_P(PaxIntegerScanTest, CachedReadsAndSeeksMatchSourceRows) {
@@ -1445,14 +1448,14 @@ TEST_P(PaxIntegerScanTest, CachedReadsAndSeeksMatchSourceRows) {
 
   for (size_t i = 0; i < values_.size(); ++i) {
     Row row;
-    ASSERT_EQ(chunk_->ReadRowIntoCached(i, schema_, &cache, &row),
+    ASSERT_EQ(chunk_.ReadRowIntoCached(i, schema_, &cache, &row),
               Status::kSuccess)
         << i;
     decoded.push_back(std::move(row));
   }
-  const auto seek = chunk_->LowerBoundIndex(kSeek, schema_, &lower_bound);
-  const auto point = chunk_->PointLookup(kDuplicate, schema_, &first_duplicate);
-  const auto beyond = chunk_->LowerBoundIndex(kBeyondEnd, schema_, &unused);
+  const auto seek = chunk_.LowerBoundIndex(kSeek, schema_, &lower_bound);
+  const auto point = chunk_.PointLookup(kDuplicate, schema_, &first_duplicate);
+  const auto beyond = chunk_.LowerBoundIndex(kBeyondEnd, schema_, &unused);
 
   for (size_t i = 0; i < values_.size(); ++i) {
     EXPECT_EQ(decoded[i], Row({Value(values_[i])})) << i;
@@ -1484,7 +1487,7 @@ TEST_P(PaxIntegerScanTest, RangeScansReturnCountAndSumForAllComparisons) {
   scans.reserve(ops.size());
   for (auto op : ops) {
     scans.push_back(
-        VectorizedScanColumn(*chunk_, 0, op, kPivot, false, 0, 1, &schema_));
+        VectorizedScanColumn(chunk_, 0, op, kPivot, false, 0, 1, &schema_));
   }
 
   for (size_t i = 0; i < scans.size(); ++i) {
@@ -1505,7 +1508,7 @@ TEST_P(PaxIntegerScanTest, InListDeduplicatesLiteralsAndIgnoresMissingValues) {
   }
 
   const auto result =
-      VectorizedScanColumnInList(*chunk_, 0, kLiterals, false, 0, &schema_);
+      VectorizedScanColumnInList(chunk_, 0, kLiterals, false, 0, &schema_);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
   EXPECT_EQ(result.Value().hit_count, expected.hit_count);
@@ -1525,15 +1528,15 @@ TEST_P(PaxIntegerScanTest, ReductionsApplyRangeAndSignedCoefficients) {
   }
 
   const auto product =
-      PaxChunk::ScanAggregate(*chunk_, plan, false, 0, 1, &schema_);
+      PaxChunk::ScanAggregate(chunk_, plan, false, 0, 1, &schema_);
   const auto minimum = ReduceColumn(
-      *chunk_, {.op = AggOp::kMin, .col = 0, .coeff = 1, .preds = range}, false,
+      chunk_, {.op = AggOp::kMin, .col = 0, .coeff = 1, .preds = range}, false,
       0, 1, &schema_);
   const auto maximum = ReduceColumn(
-      *chunk_, {.op = AggOp::kMax, .col = 0, .coeff = 1, .preds = range}, false,
+      chunk_, {.op = AggOp::kMax, .col = 0, .coeff = 1, .preds = range}, false,
       0, 1, &schema_);
   const auto distinct = ReduceColumn(
-      *chunk_,
+      chunk_,
       {.op = AggOp::kApproxDistinct, .col = 0, .coeff = 1, .preds = range},
       false, 0, 1, &schema_);
 
@@ -1560,12 +1563,11 @@ TEST_P(PaxIntegerScanTest, FilteredSumAndGroupSumPreserveRowMultiplicity) {
   }
 
   const auto fused = PaxChunk::ScanAggregate(
-      *chunk_, {.preds = equality, .terms = {{-2, {0}}}}, false, 0, 1,
-      &schema_);
+      chunk_, {.preds = equality, .terms = {{-2, {0}}}}, false, 0, 1, &schema_);
   const auto reduced = ReduceColumn(
-      *chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -2, .preds = equality},
+      chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -2, .preds = equality},
       false, 0, 1, &schema_);
-  const auto grouped = GroupBySumColumn(*chunk_, 0, 0, &schema_);
+  const auto grouped = GroupBySumColumn(chunk_, 0, 0, &schema_);
 
   ASSERT_TRUE(fused.HasValue()) << fused.GetStatus();
   EXPECT_EQ(fused.Value().count, 9U);
@@ -1720,26 +1722,26 @@ class PaxGeneratedScanTest
     }
     auto encoded = spec.codec.encode(values_);
     ASSERT_FALSE(encoded.buf.empty()) << spec.codec.name;
-    chunk_.emplace(AuditSingleColumnChunk(
-        encoded.scheme, static_cast<uint16_t>(values_.size()),
-        std::move(encoded.buf), encoded.param));
+    chunk_ = AuditSingleColumnChunk(encoded.scheme,
+                                    static_cast<uint16_t>(values_.size()),
+                                    std::move(encoded.buf), encoded.param);
   }
 
   const Schema schema_{"generated_scan", {Column("v", ValueType::kInt64)}};
   std::vector<int64_t> values_;
-  std::optional<PaxChunk> chunk_;
+  PaxChunk chunk_;
 };
 
 TEST_P(PaxGeneratedScanTest, FullReductionPreservesExceptionsAndTail) {
   AggResult expected;
   for (int64_t value : values_) {
-    expected.sum += -3 * value;
+    expected.sum += static_cast<__int128>(-3) * value;
     ++expected.count;
   }
 
   const auto reduced = ReduceColumn(
-      *chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -3, .preds = {}}, false,
-      0, 1, &schema_);
+      chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -3, .preds = {}}, false, 0,
+      1, &schema_);
 
   ASSERT_TRUE(reduced.valid);
   EXPECT_EQ(reduced.sum, expected.sum);
@@ -1766,9 +1768,9 @@ TEST_P(PaxGeneratedScanTest, ComparisonScansMatchTheGeneratedValues) {
   std::vector<ReduceResult> reductions;
   for (auto op : ops) {
     scans.push_back(
-        VectorizedScanColumn(*chunk_, 0, op, pivot, false, 0, 1, &schema_));
+        VectorizedScanColumn(chunk_, 0, op, pivot, false, 0, 1, &schema_));
     reductions.push_back(ReduceColumn(
-        *chunk_,
+        chunk_,
         {.op = AggOp::kSum, .col = 0, .coeff = 1, .preds = {{0, op, pivot}}},
         false, 0, 1, &schema_));
   }
@@ -1789,13 +1791,13 @@ TEST_P(PaxGeneratedScanTest, FilteredProductsMatchTheGeneratedValues) {
   AggResult expected;
   for (int64_t value : values_) {
     if (value >= pivot) {
-      expected.sum += -2 * value * value;
+      expected.sum += static_cast<__int128>(-2) * value * value;
       ++expected.count;
     }
   }
 
   const auto result =
-      PaxChunk::ScanAggregate(*chunk_, plan, false, 0, 1, &schema_);
+      PaxChunk::ScanAggregate(chunk_, plan, false, 0, 1, &schema_);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
   EXPECT_EQ(result.Value().sum, expected.sum);
@@ -1929,6 +1931,7 @@ TEST(PaxChunkCodecsTest, ModularReductionKeepsTheLargestSupportedModulus) {
 TEST(PaxChunkCodecsTest, PostingsSelectionKeepsSingleOccurrence) {
   std::vector<int64_t> values;
   constexpr uint16_t kRows = 257;
+  values.reserve(kRows);
   for (uint16_t i = 0; i < kRows - 1; ++i) {
     values.push_back(i % 4);
   }
@@ -2282,13 +2285,14 @@ TEST(PaxChunkCodecsTest, EncodeBlockCoversVarcharDictConstAndDoubleIntSchemes) {
   const auto dc =
       codec_benchmark::EncodeDoubleBitsBlock(Scheme::kConst, const_bits);
 
-  ASSERT_TRUE(vc.has_value());
+  if (!vc.has_value() || !vd.has_value() || !vo.has_value() ||
+      !dc.has_value()) {
+    FAIL() << "Encode*Block returned nullopt";
+    return;
+  }
   EXPECT_EQ(vc->scheme, Scheme::kConst);
-  ASSERT_TRUE(vd.has_value());
   EXPECT_EQ(vd->scheme, Scheme::kDict);
-  ASSERT_TRUE(vo.has_value());
   EXPECT_EQ(vo->scheme, Scheme::kOpDict);
-  ASSERT_TRUE(dc.has_value());
   EXPECT_EQ(dc->scheme, Scheme::kConst);
   EXPECT_EQ(dc->kind, codec_benchmark::ValueKind::kDoubleBits);
 }
@@ -2317,6 +2321,146 @@ TEST(PaxChunkCodecsTest, PaxNativeDecodeRejectsNumericVarcharTypeConfusion) {
       DecodePaxNativeVarcharBytes(num_raw, nullptr, 4, &out_bytes, &out_ends));
   EXPECT_FALSE(DecodePaxNativeNumericBlock(str_blk, 4, out_nums.data()));
   EXPECT_FALSE(DecodePaxNativeNumericBytes(str_raw, 4, out_nums.data()));
+}
+
+TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedRleDeltaSubRegion) {
+  // Craft a PaxNativeNumeric payload with 1 sub-region of scheme kRleDelta
+  // (row_count=4) whose body is truncated to 2 bytes.
+  std::vector<uint8_t> raw;
+  raw.push_back(1U);                                       // version
+  raw.push_back(static_cast<uint8_t>(ValueType::kInt64));  // value_type
+  raw.push_back(1U);
+  raw.push_back(0U);  // sub_count = 1
+  raw.push_back(4U);
+  raw.push_back(0U);
+  raw.push_back(0U);
+  raw.push_back(0U);  // total_rows = 4
+  raw.push_back(static_cast<uint8_t>(PaxChunk::Scheme::kRleDelta));
+  for (int i = 0; i < 4; ++i) {
+    raw.push_back(0U);  // param = 0
+  }
+  raw.push_back(4U);
+  raw.push_back(0U);
+  raw.push_back(0U);
+  raw.push_back(0U);  // row_count = 4
+  raw.push_back(2U);
+  raw.push_back(0U);
+  raw.push_back(0U);
+  raw.push_back(0U);  // byte_len = 2 (truncated)
+  raw.push_back(0xAAU);
+  raw.push_back(0xBBU);
+  std::array<int64_t, 4> out{};
+
+  const bool ok = DecodePaxNativeNumericBytes(raw, 4, out.data());
+
+  EXPECT_FALSE(ok);
+}
+
+TEST(PaxChunkCodecsTest, UnsignedColumnsRejectedBySignedPushdownKernels) {
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema schema("u64_tbl", {Column("k", ValueType::kInt64), ucol});
+  const int64_t high_u64 = static_cast<int64_t>((uint64_t{1} << 63) + 5ULL);
+  const auto run = fuzz::MakeRun(
+      {Row({Value(1), Value(high_u64)}), Row({Value(2), Value(3)})}, schema);
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue());
+  const PaxChunk& chunk = built.Value();
+  bool topk_ok = true;
+
+  const std::array<int64_t, 1> in_lits = {3};
+  const auto scan =
+      VectorizedScanColumn(chunk, 1, ScanOp::kGe, 0, false, 0, 1, &schema);
+  const auto in_list =
+      VectorizedScanColumnInList(chunk, 1, in_lits, false, 0, &schema);
+  const auto topk = TopKColumn(chunk, 1, 1, false, &schema, nullptr, &topk_ok);
+
+  ASSERT_TRUE(scan.HasValue());
+  EXPECT_EQ(scan.Value().hit_count, 0U);
+  ASSERT_TRUE(in_list.HasValue());
+  EXPECT_EQ(in_list.Value().hit_count, 0U);
+  EXPECT_FALSE(topk_ok);
+  EXPECT_TRUE(topk.empty());
+}
+
+TEST(PaxChunkCodecsTest, ScanAggregateSkipsNullSummandTerms) {
+  const Schema schema("agg_null", {Column("k", ValueType::kInt64),
+                                   Column("ext", ValueType::kInt64),
+                                   Column("disc", ValueType::kInt64)});
+  const auto run = fuzz::MakeRun({Row({Value(1), Value(5), Value()}),
+                                  Row({Value(2), Value(10), Value(2)})},
+                                 schema);
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue());
+  const AggPlan plan{.preds = {}, .terms = {{1, {1}}, {-1, {1, 2}}}};
+
+  const auto res =
+      PaxChunk::ScanAggregate(built.Value(), plan, false, 0, 1, &schema);
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_EQ(res.Value().count, 1U);
+  EXPECT_EQ(res.Value().sum, -10);
+}
+
+TEST(PaxChunkCodecsTest, ReduceColumnUnpredicatedMinMaxExcludesNullsFromCount) {
+  const Schema schema("mm_null", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)});
+  const auto run =
+      fuzz::MakeRun({Row({Value(1), Value(5)}), Row({Value(2), Value()}),
+                     Row({Value(3), Value(10)})},
+                    schema);
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue());
+  const ReducePlan unpred{.op = AggOp::kMin, .col = 1, .preds = {}};
+  const ReducePlan pred{
+      .op = AggOp::kMin,
+      .col = 1,
+      .preds = {{1, ScanOp::kGe, std::numeric_limits<int64_t>::min()}}};
+
+  const ReduceResult r_unpred =
+      ReduceColumn(built.Value(), unpred, false, 0, 1, &schema);
+  const ReduceResult r_pred =
+      ReduceColumn(built.Value(), pred, false, 0, 1, &schema);
+
+  EXPECT_TRUE(r_unpred.valid);
+  EXPECT_EQ(r_unpred.min_val, 5);
+  EXPECT_EQ(r_unpred.count, 2U);
+  EXPECT_EQ(r_pred.count, 2U);
+}
+
+TEST(PaxChunkCodecsTest, ReadColumnValueRejectsUnsupportedSchemaType) {
+  const Schema int_schema("rc_int", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)});
+  const Schema date_schema("rc_date", {Column("k", ValueType::kInt64),
+                                       Column("v", ValueType::kDate)});
+  const auto run = fuzz::MakeRun({Row({Value(1), Value(42)})}, int_schema);
+  const auto built = PaxChunk::BuildFromSortedRun(run, int_schema, true);
+  ASSERT_TRUE(built.HasValue());
+
+  const auto row_res = built.Value().ReadRow(0, date_schema);
+  const auto col_res = built.Value().ReadColumnValue(0, 1, date_schema);
+
+  EXPECT_EQ(row_res.GetStatus().GetCode(), StatusCode::kCorruption);
+  EXPECT_EQ(col_res.GetStatus().GetCode(), StatusCode::kCorruption);
+}
+
+TEST(PaxChunkCodecsTest, WaveletRReduceSumDoesNotWrapInt64) {
+  const Schema schema("wr_ovf", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)});
+  const int64_t big = std::numeric_limits<int64_t>::max() - 1;
+  const auto run = fuzz::MakeRun(
+      {Row({Value(1), Value(big)}), Row({Value(2), Value(big + 1)})}, schema);
+  ScopedEnvVar force_wr("TINYLAMB_FORCE_SCHEME", "WAVELETR");
+  const auto built = PaxChunk::BuildFromSortedRun(run, schema, true);
+  ASSERT_TRUE(built.HasValue());
+  const ReducePlan sum_plan{.op = AggOp::kSum, .col = 1, .preds = {}};
+
+  const ReduceResult res =
+      ReduceColumn(built.Value(), sum_plan, false, 0, 1, &schema);
+
+  EXPECT_TRUE(res.valid);
+  EXPECT_EQ(res.sum, static_cast<platform::Int128>(big) +
+                         static_cast<platform::Int128>(big + 1));
 }
 
 }  // namespace

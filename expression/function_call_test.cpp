@@ -1997,6 +1997,8 @@ struct ScopedHostTz {
   }
   ScopedHostTz(const ScopedHostTz&) = delete;
   ScopedHostTz& operator=(const ScopedHostTz&) = delete;
+  ScopedHostTz(ScopedHostTz&&) = delete;
+  ScopedHostTz& operator=(ScopedHostTz&&) = delete;
   ~ScopedHostTz() {
     env_.reset();
     RefreshTz();
@@ -2152,7 +2154,7 @@ TEST(FunctionCallTest, GetFieldSafeRejectsRepeatedHasOnMalformedProtoText) {
 
 TEST(FunctionCallTest, LaxRejectsInvalidJsonAndOverflowSymmetrically) {
   for (const char* bad :
-       {"1+1", "01", "+1", "1.2.3", "-", "\"\\ud800\"", "\"abc"}) {
+       {"1+1", "01", "+1", "1.2.3", "-", R"("\ud800")", "\"abc"}) {
     auto r_i = ExecuteFunction("lax_int64", {Value(std::string(bad))});
     auto r_s = ExecuteFunction("lax_string", {Value(std::string(bad))});
     ASSERT_TRUE(r_i.HasValue()) << bad;
@@ -2215,6 +2217,24 @@ TEST(FunctionCallTest, JsonDuplicateKeysLastWinsAndPathEmptyKeyEscapes) {
   EXPECT_TRUE(bad_esc.Value().IsNull());
   ASSERT_TRUE(lone_surr.HasValue());
   EXPECT_TRUE(lone_surr.Value().IsNull());
+}
+
+TEST(FunctionCallTest, ReplaceRejectsNonStringOrBytesArguments) {
+  const auto int_src = ExecuteFunction(
+      "replace", {Value(int64_t{12345}), Value(int64_t{3}), Value("x")});
+  const auto mixed_int = ExecuteFunction(
+      "replace", {Value::Bytes("abc"), Value(int64_t{1}), Value("x")});
+  const auto ok_str =
+      ExecuteFunction("replace", {Value("abc"), Value("b"), Value("z")});
+  const auto ok_bytes = ExecuteFunction(
+      "replace", {Value::Bytes("abc"), Value::Bytes("b"), Value::Bytes("z")});
+
+  EXPECT_FALSE(int_src.HasValue());
+  EXPECT_FALSE(mixed_int.HasValue());
+  ASSERT_TRUE(ok_str.HasValue());
+  EXPECT_EQ(ok_str.Value(), Value("azc"));
+  ASSERT_TRUE(ok_bytes.HasValue());
+  EXPECT_EQ(ok_bytes.Value(), Value::Bytes("azc"));
 }
 
 }  // namespace

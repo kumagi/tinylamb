@@ -10,6 +10,7 @@
 | 並列全走査 | `O(N/P)` に調整費用を加える | ワーカー完了順 | 大きな表、順序不要、更新ロック不要 |
 | TLCS カラムナ走査 (`ColumnarTlcsScanExecutor`) | 列投影・辞書/FOR/ゾーンマップで `O(N)` を圧縮 | 既定はファイル順（Top-N あり時はソート順） | 永続 TLCS ファイル上の分析スキャン・Top-N |
 | LSM-Tree 範囲走査 (`BPlusTree` 互換別名) | `O(log N + M)` | キー昇順または降順 | 等値、範囲、順序利用、高選択度 |
+| 並列索引走査 (`ParallelIndexScan`) | `O(log N + M/P)` にモーセル調整費用を加える | 索引キー昇順（モーセル順ハンドオフ） | 大規模な単一範囲の昇順索引走査（推定行数 `>= 8192`、非 DML、LIMIT ヒントなし） |
 | ビットマップ・ヒープ走査 | 索引候補作成と位置順ヒープ I/O | 物理行位置順 | 複数索引条件の AND/OR、中程度の選択度 |
 | TID 走査 | 指定位置数に比例 | 指定位置を整列した順 | 物理行位置が既知 |
 | スキップ走査 | 異なるキーの数に概ね比例 | 索引キー順 | 索引上の重複を飛ばす重複除去 |
@@ -87,6 +88,10 @@
 反復子の途中失敗は範囲終了と区別する。失敗した範囲の後に保留範囲があっても、次へ進まず全体を失敗させる。
 
 期待計算量は `O(log N + M)` であるが、表行取得がランダム I/O になる場合は `M` の定数が大きい。出力は指定方向の索引キー順で、行位置を保存する。
+
+### 5.1 `ParallelIndexScan`：並列索引走査
+
+大規模な単一範囲の昇順索引走査（`EmitRowCount() >= kParallelIndexScanMinRows` = 8192、非ロック DML 以外、`LimitHint()` なし、かつ `TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN` 未設定）では、`relational_factory.cpp` が直列 `IndexScan` の代わりに `ParallelIndexScan`（`executor/parallel_index_scan.*`）を配線する。要求キー範囲を `LsmIndex::ScanPartitionBoundaries` でモーセル分割し、最大 16 ワーカーで並列にヒープ読み取りを重ねつつ、チャンクをモーセル順で消費側へ引き渡すため、出力順序は直列 `IndexScan` と同じ索引キー昇順を保つ（`ParallelScan` と異なり順序保証を失わない）。残余述語はシングルスレッドの `Selection` を上位に載せて評価し、降順走査・複数点範囲・行ロック付き DML・LIMIT 付き形状は直列 `IndexScan` に留まる。
 
 ## 6. `IndexOnlyScan`：索引のみ走査
 
@@ -183,7 +188,7 @@
 
 ## 14. `MultiIndexCoveringScan`：複数索引被覆走査
 
-`MultiIndexCoveringScan`（`executor/multi_index_covering_scan.*`）は、二つ以上の索引範囲を**物理行位置**で交差させ、索引イメージだけから出力行を組み立てる。各参加索引のエントリが版チェーンを持たない場合に限り、キーと INCLUDE 列の像で行を再構成し、単一索引では届かない被覆列の組み合わせを読む。
+`MultiIndexCoveringScan`（`executor/multi_index_covering_scan.*`）は、二つ以上の索引範囲を**物理行位置**で交差させ、単一索引では届かない被覆列の組み合わせを読む。各参加索引のエントリが版チェーンを持たないページ由来であれば索引イメージ（キーと INCLUDE 列の像）だけから出力行を組み立てる。一方、版チェーンを持つページを含む候補（`TryReadIndexOnly` が失敗し `heap_needed = true` となった行）では、索引イメージが現在スナップショットの版と証明できないため、`table_.Read(txn_, pos)` と `AssembleFromHeap` によるヒープフォールバックで MVCC 可視性を解決する（現在スナップショットで削除済みまたは後続挿入の行はスキップする）。
 
 最も狭い範囲の参加者のエントリを実体化し、残りの範囲に含まれない行位置は捨てる。交差結果は「すべての参加条件が認める行」の上位集合であり、生き残った行は被覆列に対する述語で再検査される。呼び出し側は全参加索引の読み取りガードを保持し、狭い順に渡す契約である（`plan/implementation_rules.cpp` の登録規則と `relational_factory.cpp` の `EmitExecutor` が配線する）。
 

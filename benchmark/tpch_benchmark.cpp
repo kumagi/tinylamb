@@ -194,7 +194,17 @@ bool ParseOptions(int argc, char** argv, Options* options) {
   if (argc < 2) {
     return false;
   }
-  options->database_path = argv[1];
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      return false;
+    }
+  }
+  const std::string_view first(argv[1]);
+  if (first.empty() || first.starts_with("-")) {
+    return false;
+  }
+  options->database_path = first;
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument(argv[i]);
     if (argument == "--force") {
@@ -552,9 +562,8 @@ bool CreateSchema(tinylamb::Database& database, std::string* error) {
   tinylamb::TransactionContext context = database.BeginContext();
   for (const TableSpec& table : Tables()) {
     if (!RunSql(database, context, table.ddl, error)) {
-      // NOLINTNEXTLINE(bugprone-unused-return-value): preserve the primary
-      // error.
-      (void)context.Abort();
+      const tinylamb::Status abort_status = context.Abort();
+      static_cast<void>(abort_status);
       return false;
     }
   }
@@ -669,9 +678,8 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
   while (std::getline(input, line)) {
     tinylamb::Row row;
     if (!ParseRow(line, table, &row, error)) {
-      // NOLINTNEXTLINE(bugprone-unused-return-value): preserve the primary
-      // error.
-      (void)context.Abort();
+      const tinylamb::Status abort_status = context.Abort();
+      static_cast<void>(abort_status);
       return false;
     }
     const tinylamb::StatusOr<tinylamb::RowPosition> insert_result =
@@ -680,9 +688,8 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
       *error = "insert failed for " + std::string(table.name) +
                " at input row " + std::to_string(rows + 1) + ": " +
                std::string(ToString(insert_result.GetStatus()));
-      // NOLINTNEXTLINE(bugprone-unused-return-value): preserve the primary
-      // error.
-      (void)context.Abort();
+      const tinylamb::Status abort_status = context.Abort();
+      static_cast<void>(abort_status);
       return false;
     }
     ++rows;
@@ -697,9 +704,8 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
       if (!reopened.HasValue()) {
         *error = "cannot reopen table " + std::string(table.name) + ": " +
                  reopened.GetStatus().GetMessage();
-        // NOLINTNEXTLINE(bugprone-unused-return-value): preserve the primary
-        // error.
-        (void)context.Abort();
+        const tinylamb::Status abort_status = context.Abort();
+        static_cast<void>(abort_status);
         return false;
       }
       destination = reopened.MoveValue();
@@ -798,7 +804,9 @@ bool LoadAllTables(tinylamb::Database& database, const Options& options,
 bool DatabaseFilesExist(const fs::path& base) {
   const std::string prefix = base.string();
   if (fs::exists(prefix + ".db") || fs::exists(prefix + ".db.tmp") ||
-      fs::exists(prefix + ".log") || fs::exists(prefix + ".log.meta") ||
+      fs::exists(prefix + ".db.lsm") || fs::exists(prefix + ".db.blocks") ||
+      fs::exists(prefix + ".db.tlcs") || fs::exists(prefix + ".log") ||
+      fs::exists(prefix + ".log.meta") ||
       fs::exists(prefix + ".log.meta.tmp") ||
       fs::exists(prefix + ".last_checkpoint")) {
     return true;
@@ -810,6 +818,9 @@ bool DatabaseFilesExist(const fs::path& base) {
   const std::string lsm_prefix = fname + ".lsm.";
   const std::string blk_prefix = fname + ".blocks.";
   const std::string tlcs_prefix = fname + ".tlcs.";
+  const std::string db_lsm_prefix = fname + ".db.lsm.";
+  const std::string db_blk_prefix = fname + ".db.blocks.";
+  const std::string db_tlcs_prefix = fname + ".db.tlcs.";
   std::error_code ec;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
     if (ec) {
@@ -817,7 +828,9 @@ bool DatabaseFilesExist(const fs::path& base) {
     }
     const std::string name = entry.path().filename().string();
     if (name.starts_with(log_prefix) || name.starts_with(lsm_prefix) ||
-        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix)) {
+        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix) ||
+        name.starts_with(db_lsm_prefix) || name.starts_with(db_blk_prefix) ||
+        name.starts_with(db_tlcs_prefix)) {
       return true;
     }
   }
@@ -837,8 +850,9 @@ bool RemoveDatabaseFiles(const fs::path& base, std::string* error) {
     return true;
   };
   const std::string prefix = base.string();
-  for (const char* suffix : {".db", ".db.tmp", ".log", ".log.meta",
-                             ".log.meta.tmp", ".last_checkpoint"}) {
+  for (const char* suffix :
+       {".db", ".db.tmp", ".db.lsm", ".db.blocks", ".db.tlcs", ".log",
+        ".log.meta", ".log.meta.tmp", ".last_checkpoint"}) {
     if (!remove_one(prefix + suffix)) {
       return false;
     }
@@ -850,6 +864,9 @@ bool RemoveDatabaseFiles(const fs::path& base, std::string* error) {
   const std::string lsm_prefix = fname + ".lsm.";
   const std::string blk_prefix = fname + ".blocks.";
   const std::string tlcs_prefix = fname + ".tlcs.";
+  const std::string db_lsm_prefix = fname + ".db.lsm.";
+  const std::string db_blk_prefix = fname + ".db.blocks.";
+  const std::string db_tlcs_prefix = fname + ".db.tlcs.";
   std::error_code ec;
   std::vector<fs::path> companions;
   for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -861,16 +878,13 @@ bool RemoveDatabaseFiles(const fs::path& base, std::string* error) {
     }
     const std::string name = entry.path().filename().string();
     if (name.starts_with(log_prefix) || name.starts_with(lsm_prefix) ||
-        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix)) {
+        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix) ||
+        name.starts_with(db_lsm_prefix) || name.starts_with(db_blk_prefix) ||
+        name.starts_with(db_tlcs_prefix)) {
       companions.push_back(entry.path());
     }
   }
-  for (const fs::path& p : companions) {
-    if (!remove_one(p)) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(companions, remove_one);
 }
 
 struct QueryProfile {

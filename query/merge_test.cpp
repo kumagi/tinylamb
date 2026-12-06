@@ -594,4 +594,115 @@ TEST_F(MergeTest, MergeUpdateSetDefaultUsesDeclaredDefaultOrNull) {
   EXPECT_TRUE(rows[0][2].IsNull());
 }
 
+TEST_F(MergeTest, MergeHashFallbackHandlesCollationAndUnsignedKeys) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mt_ci (k STRING, v INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO mt_ci VALUES ('a', 1);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO mt_ci t USING (SELECT COLLATE('A', 'und:ci') AS k, 2 AS "
+         "v) s ON t.k = s.k "
+         "WHEN MATCHED THEN UPDATE SET v = s.v "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, v) VALUES (s.k, s.v);");
+
+  const std::vector<Row> ci_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT k, v FROM mt_ci;");
+  ASSERT_EQ(ci_rows.size(), 1U);
+  EXPECT_EQ(CellText(ci_rows[0], 1), "2");
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mt_u64 (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO mt_u64 VALUES (5, 10);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO mt_u64 t USING (SELECT CAST(5 AS UINT64) AS k, 20 AS v) s "
+         "ON t.k = s.k "
+         "WHEN MATCHED THEN UPDATE SET v = s.v "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, v) VALUES (CAST(s.k AS "
+         "INT64), s.v);");
+
+  const std::vector<Row> u_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT k, v FROM mt_u64;");
+  ASSERT_EQ(u_rows.size(), 1U);
+  EXPECT_EQ(CellText(u_rows[0], 1), "20");
+}
+
+TEST_F(MergeTest, MergeUpdateSelfRefFkAllowsSelfSuppliedAndCrossRowKeys) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE emp_self (id INT64 PRIMARY KEY, "
+         "mgr INT64 REFERENCES emp_self(id));");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO emp_self VALUES (1, NULL);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO emp_self e USING (SELECT 1 AS old_id, 5 AS new_id) s "
+         "ON e.id = s.old_id "
+         "WHEN MATCHED THEN UPDATE SET id = s.new_id, mgr = s.new_id;");
+
+  const std::vector<Row> rows =
+      RunSql(engine_.get(), context_.get(), "SELECT id, mgr FROM emp_self;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(CellText(rows[0], 0), "5");
+  EXPECT_EQ(CellText(rows[0], 1), "5");
+}
+
+TEST_F(MergeTest, MergeDeleteFkRespectsNonUniqueSurvivorAndSelfRefUpdate) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE p_dup (a INT64, tag INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE c_dup (f INT64 REFERENCES p_dup(a));");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO p_dup VALUES (1, 10), (1, 20);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO c_dup VALUES (1);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO p_dup p USING (SELECT 10 AS tag) s ON p.tag = s.tag "
+         "WHEN MATCHED THEN DELETE;");
+
+  const std::vector<Row> p_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT a, tag FROM p_dup;");
+  ASSERT_EQ(p_rows.size(), 1U);
+  EXPECT_EQ(CellText(p_rows[0], 1), "20");
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE emp_xphase (id INT64 PRIMARY KEY, "
+         "mgr INT64 REFERENCES emp_xphase(id));");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO emp_xphase VALUES (1, NULL), (2, 1);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO emp_xphase e "
+         "USING (SELECT 1 AS id, 'del' AS op UNION ALL SELECT 2, 'clr') s "
+         "ON e.id = s.id "
+         "WHEN MATCHED AND s.op = 'del' THEN DELETE "
+         "WHEN MATCHED AND s.op = 'clr' THEN UPDATE SET mgr = NULL;");
+
+  const std::vector<Row> emp_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT id, mgr FROM emp_xphase;");
+  ASSERT_EQ(emp_rows.size(), 1U);
+  EXPECT_EQ(CellText(emp_rows[0], 0), "2");
+  EXPECT_TRUE(emp_rows[0][1].IsNull());
+}
+
+TEST_F(MergeTest, MergeAndUpdateFromRejectDuplicateSetTargets) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mt_dup_set (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ms_dup_set (k INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mt_dup_set VALUES (1, 0);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ms_dup_set VALUES (1);");
+
+  const StatusOr<QueryResult> merge_res = engine_->Execute(
+      *context_,
+      "MERGE INTO mt_dup_set t USING ms_dup_set s ON t.k = s.k "
+      "WHEN MATCHED THEN UPDATE SET v = 1, v = 2;");
+  const StatusOr<QueryResult> upd_from_res =
+      engine_->Execute(*context_,
+                       "UPDATE mt_dup_set t SET v = 1, v = 2 FROM ms_dup_set s "
+                       "WHERE t.k = s.k;");
+
+  EXPECT_FALSE(merge_res.HasValue());
+  EXPECT_FALSE(upd_from_res.HasValue());
+}
+
 }  // namespace tinylamb

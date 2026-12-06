@@ -3431,7 +3431,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         const size_t b_end = s_offsets[cp + t_cps];
         if (source.compare(b_start, b_end - b_start, target) == 0) {
           ++match_count;
-          if (match_count == static_cast<size_t>(occurrence)) {
+          if (std::cmp_equal(match_count, occurrence)) {
             return Value(static_cast<int64_t>(cp + 1));
           }
         }
@@ -3446,7 +3446,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             const size_t b_end = s_offsets[static_cast<size_t>(cp) + t_cps];
             if (source.compare(b_start, b_end - b_start, target) == 0) {
               ++match_count;
-              if (match_count == static_cast<size_t>(occurrence)) {
+              if (std::cmp_equal(match_count, occurrence)) {
                 return Value(static_cast<int64_t>(cp + 1));
               }
             }
@@ -3609,6 +3609,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull() || values[2].IsNull()) {
       return Value();
+    }
+    for (const auto& arg : values) {
+      if (arg.type != ValueType::kVarChar && arg.type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "REPLACE requires STRING or BYTES arguments");
+      }
     }
     const bool is_bytes = (values[0].type == ValueType::kBytes);
     std::string s = raw_str(values[0]);
@@ -7120,16 +7126,38 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
     }
     return true;
   }
-  if (!trimmed.empty()) {
-    const std::string token(trimmed);
+  auto try_parse_int64 = [](const std::string& token, int64_t* out) -> bool {
     try {
       size_t consumed = 0;
       const int64_t as_int = std::stoll(token, &consumed);
-      if (consumed == trimmed.size()) {
-        *parsed = Value(as_int);
+      if (consumed == token.size()) {
+        *out = as_int;
         return true;
       }
     } catch (const std::exception&) {
+      return false;
+    }
+    return false;
+  };
+  auto try_parse_double = [](const std::string& token, double* out) -> bool {
+    try {
+      size_t consumed = 0;
+      const double as_double = std::stod(token, &consumed);
+      if (consumed == token.size()) {
+        *out = as_double;
+        return true;
+      }
+    } catch (const std::exception&) {
+      return false;
+    }
+    return false;
+  };
+  if (!trimmed.empty()) {
+    const std::string token(trimmed);
+    int64_t as_int = 0;
+    if (try_parse_int64(token, &as_int)) {
+      *parsed = Value(as_int);
+      return true;
     }
     // Unsigned 64-bit integers above INT64_MAX fail stoll with out_of_range;
     // parse pure-digit tokens as UINT64 before falling back to double, which
@@ -7144,14 +7172,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
         return true;
       }
     }
-    try {
-      size_t consumed = 0;
-      const double as_double = std::stod(token, &consumed);
-      if (consumed == trimmed.size()) {
-        *parsed = Value(as_double);
-        return true;
-      }
-    } catch (const std::exception&) {
+    double as_double = 0.0;
+    if (try_parse_double(token, &as_double)) {
+      *parsed = Value(as_double);
+      return true;
     }
   }
   // Struct values encode nested arrays using Value::AsString(), for example
@@ -7225,15 +7249,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
             }
           } else {
             bool parsed_num = false;
-            try {
-              size_t consumed = 0;
-              const std::string token(item);
-              const int64_t integer = std::stoll(token, &consumed);
-              if (consumed == item.size()) {
-                elements.emplace_back(integer);
-                parsed_num = true;
-              }
-            } catch (const std::exception&) {
+            int64_t integer = 0;
+            if (try_parse_int64(std::string(item), &integer)) {
+              elements.emplace_back(integer);
+              parsed_num = true;
             }
             if (!parsed_num && !item.empty() &&
                 std::ranges::all_of(item, [](unsigned char ch) {
@@ -7249,15 +7268,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
               }
             }
             if (!parsed_num) {
-              try {
-                size_t consumed = 0;
-                const std::string token(item);
-                const double real = std::stod(token, &consumed);
-                if (consumed == item.size()) {
-                  elements.emplace_back(real);
-                  parsed_num = true;
-                }
-              } catch (const std::exception&) {
+              double real = 0.0;
+              if (try_parse_double(std::string(item), &real)) {
+                elements.emplace_back(real);
+                parsed_num = true;
               }
             }
             if (!parsed_num) {
@@ -8132,17 +8146,20 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     if (!args_[0]) {
       return {TypeTag::kInvalid};
     }
+    tinylamb::Type first{TypeTag::kInvalid};
     try {
-      const tinylamb::Type first = args_[0]->ResultType(schema);
-      if (first.GetType() != TypeTag::kInvalid) {
-        return first;
-      }
+      first = args_[0]->ResultType(schema);
     } catch (const std::exception&) {
+      first = tinylamb::Type{TypeTag::kInvalid};
+    }
+    if (first.GetType() != TypeTag::kInvalid) {
+      return first;
     }
     if (args_.size() >= 2 && args_[1]) {
       try {
         return args_[1]->ResultType(schema);
       } catch (const std::exception&) {
+        return {TypeTag::kInvalid};
       }
     }
     return {TypeTag::kInvalid};
@@ -8414,17 +8431,20 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (!args_[0]) {
       return {TypeTag::kInvalid};
     }
+    tinylamb::Type first{TypeTag::kInvalid};
     try {
-      const tinylamb::Type first = args_[0]->ResultType(left, right);
-      if (first.GetType() != TypeTag::kInvalid) {
-        return first;
-      }
+      first = args_[0]->ResultType(left, right);
     } catch (const std::exception&) {
+      first = tinylamb::Type{TypeTag::kInvalid};
+    }
+    if (first.GetType() != TypeTag::kInvalid) {
+      return first;
     }
     if (args_.size() >= 2 && args_[1]) {
       try {
         return args_[1]->ResultType(left, right);
       } catch (const std::exception&) {
+        return {TypeTag::kInvalid};
       }
     }
     return {TypeTag::kInvalid};

@@ -95,8 +95,11 @@ class ColumnStats {
   // pairs observed in scan order that are non-decreasing. 1.0 means the
   // column is stored in sorted order (range scans over an index on this
   // column are mostly sequential heap reads); ~0.5 means random order.
-  // Used by the optimizer to penalize range index scans over unclustered
-  // columns. Never affects correctness.
+  // Used by the optimizer both to cost range scans and — when paired with a
+  // matching TableStatistics::LayoutGeneration() and NOT NULL catalog checks —
+  // to certify clustered ascending order (Correlation() >= 1.0) for sort
+  // elision and LIMIT folding. Derived statistics must drop LayoutGeneration()
+  // rather than carrying a stale correlation proof.
   [[nodiscard]] double Correlation() const { return correlation_; }
   // Direction-independent locality for range I/O costing. Ascending and
   // descending runs both have sequential locality; random adjacency is weak.

@@ -119,30 +119,29 @@ constexpr std::chrono::seconds kNegativeCacheTtl{1};
 // instead of blocking the worker forever.
 constexpr std::chrono::seconds kParseTimeout{5};
 
+size_t ParseMaxCachedStatementsPerShard(const char* env) noexcept {
+  if (env == nullptr || env[0] < '0' || env[0] > '9') {
+    return kMaxCachedStatementsPerShard;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long val = std::strtoull(env, &end, 10);
+  if (errno != 0 || end == env || *end != '\0') {
+    return kMaxCachedStatementsPerShard;
+  }
+  const auto per_shard = val / kParseCacheShards;
+  // Keep the default if the requested capacity cannot be represented.
+  if (per_shard == 0 || !std::in_range<size_t>(per_shard)) {
+    return kMaxCachedStatementsPerShard;
+  }
+  return static_cast<size_t>(per_shard);
+}
+
 // Read once on first parse (process-startup configuration) so the hot
 // cache-hit path avoids repeated getenv calls and env-mutation races.
 size_t MaxCachedStatementsPerShard() {
-  static const size_t kPerShard = []() -> size_t {
-    if (const char* env =
-            ::tinylamb::platform::GetEnv("TINYLAMB_PARSE_CACHE_SIZE")) {
-      if (env[0] == '-' || env[0] == '+') {
-        return kMaxCachedStatementsPerShard;
-      }
-      char* end = nullptr;
-      errno = 0;
-      const unsigned long long val = std::strtoull(env, &end, 10);
-      if (errno != 0 || end == env || *end != '\0') {
-        return kMaxCachedStatementsPerShard;
-      }
-      const auto per_shard = val / kParseCacheShards;
-      // Keep the default if the requested capacity cannot be represented.
-      if (per_shard == 0 || !std::in_range<size_t>(per_shard)) {
-        return kMaxCachedStatementsPerShard;
-      }
-      return static_cast<size_t>(per_shard);
-    }
-    return kMaxCachedStatementsPerShard;
-  }();
+  static const size_t kPerShard = ParseMaxCachedStatementsPerShard(
+      ::tinylamb::platform::GetEnv("TINYLAMB_PARSE_CACHE_SIZE"));
   return kPerShard;
 }
 
@@ -2644,6 +2643,16 @@ size_t GoogleSqlFrontend::CachedStatementCountForTest() {
   }
   return total;
 #else
+  return 0;
+#endif
+}
+
+size_t GoogleSqlFrontend::ParseCachePerShardLimitForTest(const char* env) {
+#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
+    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+  return ParseMaxCachedStatementsPerShard(env);
+#else
+  (void)env;
   return 0;
 #endif
 }

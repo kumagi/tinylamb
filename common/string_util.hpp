@@ -98,7 +98,7 @@ template <typename T>
     uint64_t w = 0;
     std::memcpy(&w, p, sizeof(w));
     // Bit 7 of each lane is 1 iff the byte matches 10xxxxxx.
-    const uint64_t cont = (w & kHighBits) & (~(w << 1) & kHighBits);
+    const uint64_t cont = w & ~(w << 1) & kHighBits;
     cont_bytes += static_cast<size_t>(std::popcount(cont));
     p += 8;
     n -= 8;

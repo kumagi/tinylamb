@@ -144,10 +144,9 @@ TEST_F(IndexScanIteratorTest, DumpShowsModeAndColumnNames) {
   EXPECT_NE(text.find("2:SampleTable.col3"), std::string::npos) << text;
 
   std::ostringstream broken;
-  broken << IndexSchema(
-      "Broken", {0}, {},
-      static_cast<IndexMode>(
-          200));  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const auto invalid_mode = static_cast<IndexMode>(200);
+  broken << IndexSchema("Broken", {0}, {}, invalid_mode);
   const std::string broken_text = broken.str();
   EXPECT_NE(broken_text.find("Invalid(200)"), std::string::npos) << broken_text;
   // "Invalid(200)" is a substring of "kInvalid(200)": pin the exact token so

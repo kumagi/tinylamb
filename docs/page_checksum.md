@@ -14,8 +14,10 @@ read-side compatibility with older snapshots, `VerifyFileCrc` also accepts the
 legacy zero-seeded raw-register CRC (an intentional read-path exception to the
 general no-on-disk-compatibility rule in
 [ADR 0011](adr/0011-no-on-disk-compatibility.md), while new checkpoints always
-write standard CRC-32C). PAX chunk data/footer checksums use the separate
-raw-register `Crc32cOf` convention. See
+write standard CRC-32C). PAX chunk data/footer checksums (`format_version = 2`,
+the default) use the separate raw-register `Crc32cOf` convention; when
+`TINYLAMB_NO_CRC` is set, the writer emits `format_version = 1` with no CRC
+fields in the footer (readers accept both). See
 [the format descriptions](page_format.md).
 
 WAL record checksums and fixed-segment metadata have their own framing and

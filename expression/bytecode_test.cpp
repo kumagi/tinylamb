@@ -1880,7 +1880,9 @@ TEST(BytecodeTest, FilterContextXorDoesNotIntroduceNotOnNonBoolInt64) {
   const auto compiled = BytecodeCompiler::Compile(
       expr, schema, BytecodeCompiler::Context::kFilter);
 
-  ASSERT_TRUE(compiled.has_value());
+  if (!compiled.has_value()) {
+    FAIL() << "expected compiled bytecode";
+  }
   ASSIGN_OR_ASSERT_FAIL(Value, ast_val, expr->TryEvaluate(row, schema));
   ASSIGN_OR_ASSERT_FAIL(Value, vm_val, compiled->TryEvaluateRow(row));
   EXPECT_EQ(vm_val, ast_val);
@@ -1898,7 +1900,9 @@ TEST(BytecodeTest, FilterOrderingDoesNotReorderThrowingNotBehindFalse) {
   const auto compiled = BytecodeCompiler::Compile(
       expr, schema, BytecodeCompiler::Context::kFilter);
 
-  ASSERT_TRUE(compiled.has_value());
+  if (!compiled.has_value()) {
+    FAIL() << "expected compiled bytecode";
+  }
   EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
   EXPECT_FALSE(compiled->TryEvaluateRow(row).HasValue());
 }
@@ -1933,8 +1937,9 @@ TEST(BytecodeTest,
   SetDefaultTimeZone("Asia/Tokyo");
   const auto key_tokyo = ScalarExpressionCacheKey({date_cast}, schema);
   SetDefaultTimeZone(saved_tz);
-  ASSERT_TRUE(key_utc.has_value());
-  ASSERT_TRUE(key_tokyo.has_value());
+  if (!key_utc.has_value() || !key_tokyo.has_value()) {
+    FAIL() << "expected cache keys";
+  }
   EXPECT_NE(*key_utc, *key_tokyo);
 
   const Expression compound_cast =
@@ -1949,7 +1954,9 @@ TEST(BytecodeTest, ColumnarFastBatchHandlesRollbackSelectionAndNullErrorPtr) {
   const Expression div = BinaryExpressionExp(
       ColumnValueExp("a"), BinaryOperation::kDivide, ColumnValueExp("b"));
   const auto program = BytecodeCompiler::Compile(div, schema);
-  ASSERT_TRUE(program.has_value());
+  if (!program.has_value()) {
+    FAIL() << "expected compiled program";
+  }
 
   std::vector<double> col_a = {10.0, 20.0};
   std::vector<double> col_b = {2.0, 0.0};
@@ -1980,7 +1987,9 @@ TEST(BytecodeTest, ColumnarFastBatchHandlesRollbackSelectionAndNullErrorPtr) {
   const Expression mul = BinaryExpressionExp(
       ColumnValueExp("a"), BinaryOperation::kMultiply, ColumnValueExp("b"));
   const auto mul_prog = BytecodeCompiler::Compile(mul, schema);
-  ASSERT_TRUE(mul_prog.has_value());
+  if (!mul_prog.has_value()) {
+    FAIL() << "expected compiled mul program";
+  }
   col_b[1] = 4.0;
   constexpr std::array<uint32_t, 1> sel{1};
   EXPECT_EQ(mul_prog->TryEvaluateColumnarBatch(views, sel.data(), sel.size(),
@@ -2011,9 +2020,9 @@ TEST(BytecodeTest, SubstrUtf8StringSetRangeReciprocalAndNullTransitionBatch) {
   const auto sub_p = BytecodeCompiler::Compile(utf8_sub, schema);
   const auto neg_p = BytecodeCompiler::Compile(neg_start, schema);
   const auto bad_p = BytecodeCompiler::Compile(neg_len, schema);
-  ASSERT_TRUE(sub_p.has_value());
-  ASSERT_TRUE(neg_p.has_value());
-  ASSERT_TRUE(bad_p.has_value());
+  if (!sub_p.has_value() || !neg_p.has_value() || !bad_p.has_value()) {
+    FAIL() << "expected compiled substr programs";
+  }
   const Row r_utf8(
       {Value(int64_t{5}), Value("a\xc3\xa9\xe2\x82\xacz"), Value(1.5)});
   EXPECT_EQ(TryEvaluateRowAuto(*sub_p, r_utf8).MoveValue(),
@@ -2043,7 +2052,9 @@ TEST(BytecodeTest, SubstrUtf8StringSetRangeReciprocalAndNullTransitionBatch) {
           "DOUBLE"));
   for (const Expression& expr : {str_in, int_range, rec_div}) {
     const auto p = BytecodeCompiler::Compile(expr, schema);
-    ASSERT_TRUE(p.has_value());
+    if (!p.has_value()) {
+      FAIL() << "expected compiled expression";
+    }
     EXPECT_EQ(TryEvaluateRowAuto(*p, r_utf8).MoveValue(),
               expr->Evaluate(r_utf8, schema));
   }
@@ -2057,9 +2068,9 @@ TEST(BytecodeTest, SubstrUtf8StringSetRangeReciprocalAndNullTransitionBatch) {
                           ConstantValueExp(Value(1.0))),
       schema);
   const auto id_s = BytecodeCompiler::Compile(ColumnValueExp("s"), schema);
-  ASSERT_TRUE(id_i.has_value());
-  ASSERT_TRUE(id_d.has_value());
-  ASSERT_TRUE(id_s.has_value());
+  if (!id_i.has_value() || !id_d.has_value() || !id_s.has_value()) {
+    FAIL() << "expected compiled identity programs";
+  }
 
   DataChunk null_first(schema);
   null_first.Append(Row({Value(), Value(), Value()}));
@@ -2327,7 +2338,9 @@ TEST(BytecodeTest,
     const Expression expr =
         BinaryExpressionExp(ColumnValueExp("x"), bop, ColumnValueExp("y"));
     auto prog = BytecodeCompiler::Compile(expr, dbl_schema);
-    ASSERT_TRUE(prog.has_value());
+    if (!prog.has_value()) {
+      FAIL() << "expected compiled program";
+    }
     std::vector<double> dvals;
     std::vector<uint8_t> dnulls;
     BytecodeColumnSink dsink{.type = ValueType::kNull,
@@ -2345,7 +2358,9 @@ TEST(BytecodeTest,
   const Expression div_expr = BinaryExpressionExp(
       ColumnValueExp("x"), BinaryOperation::kDivide, ColumnValueExp("y"));
   auto div_prog = BytecodeCompiler::Compile(div_expr, dbl_schema);
-  ASSERT_TRUE(div_prog.has_value());
+  if (!div_prog.has_value()) {
+    FAIL() << "expected compiled div program";
+  }
   const std::array<uint32_t, 2> sel_overflow{{0, 2}};
   const std::array<uint32_t, 2> sel_div0{{0, 3}};
   std::vector<double> dvals;
@@ -2693,7 +2708,9 @@ TEST(BytecodeTest, TryEvaluateColumnarBatchZeroCopyConstantForAndDict) {
                                  ConstantValueExp(Value(int64_t{2})),
                                  ConstantValueExp(Value(int64_t{3}))}),
       schema);
-  ASSERT_TRUE(str_prog.has_value());
+  if (!str_prog.has_value()) {
+    FAIL() << "expected compiled string program";
+  }
   std::vector<uint8_t> str_nulls;
   std::vector<std::string_view> str_out;
   std::vector<Value> str_fb;
@@ -2716,6 +2733,44 @@ TEST(BytecodeTest, TryEvaluateColumnarBatchZeroCopyConstantForAndDict) {
       EXPECT_EQ(str_nulls[i], 0U);
       EXPECT_EQ(str_out[i], (i % 2 == 0) ? "lph" : "eta");
     }
+  }
+}
+
+TEST(BytecodeTest, BytesLengthAndCharLengthMatchAst) {
+  const Schema schema("t", {Column("b", ValueType::kBytes)});
+  const std::vector<Row> rows{
+      Row({Value::Bytes("abc")}),
+      Row({Value::Bytes("\xe2\x82\xac")}),
+      Row({Value()}),
+  };
+  DataChunk chunk(schema, rows.size());
+  for (const Row& r : rows) {
+    chunk.Append(r, RowPosition());
+  }
+
+  for (const char* fn :
+       {"length", "char_length", "octet_length", "byte_length"}) {
+    const Expression expr = FunctionCallExp(fn, {ColumnValueExp("b")});
+    auto prog = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(prog.has_value()) << fn;
+
+    const auto batch_or = prog->TryEvaluateBatch(chunk);
+    ASSERT_TRUE(batch_or.HasValue()) << fn;
+    const ColumnVector& batch_out = batch_or.Value();
+    ASSERT_EQ(batch_out.Size(), rows.size());
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto ast_or = expr->TryEvaluate(rows[i], schema);
+      ASSERT_TRUE(ast_or.HasValue()) << fn;
+      const auto row_or = prog->TryEvaluateRow(rows[i]);
+      ASSERT_TRUE(row_or.HasValue()) << fn;
+
+      EXPECT_EQ(row_or.Value(), ast_or.Value()) << fn << " row=" << i;
+      EXPECT_EQ(batch_out.ValueAt(i), ast_or.Value()) << fn << " row=" << i;
+    }
+    EXPECT_EQ(batch_out.ValueAt(0), Value(int64_t{3})) << fn;
+    EXPECT_EQ(batch_out.ValueAt(1), Value(int64_t{3})) << fn;
+    EXPECT_TRUE(batch_out.ValueAt(2).IsNull()) << fn;
   }
 }
 

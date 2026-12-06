@@ -2977,8 +2977,7 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
   std::vector<uint8_t> right_truthy_scratch;
   std::vector<uint8_t> right_null_scratch;
 
-  for (size_t pc = 0; pc < instructions_.size(); ++pc) {
-    const BytecodeInstruction& inst = instructions_[pc];
+  for (const BytecodeInstruction& inst : instructions_) {
     switch (inst.opcode) {
       case BytecodeOp::kLoadColumn: {
         const ColumnVector& col = input.ColumnAt(inst.operand);
@@ -3075,11 +3074,13 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
             int64_t* __restrict dst = res.owned_ints.data();
             if (bop == BinaryOperation::kAnd) {
               for (size_t i = 0; i < n; ++i) {
-                dst[i] = static_cast<int64_t>((lp[i] != 0) & (rp[i] != 0));
+                dst[i] = static_cast<int64_t>(lp[i] != 0) &
+                         static_cast<int64_t>(rp[i] != 0);
               }
             } else {
               for (size_t i = 0; i < n; ++i) {
-                dst[i] = static_cast<int64_t>((lp[i] != 0) | (rp[i] != 0));
+                dst[i] = static_cast<int64_t>(lp[i] != 0) |
+                         static_cast<int64_t>(rp[i] != 0);
               }
             }
             stack.push_back(std::move(res));
@@ -3102,27 +3103,33 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           uint8_t any_null = 0;
           if (bop == BinaryOperation::kAnd) {
             for (size_t i = 0; i < n; ++i) {
-              const uint8_t lf =
-                  static_cast<uint8_t>((ln[i] == 0) & (lt[i] == 0));
-              const uint8_t rf =
-                  static_cast<uint8_t>((rn[i] == 0) & (rt[i] == 0));
-              const uint8_t decided_false = static_cast<uint8_t>(lf | rf);
-              const uint8_t is_null = static_cast<uint8_t>(
-                  (decided_false == 0) & ((ln[i] | rn[i]) != 0));
+              const auto lf =
+                  static_cast<uint8_t>(static_cast<uint8_t>(ln[i] == 0) &
+                                       static_cast<uint8_t>(lt[i] == 0));
+              const auto rf =
+                  static_cast<uint8_t>(static_cast<uint8_t>(rn[i] == 0) &
+                                       static_cast<uint8_t>(rt[i] == 0));
+              const auto decided_false = static_cast<uint8_t>(lf | rf);
+              const auto is_null = static_cast<uint8_t>(
+                  static_cast<uint8_t>(decided_false == 0) &
+                  static_cast<uint8_t>((ln[i] | rn[i]) != 0));
               dn[i] = is_null;
-              dst[i] =
-                  static_cast<int64_t>((decided_false == 0) & (is_null == 0));
+              dst[i] = static_cast<int64_t>(decided_false == 0) &
+                       static_cast<int64_t>(is_null == 0);
               any_null |= is_null;
             }
           } else {
             for (size_t i = 0; i < n; ++i) {
-              const uint8_t ltrue =
-                  static_cast<uint8_t>((ln[i] == 0) & (lt[i] != 0));
-              const uint8_t rtrue =
-                  static_cast<uint8_t>((rn[i] == 0) & (rt[i] != 0));
-              const uint8_t decided_true = static_cast<uint8_t>(ltrue | rtrue);
-              const uint8_t is_null = static_cast<uint8_t>(
-                  (decided_true == 0) & ((ln[i] | rn[i]) != 0));
+              const auto ltrue =
+                  static_cast<uint8_t>(static_cast<uint8_t>(ln[i] == 0) &
+                                       static_cast<uint8_t>(lt[i] != 0));
+              const auto rtrue =
+                  static_cast<uint8_t>(static_cast<uint8_t>(rn[i] == 0) &
+                                       static_cast<uint8_t>(rt[i] != 0));
+              const auto decided_true = static_cast<uint8_t>(ltrue | rtrue);
+              const auto is_null = static_cast<uint8_t>(
+                  static_cast<uint8_t>(decided_true == 0) &
+                  static_cast<uint8_t>((ln[i] | rn[i]) != 0));
               dn[i] = is_null;
               dst[i] = static_cast<int64_t>(decided_true != 0);
               any_null |= is_null;
@@ -3846,7 +3853,8 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
           const Value result_value =
               child.IsNull() ? Value()
                              : Value(static_cast<int64_t>(
-                                   child.type == ValueType::kVarChar
+                                   (child.type == ValueType::kVarChar ||
+                                    child.type == ValueType::kBytes)
                                        ? child.value.varchar_value.size()
                                        : child.AsString().size()));
           stack.back() = result_value;
@@ -3859,11 +3867,15 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
           }
           const auto& child = stack.back();
           const Value result_value =
-              child.IsNull() ? Value()
-                             : Value(Utf8CodePointCount(
-                                   child.type == ValueType::kVarChar
-                                       ? child.value.varchar_value
-                                       : std::string_view(child.AsString())));
+              child.IsNull()
+                  ? Value()
+                  : (child.type == ValueType::kBytes
+                         ? Value(static_cast<int64_t>(
+                               child.value.varchar_value.size()))
+                         : Value(Utf8CodePointCount(
+                               child.type == ValueType::kVarChar
+                                   ? child.value.varchar_value
+                                   : std::string_view(child.AsString()))));
           stack.back() = result_value;
           break;
         }
@@ -4152,7 +4164,8 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         const Value result_value =
             child.IsNull() ? Value()
                            : Value(static_cast<int64_t>(
-                                 child.type == ValueType::kVarChar
+                                 (child.type == ValueType::kVarChar ||
+                                  child.type == ValueType::kBytes)
                                      ? child.value.varchar_value.size()
                                      : child.AsString().size()));
         stack.back() = result_value;
@@ -4164,11 +4177,15 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         }
         const auto& child = stack.back();
         const Value result_value =
-            child.IsNull() ? Value()
-                           : Value(Utf8CodePointCount(
-                                 child.type == ValueType::kVarChar
-                                     ? child.value.varchar_value
-                                     : std::string_view(child.AsString())));
+            child.IsNull()
+                ? Value()
+                : (child.type == ValueType::kBytes
+                       ? Value(static_cast<int64_t>(
+                             child.value.varchar_value.size()))
+                       : Value(Utf8CodePointCount(
+                             child.type == ValueType::kVarChar
+                                 ? child.value.varchar_value
+                                 : std::string_view(child.AsString()))));
         stack.back() = result_value;
         break;
       }
@@ -6162,7 +6179,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       all_constant_cols = false;
       if (single_non_const_col == -1) {
         single_non_const_col = static_cast<int32_t>(ins.operand);
-      } else if (single_non_const_col != static_cast<int32_t>(ins.operand)) {
+      } else if (std::cmp_not_equal(single_non_const_col, ins.operand)) {
         single_non_const_col = -2;
       }
     }

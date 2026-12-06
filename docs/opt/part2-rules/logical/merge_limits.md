@@ -35,7 +35,9 @@ graph TD
           for (const LogicalExpression& inner :
                memo.Get(bindings.at("inner")).expressions) {
             if (inner.operation != LogicalOperator::kLimit ||
-                inner.children.empty() || inner.children[0] == group) {
+                inner.children.empty() || inner.children[0] == group ||
+                inner.prior_limit_offset != 0 ||
+                expression.prior_limit_offset != 0) {
               continue;
             }
 ```
@@ -45,7 +47,8 @@ graph TD
 1. **子ノードの演算子**: 子グループ内の代替式が `LogicalOperator::kLimit` であること。
 2. **非空の子ノード**: 内側 Limit が子グループを1 つ以上保持していること。
 3. **非循環性の保証**: 内側 Limit の第0子グループが、親グループ自身（`group`）でないこと（自己循環参照の防止）。
-4. **WITH TIES なし**: 内側または外側の Limit に `with_ties` がある場合、単純な count/offset 合成では同順位行を保存できないため対象外です。
+4. **先行オフセットなし**: 内側・外側いずれの Limit でも `prior_limit_offset == 0` であること（`prior_limit_offset != 0` の Limit を単純合成すると先行オフセットが失われるため対象外）。
+5. **WITH TIES なし**: 内側または外側の Limit に `with_ties` がある場合、単純な count/offset 合成では同順位行を保存できないため対象外です。
 
 ## 意味論的根拠と多重度保存・循環防止
 

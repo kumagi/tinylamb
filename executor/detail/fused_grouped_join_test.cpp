@@ -187,13 +187,57 @@ TEST_P(StreamGroupedJoinTest, SignedProbeSumAndNullCounts) {
       context, statement, nullptr, {}, {{0, 1}, {0, 1}}, schemas, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   EXPECT_TRUE(fusion.fired);
-  auto& rows = result.Value()->rows;
+  auto& rows = result_opt->rows;
   std::ranges::sort(rows, {}, [](const Row& row) { return row[0].AsInt64(); });
   EXPECT_EQ(rows,
             (std::vector<Row>{Row({Value(10), Value(8), Value(4), Value(5)}),
                               Row({Value(20), Value(), Value(0), Value(1)})}));
+}
+
+TEST_P(StreamGroupedJoinTest, DuplicateDenseBuildDefersPairEnumeration) {
+  auto writer = database_->BeginContext();
+  auto facts = database_->GetTable(writer, "f");
+  auto dims = database_->GetTable(writer, "d");
+  ASSERT_TRUE(facts.HasValue());
+  ASSERT_TRUE(dims.HasValue());
+  for (int64_t i = 0; i < 1100; ++i) {
+    ASSERT_SUCCESS(
+        facts.Value()
+            .Insert(writer.txn_, Row({Value(1), Value(i), Value(),
+                                      Value(i + 100), Value(), Value()}))
+            .GetStatus());
+  }
+  for (int i = 0; i < 128; ++i) {
+    ASSERT_SUCCESS(
+        dims.Value()
+            .Insert(writer.txn_, Row({Value(1), Value(i % 4), Value(i)}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(database_->RefreshStatistics(writer, "f"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(writer, "d"));
+  ASSERT_SUCCESS(writer.PreCommit());
+  auto statement = JoinStatement(JoinType::kInner);
+  const auto key = JoinCell("d", "bucket");
+  statement.SetSelectList(
+      {{"g", key},
+       {"total",
+        AggregateExpressionExp(AggregationType::kSum, JoinCell("f", "v"))}});
+  statement.SetGroupBy({key});
+  auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
+  auto context = database_->BeginReadOnlyContext();
+
+  auto result = relational_detail::TryStreamGroupedBaseJoin(
+      context, statement, nullptr, {}, {{0, 1}, {0, 1}},
+      InputSchemas(JoinType::kInner), &fusion);
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  EXPECT_FALSE(result.Value().has_value());
+  EXPECT_FALSE(fusion.fired);
 }
 
 TEST_P(StreamGroupedJoinTest, LeftJoinCountsPreserveUnmatchedBuildGroups) {
@@ -213,9 +257,12 @@ TEST_P(StreamGroupedJoinTest, LeftJoinCountsPreserveUnmatchedBuildGroups) {
       context, statement, nullptr, {}, {{0}, {0, 1}}, schemas, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   EXPECT_TRUE(fusion.fired);
-  auto& rows = result.Value()->rows;
+  auto& rows = result_opt->rows;
   std::ranges::sort(rows, {}, [](const Row& row) { return row[0].AsInt64(); });
   EXPECT_EQ(rows, (std::vector<Row>{
                       Row({Value(1), Value(2)}), Row({Value(2), Value(2)}),
@@ -247,9 +294,12 @@ TEST_P(StreamGroupedJoinTest, ProbeLikeAndBuildFilterPrecedeFrequencyFold) {
       context, statement, nullptr, {}, {{0, 2}, {0, 1, 2}}, schemas, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   EXPECT_TRUE(fusion.fired);
-  EXPECT_EQ(result.Value()->rows,
+  EXPECT_EQ(result_opt->rows,
             (std::vector<Row>{Row({Value(10), Value(5), Value(1)})}));
 }
 
@@ -276,11 +326,13 @@ TEST_P(StreamGroupedJoinTest, ProbeRangeCountsOnlyMatchingNonNullKeys) {
       context, statement, nullptr, {}, {{0, 1}, {0}}, schemas, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   EXPECT_TRUE(fusion.fired);
-  EXPECT_EQ(
-      result.Value()->rows,
-      (std::vector<Row>{Row({Value(1), Value(1)}), Row({Value(2), Value(1)})}));
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row({Value(1), Value(1)}),
+                                                Row({Value(2), Value(1)})}));
 }
 
 TEST_P(StreamGroupedJoinTest,
@@ -328,9 +380,12 @@ TEST_P(StreamGroupedJoinTest,
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredDistinctKeepsNullAndSignedKeyPairs) {
@@ -365,11 +420,14 @@ TEST_P(StreamGroupedJoinTest, DeferredDistinctKeepsNullAndSignedKeyPairs) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  EXPECT_TRUE(result.Value()->HasColumnarOnly());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows.size(), expected.size());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_TRUE(result_opt->HasColumnarOnly());
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows.size(), expected.size());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredBuildGroupsShareNullableDoubleMeasures) {
@@ -428,9 +486,12 @@ TEST_P(StreamGroupedJoinTest, DeferredBuildGroupsShareNullableDoubleMeasures) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredDistinctFiltersGroupDomainAndJoinDomain) {
@@ -473,9 +534,12 @@ TEST_P(StreamGroupedJoinTest, DeferredDistinctFiltersGroupDomainAndJoinDomain) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredDistinctCombinesJoinAndRuntimeFilters) {
@@ -518,10 +582,13 @@ TEST_P(StreamGroupedJoinTest, DeferredDistinctCombinesJoinAndRuntimeFilters) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  EXPECT_TRUE(result.Value()->HasColumnarOnly());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_TRUE(result_opt->HasColumnarOnly());
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredPkPayloadsShareLookupAndSkipMissingKeys) {
@@ -579,9 +646,12 @@ TEST_P(StreamGroupedJoinTest, DeferredPkPayloadsShareLookupAndSkipMissingKeys) {
       JoinType::kInner, nullptr, {}, &fusion, &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredDistinctPreservesPeersAcrossKeyLayouts) {
@@ -656,10 +726,13 @@ TEST_P(StreamGroupedJoinTest, DeferredDistinctPreservesPeersAcrossKeyLayouts) {
         std::pair{&pairs,
                   static_cast<const std::vector<Row>*>(&pair_expected)}}) {
     ASSERT_TRUE(result->HasValue()) << result->GetStatus();
-    ASSERT_TRUE(result->Value().has_value());
-    EXPECT_TRUE(result->Value()->HasColumnarOnly());
-    ASSERT_SUCCESS(result->Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result->Value()->rows, *expected));
+    auto& result_opt = result->Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_TRUE(result_opt->HasColumnarOnly());
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, *expected));
   }
 }
 
@@ -696,12 +769,14 @@ TEST_P(StreamGroupedJoinTest, DeferredMonotonicGroupsApplyPostHaving) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   EXPECT_TRUE(fusion.post_having_applied);
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows,
-            (std::vector<Row>{Row({Value(3), Value(6.0)}),
-                              Row({Value(4), Value(8.0)})}));
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row({Value(3), Value(6.0)}),
+                                                Row({Value(4), Value(8.0)})}));
 }
 
 INSTANTIATE_TEST_SUITE_P(Storage, StreamGroupedJoinTest, ::testing::Bool(),
@@ -779,9 +854,12 @@ TEST_P(StreamGroupedJoinTest, CompositeKeysAndResidualPreserveBuildFanout) {
       context, left, right, predicates, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredSingletonChargesScalarAfterKeyFiltering) {
@@ -873,9 +951,12 @@ TEST_P(StreamGroupedJoinTest, DeferredSingletonChargesScalarAfterKeyFiltering) {
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(result.Value()->rows, expected);
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(result_opt->rows, expected);
   }
 }
 
@@ -933,9 +1014,12 @@ TEST_P(StreamGroupedJoinTest, DeferredFanoutChargesEachBuildAndProbeGroup) {
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected[i]));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected[i]));
   }
 }
 
@@ -996,9 +1080,12 @@ TEST_P(StreamGroupedJoinTest, DeferredBuildCaseKeepsFalseAndNullGroups) {
       JoinType::kInner, nullptr, {}, &fusion, &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
@@ -1071,9 +1158,12 @@ TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 
   const auto bucket = JoinCell("b", "bucket");
   SelectStatement by_bucket({{"bucket", bucket}, {"total", sum}}, {"p", "b"},
@@ -1094,10 +1184,12 @@ TEST_P(StreamGroupedJoinTest, SparseBuildBitmapRanksKeysAcrossProbeRuns) {
       &bucket_fusion, &deferred);
 
   ASSERT_TRUE(buckets.HasValue()) << buckets.GetStatus();
-  ASSERT_TRUE(buckets.Value().has_value());
-  ASSERT_SUCCESS(buckets.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(
-      std::ranges::is_permutation(buckets.Value()->rows, expected_buckets));
+  auto& buckets_opt = buckets.Value();
+  if (!buckets_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(buckets_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(buckets_opt->rows, expected_buckets));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
@@ -1213,6 +1305,7 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
         Schema("regions", {col("regions", "id", ValueType::kInt64),
                            col("regions", "active", ValueType::kInt64)});
     std::vector<Row> values;
+    values.reserve(static_cast<size_t>(region_count));
     for (int64_t i = 0; i < region_count; ++i) {
       values.emplace_back(std::vector<Value>{Value(i), Value(i % 2)});
     }
@@ -1242,6 +1335,7 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
   };
   const auto expected = [&](int64_t rows, double scale, double offset) {
     std::vector<Row> result;
+    result.reserve(static_cast<size_t>(rows));
     for (int64_t p = 0; p < rows; ++p) {
       result.emplace_back(std::vector<Value>{
           Value(p), Value(((p * 3 + 1) % kDimensionSize) - 400),
@@ -1315,9 +1409,12 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
                               {&grouped_arithmetic, &expected_arithmetic},
                               {&grouped_counts, &expected_counts}}) {
     ASSERT_TRUE(result->HasValue()) << result->GetStatus();
-    ASSERT_TRUE(result->Value().has_value());
-    ASSERT_SUCCESS(result->Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result->Value()->rows, *rows));
+    auto& result_opt = result->Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, *rows));
   }
 
   using Agg = AggregationType;
@@ -1374,9 +1471,12 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
                               {&active, &active_amounts},
                               {&adjusted_active, &active_adjusted}}) {
     ASSERT_TRUE(result->HasValue()) << result->GetStatus();
-    ASSERT_TRUE(result->Value().has_value());
-    ASSERT_SUCCESS(result->Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result->Value()->rows, *rows));
+    auto& result_opt = result->Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, *rows));
   }
 
   const auto distance = BinaryExpressionExp(
@@ -1417,9 +1517,12 @@ TEST_P(StreamGroupedJoinTest, DeferredLookupGroupsKeepOnlyObservedKeyPairs) {
   auto histogram_result = run(96, buckets[0], Agg::kSum, false, histogram);
 
   ASSERT_TRUE(histogram_result.HasValue()) << histogram_result.GetStatus();
-  ASSERT_TRUE(histogram_result.Value().has_value());
-  ASSERT_SUCCESS(histogram_result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(histogram_result.Value()->rows,
+  auto& histogram_result_opt = histogram_result.Value();
+  if (!histogram_result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(histogram_result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(histogram_result_opt->rows,
                                           expected_histogram));
 }
 
@@ -1510,14 +1613,20 @@ TEST(FusedGroupedJoinTest, LargeColumnarJoinKeepsMatchedGroupsAcrossWorkers) {
       &stats_fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   ASSERT_TRUE(stats_result.HasValue()) << stats_result.GetStatus();
-  ASSERT_TRUE(stats_result.Value().has_value());
-  ASSERT_SUCCESS(stats_result.Value()->EnsureRowsMaterialized());
+  auto& stats_result_opt = stats_result.Value();
+  if (!stats_result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(stats_result_opt->EnsureRowsMaterialized());
   EXPECT_TRUE(
-      std::ranges::is_permutation(stats_result.Value()->rows, expected_stats));
+      std::ranges::is_permutation(stats_result_opt->rows, expected_stats));
 }
 
 TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
@@ -1564,7 +1673,7 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
         column.nulls_view = nulls[c];
       } else {
         column.int_cells = std::span<const int64_t>(cells[c]).subspan(
-            b * block_rows, block_rows);
+            static_cast<size_t>(b) * block_rows, block_rows);
       }
       if (column.type == ValueType::kInt64) {
         const auto [min, max] = std::ranges::minmax_element(column.int_cells);
@@ -1684,9 +1793,10 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
           ++group.count;
         }
       } else if (variant == 6) {
-        group.sum =
-            group.sum.value_or(0) +
-            (present && (nulls[1][r] == 0U) ? value * cells[1][r] : 0.0);
+        group.sum = group.sum.value_or(0) +
+                    (present && (nulls[1][r] == 0U)
+                         ? value * static_cast<double>(cells[1][r])
+                         : 0.0);
       } else if (present) {
         group.sum =
             group.sum.value_or(0) + (variant == 5 ? (value + 1.0) / 2 : value);
@@ -1712,9 +1822,12 @@ TEST(FusedGroupedJoinTest, DeferredRadixGroupsRespectSelectionAndNulls) {
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -1757,9 +1870,12 @@ TEST_P(StreamGroupedJoinTest, SplitJoinDisjunctionKeepsTrueOrNullPairs) {
       context, left, right, predicates, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows,
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows,
             (std::vector<Row>{Row({Value(1), Value(18.0), Value(5)})}));
 }
 
@@ -1799,9 +1915,12 @@ TEST_P(StreamGroupedJoinTest, GroupOnlyJoinDeduplicatesBuildRowsAfterResidual) {
       context, left, right, predicates, JoinType::kLeft, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredRangeHistogramCountsEachBoundaryOnce) {
@@ -1886,9 +2005,12 @@ TEST_P(StreamGroupedJoinTest, DeferredRangeHistogramCountsEachBoundaryOnce) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, IndexedSumTopNCarriesTiedGroupsAndBuildPayloads) {
@@ -1983,9 +2105,12 @@ TEST_P(StreamGroupedJoinTest, IndexedSumTopNCarriesTiedGroupsAndBuildPayloads) {
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    auto& rows = result.Value()->rows;
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    auto& rows = result_opt->rows;
     std::ranges::sort(rows, [](const Row& a, const Row& b) {
       return a[2].AsDouble() == b[2].AsDouble()
                  ? a[0].AsInt64() < b[0].AsInt64()
@@ -2035,9 +2160,12 @@ TEST_P(StreamGroupedJoinTest, IndexedSumTopNCarriesTiedGroupsAndBuildPayloads) {
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -2102,9 +2230,12 @@ TEST_P(StreamGroupedJoinTest,
       context, left, right, predicates, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, FullColumnarJoinCountsNullExtendedRows) {
@@ -2148,9 +2279,12 @@ TEST_P(StreamGroupedJoinTest, FullColumnarJoinCountsNullExtendedRows) {
       context, left, right, {eq}, JoinType::kFull, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, ParallelPackedGroupKeysMergeNullableExtrema) {
@@ -2205,9 +2339,12 @@ TEST_P(StreamGroupedJoinTest, ParallelPackedGroupKeysMergeNullableExtrema) {
       context, left, right, {equal}, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  auto& rows = result.Value()->rows;
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  auto& rows = result_opt->rows;
   std::ranges::sort(rows, {}, [](const Row& row) { return row[0].AsInt64(); });
   EXPECT_EQ(rows, expected);
 }
@@ -2261,9 +2398,12 @@ TEST_P(StreamGroupedJoinTest, CompositeFanoutBalancesBothKeysAcrossWorkers) {
       context, left, right, predicates, JoinType::kLeft, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, GenericGroupedMeasuresUseCaseAndDateSemantics) {
@@ -2358,9 +2498,12 @@ TEST_P(StreamGroupedJoinTest, GenericGroupedMeasuresUseCaseAndDateSemantics) {
       context, left, right, {eq}, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, DeferredBuildCaseCachesRangeAndTextConditions) {
@@ -2459,9 +2602,12 @@ TEST_P(StreamGroupedJoinTest, DeferredBuildCaseCachesRangeAndTextConditions) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, BuildOnlyResidualPreservesUnmatchedLeftGroups) {
@@ -2503,9 +2649,12 @@ TEST_P(StreamGroupedJoinTest, BuildOnlyResidualPreservesUnmatchedLeftGroups) {
       context, left, right, predicates, JoinType::kLeft, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest,
@@ -2617,10 +2766,13 @@ TEST_P(StreamGroupedJoinTest,
         &deferred);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
     EXPECT_TRUE(fusion.post_having_applied);
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    auto& rows = result.Value()->rows;
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    auto& rows = result_opt->rows;
     if (shuffled) {
       std::ranges::sort(rows, {},
                         [](const Row& row) { return row[0].AsInt64(); });
@@ -2686,9 +2838,12 @@ TEST_P(StreamGroupedJoinTest, ThreeColumnJoinChecksDenseLeadingKeyAndSuffix) {
         &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -2737,9 +2892,12 @@ TEST_P(StreamGroupedJoinTest, ParallelGroupsMergeDistinctAndStatisticStates) {
       context, left, right, {equal}, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  auto& rows = result.Value()->rows;
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  auto& rows = result_opt->rows;
   std::ranges::sort(rows, {}, [](const Row& row) { return row[0].AsInt64(); });
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0][0], Value(0));
@@ -2793,9 +2951,12 @@ TEST(FusedGroupedJoinTest, TextKeyFanoutKeepsIndependentBucketsAcrossWorkers) {
       context, left, right, {equal}, JoinType::kLeft, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, EmptyScalarJoinFinishesGenericAggregates) {
@@ -2824,9 +2985,12 @@ TEST_P(StreamGroupedJoinTest, EmptyScalarJoinFinishesGenericAggregates) {
       context, left, right, {equal}, JoinType::kInner, nullptr, {}, &fusion);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows, (std::vector<Row>{Row({Value(), Value(0)})}));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row({Value(), Value(0)})}));
 }
 
 TEST_P(StreamGroupedJoinTest, BuildGroupsPreserveConditionalDistinctAndStats) {
@@ -2893,14 +3057,20 @@ TEST_P(StreamGroupedJoinTest, BuildGroupsPreserveConditionalDistinctAndStats) {
       &stat_fusion);
 
   ASSERT_TRUE(counts.HasValue()) << counts.GetStatus();
-  ASSERT_TRUE(counts.Value().has_value());
+  auto& counts_opt = counts.Value();
+  if (!counts_opt.has_value()) {
+    FAIL();
+  }
   ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
-  ASSERT_TRUE(stats.Value().has_value());
-  ASSERT_SUCCESS(counts.Value()->EnsureRowsMaterialized());
-  ASSERT_SUCCESS(stats.Value()->EnsureRowsMaterialized());
+  auto& stats_opt = stats.Value();
+  if (!stats_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(counts_opt->EnsureRowsMaterialized());
+  ASSERT_SUCCESS(stats_opt->EnsureRowsMaterialized());
   const auto key_of = [](const Row& row) { return row[0].AsInt64(); };
-  auto& count_rows = counts.Value()->rows;
-  auto& stat_rows = stats.Value()->rows;
+  auto& count_rows = counts_opt->rows;
+  auto& stat_rows = stats_opt->rows;
   std::ranges::sort(count_rows, {}, key_of);
   std::ranges::sort(stat_rows, {}, key_of);
   ASSERT_EQ(count_rows.size(), static_cast<size_t>(groups));
@@ -2950,7 +3120,10 @@ TEST_P(StreamGroupedJoinTest,
         context, statement, nullptr, {}, {{0}, {0, 1}}, inputs, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
     if (GetParam()) {
       EXPECT_TRUE(fusion.rollup_distribution_applied);
     }
@@ -2958,7 +3131,7 @@ TEST_P(StreamGroupedJoinTest,
         Row({Value(1), Value(2)}), Row({Value(2), Value(2)}),
         Row({Value(3), Value(0)}), Row({Value(4), Value(0)})};
     EXPECT_TRUE(std::ranges::is_permutation(
-        result.Value()->rows,
+        result_opt->rows,
         fusion.rollup_distribution_applied ? expected : unrolled));
   }
 }
@@ -3003,6 +3176,7 @@ TEST_P(StreamJoinDataTest,
                                    Row({Value(2), Value::DateFromDays(6)}),
                                    Row({Value(4), Value()})};
   std::vector<Row> facts;
+  facts.reserve(static_cast<size_t>(input_rows));
   for (int64_t i = 0; i < input_rows; ++i) {
     facts.emplace_back(
         std::vector<Value>{Value((i % 8) - 2), Value(i), Value(1)});
@@ -3061,9 +3235,12 @@ TEST_P(StreamJoinDataTest,
         context, statement, nullptr, {}, {{0, 1, 2}, {0, 1}}, inputs, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
     EXPECT_TRUE(fusion.fired);
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -3117,8 +3294,11 @@ TEST_P(StreamJoinDataTest, StreamNonnegativeSumUsesScalarAndGroupedFolds) {
         context, statement, nullptr, {}, {{0, 1}, {0, 1}}, inputs, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -3243,7 +3423,10 @@ TEST_P(StreamJoinDataTest, DeferredDistinctEmitsPackedAndWideKeysThroughSink) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
   ASSERT_TRUE(sink.used);
   ASSERT_EQ(received_schema.ColumnCount(), 3U);
   EXPECT_EQ(received_schema.GetColumn(0).Type(), ValueType::kDate);
@@ -3333,9 +3516,12 @@ TEST_P(StreamJoinDataTest,
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  auto& rows = result.Value()->rows;
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  auto& rows = result_opt->rows;
   std::ranges::sort(rows, {}, [](const Row& row) { return row[0].DateDays(); });
   EXPECT_EQ(rows, expected);
 }
@@ -3350,6 +3536,7 @@ TEST_P(StreamJoinDataTest,
                       JoinColumn("p", "nullable_filter", ValueType::kInt64)});
   const Schema build("b", {JoinColumn("b", "k", ValueType::kInt64)});
   std::vector<Row> facts;
+  facts.reserve(static_cast<size_t>(size));
   for (int64_t i = 0; i < size; ++i) {
     facts.emplace_back(std::vector<Value>{
         Value(i - 500), i % 17 == 0 ? Value() : Value(i - 500), Value(i % 13),
@@ -3465,12 +3652,15 @@ TEST_P(StreamJoinDataTest,
               &deferred);
 
           ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-          ASSERT_TRUE(result.Value().has_value());
+          auto& result_opt = result.Value();
+          if (!result_opt.has_value()) {
+            FAIL();
+          }
           if (fusion.output_sink != nullptr) {
             EXPECT_TRUE(sink.used);
             EXPECT_TRUE(std::ranges::is_permutation(received, expected));
           } else {
-            EXPECT_EQ(result.Value()->rows, expected);
+            EXPECT_EQ(result_opt->rows, expected);
           }
         }
       }
@@ -3519,8 +3709,11 @@ TEST_P(StreamGroupedJoinTest, DistinctPairsPreserveNullsWithSparseBuildKeys) {
         context, left, right, {equal}, JoinType::kInner, nullptr, {}, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -3560,10 +3753,16 @@ TEST_P(StreamGroupedJoinTest,
 
   ASSERT_TRUE(before.HasValue()) << before.GetStatus();
   ASSERT_TRUE(during.HasValue()) << during.GetStatus();
-  ASSERT_TRUE(before.Value().has_value());
-  ASSERT_TRUE(during.Value().has_value());
-  EXPECT_TRUE(std::ranges::is_permutation(before.Value()->rows, committed));
-  EXPECT_TRUE(std::ranges::is_permutation(during.Value()->rows, with_own));
+  auto& before_opt = before.Value();
+  if (!before_opt.has_value()) {
+    FAIL();
+  }
+  auto& during_opt = during.Value();
+  if (!during_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_TRUE(std::ranges::is_permutation(before_opt->rows, committed));
+  EXPECT_TRUE(std::ranges::is_permutation(during_opt->rows, with_own));
   EXPECT_EQ(writer.Abort(), Status::kSuccess);
 }
 
@@ -3924,9 +4123,12 @@ TEST_P(StreamJoinDataTest, GroupMeasuresKeepNullsAndBuildConditions) {
             &fusion, source == &left ? &deferred : nullptr);
 
         ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-        ASSERT_TRUE(result.Value().has_value());
-        ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-        const auto& output = result.Value()->rows;
+        auto& result_opt = result.Value();
+        if (!result_opt.has_value()) {
+          FAIL();
+        }
+        ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+        const auto& output = result_opt->rows;
         ASSERT_EQ(output.size(), groups);
         std::vector<bool> seen(groups);
         for (const auto& row : output) {
@@ -4000,6 +4202,7 @@ TEST_P(StreamJoinDataTest, DeferredSparseLookupsRetainNullablePayloads) {
     facts.emplace_back(Row({Value(1), id}));
   }
   std::vector<Row> codes;
+  codes.reserve(static_cast<size_t>(count));
   for (int64_t i = 0; i < count; ++i) {
     codes.emplace_back(std::vector<Value>{
         Value(i * step), i % 3 == 0 ? Value() : Value(i % 3 == 1 ? "a" : "b"),
@@ -4055,9 +4258,12 @@ TEST_P(StreamJoinDataTest, DeferredSparseLookupsRetainNullablePayloads) {
       &deferred);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
@@ -4170,9 +4376,12 @@ TEST_P(StreamGroupedJoinTest, ProbeLayoutsPreserveLeftJoinMultiplicity) {
           context, left, right, join, JoinType::kLeft, nullptr, {}, &fusion);
 
       ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-      ASSERT_TRUE(result.Value().has_value());
-      ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-      EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+      auto& result_opt = result.Value();
+      if (!result_opt.has_value()) {
+        FAIL();
+      }
+      ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+      EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
     }
   }
 }
@@ -4299,7 +4508,9 @@ TEST(FusedGroupedJoinTest, DenseStringGroupsKeepNullKeysAndConditionalSums) {
                                 reader, *probe, right, {join}, JoinType::kInner,
                                 nullptr, {}, &fusion));
 
-      ASSERT_TRUE(result);
+      if (!result.has_value()) {
+        FAIL();
+      }
       ASSERT_TRUE(result->HasColumnarOnly());
       ASSERT_SUCCESS(result->EnsureRowsMaterialized());
       EXPECT_TRUE(std::ranges::is_permutation(result->rows, expected));
@@ -4619,9 +4830,12 @@ TEST_P(StreamGroupedJoinTest, PackedGroupsKeepGatheredKeysAndUnmatchedRows) {
         outer ? JoinType::kLeft : JoinType::kInner, nullptr, {}, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -4679,7 +4893,7 @@ TEST_P(StreamGroupedJoinTest, SpilledGroupedProbeKeepsAllJoinKeyComponents) {
           BinaryExpressionExp(day, Op::kEquals, JoinCell("b", "day")));
     }
     const std::array<int64_t, 3> matched{20, 13, 4};
-    const int64_t matched_rows = 4 - parts;
+    const int64_t matched_rows = 4 - static_cast<int64_t>(parts);
     const int64_t total = 38;
     const int64_t null_sum = total - matched[parts - 1] + (parts == 1 ? 20 : 0);
     const int64_t null_count = 5 - matched_rows + (parts == 1 ? 3 : 0);
@@ -4691,9 +4905,12 @@ TEST_P(StreamGroupedJoinTest, SpilledGroupedProbeKeepsAllJoinKeyComponents) {
         context, left, right, clauses, JoinType::kLeft, nullptr, {}, &fusion);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 

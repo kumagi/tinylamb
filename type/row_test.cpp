@@ -465,4 +465,30 @@ TEST(RowTest, TryDeserializePlannedFixedWidthFourPlusColumnsRoundTrip) {
   EXPECT_EQ(decoded, source);
 }
 
+TEST(RowTest, TryDeserializePlannedRestoresCollationAndRejectsMalformedPlan) {
+  const Row source({Value("Alpha")});
+  std::vector<char> buf(source.Size());
+  source.Serialize(buf.data());
+
+  RowDecodePlan plan;
+  plan.stored_count = 1;
+  plan.kept_count = 1;
+  plan.stored_types = {ValueType::kVarChar};
+  plan.stored_slot = {0};
+  plan.slot_collation = {2};
+  plan.has_collation = true;
+
+  Row decoded;
+  ASSERT_TRUE(decoded.TryDeserializePlanned(buf.data(), plan).HasValue());
+
+  EXPECT_EQ(decoded[0].Collation(), 2);
+
+  RowDecodePlan bad_slot = plan;
+  bad_slot.stored_slot = {5};
+  Row bad_out;
+  auto bad_res = bad_out.TryDeserializePlanned(buf.data(), bad_slot);
+  EXPECT_FALSE(bad_res.HasValue());
+  EXPECT_EQ(bad_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb

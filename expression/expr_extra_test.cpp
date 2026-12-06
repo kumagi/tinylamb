@@ -158,7 +158,9 @@ TEST(ExprExtraTest, CollationHelpersCoverOrdinalApplyReapplyAndOrdering) {
   const Expression untouched = ReapplyCollation(ColumnValueExp("r"), col);
   const Collation ord_coll = CollationOfOrdering({col, applied, col});
 
-  ASSERT_TRUE(parsed.has_value());
+  if (!parsed.has_value()) {
+    FAIL() << "expected parsed ordinal";
+  }
   EXPECT_EQ(parsed->ordinal, 2);
   EXPECT_EQ(parsed->spec, "binary");
   EXPECT_FALSE(rejected.has_value());
@@ -303,6 +305,14 @@ TEST(ExprExtraTest, QueryUdfArrayCaseAndBinaryBugfixes) {
   EXPECT_EQ(bound.Value().row.values_[1], Value(int64_t{15}));
   EXPECT_FALSE(BindSqlUdfArguments(fn, {}).HasValue());
 
+  SqlScalarFunction dup_fn;
+  dup_fn.name = "dup_param_udf";
+  dup_fn.params = {"x", "x"};
+  dup_fn.body = ColumnValueExp("x");
+  EXPECT_FALSE(
+      BindSqlUdfArguments(dup_fn, {Value(int64_t{1}), Value(int64_t{2})})
+          .HasValue());
+
   const ArrayExpression mixed_num(
       {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(2.5))}, "");
   const Value arr_val = mixed_num.Evaluate(Row({}), Schema());
@@ -412,7 +422,9 @@ TEST(ExprExtraTest, FunctionCastAndJsonEdgeBugfixes) {
   EXPECT_FALSE(json_doc::lax::ParseNumberText("0x10").has_value());
   EXPECT_FALSE(json_doc::lax::ParseNumberText("Infinity").has_value());
   const auto doc = json_doc::ParseDocument("{\"a\":1}");
-  ASSERT_TRUE(doc.has_value());
+  if (!doc.has_value()) {
+    FAIL() << "expected parsed JSON document";
+  }
   EXPECT_EQ(json_doc::LaxToDouble(*doc->obj[0].second), Value(1.0));
   EXPECT_EQ(json_doc::family::Evaluate(
                 "json_set", {Value("{}"), Value("$.a.b"), Value(int64_t{7})})

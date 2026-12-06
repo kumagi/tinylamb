@@ -4961,10 +4961,16 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     if (direct_base_scan && context.execution_runtime() != nullptr &&
         !context.execution_runtime()->scoped_extra_table_rfs.empty()) {
       const std::string& tbl_name = statement.Sources()[idx].table;
+      const std::string src_qual = statement.Sources()[idx].alias.empty()
+                                       ? tbl_name
+                                       : statement.Sources()[idx].alias;
       const auto& proj = projections[idx];
       for (const auto& erf :
            context.execution_runtime()->scoped_extra_table_rfs) {
         if (erf.table_name != tbl_name || erf.group == nullptr) {
+          continue;
+        }
+        if (!erf.source_alias.empty() && erf.source_alias != src_qual) {
           continue;
         }
         const auto orig_col = LocalColumnOffset(

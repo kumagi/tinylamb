@@ -21,7 +21,6 @@
 #ifdef TINYLAMB_OS_POSIX
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -47,7 +46,7 @@ void Usage(std::ostream& output) {
   output << "usage: tinylamb_server <database-file> [--host ADDRESS] "
             "[--port PORT] [--read-workers COUNT] "
             "[--max-connections COUNT] [--idle-timeout SECONDS] "
-            "[--allow-unauthenticated-remote] [--force]\n"
+            "[--allow-unauthenticated-remote] [--force] [-h|--help]\n"
          << "  --host ADDRESS                 listen address (default "
             "127.0.0.1)\n"
          << "  --port PORT                    TCP port (0..65535; 0 = "
@@ -57,11 +56,13 @@ void Usage(std::ostream& output) {
          << "  --max-connections COUNT        max clients (1..65536; env "
             "TINYLAMB_MAX_CONNECTIONS)\n"
          << "  --idle-timeout SECONDS         disconnect idle clients after N "
-            "seconds (0 = disabled, default 3600)\n"
+            "seconds (0..2592000; 0 = disabled, default 3600)\n"
          << "  --allow-unauthenticated-remote allow listening beyond loopback "
             "without TINYLAMB_SERVER_PASSWORD\n"
          << "  --force                        truncate a torn WAL tail before "
             "opening (destructive)\n"
+         << "  -h, --help                     show this help message and "
+            "exit\n"
          << "  env TINYLAMB_SERVER_PASSWORD   require password authentication "
             "for all clients\n";
 }
@@ -128,9 +129,14 @@ int main(int argc, char** argv) {
       env_password != nullptr && env_password[0] != '\0') {
     options.password = env_password;
   }
+  bool end_of_options = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view argument(argv[i]);
-    if (argument == "--help" || argument == "-h") {
+    if (!end_of_options && argument == "--") {
+      end_of_options = true;
+      continue;
+    }
+    if (!end_of_options && (argument == "--help" || argument == "-h")) {
       Usage(std::cout);
       std::cout.flush();
       if (!std::cout.good()) {
@@ -139,45 +145,90 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    if (argument == "--host" && i + 1 < argc) {
-      options.listen_address = argv[++i];
-    } else if (argument == "--port" && i + 1 < argc) {
+    std::string_view opt_name = argument;
+    std::string_view inline_value;
+    bool has_inline_value = false;
+    if (!end_of_options && argument.starts_with("--")) {
+      const size_t eq = argument.find('=');
+      if (eq != std::string_view::npos) {
+        opt_name = argument.substr(0, eq);
+        inline_value = argument.substr(eq + 1);
+        has_inline_value = true;
+      }
+    }
+    auto take_option_value = [&](std::string_view* out_value) -> bool {
+      if (has_inline_value) {
+        *out_value = inline_value;
+        return true;
+      }
+      if (i + 1 < argc) {
+        *out_value = argv[++i];
+        return true;
+      }
+      std::cerr << "missing value for " << opt_name << '\n';
+      Usage(std::cerr);
+      return false;
+    };
+    if (!end_of_options && opt_name == "--host") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
+      options.listen_address = std::string(value);
+    } else if (!end_of_options && opt_name == "--port") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
       unsigned long port = 0;
       // Like PostgresServerOptions::port, 0 asks the OS for an ephemeral
       // port; bound_port_ reports the actual one after Listen(). Only the
       // uint16 range needs validating here.
-      if (!ParseUnsigned(argv[++i], &port) ||
+      if (!ParseUnsigned(value, &port) ||
           port > std::numeric_limits<uint16_t>::max()) {
         std::cerr << "invalid port\n";
         return 2;
       }
       options.port = static_cast<uint16_t>(port);
-    } else if (argument == "--read-workers" && i + 1 < argc) {
+    } else if (!end_of_options && opt_name == "--read-workers") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
       unsigned long workers = 0;
-      if (!ParseUnsigned(argv[++i], &workers) || workers > 1024) {
+      if (!ParseUnsigned(value, &workers) || workers > 1024) {
         std::cerr << "invalid read worker count\n";
         return 2;
       }
       options.read_worker_threads = static_cast<size_t>(workers);
-    } else if (argument == "--max-connections" && i + 1 < argc) {
+    } else if (!end_of_options && opt_name == "--max-connections") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
       unsigned long connections = 0;
-      if (!ParseUnsigned(argv[++i], &connections) || connections == 0 ||
+      if (!ParseUnsigned(value, &connections) || connections == 0 ||
           connections > 65536) {
         std::cerr << "invalid max connection count\n";
         return 2;
       }
       options.max_connections = static_cast<size_t>(connections);
       max_connections_from_cli = true;
-    } else if (argument == "--idle-timeout" && i + 1 < argc) {
+    } else if (!end_of_options && opt_name == "--idle-timeout") {
+      std::string_view value;
+      if (!take_option_value(&value)) {
+        return 2;
+      }
       unsigned long seconds = 0;
-      if (!ParseUnsigned(argv[++i], &seconds) || seconds > 86400UL * 30UL) {
+      if (!ParseUnsigned(value, &seconds) || seconds > 86400UL * 30UL) {
         std::cerr << "invalid idle timeout (expected 0..2592000 seconds)\n";
         return 2;
       }
       options.idle_timeout = std::chrono::seconds(seconds);
-    } else if (argument == "--allow-unauthenticated-remote") {
+    } else if (!end_of_options &&
+               argument == "--allow-unauthenticated-remote") {
       options.allow_unauthenticated_remote = true;
-    } else if (argument == "--force") {
+    } else if (!end_of_options && argument == "--force") {
       // Truncate a torn/unparsable WAL tail to its intact prefix instead of
       // treating the corruption as fatal (the default). Applied inside
       // PostgresServer::Listen() after listener/auth validation succeeds.
@@ -186,7 +237,7 @@ int main(int argc, char** argv) {
       std::cerr << "invalid empty database path\n";
       Usage(std::cerr);
       return 2;
-    } else if (argument.front() == '-') {
+    } else if (!end_of_options && argument.front() == '-') {
       std::cerr << "unknown argument: " << argument << '\n';
       Usage(std::cerr);
       return 2;
@@ -238,6 +289,7 @@ int main(int argc, char** argv) {
   }
   std::atomic<bool> watcher_exiting{false};
   std::thread signal_watcher([&]() {
+    bool stop_signaled = false;
     while (!watcher_exiting.load(std::memory_order_acquire)) {
       int sig = 0;
       if (sigwait(&sigset, &sig) != 0) {
@@ -253,19 +305,37 @@ int main(int argc, char** argv) {
         break;
       }
       if (sig == SIGINT || sig == SIGTERM) {
+        if (stop_signaled) {
+          // A second stop signal during startup recovery or shutdown drain
+          // restores default disposition so the process terminates promptly
+          // instead of requiring SIGKILL.
+          std::signal(sig, SIG_DFL);
+          sigset_t unblock;
+          sigemptyset(&unblock);
+          sigaddset(&unblock, sig);
+          pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+          ::raise(sig);
+          break;
+        }
+        stop_signaled = true;
         stop_requested.store(true, std::memory_order_release);
         if (tinylamb::PostgresServer* live =
                 server.load(std::memory_order_acquire);
             live != nullptr) {
           live->RequestStopFromSignal();
         }
-        break;
       }
     }
   });
   struct WatcherGuard {
     std::atomic<bool>& exiting;
     std::thread& watcher;
+    WatcherGuard(std::atomic<bool>& exiting_ref, std::thread& watcher_ref)
+        : exiting(exiting_ref), watcher(watcher_ref) {}
+    WatcherGuard(const WatcherGuard&) = delete;
+    WatcherGuard& operator=(const WatcherGuard&) = delete;
+    WatcherGuard(WatcherGuard&&) = delete;
+    WatcherGuard& operator=(WatcherGuard&&) = delete;
     ~WatcherGuard() {
       exiting.store(true, std::memory_order_release);
       if (watcher.joinable()) {
@@ -274,7 +344,7 @@ int main(int argc, char** argv) {
       }
       server.store(nullptr, std::memory_order_release);
     }
-  } watcher_guard{watcher_exiting, signal_watcher};
+  } watcher_guard(watcher_exiting, signal_watcher);
 #else
   if (std::signal(SIGINT, StopServer) == SIG_ERR ||
       std::signal(SIGTERM, StopServer) == SIG_ERR) {
@@ -283,6 +353,9 @@ int main(int argc, char** argv) {
     return 1;
   }
 #endif
+  if (stop_requested.load(std::memory_order_acquire)) {
+    return 0;
+  }
   // Listen() validates the listen address and auth policy before opening (and
   // possibly force-recovering) the database.
   instance = std::make_unique<tinylamb::PostgresServer>(database_path, options);
@@ -294,6 +367,8 @@ int main(int argc, char** argv) {
   server.store(instance.get(), std::memory_order_release);
   if (stop_requested.load(std::memory_order_acquire)) {
     instance->RequestStopFromSignal();
+    server.store(nullptr, std::memory_order_release);
+    return 0;
   }
   std::cout << "tinylamb PostgreSQL server listening on "
             << options.listen_address << ':' << instance->BoundPort()

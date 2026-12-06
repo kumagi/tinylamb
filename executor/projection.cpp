@@ -147,7 +147,7 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return false;
       }
       *encoder << val.IsNull() << static_cast<uint8_t>(val.type)
-               << static_cast<uint8_t>(val.Collation())
+               << val.Collation()
                << static_cast<uint8_t>(constant.GetTextDomain());
       if (val.IsNull()) {
         return true;

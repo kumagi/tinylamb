@@ -301,10 +301,14 @@ inline std::optional<double> ScaleRoundDouble(double val, int64_t digits,
 
   // Parse "<sign><q>e<-digits>" so the final rescaling is correctly rounded
   // to the nearest IEEE-754 double in a single step.
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "%s%" PRIu64 "e%" PRId64,
-                std::signbit(val) ? "-" : "", q, -digits);
-  const double result = std::strtod(buf, nullptr);
+  std::array<char, 64> buf{};
+  const int written =
+      std::snprintf(buf.data(), buf.size(), "%s%" PRIu64 "e%" PRId64,
+                    std::signbit(val) ? "-" : "", q, -digits);
+  if (written < 0 || static_cast<size_t>(written) >= buf.size()) {
+    return std::nullopt;
+  }
+  const double result = std::strtod(buf.data(), nullptr);
   if (!std::isfinite(result)) {
     return std::nullopt;
   }

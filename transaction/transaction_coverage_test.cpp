@@ -1989,6 +1989,11 @@ TEST_F(TransactionCoverageRecoveryTest,
     EXPECT_TRUE(ro.AddReadSet(RowPosition(pid, 0)));
 
     struct HookGuard {
+      HookGuard() = default;
+      HookGuard(const HookGuard&) = delete;
+      HookGuard& operator=(const HookGuard&) = delete;
+      HookGuard(HookGuard&&) = delete;
+      HookGuard& operator=(HookGuard&&) = delete;
       ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
     } hook_guard;
     Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -2036,7 +2041,7 @@ TEST_F(TransactionCoverageTest,
                           PageManager::Create(prefix + ".db", 64, false));
     ASSIGN_OR_ASSERT_FAIL(
         std::unique_ptr<Logger>, local_logger,
-        Logger::Create(prefix + ".log", 4096, 1, 1024 * 1024, false));
+        Logger::Create(prefix + ".log", 4096, 1, size_t{1024} * 1024, false));
     RecoveryManager rm(prefix + ".log", pm->GetPool(),
                        local_logger->SegmentSize());
     rm.SetLogger(local_logger.get());

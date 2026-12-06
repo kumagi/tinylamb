@@ -28,12 +28,12 @@
 - 理由: fast path 無検証パススルー現存。BYTES 別経路は不成立: FROM_HEX/b'\xff' が直行
 
 ### #15392 TinylambOpt.lean imports 8 ProposedGoals but zero ProposedProofs (2026-11-25 解消済み / obsoleted)
-- 現行位置: `lean/TinylambOpt.lean:954-961`, `lean/CheckProofs.lean`, `lean/CheckAllGoals.lean:2`, `lean/DumpLemmaIndex.lean:8`
-- 理由: 2026-11-24 監査時点では `ProposedProofs` の import が 0 件だったが、2026-11-25 に `lean/TinylambOpt.lean:954-961` へ 8 件の `TinylambOpt.ProposedProofs.*` import（sorry なし確認済み）が追加され、`CheckProofs.lean` の guarded 環境に含まれた。また `CheckAllGoals.lean` / `DumpLemmaIndex.lean` および検証スクリプトも `ProposedProofs.BenchmarkRematch.AllGoalProofs` を import / ビルドしている。
+- 現行位置: `lean/TinylambOpt.lean:957-965`, `lean/CheckProofs.lean`, `lean/CheckAllGoals.lean:2`, `lean/DumpLemmaIndex.lean:11`
+- 理由: 2026-11-24 監査時点では `ProposedProofs` の import が 0 件だったが、2026-11-25 に `lean/TinylambOpt.lean:957-965` へ 8 件の `TinylambOpt.ProposedProofs.*` import（sorry なし確認済み）が追加され、`CheckProofs.lean` の guarded 環境に含まれた。また `CheckAllGoals.lean` / `DumpLemmaIndex.lean` および検証スクリプトも `ProposedProofs.BenchmarkRematch.AllGoalProofs` を import / ビルドしている。
 
 ### #9238 [normal] type/row_block_codec.cpp:265 の col_count 無上限 reserve が Status 境界を越えて bad_alloc (2026-11-29 解消済み / fixed)
-- 現行位置: `type/row_block_codec.cpp:329-335` (`DecodeSpillRow`)
-- 理由: 2026-11-24 監査時点では弱検査直後の raw reserve が現存していたが、commit `04442843` (2026-11-29) にて `kUpfrontColumnReserve = 4096` によるクランプが追加され解消済み。
+- 現行位置: `type/row_block_codec.cpp:23-25,382-387` (`DecodeSpillRow`)
+- 理由: 2026-11-24 監査時点では弱検査直後の raw reserve が現存していたが、commit `04442843` (2026-11-29) にてクランプが追加され解消済み（現行定数名は `kUpfrontReserveCap = 4096`）。
 
 ## stale-gone (後続修正で論点が消滅している 14 件)
 
@@ -153,7 +153,7 @@
 
 1. **クローズ判断の健全性**: high/normal 588 件のうち現行コードで判断が崩れたのは 3 件 (0.5%) のみ。low 主体の自動生成 reserve 族は『理由の定型文が不正確』なものが混在するが、実害基準では方針として許容範囲。全体として WAI/WF 運用は概ね健全。
 2. **再起票リスクの実態**: 最大のリスク源は (a) 自動スキャンによる reserve 族・codespell 族の再量産 (プロジェクト文書への方針明記で対策)、(b) hold_refile 62 件のうち 29 件を占めるロック順序静的監査誤検出のように『docs/lock_order.md 準拠だが箇所別のコメントなし』案件 (tracker 側 post で記録済み、任意でコードコメント化)。
-3. 実質バグ疑いの 3 件 (#15057 TO_JSON の不正 UTF-8 スループット、#9238 DecodeSpillRow の reserve 増幅 bad_alloc、#15392 Lean の ProposedProofs 未 import) は needs decision に戻して検証結果を post 済み。
+3. 監査時点で実質バグ疑いとして needs decision に戻した 3 件のうち、#15392（2026-11-25 解消済み）と #9238（2026-11-29 解消済み）はコード側で解消済みであり、未解消で残るのは #15057（TO_JSON の不正 UTF-8 スループット）のみ。
 
 ### 検証データ一式 (再検証用)
 

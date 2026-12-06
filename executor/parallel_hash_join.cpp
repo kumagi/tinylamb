@@ -824,9 +824,20 @@ Status SharedBuildParallelHashJoin::EnsureMaterialized() {
   output_.clear();
   output_offset_ = 0;
 
-  Status status = BuildSharedHashTable();
-  if (status == Status::kSuccess) {
-    status = ParallelProbe();
+  Status status = Status::kSuccess;
+  try {
+    status = BuildSharedHashTable();
+    if (status == Status::kSuccess) {
+      status = ParallelProbe();
+    }
+  } catch (const std::bad_alloc&) {
+    decltype(output_){}.swap(output_);
+    charge_.ReleaseAll();
+    status = Status::kMemoryLimitExceeded;
+  } catch (const std::exception& e) {
+    decltype(output_){}.swap(output_);
+    charge_.ReleaseAll();
+    status = StatusError(StatusCode::kRuntimeError, e.what());
   }
   if (status != Status::kSuccess) {
     // Latch the failure so a retried Next() keeps reporting it instead of

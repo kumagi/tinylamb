@@ -165,6 +165,10 @@ class ProcessMemoryBudget {
   [[nodiscard]] size_t ColumnarUsed() const noexcept {
     return columnar_used_.load(std::memory_order_acquire);
   }
+  // Cumulative kColumnar bytes released on the calling thread through
+  // Global(). Used by columnar reclaim hooks so concurrent releases on other
+  // threads cannot spoof reclaim progress.
+  [[nodiscard]] static size_t ThreadColumnarReleasedBytes() noexcept;
   [[nodiscard]] size_t QueryUsed() const noexcept {
     return query_used_.load(std::memory_order_acquire);
   }

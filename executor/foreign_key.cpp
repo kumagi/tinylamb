@@ -828,8 +828,7 @@ Status SpillableRowPositionList::TransitionToSpill() {
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(FlushBatchToSpill(in_memory_.data(), in_memory_.size()));
-  in_memory_.clear();
-  in_memory_.shrink_to_fit();
+  decltype(in_memory_){}.swap(in_memory_);
   mem_charge_.ReleaseAll();
   spilled_ = true;
   return Status::kSuccess;

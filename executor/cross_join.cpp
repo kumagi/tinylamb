@@ -105,8 +105,7 @@ void CrossJoin::TableConstruct() {
       right_table_.push_back(std::move(row));
     }
     if (!right_charge_.TryAdd(batch_bytes)) {
-      right_table_.clear();
-      right_table_.shrink_to_fit();
+      decltype(right_table_){}.swap(right_table_);
       right_charge_.ReleaseAll();
       FailWith(StatusError(StatusCode::kMemoryLimitExceeded,
                            "CrossJoin right side exceeded memory budget"));

@@ -1038,7 +1038,13 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
           // "1 2" YEAR TO DAY or "1 2" MONTH TO HOUR) must not fall through
           // to the generic (months, days) interpretation and reinterpret the
           // leading unit.
-          return fail("'" + s + "': Value does not match INTERVAL " + u);
+          std::string msg;
+          msg.reserve(s.size() + u.size() + 34);
+          msg.push_back('\'');
+          msg.append(s);
+          msg.append("': Value does not match INTERVAL ");
+          msg.append(u);
+          return fail(msg);
         } else if (parts[0].find('-') != std::string::npos ||
                    parts[1].find(':') != std::string::npos) {
           iv.days = checked_add(iv.days, val);

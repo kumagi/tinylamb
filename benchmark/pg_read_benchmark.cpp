@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -114,6 +115,11 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
                           bool require_command_complete = false) {
   bool saw_command_complete = false;
   std::string input;
+  const auto deadline =
+      stopping == nullptr
+          ? std::optional<std::chrono::steady_clock::time_point>(
+                std::chrono::steady_clock::now() + std::chrono::seconds(10))
+          : std::nullopt;
   while (true) {
     pollfd descriptor{.fd = static_cast<decltype(pollfd::fd)>(fd),
                       .events = POLLIN,
@@ -123,6 +129,10 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
     if (poll_result == 0) {
       if (stopping != nullptr && stopping->load()) {
         return ReadStatus::kStopped;
+      }
+      if (deadline.has_value() &&
+          std::chrono::steady_clock::now() >= *deadline) {
+        return ReadStatus::kError;
       }
       continue;
     }
@@ -148,6 +158,12 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
       }
       const char type = input[cursor];
       if (!IsKnownPgBackendMessageType(type)) {
+        return ReadStatus::kError;
+      }
+      if (type == 'R' && length >= 8 && ReadUint32(input, cursor + 5) != 0) {
+        // Server requested password/SASL authentication which this benchmark
+        // client does not implement; fail immediately instead of hanging.
+        *server_error = true;
         return ReadStatus::kError;
       }
       if (type == 'E') {

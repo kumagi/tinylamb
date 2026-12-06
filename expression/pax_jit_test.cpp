@@ -5,9 +5,11 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <map>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -27,6 +29,14 @@
 
 namespace tinylamb {
 namespace {
+
+void SetTestEnv(const char* name, const char* value) {
+  setenv(name, value, 1);  // NOLINT(concurrency-mt-unsafe) test-only env toggle
+}
+
+void UnsetTestEnv(const char* name) {
+  unsetenv(name);  // NOLINT(concurrency-mt-unsafe) test-only env toggle
+}
 
 SortedRun MakeSortedRun(const std::vector<Row>& rows, const Schema& sc) {
   std::vector<char> blob;
@@ -481,7 +491,7 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
                             : (5000 + (static_cast<int64_t>(i / 2) * 11));
     pla_vals[i] = (i < kN / 2)
                       ? (100 + (static_cast<int64_t>(i) * 3))
-                      : (4000 + (static_cast<int64_t>(i - kN / 2) * 11));
+                      : (4000 + (static_cast<int64_t>(i - (kN / 2)) * 11));
     mod_vals[i] = (7 + (static_cast<int64_t>(i) * 11)) % 53;
     if (i % 12 == 0) {
       sparse_vals[i] = 100 + static_cast<int64_t>(i);
@@ -497,10 +507,10 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
                               const std::vector<int64_t>& vals,
                               std::span<const uint8_t> nulls, int64_t lo,
                               int64_t hi) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, nulls);
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
     EXPECT_EQ(blk.subs[0].scheme, expected_scheme)
         << "forced scheme=" << name
@@ -618,7 +628,8 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
   for (uint32_t i = 0; i < kN; ++i) {
     const double d = static_cast<double>(100 + (i % 97)) / 10.0;
     std::memcpy(&dbl_bits[i], &d, sizeof(d));
-    const double sd = 1024.0 + static_cast<double>((i / 64) * 64) +
+    const uint32_t bucket = (i / 64U) * 64U;
+    const double sd = 1024.0 + static_cast<double>(bucket) +
                       (static_cast<double>(i % 64) * 0.0001);
     std::memcpy(&sfor_dbl_bits[i], &sd, sizeof(sd));
   }
@@ -642,10 +653,10 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
         (scheme == PaxChunk::Scheme::kSfor) ? sfor_dbl_bits : dbl_bits;
     const double dlo = (scheme == PaxChunk::Scheme::kSfor) ? 1080.0 : 12.0;
     const double dhi = (scheme == PaxChunk::Scheme::kSfor) ? 1300.0 : 16.5;
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kDouble, false, use_bits, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "dbl scheme=" << name;
     EXPECT_EQ(blk.subs[0].scheme, scheme)
         << "forced dbl scheme=" << name
@@ -728,10 +739,10 @@ TEST(PaxCompressedJitTest, All68SchemesDirectCompressedJitParity) {
       {"DSTREAM", PaxChunk::Scheme::kDStream},
   };
   for (const auto& [name, scheme] : vc_schemes) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "vc scheme=" << name;
     EXPECT_EQ(blk.subs[0].scheme, scheme)
         << "forced vc scheme=" << name
@@ -803,10 +814,10 @@ TEST(PaxCompressedJitTest, DenseBitsetAndRangeAndSparseGatherNativeBlock) {
 
   for (const char* name : {"BITWEAVE", "FOR_BP", "RLE_BP", "FREQ", "ARITH",
                            "LANE", "RLE_DELTA", "PLAIN"}) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     std::vector<uint8_t> raw;
     ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "scheme=" << name;
 
@@ -858,10 +869,10 @@ TEST(PaxCompressedJitTest, DenseBitsetAndRangeAndSparseGatherNativeBlock) {
     const double d = static_cast<double>(100 + (i % 5000)) * 0.01;
     std::memcpy(&dbl_bits[i], &d, sizeof(double));
   }
-  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
   const PaxNativeBlock alp_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   std::vector<uint8_t> alp_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(alp_blk, &alp_raw));
   std::vector<int64_t> alp_gathered(sparse_rows.size(), 0);
@@ -897,9 +908,9 @@ TEST(PaxCompressedJitTest, FusedStar4Dim4AggMatchesScalar) {
 
   auto encode_col = [&](const char* scheme, ValueType vt,
                         const std::vector<int64_t>& vals) {
-    setenv("TINYLAMB_FORCE_SCHEME", scheme, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", scheme);
     PaxNativeBlock blk = EncodePaxNativeNumericBlock(vt, false, vals, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     std::vector<uint8_t> raw;
     EXPECT_TRUE(SerializePaxNativeBlock(blk, &raw));
     return raw;
@@ -1074,6 +1085,9 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsCountDStreamAndDict) {
   ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1");
   ASSERT_TRUE(dfa.has_value());
+  if (!dfa.has_value()) {
+    return;
+  }
 
   std::unordered_map<std::string, uint64_t> got;
   auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
@@ -1088,6 +1102,9 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsCountDStreamAndDict) {
 
   auto dfa_wc = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1", true);
   ASSERT_TRUE(dfa_wc.has_value());
+  if (!dfa_wc.has_value()) {
+    return;
+  }
   std::unordered_map<std::string, uint64_t> got_wc;
   ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
       raw, {}, false, kN, *dfa_wc, &got_wc, emit_cb));
@@ -1119,13 +1136,13 @@ TEST(PaxCompressedJitTest, FusedTemplateTwoKeyDoubleAggMatchesScalar) {
   std::vector<uint8_t> k1_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(k1_blk, &k1_raw));
 
-  setenv("TINYLAMB_FORCE_SCHEME", "ARITH", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ARITH");
   const PaxNativeBlock seq_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, seq_vals, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
   const PaxNativeBlock bid_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, bid_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   std::vector<uint8_t> seq_raw, bid_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(seq_blk, &seq_raw));
   ASSERT_TRUE(SerializePaxNativeBlock(bid_blk, &bid_raw));
@@ -1289,13 +1306,13 @@ TEST(PaxCompressedJitTest, FusedTemplateAggOneSidedArithFilterDoesNotTruncate) {
   std::vector<uint8_t> k1_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(k1_blk, &k1_raw));
 
-  setenv("TINYLAMB_FORCE_SCHEME", "ARITH", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ARITH");
   const PaxNativeBlock seq_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, seq_vals, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
   const PaxNativeBlock val_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, val_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   std::vector<uint8_t> seq_raw, val_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(seq_blk, &seq_raw));
   ASSERT_TRUE(SerializePaxNativeBlock(val_blk, &val_raw));
@@ -1373,10 +1390,10 @@ TEST(PaxCompressedJitTest, FusedTemplateSingleKeyAlpLargeMantissaDoesNotWrap) {
   std::vector<uint8_t> k0_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(k0_blk, &k0_raw));
 
-  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
   const PaxNativeBlock val_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, val_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   std::vector<uint8_t> val_raw;
   ASSERT_TRUE(SerializePaxNativeBlock(val_blk, &val_raw));
 
@@ -1517,8 +1534,11 @@ TEST(PaxCompressedJitTest, FusedStar2DimAggKForRejectsMalformedFkBuffers) {
   spec_trunc_nd.fk0.raw_bytes = fk_short;
 
   auto spec_bad_kind = make_base_spec();
+  // NOLINTBEGIN(clang-analyzer-optin.core.EnumCastOutOfRange) testing invalid
+  // enum rejection
   spec_bad_kind.fk1.kind =
       static_cast<PaxCompressedJit::CompressedColRef::Kind>(99);
+  // NOLINTEND(clang-analyzer-optin.core.EnumCastOutOfRange)
 
   EXPECT_FALSE(
       PaxCompressedJit::FusedStar2DimAggBlock(kN, spec_trunc_for, &st));
@@ -1532,6 +1552,9 @@ TEST(PaxCompressedJitTest,
      GroupedVarCharContainsCountDStreamHandlesExceptionsAndRejectsTruncated) {
   auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("needle");
   ASSERT_TRUE(dfa.has_value());
+  if (!dfa.has_value()) {
+    return;
+  }
   auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
     auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
     (*m)[std::string(key)] += cnt;
@@ -1629,25 +1652,25 @@ TEST(PaxCompressedJitTest,
 
   PaxCompressedJit::ResetDecompressionTelemetry();
 
-  setenv("TINYLAMB_FORCE_SCHEME", "BITWEAVE", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "BITWEAVE");
   const PaxNativeBlock bw_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B");
   const PaxNativeBlock s8_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, mono, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "DICT", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "DICT");
   const PaxNativeBlock dict_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, small_dict, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "FSST", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "FSST");
   const PaxNativeBlock fsst_blk =
       EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
-  setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
   const PaxNativeBlock alp_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, alp_dbl_bits, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
   const PaxNativeBlock plain_dbl_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, alp_dbl_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
 
   ASSERT_EQ(bw_blk.subs.size(), 1U);
   ASSERT_EQ(bw_blk.subs[0].scheme, PaxChunk::Scheme::kBitWeave);
@@ -1699,23 +1722,23 @@ TEST(PaxCompressedJitTest,
   EXPECT_GT(fsst_st.decompressed_bytes, 0U);
 
   // FusedDoubleFilterAggregateNativeGrid: ALP direct-compressed vs PLAIN decode
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef alp_cols[2] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> alp_cols = {{
       {.raw_bytes = {}, .owned_block = &bw_blk},
       {.raw_bytes = {}, .owned_block = &alp_blk},
-  };
+  }};
   const PaxNativeGrid alp_grid{.block_count = 1,
                                .col_count = 2,
-                               .block_rows = block_rows,
-                               .cols = alp_cols};
-  const PaxNativeColBlockRef plain_cols[2] = {
+                               .block_rows = block_rows.data(),
+                               .cols = alp_cols.data()};
+  const std::array<PaxNativeColBlockRef, 2> plain_cols = {{
       {.raw_bytes = {}, .owned_block = &bw_blk},
       {.raw_bytes = {}, .owned_block = &plain_dbl_blk},
-  };
+  }};
   const PaxNativeGrid plain_grid{.block_count = 1,
                                  .col_count = 2,
-                                 .block_rows = block_rows,
-                                 .cols = plain_cols};
+                                 .block_rows = block_rows.data(),
+                                 .cols = plain_cols.data()};
   const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
                                   .col0 = 1};
   const std::array<PaxIntRangePred, 1> ipreds = {int_pred};
@@ -1768,13 +1791,13 @@ TEST(PaxCompressedJitTest,
     str_ends.push_back(static_cast<uint32_t>(str_bytes.size()));
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
   const PaxNativeBlock plain_blk =
       EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
-  setenv("TINYLAMB_FORCE_SCHEME", "FSST", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "FSST");
   const PaxNativeBlock fsst_blk =
       EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
 
   ASSERT_EQ(plain_blk.subs.size(), 1U);
   ASSERT_EQ(fsst_blk.subs.size(), 1U);
@@ -1821,8 +1844,8 @@ TEST(PaxCompressedJitTest,
   uint64_t expected_count = 0;
   for (uint32_t i = 0; i < kN; ++i) {
     keys[i] = static_cast<int64_t>(i);
-    const double d0 = 1.125 + static_cast<double>(i) * 0.25;
-    const double d1 = 2.5 + static_cast<double>(i % 13) * 0.125;
+    const double d0 = 1.125 + (static_cast<double>(i) * 0.25);
+    const double d1 = 2.5 + (static_cast<double>(i % 13) * 0.125);
     std::memcpy(&dbl0_bits[i], &d0, sizeof(double));
     std::memcpy(&dbl1_bits[i], &d1, sizeof(double));
     if (keys[i] >= 10 && keys[i] < 200) {
@@ -1831,30 +1854,32 @@ TEST(PaxCompressedJitTest,
     }
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "BITWEAVE", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "BITWEAVE");
   const PaxNativeBlock key_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, keys, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
   const PaxNativeBlock dbl0_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl0_bits, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "CHIMP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "CHIMP");
   const PaxNativeBlock dbl1_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl1_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
 
   ASSERT_EQ(dbl0_blk.subs.size(), 1U);
   ASSERT_EQ(dbl1_blk.subs.size(), 1U);
   ASSERT_EQ(dbl0_blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
   ASSERT_EQ(dbl1_blk.subs[0].scheme, PaxChunk::Scheme::kChimp);
 
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef cols[3] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 3> cols = {{
       {.raw_bytes = {}, .owned_block = &key_blk},
       {.raw_bytes = {}, .owned_block = &dbl0_blk},
       {.raw_bytes = {}, .owned_block = &dbl1_blk},
-  };
-  const PaxNativeGrid grid{
-      .block_count = 1, .col_count = 3, .block_rows = block_rows, .cols = cols};
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 3,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
   const std::array<PaxIntRangePred, 1> ipreds = {PaxIntRangePred{
       .col = 0, .has_lo = true, .lo = 10, .has_hi = true, .hi = 199}};
   const PaxDoubleAggSpec agg_spec{
@@ -1869,7 +1894,7 @@ TEST(PaxCompressedJitTest,
   EXPECT_NEAR(res.sum, expected_sum, 1e-6);
   EXPECT_EQ(res.stats.rgs_jit_decompressed, 1U);
   EXPECT_EQ(res.stats.decompressed_rows, 2U * kN);
-  EXPECT_EQ(res.stats.decompressed_bytes, 2U * kN * sizeof(double));
+  EXPECT_EQ(res.stats.decompressed_bytes, size_t{2} * kN * sizeof(double));
 
   const auto& plain_op =
       tel.by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kPlain)]
@@ -1896,7 +1921,7 @@ TEST(PaxCompressedJitTest, PaxChunkGenericIntMaskMatchesBlockApiTelemetry) {
     vals[i] = static_cast<int64_t>((i * 73) % 500);
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B");
   const PaxNativeBlock native_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
 
@@ -1913,7 +1938,7 @@ TEST(PaxCompressedJitTest, PaxChunkGenericIntMaskMatchesBlockApiTelemetry) {
   }
   auto chunk_or =
       PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   ASSERT_TRUE(chunk_or.HasValue());
   const PaxChunk chunk = chunk_or.MoveValue();
 
@@ -1924,13 +1949,15 @@ TEST(PaxCompressedJitTest, PaxChunkGenericIntMaskMatchesBlockApiTelemetry) {
       .col = 1, .has_lo = true, .lo = 100, .has_hi = true, .hi = 250};
   const std::array<PaxIntRangePred, 1> preds = {pred};
 
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef cols[2] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> cols = {{
       {},
       {.raw_bytes = {}, .owned_block = &native_blk},
-  };
-  const PaxNativeGrid grid{
-      .block_count = 1, .col_count = 2, .block_rows = block_rows, .cols = cols};
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 2,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
 
   PaxCompressedJit::ResetDecompressionTelemetry();
   const auto grid_res =
@@ -1975,43 +2002,43 @@ TEST(PaxCompressedJitTest,
   std::vector<double> dbls(kN);
   for (uint32_t i = 0; i < kN; ++i) {
     keys[i] = static_cast<int64_t>(i);
-    dbls[i] = 3.14159265358979 + static_cast<double>(i) * 0.37;
+    dbls[i] = std::numbers::pi + (static_cast<double>(i) * 0.37);
     std::memcpy(&dbl_bits[i], &dbls[i], sizeof(double));
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "BITWEAVE", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "BITWEAVE");
   const PaxNativeBlock key_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, keys, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
   const PaxNativeBlock plain_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
-  setenv("TINYLAMB_FORCE_SCHEME", "CHIMP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "CHIMP");
   const PaxNativeBlock chimp_blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
 
   ASSERT_EQ(plain_blk.subs.size(), 1U);
   ASSERT_EQ(chimp_blk.subs.size(), 1U);
   ASSERT_EQ(plain_blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
   ASSERT_EQ(chimp_blk.subs[0].scheme, PaxChunk::Scheme::kChimp);
 
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef plain_cols[2] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> plain_cols = {{
       {.raw_bytes = {}, .owned_block = &key_blk},
       {.raw_bytes = {}, .owned_block = &plain_blk},
-  };
-  const PaxNativeColBlockRef chimp_cols[2] = {
+  }};
+  const std::array<PaxNativeColBlockRef, 2> chimp_cols = {{
       {.raw_bytes = {}, .owned_block = &key_blk},
       {.raw_bytes = {}, .owned_block = &chimp_blk},
-  };
+  }};
   const PaxNativeGrid plain_grid{.block_count = 1,
                                  .col_count = 2,
-                                 .block_rows = block_rows,
-                                 .cols = plain_cols};
+                                 .block_rows = block_rows.data(),
+                                 .cols = plain_cols.data()};
   const PaxNativeGrid chimp_grid{.block_count = 1,
                                  .col_count = 2,
-                                 .block_rows = block_rows,
-                                 .cols = chimp_cols};
+                                 .block_rows = block_rows.data(),
+                                 .cols = chimp_cols.data()};
   const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
                                   .col0 = 1};
 
@@ -2064,8 +2091,8 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
   rows.reserve(kN);
   for (uint32_t i = 0; i < kN; ++i) {
     ivals[i] = static_cast<int64_t>((i * 53) % 400);
-    const double d0 = 1.5 + static_cast<double>(i) * 0.25;
-    const double d1 = 2.0 + static_cast<double>(i % 19) * 0.125;
+    const double d0 = 1.5 + (static_cast<double>(i) * 0.25);
+    const double d1 = 2.0 + (static_cast<double>(i % 19) * 0.125);
     std::memcpy(&d0_bits[i], &d0, sizeof(double));
     std::memcpy(&d1_bits[i], &d1, sizeof(double));
     rows.emplace_back(std::vector<Value>{
@@ -2081,12 +2108,12 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
                 0, 1);
 
   // 1) Universal INT64 FilterCountSum: PaxChunk vs Block API parity.
-  setenv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "SIMPLE8B");
   const PaxNativeBlock s8_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, ivals, {});
   auto s8_chunk_or =
       PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   ASSERT_TRUE(s8_chunk_or.HasValue());
   const PaxChunk s8_chunk = s8_chunk_or.MoveValue();
 
@@ -2121,14 +2148,14 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
           .decompressed_bytes);
 
   // 2) Universal DOUBLE predicate mask + 3) Multi-column DOUBLE aggregate.
-  setenv("TINYLAMB_FORCE_SCHEME", "CHIMP", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "CHIMP");
   const PaxNativeBlock chimp_d0 =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, d0_bits, {});
   const PaxNativeBlock chimp_d1 =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, d1_bits, {});
   auto chimp_chunk_or =
       PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   ASSERT_TRUE(chimp_chunk_or.HasValue());
   const PaxChunk chimp_chunk = chimp_chunk_or.MoveValue();
 
@@ -2140,17 +2167,17 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
                          .has_hi = true,
                          .hi_inclusive = true,
                          .hi = 40.0}};
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef grid_cols[4] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 4> grid_cols = {{
       {},
       {.raw_bytes = {}, .owned_block = &s8_blk},
       {.raw_bytes = {}, .owned_block = &chimp_d0},
       {.raw_bytes = {}, .owned_block = &chimp_d1},
-  };
+  }};
   const PaxNativeGrid grid{.block_count = 1,
                            .col_count = 4,
-                           .block_rows = block_rows,
-                           .cols = grid_cols};
+                           .block_rows = block_rows.data(),
+                           .cols = grid_cols.data()};
 
   PaxCompressedJit::ResetDecompressionTelemetry();
   const auto g_dmask =
@@ -2194,7 +2221,7 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
           .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kChimp)]
                        [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)]
           .decompressed_bytes,
-      2U * kN * sizeof(double));
+      size_t{2} * kN * sizeof(double));
 }
 
 TEST(PaxCompressedJitTest,
@@ -2225,15 +2252,15 @@ TEST(PaxCompressedJitTest,
                                          Value(d_noisy), Value(d_const)});
   }
 
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   auto chunk_or =
       PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
   ASSERT_TRUE(chunk_or.HasValue());
   const PaxChunk chunk = chunk_or.MoveValue();
 
-  const PaxChunk::Scheme s_noisy =
+  const auto s_noisy =
       static_cast<PaxChunk::Scheme>(chunk.GetFooter().encodings[2]);
-  const PaxChunk::Scheme s_const =
+  const auto s_const =
       static_cast<PaxChunk::Scheme>(chunk.GetFooter().encodings[3]);
   ASSERT_NE(s_noisy, s_const);
   ASSERT_EQ(s_const, PaxChunk::Scheme::kConst);
@@ -2278,7 +2305,7 @@ PaxNativeBlock MakeSyntheticAlpBlock(
   raw.reserve(4 + (exceptions.size() * 10) + inner_payload.size());
   raw.push_back(static_cast<char>(exp));
   raw.push_back(static_cast<char>(static_cast<uint8_t>(inner_backend)));
-  const uint16_t nexc = static_cast<uint16_t>(exceptions.size());
+  const auto nexc = static_cast<uint16_t>(exceptions.size());
   raw.push_back(static_cast<char>((nexc >> 8) & 0xFF));
   raw.push_back(static_cast<char>(nexc & 0xFF));
   for (const auto& [pos, val] : exceptions) {
@@ -2307,10 +2334,10 @@ PaxNativeBlock MakeSyntheticAlpBlock(
 std::vector<char> EncodeInnerMantissas(const std::vector<int64_t>& mantissas,
                                        const char* force_scheme,
                                        PaxChunk::Scheme expected_scheme) {
-  setenv("TINYLAMB_FORCE_SCHEME", force_scheme, 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", force_scheme);
   const PaxNativeBlock blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, mantissas, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   EXPECT_EQ(blk.subs.size(), 1U);
   EXPECT_EQ(blk.subs[0].scheme, expected_scheme);
   return blk.subs[0].bytes;
@@ -2379,10 +2406,10 @@ TEST(PaxCompressedJitTest, AlpSparseGatherRespectsExceptionsAndInnerBackend) {
     rle_mantissas[i] = (i < 512) ? 100 : 200;
   }
 
-  setenv("TINYLAMB_FORCE_SCHEME", "BITWEAVE", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "BITWEAVE");
   const PaxNativeBlock key_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, keys, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
 
   const std::vector<char> const_inner =
       EncodeInnerMantissas(const_mantissas, "CONST", PaxChunk::Scheme::kConst);
@@ -2397,9 +2424,9 @@ TEST(PaxCompressedJitTest, AlpSparseGatherRespectsExceptionsAndInnerBackend) {
     std::vector<std::pair<uint16_t, double>> excs;
     excs.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-      const uint16_t pos =
+      const auto pos =
           static_cast<uint16_t>((static_cast<uint64_t>(i) * kN) / count);
-      excs.emplace_back(pos, 3.141592653589793238 + static_cast<double>(i));
+      excs.emplace_back(pos, std::numbers::pi + static_cast<double>(i));
     }
     return excs;
   };
@@ -2485,15 +2512,15 @@ TEST(PaxCompressedJitTest, AlpSparseGatherRespectsExceptionsAndInnerBackend) {
 
     const std::array<PaxIntRangePred, 1> ipreds = {PaxIntRangePred{
         .col = 0, .has_lo = true, .lo = 0, .has_hi = true, .hi = tc.alive - 1}};
-    const uint32_t block_rows[1] = {kN};
-    const PaxNativeColBlockRef cols[2] = {
+    const std::array<uint32_t, 1> block_rows = {kN};
+    const std::array<PaxNativeColBlockRef, 2> cols = {{
         {.raw_bytes = {}, .owned_block = &key_blk},
         {.raw_bytes = {}, .owned_block = &tc.blk},
-    };
+    }};
     const PaxNativeGrid grid{.block_count = 1,
                              .col_count = 2,
-                             .block_rows = block_rows,
-                             .cols = cols};
+                             .block_rows = block_rows.data(),
+                             .cols = cols.data()};
     const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
         grid, ipreds, {}, {}, agg_spec, 1);
 
@@ -2517,8 +2544,8 @@ TEST(PaxCompressedJitTest, NativeGridZoneMapAllPassFirstPredCountStar) {
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, ids, {});
   const PaxNativeBlock k_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, ks, {});
-  const uint32_t block_rows[1] = {kN};
-  const PaxNativeColBlockRef cols[2] = {
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> cols = {{
       {.raw_bytes = {},
        .owned_block = &id_blk,
        .has_null = false,
@@ -2531,9 +2558,11 @@ TEST(PaxCompressedJitTest, NativeGridZoneMapAllPassFirstPredCountStar) {
        .has_min_max = true,
        .min_int = 0,
        .max_int = static_cast<int64_t>(kN - 1)},
-  };
-  const PaxNativeGrid grid{
-      .block_count = 1, .col_count = 2, .block_rows = block_rows, .cols = cols};
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 2,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
   const std::array<PaxIntRangePred, 2> ipreds = {
       PaxIntRangePred{.col = 0, .has_lo = true, .lo = 0, .has_hi = false},
       PaxIntRangePred{.col = 1, .has_lo = false, .has_hi = true, .hi = 199},
@@ -2564,10 +2593,10 @@ TEST(PaxCompressedJitTest, ForBpWideByteWidths5To7DirectJit) {
     for (uint32_t i = 0; i < kN; ++i) {
       vals[i] = 1000 + (static_cast<int64_t>(i % 7) * (span / 6));
     }
-    setenv("TINYLAMB_FORCE_SCHEME", "FORBP", 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", "FORBP");
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "bpv=" << bpv;
     ASSERT_EQ(blk.subs[0].scheme, PaxChunk::Scheme::kForBp) << "bpv=" << bpv;
     ASSERT_EQ(blk.subs[0].param, bpv) << "bpv=" << bpv;
@@ -2661,10 +2690,10 @@ TEST(PaxCompressedJitTest,
     if (require_llvm && !PaxCompressedJit::IsAvailable()) {
       return;
     }
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
     ASSERT_EQ(blk.subs[0].scheme, expected) << "scheme=" << name;
 
@@ -2701,10 +2730,10 @@ TEST(PaxCompressedJitTest,
                    true);
   check_direct_int("LANE", PaxChunk::Scheme::kLane, lanes, 200, 5500, true);
 
-  setenv("TINYLAMB_FORCE_SCHEME", "CONST", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "CONST");
   const PaxNativeBlock const_dbl_blk = EncodePaxNativeNumericBlock(
       ValueType::kDouble, false, dbl_const_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   ASSERT_EQ(const_dbl_blk.subs.size(), 1U);
   ASSERT_EQ(const_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kConst);
   const PaxDoubleRangePred const_dpred{.col = 0,
@@ -2725,10 +2754,10 @@ TEST(PaxCompressedJitTest,
   EXPECT_EQ(const_dres.stats.rgs_fallback, 0U);
 
   if (PaxCompressedJit::IsAvailable()) {
-    setenv("TINYLAMB_FORCE_SCHEME", "ALP", 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
     const PaxNativeBlock alp_dbl_blk = EncodePaxNativeNumericBlock(
         ValueType::kDouble, false, dbl_alp_bits, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(alp_dbl_blk.subs.size(), 1U);
     ASSERT_EQ(alp_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kAlp);
     const PaxDoubleRangePred alp_dpred{.col = 0,
@@ -2774,15 +2803,15 @@ TEST(PaxCompressedJitTest,
       exp_sum += v;
     }
   }
-  setenv("TINYLAMB_FORCE_SCHEME", "PLAIN", 1);
+  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
   const PaxNativeBlock blk =
       EncodePaxNativeNumericBlock(ValueType::kDouble, false, d_bits, {});
-  unsetenv("TINYLAMB_FORCE_SCHEME");
+  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
   ASSERT_EQ(blk.subs.size(), 1U);
   ASSERT_EQ(blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
 
   const uint32_t block_rows = kN;
-  const PaxNativeColBlockRef col_ref{.owned_block = &blk};
+  const PaxNativeColBlockRef col_ref{.raw_bytes = {}, .owned_block = &blk};
   const PaxNativeGrid grid{.block_count = 1,
                            .col_count = 1,
                            .block_rows = &block_rows,
@@ -2823,10 +2852,10 @@ TEST(PaxCompressedJitTest, GatherNumericAndMatchVarcharInSparseFastPaths) {
            {"DICT", PaxChunk::Scheme::kDict, &dict_vals},
            {"BITMAP", PaxChunk::Scheme::kBitmap, &bmp_vals},
        }) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeNumericBlock(ValueType::kInt64, false, *vals, {});
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
     ASSERT_EQ(blk.subs[0].scheme, scheme) << "scheme=" << name;
 
@@ -2860,10 +2889,10 @@ TEST(PaxCompressedJitTest, GatherNumericAndMatchVarcharInSparseFastPaths) {
            {"DICT", PaxChunk::Scheme::kDict},
            {"OPDICT", PaxChunk::Scheme::kOpDict},
        }) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "vc scheme=" << name;
     ASSERT_EQ(blk.subs[0].scheme, scheme) << "vc scheme=" << name;
 
@@ -3046,10 +3075,10 @@ TEST(PaxCompressedJitTest, MatchVarcharInDirectZeroFullDecodeParity) {
            {"TEMPLATE", PaxChunk::Scheme::kTemplate},
            {"DSTREAM", PaxChunk::Scheme::kDStream},
        }) {
-    setenv("TINYLAMB_FORCE_SCHEME", name, 1);
+    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
     const PaxNativeBlock blk =
         EncodePaxNativeVarcharBlock(vc_bytes, vc_ends, {}, kN);
-    unsetenv("TINYLAMB_FORCE_SCHEME");
+    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
     ASSERT_EQ(blk.subs.size(), 1U) << "scheme=" << name;
     ASSERT_EQ(blk.subs[0].scheme, scheme) << "scheme=" << name;
 
@@ -3097,9 +3126,9 @@ TEST(PaxCompressedJitTest, VectorizedPlainAndForBpTailLengthsMatchScalar) {
   for (const size_t n : {1U, 2U, 3U, 4U, 5U, 7U, 63U, 64U, 65U, 67U, 131U}) {
     const auto rows = GenerateRows(n);
     for (const char* scheme_name : {"PLAIN", "FORBP"}) {
-      setenv("TINYLAMB_FORCE_SCHEME", scheme_name, 1);
+      SetTestEnv("TINYLAMB_FORCE_SCHEME", scheme_name);
       auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
-      unsetenv("TINYLAMB_FORCE_SCHEME");
+      UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
       ASSERT_TRUE(chunk_or.HasValue())
           << "n=" << n << " scheme=" << scheme_name;
       const PaxChunk chunk = chunk_or.MoveValue();
@@ -3127,6 +3156,167 @@ TEST(PaxCompressedJitTest, VectorizedPlainAndForBpTailLengthsMatchScalar) {
           << "n=" << n << " scheme=" << scheme_name;
     }
   }
+}
+
+TEST(PaxCompressedJitTest, Dict64AndEliasFanoFilterCountSumExactInt128) {
+  constexpr uint32_t kN = 1024;
+  std::vector<int64_t> dict_vals(kN);
+  __int128 expected_dict_sum = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    dict_vals[i] = (i % 2 == 0) ? std::numeric_limits<int64_t>::max()
+                                : (std::numeric_limits<int64_t>::max() - 1);
+    expected_dict_sum += dict_vals[i];
+  }
+  const PaxNativeBlock dict_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, dict_vals, {});
+  const PaxIntRangePred all_pred{.col = 0,
+                                 .has_lo = true,
+                                 .lo = std::numeric_limits<int64_t>::min(),
+                                 .has_hi = true,
+                                 .hi = std::numeric_limits<int64_t>::max()};
+
+  const auto dict_res =
+      PaxCompressedJit::FilterCountSumBlock(dict_blk, all_pred);
+
+  EXPECT_EQ(dict_res.count, kN);
+  EXPECT_EQ(dict_res.sum, expected_dict_sum);
+
+  // Offsets whose sum exceeds UINT64_MAX (BitWeave / ForBp / EliasFano).
+  std::vector<int64_t> big_off_vals(kN);
+  __int128 expected_big_sum = 0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    big_off_vals[i] =
+        (i == 0) ? int64_t{0} : ((int64_t{1} << 55) + static_cast<int64_t>(i));
+    expected_big_sum += big_off_vals[i];
+  }
+  const PaxNativeBlock big_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, big_off_vals, {});
+
+  const auto big_res = PaxCompressedJit::FilterCountSumBlock(big_blk, all_pred);
+
+  EXPECT_EQ(big_res.count, kN);
+  EXPECT_EQ(big_res.sum, expected_big_sum);
+}
+
+TEST(PaxCompressedJitTest, VarCharDict64AllPassNoShiftUb) {
+  constexpr uint32_t kN = 128;
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  std::vector<Row> rows;
+  rows.reserve(kN);
+  std::vector<std::string> all_targets;
+  all_targets.reserve(64);
+  for (uint32_t i = 0; i < 64; ++i) {
+    all_targets.push_back("v_" + std::to_string(i));
+  }
+  for (uint32_t i = 0; i < kN; ++i) {
+    rows.push_back(Row({Value(static_cast<int64_t>(i)),
+                        Value(std::string(all_targets[i % 64]))}));
+  }
+  auto chunk_or =
+      PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+  const PaxVarcharInPred pred{.col = 1, .values = all_targets};
+
+  const auto res = PaxCompressedJit::FilterCountVarcharIn(chunk, pred);
+
+  EXPECT_EQ(res.count, kN);
+}
+
+TEST(PaxCompressedJitTest, AlpMulConstMinusColMulConstPlusColFractionalConst) {
+  constexpr uint32_t kN = 16;
+  const Schema schema(
+      "t", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble),
+            Column("c", ValueType::kDouble)});
+  std::vector<Row> rows;
+  rows.reserve(kN);
+  double expected = 0.0;
+  for (uint32_t i = 0; i < kN; ++i) {
+    const double a = 100.0;
+    const double b = 0.0;
+    const double c = 0.0;
+    rows.push_back(Row({Value(a), Value(b), Value(c)}));
+    expected += a * (1.005 - b) * (1.0 + c);
+  }
+  auto chunk_or =
+      PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+  const PaxDoubleAggSpec spec{
+      .shape = PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol,
+      .col0 = 0,
+      .col1 = 1,
+      .col2 = 2,
+      .k0 = 1.005,
+      .k1 = 1.0};
+
+  const auto res =
+      PaxCompressedJit::FusedDoubleFilterAggregate(chunk, {}, {}, {}, spec);
+
+  EXPECT_EQ(res.count, kN);
+  EXPECT_NEAR(res.sum, expected, 1e-9);
+}
+
+TEST(PaxCompressedJitTest, GroupedVarCharContainsUtf8UnderscoreWildcard) {
+  constexpr uint32_t kN = 256;
+  const std::array<std::string, 4> vals = {
+      "\xe2\x82\xac",  // "€" (1 code point, 3 bytes) -> must NOT match %__%
+      "\xe2\x82\xac\xe2\x82\xac",  // "€€" (2 code points) -> must match %__%
+      "ab",                        // 2 ASCII code points -> must match %__%
+      "a",                         // 1 ASCII code point -> must NOT match %__%
+  };
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> ends;
+  ends.reserve(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const std::string& s = vals[i % vals.size()];
+    bytes.insert(bytes.end(), s.begin(), s.end());
+    ends.push_back(static_cast<uint32_t>(bytes.size()));
+  }
+  const PaxNativeBlock blk = EncodePaxNativeVarcharBlock(bytes, ends, {}, kN);
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
+  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("__", true);
+  ASSERT_TRUE(dfa.has_value());
+
+  std::unordered_map<std::string, uint64_t> got;
+  auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
+    auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
+    (*m)[std::string(key)] += cnt;
+  };
+  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      raw, {}, false, kN, *dfa, &got, emit_cb));
+
+  EXPECT_EQ(got.count("\xe2\x82\xac"), 0U);
+  EXPECT_EQ(got.count("a"), 0U);
+  EXPECT_EQ(got["\xe2\x82\xac\xe2\x82\xac"], kN / 4U);
+  EXPECT_EQ(got["ab"], kN / 4U);
+}
+
+TEST(PaxCompressedJitTest, EliasFanoMalformedHighMaxOverflowFallsBackSafely) {
+  PaxNativeBlock blk;
+  blk.type = ValueType::kInt64;
+  blk.total_rows = 1024;
+  PaxNativeSubRegion sub;
+  sub.scheme = PaxChunk::Scheme::kEliasFano;
+  sub.param = 0;
+  sub.row_count = 1024;
+  // 17-byte header: base=0, maxd=UINT64_MAX, l=0 + 512 zero bytes.
+  sub.bytes.assign(17 + 512, 0);
+  for (size_t i = 8; i < 16; ++i) {
+    sub.bytes[i] = static_cast<char>(0xFFU);
+  }
+  blk.subs.push_back(std::move(sub));
+  const PaxIntRangePred all_pred{.col = 0,
+                                 .has_lo = true,
+                                 .lo = std::numeric_limits<int64_t>::min(),
+                                 .has_hi = true,
+                                 .hi = std::numeric_limits<int64_t>::max()};
+
+  // Must not OOB-read or crash when n + high_max overflows size_t.
+  const auto res = PaxCompressedJit::FilterCountSumBlock(blk, all_pred);
+  EXPECT_LE(res.count, 1024U);
 }
 
 }  // namespace

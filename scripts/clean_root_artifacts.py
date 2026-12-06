@@ -17,6 +17,7 @@ Usage: scripts/clean_root_artifacts.py [--dry-run] [--fuzz-artifacts] [--include
 
 import argparse
 import fnmatch
+import math
 import os
 import shutil
 import subprocess
@@ -97,6 +98,10 @@ def main() -> int:
     parser.add_argument("dirs", nargs="*", default=None,
                         help="directories to sweep (default: repo root)")
     args = parser.parse_args()
+    if not math.isfinite(args.temp_min_age) or args.temp_min_age < 0:
+        parser.error(
+            f"--temp-min-age must be a finite non-negative number (got {args.temp_min_age!r})"
+        )
 
     repo_root = Path(__file__).resolve().parent.parent
     tracked = tracked_files(repo_root)

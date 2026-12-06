@@ -872,7 +872,13 @@ def main():
         metadata = stack.metadata()
         (output / "environment.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False))
         (output / "tracked-changes.patch").write_bytes(subprocess.check_output(["git", "diff", "HEAD"], cwd=ROOT))
+        largest_size = max(args.sizes) if args.sizes else None
+        oltp_ran = False
+        seen_sizes = set()
         for rows in args.sizes:
+            if rows in seen_sizes:
+                continue
+            seen_sizes.add(rows)
             initialize(stack, args, output, rows)
             queries = olap_queries(rows)
             if args.olap_workloads:
@@ -883,8 +889,9 @@ def main():
                 run_olap(stack, args, output, rows, queries, "micro")
             # The account fixture is capped at 10k, so repeat OLTP only for
             # the largest sales fixture; other scales add no account coverage.
-            if not args.skip_oltp and rows == args.sizes[-1]:
+            if not args.skip_oltp and not oltp_ran and rows == largest_size:
                 run_oltp(stack, args, output, rows)
+                oltp_ran = True
         if args.tpch_scale:
             load_tpch(stack, args, output)
             run_olap(stack, args, output, args.tpch_scale, tpch_queries(args.tpch_scale), "tpch")

@@ -193,7 +193,8 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       (ord_type == ValueType::kInt64 &&
        schema.GetColumn(ord_slot).IsUnsigned()) ||
       (ord_type == ValueType::kVarChar &&
-       schema.GetColumn(ord_slot).IsInterval())) {
+       (schema.GetColumn(ord_slot).IsInterval() ||
+        schema.GetColumn(ord_slot).GetCollation() > 1))) {
     return std::optional<Relation>{};
   }
   const bool asc = ob0.ascending;
@@ -299,6 +300,7 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       const ValueType ct = schema.GetColumn(*sl).Type();
       if (ct == ValueType::kVarChar && lv.type == ValueType::kVarChar) {
         if (schema.GetColumn(*sl).IsInterval() ||
+            schema.GetColumn(*sl).GetCollation() > 1 ||
             schema.GetColumn(*sl).GetTextDomain() == TextDomain::kTimestamp ||
             lv.IsInterval() || lv.Collation() != 0) {
           return std::optional<Relation>{};

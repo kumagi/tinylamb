@@ -710,7 +710,9 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   auto n2_pk_o = LocalColumnOffset(n2_rel.schema, bare_col(n2_idx, n2_pk_slot));
   auto n2_nm_o =
       LocalColumnOffset(n2_rel.schema, bare_col(n2_idx, n2_name_slot));
-  if (!n2_pk_o || !n2_nm_o) {
+  if (!n2_pk_o || !n2_nm_o ||
+      schemas[n2_idx].GetColumn(n2_name_slot).GetCollation() > 1 ||
+      schemas[n2_idx].GetColumn(n2_name_slot).IsInterval()) {
     return std::optional<Relation>{};
   }
   struct N2Mult {
@@ -995,6 +997,7 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
         const Column& flt_col = schemas[*part_idx].GetColumn(flt_slot);
         if (flt_col.Type() != lit.type || flt_col.IsUnsigned() ||
             lit.IsUnsigned() || flt_col.IsInterval() || lit.IsInterval() ||
+            flt_col.GetCollation() > 1 ||
             flt_col.GetTextDomain() == TextDomain::kTimestamp ||
             lit.Collation() != 0) {
           return std::optional<Relation>{};
@@ -1181,12 +1184,11 @@ StatusOr<std::optional<Relation>> TryExecuteMarketShareYearRoutes(
   }
   const Column& price_col = schemas[fact_idx].GetColumn(fact_price_slot);
   const Column& disc_col = schemas[fact_idx].GetColumn(fact_disc_slot);
-  const auto is_signed_int_or_double = [](const Column& c) {
-    return c.Type() == ValueType::kDouble ||
-           (c.Type() == ValueType::kInt64 && !c.IsUnsigned());
-  };
-  if (!is_signed_int_or_double(price_col) ||
-      !is_signed_int_or_double(disc_col)) {
+  // Require DOUBLE price and discount columns: signed INT64 volume arithmetic
+  // and SUM(INT64) must raise integer overflow errors on the general path
+  // rather than silently accumulating in double.
+  if (price_col.Type() != ValueType::kDouble ||
+      disc_col.Type() != ValueType::kDouble) {
     return std::optional<Relation>{};
   }
   const bool price_is_dbl = price_col.Type() == ValueType::kDouble;

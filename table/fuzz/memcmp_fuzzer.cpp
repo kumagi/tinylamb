@@ -308,7 +308,8 @@ void AppendSortExecutableValue(const Value& v, std::string* out) {
       out->append(buf.data(), buf.size());
       break;
     }
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       const StatusOr<std::string> enc = v.TryEncodeMemcomparableFormat();
       if (!enc.HasValue()) {
         Fail("SortEncode", "VARCHAR TryEncodeMemcomparableFormat failed");

@@ -2703,7 +2703,7 @@ TEST_F(OptimizerTest,
   const std::string g1_filter = out.Get(g1).filter->ToString();
   EXPECT_NE(g1_filter.find("LIKE"), std::string::npos) << g1_filter;
   EXPECT_NE(g1_filter.find("lower"), std::string::npos) << g1_filter;
-  EXPECT_NE(g1_filter.find("+"), std::string::npos) << g1_filter;
+  EXPECT_NE(g1_filter.find('+'), std::string::npos) << g1_filter;
   ASSERT_NE(out.Get(g2).filter, nullptr);
   const std::string g2_filter = out.Get(g2).filter->ToString();
   EXPECT_NE(g2_filter.find("Sc2.d4"), std::string::npos) << g2_filter;

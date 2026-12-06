@@ -1681,25 +1681,26 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
             dq.SelectList().empty() || dq.SelectList().size() > 4) {
           return false;
         }
-        const SelectSource& s0 = dq.Sources()[0];
-        const SelectSource& s1 = dq.Sources()[1];
-        if (s0.query || s0.unnest || s0.sample || s0.is_lateral ||
-            s0.from_nested_join || s0.join_condition != nullptr ||
-            !s0.using_columns.empty() || ctes.contains(s0.table) || s1.query ||
-            s1.unnest || s1.sample || s1.is_lateral || s1.from_nested_join ||
-            !s1.using_columns.empty() || ctes.contains(s1.table) ||
-            (s1.join_type != JoinType::kInner &&
-             s1.join_type != JoinType::kCross)) {
+        const SelectSource& src0 = dq.Sources()[0];
+        const SelectSource& src1 = dq.Sources()[1];
+        if (src0.query || src0.unnest || src0.sample || src0.is_lateral ||
+            src0.from_nested_join || src0.join_condition != nullptr ||
+            !src0.using_columns.empty() || ctes.contains(src0.table) ||
+            src1.query || src1.unnest || src1.sample || src1.is_lateral ||
+            src1.from_nested_join || !src1.using_columns.empty() ||
+            ctes.contains(src1.table) ||
+            (src1.join_type != JoinType::kInner &&
+             src1.join_type != JoinType::kCross)) {
           return false;
         }
-        auto t0 = context.GetTable(s0.table);
-        auto t1 = context.GetTable(s1.table);
+        auto t0 = context.GetTable(src0.table);
+        auto t1 = context.GetTable(src1.table);
         if (!t0.HasValue() || !t1.HasValue() || !t0.Value() || !t1.Value()) {
           return false;
         }
-        const std::string q0 = s0.alias.empty() ? s0.table : s0.alias;
-        const std::string q1 = s1.alias.empty() ? s1.table : s1.alias;
-        const Schema sc[2] = {
+        const std::string q0 = src0.alias.empty() ? src0.table : src0.alias;
+        const std::string q1 = src1.alias.empty() ? src1.table : src1.alias;
+        const std::array<Schema, 2> sc = {
             q0.empty() ? t0.Value()->GetSchema()
                        : QualifySchema(t0.Value()->GetSchema(), q0),
             q1.empty() ? t1.Value()->GetSchema()
@@ -1877,8 +1878,8 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
         };
         std::vector<Pred2> preds;
         std::vector<Expression> conjs;
-        if (s1.join_condition) {
-          for (const auto& c : SplitConjuncts(s1.join_condition)) {
+        if (src1.join_condition) {
+          for (const auto& c : SplitConjuncts(src1.join_condition)) {
             conjs.push_back(c);
           }
         }
@@ -2450,7 +2451,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
       // Every non-fact source must have 1 or 2 join keys to `fact_idx`.
       std::vector<int> dim_srcs;
       for (size_t s = 0; s < nsrc; ++s) {
-        if (static_cast<int>(s) == fact_idx) {
+        if (std::cmp_equal(s, fact_idx)) {
           continue;
         }
         if (dim_keys[s].empty() || dim_keys[s].size() > 2) {
@@ -2972,18 +2973,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
           };
 
           auto check_residuals = [&](uint32_t fr) -> bool {
-            for (const auto& res : fast_res) {
+            return std::ranges::all_of(fast_res, [&](const auto& res) {
               if (!res.is_or) {
-                if (!eval_atomic(res.a, fr)) {
-                  return false;
-                }
-              } else {
-                if (!eval_atomic(res.a, fr) && !eval_atomic(res.b, fr)) {
-                  return false;
-                }
+                return eval_atomic(res.a, fr);
               }
-            }
-            return true;
+              return eval_atomic(res.a, fr) || eval_atomic(res.b, fr);
+            });
           };
 
           for (uint32_t r = 0; r < rn; ++r) {
@@ -3803,8 +3798,10 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
     const CompiledScanFilter rest_filter =
         rest.empty() ? CompiledScanFilter{}
                      : CompileScanFilter(rest, local_schema);
+    const size_t pair_reserve =
+        std::min<size_t>(cte_rel->TotalRows(), size_t{262144});
     auto pair_set = std::make_shared<FlatIntSet>();
-    pair_set->Reserve(std::min<size_t>(cte_rel->TotalRows(), 262144));
+    pair_set->Reserve(pair_reserve);
     const auto idx0 = static_cast<size_t>(*local);
     const auto idx1 = static_cast<size_t>(*local2);
     const ValueType exp_t0 = outer_column.Type();
@@ -3840,7 +3837,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
                static_cast<uint32_t>(static_cast<int32_t>(v0.value.int_value)))
            << 32) |
           static_cast<uint32_t>(static_cast<int32_t>(v1.value.int_value));
-      pair_set->Insert(std::bit_cast<int64_t>(packed));
+      const int64_t packed_key = std::bit_cast<int64_t>(packed);
+      if (pair_set->Size() >= pair_reserve && !pair_set->Contains(packed_key)) {
+        pair_ok = false;
+        return;
+      }
+      pair_set->Insert(packed_key);
     };
     if (cte_rel->HasColumnarOnly()) {
       Row scratch_row;
@@ -3869,7 +3871,13 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
                      static_cast<uint32_t>(static_cast<int32_t>(k0)))
                  << 32) |
                 static_cast<uint32_t>(static_cast<int32_t>(k1));
-            pair_set->Insert(std::bit_cast<int64_t>(packed));
+            const int64_t packed_key = std::bit_cast<int64_t>(packed);
+            if (pair_set->Size() >= pair_reserve &&
+                !pair_set->Contains(packed_key)) {
+              pair_ok = false;
+              break;
+            }
+            pair_set->Insert(packed_key);
             continue;
           }
           ch.MaterializeRowInto(r, &scratch_row);
@@ -4424,9 +4432,12 @@ std::optional<PrebuiltScalarComparePredicate> TryCompilePrebuiltScalarCompare(
   // dominate (measured: Q2 -100 ms at SF1 with the build reused, +170 ms
   // when the grouped execution re-pays the join).  Off until the build can
   // share the statement's own join.
-  static const bool scalar_peel_enabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PREBUILT_SCALAR") !=
-      nullptr;
+  static const bool scalar_peel_enabled = [] {
+    const char* env =
+        ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PREBUILT_SCALAR");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
   static const bool scalar_peel_debug =
       ::tinylamb::platform::GetEnv("TINYLAMB_PREBUILT_SCALAR_DEBUG") != nullptr;
   const auto bail = [&](const char* why) {
@@ -6357,12 +6368,14 @@ int MatchScanFilterWorker(const Row& row, const Schema& schema,
         }
       }
       if (branch_ok && !branch.residual.empty()) {
-        if (b >= programs.branch_residuals.size() ||
-            !programs.branch_residuals[b].has_value()) {
+        if (b >= programs.branch_residuals.size()) {
           return 2;
         }
-        StatusOr<Value> decided =
-            TryEvaluateRowAuto(*programs.branch_residuals[b], match_row);
+        const auto& branch_prog = programs.branch_residuals[b];
+        if (!branch_prog.has_value()) {
+          return 2;
+        }
+        StatusOr<Value> decided = TryEvaluateRowAuto(*branch_prog, match_row);
         // A raised program must not decide the row: sibling conjuncts or a
         // later branch may still cleanly reject/accept it, so defer.
         if (!decided.HasValue()) {

@@ -15,8 +15,12 @@ waiting on an outer one.
    holds `catalog_mu_` and takes `tlcs_attach_mu_` in a short nested scope;
    `MaybeAttachBackingTlcs` takes `tlcs_attach_mu_` alone. No path takes
    `tlcs_attach_mu_` before `catalog_mu_`.
-2. `Page` content latch (`PageRef`) → PageManager `blocks_mu_` (short map
-   lookup/update; never acquire `Page::Latch()` while holding `blocks_mu_`)
+2. `PageManager::stub_install_mu_` (shared during fuzzy-checkpoint block
+   emission, exclusive during atomic table-chain stub installation) → `Page`
+   content latch (`PageRef`) → PageManager `blocks_mu_` (short map
+   lookup/update; never acquire `Page::Latch()` while holding `blocks_mu_`, and
+   never acquire `stub_install_mu_` while holding `Page::Latch()` or
+   `blocks_mu_`)
 2a. Layout-commit gate (`TransactionManager::layout_commit_mu_`): acquired at
    the top of `PreCommit` (unique lock for DDL layout-generation checks such
    as `CREATE INDEX`, shared lock for DML commits that mutate table
@@ -27,8 +31,10 @@ waiting on an outer one.
    index gate, logger latch, version shard mutex, wait-for graph mutex,
    transaction table lock, or `chain_mu_`.
 3. Index mutation gate(s) (`TransactionManager::AcquireIndexReadGuard` /
-   `AcquireIndexWriteGuard`) → `PageManager` `trees_mu_` → per-tree
-   `LsmTreeState::mutex`
+   `AcquireIndexWriteGuard`) → `PageManager` `trees_mu_` →
+   `PageManager::lsm_append_mu_` (serializes SSTable append streams during
+   flush/compaction; acquired before per-tree `LsmTreeState::mutex` on flush
+   and before `PageManager::lsm_file_mu_`) → per-tree `LsmTreeState::mutex`
 4. Table-tail ownership mutex (`PageManager::table_tails_mu_`, leaf lock)
 5. Logger enqueue latch → Logger work mutex (D1, see below)
 6. MVCC version shard mutex (`VersionShard::mutex`) → transaction table lock
@@ -38,24 +44,34 @@ waiting on an outer one.
 6a. MVCC version shard mutex → page-chain shard mutex (leaf, see
     `TransactionManager::page_chain_shards_`): chain create/erase updates the
     per-page map under the storage shard's mutex. The page-chain shard mutex
-    is never held while acquiring any other lock; lookups
-    (`HasVersionChain`, `HasPageVersionChains`) take it alone.
+    is never held while acquiring any other lock; `HasPageVersionChains` takes
+    it alone (after an atomic fast-path check), whereas `HasVersionChain` takes
+    the `VersionShard` mutex (not the page-chain shard mutex) after its atomic
+    fast-path check.
 7. MVCC version shard mutex → wait-for graph mutex (`AddWaitForEdge` under the
    shard lock; the detector snapshots the graph under the graph mutex alone
    and re-locks the table only to wound).
-8. Transaction table lock → per-transaction `Transaction::chain_mu_` (the
-   checkpoint's active-transaction snapshot iterates the registry and takes
-   each transaction's chain mutex below it). WAL chain maintenance
-   (`AppendLog`, `PreCommit`'s commit record, `Abort`'s terminator) takes the
-   transaction's own chain mutex (with `PreCommit` optionally holding outer
-   `layout_commit_mu_` per 2a) — never the table lock while holding `chain_mu_`
-   (registry cleanup happens after the mutex is released).
+8. `CheckpointManager::checkpoint_mu_` (outermost checkpoint serializer) →
+   transaction table lock → per-transaction `Transaction::chain_mu_` (the
+   checkpoint's active-transaction snapshot iterates the registry under
+   `checkpoint_mu_` and takes each transaction's chain mutex below the table
+   lock). WAL chain maintenance (`AppendLog`, `PreCommit`'s commit record,
+   `Abort`'s terminator) takes the transaction's own chain mutex (with
+   `PreCommit` optionally holding outer `layout_commit_mu_` per 2a) — never the
+   table lock or `checkpoint_mu_` while holding `chain_mu_` (registry cleanup
+   happens after the mutex is released).
 ```
 
 Timeout diagnostics (`RecordIntentWaitTimeout`) and reservation diagnostics
 (`DebugDumpAllIndexReservations`) also take the transaction table lock below
 a version/index reservation shard mutex. They follow the same direction as
 rule 6; the reverse acquisition remains forbidden.
+Index-undo reservation drain waits order
+`TransactionManager::reservation_drain_mu_` → index reservation shard mutex
+(`WaitForAllIndexReservationsDrain` holds `reservation_drain_mu_` while calling
+`HasForeignIndexReservations`, which locks each shard mutex; release-side
+notifications acquire `reservation_drain_mu_` alone, never while holding a
+shard mutex).
 
 ## Rules
 
@@ -89,21 +105,33 @@ rule 6; the reverse acquisition remains forbidden.
   `WaitForDurable` and large sequential companion-file I/O (`<db>.blocks.*`,
   `<db>.lsm.*`).
 - **`blocks_mu_` vs companion-file / spill mutexes**:
-  `PageManager::eviction_mu_` sits outside `blocks_mu_` → `trees_mu_` →
-  `blocks_file_mu_` → `lsm_file_mu_` (`LoadFuzzyCheckpoint` acquires them in
-  that strict order so companion-file leaf mutexes remain innermost; never
-  acquire `eviction_mu_` while holding any of those inner locks).
+  `PageManager::checkpoint_io_mu_` is the outermost checkpoint I/O serializer
+  held above `eviction_mu_` → `blocks_mu_` → `trees_mu_` → `blocks_file_mu_` →
+  `lsm_file_mu_` (`LoadFuzzyCheckpoint` and `WriteFuzzyCheckpoint` keep this
+  strict order so companion-file leaf mutexes remain innermost; never acquire
+  `checkpoint_io_mu_` or `eviction_mu_` while holding any of those inner locks).
+  `PageManager::lsm_append_mu_` sits above per-tree `LsmTreeState::mutex`
+  (shared during flush) and `PageManager::lsm_file_mu_`; never acquire
+  `lsm_append_mu_` while holding a tree mutex or `lsm_file_mu_`.
   `PageManager::blocks_file_mu_`, `PageManager::lsm_file_mu_`,
   `PageManager::uncommitted_spill_store_mu_`, `SpillStore::mu_`,
   `LsmBlockCache::mu_`, `TransactionManager::write_set_spill_mu_`, and
   `TransactionManager::version_spill_mu_` are leaf mutexes; never acquire
   `blocks_mu_` or any `PageRef` latch while holding them, and never acquire
   `Page` latches while holding `blocks_mu_`.
-- **Uncommitted page overlay spill (`ADR 0007`)**: `EvictBatch` locks
-  `blocks_mu_`, acquires `Page::Latch()` via `try_to_lock` to snapshot live
-  page state, releases both before writing to `uncommitted_spill_store_`, and
-  re-acquires `blocks_mu_` -> `Page::Latch()` (`try_to_lock`) to commit the
-  eviction after verifying `live_seq_` / `committed_seq_`.
+- **Uncommitted page overlay spill (`ADR 0007`)**: `EvictBatch` acquires
+  `Page::Latch()` via `try_to_lock` **before** `blocks_mu_` (matching rule 2)
+  to snapshot live page state, releases both before writing to
+  `uncommitted_spill_store_`, and re-acquires `Page::Latch()` (`try_to_lock`) →
+  `blocks_mu_` to commit the eviction after verifying `live_seq_` /
+  `committed_seq_`.
+- **Checkpoint lifecycle chain**: `CheckpointManager::lifecycle_mu_` →
+  `PageManager::compaction_cb_mu_` → `CheckpointManager::worker_wait_mu_`.
+  `Start()` and `Stop()` hold `lifecycle_mu_` and register/clear the callback
+  under `compaction_cb_mu_` before taking `worker_wait_mu_`; the LSM compaction
+  callback invokes `RequestCompaction()` while holding `compaction_cb_mu_` and
+  takes `worker_wait_mu_` inside. Never acquire `compaction_cb_mu_` while
+  holding `worker_wait_mu_`.
 - **Table-tail ownership is a leaf lock**: `PageManager` may inspect or update
   table-tail state while holding a page content latch, but it must release that
   page latch before waiting on `table_tails_cv_`. Never hold `table_tails_mu_`
@@ -138,12 +166,17 @@ workflow's `lock-order` job does this (advisory until its baseline is clean).
   `blocks_mu_` or a `PageRef` latch, use non-reclaiming `TryReserve` (or
   `ReserveEmergency` for unavoidable small metadata).
 - Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
-  on the `TlcsFile` decoded-block cache, `ReclaimStage::kCleanStorage` on
-  `PageManager`'s resident clean row pages and `LsmBlockCache`; `ReclaimStage::kSpillableQuery` exists in
-  the enum but currently registers no hook -- query-side release goes through
-  the `QueryMemoryCoordinator` grant path) **must never block**: `ProcessMemoryBudget::hooks_mu_`
-  snapshots hooks before invoking callbacks outside the lock, and `QueryMemoryCoordinator::mu_`
-  coordinates grant waits without holding page or version locks. Every mutex/latch
-  acquisition inside a reclaim hook must use `std::try_to_lock` (`try_lock`) and
-  skip the target immediately if contended. Reclaim hooks must not re-enter
+  on the `TlcsFile` decoded-block cache and `TableIncarnation`'s columnar cache,
+  `ReclaimStage::kCleanStorage` on `PageManager`'s resident clean row pages and
+  `LsmBlockCache`; `ReclaimStage::kSpillableQuery` exists in the enum but
+  currently registers no hook -- query-side release goes through the
+  `QueryMemoryCoordinator` grant path) **must never block**:
+  `ProcessMemoryBudget::hooks_mu_` snapshots hooks before invoking callbacks
+  outside the lock, and `QueryMemoryCoordinator::mu_` coordinates grant waits
+  without holding page or version locks. Every mutex/latch acquisition inside a
+  reclaim hook must be non-blocking (`std::try_to_lock` / `try_lock`) and skip
+  the target if contended (most hooks skip immediately on the first failed
+  `try_lock`; `TlcsFile`'s reclaim hook performs a bounded non-blocking retry of
+  up to 64 `try_lock` + `std::this_thread::yield()` attempts on its bridge and
+  cache mutexes before skipping). Reclaim hooks must not re-enter
   `TryReserveWithReclaim`.

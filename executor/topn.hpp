@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "executor/executor_base.hpp"
+#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "type/collation.hpp"
@@ -49,6 +50,7 @@ class TopNExecutor final : public ExecutorBase {
     RowPosition position;
     std::vector<Value> keys;
     size_t sequence{0};
+    size_t bytes{0};
   };
 
   Executor source_;
@@ -58,6 +60,7 @@ class TopNExecutor final : public ExecutorBase {
   size_t offset_{0};
   bool with_ties_{false};
   std::vector<Candidate> rows_;
+  QueryMemoryCharge resident_charge_;
   size_t output_index_{0};
   size_t output_end_{0};
   size_t input_rows_{0};

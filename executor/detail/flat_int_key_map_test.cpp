@@ -147,6 +147,7 @@ struct ThrowingValue {
   ThrowingValue& operator=(ThrowingValue&&) noexcept = default;
   ThrowingValue(const ThrowingValue&) = default;
   ThrowingValue& operator=(const ThrowingValue&) = default;
+  ~ThrowingValue() = default;
 };
 }  // namespace
 

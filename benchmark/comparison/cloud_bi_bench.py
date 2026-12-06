@@ -577,12 +577,12 @@ def run(args):
 
 
 def validate_measurements_complete(data):
-    if data.get("complete") is False or data.get("error"):
-        detail = data.get("error") or "run did not finish"
+    if data.get("complete") is not True or data.get("error"):
+        detail = data.get("error") or "run did not finish (complete != True)"
         raise ValueError(f"incomplete measurements.json: {detail}")
     requested = data.get("engines_requested")
-    if requested is not None and set(data.get("engines_completed", [])) != set(requested):
-        missing = [e for e in requested if e not in set(data.get("engines_completed", []))]
+    if not requested or set(data.get("engines_completed", [])) != set(requested):
+        missing = [e for e in (requested or []) if e not in set(data.get("engines_completed", []))]
         raise ValueError(f"incomplete measurements.json: missing engines {missing}")
     records = data.get("records")
     if not records:

@@ -8264,6 +8264,7 @@ double SchemeDecodeCostInternal(PaxChunk::Scheme s) {
   return 16.0;
 }
 
+namespace {
 EncodedCol EncodeVarcharAdaptive(const std::vector<std::string_view>& sv,
                                  const AdaptiveEnv& env) {
   const bool kNoNewSchemes = env.no_new_schemes;
@@ -8414,6 +8415,7 @@ EncodedCol EncodeVarcharAdaptive(const std::vector<std::string_view>& sv,
   }
   return best;
 }
+}  // namespace
 
 EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
                                 std::span<const Row> rows,
@@ -10703,6 +10705,9 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
   }
   const char* const region = block.bytes.data();
   const char* const region_end = region + block.bytes.size();
+  if (region == nullptr || region_end == nullptr) {
+    return;
+  }
 
   if (block.scheme == Scheme::kRle) {
     if (region + 4 > region_end) {
@@ -11475,6 +11480,11 @@ bool IsVarcharPaxScheme(PaxChunk::Scheme scheme) noexcept {
   }
 }
 
+bool ValidateFastRandomAccessNumericRegion(const char* region,
+                                           size_t region_len,
+                                           PaxChunk::Scheme scheme,
+                                           uint32_t param, uint32_t n) noexcept;
+
 bool DecodePaxNativeNumericSubRegion(const char* region, const char* region_end,
                                      PaxChunk::Scheme scheme, uint32_t param,
                                      uint32_t n, int64_t* output) {
@@ -11483,6 +11493,44 @@ bool DecodePaxNativeNumericSubRegion(const char* region, const char* region_end,
   }
   if (region == nullptr || region_end < region || output == nullptr ||
       IsVarcharOnlyPaxScheme(scheme)) {
+    return false;
+  }
+  const auto region_len = static_cast<size_t>(region_end - region);
+  if (scheme == PaxChunk::Scheme::kRleDelta) {
+    return pax_detail::DecodeRleDeltaAll(region, n, param, region_end, output);
+  }
+  if (scheme == PaxChunk::Scheme::kRle8) {
+    return pax_detail::DecodeRle8All(region, n, param, region_end, output);
+  }
+  if (scheme == PaxChunk::Scheme::kXorFor) {
+    if (region_len < 8U || param > 64U) {
+      return false;
+    }
+    const size_t bit_len =
+        (n > 1U) ? static_cast<size_t>(n - 1U) * static_cast<size_t>(param)
+                 : 0U;
+    if (region_len - 8U < (bit_len + 7U) / 8U) {
+      return false;
+    }
+  } else if (scheme == PaxChunk::Scheme::kRle) {
+    if (param > n || region_len < 4U || param > (region_len - 4U) / 12U) {
+      return false;
+    }
+    return pax_detail::DecodeInnerI64All(region, static_cast<uint8_t>(scheme),
+                                         param, n, region_end, output);
+  } else if (scheme == PaxChunk::Scheme::kAlp) {
+    if (region_len < 4U) {
+      return false;
+    }
+    const int exp = static_cast<uint8_t>(region[0]);
+    const uint32_t nexc = pax_detail::ReadBE16(region + 2);
+    const size_t exc_bytes = static_cast<size_t>(nexc) * 10U;
+    if (exp > 18 || nexc > n || region_len < 4U + exc_bytes) {
+      return false;
+    }
+  } else if (IsPaxSchemeFastRandomAccess(scheme) &&
+             !ValidateFastRandomAccessNumericRegion(region, region_len, scheme,
+                                                    param, n)) {
     return false;
   }
   pax_detail::DecodeInt64RegionFast(region, region_end, scheme, param, n,
@@ -11501,7 +11549,8 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
     return true;
   }
   if (region == nullptr || region_end < region || ends_out == nullptr ||
-      cursor_len == nullptr || !IsVarcharPaxScheme(scheme)) {
+      cursor_len == nullptr || (!lengths_only && bytes_out == nullptr) ||
+      !IsVarcharPaxScheme(scheme)) {
     return false;
   }
   auto emit = [&](uint32_t local_i, std::string_view sv) {
@@ -11525,7 +11574,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       }
       const uint32_t len = ReadBE32(p);
       p += 4;
-      if (static_cast<size_t>(region_end - p) < len) {
+      if (std::cmp_less(region_end - p, len)) {
         return false;
       }
       emit(i, std::string_view(p, len));
@@ -11538,7 +11587,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       return false;
     }
     const uint32_t len = ReadBE32(region);
-    if (static_cast<size_t>(region_end - (region + 4)) < len) {
+    if (std::cmp_less(region_end - (region + 4), len)) {
       return false;
     }
     const std::string_view sv(region + 4, len);
@@ -11612,7 +11661,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
         return false;
       }
       const auto slen = static_cast<uint8_t>(*cursor++);
-      if (static_cast<size_t>(region_end - cursor) < slen) {
+      if (std::cmp_less(region_end - cursor, slen)) {
         return false;
       }
       symbols[s] = std::string_view(cursor, slen);
@@ -11677,7 +11726,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
         return false;
       }
       const uint32_t l = ReadBE32(d);
-      if (static_cast<size_t>(region_end - (d + 4)) < l) {
+      if (std::cmp_less(region_end - (d + 4), l)) {
         return false;
       }
       dict[c] = std::string_view(d + 4, l);
@@ -11698,8 +11747,9 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
   if (scheme == PaxChunk::Scheme::kDStream) {
     DStreamRegion t;
     if (ParseDStreamRegion(region, n, param, region_end, &t)) {
-      if (!lengths_only && bytes_out != nullptr) {
-        bytes_out->reserve(bytes_out->size() + (t.stream_len * 2U));
+      if (!lengths_only) {
+        bytes_out->reserve(bytes_out->size() +
+                           (static_cast<size_t>(t.stream_len) * 2U));
       }
       const char* sp = t.stream;
       const char* const send = t.stream + t.stream_len;
@@ -11714,7 +11764,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
             return false;
           }
           const uint32_t len = ReadBE32(ep);
-          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+          if (std::cmp_less(region_end - (ep + 4), len)) {
             return false;
           }
           if (!is_null) {
@@ -11733,7 +11783,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
           return false;
         }
         const uint32_t clen = static_cast<uint8_t>(*sp++);
-        if (static_cast<size_t>(send - sp) < clen) {
+        if (std::cmp_less(send - sp, clen)) {
           return false;
         }
         if (!is_null) {
@@ -11788,7 +11838,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       for (uint32_t s = 0; s < t.nseg; ++s) {
         fixed_len += t.lit_len[s] + t.widths[s];
       }
-      if (!lengths_only && bytes_out != nullptr) {
+      if (!lengths_only) {
         bytes_out->reserve(bytes_out->size() +
                            (static_cast<size_t>(t.nconf) * fixed_len));
       }
@@ -11804,7 +11854,7 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
             return false;
           }
           const uint32_t len = ReadBE32(ep);
-          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+          if (std::cmp_less(region_end - (ep + 4), len)) {
             return false;
           }
           if (!is_null) {
@@ -12595,7 +12645,7 @@ bool ValidateFastRandomAccessNumericRegion(const char* region,
       if (ncodes == 0U || (param != 0U && ncodes != param)) {
         return false;
       }
-      const uint32_t cw =
+      const auto cw =
           static_cast<uint32_t>(pax_detail::BitsNeeded(ncodes - 1U));
       const size_t code_bytes =
           ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
@@ -12716,7 +12766,8 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
       if (r >= n) {
         return false;
       }
-      dst[i] = static_cast<int64_t>(pax_detail::ReadBE64(region + (r * 8)));
+      dst[i] = static_cast<int64_t>(
+          pax_detail::ReadBE64(region + (static_cast<size_t>(r) * 8)));
     }
     return true;
   }
@@ -12968,7 +13019,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
         }
         const uint32_t len = pax_detail::ReadBE32(p);
         p += 4;
-        if (static_cast<size_t>(region_end - p) < len) {
+        if (std::cmp_less(region_end - p, len)) {
           return false;
         }
         if (((in_w >> bi) & 1ULL) != 0U) {
@@ -13014,7 +13065,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
       }
       const uint32_t len = pax_detail::ReadBE32(p);
       p += 4;
-      if (static_cast<size_t>(region_end - p) < len) {
+      if (std::cmp_less(region_end - p, len)) {
         return false;
       }
       dict_bytes += len;
@@ -13085,7 +13136,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
       return false;
     }
     const char* stream = rtable + (static_cast<size_t>(nrestart) * 4U);
-    if (static_cast<size_t>(region_end - stream) < stream_len) {
+    if (std::cmp_less(region_end - stream, stream_len)) {
       return false;
     }
     const char* send = stream + stream_len;
@@ -13181,7 +13232,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
         return false;
       }
       const auto slen = static_cast<uint8_t>(*cursor++);
-      if (static_cast<size_t>(region_end - cursor) < slen) {
+      if (std::cmp_less(region_end - cursor, slen)) {
         return false;
       }
       symbols[s] = std::string_view(cursor, slen);
@@ -13287,7 +13338,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
         }
         const uint32_t len = pax_detail::ReadBE32(p);
         p += 4;
-        if (static_cast<size_t>(region_end - p) < len) {
+        if (std::cmp_less(region_end - p, len)) {
           return false;
         }
         dict_bytes += len;
@@ -13313,7 +13364,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
           return false;
         }
         const auto slen = static_cast<uint8_t>(*cur++);
-        if (static_cast<size_t>(region_end - cur) < slen) {
+        if (std::cmp_less(region_end - cur, slen)) {
           return false;
         }
         symbols[s] = std::string_view(cur, slen);
@@ -13521,7 +13572,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
             return false;
           }
           const uint32_t len = pax_detail::ReadBE32(ep);
-          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+          if (std::cmp_less(region_end - (ep + 4), len)) {
             return false;
           }
           if (row_alive) {
@@ -13546,7 +13597,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
             for (const auto& tn : tpl_needles) {
               bool eq = true;
               for (uint32_t s = 0; s < t.nseg; ++s) {
-                uint64_t u = static_cast<uint64_t>(seg_vals[s][conf_rank]);
+                auto u = static_cast<uint64_t>(seg_vals[s][conf_rank]);
                 if (t.widths[s] < kPow10.size()) {
                   u %= kPow10[t.widths[s]];
                 }
@@ -13603,7 +13654,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
             return false;
           }
           const uint32_t len = pax_detail::ReadBE32(ep);
-          if (static_cast<size_t>(region_end - (ep + 4)) < len) {
+          if (std::cmp_less(region_end - (ep + 4), len)) {
             return false;
           }
           if (row_alive) {
@@ -13623,7 +13674,7 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
           return false;
         }
         const uint32_t clen = static_cast<uint8_t>(*sp++);
-        if (static_cast<size_t>(send - sp) < clen) {
+        if (std::cmp_less(send - sp, clen)) {
           return false;
         }
         if (row_alive) {

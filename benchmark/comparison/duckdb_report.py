@@ -59,6 +59,14 @@ def audit(directory):
         expected_oltp.update((q, c, t, e) for q in args['oltp_workloads'] for c in args['clients']
                              if not args['oltp_cases'] or f'{q}:{c}' in args['oltp_cases']
                              for t in range(args['trials']) for e in args['oltp_engines'])
+    allowed_kinds = {'olap', 'oltp', 'load'}
+    if args['tpch_scale']:
+        allowed_kinds.add('tpch_load')
+    if args['secondary_indexes']:
+        allowed_kinds.add('index_build')
+    unknown_kinds = {r.get('kind') for r in records} - allowed_kinds
+    if unknown_kinds:
+        raise ValueError(f'unexpected record kind(s): {sorted(map(str, unknown_kinds))}')
     olap = [r for r in records if r['kind'] == 'olap']
     oltp = [r for r in records if r['kind'] == 'oltp']
     keys_olap = [(r['suite'], r['rows'], r['workload'], r['engine']) for r in olap]

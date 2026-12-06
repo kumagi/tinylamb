@@ -2246,6 +2246,12 @@ bool ByteSliceColumnSum(const PaxChunk& chunk, slot_t col, uint32_t g,
            (static_cast<platform::Int128>(1) << b);
   }
 #endif
+  if (sum <
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
+      sum >
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
   *sum_out = static_cast<int64_t>(sum);
   return true;
 }
@@ -2275,8 +2281,16 @@ bool PBitSColumnSum(const PaxChunk& chunk, slot_t col, uint32_t g,
   if (!ParsePBitSRegion(region, f.row_counts[g], f.params[off_idx], end, &p)) {
     return false;
   }
-  *sum_out = PaxChunk::PBitSFilteredSum(region, f.params[off_idx], p.n, end,
-                                        nullptr, nullptr);
+  platform::Int128 sum128 = 0;
+  std::ignore = PaxChunk::PBitSFilteredSum(region, f.params[off_idx], p.n, end,
+                                           nullptr, nullptr, &sum128);
+  if (sum128 <
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
+      sum128 >
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
+    return false;
+  }
+  *sum_out = static_cast<int64_t>(sum128);
   return true;
 }
 
@@ -3194,11 +3208,32 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
       (plan.op == AggOp::kMin || plan.op == AggOp::kMax)) {
     int64_t mn = 0, mx = 0;
     if (chunk.ColumnMinMax(plan.col, &mn, &mx) == Status::kSuccess) {
-      const uint64_t total = chunk.TotalRowCount();
-      res.count = total;
+      const PaxChunk::Footer& f = chunk.GetFooter();
+      uint64_t non_null_count = 0;
+      for (uint32_t g = 0; g < f.row_group_count; ++g) {
+        const uint16_t rc = f.row_counts[g];
+        const uint8_t* nbits = chunk.CellNullBits(g, plan.col);
+        if (nbits == nullptr) {
+          non_null_count += rc;
+        } else {
+          uint64_t nulls = 0;
+          const uint32_t full_bytes = rc >> 3;
+          for (uint32_t b = 0; b < full_bytes; ++b) {
+            nulls += static_cast<uint64_t>(__builtin_popcount(nbits[b]));
+          }
+          if ((rc & 7U) != 0U) {
+            const uint8_t mask =
+                static_cast<uint8_t>(0xFFU << (8U - (rc & 7U)));
+            nulls += static_cast<uint64_t>(
+                __builtin_popcount(nbits[full_bytes] & mask));
+          }
+          non_null_count += rc - nulls;
+        }
+      }
+      res.count = non_null_count;
       res.min_val = mn;
       res.max_val = mx;
-      res.valid = total > 0;
+      res.valid = non_null_count > 0;
       return res;
     }
   }
@@ -3908,9 +3943,12 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
         if (tr != nullptr && treg_end != nullptr &&
             ParseWaveletRRegion(tr, rc, f.params[toff], treg_end, &parsed) &&
             SelNonNullCount(sel, tnulls, 0, rc) == rc) {
-          const uint64_t normalized = WaveletRSumRange(parsed, 0, 0, rc);
-          const auto sum = static_cast<int64_t>(
-              (static_cast<uint64_t>(parsed.minimum) * rc) + normalized);
+          const platform::Int128 normalized =
+              WaveletRSumRange128(parsed, 0, 0, rc);
+          const platform::Int128 sum =
+              (static_cast<platform::Int128>(parsed.minimum) *
+               static_cast<platform::Int128>(rc)) +
+              normalized;
           if (!TryAccumulateScaledSum(plan.coeff, sum, &res.sum)) {
             return ReduceResult{};
           }
@@ -4797,10 +4835,9 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
     return ScanResult{};
   }
   // The kernel decodes the region as raw int64. When the caller supplies a
-  // schema, enforce the int64 contract: a varchar/double column's region
-  // decoded as int64 produced plausible-but-wrong hit counts/sums.
-  if (sc != nullptr && (col >= sc->ColumnCount() ||
-                        sc->GetColumn(col).Type() != ValueType::kInt64)) {
+  // schema, enforce the signed-int64 contract: a varchar/double/uint64
+  // column's region decoded as signed int64 produces wrong hit counts/sums.
+  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
     return ScanResult{};
   }
   if (workload != nullptr && sc != nullptr) {
@@ -5501,8 +5538,7 @@ StatusOr<ScanResult> VectorizedScanColumnInList(
       f.params.size() < f.column_offsets.size()) {
     return ScanResult{};
   }
-  if (sc != nullptr && (col >= sc->ColumnCount() ||
-                        sc->GetColumn(col).Type() != ValueType::kInt64)) {
+  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
     return ScanResult{};
   }
   if (workload != nullptr && sc != nullptr) {
@@ -9077,8 +9113,8 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
     // rows that survived the filter.
     PaxSelectionVector sel =
         BuildSelectionVector(chunk, plan.preds, g, all_inside);
-    r.count += sel.count;
     if (plan.count_only || plan.terms.empty()) {
+      r.count += sel.count;
       return Status::kSuccess;
     }
     if (sel.count == 0) {
@@ -9086,6 +9122,14 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
     }
 
     scratch.Decode(chunk, g, rc);
+    std::vector<const uint8_t*> term_nulls;
+    term_nulls.reserve(scratch.cols.size());
+    for (slot_t c : scratch.cols) {
+      const uint8_t* nb = RgColNullBits(f, g, c);
+      if (nb != nullptr) {
+        term_nulls.push_back(nb);
+      }
+    }
     auto tcol = [&](slot_t c) -> const std::vector<int64_t>& {
       size_t idx = static_cast<size_t>(
           std::lower_bound(scratch.cols.begin(), scratch.cols.end(), c) -
@@ -9093,7 +9137,9 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
       return scratch.bufs[idx];
     };
 
-    // Accumulate only the selected rows (iterate set bits).
+    // Accumulate only the selected rows (iterate set bits). Under SQL 3-valued
+    // logic, if any referenced term column is NULL for a row, the row's
+    // expression evaluates to NULL and neither contributes to sum nor count.
     const uint64_t nwords = sel.bits.size();
     for (uint64_t w = 0; w < nwords; ++w) {
       uint64_t bits = sel.bits[w];
@@ -9107,6 +9153,16 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
         uint16_t i = base + static_cast<uint16_t>(b);
         if (i >= rc) {
           break;
+        }
+        bool any_term_null = false;
+        for (const uint8_t* nb : term_nulls) {
+          if (((nb[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+            any_term_null = true;
+            break;
+          }
+        }
+        if (any_term_null) {
+          continue;
         }
         platform::Int128 acc = 0;
         for (const auto& t : plan.terms) {
@@ -9123,6 +9179,7 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
         if (!checked_add(r.sum, acc, &r.sum)) {
           return overflow();
         }
+        ++r.count;
       }
     }
     return Status::kSuccess;
@@ -9749,7 +9806,7 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
   // a short walk.
   struct GroupEntry {
     std::vector<int64_t> key;
-    platform::Int128 sum = 0;
+    int64_t sum = 0;
     uint64_t count = 0;
   };
   std::vector<GroupEntry> entries;
@@ -9807,21 +9864,16 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
       if (snulls != nullptr && ((snulls[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
         continue;
       }
-      entries[pos].sum += static_cast<platform::Int128>(sbuf[i]);
+      // Match row-level GoogleSQL SUM semantics: detect intermediate overflow
+      // in row order rather than letting later opposite-sign values cancel it.
+      if (__builtin_add_overflow(entries[pos].sum, sbuf[i],
+                                 &entries[pos].sum)) {
+        return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
+      }
       entries[pos].count += 1;
+      out[pos].sum = entries[pos].sum;
       out[pos].count = entries[pos].count;
     }
-  }
-  // The row-level SUM path raises "integer overflow in SUM" when a group
-  // total leaves int64; do the same instead of publishing a wrapped value.
-  for (size_t e = 0; e < entries.size(); ++e) {
-    if (entries[e].sum < static_cast<platform::Int128>(
-                             std::numeric_limits<int64_t>::min()) ||
-        entries[e].sum > static_cast<platform::Int128>(
-                             std::numeric_limits<int64_t>::max())) {
-      return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
-    }
-    out[e].sum = static_cast<int64_t>(entries[e].sum);
   }
   return out;
 } catch (const std::exception& error) {
@@ -9830,7 +9882,13 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
 
 std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
                                   bool descending, const Schema* sc,
-                                  WorkloadTracker* workload) {
+                                  WorkloadTracker* workload, bool* ok_out) {
+  auto set_ok = [ok_out](bool v) {
+    if (ok_out != nullptr) {
+      *ok_out = v;
+    }
+  };
+  set_ok(true);
   std::vector<TopKEntry> out;
   if (k == 0) {
     return out;
@@ -9841,10 +9899,11 @@ std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
           static_cast<size_t>(f.row_group_count) * f.column_count ||
       f.encodings.size() < f.column_offsets.size() ||
       f.params.size() < f.column_offsets.size()) {
+    set_ok(false);
     return out;
   }
-  if (sc != nullptr && (col >= sc->ColumnCount() ||
-                        sc->GetColumn(col).Type() != ValueType::kInt64)) {
+  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
+    set_ok(false);
     return out;
   }
   if (workload != nullptr && sc != nullptr) {
@@ -9887,6 +9946,7 @@ std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
         buf.resize(rc);
       }
       if (!TryDecodeInt64ColumnRg(chunk, col, g, buf.data())) {
+        set_ok(false);
         return {};
       }
       for (uint16_t i = 0; i < rc; ++i) {

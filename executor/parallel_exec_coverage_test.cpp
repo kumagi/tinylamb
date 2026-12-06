@@ -255,7 +255,9 @@ TEST_F(ParallelTableScanTest, PushedProjectionPreservesNullsAndDeferredRows) {
       BinaryExpressionExp(key, BinaryOperation::kEquals,
                           ConstantValueExp(Value(0))),
       schema_);
-  ASSERT_TRUE(zero_key.has_value());
+  if (!zero_key.has_value()) {
+    FAIL();
+  }
   relational_detail::CompiledScanFilter disjunction;
   disjunction.disjunctive_branches.resize(2);
   disjunction.disjunctive_branches[0].residual.push_back(ratio);
@@ -546,7 +548,9 @@ TEST_F(ParallelTableScanTest, NarrowDictionaryOrPreservesNullAndLikeMatches) {
             label, negated ? BinaryOperation::kNotLike : BinaryOperation::kLike,
             ConstantValueExp(Value("a%"))),
         projected);
-    ASSERT_TRUE(pattern.has_value());
+    if (!pattern.has_value()) {
+      FAIL();
+    }
     relational_detail::CompiledScanFilter filter;
     filter.disjunctive_branches.resize(2);
     filter.disjunctive_branches[0].residual.push_back(is_null);
@@ -608,7 +612,9 @@ TEST_F(ParallelTableScanTest, DisjunctivePrebuiltExistsPreservesNullSemantics) {
       BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
                           ConstantValueExp(Value(2))),
       projected);
-  ASSERT_TRUE(fallback.has_value());
+  if (!fallback.has_value()) {
+    FAIL();
+  }
   const auto bounded = relational_detail::CompileScanFilter(
       {BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kLessThan,
                            ConstantValueExp(Value(256)))},
@@ -969,8 +975,14 @@ TEST_P(ParallelPackedExistsTest, MatchesBothKeysAndRejectsNull) {
   struct RestoreColumnarLimit {
     ProcessMemoryBudget& pool;
     size_t limit;
+    RestoreColumnarLimit(ProcessMemoryBudget& p, size_t l)
+        : pool(p), limit(l) {}
+    RestoreColumnarLimit(const RestoreColumnarLimit&) = delete;
+    RestoreColumnarLimit& operator=(const RestoreColumnarLimit&) = delete;
+    RestoreColumnarLimit(RestoreColumnarLimit&&) = delete;
+    RestoreColumnarLimit& operator=(RestoreColumnarLimit&&) = delete;
     ~RestoreColumnarLimit() { pool.SetColumnarPoolLimitForTest(limit); }
-  } restore{.pool = pool, .limit = pool.ColumnarPoolLimit()};
+  } restore(pool, pool.ColumnarPoolLimit());
   const bool use_tlcs = GetParam() == PackedExistsStorage::kTlcs;
   if (!use_tlcs) {
     pool.SetColumnarPoolLimitForTest(1);
@@ -1366,7 +1378,7 @@ TEST_F(ParallelTableScanTest, ScalarFoldLatchesConsumerFailures) {
 
   const auto folded = scan.TryFoldLSTableBlocks(
       4, [&](size_t, const LSTablePageBlock&, const uint32_t*, size_t) {
-        return failure;
+        return Status(failure);
       });
   const size_t rows_after_failure = scan.NextBatch(&batch);
 

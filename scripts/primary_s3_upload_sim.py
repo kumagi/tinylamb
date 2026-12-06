@@ -175,7 +175,10 @@ def parse_args(argv=None):
         default=20.0,
         help="Simulated duration in seconds (default: 20.0).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        parser.error(f"duration must be a finite positive number (got {args.duration!r})")
+    return args
 
 
 def main(argv=None):

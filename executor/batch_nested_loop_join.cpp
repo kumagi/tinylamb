@@ -411,7 +411,19 @@ void BatchNestedLoopJoin::EnsureMaterialized() {
     return;
   }
   materialized_ = true;
-  ExecuteBlockJoin();
+  try {
+    ExecuteBlockJoin();
+  } catch (const std::bad_alloc&) {
+    decltype(output_){}.swap(output_);
+    output_offset_ = 0;
+    charge_.ReleaseAll();
+    FailWith(Status::kMemoryLimitExceeded);
+  } catch (const std::exception& e) {
+    decltype(output_){}.swap(output_);
+    output_offset_ = 0;
+    charge_.ReleaseAll();
+    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
+  }
 }
 
 void BatchNestedLoopJoin::MaterializePipeline() { EnsureMaterialized(); }

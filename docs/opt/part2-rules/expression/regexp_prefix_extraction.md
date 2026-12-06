@@ -52,26 +52,26 @@ if ((name == "regexp_contains" || name == "regexp_like" ||
   - 入力が NULL でない非 VARCHAR 定数。
 - パターン文字列を `ExtractRegexPrefix` により解析し、先頭が `^` で始まり、エスケープされていないメタ文字（`.` `*` `+` `?` `[` `(` `|` `\` 等）が現れるまでの接頭辞 `prefix` と、その後の `remainder` を取得します。
 - `remainder` に応じて以下のように分岐します。
-  - `remainder == "$"`、または `full_match`（`regexp_match`）で `remainder` が空文字列: 完全一致として等値比較 `=` に置換（ただしタイムスタンプ形状でないこと）。
-  - `remainder` が `".*"`, `".*$"`, または `full_match` でない場合の空文字列 `""`: 前方一致として `LIKE 'prefix%'` に置換（ただし接頭辞に LIKE ワイルドカード `%` / `_` およびエスケープ文字 `\` を含まないこと、`!HasLikeWildcard(prefix) && !HasLikeEscape(prefix)`）。
+  - `remainder == "$"`、または `full_match`（`regexp_match`）で `remainder` が空文字列: 完全一致として等値比較 `=` に置換（ただし `!TimestampShapedConstant(prefix) && !IsStructJson(prefix)` を満たすこと）。
+  - `!full_match` かつ `remainder` が `".*"` または空文字列 `""`: 前方一致として `LIKE 'prefix%'` に置換（ただし接頭辞に LIKE ワイルドカード `%` / `_` およびエスケープ文字 `\` を含まないこと、`!HasLikeWildcard(prefix) && !HasLikeEscape(prefix)`）。`".*$"` は LIKE 分岐の対象外です。
 
 ## 意味論的根拠と三値論理・例外保護
 
-完全一致 `=` への置き換えにおいては、**タイムスタンプ形状リテラルの除外**が必須の guard となります。
+完全一致 `=` への置き換えにおいては、**タイムスタンプ形状および構造体 JSON 形状リテラルの除外**が必須の guard となります。
 
 ```cpp
 if ((remainder == "$" || (full_match && remainder.empty())) &&
     // `=` coerces timestamp-shaped varchars to epoch
-    // comparison; REGEXP_* compares bytes.  Refuse the
-    // rewrite for timestamp-shaped matches.
-    !TimestampShapedConstant(prefix)) {
+    // comparison and compares brace-wrapped varchars via
+    // StructJsonCompare (ignoring whitespace); REGEXP_*
+    // compares raw bytes.  Refuse the rewrite for either.
+    !TimestampShapedConstant(prefix) && !IsStructJson(prefix)) {
   return BinaryExpressionExp(
       input, BinaryOperation::kEquals,
       ConstantValueExp(Value(std::string(prefix))));
 }
 // ...(省略: LIKE 分岐)...
-if ((remainder == ".*" || remainder == ".*$" ||
-     (!full_match && remainder.empty())) &&
+if (((!full_match && (remainder == ".*" || remainder.empty()))) &&
     !HasLikeWildcard(prefix) && !HasLikeEscape(prefix)) {
   return BinaryExpressionExp(
       input, BinaryOperation::kLike,

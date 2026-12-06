@@ -448,7 +448,27 @@ size_t MergeJoin::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0) {
     return 0;
   }
-  Materialize();
+  try {
+    Materialize();
+  } catch (const std::bad_alloc&) {
+    decltype(left_rows_){}.swap(left_rows_);
+    decltype(left_positions_){}.swap(left_positions_);
+    decltype(right_rows_){}.swap(right_rows_);
+    decltype(output_){}.swap(output_);
+    decltype(output_positions_){}.swap(output_positions_);
+    materialized_charge_.ReleaseAll();
+    FailWith(Status::kMemoryLimitExceeded);
+    return 0;
+  } catch (const std::exception& e) {
+    decltype(left_rows_){}.swap(left_rows_);
+    decltype(left_positions_){}.swap(left_positions_);
+    decltype(right_rows_){}.swap(right_rows_);
+    decltype(output_){}.swap(output_);
+    decltype(output_positions_){}.swap(output_positions_);
+    materialized_charge_.ReleaseAll();
+    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
+    return 0;
+  }
   if (GetStatus() != Status::kSuccess) {
     return 0;
   }

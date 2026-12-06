@@ -36,6 +36,8 @@ struct PostgresServerOptions {
   // ("too many connections") before closing the socket.
   size_t max_connections{1024};
   // Per-session caps on extended-query prepared statements and portals.
+  // Zero disables the cap (unlimited; unlike max_connections=0, which rejects
+  // all connections).
   size_t max_prepared_statements{1024};
   size_t max_portals{1024};
   // Truncate a torn/unparsable WAL tail to its intact prefix at boot instead

@@ -383,16 +383,17 @@ bool IsCopyFrom(std::string_view sql) {
   size_t depth = 0;
   while (pos < sql.size()) {
     const char c = sql[pos];
-    if (c == '\'' || c == '"') {
+    if (c == '\'' || c == '"' || c == '`') {
       const char quote = c;
       ++pos;
       while (pos < sql.size()) {
-        if (quote == '\'' && sql[pos] == '\\' && pos + 1 < sql.size()) {
+        if ((quote == '\'' || quote == '`') && sql[pos] == '\\' &&
+            pos + 1 < sql.size()) {
           pos += 2;
           continue;
         }
         if (sql[pos++] == quote) {
-          if (pos < sql.size() && sql[pos] == quote) {
+          if (quote != '`' && pos < sql.size() && sql[pos] == quote) {
             ++pos;
           } else {
             break;
@@ -810,8 +811,8 @@ class PostgresServer::
     Impl {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): RNG is entropy-seeded below.
-  Impl(const std::string& database_path, PostgresServerOptions options)
-      : database_path_(database_path), options_(std::move(options)) {
+  Impl(std::string database_path, PostgresServerOptions options)
+      : database_path_(std::move(database_path)), options_(std::move(options)) {
     try {
       std::random_device entropy;
       std::seed_seq seed{entropy(), entropy(), entropy(), entropy()};
@@ -1083,7 +1084,11 @@ class PostgresServer::
         }
         if (alive && clients_.contains(fd) &&
             (flags & platform::kPollWritable) != 0U) {
-          alive = WriteClient(fd);
+          try {
+            alive = WriteClient(fd);
+          } catch (const std::bad_alloc&) {
+            alive = false;
+          }
         }
         if ((flags & platform::kPollError) != 0U) {
           alive = false;
@@ -1096,7 +1101,10 @@ class PostgresServer::
           // queued T/D/C/Z bytes a chance to reach the peer before
           // CloseClient discards them; the connection still dies here.
           if (alive && clients_.contains(fd)) {
-            WriteClient(fd);
+            try {
+              WriteClient(fd);
+            } catch (const std::bad_alloc&) {
+            }
           }
           alive = false;
         }
@@ -1315,75 +1323,6 @@ class PostgresServer::
   };
 
   struct Client {
-    Client(platform::SocketFd socket, uint64_t identifier, uint32_t secret_key,
-           bool create_plan_cache = true)
-        : fd(socket),
-          id(identifier),
-          secret(secret_key),
-          plan_cache(create_plan_cache
-                         ? std::make_unique<PreparedPlanSessionCache>()
-                         : nullptr),
-          reply_socket(create_plan_cache ? std::make_shared<ReplySocket>(socket)
-                                         : nullptr) {}
-    platform::SocketFd fd;
-    uint64_t id;
-    uint32_t secret;
-    bool startup_complete{false};
-    bool awaiting_password{false};
-    bool close_after_write{false};
-    bool cancel_requested{false};
-    // True once this session's open block executed a catalog DDL statement.
-    bool open_block_has_ddl{false};
-    // A FIN does not discard complete messages buffered behind a worker.
-    bool peer_eof_seen{false};
-    std::string input;
-    std::string output;
-    size_t output_offset{0};
-    uint32_t registered_events{platform::kPollReadable |
-                               platform::kPollPeerClosed};
-    std::string user;
-    std::string database;
-    std::string peer_addr;
-    std::unique_ptr<TransactionContext> transaction;
-    std::unique_ptr<PreparedPlanSessionCache> plan_cache;
-    std::shared_ptr<ReplySocket> reply_socket{};
-    // The socket owner retains one empty worker shell between requests.
-    // Its transaction/cache have already moved back before it is recycled.
-    std::unique_ptr<Client> worker_shell;
-    char transaction_status{'I'};
-    bool session_default_read_only{false};
-    bool transaction_read_only{false};
-    bool transaction_has_snapshot{false};
-    bool read_query_in_flight{false};
-    // CREATE VIEW / CREATE FUNCTION register into thread-local frontend
-    // registries on the event-loop thread; a read query offloaded to a
-    // worker would not see those session objects. Once a session created
-    // one, every later query stays on the loop thread.
-    bool session_has_temp_objects{false};
-    // When a read is offloaded to a worker, last_activity stops advancing
-    // until the completion returns. Track the offload time separately so a
-    // hung worker cannot pin the fd (and its buffers) past idle_timeout:
-    // in-flight connections are swept on the same timeout measured from
-    // here. ProcessReadCompletions drops completions for an unknown client
-    // id, so closing is safe.
-    std::chrono::steady_clock::time_point read_started_at{};
-    std::chrono::steady_clock::time_point last_activity{
-        std::chrono::steady_clock::now()};
-    bool output_overflow = false;
-    bool fatal_error_queued = false;
-    std::string application_name;
-    bool permit_deferred_commit{false};
-    lsn_t reply_durability_target{0};
-    std::unique_ptr<ActiveSelectStream> active_stream;
-    // Cached wire frames for exact-SQL literal queries. The cache belongs to
-    // the connection that produced it: a literal reply can embed session
-    // state (a session constant's value), so it must never be handed to
-    // another connection. The process-wide byte budget in Impl keeps the
-    // per-connection caches from multiplying the resident memory.
-    std::unordered_map<std::string, std::string, SqlTextHash, std::equal_to<>>
-        literal_constant_replies;
-    size_t literal_constant_reply_bytes{0};
-
     // PostgreSQL v3 Extended Query Protocol per-session state.
     struct PreparedStatementState {
       std::string query;
@@ -1401,12 +1340,82 @@ class PostgresServer::
       bool cancelled{false};
       std::unique_ptr<ActiveSelectStream> stream;
     };
-    std::unordered_map<std::string, PreparedStatementState> prepared_statements;
-    std::unordered_map<std::string, PortalState> portals;
+
+    Client(platform::SocketFd socket, uint64_t identifier, uint32_t secret_key,
+           bool create_plan_cache = true)
+        : id(identifier),
+          plan_cache(create_plan_cache
+                         ? std::make_unique<PreparedPlanSessionCache>()
+                         : nullptr),
+          reply_socket(create_plan_cache ? std::make_shared<ReplySocket>(socket)
+                                         : nullptr),
+          fd(socket),
+          secret(secret_key) {}
+
+    uint64_t id;
+    size_t output_offset{0};
+    std::unique_ptr<TransactionContext> transaction;
+    std::unique_ptr<PreparedPlanSessionCache> plan_cache;
+    // The socket owner retains one empty worker shell between requests.
+    // Its transaction/cache have already moved back before it is recycled.
+    std::unique_ptr<Client> worker_shell;
+    // When a read is offloaded to a worker, last_activity stops advancing
+    // until the completion returns. Track the offload time separately so a
+    // hung worker cannot pin the fd (and its buffers) past idle_timeout:
+    // in-flight connections are swept on the same timeout measured from
+    // here. ProcessReadCompletions drops completions for an unknown client
+    // id, so closing is safe.
+    std::chrono::steady_clock::time_point read_started_at{};
+    std::chrono::steady_clock::time_point last_activity{
+        std::chrono::steady_clock::now()};
+    lsn_t reply_durability_target{0};
+    std::unique_ptr<ActiveSelectStream> active_stream;
+    size_t literal_constant_reply_bytes{0};
     // Implicit transaction spanning an Extended Query pipeline (between the
     // first Execute without BEGIN and the next Sync). Rolled back on error and
     // committed on Sync (PostgreSQL §54.2.4 Pipelining).
     std::unique_ptr<TransactionContext> extended_implicit_txn;
+    std::shared_ptr<ReplySocket> reply_socket{};
+    std::string input;
+    std::string output;
+    std::string user;
+    std::string database;
+    std::string peer_addr;
+    std::string application_name;
+    // Cached wire frames for exact-SQL literal queries. The cache belongs to
+    // the connection that produced it: a literal reply can embed session
+    // state (a session constant's value), so it must never be handed to
+    // another connection. The process-wide byte budget in Impl keeps the
+    // per-connection caches from multiplying the resident memory.
+    std::unordered_map<std::string, std::string, SqlTextHash, std::equal_to<>>
+        literal_constant_replies;
+    std::unordered_map<std::string, PreparedStatementState> prepared_statements;
+    std::unordered_map<std::string, PortalState> portals;
+    platform::SocketFd fd;
+    uint32_t secret;
+    uint32_t registered_events{platform::kPollReadable |
+                               platform::kPollPeerClosed};
+    bool startup_complete{false};
+    bool awaiting_password{false};
+    bool close_after_write{false};
+    bool cancel_requested{false};
+    // True once this session's open block executed a catalog DDL statement.
+    bool open_block_has_ddl{false};
+    // A FIN does not discard complete messages buffered behind a worker.
+    bool peer_eof_seen{false};
+    char transaction_status{'I'};
+    bool session_default_read_only{false};
+    bool transaction_read_only{false};
+    bool transaction_has_snapshot{false};
+    bool read_query_in_flight{false};
+    // CREATE VIEW / CREATE FUNCTION register into thread-local frontend
+    // registries on the event-loop thread; a read query offloaded to a
+    // worker would not see those session objects. Once a session created
+    // one, every later query stays on the loop thread.
+    bool session_has_temp_objects{false};
+    bool output_overflow = false;
+    bool fatal_error_queued = false;
+    bool permit_deferred_commit{false};
     bool extended_implicit_has_ddl{false};
     // Set after an error in an Extended Query message; subsequent P/B/D/E/C
     // messages are ignored until Sync ('S') clears it.
@@ -1427,8 +1436,8 @@ class PostgresServer::
   };
 
   struct ReadCompletion {
-    platform::SocketFd client_fd;
-    uint64_t client_id;
+    platform::SocketFd client_fd{platform::kInvalidSocketFd};
+    uint64_t client_id{0};
     std::string response;
     std::unique_ptr<Client> session;
     std::string literal_constant_sql;
@@ -1712,9 +1721,8 @@ class PostgresServer::
     // Uninitialized on purpose: RecvSocket returns the number of valid
     // bytes and nothing reads past it, so the 8 KiB zero-fill per call
     // would just be hot-path memset.
-    std::array<char, 8192>
-        buffer;  // NOLINT(cppcoreguidelines-pro-type-member-init)
-                 // only bytes read are used
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+    std::array<char, 8192> buffer;
     bool eof_seen = false;
     bool read_blocked = false;
     constexpr size_t kMaxCachedPacketsPerRead = 32;
@@ -2343,7 +2351,7 @@ class PostgresServer::
         const StatusOr<uint32_t> target_pid = pgwire::ReadUint32(packet, 8);
         const StatusOr<uint32_t> target_secret = pgwire::ReadUint32(packet, 12);
         if (target_pid.HasValue() && target_secret.HasValue() &&
-            target_pid.Value() == static_cast<uint32_t>(platform::GetPid())) {
+            std::cmp_equal(target_pid.Value(), platform::GetPid())) {
           HandleCancelRequest(client.fd, target_secret.Value());
         }
       }
@@ -2413,7 +2421,7 @@ class PostgresServer::
           upper_enc != "UNICODE" && upper_enc != "SQL_ASCII") {
         Queue(client,
               pgwire::ErrorResponse(
-                  "invalid value for parameter \"client_encoding\": \"" +
+                  R"(invalid value for parameter "client_encoding": ")" +
                       encoding->second + "\"",
                   "28000", "FATAL"));
         client.close_after_write = true;
@@ -2505,7 +2513,7 @@ class PostgresServer::
     return true;
   }
 
-  void DestroyUnnamedPreparedAndPortal(Client& client) {
+  static void DestroyUnnamedPreparedAndPortal(Client& client) {
     if (!client.prepared_statements.empty()) {
       client.prepared_statements.erase("");
     }
@@ -2879,9 +2887,9 @@ class PostgresServer::
                     SqlStateForStatus(executed.GetStatus(), "42601"));
                 return;
               }
-            } else if (executed.Value().Statement() &&
-                       *executed.Value().Statement() ==
-                           StatementType::kSelect) {
+            } else if (const auto stmt_type = executed.Value().Statement();
+                       stmt_type.has_value() &&
+                       *stmt_type == StatementType::kSelect) {
               result_column_types = executed.Value().ColumnTypes();
             }
           } catch (const std::exception&) {
@@ -3022,8 +3030,8 @@ class PostgresServer::
                                  "08P01");
             return;
           }
-        } catch (...) {
-          // Defer non-format probe failures to Describe/Execute.
+        } catch (...) {  // NOLINT(bugprone-empty-catch): defer non-format probe
+                         // failures to Describe/Execute.
         }
       }
     }
@@ -3986,17 +3994,19 @@ class PostgresServer::
         client.session_has_temp_objects = true;
       }
       if (type == StatementType::kSelect) {
-        const std::optional<std::vector<ValueType>>* expected_types = nullptr;
+        const std::vector<ValueType>* expected_types = nullptr;
         if (portal.result_column_types.has_value()) {
-          expected_types = &portal.result_column_types;
+          expected_types = &*portal.result_column_types;
         } else if (const auto stmt_it =
                        client.prepared_statements.find(portal.statement_name);
-                   stmt_it != client.prepared_statements.end() &&
-                   stmt_it->second.result_column_types.has_value()) {
-          expected_types = &stmt_it->second.result_column_types;
+                   stmt_it != client.prepared_statements.end()) {
+          if (const auto& stmt_types = stmt_it->second.result_column_types;
+              stmt_types.has_value()) {
+            expected_types = &*stmt_types;
+          }
         }
         if (expected_types != nullptr &&
-            !ResultTypesMatch(**expected_types, result->ColumnTypes())) {
+            !ResultTypesMatch(*expected_types, result->ColumnTypes())) {
           fail_exec("cached plan must not change result type", "XX000");
           return;
         }
@@ -4662,8 +4672,8 @@ class PostgresServer::
           columns[i].pg_type_oid = 1700;  // numeric
           columns[i].pg_type_length = -1;
           if (col.NumericPrecision() > 0) {
-            const int32_t scale =
-                col.HasNumericScale() ? static_cast<int32_t>(col.NumericScale())
+            const int32_t scale = col.HasNumericScale()
+                                      ? static_cast<int32_t>(col.NumericScale())
                                       : 0;
             columns[i].pg_type_modifier =
                 ((static_cast<int32_t>(col.NumericPrecision()) << 16) | scale) +
@@ -5514,9 +5524,9 @@ class PostgresServer::
       if (tokens[t].upper != "FOR") {
         continue;
       }
-      size_t end_tok = t;
+      size_t end_tok = t + 1;
       if (tokens[t + 1].upper == "UPDATE" || tokens[t + 1].upper == "SHARE") {
-        end_tok = t + 1;
+        // end_tok is already t + 1.
       } else if (t + 2 < tokens.size() && tokens[t + 1].upper == "KEY" &&
                  tokens[t + 2].upper == "SHARE") {
         end_tok = t + 2;
@@ -5543,11 +5553,57 @@ class PostgresServer::
     return out;
   }
 
-  // Strip `ANALYZE` from `EXPLAIN [PIPELINE] ANALYZE ...` so metadata-only
+  // Strip `ANALYZE` from `EXPLAIN [PIPELINE] ANALYZE ...` and disable
+  // `ANALYZE` inside `EXPLAIN (ANALYZE [TRUE|ON|1], ...)` so metadata-only
   // Describe/Bind probes plan without executing the query.
   static std::string StripExplainAnalyze(std::string_view sql) {
     const std::vector<LockingTokenSpan> tokens = TokenizeForLockingScan(sql);
     if (tokens.size() < 2 || tokens[0].upper != "EXPLAIN") {
+      return std::string(sql);
+    }
+    if (tokens[1].upper == "(" && tokens.size() >= 3 &&
+        tokens[2].upper != "(" && tokens[2].upper != "SELECT" &&
+        tokens[2].upper != "WITH") {
+      size_t close_idx = tokens.size();
+      int depth = 1;
+      for (size_t t = 2; t < tokens.size(); ++t) {
+        if (tokens[t].upper == "(") {
+          ++depth;
+        } else if (tokens[t].upper == ")") {
+          --depth;
+          if (depth == 0) {
+            close_idx = t;
+            break;
+          }
+        }
+      }
+      if (close_idx < tokens.size()) {
+        std::vector<std::pair<size_t, size_t>> analyze_spans;
+        for (size_t t = 2; t < close_idx; ++t) {
+          if (tokens[t].upper != "ANALYZE") {
+            continue;
+          }
+          if (t + 1 == close_idx || tokens[t + 1].upper == ",") {
+            analyze_spans.emplace_back(tokens[t].start, tokens[t].end);
+          } else if (tokens[t + 1].upper == "TRUE" ||
+                     tokens[t + 1].upper == "ON" ||
+                     (tokens[t + 1].upper == "__num__" &&
+                      sql.substr(tokens[t + 1].start,
+                                 tokens[t + 1].end - tokens[t + 1].start) ==
+                          "1")) {
+            analyze_spans.emplace_back(tokens[t].start, tokens[t + 1].end);
+            ++t;
+          }
+        }
+        if (!analyze_spans.empty()) {
+          std::string out(sql);
+          for (auto it = analyze_spans.rbegin(); it != analyze_spans.rend();
+               ++it) {
+            out.replace(it->first, it->second - it->first, "ANALYZE FALSE");
+          }
+          return out;
+        }
+      }
       return std::string(sql);
     }
     size_t analyze_idx = 0;
@@ -6377,6 +6433,17 @@ class PostgresServer::
         std::mutex& mutex;
         std::atomic<size_t>& counter;
         std::condition_variable& ready;
+        PotentialCommitGuard(bool& active_ref, std::mutex& mutex_ref,
+                             std::atomic<size_t>& counter_ref,
+                             std::condition_variable& ready_ref)
+            : active(active_ref),
+              mutex(mutex_ref),
+              counter(counter_ref),
+              ready(ready_ref) {}
+        PotentialCommitGuard(const PotentialCommitGuard&) = delete;
+        PotentialCommitGuard& operator=(const PotentialCommitGuard&) = delete;
+        PotentialCommitGuard(PotentialCommitGuard&&) = delete;
+        PotentialCommitGuard& operator=(PotentialCommitGuard&&) = delete;
         void Release() {
           if (active) {
             {
@@ -6390,13 +6457,12 @@ class PostgresServer::
         ~PotentialCommitGuard() {
           try {
             Release();
-          } catch (...) {
+          } catch (...) {  // NOLINT(bugprone-empty-catch): destructor cannot
+                           // throw.
           }
         }
-      } commit_guard{.active = task.potential_commit,
-                     .mutex = durability_mutex_,
-                     .counter = potential_commit_tasks_,
-                     .ready = durability_ready_};
+      } commit_guard(task.potential_commit, durability_mutex_,
+                     potential_commit_tasks_, durability_ready_);
       try {
         ReadCompletion completion{.client_fd = task.client_fd,
                                   .client_id = task.client_id,
@@ -7311,8 +7377,8 @@ class PostgresServer::
                 } else if (st == Status::kConflicts) {
                   remaining.push_back(phys_name);
                 } else {
-                  LOG(WARN) << "failed to drop session temp table "
-                            << phys_name << ": " << StatusMessage(st);
+                  LOG(WARN) << "failed to drop session temp table " << phys_name
+                            << ": " << StatusMessage(st);
                 }
               }
               temp_tables = std::move(remaining);

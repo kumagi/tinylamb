@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -55,6 +56,14 @@ def main():
                              if not oltp_cases or f'{q}:{c}' in oltp_cases
                              for t in range(args['trials'])
                              for e in oltp_engines)
+    allowed_kinds = {'olap', 'oltp', 'load'}
+    if args.get('tpch_scale'):
+        allowed_kinds.add('tpch_load')
+    if args.get('secondary_indexes'):
+        allowed_kinds.add('index_build')
+    unknown_kinds = {r.get('kind') for r in records} - allowed_kinds
+    if unknown_kinds:
+        raise ValueError(f'unexpected record kind(s): {sorted(map(str, unknown_kinds))}')
     actual_olap = [(r['suite'], r['rows'], r['workload'], r['engine']) for r in olap]
     actual_oltp = [(r['workload'], r['clients'], r['trial'], r['engine']) for r in oltp]
     if set(actual_olap) != expected_olap or len(actual_olap) != len(expected_olap):
@@ -62,7 +71,13 @@ def main():
     if set(actual_oltp) != expected_oltp or len(actual_oltp) != len(expected_oltp):
         raise ValueError('OLTP records contain missing, duplicate or unexpected measurements')
     for r in olap:
-        if not r['correct'] or not r['stable'] or len(r['samples_ms']) != args['repeats']:
+        samples = r.get('samples_ms')
+        median = r.get('median_ms')
+        if (not r['correct'] or not r['stable'] or r.get('status', 'ok') != 'ok'
+                or not samples or len(samples) != args['repeats']
+                or not all(type(s) in (int, float) and math.isfinite(s) and s > 0 for s in samples)
+                or type(median) not in (int, float) or not math.isfinite(median)
+                or not math.isclose(statistics.median(samples), median, rel_tol=1e-12)):
             raise ValueError(f"invalid OLAP samples for {r['engine']} {r['workload']}")
     for r in oltp:
         if not r['valid'] or r['validation_failures']:

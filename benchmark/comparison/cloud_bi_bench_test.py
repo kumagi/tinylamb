@@ -87,8 +87,9 @@ class CloudBIQueriesTest(unittest.TestCase):
             "engines_completed": ["tinylamb"],
             "records": [{"suite": "PBench"}],
         })
-        # Legacy completed measurements.json without `complete` key still passes.
-        bench.validate_measurements_complete({"records": [{"suite": "PBench"}]})
+        # Missing `complete` key or `engines_requested` must be rejected.
+        with self.assertRaises(ValueError):
+            bench.validate_measurements_complete({"records": [{"suite": "PBench"}]})
 
     def test_duplicate_engines_rejected_in_run_and_cli(self):
         import argparse

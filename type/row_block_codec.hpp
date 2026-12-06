@@ -70,6 +70,19 @@ struct RowDecodeLimits {
                                     std::vector<Row>* rows_out,
                                     RowDecodeLimits limits = {});
 
+// Pull rows from one complete EncodeRowBlock frame without materializing a
+// vector<Row>. The frame must outlive the cursor. Next reuses out's value
+// buffer and applies the optional decode budget to each row independently.
+class RowBlockCursor {
+ public:
+  [[nodiscard]] Status Open(std::string_view frame);
+  [[nodiscard]] StatusOr<bool> Next(Row& out, RowDecodeLimits limits = {});
+
+ private:
+  uint32_t remaining_{0};
+  std::string_view payload_;
+};
+
 // Streams a framed Row block into `SpillSegmentWriter`. If supplied, the
 // scratch buffer is cleared and reused for the encoded block. Otherwise the
 // function uses a local buffer.

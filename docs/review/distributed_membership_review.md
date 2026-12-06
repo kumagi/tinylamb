@@ -10,7 +10,7 @@
 - 区分: 実態との乖離
 - 対象: docs/distributed_membership.md:131-145(§5)、:143(「旧設計の kAddNode/kRemoveNode/kShardConfig を廃止」)
 - 問題: 列挙型自体がリポジトリに存在せず、廃止対象も不在。読者は既存 FSM があると誤認しやすい。
-- 根拠: grep で MetaCmdType/ShardConfig/kSealEpoch/DurabilityMode すべて 0 件。nodeid_t も common/constants.hpp:253-257(lsn_t/txn_id_t/page_id_t/slot_t/bin_size_t のエイリアス群)に存在しない。
+- 根拠: grep で MetaCmdType/ShardConfig/kSealEpoch/DurabilityMode すべて 0 件。nodeid_t も common/constants.hpp:245-249(lsn_t/txn_id_t/page_id_t/slot_t/bin_size_t のエイリアス群)に存在しない。
 - 提案: 冒頭に「本書は設計仕様。WP-2a/2b で新設」と注記。§5 を「新設 enum 定義」と明示。
 
 ### M-2: 運用インターフェース(tinylamb_admin)全体が未実装で §7/§8/§9 の手順が実行不可能

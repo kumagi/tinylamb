@@ -170,13 +170,27 @@ class DistinctOutputSource final : public PipelineSource {
   }
 
   Status Open(PipelineContext* ctx) override {
+    if (!open_error_.ok()) {
+      return open_error_;
+    }
+    if (opened_) {
+      return Status::kSuccess;
+    }
     if (!has_seq_suffix_) {
+      opened_ = true;
       return Status::kSuccess;
     }
     if (payload_width_ > std::numeric_limits<slot_t>::max()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "distinct spill sequence column index out of range");
+      open_error_ =
+          StatusError(StatusCode::kInvalidArgument,
+                      "distinct spill sequence column index out of range");
+      return open_error_;
     }
+    auto fail_open = [&](Status st) -> Status {
+      open_error_ = std::move(st);
+      leaves_.DropAll();
+      return open_error_;
+    };
     // Preserve input order across partitions by deduplicating all leaves into a
     // single ExternalSorter sorted by the original sequence tag. Split budget
     // with BuildSkewSorter so both active sorters stay inside budget_bytes_.
@@ -192,35 +206,55 @@ class DistinctOutputSource final : public PipelineSource {
     auto order_sorter = std::make_unique<ExternalSorter>(std::move(opts));
     for (size_t li = 0; li < leaves_.leaves.size(); ++li) {
       const PartitionLeaf& leaf = leaves_.leaves[li];
-      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
-                       BuildSkewSorter(leaf, open_budget));
+      auto sk_or = BuildSkewSorter(leaf, open_budget);
+      if (!sk_or.HasValue()) {
+        return fail_open(sk_or.GetStatus());
+      }
+      auto sk = sk_or.MoveValue();
       Row row;
       Row prev_key;
       bool have_prev = false;
       while (true) {
-        ASSIGN_OR_RETURN(bool, has, sk->NextRow(&row));
-        if (!has) {
+        auto has_or = sk->NextRow(&row);
+        if (!has_or.HasValue()) {
+          return fail_open(has_or.GetStatus());
+        }
+        if (!has_or.Value()) {
           break;
         }
-        RETURN_IF_FAIL(CheckOrderSequence(row));
-        ASSIGN_OR_RETURN(Row, key, ExtractKey(row));
+        if (Status st = CheckOrderSequence(row); !st.ok()) {
+          return fail_open(std::move(st));
+        }
+        auto key_or = ExtractKey(row);
+        if (!key_or.HasValue()) {
+          return fail_open(key_or.GetStatus());
+        }
+        Row key = key_or.MoveValue();
         if (!have_prev || !relational_detail::GroupKeyEqual{}(prev_key, key)) {
           prev_key = std::move(key);
           have_prev = true;
           row.values_.resize(payload_width_ + 1);
-          RETURN_IF_FAIL(order_sorter->AddRow(std::move(row)));
+          if (Status st = order_sorter->AddRow(std::move(row)); !st.ok()) {
+            return fail_open(std::move(st));
+          }
         }
       }
       leaves_.DropLeaf(li);
     }
-    RETURN_IF_FAIL(order_sorter->Finish());
+    if (Status st = order_sorter->Finish(); !st.ok()) {
+      return fail_open(std::move(st));
+    }
     restored_order_sorter_ = std::move(order_sorter);
+    opened_ = true;
     return Status::kSuccess;
   }
 
   StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
                            size_t max_rows) override {
     out->Reset();
+    if (!open_error_.ok()) {
+      return open_error_;
+    }
     if (max_rows == 0) {
       return false;
     }
@@ -449,6 +483,8 @@ class DistinctOutputSource final : public PipelineSource {
   std::unique_ptr<ExternalSorter> restored_order_sorter_;
   Row prev_key_;
   bool have_prev_key_{false};
+  bool opened_{false};
+  Status open_error_{Status::kSuccess};
 };
 
 }  // namespace

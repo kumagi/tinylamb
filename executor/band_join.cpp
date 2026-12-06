@@ -615,7 +615,13 @@ void BandJoin::EnsureMaterialized() {
     return;
   }
   materialized_ = true;
-  materialize_error_ = Materialize();
+  try {
+    materialize_error_ = Materialize();
+  } catch (const std::bad_alloc&) {
+    materialize_error_ = Status::kMemoryLimitExceeded;
+  } catch (const std::exception& e) {
+    materialize_error_ = StatusError(StatusCode::kRuntimeError, e.what());
+  }
   decltype(left_rows_){}.swap(left_rows_);
   decltype(right_rows_){}.swap(right_rows_);
   decltype(right_keys_){}.swap(right_keys_);

@@ -889,6 +889,17 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     return decline();
   }
 
+  // Without frequency folding this path visits every matching build row for
+  // each probe. Prefer the grouped hash join's aggregate folding for large,
+  // duplicate-heavy inner joins. The integer span bounds the number of keys.
+  if (!is_left_join && !frequency_fold && !has_dense_rows &&
+      group_column >= 0 && probe_local_predicates.empty() &&
+      build_local_predicates.empty() && domain_span != 0 &&
+      dimension_rows / domain_span >= 16 &&
+      estimates[probe] >= kDefaultVectorSize) {
+    return decline();
+  }
+
   std::shared_ptr<const LSTableStore> probe_lstable_store;
   size_t lstable_blocks_per_morsel = 32;
   bool direct_block_index = false;

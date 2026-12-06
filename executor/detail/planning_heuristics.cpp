@@ -977,8 +977,11 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
   maps->frequencies.clear();
   maps->int_frequencies.clear();
   const size_t sample_target = JoinEstimateSampleTarget();
-  static const bool build_sampling_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER") != nullptr;
+  static const bool build_sampling_disabled = [] {
+    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
   const size_t total = right.TotalRows();
   maps->build_stride = build_sampling_disabled || total <= sample_target
                            ? 1
@@ -1105,8 +1108,11 @@ size_t ProbeJoinEstimate(const Relation& left,
   // scale the matched-key sum back up; near-tie estimates may flip ranking,
   // which is acceptable for a heuristic planner.
   const size_t sample_target = JoinEstimateSampleTarget();
-  static const bool probe_sampling_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER") != nullptr;
+  static const bool probe_sampling_disabled = [] {
+    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
   const size_t left_rows = left.TotalRows();
   const size_t stride = probe_sampling_disabled || left_rows <= sample_target
                             ? 1

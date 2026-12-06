@@ -35,7 +35,7 @@
 
 `RANGE` のオフセット境界は、整列キーの値から求める。オフセットを使う場合は、整列キーが一つだけで、数値であることを前提とする。昇順と降順では加減する向きを反転する。整数キーは 64 ビットの端に近い場合も倍精度へ丸めず、拡張精度で境界を計算する。`NULL` キーは、同じ `NULL` を持つ同順位グループとして扱う。
 
-オフセット自体の型と非負性は検査するが、整列キーが数値型かどうかはこの処理では検査しない。非数値キーをオフセット付きの `RANGE` に渡すと、数値変換の結果が `NaN` になる。その場合は型エラーを返さず、境界候補が見つからないときの代替処理または空フレームになる可能性がある。
+オフセット自体の型と非負性に加え、数値オフセット付きの `RANGE` では整列キーが数値型（`INT64` / `DOUBLE`）であることも検査する。非数値キーに数値オフセットを渡した場合は `kInvalidArgument` エラー（`RANGE numeric offset requires a numeric order key`）を返す（`INTERVAL` オフセットは日付キー向けの日数境界経路を使う）。
 
 三方式とも、`UNBOUNDED PRECEDING`、`offset PRECEDING`、`CURRENT ROW`、`offset FOLLOWING`、`UNBOUNDED FOLLOWING` を扱う。不正な型、負のオフセット、必要な整列キーの欠如は実行エラーになる。
 
@@ -52,7 +52,7 @@
 
 ウィンドウ順序がない場合は、全行を一つの同順位グループとみなす。除外を適用した後、集約の `WHERE` / `FILTER` を評価し、真になった行だけを集約へ渡す。
 
-このフィルタ式の評価に失敗した場合、現在の実装はエラーを伝えず、結果を `NULL` とみなして行を除外する。そのため、フィルタ内の演算エラーが単なる不採用に変わる可能性がある。
+このフィルタ式の評価に失敗した場合、エラーは `ASSIGN_OR_RETURN` によってそのままクエリエラーとして伝播する（グループ集約の `AGG(x WHERE ...)` と同じ意味論であり、黙って行を除外しない）。
 
 ### 1.5 順位関数
 
@@ -90,15 +90,15 @@
 
 `DISTINCT` は、フレーム内の値を保存した配列を線形探索して重複を除く。`NULL` 同士とすべての `NaN` は同じ値として扱う。ハッシュ集合を使わないため、大きなフレームでは最悪で二乗時間になる。
 
-整数 `SUM` はオーバーフローを検査し、`AVG` は倍精度浮動小数点数を返す。二引数の統計関数は、両方の引数が非 `NULL` である行だけを使う。`APPROX_*` も値を保存し、正確に整列または計数する。集約内 `LIMIT` は、`ARRAY_AGG` と `STRING_AGG` に対して、フレーム順の値へ適用する。一方、集約内 `ORDER BY` の指定は保存されるだけで、この処理では参照しない。
+整数 `SUM` はオーバーフローを検査し、`AVG` は倍精度浮動小数点数を返す。二引数の統計関数は、両方の引数が非 `NULL` である行だけを使う。`APPROX_*` も値を保存し、正確に整列または計数する。集約内 `ORDER BY` と `LIMIT` は、`ARRAY_AGG`（順序キーを保持して `std::stable_sort` で並べ替えた後に `LIMIT` を適用）と `STRING_AGG`（`AggregateAccumulator` に `SetInnerOrderBy` / `SetInnerLimit` を渡して委譲）の両方で評価に反映される。
 
-多くの関数は、フレーム内の値から `NULL` を先に除く。この処理により、スカラー集約とは次の違いが生じる。
+多くの関数は、フレーム内の値から `NULL` を先に除く。個別関数の主な規則は次の通りである。
 
 - `ARRAY_AGG` は既定の RESPECT NULLS で NULL 要素を保持する。全要素が NULL でも NULL を要素に持つ配列を返し、IGNORE NULLS では除外する。
-- `APPROX_TOP_COUNT` と `APPROX_TOP_SUM` は `NULL` 値を候補に含めない。
-- `ARRAY_CONCAT_AGG` は非配列値を失敗にせず飛ばし、有効配列がなくても型なし空配列を返す。
-- `STRING_AGG` の区切りはフレームの各行で上書きされ、最後に残った行の値を使う。最後の値が `NULL` なら、既定値の `,` へ戻る。
-- `MIN` は `NaN` を通常値より大きいものとして選ばず、`MAX` は `NaN` を選ぶ。スカラー `MIN` / `MAX` の「一つでも `NaN` があれば `NaN`」という規則とは異なる。
+- `APPROX_TOP_COUNT` と `APPROX_TOP_SUM` は `NULL` を含む全フレーム生存行を `AggregateAccumulator` へ渡し、`NULL` 値も候補に含める（`APPROX_TOP_COUNT` は `NULL` 入力を計数し、`APPROX_TOP_SUM` は重みがすべて `NULL` の値も追跡する）。
+- `ARRAY_CONCAT_AGG` は非配列値に対して `kInvalidArgument` エラー（`ARRAY_CONCAT_AGG requires an ARRAY argument`）を返し、要素型が定まる有効配列が一つもなければ既定で `"INT64"` 型付きの空配列を返す。
+- `STRING_AGG` は `AggregateAccumulator` へ委譲して評価する。区切り文字はバッファされた先頭行の引数から取得し、明示された区切り文字引数が `NULL` の場合は既定値へ戻さず `kInvalidArgument` エラー（`STRING_AGG delimiter must not be NULL`）を返す。
+- `MIN` と `MAX` は、フレーム内に `DOUBLE` の `NaN` が一つでも含まれる場合、スカラー集約と同様に双方とも `NaN` を返す。
 - 倍精度 `SUM` と配列要素の整数和は、オーバーフローを検査しない。
 
 ウィンドウ版の `APPROX_TOP_SUM` は集約版と同じ `AggregateAccumulator` へ委譲して評価する。`NULL` の重みは加算せず（すべての重みが `NULL` のキーは `sum: null` として末尾に置く）、負値と `NaN` の重みはエラーで拒否する。結果の JSON と配列要素型の表示はいずれもフィールド名に `sum` を使い、同点の順序は `std::stable_sort` で最初の出現順を保つ。

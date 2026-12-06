@@ -59,6 +59,8 @@ def main():
     p.add_argument('--seed', type=int, default=20261030)
     p.add_argument('--postgres-image', default='postgres@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4')
     a = p.parse_args()
+    if a.bounded_duplicate_indexes and not a.secondary_indexes:
+        p.error('--bounded-duplicate-indexes requires --secondary-indexes')
     out = a.output.resolve(); out.mkdir(parents=True, exist_ok=False)
     work = ROOT / 'build/benchmarks' / out.name
     work.mkdir(parents=True, exist_ok=False)

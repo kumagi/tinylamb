@@ -18,6 +18,7 @@ class TransactionContext;
 class PlanBase;
 
 namespace relational_detail {
+struct Relation;
 struct ColumnarTable;
 struct ExecutionRuntime;
 }  // namespace relational_detail
@@ -33,6 +34,11 @@ class RelationalExecutor : public ExecutorBase {
  public:
   RelationalExecutor(TransactionContext& context,
                      std::shared_ptr<const SelectStatement> statement);
+  // Statement-local relation supplied by a producer outside the catalog.
+  RelationalExecutor(TransactionContext& context,
+                     std::shared_ptr<const SelectStatement> statement,
+                     std::string input_name,
+                     std::shared_ptr<relational_detail::Relation> input);
   ~RelationalExecutor() override;
   RelationalExecutor(const RelationalExecutor&) = delete;
   RelationalExecutor& operator=(const RelationalExecutor&) = delete;
@@ -50,6 +56,8 @@ class RelationalExecutor : public ExecutorBase {
   // created with (same lifetime contract as full_scan.hpp's `table_`).
   TransactionContext* context_;
   std::shared_ptr<const SelectStatement> statement_;
+  std::string input_name_;
+  std::shared_ptr<relational_detail::Relation> input_;
   std::unique_ptr<relational_detail::ExecutionRuntime> runtime_keep_;
   std::vector<Row> rows_;
   std::shared_ptr<const relational_detail::ColumnarTable> columnar_;

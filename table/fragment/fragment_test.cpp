@@ -864,6 +864,7 @@ TEST(FragmentCompositeAuditTest,
   ASSERT_EQ(mt.Sync(&blob, &key_offs, &row_offs, &gen, &deleted),
             Status::kSuccess);
   std::vector<SortedRun::Entry> entries;
+  entries.reserve(key_offs.size());
   for (size_t i = 0; i < key_offs.size(); ++i) {
     entries.emplace_back(key_offs[i], row_offs[i], deleted[i] != 0);
   }
@@ -968,6 +969,107 @@ TEST(FragmentCompositeAuditTest,
   EXPECT_FALSE(good.Value().rejected);
   EXPECT_EQ(good.Value().coverage, Coverage::kFull);
   EXPECT_EQ(good.Value().scalar_value, 100);
+}
+
+TEST(FragmentCompositeAuditTest,
+     CollatedVarcharConjunctIsResidualNotEvaluatedByteOrder) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(1);
+  const Schema sc("ci_frag", {Column("k", ValueType::kInt64), ci_col});
+  const SortedRun run = fuzz::MakeRun({Row({Value(1), Value("ABC")})}, sc);
+  const PaxChunk chunk = PaxChunk::BuildFromSortedRun(run, sc).MoveValue();
+  const ArtifactRef ref{.kind = ArtifactRef::Kind::kChunk,
+                        .chunk = &chunk,
+                        .generation = 0,
+                        .schema = &sc};
+  Fragment frag;
+  Conjunct c;
+  c.kind = ConjunctKind::kCompare;
+  c.col = 1;
+  c.op = CompareOp::kEq;
+  c.literal_kind = LiteralKind::kBytes;
+  c.bytes_literal = "abc";
+  frag.conjuncts.push_back(std::move(c));
+
+  const StatusOr<ExecResult> res = Execute(Runtime::kNative, {ref}, frag, sc);
+
+  ASSERT_TRUE(res.HasValue());
+  EXPECT_EQ(res.Value().coverage, Coverage::kPartial);
+  EXPECT_EQ(res.Value().rows_unknown, 1U);
+}
+
+TEST(FragmentCompositeAuditTest,
+     GroupByFastPathDetectsIntermediateOverflowCancellation) {
+  const Schema sc("gb_ovf", {Column("g", ValueType::kInt64),
+                             Column("v", ValueType::kInt64)});
+  const SortedRun run = fuzz::MakeRun(
+      {Row({Value(1), Value(std::numeric_limits<int64_t>::max())}),
+       Row({Value(1), Value(1)}), Row({Value(1), Value(-1)})},
+      sc);
+  const PaxChunk chunk = PaxChunk::BuildFromSortedRun(run, sc).MoveValue();
+  const ArtifactRef ref{.kind = ArtifactRef::Kind::kChunk,
+                        .chunk = &chunk,
+                        .generation = 0,
+                        .schema = &sc};
+  Fragment frag;
+  frag.group_cols = {0};
+  frag.aggregate = Aggregate{.kind = AggregateKind::kSum, .col = 1};
+
+  const StatusOr<ExecResult> res = Execute(Runtime::kNative, {ref}, frag, sc);
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST(FragmentCompositeAuditTest,
+     MultiArtifactNonInt64KeyRejectsInsteadOfClaimingFullCoverage) {
+  const Schema sc("vk_tbl", {Column("k", ValueType::kVarChar),
+                             Column("v", ValueType::kInt64)});
+  const SortedRun r1 = fuzz::MakeRun({Row({Value("a"), Value(10)})}, sc, 1);
+  const SortedRun r2 = fuzz::MakeRun({Row({Value("a"), Value(20)})}, sc, 2);
+  const ArtifactRef a1{.kind = ArtifactRef::Kind::kRun,
+                       .run = &r1,
+                       .generation = 1,
+                       .schema = &sc};
+  const ArtifactRef a2{.kind = ArtifactRef::Kind::kRun,
+                       .run = &r2,
+                       .generation = 2,
+                       .schema = &sc};
+  Fragment frag;
+  frag.aggregate = Aggregate{.kind = AggregateKind::kCountStar, .col = 0};
+
+  const CostReport est = Estimate(Runtime::kNative, {a1, a2}, frag);
+  const StatusOr<ExecResult> res =
+      Execute(Runtime::kNative, {a1, a2}, frag, sc);
+
+  EXPECT_EQ(est.coverage, Coverage::kNone);
+  ASSERT_TRUE(res.HasValue());
+  EXPECT_TRUE(res.Value().rejected);
+  EXPECT_EQ(res.Value().coverage, Coverage::kNone);
+}
+
+TEST(FragmentCompositeAuditTest, TopKFastPathRejectsCorruptChunk) {
+  const Schema sc("topk_bad", {Column("k", ValueType::kInt64),
+                               Column("v", ValueType::kInt64)});
+  const SortedRun run = fuzz::MakeRun(
+      {Row({Value(1), Value(10)}), Row({Value(2), Value(20)})}, sc);
+  PaxChunk chunk = PaxChunk::BuildFromSortedRun(run, sc).MoveValue();
+  // Corrupt the value column's offset so TryDecodeInt64ColumnRg fails.
+  const_cast<PaxChunk::Footer&>(chunk.GetFooter()).column_offsets[1] =
+      static_cast<uint32_t>(chunk.Data().size() + 64U);
+  const ArtifactRef ref{.kind = ArtifactRef::Kind::kChunk,
+                        .chunk = &chunk,
+                        .generation = 0,
+                        .schema = &sc};
+  Fragment frag;
+  frag.top_k = TopKSpec{.col = 1, .k = 1, .descending = false};
+
+  const StatusOr<ExecResult> res = Execute(Runtime::kNative, {ref}, frag, sc);
+
+  ASSERT_TRUE(res.HasValue());
+  EXPECT_TRUE(res.Value().rejected);
+  EXPECT_EQ(res.Value().coverage, Coverage::kNone);
+  EXPECT_EQ(res.Value().status.GetCode(), StatusCode::kCorruption);
 }
 
 }  // namespace

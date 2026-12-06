@@ -6025,6 +6025,10 @@ void SqlEngine::MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
     DataChunk batch;
     size_t drained = 0;
     while (planned.Value()->NextBatch(&batch) != 0) {
+      if (ctx.txn_.HasStatementTimeout() &&
+          !ctx.txn_.CheckStatementTimeout().ok()) {
+        return;
+      }
       for (size_t i = 0; i < batch.Size(); ++i) {
         Row row = batch.RowAt(i);
         if (row.values_.size() != labels.size()) {

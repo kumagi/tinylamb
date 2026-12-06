@@ -2054,7 +2054,7 @@ StatusOr<std::optional<Relation>> TryExecutePromoReturnThresholdCounts(
         AsciiToLower(term0.expression->AsColumnValue().GetColumnName().name) ==
             AsciiToLower(out_cols[5].Name().name)) {
       topk_total_desc = true;
-      topk_limit = static_cast<size_t>(statement.Limit());
+      topk_limit = statement.Limit();
     }
   }
 

@@ -77,7 +77,9 @@ TEST_F(RelationalRegressionTest, ColumnarHashJoinKeepsScaledResidualMatches) {
     for (const auto& expression : residual) {
       auto program = BytecodeCompiler::CompileRowCached(
           expression, combined, BytecodeCompiler::Context::kFilter);
-      ASSERT_TRUE(program);
+      if (!program.has_value()) {
+        FAIL();
+      }
       programs.push_back(std::move(*program));
     }
     std::vector<Row> expected;
@@ -114,7 +116,9 @@ TEST_F(RelationalRegressionTest, ColumnarHashJoinKeepsScaledResidualMatches) {
             reader, left, right, false, true, true, false, false, {0}, {0}, {1},
             {0}, residual, programs, nullptr, stats));
 
-    ASSERT_TRUE(result);
+    if (!result.has_value()) {
+      FAIL();
+    }
     ASSERT_TRUE(result->HasColumnarOnly());
     ASSERT_SUCCESS(result->EnsureRowsMaterialized());
     EXPECT_TRUE(std::ranges::is_permutation(result->rows, expected));
@@ -407,8 +411,9 @@ TEST_F(RelationalRegressionTest, LargeUniqueBuildKeepsDirectAggregateGroups) {
       const bool direct_scan = mode != 0;
       // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
       // is non-copyable by design
-      struct RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                                     // local scope guard.
+      struct
+          RestoreColumnarLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                                  // local scope guard.
         size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
         ~RestoreColumnarLimit() {
           ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
@@ -1455,8 +1460,9 @@ TEST_F(RelationalRegressionTest, IndexedRuntimeFilterKeepsRunsAndResiduals) {
     for (bool allow_index : {false, true}) {
       // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type
       // is non-copyable by design
-      struct RestoreLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
-                             // local scope guard.
+      struct
+          RestoreLimit {  // NOLINT(cppcoreguidelines-special-member-functions):
+                          // local scope guard.
         size_t saved = ProcessMemoryBudget::Global().ColumnarPoolLimit();
         ~RestoreLimit() {
           ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);

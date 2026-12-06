@@ -409,6 +409,9 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       runtime->uncorrelated_key_memo.clear();
       runtime->uncorrelated_membership_by_node.clear();
       runtime->uncorrelated_scalar_by_node.clear();
+      runtime->shared_exists_builds.clear();
+      runtime->shared_exists_retained_rows = 0;
+      runtime->correlated_indexes.clear();
     }
     Relation next(context.execution_runtime());
     next.schema = result.schema;
@@ -2306,6 +2309,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           }
           // Find equality predicate D.pk = other.fk.
           std::string fact_table;
+          std::string fact_alias;
           std::string fact_fk_col;
           slot_t dim_pk_slot = 0;
           bool found_join = false;
@@ -2356,6 +2360,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                         ColumnName("", other_cn.name))
                           .has_value()) {
                     fact_table = fsrc.table;
+                    fact_alias = fqual;
                     fact_fk_col = other_cn.name;
                     dim_pk_slot = dslot;
                     found_join = true;
@@ -2401,6 +2406,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                             ColumnName("", inner_cn.name))
                               .has_value()) {
                         fact_table = isrc.table;
+                        fact_alias = iqual;
                         fact_fk_col = inner_cn.name;
                         dim_pk_slot = dslot;
                         found_join = true;
@@ -2593,6 +2599,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           }
           return ExecutionRuntime::ScopedExtraTableRf{
               .table_name = std::move(fact_table),
+              .source_alias = std::move(fact_alias),
               .column_name = std::move(fact_fk_col),
               .group = std::move(grp),
           };
@@ -4560,7 +4567,16 @@ using relational_detail::WriteEstimatedPhysicalPlan;
 RelationalExecutor::RelationalExecutor(
     TransactionContext& context,
     std::shared_ptr<const SelectStatement> statement)
-    : context_(&context), statement_(std::move(statement)) {}
+    : RelationalExecutor(context, std::move(statement), {}, nullptr) {}
+
+RelationalExecutor::RelationalExecutor(
+    TransactionContext& context,
+    std::shared_ptr<const SelectStatement> statement, std::string input_name,
+    std::shared_ptr<Relation> input)
+    : context_(&context),
+      statement_(std::move(statement)),
+      input_name_(std::move(input_name)),
+      input_(std::move(input)) {}
 
 namespace {
 
@@ -4931,8 +4947,10 @@ Status RelationalExecutor::Initialize() {
   }
   const ScopedExecutionRuntime runtime_guard(*context_, runtime);
   const auto execute_begin = std::chrono::steady_clock::now();
+  relational_detail::CteMap inputs;
+  if (input_) inputs.emplace(input_name_, input_);
   StatusOr<Relation> executed =
-      ExecuteQuery(*context_, *statement_, nullptr, {}, nullptr, true);
+      ExecuteQuery(*context_, *statement_, nullptr, inputs, nullptr, true);
   runtime.execute_ms += relational_detail::ElapsedMs(execute_begin);
   RETURN_IF_FAIL(executed.GetStatus());
   Relation result = executed.MoveValue();

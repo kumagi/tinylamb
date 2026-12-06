@@ -19,6 +19,7 @@
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -32,7 +33,11 @@ std::string UpdateKeyString(const Value& value) {
   if (value.IsNull()) {
     return "\x01NULL";
   }
-  std::string out = value.AsString();
+  const Value canonical = relational_detail::CanonicalDistinctValue(value);
+  if (canonical.type == ValueType::kVarChar && canonical.IsInterval()) {
+    return "\x01I:" + canonical.AsString();
+  }
+  std::string out = canonical.AsString();
   if (!out.empty() && out[0] == '\x01') {
     out.insert(out.begin(), '\x01');
   }

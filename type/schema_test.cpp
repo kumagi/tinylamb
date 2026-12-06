@@ -31,6 +31,7 @@
 #include "common/test_util.hpp"
 #include "constraint.hpp"
 #include "gtest/gtest.h"
+#include "value.hpp"
 #include "value_type.hpp"
 
 namespace tinylamb {
@@ -234,5 +235,32 @@ TEST(SchemaTest, StreamOperator_ForPopulatedSchema_RendersNameAndColumns) {
   ASSERT_NE(oss.str().find("sample"), std::string::npos);
   ASSERT_NE(oss.str().find("c1"), std::string::npos);
   ASSERT_NE(oss.str().find("c2"), std::string::npos);
+}
+TEST(SchemaTest, SetNumericParametersNormalizesInvalidPrecisionScale) {
+  Column num("n", ValueType::kDouble);
+  num.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  num.SetNumericParameters(76, 0);
+
+  std::ostringstream oss;
+  Encoder enc(oss);
+  enc << num;
+  std::istringstream iss(oss.str());
+  Decoder dec(iss);
+  Column decoded;
+  EXPECT_NO_THROW(dec >> decoded);
+
+  EXPECT_FALSE(iss.fail());
+  EXPECT_EQ(decoded.NumericPrecision(), 0);
+  EXPECT_FALSE(decoded.HasNumericScale());
+}
+
+TEST(SchemaTest, StringMaxLengthCountsStrayUtf8ContinuationBytes) {
+  Column col("s", ValueType::kVarChar);
+  col.SetMaxLength(1);
+  Value stray("\x80\x80\x80");
+
+  Status status = col.ValidateAndCoerceValue(&stray);
+
+  EXPECT_NE(status, Status::kSuccess);
 }
 }  // namespace tinylamb

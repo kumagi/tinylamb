@@ -186,7 +186,7 @@ SinglePassOwnerBufferedRedo(std::span<const WalOwnerRecord> records,
     std::span<const uint64_t> generations,
     std::span<const uint64_t> active_cuts) {
   if (active_cuts.empty()) {
-    return std::vector<uint64_t>(generations.begin(), generations.end());
+    return {generations.begin(), generations.end()};
   }
   std::vector<uint64_t> out;
   const uint64_t min_cut =

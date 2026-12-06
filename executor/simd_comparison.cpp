@@ -22,6 +22,7 @@
 
 #include "common/constants.hpp"
 #include "common/platform/endian.hpp"
+#include "common/platform/process.hpp"
 #include "executor/selection_vector.hpp"
 
 namespace tinylamb {
@@ -198,7 +199,7 @@ void EvaluateVectorComparison(const T* lhs, const T* rhs, size_t count,
 #endif
 
 bool HasSse2() {
-#if defined(__SSE2__)
+#ifdef __SSE2__
   return true;
 #elif defined(__GNUC__) || defined(__clang__)
   static const bool supported = __builtin_cpu_supports("sse2");
@@ -209,7 +210,7 @@ bool HasSse2() {
 }
 
 bool HasAvx2() {
-#if defined(__AVX2__)
+#ifdef __AVX2__
   return true;
 #elif defined(__GNUC__) || defined(__clang__)
   static const bool supported = __builtin_cpu_supports("avx2");
@@ -286,10 +287,8 @@ TINYLAMB_SSE2_TARGET inline uint64_t Sse2CompareInt64Pair(
     default:
       return 0;
   }
-  const uint64_t m0 =
-      static_cast<uint64_t>(_mm_movemask_pd(_mm_castsi128_pd(c0)));
-  const uint64_t m1 =
-      static_cast<uint64_t>(_mm_movemask_pd(_mm_castsi128_pd(c1)));
+  const auto m0 = static_cast<uint64_t>(_mm_movemask_pd(_mm_castsi128_pd(c0)));
+  const auto m1 = static_cast<uint64_t>(_mm_movemask_pd(_mm_castsi128_pd(c1)));
   const uint64_t mask = m0 | (m1 << 2);
   return invert ? ((~mask) & 0xFULL) : mask;
 }
@@ -396,8 +395,8 @@ TINYLAMB_SSE2_TARGET inline uint64_t Sse2CompareDoublePair(
     default:
       return 0;
   }
-  const uint64_t m0 = static_cast<uint64_t>(_mm_movemask_pd(c0));
-  const uint64_t m1 = static_cast<uint64_t>(_mm_movemask_pd(c1));
+  const auto m0 = static_cast<uint64_t>(_mm_movemask_pd(c0));
+  const auto m1 = static_cast<uint64_t>(_mm_movemask_pd(c1));
   return m0 | (m1 << 2);
 }
 
@@ -481,11 +480,11 @@ void EvaluateScalarStringSse2(const std::string_view* data, size_t count,
       const __m128i l1 =
           _mm_set_epi64x(static_cast<int64_t>(data[base + 3].size()),
                          static_cast<int64_t>(data[base + 2].size()));
-      uint32_t len_mask = static_cast<uint32_t>(Sse2CompareInt64Pair(
+      auto len_mask = static_cast<uint32_t>(Sse2CompareInt64Pair(
           l0, l1, target_len_vec, target_len_vec, BinaryOperation::kEquals));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         const std::string_view s = data[base + lane];
         bool match = true;
@@ -508,7 +507,7 @@ void EvaluateScalarStringSse2(const std::string_view* data, size_t count,
              op == BinaryOperation::kGreaterThan ||
              op == BinaryOperation::kGreaterThanEquals) {
     constexpr uint64_t kSignBit = uint64_t{1} << 63;
-    const int64_t target_key =
+    const auto target_key =
         static_cast<int64_t>(LoadPrefix8BE(target) ^ kSignBit);
     const __m128i target_vec = _mm_set1_epi64x(target_key);
     const BinaryOperation strict_op = (op == BinaryOperation::kLessThan ||
@@ -522,12 +521,12 @@ void EvaluateScalarStringSse2(const std::string_view* data, size_t count,
       const __m128i p1 = _mm_set_epi64x(
           static_cast<int64_t>(LoadPrefix8BE(data[base + 3]) ^ kSignBit),
           static_cast<int64_t>(LoadPrefix8BE(data[base + 2]) ^ kSignBit));
-      uint32_t res_mask = static_cast<uint32_t>(
+      auto res_mask = static_cast<uint32_t>(
           Sse2CompareInt64Pair(p0, p1, target_vec, target_vec, strict_op));
-      uint32_t eq_mask = static_cast<uint32_t>(Sse2CompareInt64Pair(
+      auto eq_mask = static_cast<uint32_t>(Sse2CompareInt64Pair(
           p0, p1, target_vec, target_vec, BinaryOperation::kEquals));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(data[base + lane], op, target)) {
           res_mask |= (1U << lane);
@@ -573,11 +572,11 @@ void EvaluateVectorStringSse2(const std::string_view* lhs,
       const __m128i r1 =
           _mm_set_epi64x(static_cast<int64_t>(rhs[base + 3].size()),
                          static_cast<int64_t>(rhs[base + 2].size()));
-      uint32_t len_mask = static_cast<uint32_t>(
+      auto len_mask = static_cast<uint32_t>(
           Sse2CompareInt64Pair(l0, l1, r0, r1, BinaryOperation::kEquals));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         if (lhs[base + lane] == rhs[base + lane]) {
           eq_bits |= (1U << lane);
@@ -609,12 +608,12 @@ void EvaluateVectorStringSse2(const std::string_view* lhs,
       const __m128i r1 = _mm_set_epi64x(
           static_cast<int64_t>(LoadPrefix8BE(rhs[base + 3]) ^ kSignBit),
           static_cast<int64_t>(LoadPrefix8BE(rhs[base + 2]) ^ kSignBit));
-      uint32_t res_mask = static_cast<uint32_t>(
+      auto res_mask = static_cast<uint32_t>(
           Sse2CompareInt64Pair(l0, l1, r0, r1, strict_op));
-      uint32_t eq_mask = static_cast<uint32_t>(
+      auto eq_mask = static_cast<uint32_t>(
           Sse2CompareInt64Pair(l0, l1, r0, r1, BinaryOperation::kEquals));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(lhs[base + lane], op, rhs[base + lane])) {
           res_mask |= (1U << lane);
@@ -888,11 +887,11 @@ void EvaluateScalarStringAvx2(const std::string_view* data, size_t count,
                             static_cast<int64_t>(data[base + 2].size()),
                             static_cast<int64_t>(data[base + 1].size()),
                             static_cast<int64_t>(data[base].size()));
-      uint32_t len_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+      auto len_mask = static_cast<uint32_t>(_mm256_movemask_pd(
           _mm256_castsi256_pd(_mm256_cmpeq_epi64(lens, target_len_vec))));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         const std::string_view s = data[base + lane];
         bool match = true;
@@ -915,7 +914,7 @@ void EvaluateScalarStringAvx2(const std::string_view* data, size_t count,
              op == BinaryOperation::kGreaterThan ||
              op == BinaryOperation::kGreaterThanEquals) {
     constexpr uint64_t kSignBit = uint64_t{1} << 63;
-    const int64_t target_key =
+    const auto target_key =
         static_cast<int64_t>(LoadPrefix8BE(target) ^ kSignBit);
     const __m256i target_vec = _mm256_set1_epi64x(target_key);
     const bool is_less = (op == BinaryOperation::kLessThan ||
@@ -928,12 +927,12 @@ void EvaluateScalarStringAvx2(const std::string_view* data, size_t count,
           static_cast<int64_t>(LoadPrefix8BE(data[base]) ^ kSignBit));
       const __m256i cmp = is_less ? _mm256_cmpgt_epi64(target_vec, p_vec)
                                   : _mm256_cmpgt_epi64(p_vec, target_vec);
-      uint32_t res_mask =
+      auto res_mask =
           static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(cmp)));
-      uint32_t eq_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+      auto eq_mask = static_cast<uint32_t>(_mm256_movemask_pd(
           _mm256_castsi256_pd(_mm256_cmpeq_epi64(p_vec, target_vec))));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(data[base + lane], op, target)) {
           res_mask |= (1U << lane);
@@ -977,11 +976,11 @@ void EvaluateVectorStringAvx2(const std::string_view* lhs,
                             static_cast<int64_t>(rhs[base + 2].size()),
                             static_cast<int64_t>(rhs[base + 1].size()),
                             static_cast<int64_t>(rhs[base].size()));
-      uint32_t len_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+      auto len_mask = static_cast<uint32_t>(_mm256_movemask_pd(
           _mm256_castsi256_pd(_mm256_cmpeq_epi64(l_lens, r_lens))));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         if (lhs[base + lane] == rhs[base + lane]) {
           eq_bits |= (1U << lane);
@@ -1011,12 +1010,12 @@ void EvaluateVectorStringAvx2(const std::string_view* lhs,
           static_cast<int64_t>(LoadPrefix8BE(rhs[base]) ^ kSignBit));
       const __m256i cmp = is_less ? _mm256_cmpgt_epi64(r_vec, l_vec)
                                   : _mm256_cmpgt_epi64(l_vec, r_vec);
-      uint32_t res_mask =
+      auto res_mask =
           static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(cmp)));
-      uint32_t eq_mask = static_cast<uint32_t>(_mm256_movemask_pd(
+      auto eq_mask = static_cast<uint32_t>(_mm256_movemask_pd(
           _mm256_castsi256_pd(_mm256_cmpeq_epi64(l_vec, r_vec))));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(lhs[base + lane], op, rhs[base + lane])) {
           res_mask |= (1U << lane);
@@ -1299,11 +1298,11 @@ void EvaluateScalarStringAvx512(const std::string_view* data, size_t count,
                            static_cast<int64_t>(data[base + 2].size()),
                            static_cast<int64_t>(data[base + 1].size()),
                            static_cast<int64_t>(data[base].size()));
-      uint32_t len_mask = static_cast<uint32_t>(
+      auto len_mask = static_cast<uint32_t>(
           _mm512_cmp_epi64_mask(lens, target_len_vec, _MM_CMPINT_EQ));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         const std::string_view s = data[base + lane];
         bool match = true;
@@ -1339,13 +1338,13 @@ void EvaluateScalarStringAvx512(const std::string_view* data, size_t count,
                            static_cast<int64_t>(LoadPrefix8BE(data[base + 2])),
                            static_cast<int64_t>(LoadPrefix8BE(data[base + 1])),
                            static_cast<int64_t>(LoadPrefix8BE(data[base])));
-      uint32_t res_mask = static_cast<uint32_t>(
+      auto res_mask = static_cast<uint32_t>(
           is_less ? _mm512_cmp_epu64_mask(p_vec, target_vec, _MM_CMPINT_LT)
                   : _mm512_cmp_epu64_mask(p_vec, target_vec, _MM_CMPINT_NLE));
-      uint32_t eq_mask = static_cast<uint32_t>(
+      auto eq_mask = static_cast<uint32_t>(
           _mm512_cmp_epu64_mask(p_vec, target_vec, _MM_CMPINT_EQ));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(data[base + lane], op, target)) {
           res_mask |= (1U << lane);
@@ -1397,11 +1396,11 @@ void EvaluateVectorStringAvx512(const std::string_view* lhs,
                            static_cast<int64_t>(rhs[base + 2].size()),
                            static_cast<int64_t>(rhs[base + 1].size()),
                            static_cast<int64_t>(rhs[base].size()));
-      uint32_t len_mask = static_cast<uint32_t>(
+      auto len_mask = static_cast<uint32_t>(
           _mm512_cmp_epi64_mask(l_lens, r_lens, _MM_CMPINT_EQ));
       uint32_t eq_bits = 0;
       while (len_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(len_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(len_mask));
         len_mask &= len_mask - 1;
         if (lhs[base + lane] == rhs[base + lane]) {
           eq_bits |= (1U << lane);
@@ -1436,13 +1435,13 @@ void EvaluateVectorStringAvx512(const std::string_view* lhs,
                            static_cast<int64_t>(LoadPrefix8BE(rhs[base + 2])),
                            static_cast<int64_t>(LoadPrefix8BE(rhs[base + 1])),
                            static_cast<int64_t>(LoadPrefix8BE(rhs[base])));
-      uint32_t res_mask = static_cast<uint32_t>(
+      auto res_mask = static_cast<uint32_t>(
           is_less ? _mm512_cmp_epu64_mask(l_vec, r_vec, _MM_CMPINT_LT)
                   : _mm512_cmp_epu64_mask(l_vec, r_vec, _MM_CMPINT_NLE));
-      uint32_t eq_mask = static_cast<uint32_t>(
+      auto eq_mask = static_cast<uint32_t>(
           _mm512_cmp_epu64_mask(l_vec, r_vec, _MM_CMPINT_EQ));
       while (eq_mask != 0) {
-        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
+        const auto lane = static_cast<uint32_t>(std::countr_zero(eq_mask));
         eq_mask &= eq_mask - 1;
         if (CompareStringScalar(lhs[base + lane], op, rhs[base + lane])) {
           res_mask |= (1U << lane);
@@ -1931,7 +1930,7 @@ SimdIsa AutoDetectIsa() {
 
 SimdIsa EnvIsaOverride() {
   static const SimdIsa kEnvIsa = []() {
-    const char* raw = std::getenv("TINYLAMB_FORCE_SIMD_ISA");
+    const char* raw = ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_SIMD_ISA");
     if (raw == nullptr || raw[0] == '\0') {
       return SimdIsa::kAuto;
     }
@@ -1991,7 +1990,7 @@ bool SimdComparisonKernel::IsIsaSupported(SimdIsa isa) {
       return false;
 #endif
     case SimdIsa::kNeon:
-#if defined(__aarch64__)
+#ifdef __aarch64__
       return true;
 #else
       return false;

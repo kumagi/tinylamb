@@ -157,7 +157,7 @@ theorem window_stack_and_merge_sound {Row P1 P2 V1 V2 : Type} [BEq P1] [BEq P2]
   rw [map_fst_filter_pair (fun r => fn1 (R.filter (fun r' => part1 r' == part1 r)) r) part2 x R]
 
 /-- 🚨 **実在バグ証明 M1c (`no_op_window_elimination` の `SELECT *` / 修飾列見落とし)**:
-    旧 C++ (`plan/cascades.cpp:6569`) は `column.schema.empty() && outputs.contains(column.name)` のみを検査していたため、
+    旧 C++（現行規則は `plan/cascades_predicate_rules.cpp:493-503`, `outer_uses_window` 検査は `:611-641` で修正済み）は `column.schema.empty() && outputs.contains(column.name)` のみを検査していたため、
     外側 `Projection` が `*` や `sub.w` を持つ場合に Window 出力未使用と誤判定して Window 列を消失させる！ -/
 def cppBuggyOuterUsesWindow (winOutputs : List String) (touchedCols : List (String × String)) : Bool :=
   touchedCols.any (fun (sch, nm) => sch.isEmpty && winOutputs.contains nm)
@@ -1082,7 +1082,7 @@ theorem extract_year_sargable_sound (d : SimpleDate) (y : Int) :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
 
 /-- 🚨 **実在バグ証明 M4 (`dynamic_filter_pushdown_join` / `semi_reduction_pushdown_*` の派生サブプラン消去バグ)**:
-    旧 C++ (`cascades.cpp:6689-6692, 6791-6796`) は `probe_rels.size() == 1` だけで `filtered_probe` に
+    旧 C++（現行規則は `plan/cascades_predicate_rules.cpp:685`, `has_scan` ガードは `:709-721` で修正済み）は `probe_rels.size() == 1` だけで `filtered_probe` に
     素の `kScan(table)` を合成していたため、`probe_id` が `Limit(Scan(t), 1)` や `Sample`・`Aggregation` の
     単一テーブル派生グループだった場合に `LIMIT 1` 等が消失して全件スキャンに置き換わる！ -/
 theorem cpp_dynamic_filter_erases_derived_probe_bug :

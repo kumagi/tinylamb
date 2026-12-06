@@ -539,16 +539,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
               return e->TryEvaluate(row, schema);
             });
         if (!ast_verdict.HasValue()) {
-          // In kFilter context, filter-only rules such as
-          // inner_join_not_null_inference may convert a NULL comparison into
-          // FALSE and short-circuit a sibling error (returning reject = 0).
-          // Accepting a row whose predicate raised an error (verdict = 1) is
-          // never sound.
-          if (worker_verdict == 1) {
-            Fail("ScanFilterWorker",
-                 "worker accepted row when AST raised error");
-          }
-          continue;
+          // EvaluateConjunctsTolerant only returns an error when no conjunct
+          // cleanly evaluated to FALSE or NULL. Any decided worker verdict
+          // (0 reject or 1 accept) swallows that error instead of deferring
+          // (verdict == 2) to the contextual path.
+          Fail("ScanFilterWorker",
+               worker_verdict == 1
+                   ? "worker accepted row when AST raised error"
+                   : "worker rejected row when AST raised error");
         }
         if ((worker_verdict == 1) != ast_verdict.Value()) {
           Fail("ScanFilterWorker",
