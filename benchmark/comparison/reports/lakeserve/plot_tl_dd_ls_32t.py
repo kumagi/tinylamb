@@ -99,11 +99,16 @@ def main():
             pts.append(rec)
         summary["scalable"][suite] = pts
 
-    def cbi_sum(eng: str, sname: str, mode: str) -> float:
-        return sum(
-            statistics.median(r["ms"]) for r in tl_dd_cbi["records"]
-            if r["suite"] == sname and r["mode"] == mode and r["engine"] == eng and r.get("ms")
-        ) / 1000.0
+    def cbi_sum(eng: str, sname: str, mode: str) -> float | None:
+        if tl_dd_cbi.get("complete") is False or tl_dd_cbi.get("error"):
+            return None
+        matching = [
+            r for r in tl_dd_cbi.get("records", [])
+            if r["suite"] == sname and r["mode"] == mode and r["engine"] == eng
+        ]
+        if not matching or any("error" in r or not r.get("ms") for r in matching):
+            return None
+        return sum(statistics.median(r["ms"]) for r in matching) / 1000.0
 
     cbi_map = [
         ("CostBench (Mixed)", "CostBench", "mixed"),
@@ -114,10 +119,11 @@ def main():
     for label, sname, mode in cbi_map:
         sp = v4_sizes["fixed"][label]
         ls_d = ls_cbi[label]
+        complete_ls = (ls_d.get("ok") == ls_d.get("total_q")) if "ok" in ls_d and "total_q" in ls_d else True
         summary["fixed"][label] = {
             "tinylamb_s": cbi_sum("tinylamb", sname, mode),
             "duckdb_s": cbi_sum("duckdb", sname, mode),
-            "lakeserve_s": ls_d["total_s"],
+            "lakeserve_s": ls_d["total_s"] if complete_ls else None,
             "tinylamb_bytes": sp["tinylamb_bytes"],
             "duckdb_bytes": sp["duckdb_bytes"],
             "lakeserve_bytes": ls_d["bytes"],

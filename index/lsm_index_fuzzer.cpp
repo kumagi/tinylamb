@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -354,7 +355,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       }
       std::ignore = env.logger->WaitForDurable(env.logger->BufferedLSN());
       if (!env.Reopen()) {
-        return 0;
+        std::fprintf(stderr,
+                     "lsm_index_fuzzer: Reopen() failed on crash recovery\n");
+        std::abort();
       }
       Transaction verify_txn = env.tm->Begin();
       VerifyScan(idx, verify_txn, committed, "", "", /*ascending=*/true, fdp);

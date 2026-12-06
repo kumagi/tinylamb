@@ -163,6 +163,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
                   .expected_type = col_type,
                   .operation = operation,
                   .int_constant = value.value.int_value,
+                  .string_constant = {},
               };
             } else if (col_type == ValueType::kDouble) {
               simd_filter_ = SimdFilter{
@@ -171,6 +172,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
                   .expected_type = col_type,
                   .operation = operation,
                   .double_constant = value.value.double_value,
+                  .string_constant = {},
               };
             } else if (col_type == ValueType::kVarChar && !value.IsInterval() &&
                        value.Collation() == 0 && !col_meta.IsInterval() &&
@@ -208,6 +210,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
                   .rhs_column = rhs_idx,
                   .expected_type = col_type,
                   .operation = operation,
+                  .string_constant = {},
               };
             } else if (col_type == ValueType::kDouble) {
               simd_filter_ = SimdFilter{
@@ -216,6 +219,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
                   .rhs_column = rhs_idx,
                   .expected_type = col_type,
                   .operation = operation,
+                  .string_constant = {},
               };
             } else if (col_type == ValueType::kVarChar &&
                        !lhs_meta.IsInterval() && !rhs_meta.IsInterval() &&
@@ -227,6 +231,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
                   .rhs_column = rhs_idx,
                   .expected_type = col_type,
                   .operation = operation,
+                  .string_constant = {},
               };
             }
           }
@@ -553,11 +558,8 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
       }
     }
     const size_t rem = col.Size() % 64;
-    if (rem != 0 && full_words < bitmap.size() &&
-        (bitmap[full_words] & ((uint64_t{1} << rem) - 1)) != 0) {
-      return false;
-    }
-    return true;
+    return rem == 0 || full_words >= bitmap.size() ||
+           (bitmap[full_words] & ((uint64_t{1} << rem) - 1)) == 0;
   };
   if (jit_filter_ && input.HasNamedLayout(schema_) &&
       input.ColumnAt(jit_column_).Type() == ValueType::kInt64 &&

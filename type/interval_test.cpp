@@ -472,6 +472,7 @@ TEST(IntervalTest, AuditQualifiedTimeRejectsOverflow) {
 }
 
 TEST(IntervalTest, FractionalLiteralsIgnoreAmbientLcNumeric) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   const char* prev = std::setlocale(LC_NUMERIC, nullptr);
   const std::string saved = prev != nullptr ? prev : "C";
   struct LocaleRestore {
@@ -481,11 +482,15 @@ TEST(IntervalTest, FractionalLiteralsIgnoreAmbientLcNumeric) {
     LocaleRestore& operator=(const LocaleRestore&) = delete;
     LocaleRestore(LocaleRestore&&) = delete;
     LocaleRestore& operator=(LocaleRestore&&) = delete;
-    ~LocaleRestore() { (void)std::setlocale(LC_NUMERIC, name.c_str()); }
+    ~LocaleRestore() {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      (void)std::setlocale(LC_NUMERIC, name.c_str());
+    }
   } restore{saved};
 
   for (const char* loc :
        {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8"}) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
       break;
     }

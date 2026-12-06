@@ -1051,6 +1051,16 @@ void ProcessMemoryBudget::ReserveForced(MemoryPoolKind pool,
   UpdatePeak(total_peak_, next_total);
 }
 
+namespace {
+
+thread_local size_t g_thread_columnar_released_bytes = 0;
+
+}  // namespace
+
+size_t ProcessMemoryBudget::ThreadColumnarReleasedBytes() noexcept {
+  return g_thread_columnar_released_bytes;
+}
+
 void ProcessMemoryBudget::Release(MemoryPoolKind pool, size_t bytes) noexcept {
   if (bytes == 0) {
     return;
@@ -1069,6 +1079,9 @@ void ProcessMemoryBudget::Release(MemoryPoolKind pool, size_t bytes) noexcept {
   const size_t pool_released = sub_saturating(PoolCounter(pool), bytes);
   if (pool_released > 0) {
     sub_saturating(total_used_, pool_released);
+    if (pool == MemoryPoolKind::kColumnar && this == &Global()) {
+      g_thread_columnar_released_bytes += pool_released;
+    }
   }
   NotifyReleaseListeners();
 }

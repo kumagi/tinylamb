@@ -2203,40 +2203,40 @@ size_t PageManager::TryEvictForReclaim(size_t bytes_needed) noexcept {
     return 0;
   }
   size_t freed_total = 0;
-  const size_t cache_before = lsm_cache_.CachedBytes();
-  if (cache_before > 0) {
-    const size_t cache_target =
-        cache_before > bytes_needed ? cache_before - bytes_needed : 0;
-    freed_total +=
-        lsm_cache_.EvictToTarget(cache_target, /*try_lock_only=*/true);
-  }
-  if (freed_total < bytes_needed) {
-    const size_t rem = bytes_needed - freed_total;
-    const size_t before = resident_bytes_.load(std::memory_order_relaxed);
-    if (before > 0) {
-      const size_t target = before > rem ? before - rem : 0;
-      // A try-lock miss returns kSuccess (nothing to report), but real
-      // I/O/WAL failures must not be silently dropped just because the
-      // reclaimed byte count is measured from resident_bytes_ below.
-      const Status evict_status = EvictBatch(target, /*try_locks_only=*/true);
-      if (evict_status != Status::kSuccess) {
-        // NOLINTBEGIN(bugprone-empty-catch): preserve the noexcept reclaim
-        // path.
-        try {
+  // NOLINTBEGIN(bugprone-empty-catch): preserve the noexcept reclaim path.
+  try {
+    const size_t cache_before = lsm_cache_.CachedBytes();
+    if (cache_before > 0) {
+      const size_t cache_target =
+          cache_before > bytes_needed ? cache_before - bytes_needed : 0;
+      freed_total +=
+          lsm_cache_.EvictToTarget(cache_target, /*try_lock_only=*/true);
+    }
+    if (freed_total < bytes_needed) {
+      const size_t rem = bytes_needed - freed_total;
+      const size_t before = resident_bytes_.load(std::memory_order_relaxed);
+      if (before > 0) {
+        const size_t target = before > rem ? before - rem : 0;
+        // A try-lock miss returns kSuccess (nothing to report), but real
+        // I/O/WAL failures must not be silently dropped just because the
+        // reclaimed byte count is measured from resident_bytes_ below.
+        const Status evict_status = EvictBatch(target, /*try_locks_only=*/true);
+        if (evict_status != Status::kSuccess) {
           LOG(WARN) << "TryEvictForReclaim: EvictBatch(" << target
                     << " bytes) failed: " << evict_status;
-        } catch (...) {
-          // This reclaim path is noexcept and may run while memory is tight;
-          // a diagnostic allocation failure must not terminate the process.
         }
-        // NOLINTEND(bugprone-empty-catch)
-      }
-      const size_t after = resident_bytes_.load(std::memory_order_relaxed);
-      if (before > after) {
-        freed_total += (before - after);
+        const size_t after = resident_bytes_.load(std::memory_order_relaxed);
+        if (before > after) {
+          freed_total += (before - after);
+        }
       }
     }
+  } catch (...) {
+    // This reclaim path is noexcept and may run while memory is tight; an
+    // allocation failure in EvictBatch or diagnostics must degrade cleanly
+    // rather than calling std::terminate.
   }
+  // NOLINTEND(bugprone-empty-catch)
   return freed_total;
 }
 
@@ -2867,9 +2867,14 @@ StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
                                                PageType new_page_type) {
   // A recycled id may still be listed in a cached chain; see RowChainEpoch.
   struct EpochBump {
-    PageManager* pm;
+    explicit EpochBump(PageManager* p) : pm(p) {}
+    EpochBump(const EpochBump&) = delete;
+    EpochBump& operator=(const EpochBump&) = delete;
+    EpochBump(EpochBump&&) = delete;
+    EpochBump& operator=(EpochBump&&) = delete;
     ~EpochBump() { pm->NoteRowChainChange(); }
-  } epoch_bump{this};
+    PageManager* pm;
+  } epoch_bump(this);
   MaybeEvictIfOverBudget(EffectiveBufferPoolLimit());
   std::shared_ptr<Page> page_sp;
   page_id_t pid = 0;
@@ -3000,9 +3005,14 @@ Status PageManager::DestroyPage(Transaction& txn, Page* target) {
     return Status::kInvalidArgument;
   }
   struct EpochBump {
-    PageManager* pm;
+    explicit EpochBump(PageManager* p) : pm(p) {}
+    EpochBump(const EpochBump&) = delete;
+    EpochBump& operator=(const EpochBump&) = delete;
+    EpochBump(EpochBump&&) = delete;
+    EpochBump& operator=(EpochBump&&) = delete;
     ~EpochBump() { pm->NoteRowChainChange(); }
-  } epoch_bump{this};
+    PageManager* pm;
+  } epoch_bump(this);
   const page_id_t pid = target->PageID();
   ASSIGN_OR_RETURN(lsn_t, lsn, txn.DestroyPageLog(pid));
   std::shared_ptr<Page> live_holder;
@@ -3046,7 +3056,7 @@ StatusOr<page_id_t> PageManager::AllocateNextPageIdLocked() {
     return StatusError(StatusCode::kNoSpace, "page ID space exhausted");
   }
   const page_id_t next = ++max_page_id_;
-  if (next == 0 || next == kMetaPageId) {
+  if (next == kMetaPageId) {
     return StatusError(StatusCode::kNoSpace, "page ID space exhausted");
   }
   return next;
@@ -3502,6 +3512,12 @@ Status PageManager::LsmInsertBatch(Transaction& txn, page_id_t tree_id,
   if (prefixes.size() > LogRecord::kMaxLsmBatchKeys) {
     return StatusError(StatusCode::kInvalidArgument,
                        "too many keys for one kLsmPutBatch record");
+  }
+  for (const std::string& prefix : prefixes) {
+    if (prefix.size() > LogRecord::kMaxLsmBatchPrefixBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "prefix exceeds kLsmPutBatch 16-bit length limit");
+    }
   }
   LsmTreeState* tree = nullptr;
   {
@@ -4721,19 +4737,26 @@ void PageManager::BeginTransactionAbort(txn_id_t txn_id) {
   }
 }
 
-void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
-                                              const LogRecord& r) {
+Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
+                                                const LogRecord& r) {
   if (r.type == LogType::kLsmPutBatch) {
     const std::vector<LogRecord> puts = r.ExpandLsmPutBatch();
+    Status first_err = Status::kSuccess;
     for (const LogRecord& put : std::views::reverse(puts)) {
-      ApplyTransactionAbortRecord(txn_id, put);
+      const Status s = ApplyTransactionAbortRecord(txn_id, put);
+      if (s != Status::kSuccess && first_err == Status::kSuccess) {
+        first_err = s;
+      }
     }
-    return;
+    return first_err;
   }
   // Lock-order note: each switch case acquires Page::Latch() BEFORE
   // blocks_mu_ (docs/lock_order.md) and releases blocks_mu_ before faulting an
   // evicted page back in.
-  auto acquire_resident = [&](page_id_t pid) -> std::shared_ptr<Page> {
+  // D2 (docs/design.md): only kNotExists is a benign no-op; corruption or I/O
+  // errors during fault-in must surface rather than be swallowed.
+  auto acquire_resident =
+      [&](page_id_t pid) -> StatusOr<std::shared_ptr<Page>> {
     {
       std::scoped_lock lk(blocks_mu_);
       auto bit = blocks_.find(pid);
@@ -4741,20 +4764,29 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
         return bit->second;
       }
     }
-    if (EnsurePidResident(pid) == Status::kSuccess) {
+    const Status fault_status = EnsurePidResident(pid);
+    if (fault_status == Status::kSuccess) {
       std::scoped_lock lk(blocks_mu_);
       auto bit = blocks_.find(pid);
       if (bit != blocks_.end()) {
         return bit->second;
       }
+      return std::shared_ptr<Page>{};
     }
-    return nullptr;
+    if (fault_status.GetCode() == StatusCode::kNotExists) {
+      return std::shared_ptr<Page>{};
+    }
+    return fault_status;
   };
-  auto with_resident_page_locked = [&](page_id_t pid, auto&& fn) {
+  auto with_resident_page_locked = [&](page_id_t pid, auto&& fn) -> Status {
     while (true) {
-      std::shared_ptr<Page> p = acquire_resident(pid);
+      StatusOr<std::shared_ptr<Page>> p_or = acquire_resident(pid);
+      if (!p_or.HasValue()) {
+        return p_or.GetStatus();
+      }
+      std::shared_ptr<Page> p = p_or.MoveValue();
       if (p == nullptr) {
-        return;
+        return Status::kSuccess;
       }
       std::unique_lock<std::shared_mutex> page_lk;
       if (!p->IsExclusivelyOwnedByCurrentThread()) {
@@ -4769,39 +4801,42 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
         continue;
       }
       fn(*p);
-      return;
+      return Status::kSuccess;
     }
   };
   switch (r.type) {
     case LogType::kInsertRow: {
-      with_resident_page_locked(r.pid, [&](Page& page) {
+      return with_resident_page_locked(r.pid, [&](Page& page) {
         // Aborting an INSERT must restore the empty slot it came from, not
         // DELETE a pre-existing row: DeleteRow records the removed row length
         // in hole_sizes_ as an undo reservation, leaving a phantom locked hole
         // that makes later inserts report kNoSpace on a full page.
         page.body.row_page.RestoreLiveSlot(r.slot, {});
       });
-      break;
     }
     case LogType::kUpdateRow:
     case LogType::kDeleteRow: {
-      with_resident_page_locked(r.pid, [&](Page& page) {
+      return with_resident_page_locked(r.pid, [&](Page& page) {
         RestoreAbortedRow(page.body.row_page, r.slot, r.undo_data);
       });
-      break;
     }
     case LogType::kSetRowPageNext: {
-      with_resident_page_locked(r.pid, [&](Page& page) {
+      const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetNextPageImpl(r.undo_pid);
       });
-      NoteRowChainChange();
-      break;
+      if (s == Status::kSuccess) {
+        NoteRowChainChange();
+      }
+      return s;
     }
     case LogType::kSetRowPagePrev: {
-      with_resident_page_locked(r.pid, [&](Page& page) {
+      const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetPrevPageImpl(r.undo_pid);
       });
-      break;
+      if (s == Status::kSuccess) {
+        NoteRowChainChange();
+      }
+      return s;
     }
     case LogType::kSystemAllocPage: {
       uint64_t seg_to_drop = kInvalidSpillSegmentId;
@@ -4880,7 +4915,11 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     }
     case LogType::kSystemDestroyPage: {
       while (true) {
-        std::shared_ptr<Page> p = acquire_resident(r.pid);
+        StatusOr<std::shared_ptr<Page>> p_or = acquire_resident(r.pid);
+        if (!p_or.HasValue()) {
+          return p_or.GetStatus();
+        }
+        std::shared_ptr<Page> p = p_or.MoveValue();
         if (p == nullptr) {
           break;
         }
@@ -4965,6 +5004,7 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     default:
       break;
   }
+  return Status::kSuccess;
 }
 
 void PageManager::FinishTransactionAbort(txn_id_t txn_id) {
@@ -4972,13 +5012,18 @@ void PageManager::FinishTransactionAbort(txn_id_t txn_id) {
   pending_destroyed_pages_.erase(txn_id);
 }
 
-void PageManager::ApplyTransactionAbort(txn_id_t txn_id,
-                                        const std::vector<LogRecord>& records) {
+Status PageManager::ApplyTransactionAbort(
+    txn_id_t txn_id, const std::vector<LogRecord>& records) {
   BeginTransactionAbort(txn_id);
+  Status first_err = Status::kSuccess;
   for (const auto& r : std::ranges::reverse_view(records)) {
-    ApplyTransactionAbortRecord(txn_id, r);
+    const Status s = ApplyTransactionAbortRecord(txn_id, r);
+    if (s != Status::kSuccess && first_err == Status::kSuccess) {
+      first_err = s;
+    }
   }
   FinishTransactionAbort(txn_id);
+  return first_err;
 }
 
 Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {

@@ -46,6 +46,8 @@ class UnstagedWriteIntentGuard {
   ~UnstagedWriteIntentGuard() { Release(); }
   UnstagedWriteIntentGuard(const UnstagedWriteIntentGuard&) = delete;
   UnstagedWriteIntentGuard& operator=(const UnstagedWriteIntentGuard&) = delete;
+  UnstagedWriteIntentGuard(UnstagedWriteIntentGuard&&) = delete;
+  UnstagedWriteIntentGuard& operator=(UnstagedWriteIntentGuard&&) = delete;
 
   void Release() {
     if (armed_) {

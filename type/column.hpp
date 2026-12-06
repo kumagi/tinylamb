@@ -142,10 +142,9 @@ class Column {
   }
   [[nodiscard]] uint64_t MaxLength() const { return max_length_; }
   void SetMaxLength(uint64_t max_length) {
-    const bool supports_length =
-        type_ == ValueType::kBytes ||
-        (type_ == ValueType::kVarChar && !interval_ &&
-         text_domain_ != TextDomain::kTimestamp);
+    const bool supports_length = type_ == ValueType::kBytes ||
+                                 (type_ == ValueType::kVarChar && !interval_ &&
+                                  text_domain_ != TextDomain::kTimestamp);
     max_length_ = supports_length ? max_length : 0;
   }
   [[nodiscard]] uint8_t NumericPrecision() const { return numeric_precision_; }
@@ -154,9 +153,25 @@ class Column {
     return numeric_scale_ != kUnspecifiedNumericScale;
   }
   void SetNumericParameters(uint8_t precision, uint8_t scale) {
-    if (type_ != ValueType::kDouble ||
-        (numeric_kind_ != DeclaredNumericKind::kNumeric &&
-         numeric_kind_ != DeclaredNumericKind::kBigNumeric)) {
+    if (type_ != ValueType::kDouble) {
+      numeric_precision_ = 0;
+      numeric_scale_ = kUnspecifiedNumericScale;
+      return;
+    }
+    bool valid = false;
+    if (numeric_kind_ == DeclaredNumericKind::kNumeric) {
+      const bool bare = precision == 0 && scale == kUnspecifiedNumericScale;
+      const bool parameterized =
+          precision >= 1 && precision <= 38 && scale <= 9 && scale <= precision;
+      valid = bare || parameterized;
+    } else if (numeric_kind_ == DeclaredNumericKind::kBigNumeric) {
+      const bool bare = precision == 0 && scale == kUnspecifiedNumericScale;
+      const bool max_prec = precision == 0 && scale <= 38;
+      const bool parameterized = precision >= 1 && precision <= 76 &&
+                                 scale <= 38 && scale <= precision;
+      valid = bare || max_prec || parameterized;
+    }
+    if (!valid) {
       numeric_precision_ = 0;
       numeric_scale_ = kUnspecifiedNumericScale;
       return;
@@ -210,6 +225,7 @@ class Column {
   friend std::ostream& operator<<(std::ostream& o, const Column& c);
   friend Encoder& operator<<(Encoder& a, const Column& c);
   friend Decoder& operator>>(Decoder& e, Column& c);
+  friend Decoder& DecodeLegacyColumn(Decoder& e, Column& c);
 
  private:
   ColumnName col_name_;

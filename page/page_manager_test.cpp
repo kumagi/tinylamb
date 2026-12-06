@@ -115,6 +115,12 @@ TEST_F(PageManagerTest, GetPageAccountingConcurrentWithPageWrites) {
   std::vector<std::thread> readers;
   readers.reserve(4);
   struct ReadersJoinGuard {
+    ReadersJoinGuard(std::atomic<bool>& s, std::vector<std::thread>& t)
+        : stop(s), threads(t) {}
+    ReadersJoinGuard(const ReadersJoinGuard&) = delete;
+    ReadersJoinGuard& operator=(const ReadersJoinGuard&) = delete;
+    ReadersJoinGuard(ReadersJoinGuard&&) = delete;
+    ReadersJoinGuard& operator=(ReadersJoinGuard&&) = delete;
     std::atomic<bool>& stop;
     std::vector<std::thread>& threads;
     ~ReadersJoinGuard() {
@@ -125,7 +131,7 @@ TEST_F(PageManagerTest, GetPageAccountingConcurrentWithPageWrites) {
         }
       }
     }
-  } readers_guard{.stop = done, .threads = readers};
+  } readers_guard(done, readers);
   for (int i = 0; i < 4; ++i) {
     readers.emplace_back([&] {
       while (!done.load(std::memory_order_relaxed)) {
@@ -379,8 +385,9 @@ TEST_F(PageManagerTest, LsmEstimateRangeCountRanksRangesBySize) {
   auto writer = tm_->Begin();
   for (int chunk = 0; chunk < 100; ++chunk) {
     std::vector<std::string> keys;
+    keys.reserve(200);
     for (int i = 0; i < 200; ++i) {
-      keys.push_back("b" + std::to_string(100000 + chunk * 200 + i));
+      keys.push_back("b" + std::to_string(100000 + (chunk * 200) + i));
     }
     ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", keys));
   }
@@ -583,6 +590,12 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
     }
   });
   struct ThreadJoinGuard {
+    ThreadJoinGuard(std::atomic<bool>& s, std::thread& w)
+        : stop_flag(s), worker(w) {}
+    ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard(ThreadJoinGuard&&) = delete;
+    ThreadJoinGuard& operator=(ThreadJoinGuard&&) = delete;
     std::atomic<bool>& stop_flag;
     std::thread& worker;
     ~ThreadJoinGuard() {
@@ -591,7 +604,7 @@ TEST_F(PageManagerTest, CheckpointLsmRotationSerializesWithConcurrentFlushes) {
         worker.join();
       }
     }
-  } ckpter_guard{.stop_flag = stop_ckpt, .worker = ckpter};
+  } ckpter_guard(stop_ckpt, ckpter);
 
   for (int chunk = 0; chunk < kChunks; ++chunk) {
     auto txn = tm_->Begin();
@@ -2124,9 +2137,10 @@ TEST_F(PageManagerTest, PageDumpAndPageTypeCodecRoundTrip) {
   ASSERT_SUCCESS(txn.PreCommit());
 
   std::ostringstream type_oss;
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const auto invalid_page_type = static_cast<PageType>(99);
   type_oss << PageType::kUnknown << " " << PageType::kRowPage << " "
-           << static_cast<PageType>(
-                  99);  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+           << invalid_page_type;
   EXPECT_EQ(type_oss.str(), "UnknownPageType RowPageType (unknown)");
 
   std::stringstream wire;
@@ -2348,6 +2362,17 @@ TEST_F(PageManagerTest, OverlappingSharedPageRefsOnSameThreadNonLifo) {
   ASSIGN_OR_ASSERT_FAIL(PageRef, excl, pm_->GetPage(pid, /*shared=*/false));
   EXPECT_EQ(excl->PageID(), pid);
   excl.PageUnlock();
+}
+
+TEST_F(PageManagerTest, LsmInsertBatchRejectsOversizedPrefix) {
+  Transaction txn = tm_->Begin();
+  const std::vector<std::string> oversized{std::string(70000, 'a')};
+
+  const Status status =
+      pm_->LsmInsertBatch(txn, /*tree_id=*/42, "s", oversized);
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(txn.Abort(), Status::kSuccess);
 }
 
 }  // namespace

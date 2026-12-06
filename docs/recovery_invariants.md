@@ -16,10 +16,14 @@ Current implementation, verified against the source on 2026-11-11.
    the oldest active transaction's first LSN under the transaction registry and
    per-transaction chain locks. Its replay anchor is their minimum (the buffered
    end when no active transaction has logged).
-4. Before writing the snapshot, the checkpoint manager waits for the WAL's
-   captured durable target. `PageManager::WriteFuzzyCheckpoint` serializes
-   committed block slots/link stamps, free page IDs, committed LSM entries,
-   allocator high-water mark, transaction-ID high-water mark and replay anchor.
+4. If the captured buffered end (`snap_lsn`) is `0` (empty WAL),
+   `WriteCheckpoint` returns `0` immediately as a no-op without writing a
+   snapshot or recycling WAL (preventing a non-empty `<db>.db` beside an empty
+   WAL). Otherwise, before writing the snapshot, the checkpoint manager waits
+   for the WAL's captured durable target. `PageManager::WriteFuzzyCheckpoint`
+   serializes committed block slots/link stamps, free page IDs, committed LSM
+   entries, allocator high-water mark, transaction-ID high-water mark and replay
+   anchor.
    There is no persisted dirty-page table or active-transaction table. Uncommitted
    row-page modifications are never written to `<db>.db` or `<db>.blocks.*`: if
    spilled under memory pressure (`ADR 0007`), their live overlay lives only in
@@ -32,10 +36,13 @@ Current implementation, verified against the source on 2026-11-11.
 6. WAL recycling follows successful snapshot publication and only removes whole
    segments below the replay anchor. The logger also checks retained segment
    boundaries so a legacy straddling record does not lose its head. Active
-   transactions can pin WAL indefinitely; `CheckpointManager` emits a
+   transactions can pin WAL indefinitely; at the end of a successful
+   `WriteCheckpoint` (after `WriteFuzzyCheckpoint` and WAL recycle succeed — not
+   on empty-WAL or failed early returns), `CheckpointManager` emits a
    rate-limited `LOG(WARN)` naming the oldest pinning transaction whenever
-   retained WAL bytes exceed `TINYLAMB_WAL_RETENTION_WARN_BYTES` (default
-   64 MiB). No DPT or full-page-image retention term is implemented.
+   retained WAL bytes are `>= TINYLAMB_WAL_RETENTION_WARN_BYTES` (default
+   64 MiB; `0` disables the warning). No DPT or full-page-image retention term
+   is implemented.
 7. Catalog and row/index state are recovered through the same committed-record
    filter. A snapshot with missing WAL, an anchor below the retained start, or a
    recycled WAL prefix without an anchor is rejected as corrupt.

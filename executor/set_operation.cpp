@@ -787,8 +787,7 @@ Status SetOperationExecutor::Materialize() {
                                               kSetOperationPartitions]
                            .Append(item.row));
       }
-      rows[source].clear();
-      rows[source].shrink_to_fit();
+      std::vector<Positioned>{}.swap(rows[source]);
     }
     charge.ReleaseAll();
     return Status::kSuccess;
@@ -840,9 +839,16 @@ size_t SetOperationExecutor::NextBatch(DataChunk* destination,
   }
   if (!materialized_) {
     materialized_ = true;
-    Status st = Materialize();
+    Status st = Status::kSuccess;
+    try {
+      st = Materialize();
+    } catch (const std::bad_alloc&) {
+      st = Status::kMemoryLimitExceeded;
+    } catch (const std::exception& e) {
+      st = StatusError(StatusCode::kRuntimeError, e.what());
+    }
     if (st != Status::kSuccess) {
-      output_.clear();
+      decltype(output_){}.swap(output_);
       output_offset_ = 0;
       spill_sources_.clear();
       FailWith(st);

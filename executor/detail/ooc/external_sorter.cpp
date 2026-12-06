@@ -492,7 +492,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
             break;
           }
           case PreviewKind::kUnsignedInt: {
-            const uint64_t u = static_cast<uint64_t>(v.value.int_value);
+            const auto u = static_cast<uint64_t>(v.value.int_value);
             preview = asc0 ? u : ~u;
             break;
           }

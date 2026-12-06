@@ -681,4 +681,22 @@ TEST(MemoryBudgetTest, ConstBudgetGettersDoNotAdvanceRssSampling) {
   b.ResetForTest(0);
 }
 
+TEST(MemoryBudgetTest, ThreadColumnarReleasedBytesTracksOnlyCallingThread) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(size_t{1} << 20);
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 4096));
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 2048));
+  const size_t before = ProcessMemoryBudget::ThreadColumnarReleasedBytes();
+
+  std::thread other([&b] { b.Release(MemoryPoolKind::kColumnar, 4096); });
+  other.join();
+  const size_t after_other = ProcessMemoryBudget::ThreadColumnarReleasedBytes();
+  b.Release(MemoryPoolKind::kColumnar, 2048);
+  const size_t after_self = ProcessMemoryBudget::ThreadColumnarReleasedBytes();
+
+  EXPECT_EQ(after_other - before, 0U);
+  EXPECT_EQ(after_self - before, 2048U);
+  b.ResetForTest(0);
+}
+
 }  // namespace tinylamb

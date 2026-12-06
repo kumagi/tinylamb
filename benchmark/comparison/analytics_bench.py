@@ -931,7 +931,14 @@ class ClickHouseEngine:
     def _start_server(self):
         try:
             self._probe()
-            return  # an already running server is reused
+            if self.binary:
+                raise EngineUnavailable(
+                    f"ClickHouse is already running at {self.url}; refusing to "
+                    f"silently reuse it when --clickhouse-binary={self.binary} was requested"
+                )
+            return  # an already running server is reused when no binary was specified
+        except EngineUnavailable:
+            raise
         except (OSError, urllib.error.URLError, RuntimeError):
             pass
         if not self.binary:
@@ -1105,9 +1112,10 @@ class TinylambEngine:
 
     def load(self, table, csv_path):
         columns = ",".join(c.name for c in table.columns)
-        with csv_path.open() as handle:
-            header = handle.readline()
-            if header.strip() != columns:
+        with csv_path.open(newline="") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if header is None or ",".join(header) != columns:
                 raise ValueError(f"CSV header mismatch for {table.name}")
             batch = []
             def flush():
@@ -1120,8 +1128,7 @@ class TinylambEngine:
                 with self.conn.cursor() as cur:
                     cur.execute(f"INSERT INTO {table.name} ({columns}) VALUES {values}")
                 batch.clear()
-            for line in handle:
-                row = next(csv.reader([line]))
+            for row in reader:
                 batch.append(tuple(None if v == r"\N" else v for v in row))
                 if len(batch) >= 100:
                     flush()
@@ -1290,12 +1297,19 @@ def run_benchmark(args, out):
                     # do not always favour the same engine.
                     name = order[(index + query_index) % len(order)]
                     engine = available[name]
-                    samples, last_answer, error = [], None, None
+                    samples, first_answer, last_answer, error = [], None, None, None
                     try:
                         for i in range(args.warmup + args.repeats):
                             start = time.perf_counter()
                             rows = engine.query(query.sql)
                             elapsed = (time.perf_counter() - start) * 1000.0
+                            if first_answer is None:
+                                first_answer = rows
+                            else:
+                                diff = compare_rows(first_answer, rows)
+                                if diff:
+                                    error = f"unstable answer on iteration {i}: {diff}"
+                                    break
                             last_answer = rows
                             if i >= args.warmup:
                                 samples.append(elapsed)
@@ -1386,13 +1400,21 @@ def metric_table(records, env):
     table = {key: {name: None for name in env["engines"]}
              for key in env["families"]}
     for family, queries in env["family_queries"].items():
+        expected_queries = set(queries)
         for engine in env["engines"]:
-            values = [r["median_ms"] for r in records
-                      if r["family"] == family and r["engine"] == engine
-                      and r["status"] == "ok" and r["median_ms"] is not None
-                      and r["query"] in queries]
-            if values and len(values) == len(queries):
-                table[family][engine] = sum(values)
+            matching = [r for r in records
+                        if r["family"] == family and r["engine"] == engine
+                        and r["status"] == "ok" and r["median_ms"] is not None
+                        and r["query"] in expected_queries]
+            by_query = {}
+            duplicate = False
+            for r in matching:
+                if r["query"] in by_query:
+                    duplicate = True
+                    break
+                by_query[r["query"]] = r["median_ms"]
+            if not duplicate and len(by_query) == len(expected_queries) and by_query:
+                table[family][engine] = sum(by_query.values())
     return table
 
 

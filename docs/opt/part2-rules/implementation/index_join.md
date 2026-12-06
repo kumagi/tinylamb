@@ -38,20 +38,28 @@ if (children.size() != 2 || required.require_row_position) {
 
 インデックス結合固有の 4 つの必須条件（Gate）は以下の通りです。
 
-1. **右子が単一物理テーブルスキャンであること**:
+1. **右子が直接の基底テーブルスキャン Group であること**（右側にマージ済みの scan filter があっても許容する）:
    ```cpp
-   if (index) {
+   if (index &&
+       IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/true) &&
+       !std::ranges::any_of(equality_null_safe,
+                            [](bool safe) { return safe; })) {
      const Table* right_table = right.plan->ScanSource();
      if (right_table != nullptr) {
    ```
-2. **右側 Group に未処理の scan filter が存在しないこと**:
+2. **右側の scan filter は残差（residual）プールへ引き継ぐこと**:
    ```cpp
-   // The index join executor bypasses the right child plan entirely and
-   // probes the raw table through its index. A filter merged into the
-   // right scan group is implemented by that child plan, so offering an
-   // index join here would silently drop it; hash/NL joins consume the
-   // child executor and stay safe.
-   if (!memo.Get(right_group).filter) {
+   // The index nested-loop executor bypasses the right child plan entirely
+   // and probes the raw table through its index, so anything that child
+   // plan would have filtered has to be enforced HERE instead. That is the
+   // contract: an inner filter the index probe cannot express is not a
+   // reason to refuse the shape, it is a conjunct the residual carries.
+   if (const Expression& inner_filter = memo.Get(right_group).filter;
+       inner_filter) {
+     for (const Expression& conjunct : SplitConjuncts(inner_filter)) {
+       pool(conjunct);
+     }
+   }
    ```
 3. **等値結合キーの右側属性が、右側テーブルのいずれかの索引の**先頭キー列**と一致すること**:
    ```cpp
@@ -68,9 +76,9 @@ if (children.size() != 2 || required.require_row_position) {
 
 ## 意味論的根拠と例外保護・述語脱落防止
 
-本規則において最も重大な意味論的制約は、第 2 のガード条件である「右側スキャングループのフィルタ不在性」です。
+本規則において重要な意味論的契約は、右側スキャングループにマージされたフィルタ述語を落とさないことです。
 
-`ProductPlan` のインデックス結合実行器は、右子プラン（イテレータ）を実行せず、生のテーブルストレージに対して LsmIndex 索引シークを行います。もし論理規則 `push_selection_into_scan` によって右側のスキャングループにフィルタ述語（Selection）がマージされていた場合、そのフィルタは右子プランの走査時に評価される前提となっています。右子プランをバイパスするインデックス結合を適用してしまうと、本来評価されるべきフィルタが完全に脱落し、不正な行が出力される「述語消失（Predicate Erasure）」が発生します。したがって、右側にフィルタが存在する局面では本規則は厳格に発火を抑止されます。
+`ProductPlan` のインデックス結合実行器は、右子プラン（イテレータ）を実行せず、生のテーブルストレージに対して LsmIndex 索引シークを行います。論理規則 `push_selection_into_scan` によって右側のスキャングループにフィルタ述語（`memo.Get(right_group).filter`）がマージされていた場合でも、本規則は発火を抑止せず（`IsDirectBaseScanGroup(..., /*allow_filter=*/true)`）、右側フィルタの連言をすべて残差プールへ取り込み、probe で強制されない述語を残差の `SelectionPlan` で包んで評価します。これにより「述語消失（Predicate Erasure）」を防ぎつつ、フィルタ付き右表でもコスト比較でインデックス結合を選べます。
 
 probe が等値 prefix として固定できるのは、索引キー順で連続して並んだ先頭キー列だけです。gap の後ろのキー列は probe が値を固定していないので順序付けに寄与せず、範囲 bound を置いても seek は狭まらない。索引キー順の連続性で prefix を決めることで、結合キーの並び順が索引の並び順と違っても探索キーが格納キー画像の prefix になり、範囲外のバイト列を走査することがない。
 
@@ -121,7 +129,7 @@ for (const LookupRangeCandidate& range : ranges) {
 ## 関連 Rule との相互作用
 
 - `hash_join`, `merge_join`, `nested_loop_join`: 同一の `kJoin` 論理式に対して生成される代替物理結合規則群です。
-- `push_selection_into_scan`: 右側スキャングループに述語をマージする論理規則です。本規則はフィルタ存在時に抑止されるため、プッシュダウンの有無がインデックス結合の採否を直接左右します。
+- `push_selection_into_scan`: 右側スキャングループに述語をマージする論理規則です。マージ済みフィルタがあっても本規則は発火し、probe で表現できない連言を残差 `SelectionPlan` として運ぶため、フィルタ付き右側でもコストで他結合方式と競合します。
 - `index_scan`: 右側子プランそのものを索引スキャンとする実装経路です。こちらは右子の実行器を正常に駆動するため、フィルタが存在する場合でも安全に索引を利用できます。
 
 ## 検証テスト

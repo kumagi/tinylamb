@@ -1503,10 +1503,10 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         const int64_t n = cv.value.int_value;
         if ((hb.Op() == BinaryOperation::kGreaterThan && n == 1) ||
             (hb.Op() == BinaryOperation::kGreaterThanEquals && n == 2)) {
-          v_slot = *cd;
+          v_slot = cd;
           is_multi = true;
         } else if (hb.Op() == BinaryOperation::kEquals && n == 1) {
-          v_slot = *cd;
+          v_slot = cd;
           is_multi = false;
         }
       }
@@ -1518,10 +1518,10 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
         const int64_t n = cv.value.int_value;
         if ((hb.Op() == BinaryOperation::kLessThan && n == 1) ||
             (hb.Op() == BinaryOperation::kLessThanEquals && n == 2)) {
-          v_slot = *cd_r;
+          v_slot = cd_r;
           is_multi = true;
         } else if (hb.Op() == BinaryOperation::kEquals && n == 1) {
-          v_slot = *cd_r;
+          v_slot = cd_r;
           is_multi = false;
         }
       }
@@ -1532,18 +1532,18 @@ StatusOr<std::optional<Relation>> TryExecuteDistinctWitnessPairCount(
       auto rmin = extract_minmax(hb.Right(), AggregationType::kMin);
       if (lmin && rmax && *lmin == *rmax) {
         if (hb.Op() == BinaryOperation::kLessThan) {
-          v_slot = *lmin;
+          v_slot = lmin;
           is_multi = true;
         } else if (hb.Op() == BinaryOperation::kEquals) {
-          v_slot = *lmin;
+          v_slot = lmin;
           is_multi = false;
         }
       } else if (lmax && rmin && *lmax == *rmin) {
         if (hb.Op() == BinaryOperation::kGreaterThan) {
-          v_slot = *lmax;
+          v_slot = lmax;
           is_multi = true;
         } else if (hb.Op() == BinaryOperation::kEquals) {
-          v_slot = *lmax;
+          v_slot = lmax;
           is_multi = false;
         }
       }

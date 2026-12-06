@@ -3768,10 +3768,10 @@ TEST(PipelineP3bTest,
       row_vals.emplace_back(i);
       // 25% NULLs in `a` to verify NULL propagation.
       row_vals.emplace_back((i % 4 == 0) ? Value() : Value(i * 10));
-      row_vals.emplace_back(Value(i + 3));
+      row_vals.emplace_back(i + 3);
       // Rejected rows (i < 100) have x = 0 so `1 / x` would error if evaluated
       // before filtering.
-      row_vals.emplace_back(Value(i < 100 ? int64_t{0} : (i - 99)));
+      row_vals.emplace_back(i < 100 ? int64_t{0} : (i - 99));
       for (int p = 0; p < 6; ++p) {
         row_vals.emplace_back(wide_str + std::to_string(i));
       }
@@ -3924,7 +3924,7 @@ TEST(PipelineP3bTest,
               Status::kSuccess);
     for (int64_t i = 2; i < 200; ++i) {
       ASSERT_EQ(ptbl.Insert(ctx.txn_,
-                            Row({Value(i), Value(int64_t{10 + (i % 2) * 10}),
+                            Row({Value(i), Value(int64_t{10 + ((i % 2) * 10)}),
                                  Value("other_" + std::to_string(i))}))
                     .GetStatus(),
                 Status::kSuccess);
@@ -3981,10 +3981,12 @@ TEST(PipelineP3bTest,
         spec.runtime_filter_bindings = {
             {.key_index = 0,
              .probe_leaf_col = 1,
-             .probe_type = ValueType::kInt64},
+             .probe_type = ValueType::kInt64,
+             .probe_target = p_src},
             {.key_index = 1,
              .probe_leaf_col = 2,
-             .probe_type = ValueType::kVarChar},
+             .probe_type = ValueType::kVarChar,
+             .probe_target = p_src},
         };
       }
     } else {
@@ -4171,7 +4173,8 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
   constexpr size_t kPayloadLen = 512;
   auto make_payload = [](int64_t idx) {
     std::string s(kPayloadLen, '\0');
-    uint64_t x = static_cast<uint64_t>(idx) * 0x9E3779B97F4A7C15ULL + 12345ULL;
+    uint64_t x =
+        (static_cast<uint64_t>(idx) * 0x9E3779B97F4A7C15ULL) + 12345ULL;
     for (size_t i = 0; i < kPayloadLen; ++i) {
       x ^= x >> 12;
       x ^= x << 25;
@@ -4186,21 +4189,25 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     bool had_prev{false};
     std::string prev;
     ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* p = std::getenv(n)) {
+      if (const char* p = std::getenv(n)) {  // NOLINT(concurrency-mt-unsafe)
         had_prev = true;
         prev = p;
       }
       if (val != nullptr) {
-        setenv(n, val, 1);
+        setenv(n, val, 1);  // NOLINT(concurrency-mt-unsafe)
       } else {
-        unsetenv(n);
+        unsetenv(n);  // NOLINT(concurrency-mt-unsafe)
       }
     }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
     ~ScopedEnv() {
       if (had_prev) {
-        setenv(name.c_str(), prev.c_str(), 1);
+        setenv(name.c_str(), prev.c_str(), 1);  // NOLINT(concurrency-mt-unsafe)
       } else {
-        unsetenv(name.c_str());
+        unsetenv(name.c_str());  // NOLINT(concurrency-mt-unsafe)
       }
     }
   };
@@ -4432,7 +4439,7 @@ TEST(PipelineP3bTest, OocGroupAggSinkUngroupedColumnarBulkPath) {
     DataChunk dense(in_schema, 137);
     for (int64_t r = 0; r < 137; ++r) {
       const int64_t iv = ((r * 7) % 50) + 1;
-      const double dv = static_cast<double>(r) * 0.5 - 10.0;
+      const double dv = (static_cast<double>(r) * 0.5) - 10.0;
       dense.Append(Row({Value(iv), Value(dv), Value("v" + std::to_string(r))}),
                    RowPosition());
       ++exp_cnt_star;
@@ -4641,7 +4648,9 @@ TEST(PipelineP3bTest, OocGroupAggSingleInt64KeyColumnarPath) {
       by_key[row[0].AsInt64()] = {row[1].AsInt64(), row[2].AsInt64()};
     }
   }
-  ASSERT_TRUE(null_group.has_value());
+  if (!null_group.has_value()) {
+    FAIL();
+  }
   EXPECT_EQ(*null_group, (std::pair<int64_t, int64_t>{2, 150}));
   EXPECT_EQ(by_key[0], (std::pair<int64_t, int64_t>{4, 22}));
   EXPECT_EQ(by_key[1], (std::pair<int64_t, int64_t>{3, 15}));
@@ -5273,7 +5282,9 @@ TEST(PipelineP3bTest,
   const Schema build_schema(
       "r", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64)});
   std::vector<Row> probe_rows;
+  probe_rows.reserve(40);
   std::vector<Row> build_rows;
+  build_rows.reserve(40);
   for (int64_t i = 0; i < 40; ++i) {
     probe_rows.push_back(Row({Value(i), Value("probe_" + std::to_string(i))}));
   }

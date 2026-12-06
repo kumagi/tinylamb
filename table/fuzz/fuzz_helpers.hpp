@@ -66,6 +66,7 @@ int FuzzRegionSchemeOneInput(const uint8_t* data, size_t size);
 int FuzzNullmapVarcharOneInput(const uint8_t* data, size_t size);
 size_t FooterSectionCountForSeed(uint8_t shape);
 int FuzzFooterSectionsOneInput(const uint8_t* data, size_t size);
+size_t EncodeAgreeForceChoiceCount();
 int FuzzEncodeAgreeOneInput(const uint8_t* data, size_t size);
 
 }  // namespace tinylamb::fuzz

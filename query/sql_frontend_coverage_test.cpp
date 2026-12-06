@@ -360,10 +360,12 @@ TEST_F(SqlFrontendCoverageTest, UdfExpansionChainHonorsFrameDepthCap) {
   std::string prev = "base";
   for (int i = 1; i <= 8; ++i) {
     const std::string name = "layer" + std::to_string(i);
-    ExpectQuery(
-        "CREATE FUNCTION " + name + "(x INT64) AS (" + prev +
-            "(x) + 1)",  // NOLINT(performance-inefficient-string-concatenation)
-        {Row({Value(0)})});
+    std::string ddl = "CREATE FUNCTION ";
+    ddl += name;
+    ddl += "(x INT64) AS (";
+    ddl += prev;
+    ddl += "(x) + 1)";
+    ExpectQuery(ddl, {Row({Value(0)})});
     prev = name;
   }
   ExpectScalar("SELECT " + prev + "(0)", Value(9));

@@ -518,9 +518,18 @@ Status GroupedAggregateBase::Materialize() {
   materialized_ = true;
   output_rows_.clear();
   cursor_ = 0;
-  const Status built = Build();
-  if (built != Status::kSuccess) {
-    FailWith(built);
+  try {
+    const Status built = Build();
+    if (built != Status::kSuccess) {
+      decltype(output_rows_){}.swap(output_rows_);
+      FailWith(built);
+    }
+  } catch (const std::bad_alloc&) {
+    decltype(output_rows_){}.swap(output_rows_);
+    FailWith(Status::kMemoryLimitExceeded);
+  } catch (const std::exception& e) {
+    decltype(output_rows_){}.swap(output_rows_);
+    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
   }
   return GetStatus();
 }
@@ -734,8 +743,7 @@ Status HashAggregateExecutor::BuildSerial() {
         // rest of the input follows it there.
         buffer_.push_back(image);
         RETURN_IF_FAIL(StartPartitioning(buffer_));
-        buffer_.clear();
-        buffer_.shrink_to_fit();
+        decltype(buffer_){}.swap(buffer_);
         charge.ReleaseAll();
         table_.Clear();
         partitioning = true;
@@ -751,8 +759,7 @@ Status HashAggregateExecutor::BuildSerial() {
     return GetStatus();
   }
   if (!partitioning) {
-    buffer_.clear();
-    buffer_.shrink_to_fit();
+    decltype(buffer_){}.swap(buffer_);
     // A scalar payload has exactly one group even over an empty input.
     if (table_.empty() && group_keys_.empty()) {
       ASSIGN_OR_RETURN(size_t, scalar_group,

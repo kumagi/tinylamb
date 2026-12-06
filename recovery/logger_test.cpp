@@ -605,6 +605,12 @@ TEST_F(LoggerTest, RingPrerollZeroingNeverServesZeroedBytes) {
     }
   });
   struct ThreadJoinGuard {
+    ThreadJoinGuard(std::atomic<bool>& s, std::thread& w)
+        : stop_flag(s), worker(w) {}
+    ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard(ThreadJoinGuard&&) = delete;
+    ThreadJoinGuard& operator=(ThreadJoinGuard&&) = delete;
     std::atomic<bool>& stop_flag;
     std::thread& worker;
     ~ThreadJoinGuard() {
@@ -613,7 +619,7 @@ TEST_F(LoggerTest, RingPrerollZeroingNeverServesZeroedBytes) {
         worker.join();
       }
     }
-  } tail_guard{.stop_flag = stop, .worker = tail_scanner};
+  } tail_guard(stop, tail_scanner);
   // 1500 rolls keep the race window dense (each record forces a pre-roll
   // with a 2288-byte gap) while holding the unit well under the 60 s
   // budget even when the box is saturated.
@@ -895,6 +901,11 @@ TEST_F(LoggerTest, TruncateDrainWaitMissingSegmentRecycleAndEmergencyBudget) {
   RemoveLogAndSegments(log_name_);
 
   struct ResetMemKnob {
+    ResetMemKnob() = default;
+    ResetMemKnob(const ResetMemKnob&) = delete;
+    ResetMemKnob& operator=(const ResetMemKnob&) = delete;
+    ResetMemKnob(ResetMemKnob&&) = delete;
+    ResetMemKnob& operator=(ResetMemKnob&&) = delete;
     ~ResetMemKnob() {
       ProcessMemoryBudget::Global().SetTestMemoryFailCountdown(0);
     }
@@ -953,6 +964,11 @@ TEST_F(LoggerTest, MigratesOversizedLegacyLogAndRejectsSegmentLsnOverflow) {
 
 TEST_F(LoggerTest, ErrorNumberAndStreamDumpReflectFailureAndState) {
   struct HookGuard {
+    HookGuard() = default;
+    HookGuard(const HookGuard&) = delete;
+    HookGuard& operator=(const HookGuard&) = delete;
+    HookGuard(HookGuard&&) = delete;
+    HookGuard& operator=(HookGuard&&) = delete;
     ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
   } hook_guard;
   Logger::SetBeforeSyncHookForTest([](int) { return EIO; });

@@ -376,8 +376,14 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
       return std::optional<Relation>{};
     }
   }
-  if (expr_refs_sb(statement.Having(), expr_refs_sb)) {
+  if (expr_refs_sb(statement.Having(), expr_refs_sb) ||
+      expr_refs_sb(statement.Qualify(), expr_refs_sb)) {
     return std::optional<Relation>{};
+  }
+  for (const auto& d : statement.DistinctOn()) {
+    if (expr_refs_sb(d, expr_refs_sb)) {
+      return std::optional<Relation>{};
+    }
   }
   for (const auto& ob : statement.OrderBy()) {
     if (expr_refs_sb(ob.expression, expr_refs_sb)) {
@@ -798,7 +804,9 @@ StatusOr<std::optional<Relation>> TryExecuteDirectionBuckets(
     auto r = resolve_col(ce->AsColumnValue().GetColumnName());
     const Value& v = le->AsConstantValue().GetValue();
     if (!r || r->first != want_src || r->second != want_col || v.IsNull() ||
-        v.type != ValueType::kVarChar || v.IsInterval() || v.Collation() != 0) {
+        v.type != ValueType::kVarChar || v.IsInterval() || v.Collation() != 0 ||
+        schemas[want_src].GetColumn(want_col).GetCollation() > 1 ||
+        schemas[want_src].GetColumn(want_col).IsInterval()) {
       return std::nullopt;
     }
     return std::string(v.value.varchar_value);

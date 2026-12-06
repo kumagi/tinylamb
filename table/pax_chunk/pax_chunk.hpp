@@ -2474,7 +2474,8 @@ struct TopKEntry {
 // (with `sc`) columns.
 std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
                                   bool descending, const Schema* sc = nullptr,
-                                  WorkloadTracker* workload = nullptr);
+                                  WorkloadTracker* workload = nullptr,
+                                  bool* ok_out = nullptr);
 // Bit-packed per-row predicate result over a single row group. Bit i set means
 // "row i passes every predicate". The scan path uses it to materialize
 // aggregate columns only for the selected rows (late materialization), and the

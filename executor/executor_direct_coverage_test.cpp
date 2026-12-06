@@ -1,7 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include <array>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -152,6 +152,62 @@ TEST(ExecutorDirectCoverageTest, SimdComparisonKernelCoverage) {
   };
   const std::vector<size_t> counts = {0, 1, 7, 16, 65, 131};
 
+  const auto expected_int = [](int64_t a, BinaryOperation op, int64_t b) {
+    switch (op) {
+      case BinaryOperation::kEquals:
+        return a == b;
+      case BinaryOperation::kNotEquals:
+        return a != b;
+      case BinaryOperation::kLessThan:
+        return a < b;
+      case BinaryOperation::kLessThanEquals:
+        return a <= b;
+      case BinaryOperation::kGreaterThan:
+        return a > b;
+      case BinaryOperation::kGreaterThanEquals:
+        return a >= b;
+      default:
+        return false;
+    }
+  };
+  const auto expected_double = [](double a, BinaryOperation op, double b) {
+    switch (op) {
+      case BinaryOperation::kEquals:
+        return a == b;
+      case BinaryOperation::kNotEquals:
+        return a != b || std::isnan(a) || std::isnan(b);
+      case BinaryOperation::kLessThan:
+        return a < b;
+      case BinaryOperation::kLessThanEquals:
+        return a <= b;
+      case BinaryOperation::kGreaterThan:
+        return a > b;
+      case BinaryOperation::kGreaterThanEquals:
+        return a >= b;
+      default:
+        return false;
+    }
+  };
+  const auto expected_str = [](std::string_view a, BinaryOperation op,
+                               std::string_view b) {
+    switch (op) {
+      case BinaryOperation::kEquals:
+        return a == b;
+      case BinaryOperation::kNotEquals:
+        return a != b;
+      case BinaryOperation::kLessThan:
+        return a < b;
+      case BinaryOperation::kLessThanEquals:
+        return a <= b;
+      case BinaryOperation::kGreaterThan:
+        return a > b;
+      case BinaryOperation::kGreaterThanEquals:
+        return a >= b;
+      default:
+        return false;
+    }
+  };
+
   for (size_t n : counts) {
     std::vector<int64_t> iv1(n);
     std::vector<int64_t> iv2(n);
@@ -173,12 +229,36 @@ TEST(ExecutorDirectCoverageTest, SimdComparisonKernelCoverage) {
     for (BinaryOperation op : ops) {
       ValidityBitmap mask;
       SimdComparisonKernel::CompareInt64(iv1.data(), n, op, 0, &mask);
+      ASSERT_EQ(mask.Size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(mask.Get(i), expected_int(iv1[i], op, 0));
+      }
+
       SimdComparisonKernel::CompareDouble(dv1.data(), n, op, 0.0, &mask);
+      ASSERT_EQ(mask.Size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(mask.Get(i), expected_double(dv1[i], op, 0.0));
+      }
+
       SimdComparisonKernel::CompareString(sv.data(), n, op, "k3", &mask);
+      ASSERT_EQ(mask.Size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(mask.Get(i), expected_str(sv[i], op, "k3"));
+      }
+
       SimdComparisonKernel::CompareInt64Vectors(iv1.data(), iv2.data(), n, op,
                                                 &mask);
+      ASSERT_EQ(mask.Size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(mask.Get(i), expected_int(iv1[i], op, iv2[i]));
+      }
+
       SimdComparisonKernel::CompareDoubleVectors(dv1.data(), dv2.data(), n, op,
                                                  &mask);
+      ASSERT_EQ(mask.Size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(mask.Get(i), expected_double(dv1[i], op, dv2[i]));
+      }
     }
   }
 
@@ -792,6 +872,11 @@ TEST(ExecutorDirectCoverageTest, DirectCoreOperatorsAndConstraintsCoverage) {
   {
     struct BudgetGuard {
       size_t prev{QueryMemoryBudget::Global().Limit()};
+      BudgetGuard() = default;
+      BudgetGuard(const BudgetGuard&) = delete;
+      BudgetGuard& operator=(const BudgetGuard&) = delete;
+      BudgetGuard(BudgetGuard&&) = delete;
+      BudgetGuard& operator=(BudgetGuard&&) = delete;
       ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev); }
     } guard;
     QueryMemoryBudget::Global().ResetForTest(1024);
@@ -980,6 +1065,11 @@ TEST(ExecutorDirectCoverageTest, LegacyTopNPipelineAndSetOpsCoverage) {
     {
       struct BudgetGuard {
         size_t prev{QueryMemoryBudget::Global().Limit()};
+        BudgetGuard() = default;
+        BudgetGuard(const BudgetGuard&) = delete;
+        BudgetGuard& operator=(const BudgetGuard&) = delete;
+        BudgetGuard(BudgetGuard&&) = delete;
+        BudgetGuard& operator=(BudgetGuard&&) = delete;
         ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev); }
       } guard;
       QueryMemoryBudget::Global().ResetForTest(64);
@@ -1218,6 +1308,11 @@ TEST(ExecutorDirectCoverageTest, DirectTopNPipelinePlansAndScanCoverage) {
   // 5. ForeignKeyCounts external-sorter + Update non-unique parent scan.
   {
     struct BudgetGuard {
+      BudgetGuard() = default;
+      BudgetGuard(const BudgetGuard&) = delete;
+      BudgetGuard& operator=(const BudgetGuard&) = delete;
+      BudgetGuard(BudgetGuard&&) = delete;
+      BudgetGuard& operator=(BudgetGuard&&) = delete;
       ~BudgetGuard() { ForeignKeyCounts::SetBudgetBytesForTest(0); }
     } bg;
     ForeignKeyCounts::SetBudgetBytesForTest(64);
@@ -1335,6 +1430,11 @@ TEST(ExecutorDirectCoverageTest, DirectPlanEmittersLoweringAndSpillCoverage) {
     {
       struct BudgetGuard {
         size_t prev{QueryMemoryBudget::Global().Limit()};
+        BudgetGuard() = default;
+        BudgetGuard(const BudgetGuard&) = delete;
+        BudgetGuard& operator=(const BudgetGuard&) = delete;
+        BudgetGuard(BudgetGuard&&) = delete;
+        BudgetGuard& operator=(BudgetGuard&&) = delete;
         ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev); }
       } guard;
       QueryMemoryBudget::Global().ResetForTest(2048);
@@ -2457,10 +2557,12 @@ TEST(ExecutorDirectCoverageTest, QuotientParallelMergeZoneMapFKSpillCoverage) {
         Row({Value(std::numeric_limits<double>::quiet_NaN()), Value(1)}));
     rrows_i.push_back(Row({Value(), Value(int64_t{0})}));
     for (int i = 0; i < 40; ++i) {
-      lrows.push_back(Row({Value(int64_t{i}), Value(int64_t{i * 10})}));
+      lrows.push_back(
+          Row({Value(int64_t{i}), Value(static_cast<int64_t>(i) * 10)}));
       rrows_d.push_back(
           Row({Value(static_cast<double>(i % 20) * 2.0), Value(int64_t{i})}));
-      rrows_i.push_back(Row({Value(int64_t{i * 2}), Value(int64_t{i})}));
+      rrows_i.push_back(
+          Row({Value(static_cast<int64_t>(i) * 2), Value(int64_t{i})}));
     }
     const Schema comb = ls + rs;
     const Schema comb_i = ls + rs_int;

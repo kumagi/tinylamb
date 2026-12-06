@@ -150,7 +150,7 @@ struct TypedCellBatch {
     varchar_bytes.clear();
     varchar_ends.clear();
     for (const ValueType type : slot_types) {
-      if (type == ValueType::kVarChar) {
+      if (type == ValueType::kVarChar || type == ValueType::kBytes) {
         varchar_bytes.emplace_back();
         varchar_ends.emplace_back();
       }
@@ -253,12 +253,14 @@ class FullScanIterator : public IteratorBase {
                                slot_t column) override;
   [[nodiscard]] bool EnforcesVarcharRuntimeFilters() const noexcept override;
   void AddCompositeRuntimeFilter(
-      const RuntimeFilterGroup* group, std::vector<slot_t> columns,
-      std::vector<uint8_t> case_insensitive) override;
+      const RuntimeFilterGroup* group, const std::vector<slot_t>& columns,
+      const std::vector<uint8_t>& case_insensitive) override;
   [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept override;
   // Borrowed. The vector must outlive the scan. Applies block-level VARCHAR
-  // zone-map pruning on TLCS stub pages; callers must still evaluate the exact
-  // residual predicate on surviving rows.
+  // zone-map pruning on TLCS stub pages for binary-collated, non-interval,
+  // non-timestamp VARCHAR columns (collated, interval, or timestamp-like
+  // comparisons are conservatively skipped); callers must still evaluate the
+  // exact residual predicate on surviving rows.
   void SetVarcharPeekCompares(const std::vector<VarcharPeekCompare>* peeks);
 
   struct MaterializeTelemetry {

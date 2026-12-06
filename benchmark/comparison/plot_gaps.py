@@ -23,8 +23,10 @@ UNBOUNDED_LOSS_PLOT_VALUE = 15000
 
 
 def _max_loss(values):
-    finite = [v for v in values if v is not None]
-    return max(finite) if finite else UNBOUNDED_LOSS_PLOT_VALUE
+    vals = list(values)
+    if not vals or any(v is None for v in vals):
+        return None
+    return max(vals)
 
 
 def main():
@@ -76,7 +78,8 @@ def main():
     for shift, key, marker in ((-.17, 'before', 'o'),
                                (0, 'current_pg', 's'),
                                (.17, 'historical_pg', 'D')):
-        left.scatter([summary[name][key] for name in NAMES],
+        left.scatter([UNBOUNDED_LOSS_PLOT_VALUE if summary[name][key] is None else summary[name][key]
+                      for name in NAMES],
                      [i + shift for i in range(8)], color=colors[key],
                      marker=marker, s=44, label=labels[key], zorder=3)
     left.set_xscale('log')

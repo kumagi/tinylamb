@@ -1057,6 +1057,10 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
                    std::max<size_t>(budget_bytes_ / 2, 32768)) ||
               (join_ctx_->resident_grant_cache != nullptr &&
                !join_ctx_->resident_grant_cache->Reserve(est))) {
+            if (join_ctx_->resident_grant_cache != nullptr &&
+                semi_seen_bytes_ > 0) {
+              join_ctx_->resident_grant_cache->Release(semi_seen_bytes_);
+            }
             semi_seen_capped_ = true;
             semi_seen_keys_.reset();
             semi_seen_bytes_ = 0;
@@ -1485,9 +1489,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           for (const Row& row : join_ctx_->build_rows) {
             tuple_buf.clear();
             bool any_null = false;
-            for (size_t bi = 0; bi < spec.runtime_filter_bindings.size();
-                 ++bi) {
-              const auto& b = spec.runtime_filter_bindings[bi];
+            for (const auto& b : spec.runtime_filter_bindings) {
               if (b.key_index >= build_cols.size()) {
                 continue;
               }
@@ -1558,8 +1560,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                spec.runtime_filter_bindings.empty()) {
       join_ctx_->dynamic_filter_description = "skipped=no_probe_target";
     } else if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi &&
-               !(spec.kind == JoinKind::kRightOuter && !spec.build_left) &&
-               !(spec.kind == JoinKind::kLeftOuter && spec.build_left)) {
+               (spec.kind != JoinKind::kRightOuter || spec.build_left) &&
+               (spec.kind != JoinKind::kLeftOuter || !spec.build_left)) {
       join_ctx_->dynamic_filter_description = "skipped=unsupported_join_kind";
     } else {
       join_ctx_->dynamic_filter_description = "skipped=unsupported_key_type";
@@ -2496,13 +2498,19 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   QueryMemoryGrant::LocalBatchCache* cache_ptr =
       grant_cache_.has_value() ? &*grant_cache_ : nullptr;
   struct CacheReleaseGuard {
-    QueryMemoryGrant::LocalBatchCache* cache;
+    QueryMemoryGrant::LocalBatchCache* cache{nullptr};
+    explicit CacheReleaseGuard(QueryMemoryGrant::LocalBatchCache* c)
+        : cache(c) {}
+    CacheReleaseGuard(const CacheReleaseGuard&) = delete;
+    CacheReleaseGuard& operator=(const CacheReleaseGuard&) = delete;
+    CacheReleaseGuard(CacheReleaseGuard&&) = delete;
+    CacheReleaseGuard& operator=(CacheReleaseGuard&&) = delete;
     ~CacheReleaseGuard() {
       if (cache != nullptr) {
         cache->ReleaseAll();
       }
     }
-  } cache_release_guard{cache_ptr};
+  } cache_release_guard(cache_ptr);
   std::vector<std::unique_ptr<SpillSegmentWriter>> p_writers(fanout);
   std::vector<DataChunk> p_chunks(fanout);
   std::vector<size_t> p_chunk_bytes(fanout, 0);
@@ -2545,9 +2553,15 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   std::vector<SpillSegmentId> finished_probe_segs(fanout,
                                                   kInvalidSpillSegmentId);
   struct ProbeSegGuard {
-    SpillStore* store;
-    std::vector<SpillSegmentId>* segs;
+    SpillStore* store{nullptr};
+    std::vector<SpillSegmentId>* segs{nullptr};
     bool committed{false};
+    ProbeSegGuard(SpillStore* s, std::vector<SpillSegmentId>* sg)
+        : store(s), segs(sg) {}
+    ProbeSegGuard(const ProbeSegGuard&) = delete;
+    ProbeSegGuard& operator=(const ProbeSegGuard&) = delete;
+    ProbeSegGuard(ProbeSegGuard&&) = delete;
+    ProbeSegGuard& operator=(ProbeSegGuard&&) = delete;
     ~ProbeSegGuard() {
       if (!committed && store != nullptr && segs != nullptr) {
         for (SpillSegmentId seg : *segs) {
@@ -2557,7 +2571,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
         }
       }
     }
-  } probe_seg_guard{.store = &ctx->spill_store, .segs = &finished_probe_segs};
+  } probe_seg_guard(&ctx->spill_store, &finished_probe_segs);
 
   for (size_t b = 0; b < fanout; ++b) {
     RETURN_IF_FAIL(FlushGraceBucket(b, p_writers, p_chunks, p_chunk_bytes,

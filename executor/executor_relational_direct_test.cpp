@@ -507,6 +507,11 @@ TEST(ExecutorRelationalDirectTest, UpdateEdgeCasesAndBnljOomCoverage) {
 
     struct BudgetGuard {
       size_t prev{QueryMemoryBudget::Global().Limit()};
+      BudgetGuard() = default;
+      BudgetGuard(const BudgetGuard&) = delete;
+      BudgetGuard& operator=(const BudgetGuard&) = delete;
+      BudgetGuard(BudgetGuard&&) = delete;
+      BudgetGuard& operator=(BudgetGuard&&) = delete;
       ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev); }
     } guard;
     QueryMemoryBudget::Global().ResetForTest(64);
@@ -815,6 +820,11 @@ TEST(ExecutorRelationalDirectTest,
   {
     struct BudgetGuard {
       size_t prev{QueryMemoryBudget::Global().Limit()};
+      BudgetGuard() = default;
+      BudgetGuard(const BudgetGuard&) = delete;
+      BudgetGuard& operator=(const BudgetGuard&) = delete;
+      BudgetGuard(BudgetGuard&&) = delete;
+      BudgetGuard& operator=(BudgetGuard&&) = delete;
       ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev); }
     } guard;
     QueryMemoryBudget::Global().ResetForTest(2048);
@@ -1112,9 +1122,13 @@ TEST(ExecutorRelationalDirectTest,
           ins_r += ", ";
         }
         ins_l += "(" + std::to_string(i) + ", " +
-                 (i % 5 == 0 ? "NULL" : std::to_string(i * 1.5)) + ")";
+                 (i % 5 == 0 ? "NULL"
+                             : std::to_string(static_cast<double>(i) * 1.5)) +
+                 ")";
         ins_r += "(" + std::to_string(i - 1) + ", " +
-                 (i % 4 == 0 ? "NULL" : std::to_string(i * 2.5)) + ")";
+                 (i % 4 == 0 ? "NULL"
+                             : std::to_string(static_cast<double>(i) * 2.5)) +
+                 ")";
       }
       ExecSql(engine, ctx, ins_l);
       ExecSql(engine, ctx, ins_r);
@@ -2665,6 +2679,11 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
       EXPECT_FALSE(ForeignKeyString(Value("\x01raw_text")).empty());
 
       struct BudgetReset {
+        BudgetReset() = default;
+        BudgetReset(const BudgetReset&) = delete;
+        BudgetReset& operator=(const BudgetReset&) = delete;
+        BudgetReset(BudgetReset&&) = delete;
+        BudgetReset& operator=(BudgetReset&&) = delete;
         ~BudgetReset() { ForeignKeyCounts::SetBudgetBytesForTest(0); }
       } reset_budget;
       ForeignKeyCounts::SetBudgetBytesForTest(64);
@@ -3171,6 +3190,11 @@ TEST(ExecutorRelationalDirectTest, SimdFkTwoLevelSkipScanSpillAndQ03Coverage) {
                 .GetStatus());
       }
       struct BudgetReset {
+        BudgetReset() = default;
+        BudgetReset(const BudgetReset&) = delete;
+        BudgetReset& operator=(const BudgetReset&) = delete;
+        BudgetReset(BudgetReset&&) = delete;
+        BudgetReset& operator=(BudgetReset&&) = delete;
         ~BudgetReset() { ForeignKeyCounts::SetBudgetBytesForTest(0); }
       } guard;
       ForeignKeyCounts::SetBudgetBytesForTest(64);
@@ -4216,14 +4240,26 @@ TEST(ExecutorRelationalDirectTest,
                         : std::to_string(static_cast<double>(i % 8) + 0.25);
       const std::string sv1 =
           (i % 12 == 0) ? "NULL" : ("'s_" + std::to_string(i % 6) + "'");
-      q1 += "(" + std::to_string(i) + ", " + dv1 + ", " + sv1 + ")";
+      q1 += "(";
+      q1 += std::to_string(i);
+      q1 += ", ";
+      q1 += dv1;
+      q1 += ", ";
+      q1 += sv1;
+      q1 += ")";
       const int k2 = (i < 120) ? i : (i + 5000);
       const std::string dv2 =
           (i % 10 == 0) ? "NULL"
                         : std::to_string(static_cast<double>(k2 % 8) + 0.25);
       const std::string sv2 =
           (i % 12 == 0) ? "NULL" : ("'s_" + std::to_string(k2 % 6) + "'");
-      q2 += "(" + std::to_string(k2) + ", " + dv2 + ", " + sv2 + ")";
+      q2 += "(";
+      q2 += std::to_string(k2);
+      q2 += ", ";
+      q2 += dv2;
+      q2 += ", ";
+      q2 += sv2;
+      q2 += ")";
     }
     ExecSql(engine, ctx, q1);
     ExecSql(engine, ctx, q2);
@@ -4357,8 +4393,17 @@ TEST(ExecutorRelationalDirectTest,
       const std::string a = (i % 3 == 0) ? "NULL" : std::to_string(i);
       const std::string b = (i % 4 == 0) ? "NULL" : std::to_string(i * 2);
       const std::string c = (i % 5 == 0) ? "NULL" : std::to_string(i * 3);
-      nsql += "(" + std::to_string(i) + ", " + a + ", " + b + ", " + c + ", " +
-              std::to_string(static_cast<double>(i % 10) + 0.5) + ")";
+      nsql += "(";
+      nsql += std::to_string(i);
+      nsql += ", ";
+      nsql += a;
+      nsql += ", ";
+      nsql += b;
+      nsql += ", ";
+      nsql += c;
+      nsql += ", ";
+      nsql += std::to_string(static_cast<double>(i % 10) + 0.5);
+      nsql += ")";
     }
     ExecSql(engine, ctx, nsql);
 

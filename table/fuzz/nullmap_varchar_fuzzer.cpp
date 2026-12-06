@@ -25,8 +25,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "table/fuzz/fuzz_chunk_common.hpp"
 #include "table/fuzz/fuzz_helpers.hpp"
 #include "table/fuzz/fuzz_str_cases.hpp"
@@ -57,6 +57,8 @@ struct ScopedForceScheme {
 
   ScopedForceScheme(const ScopedForceScheme&) = delete;
   ScopedForceScheme& operator=(const ScopedForceScheme&) = delete;
+  ScopedForceScheme(ScopedForceScheme&&) = delete;
+  ScopedForceScheme& operator=(ScopedForceScheme&&) = delete;
 };
 
 bool TryShape(const Schema& sc, const StrCase& c, uint8_t shape,

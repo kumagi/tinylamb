@@ -617,6 +617,12 @@ class SelectStatement : public Statement {
     // expression so downstream passes do not re-interpret an integer-literal
     // projection as a second ordinal.
     bool ordinal_resolved{false};
+    // 1-based SELECT-list ordinal when `ordinal_resolved` was populated by the
+    // AST visitor from an integer ordinal literal (0 otherwise). Used by
+    // template binding and compiled-plan slotizing so the ordinal parameter is
+    // matched against the ordinal itself rather than mis-bound into the cloned
+    // SELECT-list expression.
+    size_t resolved_ordinal{0};
   };
 
   SelectStatement() : Statement(StatementType::kSelect) {}
@@ -724,8 +730,16 @@ class SelectStatement : public Statement {
   }
   void SetGroupBy(std::vector<Expression> group_by) {
     group_by_ = std::move(group_by);
+    group_by_ordinals_.clear();
     complex_ = true;
     runtime_id_.Bump();
+  }
+  void SetGroupByOrdinals(std::vector<size_t> ordinals) {
+    group_by_ordinals_ = std::move(ordinals);
+    runtime_id_.Bump();
+  }
+  [[nodiscard]] const std::vector<size_t>& GroupByOrdinals() const {
+    return group_by_ordinals_;
   }
   // True when the statement carries the syntactically empty grouping set
   // (`GROUP BY ()`, or the () set of GROUPING SETS / ROLLUP). The grouping
@@ -825,13 +839,21 @@ class SelectStatement : public Statement {
   [[nodiscard]] SetOperationMatch MatchFor(size_t pair_index) const {
     if (pair_index < set_operation_matches_.size()) {
       const SetOperationMatch& match = set_operation_matches_[pair_index];
-      if (match.by_name || match.corresponding || !match.columns.empty()) {
+      if (has_explicit_matches_ || match.by_name || match.corresponding ||
+          !match.columns.empty()) {
         return match;
       }
     }
     SetOperationMatch fallback;
     fallback.by_name = union_by_name_;
     return fallback;
+  }
+  void SetExplicitMatches(bool explicit_matches) {
+    has_explicit_matches_ = explicit_matches;
+    runtime_id_.Bump();
+  }
+  [[nodiscard]] bool HasExplicitMatches() const {
+    return has_explicit_matches_;
   }
   void AddSetOperation(SetOperationKind kind,
                        std::shared_ptr<SelectStatement> query,
@@ -1235,6 +1257,9 @@ class SelectStatement : public Statement {
   std::unordered_map<std::string, std::string> aliases_;
   std::vector<SelectSource> sources_;
   std::vector<Expression> group_by_;
+  // Parallel to `group_by_` when populated by the AST visitor: non-zero entry
+  // records the 1-based SELECT-list ordinal that produced `group_by_[i]`.
+  std::vector<size_t> group_by_ordinals_;
   bool group_all_{false};
   bool group_by_all_{false};
   Expression having_;
@@ -1250,6 +1275,7 @@ class SelectStatement : public Statement {
   std::shared_ptr<SetOperationTree> set_operation_tree_;
   bool union_distinct_{false};
   bool union_by_name_{false};
+  bool has_explicit_matches_{false};
   bool as_struct_{false};
   bool complex_{false};
   struct RuntimeInstanceId {

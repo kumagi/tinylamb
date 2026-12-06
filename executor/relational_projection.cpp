@@ -1286,6 +1286,7 @@ StatusOr<Relation> Project(TransactionContext& context,
                     }
                     if (!captured_first) {
                       out.first = std::move(cur);
+                      cur = OpenGroup{};
                       captured_first = true;
                     } else {
                       emit_to_worker(out, cur.key, cur.slots);
@@ -1320,7 +1321,8 @@ StatusOr<Relation> Project(TransactionContext& context,
             if (mw == 1) {
               run_mono(0);
             } else {
-              (void)RunParallelTasks(mw, run_mono);
+              const Status par_st = RunParallelTasks(mw, run_mono);
+              (void)par_st;
             }
 
             if (!abort_mono.load(std::memory_order_relaxed)) {
@@ -3906,8 +3908,11 @@ StatusOr<Relation> Project(TransactionContext& context,
       fast_order_items.push_back(order_item);
     }
   }
-  static const bool fast_emit_disabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER") != nullptr;
+  static const bool fast_emit_disabled = [] {
+    const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
   if ((fast_emit && having_expr &&
        !HavingReferencesOnlyKeysAndAggregates(having_expr, input.schema,
                                               fast_key_offsets)) ||
@@ -5278,13 +5283,20 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
     std::vector<SelectStatement::OrderByTerm> distinct_terms;
     distinct_terms.reserve(statement.DistinctOn().size());
     for (const Expression& expr : statement.DistinctOn()) {
-      if (expr && expr->Type() == TypeTag::kColumnValue &&
-          expr->AsColumnValue().GetColumnName().schema.empty()) {
-        if (const Expression alias_expr =
-                find_select_alias(expr->AsColumnValue().GetColumnName().name);
-            alias_expr != nullptr &&
-            alias_expr->ToString() != expr->ToString()) {
-          distinct_key_shadowed = true;
+      if (expr) {
+        for (const ColumnName& col : expr->TouchedColumns()) {
+          if (!col.schema.empty()) {
+            continue;
+          }
+          if (const Expression alias_expr = find_select_alias(col.name);
+              alias_expr != nullptr &&
+              (expr->Type() != TypeTag::kColumnValue ||
+               alias_expr->ToString() != expr->ToString())) {
+            distinct_key_shadowed = true;
+            break;
+          }
+        }
+        if (distinct_key_shadowed) {
           break;
         }
       }
@@ -5327,6 +5339,16 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
             resolved_term.expression =
                 ReapplyCollation(alias_expr, resolved_term.expression);
             resolved_term.ordinal_resolved = true;
+          }
+        } else {
+          for (const ColumnName& col : unwrapped->TouchedColumns()) {
+            if (col.schema.empty() && find_select_alias(col.name) != nullptr) {
+              has_unresolved_ordinal = true;
+              break;
+            }
+          }
+          if (has_unresolved_ordinal) {
+            break;
           }
         }
       }

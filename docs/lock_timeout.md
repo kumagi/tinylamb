@@ -36,7 +36,8 @@ Every failed write-intent wait records *why* it gave up —
 `Transaction::IntentWaitFailure`: `kConflict` (try-mode contention),
 `kWounded` (wounded by the deadlock detector or a waiter-die timestamp
 rule), `kHolderAborting` (the conflicting holder started aborting),
-`kTimeout` (the 5-second wait ceiling), or `kFailStopped` (the manager is
+`kTimeout` (wait deadline expired: the 5-second wait ceiling, the 5 ms `kLegacy`
+wait, or a per-statement deadline from `CheckStatementTimeout`), or `kFailStopped` (the manager is
 shutting down). `executor/index_scan.cpp` surfaces these as distinct
 messages.
 

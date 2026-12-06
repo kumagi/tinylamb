@@ -102,13 +102,13 @@ SQL のフィルタでは `TRUE` だけが選択される。`FALSE` と `NULL` �
 
 ### 5.3 `SimdComparisonKernel`
 
-`SimdComparisonKernel` は、連続した配列を比較して、条件を満たす位置を `ValidityBitmap` に記録する専用カーネルである。整数と倍精度浮動小数点数では列と定数、または二つの列を比較できる。文字列では列と定数を比較できる。
+`SimdComparisonKernel` は、連続した配列を比較して、条件を満たす位置を `ValidityBitmap` に記録する専用カーネルである。整数、倍精度浮動小数点数、文字列のいずれについても、列と定数（`CompareInt64`・`CompareDouble`・`CompareString`）および二つの列（`CompareInt64Vectors`・`CompareDoubleVectors`・`CompareStringVectors`）の計 6 関数を提供する。
 
 対応する演算は、等値、非等値、および大小比較四種の計六種である。それ以外の演算を指定すると、すべてのビットを偽にする。
 
 このカーネルは `NULL` ビットマップを受け取らない。呼び出し側は、格納値の比較結果と非 `NULL` ビットマップの論理積を取る必要がある。この処理を省くと、`NULL` 位置に残っている未使用値を条件に合う値と誤認する可能性がある。
 
-x86/x86_64 環境では実行時判定（`HasAvx2()`）により AVX2 組み込み関数経路（`__attribute__((target("avx2")))`）を、AArch64 環境では ARM NEON 組み込み関数経路を `CompareInt64`・`CompareDouble`・`CompareInt64Vectors` で直接使用する。非 AVX2 環境やその他アーキテクチャ、ならびに `CompareString`・`CompareDoubleVectors` は、64 ビット単位で結果ビットマスクを作る自動ベクトル化向けの汎用スカラループへフォールバックする。
+全 6 関数とも実行時 ISA 判定（`AutoDetectIsa`: x86/x86_64 では AVX-512 → AVX2 → SSE2 → scalar、AArch64 では NEON、その他は scalar）によって SIMD カーネルへディスパッチする。環境変数 `TINYLAMB_FORCE_SIMD_ISA` やスレッドローカル上書き（`ScopedSimdIsaOverride`）で ISA を固定することもできる。非対応 ISA 環境では、64 ビット単位で結果ビットマスクを作る汎用スカラループへフォールバックする。
 
 ## 6. `PipelineBreaker`
 

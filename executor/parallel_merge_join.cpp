@@ -498,11 +498,9 @@ void ParallelMergeJoin::EnsureMaterialized() {
   output_offset_ = 0;
 
   QueryMemoryCharge input_charge;
-  const auto release_inputs = [&]() {
-    left_rows_.clear();
-    left_rows_.shrink_to_fit();
-    right_rows_.clear();
-    right_rows_.shrink_to_fit();
+  const auto release_inputs = [&]() noexcept {
+    decltype(left_rows_){}.swap(left_rows_);
+    decltype(right_rows_){}.swap(right_rows_);
     input_charge.ReleaseAll();
   };
   const auto consume_input =
@@ -588,8 +586,24 @@ void ParallelMergeJoin::EnsureMaterialized() {
 
   // Child inputs are non-rewindable; failures above latch materialized_ so a
   // subsequent NextBatch() surfaces the sticky error instead of re-draining.
-  ComputeSteeringPartitions();
-  ExecuteParallelMerge();
+  try {
+    ComputeSteeringPartitions();
+    ExecuteParallelMerge();
+  } catch (const std::bad_alloc&) {
+    release_inputs();
+    decltype(output_){}.swap(output_);
+    charge_.ReleaseAll();
+    FailWith(Status::kMemoryLimitExceeded);
+    materialized_ = true;
+    return;
+  } catch (const std::exception& e) {
+    release_inputs();
+    decltype(output_){}.swap(output_);
+    charge_.ReleaseAll();
+    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
+    materialized_ = true;
+    return;
+  }
   release_inputs();
   materialized_ = true;
 }

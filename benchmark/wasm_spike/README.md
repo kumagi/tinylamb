@@ -21,12 +21,15 @@ Dependencies are optional and outside the normal build. A standalone CMake
 project supplies an EXCLUDE_FROM_ALL native target as well:
 
 ```sh
-cmake -S benchmark/wasm_spike -B build/wasm-spike -DCMAKE_CXX_COMPILER=clang++
+cmake -S benchmark/wasm_spike -B build/wasm-spike -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
 cmake --build build/wasm-spike --target tinylamb_wasm_spike_native
 ```
 
-The C++ loop source is compiled at `-O2` for both targets; the emitted `.wasm`
-and disassembled `.wat` are retained. These are **compiler-generated**, not
+`run.py` compiles the C++ loop source at `-O2` for both native and WASM
+targets; the emitted `.wasm` and disassembled `.wat` are retained. (The
+standalone `CMakeLists.txt` does not hardcode `-O2`, so pass
+`-DCMAKE_BUILD_TYPE=Release` or `-DCMAKE_CXX_FLAGS=-O2` when building the
+standalone native target.) These are **compiler-generated**, not
 the handwritten templates planned for production. `--simd` compares native
 AVX2 with WASM SIMD128; otherwise native baseline vectorization is permitted
 and no WASM SIMD is requested. Timing includes Python orchestration, thread

@@ -227,7 +227,7 @@ struct Group {
 - `relation_index_`: クエリ内の各テーブル名（エイリアス）に 0 から始まる一意のビット位置を割り当てる対応表です。
 - `conjuncts_` と `conjunct_masks_`: WHERE 句から抽出された連言述語のリストと、各述語が参照するテーブル群のビットマスクです。Memo 全体でどのテーブル間に結合条件が存在するかを示す結合グラフのメタデータを構成します。
 - `touched_groups_`: 探索中に新たな式が追加されたグループの記録であり、探索エンジンの作業リスト（ワークリスト）へ渡されます。
-- `expression_cap_` と `degraded_`: Memo に登録可能な式の総数上限と、上限到達による探索打ち切り（縮退）を示すフラグです。
+- `expression_cap_` と `degraded_`: 各グループに登録可能な式数の上限（`target.expressions.size() >= expression_cap_` でグループ単位に判定）と、上限到達による探索打ち切り（縮退）を示すフラグです。
 - `proven_one_to_one_` と `relation_rows_`: 1:1 結合の証明と結合行数見積もりのキャッシュです。`join_enumerated_` はグループごとに結合列挙を実行済みかを示すフラグ、`revision_` は Memo の変更検知に使うカウンタです（第 40 章）。
 
 ### 20-5.1 初期 Memo の構築 — `Memo::TryBuild`
@@ -498,14 +498,15 @@ LogicalExpression Memo::NewOuterJoin(GroupId left, GroupId right,
 スキャン述語の押し下げ規則（`push_selection_into_scan` など）によって既存グループのスキャン述語を更新する際は、`MergeScanFilter` を呼び出します（`plan/cascades.cpp`）。
 
 ```cpp
-void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
+bool Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
   Group& target = Get(group);
   if (target.sample_barrier) {
-    return;
+    return false;
   }
   if (target.relations.size() != 1) {
-    LOG(WARN) << "MergeScanFilter: expected a single-relation group";
-    return;
+    LOG(WARN) << "MergeScanFilter: expected a single-relation group, got "
+              << target.relations.size() << " (tag=" << target.tag << ")";
+    return false;
   }
   const Expression next = CanonicalizeConjuncts(
       target.filter
@@ -513,8 +514,8 @@ void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
           : predicate);
   if ((!target.filter && !next) ||
       (target.filter && next &&
-       target.filter->ToString() == next->ToString())) {
-    return;
+       ExpressionIdentity(target.filter) == ExpressionIdentity(next))) {
+    return true;
   }
   target.filter = next;
   // Adding a predicate to the scan filter changes what this group proves
@@ -526,10 +527,11 @@ void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
   ++revision_;
   touched_groups_.push_back(group);
   DeriveLogicalProperties(group);
+  return true;
 }
 ```
 
-まず `sample_barrier` が立っているグループは黙ってスキップします。通常のグループでは、既存の述語と引数の述語を AND 結合して正規化（`CanonicalizeConjuncts`）し、結果が変わらない場合（両方が空、または `ToString()` が一致）は書き込みを行いません。この明示的な冪等チェックにより、同じ述語が繰り返し押し下げられても無駄な更新が起きません。述語が実際に変わったときは論理特性を無効化して再導出させ、リビジョンを進めて探索側へ変更を通知します。
+まず `sample_barrier` が立っているグループや単一テーブルでないグループ（`target.relations.size() != 1`）は `false` を返して拒否します（呼び出し側は `false` を受けたら即座に中止し、フィルタ無しの `kScan` 代替式を結果グループへコピーしません）。通常の単一関係グループでは、既存の述語と引数の述語を AND 結合して正規化（`CanonicalizeConjuncts`）し、結果が変わらない場合（両方が空、または `ExpressionIdentity` が一致）は書き込みを行わず `true` を返します。この明示的な冪等チェックにより、同じ述語が繰り返し押し下げられても無駄な更新が起きません。述語が実際に変わったときは論理特性を無効化して再導出させ、リビジョンを進めて探索側へ変更を通知し、`true` を返します。
 
 ## 20-7. `AddExpression` — 不変条件の検証・重複排除・縮退制御
 
@@ -583,7 +585,7 @@ void Memo::MergeScanFilter(GroupId group, const Expression& predicate) {
 - `kJoin`: 左右の子グループが参照する関係集合に共通部分が存在せず（交差が空）、かつ両者の和集合が対象グループの関係集合と完全に一致すること。
 - 単項演算子・集約・ソート等: 述語の有無、射影出力リストの整合性、ソートキーと整列方向の要素数の一致などが確認されます。
 
-これらの不変条件検査に抵触した場合は `CHECK_MSG` によって停止します。例外として `MergeScanFilter` は想定外のグループ形状を警告して転送をスキップし、元の Selection に述語を残します。
+これらの不変条件検査に抵触した場合は `CHECK_MSG` によって停止します。例外として `MergeScanFilter` は想定外のグループ形状や `sample_barrier` に対して警告のうえ `false` を返し、呼び出し側（`push_selection_into_scan` 等）がフィルタ無しスキャン代替式の追加を中止することで元の Selection に述語を残します。
 
 **2. 指紋による重複排除**: 同一の式が既に登録されていないかを判定します。
 

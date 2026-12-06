@@ -28,9 +28,9 @@
 #include <utility>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/constants.hpp"
 #include "common/platform/endian.hpp"
+#include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "table/fuzz/fuzz_chunk_common.hpp"
 #include "table/fuzz/fuzz_helpers.hpp"
@@ -80,17 +80,19 @@ class ForceGuard {
     }
     if (name != nullptr) {
       ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", name,
-             1);  // NOLINT(concurrency-mt-unsafe)
+                                   1);  // NOLINT(concurrency-mt-unsafe)
     } else {
-      ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
+      ::tinylamb::platform::UnsetEnv(
+          "TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
     }
   }
   ~ForceGuard() {
     if (had_prev_) {
       ::tinylamb::platform::SetEnv("TINYLAMB_FORCE_SCHEME", prev_.c_str(),
-             1);  // NOLINT(concurrency-mt-unsafe)
+                                   1);  // NOLINT(concurrency-mt-unsafe)
     } else {
-      ::tinylamb::platform::UnsetEnv("TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
+      ::tinylamb::platform::UnsetEnv(
+          "TINYLAMB_FORCE_SCHEME");  // NOLINT(concurrency-mt-unsafe)
     }
   }
   ForceGuard(const ForceGuard&) = delete;
@@ -200,6 +202,8 @@ std::vector<Row> MakeRows(const Schema& sc, uint8_t shape, uint32_t n,
 }
 
 }  // namespace
+
+size_t EncodeAgreeForceChoiceCount() { return kForceCount + 1; }
 
 int FuzzEncodeAgreeOneInput(const uint8_t* data, size_t size) {
   if (size < 24) {

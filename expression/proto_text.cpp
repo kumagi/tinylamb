@@ -92,6 +92,48 @@ void SkipWsAndComments(std::string_view text, size_t* i) {
   }
 }
 
+bool TryParseHexDigits(std::string_view text, size_t pos, size_t count,
+                       uint32_t* out) {
+  if (pos + count > text.size()) {
+    return false;
+  }
+  uint32_t value = 0;
+  for (size_t k = 0; k < count; ++k) {
+    const unsigned char ch = static_cast<unsigned char>(text[pos + k]);
+    uint32_t digit = 0;
+    if (ch >= '0' && ch <= '9') {
+      digit = static_cast<uint32_t>(ch - '0');
+    } else if (ch >= 'a' && ch <= 'f') {
+      digit = 10U + static_cast<uint32_t>(ch - 'a');
+    } else if (ch >= 'A' && ch <= 'F') {
+      digit = 10U + static_cast<uint32_t>(ch - 'A');
+    } else {
+      return false;
+    }
+    value = (value << 4U) | digit;
+  }
+  *out = value;
+  return true;
+}
+
+void AppendUtf8CodePoint(uint32_t cp, std::string* out) {
+  if (cp <= 0x7FU) {
+    out->push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFU) {
+    out->push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+    out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0xFFFFU) {
+    out->push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+    out->push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0x10FFFFU) {
+    out->push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+    out->push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+    out->push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out->push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  }
+}
+
 // Reads one quoted token starting at text[*i] == quote.  Returns the DECODED
 // contents (escapes resolved).
 bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
@@ -132,6 +174,28 @@ bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
         case '"':
           out->push_back('"');
           break;
+        case '0':
+        case '1':
+        case '2':
+        case '3':
+        case '4':
+        case '5':
+        case '6':
+        case '7': {
+          uint32_t val = static_cast<uint32_t>(next - '0');
+          size_t pos = *i + 2;
+          for (int extra = 0; extra < 2 && pos < text.size(); ++extra) {
+            const char d = text[pos];
+            if (d < '0' || d > '7') {
+              break;
+            }
+            val = (val << 3U) | static_cast<uint32_t>(d - '0');
+            ++pos;
+          }
+          out->push_back(static_cast<char>(val & 0xFFU));
+          *i = pos;
+          continue;
+        }
         case 'x': {
           if (*i + 3 < text.size() &&
               std::isxdigit(static_cast<unsigned char>(text[*i + 2])) != 0 &&
@@ -145,6 +209,39 @@ bool ReadQuoted(std::string_view text, size_t* i, std::string* out) {
             // strtol's prefix match swallow a non-hex second digit.
             out->push_back('x');
           }
+          break;
+        }
+        case 'u': {
+          uint32_t cp = 0;
+          if (TryParseHexDigits(text, *i + 2, 4, &cp)) {
+            size_t next_pos = *i + 6;
+            if (cp >= 0xD800U && cp <= 0xDBFFU && next_pos + 6 <= text.size() &&
+                text[next_pos] == '\\' && text[next_pos + 1] == 'u') {
+              uint32_t lo = 0;
+              if (TryParseHexDigits(text, next_pos + 2, 4, &lo) &&
+                  lo >= 0xDC00U && lo <= 0xDFFFU) {
+                cp = 0x10000U + ((cp - 0xD800U) << 10U) + (lo - 0xDC00U);
+                next_pos += 6;
+              }
+            }
+            if (cp <= 0x10FFFFU && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+              AppendUtf8CodePoint(cp, out);
+              *i = next_pos;
+              continue;
+            }
+          }
+          out->push_back('u');
+          break;
+        }
+        case 'U': {
+          uint32_t cp = 0;
+          if (TryParseHexDigits(text, *i + 2, 8, &cp) && cp <= 0x10FFFFU &&
+              !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+            AppendUtf8CodePoint(cp, out);
+            *i += 10;
+            continue;
+          }
+          out->push_back('U');
           break;
         }
         default:
@@ -665,8 +762,7 @@ std::string InferRepeatedElementType(std::string_view field) {
       name.find("double") != std::string::npos) {
     return "DOUBLE";
   }
-  const std::string format_type =
-      InferElementFormatType(ClassifyFieldFormat(name));
+  std::string format_type = InferElementFormatType(ClassifyFieldFormat(name));
   if (!format_type.empty()) {
     return format_type;
   }
@@ -726,51 +822,88 @@ bool ParseProtoTextEntries(std::string_view body,
     if (i < body.size() && body[i] == ':') {
       ++i;
       SkipWsAndComments(body, &i);
-      if (i < body.size() && (body[i] == '"' || body[i] == '\'')) {
-        std::string decoded;
-        if (!ReadQuoted(body, &i, &decoded)) {
-          return false;
-        }
-        entry.text = "\"" + EscapeQuoted(decoded) + "\"";
-      } else if (i < body.size() && (body[i] == '{' || body[i] == '<')) {
-        const char open = body[i];
-        const char close = open == '{' ? '}' : '>';
-        int depth = 0;
-        const size_t start = ++i;
-        while (i < body.size()) {
-          const char c = body[i];
-          if (c == '"' || c == '\'') {
-            std::string sink;
-            ReadQuoted(body, &i, &sink);
-            continue;
+      auto read_value = [&](ProtoTextEntry* out) -> bool {
+        if (i < body.size() && (body[i] == '"' || body[i] == '\'')) {
+          std::string decoded;
+          if (!ReadQuoted(body, &i, &decoded)) {
+            return false;
           }
-          if (c == open) {
-            ++depth;
-          } else if (c == close) {
-            if (--depth < 0) {
-              break;
+          out->text = "\"" + EscapeQuoted(decoded) + "\"";
+          return true;
+        }
+        if (i < body.size() && (body[i] == '{' || body[i] == '<')) {
+          const char open = body[i];
+          const char close = open == '{' ? '}' : '>';
+          int depth = 0;
+          const size_t start = ++i;
+          while (i < body.size()) {
+            const char c = body[i];
+            if (c == '"' || c == '\'') {
+              std::string sink;
+              ReadQuoted(body, &i, &sink);
+              continue;
             }
+            if (c == open) {
+              ++depth;
+            } else if (c == close) {
+              if (--depth < 0) {
+                break;
+              }
+            }
+            ++i;
           }
-          ++i;
+          if (depth >= 0 || i >= body.size()) {
+            return false;
+          }
+          out->is_message = true;
+          out->text = std::string(body.substr(start, i - start));
+          ++i;  // consume closing brace
+          return true;
         }
-        if (depth >= 0 || i >= body.size()) {
-          return false;
-        }
-        entry.is_message = true;
-        entry.text = std::string(body.substr(start, i - start));
-        ++i;  // consume closing brace
-      } else {
         const size_t start = i;
         while (i < body.size() && !IsSpaceChar(body[i]) && body[i] != ',' &&
                body[i] != ';' && body[i] != '#' && body[i] != '{' &&
                body[i] != '}' && body[i] != '<' && body[i] != '>' &&
-               body[i] != '"' && body[i] != '\'') {
+               body[i] != '"' && body[i] != '\'' && body[i] != '[' &&
+               body[i] != ']') {
           ++i;
         }
         if (i == start) {
           return false;
         }
-        entry.text = std::string(body.substr(start, i - start));
+        out->text = std::string(body.substr(start, i - start));
+        return true;
+      };
+      if (i < body.size() && body[i] == '[') {
+        ++i;  // consume '['
+        SkipWsAndComments(body, &i);
+        if (i < body.size() && body[i] == ']') {
+          ++i;
+          continue;
+        }
+        while (true) {
+          ProtoTextEntry elem;
+          elem.name = entry.name;
+          if (!read_value(&elem)) {
+            return false;
+          }
+          entries->push_back(std::move(elem));
+          SkipWsAndComments(body, &i);
+          if (i < body.size() && body[i] == ',') {
+            ++i;
+            SkipWsAndComments(body, &i);
+            continue;
+          }
+          if (i < body.size() && body[i] == ']') {
+            ++i;
+            break;
+          }
+          return false;
+        }
+        continue;
+      }
+      if (!read_value(&entry)) {
+        return false;
       }
       entries->push_back(std::move(entry));
       continue;

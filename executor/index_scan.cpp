@@ -408,11 +408,10 @@ bool IndexScan::AttachCompositeRuntimeFilter(
     if (out_col >= out_schema.ColumnCount()) {
       return false;
     }
-    const slot_t tcol = projection_.has_value()
-                            ? (out_col < projection_->size()
-                                   ? (*projection_)[out_col]
-                                   : static_cast<slot_t>(schema_.ColumnCount()))
-                            : out_col;
+    const slot_t tcol = projection_.has_value() ? (out_col < projection_->size()
+                                                       ? (*projection_)[out_col]
+                                                       : schema_.ColumnCount())
+                                                : out_col;
     if (tcol >= schema_.ColumnCount()) {
       return false;
     }

@@ -51,8 +51,8 @@ void AcquireTlsSharedPageLatch(std::shared_mutex* page_lock) {
     }
   }
   std::shared_lock<std::shared_mutex> lk(*page_lock);
-  tls_held_shared_page_latches.push_back(
-      HeldSharedPageLatch{page_lock, std::move(lk), 1U});
+  tls_held_shared_page_latches.push_back(HeldSharedPageLatch{
+      .mutex = page_lock, .lock = std::move(lk), .refcount = 1U});
 }
 
 void ReleaseTlsSharedPageLatch(std::shared_mutex* page_lock) noexcept {

@@ -262,17 +262,17 @@ TEST(ColumnarTableTest, ParallelCoalescePreservesNullsAndGatheredValues) {
 
   for (const auto& [a, b] : domains) {
     SCOPED_TRACE(a);
-    const Schema schema = columns(a.type);
-    const Schema output(
+    const Schema input_schema = columns(a.type);
+    const Schema out_schema(
         "out", {Column("coalesced", a.type), Column("original", a.type)});
     const auto plan = CompiledColumnarProjection::Compile(
-        {coalesce, ColumnValueExp("b")}, schema, output);
+        {coalesce, ColumnValueExp("b")}, input_schema, out_schema);
     ASSERT_EQ(plan.items.size(), 2U);
     ASSERT_EQ(plan.items[0].kind,
               CompiledColumnarProjection::Kind::kNullCoalesce);
     auto flat = std::make_shared<ColumnarTable>();
     ColumnarChunk chunk;
-    chunk.InitFromSchema(schema, kRows);
+    chunk.InitFromSchema(input_schema, kRows);
     for (size_t i = 0; i < kRows; ++i) {
       chunk.AppendRow(Row({i % 4 < 2 ? a : Value(), i % 2 == 0 ? b : Value()}));
     }
@@ -298,10 +298,12 @@ TEST(ColumnarTableTest, ParallelCoalescePreservesNullsAndGatheredValues) {
       ASSIGN_OR_ASSERT_FAIL(
           std::optional<std::shared_ptr<ColumnarTable>>, result,
           relational_detail::TryProjectColumnarTable(plan, *input));
-      ASSERT_TRUE(result);
+      if (!result.has_value()) {
+        FAIL() << "Expected columnar projection result";
+      }
       std::vector<Row> actual;
       ASSERT_EQ(relational_detail::MaterializeColumnarTableToRows(
-                    **result, output, &actual, nullptr),
+                    **result, out_schema, &actual, nullptr),
                 Status::kSuccess);
 
       ASSERT_EQ(actual.size(), kRows);
@@ -366,6 +368,11 @@ TEST(ColumnarTableTest, EstimatedBytesDeduplicatesMoreThanFourGatherIndices) {
 TEST(ColumnarTableTest, EnsureRowsMaterializedStreamsWideGatheredTableToSpill) {
   struct RestoreBudget {
     size_t limit = QueryMemoryBudget::Global().Limit();
+    RestoreBudget() = default;
+    RestoreBudget(const RestoreBudget&) = delete;
+    RestoreBudget& operator=(const RestoreBudget&) = delete;
+    RestoreBudget(RestoreBudget&&) = delete;
+    RestoreBudget& operator=(RestoreBudget&&) = delete;
     ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
   } restore_budget;
   QueryMemoryBudget::Global().ResetForTest(size_t{32} << 20);

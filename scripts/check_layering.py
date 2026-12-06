@@ -75,14 +75,23 @@ TEST_PATTERN = re.compile(r"_test[\._]|_fuzzer|_benchmark\.")
 # TEST_PATTERN exemption must not hide their includes from the DAG.
 PRODUCTION_FUZZERS = frozenset({
     "query/expr_oracle_fuzzer.cpp",
+    "query/expr_oracle_fuzzer.hpp",
     "query/griffin_fuzzer.cpp",
+    "query/griffin_fuzzer.hpp",
     "query/sql_aggregate_fuzzer.cpp",
+    "query/sql_aggregate_fuzzer.hpp",
     "query/sql_diff_oracle_fuzzer.cpp",
+    "query/sql_diff_oracle_fuzzer.hpp",
     "query/sql_join_fuzzer.cpp",
+    "query/sql_join_fuzzer.hpp",
     "query/sql_ooc_fuzzer.cpp",
+    "query/sql_ooc_fuzzer.hpp",
     "query/sql_oracle_fuzzer.cpp",
+    "query/sql_oracle_fuzzer.hpp",
     "query/sql_plan_cache_fuzzer.cpp",
+    "query/sql_plan_cache_fuzzer.hpp",
     "query/sql_session_fuzzer.cpp",
+    "query/sql_session_fuzzer.hpp",
 })
 # These top-level trees are not production sources. Generated build*/
 # directories are filtered by path component in scan_tree below.
@@ -90,7 +99,52 @@ IGNORED_PREFIXES = ("scripts/", "docs/", ".git/")
 # Match build artifact directories (build, build-*, build_*, build.*,
 # cmake-build-*) without excluding source dirs like builder/ or buildtools/.
 BUILD_DIR_RE = re.compile(r"^(?:cmake-)?build(?:$|[-_.])")
-INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
+INCLUDE_RE = re.compile(
+    r'^[ \t\f\v]*#[ \t\f\v]*include[ \t\f\v]*(?:"([^"]+)"|<([^>]+)>|([A-Za-z_]\w*))',
+    re.MULTILINE,
+)
+
+
+def preprocess_for_includes(text: str) -> str:
+    """Apply C++ phase 2 line splicing and strip comments so valid #include
+    forms (#/*c*/include, #include \\\\n "...", etc.) are normalized."""
+    text = re.sub(r"\\\r?\n", "", text)
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(text[i])
+                if text[i] == "\\" and i + 1 < n:
+                    i += 1
+                    out.append(text[i])
+                    i += 1
+                    continue
+                if text[i] == '"' or text[i] == "\n":
+                    i += 1
+                    break
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 # Edges the target architecture bans outright (expression→database の逆転など).  They are
 # violations even where the rank order would tolerate them, and can never be
@@ -361,6 +415,19 @@ def resolve_include(src, include, root, index):
         same = [c for c in candidates if in_src_dir(c)]
         if len(same) == 1:
             return same[0]
+        # Ambiguous bare include across multiple layers: if EVERY candidate
+        # would violate the DAG from src, report deterministically instead of
+        # silently skipping.
+        src_layer = layer_of(src)
+        if src_layer is not None and src_layer != "top":
+            all_violate = True
+            for c in candidates:
+                dl = layer_of(c, allow_test_exemption=False)
+                if dl is None or dl == "top" or not is_violation(src, src_layer, c, dl):
+                    all_violate = False
+                    break
+            if all_violate:
+                return min(candidates)
     return None
 
 
@@ -403,8 +470,12 @@ def main():
         src_layer = layer_of(src)
         if src_layer is None or src_layer == "top":
             continue
-        for include in INCLUDE_RE.findall(
-                Path(args.root, src).read_text(encoding="utf-8", errors="replace")):
+        raw_text = Path(args.root, src).read_text(encoding="utf-8", errors="replace")
+        for quoted, angled, macro in INCLUDE_RE.findall(preprocess_for_includes(raw_text)):
+            if macro:
+                violations.append((src, src_layer, f"<computed-include:{macro}>", "computed"))
+                continue
+            include = quoted or angled
             resolved = resolve_include(src, include, root, index)
             if resolved is None:
                 continue

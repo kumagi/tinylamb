@@ -7,7 +7,7 @@
 削除した演算子の enum・DSL・専用テスト・旧ルール解説も除去しています。
 既存の未コミット変更とは別に監査開始時のファイルを保存して比較しました。
 
-2026-11-23 更新: 以下の現在一覧を作業ツリーの登録順に再生成しました。論理 97、物理 46、式 70 登録です。冒頭の削減数は 2026-10-02 当時の記録です。
+2026-12-06 更新: 以下の現在一覧を作業ツリーの登録順に再生成しました。論理 100、物理 46、式 70 登録です。冒頭の削減数は 2026-10-02 当時の記録です。
 
 ## 判定と修正
 
@@ -98,13 +98,21 @@ volatile 関数の定数畳み込み禁止とゼロ除算の扱いは実際の�
   scan のコピーは filter を伴います。skip_scan_distinct は射影後の列 0 の統計を使い、
   DISTINCT の子にも無制約 index-only scan を候補として渡します。
 - grouped executor の EXPLAIN に実際の入力行数と出力 group 数を表示します。
-- 単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は、走査と集約を
-  同じ Memo で計画します。別名と SELECT 順は最終 Projection で復元します。
-  aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは既存の grouped finish を使います。
-  group key を SELECT しない場合も、全キーで重複除去してから出力射影します。
+- 既定の grouped SQL は手書きの relational 経路（`OptimizeRelational`）を優先します。
+  `TINYLAMB_GROUPED_ROUTE=cascades` 指定時（または relational 経路が不成立の場合）に
+  Cascades 経路へ入り、単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は
+  `Optimizer::OptimizeGrouping` により走査と集約を同じ Memo で計画します
+  （別名と SELECT 順は最終 Projection で復元、group key を SELECT しない場合も全キーで
+  重複除去してから出力射影）。aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは
+  既存の grouped finish を使います。また OOC 制約（メモリ上限縮小・always-spill・
+  `TINYLAMB_GROUPED_ROUTE=cascades`）下では `TryLowerGroupedStatementToPipeline` を試行します。
 - 通常の二子 join、window、scalar aggregate と、それらの派生形状は
-  引き続き Memo 上で扱います（SQL の set operation は `SqlEngine::ExecuteSetOperation`
-  が各 operand を個別に計画し `SetOperationExecutor` で fold します）。
+  引き続き Memo 上で扱います（SQL の set operation はまず `MergeCompatibleUnionBranches` で
+  同表 UNION 枝の 1 スキャン統合を試行し、残る set operation のうち `WithQueries()` が空・
+  `sources_setop_safe`・value table なし・非位置マッチ/厳密整数 grouping-sets なしの条件を
+  満たす場合のみ `SqlEngine::ExecuteSetOperation` が各 operand を個別に計画し
+  `SetOperationExecutor` で fold します。`WITH` 付きや `UNION BY NAME` / `CORRESPONDING` 等は
+  relational 経路 `emit_relational()` へ進みます）。
   高度な SQL 全体を無条件に Memo へ取り込む変更ではありません。
 - MergeJoin と BatchNestedLoopJoin の EXPLAIN に両入力を表示します。
   新たに選ばれた方式の下にある filter / Values / access path を確認できます。
@@ -161,7 +169,7 @@ non-null/NULL 件数、NDV、typed histogram の範囲を読んで結合行数�
   expression differential、bytecode/JIT、rewrite/function-call を含みます。
 - `check_layering.py`: 成功。65 個の既存 allowlist 辺のみ、追加なし
   (監査実行時点の記録。現行 `scripts/check_layering.py` の
-  `DEFAULT_ALLOWLIST` は 116 辺)。
+  `DEFAULT_ALLOWLIST` は 114 辺)。
 - 登録一覧はソースと順序まで照合し、撤去した論理 38 登録すべてに
   判定理由があることと、文字列登録がソースに残らないことを確認しました。
 - OR の UNION ALL 化は non-throwing 証明が必要なため、典型 SQL では述語保持を
@@ -269,23 +277,26 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 78. `join_identity_dummy`
 79. `count_star_rewrite_on_not_null`
 80. `topn_push_through_proven_one_to_one_join`
-81. `or_to_union`
-82. `distinct_eager_over_join`
-83. `topn_push_through_union_all`
-84. `split_window`
-85. `values_fold_into_union`
-86. `cast_pushdown_on_comparison`
-87. `extract_year_sargable`
-88. `comparison_self_predicates`
-89. `distinct_idempotent_aggregate_elimination`
-90. `inner_join_to_semijoin_idempotent_aggs`
-91. `having_extremum_bound_pushdown`
-92. `outer_to_inner_join_on_null_rejecting_having`
-93. `eager_aggregation_over_join`
-94. `disjoint_union_group_by_bypass`
-95. `outer_to_anti_join_through_inner_join`
-96. `self_join_agg_to_window`
-97. `eager_distinct_fact_keys_before_join`
+81. `limit_push_through_proven_one_to_one_join`
+82. `or_to_union`
+83. `distinct_eager_over_join`
+84. `topn_push_through_union_all`
+85. `split_window`
+86. `values_fold_into_union`
+87. `cast_pushdown_on_comparison`
+88. `extract_year_sargable`
+89. `comparison_self_predicates`
+90. `push_extended_selection_over_join`
+91. `push_extended_selection_through_aggregation`
+92. `distinct_idempotent_aggregate_elimination`
+93. `inner_join_to_semijoin_idempotent_aggs`
+94. `having_extremum_bound_pushdown`
+95. `outer_to_inner_join_on_null_rejecting_having`
+96. `eager_aggregation_over_join`
+97. `disjoint_union_group_by_bypass`
+98. `outer_to_anti_join_through_inner_join`
+99. `self_join_agg_to_window`
+100. `eager_distinct_fact_keys_before_join`
 
 ### 物理
 

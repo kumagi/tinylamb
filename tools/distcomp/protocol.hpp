@@ -3,14 +3,19 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -54,10 +59,36 @@ inline bool WriteAllFd(int fd, const void* data, size_t len) {
   return true;
 }
 
-inline bool ReadExact(int fd, void* data, size_t len) {
+inline bool ReadExact(int fd, void* data, size_t len,
+                      std::optional<std::chrono::steady_clock::time_point>
+                          deadline = std::nullopt) {
   auto* p = static_cast<uint8_t*>(data);
   size_t off = 0;
   while (off < len) {
+    if (deadline.has_value()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= *deadline) {
+        return false;
+      }
+      const auto rem_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now)
+              .count();
+      const int wait_ms = static_cast<int>(
+          std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
+      struct pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      const int ready = ::poll(&pfd, 1, wait_ms);
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (ready == 0 || (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+        return false;
+      }
+    }
     ssize_t n = ::read(fd, p + off, len - off);
     if (n < 0) {
       if (errno == EINTR) {
@@ -158,9 +189,11 @@ inline bool SendFrame(int fd, const std::string& payload,
          (payload.empty() || WriteAllFd(fd, payload.data(), payload.size()));
 }
 
-inline bool RecvFrame(int fd, std::string& payload) {
+inline bool RecvFrame(int fd, std::string& payload,
+                      std::optional<std::chrono::steady_clock::time_point>
+                          deadline = std::nullopt) {
   uint32_t net_len = 0;
-  if (!ReadExact(fd, &net_len, sizeof(net_len))) {
+  if (!ReadExact(fd, &net_len, sizeof(net_len), deadline)) {
     return false;
   }
   uint32_t len = ntohl(net_len);
@@ -178,7 +211,7 @@ inline bool RecvFrame(int fd, std::string& payload) {
   uint32_t remaining = len;
   while (remaining > 0) {
     const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-    if (!ReadExact(fd, chunk, want)) {
+    if (!ReadExact(fd, chunk, want, deadline)) {
       return false;
     }
     payload.append(chunk, want);

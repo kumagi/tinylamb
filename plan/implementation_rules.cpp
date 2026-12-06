@@ -2314,7 +2314,7 @@ constexpr double kDynamicFilterPrunedRowSaving = 0.75;
       if (p_col.Unmeasured()) {
         continue;
       }
-      const double total_probe =
+      const auto total_probe =
           static_cast<double>(p_col.NonNullCount() + p_col.NullCount());
       double key_upper_bound = 1.0;
       if (total_probe > 0.0) {

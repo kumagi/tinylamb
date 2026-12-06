@@ -68,7 +68,6 @@ void ParallelScan::SetRowFilter(
       FailWith(prepared.GetStatus());
     }
   }
-  return;
 }
 
 bool ParallelScan::AttachRuntimeFilter(
@@ -1894,7 +1893,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           ci_flags.push_back(ci ? 1 : 0);
         }
         iterator.AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols,
-                                           std::move(ci_flags));
+                                           ci_flags);
       }
       // The layout never changes across refill, so Initialize is the single
       // reset path for both the first and subsequent chunks.

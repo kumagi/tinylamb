@@ -17,6 +17,38 @@
 namespace tinylamb {
 namespace {
 
+TEST(RowBlockCodecTest, CursorReusesOutputAndChecksFrameBoundaries) {
+  std::vector<Row> rows{Row{Value(4), Value("stored")},
+                        Row{Value(), Value("other")}};
+  std::string block;
+  ASSERT_EQ(EncodeRowBlock(rows, &block), Status::kSuccess);
+  Row out;
+  RowBlockCursor cursor;
+
+  ASSERT_EQ(cursor.Open(block), Status::kSuccess);
+  ASSERT_TRUE(cursor.Next(out).Value());
+  EXPECT_EQ(out, rows[0]);
+  const auto* storage = out.values_.data();
+  ASSERT_TRUE(cursor.Next(out).Value());
+  EXPECT_EQ(out, rows[1]);
+  EXPECT_EQ(storage, out.values_.data());
+  EXPECT_FALSE(cursor.Next(out).Value());
+
+  EXPECT_EQ(cursor.Open(std::string_view(block).substr(0, block.size() - 1)),
+            Status::kCorrupt);
+  ASSERT_EQ(cursor.Open(block), Status::kSuccess);
+  EXPECT_EQ(cursor.Next(out, {.max_memory_bytes = 1}).GetStatus(),
+            Status::kMemoryLimitExceeded);
+  ASSERT_TRUE(cursor.Next(out).Value());
+  EXPECT_EQ(out, rows[0]);
+
+  // The length is valid but the header underreports the number of rows.
+  uint32_t one = 1;
+  std::memcpy(block.data(), &one, sizeof(one));
+  ASSERT_EQ(cursor.Open(block), Status::kSuccess);
+  EXPECT_EQ(cursor.Next(out).GetStatus(), Status::kCorrupt);
+}
+
 TEST(RowBlockCodecTest, RoundTripsAllValueVariantsIncludingLargeStrings) {
   const std::string huge(80000, 'Z');  // > 64 KiB (exceeds Encoder 16-bit max)
   std::vector<Row> rows;
@@ -310,6 +342,7 @@ TEST(RowBlockCodecTest, StreamReaderDecodesAcrossBlocksAndTinyBuffers) {
   expected.push_back(
       Row({Value(int64_t{2}), Value::Array({Value("x"), Value()}, "STRING")}));
   std::vector<Row> block2;
+  block2.reserve(40);
   for (int i = 0; i < 40; ++i) {
     block2.push_back(
         Row({Value(int64_t{100 + i}), Value("item_" + std::to_string(i))}));
@@ -350,17 +383,17 @@ TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
   ASSERT_EQ(EncodeSpillValue(big_val, &encoded_val), Status::kSuccess);
   {
     std::string_view sv(encoded_val);
-    auto res = DecodeSpillValue(
-        &sv, static_cast<int>(Value::kMaxArrayNestingDepth),
-        RowDecodeLimits{.max_memory_bytes = 1024});
+    auto res =
+        DecodeSpillValue(&sv, static_cast<int>(Value::kMaxArrayNestingDepth),
+                         RowDecodeLimits{.max_memory_bytes = 1024});
     EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
   }
   // Truncated stream with the same tight budget -> still kCorrupt.
   {
     std::string_view trunc(encoded_val.data(), encoded_val.size() - 10);
-    auto res = DecodeSpillValue(
-        &trunc, static_cast<int>(Value::kMaxArrayNestingDepth),
-        RowDecodeLimits{.max_memory_bytes = 1024});
+    auto res =
+        DecodeSpillValue(&trunc, static_cast<int>(Value::kMaxArrayNestingDepth),
+                         RowDecodeLimits{.max_memory_bytes = 1024});
     EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt);
   }
 
@@ -406,8 +439,9 @@ TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
   SpillStore store(SpillStoreOptions{.temp_dir = dir});
   {
     SpillSegmentWriter writer(&store, 4096);
-    std::vector<Row> rows{Row({Value(int64_t{1}), Value(std::string(4096, 'B'))}),
-                          Row({Value(int64_t{2}), Value(std::string(4096, 'C'))})};
+    std::vector<Row> rows{
+        Row({Value(int64_t{1}), Value(std::string(4096, 'B'))}),
+        Row({Value(int64_t{2}), Value(std::string(4096, 'C'))})};
     ASSERT_EQ(WriteRowBlock(&writer, rows), Status::kSuccess);
     auto seg_or = writer.Finish();
     ASSERT_TRUE(seg_or.HasValue());
@@ -467,6 +501,22 @@ TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
     EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt);
     EXPECT_EQ(sentinel, Row({Value(int64_t{555})}));
   }
+}
+
+TEST(RowBlockCodecTest, CorruptTagAndDepthPrecedesDecodeBudget) {
+  const std::string invalid_vt(1, '\x07');
+  const std::string array_tag(1, static_cast<char>(ValueType::kArray));
+  std::string_view invalid_sv(invalid_vt);
+  std::string_view array_sv(array_tag);
+
+  auto bad_vt = DecodeSpillValue(&invalid_sv,
+                                 static_cast<int>(Value::kMaxArrayNestingDepth),
+                                 RowDecodeLimits{.max_memory_bytes = 1});
+  auto bad_depth =
+      DecodeSpillValue(&array_sv, 0, RowDecodeLimits{.max_memory_bytes = 1});
+
+  EXPECT_EQ(bad_vt.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(bad_depth.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 }  // namespace

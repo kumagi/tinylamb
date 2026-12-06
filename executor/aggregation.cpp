@@ -1840,13 +1840,14 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
         if (agg.Distinct()) {
           const size_t bytes = EstimateValueBytes(val);
           QueryMemoryBudget::Global().ReserveForced(bytes);
+          QueryMemoryCharge reservation(QueryMemoryCharge::kAlreadyReserved{},
+                                        bytes);
           if (!distinct_values[i]
                    .insert(relational_detail::CanonicalDistinctValue(val))
                    .second) {
-            QueryMemoryBudget::Global().Release(bytes);
             continue;
           }
-          distinct_charged_bytes += bytes;
+          distinct_charged_bytes += reservation.DetachBytes();
         }
         switch (agg.GetType()) {
           case AggregationType::kSum:

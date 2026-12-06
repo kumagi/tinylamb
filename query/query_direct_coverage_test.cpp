@@ -369,21 +369,27 @@ namespace {
 class ScopedEnvOverride {
  public:
   ScopedEnvOverride(const char* name, const char* value) : name_(name) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (const char* old = std::getenv(name)) {
       had_old_ = true;
       old_ = old;
     }
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     ::setenv(name_, value, 1);
   }
   ~ScopedEnvOverride() {
     if (had_old_) {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
       ::setenv(name_, old_.c_str(), 1);
     } else {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
       ::unsetenv(name_);
     }
   }
   ScopedEnvOverride(const ScopedEnvOverride&) = delete;
   ScopedEnvOverride& operator=(const ScopedEnvOverride&) = delete;
+  ScopedEnvOverride(ScopedEnvOverride&&) = delete;
+  ScopedEnvOverride& operator=(ScopedEnvOverride&&) = delete;
 
  private:
   const char* name_;
@@ -578,8 +584,8 @@ TEST(QueryDirectCoverageTest,
       fa_ins += "(" + std::to_string(i) + ", " + std::to_string((i % 4) + 1) +
                 ", " + std::to_string((i % 5) + 1) + ", " +
                 std::to_string((i % 6) + 1) + ", " + std::to_string(i * 2) +
-                ", " + std::to_string(i * 1.5) + ", DATE '2026-01-01', 's_" +
-                std::to_string(i % 3) + "')";
+                ", " + std::to_string(static_cast<double>(i) * 1.5) +
+                ", DATE '2026-01-01', 's_" + std::to_string(i % 3) + "')";
       jl_ins +=
           "(" + std::to_string(i) + ", " + std::to_string(i % 3) + ", 'l')";
       jr_ins +=
@@ -736,8 +742,9 @@ TEST(QueryDirectCoverageTest,
       m_ins += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ", " +
                std::to_string((i % 5) + 1) + ", " +
                std::to_string(((i + 1) % 5) + 1) + ", " +
-               std::to_string(i * 3) + ", " + std::to_string(i * 1.25) +
-               ", 's_" + std::to_string(i % 3) + "')";
+               std::to_string(i * 3) + ", " +
+               std::to_string(static_cast<double>(i) * 1.25) + ", 's_" +
+               std::to_string(i % 3) + "')";
       d_ins +=
           "(" + std::to_string(i) + ", '" + (i % 2 == 0 ? "A" : "B") + "')";
       j_ins += "(" + std::to_string(i) +

@@ -200,18 +200,18 @@ bool ParentOnlyReferencesDerivedOutputs(const SelectStatement& statement,
       return false;
     }
   }
-  if (!check_expr(statement.Having(), /*allow_select_aliases=*/true)) {
+  // HAVING resolves input columns before select aliases (InlineHavingAliases),
+  // so flattening a derived table that dropped a base column would expose that
+  // column and hijack a HAVING alias of the same name.
+  if (!check_expr(statement.Having(), /*allow_select_aliases=*/false)) {
     return false;
   }
   if (!check_expr(statement.Qualify(), /*allow_select_aliases=*/true)) {
     return false;
   }
-  for (const auto& term : statement.OrderBy()) {
-    if (!check_expr(term.expression, /*allow_select_aliases=*/true)) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(statement.OrderBy(), [&](const auto& term) {
+    return check_expr(term.expression, /*allow_select_aliases=*/true);
+  });
 }
 
 bool IsDeterministicProjectionExpression(  // NOLINT(misc-no-recursion)
@@ -426,8 +426,27 @@ std::shared_ptr<SelectStatement> FlattenProjectionBoundary(
   }
   std::vector<SelectStatement::OrderByTerm> order_by;
   order_by.reserve(statement.OrderBy().size());
+  auto is_select_alias = [&](const std::string& name) {
+    return std::ranges::any_of(
+        statement.SelectList(), [&](const NamedExpression& item) {
+          return !item.name.empty() && IdentifierEquals(item.name, name);
+        });
+  };
   for (const auto& term : statement.OrderBy()) {
-    Expression expression = rewrite(term.expression);
+    const bool bare_alias_ref =
+        !term.ordinal_resolved && term.expression &&
+        term.expression->Type() == TypeTag::kColumnValue &&
+        term.expression->AsColumnValue().GetColumnName().schema.empty() &&
+        is_select_alias(term.expression->AsColumnValue().GetColumnName().name);
+    if (!bare_alias_ref && !term.ordinal_resolved && term.expression) {
+      for (const ColumnName& col : term.expression->TouchedColumns()) {
+        if (col.schema.empty() && is_select_alias(col.name)) {
+          return nullptr;
+        }
+      }
+    }
+    Expression expression =
+        bare_alias_ref ? term.expression : rewrite(term.expression);
     if (!expression) {
       return nullptr;
     }
@@ -530,6 +549,10 @@ bool PredicateCanEnterDerived(const Expression& predicate,
       derived.IsGroupAll() || !derived.OrderBy().empty() ||
       derived.Distinct() || derived.HasDistinctOn() || derived.HasLimit() ||
       derived.Offset() != 0 || derived.SelectList().empty() ||
+      std::ranges::any_of(derived.SelectList(),
+                          [](const NamedExpression& item) {
+                            return ContainsAggregate(item.expression);
+                          }) ||
       HasWindowFunctions(derived) ||
       StatementContainsVolatileFunction(derived)) {
     return false;
@@ -1302,6 +1325,37 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
                                    kind == SetOperationKind::kUnion;
                           });
   if (is_union && !pushable.empty()) {
+    // UNION widens mixed branch column types (e.g. INT64 + FLOAT64 -> FLOAT64)
+    // before outer predicates evaluate; pushing arithmetic into a branch before
+    // widening would evaluate in the branch's narrower type. Require all
+    // branches to agree on the static types of columns referenced by pushable
+    // predicates.
+    std::vector<const SelectStatement*> union_branches;
+    union_branches.reserve(1 + derived.UnionAll().size());
+    union_branches.push_back(&derived);
+    bool all_branches_valid = true;
+    for (const auto& branch : derived.UnionAll()) {
+      if (!branch) {
+        all_branches_valid = false;
+        break;
+      }
+      union_branches.push_back(branch.get());
+    }
+    std::vector<bool> referenced_cols(derived.SelectList().size(), false);
+    for (const Expression& pred : pushable) {
+      for (const ColumnName& col : pred->TouchedColumns()) {
+        for (size_t i = 0; i < derived.SelectList().size(); ++i) {
+          if (ProjectionName(derived.SelectList()[i], i) == col.name) {
+            referenced_cols[i] = true;
+          }
+        }
+      }
+    }
+    if (!all_branches_valid ||
+        !UnionBranchesAgreeForScalarPushdown(union_branches, referenced_cols,
+                                             inherited_ctes, context)) {
+      return nullptr;
+    }
     // UNION ALL / UNION DISTINCT have no row-changing boundary before the outer
     // filter. Push a local predicate into every branch, then retain any
     // non-local predicates above the set operation.
@@ -1322,6 +1376,10 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
           branch.Distinct() || branch.HasDistinctOn() || branch.HasLimit() ||
           branch.Offset() != 0 ||
           branch.SelectList().size() != derived.SelectList().size() ||
+          std::ranges::any_of(branch.SelectList(),
+                              [](const NamedExpression& item) {
+                                return ContainsAggregate(item.expression);
+                              }) ||
           HasWindowFunctions(branch) ||
           StatementContainsVolatileFunction(branch)) {
         return nullptr;
@@ -1471,6 +1529,7 @@ std::shared_ptr<SelectStatement> OptimizeDerivedBoundaries(
       !statement.Having() && !statement.Qualify() &&
       !HasWindowFunctions(statement) && !has_outer_aggregate &&
       statement.OrderBy().empty() && !statement.WithTies() &&
+      derived.OrderBy().empty() && !derived.WithTies() &&
       statement.HasLimit() && statement.Limit() > 0 &&
       statement.Offset() == 0 && !derived.UnionDistinct() &&
       std::ranges::all_of(derived.SetOperationKinds(),

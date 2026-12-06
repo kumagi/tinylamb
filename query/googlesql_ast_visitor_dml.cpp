@@ -1296,7 +1296,8 @@ Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
       }
       p_val = parsed_p;
     } else {
-      return AstStatus("GoogleSQL AST: invalid precision parameter for " + type);
+      return AstStatus("GoogleSQL AST: invalid precision parameter for " +
+                       type);
     }
     int64_t s_val = 0;
     if (params.size() == 2) {
@@ -1305,9 +1306,8 @@ Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
       }
       ASSIGN_OR_RETURN(int64_t, parsed_s, (ParseIntLiteral(*params[1])));
       if (parsed_s < 0 || parsed_s > max_s) {
-        return AstStatus("GoogleSQL AST: " + type +
-                         " scale out of range (0.." + std::to_string(max_s) +
-                         ")");
+        return AstStatus("GoogleSQL AST: " + type + " scale out of range (0.." +
+                         std::to_string(max_s) + ")");
       }
       s_val = parsed_s;
     }
@@ -1641,7 +1641,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
                   "GoogleSQL AST: unsupported column COLLATE spec: " +
                   spec_name);
             }
-            column_collation = *parsed;
+            column_collation = parsed;
             continue;
           }
           // A column-level OPTIONS list is a trailing schema child, not a
@@ -1876,9 +1876,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
               " cannot combine FOREIGN KEY with its existing constraint");
         }
         col = col.WithConstraint(Constraint(
-            Constraint::kForeign,
-            Value(FormatForeignKeyReference(fk.parent_table,
-                                            fk.parent_columns))));
+            Constraint::kForeign, Value(FormatForeignKeyReference(
+                                      fk.parent_table, fk.parent_columns))));
         found = true;
         break;
       }

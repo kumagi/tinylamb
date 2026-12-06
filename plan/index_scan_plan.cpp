@@ -90,7 +90,8 @@ bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
                   const std::vector<Expression>& expressions,
                   const std::vector<bool>& ascending,
                   const std::vector<std::optional<bool>>& nulls_first,
-                  std::string_view scan_relation) {
+                  const Schema& schema) {
+  const std::string_view scan_relation = schema.Name();
   if (provided.empty() || expressions.empty() ||
       expressions.size() != ascending.size() ||
       expressions.size() > provided.size()) {
@@ -129,10 +130,20 @@ bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
       continue;
     }
     // A pure scaling expression (`k * c`) with a non-zero right-hand integer
-    // constant multiplier preserves index order (or reverses it when negative).
+    // constant multiplier preserves index order (or reverses it when negative),
+    // but only when the underlying column is numeric (STRING/DATE/etc. fail
+    // multiplication at evaluation time and must not elide the sort).
     // Unary negation (`-k`) and additive offsets (`k + c` / `k - c`) are
     // rejected in AffineColumn (the latter because signed overflow can wrap
     // and break order).
+    const int col_offset = schema.Offset(provided[i]);
+    if (col_offset < 0) {
+      return false;
+    }
+    const ValueType col_type = schema.GetColumn(col_offset).Type();
+    if (col_type != ValueType::kInt64 && col_type != ValueType::kDouble) {
+      return false;
+    }
     int64_t multiplier = 1;
     if (!AffineColumn(expressions[i], provided[i], &multiplier) ||
         multiplier == 0) {
@@ -174,7 +185,7 @@ TableStatistics IndexRangeStats(const TableStatistics& source,
         const double null_fraction =
             static_cast<double>(col_stats.NullCount()) /
             static_cast<double>(source.Rows());
-        const size_t null_rows = static_cast<size_t>(
+        const auto null_rows = static_cast<size_t>(
             std::ceil(static_cast<double>(before_rows) * null_fraction));
         const size_t total_rows =
             std::min(before_rows, result.Rows() + null_rows);
@@ -377,18 +388,19 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
   if (prefix_equality_pinned && !end_key_.empty() && finite_bound(end_key_)) {
     return true;
   }
+  const auto range_pinned = [&](const auto& r) {
+    for (size_t k = 0; k < key_pos; ++k) {
+      if (k >= r.first.size() || k >= r.second.size() || r.first[k].IsNull() ||
+          r.first[k] != r.second[k] ||
+          (r.first[k].type == ValueType::kDouble &&
+           std::isnan(r.first[k].value.double_value))) {
+        return false;
+      }
+    }
+    return finite_bound(r.second);
+  };
   if (!point_ranges_.empty() &&
-      std::ranges::all_of(point_ranges_, [&](const auto& r) {
-        for (size_t k = 0; k < key_pos; ++k) {
-          if (k >= r.first.size() || k >= r.second.size() ||
-              r.first[k].IsNull() || r.first[k] != r.second[k] ||
-              (r.first[k].type == ValueType::kDouble &&
-               std::isnan(r.first[k].value.double_value))) {
-            return false;
-          }
-        }
-        return finite_bound(r.second);
-      })) {
+      std::ranges::all_of(point_ranges_, range_pinned)) {
     return true;
   }
   // ANALYZE ranks NaN before every number, so a finite lowest boundary value
@@ -416,7 +428,7 @@ bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
   // Point ranges are sorted and disjoint before construction, so scanning
   // them in sequence preserves the advertised global key order.
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
-                    table_.GetSchema().Name()) ||
+                    table_.GetSchema()) ||
       !DoubleKeyOrderIsSound()) {
     return false;
   }
@@ -436,7 +448,7 @@ bool IndexScanPlan::IsOrderedBy(
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
-                    nulls_first, table_.GetSchema().Name()) ||
+                    nulls_first, table_.GetSchema()) ||
       !DoubleKeyOrderIsSound()) {
     return false;
   }

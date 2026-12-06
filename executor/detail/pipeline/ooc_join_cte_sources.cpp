@@ -1522,7 +1522,8 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
           StatusOr<bool> got_or =
               cross_ctx_->right_store->NextChunk(&cur_right_chunk_);
           if (!got_or.HasValue()) {
-            (void)cross_ctx_->right_store->ResetCursor();
+            const Status reset_st = cross_ctx_->right_store->ResetCursor();
+            (void)reset_st;
             cur_right_chunk_.Reset();
             cur_right_row_idx_ = 0;
             right_flush_global_idx_ = 0;

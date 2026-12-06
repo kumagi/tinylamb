@@ -256,6 +256,7 @@ class Database final : public CatalogReader {
   // For exclusive construction of an unpublished database image. The table
   // must be newly created, empty, committed and unindexed. Discard the
   // entire private database on failure. The caller checkpoints before export.
+  // The row reader may emit SQL NULL; non-null cells must match the schema.
   using ImportRowReader = std::function<StatusOr<bool>(Row&)>;
   Status ImportOfflineTable(TransactionContext& ctx, std::string_view name,
                             const ImportRowReader& next);
@@ -301,8 +302,9 @@ class Database final : public CatalogReader {
   void BumpCatalogEpoch() noexcept override { BumpSchemaEpoch(); }
 
  private:
-  Status CompactTableImpl(TransactionContext& ctx, std::string_view name,
-                          bool checkpoint, bool stats, bool non_blocking,
+  Status CompactTableImpl(TransactionContext& ctx, std::string_view schema_name,
+                          bool write_checkpoint, bool refresh_statistics,
+                          bool non_blocking_quiescence,
                           const ImportRowReader& next,
                           const TlcsImportSource* chunks = nullptr);
   friend class TransactionContext;

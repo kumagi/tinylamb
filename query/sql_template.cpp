@@ -76,11 +76,9 @@ bool TryParseDouble(std::string_view token, double* out) {
 }
 
 bool TryParseInt64(std::string_view token, int64_t* out) {
-  const char* end = token.data() + token.size();
-  // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage): from_chars
-  // receives the explicit end pointer.
-  const auto result = std::from_chars(token.data(), end, *out);
-  return result.ec == std::errc{} && result.ptr == end;
+  const auto result =
+      std::from_chars(token.data(), token.data() + token.size(), *out);
+  return result.ec == std::errc{} && result.ptr == token.data() + token.size();
 }
 
 bool KeywordAt(std::string_view sql, size_t pos, std::string_view keyword) {
@@ -499,182 +497,6 @@ StatusOr<Expression> BindExpression(
 // FROM/JOIN conditions -> WHERE -> GROUP BY -> HAVING -> QUALIFY -> ORDER BY
 // -> UNION ALL branches.  Binding clauses in any other order silently swaps
 // parameters between clauses of same-fingerprint statements.
-bool ContainsBindableConstant(const Expression& expression);
-
-bool SelectHasBindableConstant(
-    const SelectStatement&
-        select) {  // NOLINT(misc-no-recursion) // Recursive statement-tree scan
-                   // by design; trees are parser-bounded in depth.
-  for (const auto& branch : select.UnionAll()) {
-    if (branch && SelectHasBindableConstant(*branch)) {
-      return true;
-    }
-  }
-  // Tree-only set operations may not have the flat operand representation;
-  // refuse ambiguous CTE template order conservatively for that shape.
-  if (select.GetSetOperationTree() != nullptr && select.UnionAll().empty()) {
-    return true;
-  }
-  for (const Expression& key : select.DistinctOn()) {
-    if (ContainsBindableConstant(key)) {
-      return true;
-    }
-  }
-  for (const NamedExpression& item : select.SelectList()) {
-    if (ContainsBindableConstant(item.expression)) {
-      return true;
-    }
-  }
-  if (ContainsBindableConstant(select.WhereClause())) {
-    return true;
-  }
-  for (const Expression& key : select.GroupBy()) {
-    if (ContainsBindableConstant(key)) {
-      return true;
-    }
-  }
-  if (ContainsBindableConstant(select.Having())) {
-    return true;
-  }
-  if (ContainsBindableConstant(select.Qualify())) {
-    return true;
-  }
-  for (const auto& term : select.OrderBy()) {
-    if (ContainsBindableConstant(term.expression)) {
-      return true;
-    }
-  }
-  for (const SelectSource& source : select.Sources()) {
-    if (source.query && SelectHasBindableConstant(*source.query)) {
-      return true;
-    }
-    if (source.sample) {
-      if (ContainsBindableConstant(source.sample->size) ||
-          (source.sample->repeatable_seed &&
-           ContainsBindableConstant(*source.sample->repeatable_seed))) {
-        return true;
-      }
-      if (std::ranges::any_of(source.sample->partition_by,
-                              ContainsBindableConstant)) {
-        return true;
-      }
-    }
-    if (ContainsBindableConstant(source.join_condition)) {
-      return true;
-    }
-  }
-  return std::ranges::any_of(
-      select.WithQueries(),
-      [](const auto&
-             entry) {  // NOLINT(misc-no-recursion) // Recursive statement-tree
-                       // scan by design; trees are parser-bounded in depth.
-        // Hand-built trees may carry a null CTE body; BindSelect rejects it,
-        // but this scan must not dereference it first.
-        return entry.second != nullptr &&
-               SelectHasBindableConstant(*entry.second);
-      });
-}
-
-bool ContainsBindableConstant(
-    const Expression&
-        expression) {  // NOLINT(misc-no-recursion) // Recursive expression-tree
-                       // scan by design; trees are parser-bounded in depth.
-  if (!expression) {
-    return false;
-  }
-  switch (expression->Type()) {
-    case TypeTag::kConstantValue:
-      return !SkipBindConstant(expression->AsConstantValue().GetValue());
-    case TypeTag::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      return ContainsBindableConstant(binary.Left()) ||
-             ContainsBindableConstant(binary.Right());
-    }
-    case TypeTag::kUnaryExp:
-      return ContainsBindableConstant(expression->AsUnaryExpression().Child());
-    case TypeTag::kAggregateExp: {
-      // Mirror every attribute BindExpression consumes parameters from;
-      // ExpressionChildren(kAggregateExp) only yields Child().
-      const auto& aggregate = expression->AsAggregateExpression();
-      if (ContainsBindableConstant(aggregate.Child()) ||
-          ContainsBindableConstant(aggregate.SecondaryArg()) ||
-          std::ranges::any_of(aggregate.TrailingArgs(),
-                              ContainsBindableConstant)) {
-        return true;
-      }
-      if (aggregate.HasWhereFilter() &&
-          ContainsBindableConstant(aggregate.WhereFilter())) {
-        return true;
-      }
-      if (aggregate.Having() != AggregateHavingModifier::kNone &&
-          ContainsBindableConstant(aggregate.HavingCondition())) {
-        return true;
-      }
-      if (std::ranges::any_of(
-              aggregate.InnerOrderBy(), [](const WindowOrderTerm& term) {
-                return ContainsBindableConstant(term.expression);
-              })) {
-        return true;
-      }
-      return aggregate.HasInnerGroupBy() &&
-             std::ranges::any_of(aggregate.InnerGroupBy(),
-                                 ContainsBindableConstant);
-    }
-    case TypeTag::kCaseExp: {
-      const auto& searched = expression->AsCaseExpression();
-      for (const auto& clause : searched.when_clauses_) {
-        if (ContainsBindableConstant(clause.first) ||
-            ContainsBindableConstant(clause.second)) {
-          return true;
-        }
-      }
-      return ContainsBindableConstant(searched.else_clause_);
-    }
-    case TypeTag::kInExp: {
-      const auto& in = expression->AsInExpression();
-      if (ContainsBindableConstant(in.child_)) {
-        return true;
-      }
-      return std::ranges::any_of(in.list_, ContainsBindableConstant);
-    }
-    case TypeTag::kFunctionCallExp: {
-      const auto& call = expression->AsFunctionCallExpression();
-      const size_t struct_width = StructJsonFieldWidth(call);
-      for (size_t i = 0; i < call.Args().size(); ++i) {
-        if (IsStructuralCallArg(call.FuncName(), i, struct_width)) {
-          continue;
-        }
-        if (ContainsBindableConstant(call.Args()[i])) {
-          return true;
-        }
-      }
-      return false;
-    }
-    case TypeTag::kArrayExp:
-      for (const Expression& element :
-           expression->AsArrayExpression().Elements()) {
-        if (ContainsBindableConstant(element)) {
-          return true;
-        }
-      }
-      return false;
-    case TypeTag::kQueryExp: {
-      const auto& query = expression->AsQueryExpression();
-      // Hand-built / partially constructed trees may carry no subquery.  A
-      // nullptr dereference here would escape through Prepare's StatusOr
-      // contract instead of being reported as "not bindable".
-      if (query.Query() == nullptr) {
-        return false;
-      }
-      return ContainsBindableConstant(query.Test()) ||
-             SelectHasBindableConstant(*query.Query());
-    }
-    case TypeTag::kCastExp:
-      return ContainsBindableConstant(expression->AsCastExpression().Child());
-    default:
-      return false;
-  }
-}
 
 // `WITH DEPTH ... BETWEEN <lower> AND <upper>` keeps its bounds in the CTE's
 // metadata, but each bound written as an integer literal is still a literal in
@@ -856,13 +678,36 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
 
   std::vector<Expression> group;
   group.reserve(select.GroupBy().size());
-  for (const Expression& item : select.GroupBy()) {
+  const auto& group_ordinals = select.GroupByOrdinals();
+  for (size_t i = 0; i < select.GroupBy().size(); ++i) {
+    const Expression& item = select.GroupBy()[i];
     if (select.IsGroupAll()) {
       // The GROUP BY () key is the visitor's synthesized `0` placeholder
       // (added after every literal in the SQL text), so the text-driven
       // extractor has no matching parameter: re-synthesize it instead of
       // consuming one, and carry the marker (below).
       group.push_back(ConstantValueExp(Value(int64_t{0})));
+      continue;
+    }
+    const size_t ord = i < group_ordinals.size() ? group_ordinals[i] : 0;
+    if (ord > 0) {
+      // The SQL spelled an integer ordinal (`GROUP BY 1`), so the parameter
+      // list holds the ordinal literal, NOT the constants inside the cloned
+      // SELECT-list expression. Consume the ordinal parameter, verify it
+      // matches this template's ordinal, and reuse the already-bound SELECT
+      // item expression.
+      if (*index >= parameters.size()) {
+        return Status(Status::kInvalidArgument,
+                      "SQL template parameter underflow");
+      }
+      const Value& ord_param = parameters[(*index)++];
+      if (ord_param.type != ValueType::kInt64 ||
+          ord_param.value.int_value != static_cast<int64_t>(ord) ||
+          ord > items.size() || !items[ord - 1].expression) {
+        return Status(Status::kNotImplemented,
+                      "GROUP BY ordinal mismatch in SQL template");
+      }
+      group.push_back(items[ord - 1].expression);
       continue;
     }
     ASSIGN_OR_RETURN(Expression, hv17214_0,
@@ -889,10 +734,29 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
   std::vector<SelectStatement::OrderByTerm> order;
   order.reserve(select.OrderBy().size());
   for (const auto& term : select.OrderBy()) {
+    if (term.ordinal_resolved && term.resolved_ordinal > 0) {
+      if (*index >= parameters.size()) {
+        return Status(Status::kInvalidArgument,
+                      "SQL template parameter underflow");
+      }
+      const Value& ord_param = parameters[(*index)++];
+      if (ord_param.type != ValueType::kInt64 ||
+          ord_param.value.int_value !=
+              static_cast<int64_t>(term.resolved_ordinal) ||
+          term.resolved_ordinal > items.size() ||
+          !items[term.resolved_ordinal - 1].expression) {
+        return Status(Status::kNotImplemented,
+                      "ORDER BY ordinal mismatch in SQL template");
+      }
+      order.push_back({items[term.resolved_ordinal - 1].expression,
+                       term.ascending, term.nulls_first, true,
+                       term.resolved_ordinal});
+      continue;
+    }
     ASSIGN_OR_RETURN(Expression, hv17536_0,
                      (BindExpression(term.expression, parameters, index)));
     order.push_back({std::move(hv17536_0), term.ascending, term.nulls_first,
-                     term.ordinal_resolved});
+                     term.ordinal_resolved, term.resolved_ordinal});
   }
 
   auto result = std::make_shared<SelectStatement>(
@@ -910,6 +774,9 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
   result->SetSources(std::move(sources));
   if (!group.empty()) {
     result->SetGroupBy(std::move(group));
+    if (!group_ordinals.empty()) {
+      result->SetGroupByOrdinals(group_ordinals);
+    }
   }
   // `GROUP BY ()` is a placeholder constant key plus this marker; a re-bind
   // that dropped it would replay group-all aggregates as 0 rows on empty
@@ -991,6 +858,9 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
   }
   if (select.UnionDistinct()) {
     result->MarkUnionDistinct(select.UnionByName());
+  }
+  if (select.HasExplicitMatches()) {
+    result->SetExplicitMatches(true);
   }
   for (auto& [name, query] : withs) {
     // WITH RECURSIVE markers must survive a re-bind, or a template-cache hit

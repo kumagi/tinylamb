@@ -133,10 +133,14 @@ StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
 
 Status SortedDistinctRuns::Insert(Run run, size_t level) {
   const size_t start_level = level;
-  while (level < levels_.size() && levels_[level].has_value()) {
+  while (level < levels_.size()) {
+    const std::optional<Run>& existing = levels_[level];
+    if (!existing.has_value()) {
+      break;
+    }
     // Stage merged carries without mutating `levels_` so an error partway
     // through never destroys already-committed runs in lower levels.
-    ASSIGN_OR_RETURN(Run, merged, Merge(run, *levels_[level]));
+    ASSIGN_OR_RETURN(Run, merged, Merge(run, *existing));
     run = std::move(merged);
     ++level;
   }
@@ -262,14 +266,17 @@ Status SortedDistinctRuns::ForEach(
     // of them or `first_level < levels_.size()`). Moving the single surviving
     // run into `levels_[0]` and shrinking via `resize(1)` never allocates and
     // keeps ownership in `levels_` until iteration completes cleanly.
-    std::optional<Run> final =
+    std::optional<Run> chosen =
         merged_run ? std::move(merged_run) : std::move(levels_[first_level]);
+    if (!chosen.has_value()) {
+      levels_.clear();
+      return Status::kSuccess;
+    }
     levels_.resize(1);
-    levels_[0] = std::move(final);
-    status = Rewind(levels_[0]->file.get());
+    Run& active = levels_[0].emplace(std::move(*chosen));
+    status = Rewind(active.file.get());
     if (status == Status::kSuccess) {
-      Reader reader{.file = levels_[0]->file.get(),
-                    .remaining = levels_[0]->count};
+      Reader reader{.file = active.file.get(), .remaining = active.count};
       std::optional<uint64_t> previous;
       for (;;) {
         StatusOr<std::optional<uint64_t>> next = reader.Next();

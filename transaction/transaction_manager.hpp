@@ -1048,7 +1048,7 @@ class TransactionManager {
       txn_id_t owner, lsn_t first_lsn, lsn_t end_lsn,
       const std::function<void(lsn_t, LogRecord&)>& on_record,
       const char* caller_name) const;
-  void ApplyTransactionAbortRecords(Transaction& txn);
+  Status ApplyTransactionAbortRecords(Transaction& txn);
   Status ApplyTransactionCommitRecords(Transaction& txn, lsn_t commit_start,
                                        lsn_t commit_end);
   bool FindPendingLsmWriteViaWal(const Transaction& txn, page_id_t root,
@@ -1117,6 +1117,8 @@ class TransactionManager {
     }
     IntentWaiterSlotGuard(const IntentWaiterSlotGuard&) = delete;
     IntentWaiterSlotGuard& operator=(const IntentWaiterSlotGuard&) = delete;
+    IntentWaiterSlotGuard(IntentWaiterSlotGuard&&) = delete;
+    IntentWaiterSlotGuard& operator=(IntentWaiterSlotGuard&&) = delete;
     [[nodiscard]] bool Acquired() const { return acquired_; }
 
    private:

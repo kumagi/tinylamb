@@ -801,6 +801,11 @@ TEST_F(CheckpointManagerTest,
             StatusCode::kInvalidArgument);
 
   struct HookGuard {
+    HookGuard() = default;
+    HookGuard(const HookGuard&) = delete;
+    HookGuard& operator=(const HookGuard&) = delete;
+    HookGuard(HookGuard&&) = delete;
+    HookGuard& operator=(HookGuard&&) = delete;
     ~HookGuard() { Logger::SetBeforeSyncHookForTest({}); }
   } hook_guard;
   Logger::SetBeforeSyncHookForTest([](int) { return EIO; });

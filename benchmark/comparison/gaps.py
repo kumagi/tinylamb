@@ -102,15 +102,17 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
                 if clients > 1 and all(any('role_latency' in r for r in trials)
                                        for trials in (t, p)):
                     for metric in ('p50_ms','p95_ms','p99_ms'):
-                        values=[]
-                        for trials in (t,p):
-                            values.append([r['role_latency'][role][metric]
-                                           for r in trials
-                                           if r.get('role_latency',{}).get(role,{}).get(metric) is not None])
-                        if not all(values):
+                        left_vals, right_vals = [], []
+                        for trial_id in sorted(by_trial[0]):
+                            lv = by_trial[0][trial_id].get('role_latency',{}).get(role,{}).get(metric)
+                            rv = by_trial[1][trial_id].get('role_latency',{}).get(role,{}).get(metric)
+                            if lv is not None and rv is not None:
+                                left_vals.append(lv)
+                                right_vals.append(rv)
+                        if not left_vals:
                             continue
                         emit('tail' if metric != 'p50_ms' else 'htap',name,
-                             role+'_'+metric,*values,clients=clients)
+                             role+'_'+metric,left_vals,right_vals,clients=clients)
     return comparisons
 
 

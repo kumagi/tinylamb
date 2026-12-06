@@ -1323,7 +1323,7 @@ bool TryParallelTableScan(
           if (expr == nullptr || expr->NodeKind() != TypeTag::kColumnValue) {
             return std::nullopt;
           }
-          const auto& cv = static_cast<const ColumnValue&>(*expr);
+          const auto& cv = expr->AsColumnValue();
           const int idx = result_schema.Offset(cv.GetColumnName());
           if (idx < 0) {
             return std::nullopt;
@@ -1347,20 +1347,15 @@ bool TryParallelTableScan(
           if (s.front() == '{' || s.front() == '[') {
             return false;
           }
-          for (const unsigned char ch : s) {
-            if (std::isdigit(ch) != 0) {
-              return false;
-            }
-          }
-          return true;
+          return std::ranges::all_of(
+              s, [](unsigned char ch) { return std::isdigit(ch) == 0; });
         };
         auto eval_const = [](const Expression& expr) -> std::optional<Value> {
           if (expr == nullptr) {
             return std::nullopt;
           }
           if (expr->NodeKind() == TypeTag::kConstantValue) {
-            const Value& v =
-                static_cast<const ConstantValue&>(*expr).GetValue();
+            const Value& v = expr->AsConstantValue().GetValue();
             if (v.IsNull()) {
               return std::nullopt;
             }
@@ -1384,7 +1379,7 @@ bool TryParallelTableScan(
                 return;
               }
               if (e->NodeKind() == TypeTag::kBinaryExp) {
-                const auto& be = static_cast<const BinaryExpression&>(*e);
+                const auto& be = e->AsBinaryExpression();
                 if (be.Op() == op) {
                   flatten_op(be.Left(), op, out);
                   flatten_op(be.Right(), op, out);
@@ -1434,7 +1429,7 @@ bool TryParallelTableScan(
                   continue;
                 }
                 if (atom->NodeKind() == TypeTag::kInExp) {
-                  const auto& in_e = static_cast<const InExpression&>(*atom);
+                  const auto& in_e = atom->AsInExpression();
                   const auto col_info = resolve_ast_col(in_e.child_);
                   if (!col_info || col_info->second != ValueType::kVarChar ||
                       in_e.list_.empty() || in_e.list_.size() > 32) {
@@ -1460,29 +1455,32 @@ bool TryParallelTableScan(
                     }
                   }
                 } else if (atom->NodeKind() == TypeTag::kBinaryExp) {
-                  const auto& be = static_cast<const BinaryExpression&>(*atom);
+                  const auto& be = atom->AsBinaryExpression();
                   BinaryOperation op = be.Op();
                   auto col_info = resolve_ast_col(be.Left());
                   std::optional<Value> cval;
                   if (col_info) {
                     cval = eval_const(be.Right());
-                  } else if ((col_info = resolve_ast_col(be.Right()))) {
-                    cval = eval_const(be.Left());
-                    switch (op) {
-                      case BinaryOperation::kLessThan:
-                        op = BinaryOperation::kGreaterThan;
-                        break;
-                      case BinaryOperation::kLessThanEquals:
-                        op = BinaryOperation::kGreaterThanEquals;
-                        break;
-                      case BinaryOperation::kGreaterThan:
-                        op = BinaryOperation::kLessThan;
-                        break;
-                      case BinaryOperation::kGreaterThanEquals:
-                        op = BinaryOperation::kLessThanEquals;
-                        break;
-                      default:
-                        break;
+                  } else {
+                    col_info = resolve_ast_col(be.Right());
+                    if (col_info) {
+                      cval = eval_const(be.Left());
+                      switch (op) {
+                        case BinaryOperation::kLessThan:
+                          op = BinaryOperation::kGreaterThan;
+                          break;
+                        case BinaryOperation::kLessThanEquals:
+                          op = BinaryOperation::kGreaterThanEquals;
+                          break;
+                        case BinaryOperation::kGreaterThan:
+                          op = BinaryOperation::kLessThan;
+                          break;
+                        case BinaryOperation::kGreaterThanEquals:
+                          op = BinaryOperation::kLessThanEquals;
+                          break;
+                        default:
+                          break;
+                      }
                     }
                   }
                   if (!col_info || !cval) {
@@ -2159,7 +2157,8 @@ bool TryParallelTableScan(
             if (nmat_workers == 1) {
               mat_worker(0);
             } else {
-              (void)RunParallelTasks(nmat_workers, mat_worker);
+              const Status par_st = RunParallelTasks(nmat_workers, mat_worker);
+              (void)par_st;
             }
 
             for (size_t w = 0; w < nmat_workers; ++w) {

@@ -162,9 +162,9 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=\${remote_root}
+WorkingDirectory="\${remote_root}"
 Environment=TINYLAMB_SMALL_FUZZ_RSS_MB=192
-ExecStart=/usr/bin/nice -n 19 /usr/bin/ionice -c 3 \${remote_root}/scripts/remote_small_fuzz_supervisor.sh
+ExecStart=/usr/bin/nice -n 19 /usr/bin/ionice -c 3 "\${remote_root}/scripts/remote_small_fuzz_supervisor.sh"
 Nice=19
 IOSchedulingClass=idle
 MemoryHigh=420M
@@ -187,8 +187,11 @@ UNIT
       sleep 2
       systemctl --user status tinylamb-small-fuzz.service --no-pager --lines=6 || true
     else
-      if [[ -f ${REMOTE_CAMPAIGN_Q}/supervisor.pid ]] && kill -0 \$(cat ${REMOTE_CAMPAIGN_Q}/supervisor.pid) 2>/dev/null; then
-        echo \"Supervisor already running with PID \$(cat ${REMOTE_CAMPAIGN_Q}/supervisor.pid)\"
+      if [[ -f ${REMOTE_CAMPAIGN_Q}/supervisor.pid ]] &&
+         pid=\$(cat -- ${REMOTE_CAMPAIGN_Q}/supervisor.pid) &&
+         [[ \$pid =~ ^[1-9][0-9]*\$ ]] && kill -0 \"\$pid\" 2>/dev/null &&
+         ps -p \"\$pid\" -o args= 2>/dev/null | grep -Fq \"remote_small_fuzz_supervisor.sh\"; then
+        echo \"Supervisor already running with PID \$pid\"
       else
         TINYLAMB_SMALL_FUZZ_RSS_MB=192 nohup nice -n 19 ionice -c 3 ${REMOTE_ROOT_Q}/scripts/remote_small_fuzz_supervisor.sh >>${REMOTE_CAMPAIGN_Q}/logs/supervisor.log 2>&1 &
         sleep 2
@@ -210,10 +213,11 @@ stop_one_host() {
   ssh_host "${host}" "bash -lc '
     systemctl --user stop tinylamb-small-fuzz.service 2>/dev/null || true
     if [[ -f ${REMOTE_CAMPAIGN_Q}/supervisor.pid ]]; then
-      pid=\$(cat ${REMOTE_CAMPAIGN_Q}/supervisor.pid)
-      # Best-effort cleanup: the recorded PID may already be gone (or reused);
-      # the pkill calls below still sweep any surviving worker processes.
-      kill -TERM \"\${pid}\" 2>/dev/null || true
+      pid=\$(cat -- ${REMOTE_CAMPAIGN_Q}/supervisor.pid)
+      if [[ \$pid =~ ^[1-9][0-9]*\$ ]] &&
+         ps -p \"\${pid}\" -o args= 2>/dev/null | grep -Fq \"remote_small_fuzz_supervisor.sh\"; then
+        kill -TERM \"\${pid}\" 2>/dev/null || true
+      fi
     fi
     pkill -f \"[r]emote_small_fuzz_supervisor.sh\" 2>/dev/null || true
     # Resolve ~/ on the remote side before matching executable paths. Match
@@ -247,8 +251,11 @@ status_one_host() {
     echo \"=== [1] Service & Active Fuzzer Processes (with NI priority) ===\"
     if systemctl --user is-active tinylamb-small-fuzz.service >/dev/null 2>&1; then
       echo \"Service: tinylamb-small-fuzz.service (ACTIVE)\"
-    elif [[ -f ${REMOTE_CAMPAIGN_Q}/supervisor.pid ]] && kill -0 \$(cat ${REMOTE_CAMPAIGN_Q}/supervisor.pid) 2>/dev/null; then
-      echo \"Service: background supervisor PID \$(cat ${REMOTE_CAMPAIGN_Q}/supervisor.pid) (ACTIVE)\"
+    elif [[ -f ${REMOTE_CAMPAIGN_Q}/supervisor.pid ]] &&
+         pid=\$(cat -- ${REMOTE_CAMPAIGN_Q}/supervisor.pid) &&
+         [[ \$pid =~ ^[1-9][0-9]*\$ ]] && kill -0 \"\$pid\" 2>/dev/null &&
+         ps -p \"\$pid\" -o args= 2>/dev/null | grep -Fq \"remote_small_fuzz_supervisor.sh\"; then
+      echo \"Service: background supervisor PID \$pid (ACTIVE)\"
     else
       echo \"Service: INACTIVE\"
     fi

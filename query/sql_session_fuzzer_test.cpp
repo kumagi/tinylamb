@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "common/platform/process.hpp"
@@ -65,7 +66,7 @@ void RunSeededSessionRange(uint64_t begin_seed, uint64_t end_seed,
   if (check_coverage) {
     const uint64_t seed_count =
         end_seed > begin_seed ? end_seed - begin_seed : 0;
-    const uint64_t executed = seed_count > static_cast<uint64_t>(skipped)
+    const uint64_t executed = std::cmp_greater(seed_count, skipped)
                                   ? seed_count - static_cast<uint64_t>(skipped)
                                   : 0;
     if (executed > 0) {

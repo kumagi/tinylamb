@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,17 +106,20 @@ TEST(LsmRunWriterTest, PrefixCompressedBlocksRoundTrip) {
   ASSERT_GE(run.fd, 0);
   std::vector<LsmRunEntry> entries;
   for (int i = 0; i < 5000; ++i) {
-    char key[32];
-    std::snprintf(key, sizeof(key), "gram%02d|%08d", i / 700, i * 7);
+    std::array<char, 32> key{};
+    (void)std::snprintf(key.data(), key.size(), "gram%02d|%08d", i / 700,
+                        i * 7);
     entries.push_back(LsmRunEntry{
-        .key = key,
+        .key = key.data(),
         .value = i % 3 == 0 ? std::string() : std::string(i % 5, 'v'),
         .deleted = i % 11 == 0,
-        .committed_lsn = static_cast<lsn_t>(1000000 - (i * 37 % 5000) * 3),
+        .committed_lsn = static_cast<lsn_t>(1000000 - (((i * 37) % 5000) * 3)),
     });
   }
-  entries.push_back(LsmRunEntry{.key = "gram99|dup", .committed_lsn = 9});
-  entries.push_back(LsmRunEntry{.key = "gram99|dup", .committed_lsn = 3});
+  entries.push_back(
+      LsmRunEntry{.key = "gram99|dup", .value = {}, .committed_lsn = 9});
+  entries.push_back(
+      LsmRunEntry{.key = "gram99|dup", .value = {}, .committed_lsn = 3});
   std::mutex file_mu;
   uint64_t end = 0, count = 0;
   bool tombstones = false;
@@ -171,7 +175,8 @@ TEST(LsmRunWriterTest, CorruptPrefixCompressedBlockIsRejected) {
                   if (next == 3) {
                     return false;
                   }
-                  *entry = LsmRunEntry{.key = "key" + std::to_string(next++)};
+                  *entry = LsmRunEntry{.key = "key" + std::to_string(next++),
+                                       .value = {}};
                   return true;
                 },
                 &blocks, &count, &tombstones),

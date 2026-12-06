@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -54,7 +55,17 @@ void PrintSizeRow(const char* name, size_t bytes_per_unit, uint64_t units_1tb,
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      std::cout << "usage: tinylamb_ooc_baseline_measure\n"
+                   "Runs the P0 OOC memory baseline and sizeof() audit.\n";
+      return 0;
+    }
+    std::cerr << "unknown argument: " << arg << "\n";
+    return 2;
+  }
   std::cout << "=== Static sizeof() Audit (P0 / ooca-v2.md) ===\n";
   std::cout << std::left << std::setw(36) << "Structure" << " | " << std::right
             << std::setw(8) << "sizeof" << " | " << std::setw(12) << "1TB units"
@@ -197,6 +208,11 @@ int main() {
           continue;
         }
         std::cout << row[0].AsString() << "\n";
+      }
+      if (qr.GetStatus() != Status::kSuccess) {
+        std::cerr << "ERROR: EXPLAIN ANALYZE cursor failed: "
+                  << qr.GetStatus().GetMessage() << "\n";
+        return 1;
       }
     } else {
       std::cerr << "WARNING: EXPLAIN ANALYZE failed, peak reflects load only: "

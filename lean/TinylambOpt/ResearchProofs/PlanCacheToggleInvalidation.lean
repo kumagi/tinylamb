@@ -5,9 +5,14 @@ Proved
 
 - `Goal` — Plan cache invalidation with optimizer-toggle bitmask
   (`query/plan_cache.hpp` `PreparedPlanCache` / `CurrentCompiledPlans`,
-  `expression/bytecode.cpp` `BytecodeOptToggleBits`): keying cached plans by `(sqlId,
-  schemaGen, optBits)` always produces the uncached plan and execution result without
-  ever recompiling an already-seen `(sqlId, schemaGen, optBits)` triple.
+  `expression/bytecode.cpp` `BytecodeOptToggleBits`): in the unbounded abstract
+  model, keying cached plans by `(sqlId, schemaGen, optBits)` always produces
+  the uncached plan and execution result without recompiling an already-seen
+  triple.  In the C++ realization (`PlanCacheKeyWithSettings`,
+  `FindThreadCompiledPlan`, `PreparedPlanCache`), keys and hit checks also
+  include `database` and `memory_settings` (process/operator limits and
+  `always_spill`), mismatches erase and miss, and both thread-local and sharded
+  global caches are bounded with LRU eviction.
 
 The reference model is defined in
 `TinylambOpt.ResearchGoals.PlanCacheToggleInvalidation`.

@@ -19,12 +19,9 @@ from workloads import tpch_schema
 def run(binary, key):
     api = store.client("s3")
 
-    def read(k):
-        with api.get_object(Bucket="tinylamb-import-sources", Key=k)["Body"] as body:
-            return body.read()
-
-    data = read(key)
-    if hashlib.sha256(data).hexdigest() != Path(key).stem:
+    with api.get_object(Bucket="tinylamb-import-sources", Key=key)["Body"] as body:
+        data = body.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != Path(key).stem:
         raise ValueError("invalid input manifest")
     tables = json.loads(data)["tables"]
     begin = time.monotonic()
@@ -37,19 +34,31 @@ def run(binary, key):
         with (fixture / "manifest.tsv").open("w") as manifest:
             for table, ddl, fields in tpch_schema():
                 desc = tables[table]
-                raw = gzip.decompress(read(desc["key"]))
-                if hashlib.sha256(raw).hexdigest() != desc["sha256"]:
-                    raise ValueError(f"{table}: digest mismatch")
+                max_len = desc.get("length")
+                if type(max_len) is not int or max_len < 0:
+                    raise ValueError(f"{table}: invalid length")
                 kinds = "".join({"Integer": "I", "Numeric": "F", "String": "S",
                                  "Date": "D"}[field] for field in fields)
                 ddl = ddl.replace("VARCHAR(255)", "STRING").replace("BIGINT", "INT64")
                 ddl = ddl.replace("DOUBLE PRECISION", "FLOAT64")
                 manifest.write(f"{table}\t{kinds}\t{desc['rows']}\t{ddl}\n")
-                with (fixture / f"{table}.tsv").open("wb") as out:
-                    for row in raw.split(b"\n")[:-1]:
-                        cells = row.split(b"|")
+                digest = hashlib.sha256()
+                size = 0
+                obj = api.get_object(Bucket="tinylamb-import-sources", Key=desc["key"])
+                with obj["Body"] as body, gzip.GzipFile(fileobj=body) as source, (
+                        fixture / f"{table}.tsv").open("wb") as out:
+                    for row in iter(lambda: source.readline(1024 * 1024), b""):
+                        size += len(row)
+                        if size > max_len:
+                            raise ValueError(f"{table}: excessive input length")
+                        digest.update(row)
+                        if not row.endswith(b"\n"):
+                            raise ValueError(f"{table}: oversized or unterminated row")
+                        cells = row[:-1].split(b"|")
                         out.write(b"\t".join(cell.hex().encode() if k == "S" else cell
                                             for k, cell in zip(kinds, cells, strict=True)) + b"\n")
+                if size != max_len or digest.hexdigest() != desc["sha256"]:
+                    raise ValueError(f"{table}: digest or length mismatch")
                 queries.append((table, f"SELECT COUNT(*) FROM {table}"))
                 expected.append(desc["rows"])
         staged = time.monotonic()

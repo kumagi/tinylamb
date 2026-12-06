@@ -60,6 +60,16 @@ std::optional<SqlScalarFunction> FindSqlScalarFunction(
 StatusOr<SqlUdfBinding> BindSqlUdfArguments(const SqlScalarFunction& function,
                                             std::vector<Value> arguments,
                                             EvaluationContext* context) {
+  for (size_t i = 0; i < function.params.size(); ++i) {
+    for (size_t j = i + 1; j < function.params.size(); ++j) {
+      if (function.params[i] == function.params[j]) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "function " + function.name +
+                " has duplicate parameter name: " + function.params[i]);
+      }
+    }
+  }
   const size_t required = function.RequiredArgs();
   if (arguments.size() < required ||
       arguments.size() > function.params.size()) {

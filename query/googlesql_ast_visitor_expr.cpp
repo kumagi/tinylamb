@@ -1201,6 +1201,11 @@ StatusOr<LambdaBindingResult> BindLambdaBody(const GoogleSqlAstNode& lambda) {
                                 .mask_depth = t_udf_bound_masks.size()};
   t_udf_frames.push_back(frame);
   struct LambdaFramePopGuard {
+    LambdaFramePopGuard() = default;
+    LambdaFramePopGuard(const LambdaFramePopGuard&) = delete;
+    LambdaFramePopGuard& operator=(const LambdaFramePopGuard&) = delete;
+    LambdaFramePopGuard(LambdaFramePopGuard&&) = delete;
+    LambdaFramePopGuard& operator=(LambdaFramePopGuard&&) = delete;
     ~LambdaFramePopGuard() {
       t_udf_frames.pop_back();
       t_lambda_frame_storage().pop_back();
@@ -1828,12 +1833,11 @@ StatusOr<Expression> VisitFunction(
       agg_name == "array_concat_agg" || agg_name == "elementwise_sum" ||
       agg_name == "elementwise_avg" || agg_name == "any_value" ||
       agg_name == "mode") {
-    const bool is_bit =
-        agg_name == "bit_and" || agg_name == "bit_or" || agg_name == "bit_xor";
-    // STRING_AGG accepts 1 or 2 arguments and is exempt from the strict
-    // single-argument aggregate arity check.
-    const bool arity_ok =
-        is_bit || agg_name == "string_agg" || arguments.size() == 1;
+    // STRING_AGG accepts 1 or 2 arguments; all other aggregates in this list
+    // (including BIT_AND/BIT_OR/BIT_XOR) require exactly 1 argument.
+    const bool arity_ok = agg_name == "string_agg"
+                              ? (arguments.size() == 1 || arguments.size() == 2)
+                              : (arguments.size() == 1);
     if (!arity_ok) {
       return AstError<Expression>("GoogleSQL AST: aggregate arity");
     }

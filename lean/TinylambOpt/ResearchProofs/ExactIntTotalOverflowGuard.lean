@@ -3,11 +3,16 @@ import TinylambOpt.ResearchGoals.ExactIntTotalOverflowGuard
 /-!
 Proved
 
-- `Goal` — Parallel `exact_integer_total` + O(1) `constBlock` fold
-  (`executor/detail/fused_grouped_join.cpp`): when the sum of per-block absolute
-  magnitude bounds fits strictly within `int64Max` (`2^63 - 1`), associative
-  block-parallel summation and constant multiplication cannot overflow in any
-  evaluation order and match sequential checked SQL `SUM`.
+- `Goal` — Parallel `exact_integer_total` overflow guard
+  (`executor/detail/fused_raw_aggregates.cpp`, where `exact_integer_total`
+  gates raw integer totals on `kExactLimit = 1 << 53` / `build_bound`; the
+  separate O(1) constant-block scalar fold lives in
+  `executor/detail/columnar_tlcs_fast_path.cpp` `can_fold_const_blocks_scalar`
+  and cites `CountBoundsAndBlockAggregates.lean`): in the Lean model, when the
+  sum of per-block absolute magnitude bounds fits strictly within `int64Max`
+  (`2^63 - 1`), associative block-parallel summation and `constBlock`
+  multiplication cannot overflow in any evaluation order and match sequential
+  checked SQL `SUM`.
 
 The reference model is defined in
 `TinylambOpt.ResearchGoals.ExactIntTotalOverflowGuard`.

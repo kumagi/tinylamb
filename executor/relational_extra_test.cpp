@@ -9,6 +9,7 @@
 #include "common/join_kind.hpp"
 #include "executor/batch_nested_loop_join.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/merge_join.hpp"
@@ -221,6 +222,26 @@ TEST(RelationSpillOrderExtraTest, SpilledShardFollowsDestinationPrefix) {
     EXPECT_EQ(file->ForEachRow(visit), Status::kSuccess);
   }
   EXPECT_EQ(actual, (std::vector<int64_t>{1, 2, 3, 4, 5}));
+}
+
+TEST(GroupedNumericHashExtraTest, RejectedBeginDisablesMatchesAndPush) {
+  relational_detail::GroupedNumericHash hash({0}, /*track_matches=*/false);
+  Column ci_col("k", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_schema("t", {ci_col});
+
+  auto sink = hash.Sink();
+  auto began = sink.begin(ci_schema, 4, 1);
+
+  ASSERT_TRUE(began.HasValue());
+  EXPECT_FALSE(began.Value());
+  EXPECT_FALSE(hash.Supported());
+  size_t hits = 0;
+  const std::vector<Value> probe = {Value("a")};
+  const std::vector<size_t> keys = {0};
+  hash.Matches(probe, keys, [&](auto) { ++hits; });
+  EXPECT_EQ(hits, 0U);
+  EXPECT_NE(sink.push(0, 0, probe), Status::kSuccess);
 }
 
 }  // namespace

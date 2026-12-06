@@ -670,6 +670,9 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           if (const Status failure =
                   target_->Update(*txn_, pos, updated).GetStatus();
               failure != Status::kSuccess) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
             return FailWith(
                 StatusError(failure.GetCode(),
                             "insert failed on table " +
@@ -702,6 +705,9 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           if (has_self_ref_fk) {
             StatusOr<Row> existing = target_->Read(*txn_, pos);
             if (!existing.HasValue()) {
+              if (need_intent) {
+                txn_->ReleaseWriteIntent(pos);
+              }
               return FailWith(existing.GetStatus());
             }
             old_row = existing.MoveValue();
@@ -709,6 +715,9 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
           if (const Status failure =
                   target_->Update(*txn_, pos, new_row).GetStatus();
               failure != Status::kSuccess) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
             return FailWith(
                 StatusError(failure.GetCode(),
                             "insert failed on table " +

@@ -841,6 +841,7 @@ struct ExecutionRuntime {
   // INTERSECT DISTINCT semi-filter from an already-evaluated smaller branch).
   struct ScopedExtraTableRf {
     std::string table_name;
+    std::string source_alias;
     std::string column_name;
     std::shared_ptr<const RuntimeFilterGroup> group;
   };

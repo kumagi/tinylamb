@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ranges>
+#include <utility>
 
 #include "common/platform/process.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -1854,7 +1855,7 @@ StatusOr<uint32_t> PaxChunk::ByteSliceNullAwareCount(const char* region,
     const size_t need_bytes = 1 + (static_cast<size_t>(w) * stride);
     if (w != 0 && w <= 64 && w == static_cast<uint8_t>(param) &&
         (region_end == nullptr ||
-         static_cast<size_t>(region_end - region) >= need_bytes)) {
+         std::cmp_greater_equal(region_end - region, need_bytes))) {
       std::array<uint64_t, 16> bits{};
       ByteSliceCompareMask(region, n, op, lit, null_bmp, bits.data());
       uint64_t cnt = 0;
@@ -4439,7 +4440,7 @@ Status PaxChunk::ReadRowIntoImpl(size_t global_row_index, const Schema& sc,
       double d = NAN;
       memcpy(&d, &bits, sizeof(double));
       slot.SetDouble(d);
-    } else {  // varchar / null
+    } else if (vt == ValueType::kVarChar) {
       if (cache != nullptr && cache->valid && local < cache->by_col[c].size()) {
         // Cache hit: the group was decoded once; copy the value instead of
         // replaying the restart chain for this row.
@@ -4452,7 +4453,7 @@ Status PaxChunk::ReadRowIntoImpl(size_t global_row_index, const Schema& sc,
           slot.type = ValueType::kVarChar;
           slot.value.varchar_value = slot.owned_data;
         } else {
-          slot = Value();
+          return Status::kCorruption;
         }
         continue;
       }
@@ -4466,6 +4467,8 @@ Status PaxChunk::ReadRowIntoImpl(size_t global_row_index, const Schema& sc,
         return Status::kCorruption;
       }
       slot.SetString(tv.MoveString());
+    } else {
+      return Status::kCorruption;
     }
   }
   return Status::kSuccess;
@@ -4650,8 +4653,16 @@ StatusOr<Value> ReadColumnValueIn(const PaxChunk& chunk, uint32_t g,
     memcpy(&d, &bits, sizeof(double));
     return Value(d);
   }
-  const FsstDecodeView fsst_view = chunk.FsstViewAt(off_idx);
-  return VarcharRegionAt(region, s, prm, rc, local, region_end, &fsst_view);
+  if (vt == ValueType::kVarChar) {
+    const FsstDecodeView fsst_view = chunk.FsstViewAt(off_idx);
+    Value tv =
+        VarcharRegionAt(region, s, prm, rc, local, region_end, &fsst_view);
+    if (tv.IsNull()) {
+      return Status::kCorruption;
+    }
+    return tv;
+  }
+  return Status::kCorruption;
 }
 }  // namespace
 
@@ -4832,9 +4843,17 @@ StatusOr<Value> PaxChunk::ReadColumnValue(size_t global_row_index,
         memcpy(&d, &bits, sizeof(double));
         return Value(d);
       }
-      const FsstDecodeView fsst_view = FsstViewAt(off_idx);
-      return VarcharRegionAt(region, s, prm, rc, static_cast<uint32_t>(local),
-                             region_end, &fsst_view);
+      if (vt == ValueType::kVarChar) {
+        const FsstDecodeView fsst_view = FsstViewAt(off_idx);
+        Value tv =
+            VarcharRegionAt(region, s, prm, rc, static_cast<uint32_t>(local),
+                            region_end, &fsst_view);
+        if (tv.IsNull()) {
+          return Status::kCorruption;
+        }
+        return tv;
+      }
+      return Status::kCorruption;
     }
     cumulative += rc;
   }
@@ -4905,8 +4924,7 @@ Status PaxChunk::PointLookup(int64_t key_value, const Schema& sc,
                              size_t* row_index_out,
                              WorkloadTracker* workload) const {
   slot_t kci = footer_.key_column_index;
-  if (kci >= footer_.column_count || kci >= sc.ColumnCount() ||
-      sc.GetColumn(kci).Type() != ValueType::kInt64 ||
+  if (kci >= footer_.column_count || !IsSignedInt64PushdownColumn(sc, kci) ||
       footer_.key_column_type != static_cast<uint8_t>(ValueType::kInt64)) {
     return Status::kNotImplemented;
   }
@@ -5138,8 +5156,7 @@ Status PaxChunk::ColumnStats(slot_t col_idx, const Schema& sc,
   // vectors unguarded.
   const auto ci = static_cast<size_t>(col_idx);
   if (!footer_.col_stats_present || col_idx >= footer_.column_count ||
-      col_idx >= sc.ColumnCount() ||
-      sc.GetColumn(col_idx).Type() != ValueType::kInt64 ||
+      !IsSignedInt64PushdownColumn(sc, col_idx) ||
       ci >= footer_.col_counts.size() || ci >= footer_.col_sum_valid.size() ||
       ci >= footer_.col_sums.size() || (footer_.col_sum_valid[col_idx] == 0U)) {
     return Status::kNotImplemented;
@@ -5173,8 +5190,7 @@ Status PaxChunk::ColumnStats(slot_t col_idx, const Schema& sc,
 Status PaxChunk::CountNonNull(slot_t col_idx, const Schema& sc,
                               uint64_t* out) const {
   if (!footer_.col_stats_present || col_idx >= footer_.column_count ||
-      col_idx >= sc.ColumnCount() ||
-      sc.GetColumn(col_idx).Type() != ValueType::kInt64 ||
+      !IsSignedInt64PushdownColumn(sc, col_idx) ||
       static_cast<size_t>(col_idx) >= footer_.col_counts.size()) {
     return Status::kNotImplemented;
   }
@@ -5200,8 +5216,7 @@ Status PaxChunk::CountEqualFromStats(slot_t col_idx, const Schema& sc,
   const auto ci = static_cast<size_t>(col_idx);
   constexpr int B = Footer::ColumnStats::HIST_BINS;
   if (!footer_.ext_stats_present || col_idx >= footer_.column_count ||
-      col_idx >= sc.ColumnCount() ||
-      sc.GetColumn(col_idx).Type() != ValueType::kInt64 ||
+      !IsSignedInt64PushdownColumn(sc, col_idx) ||
       ci >= footer_.col_modes.size() || ci >= footer_.col_mode_counts.size() ||
       ci >= footer_.col_mins.size() || ci >= footer_.col_maxs.size() ||
       footer_.col_hists.size() < (ci + 1) * static_cast<size_t>(B)) {
@@ -5244,8 +5259,7 @@ Status PaxChunk::CountRangeFromStats(slot_t col_idx, const Schema& sc,
   const auto ci = static_cast<size_t>(col_idx);
   constexpr int B = Footer::ColumnStats::HIST_BINS;
   if (!footer_.ext_stats_present || col_idx >= footer_.column_count ||
-      col_idx >= sc.ColumnCount() ||
-      sc.GetColumn(col_idx).Type() != ValueType::kInt64 ||
+      !IsSignedInt64PushdownColumn(sc, col_idx) ||
       ci >= footer_.col_mins.size() || ci >= footer_.col_maxs.size() ||
       footer_.col_hists.size() < (ci + 1) * static_cast<size_t>(B) || lo > hi) {
     return Status::kNotImplemented;
@@ -5479,8 +5493,7 @@ Status PaxChunk::LowerBoundIndex(int64_t key_value, const Schema& sc,
                                  size_t* index_out,
                                  WorkloadTracker* workload) const {
   slot_t kci = footer_.key_column_index;
-  if (kci >= footer_.column_count || kci >= sc.ColumnCount() ||
-      sc.GetColumn(kci).Type() != ValueType::kInt64 ||
+  if (kci >= footer_.column_count || !IsSignedInt64PushdownColumn(sc, kci) ||
       footer_.key_column_type != static_cast<uint8_t>(ValueType::kInt64)) {
     return Status::kNotImplemented;
   }

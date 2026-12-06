@@ -229,7 +229,7 @@ IndexScanIterator::IndexScanIterator(
     cache_heap_images_ = txn_.IsReadOnly();
   }
   UpdateIteratorState();
-  if (!IsValid() && status_ == Status::kSuccess) {
+  if (!IndexScanIterator::IsValid() && status_ == Status::kSuccess) {
     txn_.RecordPublishedCommitDurabilityDependence();
   }
 }

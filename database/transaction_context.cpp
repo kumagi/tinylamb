@@ -20,6 +20,7 @@
 
 #include "database/transaction_context.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -121,13 +122,8 @@ bool HasAnySessionTempTables() noexcept {
   if (sess_it == all.end()) {
     return false;
   }
-  for (const auto& [db_id, reg] : sess_it->second) {
-    (void)db_id;
-    if (!reg.empty()) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(
+      sess_it->second, [](const auto& entry) { return !entry.second.empty(); });
 }
 
 std::vector<std::string> CollectAndClearSessionTempTables(

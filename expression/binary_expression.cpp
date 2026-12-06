@@ -261,7 +261,7 @@ std::optional<int> StructJsonOrderCompare(  // NOLINT(misc-no-recursion)
       return std::nullopt;
     }
     if (*cmp != 0) {
-      return *cmp;
+      return cmp;
     }
   }
   if (v1.size() != v2.size()) {

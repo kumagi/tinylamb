@@ -115,9 +115,9 @@ SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
                               flags.close_on_exec ? 0 : HANDLE_FLAG_INHERIT)) {
     SetErrnoFromWsa();
     const int saved = errno;
-    ::closesocket(s);
     {
       std::scoped_lock lock(SocketFlagsMutex());
+      ::closesocket(s);
       SocketFlagsMap().erase(static_cast<SocketFd>(s));
     }
     errno = saved;
@@ -127,9 +127,9 @@ SocketFd ApplyWinSocketFlags(SOCKET s, FdFlags flags) {
   if (::ioctlsocket(s, FIONBIO, &nonbio) != 0) {
     SetErrnoFromWsa();
     const int saved = errno;
-    ::closesocket(s);
     {
       std::scoped_lock lock(SocketFlagsMutex());
+      ::closesocket(s);
       SocketFlagsMap().erase(static_cast<SocketFd>(s));
     }
     errno = saved;
@@ -253,16 +253,15 @@ int CloseSocket(SocketFd fd) {
     errno = EBADF;
     return -1;
   }
+  // Hold SocketFlagsMutex() across closesocket + erase so a concurrent
+  // OpenSocket/AcceptSocket that reuses the handle value cannot insert its new
+  // flags before this close removes the old entry.
+  std::scoped_lock lock(SocketFlagsMutex());
   if (::closesocket(static_cast<SOCKET>(fd)) != 0) {
     SetErrnoFromWsa();
     return -1;
   }
-  // Only drop the cached flags once the handle is really gone; otherwise a
-  // failed close leaves a live fd whose queries report the default flags.
-  {
-    std::scoped_lock lock(SocketFlagsMutex());
-    SocketFlagsMap().erase(fd);
-  }
+  SocketFlagsMap().erase(fd);
   return 0;
 }
 

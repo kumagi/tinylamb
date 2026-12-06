@@ -12,6 +12,7 @@
 // The corpus is deterministic, so runs of different builds are comparable.
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -181,31 +183,82 @@ std::string SubTerm(Corpus& corpus, const std::string& body, size_t units) {
   return {};
 }
 
+bool ParseSizeT(std::string_view text, size_t* out) {
+  if (text.empty()) {
+    return false;
+  }
+  size_t val = 0;
+  const char* begin = text.data();
+  const char* end = begin + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc() || ptr != end) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+
+void PrintUsage(std::ostream& out) {
+  out << "usage: tinylamb_fts_benchmark [--rows N] [--rows-per-commit N] "
+         "[--repeat N] [--db PATH] [--keep] [--like] [--only NAME]\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    const auto next = [&]() -> std::string {
-      return i + 1 < argc ? argv[++i] : "";
+    if (arg == "--help" || arg == "-h") {
+      PrintUsage(std::cout);
+      return 0;
+    }
+    const auto next = [&]() -> std::optional<std::string_view> {
+      if (i + 1 >= argc) {
+        return std::nullopt;
+      }
+      return std::string_view(argv[++i]);
     };
     if (arg == "--rows") {
-      options.rows = std::stoull(next());
+      const auto v = next();
+      if (!v || !ParseSizeT(*v, &options.rows)) {
+        std::cerr << "invalid --rows\n";
+        return 2;
+      }
     } else if (arg == "--rows-per-commit") {
-      options.rows_per_commit = std::stoull(next());
+      const auto v = next();
+      if (!v || !ParseSizeT(*v, &options.rows_per_commit) ||
+          options.rows_per_commit == 0) {
+        std::cerr << "invalid --rows-per-commit (must be >= 1)\n";
+        return 2;
+      }
     } else if (arg == "--repeat") {
-      options.repeat = std::stoull(next());
+      const auto v = next();
+      if (!v || !ParseSizeT(*v, &options.repeat) || options.repeat == 0) {
+        std::cerr << "invalid --repeat (must be >= 1)\n";
+        return 2;
+      }
     } else if (arg == "--db") {
-      options.db = next();
+      const auto v = next();
+      if (!v || v->empty()) {
+        std::cerr << "missing --db value\n";
+        return 2;
+      }
+      options.db = std::string(*v);
     } else if (arg == "--keep") {
       options.keep = true;
     } else if (arg == "--like") {
       options.like = true;
     } else if (arg == "--only") {
-      options.only = next();
+      const auto v = next();
+      if (!v) {
+        std::cerr << "missing --only value\n";
+        return 2;
+      }
+      options.only = std::string(*v);
     } else {
       std::cerr << "unknown argument " << arg << "\n";
+      PrintUsage(std::cerr);
       return 2;
     }
   }
@@ -333,6 +386,20 @@ int main(int argc, char** argv) {
     std::vector<double> index_ms;
     std::vector<double> scan_ms;
     size_t matches = 0;
+    std::vector<int64_t> expected_ids;
+    bool have_expected = false;
+    auto extract_sorted_ids = [](const std::vector<tinylamb::Row>& rows) {
+      std::vector<int64_t> ids;
+      ids.reserve(rows.size());
+      for (const tinylamb::Row& row : rows) {
+        if (!row.values_.empty() &&
+            row.values_[0].type == tinylamb::ValueType::kInt64) {
+          ids.push_back(row.values_[0].value.int_value);
+        }
+      }
+      std::ranges::sort(ids);
+      return ids;
+    };
     for (size_t r = 0; r < options.repeat; ++r) {
       for (const bool use_index : {true, false}) {
         if (use_index) {
@@ -347,11 +414,16 @@ int main(int argc, char** argv) {
             std::chrono::duration<double, std::milli>(Clock::now() - begin)
                 .count();
         (use_index ? index_ms : scan_ms).push_back(ms);
-        if (use_index) {
-          matches = rows.size();
-        } else if (rows.size() != matches) {
-          std::cerr << "MISMATCH for " << query.text << ": index " << matches
-                    << " scan " << rows.size() << "\n";
+        std::vector<int64_t> ids = extract_sorted_ids(rows);
+        if (!have_expected) {
+          expected_ids = std::move(ids);
+          matches = expected_ids.size();
+          have_expected = true;
+        } else if (ids != expected_ids) {
+          std::cerr << "MISMATCH for " << query.text << ": expected "
+                    << expected_ids.size() << " rows, got " << ids.size()
+                    << " (" << (use_index ? "index" : "scan") << " rep " << r
+                    << ")\n";
           return 1;
         }
         (void)ctx.PreCommit();

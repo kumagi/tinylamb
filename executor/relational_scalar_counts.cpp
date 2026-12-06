@@ -1689,18 +1689,18 @@ StatusOr<std::optional<Relation>> TryExecuteFactLeftJoinWeightedSum(
           BinaryOperation::kEquals) {
     return std::optional<Relation>{};
   }
-  const Expression& jl = src1.join_condition->AsBinaryExpression().Left();
-  const Expression& jr = src1.join_condition->AsBinaryExpression().Right();
-  if (!jl || !jr || jl->Type() != TypeTag::kColumnValue ||
-      jr->Type() != TypeTag::kColumnValue) {
+  const Expression& join_l = src1.join_condition->AsBinaryExpression().Left();
+  const Expression& join_r = src1.join_condition->AsBinaryExpression().Right();
+  if (!join_l || !join_r || join_l->Type() != TypeTag::kColumnValue ||
+      join_r->Type() != TypeTag::kColumnValue) {
     return std::optional<Relation>{};
   }
   slot_t fk_slot = 0, dk_slot = 0;
   {
-    auto l0 = find_col(s0, jl->AsColumnValue().GetColumnName());
-    auto r1 = find_col(s1, jr->AsColumnValue().GetColumnName());
-    auto r0 = find_col(s0, jr->AsColumnValue().GetColumnName());
-    auto l1 = find_col(s1, jl->AsColumnValue().GetColumnName());
+    auto l0 = find_col(s0, join_l->AsColumnValue().GetColumnName());
+    auto r1 = find_col(s1, join_r->AsColumnValue().GetColumnName());
+    auto r0 = find_col(s0, join_r->AsColumnValue().GetColumnName());
+    auto l1 = find_col(s1, join_l->AsColumnValue().GetColumnName());
     if (l0 && r1 && !l1 && !r0) {
       fk_slot = *l0;
       dk_slot = *r1;

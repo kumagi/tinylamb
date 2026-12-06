@@ -582,7 +582,9 @@ TEST_F(PlanTest, ScanPlanDumpShowsIndexBoundsAndFullScanPeeks) {
   FullScanPlan full_with_peek(
       *table, *stats,
       std::vector<IntegerPeekCompare>{
-          IntegerPeekCompare{0, BinaryOperation::kGreaterThanEquals, 10}});
+          IntegerPeekCompare{.column = 0,
+                             .op = BinaryOperation::kGreaterThanEquals,
+                             .constant = 10}});
   IndexScanPlan bounded_rev(*table, table->GetIndex(0), *stats,
                             {Value(int64_t{1})}, {Value(int64_t{5})},
                             /*ascending=*/false, nullptr);
@@ -1672,6 +1674,30 @@ TEST_F(PlanTest, IndexScanPlansRejectForeignRelationQualifier) {
     EXPECT_FALSE(
         plan->IsOrderedBy({ColumnValueExp(ColumnName("Sc2", "d2"))}, {true}));
   }
+}
+
+TEST_F(PlanTest, IndexScanPlanRejectsAffineOrderOnNonNumericColumn) {
+  auto ctx = rs_->BeginContext();
+  const auto tbl_or = ctx.GetTable("Sc2");
+  ASSERT_EQ(tbl_or.GetStatus(), Status::kSuccess);
+  const std::shared_ptr<Table>& tbl = tbl_or.Value();
+  const auto ts_or = ctx.GetStats("Sc2");
+  ASSERT_EQ(ts_or.GetStatus(), Status::kSuccess);
+  const std::shared_ptr<TableStatistics>& ts = ts_or.Value();
+
+  const Plan int_scan(new IndexScanPlan(*tbl, tbl->GetIndex(0), *ts, {}, {},
+                                        true, nullptr, {ColumnName("Sc2.d1")}));
+  const Plan str_scan(new IndexScanPlan(*tbl, tbl->GetIndex(0), *ts, {}, {},
+                                        true, nullptr, {ColumnName("Sc2.d3")}));
+  const Expression int_scaled = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2.d1")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(2)));
+  const Expression str_scaled = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2.d3")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(2)));
+
+  EXPECT_TRUE(int_scan->IsOrderedBy({int_scaled}, {true}));
+  EXPECT_FALSE(str_scan->IsOrderedBy({str_scaled}, {true}));
 }
 
 TEST_F(PlanTest, IndexOnlyScanPlanHistoricalRead) {

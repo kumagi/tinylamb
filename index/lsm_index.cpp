@@ -160,7 +160,7 @@ std::string LsmIndexIterator::Value() const {
       // is exactly what a deleted entry's index image looks like. Consumers
       // (IndexScanIterator::UpdateIteratorState) recognise this encoding and
       // skip the stale entry instead of decoding it as a RowPosition.
-      return std::string(sizeof(uint64_t), '\0');
+      return {sizeof(uint64_t), '\0'};
     }
     // A real read failure (I/O error, corruption, ...) must reach GetStatus()
     // instead of silently falling through to the stale snapshot value.

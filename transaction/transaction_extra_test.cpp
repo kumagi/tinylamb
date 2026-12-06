@@ -1158,5 +1158,45 @@ TEST(IndexReservationTest,
   RemoveLogAndSegments(log_name);
 }
 
+TEST(TransactionExtraTest, MovedFromTransactionSafelyNoOpsReadSetAndVersion) {
+  const std::string log_name = "moved_from_txn-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  Transaction orig = tm.Begin();
+  Transaction moved(std::move(orig));
+
+  const bool added = orig.AddReadSet(RowPosition{1, 0});
+  const Status reg = orig.RegisterVersionWrite(RowPosition{1, 0}, std::nullopt,
+                                               std::string_view("x"));
+
+  EXPECT_FALSE(added);
+  EXPECT_EQ(reg, Status::kSuccess);
+  EXPECT_EQ(tm.Abort(moved), Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest, RuntimeStatsPreservesZeroOldestSnapshot) {
+  const std::string log_name = "oldest_snap_zero-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  Transaction snap0 = tm.Begin(/*read_only=*/true);
+  ASSERT_EQ(snap0.SnapshotTimestamp(), 0U);
+
+  Transaction writer = tm.Begin();
+  ASSERT_TRUE(writer.TryAddWriteSet(RowPosition{1, 0}));
+  ASSERT_EQ(tm.PreCommit(writer), Status::kSuccess);
+  Transaction newer = tm.Begin(/*read_only=*/true);
+  ASSERT_GT(newer.SnapshotTimestamp(), 0U);
+
+  const TransactionRuntimeStats stats = tm.RuntimeStats();
+
+  EXPECT_EQ(stats.oldest_snapshot_ts, 0U);
+  EXPECT_EQ(tm.Abort(newer), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(snap0), Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
 }  // namespace
 }  // namespace tinylamb

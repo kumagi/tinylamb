@@ -2156,4 +2156,54 @@ TEST(FullScanIteratorStubReseekTest,
   db->DeleteAll();
 }
 
+TEST(FullScanIteratorTypedBatchTest, DecodesBytesColumnAndClearsRejectedPlan) {
+  const std::string prefix = "typed_bytes_test-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema bytes_schema("BytesTbl", {Column("id", ValueType::kInt64),
+                                         Column("raw", ValueType::kBytes)});
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(1);
+  const Schema ci_schema("CiTbl", {Column("id", ValueType::kInt64), ci_col});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, bytes_schema).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(ctx, ci_schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, btbl, db->GetTable(ctx, "BytesTbl"));
+    ASSERT_TRUE(
+        btbl.Insert(ctx.txn_, Row({Value(1), Value::Bytes("abc")})).HasValue());
+    ASSERT_TRUE(btbl.Insert(ctx.txn_, Row({Value(2), Value()})).HasValue());
+    ASSERT_TRUE(
+        btbl.Insert(
+                ctx.txn_,
+                Row({Value(3), Value::Bytes(std::string_view("\x00\xff", 2))}))
+            .HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db->GetTable(ctx, "CiTbl"));
+    ASSERT_TRUE(
+        ctbl.Insert(ctx.txn_, Row({Value(1), Value("hello")})).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, btbl, db->GetTable(ro, "BytesTbl"));
+  Iterator bit = btbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  TypedCellBatch bbatch;
+  const size_t got_bytes = bit.DecodeNextTypedBatch(&bbatch, 16);
+
+  ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db->GetTable(ro, "CiTbl"));
+  Iterator cit = ctbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  TypedCellBatch cbatch;
+  const size_t ci_first = cit.DecodeNextTypedBatch(&cbatch, 16);
+  const size_t ci_second = cit.DecodeNextTypedBatch(&cbatch, 16);
+  ASSERT_SUCCESS(ro.Abort());
+
+  EXPECT_EQ(got_bytes, 3U);
+  EXPECT_EQ(bbatch.Varchar(0, 0), "abc");
+  EXPECT_EQ(bbatch.nulls[(1 * bbatch.stride) + 1], 1U);
+  EXPECT_EQ(bbatch.Varchar(2, 0), std::string_view("\x00\xff", 2));
+  EXPECT_EQ(ci_first, 0U);
+  EXPECT_EQ(ci_second, 0U);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

@@ -216,6 +216,8 @@ TEST(MemTableValidationTest, PutRejectsNestedInvalidArrayElementTag) {
             {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
   MemTable mt(sc);
   Value bad_elem;
+  // Intentional invalid enum tag to test validation rejects out-of-range tags.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   bad_elem.type = static_cast<ValueType>(99);
   Row bad_row{Value(int64_t{7}), Value::Array({bad_elem}, "INT64")};
 

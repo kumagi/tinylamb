@@ -75,6 +75,8 @@ class ScopedSimdIsaOverride {
   }
   ScopedSimdIsaOverride(const ScopedSimdIsaOverride&) = delete;
   ScopedSimdIsaOverride& operator=(const ScopedSimdIsaOverride&) = delete;
+  ScopedSimdIsaOverride(ScopedSimdIsaOverride&&) = delete;
+  ScopedSimdIsaOverride& operator=(ScopedSimdIsaOverride&&) = delete;
   ~ScopedSimdIsaOverride() {
     SimdComparisonKernel::SetThreadLocalIsaOverride(prev_);
   }

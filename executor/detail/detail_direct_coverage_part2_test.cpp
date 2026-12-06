@@ -693,11 +693,24 @@ TEST(ExecutorDetailDirectPart2Test,
       const std::string d1 =
           (i % 25 == 0) ? "NULL"
                         : std::to_string(static_cast<double>(i % 30) + 0.5);
-      fsql += "(" + std::to_string(i) + ", " + std::to_string(fk) + ", " + iv1 +
-              ", " + std::to_string((i + 7) % 50) + ", " + d1 + ", " +
-              std::to_string(static_cast<double>((i + 3) % 30) + 0.5) + ", '" +
-              (i % 10 == 0 ? "hit_" : "miss_") + std::to_string(i % 8) +
-              "', '" + "pay_" + std::to_string(i) + "')";
+      fsql += "(";
+      fsql += std::to_string(i);
+      fsql += ", ";
+      fsql += std::to_string(fk);
+      fsql += ", ";
+      fsql += iv1;
+      fsql += ", ";
+      fsql += std::to_string((i + 7) % 50);
+      fsql += ", ";
+      fsql += d1;
+      fsql += ", ";
+      fsql += std::to_string(static_cast<double>((i + 3) % 30) + 0.5);
+      fsql += ", '";
+      fsql += (i % 10 == 0 ? "hit_" : "miss_");
+      fsql += std::to_string(i % 8);
+      fsql += "', 'pay_";
+      fsql += std::to_string(i);
+      fsql += "')";
     }
     ExecSql(engine, ctx, fsql);
     ASSERT_SUCCESS(ctx.PreCommit());
@@ -981,6 +994,11 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
 
   struct BudgetRestore {
     size_t prev{QueryMemoryBudget::Global().Limit()};
+    BudgetRestore() = default;
+    BudgetRestore(const BudgetRestore&) = delete;
+    BudgetRestore& operator=(const BudgetRestore&) = delete;
+    BudgetRestore(BudgetRestore&&) = delete;
+    BudgetRestore& operator=(BudgetRestore&&) = delete;
     ~BudgetRestore() { QueryMemoryBudget::Global().ResetForTest(prev); }
   } restore_budget;
 
@@ -1123,8 +1141,12 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
     auto empty_res =
         TryColumnarBoundedTopN(*tbl_a, topn_schema, topn_schema, {}, empty_key,
                                single_asc, /*topn_capacity=*/0);
-    ASSERT_TRUE(empty_res.HasValue() && empty_res.Value().has_value());
-    EXPECT_EQ(empty_res.Value()->first->total_rows, 0U);
+    ASSERT_TRUE(empty_res.HasValue());
+    const auto& empty_opt = empty_res.Value();
+    if (!empty_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(empty_opt->first->total_rows, 0U);
 
     Expression comp_expr = BinaryExpressionExp(
         FunctionCallExp("coalesce",
@@ -1132,7 +1154,9 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
         BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
     auto prog = BytecodeCompiler::CompileRowCached(
         comp_expr, topn_schema, BytecodeCompiler::Context::kValue);
-    ASSERT_TRUE(prog.has_value());
+    if (!prog.has_value()) {
+      FAIL();
+    }
     Column comp_col =
         ProjectionExpressionColumn("comp", comp_expr, topn_schema);
     std::vector<ColumnarTopNKey> col_keys;
@@ -1151,8 +1175,12 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
                               Column("c2", ValueType::kVarChar)});
     auto topn_res = TryColumnarBoundedTopN(*tbl_a, topn_schema, out_schema,
                                            out_slots, col_keys, col_orders, 15);
-    ASSERT_TRUE(topn_res.HasValue() && topn_res.Value().has_value());
-    EXPECT_EQ(topn_res.Value()->first->total_rows, 15U);
+    ASSERT_TRUE(topn_res.HasValue());
+    const auto& topn_opt = topn_res.Value();
+    if (!topn_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(topn_opt->first->total_rows, 15U);
   }
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -1282,7 +1310,9 @@ TEST(ExecutorDetailDirectPart2Test, PlanningColumnarKeysAndRowJoinPaths) {
   const std::vector<slot_t> cols{0, 1};
   const std::vector<int64_t> offsets{10, 0};
   auto packed = BuildPackedJoinRanges(left, cols, offsets);
-  ASSERT_TRUE(packed.has_value());
+  if (!packed.has_value()) {
+    FAIL();
+  }
   EXPECT_NE(packed->Encode(right.rows[0], cols, offsets),
             std::numeric_limits<int64_t>::min());
   const Row oob_row({Value(int64_t{9999999}), Value::DateFromDays(19000),
@@ -1409,12 +1439,14 @@ TEST(ExecutorDetailDirectPart2Test,
       "hits",
       {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
        Column("tag", ValueType::kVarChar), Column("w", ValueType::kDouble)});
-  constexpr int64_t kRows = RowPage::kMaxColumnarRows + 128;
+  constexpr auto kMaxColumnarRows =
+      static_cast<int64_t>(RowPage::kMaxColumnarRows);
+  constexpr int64_t kRows = kMaxColumnarRows + 128;
   {
     TransactionContext w = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
     for (int64_t r = 0; r < kRows; ++r) {
-      const int64_t block_base = (r < RowPage::kMaxColumnarRows) ? 0 : 1000;
+      const int64_t block_base = (r < kMaxColumnarRows) ? 0 : 1000;
       const int64_t k1 = block_base + (r % 32);
       const int64_t k2 = (r % 17);
       std::string tag = "t_" + std::to_string(r % 11);
@@ -1500,8 +1532,11 @@ TEST(ExecutorDetailDirectPart2Test,
         .scan_begin = std::chrono::steady_clock::now()};
     auto res = TryRunKeyFiberUnorderedLimitAggregate(req, km);
     ASSERT_TRUE(res.HasValue());
-    ASSERT_TRUE(res.Value().has_value());
-    EXPECT_EQ(res.Value()->TotalRows(), 6U);
+    const auto& res_opt = res.Value();
+    if (!res_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(res_opt->TotalRows(), 6U);
   }
 
   for (size_t mode = 0; mode < 3; ++mode) {
@@ -1573,8 +1608,11 @@ TEST(ExecutorDetailDirectPart2Test,
         .scan_begin = std::chrono::steady_clock::now()};
     auto res = TryRunQuotientBucketHeavyHittersTopK(req, km);
     ASSERT_TRUE(res.HasValue());
-    ASSERT_TRUE(res.Value().has_value());
-    EXPECT_EQ(res.Value()->TotalRows(), 5U);
+    const auto& res_opt = res.Value();
+    if (!res_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(res_opt->TotalRows(), 5U);
   }
   ASSERT_SUCCESS(ro.PreCommit());
 }
@@ -1582,6 +1620,11 @@ TEST(ExecutorDetailDirectPart2Test,
 TEST(ExecutorDetailDirectPart2Test, OocWindowSetOpAndCteUnderTightBudget) {
   struct BudgetRestore {
     size_t prev{QueryMemoryBudget::Global().Limit()};
+    BudgetRestore() = default;
+    BudgetRestore(const BudgetRestore&) = delete;
+    BudgetRestore& operator=(const BudgetRestore&) = delete;
+    BudgetRestore(BudgetRestore&&) = delete;
+    BudgetRestore& operator=(BudgetRestore&&) = delete;
     ~BudgetRestore() { QueryMemoryBudget::Global().ResetForTest(prev); }
   } restore_budget;
 

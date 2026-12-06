@@ -729,11 +729,23 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
         continue;
       }
       if (value.starts_with("/*")) {
-        const size_t end = value.find("*/", 2);
-        if (end == std::string_view::npos) {
+        size_t pos = 2;
+        int depth = 1;
+        while (pos + 1 < value.size() && depth > 0) {
+          if (value[pos] == '/' && value[pos + 1] == '*') {
+            ++depth;
+            pos += 2;
+          } else if (value[pos] == '*' && value[pos + 1] == '/') {
+            --depth;
+            pos += 2;
+          } else {
+            ++pos;
+          }
+        }
+        if (depth > 0) {
           return std::string_view{};
         }
-        value.remove_prefix(end + 2);
+        value.remove_prefix(pos);
         continue;
       }
       break;
@@ -813,11 +825,13 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
       for (;;) {
         inner = trim(inner);
         if (inner.empty()) {
-          return ExplainRequest{.error = "unterminated EXPLAIN option list"};
+          return ExplainRequest{.query = {},
+                                .error = "unterminated EXPLAIN option list"};
         }
         if (inner.front() == ')') {
           if (!saw_option) {
-            return ExplainRequest{.error = "empty EXPLAIN option list"};
+            return ExplainRequest{.query = {},
+                                  .error = "empty EXPLAIN option list"};
           }
           inner.remove_prefix(1);
           remainder = inner;
@@ -825,7 +839,8 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
         }
         const std::string option = read_word(&inner);
         if (option.empty()) {
-          return ExplainRequest{.error = "invalid EXPLAIN option list"};
+          return ExplainRequest{.query = {},
+                                .error = "invalid EXPLAIN option list"};
         }
         saw_option = true;
         inner = trim(inner);
@@ -838,11 +853,13 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
             flag_value = false;
           } else if (option == "ANALYZE" || option == "PIPELINE") {
             return ExplainRequest{
+                .query = {},
                 .error = "invalid boolean value for EXPLAIN option '" + option +
                          "'"};
           } else {
-            return ExplainRequest{.error = "EXPLAIN option '" + option +
-                                           "' is not supported"};
+            return ExplainRequest{
+                .query = {},
+                .error = "EXPLAIN option '" + option + "' is not supported"};
           }
         }
         if (option == "ANALYZE") {
@@ -850,15 +867,17 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
         } else if (option == "PIPELINE") {
           pipeline = flag_value;
         } else {
-          return ExplainRequest{.error = "EXPLAIN option '" + option +
-                                         "' is not supported"};
+          return ExplainRequest{
+              .query = {},
+              .error = "EXPLAIN option '" + option + "' is not supported"};
         }
         inner = trim(inner);
         if (!inner.empty() && inner.front() == ',') {
           inner.remove_prefix(1);
           inner = trim(inner);
           if (!inner.empty() && inner.front() == ')') {
-            return ExplainRequest{.error = "invalid EXPLAIN option list"};
+            return ExplainRequest{.query = {},
+                                  .error = "invalid EXPLAIN option list"};
           }
           continue;
         }
@@ -867,7 +886,8 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
           remainder = inner;
           break;
         }
-        return ExplainRequest{.error = "invalid EXPLAIN option list"};
+        return ExplainRequest{.query = {},
+                              .error = "invalid EXPLAIN option list"};
       }
     }
   }
@@ -885,10 +905,12 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
   remainder = trim(remainder);
   if (remainder.empty()) {
     return ExplainRequest{
-        .analyze = analyze, .pipeline = pipeline, .query = {}};
+        .analyze = analyze, .pipeline = pipeline, .query = {}, .error = {}};
   }
-  return ExplainRequest{
-      .analyze = analyze, .pipeline = pipeline, .query = remainder};
+  return ExplainRequest{.analyze = analyze,
+                        .pipeline = pipeline,
+                        .query = remainder,
+                        .error = {}};
 }
 
 std::vector<Row> ExplainRows(std::string_view plan) {
@@ -929,11 +951,23 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
         continue;
       }
       if (value.starts_with("/*")) {
-        const size_t end = value.find("*/", 2);
-        if (end == std::string_view::npos) {
+        size_t pos = 2;
+        int depth = 1;
+        while (pos + 1 < value.size() && depth > 0) {
+          if (value[pos] == '/' && value[pos + 1] == '*') {
+            ++depth;
+            pos += 2;
+          } else if (value[pos] == '*' && value[pos + 1] == '/') {
+            --depth;
+            pos += 2;
+          } else {
+            ++pos;
+          }
+        }
+        if (depth > 0) {
           return std::string_view{};
         }
-        value.remove_prefix(end + 2);
+        value.remove_prefix(pos);
         continue;
       }
       break;
@@ -2189,12 +2223,19 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     }
     bound.action.kind = clause.action.kind;
     bound.action.insert_columns = clause.action.insert_columns;
+    std::vector<bool> seen_set_targets(schema.ColumnCount(), false);
     for (const auto& [target, value] : clause.action.set_clause) {
       const int target_index = target_column_index(target.name);
       if (target_index < 0) {
         return Status(Status::kNotExists,
                       "MERGE UPDATE SET target not found: " + target.name);
       }
+      if (seen_set_targets[static_cast<size_t>(target_index)]) {
+        return Status(
+            Status::kInvalidArgument,
+            "UPDATE SET target appears more than once: " + target.name);
+      }
+      seen_set_targets[static_cast<size_t>(target_index)] = true;
       Expression bound_value;
       ASSIGN_OR_RETURN(Expression, hv_bound_value, rebind(value));
       bound_value = std::move(hv_bound_value);
@@ -2263,12 +2304,16 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                                static_cast<size_t>(left_source));
       }
     }
-    // A type-mismatched key makes the hash encoding unequal for values the
-    // equality comparison would consider equal; fall back to the linear
-    // matcher rather than silently missing matches.
+    // A type-, collation-, or signedness-mismatched key makes the raw
+    // memcomparable hash encoding unequal for values the `=` comparison would
+    // consider equal; fall back to the linear matcher rather than silently
+    // missing matches.
     for (const auto& [target_index, source_index] : join_keys) {
-      if (schema.GetColumn(target_index).Type() !=
-          source_schema.GetColumn(source_index).Type()) {
+      const Column& target_col = schema.GetColumn(target_index);
+      const Column& source_col = source_schema.GetColumn(source_index);
+      if (target_col.Type() != source_col.Type() ||
+          target_col.IsUnsigned() != source_col.IsUnsigned() ||
+          target_col.GetCollation() != 0 || source_col.GetCollation() != 0) {
         join_keys.clear();
         break;
       }
@@ -2288,18 +2333,32 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
     }
     return key;
   };
-  const bool use_hash = !join_keys.empty();
+  bool use_hash = !join_keys.empty();
   if (use_hash) {
     std::vector<Value> key_values(join_keys.size());
     for (size_t row_index = 0; row_index < source_rows.size(); ++row_index) {
       bool null_key = false;
+      bool incompatible_key = false;
       for (size_t k = 0; k < join_keys.size(); ++k) {
         const Value& value =
             source_rows[row_index].values_[join_keys[k].second];
         if (value.IsNull()) {
           null_key = true;
+          continue;
+        }
+        const Column& target_col = schema.GetColumn(join_keys[k].first);
+        if (value.type != target_col.Type() ||
+            value.IsUnsigned() != target_col.IsUnsigned() ||
+            (value.type == ValueType::kVarChar && value.Collation() != 0)) {
+          incompatible_key = true;
+          break;
         }
         key_values[k] = value;
+      }
+      if (incompatible_key) {
+        source_index.clear();
+        use_hash = false;
+        break;
       }
       if (null_key) {
         continue;  // NULL = NULL is UNKNOWN: never matches
@@ -2329,12 +2388,19 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
       [&](const Row& current, const MergeAction& action,
           const relational_detail::Scope& scope) -> StatusOr<Row> {
     Row updated = current;
+    std::vector<bool> seen_targets(schema.ColumnCount(), false);
     for (const auto& [column, expression] : action.set_clause) {
       const int target_index = target_column_index(column.name);
       if (target_index < 0) {
         return Status(Status::kNotExists,
                       "MERGE UPDATE SET target not found: " + column.name);
       }
+      if (seen_targets[static_cast<size_t>(target_index)]) {
+        return Status(
+            Status::kInvalidArgument,
+            "UPDATE SET target appears more than once: " + column.name);
+      }
+      seen_targets[static_cast<size_t>(target_index)] = true;
       if (expression && expression->Type() == TypeTag::kFunctionCallExp &&
           expression->AsFunctionCallExpression().FuncName() ==
               "__column_default") {
@@ -2590,44 +2656,179 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
   // ---- application (deletes, then updates, then inserts) ----------------
   ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, ref_checks,
                    (ResolveReferencedByChecks(database_, ctx, *table)));
+  const std::string target_lower = AsciiToLower(schema.Name());
+  const auto is_same_table = [&target_lower, &table](const Table* other) {
+    return other != nullptr &&
+           (other == table.get() ||
+            AsciiToLower(other->GetSchema().Name()) == target_lower);
+  };
+  // Pre-images of pending_updates are shared by the DELETE reverse-FK
+  // survivor/cross-phase check, the UPDATE reverse-FK check, and the
+  // self-referencing child-FK adjustment.
+  std::vector<Row> update_preimages;
+  if (!pending_updates.empty()) {
+    update_preimages.reserve(pending_updates.size());
+    for (const auto& [position, updated] : pending_updates) {
+      ASSIGN_OR_RETURN(Row, current, (table->Read(ctx.txn_, position)));
+      update_preimages.push_back(std::move(current));
+    }
+  }
   int64_t modified = 0;
   if (!pending_deletes.empty()) {
-    for (const ReferencedByCheck& check : ref_checks) {
-      ASSIGN_OR_RETURN(
-          std::optional<std::string>, referenced,
-          FindReferencedParentKey(
-              *check.child, ctx.txn_, check.child_offset,
-              [&](const std::function<Status(const Value&)>& emit) -> Status {
-                for (const RowPosition& position : pending_deletes) {
-                  ASSIGN_OR_RETURN(Row, current,
-                                   (table->Read(ctx.txn_, position)));
-                  if (check.parent_offset < current.values_.size()) {
-                    const Value& key = current.values_[check.parent_offset];
-                    if (!key.IsNull()) {
-                      RETURN_IF_FAIL(emit(key));
+    if (!ref_checks.empty()) {
+      std::vector<Row> delete_preimages;
+      delete_preimages.reserve(pending_deletes.size());
+      for (const RowPosition& position : pending_deletes) {
+        ASSIGN_OR_RETURN(Row, current, (table->Read(ctx.txn_, position)));
+        delete_preimages.push_back(std::move(current));
+      }
+      for (const ReferencedByCheck& check : ref_checks) {
+        std::unordered_set<std::string> supplied_keys;
+        std::unordered_map<std::string, size_t> vacated_keys;
+        for (const Row& current : delete_preimages) {
+          if (check.parent_offset < current.values_.size() &&
+              !current.values_[check.parent_offset].IsNull()) {
+            ++vacated_keys[ForeignKeyString(
+                current.values_[check.parent_offset])];
+          }
+        }
+        for (const auto& [position, updated] : pending_updates) {
+          if (check.parent_offset < updated.values_.size() &&
+              !updated.values_[check.parent_offset].IsNull()) {
+            supplied_keys.insert(
+                ForeignKeyString(updated.values_[check.parent_offset]));
+          }
+        }
+        for (const Row& inserted : pending_inserts) {
+          if (check.parent_offset < inserted.values_.size() &&
+              !inserted.values_[check.parent_offset].IsNull()) {
+            supplied_keys.insert(
+                ForeignKeyString(inserted.values_[check.parent_offset]));
+          }
+        }
+        for (auto it = vacated_keys.begin(); it != vacated_keys.end();) {
+          if (supplied_keys.contains(it->first)) {
+            it = vacated_keys.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        if (!vacated_keys.empty() &&
+            check.parent_offset >= schema.ColumnCount()) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "referenced key offset exceeds target schema width");
+        }
+        if (!vacated_keys.empty() &&
+            !schema.GetColumn(check.parent_offset).GetConstraint().IsUnique()) {
+          // Account for pending_updates whose pre-image also holds a key still
+          // in vacated_keys (their post-images are not in supplied_keys, so
+          // they do not survive with that key either).
+          for (const Row& pre : update_preimages) {
+            if (check.parent_offset < pre.values_.size() &&
+                !pre.values_[check.parent_offset].IsNull()) {
+              if (auto found = vacated_keys.find(
+                      ForeignKeyString(pre.values_[check.parent_offset]));
+                  found != vacated_keys.end()) {
+                ++found->second;
+              }
+            }
+          }
+          const std::vector<slot_t> projection{
+              static_cast<slot_t>(check.parent_offset)};
+          auto current = table->BeginFullScan(ctx.txn_, projection);
+          size_t steps = 0;
+          for (; current.IsValid(); ++current) {
+            if ((++steps & 255U) == 0 && ctx.txn_.HasStatementTimeout()) {
+              RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+            }
+            const Row& parent = *current;
+            if (parent.values_.empty() || parent[0].IsNull()) {
+              continue;
+            }
+            auto found = vacated_keys.find(ForeignKeyString(parent[0]));
+            if (found == vacated_keys.end()) {
+              continue;
+            }
+            if (found->second > 0) {
+              --found->second;
+              continue;
+            }
+            vacated_keys.erase(found);
+            if (vacated_keys.empty()) {
+              break;
+            }
+          }
+          RETURN_IF_FAIL(current.GetStatus());
+        }
+        if (vacated_keys.empty()) {
+          continue;
+        }
+        const bool self_ref = is_same_table(check.child);
+        ASSIGN_OR_RETURN(
+            std::optional<std::string>, referenced,
+            FindReferencedParentKey(
+                *check.child, ctx.txn_, check.child_offset,
+                [&](const std::function<Status(const Value&)>& emit) -> Status {
+                  for (const Row& current : delete_preimages) {
+                    if (check.parent_offset < current.values_.size()) {
+                      const Value& key = current.values_[check.parent_offset];
+                      if (!key.IsNull() &&
+                          vacated_keys.contains(ForeignKeyString(key))) {
+                        RETURN_IF_FAIL(emit(key));
+                      }
                     }
                   }
-                }
-                return Status::kSuccess;
-              },
-              // Rows this statement deletes are invisible to the check, the
-              // same statement-end semantics Executor::Delete applies
-              // (executor/delete.cpp). Without them a self-referencing row
-              // that the MERGE removes is still scanned as a live child and
-              // rejects the statement with "referenced by" itself, while the
-              // identical plain DELETE succeeds.
-              [&](const std::function<Status(const RowPosition&)>& emit)
-                  -> Status {
-                for (const RowPosition& position : pending_deletes) {
-                  RETURN_IF_FAIL(emit(position));
-                }
-                return Status::kSuccess;
-              }));
-      if (referenced.has_value()) {
-        return Status(Status::kConflicts,
-                      "MERGE DELETE on table " + std::string(schema.Name()) +
-                          " violates foreign key constraint (referenced by " +
-                          std::string(check.child->GetSchema().Name()) + ")");
+                  return Status::kSuccess;
+                },
+                [&](const std::function<Status(const RowPosition&)>& emit)
+                    -> Status {
+                  for (const RowPosition& position : pending_deletes) {
+                    RETURN_IF_FAIL(emit(position));
+                  }
+                  if (self_ref) {
+                    for (const auto& [position, updated] : pending_updates) {
+                      RETURN_IF_FAIL(emit(position));
+                    }
+                  }
+                  return Status::kSuccess;
+                }));
+        if (referenced.has_value()) {
+          return Status(Status::kConflicts,
+                        "MERGE DELETE on table " + std::string(schema.Name()) +
+                            " violates foreign key constraint (referenced by " +
+                            std::string(check.child->GetSchema().Name()) + ")");
+        }
+        if (self_ref) {
+          for (const auto& [position, updated] : pending_updates) {
+            if (check.child_offset >= updated.values_.size()) {
+              continue;
+            }
+            const Value& child_key = updated.values_[check.child_offset];
+            if (!child_key.IsNull() &&
+                vacated_keys.contains(ForeignKeyString(child_key))) {
+              return Status(
+                  Status::kConflicts,
+                  "MERGE DELETE on table " + std::string(schema.Name()) +
+                      " violates foreign key constraint (referenced by " +
+                      std::string(check.child->GetSchema().Name()) + ")");
+            }
+          }
+          for (const Row& inserted : pending_inserts) {
+            if (check.child_offset >= inserted.values_.size()) {
+              continue;
+            }
+            const Value& child_key = inserted.values_[check.child_offset];
+            if (!child_key.IsNull() &&
+                vacated_keys.contains(ForeignKeyString(child_key))) {
+              return Status(
+                  Status::kConflicts,
+                  "MERGE DELETE on table " + std::string(schema.Name()) +
+                      " violates foreign key constraint (referenced by " +
+                      std::string(check.child->GetSchema().Name()) + ")");
+            }
+          }
+        }
       }
     }
     for (const RowPosition& position : pending_deletes) {
@@ -2691,18 +2892,7 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
   // Update::Execute so valid rekeys (duplicate survivors, key swaps, or
   // self-references updated in the same statement) succeed.
   if (!ref_checks.empty() && !pending_updates.empty()) {
-    std::vector<Row> preimages;
-    preimages.reserve(pending_updates.size());
-    for (const auto& [position, updated] : pending_updates) {
-      ASSIGN_OR_RETURN(Row, current, (table->Read(ctx.txn_, position)));
-      preimages.push_back(std::move(current));
-    }
-    const std::string target_lower = AsciiToLower(schema.Name());
-    const auto is_same_table = [&target_lower, &table](const Table* other) {
-      return other != nullptr &&
-             (other == table.get() ||
-              AsciiToLower(other->GetSchema().Name()) == target_lower);
-    };
+    const std::vector<Row>& preimages = update_preimages;
     for (const ReferencedByCheck& check : ref_checks) {
       std::unordered_set<std::string> supplied_keys;
       std::unordered_map<std::string, size_t> vacated_keys;
@@ -2831,6 +3021,39 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
                     " violates foreign key constraint (referenced by " +
                     std::string(check.child->GetSchema().Name()) + ")");
           }
+        }
+      }
+    }
+  }
+  // Adjust self-referencing parent multisets to the statement-end state
+  // before probing in the UPDATE loop, mirroring Update::Execute
+  // (executor/update.cpp): a self-supplied parent key or cross-row rekey/insert
+  // in the same MERGE must satisfy the child FK check.
+  if (!pending_updates.empty()) {
+    for (size_t c = 0; c < fk_checks.size(); ++c) {
+      const ForeignKeyCheck& check = fk_checks[c];
+      if (!is_self_reference(check.parent)) {
+        continue;
+      }
+      for (size_t i = 0; i < pending_updates.size(); ++i) {
+        const Row& old_row = update_preimages[i];
+        const Row& new_row = pending_updates[i].second;
+        if (check.parent_offset < old_row.values_.size() &&
+            !old_row.values_[check.parent_offset].IsNull()) {
+          RETURN_IF_FAIL(
+              fk_counts[c].DecrementKey(old_row.values_[check.parent_offset]));
+        }
+        if (check.parent_offset < new_row.values_.size() &&
+            !new_row.values_[check.parent_offset].IsNull()) {
+          RETURN_IF_FAIL(
+              fk_counts[c].IncrementKey(new_row.values_[check.parent_offset]));
+        }
+      }
+      for (const Row& insert_row : pending_inserts) {
+        if (check.parent_offset < insert_row.values_.size() &&
+            !insert_row.values_[check.parent_offset].IsNull()) {
+          RETURN_IF_FAIL(fk_counts[c].IncrementKey(
+              insert_row.values_[check.parent_offset]));
         }
       }
     }
@@ -3206,7 +3429,9 @@ void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
       hooks;
   const TxnKey txn_key{&txn, txn.ID()};
   const uint64_t session_scope = TempTableSessionScope();
-  const EntryKey entry_key{db_id, session_scope, lowered_logical_name};
+  const EntryKey entry_key{.db_id = db_id,
+                           .session_scope = session_scope,
+                           .logical_name = lowered_logical_name};
   auto& per_txn = hooks[txn_key];
   if (auto it = per_txn.find(entry_key); it != per_txn.end()) {
     if (!it->second.expired()) {
@@ -3233,6 +3458,10 @@ void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
                 : saved(TempTableSessionScope()) {
               SetTempTableSessionScope(target);
             }
+            ScopeGuard(const ScopeGuard&) = delete;
+            ScopeGuard& operator=(const ScopeGuard&) = delete;
+            ScopeGuard(ScopeGuard&&) = delete;
+            ScopeGuard& operator=(ScopeGuard&&) = delete;
             ~ScopeGuard() { SetTempTableSessionScope(saved); }
           } scope_guard(session_scope_);
           auto& reg = TempTableRegistry(db_id_);
@@ -3245,7 +3474,7 @@ void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
             db_->BumpSchemaEpoch();
           }
         }
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
       }
     }
 
@@ -3386,9 +3615,10 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       }
       if (!is_temp) {
         if (ResolveSessionTempTable(db_id, parent_table).has_value()) {
-          last_error_ = "persistent table cannot have FOREIGN KEY "
-                        "referencing temporary table " +
-                        parent_table;
+          last_error_ =
+              "persistent table cannot have FOREIGN KEY "
+              "referencing temporary table " +
+              parent_table;
           return StatusError(StatusCode::kInvalidArgument, last_error_);
         }
       } else {
@@ -3402,9 +3632,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
         }
         if (!resolved_parent.empty()) {
           col = col.WithConstraint(Constraint(
-              Constraint::kForeign,
-              Value(FormatForeignKeyReference(resolved_parent,
-                                              parent_columns))));
+              Constraint::kForeign, Value(FormatForeignKeyReference(
+                                        resolved_parent, parent_columns))));
         }
       }
     }
@@ -4025,6 +4254,7 @@ class RelationalDmlSourceExecutor : public ExecutorBase {
 
 StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
                                             UpdateStatement& update) {
+  const uint64_t fill_epoch = database_->SchemaEpoch();
   ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
                    ctx.GetTable(update.TableName()));
   last_dml_table_ = update.TableName();
@@ -4444,14 +4674,14 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
   }
   CompiledPlanPtr cached_plan;
   if (!update.HasAssert() && !dml_fold_applied_ &&
-      !CompliancePrimaryKeyMode()) {
+      !CompliancePrimaryKeyMode() && database_->SchemaEpoch() == fill_epoch) {
     // Bug 57: a prepare-time subquery fold bakes the inner rows' values
     // into the plan; re-preparing the same text after those rows change
     // must not reuse the specialized plan.
     cached_plan = RememberSpecializedPlan(
-        plan_cache_fingerprint_, database_->SchemaEpoch(),
-        plan_cache_parameters_, CompiledPlan::Kind::kUpdate, plan, table,
-        database_, ctx, std::move(parameter_slots));
+        plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
+        CompiledPlan::Kind::kUpdate, plan, table, database_, ctx,
+        std::move(parameter_slots));
   }
   Executor executor(std::make_shared<Update>(
       ctx.txn_, table.get(), plan->EmitExecutor(ctx),
@@ -4465,6 +4695,7 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
 
 StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
                                             const DeleteStatement& remove) {
+  const uint64_t fill_epoch = database_->SchemaEpoch();
   ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
                    ctx.GetTable(remove.TableName()));
   last_dml_table_ = remove.TableName();
@@ -4634,11 +4865,12 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
     parameter_slots = InstallPlanSlots(plan, plan_cache_parameters_);
   }
   CompiledPlanPtr cached_plan;
-  if (!remove.HasAssert() && !dml_fold_applied_) {
+  if (!remove.HasAssert() && !dml_fold_applied_ &&
+      database_->SchemaEpoch() == fill_epoch) {
     cached_plan = RememberSpecializedPlan(
-        plan_cache_fingerprint_, database_->SchemaEpoch(),
-        plan_cache_parameters_, CompiledPlan::Kind::kDelete, plan, table,
-        database_, ctx, std::move(parameter_slots));
+        plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
+        CompiledPlan::Kind::kDelete, plan, table, database_, ctx,
+        std::move(parameter_slots));
   }
   Executor executor(std::make_shared<DeleteExecutor>(
       ctx.txn_, *table, plan->EmitExecutor(ctx), remove.AssertRowsModified(),
@@ -4651,6 +4883,7 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
 
 StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
                                                const DropTableStatement& drop) {
+  last_dml_table_ = drop.TableName();
   const uint64_t db_id = database_->CatalogInstanceId();
   const std::optional<std::string> temp_phys =
       ResolveSessionTempTable(db_id, drop.TableName());
@@ -4833,6 +5066,10 @@ void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
             explicit ScopeGuard(uint64_t target) : saved(UdfSessionScope()) {
               SetUdfSessionScope(target);
             }
+            ScopeGuard(const ScopeGuard&) = delete;
+            ScopeGuard& operator=(const ScopeGuard&) = delete;
+            ScopeGuard(ScopeGuard&&) = delete;
+            ScopeGuard& operator=(ScopeGuard&&) = delete;
             ~ScopeGuard() { SetUdfSessionScope(saved); }
           } scope_guard(session_scope_);
           auto& reg = ViewRegistry();
@@ -4845,7 +5082,7 @@ void RegisterTempViewTxnUndo(Database* db, Transaction& txn,
             db_->BumpSchemaEpoch();
           }
         }
-      } catch (...) {
+      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
       }
     }
 
@@ -4985,7 +5222,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
   } else {
     // CREATE TEMP VIEW is session-scoped only; never persist it into the
     // durable catalog so other sessions and restarts do not see it.
-    if (ResolveSessionTempTable(database_->CatalogInstanceId(), create.ViewName())
+    if (ResolveSessionTempTable(database_->CatalogInstanceId(),
+                                create.ViewName())
             .has_value()) {
       if (create.IfNotExists()) {
         return Executor(std::make_shared<ConstantExecutor>(
@@ -5162,6 +5400,9 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
 StatusOr<Executor> SqlEngine::ExecuteAlterTable(
     TransactionContext& ctx, const AlterTableStatement& alter) {
   const AlterTableAction& action = alter.Action();
+  last_dml_table_ = action.kind == AlterTableAction::Kind::kRenameTo
+                        ? action.new_name
+                        : alter.TableName();
   const uint64_t db_id = database_->CatalogInstanceId();
   const std::optional<std::string> temp_phys =
       ResolveSessionTempTable(db_id, alter.TableName());
@@ -5207,8 +5448,8 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
           return StatusError(StatusCode::kAlreadyExists,
                              "table " + action.new_name + " already exists");
         }
-        const std::string new_physical = MakeTempTablePhysicalName(
-            TempTableSessionScope(), action.new_name);
+        const std::string new_physical =
+            MakeTempTablePhysicalName(TempTableSessionScope(), action.new_name);
         RETURN_IF_FAIL(database_->RenameTable(ctx, *temp_phys, new_physical));
         RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, lowered_old,
                                  temp_phys);

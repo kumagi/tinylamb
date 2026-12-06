@@ -62,9 +62,10 @@ def parse_number(text: str):
         value = float(text.replace(",", ""))
     except ValueError:
         return None
-    # NaN compares false against everything and Inf silently passes ratio
-    # gates; treat both as a missing measurement so the gate fails loudly.
-    return value if math.isfinite(value) else None
+    # NaN compares false against everything, Inf silently passes ratio gates,
+    # and negative values (e.g. -1 failure sentinels) would pass lower-is-better
+    # gates; treat all of them as missing/invalid measurements.
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def extract_baseline(history_path: Path) -> dict:
@@ -115,18 +116,20 @@ def extract_baseline(history_path: Path) -> dict:
 def parse_results(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
     if path.suffix == ".json":
-        data = json.loads(text)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {path}: {exc}") from exc
         if not isinstance(data, dict):
-            raise SystemExit("error: JSON results must be a flat object")
+            raise ValueError(f"JSON results in {path} must be a flat object")
         parsed = {}
         for key, value in data.items():
             if isinstance(value, bool):
                 continue
             num = value if isinstance(value, (int, float)) else parse_number(str(value))
-            # json.loads accepts NaN/Infinity literals; they compare false
-            # against every gate limit, so reject them just like parse_number
-            # does for text measurements.
-            if isinstance(num, (int, float)) and math.isfinite(num):
+            # json.loads accepts NaN/Infinity literals and negative sentinels;
+            # reject all of them just like parse_number does for text files.
+            if isinstance(num, (int, float)) and math.isfinite(num) and num >= 0:
                 parsed[normalize_key(key)] = float(num)
         return parsed
     parsed = {}
@@ -162,7 +165,7 @@ def is_higher_better(key: str) -> bool:
                for token in HIGHER_IS_BETTER_TOKENS)
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     repo_root = Path(__file__).resolve().parent.parent
@@ -174,7 +177,7 @@ def main() -> int:
                         help="allowed regression in percent (default: 10)")
     parser.add_argument("--allow-empty", action="store_true",
                         help="exit 0 when no metric is comparable")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not math.isfinite(args.threshold_pct):
         parser.error("--threshold-pct must be a finite number")
     if args.threshold_pct < 0:
@@ -193,7 +196,11 @@ def main() -> int:
     if not baseline:
         print(f"error: no baseline metrics parsed from {args.history}", file=sys.stderr)
         return 2
-    results = parse_results(args.results)
+    try:
+        results = parse_results(args.results)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     regressions = []
     comparable = 0

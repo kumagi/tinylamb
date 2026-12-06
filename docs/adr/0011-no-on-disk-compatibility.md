@@ -23,10 +23,21 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
 5. 形式を変える変更には、[`docs/page_format.md`](../page_format.md) と
    [`docs/wal_format.md`](../wal_format.md) の更新を含める。
 
-## 既存の ADR との関係
+## 既存の ADR との関係・記録済みの例外
 
 [ADR 0001](0001-fixed-wal-logical-end.md) は既存の WAL メタデータ v1 を変換せずに残している。
 その扱いは、WAL 形式に次の変更が入るまで現状のままとする。次の変更からは本 ADR に従う。
+
+以下の3箇所は、計測および読取互換のための明示的な例外として記録する:
+- **LSM ランブロック（`page/page_lsm_store.cpp`）**: リーダは v1 (`TLRB`) と v2 (`TLR2`) の
+  両マジックを受理し、ライタは既定で v2 を出力しつつ `TINYLAMB_LSM_RUN_FORMAT_V1` で
+  v1 を出力できる（A/B 性能測定用）。詳細は [`docs/page_format.md`](../page_format.md) を参照。
+- **チェックポイント末尾 CRC（`docs/page_checksum.md`）**: 新規チェックポイントは標準 CRC-32C を
+  書くが、読取検証 (`VerifyFileCrc`) は旧式の zero-seeded raw-register CRC も受理する。
+- **テーブル統計レコード（`table/table_statistics.cpp`）**: ライタは v3（`kStatisticsVersion = 3`、
+  `layout_generation_` 付き）のみを書き出すが、デコーダは v2（`kStatisticsVersionWithoutProof = 2`）
+  およびマジック導入前の legacy レイアウトも受理する（いずれも `layout_generation_ = 0` すなわち
+  クラスタ順証明なしとして読み込む）。
 
 ## 影響
 

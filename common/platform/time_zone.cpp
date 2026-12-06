@@ -28,6 +28,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
@@ -37,6 +38,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #elif defined(__linux__)
 #include <filesystem>
 #include <fstream>
@@ -361,7 +363,7 @@ bool ParseUnsignedInt(std::string_view spec, size_t& pos, int max_digits,
   const size_t start = pos;
   int value = 0;
   while (pos < spec.size() && IsAsciiDigit(spec[pos]) &&
-         static_cast<int>(pos - start) < max_digits) {
+         std::cmp_less(pos - start, max_digits)) {
     value = (value * 10) + (spec[pos] - '0');
     ++pos;
   }
@@ -864,7 +866,7 @@ std::string_view ResolveLegacyZoneAlias(std::string_view name) noexcept {
           {"W-SU", "Europe/Moscow"},
           {"Zulu", "Etc/UTC"},
       });
-  const auto it =
+  const auto* const it =
       std::lower_bound(kLegacyAliases.begin(), kLegacyAliases.end(), name,
                        [](const auto& entry, std::string_view key) {
                          return entry.first < key;

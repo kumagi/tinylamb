@@ -474,7 +474,10 @@ TEST(PaxStorageFuzzerTest, FooterSectionsSeeds) {
 
 TEST(PaxStorageFuzzerTest, EncodeAgreeSeeds) {
   Rng rng(0x5A0B1E00U);
-  for (uint32_t force = 0; force < 41; ++force) {
+  const size_t force_choices = EncodeAgreeForceChoiceCount();
+  ASSERT_GT(force_choices, 0U);
+  ASSERT_LE(force_choices, 256U);
+  for (size_t force = 0; force < force_choices; ++force) {
     for (const uint8_t count_idx :
          {uint8_t{0}, uint8_t{3}, uint8_t{8}, uint8_t{14}, uint8_t{17}}) {
       for (const uint8_t shape :

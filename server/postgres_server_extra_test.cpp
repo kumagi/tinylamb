@@ -60,8 +60,8 @@ TEST(PostgresServerExtraTest, TempObjectClassifierKeepsSevenWordSpelling) {
       PostgresServer::RegistersTempObject("CREATE TEMP VIEW v AS SELECT 1"));
   EXPECT_TRUE(
       PostgresServer::RegistersTempObject("CREATE TEMP TABLE t(x INT64)"));
-  EXPECT_TRUE(PostgresServer::RegistersTempObject(
-      "CREATE TEMPORARY TABLE t(x INT64)"));
+  EXPECT_TRUE(
+      PostgresServer::RegistersTempObject("CREATE TEMPORARY TABLE t(x INT64)"));
   EXPECT_TRUE(PostgresServer::RegistersTempObject(
       "CREATE OR REPLACE TEMP TABLE t AS SELECT 1 AS x"));
   EXPECT_TRUE(PostgresServer::RegistersTempObject(
@@ -2508,6 +2508,8 @@ TEST(PostgresServerExtraTest,
     }
     MetricsEnvGuard(const MetricsEnvGuard&) = delete;
     MetricsEnvGuard& operator=(const MetricsEnvGuard&) = delete;
+    MetricsEnvGuard(MetricsEnvGuard&&) = delete;
+    MetricsEnvGuard& operator=(MetricsEnvGuard&&) = delete;
     ~MetricsEnvGuard() {
       if (prev.has_value()) {
         ::tinylamb::platform::SetEnv("TINYLAMB_SERVER_METRICS", prev->c_str(),
@@ -2773,8 +2775,13 @@ TEST(PostgresServerExtraTest,
   };
   struct CleanupGuard {
     decltype(cleanup_db)& fn;
+    explicit CleanupGuard(decltype(cleanup_db)& f) : fn(f) {}
+    CleanupGuard(const CleanupGuard&) = delete;
+    CleanupGuard& operator=(const CleanupGuard&) = delete;
+    CleanupGuard(CleanupGuard&&) = delete;
+    CleanupGuard& operator=(CleanupGuard&&) = delete;
     ~CleanupGuard() { fn(); }
-  } cleanup_guard{cleanup_db};
+  } cleanup_guard(cleanup_db);
 
   std::string err;
   {
@@ -3052,8 +3059,13 @@ TEST(PostgresServerExtraTest,
   };
   struct CleanupGuard {
     decltype(cleanup_db)& fn;
+    explicit CleanupGuard(decltype(cleanup_db)& f) : fn(f) {}
+    CleanupGuard(const CleanupGuard&) = delete;
+    CleanupGuard& operator=(const CleanupGuard&) = delete;
+    CleanupGuard(CleanupGuard&&) = delete;
+    CleanupGuard& operator=(CleanupGuard&&) = delete;
     ~CleanupGuard() { fn(); }
-  } cleanup_guard{cleanup_db};
+  } cleanup_guard(cleanup_db);
 
   PostgresServerOptions opts;
   opts.port = 0;
@@ -3067,8 +3079,13 @@ TEST(PostgresServerExtraTest,
   });
   struct ServerStopGuard {
     PostgresServer& srv;
+    explicit ServerStopGuard(PostgresServer& s) : srv(s) {}
+    ServerStopGuard(const ServerStopGuard&) = delete;
+    ServerStopGuard& operator=(const ServerStopGuard&) = delete;
+    ServerStopGuard(ServerStopGuard&&) = delete;
+    ServerStopGuard& operator=(ServerStopGuard&&) = delete;
     ~ServerStopGuard() { srv.RequestStop(); }
-  } stop_guard{server};
+  } stop_guard(server);
 
   const auto connect_client = [&]() -> int {
     const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
@@ -3304,8 +3321,13 @@ TEST(PostgresServerExtraTest,
   };
   struct CleanupGuard {
     decltype(cleanup_db)& fn;
+    explicit CleanupGuard(decltype(cleanup_db)& f) : fn(f) {}
+    CleanupGuard(const CleanupGuard&) = delete;
+    CleanupGuard& operator=(const CleanupGuard&) = delete;
+    CleanupGuard(CleanupGuard&&) = delete;
+    CleanupGuard& operator=(CleanupGuard&&) = delete;
     ~CleanupGuard() { fn(); }
-  } cleanup_guard{cleanup_db};
+  } cleanup_guard(cleanup_db);
 
   const auto frame = [](char type, std::string_view payload) {
     std::string out(1, type);
@@ -3348,8 +3370,13 @@ TEST(PostgresServerExtraTest,
     });
     struct ServerStopGuard {
       PostgresServer& srv;
+      explicit ServerStopGuard(PostgresServer& s) : srv(s) {}
+      ServerStopGuard(const ServerStopGuard&) = delete;
+      ServerStopGuard& operator=(const ServerStopGuard&) = delete;
+      ServerStopGuard(ServerStopGuard&&) = delete;
+      ServerStopGuard& operator=(ServerStopGuard&&) = delete;
       ~ServerStopGuard() { srv.RequestStop(); }
-    } stop_guard{server};
+    } stop_guard(server);
 
     const int fd = connect_to(server.BoundPort());
     ASSERT_GE(fd, 0);
@@ -3527,8 +3554,13 @@ TEST(PostgresServerExtraTest,
     });
     struct ServerStopGuard {
       PostgresServer& srv;
+      explicit ServerStopGuard(PostgresServer& s) : srv(s) {}
+      ServerStopGuard(const ServerStopGuard&) = delete;
+      ServerStopGuard& operator=(const ServerStopGuard&) = delete;
+      ServerStopGuard(ServerStopGuard&&) = delete;
+      ServerStopGuard& operator=(ServerStopGuard&&) = delete;
       ~ServerStopGuard() { srv.RequestStop(); }
-    } stop_guard{server};
+    } stop_guard(server);
 
     const int fd = connect_to(server.BoundPort());
     ASSERT_GE(fd, 0);
@@ -4331,6 +4363,11 @@ TEST(PostgresServerExtraTest,
 
   // Inject sync failure to exercise deferred portal durability failure path.
   struct ClearSyncHook {
+    ClearSyncHook() = default;
+    ClearSyncHook(const ClearSyncHook&) = delete;
+    ClearSyncHook& operator=(const ClearSyncHook&) = delete;
+    ClearSyncHook(ClearSyncHook&&) = delete;
+    ClearSyncHook& operator=(ClearSyncHook&&) = delete;
     ~ClearSyncHook() { Logger::SetBeforeSyncHookForTest({}); }
   } clear_hook;
   Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -4469,6 +4506,11 @@ TEST(PostgresServerExtraTest,
   EXPECT_EQ(ReadyForQueryStatus(ReadUntilReady(c2)), 'T');
 
   struct ClearSyncHook {
+    ClearSyncHook() = default;
+    ClearSyncHook(const ClearSyncHook&) = delete;
+    ClearSyncHook& operator=(const ClearSyncHook&) = delete;
+    ClearSyncHook(ClearSyncHook&&) = delete;
+    ClearSyncHook& operator=(ClearSyncHook&&) = delete;
     ~ClearSyncHook() { Logger::SetBeforeSyncHookForTest({}); }
   } clear_hook;
   Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -4570,6 +4612,11 @@ TEST(PostgresServerExtraTest,
   // L4753-4765) on a multi-statement write + multi-chunk SELECT.
   {
     struct ClearSyncHook2 {
+      ClearSyncHook2() = default;
+      ClearSyncHook2(const ClearSyncHook2&) = delete;
+      ClearSyncHook2& operator=(const ClearSyncHook2&) = delete;
+      ClearSyncHook2(ClearSyncHook2&&) = delete;
+      ClearSyncHook2& operator=(ClearSyncHook2&&) = delete;
       ~ClearSyncHook2() { Logger::SetBeforeSyncHookForTest({}); }
     } clear_hook2;
     Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -4637,6 +4684,11 @@ TEST(PostgresServerExtraTest,
 
   {
     struct ClearSyncHook3 {
+      ClearSyncHook3() = default;
+      ClearSyncHook3(const ClearSyncHook3&) = delete;
+      ClearSyncHook3& operator=(const ClearSyncHook3&) = delete;
+      ClearSyncHook3(ClearSyncHook3&&) = delete;
+      ClearSyncHook3& operator=(ClearSyncHook3&&) = delete;
       ~ClearSyncHook3() { Logger::SetBeforeSyncHookForTest({}); }
     } clear_hook3;
     Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -4861,6 +4913,11 @@ TEST(PostgresServerExtraTest, WorkerLiteralRefreshZeroRowStreamAndDisconnect) {
       ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(ci)), 'I');
     }
     struct ClearTailHook {
+      ClearTailHook() = default;
+      ClearTailHook(const ClearTailHook&) = delete;
+      ClearTailHook& operator=(const ClearTailHook&) = delete;
+      ClearTailHook(ClearTailHook&&) = delete;
+      ClearTailHook& operator=(ClearTailHook&&) = delete;
       ~ClearTailHook() { Logger::SetBeforeSyncHookForTest({}); }
     } clear_tail;
     Logger::SetBeforeSyncHookForTest([](int) { return EIO; });
@@ -4904,23 +4961,26 @@ TEST(PostgresServerExtraTest,
 
     // Create a persistent table shared across all sessions.
     ASSERT_EQ(
-        ReadyForQueryStatus(run(c1, "CREATE TABLE shared_t(id INT64, v INT64);"
-                                    "INSERT INTO shared_t VALUES (1, 100);")),
+        ReadyForQueryStatus(run(c1,
+                                "CREATE TABLE shared_t(id INT64, v INT64);"
+                                "INSERT INTO shared_t VALUES (1, 100);")),
         'I');
 
     // Session 1 creates a shadowing TEMP TABLE and a private TEMP TABLE.
     const std::string c1_setup =
-        run(c1, "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
-                "INSERT INTO shared_t VALUES (1, 111);"
-                "CREATE TEMP TABLE only_c1(x INT64);"
-                "INSERT INTO only_c1 VALUES (10);");
+        run(c1,
+            "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
+            "INSERT INTO shared_t VALUES (1, 111);"
+            "CREATE TEMP TABLE only_c1(x INT64);"
+            "INSERT INTO only_c1 VALUES (10);");
     ASSERT_EQ(c1_setup.find("ERROR"), std::string::npos) << c1_setup;
     ASSERT_EQ(ReadyForQueryStatus(c1_setup), 'I');
 
     // Session 2 creates its own shadowing TEMP TABLE with different data.
     const std::string c2_setup =
-        run(c2, "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
-                "INSERT INTO shared_t VALUES (1, 222);");
+        run(c2,
+            "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
+            "INSERT INTO shared_t VALUES (1, 222);");
     ASSERT_EQ(c2_setup.find("ERROR"), std::string::npos) << c2_setup;
     ASSERT_EQ(ReadyForQueryStatus(c2_setup), 'I');
 
@@ -4961,10 +5021,9 @@ TEST(PostgresServerExtraTest,
 
     // Leave Session 2 with an open transaction creating another TEMP TABLE
     // when disconnecting and shutting down.
-    ASSERT_EQ(
-        ReadyForQueryStatus(
-            run(c2, "BEGIN; CREATE TEMP TABLE uncommitted_c2(x INT64);")),
-        'T');
+    ASSERT_EQ(ReadyForQueryStatus(
+                  run(c2, "BEGIN; CREATE TEMP TABLE uncommitted_c2(x INT64);")),
+              'T');
 
     server.RequestStop();
     server_thread.join();
@@ -5018,12 +5077,11 @@ TEST(PostgresServerExtraTest,
       return ReadUntilReady(fd);
     };
 
-    ASSERT_EQ(ReadyForQueryStatus(run(
-                  "CREATE TABLE pg_tp("
-                  "f FLOAT32, "
-                  "n NUMERIC(10, 2), "
-                  "s STRING(5), "
-                  "b BYTES(4))")),
+    ASSERT_EQ(ReadyForQueryStatus(run("CREATE TABLE pg_tp("
+                                      "f FLOAT32, "
+                                      "n NUMERIC(10, 2), "
+                                      "s STRING(5), "
+                                      "b BYTES(4))")),
               'I');
     ASSERT_EQ(ReadyForQueryStatus(run(
                   "INSERT INTO pg_tp VALUES (1.5, 12.346, 'hello', b'ab')")),
@@ -5053,10 +5111,10 @@ TEST(PostgresServerExtraTest,
       ASSERT_NE(nul, std::string_view::npos);
       off = nul + 1 + 6;  // skip NUL + table_oid(4) + attr_num(2)
       *oid = pgwire::ReadUint32(row_desc, off).Value();
-      *len = std::bit_cast<int16_t>(
-          pgwire::ReadUint16(row_desc, off + 4).Value());
-      *typmod = std::bit_cast<int32_t>(
-          pgwire::ReadUint32(row_desc, off + 6).Value());
+      *len =
+          std::bit_cast<int16_t>(pgwire::ReadUint16(row_desc, off + 4).Value());
+      *typmod =
+          std::bit_cast<int32_t>(pgwire::ReadUint32(row_desc, off + 6).Value());
       off += 12;
     };
 
@@ -5087,6 +5145,47 @@ TEST(PostgresServerExtraTest,
   if (database != nullptr) {
     database->DeleteAll();
   }
+}
+
+TEST(PostgresServerExtraTest,
+     ParenthesizedExplainAnalyzeDoesNotExecuteOnDescribe) {
+  const std::string path = "postgres_paren_explain_desc-" + RandomString();
+  PostgresServerOptions options;
+  options.port = 0;
+  options.read_worker_threads = 0;
+  PostgresServer server(path, options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread server_thread(
+      [&] { EXPECT_EQ(server.Run(&error), 0) << error; });
+  StopGuard guard(&server);
+
+  const int fd = ConnectClient(server.BoundPort());
+  ASSERT_GE(fd, 0);
+  FdGuard client_guard(fd);
+
+  const auto frame = [](char type, const std::string& body) {
+    std::string msg(1, type);
+    pgwire::AppendUint32(&msg, static_cast<uint32_t>(4 + body.size()));
+    msg += body;
+    return msg;
+  };
+  std::string parse_body = "s_exp";
+  parse_body.push_back('\0');
+  parse_body += "EXPLAIN (ANALYZE) SELECT 1 / 0";
+  parse_body.push_back('\0');
+  pgwire::AppendUint16(&parse_body, 0);
+
+  std::string desc_body = "S";
+  desc_body += "s_exp";
+  desc_body.push_back('\0');
+
+  ASSERT_TRUE(SendAll(
+      fd, frame('P', parse_body) + frame('D', desc_body) + frame('S', {})));
+  const std::string reply = ReadUntilReady(fd);
+
+  EXPECT_EQ(reply.find("ERROR"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("QUERY PLAN"), std::string::npos) << reply;
 }
 
 }  // namespace tinylamb

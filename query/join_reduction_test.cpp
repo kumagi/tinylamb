@@ -36,9 +36,11 @@ std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
   if (statement == nullptr || statement->Type() != StatementType::kSelect) {
     return nullptr;
   }
-  return std::unique_ptr<SelectStatement>(static_cast<SelectStatement*>(
-      statement
-          .release()));  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+  if (dynamic_cast<SelectStatement*>(statement.get()) == nullptr) {
+    return nullptr;
+  }
+  return std::unique_ptr<SelectStatement>(
+      dynamic_cast<SelectStatement*>(statement.release()));
 }
 
 TEST(JoinReductionTest, NullRejectingWhereReducesLeftJoin) {

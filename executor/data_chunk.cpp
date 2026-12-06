@@ -177,12 +177,8 @@ void UpdateZoneMapRange(const ColumnVector& column, size_t offset, size_t count,
         mn = mx = v;
         has_bounds = true;
       } else {
-        if (v < mn) {
-          mn = v;
-        }
-        if (v > mx) {
-          mx = v;
-        }
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
       }
       ++non_null;
     }
@@ -317,12 +313,8 @@ void UpdateZoneMapGather(const ColumnVector& column, const uint32_t* selection,
         mn = mx = v;
         has_bounds = true;
       } else {
-        if (v < mn) {
-          mn = v;
-        }
-        if (v > mx) {
-          mx = v;
-        }
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
       }
       ++non_null;
     }
@@ -656,19 +648,24 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
     }
     CHECK_MSG(false, "column vector type mismatch");
   }
+  if (is_null && type_ == ValueType::kVarChar && !mixed_collation_ &&
+      !source.HasMixedCollation() &&
+      source.ColumnCollation() != Collation::kNone && observed_collation_ &&
+      source.ColumnCollation() != collation_) {
+    PromoteToHeterogeneous();
+    mixed_collation_ = true;
+    EnsureNullBit(size_, true);
+    nested_.push_back(Value());
+    ++size_;
+    return;
+  }
   EnsureNullBit(size_, is_null);
   if (is_null) {
     if (type_ == ValueType::kVarChar && !mixed_collation_ &&
         !source.HasMixedCollation() &&
-        source.ColumnCollation() != Collation::kNone) {
-      const Collation observed = source.ColumnCollation();
-      if (!observed_collation_) {
-        collation_ = observed;
-        observed_collation_ = true;
-      } else if (observed != collation_) {
-        mixed_collation_ = true;
-        collation_ = Collation::kNone;
-      }
+        source.ColumnCollation() != Collation::kNone && !observed_collation_) {
+      collation_ = source.ColumnCollation();
+      observed_collation_ = true;
     }
     AppendDefault();
   } else {
@@ -1049,8 +1046,9 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
   if (count == 0 || values == nullptr) {
     return;
   }
-  CHECK_MSG(type == ValueType::kInt64 || type == ValueType::kDate,
-            "AppendIntBatch requires INT64 or DATE");
+  const bool is_int_or_date =
+      (type == ValueType::kInt64 || type == ValueType::kDate);
+  CHECK_MSG(is_int_or_date, "AppendIntBatch requires INT64 or DATE");
   const bool want_unsigned = (type == ValueType::kInt64) && is_unsigned;
   if (!heterogeneous_ && type_ == ValueType::kNull) {
     type_ = type;
@@ -1769,7 +1767,7 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
       while (i + len < count && selection[i + len] == start + len) {
         ++len;
       }
-      runs.push_back(Run{start, len});
+      runs.push_back(Run{.start = start, .len = len});
       i += len;
     }
   }
@@ -1884,7 +1882,7 @@ void DataChunk::AppendGatherProjected(const DataChunk& source,
       while (i + len < count && selection[i + len] == start + len) {
         ++len;
       }
-      runs.push_back(Run{start, len});
+      runs.push_back(Run{.start = start, .len = len});
       i += len;
     }
   }

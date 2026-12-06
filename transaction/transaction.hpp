@@ -283,6 +283,7 @@ class Transaction final {
     mutated_index_roots_ = std::move(o.mutated_index_roots_);
     mutated_incarnations_ = std::move(o.mutated_incarnations_);
     layout_generation_checks_ = std::move(o.layout_generation_checks_);
+    live_incarnation_checks_ = std::move(o.live_incarnation_checks_);
     index_undo_reservations_ = std::move(o.index_undo_reservations_);
     staged_records_ = std::move(o.staged_records_);
     wal_reread_mode_ = o.wal_reread_mode_;
@@ -626,6 +627,15 @@ class Transaction final {
       layout_generation_checks_.push_back(
           LayoutGenerationCheck{.incarnation = std::move(inc),
                                 .expected_generation = expected_generation});
+    }
+  }
+  // Require `inc` to remain live (or dropped only by this transaction itself)
+  // when PreCommit promotes this transaction's catalog changes. Prevents a
+  // concurrent RenameTable from resurrecting a table dropped after the rename
+  // buffered its catalog entries.
+  void AddLiveIncarnationCheck(std::shared_ptr<TableIncarnation> inc) {
+    if (inc != nullptr) {
+      live_incarnation_checks_.push_back(std::move(inc));
     }
   }
   // Accounts for layout-generation bumps performed by THIS transaction itself
@@ -1096,6 +1106,7 @@ class Transaction final {
   };
   std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_{};
   std::vector<LayoutGenerationCheck> layout_generation_checks_{};
+  std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_{};
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>
       version_read_caches_{};
   // Owner-thread confined: writes are issued from the transaction's owning

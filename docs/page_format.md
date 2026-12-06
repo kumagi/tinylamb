@@ -17,32 +17,40 @@
 
 ## `<dbname>.db` snapshot format (`page/page_manager.cpp`)
 
-When LSM compaction completes or an explicit `WriteCheckpoint` runs (shutdown does not write a final snapshot; the WAL is replayed on next open),
+When LSM compaction completes or an explicit `WriteCheckpoint` runs with a
+non-empty WAL (`snap_lsn > 0`; `WriteCheckpoint` returns `0` as a no-op without
+writing `<dbname>.db` when the WAL is empty, and shutdown does not write a
+final snapshot — the WAL is replayed on next open),
 `PageManager::WriteFuzzyCheckpoint` atomically writes `<dbname>.db` via a
 temporary file + `fsync` + `rename` with the following layout:
 
 | Section | Fields | Purpose |
 |---------|--------|---------|
 | Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 4), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files |
-| Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks.<target_blocks_gen>` `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
-| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm.<target_lsm_gen>` disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees |
+| Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
+| Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
 versions are rejected with `Status::kCorrupt`. The transaction-ID high-water
 mark can include aborted transactions and seeds the next ID. Each sidecar flag
-is 0 or 1; when set, its generation identifies `<dbname>.blocks.<gen>` or
-`<dbname>.lsm.<gen>`, respectively. The writer emits generation 0 when the
-corresponding flag is clear; the loader limits the blocks generation to u32.
+is 0 or 1; when set, generation `0` maps to the unsuffixed path
+(`<dbname>.blocks` or `<dbname>.lsm`), and `gen > 0` maps to
+`<dbname>.blocks.<gen>` or `<dbname>.lsm.<gen>` (any `.0` suffixed file is
+treated as stale and removed during cleanup). The writer emits generation 0
+when the corresponding flag is clear; the loader limits the blocks generation
+to u32.
 
 ### LSM run blocks
 
-A disk run in `<dbname>.lsm.<gen>` is a sequence of CRC-32C-protected data
-blocks, each addressed by one `LsmRunBlockMeta` (`last_key`, offset, length,
-entry count). A block is `magic (u32) | entry_count (u32) | entries | crc32c`
-and holds up to ~32 KiB of encoded entries and at most 1024 entries
-(`page/page_lsm_store.cpp`). Two entry encodings exist; the writer emits v2
-and the reader accepts both:
+A disk run in `<dbname>.lsm` (gen 0) or `<dbname>.lsm.<gen>` (`gen > 0`) is a
+sequence of CRC-32C-protected data blocks, each addressed by one
+`LsmRunBlockMeta` (`last_key`, offset, length, entry count). A block is
+`magic (u32) | entry_count (u32) | entries | crc32c` and holds up to ~32 KiB of
+encoded entries and at most 1024 entries (`page/page_lsm_store.cpp`). Two entry
+encodings exist; the writer emits v2 by default (`TINYLAMB_LSM_RUN_FORMAT_V1`
+selects v1 for A/B measurements) and the reader accepts both (a documented
+exception to [ADR 0011](adr/0011-no-on-disk-compatibility.md)):
 
 - **v1** (`TLRB`): `lsn (u64) | deleted (u8) | key_len (u32) | key |
   value_len (u32) | value`.
@@ -59,18 +67,25 @@ and the reader accepts both:
 
 On startup, `RecoveryManager::RecoverFrom` loads `<dbname>.db` via
 `PageManager::LoadFuzzyCheckpoint`. When a checkpoint snapshot is loaded
-(`ckpt_loaded`), WAL replay starts from `min(checkpoint_lsn, replay_start_lsn)`
+(`ckpt_loaded`), the replay anchor is `min(checkpoint_lsn, replay_start_lsn)`
 (or `replay_start_lsn` when the caller passes `checkpoint_lsn == 0`); when no
-checkpoint is loaded, replay starts directly from `checkpoint_lsn`.
+checkpoint is loaded, the anchor is `checkpoint_lsn`. Before scanning,
+`RecoverFrom` rejects `anchor_lsn == 0 && log_start > 0`,
+`anchor_lsn < log_start`, or `anchor_lsn > on_disk` with `Status::kCorrupt`,
+and then starts WAL replay at `scan_start = std::max(anchor_lsn, log_start)`.
 
 ## PAX chunk checksums
 
-PAX chunks (`table/pax_chunk/pax_chunk_scan.cpp`) use a separate footer with
-`crc_data` and `crc_footer`. These use `Crc32cOf`, whose result is the raw
+PAX chunks (`table/pax_chunk/pax_chunk_scan.cpp`) write `format_version = 2` by
+default, which appends `crc_data` and `crc_footer` (8 bytes total) to the
+footer before `footer_size`. These use `Crc32cOf`, whose result is the raw
 Castagnoli register (initial `0xffffffff`, **no final XOR**), the complement
 of standard CRC-32C. Do not use the snapshot's `Crc32C` convention for these
-fields. `Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` pins the
-known vector and incremental update behavior.
+fields. When `TINYLAMB_NO_CRC` is set in the environment, the writer emits
+`format_version = 1`, which omits both CRC fields from the footer (8 bytes
+shorter); readers handle both `format_version = 1` and `2`.
+`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` pins the known vector
+and incremental update behavior.
 
 ## TLCS v3 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 
@@ -84,10 +99,16 @@ rejects older versions, including v2, per ADR 0011:
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
   and `hdr_crc32c`.
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
-  batch writes column streams (`kFor`, `kRawDouble`, `kNarrowDict`, `kVarChar`,
-  `kConstNull`, `kZstdNumeric`, `kZstdVarChar`, `kBitPackedFor`, `kXorDouble`,
-  `kTemporalText`, `kVarCharFrontDict`, `kVarCharPhraseTable`) followed by an
-  aligned `DirGroup` containing
+  batch writes column streams using `TlcsColumnEncoding` tags 0–13: active
+  default writer tags `kNarrowDict` (1), `kFor` (2, all-NULL / fallback),
+  `kPaxNativeNumeric` (12), and `kPaxNativeVarChar` (13); legacy/fallback
+  writer tags `kRawDouble` (3), `kVarChar` (4), `kTemporalText` (5),
+  `kVarCharFrontDict` (6), `kBitPackedFor` (7), `kXorDouble` (8),
+  `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and `kZstdNumeric` (11);
+  plus `kConstNull` (0), which the writer never emits (all-NULL INT64/DATE
+  blocks use `kFor` with `for_width = 0`) and is retained as a default
+  `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch is followed by
+  an aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).

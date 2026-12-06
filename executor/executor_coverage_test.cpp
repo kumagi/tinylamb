@@ -2570,12 +2570,12 @@ TEST(ExecutorCoverageTest, DirectLegacyAndFkSpillCoverage) {
     std::vector<Row> big_left;
     std::vector<Row> big_right;
     for (int64_t i = 0; i < 60; ++i) {
-      big_left.push_back(
-          Row({Value(i), Value("s" + std::to_string(i)), Value(i * 1.0)}));
+      big_left.push_back(Row({Value(i), Value("s" + std::to_string(i)),
+                              Value(static_cast<double>(i) * 1.0)}));
       big_right.push_back(
           Row({Value(i * 2), Value("s" + std::to_string(i * 2)),
                Value(i == 5 ? std::numeric_limits<double>::quiet_NaN()
-                            : i * 2.0)}));
+                            : static_cast<double>(i) * 2.0)}));
     }
     ProcessMemoryBudget::Global().SetTestOpMemoryBytes(4096);
     ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
@@ -2876,7 +2876,9 @@ TEST(ExecutorCoverageTest, LargeStatsFastPathsAndParallelScanCoverage) {
         fact_sql += ", ";
         fact2_sql += ", ";
       }
-      int64_t f8v = (i == 0) ? -10 : (i == 119 ? (int64_t{1} << 45) : i * 100);
+      int64_t f8v = (i == 0) ? -10
+                             : (i == 119 ? (int64_t{1} << 45)
+                                         : static_cast<int64_t>(i) * 100);
       fact_sql += "(" + std::to_string(i) + ", " + std::to_string(i % 15) +
                   ", " + std::to_string((i % 10) + 10) + ", " +
                   std::to_string(i % 20) + ", " +
@@ -3362,6 +3364,11 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
   // ForeignKeyCounts two-level directory spill + RebuildWithDeltas + Lookup.
   {
     struct BudgetGuard {
+      BudgetGuard() = default;
+      BudgetGuard(const BudgetGuard&) = delete;
+      BudgetGuard& operator=(const BudgetGuard&) = delete;
+      BudgetGuard(BudgetGuard&&) = delete;
+      BudgetGuard& operator=(BudgetGuard&&) = delete;
       ~BudgetGuard() { ForeignKeyCounts::SetBudgetBytesForTest(0); }
     } bg;
     ForeignKeyCounts::SetBudgetBytesForTest(4ULL << 20);

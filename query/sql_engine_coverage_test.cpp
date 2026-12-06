@@ -559,4 +559,198 @@ TEST_F(SqlEngineCoverageTest, DuplicateFromAliasDiffersOnlyInCaseRejected) {
   EXPECT_NE(grouped_err.find("duplicate FROM relation"), std::string::npos);
 }
 
+TEST_F(SqlEngineCoverageTest, LastDmlTableClearedOnSelectAndUpdatedByDdl) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE dml_track (x INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO dml_track VALUES (1);");
+  EXPECT_EQ(engine_->LastDmlTable(), "dml_track");
+
+  std::ignore = Rows("SELECT 1");
+  EXPECT_TRUE(engine_->LastDmlTable().empty());
+
+  RunSql(engine_.get(), context_.get(),
+         "ALTER TABLE dml_track RENAME TO dml_track_new;");
+  EXPECT_EQ(engine_->LastDmlTable(), "dml_track_new");
+
+  RunSql(engine_.get(), context_.get(), "DROP TABLE dml_track_new;");
+  EXPECT_EQ(engine_->LastDmlTable(), "dml_track_new");
+}
+
+TEST_F(SqlEngineCoverageTest, QueryResultNullExecutorIsSafe) {
+  QueryResult empty(nullptr, std::nullopt, {});
+
+  Row row;
+  EXPECT_FALSE(empty.Next(&row));
+  EXPECT_EQ(empty.NextBatch(nullptr), 0U);
+  EXPECT_EQ(empty.ForEach([](const Row&) {}), 0U);
+  EXPECT_EQ(empty.Drain(), 0U);
+  EXPECT_TRUE(empty.Collect().empty());
+  EXPECT_EQ(empty.AffectedRows(), 0);
+  std::ostringstream out;
+  empty.Dump(out, 0);
+  EXPECT_TRUE(out.str().empty());
+  EXPECT_EQ(empty.GetStatus(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineCoverageTest, ExplainAndAnalyzeSkipNestedBlockComments) {
+  const auto explain_rows =
+      Rows("/* outer /* inner */ tail */ EXPLAIN SELECT a FROM t LIMIT 1");
+  const auto analyze_rows = Rows("/* outer /* inner */ tail */ ANALYZE t");
+
+  EXPECT_FALSE(explain_rows.empty());
+  EXPECT_FALSE(analyze_rows.empty());
+}
+
+TEST_F(SqlEngineCoverageTest, SelectForUpdateLimitZeroSucceeds) {
+  const auto rows = Rows("SELECT a FROM t LIMIT 0 FOR UPDATE");
+
+  EXPECT_TRUE(rows.empty());
+}
+
+TEST_F(SqlEngineCoverageTest, BitAggregatesAndStringAggEnforceArity) {
+  const StatusOr<QueryResult> bit_and_extra =
+      engine_->Execute(*context_, "SELECT BIT_AND(a, c) FROM t");
+  const StatusOr<QueryResult> bit_or_extra =
+      engine_->Execute(*context_, "SELECT BIT_OR(a, c) FROM t");
+  const StatusOr<QueryResult> bit_xor_extra =
+      engine_->Execute(*context_, "SELECT BIT_XOR(a, c) FROM t");
+  const StatusOr<QueryResult> string_agg_extra =
+      engine_->Execute(*context_, "SELECT STRING_AGG(b, ',', 'extra') FROM t");
+
+  EXPECT_FALSE(bit_and_extra.HasValue());
+  EXPECT_FALSE(bit_or_extra.HasValue());
+  EXPECT_FALSE(bit_xor_extra.HasValue());
+  EXPECT_FALSE(string_agg_extra.HasValue());
+}
+
+TEST_F(SqlEngineCoverageTest,
+       TemplateCacheDoesNotMisbindResolvedGroupByAndOrderByOrdinals) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ord_mod (a INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ord_mod VALUES (1), (2), (3), (4), (5), (6), (7);");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+
+  const auto fill_grp = Rows(
+      "SELECT MOD(a, 100) AS bucket, COUNT(*) AS c FROM ord_mod GROUP BY 1");
+  const auto hit_grp =
+      Rows("SELECT MOD(a, 2) AS bucket, COUNT(*) AS c FROM ord_mod GROUP BY 1");
+
+  EXPECT_EQ(fill_grp.size(), 7U);
+  EXPECT_EQ(hit_grp.size(), 2U);
+
+  const auto fill_ord =
+      Rows("SELECT MOD(a, 1) AS bucket FROM ord_mod ORDER BY 1 LIMIT 3");
+  const auto hit_ord =
+      Rows("SELECT MOD(a, 3) AS bucket FROM ord_mod ORDER BY 1 LIMIT 3");
+
+  ASSERT_EQ(fill_ord.size(), 3U);
+  ASSERT_EQ(hit_ord.size(), 3U);
+  EXPECT_EQ(hit_ord[0][0], Value(int64_t{0}));
+  EXPECT_EQ(hit_ord[1][0], Value(int64_t{0}));
+  EXPECT_EQ(hit_ord[2][0], Value(int64_t{1}));
+}
+
+TEST_F(SqlEngineCoverageTest, CollatedStarDeferredOrderByOrdinalSortsByColumn) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE cs_ord (s STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO cs_ord VALUES ('B'), ('a'), ('c');");
+
+  const auto rows =
+      Rows("SELECT * FROM cs_ord ORDER BY 1 COLLATE 'und:ci' LIMIT 2");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(std::string("a")));
+  EXPECT_EQ(rows[1][0], Value(std::string("B")));
+}
+
+TEST_F(SqlEngineCoverageTest, UnnestDistinctWithHiddenOrderByDeduplicates) {
+  const auto rows = Rows(
+      "SELECT DISTINCT u FROM UNNEST([1, 1, 2]) AS u WITH OFFSET o "
+      "ORDER BY o");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineCoverageTest, UnnestLimitZeroReturnsEmpty) {
+  const auto rows = Rows("SELECT u FROM UNNEST([1, 2, 3]) AS u LIMIT 0");
+
+  EXPECT_TRUE(rows.empty());
+}
+
+TEST_F(SqlEngineCoverageTest, RecursiveCteOuterJoinWithSubqueryPreservesRows) {
+  const auto left_rows = Rows(
+      "WITH RECURSIVE cte AS "
+      "(SELECT 1 AS x UNION ALL SELECT x + 1 FROM cte WHERE x < 3) "
+      "SELECT cte.x, s.y FROM cte LEFT JOIN (SELECT 1 AS y) AS s "
+      "ON s.y = cte.x ORDER BY cte.x");
+
+  ASSERT_EQ(left_rows.size(), 3U);
+  EXPECT_EQ(left_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[1][0], Value(int64_t{2}));
+  EXPECT_TRUE(left_rows[1][1].IsNull());
+  EXPECT_EQ(left_rows[2][0], Value(int64_t{3}));
+  EXPECT_TRUE(left_rows[2][1].IsNull());
+}
+
+TEST_F(SqlEngineCoverageTest, GroupedOrderByUnresolvedAndCollatedOrdinal) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE grp_ord (x INT64, s STRING);");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE grp_ord_d (x INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO grp_ord VALUES (2, 'B'), (1, 'a'), (3, 'c');");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO grp_ord_d VALUES (1), (2), (3);");
+  engine_->SetForceCascadesGroupedRoute(true);
+
+  const auto dup_ord = Rows(
+      "SELECT g.x, g.x, COUNT(*) FROM grp_ord g JOIN grp_ord_d d ON g.x = d.x "
+      "GROUP BY g.x ORDER BY 1 LIMIT 1");
+  const auto ci_ord = Rows(
+      "SELECT g.s, COUNT(*) FROM grp_ord g JOIN grp_ord_d d ON g.x = d.x "
+      "GROUP BY g.s ORDER BY 1 COLLATE 'und:ci' LIMIT 1");
+
+  ASSERT_EQ(dup_ord.size(), 1U);
+  EXPECT_EQ(dup_ord[0][0], Value(int64_t{1}));
+  ASSERT_EQ(ci_ord.size(), 1U);
+  EXPECT_EQ(ci_ord[0][0], Value(std::string("a")));
+}
+
+TEST_F(SqlEngineCoverageTest, SetOperationGroupingSetsMatchAndPipeByName) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE gs_t (x INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO gs_t VALUES (1), (2);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE pipe_t (a INT64, b INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO pipe_t VALUES (1, 2);");
+
+  const auto gs_inter = Rows(
+      "SELECT x FROM gs_t GROUP BY GROUPING SETS ((x), ()) "
+      "INTERSECT DISTINCT SELECT 1");
+
+  ASSERT_EQ(gs_inter.size(), 1U);
+  EXPECT_EQ(gs_inter[0][0], Value(int64_t{1}));
+
+  const auto mixed_by_name = Rows(
+      "SELECT 1 AS a, 2 AS b UNION DISTINCT BY NAME "
+      "SELECT 2 AS b, 1 AS a UNION ALL SELECT 4 AS b, 3 AS a");
+
+  ASSERT_EQ(mixed_by_name.size(), 2U);
+  EXPECT_EQ(mixed_by_name[0][0], Value(int64_t{1}));
+  EXPECT_EQ(mixed_by_name[0][1], Value(int64_t{2}));
+  EXPECT_EQ(mixed_by_name[1][0], Value(int64_t{4}));
+  EXPECT_EQ(mixed_by_name[1][1], Value(int64_t{3}));
+
+  const auto pipe_by_name = Rows(
+      "FROM pipe_t |> SELECT a, b |> UNION ALL BY NAME (SELECT 4 AS b, 3 AS "
+      "a)");
+
+  ASSERT_EQ(pipe_by_name.size(), 2U);
+  EXPECT_EQ(pipe_by_name[0][0], Value(int64_t{1}));
+  EXPECT_EQ(pipe_by_name[0][1], Value(int64_t{2}));
+  EXPECT_EQ(pipe_by_name[1][0], Value(int64_t{3}));
+  EXPECT_EQ(pipe_by_name[1][1], Value(int64_t{4}));
+}
+
 }  // namespace tinylamb

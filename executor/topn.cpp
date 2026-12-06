@@ -193,6 +193,18 @@ Status TopNExecutor::Materialize() {
             candidate.keys.push_back(key_value.MoveValue());
           }
           RETURN_IF_FAIL(ObserveSortKeys(orders, candidate.keys));
+          size_t cand_bytes =
+              EstimateRowBytesFast(candidate.row) + sizeof(Candidate);
+          for (const Value& k : candidate.keys) {
+            cand_bytes += EstimateScalarValueBytes(k);
+          }
+          if (!resident_charge_.TryAdd(cand_bytes)) {
+            rows_.clear();
+            resident_charge_.ReleaseAll();
+            FailWith(Status::kMemoryLimitExceeded);
+            return Status::kMemoryLimitExceeded;
+          }
+          candidate.bytes = cand_bytes;
           rows_.push_back(std::move(candidate));
         }
       }
@@ -237,6 +249,36 @@ Status TopNExecutor::Materialize() {
 
   std::priority_queue<Candidate, std::vector<Candidate>, decltype(worse_first)>
       heap(worse_first);
+  const auto estimate_candidate_bytes = [](const Candidate& cand) {
+    size_t b = EstimateRowBytesFast(cand.row) + sizeof(Candidate);
+    for (const Value& k : cand.keys) {
+      b += EstimateScalarValueBytes(k);
+    }
+    return b;
+  };
+  const auto admit_candidate = [&](Candidate&& cand) -> Status {
+    cand.bytes = estimate_candidate_bytes(cand);
+    if (heap.size() == capacity) {
+      const size_t old_bytes = heap.top().bytes;
+      if (cand.bytes > old_bytes) {
+        if (!resident_charge_.TryAdd(cand.bytes - old_bytes)) {
+          FailWith(Status::kMemoryLimitExceeded);
+          return Status::kMemoryLimitExceeded;
+        }
+      } else if (old_bytes > cand.bytes) {
+        resident_charge_.Release(old_bytes - cand.bytes);
+      }
+      heap.pop();
+      heap.push(std::move(cand));
+    } else {
+      if (!resident_charge_.TryAdd(cand.bytes)) {
+        FailWith(Status::kMemoryLimitExceeded);
+        return Status::kMemoryLimitExceeded;
+      }
+      heap.push(std::move(cand));
+    }
+    return Status::kSuccess;
+  };
 
   std::vector<size_t> direct_columns;
   for (const Key& key : keys_) {
@@ -498,7 +540,7 @@ Status TopNExecutor::Materialize() {
             for (size_t c : direct_columns) {
               candidate.keys.push_back(candidate.row[c]);
             }
-            heap.push(std::move(candidate));
+            RETURN_IF_FAIL(admit_candidate(std::move(candidate)));
           }
           fused_scan_ = true;
         }
@@ -603,10 +645,7 @@ Status TopNExecutor::Materialize() {
                                    "TopN input row count overflow");
               }
               if (heap.size() < capacity || precedes(candidate, heap.top())) {
-                if (heap.size() == capacity) {
-                  heap.pop();
-                }
-                heap.push(std::move(candidate));
+                RETURN_IF_FAIL(admit_candidate(std::move(candidate)));
               }
             }
             if (__builtin_add_overflow(prefix, counts[m], &prefix)) {
@@ -638,10 +677,7 @@ Status TopNExecutor::Materialize() {
         if (heap.size() < capacity || precedes(candidate, heap.top())) {
           candidate.row = chunk.RowAt(i);
           candidate.position = chunk.PositionAt(i);
-          if (heap.size() == capacity) {
-            heap.pop();
-          }
-          heap.push(std::move(candidate));
+          RETURN_IF_FAIL(admit_candidate(std::move(candidate)));
           candidate = Candidate{};
         }
       }
@@ -667,11 +703,9 @@ Status TopNExecutor::Materialize() {
           candidate.keys.push_back(key_value.MoveValue());
         }
         RETURN_IF_FAIL(ObserveSortKeys(orders, candidate.keys));
-        if (heap.size() < capacity) {
-          heap.push(std::move(candidate));
-        } else if (capacity != 0 && precedes(candidate, heap.top())) {
-          heap.pop();
-          heap.push(std::move(candidate));
+        if (heap.size() < capacity ||
+            (capacity != 0 && precedes(candidate, heap.top()))) {
+          RETURN_IF_FAIL(admit_candidate(std::move(candidate)));
         }
       }
     }

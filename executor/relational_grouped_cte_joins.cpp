@@ -2636,8 +2636,10 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         }
         const Column& fcol = cs.fact_schema.GetColumn(cr->second);
         const ValueType vt = fcol.Type();
-        if ((vt != ValueType::kDouble && vt != ValueType::kInt64) ||
-            fcol.IsUnsigned()) {
+        // Require DOUBLE fact columns: INT64 arithmetic and SUM(INT64) must
+        // raise overflow errors on the general path instead of accumulating in
+        // double.
+        if (vt != ValueType::kDouble) {
           return -1;
         }
         size_t pos = 0;
@@ -2904,7 +2906,7 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
               *sites[col.first].bound_year != *yv) {
             return false;
           }
-          sites[col.first].bound_year = *yv;
+          sites[col.first].bound_year = yv;
           return true;
         }
         const ChannelSpec& cs = channels[sites[col.first].channel];
@@ -3181,12 +3183,13 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
   if ((join_col_type != ValueType::kVarChar &&
        join_col_type != ValueType::kInt64) ||
       join_col.IsUnsigned() || join_col.IsInterval() ||
+      join_col.GetCollation() > 1 ||
       join_col.GetTextDomain() == TextDomain::kTimestamp) {
     return std::optional<Relation>{};
   }
   for (const ProjCol& pc : proj_cols) {
     const Column& pcol = dim_schema.GetColumn(pc.dim_slot);
-    if (pcol.IsUnsigned() || pcol.IsInterval() ||
+    if (pcol.IsUnsigned() || pcol.IsInterval() || pcol.GetCollation() > 1 ||
         pcol.GetTextDomain() == TextDomain::kTimestamp) {
       return std::optional<Relation>{};
     }
@@ -3299,17 +3302,18 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
         }
         size_t idx = static_cast<size_t>(dr.hash) & mask;
         while (true) {
-          Slot& sl = ht[idx];
-          if (sl.used == 0) {
-            sl = Slot{.hash = dr.hash, .bi = dr.bi, .ri = dr.ri, .used = 1};
+          Slot& entry = ht[idx];
+          if (entry.used == 0) {
+            entry = Slot{.hash = dr.hash, .bi = dr.bi, .ri = dr.ri, .used = 1};
             break;
           }
-          if (sl.hash == dr.hash) {
-            const auto& ob = dim_store->blocks[sl.bi].columns[join_col_slot];
+          if (entry.hash == dr.hash) {
+            const auto& ob = dim_store->blocks[entry.bi].columns[join_col_slot];
             const auto& cb = dim_store->blocks[dr.bi].columns[join_col_slot];
-            const bool eq = join_col_type == ValueType::kVarChar
-                                ? (ob.VarcharAt(sl.ri) == cb.VarcharAt(dr.ri))
-                                : (ob.IntAt(sl.ri) == cb.IntAt(dr.ri));
+            const bool eq =
+                join_col_type == ValueType::kVarChar
+                    ? (ob.VarcharAt(entry.ri) == cb.VarcharAt(dr.ri))
+                    : (ob.IntAt(entry.ri) == cb.IntAt(dr.ri));
             if (eq) {
               dim_dup.store(true, std::memory_order_relaxed);
               return;
@@ -3853,19 +3857,28 @@ StatusOr<std::optional<Relation>> TryExecuteSurrogateChannelPivot(
       const auto& col = dim_store->blocks[r.bi].columns[pc.dim_slot];
       if (col.has_null && col.IsNull(r.ri)) {
         vals.emplace_back();
-      } else if (pc.type == ValueType::kVarChar) {
-        vals.emplace_back(std::string(col.VarcharAt(r.ri)));
-      } else if (pc.type == ValueType::kInt64) {
-        vals.emplace_back(col.IntAt(r.ri));
-      } else if (pc.type == ValueType::kDate) {
-        vals.push_back(Value::DateFromDays(col.IntAt(r.ri)));
-      } else if (pc.type == ValueType::kDouble) {
-        double d = 0.0;
-        const int64_t bits = col.IntAt(r.ri);
-        std::memcpy(&d, &bits, sizeof(double));
-        vals.emplace_back(d);
       } else {
-        vals.emplace_back();
+        switch (pc.type) {
+          case ValueType::kVarChar:
+            vals.emplace_back(std::string(col.VarcharAt(r.ri)));
+            break;
+          case ValueType::kInt64:
+            vals.emplace_back(col.IntAt(r.ri));
+            break;
+          case ValueType::kDate:
+            vals.push_back(Value::DateFromDays(col.IntAt(r.ri)));
+            break;
+          case ValueType::kDouble: {
+            double d = 0.0;
+            const int64_t bits = col.IntAt(r.ri);
+            std::memcpy(&d, &bits, sizeof(double));
+            vals.emplace_back(d);
+            break;
+          }
+          default:
+            vals.emplace_back();
+            break;
+        }
       }
     }
     out.AddRow(Row(std::move(vals)));

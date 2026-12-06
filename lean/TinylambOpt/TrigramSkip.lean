@@ -28,11 +28,12 @@ Sufficient hypotheses (checked by the C++ implementation):
   block (deleted rows need not be represented);
 * short literals (`length < 3`, hence no trigram) never enter this test.
 
-C++ realization: `common/literal_like_pattern.hpp` (`Compile` strips
-consecutive `%` and rejects backslash escapes, so segments are wildcard-free),
-the trigram extractor over `literal`, and the block-level trigram/Bloom
-summary of the scan.  NULL/collation/visibility are decided by the caller
-before this byte-level test.
+C++ realization: `executor/zone_map.hpp` (`TrigramBlockSummary`, 256-bit
+block trigram summary) and `executor/zone_map.cpp`
+(`CanSkipLikeBlockByTrigrams`, which splits the raw LIKE pattern on unescaped
+`%` and `_` while honoring `escape_char`, and checks every 3-byte window inside
+each wildcard-free literal run against `summary`).  NULL/collation/visibility
+are decided by the caller before this byte-level test.
 -/
 
 namespace TinylambOpt.TrigramSkip

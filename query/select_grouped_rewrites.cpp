@@ -5333,8 +5333,9 @@ bool CollapseConstantGroupBy(SelectStatement* select, TransactionContext& ctx) {
       continue;
     }
     const Value& val = (*val_expr)->AsConstantValue().GetValue();
-    if (val.IsNull() ||
-        val.type != schema.GetColumn(static_cast<slot_t>(off)).Type()) {
+    const Column& col = schema.GetColumn(static_cast<slot_t>(off));
+    if (val.IsNull() || val.type != col.Type() || col.GetCollation() != 0 ||
+        val.Collation() != 0) {
       continue;
     }
     const_by_col.try_emplace(LoweredStarName(cn.name), *val_expr);

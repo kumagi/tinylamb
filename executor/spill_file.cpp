@@ -382,8 +382,7 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
   if (!stream_ || remaining_ == 0) {
     *has_row = false;
     stream_.reset();
-    io_buffer_.clear();
-    io_buffer_.shrink_to_fit();
+    decltype(io_buffer_){}.swap(io_buffer_);
     return Status::kSuccess;
   }
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
@@ -407,8 +406,7 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
   --remaining_;
   if (remaining_ == 0) {
     stream_.reset();
-    io_buffer_.clear();
-    io_buffer_.shrink_to_fit();
+    decltype(io_buffer_){}.swap(io_buffer_);
   }
   *has_row = true;
   return Status::kSuccess;

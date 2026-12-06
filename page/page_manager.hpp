@@ -427,10 +427,10 @@ class PageManager {
                                 const std::vector<LogRecord>& records);
 
   void BeginTransactionAbort(txn_id_t txn_id);
-  void ApplyTransactionAbortRecord(txn_id_t txn_id, const LogRecord& r);
+  Status ApplyTransactionAbortRecord(txn_id_t txn_id, const LogRecord& r);
   void FinishTransactionAbort(txn_id_t txn_id);
-  void ApplyTransactionAbort(txn_id_t txn_id,
-                             const std::vector<LogRecord>& records);
+  Status ApplyTransactionAbort(txn_id_t txn_id,
+                               const std::vector<LogRecord>& records);
 
   // Fuzzy checkpoint & fuzzy crash recovery.
   Status WriteFuzzyCheckpoint(lsn_t replay_start_lsn);

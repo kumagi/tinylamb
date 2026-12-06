@@ -104,56 +104,146 @@ inline CharSet EscapeCharSet(char e) {
   }
 }
 
-// ASCII approximation of a POSIX "[:name:]" class.
-inline CharSet PosixClassSet(std::string_view name) {
-  CharSet set;
-  if (name == "digit") {
-    AddRange(set, '0', '9');
+inline int HexDigitValue(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
   }
-  if (name == "xdigit") {
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (c - 'A');
+  }
+  return -1;
+}
+
+// Consumes an escape sequence starting at `pattern[pos] == '\\'` and advances
+// `pos` past it. Models ECMAScript escapes (`\xHH`, `\uHHHH`, `\cX`, `\0`,
+// `\b` inside character classes, and single-letter escapes) so the guard's
+// first-set matches what libstdc++ std::regex actually matches.
+inline CharSet ConsumeEscapeCharSet(std::string_view pattern, size_t& pos,
+                                    bool in_char_class) {
+  const size_t n = pattern.size();
+  if (pos + 1 >= n) {
+    pos = n;
+    return CharSet();
+  }
+  const char next = pattern[pos + 1];
+  if (next == 'x' && pos + 3 < n) {
+    const int hi = HexDigitValue(pattern[pos + 2]);
+    const int lo = HexDigitValue(pattern[pos + 3]);
+    if (hi >= 0 && lo >= 0) {
+      CharSet set;
+      set.set(static_cast<unsigned char>((hi << 4) | lo));
+      pos += 4;
+      return set;
+    }
+  }
+  if (next == 'u' && pos + 5 < n) {
+    const int d0 = HexDigitValue(pattern[pos + 2]);
+    const int d1 = HexDigitValue(pattern[pos + 3]);
+    const int d2 = HexDigitValue(pattern[pos + 4]);
+    const int d3 = HexDigitValue(pattern[pos + 5]);
+    if (d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0) {
+      const unsigned int cp = (static_cast<unsigned int>(d0) << 12) |
+                              (static_cast<unsigned int>(d1) << 8) |
+                              (static_cast<unsigned int>(d2) << 4) |
+                              static_cast<unsigned int>(d3);
+      CharSet set;
+      if (cp < 256) {
+        set.set(static_cast<unsigned char>(cp));
+      } else {
+        set.set();
+      }
+      pos += 6;
+      return set;
+    }
+  }
+  if (next == 'c' && pos + 2 < n) {
+    const char ctrl = pattern[pos + 2];
+    if ((ctrl >= 'A' && ctrl <= 'Z') || (ctrl >= 'a' && ctrl <= 'z')) {
+      CharSet set;
+      set.set(static_cast<unsigned char>(ctrl % 32));
+      pos += 3;
+      return set;
+    }
+  }
+  if (next == '0') {
+    CharSet set;
+    set.set(0);
+    pos += 2;
+    return set;
+  }
+  if (in_char_class && next == 'b') {
+    CharSet set;
+    set.set('\b');
+    pos += 2;
+    return set;
+  }
+  pos += 2;
+  return EscapeCharSet(next);
+}
+
+// ASCII approximation of a POSIX "[:name:]" class. std::regex_traits
+// lookup_classname folds ASCII case and supports the single-letter aliases
+// "d", "w", and "s".
+inline CharSet PosixClassSet(std::string_view raw_name) {
+  std::string lower;
+  lower.reserve(raw_name.size());
+  for (char c : raw_name) {
+    if (c >= 'A' && c <= 'Z') {
+      lower.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else {
+      lower.push_back(c);
+    }
+  }
+  const std::string_view name = lower;
+  CharSet set;
+  if (name == "digit" || name == "d") {
+    AddRange(set, '0', '9');
+  } else if (name == "xdigit") {
     AddRange(set, '0', '9');
     AddRange(set, 'a', 'f');
     AddRange(set, 'A', 'F');
-  }
-  if (name == "alpha" || name == "alnum") {
+  } else if (name == "alpha") {
     AddRange(set, 'a', 'z');
     AddRange(set, 'A', 'Z');
-  }
-  if (name == "alnum" || name == "digit") {
+  } else if (name == "alnum") {
+    AddRange(set, 'a', 'z');
+    AddRange(set, 'A', 'Z');
     AddRange(set, '0', '9');
-  }
-  if (name == "lower") {
+  } else if (name == "word" || name == "w") {
     AddRange(set, 'a', 'z');
-  }
-  if (name == "upper") {
     AddRange(set, 'A', 'Z');
-  }
-  if (name == "space" || name == "blank") {
-    set.set(' ');
-  }
-  if (name == "space") {
-    for (char c : {'\t', '\n', '\v', '\f', '\r'}) {
+    AddRange(set, '0', '9');
+    set.set('_');
+  } else if (name == "lower") {
+    AddRange(set, 'a', 'z');
+  } else if (name == "upper") {
+    AddRange(set, 'A', 'Z');
+  } else if (name == "space" || name == "s") {
+    for (char c : {' ', '\t', '\n', '\v', '\f', '\r'}) {
       set.set(static_cast<unsigned char>(c));
     }
-  }
-  if (name == "blank") {
+  } else if (name == "blank") {
+    set.set(' ');
     set.set('\t');
-  }
-  if (name == "cntrl") {
+  } else if (name == "cntrl") {
     AddRange(set, 0, 31);
     set.set(127);
-  }
-  if (name == "print") {
+  } else if (name == "print") {
     AddRange(set, 32, 126);
-  }
-  if (name == "graph") {
+  } else if (name == "graph") {
     AddRange(set, 33, 126);
-  }
-  if (name == "punct") {
+  } else if (name == "punct") {
     AddRange(set, 33, 47);
     AddRange(set, 58, 64);
     AddRange(set, 91, 96);
     AddRange(set, 123, 126);
+  } else {
+    // Unknown POSIX class name: conservatively assume it can overlap any byte
+    // so unrecognized std::regex_traits extensions cannot bypass the guard.
+    set.set();
   }
   return set;
 }
@@ -277,10 +367,11 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       CharSet first;
       const bool word_boundary =
           i + 1 < n && (pattern[i + 1] == 'b' || pattern[i + 1] == 'B');
-      if (!word_boundary && i + 1 < n) {
-        first = regex_guard_detail::EscapeCharSet(pattern[i + 1]);
+      if (word_boundary) {
+        i += 2;
+      } else {
+        first = regex_guard_detail::ConsumeEscapeCharSet(pattern, i, false);
       }
-      i += 2;
       note_atom(word_boundary ? 0 : 1, first, word_boundary);
       continue;
     }
@@ -295,17 +386,22 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       // a leading `]` closes the class rather than being treated literally.
       while (i < n && pattern[i] != ']') {
         if (pattern[i] == '\\' && i + 1 < n) {
-          const CharSet esc = regex_guard_detail::EscapeCharSet(pattern[i + 1]);
-          if (i + 2 < n && pattern[i + 2] == '-' && i + 3 < n &&
-              pattern[i + 3] != ']') {
+          const CharSet esc =
+              regex_guard_detail::ConsumeEscapeCharSet(pattern, i, true);
+          if (i < n && pattern[i] == '-' && i + 1 < n &&
+              pattern[i + 1] != ']') {
             // Escape endpoints of ranges are rare and complicated; treat
             // the range as fully covered rather than misjudging overlap.
             first.set();
-            i += 4;
+            ++i;  // consume '-'
+            if (pattern[i] == '\\' && i + 1 < n) {
+              (void)regex_guard_detail::ConsumeEscapeCharSet(pattern, i, true);
+            } else {
+              ++i;
+            }
             continue;
           }
           first |= esc;
-          i += 2;
           continue;
         }
         if (pattern[i] == '[' && i + 1 < n &&

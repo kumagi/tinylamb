@@ -1745,8 +1745,11 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           size_t blocals_bytes = 0;
           std::shared_ptr<QueryMemoryCharge> blocals_charge;
           if (__builtin_mul_overflow(build_workers, per_worker_dense_bytes,
-                                     &blocals_bytes) ||
-              !(blocals_charge = TryReserveQueryMemory(blocals_bytes))) {
+                                     &blocals_bytes)) {
+            return std::optional<Relation>{};
+          }
+          blocals_charge = TryReserveQueryMemory(blocals_bytes);
+          if (!blocals_charge) {
             return std::optional<Relation>{};
           }
           struct alignas(64) BuildLocal {
@@ -4589,9 +4592,9 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             void Unlock() noexcept { flag.clear(std::memory_order_release); }
           };
           constexpr size_t kStripeCount = 4096;
-          std::unique_ptr<StripeLock[]> stripes;
+          std::unique_ptr<std::array<StripeLock, kStripeCount>> stripes;
           if (agg_workers > 1 && span > 65536ULL) {
-            stripes = std::make_unique<StripeLock[]>(kStripeCount);
+            stripes = std::make_unique<std::array<StripeLock, kStripeCount>>();
           }
           auto run_agg_range = [&](size_t c_begin, size_t c_end,
                                    DenseIntSumSlot* slots, bool use_stripes,
@@ -4608,14 +4611,14 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
             const auto update_slot = [&](size_t off, uint64_t wt, bool has_val,
                                          int64_t v) noexcept -> bool {
               if (use_stripes) {
-                stripes[off & (kStripeCount - 1)].Lock();
+                (*stripes)[off & (kStripeCount - 1)].Lock();
               }
               DenseIntSumSlot& st = slots[off];
               uint64_t next_rc = 0;
               if (__builtin_add_overflow(st.row_count, wt, &next_rc))
                   [[unlikely]] {
                 if (use_stripes) {
-                  stripes[off & (kStripeCount - 1)].Unlock();
+                  (*stripes)[off & (kStripeCount - 1)].Unlock();
                 }
                 return false;
               }
@@ -4625,7 +4628,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 if (__builtin_add_overflow(st.agg_count, wt, &next_ac))
                     [[unlikely]] {
                   if (use_stripes) {
-                    stripes[off & (kStripeCount - 1)].Unlock();
+                    (*stripes)[off & (kStripeCount - 1)].Unlock();
                   }
                   return false;
                 }
@@ -4640,7 +4643,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
                 }
               }
               if (use_stripes) {
-                stripes[off & (kStripeCount - 1)].Unlock();
+                (*stripes)[off & (kStripeCount - 1)].Unlock();
               }
               return true;
             };
@@ -8262,12 +8265,12 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
       }
       fusion->fired = true;
       if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
-        std::fprintf(stderr,
-                     "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
-                     "blocks=%zu/%u groups=%zu matched=%llu\n",
-                     n_dims, n_aggs, active_blocks.size(), total_blocks,
-                     out_groups,
-                     static_cast<unsigned long long>(total_matched));
+        (void)std::fprintf(stderr,
+                           "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                           "blocks=%zu/%u groups=%zu matched=%llu\n",
+                           n_dims, n_aggs, active_blocks.size(), total_blocks,
+                           out_groups,
+                           static_cast<unsigned long long>(total_matched));
       }
       return std::optional<Relation>(std::move(out));
     }
@@ -8338,12 +8341,12 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   }
   fusion->fired = true;
   if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
-    std::fprintf(stderr,
-                 "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
-                 "blocks=%zu/%u groups=%zu matched=%llu\n",
-                 n_dims, n_aggs, active_blocks.size(), total_blocks,
-                 final_rep_rows.size(),
-                 static_cast<unsigned long long>(total_matched));
+    (void)std::fprintf(stderr,
+                       "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                       "blocks=%zu/%u groups=%zu matched=%llu\n",
+                       n_dims, n_aggs, active_blocks.size(), total_blocks,
+                       final_rep_rows.size(),
+                       static_cast<unsigned long long>(total_matched));
   }
   return std::optional<Relation>(result_or.MoveValue());
 }

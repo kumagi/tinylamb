@@ -249,10 +249,13 @@ flowchart TB
               memo.Get(group).sample_barrier) {
             return;
           }
-          if (memo.Get(input).filter) {
-            memo.MergeScanFilter(group, memo.Get(input).filter);
+          if (memo.Get(input).filter &&
+              !memo.MergeScanFilter(group, memo.Get(input).filter)) {
+            return;
           }
-          memo.MergeScanFilter(group, *expression.predicate);
+          if (!memo.MergeScanFilter(group, *expression.predicate)) {
+            return;
+          }
           for (const auto& scan : memo.Get(input).expressions) {
             if (scan.operation == LogicalOperator::kScan) {
               memo.AddExpression(group, scan);
@@ -263,8 +266,8 @@ flowchart TB
 ```
 
 - パターン部 `SelectionWithin(0, Scan("scan"))` は、0 番目の子グループが単一テーブルのスキャンであり、かつ選択述語がそのテーブルのみを参照している場合に適合します。
-- 変換本体は入力と結果のサンプリング境界を確認し、既存フィルタと新しい述語を結果 Group に合併します。
-- Scan 式も結果 Group に登録します。入力 Group のフィルタは共有先からも参照されるため、そのまま保持します。
+- 変換本体は入力と結果のサンプリング境界を確認し、既存フィルタと新しい述語を `MergeScanFilter` で結果 Group に合併します。いずれかの合併が `false` を返した場合は即座に return し、フィルタ無しの `kScan` 代替式を結果 Group へコピーしません。
+- 合併に成功した場合のみ Scan 式を結果 Group に登録します。入力 Group のフィルタは共有先からも参照されるため、そのまま保持します。
 
 ## 30-5. `Rule::Apply` — 規則の実行と Memo 成長の判定
 

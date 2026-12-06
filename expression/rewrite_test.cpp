@@ -3954,7 +3954,9 @@ TEST(ExpressionRewriteTest, CaseInAndNotCaseAndExtractWindowAndUnsignedGuards) {
       make_win(true, ConstantValueExp(Value(true))), BinaryOperation::kAdd,
       make_win(false, ConstantValueExp(Value(false))));
   const auto extracted = ExtractWindowCalls(two_wins, &counter, &dedup);
-  ASSERT_TRUE(extracted.has_value());
+  if (!extracted.has_value()) {
+    FAIL() << "expected extracted window calls";
+  }
   EXPECT_EQ(extracted->second.size(), 2U);
 
   auto nested = std::make_shared<WindowFunctionCallExpression>();

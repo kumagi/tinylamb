@@ -89,6 +89,9 @@ size_t UnitLength(std::string_view text, size_t pos) {
 }
 
 size_t SeparatorLength(std::string_view text, size_t pos) {
+  if (pos >= text.size()) {
+    return 0;
+  }
   switch (text[pos]) {
     case ' ':
     case '\t':

@@ -28,15 +28,18 @@ replay share it, so a `.test` file reproduces without the generator.
    operations, top-N), after commits, aborts, crashes and reopens too.
 2. **Budget invariance (ooca-v2 G2).** `q ... :: <sql>` runs a random query
    with every memory knob relaxed, then again under the session knobs and up
-   to two random pressure settings (operator budget 4 KiB..1 MiB, always-spill,
-   forced relational route).  All executions must return the same rows.
+   to two random pressure settings (operator budget drawn from
+   `{4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 0 (automatic)}` — with always-spill
+   forced whenever `0` is drawn without spill set — always-spill, forced
+   relational route).  All executions must return the same rows.
    `take=N` closes the pressure cursor after N rows (early-close path);
    `ex=1` also runs `EXPLAIN ANALYZE` and compares its row count.
 3. **Failure injection (G6).** `inject mem|io N` fails the N-th reservation /
    spill I/O call of the next op.  `sweep mem|io CAP :: <op>` repeats one op
-   with the 1st, 2nd, 3rd ... call failing until the op makes fewer calls than
-   the countdown.  Every attempt must fail cleanly (roll back to the committed
-   image) or succeed exactly.
+   failing every call count 1..256 (up to `CAP`), then relaxes to geometric
+   spacing (`n += max(1, n / 4)`) beyond 256, stopping once the op makes fewer
+   calls than the countdown.  Every attempt must fail cleanly (roll back to the
+   committed image) or succeed exactly.
 4. **Leaks.** After every op the query pool must be back to zero and
    descriptors of unlinked temp files must not pile up; after the session
    every pool must be back where it started.
@@ -48,14 +51,19 @@ Session flavours (`sql_ooc_fuzz flavors`) weight the same op vocabulary
 differently: `mixed`, `query`, `bigtxn` (pool of one or two pages, statements
 touching every page, few commits), `skew`, `inject`, `wide`.
 
-A failed statement is only tolerated when the active pressure explains it:
-`kMemoryLimitExceeded` always; under injection or a temp-disk cap,
-`kNoSpace`, `kTooBigData`, and `kIOError`; and for `big_rows` operations,
-`kNoSpace` or `kTooBigData` even without injection or a temp-disk cap. An
-injected fault explicitly identified in the error is tolerated regardless of
-its status code. A deterministic capability gap — currently only the
-streaming window aggregate's `kNotImplemented` ("Unsupported streaming
-window aggregate") — is tolerated by message. Anything else is a finding.
+For general ops (`ClassifyFailure`), a failed statement is only tolerated when
+the active pressure explains it: `kMemoryLimitExceeded` always; under injection
+or a temp-disk cap, `kNoSpace`, `kTooBigData`, and `kIOError`; and for
+`big_rows` operations, `kNoSpace` or `kTooBigData` even without injection or a
+temp-disk cap. An injected fault explicitly identified in the error is
+tolerated regardless of its status code. A deterministic capability gap —
+currently only the streaming window aggregate's `kNotImplemented` ("Unsupported
+streaming window aggregate") — is tolerated by message. Two query-oracle paths
+are slightly looser: the budget-invariance relaxed reference run tolerates
+`kNoSpace` unconditionally (plus `kMemoryLimitExceeded`, and `kTooBigData` when
+`heavy != 0`), and `ExplainCheck` tolerates `kTooBigData` unconditionally (plus
+`kMemoryLimitExceeded`, temp-capped errors, and any error in lenient replay).
+Anything else is a finding.
 
 ## Running it
 
@@ -123,7 +131,7 @@ SQL text abstracted away, so different seeds hitting one bug collide.
 | `crash recovery failed to reopen the database \| status: X` | reopen failed |
 | `sweep mem / ...`, `sweep io / ...` | the inner finding, reached by an injected failure |
 | `query memory pool still holds # bytes after op`, `memory pool accounting drifted across the session`, `unlinked temp files pile up` | leaks |
-| `crash / SIGSEGV / in Foo::Bar` | the process died; named after the faulting engine frame when gdb is installed, after the op kind otherwise |
+| `crash / SIGSEGV / <kind> / in Foo::Bar` (or `crash / SIGSEGV / <kind>`) | the process died; always includes the op `<kind>` segment, with `/ in <frame>` appended when gdb resolves a faulting engine frame |
 | `hang / commit`, `timeout / q` | one op exceeded `--op-timeout` / the session exceeded `--session-timeout` |
 
 ## From finding to regression test
@@ -137,15 +145,20 @@ build/sql_ooc_fuzz replay min.test --verbose
 hangs shrink like wrong results.  It replays leniently (ops whose table or
 key disappeared with a removed op are skipped), then relaxes every profile
 knob the failure does not need.  Crashes or hangs with a different signature
-met on the way are written next to the output as `*.side-<bucket>.test`.
+met on the way are written next to the output as `*.side-<bucket>.test` by the
+standalone `minimize` subcommand, or into a sibling bucket as
+`findings/<bucket>/from-minimizer.test` during campaign `--minimize` / `triage`.
 
 1. A new finding goes to `query/testdata/ooc_open_findings/` (minimized, with
    the `-- failure: <signature> :: <report>` header the script writes).  From
    then on `--known` campaigns step over it where they can and label its
    bucket `known`, so only new buckets make a run exit 1.
 2. `scripts/ooc_fuzz.py replay --bin build/sql_ooc_fuzz
-   query/testdata/ooc_open_findings` prints one verdict per trace:
-   `STILL-FAILS`, `CHANGED` (fails differently now) or `FIXED`.
+   query/testdata/ooc_open_findings` prints one verdict per trace
+   (`STILL-FAILS`, `CHANGED` — fails differently now — or `FIXED`) when
+   replaying multiple traces; when only a single trace is replayed, it prints
+   `signature: ...` and the report (exit 0 if ok/fixed, 1 if still failing)
+   without a verdict keyword.
 3. Once `FIXED`, move the trace to `query/testdata/ooc_regressions/`;
    `OocCommittedRegressionTest` replays that directory in
    ctest.  Never put a still-failing trace there.
@@ -156,7 +169,7 @@ One shallow bug can end every session before it reaches anything deeper.
 
 | Knob | Effect |
 |---|---|
-| `--known DIR` / `--ignore 'sig a;sig b'` (`TINYLAMB_OOC_FUZZ_IGNORE`) | findings whose signature contains an entry are counted (`ignored_findings`) and stepped over: read-only checks continue, failed DML is rolled back, accounting drift is not reported |
+| `--known DIR` / `--ignore 'check full;budget-invariance'` (`TINYLAMB_OOC_FUZZ_IGNORE`) | findings whose signature contains an entry of at least 8 characters (`item.size() >= 8`; shorter entries are silently ignored) are counted (`ignored_findings`) and stepped over: read-only checks continue, failed DML is rolled back, accounting drift is not reported |
 | `--skip-ops compact,checkpoint` (`TINYLAMB_OOC_FUZZ_SKIP_OPS`) | the generator never emits those op kinds; the only way around a crash or hang, which ends its process whatever the ignore list says |
 | `--env TINYLAMB_OOC_FUZZ_ABORT_AFTER_FAILED_READ=1` | roll the transaction back after a tolerated read failure, stepping over the whole "a failed query leaves the transaction unable to write or commit" family |
 
@@ -234,9 +247,10 @@ snap open ro|rw | snap check t0 | snap close
 ## ctest units
 
 `sql_ooc_fuzzer_test` keeps each case under the 60 s cap: 24 seeded shards,
-each running one 7-second session, plus one case per flavour asserting that the flavour
-reaches what it is for (spilled pipeline queries, fired sweeps, uncommitted
-page spill), and unit tests of the trace format, the signatures and the
+each running one 7-second session, plus flavour-assertion cases for `inject`
+(`InjectFlavorSweepsFailurePoints`, asserting fired sweeps) and `bigtxn`
+(`BigTxnFlavorSpillsUncommittedPages`, 2 seed shards asserting uncommitted page
+spill), and unit tests of the trace format, the signatures and the
 in-process minimizer.  A failing seed writes `sql_ooc_fuzz-seed-N.test` into
 the working directory; an op running past `TINYLAMB_OOC_FUZZ_OP_TIMEOUT`
 (default 45 s) does the same and fails the case instead of ending as a bare

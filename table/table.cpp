@@ -38,10 +38,10 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
-#include "common/string_util.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "full_scan_iterator.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "index/index_schema.hpp"
@@ -286,13 +286,13 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
 namespace {
 // Canonicalize INT64 signedness tags on write so heap rows and index keys agree
 // with Column::IsUnsigned() (matching Row::TryDeserialize).
-const Row& CanonicalizeIntSignForSchema(const Schema& schema, const Row& row,
+const Row* CanonicalizeIntSignForSchema(const Schema& schema, const Row* row,
                                         Row* scratch) {
   bool mismatch = false;
-  for (slot_t i = 0; i < schema.ColumnCount() && i < row.values_.size(); ++i) {
+  for (slot_t i = 0; i < schema.ColumnCount() && i < row->values_.size(); ++i) {
     const Column& col = schema.GetColumn(i);
-    if (col.Type() == ValueType::kInt64 && !row[i].IsNull() &&
-        row[i].IsUnsigned() != col.IsUnsigned()) {
+    if (col.Type() == ValueType::kInt64 && !(*row)[i].IsNull() &&
+        (*row)[i].IsUnsigned() != col.IsUnsigned()) {
       mismatch = true;
       break;
     }
@@ -300,7 +300,7 @@ const Row& CanonicalizeIntSignForSchema(const Schema& schema, const Row& row,
   if (!mismatch) {
     return row;
   }
-  *scratch = row;
+  *scratch = *row;
   for (slot_t i = 0; i < schema.ColumnCount() && i < scratch->values_.size();
        ++i) {
     const Column& col = schema.GetColumn(i);
@@ -312,7 +312,7 @@ const Row& CanonicalizeIntSignForSchema(const Schema& schema, const Row& row,
       }
     }
   }
-  return *scratch;
+  return scratch;
 }
 
 // Best-effort compensations run after the primary failure is already decided;
@@ -339,18 +339,20 @@ Status Table::CheckRowConstraints(const Row& row) const {
         return StatusError(StatusCode::kInvalidArgument,
                            "BYTES column requires a BYTES value");
       }
-      if (col.Type() == ValueType::kVarChar && row[i].type == ValueType::kBytes) {
+      if (col.Type() == ValueType::kVarChar &&
+          row[i].type == ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
                            "STRING column cannot accept a BYTES value");
       }
-      if (col.Type() == ValueType::kVarChar && row[i].type == ValueType::kVarChar &&
+      if (col.Type() == ValueType::kVarChar &&
+          row[i].type == ValueType::kVarChar &&
           !IsValidUtf8Text(row[i].value.varchar_value)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "invalid UTF-8 string for column " + col.Name().name);
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "invalid UTF-8 string for column " + col.Name().name);
       }
     }
-    if (!row[i].IsNull() &&
-        col.IsInterval() != row[i].IsInterval()) {
+    if (!row[i].IsNull() && col.IsInterval() != row[i].IsInterval()) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "INTERVAL assignment requires an explicit matching type");
@@ -447,7 +449,7 @@ StatusOr<RowPosition> Table::Insert(Transaction& txn, const Row& input_row) {
   RETURN_IF_FAIL(input_row.CheckSerializable());
   Row canonical_buf;
   const Row& row =
-      CanonicalizeIntSignForSchema(schema_, input_row, &canonical_buf);
+      *CanonicalizeIntSignForSchema(schema_, &input_row, &canonical_buf);
   const page_id_t cached_tail =
       page_manager->GetTableTailFor(txn.ID(), first_pid_, last_pid_);
   ASSIGN_OR_RETURN(PageRef, ref, page_manager->GetPage(cached_tail));
@@ -892,7 +894,7 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
   RETURN_IF_FAIL(input_row.CheckSerializable());
   Row canonical_buf;
   const Row& row =
-      CanonicalizeIntSignForSchema(schema_, input_row, &canonical_buf);
+      *CanonicalizeIntSignForSchema(schema_, &input_row, &canonical_buf);
   // Phase2-3: the previous image feeds index maintenance only. Tables
   // without indexes skip the deserialize roundtrip entirely; RowPage::Update
   // still rejects absent/invisible slots with the same status Table::Read
@@ -2569,6 +2571,20 @@ Decoder& operator>>(Decoder& d, Table& t) {
   t.search_indexes_.clear();
   // Optional trailing fields, oldest first. AtEnd() must not be asked again
   // once it reported the end: peek() past EOF sets failbit.
+  if (!d.AtEnd()) {
+    d >> t.incarnation_;
+    if (!d.AtEnd()) {
+      d >> t.search_indexes_;
+    }
+  }
+  return d;
+}
+
+Decoder& DecodeLegacyTable(Decoder& d, Table& t) {
+  DecodeLegacySchema(d, t.schema_);
+  d >> t.first_pid_ >> t.last_pid_ >> t.indexes_;
+  t.incarnation_ = 0;
+  t.search_indexes_.clear();
   if (!d.AtEnd()) {
     d >> t.incarnation_;
     if (!d.AtEnd()) {

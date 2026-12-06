@@ -77,13 +77,14 @@ bool MultiIndexCoveringScan::AllGuardsHoldLocks() const {
 bool MultiIndexCoveringScan::FillFromImage(Row* values,
                                            const Participant& participant,
                                            const Row& image) {
-  for (const auto& [output, entry] : participant.fills) {
+  return std::ranges::all_of(participant.fills, [&](const auto& fill) {
+    const auto& [output, entry] = fill;
     if (entry >= image.Count() || output >= values->Count()) {
       return false;
     }
     (*values)[output] = image[entry];
-  }
-  return true;
+    return true;
+  });
 }
 
 void MultiIndexCoveringScan::Build() {

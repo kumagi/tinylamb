@@ -37,6 +37,8 @@ std::string Json(std::string_view text) {
 bool DatabaseFilesExist(const std::filesystem::path& base) {
   const std::string prefix = base.string();
   if (std::filesystem::exists(prefix + ".db") ||
+      std::filesystem::exists(prefix + ".db.lsm") ||
+      std::filesystem::exists(prefix + ".db.blocks") ||
       std::filesystem::exists(prefix + ".db.tlcs") ||
       std::filesystem::exists(prefix + ".log") ||
       std::filesystem::exists(prefix + ".log.meta") ||
@@ -47,6 +49,8 @@ bool DatabaseFilesExist(const std::filesystem::path& base) {
       base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
   const std::string fname = base.filename().string();
   const std::string log_prefix = fname + ".log.";
+  const std::string db_lsm_prefix = fname + ".db.lsm.";
+  const std::string db_blk_prefix = fname + ".db.blocks.";
   const std::string db_tlcs_prefix = fname + ".db.tlcs.";
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -54,7 +58,8 @@ bool DatabaseFilesExist(const std::filesystem::path& base) {
       break;
     }
     const std::string name = entry.path().filename().string();
-    if (name.starts_with(log_prefix) || name.starts_with(db_tlcs_prefix)) {
+    if (name.starts_with(log_prefix) || name.starts_with(db_lsm_prefix) ||
+        name.starts_with(db_blk_prefix) || name.starts_with(db_tlcs_prefix)) {
       return true;
     }
   }
@@ -66,6 +71,8 @@ void RemoveDatabaseFiles(const std::filesystem::path& base) {
   std::error_code ignored;
   std::filesystem::remove(prefix + ".db", ignored);
   std::filesystem::remove(prefix + ".db.tmp", ignored);
+  std::filesystem::remove(prefix + ".db.lsm", ignored);
+  std::filesystem::remove(prefix + ".db.blocks", ignored);
   std::filesystem::remove(prefix + ".db.tlcs", ignored);
   std::filesystem::remove(prefix + ".log", ignored);
   std::filesystem::remove(prefix + ".log.meta", ignored);
@@ -78,6 +85,8 @@ void RemoveDatabaseFiles(const std::filesystem::path& base) {
   const std::string lsm_prefix = fname + ".lsm.";
   const std::string blk_prefix = fname + ".blocks.";
   const std::string tlcs_prefix = fname + ".tlcs.";
+  const std::string db_lsm_prefix = fname + ".db.lsm.";
+  const std::string db_blk_prefix = fname + ".db.blocks.";
   const std::string db_tlcs_prefix = fname + ".db.tlcs.";
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -87,6 +96,7 @@ void RemoveDatabaseFiles(const std::filesystem::path& base) {
     const std::string name = entry.path().filename().string();
     if (name.starts_with(log_prefix) || name.starts_with(lsm_prefix) ||
         name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix) ||
+        name.starts_with(db_lsm_prefix) || name.starts_with(db_blk_prefix) ||
         name.starts_with(db_tlcs_prefix)) {
       std::filesystem::remove(entry.path(), ignored);
     }

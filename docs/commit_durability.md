@@ -12,7 +12,8 @@
 2. commit レコードの `AddLog` 完了後、`CommitVersions(txn, commit_end)` が
    版を公開し、内部の write intent を解放する。ここは fsync を待たない。
    各 `CommittedVersion` は自身の恒久化地点 `commit_lsn`
-   （= commit レコード終端、AddLog 直後の `BufferedLSN()`）を持つ。
+   （= commit レコード終端、`commit_start + serialization_scratch_.size()`；
+   並行プロデューサの追記を巻き込んで overshoot する `BufferedLSN()` は使わない）を持つ。
 3. 版を読んだトランザクション（T2）は、観測した版の `commit_lsn` を
    依存 LSN（`Transaction::RecordDurabilityDependence`）として記録する。
    T2 の内部処理は先行してよい。
@@ -52,8 +53,11 @@
   loser の復元を招かない。
 - read-only txn: 自前のログ書込はないが、観測版があれば右端の依存 LSN 待機が発生する。
   何も観測しなければ待機しない（依存 0）。
-- チェックポイント: transaction status / prev LSN は `transaction_table_lock`
-  下で読み取られる。依存 LSN はトランザクション毎の atomic で、恒久化
+- チェックポイント: `CheckpointManager::WriteCheckpoint` は
+  `transaction_table_lock` 下で `active_transactions_` を走査し、各
+  トランザクションの `chain_mu_` を取得して `HasLogRecord()` / `FirstLSN()`
+  を読み取り、replay anchor を算出する（transaction status や `prev_lsn`
+  自体は捕捉しない）。依存 LSN はトランザクション毎の atomic で、恒久化
   バリアのみが読む（WAL には記録しない）。
 - sync 間隔は `Logger::Create` の `every_ms` 引数で指定し、内部では
   `sync_interval_` として保持する（既定 1ms、0 は 1ms へ clamp）。macOS は

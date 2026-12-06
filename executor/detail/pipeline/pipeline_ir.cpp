@@ -308,13 +308,18 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
                        "blocking pipeline stage missing source or sink");
   }
   struct StageCleanupGuard {
-    PipelineStage* stage;
+    PipelineStage* stage{nullptr};
+    explicit StageCleanupGuard(PipelineStage* s) : stage(s) {}
+    StageCleanupGuard(const StageCleanupGuard&) = delete;
+    StageCleanupGuard& operator=(const StageCleanupGuard&) = delete;
+    StageCleanupGuard(StageCleanupGuard&&) = delete;
+    StageCleanupGuard& operator=(StageCleanupGuard&&) = delete;
     ~StageCleanupGuard() {
       stage->operators.clear();
       stage->source.reset();
       stage->sink.reset();
     }
-  } cleanup_guard{stage};
+  } cleanup_guard(stage);
   if (stage->operators.empty()) {
     if (const std::optional<uint64_t> exact_rows =
             stage->source->TryExactUnfilteredRowCount(ctx_.get());
@@ -454,66 +459,84 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   if (max_rows == 0 || GetStatus() != Status::kSuccess) {
     return 0;
   }
-  if (!initialized_) {
-    const Status st = Initialize();
-    if (st != Status::kSuccess) {
-      if (ctx_ != nullptr) {
-        completed_metrics_ = ctx_->Snapshot();
+  try {
+    if (!initialized_) {
+      const Status st = Initialize();
+      if (st != Status::kSuccess) {
+        if (ctx_ != nullptr) {
+          completed_metrics_ = ctx_->Snapshot();
+        }
+        FailWith(st);
+        return 0;
       }
-      FailWith(st);
+    }
+    if (root_exhausted_ || !root_source_) {
       return 0;
     }
-  }
-  if (root_exhausted_ || !root_source_) {
+
+    OocQueryScope ooc_scope(&ctx_->ooc_metrics);
+    DataChunk batch;
+    while (destination->Empty() && !root_exhausted_) {
+      size_t fetch_rows = max_rows;
+      for (const auto& op : root_ops_) {
+        if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
+          fetch_rows = std::min(fetch_rows, *demand);
+          break;
+        }
+        if (!op->IsRowPreserving()) {
+          break;
+        }
+      }
+      if (fetch_rows == 0) {
+        root_exhausted_ = true;
+        break;
+      }
+      batch.Reset();
+      auto next_or = root_source_->NextBatch(ctx_.get(), &batch, fetch_rows);
+      if (!next_or.HasValue()) {
+        completed_metrics_ = ctx_->Snapshot();
+        FailWith(next_or.GetStatus());
+        return 0;
+      }
+      if (!next_or.Value()) {
+        root_exhausted_ = true;
+        break;
+      }
+      bool exhausted = false;
+      const Status op_st = ApplyOperators(root_ops_, &batch, &exhausted);
+      if (op_st != Status::kSuccess) {
+        completed_metrics_ = ctx_->Snapshot();
+        FailWith(op_st);
+        return 0;
+      }
+      if (exhausted) {
+        root_exhausted_ = true;
+      }
+      if (!batch.Empty()) {
+        // Swap keeps `batch`'s (now destination's old) storage for reuse by the
+        // next `root_source_->NextBatch` instead of moving it into a husk.
+        std::swap(*destination, batch);
+      }
+    }
+    completed_metrics_ = ctx_->Snapshot();
+    return destination->Size();
+  } catch (const std::bad_alloc&) {
+    destination->Reset();
+    root_exhausted_ = true;
+    if (ctx_ != nullptr) {
+      completed_metrics_ = ctx_->Snapshot();
+    }
+    FailWith(Status::kMemoryLimitExceeded);
+    return 0;
+  } catch (const std::exception& e) {
+    destination->Reset();
+    root_exhausted_ = true;
+    if (ctx_ != nullptr) {
+      completed_metrics_ = ctx_->Snapshot();
+    }
+    FailWith(StatusError(StatusCode::kRuntimeError, e.what()));
     return 0;
   }
-
-  OocQueryScope ooc_scope(&ctx_->ooc_metrics);
-  DataChunk batch;
-  while (destination->Empty() && !root_exhausted_) {
-    size_t fetch_rows = max_rows;
-    for (const auto& op : root_ops_) {
-      if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
-        fetch_rows = std::min(fetch_rows, *demand);
-        break;
-      }
-      if (!op->IsRowPreserving()) {
-        break;
-      }
-    }
-    if (fetch_rows == 0) {
-      root_exhausted_ = true;
-      break;
-    }
-    batch.Reset();
-    auto next_or = root_source_->NextBatch(ctx_.get(), &batch, fetch_rows);
-    if (!next_or.HasValue()) {
-      completed_metrics_ = ctx_->Snapshot();
-      FailWith(next_or.GetStatus());
-      return 0;
-    }
-    if (!next_or.Value()) {
-      root_exhausted_ = true;
-      break;
-    }
-    bool exhausted = false;
-    const Status op_st = ApplyOperators(root_ops_, &batch, &exhausted);
-    if (op_st != Status::kSuccess) {
-      completed_metrics_ = ctx_->Snapshot();
-      FailWith(op_st);
-      return 0;
-    }
-    if (exhausted) {
-      root_exhausted_ = true;
-    }
-    if (!batch.Empty()) {
-      // Swap keeps `batch`'s (now destination's old) storage for reuse by the
-      // next `root_source_->NextBatch` instead of moving it into a husk.
-      std::swap(*destination, batch);
-    }
-  }
-  completed_metrics_ = ctx_->Snapshot();
-  return destination->Size();
 }
 
 bool PipelineExecutor::AttachRuntimeFilter(

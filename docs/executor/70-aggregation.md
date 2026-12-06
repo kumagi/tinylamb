@@ -114,7 +114,7 @@
 
 1. `COUNT(*)`、整数・倍精度列の直接参照、畳み込み可能な数値定数だけからなる基本集約は、`DataChunk` の型付き列を直接読む。
 2. それ以外の式、`DISTINCT`、フィルタ、順序付き集約、拡張集約は、行単位の共通集約器を使う。
-3. 単一の符号付き `INT64` 列に対する単純な `SUM` は、大きな入力で JIT カーネルを利用できる。既定では、累積 20000000 行に達した後にコンパイルを試み、`ZoneMap` がオーバーフローしない範囲を証明できたバッチは `NULL` の有無にかかわらず unchecked / masked JIT カーネルへ渡し、それ以外はオーバーフロー検査付きカーネルまたは行単位の経路を使う。
+3. 単一の符号付き `INT64` 列に対する単純な `SUM` は、大きな入力で JIT カーネルを利用できる。既定では、累積 65,536 行（`JitDefaultThresholdRows`、`TINYLAMB_JIT_THRESHOLD_ROWS` で上書き可能）に達したとき、または累積 16,384 行（`JitEarlyPromotionRows`、`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）以上かつ満幅（1,024 行）バッチを観測したときにコンパイルを試み、`ZoneMap` がオーバーフローしない範囲を証明できたバッチは `NULL` の有無にかかわらず unchecked / masked JIT カーネルへ渡し、それ以外はオーバーフロー検査付きカーネルまたは行単位の経路を使う。
 
 型付き処理と JIT `SUM` は `NeedsGroupContext()` を確認し、`HAVING MAX/MIN`、集約内 `LIMIT` / `ORDER BY`、補助引数などが必要な集約を除外する。`DISTINCT` や `FILTER` の条件も判定する。汎用経路では `HAVING MAX/MIN` の条件式を評価して `AggregateInput.condition` に渡し、共通集約器が修飾を適用する。
 

@@ -1655,8 +1655,9 @@ std::string ReplayJoinTrace(const JoinTrace& trace, bool verbose) {
              std::string(analyze.Value().GetStatus().GetMessage()) + "\n";
     }
   }
-  if (ctx.txn_.PreCommit() != Status::kSuccess) {
-    return "";
+  if (const Status pre = ctx.txn_.PreCommit(); pre != Status::kSuccess) {
+    return "[JOIN-INDEXED SETUP FAILED] PreCommit: " +
+           std::string(pre.GetMessage()) + "\n";
   }
   ctx = db.BeginContext();
   if (std::string rep = check_queries(false, "[JOIN-INDEXED REPLAY MISMATCH]");

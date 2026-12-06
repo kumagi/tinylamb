@@ -16,10 +16,14 @@ implementations; changes to physical operators may touch both.
 
 
 The current audit and complete registry are in [optimizer_rule_audit.md](optimizer_rule_audit.md).
-There are 97 logical and 46 physical registrations. Normal single-table queries
-and simple column-key GROUP BY use the same memo as joins; only exact MIN/MAX
-index endpoint retrieval retains its specialized shortcut. Advanced grouped SQL
-keeps the existing relational finish where the narrow memo contract declines.
+There are 100 logical and 46 physical registrations. Normal single-table queries
+use the same memo as joins; only exact MIN/MAX index endpoint retrieval retains
+its specialized shortcut. For grouped statements, `SqlEngine` defaults to the
+hand-rolled relational route (`OptimizeRelational`); `TINYLAMB_GROUPED_ROUTE=cascades`
+(or an OOC-constrained budget forcing `TryLowerGroupedStatementToPipeline`)
+restores the Cascades-first order where simple single-table column-key GROUP BY
+enters `Optimizer::OptimizeGrouping` on the memo and richer grouped SQL falls
+back to `GroupByPlan` / relational finish.
 
 Exploration seeds reachable children before parents. A changed child group
 requeues previously processed dependents from their first expression, while
@@ -175,10 +179,16 @@ Setting `TINYLAMB_RULE_STATS` (any present value) logs per-rule attempt counts d
 (planning-cost attribution; zero cost when unset).
 
 **Execution lowering note:** By default (`TINYLAMB_EXEC_ENGINE` unset or `!= legacy`),
-`SqlEngine` lowers the physical `Plan` chosen here through `PipelineLowering`
-(`executor/pipeline_lowering.hpp`) and `TryLowerGroupedStatementToPipeline`
-(`query/grouped_pipeline_lowering.hpp`) onto OOC spillable pipelines rather than
-calling `PlanBase::EmitExecutor` directly. Notice also that planner shape policies
+`SqlEngine` lowers non-grouped physical `Plan`s through `PipelineLowering`
+(`executor/pipeline_lowering.hpp`) onto OOC spillable pipelines rather than
+calling `PlanBase::EmitExecutor` directly, with two bypasses: inside the
+pipeline branch it first tries `TryCreateDirectColumnarScanOrTopNExecutor`
+(returning a direct TLCS columnar executor when eligible), and `WITH TIES`
+queries with a `LIMIT` skip the pipeline branch and fall through to
+`EmitExecutor`. For grouped statements, the relational route is default and
+`TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`)
+runs only when `force_ooc_pipeline` is active (e.g. `TINYLAMB_GROUPED_ROUTE=cascades`
+or constrained process/operator memory budgets or always-spill). Notice also that planner shape policies
 (`kSortDefaultMemoryBudgetBytes`, `kWindowDefaultMemoryBudgetBytes`,
 `kAggregateDefaultMemoryBudgetBytes` = 64 MiB) still use static defaults for cost
 modeling independently of dynamic runtime `QueryMemoryGrant` admission.

@@ -657,7 +657,11 @@ TEST(PlanExtraTest, UnnestAndRecursiveCtePlanForwardParamsAndSchemas) {
   EXPECT_TRUE(cte.InstallParameterSlots({Value(1), Value(2)}, &cursor, &slots));
   EXPECT_EQ(cte.CteName(), "r");
   EXPECT_EQ(cte.Child().get(), child.get());
-  EXPECT_EQ(cte.DepthSpec()->upper, 5);
+  const auto& depth_spec = cte.DepthSpec();
+  ASSERT_TRUE(depth_spec.has_value());
+  if (depth_spec.has_value()) {
+    EXPECT_EQ(depth_spec->upper, 5);
+  }
   EXPECT_EQ(cte.ScanSource(), nullptr);
   EXPECT_FALSE(cte.IsOrderedBy({}, {}, {}));
   EXPECT_FALSE(cte.IsOrderedBy({ColumnValueExp("x")}, {true}));

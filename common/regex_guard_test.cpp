@@ -506,4 +506,17 @@ TEST(RegexGuardTest, CheckedRegexPositionHonorsPreviousCharForAnchors) {
   }
 }
 
+TEST(RegexGuardNestedRepetitionTest, RejectsHexEscapeAndPosixAliasAmbiguity) {
+  const std::vector<std::string> rejected = {
+      R"((\x61|a)+$)",      R"((\u0061|a)+$)",           R"(([\x61]|a)+$)",
+      R"(([[:d:]x]|\d)+$)", R"(([[:ALPHA:]1]|[a-z])+$)", R"(([[:w:]!]|_)+$)",
+      R"(([[:s:]x]| )+$)",
+  };
+
+  for (const std::string& pattern : rejected) {
+    SCOPED_TRACE(pattern);
+    EXPECT_TRUE(RegexPatternHasNestedRepetition(pattern)) << pattern;
+  }
+}
+
 }  // namespace tinylamb

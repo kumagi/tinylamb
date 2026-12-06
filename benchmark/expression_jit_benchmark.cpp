@@ -229,7 +229,8 @@ int64_t ParseScaled2(std::string_view sv) {
   if (dot == std::string_view::npos) {
     std::from_chars(sv.data(), sv.data() + sv.size(), whole);
   } else {
-    std::from_chars(sv.data(), sv.data() + dot, whole);
+    const std::string_view whole_sv = sv.substr(0, dot);
+    std::from_chars(whole_sv.data(), whole_sv.data() + whole_sv.size(), whole);
     std::string_view f = sv.substr(dot + 1);
     if (f.size() == 1) {
       frac = int64_t{f[0] - '0'} * 10;
@@ -604,7 +605,7 @@ void PrintBenchRow(std::string_view name, std::string_view schemes, size_t rows,
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   fs::path data_dir = "/tmp/tpch-cold-sf01-bench/src/tpch.db.tpch-data";
   fs::path cache_dir = "/tmp/tpch-sf01-pax-cache";
   bool rebuild = false;
@@ -724,7 +725,7 @@ int main(int argc, char** argv) {
               << (static_cast<double>(enc_bytes) / 1024.0) << " KiB"
               << " ratio=" << std::setprecision(2)
               << (static_cast<double>(tbl.raw_bytes) /
-                  std::max<size_t>(1, enc_bytes))
+                  static_cast<double>(std::max<size_t>(1, enc_bytes)))
               << "x (" << (tbl.from_cache ? "cached " : "encoded ")
               << std::setprecision(1) << tbl.encode_ms << " ms)\n";
     tables.emplace(tbl.name, std::move(tbl));
@@ -733,7 +734,8 @@ int main(int argc, char** argv) {
             << (static_cast<double>(total_raw) / (1024.0 * 1024.0)) << " MiB"
             << " enc=" << (static_cast<double>(total_enc) / (1024.0 * 1024.0))
             << " MiB ratio="
-            << (static_cast<double>(total_raw) / std::max<size_t>(1, total_enc))
+            << (static_cast<double>(total_raw) /
+                static_cast<double>(std::max<size_t>(1, total_enc)))
             << "x\n\n";
 
   std::cout << "Selected schemes across all 8 tables: ";
@@ -1078,7 +1080,7 @@ int main(int argc, char** argv) {
         raw_cnt != jit_first.count || raw_sum != jit_first.sum) {
       std::cerr << label << " MISMATCH! raw=(" << raw_cnt << ") jit=("
                 << jit_first.count << ")\n";
-      std::exit(2);
+      return false;
     }
     const size_t reps = tbl.chunk.TotalRowCount() >= 100000 ? 15 : 40;
     const double raw_ms = MeasureMedianMs(
@@ -1103,18 +1105,23 @@ int main(int argc, char** argv) {
         reps, sink);
     PrintBenchRow(label, scheme_str, tbl.chunk.TotalRowCount(), raw_cnt, raw_ms,
                   aot_ms, jit_ms, jit_first.stats.compile_ms, jit_first.stats);
+    return true;
   };
 
-  run_col_bench("lineitem.l_orderkey", "EliasFano", li, 0, 100000, 199999);
-  run_col_bench("lineitem.l_extendedprice", "ForBp (3B/4B)", li, 5, 5000000,
-                std::numeric_limits<int64_t>::max());
-  run_col_bench("lineitem.l_quantity", "Dict (6-bit)", li, 4,
-                std::numeric_limits<int64_t>::min(), 2399);
-  run_col_bench("orders.o_orderkey", "Lane (8-lane)", ord, 0, 100000, 299999);
-  run_col_bench("orders.o_totalprice", "BitWeave", ord, 3, 20000000,
-                std::numeric_limits<int64_t>::max());
-  run_col_bench("orders.o_shippriority", "Const", ord, 7, 0, 0);
-  run_col_bench("part.p_partkey", "Arith (a+i*d)", part, 0, 5000, 14999);
+  if (!run_col_bench("lineitem.l_orderkey", "EliasFano", li, 0, 100000,
+                     199999) ||
+      !run_col_bench("lineitem.l_extendedprice", "ForBp (3B/4B)", li, 5,
+                     5000000, std::numeric_limits<int64_t>::max()) ||
+      !run_col_bench("lineitem.l_quantity", "Dict (6-bit)", li, 4,
+                     std::numeric_limits<int64_t>::min(), 2399) ||
+      !run_col_bench("orders.o_orderkey", "Lane (8-lane)", ord, 0, 100000,
+                     299999) ||
+      !run_col_bench("orders.o_totalprice", "BitWeave", ord, 3, 20000000,
+                     std::numeric_limits<int64_t>::max()) ||
+      !run_col_bench("orders.o_shippriority", "Const", ord, 7, 0, 0) ||
+      !run_col_bench("part.p_partkey", "Arith (a+i*d)", part, 0, 5000, 14999)) {
+    return 2;
+  }
 
   // 6) VARCHAR OpDict equality count on orders.o_orderpriority
   {
@@ -1160,4 +1167,7 @@ int main(int argc, char** argv) {
 
   std::cerr << "checksum=" << sink << "\n";
   return 0;
+} catch (const std::exception& e) {
+  std::cerr << "Fatal error: " << e.what() << "\n";
+  return 1;
 }

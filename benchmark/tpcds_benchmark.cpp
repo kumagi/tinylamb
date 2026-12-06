@@ -66,14 +66,26 @@ bool ParseOptions(int argc, char** argv, Options* options) {
   if (argc < 2) {
     return false;
   }
-  options->database_path = argv[1];
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      return false;
+    }
+  }
+  const std::string_view first(argv[1]);
+  if (first.empty() || first.starts_with("-")) {
+    return false;
+  }
+  options->database_path = first;
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument = argv[i];
     const auto next = [&]() -> std::string_view {
       return i + 1 < argc ? std::string_view(argv[++i]) : std::string_view();
     };
     if (argument == "--scale" || argument == "--sf") {
-      if (!ParseInteger(next(), &options->scale) || options->scale < 1) {
+      constexpr int64_t kMaxScale = 1000;
+      if (!ParseInteger(next(), &options->scale) || options->scale < 1 ||
+          options->scale > kMaxScale) {
         return false;
       }
     } else if (argument == "--runs") {
@@ -187,6 +199,42 @@ bool PrepareDatabasePath(const Options& options, std::string* error) {
     *error = "cannot remove WAL metadata temporary file: " + ec.message();
     return false;
   }
+  const std::filesystem::path base(options.database_path);
+  const std::filesystem::path dir =
+      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
+  const std::string fname = base.filename().string();
+  for (const char* exact_suffix :
+       {".db.tmp", ".db.lsm", ".db.blocks", ".db.tlcs"}) {
+    if (!std::filesystem::remove(options.database_path + exact_suffix, ec) &&
+        ec) {
+      *error = "cannot remove companion file: " + ec.message();
+      return false;
+    }
+  }
+  const std::string db_lsm_prefix = fname + ".db.lsm.";
+  const std::string db_blk_prefix = fname + ".db.blocks.";
+  const std::string db_tlcs_prefix = fname + ".db.tlcs.";
+  const std::string lsm_prefix = fname + ".lsm.";
+  const std::string blk_prefix = fname + ".blocks.";
+  const std::string tlcs_prefix = fname + ".tlcs.";
+  std::vector<std::filesystem::path> companions;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with(db_lsm_prefix) || name.starts_with(db_blk_prefix) ||
+        name.starts_with(db_tlcs_prefix) || name.starts_with(lsm_prefix) ||
+        name.starts_with(blk_prefix) || name.starts_with(tlcs_prefix)) {
+      companions.push_back(entry.path());
+    }
+  }
+  for (const auto& comp : companions) {
+    if (!std::filesystem::remove(comp, ec) && ec) {
+      *error = "cannot remove " + comp.string() + ": " + ec.message();
+      return false;
+    }
+  }
   return true;
 }
 
@@ -244,10 +292,8 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
     if (!inserted.HasValue()) {
       *error = "insert failed for " + std::string(table) + ": " +
                inserted.GetStatus().GetMessage();
-      static_cast<void>(
-          context
-              .Abort());  // NOLINT(bugprone-unused-return-value): best-effort
-                          // rollback preserves the primary error.
+      const tinylamb::Status abort_status = context.Abort();
+      static_cast<void>(abort_status);
       return false;
     }
     if (++in_transaction == options.batch_rows) {
@@ -260,10 +306,8 @@ bool LoadTable(tinylamb::Database& database, const Options& options,
           database.GetTable(context, table);
       if (!reopened.HasValue()) {
         *error = "cannot reopen table " + std::string(table);
-        static_cast<void>(
-            context
-                .Abort());  // NOLINT(bugprone-unused-return-value): best-effort
-                            // rollback preserves the primary error.
+        const tinylamb::Status abort_status = context.Abort();
+        static_cast<void>(abort_status);
         return false;
       }
       destination = std::move(reopened.Value());

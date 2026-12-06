@@ -52,7 +52,7 @@ inline std::optional<SearchIndexPredicate> MatchSearchIndexPredicate(
         call.Args().size() != 2) {
       return std::nullopt;
     }
-    column_arg = &call.Args()[0];
+    column_arg = call.Args().data();
     literal_arg = &call.Args()[1];
     is_search = true;
   } else if (predicate->Type() == TypeTag::kBinaryExp) {

@@ -1070,6 +1070,7 @@ TEST(PlatformFileIoTest, UnlinkedTempFdIsCloseOnExec) {
 #endif
 
 TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   const char* prev = std::setlocale(LC_TIME, nullptr);
   const std::string saved = prev != nullptr ? prev : "C";
   struct LocaleRestore {
@@ -1079,11 +1080,15 @@ TEST(PlatformTimeFormatTest, FormatTimeIsIndependentOfAmbientLcTime) {
     LocaleRestore& operator=(const LocaleRestore&) = delete;
     LocaleRestore(LocaleRestore&&) = delete;
     LocaleRestore& operator=(LocaleRestore&&) = delete;
-    ~LocaleRestore() { (void)std::setlocale(LC_TIME, name.c_str()); }
+    ~LocaleRestore() {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      (void)std::setlocale(LC_TIME, name.c_str());
+    }
   } restore{saved};
 
   for (const char* loc : {"ja_JP.utf8", "ja_JP.UTF-8", "fr_FR.utf8",
                           "fr_FR.UTF-8", "de_DE.utf8", "de_DE.UTF-8"}) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (std::setlocale(LC_TIME, loc) != nullptr) {
       break;
     }
@@ -1255,6 +1260,7 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   MemoryMap m_data;
   ASSERT_EQ(m_data.Open(data_path), 0);
   MemoryMap m_moved(std::move(m_data));
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   EXPECT_FALSE(m_data.IsValid());
   EXPECT_TRUE(m_moved.IsValid());
   EXPECT_EQ(m_moved.Size(), 5U);
@@ -1272,6 +1278,7 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   ASSERT_GE(dup_fd, 0);
   std::FILE* stream = FdOpenStream(dup_fd, "r+");
   ASSERT_NE(stream, nullptr);
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   EXPECT_EQ(std::fclose(stream), 0);
   ReleaseFile(tmp_fd);
   ReleaseFile(-1);

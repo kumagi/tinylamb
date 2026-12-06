@@ -42,7 +42,10 @@ def olap_table(records, suite, scale):
     grouped = defaultdict(dict)
     for record in records:
         if record["kind"] == "olap" and record["suite"] == suite and record["rows"] == scale:
-            grouped[record["workload"]][record["engine"]] = record
+            w, e = record["workload"], record["engine"]
+            if e in grouped[w]:
+                raise ValueError(f"duplicate OLAP record for {suite} {scale} {w} {e}")
+            grouped[w][e] = record
     rows = []
     for name, engines in grouped.items():
         values = []

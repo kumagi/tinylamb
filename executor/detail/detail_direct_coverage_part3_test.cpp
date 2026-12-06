@@ -135,8 +135,12 @@ TEST(ExecutorDetailDirectPart3Test, ColumnarJoinAndWindowFallbackCoverage) {
     Relation seed(ctx.execution_runtime());
     auto res = TryColumnarCrossOrNullJoin(ctx, l_empty, r_full, false, true, js,
                                           {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue() && res.Value().has_value());
-    EXPECT_EQ(res.Value()->TotalRows(), 64U);
+    ASSERT_TRUE(res.HasValue());
+    const auto& opt = res.Value();
+    if (!opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(opt->TotalRows(), 64U);
   }
   {
     Relation l_full = make_col_rel(ls, col_many_l);
@@ -145,8 +149,12 @@ TEST(ExecutorDetailDirectPart3Test, ColumnarJoinAndWindowFallbackCoverage) {
     Relation seed(ctx.execution_runtime());
     auto res = TryColumnarCrossOrNullJoin(ctx, l_full, r_empty, true, false, js,
                                           {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue() && res.Value().has_value());
-    EXPECT_EQ(res.Value()->TotalRows(), 64U);
+    ASSERT_TRUE(res.HasValue());
+    const auto& opt = res.Value();
+    if (!opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(opt->TotalRows(), 64U);
   }
   {
     Relation l_single = make_col_rel(ls, col_one);
@@ -154,8 +162,12 @@ TEST(ExecutorDetailDirectPart3Test, ColumnarJoinAndWindowFallbackCoverage) {
     Relation seed(ctx.execution_runtime());
     auto res = TryColumnarCrossOrNullJoin(ctx, l_single, r_full, false, false,
                                           js, {}, nullptr, seed);
-    ASSERT_TRUE(res.HasValue() && res.Value().has_value());
-    EXPECT_EQ(res.Value()->TotalRows(), 64U);
+    ASSERT_TRUE(res.HasValue());
+    const auto& opt = res.Value();
+    if (!opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_EQ(opt->TotalRows(), 64U);
   }
   {
     Relation l_full = make_col_rel(ls, col_many_l);
@@ -477,6 +489,11 @@ TEST(ExecutorDetailDirectPart3Test,
 
 TEST(ExecutorDetailDirectPart3Test, PipelineOocAlwaysSpillMatrixCoverage) {
   struct KnobsRestore {
+    KnobsRestore() = default;
+    KnobsRestore(const KnobsRestore&) = delete;
+    KnobsRestore& operator=(const KnobsRestore&) = delete;
+    KnobsRestore(KnobsRestore&&) = delete;
+    KnobsRestore& operator=(KnobsRestore&&) = delete;
     ~KnobsRestore() { ProcessMemoryBudget::Global().ResetTestKnobs(); }
   } restore_knobs;
 
@@ -832,7 +849,7 @@ TEST(ExecutorDetailDirectPart3Test, DirectDecodeAndFilterBlockAndFastNumeric) {
   cond_tc.constant_payload = true;
   cond_spec.case_conditions.push_back(std::move(cond_tc));
 
-  const std::vector<Expression> filter_sets[] = {
+  const std::array<std::vector<Expression>, 8> filter_sets = {{
       // Int IN small (<64 span) + Double closed range [10, 50]
       {InExpressionExp(ColumnValueExp("an"), {ConstantValueExp(Value(15)),
                                               ConstantValueExp(Value(25)),
@@ -875,7 +892,7 @@ TEST(ExecutorDetailDirectPart3Test, DirectDecodeAndFilterBlockAndFastNumeric) {
                            ConstantValueExp(Value(1))),
        BinaryExpressionExp(ColumnValueExp("sn"), BinaryOperation::kEquals,
                            ConstantValueExp(Value("s_1")))},
-  };
+  }};
 
   for (const auto& fexprs : filter_sets) {
     ColumnarPredicateSet preds;

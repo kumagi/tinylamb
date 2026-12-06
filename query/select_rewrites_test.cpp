@@ -2345,6 +2345,14 @@ TEST_F(SelectRewritesTest, Wave9Q39Q65AndCloudBiPreGroupSuffixRewrites) {
         "WHERE league = 'NONE' AND pos = 'Center Fielder' AND yr = 2015 "
         "GROUP BY league, pos, yr");
     EXPECT_TRUE(empty_rows.empty());
+
+    // Collated column must not collapse to the WHERE literal (representative
+    // spelling differs under CI collation).
+    exec_stmt("CREATE TABLE ci_grp_q108 (s STRING COLLATE 'und:ci', v INT64);");
+    auto ci_stmt = ParseSelect(
+        "SELECT s, COUNT(*) FROM ci_grp_q108 WHERE s = 'a' GROUP BY s");
+    ASSERT_NE(ci_stmt, nullptr);
+    EXPECT_FALSE(CollapseConstantGroupBy(ci_stmt.get(), *ctx_));
   }
 
   // 5. Iceberg SQL equality: FactorDeleteAntiJoinSubquery

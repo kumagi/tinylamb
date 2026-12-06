@@ -170,9 +170,9 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
     const SelectStatement& br = *branches[bi];
     if (!br.WithQueries().empty() || !br.UnionAll().empty() ||
         br.GetSetOperationTree() != nullptr || br.Having() || br.Qualify() ||
-        br.HasLimit() || br.Offset() != 0 || br.WithTies() || br.AsStruct() ||
-        br.ForUpdate() || HasWindowFunctions(br) ||
-        StatementContainsVolatileFunction(br) ||
+        br.HasLimit() || br.Offset() != 0 || br.WithTies() ||
+        br.HasDistinctOn() || br.AsStruct() || br.ForUpdate() ||
+        HasWindowFunctions(br) || StatementContainsVolatileFunction(br) ||
         ContainsQuery(br.WhereClause()) || br.Sources().size() < 2 ||
         br.SelectList().size() < 2 || br.SelectList().size() > 8) {
       return std::optional<Relation>{};
@@ -527,6 +527,9 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
       const LSTableColumnDictionary* shared_d2 = nullptr;
       bool fast_dict_2col =
           (!dim_rel.columnar->chunks.empty() && uniq_dim_slots.size() == 2 &&
+           dim_rel.schema.ColumnCount() == 3 &&
+           dim_rel.schema.GetColumn(1).GetCollation() <= 1 &&
+           dim_rel.schema.GetColumn(2).GetCollation() <= 1 &&
            dim_rel.columnar->chunks[0].columns.size() == 3);
       if (fast_dict_2col) {
         shared_d1 = dim_rel.columnar->chunks[0].columns[1].dict;
@@ -550,6 +553,8 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
       bool fast_str_2col = false;
       if (!fast_dict_2col && !dim_rel.columnar->chunks.empty() &&
           uniq_dim_slots.size() == 2 && dim_rel.schema.ColumnCount() == 3 &&
+          dim_rel.schema.GetColumn(1).GetCollation() <= 1 &&
+          dim_rel.schema.GetColumn(2).GetCollation() <= 1 &&
           dim_rel.schema.GetColumn(1).GetTextDomain() ==
               TextDomain::kUnspecified &&
           dim_rel.schema.GetColumn(2).GetTextDomain() ==
@@ -596,8 +601,8 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         // backed by dim_rel.columnar (valid for the lifetime of this loop).
         struct StrPairSlot {
           uint64_t hash{0};
-          std::string_view s1;
-          std::string_view s2;
+          std::string_view str1;
+          std::string_view str2;
           uint32_t gid{0};
           uint8_t null_mask{0};
         };
@@ -638,23 +643,23 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
             const bool n2 = c2.IsNull(r);
             const auto nm =
                 static_cast<uint8_t>((n1 ? 1U : 0U) | (n2 ? 2U : 0U));
-            const std::string_view s1 =
+            const std::string_view str1 =
                 n1 ? std::string_view{} : c1.StringAt(r);
-            const std::string_view s2 =
+            const std::string_view str2 =
                 n2 ? std::string_view{} : c2.StringAt(r);
-            const uint64_t h = hash_pair(nm, s1, s2);
+            const uint64_t h = hash_pair(nm, str1, str2);
             size_t idx = static_cast<size_t>(h) & mask;
             while (table[idx].gid != 0) {
               if (table[idx].hash == h && table[idx].null_mask == nm &&
-                  table[idx].s1 == s1 && table[idx].s2 == s2) {
+                  table[idx].str1 == str1 && table[idx].str2 == str2) {
                 break;
               }
               idx = (idx + 1) & mask;
             }
             if (table[idx].gid == 0) {
               table[idx] = StrPairSlot{.hash = h,
-                                       .s1 = s1,
-                                       .s2 = s2,
+                                       .str1 = str1,
+                                       .str2 = str2,
                                        .gid = next_gid++,
                                        .null_mask = nm};
             }

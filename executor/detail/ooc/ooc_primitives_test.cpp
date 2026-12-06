@@ -1685,6 +1685,7 @@ TEST(OocPrimitivesSorterTest,
         .memory_budget_bytes = 4ULL << 20,
         .keys = {OocSortKey{
             .column_index = 0, .ascending = false, .nulls_first = false}},
+        .limit = std::nullopt,
     });
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
@@ -1725,17 +1726,19 @@ TEST(OocPrimitivesSorterTest,
         .memory_budget_bytes = 64ULL << 10,
         .keys = {OocSortKey{
             .column_index = 0, .ascending = true, .nulls_first = true}},
+        .limit = std::nullopt,
         .force_spill = true,
     });
     const std::string payload(512, 'P');
     for (int i = 0; i < 200; ++i) {
       const int key_num = (i * 37) % 200;
-      char buf[32];
-      std::snprintf(buf, sizeof(buf), "shared8_%04d", key_num);
-      ASSERT_EQ(
-          sorter.AddRow(Row({Value(std::string(buf)), Value(int64_t{key_num}),
-                             Value(std::string(payload))})),
-          Status::kSuccess);
+      std::array<char, 32> buf{};
+      ASSERT_GT(std::snprintf(buf.data(), buf.size(), "shared8_%04d", key_num),
+                0);
+      ASSERT_EQ(sorter.AddRow(Row({Value(std::string(buf.data())),
+                                   Value(int64_t{key_num}),
+                                   Value(std::string(payload))})),
+                Status::kSuccess);
     }
 
     ASSERT_EQ(sorter.Finish(), Status::kSuccess);

@@ -91,7 +91,7 @@ graph TD
 // コストにその spill が加わる。
 const double hash_cost =
     rows + cascades::EstimateMemorySpillCost(
-               cascades::OperatorCostKind::kSort, output_rows,
+               cascades::OperatorCostKind::kHashJoin, output_rows,
                AggregateMemoryBudget());
 
 // SortAgg: group キー順の順序を材料とする（ソート + 蓄積パス）。

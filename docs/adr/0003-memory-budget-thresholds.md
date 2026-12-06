@@ -11,7 +11,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 - 上限 `M`: `TINYLAMB_MEMORY_LIMIT_BYTES`、既定 16 GiB
 - 追跡量のソフト上限: `M` の 80%
 - RSS による打ち切り: `M` の 87.5%
-- `kStorage` の上限 `min(4 GiB, M/4)`、`kColumnar` の上限 `min(8 GiB, M/2)`、`kQuery` は上限なし
+- `kStorage` の上限 `min(4 GiB, M/4)`、`kColumnar` の上限 `min(8 GiB, M/2)`（ただし `TINYLAMB_MEMORY_LIMIT_BYTES=auto` で自動スケールされた場合は 4 GiB / 8 GiB キャップを外し、それぞれ `M/4`・`M/2` を使う）、`kQuery` は上限なし
 
 これとは別に `QueryMemoryBudget`（`executor/query_memory.hpp`）がプロセス全体の
 シングルトンとして実行用の上限を持つ。上限が 2 か所にあり、プール間で回収する仕組みが無い。
@@ -26,7 +26,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 
 | 境界 | 値 | 動作 |
 |---|---|---|
-| `M_t`（追跡量の上限） | `0.80 M` | 追跡対象の合計はここまで。超える予約は失敗する |
+| `M_t`（追跡量のソフト上限） | `0.80 M` | `respect_soft_limit=true`（通常予約）の上限。超える予約は失敗する。なお `respect_soft_limit=false` 経路（storage / tx / recovery 等の必須課金）は実効上限をハード `M`（RSS 上限 `0.9375 M`）とし、さらに emergency / untracked 台帳は別枠で加算されうる |
 | RSS 警戒 | `0.875 M` | 新規の予約を失敗させ、回収フックを呼ぶ |
 | `M` | `1.0 M` | 超えてはならない。超えたら不具合として調べる |
 
@@ -73,7 +73,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 
 OS の OOM Killer を確実に避けることは保証しない。RSS のサンプリングは間引かれており
 （256 回に 1 回、または 2 ms ごと）、cgroup の下ではページキャッシュも数えられる。
-保証するのは追跡量が `M_t` を超えないことまでである。
+保証するのは通常の `respect_soft_limit=true` 予約が `M_t`（`0.80 M`）を超えないことまでであり、`respect_soft_limit=false` 経路（storage / tx / recovery の必須課金、上限 `M`、RSS ハード上限 `0.9375 M`）や emergency / untracked 台帳を含めた追跡合計は `M_t` を超え `M`（および予備枠分）まで達しうる。
 
 ## 検討した案
 
@@ -100,7 +100,7 @@ OS の OOM Killer を確実に避けることは保証しない。RSS のサン�
 TPC-H SF 10のQ1では、既定2GiBの列キャッシュ上限で投影を保持できず、
 毎回の準備に約2.7秒、フォールバック集約に約1.2秒を費やしていた。
 保持可能な配分で同じ集約を実行すると約34msになった。
-列キャッシュの既定上限を `min(8 GiB, M/2)` に変更する。
+列キャッシュの既定上限を `min(8 GiB, M/2)` に変更する（`TINYLAMB_MEMORY_LIMIT_BYTES=auto` で自動スケールされた場合は 8 GiB キャップを外し `M/2` を適用する。`kStorage` も同様に `auto` 時は 4 GiB キャップ無しの `M/4`）。
 総予算16GiB、追跡量80%、RSS警戒87.5%、各プールの下限は変更しない。
 実効上限には他プールの下限も適用されるため、空いている共有枠を使う変更である。
 `TINYLAMB_COLUMNAR_CACHE_BYTES` を指定した場合はその上限を優先する。

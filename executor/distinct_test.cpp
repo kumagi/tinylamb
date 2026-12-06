@@ -276,6 +276,11 @@ TEST(DistinctExecutorTest, RespectsQueryMemoryBudgetAndFoldsCaseInsensitive) {
   ASSERT_EQ(kept.size(), 2U);
 
   struct BudgetGuard {
+    BudgetGuard() = default;
+    BudgetGuard(const BudgetGuard&) = delete;
+    BudgetGuard& operator=(const BudgetGuard&) = delete;
+    BudgetGuard(BudgetGuard&&) = delete;
+    BudgetGuard& operator=(BudgetGuard&&) = delete;
     ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(0); }
   } guard;
   QueryMemoryBudget::Global().ResetForTest(64);

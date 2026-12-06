@@ -60,10 +60,10 @@ std::string ValueText(const Value& value) {
     case ValueType::kVarChar:
       return std::string(value.value.varchar_value);
     case ValueType::kBytes: {
-      static constexpr char kHex[] = "0123456789abcdef";
+      static constexpr std::string_view kHex = "0123456789abcdef";
       const std::string_view sv = value.value.varchar_value;
       std::string out;
-      out.reserve(2 + sv.size() * 2);
+      out.reserve(2 + (sv.size() * 2));
       out += "\\x";
       for (unsigned char byte : sv) {
         out.push_back(kHex[byte >> 4]);
@@ -443,8 +443,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     // PostgreSQL §8.6: accept trimmed, case-insensitive unique prefixes of
     // true/yes/on/1 and false/no/off/0 ("o" alone is ambiguous).
     const auto is_prefix_of = [&](std::string_view word) {
-      return !lower.empty() && lower.size() <= word.size() &&
-             word.substr(0, lower.size()) == lower;
+      return !lower.empty() && word.starts_with(lower);
     };
     if (is_prefix_of("true") || is_prefix_of("yes") || lower == "on" ||
         lower == "1") {
@@ -1199,8 +1198,7 @@ StatusOr<std::string> TryDataRow(
       continue;
     }
     if (ResolveColumnFormat(result_formats, i) == 1) {
-      const uint32_t col_oid =
-          i < columns.size() ? columns[i].pg_type_oid : 0;
+      const uint32_t col_oid = i < columns.size() ? columns[i].pg_type_oid : 0;
       RETURN_IF_FAIL(TryAppendBinaryValue(&payload, value, col_oid));
       continue;
     }
@@ -1222,8 +1220,7 @@ StatusOr<std::string> TryDataRow(
   return Message('D', payload);
 }
 
-std::string DataRow(const Row& row,
-                    const std::vector<uint16_t>& result_formats,
+std::string DataRow(const Row& row, const std::vector<uint16_t>& result_formats,
                     const std::vector<ColumnDescription>& columns) {
   StatusOr<std::string> encoded = TryDataRow(row, result_formats, columns);
   CHECK_MSG(encoded.HasValue(), encoded.GetStatus().GetMessage());
@@ -1233,10 +1230,10 @@ std::string DataRow(const Row& row,
 // Lean proof:
 // lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
 // (sound)
-Status AppendDataRowFromChunk(
-    std::string* wire_out, const DataChunk& chunk, size_t row_idx,
-    const std::vector<uint16_t>& result_formats,
-    const std::vector<ColumnDescription>& columns) {
+Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
+                              size_t row_idx,
+                              const std::vector<uint16_t>& result_formats,
+                              const std::vector<ColumnDescription>& columns) {
   if (wire_out == nullptr || row_idx >= chunk.Size()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid DataChunk row index for PostgreSQL DataRow");
@@ -1293,8 +1290,7 @@ Status AppendDataRowFromChunk(
     }
     const uint16_t fmt = ResolveColumnFormat(result_formats, c);
     if (fmt == 1) {
-      const uint32_t col_oid =
-          c < columns.size() ? columns[c].pg_type_oid : 0;
+      const uint32_t col_oid = c < columns.size() ? columns[c].pg_type_oid : 0;
       if (!col.IsHeterogeneous()) {
         switch (col.Type()) {
           case ValueType::kInt64: {
@@ -1478,11 +1474,12 @@ Status AppendDataRowFromChunk(
   return Status::kSuccess;
 }
 
-Status AppendDataRowsFromChunk(
-    std::string* wire_out, const DataChunk& chunk, size_t row_begin,
-    size_t row_end, size_t max_bytes,
-    const std::vector<uint16_t>& result_formats, size_t* rows_written,
-    const std::vector<ColumnDescription>& columns) {
+Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
+                               size_t row_begin, size_t row_end,
+                               size_t max_bytes,
+                               const std::vector<uint16_t>& result_formats,
+                               size_t* rows_written,
+                               const std::vector<ColumnDescription>& columns) {
   if (wire_out == nullptr || rows_written == nullptr || row_begin > row_end ||
       row_end > chunk.Size()) {
     return StatusError(StatusCode::kInvalidArgument,

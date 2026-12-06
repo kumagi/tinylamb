@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -3384,8 +3385,8 @@ TEST(ExpressionTest, CastEnforcesTypeParametersAndFloat32) {
         "NUMERIC(5, 2)", false);
     EXPECT_FALSE(c_nan.TryEvaluate(empty_row, empty_schema).HasValue());
 
-    CastExpression c_bn(ConstantValueExp(Value(3.14159)), "BIGNUMERIC(MAX, 3)",
-                        false);
+    CastExpression c_bn(ConstantValueExp(Value(std::numbers::pi)),
+                        "BIGNUMERIC(MAX, 3)", false);
     auto rb = c_bn.TryEvaluate(empty_row, empty_schema);
     ASSERT_TRUE(rb.HasValue());
     EXPECT_DOUBLE_EQ(rb.Value().value.double_value, 3.142);

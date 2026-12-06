@@ -107,12 +107,18 @@ class TableIncarnation {
     return state_ == State::kLive;
   }
 
-  bool BeginDrop() {
+  [[nodiscard]] bool IsLiveOrDroppedBy(txn_id_t owner) const {
+    std::scoped_lock lock(mutex_);
+    return state_ == State::kLive || (owner != 0 && drop_owner_ == owner);
+  }
+
+  bool BeginDrop(txn_id_t owner = 0) {
     std::scoped_lock lock(mutex_);
     if (state_ != State::kLive) {
       return false;
     }
     state_ = State::kDropPending;
+    drop_owner_ = owner;
     return true;
   }
 
@@ -248,6 +254,7 @@ class TableIncarnation {
     std::scoped_lock lock(mutex_);
     if (state_ == State::kDropPending) {
       state_ = State::kLive;
+      drop_owner_ = 0;
     }
     quiescent_.notify_all();
   }
@@ -621,7 +628,8 @@ class TableIncarnation {
     if (target_bytes == 0) {
       return 0;
     }
-    const size_t before = ProcessMemoryBudget::Global().ColumnarUsed();
+    const size_t released_before =
+        ProcessMemoryBudget::ThreadColumnarReleasedBytes();
     {
       // Phase 1: Drop idle legacy stores and assembled views outside lock so
       // cached column entries referenced only by views drop to use_count()
@@ -653,9 +661,8 @@ class TableIncarnation {
         }
       }
     }
-    const size_t after_phase1 = ProcessMemoryBudget::Global().ColumnarUsed();
     const size_t freed_phase1 =
-        before > after_phase1 ? before - after_phase1 : 0;
+        ProcessMemoryBudget::ThreadColumnarReleasedBytes() - released_before;
     if (freed_phase1 >= target_bytes) {
       return freed_phase1;
     }
@@ -663,8 +670,8 @@ class TableIncarnation {
     // Phase 2: Reclaim idle cached columns in LRU order until target_bytes.
     size_t planned_total = freed_phase1;
     while (true) {
-      const size_t cur_used = ProcessMemoryBudget::Global().ColumnarUsed();
-      const size_t actual_freed = before > cur_used ? before - cur_used : 0;
+      const size_t actual_freed =
+          ProcessMemoryBudget::ThreadColumnarReleasedBytes() - released_before;
       if (actual_freed >= target_bytes ||
           (actual_freed == 0 && planned_total >= target_bytes)) {
         break;
@@ -740,8 +747,7 @@ class TableIncarnation {
         planned_total += batch_planned;
       }
     }
-    const size_t after = ProcessMemoryBudget::Global().ColumnarUsed();
-    return before > after ? before - after : 0;
+    return ProcessMemoryBudget::ThreadColumnarReleasedBytes() - released_before;
   }
 
   static uint64_t NextLayoutGenerationSeed() noexcept {
@@ -761,6 +767,7 @@ class TableIncarnation {
   mutable std::mutex mutex_;
   std::condition_variable quiescent_;
   State state_{State::kLive};
+  txn_id_t drop_owner_{0};
   size_t active_leases_{0};
   std::unordered_map<txn_id_t, size_t> owner_leases_;
   std::atomic<uint64_t> layout_generation_{NextLayoutGenerationSeed()};

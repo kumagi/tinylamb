@@ -252,9 +252,13 @@ class Worker:
 
 
 def cell_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
     if isinstance(a, int) and isinstance(b, int):
         return a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if math.isnan(a) and math.isnan(b):
+            return True
         return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-7)
     return a == b
 
@@ -264,14 +268,59 @@ def compare(a, b):
     # Strict LIMIT boundary discrepancies remain failures, never silently dropped.
     if len(a) != len(b):
         return f'row count {len(a)} != {len(b)}'
-    unused = list(b)
+    # Fast exact-match pass for identical rows (avoids quadratic work on large results).
+    def _exact_key(row):
+        parts = []
+        for x in row:
+            if isinstance(x, bool) or (isinstance(x, float) and math.isnan(x)):
+                return None
+            if not isinstance(x, (int, float, str, bytes, type(None))):
+                return None
+            parts.append((type(x), x))
+        return tuple(parts)
+
+    rem_b = list(b)
+    exact_buckets = {}
+    for idx, row in enumerate(rem_b):
+        key = _exact_key(row)
+        if key is not None:
+            exact_buckets.setdefault(key, []).append(idx)
+    used_b = [False] * len(rem_b)
+    rem_a = []
     for row in a:
-        for i, other in enumerate(unused):
-            if len(row) == len(other) and all(cell_equal(x, y) for x, y in zip(row, other)):
-                unused.pop(i)
-                break
+        key = _exact_key(row)
+        bucket = exact_buckets.get(key) if key is not None else None
+        if bucket:
+            used_b[bucket.pop()] = True
         else:
-            return f'unmatched row {row!r}'
+            rem_a.append(row)
+    if not rem_a:
+        return None
+    rem_b_list = [row for idx, row in enumerate(rem_b) if not used_b[idx]]
+
+    # Augmenting-path bipartite matching on remaining float-tolerant rows so
+    # greedy order cannot reject a valid matching.
+    n = len(rem_a)
+    adj = [
+        [j for j, other in enumerate(rem_b_list)
+         if len(row) == len(other) and all(cell_equal(x, y) for x, y in zip(row, other))]
+        for row in rem_a
+    ]
+    match_b = [-1] * n
+
+    def augment(u, seen):
+        for v in adj[u]:
+            if seen[v]:
+                continue
+            seen[v] = True
+            if match_b[v] == -1 or augment(match_b[v], seen):
+                match_b[v] = u
+                return True
+        return False
+
+    for u in range(n):
+        if not augment(u, [False] * n):
+            return f'unmatched row {rem_a[u]!r}'
     return None
 
 

@@ -469,11 +469,11 @@ theorem repairedRejectsAndNeverFalse_sound (other : Nat → Option Int) :
 ## Audit 2: `plan/cascades_search.cpp` (`DeriveLogicalProperties` on `kOuterJoin`)
    + `pk_unique_distinct_elimination` の自己比較 `ON R.pk = R.col` バグ監査
 
-C++ の旧 `kOuterJoin` プロパティ導出（現行実装は `plan/cascades_search.cpp:627-675` で修正済み）は、
+C++ の旧 `kOuterJoin` プロパティ導出（現行実装は `plan/cascades_search.cpp:632-720` で修正済み）は、
 `ON` の等価連言 `lhs = rhs` において **片方が右側列でありさえすれば** `right_join_cols` に追加していました。
 そのため `ON R.pk = R.col`（右テーブル内の列同士の比較！）でも `R.pk` が `right_join_cols` に入り、
 左側の主キーが結合後も一意であると誤認定され、`pk_unique_distinct_elimination` が `DISTINCT` を誤消去していました！
-現行の `plan/cascades_search.cpp:627-675` では相手側が左列または非 NULL 定数（`binds_per_left_row`）であることを要求するように修正済みです。
+現行の `plan/cascades_search.cpp:648-719` では相手側が左列または非 NULL 定数（`binds_per_left_row`）であることを要求するように修正済みです。
 -/
 
 structure AuditRightRow where

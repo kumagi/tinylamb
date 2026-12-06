@@ -1010,9 +1010,10 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
           engine->LastStatementType();
       if (status == Status::kSuccess && executed_type.has_value()) {
         const StatementType executed = *executed_type;
-        if (executed == StatementType::kInsert ||
-            executed == StatementType::kUpdate ||
-            executed == StatementType::kDelete) {
+        if ((executed == StatementType::kInsert ||
+             executed == StatementType::kUpdate ||
+             executed == StatementType::kDelete) &&
+            !engine->LastDmlTable().empty()) {
           // The reference driver reports num_rows_modified plus the full
           // post-statement table contents. This harness currently compares
           // only the post-statement rows (the scalar affected-row count is

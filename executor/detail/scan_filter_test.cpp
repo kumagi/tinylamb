@@ -714,8 +714,14 @@ TEST(ScanFilterTest, MorselMembershipPreservesNullAndSparseKeysWithStaleStats) {
   struct RestoreColumnarLimit {
     ProcessMemoryBudget& memory;
     size_t bytes;
+    RestoreColumnarLimit(ProcessMemoryBudget& mem, size_t b)
+        : memory(mem), bytes(b) {}
+    RestoreColumnarLimit(const RestoreColumnarLimit&) = delete;
+    RestoreColumnarLimit& operator=(const RestoreColumnarLimit&) = delete;
+    RestoreColumnarLimit(RestoreColumnarLimit&&) = delete;
+    RestoreColumnarLimit& operator=(RestoreColumnarLimit&&) = delete;
     ~RestoreColumnarLimit() { memory.SetColumnarPoolLimitForTest(bytes); }
-  } restore{.memory = memory, .bytes = memory.ColumnarPoolLimit()};
+  } restore(memory, memory.ColumnarPoolLimit());
   memory.SetColumnarPoolLimitForTest(1);
   std::atomic<size_t> active{0};
   const ScopedQueryParallelismBudget parallelism(&active, 4);

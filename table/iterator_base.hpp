@@ -84,8 +84,8 @@ class IteratorBase {
     return false;
   }
   virtual void AddCompositeRuntimeFilter(
-      const RuntimeFilterGroup* group, std::vector<slot_t> columns,
-      std::vector<uint8_t> case_insensitive) {
+      const RuntimeFilterGroup* group, const std::vector<slot_t>& columns,
+      const std::vector<uint8_t>& case_insensitive) {
     (void)group;
     (void)columns;
     (void)case_insensitive;

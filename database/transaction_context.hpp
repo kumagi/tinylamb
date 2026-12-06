@@ -96,7 +96,8 @@ class TransactionContext {
   ~TransactionContext() {
     if (!txn_.IsFinished() && txn_.IsCatalogDirty() &&
         txn_.IsManagerAttached()) {
-      (void)Abort();
+      const Status ignored = Abort();
+      (void)ignored;
     }
   }
   TransactionContext(Transaction&& txn, CatalogReader* catalog)
@@ -127,7 +128,8 @@ class TransactionContext {
       return *this;
     }
     if (!txn_.IsFinished() && txn_.IsCatalogDirty()) {
-      (void)Abort();
+      const Status ignored = Abort();
+      (void)ignored;
     }
     txn_ = std::move(o.txn_);
     catalog_ = std::exchange(o.catalog_, nullptr);

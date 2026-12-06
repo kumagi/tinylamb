@@ -691,6 +691,7 @@ Transaction::Transaction(Transaction&& o) noexcept
       read_set_(std::move(o.read_set_)),
       mutated_incarnations_(std::move(o.mutated_incarnations_)),
       layout_generation_checks_(std::move(o.layout_generation_checks_)),
+      live_incarnation_checks_(std::move(o.live_incarnation_checks_)),
       version_read_caches_(std::move(o.version_read_caches_)),
       write_set_(std::move(o.write_set_)),
       write_set_spill_store_(std::move(o.write_set_spill_store_)),
@@ -816,7 +817,7 @@ Status Transaction::Abort() {
 }
 
 bool Transaction::AddReadSet(const RowPosition& rp) {
-  if (IsFinished()) {
+  if (IsFinished() || read_state_mutex_ == nullptr) {
     return false;
   }
   // MV2PL readers use snapshot-visible row versions and therefore never take
@@ -1252,10 +1253,10 @@ StatusOr<std::string_view> Transaction::ReadVersion(
 Status Transaction::RegisterVersionWrite(
     const RowPosition& rp, std::optional<std::string_view> before,
     std::optional<std::string_view> after) {
-  std::scoped_lock state_guard(*read_state_mutex_);
-  if (transaction_manager_ == nullptr) {
+  if (transaction_manager_ == nullptr || read_state_mutex_ == nullptr) {
     return Status::kSuccess;
   }
+  std::scoped_lock state_guard(*read_state_mutex_);
   // Invalidate every shard's cached entries for this generation: any worker
   // under this transaction that reads after the new version registers must
   // not serve a pre-write value from its cache.  Entries tagged with the
@@ -1504,6 +1505,16 @@ StatusOr<lsn_t> Transaction::LsmDeleteLog(page_id_t root, std::string_view key,
 StatusOr<lsn_t> Transaction::LsmPutBatchLog(
     page_id_t root, std::string_view suffix,
     const std::vector<std::string>& prefixes) {
+  if (prefixes.size() > LogRecord::kMaxLsmBatchKeys) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "too many keys for one kLsmPutBatch record");
+  }
+  for (const std::string& prefix : prefixes) {
+    if (prefix.size() > LogRecord::kMaxLsmBatchPrefixBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "prefix exceeds kLsmPutBatch 16-bit length limit");
+    }
+  }
   return AppendLog(LogRecord::LsmPutBatchLogRecord(prev_lsn_, txn_id_, root,
                                                    suffix, prefixes));
 }

@@ -1,10 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include <array>
-#include <format>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -65,6 +65,10 @@ struct BudgetResetGuard {
     }
     QueryMemoryBudget::Global().ResetForTest(bytes);
   }
+  BudgetResetGuard(const BudgetResetGuard&) = delete;
+  BudgetResetGuard& operator=(const BudgetResetGuard&) = delete;
+  BudgetResetGuard(BudgetResetGuard&&) = delete;
+  BudgetResetGuard& operator=(BudgetResetGuard&&) = delete;
   ~BudgetResetGuard() {
     QueryMemoryBudget::Global().ResetForTest(0);
     if (always_spill_) {
@@ -2015,12 +2019,14 @@ TEST(ExecutorDetailDirectPart5Test,
           {cmp_i("an", BinaryOperation::kEquals, 15),
            cmp_i("an", BinaryOperation::kEquals, 0)});
 
-  const std::pair<BinaryOperation, BinaryOperation> range_ops[4] = {
-      {BinaryOperation::kGreaterThanEquals, BinaryOperation::kLessThanEquals},
-      {BinaryOperation::kGreaterThanEquals, BinaryOperation::kLessThan},
-      {BinaryOperation::kGreaterThan, BinaryOperation::kLessThanEquals},
-      {BinaryOperation::kGreaterThan, BinaryOperation::kLessThan},
-  };
+  const std::array<std::pair<BinaryOperation, BinaryOperation>, 4> range_ops = {
+      {
+          {BinaryOperation::kGreaterThanEquals,
+           BinaryOperation::kLessThanEquals},
+          {BinaryOperation::kGreaterThanEquals, BinaryOperation::kLessThan},
+          {BinaryOperation::kGreaterThan, BinaryOperation::kLessThanEquals},
+          {BinaryOperation::kGreaterThan, BinaryOperation::kLessThan},
+      }};
   for (auto [lo_op, hi_op] : range_ops) {
     run_blk(*tlcs, schema, slots, {cond_spec},
             {cmp_i("an", lo_op, 10), cmp_i("an", hi_op, 50)});
@@ -2237,6 +2243,10 @@ TEST(ExecutorDetailDirectPart5Test,
       b.SetTestOpMemoryBytes(bytes);
       b.SetTestAlwaysSpill(true);
     }
+    ScopedSpillBudget(const ScopedSpillBudget&) = delete;
+    ScopedSpillBudget& operator=(const ScopedSpillBudget&) = delete;
+    ScopedSpillBudget(ScopedSpillBudget&&) = delete;
+    ScopedSpillBudget& operator=(ScopedSpillBudget&&) = delete;
     ~ScopedSpillBudget() {
       b.SetTestAlwaysSpill(prev_spill);
       b.SetTestOpMemoryBytes(prev_op);
@@ -3492,8 +3502,8 @@ TEST(ExecutorDetailDirectPart5Test,
               .GetStatus());
     }
     for (int64_t i = 0; i < 1600; ++i) {
-      std::string timestamp = std::format(
-          "2024-05-01 {:02}:{:02}:{:02}", (i / 60) % 24, i % 60, (i * 7) % 60);
+      std::string timestamp = std::format("2024-05-01 {:02}:{:02}:{:02}",
+                                          (i / 60) % 24, i % 60, (i * 7) % 60);
       Value tag =
           (i % 31 == 0) ? Value() : Value("dict_" + std::to_string(i % 12));
       Value tag_raw =
@@ -3858,10 +3868,15 @@ TEST(ExecutorDetailDirectPart5Test,
     ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(1024);
     struct RestoreColLimit {
       size_t prev;
+      explicit RestoreColLimit(size_t p) : prev(p) {}
+      RestoreColLimit(const RestoreColLimit&) = delete;
+      RestoreColLimit& operator=(const RestoreColLimit&) = delete;
+      RestoreColLimit(RestoreColLimit&&) = delete;
+      RestoreColLimit& operator=(RestoreColLimit&&) = delete;
       ~RestoreColLimit() {
         ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(prev);
       }
-    } restore_col_limit{saved_col_limit};
+    } restore_col_limit(saved_col_limit);
 
     ASSIGN_OR_ASSERT_FAIL(Table, ptiv_tbl, db->GetTable(ro, "ptiv"));
     Relation dummy(ro.execution_runtime());
@@ -4716,7 +4731,10 @@ TEST(ExecutorDetailDirectPart5Test,
                                          false, false, {0}, {0}, {0}, {0}, {},
                                          std::nullopt, nullptr, seed);
     ASSERT_SUCCESS(joined_or.GetStatus());
-    EXPECT_TRUE(joined_or.Value().has_value());
+    const auto& joined_or_opt = joined_or.Value();
+    if (!joined_or_opt.has_value()) {
+      FAIL();
+    }
 
     // Build side = ltab (`kFoR0,1,2,4,8`) so SrcIntLeafCache decodes right.
     Relation seed_rev(ro.execution_runtime());
@@ -4732,7 +4750,7 @@ TEST(ExecutorDetailDirectPart5Test,
          {slot_t{1}, slot_t{2}, slot_t{3}, slot_t{4}, slot_t{5}}) {
       Relation l_gath(ro.execution_runtime());
       l_gath.schema = lsc + rsc;
-      l_gath.SetColumnarTable(joined_or.Value()->columnar, true);
+      l_gath.SetColumnarTable(joined_or_opt->columnar, true);
       Relation r_small(ro.execution_runtime());
       r_small.schema = rsc;
       r_small.SetColumnarTable(rtab, true);
@@ -4988,7 +5006,9 @@ TEST(ExecutorDetailDirectPart5Test,
                             eq("ls0", "rs0")),
         BinaryOperation::kOr, eq("ld0", "rd0"));
     auto branches = ExtractDisjunctiveJoinBranches(pred, ls, rs, comb);
-    ASSERT_TRUE(branches.has_value());
+    if (!branches.has_value()) {
+      FAIL();
+    }
     EXPECT_EQ(branches->size(), 3U);
 
     std::vector<Row> kept_rows;
@@ -5109,8 +5129,11 @@ TEST(ExecutorDetailDirectPart5Test,
                                   /*has_using_residuals=*/false, {0}, {0}, {0},
                                   {0}, {}, std::nullopt, nullptr, seed);
     ASSERT_SUCCESS(j1.GetStatus());
-    ASSERT_TRUE(j1.Value().has_value());
-    EXPECT_GE(j1.Value()->TotalRows(), 15U);
+    const auto& j1_opt = j1.Value();
+    if (!j1_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_GE(j1_opt->TotalRows(), 15U);
 
     Relation rel_l2(ro.execution_runtime());
     rel_l2.schema = s_left;
@@ -5125,8 +5148,11 @@ TEST(ExecutorDetailDirectPart5Test,
                                   /*has_using_residuals=*/false, {0}, {0}, {0},
                                   {0}, {}, std::nullopt, nullptr, seed);
     ASSERT_SUCCESS(j2.GetStatus());
-    ASSERT_TRUE(j2.Value().has_value());
-    EXPECT_GE(j2.Value()->TotalRows(), 15U);
+    const auto& j2_opt = j2.Value();
+    if (!j2_opt.has_value()) {
+      FAIL();
+    }
+    EXPECT_GE(j2_opt->TotalRows(), 15U);
   }
 
   ASSERT_SUCCESS(ro.PreCommit());

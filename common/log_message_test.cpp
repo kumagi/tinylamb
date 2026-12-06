@@ -83,11 +83,9 @@ TEST(LogMessageTest, Log_WithFatalSeverity_AbortsProcess) {
 TEST(LogMessageTest, UnknownSeverityReportsTheMessageWithoutAborting) {
   const ScopedTraceLogLevel trace_level;
   ::testing::internal::CaptureStderr();
-  LogMessage(
-      static_cast<LogLevel>(
-          65535),  // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
-      __FILE__, __LINE__, __func__, true)
-          .stream()
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  const auto unknown_level = static_cast<LogLevel>(65535);
+  LogMessage(unknown_level, __FILE__, __LINE__, __func__, true).stream()
       << "unrecognized-severity-message";
   const std::string output = ::testing::internal::GetCapturedStderr();
   EXPECT_NE(output.find("UNKNOWN LOG LEVEL"), std::string::npos);

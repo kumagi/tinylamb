@@ -536,7 +536,14 @@ Options Parse(int argc, char** argv) {
   Options o;
   for (int i = 1; i < argc; ++i) {
     const std::string key = argv[i];
-    if (key == "--self-test") {
+    if (key == "--help" || key == "-h") {
+      std::cout << "usage: spsc_aggregation_benchmark [--self-test] [--skew] "
+                   "[--reverse] [--input PATH] [--cpus LIST] [--rows N] "
+                   "[--groups N] [--threads N] [--local-groups N] "
+                   "[--ring-batches N] [--batch-entries N] [--morsel-rows N] "
+                   "[--work N] [--repeats N]\n";
+      std::exit(0);
+    } else if (key == "--self-test") {
       o.self_test = true;
     } else if (key == "--skew") {
       o.skew = true;

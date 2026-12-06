@@ -450,6 +450,8 @@ void PushChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
   rows->push_back(std::move(row));
 }
 
+namespace {
+
 void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
                                 QueryMemoryCharge* charge,
                                 SurvivorGroupRow row) {
@@ -470,6 +472,8 @@ void ReplaceBackChargedSurvivor(std::vector<SurvivorGroupRow>* rows,
   (void)charge;
   ReplaceBackChargedSurvivor(rows, underlying, std::move(row));
 }
+
+}  // namespace
 
 Status EvaluateNumericOrderValue(const OutputSlotBinding& b,
                                  const ColAggSpec* agg_spec,
@@ -4420,7 +4424,7 @@ bool CanFoldAggsInParallel(
 Status BuildSurvivorRowFromStates(const PartitionedColumnarAggRequest& req,
                                   PartOrderKind fast_order_kind,
                                   const RuntimeKeyCell* full_keys,
-                                  const RuntimeAggState* agg_states,
+                                  std::span<const RuntimeAggState> agg_states,
                                   std::vector<Value>* finished_aggs,
                                   std::vector<Value>* cached_keys,
                                   SurvivorGroupRow* row_out) {
@@ -4440,7 +4444,8 @@ Status BuildSurvivorRowFromStates(const PartitionedColumnarAggRequest& req,
                                                   : nullptr,
         &row_out->num_null, &row_out->num_int, &row_out->num_double));
   }
-  for (size_t a = 0; a < req.agg_specs.size(); ++a) {
+  const size_t n_aggs = std::min(req.agg_specs.size(), agg_states.size());
+  for (size_t a = 0; a < n_aggs; ++a) {
     ASSIGN_OR_RETURN(Value, fv,
                      FinishAggState(req.agg_specs[a], agg_states[a]));
     (*finished_aggs)[a] = std::move(fv);
@@ -5277,8 +5282,8 @@ StatusOr<std::optional<Relation>> TryRunDirectTwoKeyBoundedIntAggregate(
       }
       SurvivorGroupRow row;
       Status bst = BuildSurvivorRowFromStates(
-          req, fast_order_kind, full_keys.data(), merged_aggs.data(),
-          &finished_aggs, &cached_keys, &row);
+          req, fast_order_kind, full_keys.data(), merged_aggs, &finished_aggs,
+          &cached_keys, &row);
       if (bst != Status::kSuccess) {
         emit_status[s] = std::move(bst);
         return;
@@ -5438,8 +5443,8 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
                                               &pax_read_ctx) &&
           pax_mcol.encoding == TlcsColumnEncoding::kPaxNativeVarChar) {
         struct PaxEmitCtx {
-          WorkerState* ws;
-          std::atomic<bool>* bail;
+          WorkerState* ws{nullptr};
+          std::atomic<bool>* bail{nullptr};
           uint64_t matched{0};
         } ectx{&ws, &bail_fallback, 0};
         auto emit_cb = [](void* ctx_p, std::string_view key, uint64_t cnt) {
@@ -5635,7 +5640,9 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
       }
       SurvivorGroupRow row;
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
-          req, fast_order_kind, &kc, ast, &finished_aggs, &cached_keys, &row));
+          req, fast_order_kind, &kc,
+          std::span<const RuntimeAggState>(ast, naggs), &finished_aggs,
+          &cached_keys, &row));
       PushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
       return Status::kSuccess;
     };
@@ -5743,7 +5750,9 @@ StatusOr<std::optional<Relation>> TryRunSingleVarCharLocalDictAggregate(
       }
       SurvivorGroupRow row;
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
-          req, fast_order_kind, &kc, ast, &finished_aggs, &cached_keys, &row));
+          req, fast_order_kind, &kc,
+          std::span<const RuntimeAggState>(ast, naggs), &finished_aggs,
+          &cached_keys, &row));
       PushChargedSurvivor(&out_vec, &surv_batch, std::move(row));
       return Status::kSuccess;
     };
@@ -6127,16 +6136,16 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
                                        ? std::string_view(merged_dict0[c0])
                                        : dict_ptr->StringEntryAt(c0);
       sym_buf.assign(ref.lit0);
-      char digits[8];
+      std::array<char, 8> digits{};
       uint32_t tmp = v1;
       for (uint32_t d = width; d-- > 0;) {
         digits[d] = static_cast<char>('0' + (tmp % 10U));
         tmp /= 10U;
       }
-      sym_buf.append(digits, width);
+      sym_buf.append(digits.data(), width);
       sym_buf.append(ref.lit1);
 
-      RuntimeKeyCell kcs[2]{};
+      std::array<RuntimeKeyCell, 2> kcs{};
       const size_t idx0 = swapped ? 1 : 0;
       const size_t idx1 = swapped ? 0 : 1;
       kcs[idx0].str_ptr = sv0.data();
@@ -6149,9 +6158,14 @@ StatusOr<std::optional<Relation>> TryRunTwoKeyTemplateDoubleAggregate(
       ast.double_val = sum_d;
       ast.has_value = true;
 
+      if (req.agg_specs.size() != 1) {
+        return std::optional<Relation>{};
+      }
       SurvivorGroupRow row;
-      RETURN_IF_FAIL(BuildSurvivorRowFromStates(
-          req, fast_order_kind, kcs, &ast, &finished_aggs, &cached_keys, &row));
+      RETURN_IF_FAIL(
+          BuildSurvivorRowFromStates(req, fast_order_kind, kcs.data(),
+                                     std::span<const RuntimeAggState>(&ast, 1),
+                                     &finished_aggs, &cached_keys, &row));
       PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
     }
   }
@@ -6170,7 +6184,8 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
     return std::optional<Relation>{};
   }
   const ColAggSpec& as = req.agg_specs[0];
-  PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind agg_kind;
+  PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind agg_kind =
+      PaxCompressedJit::TemplateSingleKeyAggSpec::AggKind::kCountStar;
   switch (as.kind) {
     case ColAggKind::kCountStar:
       agg_kind =
@@ -6551,7 +6566,7 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
         const size_t r_end = (entries.size() * (w + 1)) / emit_workers;
         std::string key_buf;
         key_buf.reserve(ref.lit0.size() + 16 + ref.lit1.size());
-        char digits[16];
+        std::array<char, 16> digits{};
         for (size_t r = r_begin; r < r_end; ++r) {
           const CompactEntry& ce = entries[r];
           key_buf.assign(ref.lit0);
@@ -6561,10 +6576,10 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
               digits[d] = static_cast<char>('0' + (tmp % 10U));
               tmp /= 10U;
             }
-            key_buf.append(digits, width);
+            key_buf.append(digits.data(), width);
           } else {
             uint32_t tmp = ce.v;
-            char* end = digits + sizeof(digits);
+            char* end = digits.data() + digits.size();
             char* cur = end;
             do {
               *--cur = static_cast<char>('0' + (tmp % 10U));
@@ -6639,17 +6654,17 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       ++total_groups;
 
       key_buf.assign(ref.lit0);
-      char digits[16];
+      std::array<char, 16> digits{};
       if (width > 0) {
         auto tmp = static_cast<uint32_t>(v);
         for (uint32_t d = width; d-- > 0;) {
           digits[d] = static_cast<char>('0' + (tmp % 10U));
           tmp /= 10U;
         }
-        key_buf.append(digits, width);
+        key_buf.append(digits.data(), width);
       } else {
         auto tmp = static_cast<uint32_t>(v);
-        char* end = digits + sizeof(digits);
+        char* end = digits.data() + digits.size();
         char* cur = end;
         do {
           *--cur = static_cast<char>('0' + (tmp % 10U));
@@ -6672,9 +6687,13 @@ StatusOr<std::optional<Relation>> TryRunSingleKeyTemplateAggregate(
       }
       ast.has_value = true;
 
+      if (req.agg_specs.size() != 1) {
+        return std::optional<Relation>{};
+      }
       SurvivorGroupRow row;
       RETURN_IF_FAIL(BuildSurvivorRowFromStates(
-          req, fast_order_kind, &kc, &ast, &finished_aggs, &cached_keys, &row));
+          req, fast_order_kind, &kc, std::span<const RuntimeAggState>(&ast, 1),
+          &finished_aggs, &cached_keys, &row));
       PushChargedSurvivor(shard_survivors.data(), &surv_batch, std::move(row));
     }
   }

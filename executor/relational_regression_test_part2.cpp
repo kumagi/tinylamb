@@ -1355,7 +1355,9 @@ TEST_F(RelationalRegressionTest,
                         relational_detail::TryExecuteRadixPacked2x32JoinCount(
                             reader, statement, inputs));
 
-  ASSERT_TRUE(packed);
+  if (!packed.has_value()) {
+    FAIL();
+  }
   EXPECT_EQ(packed->rows,
             (std::vector<Row>{Row({Value(2 * kCopies * kCopies)})}));
 
@@ -1444,7 +1446,9 @@ TEST_F(RelationalRegressionTest, GroupAverageThresholdHonorsMixedBounds) {
                           relational_detail::TryExecuteTwoPassGroupAvgThreshold(
                               reader, statement, ctes, false));
 
-    ASSERT_TRUE(result);
+    if (!result.has_value()) {
+      FAIL();
+    }
     std::ranges::sort(result->rows, [](const Row& lhs, const Row& rhs) {
       return lhs[0] == rhs[0] ? lhs[1] < rhs[1] : lhs[0] < rhs[0];
     });

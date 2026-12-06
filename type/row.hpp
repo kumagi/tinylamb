@@ -44,13 +44,15 @@ struct RowDecodePlan {
   std::vector<size_t> stored_slot;     // per stored column: kept slot / kNoSlot
   std::vector<uint8_t> slot_unsigned;  // per kept slot
   std::vector<uint8_t> slot_interval;  // per kept slot (VARCHAR + interval tag)
+  std::vector<uint8_t> slot_collation;  // per kept slot (VARCHAR collation tag)
   // Plan-shape flags the decode loop reads once per row instead of
   // re-deriving per cell.  all_fixed: every stored column has a fixed-width
-  // image; has_unsigned/has_interval: any kept slot applies that tag (the
-  // per-cell check only runs when it can fire).
+  // image; has_unsigned/has_interval/has_collation: any kept slot applies that
+  // tag (the per-cell check only runs when it can fire).
   bool all_fixed{false};
   bool has_unsigned{false};
   bool has_interval{false};
+  bool has_collation{false};
 };
 
 struct Row {

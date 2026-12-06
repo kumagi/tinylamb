@@ -1836,6 +1836,7 @@ TEST_F(TransactionTest, CatalogCommitCallbackDoesNotCopyCallableOnNotify) {
     ThrowingOnCopyCallback& operator=(const ThrowingOnCopyCallback&) = default;
     ThrowingOnCopyCallback& operator=(ThrowingOnCopyCallback&&) noexcept =
         default;
+    ~ThrowingOnCopyCallback() = default;
 
     void operator()(uint64_t /*commit_ts*/) const {
       invocations->fetch_add(1, std::memory_order_relaxed);

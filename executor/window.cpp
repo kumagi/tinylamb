@@ -299,8 +299,7 @@ bool WindowExecutor::NextChunk() {
   }
   // Release the previous spill chunk's memory and budget charge before reading
   // the next file so at most one partition file is resident at a time.
-  rows_.clear();
-  rows_.shrink_to_fit();
+  decltype(rows_){}.swap(rows_);
   resident_charge_.ReleaseAll();
   while (next_spill_ < spills_.size()) {
     SpillFile& file = spills_[next_spill_++];
@@ -340,8 +339,7 @@ bool WindowExecutor::NextChunk() {
       // A failure poisons the chunk: do not let a later Next() skip to the
       // next file and emit rows after an error.
       next_spill_ = spills_.size();
-      rows_.clear();
-      rows_.shrink_to_fit();
+      decltype(rows_){}.swap(rows_);
       resident_charge_.ReleaseAll();
       exhausted_ = true;
       return false;

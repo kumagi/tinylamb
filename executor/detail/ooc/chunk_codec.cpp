@@ -67,14 +67,14 @@ enum class ColumnEncoding : uint8_t {
 
 [[nodiscard]] constexpr ColumnEncoding DecodeColumnEncodingFlags(
     uint8_t flags) noexcept {
-  const uint8_t bits =
+  const auto bits =
       static_cast<uint8_t>(((flags & kFlagEncodingBit0) != 0U ? 1U : 0U) |
                            ((flags & kFlagEncodingBit1) != 0U ? 2U : 0U));
   return static_cast<ColumnEncoding>(bits);
 }
 
 [[nodiscard]] inline uint64_t HashInt64ForDict(int64_t v) noexcept {
-  uint64_t x = static_cast<uint64_t>(v);
+  auto x = static_cast<uint64_t>(v);
   x ^= x >> 33;
   x *= 0xff51afd7ed558ccdULL;
   x ^= x >> 33;
@@ -595,7 +595,7 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
           const auto slen = static_cast<uint32_t>(sv.size());
           AppendPod(slen, dst);
           if (slen > 0) {
-            dst->append(sv.data(), slen);
+            dst->append(sv);
           }
           return Status::kSuccess;
         };

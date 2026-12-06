@@ -843,8 +843,9 @@ bool DecodeRle8All(const char* r, uint32_t n, uint32_t param, const char* end,
   return true;
 }
 
-inline bool PaxHasBmi2() noexcept {
-#if defined(__BMI2__)
+namespace {
+bool PaxHasBmi2() noexcept {
+#ifdef __BMI2__
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   static const bool kHas = __builtin_cpu_supports("bmi2");
   return kHas;
@@ -855,6 +856,7 @@ inline bool PaxHasBmi2() noexcept {
   return false;
 #endif
 }
+}  // namespace
 
 bool DecodeByteSliceAll(const char* region, uint32_t n, const char* end,
                         int64_t* out) {
@@ -875,7 +877,7 @@ bool DecodeByteSliceAll(const char* region, uint32_t n, const char* end,
   }
   std::fill(out, out + n, int64_t{0});
   uint32_t row = 0;
-#if defined(__BMI2__)
+#ifdef __BMI2__
   if (PaxHasBmi2()) {
     constexpr uint64_t kLaneBits = 0x0101010101010101ULL;
     for (; row + 8 <= n; row += 8) {
@@ -1327,7 +1329,9 @@ void DecodeSimdForAll(const SimdForRegion& p, int64_t* out) {
     for (uint32_t slot = 0; slot < per_lane; ++slot) {
       const __m256i d = _mm256_and_si256(cur, mask_v);
       const __m256i v = _mm256_add_epi64(d, base_v);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (slot * 4U)), v);
+      _mm256_storeu_si256(
+          reinterpret_cast<__m256i*>(dst + (static_cast<size_t>(slot) * 4U)),
+          v);
       if (slot + 1 < per_lane) {
         cur = _mm256_srl_epi64(cur, shift_v);
       }
@@ -1380,8 +1384,9 @@ void DecodeSimdForAll(const SimdForRegion& p, int64_t* out) {
     const char* grp =
         p.groups + (static_cast<size_t>(full_groups) * kSimdForGroupBytes);
     int64_t* dst = out + (static_cast<size_t>(full_groups) * gv);
-    const uint64_t lanes[4] = {ReadBE64(grp), ReadBE64(grp + 8),
-                               ReadBE64(grp + 16), ReadBE64(grp + 24)};
+    const std::array<uint64_t, 4> lanes = {ReadBE64(grp), ReadBE64(grp + 8),
+                                           ReadBE64(grp + 16),
+                                           ReadBE64(grp + 24)};
     for (uint32_t r = 0; r < rem; ++r) {
       dst[r] = static_cast<int64_t>(base_u +
                                     ((lanes[r & 3U] >> ((r >> 2) * w)) & mask));
@@ -1586,7 +1591,7 @@ uint64_t BitRev64(uint64_t x) {
 // position q sits at bit q, so one pdep+tzcnt names it; the portable
 // fallback clears the k highest set bits one at a time (same answer).
 uint64_t SelectFromWord(uint64_t word, uint64_t k) {
-#if defined(__BMI2__)
+#ifdef __BMI2__
   if (PaxHasBmi2()) {
     return static_cast<uint64_t>(
         __builtin_ctzll(_pdep_u64(1ULL << k, BitRev64(word))));
@@ -1842,6 +1847,27 @@ uint64_t WaveletRSumRange(const WaveletRRegion& p, uint32_t level,
   uint64_t sum = static_cast<uint64_t>(right_rank - left_rank) * weight;
   sum += WaveletRSumRange(p, level + 1, zero_left, zero_right);
   sum += WaveletRSumRange(p, level + 1, one_left, one_right);
+  return sum;
+}
+
+platform::Int128 WaveletRSumRange128(const WaveletRRegion& p, uint32_t level,
+                                     uint32_t left, uint32_t right) {
+  if (left >= right || level == p.width) {
+    return 0;
+  }
+  const uint32_t left_rank = WaveletRRankOne(p, level, left);
+  const uint32_t right_rank = WaveletRRankOne(p, level, right);
+  const uint32_t zeros = p.n - WaveletRRankOne(p, level, p.n);
+  const uint32_t zero_left = left - left_rank;
+  const uint32_t zero_right = right - right_rank;
+  const uint32_t one_left = zeros + left_rank;
+  const uint32_t one_right = zeros + right_rank;
+  const uint32_t shift = p.width - 1 - level;
+  const platform::Int128 weight = static_cast<platform::Int128>(1) << shift;
+  platform::Int128 sum =
+      static_cast<platform::Int128>(right_rank - left_rank) * weight;
+  sum += WaveletRSumRange128(p, level + 1, zero_left, zero_right);
+  sum += WaveletRSumRange128(p, level + 1, one_left, one_right);
   return sum;
 }
 

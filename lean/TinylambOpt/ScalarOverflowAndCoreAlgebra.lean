@@ -222,7 +222,7 @@ theorem push_and_split_selection_over_join_sound {L R : Type}
 
 /-- 🚨 **実在バグ証明 M5 (`InferJoinConstants` / `InferJoinInequalities` の `INT64`–`DOUBLE` $2^{53}$ 非推移性)**:
     IEEE-754 倍精度浮動小数点は $2^{53} + 1 = 9007199254740993$ を $2^{53} = 9007199254740992$ に丸める！
-    そのため `INT64` 列 `i` と `DOUBLE` 列 `d` の異種型比較 (`binary_expression.cpp:1034`) では：
+    そのため `INT64` 列 `i` と `DOUBLE` 列 `d` の異種型比較 (`expression/binary_expression.cpp:1137-1149`) では：
     1. `i = 9007199254740993`, `d = 9007199254740992.0` は `i = d` を満たし、`i > 9007199254740992` も真だが、
        推論された `d > 9007199254740992` は **偽** になりマッチ行が消失する！
     2. `d = 9007199254740992.0`, `i2 = 9007199254740992` は `d = 9007199254740993` かつ `d = i2` を満たすが、
@@ -292,7 +292,7 @@ theorem projection_transpose_and_merge_sound {A B C : Type} [DecidableEq B]
       · simp [Bool.eq_false_iff.mpr hp, ih]
 
 /-- 🚨 **実在バグ証明 M2 (`push_projection_through_aggregation` の `HAVING` 参照列刈り落としバグ)**:
-    旧 C++ (`plan/cascades.cpp:4440`) は `grouping_sets`, `partition_by`, `target_list` の列しか集めず、
+    旧 C++（現行規則は `plan/cascades.cpp:5651-5731` で修正済み）は `grouping_sets`, `partition_by`, `target_list` の列しか集めず、
     `agg.predicate` (`HAVING`) が参照する列を集め忘れていたため、
     `SELECT g, COUNT(*) FROM t GROUP BY g HAVING SUM(secret) > 10` で `secret` 列が事前射影により消滅していた！ -/
 theorem cpp_push_proj_through_agg_prunes_having_col_bug :

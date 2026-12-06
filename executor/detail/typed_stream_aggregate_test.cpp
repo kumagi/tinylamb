@@ -689,10 +689,10 @@ TEST_F(ResidentAggregateTest, GroupedExpressionsHonorTypedColumnComparisons) {
       const auto filter = binary(operand.left, compare.op, operand.right);
       std::array<Group, kRows / 32> groups{};
       for (const auto& row : rows_) {
-        if (!compare.matches(numeric(row[operand.left_slot]),
-                             operand.right_slot
-                                 ? numeric(row[*operand.right_slot])
-                                 : 10.0)) {
+        const auto& right_slot = operand.right_slot;
+        if (!compare.matches(
+                numeric(row[operand.left_slot]),
+                right_slot.has_value() ? numeric(row[*right_slot]) : 10.0)) {
           continue;
         }
         auto& g = groups[row[1].AsInt64()];
@@ -1175,10 +1175,12 @@ TEST_F(CompactAggregateTest, ParallelSkewedSumCarriesAcrossWorkerRanges) {
       context, statement, input, aggregates);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  EXPECT_EQ(result.Value()->rows,
-            (std::vector<Row>{Row({Value(1), Value(-2)}),
-                              Row({Value(2), Value(5)})}));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row({Value(1), Value(-2)}),
+                                                Row({Value(2), Value(5)})}));
 }
 
 TEST_F(CompactAggregateTest, ConditionalRowCountHonorsReversedBoundsAndNulls) {
@@ -1218,8 +1220,11 @@ TEST_F(CompactAggregateTest, ConditionalRowCountHonorsReversedBoundsAndNulls) {
       context, statement, input, aggregates);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  EXPECT_EQ(result.Value()->rows, (std::vector<Row>{Row({Value(2)})}));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row({Value(2)})}));
 }
 
 TEST_F(CompactAggregateTest, ScalarCaseCountsCompareSignedDatesAndIntegers) {
@@ -1289,10 +1294,12 @@ TEST_F(CompactAggregateTest, ScalarCaseCountsCompareSignedDatesAndIntegers) {
           context, statement, input, aggregates);
 
       ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-      ASSERT_TRUE(result.Value().has_value());
-      ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-      EXPECT_EQ(result.Value()->rows,
-                (std::vector<Row>{Row(std::move(expected))}));
+      auto& result_opt = result.Value();
+      if (!result_opt.has_value()) {
+        FAIL();
+      }
+      ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+      EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row(std::move(expected))}));
     }
   }
 }
@@ -1363,9 +1370,12 @@ TEST_F(CompactAggregateTest, ColumnarConditionalSumsMatchPerGroupNullRules) {
       context, statement, input, aggregates);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST_F(CompactAggregateTest,
@@ -1399,9 +1409,12 @@ TEST_F(CompactAggregateTest,
       context, statement, input, aggregates, {});
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_EQ(result.Value()->rows.size(), 3U);
-  const auto& rows = result.Value()->rows;
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_EQ(result_opt->rows.size(), 3U);
+  const auto& rows = result_opt->rows;
   EXPECT_EQ(rows[0][0], Value(1));
   EXPECT_EQ(rows[0][1], Value(4.0));
   EXPECT_EQ(rows[0][2], Value(3));
@@ -1479,9 +1492,12 @@ TEST_F(CompactAggregateTest, ColumnarCaseComparisonsKeepNullsOutOfEveryCount) {
     SCOPED_TRACE(i);
     auto& result = results[i];
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-    EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+    EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
   }
 }
 
@@ -1536,8 +1552,11 @@ TEST_F(CompactAggregateTest, ParallelGroupingSetsPreserveParentMappings) {
                                                 /*finest_keys_unique=*/true);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  auto& groups = *result.Value();
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  auto& groups = *result_opt;
   ASSERT_EQ(groups.size(), keys.size());
   for (auto& group : groups) {
     ASSERT_SUCCESS(group.EnsureRowsMaterialized());
@@ -1552,7 +1571,8 @@ TEST_F(CompactAggregateTest, ParallelGroupingSetsPreserveParentMappings) {
   ASSERT_EQ(groups[2].rows.size(), 8U);
   for (int64_t i = 0; i < 8; ++i) {
     EXPECT_EQ(groups[2].rows[i],
-              Row({Value(i), Value((i % 2 == 0 ? 1.0 : 2.0) * (kRows / 16))}));
+              Row({Value(i), Value((i % 2 == 0 ? 1.0 : 2.0) *
+                                   (static_cast<double>(kRows) / 16.0))}));
   }
   EXPECT_EQ(groups[3].rows, groups[2].rows);
   EXPECT_EQ(groups[4].rows, (std::vector<Row>{Row({Value(kRows * 0.75)})}));
@@ -1908,6 +1928,7 @@ TEST_F(CompactAggregateTest,
       {Column("x", ValueType::kDouble), Column("d", ValueType::kDouble),
        Column("qty", ValueType::kInt64), Column("marker", ValueType::kInt64)});
   std::vector<Row> rows;
+  rows.reserve(static_cast<size_t>(row_count));
   for (int64_t i = 0; i < row_count; ++i) {
     rows.emplace_back(std::vector<Value>{
         i % 4 == 0 ? Value() : Value(static_cast<double>(i % 8)),
@@ -1986,9 +2007,12 @@ TEST_F(CompactAggregateTest,
       context, statement, input, aggregates);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value()->rows, (std::vector<Row>{Row(expected)}));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  EXPECT_EQ(result_opt->rows, (std::vector<Row>{Row(expected)}));
 }
 
 TEST_F(CompactAggregateTest,
@@ -2063,11 +2087,14 @@ TEST_F(CompactAggregateTest,
         relational_detail::TryCompactGroupingSets(context, sets, input);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_EQ(result.Value()->size(), expected.size());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_EQ(result_opt->size(), expected.size());
     for (size_t level = 0; level < expected.size(); ++level) {
-      ASSERT_SUCCESS((*result.Value())[level].EnsureRowsMaterialized());
-      EXPECT_TRUE(std::ranges::is_permutation((*result.Value())[level].rows,
+      ASSERT_SUCCESS((*result_opt)[level].EnsureRowsMaterialized());
+      EXPECT_TRUE(std::ranges::is_permutation((*result_opt)[level].rows,
                                               expected[level]));
     }
   }
@@ -2224,12 +2251,15 @@ TEST_F(CompactAggregateTest, GroupingSetsShareNullableFloatingExpressions) {
         relational_detail::TryCompactGroupingSets(context, sets, input);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_EQ(result.Value()->size(), expected.size());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_EQ(result_opt->size(), expected.size());
     for (size_t s = 0; s < expected.size(); ++s) {
       SCOPED_TRACE(s);
-      ASSERT_SUCCESS((*result.Value())[s].EnsureRowsMaterialized());
-      auto& actual = (*result.Value())[s].rows;
+      ASSERT_SUCCESS((*result_opt)[s].EnsureRowsMaterialized());
+      auto& actual = (*result_opt)[s].rows;
       const auto order = [](const Row& row) { return row.ToString(); };
       std::ranges::sort(actual, {}, order);
       std::ranges::sort(expected[s], {}, order);
@@ -2339,12 +2369,15 @@ TEST_F(CompactAggregateTest, GroupingSetsWithFloatingKeysKeepNullTotals) {
         relational_detail::TryCompactGroupingSets(context, sets, input);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_EQ(result.Value()->size(), expected.size());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_EQ(result_opt->size(), expected.size());
     for (size_t s = 0; s < expected.size(); ++s) {
-      ASSERT_SUCCESS((*result.Value())[s].EnsureRowsMaterialized());
+      ASSERT_SUCCESS((*result_opt)[s].EnsureRowsMaterialized());
       EXPECT_TRUE(
-          std::ranges::is_permutation((*result.Value())[s].rows, expected[s]));
+          std::ranges::is_permutation((*result_opt)[s].rows, expected[s]));
     }
   }
 }
@@ -2435,11 +2468,14 @@ TEST_F(CompactAggregateTest, RankedGroupingSetsKeepTiesAndNullablePartitions) {
         context, sets, input, /*finest_keys_unique=*/true);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_EQ(result.Value()->size(), expected.size());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_EQ(result_opt->size(), expected.size());
     for (size_t s = 0; s < expected.size(); ++s) {
-      ASSERT_SUCCESS((*result.Value())[s].EnsureRowsMaterialized());
-      const auto& rows = (*result.Value())[s].rows;
+      ASSERT_SUCCESS((*result_opt)[s].EnsureRowsMaterialized());
+      const auto& rows = (*result_opt)[s].rows;
       if (s == 0 && kind != Input::kDouble && kind != Input::kEmpty) {
         EXPECT_LT(rows.size(),
                   static_cast<size_t>(categories * keys_per_category));
@@ -2483,6 +2519,7 @@ TEST_F(CompactAggregateTest, ConstantGroupingSetsKeepAggregateTypesAndNulls) {
         {Column("tag", ValueType::kVarChar), Column("day", ValueType::kDate),
          Column("v", ValueType::kDouble), Column("fee", ValueType::kDouble)});
     std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(total));
     for (int64_t i = 0; i < total; ++i) {
       rows.emplace_back(std::vector<Value>{
           Value(), Value::DateFromDays(-5),
@@ -2518,11 +2555,14 @@ TEST_F(CompactAggregateTest, ConstantGroupingSetsKeepAggregateTypesAndNulls) {
         relational_detail::TryCompactGroupingSets(context, sets, input);
 
     ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-    ASSERT_TRUE(result.Value().has_value());
-    ASSERT_EQ(result.Value()->size(), expected.size());
+    auto& result_opt = result.Value();
+    if (!result_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_EQ(result_opt->size(), expected.size());
     for (size_t s = 0; s < expected.size(); ++s) {
-      ASSERT_SUCCESS((*result.Value())[s].EnsureRowsMaterialized());
-      EXPECT_EQ((*result.Value())[s].rows, (std::vector<Row>{expected[s]}));
+      ASSERT_SUCCESS((*result_opt)[s].EnsureRowsMaterialized());
+      EXPECT_EQ((*result_opt)[s].rows, (std::vector<Row>{expected[s]}));
     }
   }
 }
@@ -2614,9 +2654,12 @@ TEST_F(CompactAggregateTest, ColumnarGroupingCoalescesDictionaryAndFlatPeers) {
                                                                input, aggs);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
-  const auto& out = result.Value()->rows;
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_SUCCESS(result_opt->EnsureRowsMaterialized());
+  const auto& out = result_opt->rows;
   ASSERT_EQ(out.size(), 4U);
   EXPECT_EQ(out[0], Row({Value(), Value(), Value(), Value(0.0), Value(4096)}));
   EXPECT_TRUE(std::isnan(out[1][0].AsDouble()));
@@ -2706,12 +2749,15 @@ TEST_F(CompactAggregateTest, PackedGroupingSetsResolveGatheredKeys) {
   auto result = relational_detail::TryCompactGroupingSets(context, sets, input);
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  ASSERT_EQ(result.Value()->size(), expected.size());
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  ASSERT_EQ(result_opt->size(), expected.size());
   for (size_t i = 0; i < expected.size(); ++i) {
-    ASSERT_SUCCESS((*result.Value())[i].EnsureRowsMaterialized());
+    ASSERT_SUCCESS((*result_opt)[i].EnsureRowsMaterialized());
     EXPECT_TRUE(
-        std::ranges::is_permutation((*result.Value())[i].rows, expected[i]));
+        std::ranges::is_permutation((*result_opt)[i].rows, expected[i]));
   }
 }
 
@@ -2801,9 +2847,12 @@ TEST_F(CompactAggregateTest, WideGroupingSetsPreserveSkewAndSignedTotals) {
           relational_detail::TryCompactGroupingSets(context, sets, input);
 
       ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-      ASSERT_TRUE(result.Value().has_value());
-      ASSERT_EQ(result.Value()->size(), sets.size());
-      for (auto& level : *result.Value()) {
+      auto& result_opt = result.Value();
+      if (!result_opt.has_value()) {
+        FAIL();
+      }
+      ASSERT_EQ(result_opt->size(), sets.size());
+      for (auto& level : *result_opt) {
         ASSERT_SUCCESS(level.EnsureRowsMaterialized());
       }
       const auto as_value = [&](Totals totals) {
@@ -2881,7 +2930,9 @@ TEST_F(CompactAggregateTest, CompactScalarDistinguishesInfinityFromOverflow) {
         const Value value =
             encoding == Values::kConstant ? Value(b == 0 ? 0.25 : 0.5)
             : encoding == Values::kDictionary
-                ? (b == 0 && r % 3 == 0 ? Value() : Value(1.0 + (r % 2)))
+                ? (b == 0 && r % 3 == 0
+                       ? Value()
+                       : Value(1.0 + static_cast<double>(r % 2)))
             : encoding == Values::kInfinity && b == 0 ? Value(inf)
             : r == 0                                  ? Value(max)
                                                       : Value();
@@ -2929,16 +2980,22 @@ TEST_F(CompactAggregateTest, CompactScalarDistinguishesInfinityFromOverflow) {
       EXPECT_EQ(stats.GetStatus().GetCode(), StatusCode::kIsInfinity);
     } else {
       ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
-      ASSERT_TRUE(stats.Value().has_value());
-      ASSERT_SUCCESS(stats.Value()->EnsureRowsMaterialized());
-      EXPECT_EQ(stats.Value()->rows,
+      auto& stats_opt = stats.Value();
+      if (!stats_opt.has_value()) {
+        FAIL();
+      }
+      ASSERT_SUCCESS(stats_opt->EnsureRowsMaterialized());
+      EXPECT_EQ(stats_opt->rows,
                 (std::vector<Row>{Row({Value(expected_sum), Value(-2.0),
                                        Value(expected_count)})}));
     }
     ASSERT_TRUE(text.HasValue()) << text.GetStatus();
-    ASSERT_TRUE(text.Value().has_value());
-    ASSERT_SUCCESS(text.Value()->EnsureRowsMaterialized());
-    EXPECT_EQ(text.Value()->rows,
+    auto& text_opt = text.Value();
+    if (!text_opt.has_value()) {
+      FAIL();
+    }
+    ASSERT_SUCCESS(text_opt->EnsureRowsMaterialized());
+    EXPECT_EQ(text_opt->rows,
               (std::vector<Row>{Row({Value("a"), Value("z")})}));
   }
 }
@@ -2989,8 +3046,11 @@ TEST_F(CompactAggregateTest, ParallelStatisticsKeepGroupsWithOnlyNullSamples) {
       context, stmt, input, aggs, {});
 
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_TRUE(result.Value().has_value());
-  EXPECT_TRUE(std::ranges::is_permutation(result.Value()->rows, expected));
+  auto& result_opt = result.Value();
+  if (!result_opt.has_value()) {
+    FAIL();
+  }
+  EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
 TEST(TypedStreamAggregateTest, VarcharRunEndOffsetsCrossFourGiB) {

@@ -156,12 +156,19 @@ class Coordinator {
 
   void WarmupConnections() {
     std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(remote_cap_));
     for (int i = 0; i < remote_cap_; ++i) {
-      threads.emplace_back([this, i] {
+      try {
+        threads.emplace_back([this, i] {
+          int fd = ConnectRemote();
+          std::scoped_lock lk(mu_);
+          remote_slots_[static_cast<size_t>(i)].fd = fd;
+        });
+      } catch (const std::system_error&) {
         int fd = ConnectRemote();
         std::scoped_lock lk(mu_);
         remote_slots_[static_cast<size_t>(i)].fd = fd;
-      });
+      }
     }
     for (auto& t : threads) {
       t.join();
@@ -579,7 +586,10 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   fs::path abs_o_key = fs::path(o_path).is_absolute()
                            ? fs::path(o_path)
                            : (fs::path(cwd) / o_path);
-  const std::string out_key = abs_o_key.lexically_normal().string();
+  std::error_code canon_ec;
+  fs::path canon_o_key = fs::weakly_canonical(abs_o_key, canon_ec);
+  const std::string out_key =
+      (canon_ec ? abs_o_key.lexically_normal() : canon_o_key).string();
   uint64_t my_out_gen = 0;
   std::shared_ptr<std::mutex> my_publish_mu;
   {
@@ -783,13 +793,19 @@ int main(int argc, char** argv) {
       }
       remote_port = static_cast<uint16_t>(parsed);
     } else if (a == "--local-jobs" && i + 1 < argc) {
-      if (!ParseIntArg(argv[++i], &local_cap) || local_cap < 0) {
-        std::fprintf(stderr, "distcomp_coord: invalid --local-jobs\n");
+      constexpr int kMaxJobs = 4096;
+      if (!ParseIntArg(argv[++i], &local_cap) || local_cap < 0 ||
+          local_cap > kMaxJobs) {
+        std::fprintf(stderr, "distcomp_coord: invalid --local-jobs (0..%d)\n",
+                     kMaxJobs);
         return 2;
       }
     } else if (a == "--remote-jobs" && i + 1 < argc) {
-      if (!ParseIntArg(argv[++i], &remote_cap) || remote_cap < 0) {
-        std::fprintf(stderr, "distcomp_coord: invalid --remote-jobs\n");
+      constexpr int kMaxJobs = 4096;
+      if (!ParseIntArg(argv[++i], &remote_cap) || remote_cap < 0 ||
+          remote_cap > kMaxJobs) {
+        std::fprintf(stderr, "distcomp_coord: invalid --remote-jobs (0..%d)\n",
+                     kMaxJobs);
         return 2;
       }
     } else if (a == "--trace" && i + 1 < argc) {

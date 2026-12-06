@@ -147,8 +147,10 @@ def main() -> None:
             for detail in failures_by_test.get(f, []):
                 print(f"      {detail}")
 
-    if proc.returncode or failed:
+    if proc.returncode or failed or total == 0:
         if not failed:
+            if total == 0:
+                print("ERROR: 0 compliance tests ran.", file=sys.stderr)
             print(stdout, file=sys.stderr)
         sys.exit(1)
 

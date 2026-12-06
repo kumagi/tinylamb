@@ -475,11 +475,8 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
       return false;
     }
     std::string upper;
-    if (ComputePrefixUpperBound(prefix, &upper) &&
-        minimum_->value.varchar_value >= upper) {
-      return false;
-    }
-    return true;
+    return !ComputePrefixUpperBound(prefix, &upper) ||
+           minimum_->value.varchar_value < upper;
   }
   // Timestamp-formatted strings compare by instant rather than raw byte order
   // when both operands look like timestamps; keep the zone conservative.
@@ -1106,7 +1103,7 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
           op != BinaryOperation::kLessThanEquals &&
           op != BinaryOperation::kGreaterThan &&
           op != BinaryOperation::kGreaterThanEquals &&
-          !(op == BinaryOperation::kLike && !flipped)) {
+          (op != BinaryOperation::kLike || flipped)) {
         return kKleeneAll;
       }
       const int off = schema.Offset(col_expr->AsColumnValue().GetColumnName());

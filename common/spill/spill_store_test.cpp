@@ -607,6 +607,7 @@ TEST(SpillStoreTest, WriterReaderEdgeCasesAndSeekReadUpTo) {
   EXPECT_EQ(w2.Write("efghijklmnop", 12), Status::kSuccess);
   SpillSegmentWriter w3(&store, 16);
   w3 = std::move(w2);
+  // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
   auto empty_or = w1.Finish(/*keep_empty=*/false);
   ASSERT_TRUE(empty_or.HasValue());
   EXPECT_EQ(empty_or.Value(), kInvalidSpillSegmentId);

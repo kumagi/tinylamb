@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -1096,7 +1097,9 @@ TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
         UnaryExpressionExp(ColumnValueExp("x"), UnaryOperation::kMinus)}},
       ConstantValueExp(Value(int64_t{0})));
   const auto bc = BytecodeCompiler::Compile(neg_safe, schema);
-  ASSERT_TRUE(bc.has_value());
+  if (!bc.has_value()) {
+    FAIL() << "expected compiled bytecode";
+  }
   auto jit = JitBranchlessProgram::Compile(*bc, schema);
   if (!jit) {
     GTEST_SKIP() << "LLVM JIT unavailable";
@@ -1179,8 +1182,10 @@ TEST(JitTest, BranchlessCachePreservesReferencedColumnsAcrossColumnOffsets) {
       BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
                           ColumnValueExp("c")),
       schema);
-  ASSERT_TRUE(bc_a.has_value() && bc_b.has_value() && bc_ca.has_value() &&
-              bc_bc.has_value());
+  if (!bc_a.has_value() || !bc_b.has_value() || !bc_ca.has_value() ||
+      !bc_bc.has_value()) {
+    FAIL() << "expected compiled bytecode";
+  }
 
   auto jit_a = JitBranchlessProgram::Compile(*bc_a, schema);
   if (!jit_a) {
@@ -1189,12 +1194,83 @@ TEST(JitTest, BranchlessCachePreservesReferencedColumnsAcrossColumnOffsets) {
   auto jit_b = JitBranchlessProgram::Compile(*bc_b, schema);
   auto jit_ca = JitBranchlessProgram::Compile(*bc_ca, schema);
   auto jit_bc = JitBranchlessProgram::Compile(*bc_bc, schema);
-  ASSERT_TRUE(jit_b.has_value() && jit_ca.has_value() && jit_bc.has_value());
+  if (!jit_b.has_value() || !jit_ca.has_value() || !jit_bc.has_value()) {
+    FAIL() << "expected compiled JIT programs";
+  }
 
   EXPECT_EQ(jit_a->ReferencedColumns(), (std::vector<uint16_t>{0}));
   EXPECT_EQ(jit_b->ReferencedColumns(), (std::vector<uint16_t>{1}));
   EXPECT_EQ(jit_ca->ReferencedColumns(), (std::vector<uint16_t>{2, 0}));
   EXPECT_EQ(jit_bc->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));
+}
+
+TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
+  struct ScopedEnv {
+    const char* name;
+    std::string prev;
+    bool had_prev{false};
+    explicit ScopedEnv(const char* n) : name(n) {
+      if (const char* v = ::tinylamb::platform::GetEnv(name)) {
+        prev = v;
+        had_prev = true;
+      }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
+    ~ScopedEnv() {
+      if (had_prev) {
+        (void)::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
+      } else {
+        (void)::tinylamb::platform::UnsetEnv(name);
+      }
+    }
+  };
+
+  ScopedEnv thr_guard("TINYLAMB_JIT_THRESHOLD_ROWS");
+  ScopedEnv early_guard("TINYLAMB_JIT_EARLY_PROMOTION_ROWS");
+  (void)::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_THRESHOLD_ROWS");
+  (void)::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS");
+
+  EXPECT_EQ(JitDefaultThresholdRows(), 65536U);
+  EXPECT_EQ(JitEarlyPromotionRows(), 16384U);
+
+  for (const char* bad : {"", "-1", " -1", "+100", " 100", "100x",
+                          "99999999999999999999999999999999"}) {
+    ASSERT_EQ(
+        ::tinylamb::platform::SetEnv("TINYLAMB_JIT_THRESHOLD_ROWS", bad, 1), 0);
+    ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS",
+                                           bad, 1),
+              0);
+    EXPECT_EQ(JitDefaultThresholdRows(), 65536U) << "bad=" << bad;
+    EXPECT_EQ(JitEarlyPromotionRows(), 16384U) << "bad=" << bad;
+  }
+
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_JIT_THRESHOLD_ROWS", "4096", 1),
+      0);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "0", 1),
+      0);
+  EXPECT_EQ(JitDefaultThresholdRows(), 4096U);
+  EXPECT_EQ(JitEarlyPromotionRows(), 0U);
+}
+
+TEST(JitTest, BranchlessJitDeclinesUnknownUnaryInt64Op) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  BytecodeProgram program;
+  program.SetResultType(ValueType::kInt64);
+  uint16_t const_idx = 0;
+  ASSERT_TRUE(program.AddConstant(Value(int64_t{1}), &const_idx));
+  program.AddInstruction(
+      {.opcode = BytecodeOp::kLoadConstant, .operand = const_idx});
+  program.AddInstruction({.opcode = BytecodeOp::kUnaryInt64,
+                          .unary = static_cast<UnaryOperation>(99)});
+
+  auto compiled = JitBranchlessProgram::Compile(program, schema);
+
+  EXPECT_FALSE(compiled.has_value());
 }
 
 }  // namespace tinylamb

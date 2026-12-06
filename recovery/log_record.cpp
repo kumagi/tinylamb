@@ -16,6 +16,8 @@
 
 #include "recovery/log_record.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,7 +83,8 @@ bool DecodeBatchPrefixes(std::string_view packed, std::string_view suffix,
   if (packed.size() < sizeof(uint32_t)) {
     return false;
   }
-  const uint32_t count = ReadU32(packed.data());
+  uint32_t count = 0;
+  std::memcpy(&count, packed.data(), sizeof(count));
   if (count == 0 || count > LogRecord::kMaxLsmBatchKeys) {
     return false;
   }
@@ -235,9 +238,9 @@ LogRecord LogRecord::LsmPutBatchLogRecord(
     bytes += sizeof(uint16_t) + prefix.size();
   }
   ret.redo_data.reserve(bytes);
-  char count[sizeof(uint32_t)];
-  WriteU32(count, static_cast<uint32_t>(prefixes.size()));
-  ret.redo_data.append(count, sizeof(count));
+  std::array<char, sizeof(uint32_t)> count{};
+  WriteU32(count.data(), static_cast<uint32_t>(prefixes.size()));
+  ret.redo_data.append(count.data(), count.size());
   for (const std::string& prefix : prefixes) {
     ret.redo_data.push_back(static_cast<char>(prefix.size() & 0xFFU));
     ret.redo_data.push_back(static_cast<char>((prefix.size() >> 8U) & 0xFFU));
@@ -273,12 +276,8 @@ bool LogRecord::LsmBatchContainsKey(std::string_view full_key) const {
   }
   const std::string_view wanted =
       full_key.substr(0, full_key.size() - key.size());
-  for (const std::string_view prefix : prefixes) {
-    if (prefix == wanted) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(
+      prefixes, [wanted](std::string_view prefix) { return prefix == wanted; });
 }
 
 std::vector<LogRecord> LogRecord::ExpandLsmPutBatch() const {

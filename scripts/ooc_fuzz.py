@@ -1137,9 +1137,9 @@ def minimize_bucket(runner: Runner, bucket_dir: Path,
             if new_dir.exists():
                 print(f"  signature changed to {outcome.signature} but bucket "
                       f"{new_dir.name} already exists; leaving both")
-            else:
-                bucket_dir.rename(new_dir)
-                bucket_dir = new_dir
+                return
+            bucket_dir.rename(new_dir)
+            bucket_dir = new_dir
         (bucket_dir / "SIGNATURE").write_text(outcome.signature + "\n")
         # The report and --known matching read summary.json, not the bucket
         # directories, so rename the keys there too.

@@ -204,7 +204,7 @@ CompactDoubleAvx2(const int64_t* values, uint32_t* positions, uint32_t count,
         _mm256_cmp_pd(v, lo, lower_inclusive ? _CMP_GE_OQ : _CMP_GT_OQ);
     const __m256d le =
         _mm256_cmp_pd(v, hi, upper_inclusive ? _CMP_LE_OQ : _CMP_LT_OQ);
-    uint32_t mask =
+    auto mask =
         static_cast<uint32_t>(_mm256_movemask_pd(_mm256_and_pd(ge, le)));
     while (mask != 0) {
       positions[out++] = rows[std::countr_zero(mask)];

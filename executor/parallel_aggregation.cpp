@@ -1848,12 +1848,24 @@ size_t ParallelAggregationExecutor::NextBatch(DataChunk* destination,
   if (max_rows == 0) {
     return 0;
   }
-  Row row;
-  if (!Execute(&row)) {
+  try {
+    Row row;
+    if (!Execute(&row)) {
+      return 0;
+    }
+    destination->Append(std::move(row));
+    return 1;
+  } catch (const std::bad_alloc&) {
+    errored_ = true;
+    error_ = Status::kMemoryLimitExceeded;
+    FailWith(error_);
+    return 0;
+  } catch (const std::exception& e) {
+    errored_ = true;
+    error_ = StatusError(StatusCode::kRuntimeError, e.what());
+    FailWith(error_);
     return 0;
   }
-  destination->Append(std::move(row));
-  return 1;
 }
 
 void ParallelAggregationExecutor::Dump(std::ostream& out, int indent) const {

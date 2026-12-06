@@ -379,7 +379,7 @@ Schema BuildSimpleProjectionSchema(
       cols.push_back(std::move(out));
     }
   }
-  return Schema("", std::move(cols));
+  return {"", std::move(cols)};
 }
 
 bool TryFuseFilterProjectIntoRange(
@@ -413,8 +413,9 @@ bool TryFuseFilterProjectIntoRange(
     return false;
   }
   const auto* filter_op =
-      static_cast<const FilterOp*>((*operators)[filter_idx].get());
-  if (filter_op->InputSchema().ColumnCount() != src_schema.ColumnCount()) {
+      dynamic_cast<const FilterOp*>((*operators)[filter_idx].get());
+  if (filter_op == nullptr ||
+      filter_op->InputSchema().ColumnCount() != src_schema.ColumnCount()) {
     return false;
   }
 
@@ -1645,13 +1646,17 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       join_ctx->build_source_weak = build_stream.source;
       join_ctx->build_ops_explain = build_stream.operators;
 
-      auto build_sink = std::make_shared<OocHashBuildSink>(
-          join_ctx, join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild");
+      auto make_build_sink = [&]() {
+        return std::make_shared<OocHashBuildSink>(
+            join_ctx,
+            join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild");
+      };
       if (!use_semi_reduction) {
         // Schedule outer HashBuild BEFORE lowering `probe_plan` so that in a
         // 3+ table join chain the outer build finishes and publishes its
         // dynamic filter BEFORE any inner HashBuild inside `probe_plan` starts
         // scanning its own leaf source.
+        auto build_sink = make_build_sink();
         const size_t build_stage_id = graph->stages.size();
         graph->stages.push_back(PipelineStage{
             .id = build_stage_id,
@@ -1701,6 +1706,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               .output_binding = nullptr,
           });
         }
+        auto build_sink = make_build_sink();
         const size_t build_stage_id = graph->stages.size();
         graph->stages.push_back(PipelineStage{
             .id = build_stage_id,

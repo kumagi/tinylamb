@@ -42,6 +42,7 @@
 #ifndef TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 #define TINYLAMB_COMMON_RUNTIME_FILTER_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -444,7 +445,7 @@ void ResetRuntimeFilterPushdownTelemetry();
 // runtime filter creation and probe-side scan evaluation.
 inline void AppendTupleKeyInt64(std::string* buf, int64_t v) {
   const auto u = static_cast<uint64_t>(v);
-  const char bytes[8] = {
+  const std::array<char, 8> bytes = {
       static_cast<char>(u & 0xFFU),
       static_cast<char>((u >> 8) & 0xFFU),
       static_cast<char>((u >> 16) & 0xFFU),
@@ -454,19 +455,19 @@ inline void AppendTupleKeyInt64(std::string* buf, int64_t v) {
       static_cast<char>((u >> 48) & 0xFFU),
       static_cast<char>((u >> 56) & 0xFFU),
   };
-  buf->append(bytes, 8);
+  buf->append(bytes.data(), bytes.size());
 }
 
 inline void AppendTupleKeyString(std::string* buf, std::string_view s,
                                  bool case_insensitive) {
   const auto len = static_cast<uint32_t>(s.size());
-  const char hdr[4] = {
+  const std::array<char, 4> hdr = {
       static_cast<char>(len & 0xFFU),
       static_cast<char>((len >> 8) & 0xFFU),
       static_cast<char>((len >> 16) & 0xFFU),
       static_cast<char>((len >> 24) & 0xFFU),
   };
-  buf->append(hdr, 4);
+  buf->append(hdr.data(), hdr.size());
   if (!case_insensitive) {
     buf->append(s.data(), s.size());
     return;

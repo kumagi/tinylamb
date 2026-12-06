@@ -505,16 +505,15 @@ def _collect_findings_locked(campaign_dir: pathlib.Path) -> dict[str, Any]:
       write_text_atomic(dest_report, report_text)
 
     dest_sql = sql_dir / f"{stem}.sql"
-    if not dest_sql.exists():
-      sql_content = build_standalone_sql(
-          fuzzer=fuzzer,
-          seed=str(seed),
-          category=oracle_tag,
-          setup_sqls=parsed["setup"],
-          failing_sqls=failing_sqls,
-          report_text=report_text,
-      )
-      write_text_atomic(dest_sql, sql_content)
+    sql_content = build_standalone_sql(
+        fuzzer=fuzzer,
+        seed=str(seed),
+        category=oracle_tag,
+        setup_sqls=parsed["setup"],
+        failing_sqls=failing_sqls,
+        report_text=report_text,
+    )
+    write_text_atomic(dest_sql, sql_content)
 
     mtime = discovered_at_utc(test_path)
     records.append({
@@ -603,18 +602,17 @@ def _collect_findings_locked(campaign_dir: pathlib.Path) -> dict[str, Any]:
       if setup_sqls and not is_session_pseudo_ddl(setup_sqls[-1]):
           failing_sqls = [setup_sqls.pop()]
       dest_sql = sql_dir / f"{art_id}.sql"
-      if not dest_sql.exists():
-        sql_content = build_standalone_sql(
-            fuzzer=fuzzer,
-            seed=artifact.name,
-            category=f"{category} ({sig_detail})",
-            # Keep all setup statements: truncating to the last 50 can drop
-            # the CREATE TABLE for the table the failing query touches.
-            setup_sqls=setup_sqls,
-            failing_sqls=failing_sqls,
-            report_text=snippet,
-        )
-        dest_sql.write_text(sql_content, encoding="utf-8")
+      sql_content = build_standalone_sql(
+          fuzzer=fuzzer,
+          seed=artifact.name,
+          category=f"{category} ({sig_detail})",
+          # Keep all setup statements: truncating to the last 50 can drop
+          # the CREATE TABLE for the table the failing query touches.
+          setup_sqls=setup_sqls,
+          failing_sqls=failing_sqls,
+          report_text=snippet,
+      )
+      write_text_atomic(dest_sql, sql_content)
 
       mtime = discovered_at_utc(artifact)
       records.append({
@@ -855,6 +853,12 @@ def merge_into(incoming_dir: pathlib.Path,
   """Adds incoming findings to the local store without removing anything."""
   if not incoming_dir.is_dir():
     raise SystemExit(f"merge source is not a directory: {incoming_dir}")
+  with _collect_lock(findings_dir):
+    return _merge_into_locked(incoming_dir, findings_dir)
+
+
+def _merge_into_locked(incoming_dir: pathlib.Path,
+                       findings_dir: pathlib.Path) -> dict[str, Any]:
   findings_dir.mkdir(parents=True, exist_ok=True)
   retired_records = read_records_file(findings_dir / "retired.jsonl")
   retired = {r.get("id") for r in retired_records if r.get("id") is not None}
@@ -925,6 +929,12 @@ def merge_small_into(incoming_dir: pathlib.Path,
   this store still holds that the remote no longer reports."""
   if not incoming_dir.is_dir():
     raise SystemExit(f"merge source is not a directory: {incoming_dir}")
+  with _collect_lock(findings_dir):
+    return _merge_small_into_locked(incoming_dir, findings_dir)
+
+
+def _merge_small_into_locked(incoming_dir: pathlib.Path,
+                             findings_dir: pathlib.Path) -> dict[str, Any]:
   findings_dir.mkdir(parents=True, exist_ok=True)
   excluded = retired_file_paths(read_records_file(findings_dir / "retired.jsonl"))
   excluded.update({"SUMMARY.md", "retired.jsonl"})
@@ -987,6 +997,13 @@ def retire(findings_dir: pathlib.Path, ids: list[str], bug_ids: list[str],
   if not evidence.strip():
     raise SystemExit("--evidence is required (test name, replay command, "
                      "commit, ...)")
+  with _collect_lock(findings_dir):
+    return _retire_locked(findings_dir, ids, bug_ids, reason, evidence)
+
+
+def _retire_locked(findings_dir: pathlib.Path, ids: list[str],
+                   bug_ids: list[str], reason: str,
+                   evidence: str) -> dict[str, Any]:
   records = read_records(findings_dir)
   wanted_ids, wanted_bugs = set(ids), set(bug_ids)
   ooc_ids = {i for i in wanted_ids if i.startswith("ooc/")}

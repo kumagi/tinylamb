@@ -1027,21 +1027,21 @@ TEST(DataChunkTest, NullableSimdSelectionMatchesScalarAcrossNullRatios) {
       BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
       BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals};
 
-  for (int null_pct : {0, 1, 10, 50, 100}) {
+  for (size_t null_pct :
+       {size_t{0}, size_t{1}, size_t{10}, size_t{50}, size_t{100}}) {
     DataChunk input(schema, kRows);
     std::vector<std::optional<int64_t>> expected_k;
     expected_k.reserve(kRows);
     for (size_t i = 0; i < kRows; ++i) {
       const bool is_null =
-          (null_pct == 100) ||
-          (null_pct > 0 && (static_cast<int>(i % 100) < null_pct));
-      const int64_t val = static_cast<int64_t>(i);
+          (null_pct == 100) || (null_pct > 0 && (i % 100) < null_pct);
+      const auto val = static_cast<int64_t>(i);
       if (is_null) {
         input.Append(Row({Value(), Value(val * 2)}));
-        expected_k.push_back(std::nullopt);
+        expected_k.emplace_back(std::nullopt);
       } else {
         input.Append(Row({Value(val), Value(val * 2)}));
-        expected_k.push_back(val);
+        expected_k.emplace_back(val);
       }
     }
 
@@ -1054,10 +1054,11 @@ TEST(DataChunkTest, NullableSimdSelectionMatchesScalarAcrossNullRatios) {
 
       std::vector<int64_t> want_rows;
       for (size_t i = 0; i < kRows; ++i) {
-        if (!expected_k[i].has_value()) {
+        const auto& opt = expected_k[i];
+        if (!opt.has_value()) {
           continue;
         }
-        const int64_t v = *expected_k[i];
+        const int64_t v = *opt;
         bool match = false;
         switch (op) {
           case BinaryOperation::kEquals:
@@ -1195,7 +1196,7 @@ TEST(SimdComparisonKernelTest, CompareDoubleVectorsNaNAndSignedZero) {
     rhs.push_back(i % 11 == 0 ? qnan : static_cast<double>(i % 13) * 0.5);
   }
 
-  const BinaryOperation ops[] = {
+  const std::array ops = {
       BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
       BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
       BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
@@ -1260,13 +1261,13 @@ TEST(SimdComparisonKernelTest, CompareStringPrefixAndEmbeddedNul) {
     views.emplace_back(s);
   }
 
-  const std::string targets_storage[] = {
+  const std::array<std::string, 4> targets_storage = {
       "",
       "abcdefgh",
       "abcdefgh1",
       std::string("abc\0def", 7),
   };
-  const BinaryOperation ops[] = {
+  const std::array ops = {
       BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
       BinaryOperation::kLessThan,    BinaryOperation::kLessThanEquals,
       BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals,
@@ -1315,7 +1316,7 @@ TEST(ValidityBitmapTest, SimdBulkOpsSelectionAndRankScatter) {
   ValidityBitmap b(kN, false);
   std::vector<uint32_t> src(kN);
   for (size_t i = 0; i < kN; ++i) {
-    src[i] = static_cast<uint32_t>(i * 3 + 7);
+    src[i] = static_cast<uint32_t>((i * 3) + 7);
     if (i < 64 || (i % 3 == 0)) {
       a.SetBit(i);
     }
@@ -1686,6 +1687,26 @@ TEST(DataChunkTest, CompactInt64ClosedRangePreservesOrderAndBoundaries) {
   EXPECT_EQ(platform::CompactInt64ClosedRange(values.data(), positions.data(),
                                               out, 10, -10),
             0U);
+}
+
+TEST(DataChunkTest, AppendFromNullWithMismatchedCollationPreservesTags) {
+  ColumnVector ci_src(ValueType::kVarChar);
+  ci_src.Append(Value("Alpha").WithCollation(
+      static_cast<uint8_t>(Collation::kCaseInsensitive)));
+
+  ColumnVector bin_null_src(ValueType::kVarChar);
+  bin_null_src.Append(
+      Value("Beta").WithCollation(static_cast<uint8_t>(Collation::kBinary)));
+  bin_null_src.Append(Value());
+
+  ColumnVector dst(ValueType::kVarChar);
+  dst.AppendFrom(ci_src, 0);
+  dst.AppendFrom(bin_null_src, 1);
+
+  EXPECT_TRUE(dst.IsHeterogeneous());
+  EXPECT_EQ(dst.ValueAt(0).Collation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+  EXPECT_TRUE(dst.ValueAt(1).IsNull());
 }
 
 }  // namespace tinylamb

@@ -1341,12 +1341,13 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   const size_t max_slot = std::numeric_limits<slot_t>::max();
   for (size_t i = 0; i < suffix_keys_.size(); ++i) {
     int off = -1;
-    if (suffix_keys_[i].column_slot.has_value()) {
-      if (*suffix_keys_[i].column_slot >= base_cols) {
+    if (const auto col_slot = suffix_keys_[i].column_slot;
+        col_slot.has_value()) {
+      if (*col_slot >= base_cols) {
         return StatusError(StatusCode::kInvalidArgument,
                            "sort key column index out of range");
       }
-      off = static_cast<int>(*suffix_keys_[i].column_slot);
+      off = static_cast<int>(*col_slot);
     } else if (suffix_keys_[i].expression &&
                suffix_keys_[i].expression->Type() == TypeTag::kColumnValue) {
       off = schema_.Offset(

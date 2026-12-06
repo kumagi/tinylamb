@@ -1159,7 +1159,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       const size_t n_words =
           d_span > 0 ? static_cast<size_t>((d_span + 63ULL) >> 6U) : 0;
       const uint64_t total_bytes =
-          static_cast<uint64_t>(k_span) * static_cast<uint64_t>(n_words) * 8ULL;
+          k_span * static_cast<uint64_t>(n_words) * 8ULL;
       if (k_span_ok && d_span_ok && total_bytes <= 64ULL * 1024ULL * 1024ULL) {
         QueryMemoryCharge bitset_charge;
         if (total_bytes == 0 ||
@@ -1916,18 +1916,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                   const int64_t* a1 =
                       decode_scratch.blk1b.columns[agg_col_pos[1]]
                           .int_cells.data();
-                  double* s0 = wa.sums[0].data();
+                  double* sum0 = wa.sums[0].data();
                   int64_t* c0 = wa.cnts[0].data();
-                  double* s1 = wa.sums[1].data();
+                  double* sum1 = wa.sums[1].data();
                   int64_t* c1 = wa.cnts[1].data();
                   for (size_t r = 0; r < nrows; ++r) {
                     const auto koff =
                         static_cast<size_t>(static_cast<uint64_t>(kvals[r]) -
                                             static_cast<uint64_t>(k_min));
                     seen[koff] = 1U;
-                    s0[koff] += std::bit_cast<double>(a0[r]);
+                    sum0[koff] += std::bit_cast<double>(a0[r]);
                     ++c0[koff];
-                    s1[koff] += std::bit_cast<double>(a1[r]);
+                    sum1[koff] += std::bit_cast<double>(a1[r]);
                     ++c1[koff];
                   }
                 } else {
