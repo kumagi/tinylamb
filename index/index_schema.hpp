@@ -29,10 +29,12 @@
 #include "common/constants.hpp"
 #include "common/serdes.hpp"
 #include "page/row_position.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb {
 struct Row;
+class Schema;
 class Encoder;
 class Decoder;
 
@@ -93,6 +95,18 @@ class IndexSchema {
   bool operator==(const IndexSchema& rhs) const = default;
 
   [[nodiscard]] std::string GenerateKey(const Row& row) const;
+  [[nodiscard]] Collation KeyCollation(size_t index) const {
+    if (index < key_collations_.size()) {
+      return static_cast<Collation>(key_collations_[index]);
+    }
+    return Collation::kNone;
+  }
+  [[nodiscard]] bool HasCaseInsensitiveKey() const {
+    return std::ranges::any_of(key_collations_, [](uint8_t c) {
+      return static_cast<Collation>(c) == Collation::kCaseInsensitive;
+    });
+  }
+  void PopulateKeyCollations(const Schema& schema);
   [[nodiscard]] bool IsUnique() const {
     return mode_ == IndexMode::kUnique || mode_ == IndexMode::kVersionedUnique;
   }
@@ -121,6 +135,8 @@ class IndexSchema {
   std::vector<slot_t> key_;
   std::vector<slot_t> include_;
   IndexMode mode_{IndexMode::kUnique};
+  // Per-key-column Collation values (empty when every key column has kNone).
+  std::vector<uint8_t> key_collations_;
 };
 
 }  // namespace tinylamb

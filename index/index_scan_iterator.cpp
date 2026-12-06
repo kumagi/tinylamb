@@ -43,15 +43,22 @@
 namespace tinylamb {
 namespace {
 
-std::string EncodeParts(const std::vector<Value>& parts,
+std::string EncodeParts(const Index& index, const std::vector<Value>& parts,
                         size_t* encoded_count = nullptr) {
   std::string encoded;
   size_t count = 0;
-  for (const Value& value : parts) {
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const Value& value = parts[i];
     if (value.IsNull()) {
       break;
     }
-    encoded += value.EncodeMemcomparableFormat();
+    if (index.sc_.KeyCollation(i) == Collation::kCaseInsensitive &&
+        value.type == ValueType::kVarChar && !value.IsInterval()) {
+      encoded += Value(FoldCaseForCollation(value.value.varchar_value))
+                     .EncodeMemcomparableFormat();
+    } else {
+      encoded += value.EncodeMemcomparableFormat();
+    }
     ++count;
   }
   if (encoded_count != nullptr) {
@@ -63,7 +70,7 @@ std::string EncodeParts(const std::vector<Value>& parts,
 std::string EncodeEndParts(const Index& index,
                            const std::vector<Value>& parts) {
   size_t encoded_count = 0;
-  std::string encoded = EncodeParts(parts, &encoded_count);
+  std::string encoded = EncodeParts(index, parts, &encoded_count);
   if (!encoded.empty() && encoded_count < index.sc_.key_.size()) {
     encoded.push_back(static_cast<char>(0xff));
   }
@@ -201,7 +208,7 @@ IndexScanIterator::IndexScanIterator(
     status_ = Status::kConflicts;
     return;
   }
-  iter_ = BPlusTreeIterator(&bpt_, &txn, EncodeParts(begin_key),
+  iter_ = BPlusTreeIterator(&bpt_, &txn, EncodeParts(index, begin_key),
                             EncodeEndParts(index, end_key), ascending);
   if (!iter_.IsValid()) {
     status_ = iter_.GetStatus();
@@ -266,7 +273,7 @@ StatusOr<std::vector<Row>> IndexScanIterator::PartitionBoundaries(
     const std::vector<Value>& end_key, size_t leaves_per_partition) {
   BPlusTree tree(index.Root());
   ASSIGN_OR_RETURN(std::vector<std::string>, encoded,
-                   tree.ScanPartitionBoundaries(txn, EncodeParts(begin_key),
+                   tree.ScanPartitionBoundaries(txn, EncodeParts(index, begin_key),
                                                 EncodeEndParts(index, end_key),
                                                 leaves_per_partition));
   std::vector<Row> boundaries;
@@ -304,7 +311,7 @@ bool IndexScanIterator::EncodedKeyMayOverlap(
       std::ranges::any_of(end_key, collated)) {
     return true;
   }
-  const std::string begin = EncodeParts(begin_key);
+  const std::string begin = EncodeParts(index, begin_key);
   const std::string end = EncodeEndParts(index, end_key);
   return (begin.empty() || key >= begin) && (end.empty() || key <= end);
 }
@@ -895,7 +902,8 @@ Row& IndexScanIterator::operator*() {
 }
 
 bool IndexScanIterator::TryReadIndexOnly(Row* dst) const {
-  if (!IsValid() || index_.RetainsDeletedEntries()) {
+  if (!IsValid() || index_.RetainsDeletedEntries() ||
+      index_.sc_.HasCaseInsensitiveKey()) {
     return false;
   }
   static const bool visibility_map_disabled =

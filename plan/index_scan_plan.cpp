@@ -32,6 +32,7 @@
 #include "index/index.hpp"
 #include "plan/index_skip_scan_plan.hpp"
 #include "table/table.hpp"
+#include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -462,6 +463,18 @@ bool IndexScanPlan::IsOrderedBy(
   return true;
 }
 
+Collation IndexScanPlan::OrderCollation() const {
+  for (const ColumnName& col_name : provided_order_) {
+    const int off = table_.GetSchema().Offset(col_name);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(static_cast<size_t>(off)).GetCollation() ==
+            static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+      return Collation::kCaseInsensitive;
+    }
+  }
+  return Collation::kNone;
+}
+
 namespace {
 
 void WriteIndexKeyTuple(std::ostream& o, const std::vector<Value>& key) {
@@ -597,29 +610,53 @@ const Value* BoundConstant(const Expression& expression) {
   return &expression->AsConstantValue().GetValue();
 }
 
+std::optional<Value> IndexBoundConstantForColumn(const Column& col,
+                                                 const Value& constant) {
+  if (constant.IsNull() || constant.type != col.Type() ||
+      constant.IsUnsigned() != col.IsUnsigned() ||
+      col.Type() == ValueType::kArray) {
+    return std::nullopt;
+  }
+  if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+    if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
+      return std::nullopt;
+    }
+    if (constant.type == ValueType::kVarChar && !constant.IsInterval()) {
+      return Value(FoldCaseForCollation(constant.value.varchar_value));
+    }
+    return constant;
+  }
+  if (constant.IsCaseInsensitive()) {
+    return std::nullopt;
+  }
+  return constant;
+}
+
 std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
-    std::string_view pattern) {
+    std::string_view pattern, bool case_insensitive = false) {
   if (pattern.empty()) {
     return std::nullopt;
   }
   const size_t first_wildcard = pattern.find_first_of("%_\\");
-  const std::string_view prefix = first_wildcard == std::string_view::npos
-                                      ? pattern
-                                      : pattern.substr(0, first_wildcard);
-  if (prefix.empty()) {
+  const std::string_view raw_prefix = first_wildcard == std::string_view::npos
+                                          ? pattern
+                                          : pattern.substr(0, first_wildcard);
+  if (raw_prefix.empty()) {
     return std::nullopt;
   }
-  for (const char byte : prefix) {
+  for (const char byte : raw_prefix) {
     if (static_cast<unsigned char>(byte) >= 0x80) {
       return std::nullopt;
     }
   }
-  if (static_cast<unsigned char>(prefix.back()) == 0x7f) {
+  std::string lower = case_insensitive ? FoldCaseForCollation(raw_prefix)
+                                       : std::string(raw_prefix);
+  if (static_cast<unsigned char>(lower.back()) == 0x7f) {
     return std::nullopt;
   }
-  std::string upper(prefix);
+  std::string upper = lower;
   ++upper.back();
-  return std::pair{std::string(prefix), std::move(upper)};
+  return std::pair{std::move(lower), std::move(upper)};
 }
 
 std::optional<Value> MinNonNullValueForColumn(const Column& col) {
@@ -672,8 +709,6 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
         continue;
       }
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      const ValueType column_type = col.Type();
-      const bool column_unsigned = col.IsUnsigned();
       std::vector<Value> points;
       points.reserve(in.list_.size());
       bool indexable = true;
@@ -682,13 +717,12 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
         if (point == nullptr || point->IsNull()) {
           continue;
         }
-        if (point->type != column_type || point->IsCaseInsensitive() ||
-            point->IsUnsigned() != column_unsigned ||
-            column_type == ValueType::kArray) {
+        const auto bound = IndexBoundConstantForColumn(col, *point);
+        if (!bound) {
           indexable = false;
           break;
         }
-        points.push_back(*point);
+        points.push_back(*bound);
       }
       if (indexable && !points.empty()) {
         auto& bucket = point_sets[static_cast<slot_t>(offset)];
@@ -721,16 +755,21 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
     if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
         binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue) {
       const Value* pattern = BoundConstant(binary.Right());
-      if (pattern != nullptr && !pattern->IsNull() &&
-          pattern->type == ValueType::kVarChar &&
-          !pattern->IsCaseInsensitive()) {
-        if (const auto bounds =
-                LikePrefixBounds(pattern->value.varchar_value)) {
-          const int offset =
-              schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-          if (offset >= 0 &&
-              schema.GetColumn(static_cast<size_t>(offset)).Type() ==
-                  ValueType::kVarChar) {
+      const int offset =
+          schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+      if (offset >= 0 && pattern != nullptr && !pattern->IsNull() &&
+          pattern->type == ValueType::kVarChar) {
+        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+        const bool col_ci =
+            col.GetCollation() ==
+            static_cast<uint8_t>(Collation::kCaseInsensitive);
+        const bool pattern_ok =
+            col_ci ? pattern->Collation() !=
+                         static_cast<uint8_t>(Collation::kBinary)
+                   : !pattern->IsCaseInsensitive();
+        if (col.Type() == ValueType::kVarChar && pattern_ok) {
+          if (const auto bounds =
+                  LikePrefixBounds(pattern->value.varchar_value, col_ci)) {
             BoundRange& range = ranges[static_cast<slot_t>(offset)];
             const Value lower(std::string(bounds->first));
             const Value upper(std::string(bounds->second));
@@ -772,13 +811,11 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       continue;
     }
     const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-    if (constant->type != col.Type() || constant->IsCaseInsensitive() ||
-        constant->IsUnsigned() != col.IsUnsigned() ||
-        col.Type() == ValueType::kArray) {
+    const auto bound = IndexBoundConstantForColumn(col, *constant);
+    if (!bound) {
       continue;
     }
-    ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *constant,
-                                               direction);
+    ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *bound, direction);
   }
 
   if (want_points) {

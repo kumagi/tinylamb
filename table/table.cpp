@@ -55,6 +55,7 @@
 #include "table/search_index.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -106,6 +107,7 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   // Keep the new index off indexes_ until the build scan and generation check
   // succeed so concurrent readers never observe a half-built index.
   Index new_index(idx.name_, idx.key_, root_pid, idx.include_, idx.mode_);
+  new_index.sc_.PopulateKeyCollations(schema_);
   const auto undo = [&] {
     const Status cleanup = LsmIndex(root_pid).Destroy(txn);
     if (cleanup != Status::kSuccess) {
@@ -788,22 +790,40 @@ bool KeyColumnChanged(const Value& a, const Value& b) {
 }
 
 bool SameIndexKey(const Index& index, const Row& left, const Row& right) {
-  return std::ranges::all_of(index.sc_.key_, [&](slot_t key) {
+  for (size_t i = 0; i < index.sc_.key_.size(); ++i) {
+    const slot_t key = index.sc_.key_[i];
     const Value& a = left[key];
     const Value& b = right[key];
     if (a.type != b.type) {
       return false;
     }
     if (a.type == ValueType::kArray || a.IsInterval() || b.IsInterval()) {
-      return a.EncodeMemcomparableFormat() == b.EncodeMemcomparableFormat();
+      if (a.EncodeMemcomparableFormat() != b.EncodeMemcomparableFormat()) {
+        return false;
+      }
+      continue;
     }
     if (a.type == ValueType::kDouble) {
-      return a.value.double_value == b.value.double_value ||
-             (std::isnan(a.value.double_value) &&
-              std::isnan(b.value.double_value));
+      if (!(a.value.double_value == b.value.double_value ||
+            (std::isnan(a.value.double_value) &&
+             std::isnan(b.value.double_value)))) {
+        return false;
+      }
+      continue;
     }
-    return !KeyColumnChanged(a, b);
-  });
+    if (a.type == ValueType::kVarChar &&
+        index.sc_.KeyCollation(i) == Collation::kCaseInsensitive) {
+      if (FoldCaseForCollation(a.value.varchar_value) !=
+          FoldCaseForCollation(b.value.varchar_value)) {
+        return false;
+      }
+      continue;
+    }
+    if (KeyColumnChanged(a, b)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // True when no column feeding this index (key or include) differs between

@@ -20,6 +20,7 @@
 #include "page/row_position.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb {
@@ -158,7 +159,19 @@ bool ParallelIndexScan::KeyEqualsBoundary(
     return false;
   }
   for (size_t key = 0; key < boundary.size(); ++key) {
-    if (!(row[key_slots_[key]] == boundary[key])) {
+    const Value& actual = row[key_slots_[key]];
+    const Value& expected = boundary[key];
+    if (index_->sc_.KeyCollation(key) == Collation::kCaseInsensitive &&
+        actual.type == ValueType::kVarChar &&
+        expected.type == ValueType::kVarChar && !actual.IsInterval() &&
+        !expected.IsInterval()) {
+      if (FoldCaseForCollation(actual.value.varchar_value) !=
+          FoldCaseForCollation(expected.value.varchar_value)) {
+        return false;
+      }
+      continue;
+    }
+    if (!(actual == expected)) {
       return false;
     }
   }
