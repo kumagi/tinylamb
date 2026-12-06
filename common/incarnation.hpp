@@ -237,6 +237,9 @@ class TableIncarnation {
       if (clean_page_directory_) {
         dropped.push_back(std::move(clean_page_directory_));
       }
+      if (chain_ordinals_) {
+        dropped.push_back(std::move(chain_ordinals_));
+      }
       old_tlcs = std::move(backing_tlcs_store_);
     }
   }
@@ -545,6 +548,18 @@ class TableIncarnation {
       clean_page_directory_ = std::move(dir);
     }
   }
+  [[nodiscard]] std::shared_ptr<const void> GetChainOrdinalsRaw() const {
+    std::scoped_lock lock(columnar_cache_->mu);
+    return chain_ordinals_;
+  }
+  void SetChainOrdinalsRaw(std::shared_ptr<const void> ordinals) {
+    std::shared_ptr<const void> old;
+    {
+      std::scoped_lock lock(columnar_cache_->mu);
+      old = std::move(chain_ordinals_);
+      chain_ordinals_ = std::move(ordinals);
+    }
+  }
   void SetBackingTLCSStoreRaw(std::shared_ptr<const void> store) {
     std::shared_ptr<const void> old;
     {
@@ -759,6 +774,7 @@ class TableIncarnation {
   std::atomic<uint64_t> lstable_capacity_rejected_generation_{0};
   std::shared_ptr<const void> backing_tlcs_store_;
   std::shared_ptr<const void> clean_page_directory_;
+  std::shared_ptr<const void> chain_ordinals_;
 };
 
 class TableLease {

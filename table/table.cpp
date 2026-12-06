@@ -2116,6 +2116,45 @@ std::shared_ptr<const LSTableStore> Table::RebuildLSTableStore(
   return BuildLSTableStore(txn, *this);
 }
 
+StatusOr<std::shared_ptr<const TableChainOrdinals>> Table::ChainOrdinals(
+    Transaction& txn) const {
+  PageManager* const pm = txn.GetPageManager();
+  const uint64_t epoch = pm->RowChainEpoch();
+  if (incarnation_state_ != nullptr) {
+    auto cached = std::static_pointer_cast<const TableChainOrdinals>(
+        incarnation_state_->GetChainOrdinalsRaw());
+    if (cached != nullptr && cached->epoch == epoch &&
+        cached->first_pid == first_pid_) {
+      return cached;
+    }
+  }
+  auto built = std::make_shared<TableChainOrdinals>();
+  built->epoch = epoch;
+  built->first_pid = first_pid_;
+  for (page_id_t pid = first_pid_; pid != 0;) {
+    const size_t ordinal = built->ordinal.size();
+    if (!built->ordinal.emplace(pid, ordinal).second) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "table page chain cycle at page " + std::to_string(pid));
+    }
+    ASSIGN_OR_RETURN(PageRef, page, pm->GetPage(pid, true));
+    if (page.IsNull() || page->Type() != PageType::kRowPage) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "table page chain reached a non-row page " + std::to_string(pid));
+    }
+    const page_id_t next = page->body.row_page.next_page_id_;
+    page.PageUnlock();
+    pid = next;
+  }
+  // Publish only if no chain changed during the walk.
+  if (incarnation_state_ != nullptr && pm->RowChainEpoch() == epoch) {
+    incarnation_state_->SetChainOrdinalsRaw(built);
+  }
+  return std::shared_ptr<const TableChainOrdinals>(std::move(built));
+}
+
 std::vector<Table::ScanMorsel> Table::BuildScanMorsels(
     Transaction& txn, size_t pages_per_morsel, Status* status_out) const {
   // Every failure marks the transaction failed AND reports why: an empty

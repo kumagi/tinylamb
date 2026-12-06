@@ -391,6 +391,15 @@ class PageManager {
   // newer source and other transactions' uncommitted keys are counted too,
   // so this ranks ranges by size; it is not a visible-row count. Counting
   // stops once the total reaches `cap`.
+  // Moves whenever a page is allocated or destroyed or a row page's next
+  // link is set or undone, after the change: a cache of a table's page chain
+  // built between two equal reads of it is still exact (Table::ChainOrdinals).
+  [[nodiscard]] uint64_t RowChainEpoch() const noexcept {
+    return row_chain_epoch_.load(std::memory_order_acquire);
+  }
+  void NoteRowChainChange() noexcept {
+    row_chain_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  }
   [[nodiscard]] size_t LsmEstimateRangeCount(page_id_t tree_id,
                                              std::string_view begin,
                                              std::string_view end,
@@ -662,6 +671,7 @@ class PageManager {
   mutable std::mutex eviction_mu_;
   std::deque<page_id_t> eviction_fifo_;
   std::atomic<size_t> resident_bytes_{0};
+  std::atomic<uint64_t> row_chain_epoch_{0};
   std::atomic<size_t> resident_emergency_bytes_{0};
   std::atomic<size_t> resident_untracked_bytes_{0};
   std::atomic<size_t> test_buffer_pool_limit_bytes_{0};

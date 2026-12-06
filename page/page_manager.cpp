@@ -2865,6 +2865,11 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
 
 StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
                                                PageType new_page_type) {
+  // A recycled id may still be listed in a cached chain; see RowChainEpoch.
+  struct EpochBump {
+    PageManager* pm;
+    ~EpochBump() { pm->NoteRowChainChange(); }
+  } epoch_bump{this};
   MaybeEvictIfOverBudget(EffectiveBufferPoolLimit());
   std::shared_ptr<Page> page_sp;
   page_id_t pid = 0;
@@ -2994,6 +2999,10 @@ Status PageManager::DestroyPage(Transaction& txn, Page* target) {
   if (target == nullptr) {
     return Status::kInvalidArgument;
   }
+  struct EpochBump {
+    PageManager* pm;
+    ~EpochBump() { pm->NoteRowChainChange(); }
+  } epoch_bump{this};
   const page_id_t pid = target->PageID();
   ASSIGN_OR_RETURN(lsn_t, lsn, txn.DestroyPageLog(pid));
   std::shared_ptr<Page> live_holder;
@@ -4785,6 +4794,7 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
       with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetNextPageImpl(r.undo_pid);
       });
+      NoteRowChainChange();
       break;
     }
     case LogType::kSetRowPagePrev: {

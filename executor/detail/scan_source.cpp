@@ -41,6 +41,7 @@
 #include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index_scan_iterator.hpp"
+#include "page/page_manager.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
@@ -962,11 +963,17 @@ StatusOr<bool> TrySearchIndexSource(
     slot_t slot{0};
   };
   std::vector<SourceRow> rows_out;
-  // The chain this snapshot walks, in heap order. A posting can outlive its
-  // page's membership in the table, so candidates off the chain are skipped
-  // before the read rather than decoded as foreign rows.
-  std::unordered_map<page_id_t, size_t> page_order;
-  if (!candidates.positions.empty()) {
+  // Heap order and chain membership. A posting can outlive its page's
+  // membership in the table, so candidates off the chain are skipped before
+  // the read rather than decoded as foreign rows. The table's cached page
+  // ordinals (Table::ChainOrdinals) answer this without walking the chain
+  // per query; they follow live links, so a candidate on another
+  // transaction's uncommitted tail page switches to the snapshot's chain
+  // (BuildScanMorsels), which decides visibility and waiting.
+  std::shared_ptr<const TableChainOrdinals> cached_order;
+  std::unordered_map<page_id_t, size_t> snapshot_order;
+  const std::unordered_map<page_id_t, size_t>* page_order = &snapshot_order;
+  const auto build_snapshot_order = [&]() -> Status {
     Status morsel_status = Status::kSuccess;
     const auto morsels =
         table.BuildScanMorsels(context.txn_, 8, &morsel_status);
@@ -974,69 +981,92 @@ StatusOr<bool> TrySearchIndexSource(
     size_t ordinal = 0;
     for (const auto& morsel : morsels) {
       for (page_id_t page : morsel) {
-        page_order.emplace(page, ordinal++);
+        snapshot_order.emplace(page, ordinal++);
       }
     }
+    page_order = &snapshot_order;
+    return Status::kSuccess;
+  };
+  if (!candidates.positions.empty()) {
+    ASSIGN_OR_RETURN(std::shared_ptr<const TableChainOrdinals>, ordinals,
+                     table.ChainOrdinals(context.txn_));
+    cached_order = std::move(ordinals);
+    page_order = &cached_order->ordinal;
   }
-  Status eval_error{Status::kSuccess};
-  // The candidate check replaces the filter only when the filter is exactly
-  // the indexed SEARCH_SUBSTRING call (LIKE always goes through the filter).
-  const bool search_only = exact_search && predicates.size() == 1;
-  for (const RowPosition& pos : candidates.positions) {
-    const auto chain_page = page_order.find(pos.page_id);
-    if (chain_page == page_order.end()) {
-      continue;
-    }
-    StatusOr<Row> read = table.Read(context.txn_, pos);
-    if (!read.HasValue()) {
-      // A retained posting may point at a deleted row, a reused slot that is
-      // not visible to this snapshot, or a slot that no longer exists.
-      if (read.GetStatus() == Status::kNotExists) {
+  bool restart = false;
+  do {
+    restart = false;
+    rows_out.clear();
+    Status eval_error{Status::kSuccess};
+    // The candidate check replaces the filter only when the filter is exactly
+    // the indexed SEARCH_SUBSTRING call (LIKE always goes through the filter).
+    const bool search_only = exact_search && predicates.size() == 1;
+    for (const RowPosition& pos : candidates.positions) {
+      const auto chain_page = page_order->find(pos.page_id);
+      if (chain_page == page_order->end()) {
         continue;
       }
-      return read.GetStatus();
-    }
-    Row full = read.MoveValue();
-    if (search_only) {
-      // The filter is exactly this SEARCH_SUBSTRING call: check the text in
-      // place instead of evaluating the expression tree (which copies the
-      // body and the literal into argument Values for every row). NULL text
-      // is NULL, which WHERE rejects.
-      if (selected_column >= full.Count()) {
-        return StatusError(StatusCode::kCorrupt,
-                           "search index source column out of bounds");
+      if (page_order != &snapshot_order &&
+          context.txn_.GetPageManager()->CheckTableTailPage(
+              context.txn_.ID(), table.FirstPageId(), pos.page_id) !=
+              Status::kSuccess) {
+        // Another transaction's uncommitted tail: let the snapshot's own
+        // chain decide (skip, or wait as a scan would) and start over.
+        RETURN_IF_FAIL(build_snapshot_order());
+        restart = true;
+        break;
       }
-      const Value& text = full[selected_column];
-      if (text.IsNull() || text.type != ValueType::kVarChar ||
-          !fulltext::MatchesAllTerms(text.value.varchar_value, query)) {
-        continue;
-      }
-    }
-    Row row;
-    if (projection != nullptr) {
-      row.values_.reserve(projection->size());
-      for (const slot_t slot : *projection) {
-        if (slot >= full.Count()) {
-          return StatusError(StatusCode::kCorrupt,
-                             "search index source projection out of bounds");
+      StatusOr<Row> read = table.Read(context.txn_, pos);
+      if (!read.HasValue()) {
+        // A retained posting may point at a deleted row, a reused slot that is
+        // not visible to this snapshot, or a slot that no longer exists.
+        if (read.GetStatus() == Status::kNotExists) {
+          continue;
         }
-        row.values_.push_back(std::move(full.values_[slot]));
+        return read.GetStatus();
       }
-    } else {
-      row = std::move(full);
-    }
-    if (row.Count() != filter_schema.ColumnCount()) {
-      return StatusError(StatusCode::kCorrupt,
-                         "search index source row width mismatch");
-    }
-    if (!search_only && !MatchScanFilter(row, filter_schema, filter, outer,
-                                         context, ctes, &eval_error)) {
+      Row full = read.MoveValue();
+      if (search_only) {
+        // The filter is exactly this SEARCH_SUBSTRING call: check the text in
+        // place instead of evaluating the expression tree (which copies the
+        // body and the literal into argument Values for every row). NULL text
+        // is NULL, which WHERE rejects.
+        if (selected_column >= full.Count()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "search index source column out of bounds");
+        }
+        const Value& text = full[selected_column];
+        if (text.IsNull() || text.type != ValueType::kVarChar ||
+            !fulltext::MatchesAllTerms(text.value.varchar_value, query)) {
+          continue;
+        }
+      }
+      Row row;
+      if (projection != nullptr) {
+        row.values_.reserve(projection->size());
+        for (const slot_t slot : *projection) {
+          if (slot >= full.Count()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "search index source projection out of bounds");
+          }
+          row.values_.push_back(std::move(full.values_[slot]));
+        }
+      } else {
+        row = std::move(full);
+      }
+      if (row.Count() != filter_schema.ColumnCount()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "search index source row width mismatch");
+      }
+      if (!search_only && !MatchScanFilter(row, filter_schema, filter, outer,
+                                           context, ctes, &eval_error)) {
+        RETURN_IF_FAIL(eval_error);
+        continue;
+      }
       RETURN_IF_FAIL(eval_error);
-      continue;
+      rows_out.push_back({std::move(row), chain_page->second, pos.slot});
     }
-    RETURN_IF_FAIL(eval_error);
-    rows_out.push_back({std::move(row), chain_page->second, pos.slot});
-  }
+  } while (restart);
   std::stable_sort(rows_out.begin(), rows_out.end(),
                    [](const SourceRow& a, const SourceRow& b) {
                      return a.page_ordinal != b.page_ordinal
