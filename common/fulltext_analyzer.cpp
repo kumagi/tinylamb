@@ -11,26 +11,45 @@ bool InRange(unsigned char byte, unsigned char low, unsigned char high) {
   return low <= byte && byte <= high;
 }
 
-bool IsWellFormedUtf8(std::string_view text) {
-  for (size_t pos = 0; pos < text.size();) {
-    const auto lead = static_cast<unsigned char>(text[pos]);
-    const size_t length = UnitLength(text, pos);
-    if (length == 1 && lead >= 0x80) {
-      return false;
+bool IsContinuation(unsigned char byte) { return (byte & 0xC0U) == 0x80U; }
+
+// Whether `pos` starts a unit, without decoding from the beginning: a byte
+// that is not a continuation byte always starts a unit, so only the nearest
+// such byte within the last three can own `pos` as one of its tail bytes.
+bool IsUnitBoundary(std::string_view text, size_t pos) {
+  if (pos == 0 || pos >= text.size()) {
+    return true;
+  }
+  const size_t lowest = pos >= 3 ? pos - 3 : 0;
+  for (size_t q = pos; q-- > lowest;) {
+    if (!IsContinuation(static_cast<unsigned char>(text[q]))) {
+      return UnitLength(text, q) <= pos - q;
     }
-    pos += length;
   }
   return true;
 }
 
-// Unit boundaries of `text` as a bitmap of size()+1 entries.
-std::vector<bool> UnitBoundaries(std::string_view text) {
-  std::vector<bool> boundary(text.size() + 1, false);
-  for (size_t pos = 0; pos < text.size(); pos += UnitLength(text, pos)) {
-    boundary[pos] = true;
+// Terms of the most recent query, per thread: SEARCH_SUBSTRING evaluates the
+// same literal for every row of a scan.
+struct CompiledQuery {
+  bool initialized{false};
+  std::string text;
+  std::vector<std::string> terms;
+  bool has_letters{false};  // some term holds a-z, so the body needs folding
+};
+
+const CompiledQuery& Compile(std::string_view query) {
+  thread_local CompiledQuery cache;
+  if (!cache.initialized || cache.text != query) {
+    cache.text.assign(query);
+    cache.terms = SplitTerms(query);
+    cache.has_letters = std::ranges::any_of(cache.terms, [](const auto& t) {
+      return std::ranges::any_of(t,
+                                 [](char c) { return 'a' <= c && c <= 'z'; });
+    });
+    cache.initialized = true;
   }
-  boundary[text.size()] = true;
-  return boundary;
+  return cache;
 }
 
 }  // namespace
@@ -124,16 +143,11 @@ bool ContainsTerm(std::string_view folded_text, std::string_view folded_term) {
   if (folded_term.empty()) {
     return true;
   }
-  if (IsWellFormedUtf8(folded_text) && IsWellFormedUtf8(folded_term)) {
-    // A well-formed match starts on a lead byte and ends after a complete
-    // scalar, so a byte match is already unit-aligned.
-    return folded_text.find(folded_term) != std::string_view::npos;
-  }
-  const std::vector<bool> boundary = UnitBoundaries(folded_text);
   for (size_t pos = folded_text.find(folded_term);
        pos != std::string_view::npos;
        pos = folded_text.find(folded_term, pos + 1)) {
-    if (boundary[pos] && boundary[pos + folded_term.size()]) {
+    if (IsUnitBoundary(folded_text, pos) &&
+        IsUnitBoundary(folded_text, pos + folded_term.size())) {
       return true;
     }
   }
@@ -141,13 +155,25 @@ bool ContainsTerm(std::string_view folded_text, std::string_view folded_term) {
 }
 
 bool MatchesAllTerms(std::string_view body, std::string_view query) {
-  const std::vector<std::string> terms = SplitTerms(query);
-  if (terms.empty()) {
+  const CompiledQuery& compiled = Compile(query);
+  if (compiled.terms.empty()) {
     return false;
   }
-  const std::string folded_body = FoldAscii(body);
-  return std::ranges::all_of(terms, [&](const std::string& term) {
-    return ContainsTerm(folded_body, term);
+  // Folding only changes A-Z, which no letter-free term can match either
+  // way, so the body is folded (into a reused buffer) only when needed.
+  std::string_view text = body;
+  if (compiled.has_letters) {
+    thread_local std::string folded;
+    folded.assign(body);
+    for (char& c : folded) {
+      if ('A' <= c && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    text = folded;
+  }
+  return std::ranges::all_of(compiled.terms, [&](const std::string& term) {
+    return ContainsTerm(text, term);
   });
 }
 

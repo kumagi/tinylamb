@@ -188,6 +188,23 @@ TEST_F(FulltextSearchTest, IndexMatchesFullScan) {
   EXPECT_EQ(Search("'索'"), (IdList{1, 9}));
   EXPECT_EQ(Search("''"), (IdList{}));
   EXPECT_EQ(Search("'存在しない'"), (IdList{}));
+  // With a second conjunct the index path keeps the generic filter.
+  for (const char* where :
+       {"SEARCH_SUBSTRING(body, '人人') AND id > 2",
+        "id < 8 AND SEARCH_SUBSTRING(body, '猫')",
+        "SEARCH_SUBSTRING(body, '全文') AND SEARCH_SUBSTRING(body, '検索')"}) {
+    std::vector<std::vector<int64_t>> answers;
+    for (const char* table : {"docs", "plain"}) {
+      std::vector<int64_t> ids;
+      for (const Row& row :
+           Sql(std::string("SELECT id FROM ") + table + " WHERE " + where)) {
+        ids.push_back(row[0].value.int_value);
+      }
+      std::ranges::sort(ids);
+      answers.push_back(std::move(ids));
+    }
+    EXPECT_EQ(answers[0], answers[1]) << where;
+  }
 }
 
 TEST_F(FulltextSearchTest, ExplainAnalyzeShowsTheIndexPath) {

@@ -20,6 +20,7 @@
 
 #include "common/constants.hpp"
 #include "common/exception_status.hpp"
+#include "common/fulltext_analyzer.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
@@ -863,6 +864,7 @@ StatusOr<bool> TrySearchIndexSource(
   }
   const Index* selected = nullptr;
   std::string query;
+  size_t selected_column = 0;
   for (const Expression& predicate : predicates) {
     if (!predicate || predicate->Type() != TypeTag::kFunctionCallExp) {
       continue;
@@ -894,6 +896,7 @@ StatusOr<bool> TrySearchIndexSource(
           !context.txn_.IndexKeysMayBeStale(index.Root())) {
         selected = &index;
         query = literal.value.varchar_value;
+        selected_column = column;
         break;
       }
     }
@@ -952,6 +955,7 @@ StatusOr<bool> TrySearchIndexSource(
     }
   }
   Status eval_error{Status::kSuccess};
+  const bool search_only = predicates.size() == 1;
   for (const RowPosition& pos : candidates.positions) {
     const auto chain_page = page_order.find(pos.page_id);
     if (chain_page == page_order.end()) {
@@ -967,6 +971,21 @@ StatusOr<bool> TrySearchIndexSource(
       return read.GetStatus();
     }
     Row full = read.MoveValue();
+    if (search_only) {
+      // The filter is exactly this SEARCH_SUBSTRING call: check the text in
+      // place instead of evaluating the expression tree (which copies the
+      // body and the literal into argument Values for every row). NULL text
+      // is NULL, which WHERE rejects.
+      if (selected_column >= full.Count()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "search index source column out of bounds");
+      }
+      const Value& text = full[selected_column];
+      if (text.IsNull() || text.type != ValueType::kVarChar ||
+          !fulltext::MatchesAllTerms(text.value.varchar_value, query)) {
+        continue;
+      }
+    }
     Row row;
     if (projection != nullptr) {
       row.values_.reserve(projection->size());
@@ -984,8 +1003,8 @@ StatusOr<bool> TrySearchIndexSource(
       return StatusError(StatusCode::kCorrupt,
                          "search index source row width mismatch");
     }
-    if (!MatchScanFilter(row, filter_schema, filter, outer, context, ctes,
-                         &eval_error)) {
+    if (!search_only && !MatchScanFilter(row, filter_schema, filter, outer,
+                                         context, ctes, &eval_error)) {
       RETURN_IF_FAIL(eval_error);
       continue;
     }
