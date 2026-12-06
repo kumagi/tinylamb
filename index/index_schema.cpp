@@ -30,7 +30,9 @@
 
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "type/collation.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 
 namespace tinylamb {
 
@@ -54,6 +56,27 @@ std::ostream& operator<<(std::ostream& o, const IndexMode& mode) {
   // "... ]" with the mode silently gone.  Label the numeric value instead.
   o << "Invalid(" << static_cast<int>(mode) << ")";
   return o;
+}
+
+void IndexSchema::PopulateKeyCollations(const Schema& schema) {
+  std::vector<uint8_t> collations;
+  collations.reserve(key_.size());
+  bool any_non_default = false;
+  for (const slot_t slot : key_) {
+    uint8_t c = 0;
+    if (slot < schema.ColumnCount()) {
+      c = schema.GetColumn(slot).GetCollation();
+    }
+    if (c != 0) {
+      any_non_default = true;
+    }
+    collations.push_back(c);
+  }
+  if (any_non_default) {
+    key_collations_ = std::move(collations);
+  } else {
+    key_collations_.clear();
+  }
 }
 
 std::string IndexSchema::GenerateKey(const Row& row) const {
@@ -94,15 +117,23 @@ std::string IndexSchema::GenerateKey(const Row& row) const {
     estimate += bytes;
   }
   key.reserve(estimate);
-  for (const auto& k : key_) {
+  for (size_t i = 0; i < key_.size(); ++i) {
+    const slot_t k = key_[i];
     const Value& value = k < row.values_.size() ? row[k] : kNullValue;
-    key += value.EncodeMemcomparableFormat();
+    if (KeyCollation(i) == Collation::kCaseInsensitive &&
+        value.type == ValueType::kVarChar && !value.IsInterval()) {
+      key += Value(FoldCaseForCollation(value.value.varchar_value))
+                 .EncodeMemcomparableFormat();
+    } else {
+      key += value.EncodeMemcomparableFormat();
+    }
   }
   return key;
 }
 
 Encoder& operator<<(Encoder& a, const IndexSchema& idx) {
-  a << idx.name_ << idx.key_ << idx.include_ << static_cast<uint8_t>(idx.mode_);
+  a << idx.name_ << idx.key_ << idx.include_ << static_cast<uint8_t>(idx.mode_)
+    << idx.key_collations_;
   return a;
 }
 
@@ -121,7 +152,7 @@ void IndexSchema::NormalizeInclude() {
 
 Decoder& operator>>(Decoder& e, IndexSchema& idx) {
   uint8_t mode = 0;
-  e >> idx.name_ >> idx.key_ >> idx.include_ >> mode;
+  e >> idx.name_ >> idx.key_ >> idx.include_ >> mode >> idx.key_collations_;
   idx.mode_ = static_cast<IndexMode>(mode);
   // Deliberate sanitisation on read (see IndexSchema::NormalizeInclude): a
   // catalog written by an older version or an external tool can contain a

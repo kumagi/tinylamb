@@ -177,7 +177,8 @@ TEST(IndexSchemaDecodeTest, DeduplicatesStoredIncludes) {
     // Write the raw fields: the constructor dedups, but operator>> must too.
     encoder << std::string("DupIdx") << std::vector<slot_t>{0}
             << std::vector<slot_t>{0, 1, 1, 2}
-            << static_cast<uint8_t>(IndexMode::kNonUnique);
+            << static_cast<uint8_t>(IndexMode::kNonUnique)
+            << std::vector<uint8_t>{0};
   }
   Decoder decoder(stream);
   IndexSchema decoded;
