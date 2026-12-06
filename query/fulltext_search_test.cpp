@@ -372,6 +372,33 @@ TEST_F(FulltextSearchTest, OthersUncommittedGrowthIsInvisible) {
   EXPECT_EQ(Search("'全文'").size(), 101U);
 }
 
+// Full-text search is defined on STRING only (docs/FulltextSearch.md): a
+// BYTES column cannot carry a search index, and a BYTES operand is an error
+// with or without the index, never a quiet index path or empty result.
+TEST_F(FulltextSearchTest, BytesIsNotSearchable) {
+  Sql("CREATE TABLE blobs (id INT64 PRIMARY KEY, data BYTES(MAX));");
+  Commit();
+  EXPECT_THROW(Sql("CREATE SEARCH INDEX blobs_data ON blobs(data);"),
+               std::runtime_error);
+  Rollback();
+  Both("INSERT INTO $t VALUES (1, '全文検索');");
+  Index();
+  Commit();
+  for (const char* table : {"docs", "plain"}) {
+    for (const std::string where :
+         {"SEARCH_SUBSTRING(body, b'abc')",
+          "SEARCH_SUBSTRING(CAST(body AS BYTES), '全文')",
+          "body LIKE b'%abc%'"}) {
+      EXPECT_THROW(
+          Sql(std::string("SELECT id FROM ") + table + " WHERE " + where),
+          std::runtime_error)
+          << table << ": " << where;
+      Rollback();
+    }
+  }
+  EXPECT_EQ(Search("'全文'"), std::vector<int64_t>{1});
+}
+
 TEST_F(FulltextSearchTest, IndexIsMaintainedByDml) {
   Index();
   Both("INSERT INTO $t VALUES (1, 'alpha beta'), (2, '日本語の文章');");
