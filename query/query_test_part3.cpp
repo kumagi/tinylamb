@@ -1530,8 +1530,8 @@ TEST_F(QueryTest, StructConstantFoldingEscapesQuotesAndBackslashes) {
   const std::vector<Row> rows =
       RunSql(ctx, *db_, R"(SELECT STRUCT('a"b\\c' AS s, 3 AS n);)");
   ASSERT_EQ(rows.size(), 1U);
-  ASSERT_TRUE(rows[0][0].type == ValueType::kVarChar);
-  const std::string json(rows[0][0].value.varchar_value);
+  ASSERT_EQ(rows[0][0].type, ValueType::kStruct);
+  const std::string json = rows[0][0].AsString();
   // The quote and backslash must be escaped inside the JSON string value.
   EXPECT_NE(json.find(R"(a\"b\\c)"), std::string::npos) << json;
   EXPECT_NE(json.find(R"("n":3)"), std::string::npos) << json;
@@ -3631,6 +3631,91 @@ TEST_F(QueryTest, DotStarCreateTableColsAsSelectAndMinMaxInt64Pk) {
   EXPECT_EQ(RunPrepared(&engine, &ctx,
                         "SELECT MIN(sale_id), MAX(sale_id) FROM pk_sales"),
             (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{30})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
+  SqlEngine engine(*db_);
+  auto ctx = db_->BeginContext();
+  RunPrepared(&engine, &ctx,
+              "CREATE TEMP AGGREGATE FUNCTION PackArrays(x ANY TYPE) AS ("
+              "STRUCT(ARRAY_AGG(x) AS arr, COUNT(x) AS cnt))");
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  ctx = db_->BeginContext();
+  // 1. UDA STRUCT(ARRAY_AGG(...)).* preserves ARRAY<DATE> vs ARRAY<STRING>,
+  //    and never confuses date-like or sentinel-prefixed strings with DATE.
+  auto date_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT PackArrays(d).* FROM UNNEST([DATE '2024-01-01', DATE '2024-03-15']) AS d");
+  ASSERT_EQ(date_rows.size(), 1U);
+  EXPECT_EQ(date_rows[0][0].type, ValueType::kArray);
+  EXPECT_EQ(date_rows[0][0].ArrayElementSqlType(), "DATE");
+  ASSERT_EQ(date_rows[0][0].ArrayElements().size(), 2U);
+  EXPECT_EQ(date_rows[0][0].ArrayElements()[0].type, ValueType::kDate);
+  EXPECT_EQ(date_rows[0][0].ArrayElements()[1].type, ValueType::kDate);
+  EXPECT_EQ(date_rows[0][1], Value(int64_t{2}));
+
+  auto str_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT PackArrays(s).* FROM UNNEST(['2024-01-01', '__tinylamb_date__:2024-03-15']) AS s");
+  ASSERT_EQ(str_rows.size(), 1U);
+  EXPECT_EQ(str_rows[0][0].type, ValueType::kArray);
+  EXPECT_EQ(str_rows[0][0].ArrayElementSqlType(), "STRING");
+  ASSERT_EQ(str_rows[0][0].ArrayElements().size(), 2U);
+  EXPECT_EQ(str_rows[0][0].ArrayElements()[0].type, ValueType::kVarChar);
+  EXPECT_EQ(str_rows[0][0].ArrayElements()[0].value.varchar_value,
+            "2024-01-01");
+  EXPECT_EQ(str_rows[0][0].ArrayElements()[1].type, ValueType::kVarChar);
+  EXPECT_EQ(str_rows[0][0].ArrayElements()[1].value.varchar_value,
+            "__tinylamb_date__:2024-03-15");
+
+  // 2. Empty ARRAY<DATE>[], NULL array, and scalar date/string inside STRUCT.
+  auto mixed_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT s.empty_dates, s.null_dates, s.real_date, s.date_like_str, "
+      "s.sentinel_str FROM (SELECT STRUCT("
+      "  ARRAY<DATE>[] AS empty_dates,"
+      "  CAST(NULL AS ARRAY<DATE>) AS null_dates,"
+      "  DATE '2024-03-15' AS real_date,"
+      "  '2024-03-15' AS date_like_str,"
+      "  '__tinylamb_date__:2024-03-15' AS sentinel_str"
+      ") AS s)");
+  ASSERT_EQ(mixed_rows.size(), 1U);
+  EXPECT_EQ(mixed_rows[0][0].type, ValueType::kArray);
+  EXPECT_EQ(mixed_rows[0][0].ArrayElementSqlType(), "DATE");
+  EXPECT_TRUE(mixed_rows[0][0].ArrayElements().empty());
+  EXPECT_TRUE(mixed_rows[0][1].IsNull());
+  EXPECT_EQ(mixed_rows[0][2].type, ValueType::kDate);
+  EXPECT_EQ(mixed_rows[0][3].type, ValueType::kVarChar);
+  EXPECT_EQ(mixed_rows[0][3].value.varchar_value, "2024-03-15");
+  EXPECT_EQ(mixed_rows[0][4].type, ValueType::kVarChar);
+  EXPECT_EQ(mixed_rows[0][4].value.varchar_value,
+            "__tinylamb_date__:2024-03-15");
+
+  // 3. ORDER BY / DISTINCT / TO_JSON_STRING on typed Value::Struct.
+  auto ordered = RunPrepared(
+      &engine, &ctx,
+      "SELECT DISTINCT s FROM UNNEST(["
+      "  STRUCT(2 AS a, 'b' AS b),"
+      "  STRUCT(1 AS a, 'z' AS b),"
+      "  STRUCT(1 AS a, 'a' AS b),"
+      "  STRUCT(1 AS a, 'a' AS b)"
+      "]) AS s ORDER BY s");
+  ASSERT_EQ(ordered.size(), 3U);
+  EXPECT_EQ(ordered[0][0].type, ValueType::kStruct);
+  EXPECT_EQ(ordered[0][0].StructFields()[0].second, Value(int64_t{1}));
+  EXPECT_EQ(ordered[0][0].StructFields()[1].second, Value("a"));
+  EXPECT_EQ(ordered[1][0].StructFields()[1].second, Value("z"));
+  EXPECT_EQ(ordered[2][0].StructFields()[0].second, Value(int64_t{2}));
+
+  auto json_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT TO_JSON_STRING(STRUCT(DATE '2024-03-15' AS d, "
+      "'__tinylamb_date__:2024-03-15' AS s))");
+  ASSERT_EQ(json_rows.size(), 1U);
+  EXPECT_EQ(json_rows[0][0],
+            Value(R"({"d":"2024-03-15","s":"__tinylamb_date__:2024-03-15"})"));
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 

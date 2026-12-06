@@ -2259,4 +2259,75 @@ TEST(ValueTest, BytesTypeRoundTripOrderingAndMemcomparable) {
   EXPECT_NE(enc_b[0], iv.EncodeMemcomparableFormat()[0]);
 }
 
+TEST(ValueTest, TypedStructRoundTripAndOrdering) {
+  const Value date_arr = Value::Array(
+      {Value::DateFromDays(19723), Value::DateFromDays(19724)}, "DATE");
+  const Value str_arr = Value::Array(
+      {Value("2024-01-01"), Value("__tinylamb_date__:2024-03-15")}, "STRING");
+  const Value empty_date_arr = Value::Array({}, "DATE");
+
+  const Value s = Value::Struct({
+      {"dates", date_arr},
+      {"strs", str_arr},
+      {"empty_dates", empty_date_arr},
+      {"null_val", Value()},
+      {"nested", Value::Struct({{"k", Value(int64_t{42})}})},
+  });
+  EXPECT_EQ(s.type, ValueType::kStruct);
+  ASSERT_EQ(s.StructFields().size(), 5U);
+  EXPECT_EQ(s.StructFields()[0].second.type, ValueType::kArray);
+  EXPECT_EQ(s.StructFields()[0].second.ArrayElementSqlType(), "DATE");
+  EXPECT_EQ(s.StructFields()[1].second.ArrayElementSqlType(), "STRING");
+  EXPECT_EQ(s.StructFields()[1].second.ArrayElements()[1].type,
+            ValueType::kVarChar);
+  EXPECT_EQ(s.StructFields()[1].second.ArrayElements()[1].value.varchar_value,
+            "__tinylamb_date__:2024-03-15");
+  EXPECT_EQ(s.StructFields()[2].second.ArrayElementSqlType(), "DATE");
+  EXPECT_TRUE(s.StructFields()[2].second.ArrayElements().empty());
+  EXPECT_TRUE(s.StructFields()[3].second.IsNull());
+
+  // Binary Serialize / Deserialize round-trip preserves field names and types.
+  std::string buf(s.Size(), '\0');
+  const size_t written = s.Serialize(buf.data());
+  EXPECT_EQ(written, s.Size());
+  Value deserialized;
+  Status deser_st = Status::kSuccess;
+  const size_t consumed =
+      deserialized.DeserializeInto(buf.data(), ValueType::kStruct, &deser_st);
+  EXPECT_EQ(deser_st, Status::kSuccess);
+  EXPECT_EQ(consumed, written);
+  EXPECT_EQ(deserialized.type, ValueType::kStruct);
+  EXPECT_EQ(deserialized, s);
+  EXPECT_EQ(deserialized.StructFields()[0].first, "dates");
+  EXPECT_EQ(deserialized.StructFields()[0].second.ArrayElementSqlType(),
+            "DATE");
+  EXPECT_EQ(deserialized.StructFields()[1].second.ArrayElementSqlType(),
+            "STRING");
+  EXPECT_EQ(deserialized.StructFields()[2].second.ArrayElementSqlType(),
+            "DATE");
+
+  // Stream Encoder / Decoder round-trip.
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << s;
+  Decoder dec(ss);
+  Value decoded;
+  dec >> decoded;
+  EXPECT_EQ(decoded.type, ValueType::kStruct);
+  EXPECT_EQ(decoded, s);
+
+  // Memcomparable ordering and round-trip.
+  const Value s1 = Value::Struct({{"a", Value(int64_t{1})}, {"b", Value("x")}});
+  const Value s2 = Value::Struct({{"a", Value(int64_t{1})}, {"b", Value("y")}});
+  const Value s3 = Value::Struct({{"a", Value(int64_t{2})}, {"b", Value("a")}});
+  EXPECT_LT(s1.EncodeMemcomparableFormat(), s2.EncodeMemcomparableFormat());
+  EXPECT_LT(s2.EncodeMemcomparableFormat(), s3.EncodeMemcomparableFormat());
+  EXPECT_EQ(std::hash<Value>{}(s), std::hash<Value>{}(deserialized));
+
+  Value mem_decoded;
+  mem_decoded.DecodeMemcomparableFormat(s1.EncodeMemcomparableFormat());
+  EXPECT_EQ(mem_decoded.type, ValueType::kStruct);
+  EXPECT_EQ(mem_decoded, s1);
+}
+
 }  // namespace tinylamb

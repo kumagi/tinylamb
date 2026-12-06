@@ -785,11 +785,7 @@ std::string EncodeStructMemberText(const Value& value) {
   if (value.type == ValueType::kDate) {
     return "\"" + FormatDateDays(value.DateDays()) + "\"";
   }
-  if (value.type == ValueType::kArray) {
-    // Array members store as JSON arrays, matching TryEncodeStructMemberJson
-    // (__struct_set): the bespoke reader decodes `[...]` back to an ARRAY,
-    // while the quoted "ARRAY<T>[...]" display text used to read back as a
-    // plain STRING and lose the element type.
+  if (value.type == ValueType::kArray || value.type == ValueType::kStruct) {
     return json_text::ToJsonText(value);
   }
   std::string out = value.AsString();
@@ -1221,6 +1217,42 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
   // STRUCT<...> targets cast struct values field-wise: source members are
   // matched positionally, cast to each declared field type, and rebuilt
   // under the target field names.
+  if (upper.starts_with("STRUCT") && val.type == ValueType::kStruct) {
+    const auto target_fields = ParseStructTypeFields(upper);
+    const auto& src_fields = val.StructFields();
+    if (target_fields.empty() && upper == "STRUCT") {
+      return val;
+    }
+    if (src_fields.size() != target_fields.size()) {
+      if (safe) {
+        return Value();
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "cannot cast struct to " + type_name);
+    }
+    std::vector<std::pair<std::string, Value>> rebuilt;
+    rebuilt.reserve(target_fields.size());
+    for (size_t i = 0; i < target_fields.size(); ++i) {
+      const auto& [field_name, field_type] = target_fields[i];
+      const std::string key = field_name.empty() ? "f" + std::to_string(i + 1)
+                                                 : ToLower(field_name);
+      if (src_fields[i].second.IsNull()) {
+        rebuilt.emplace_back(key, Value());
+        continue;
+      }
+      auto casted = TryCastValue(src_fields[i].second, field_type,
+                                 ParseType(field_type).first, safe);
+      if (!casted.HasValue()) {
+        return casted.GetStatus();
+      }
+      Value converted = casted.MoveValue();
+      if (safe && converted.IsNull()) {
+        return Value();
+      }
+      rebuilt.emplace_back(key, std::move(converted));
+    }
+    return Value::Struct(std::move(rebuilt));
+  }
   if (upper.starts_with("STRUCT") && val.type != ValueType::kVarChar) {
     const auto fields = ParseStructTypeFields(upper);
     if (fields.size() == 1) {
@@ -1236,8 +1268,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       if (converted.IsNull()) {
         return Value();
       }
-      return Value("{\"" + key + "\":" + EncodeStructMemberText(converted) +
-                   "}");
+      std::vector<std::pair<std::string, Value>> single_field;
+      single_field.emplace_back(key, std::move(converted));
+      return Value::Struct(std::move(single_field));
     }
   }
   if (upper.starts_with("STRUCT") && val.type == ValueType::kVarChar) {

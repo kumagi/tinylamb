@@ -153,12 +153,15 @@ Relation UnnestValueToRelation(const SelectSource& source,
   // fewer members NULL-fill to the initialized width.
   const bool declared_struct = elem_sql_type.starts_with("STRUCT");
   bool object_shaped = false;
-  if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64")) {
+  if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64" ||
+                           elem_sql_type == "STRUCT")) {
     for (const Value& element : elements) {
       if (element.IsNull()) {
         continue;
       }
-      if (element.type == ValueType::kVarChar) {
+      if (element.type == ValueType::kStruct) {
+        object_shaped = true;
+      } else if (element.type == ValueType::kVarChar) {
         const std::string_view text(element.value.varchar_value);
         object_shaped =
             text.size() >= 2 && text.front() == '{' && text.back() == '}';
@@ -241,7 +244,54 @@ Relation UnnestValueToRelation(const SelectSource& source,
     std::vector<ParsedElement> parsed_rows(elements.size());
     for (size_t row_idx = 0; row_idx < elements.size(); ++row_idx) {
       const Value& element = elements[row_idx];
-      if (element.IsNull() || element.type != ValueType::kVarChar) {
+      if (element.IsNull()) {
+        parsed_rows[row_idx].null_row = true;
+        continue;
+      }
+      if (element.type == ValueType::kStruct) {
+        const auto& sfields = element.StructFields();
+        const bool row_named =
+            declared_named &&
+            std::ranges::all_of(
+                sfields, [&](const std::pair<std::string, Value>& member) {
+                  return std::ranges::any_of(
+                      declared_fields,
+                      [&](const std::pair<std::string, std::string>& field) {
+                        return field.first == member.first;
+                      });
+                });
+        if (align_mode < 0) {
+          align_mode = row_named ? 1 : 0;
+        }
+        const bool aligned = (align_mode == 1) && row_named;
+        for (const auto& [key, val] : sfields) {
+          size_t cell_index = parsed_rows[row_idx].cells.size();
+          if (aligned) {
+            const auto fit = std::ranges::find(
+                declared_fields, key,
+                [](const std::pair<std::string, std::string>& f) {
+                  return f.first;
+                });
+            cell_index = static_cast<size_t>(fit - declared_fields.begin());
+          }
+          parsed_rows[row_idx].cells.emplace_back(cell_index, val);
+        }
+        if (align_mode != 1 && fields.empty()) {
+          for (const auto& [key, val] : sfields) {
+            (void)val;
+            fields.emplace_back(key, ValueType::kNull);
+          }
+          if (declared_fields.size() == fields.size()) {
+            for (size_t i = 0; i < declared_fields.size(); ++i) {
+              if (!declared_fields[i].first.empty()) {
+                fields[i].first = declared_fields[i].first;
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (element.type != ValueType::kVarChar) {
         parsed_rows[row_idx].null_row = true;
         continue;
       }

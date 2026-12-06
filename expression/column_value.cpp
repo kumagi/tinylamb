@@ -85,6 +85,8 @@ Type ColumnType(const Column& column) {
       return {TypeTag::kDate};
     case ValueType::kArray:
       return {TypeTag::kArray};
+    case ValueType::kStruct:
+      return {TypeTag::kVarChar};
     case ValueType::kNull:
       return {TypeTag::kInvalid};
   }

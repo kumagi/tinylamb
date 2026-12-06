@@ -74,7 +74,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
           v.type == ValueType::kInt64 && v.IsUnsigned() &&
           static_cast<uint64_t>(v.value.int_value) >= (uint64_t{1} << 63);
       if (unsigned_high) {
-        out->push_back(static_cast<char>(ValueType::kBytes) + 1);
+        out->push_back(static_cast<char>(ValueType::kStruct) + 1);
         const uint64_t be = BSwap64(static_cast<uint64_t>(v.value.int_value));
         out->append(reinterpret_cast<const char*>(&be), 8);
         break;
@@ -169,6 +169,19 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
         }
         out->push_back('\x02');
         AppendMemComparableValue(elem, out);
+      }
+      out->push_back('\x00');
+      break;
+    case ValueType::kStruct:
+      out->push_back(static_cast<char>(10));  // kMemcomparableStruct
+      for (const auto& [name, field] : v.StructFields()) {
+        (void)name;
+        if (field.IsNull()) {
+          out->push_back('\x01');
+          continue;
+        }
+        out->push_back('\x02');
+        AppendMemComparableValue(field, out);
       }
       out->push_back('\x00');
       break;

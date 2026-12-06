@@ -2712,9 +2712,9 @@ TEST_F(QueryTest, SqlEngineUnnestStructColumnKeepsWholeElementWidth) {
   }
   EXPECT_EQ(rows[0][0], Value());
   EXPECT_EQ(rows[1][0], Value());
-  EXPECT_EQ(rows[2], Row({Value(std::string("{\"f1\":11,\"f2\":12}"))}));
-  EXPECT_EQ(rows[3], Row({Value(std::string("{\"f1\":21,\"f2\":22}"))}));
-  EXPECT_EQ(rows[4], Row({Value(std::string("{\"f1\":31,\"f2\":32}"))}));
+  EXPECT_EQ(rows[2], Row({Value::Struct({{"f1", Value(11)}, {"f2", Value(12)}})}));
+  EXPECT_EQ(rows[3], Row({Value::Struct({{"f1", Value(21)}, {"f2", Value(22)}})}));
+  EXPECT_EQ(rows[4], Row({Value::Struct({{"f1", Value(31)}, {"f2", Value(32)}})}));
 
   // A positional ORDER BY over an alias-qualified field reference must sort
   // the rewritten accessor, not the pre-rewrite column (which the unnest

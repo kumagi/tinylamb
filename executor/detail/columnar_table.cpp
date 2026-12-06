@@ -902,7 +902,7 @@ void ColumnarColumn::AppendConstant(const Value& v, size_t count,
   }
   const bool can_constant_scalar =
       v.IsNull() ||
-      (v.type != ValueType::kArray &&
+      (v.type != ValueType::kArray && v.type != ValueType::kStruct &&
        (v.type == ValueType::kInt64     ? (v.Collation() == 0 || v.IsUnsigned())
         : v.type == ValueType::kVarChar ? (v.Collation() == 0 || v.IsInterval())
                                         : v.Collation() == 0));
@@ -1003,7 +1003,8 @@ void ColumnarColumn::AppendConstant(const Value& v, size_t count,
     return;
   }
   const bool type_compatible =
-      v.type != ValueType::kArray && v.type == type &&
+      v.type != ValueType::kArray && v.type != ValueType::kStruct &&
+      v.type == type &&
       ((v.type == ValueType::kInt64 &&
         ((is_unsigned && v.IsUnsigned()) ||
          (!is_unsigned && v.Collation() == 0))) ||
@@ -1014,7 +1015,7 @@ void ColumnarColumn::AppendConstant(const Value& v, size_t count,
         v.Collation() == 0));
   if (!type_compatible) {
     if (type == ValueType::kNull && prev_rows == 0 &&
-        v.type != ValueType::kArray &&
+        v.type != ValueType::kArray && v.type != ValueType::kStruct &&
         (v.type == ValueType::kInt64     ? v.Collation() == 0 || v.IsUnsigned()
          : v.type == ValueType::kVarChar ? v.Collation() == 0 || v.IsInterval()
                                          : v.Collation() == 0)) {

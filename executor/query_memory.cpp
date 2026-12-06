@@ -169,6 +169,13 @@ void QueryMemoryBudget::Release(size_t bytes) {
 }
 
 size_t EstimateValueBytes(const Value& value) {
+  if (value.type == ValueType::kStruct) {
+    size_t bytes = 32;
+    for (const auto& [name, field] : value.StructFields()) {
+      bytes += name.size() + EstimateValueBytes(field);
+    }
+    return bytes;
+  }
   if (value.type != ValueType::kArray) {
     return EstimateScalarValueBytes(value);
   }

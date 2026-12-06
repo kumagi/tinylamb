@@ -1377,6 +1377,8 @@ bool KeyColumnChanged(const Value& a, const Value& b) {
     case ValueType::kArray:
       return a.ArrayElementSqlType() != b.ArrayElementSqlType() ||
              a.ArrayElements() != b.ArrayElements();
+    case ValueType::kStruct:
+      return a.StructFields() != b.StructFields();
     case ValueType::kNull:
       return false;
   }

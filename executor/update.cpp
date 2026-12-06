@@ -134,7 +134,18 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             StatusError(StatusCode::kInvalidArgument,
                         "UPDATE source produced an invalid row position"));
       }
-      const Status push_st = pending.PushBack(batch.RowAt(i), position);
+      Row updated_row = batch.RowAt(i);
+      const Schema& target_schema = target_->GetSchema();
+      const size_t n = std::min(
+          updated_row.values_.size(),
+          static_cast<size_t>(target_schema.ColumnCount()));
+      for (size_t c = 0; c < n; ++c) {
+        if (updated_row.values_[c].type == ValueType::kStruct &&
+            target_schema.GetColumn(c).Type() == ValueType::kVarChar) {
+          updated_row.values_[c] = Value(updated_row.values_[c].AsString());
+        }
+      }
+      const Status push_st = pending.PushBack(updated_row, position);
       if (push_st != Status::kSuccess) {
         return FailWith(push_st);
       }

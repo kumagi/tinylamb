@@ -3377,6 +3377,14 @@ std::optional<std::vector<std::string>> StructProjectionFields(
   std::vector<std::string> names;
   if (expression->Type() == TypeTag::kConstantValue) {
     const Value& value = expression->AsConstantValue().GetValue();
+    if (value.type == ValueType::kStruct) {
+      names.reserve(value.StructFields().size());
+      for (const auto& [field_name, field_val] : value.StructFields()) {
+        (void)field_val;
+        names.push_back(field_name);
+      }
+      return names;
+    }
     if (value.type != ValueType::kVarChar) {
       return std::nullopt;
     }
@@ -3446,6 +3454,16 @@ void AlignAnonymousStructFieldNames(
   if (elements->size() < 2 && declared == nullptr) {
     return;
   }
+  auto constant_struct = [](const Expression& e) -> const Value* {
+    if (!e || e->Type() != TypeTag::kConstantValue) {
+      return nullptr;
+    }
+    const Value& value = e->AsConstantValue().GetValue();
+    if (value.type == ValueType::kStruct) {
+      return &value;
+    }
+    return nullptr;
+  };
   auto encoded_struct = [](const Expression& e) -> std::string {
     if (!e || e->Type() != TypeTag::kConstantValue) {
       return {};
@@ -3456,24 +3474,36 @@ void AlignAnonymousStructFieldNames(
     }
     return std::string(value.value.varchar_value);
   };
-  std::vector<std::pair<std::string, std::string>> head_fields;
-  head_fields.reserve(declared == nullptr ? 0 : declared->size());
+  std::vector<std::string> head_names;
   if (declared != nullptr) {
-    for (const std::string& name : *declared) {
-      head_fields.emplace_back(name, "");
-    }
+    head_names = *declared;
   } else if (!elements->empty()) {
-    const std::string head = encoded_struct((*elements)[0]);
-    if (head.empty()) {
-      return;
-    }
-    if (!SplitJsonObjectFields(head, &head_fields)) {
-      return;
+    if (const Value* head_val = constant_struct((*elements)[0])) {
+      const auto& sf = head_val->StructFields();
+      head_names.reserve(sf.size());
+      for (const auto& [k, v] : sf) {
+        (void)v;
+        head_names.push_back(k);
+      }
+    } else {
+      const std::string head = encoded_struct((*elements)[0]);
+      if (head.empty()) {
+        return;
+      }
+      std::vector<std::pair<std::string, std::string>> head_fields;
+      if (!SplitJsonObjectFields(head, &head_fields)) {
+        return;
+      }
+      head_names.reserve(head_fields.size());
+      for (const auto& [k, v] : head_fields) {
+        (void)v;
+        head_names.push_back(k);
+      }
     }
     // The head must carry explicit names: anonymous fN keys have nothing to
     // propagate.
-    for (size_t i = 0; i < head_fields.size(); ++i) {
-      if (head_fields[i].first == "f" + std::to_string(i + 1)) {
+    for (size_t i = 0; i < head_names.size(); ++i) {
+      if (head_names[i] == "f" + std::to_string(i + 1)) {
         return;
       }
     }
@@ -3482,13 +3512,36 @@ void AlignAnonymousStructFieldNames(
   }
   const size_t first_candidate = declared != nullptr ? 0 : 1;
   for (size_t idx = first_candidate; idx < elements->size(); ++idx) {
+    if (const Value* cand_val = constant_struct((*elements)[idx])) {
+      const auto& sf = cand_val->StructFields();
+      if (sf.size() != head_names.size()) {
+        continue;
+      }
+      bool anonymous = true;
+      for (size_t i = 0; i < sf.size(); ++i) {
+        if (sf[i].first != "f" + std::to_string(i + 1)) {
+          anonymous = false;
+          break;
+        }
+      }
+      if (!anonymous) {
+        continue;
+      }
+      std::vector<std::pair<std::string, Value>> renamed;
+      renamed.reserve(sf.size());
+      for (size_t i = 0; i < sf.size(); ++i) {
+        renamed.emplace_back(head_names[i], sf[i].second);
+      }
+      (*elements)[idx] = ConstantValueExp(Value::Struct(std::move(renamed)));
+      continue;
+    }
     const std::string text = encoded_struct((*elements)[idx]);
     if (text.empty()) {
       continue;
     }
     std::vector<std::pair<std::string, std::string>> fields;
     if (!SplitJsonObjectFields(text, &fields) ||
-        fields.size() != head_fields.size()) {
+        fields.size() != head_names.size()) {
       continue;
     }
     bool anonymous = true;
@@ -3506,7 +3559,7 @@ void AlignAnonymousStructFieldNames(
       if (i > 0) {
         rebuilt += ",";
       }
-      rebuilt += "\"" + head_fields[i].first + "\":" + fields[i].second;
+      rebuilt += "\"" + head_names[i] + "\":" + fields[i].second;
     }
     rebuilt += "}";
     (*elements)[idx] = ConstantValueExp(Value(std::move(rebuilt)));
@@ -4678,15 +4731,13 @@ StatusOr<Expression> VisitExpression(
         }
       }
     }
-    struct StructFieldJson {
+    struct StructFieldSpec {
       std::string name;
-      std::string text;
-      bool is_string{false};
+      Value folded;
       Expression deferred;  // set when eager evaluation failed
     };
-    std::vector<StructFieldJson> fields;
+    std::vector<StructFieldSpec> fields;
     fields.reserve(node.children.size());
-    bool any_ci = false;
     size_t arg_idx = 0;
     for (const auto& child : node.children) {
       if (child->kind == "Location" || child->kind == "StructType") {
@@ -4722,14 +4773,15 @@ StatusOr<Expression> VisitExpression(
         fname = "f" + std::to_string(arg_idx + 1);
       }
 
-      StructFieldJson field;
+      StructFieldSpec field;
       field.name = std::move(fname);
       if (arg_node->kind == "BooleanLiteral") {
-        field.text = (arg_node->detail == "TRUE" || arg_node->detail == "true")
-                         ? "true"
-                         : "false";
+        field.folded = Value(
+            arg_node->detail == "TRUE" || arg_node->detail == "true"
+                ? int64_t{1}
+                : int64_t{0});
       } else if (arg_node->kind == "NullLiteral") {
-        field.text = "null";
+        field.folded = Value();
       } else {
         ASSIGN_OR_RETURN(Expression, val_expr, (VisitExpression(*arg_node)));
         if (val_expr && ContainsVolatileCall(val_expr)) {
@@ -4741,41 +4793,7 @@ StatusOr<Expression> VisitExpression(
         } else if (val_expr) {
           StatusOr<Value> v_or = val_expr->TryEvaluate(Row(), Schema());
           if (v_or.HasValue()) {
-            const Value& v = v_or.Value();
-            if (v.IsNull()) {
-              // Keep the JSON object well-formed so downstream struct
-              // parsing (UNNEST, TO_JSON_STRING) sees an explicit null.
-              field.text = "null";
-            } else {
-              any_ci = any_ci || v.IsCaseInsensitive();
-              if (v.type == ValueType::kVarChar) {
-                field.text = std::string(v.value.varchar_value);
-                // Nested STRUCT values are represented as JSON text in the
-                // evaluator, but must remain structural members of the
-                // enclosing object rather than becoming a quoted STRING.
-                field.is_string =
-                    !(arg_node->kind == "StructConstructorWithKeyword" ||
-                      arg_node->kind == "StructConstructorWithParens" ||
-                      arg_node->kind == "StructConstructorWithType");
-              } else if (v.type ==
-                         ValueType::kInt64) {  // NOLINT(bugprone-branch-clone)
-                // AsString() respects the unsigned tag; to_string(int_value)
-                // would render UINT64_MAX as -1 in the folded struct text.
-                field.text = v.AsString();
-              } else if (v.type == ValueType::kDouble) {
-                field.text = FormatDoubleShortest(v.value.double_value);
-              } else if (v.type == ValueType::kDate) {
-                field.text = v.AsString();
-                field.is_string = true;
-              } else if (v.type == ValueType::kBytes) {
-                // Struct text has no BYTES literal: store the raw bytes as
-                // a JSON string, like STRING members (b"..." is not JSON).
-                field.text = std::string(v.value.varchar_value);
-                field.is_string = true;
-              } else {
-                field.text = v.AsString();
-              }
-            }
+            field.folded = v_or.MoveValue();
           } else {
             // Aggregates and subqueries cannot be evaluated at visit time;
             // defer the field to runtime via the __struct_json__ path.
@@ -4788,85 +4806,29 @@ StatusOr<Expression> VisitExpression(
     }
     const bool any_deferred = std::any_of(
         fields.begin(), fields.end(),
-        [](const StructFieldJson& f) { return static_cast<bool>(f.deferred); });
+        [](const StructFieldSpec& f) { return static_cast<bool>(f.deferred); });
     if (any_deferred) {
-      // Runtime struct construction: alternating name / value / is-string
-      // flag arguments, resolved by the function evaluator per row or per
-      // group.
+      // Runtime struct construction: alternating name / value / flag=1
+      // arguments, resolved by the function evaluator per row or per group.
       std::vector<Expression> args;
       args.reserve(fields.size() * 3);
       for (auto& f : fields) {
-        const bool is_deferred = static_cast<bool>(f.deferred);
         args.push_back(ConstantValueExp(Value(std::move(f.name))));
-        if (is_deferred) {
+        if (f.deferred) {
           args.push_back(std::move(f.deferred));
         } else {
-          args.push_back(ConstantValueExp(Value(std::move(f.text))));
+          args.push_back(ConstantValueExp(std::move(f.folded)));
         }
-        // Deferred fields evaluate to typed Values at runtime (SQL NULL is
-        // already kNull, not the string "null"), so pass flag=1 to prevent
-        // __struct_json__ from turning a runtime string "null" into SQL NULL.
-        args.push_back(ConstantValueExp(
-            Value(f.is_string || is_deferred ? int64_t{1} : int64_t{0})));
+        args.push_back(ConstantValueExp(Value(int64_t{1})));
       }
       return FunctionCallExp("__struct_json__", std::move(args));
     }
-    std::string json_out = "{";
-    bool first = true;
-    // JSON string escaping shared by field names and string values: an
-    // unescaped quote or backslash inside a value (e.g. STRUCT('a"b')) made
-    // the folded struct JSON unparsable.
-    const auto escape_json = [](const std::string& text) {
-      std::string escaped;
-      escaped.reserve(text.size());
-      for (char c : text) {
-        switch (c) {
-          case '"':
-            escaped += "\\\"";
-            break;
-          case '\\':
-            escaped += "\\\\";
-            break;
-          // No short escapes for \n/\r/\t: the runtime EncodeStructJson()
-          // emits \u00XX for every control char, and struct values are
-          // compared as raw JSON text. Emitting "\n" here would make the
-          // folded and runtime forms of the same STRUCT compare unequal.
-          default:
-            if (static_cast<unsigned char>(c) < 0x20) {
-              std::array<char, 8> buf{};
-              (void)snprintf(buf.data(), buf.size(), "\\u%04x",
-                             static_cast<unsigned char>(c));
-              escaped += buf.data();
-            } else {
-              escaped.push_back(c);
-            }
-            break;
-        }
-      }
-      return escaped;
-    };
+    std::vector<std::pair<std::string, Value>> struct_fields;
+    struct_fields.reserve(fields.size());
     for (auto& field : fields) {
-      if (!first) {
-        json_out += ",";
-      }
-      first = false;
-      json_out += "\"" + escape_json(field.name) + "\":";
-      json_out +=
-          field.is_string ? "\"" + escape_json(field.text) + "\"" : field.text;
+      struct_fields.emplace_back(std::move(field.name), std::move(field.folded));
     }
-    json_out += "}";
-    // Collation propagation: when any field value carries a case-insensitive
-    // collator, the whole struct comparison folds (GoogleSQL resolves one
-    // collation per comparison; struct JSON carries no per-field metadata).
-    // Fold at comparison time via the value's collation tag instead of
-    // lowercasing the field text here: projections and TO_JSON_STRING must
-    // keep the literal's original case.
-    Value struct_value(std::move(json_out));
-    if (any_ci) {
-      struct_value.SetCollation(
-          static_cast<uint8_t>(Collation::kCaseInsensitive));
-    }
-    return ConstantValueExp(struct_value);
+    return ConstantValueExp(Value::Struct(std::move(struct_fields)));
   }
 
   if (node.kind == "DotIdentifier") {

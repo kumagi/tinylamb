@@ -136,6 +136,7 @@ std::optional<BytecodeOp> BinaryOpcode(ValueType type) {
       return BytecodeOp::kBinaryDate;
     case ValueType::kBytes:
     case ValueType::kArray:
+    case ValueType::kStruct:
     case ValueType::kNull:
       return std::nullopt;
   }
@@ -406,6 +407,7 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           const ValueType lt = ValueTypeFor(bin.Left()->ResultType(schema));
           const ValueType rt = ValueTypeFor(bin.Right()->ResultType(schema));
           if (lt == ValueType::kArray || rt == ValueType::kArray ||
+              lt == ValueType::kStruct || rt == ValueType::kStruct ||
               lt == ValueType::kNull || rt == ValueType::kNull) {
             return false;
           }
@@ -502,7 +504,7 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         return false;
       }
       const ValueType ct = ValueTypeFor(in.child_->ResultType(schema));
-      if (ct == ValueType::kArray ||
+      if (ct == ValueType::kArray || ct == ValueType::kStruct ||
           (ct == ValueType::kNull && !is_null_literal(in.child_))) {
         return false;
       }
@@ -926,6 +928,25 @@ bool TryExtractRowInMask(const InExpression& in, const Schema& schema,
       const Value& cv = item->AsConstantValue().GetValue();
       if (cv.IsNull()) {
         candidates.emplace_back(k, std::nullopt);
+        continue;
+      }
+      if (cv.type == ValueType::kStruct) {
+        const auto& fields = cv.StructFields();
+        if (fields.size() != k) {
+          return false;
+        }
+        parsed_row.assign(k, std::nullopt);
+        for (size_t c = 0; c < k; ++c) {
+          const Value& vv = fields[c].second;
+          if (vv.IsNull()) {
+            parsed_row[c] = std::nullopt;
+          } else if (vv.type == ValueType::kInt64 && !vv.IsUnsigned()) {
+            parsed_row[c] = vv.value.int_value;
+          } else {
+            return false;
+          }
+        }
+        candidates.push_back(parsed_row);
         continue;
       }
       if (cv.type != ValueType::kVarChar || cv.Collation() != 0 ||
@@ -2167,7 +2188,7 @@ StatusOr<Value> TryEvalRowInMaskCanonical(std::span<const Value> fields,
   for (uint32_t c = 0; c < k; ++c) {
     lhs_fields.emplace_back("f" + std::to_string(c + 1), fields[c]);
   }
-  const Value lhs(EncodeStructJson(lhs_fields));
+  const Value lhs = Value::Struct(std::move(lhs_fields));
   bool saw_null = false;
   std::vector<std::pair<std::string, Value>> rhs_fields(k);
   for (uint32_t c = 0; c < k; ++c) {
@@ -2183,7 +2204,7 @@ StatusOr<Value> TryEvalRowInMaskCanonical(std::span<const Value> fields,
           rhs_fields[c].second = Value();
         }
       }
-      const Value rhs(EncodeStructJson(rhs_fields));
+      const Value rhs = Value::Struct(rhs_fields);
       ASSIGN_OR_RETURN(Value, eq,
                        TryEvaluateBinary(BinaryOperation::kEquals, lhs, rhs));
       if (eq.IsNull()) {
@@ -2304,7 +2325,7 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
       return true;
     case TypeTag::kConstantValue: {
       const Value& value = expression->AsConstantValue().GetValue();
-      if (value.type == ValueType::kArray ||
+      if (value.type == ValueType::kArray || value.type == ValueType::kStruct ||
           (value.type == ValueType::kVarChar &&
            value.value.varchar_value.size() > 16384)) {
         return false;
@@ -6072,7 +6093,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       return true;
     }
     if (sink->type == ValueType::kNull) {
-      if (slot.type == ValueType::kArray) {
+      if (slot.type == ValueType::kArray || slot.type == ValueType::kStruct) {
         return false;
       }
       sink->type = slot.type;

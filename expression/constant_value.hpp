@@ -113,6 +113,7 @@ class ConstantValue : public ExpressionBase {
       case ValueType::kArray:
         return {TypeTag::kArray};
       case ValueType::kNull:
+      case ValueType::kStruct:
         return {TypeTag::kInvalid};
     }
     return {TypeTag::kInvalid};
