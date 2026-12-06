@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "common/literal_like_pattern.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb::fulltext {
@@ -67,6 +68,46 @@ TEST(FulltextAnalyzerTest, IllFormedBytesMatchOnlyWholeUnits) {
   EXPECT_FALSE(ContainsTerm("\xE3\x81\x82", "\xE3\x81"));
   EXPECT_TRUE(ContainsTerm("x\xE3\x81y", "\xE3\x81"));
   EXPECT_TRUE(ContainsTerm("\xFF\xFE", "\xFE"));
+}
+
+TEST(FulltextAnalyzerTest, LikePatternsBecomeSupersetQueries) {
+  EXPECT_EQ(LikePatternSearchQuery("%全文%"), "全文 ");
+  EXPECT_EQ(LikePatternSearchQuery("ab%cd_ef"), "ab cd ef ");
+  EXPECT_EQ(LikePatternSearchQuery("%100\\%%"), "100% ");
+  EXPECT_EQ(LikePatternSearchQuery("a\\_b"), "a_b ");
+  EXPECT_FALSE(LikePatternSearchQuery("%").has_value());
+  EXPECT_FALSE(LikePatternSearchQuery("_%_").has_value());
+  EXPECT_FALSE(LikePatternSearchQuery("% %").has_value());
+  EXPECT_FALSE(LikePatternSearchQuery("%全文\\").has_value());
+  // An ill-formed fragment is dropped, the rest still narrows.
+  EXPECT_EQ(LikePatternSearchQuery("\xE3\x81%猫"), "猫 ");
+}
+
+// Any value LIKE accepts contains every term of the derived query.
+TEST(FulltextAnalyzerTest, RandomizedLikeQueriesAreSupersets) {
+  std::mt19937 rng(1206);
+  const std::vector<std::string> alphabet{"a",    "B",    "あ", "人", " ",
+                                          "\xE3", "\x81", "%",  "_",  "\\"};
+  const auto random_text = [&](size_t max_length) {
+    std::string text;
+    const size_t length = rng() % (max_length + 1);
+    for (size_t i = 0; i < length; ++i) {
+      text += alphabet[rng() % alphabet.size()];
+    }
+    return text;
+  };
+  for (int iteration = 0; iteration < 20000; ++iteration) {
+    const std::string value = random_text(10);
+    const std::string pattern = random_text(5);
+    if (!EscapedLikeMatchUtf8(value, pattern)) {
+      continue;
+    }
+    const auto query = LikePatternSearchQuery(pattern);
+    if (query) {
+      ASSERT_TRUE(MatchesAllTerms(value, *query))
+          << "value=" << value << " pattern=" << pattern;
+    }
+  }
 }
 
 TEST(FulltextAnalyzerTest, BodyBigramsCoverEverySegmentEnd) {

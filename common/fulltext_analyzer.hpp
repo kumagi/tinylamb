@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +62,18 @@ inline constexpr char kSegmentEnd = '\xFF';
 
 // Number of units in `text`.
 [[nodiscard]] size_t UnitCount(std::string_view text);
+
+[[nodiscard]] bool IsWellFormedUtf8(std::string_view text);
+
+// A SEARCH_SUBSTRING query whose matches are a superset of the rows
+// `column LIKE pattern` accepts, or nullopt when the pattern pins down no
+// term. The literal fragments between unescaped `%`/`_` (`\` escapes the
+// next byte, as in EscapedLikeMatchUtf8) must occur in any matching value;
+// a well-formed fragment occurs on unit boundaries and, case-folded, in the
+// folded text, so its terms are found by the search index. Ill-formed
+// fragments are dropped (fewer terms keep the superset).
+[[nodiscard]] std::optional<std::string> LikePatternSearchQuery(
+    std::string_view pattern);
 
 }  // namespace tinylamb::fulltext
 

@@ -3,7 +3,7 @@
 // Full-text search experiment driver (docs/FulltextSearch.md, 実験計画).
 //
 //   tinylamb_fts_benchmark [--rows N] [--rows-per-commit K] [--repeat R]
-//                          [--db PREFIX] [--keep]
+//                          [--db PREFIX] [--keep] [--like]
 //
 // Loads a synthetic Japanese corpus into a table with a search index, takes a
 // checkpoint and reports ingest time, posting count and on-disk LSM bytes,
@@ -114,7 +114,8 @@ struct Options {
   size_t repeat = 5;
   std::string db = "fts_bench";
   bool keep = false;
-  std::string only;  // run only queries with this label (profiling)
+  bool like = false;  // time `body LIKE '%text%'` instead
+  std::string only;   // run only queries with this label (profiling)
 };
 
 std::vector<tinylamb::Row> Run(tinylamb::SqlEngine& engine,
@@ -199,6 +200,8 @@ int main(int argc, char** argv) {
       options.db = next();
     } else if (arg == "--keep") {
       options.keep = true;
+    } else if (arg == "--like") {
+      options.like = true;
     } else if (arg == "--only") {
       options.only = next();
     } else {
@@ -298,6 +301,12 @@ int main(int argc, char** argv) {
     }
   }
 
+  {
+    // Row statistics let a LIKE judge its candidate share of the table.
+    tinylamb::TransactionContext ctx = database->BeginContext();
+    Run(engine, ctx, "ANALYZE docs;");
+    (void)ctx.PreCommit();
+  }
   std::cout << "label\tmatches\tindex_ms_p50\tscan_ms_p50\tspeedup\t"
                "postings\tcandidates\tposting_ms\tfetch_ms\tquery\n";
   const auto field = [](const std::string& text, const std::string& name) {
@@ -313,9 +322,14 @@ int main(int argc, char** argv) {
     if (!options.only.empty() && query.label != options.only) {
       continue;
     }
+    // --like times `body LIKE '%text%'` instead: the same index path with
+    // the LIKE rechecked. Its scan column is the relational route's full
+    // scan, since a search-indexed LIKE is routed there either way.
     const std::string sql =
-        "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '" + query.text +
-        "')";
+        options.like
+            ? "SELECT id FROM docs WHERE body LIKE '%" + query.text + "%'"
+            : "SELECT id FROM docs WHERE SEARCH_SUBSTRING(body, '" +
+                  query.text + "')";
     std::vector<double> index_ms;
     std::vector<double> scan_ms;
     size_t matches = 0;

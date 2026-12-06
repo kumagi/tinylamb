@@ -217,6 +217,94 @@ TEST_F(FulltextSearchTest, ExplainAnalyzeShowsTheIndexPath) {
   EXPECT_NE(plan.find("search_index_scans=1"), std::string::npos) << plan;
 }
 
+TEST_F(FulltextSearchTest, LikeUsesTheSearchIndexAndKeepsItsSemantics) {
+  Both(
+      "INSERT INTO $t VALUES (1, '全文検索のテスト'), (2, 'Timeout while "
+      "writing to disk'), (3, 'diskette TIMEOUT'), (4, '100% 完了'), "
+      "(5, '猫_犬'), (6, NULL), (7, '全文　検索'), (8, 'a\\b');");
+  Index();
+  Commit();
+
+  for (const std::string pattern :
+       {"%全文%", "全文%", "%検索", "%テスト", "%Timeout%", "%TIMEOUT%",
+        "%disk%TIMEOUT%", "D_sk%", "%100\\%%", "%猫\\_犬%", "%猫_犬%",
+        "%全文　検索%", "%", "_", "%a\\\\b%", "%存在しない%", ""}) {
+    std::vector<std::vector<int64_t>> answers;
+    for (const char* table : {"docs", "plain"}) {
+      std::vector<int64_t> ids;
+      for (const Row& row : Sql(std::string("SELECT id FROM ") + table +
+                                " WHERE body LIKE " + Quote(pattern))) {
+        ids.push_back(row[0].value.int_value);
+      }
+      std::ranges::sort(ids);
+      answers.push_back(std::move(ids));
+    }
+    EXPECT_EQ(answers[0], answers[1]) << pattern;
+  }
+  std::string plan;
+  for (const Row& row :
+       Sql("EXPLAIN ANALYZE SELECT id FROM docs WHERE body LIKE '%全文%'")) {
+    for (const Value& value : row.values_) {
+      if (value.type == ValueType::kVarChar) {
+        plan += value.value.varchar_value;
+      }
+    }
+  }
+  EXPECT_NE(plan.find("search_index_scans=1"), std::string::npos) << plan;
+}
+
+TEST_F(FulltextSearchTest, LikeShapesAgreeWithThePlainTable) {
+  Both(
+      "INSERT INTO $t VALUES (1, '全文検索のテスト'), (2, '全文'), "
+      "(3, 'テスト全文'), (4, 'その他'), (5, NULL);");
+  Index();
+  Commit();
+
+  for (const std::string query :
+       {"SELECT COUNT(*) FROM $t WHERE body LIKE '%全文%'",
+        "SELECT id FROM $t WHERE $t.body LIKE '%全文%' ORDER BY id DESC",
+        "SELECT id FROM $t WHERE body LIKE '%全文%' AND id > 1 ORDER BY id",
+        "SELECT id FROM $t WHERE body LIKE '%全文%' OR id = 4 ORDER BY id",
+        "SELECT id FROM $t WHERE body NOT LIKE '%全文%' ORDER BY id",
+        "SELECT id FROM $t WHERE body LIKE '%全文%' AND "
+        "SEARCH_SUBSTRING(body, 'テスト') ORDER BY id",
+        "SELECT a.id FROM $t a, $t b WHERE a.id = b.id AND b.body LIKE "
+        "'%テスト%' ORDER BY a.id",
+        "SELECT body, COUNT(*) FROM $t WHERE body LIKE '%全文%' GROUP BY "
+        "body ORDER BY body"}) {
+    std::vector<std::string> answers;
+    for (const char* table : {"docs", "plain"}) {
+      std::string text;
+      std::string sql = query;
+      for (size_t pos; (pos = sql.find("$t")) != std::string::npos;) {
+        sql.replace(pos, 2, table);
+      }
+      for (const Row& row : Sql(sql)) {
+        for (const Value& value : row.values_) {
+          text += value.AsString() + ",";
+        }
+        text += ";";
+      }
+      answers.push_back(std::move(text));
+    }
+    EXPECT_EQ(answers[0], answers[1]) << query;
+  }
+}
+
+TEST_F(FulltextSearchTest, LikeErrorsMatchThePlainTable) {
+  Both("INSERT INTO $t VALUES (1, '全文検索');");
+  Index();
+  Commit();
+  // A trailing escape is an error on the scan; the index path must not
+  // turn it into an empty result.
+  for (const char* table : {"docs", "plain"}) {
+    EXPECT_THROW(Sql(std::string("SELECT id FROM ") + table +
+                     " WHERE body LIKE '%存在しない\\\\'"),
+                 std::runtime_error)
+        << table;
+  }
+}
+
 TEST_F(FulltextSearchTest, IndexIsMaintainedByDml) {
   Index();
   Both("INSERT INTO $t VALUES (1, 'alpha beta'), (2, '日本語の文章');");

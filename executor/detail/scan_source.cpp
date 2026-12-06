@@ -30,6 +30,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/search_predicate.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -851,6 +852,10 @@ namespace {
 // filter -- SEARCH_SUBSTRING included -- accepts it. The postings are a
 // superset of the matching rows, so the answer equals the full scan; rows
 // are emitted in heap order like TrySelectiveIndexSource.
+// A LIKE takes the search index only while its candidates stay below
+// 1/kLikeCandidateShare of the table's rows (see TrySearchIndexSource).
+constexpr size_t kLikeCandidateShare = 50;
+
 StatusOr<bool> TrySearchIndexSource(
     TransactionContext& context, const Table& table,
     const TableStatistics* statistics, const Schema& filter_schema,
@@ -865,23 +870,19 @@ StatusOr<bool> TrySearchIndexSource(
   const Index* selected = nullptr;
   std::string query;
   size_t selected_column = 0;
+  // The SEARCH_SUBSTRING literal is the query itself. A case-sensitive
+  // `column LIKE 'pattern'` uses the index too: its literal fragments give a
+  // query whose matches are a superset of the LIKE matches
+  // (fulltext::LikePatternSearchQuery); the LIKE itself is re-evaluated on
+  // every candidate by the generic filter below.
+  bool exact_search = false;
   for (const Expression& predicate : predicates) {
-    if (!predicate || predicate->Type() != TypeTag::kFunctionCallExp) {
+    std::optional<SearchIndexPredicate> matched =
+        MatchSearchIndexPredicate(predicate);
+    if (!matched) {
       continue;
     }
-    const auto& call = predicate->AsFunctionCallExpression();
-    if (AsciiToLower(call.FuncName()) != "search_substring" ||
-        call.Args().size() != 2 || !call.Args()[0] || !call.Args()[1] ||
-        call.Args()[0]->Type() != TypeTag::kColumnValue ||
-        call.Args()[1]->Type() != TypeTag::kConstantValue) {
-      continue;
-    }
-    const Value& literal = call.Args()[1]->AsConstantValue().GetValue();
-    if (literal.type != ValueType::kVarChar) {
-      continue;
-    }
-    const auto offset = LocalColumnOffset(
-        filter_schema, call.Args()[0]->AsColumnValue().GetColumnName());
+    const auto offset = LocalColumnOffset(filter_schema, matched->column);
     if (!offset) {
       continue;
     }
@@ -890,13 +891,20 @@ StatusOr<bool> TrySearchIndexSource(
     }
     const slot_t column = projection != nullptr ? (*projection)[*offset]
                                                 : static_cast<slot_t>(*offset);
+    // A collated column folds case beyond ASCII under LIKE (see
+    // MatchSearchIndexPredicate); only SEARCH_SUBSTRING ignores collation.
+    if (!matched->exact &&
+        table.GetSchema().GetColumn(column).GetCollation() != 0) {
+      continue;
+    }
     for (size_t i = 0; i < table.SearchIndexCount(); ++i) {
       const Index& index = table.GetSearchIndex(i);
       if (index.sc_.key_.front() == column &&
           !context.txn_.IndexKeysMayBeStale(index.Root())) {
         selected = &index;
-        query = literal.value.varchar_value;
+        query = std::move(matched->query);
         selected_column = column;
+        exact_search = matched->exact;
         break;
       }
     }
@@ -909,7 +917,13 @@ StatusOr<bool> TrySearchIndexSource(
   }
   // Reading more postings than the table has rows cannot beat a scan.
   const size_t rows = statistics != nullptr ? statistics->Rows() : 0;
-  const size_t budget = std::max<size_t>(size_t{1} << 16, rows);
+  // A LIKE stops reading as soon as the postings alone show it would fall
+  // back to the scan below (a posting yields at most one candidate; four
+  // postings per candidate leave room for multi-bigram intersections).
+  const size_t budget =
+      !exact_search && rows != 0
+          ? std::max<size_t>(rows / kLikeCandidateShare * 4, 4096)
+          : std::max<size_t>(size_t{1} << 16, rows);
   auto guard = context.txn_.AcquireIndexReadGuard(selected->Root());
   if (context.txn_.IndexKeysMayBeStale(selected->Root())) {
     return false;
@@ -925,6 +939,16 @@ StatusOr<bool> TrySearchIndexSource(
     runtime->search_index_posting_ms +=
         std::chrono::duration<double, std::milli>(fetch_begin - collect_begin)
             .count();
+  }
+  // A LIKE keeps its full scan when the candidates are a sizable share of
+  // the table: the relational scan evaluates the compiled LIKE in parallel
+  // at a few ns per row, while each candidate costs a ~1us row fetch here
+  // (2026-12-06, 100k rows on thunder: break-even near 2% of the rows).
+  // SEARCH_SUBSTRING's scan evaluates the call per row and loses far later,
+  // so it keeps the posting budget alone.
+  if (!exact_search && rows != 0 &&
+      candidates.positions.size() * kLikeCandidateShare > rows) {
+    candidates.over_budget = true;
   }
   if (candidates.over_budget) {
     if (runtime != nullptr) {
@@ -955,7 +979,9 @@ StatusOr<bool> TrySearchIndexSource(
     }
   }
   Status eval_error{Status::kSuccess};
-  const bool search_only = predicates.size() == 1;
+  // The candidate check replaces the filter only when the filter is exactly
+  // the indexed SEARCH_SUBSTRING call (LIKE always goes through the filter).
+  const bool search_only = exact_search && predicates.size() == 1;
   for (const RowPosition& pos : candidates.positions) {
     const auto chain_page = page_order.find(pos.page_id);
     if (chain_page == page_order.end()) {
