@@ -2026,6 +2026,14 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       // zoned-timestamp shape; without this the schema resolution turns
       // every ARRAY_AGG over TIMESTAMP into ARRAY<STRING>.
       std::string element_type = resolved_element_type_;
+      if (element_type.empty()) {
+        for (const Value& value : array_values_) {
+          if (!value.IsNull()) {
+            element_type = RuntimeElementSqlType(value);
+            break;
+          }
+        }
+      }
       if (element_type == "STRING") {
         for (const Value& value : array_values_) {
           if (!value.IsNull()) {
@@ -2033,14 +2041,6 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
                 LooksLikeZonedTimestampText(value.value.varchar_value)) {
               element_type = "TIMESTAMP";
             }
-            break;
-          }
-        }
-      }
-      if (element_type.empty()) {
-        for (const Value& value : array_values_) {
-          if (!value.IsNull()) {
-            element_type = RuntimeElementSqlType(value);
             break;
           }
         }

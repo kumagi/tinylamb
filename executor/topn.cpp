@@ -243,6 +243,7 @@ Status TopNExecutor::Materialize() {
         }
       }
     }
+    output_rows_ = output_end_ - output_index_;
     materialized_ = true;
     return GetStatus();
   }
@@ -262,6 +263,7 @@ Status TopNExecutor::Materialize() {
       const size_t old_bytes = heap.top().bytes;
       if (cand.bytes > old_bytes) {
         if (!resident_charge_.TryAdd(cand.bytes - old_bytes)) {
+          resident_charge_.ReleaseAll();
           FailWith(Status::kMemoryLimitExceeded);
           return Status::kMemoryLimitExceeded;
         }
@@ -272,6 +274,7 @@ Status TopNExecutor::Materialize() {
       heap.push(std::move(cand));
     } else {
       if (!resident_charge_.TryAdd(cand.bytes)) {
+        resident_charge_.ReleaseAll();
         FailWith(Status::kMemoryLimitExceeded);
         return Status::kMemoryLimitExceeded;
       }
@@ -719,6 +722,7 @@ Status TopNExecutor::Materialize() {
   std::ranges::sort(rows_, precedes);
   output_index_ = std::min(offset_, rows_.size());
   output_end_ = rows_.size();
+  output_rows_ = output_end_ - output_index_;
   materialized_ = true;
   return GetStatus();
 }
@@ -736,6 +740,10 @@ size_t TopNExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                         rows_[output_index_].position);
     ++output_index_;
   }
+  if (output_index_ >= output_end_ && !rows_.empty()) {
+    rows_.clear();
+    resident_charge_.ReleaseAll();
+  }
   return destination->Size();
 }
 
@@ -749,8 +757,7 @@ void TopNExecutor::Dump(std::ostream& output, int indent) const {
     output << "\n"
            << Indent(static_cast<size_t>(indent))
            << "TopN heap_capacity=" << heap_capacity_
-           << " input_rows=" << input_rows_ << " output_rows="
-           << (output_end_ - std::min(offset_, rows_.size()));
+           << " input_rows=" << input_rows_ << " output_rows=" << output_rows_;
   }
 }
 

@@ -4005,8 +4005,47 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
     return SubstituteDerivedOutputs(expression, scope, base_column_names);
   };
   std::optional<Expression> new_where = substitute_field(outer->WhereClause());
+  const auto is_outer_select_alias = [&](const std::string& name) {
+    return std::ranges::any_of(
+        outer->SelectList(), [&](const NamedExpression& item) {
+          if (item.name.empty() || !IdentifierEquals(item.name, name)) {
+            return false;
+          }
+          // A pass-through projection of the same column (e.g. SELECT id ...
+          // ORDER BY id) is not a shadowing alias; let it substitute to the
+          // qualified base column so ORDER BY still matches the projection
+          // without synthesizing a redundant $order0 column.
+          if (item.expression &&
+              item.expression->Type() == TypeTag::kColumnValue) {
+            const ColumnName& col =
+                item.expression->AsColumnValue().GetColumnName();
+            if (IdentifierEquals(col.name, name) &&
+                (col.schema.empty() ||
+                 IdentifierEquals(col.schema, derived_alias))) {
+              return false;
+            }
+          }
+          return true;
+        });
+  };
   std::vector<SelectStatement::OrderByTerm> new_order = outer->OrderBy();
   for (auto& term : new_order) {
+    const bool bare_alias_ref =
+        !term.ordinal_resolved && term.expression &&
+        term.expression->Type() == TypeTag::kColumnValue &&
+        term.expression->AsColumnValue().GetColumnName().schema.empty() &&
+        is_outer_select_alias(
+            term.expression->AsColumnValue().GetColumnName().name);
+    if (bare_alias_ref) {
+      continue;
+    }
+    if (!term.ordinal_resolved && term.expression) {
+      for (const ColumnName& col : term.expression->TouchedColumns()) {
+        if (col.schema.empty() && is_outer_select_alias(col.name)) {
+          return false;
+        }
+      }
+    }
     std::optional<Expression> mapped = substitute_field(term.expression);
     if (!mapped.has_value()) {
       return false;

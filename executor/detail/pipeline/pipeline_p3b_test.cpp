@@ -514,8 +514,8 @@ TEST(PipelineP3bTest, OocGroupAggNonDecomposableSkewReturnsTooBigData) {
 }
 
 TEST(PipelineP3bTest, OocGroupAggMixedDistinctSkewReturnsTooBigData) {
-  // COUNT(DISTINCT) combined with other aggregates cannot take the sorted
-  // single-distinct path, so its per-group distinct-value set must obey the
+  // A filtered COUNT(DISTINCT) cannot take the sorted single-distinct or
+  // multi-distinct OOC paths, so its per-group distinct-value set must obey the
   // operator memory budget instead of growing without bound. The skew path
   // charges DistinctRetainedBytes() -- each live set entry's real VARCHAR
   // payload plus node overhead -- rather than a fixed per-entry estimate, so
@@ -534,6 +534,9 @@ TEST(PipelineP3bTest, OocGroupAggMixedDistinctSkewReturnsTooBigData) {
   }
   auto cnt_distinct = std::make_shared<AggregateExpression>(
       AggregationType::kCount, ColumnValueExp("v"), true);
+  cnt_distinct->SetWhereFilter(BinaryExpressionExp(
+      ColumnValueExp("k"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{0}))));
   auto cnt_distinct_k = std::make_shared<AggregateExpression>(
       AggregationType::kCount, ColumnValueExp("k"), true);
   Schema out_schema("gdm_out", {Column("grp", ValueType::kInt64),

@@ -2139,8 +2139,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return parsed;
       }
       if (has_named_json_member) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "field not found: " + field);
+        // Anonymous positional tuples (`(20, NULL)` -> `{"f1":20,"f2":null}`)
+        // use synthetic `f1..fN` keys rather than user-declared field names;
+        // keep NULL-tolerant lookup for them (e.g. DML WHERE predicates over
+        // UNION ALL tables mixing named structs and anonymous tuples).
+        bool is_positional_tuple = !members.empty();
+        for (size_t idx = 0; idx < members.size(); ++idx) {
+          if (members[idx].first != "f" + std::to_string(idx + 1)) {
+            is_positional_tuple = false;
+            break;
+          }
+        }
+        if (!is_positional_tuple) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "field not found: " + field);
+        }
       }
     }
     // Proto text-format cells (`i1: 5 i2: 5`) carry the same field

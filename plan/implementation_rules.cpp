@@ -830,7 +830,8 @@ std::optional<std::vector<std::vector<Value>>> DisjunctiveIndexPrefixes(
       const int offset = schema.Offset(column->GetColumnName());
       if (offset >= 0) {
         const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        if (auto bound = IndexBoundConstantForColumn(col, constant->GetValue())) {
+        if (auto bound =
+                IndexBoundConstantForColumn(col, constant->GetValue())) {
           equalities.insert_or_assign(static_cast<slot_t>(offset),
                                       std::move(*bound));
         }
@@ -902,9 +903,8 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
       if (offset >= 0 && !pattern.IsNull() &&
           pattern.type == ValueType::kVarChar) {
         const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        const bool col_ci =
-            col.GetCollation() ==
-            static_cast<uint8_t>(Collation::kCaseInsensitive);
+        const bool col_ci = col.GetCollation() ==
+                            static_cast<uint8_t>(Collation::kCaseInsensitive);
         const bool pattern_ok =
             col_ci ? pattern.Collation() !=
                          static_cast<uint8_t>(Collation::kBinary)
@@ -1173,9 +1173,8 @@ std::vector<PlanAlternative> ScanAlternatives(
         if (offset >= 0 && !pattern.IsNull() &&
             pattern.type == ValueType::kVarChar) {
           const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-          const bool col_ci =
-              col.GetCollation() ==
-              static_cast<uint8_t>(Collation::kCaseInsensitive);
+          const bool col_ci = col.GetCollation() ==
+                              static_cast<uint8_t>(Collation::kCaseInsensitive);
           const bool pattern_ok =
               col_ci ? pattern.Collation() !=
                            static_cast<uint8_t>(Collation::kBinary)
@@ -3081,20 +3080,24 @@ std::vector<PlanAlternative> JoinAlternatives(
           bool collation_compatible = true;
           for (size_t k = 0; k < probe->right_columns.size(); ++k) {
             const int roff = physical_schema.Offset(probe->right_columns[k]);
-            const int loff = left.plan->GetSchema().Offset(probe->left_columns[k]);
+            const int loff =
+                left.plan->GetSchema().Offset(probe->left_columns[k]);
             if (roff < 0 || loff < 0) {
               continue;
             }
             const uint8_t rcol =
-                physical_schema.GetColumn(static_cast<size_t>(roff)).GetCollation();
-            const uint8_t lcol =
-                left.plan->GetSchema().GetColumn(static_cast<size_t>(loff)).GetCollation();
+                physical_schema.GetColumn(static_cast<size_t>(roff))
+                    .GetCollation();
+            const uint8_t lcol = left.plan->GetSchema()
+                                     .GetColumn(static_cast<size_t>(loff))
+                                     .GetCollation();
             if (rcol == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
               if (lcol == static_cast<uint8_t>(Collation::kBinary)) {
                 collation_compatible = false;
                 break;
               }
-            } else if (lcol == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+            } else if (lcol ==
+                       static_cast<uint8_t>(Collation::kCaseInsensitive)) {
               collation_compatible = false;
               break;
             }
@@ -3328,13 +3331,6 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
       return {};
     }
   }
-  const double left_rows = left.estimated_rows;
-  const double right_rows = right.estimated_rows;
-  const bool small_build_side =
-      right_rows <= 0.0 || left_rows >= right_rows * 4.0;
-  if (!small_build_side && right_schema.ColumnCount() < 6) {
-    return {};
-  }
   std::string right_relation;
   if (const auto* rename =
           dynamic_cast<const RelationRenamePlan*>(right.plan.get())) {
@@ -3353,6 +3349,20 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
   }
   const auto statistics = context.statistics.find(right_relation);
   if (statistics == context.statistics.end()) {
+    return {};
+  }
+  // LateMaterializationJoin probes the full right-table index and evaluates
+  // `inner_filter` only after materializing the payload; using the post-filter
+  // `right.estimated_rows` would make a selective inner filter look like a
+  // small build side even though HashJoin can filter right before building.
+  const double left_rows = left.estimated_rows;
+  const double right_rows =
+      inner_filter ? std::max(right.estimated_rows,
+                              static_cast<double>(statistics->second->Rows()))
+                   : right.estimated_rows;
+  const bool small_build_side =
+      right_rows <= 0.0 || left_rows >= right_rows * 4.0;
+  if (!small_build_side && right_schema.ColumnCount() < 6) {
     return {};
   }
   std::vector<ColumnName> left_columns;
@@ -5307,9 +5317,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                 .nulls_first = i < logical.sort_nulls_first.size()
                                    ? logical.sort_nulls_first[i]
                                    : std::nullopt,
-                .collation = CollationOfExpression(
-                    logical.target_list[i].expression,
-                    children[0].plan->GetSchema())});
+                .collation =
+                    CollationOfExpression(logical.target_list[i].expression,
+                                          children[0].plan->GetSchema())});
           }
           std::vector<Expression> ordering;
           ordering.reserve(logical.target_list.size());
@@ -5476,12 +5486,11 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           for (size_t i = 0; i < schema.ColumnCount(); ++i) {
             const ColumnName column = schema.GetColumn(i).Name();
             ordering.push_back(ColumnValueExp(column));
-            keys.push_back(SortKey{
-                .expression = ColumnValueExp(column),
-                .ascending = true,
-                .nulls_first = std::nullopt,
-                .collation =
-                    CollationOfExpression(ColumnValueExp(column), schema)});
+            keys.push_back(SortKey{.expression = ColumnValueExp(column),
+                                   .ascending = true,
+                                   .nulls_first = std::nullopt,
+                                   .collation = CollationOfExpression(
+                                       ColumnValueExp(column), schema)});
           }
           Plan input = children[0].plan;
           // Adjacent-row comparison avoids building a hash set. Include this
@@ -5534,8 +5543,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           const Index& index = index_only->GetIndex();
           if (index.RetainsDeletedEntries() ||
-              index.sc_.HasCaseInsensitiveKey() ||
-              index.sc_.key_.size() != 1 ||
+              index.sc_.HasCaseInsensitiveKey() || index.sc_.key_.size() != 1 ||
               !index_only->BeginKey().empty() ||
               !index_only->EndKey().empty()) {
             return alternatives;

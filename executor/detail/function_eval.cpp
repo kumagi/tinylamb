@@ -3010,8 +3010,17 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return parsed;
       }
       if (has_named_json_member) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "field not found: " + field_name);
+        bool is_positional_tuple = !members.empty();
+        for (size_t idx = 0; idx < members.size(); ++idx) {
+          if (members[idx].first != "f" + std::to_string(idx + 1)) {
+            is_positional_tuple = false;
+            break;
+          }
+        }
+        if (!is_positional_tuple) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "field not found: " + field_name);
+        }
       }
     }
     // Proto text-format cells (`value: 1`) carry the same field semantics.
@@ -4444,7 +4453,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         result.append(value.AsString());
       }
     }
-    return any_bytes ? Value::Bytes(std::move(result)) : Value(std::move(result));
+    return any_bytes ? Value::Bytes(std::move(result))
+                     : Value(std::move(result));
   }
   if (name_view == "byte_length" || name_view == "octet_length") {
     if (arguments.size() != 1) {
@@ -5231,9 +5241,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].type == ValueType::kBytes) {
       const std::string_view sv = arguments[0].value.varchar_value;
-      return Value(sv.empty() ? int64_t{0}
-                              : static_cast<int64_t>(
-                                    static_cast<unsigned char>(sv[0])));
+      return Value(
+          sv.empty() ? int64_t{0}
+                     : static_cast<int64_t>(static_cast<unsigned char>(sv[0])));
     }
     if (arguments[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5662,12 +5672,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                    : Value(std::move(matched)));
         ++it;
       }
-      return Value::Array(
-          std::move(results),
-          (name_view == "byte_regexp_extract_all" ||
-           arguments[0].type == ValueType::kBytes)
-              ? "BYTES"
-              : "STRING");
+      return Value::Array(std::move(results),
+                          (name_view == "byte_regexp_extract_all" ||
+                           arguments[0].type == ValueType::kBytes)
+                              ? "BYTES"
+                              : "STRING");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid regular expression: " + pat);

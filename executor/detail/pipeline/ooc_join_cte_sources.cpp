@@ -24,6 +24,7 @@
 #include "common/set_operation.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/disjunctive_join_branches.hpp"
@@ -38,6 +39,7 @@
 #include "executor/detail/work_table_index.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "page/row_position.hpp"
 #include "query/statement.hpp"
@@ -51,6 +53,110 @@ namespace tinylamb {
 namespace {
 
 constexpr size_t kMinJoinMemBudget = 16384;
+
+bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::string_view cte_name);
+
+bool ExpressionReferencesCte(  // NOLINT(misc-no-recursion)
+    const Expression& expr, std::string_view cte_name) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    const QueryExpression& qe = expr->AsQueryExpression();
+    if (qe.Query() != nullptr &&
+        StatementReferencesCte(*qe.Query(), cte_name)) {
+      return true;
+    }
+    return ExpressionReferencesCte(qe.Test(), cte_name);
+  }
+  for (const Expression& child : ExpressionChildren(expr)) {
+    if (ExpressionReferencesCte(child, cte_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
+    const SetOperationTree* node, const SelectStatement* self,
+    std::string_view cte_name) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->first != nullptr && node->first.get() != self &&
+      StatementReferencesCte(*node->first, cte_name)) {
+    return true;
+  }
+  for (const auto& branch : node->branches) {
+    if (branch != nullptr && branch.get() != self &&
+        StatementReferencesCte(*branch, cte_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::string_view cte_name) {
+  bool shadowed = false;
+  for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+    if (with_body != nullptr && StatementReferencesCte(*with_body, cte_name)) {
+      return true;
+    }
+    if (IdentifierEquals(with_name, cte_name)) {
+      shadowed = true;
+    }
+  }
+  if (shadowed) {
+    return false;
+  }
+  for (const SelectSource& src : stmt.Sources()) {
+    if (src.query != nullptr) {
+      if (StatementReferencesCte(*src.query, cte_name)) {
+        return true;
+      }
+    } else if (!src.table.empty() && IdentifierEquals(src.table, cte_name)) {
+      return true;
+    }
+    if (ExpressionReferencesCte(src.join_condition, cte_name) ||
+        ExpressionReferencesCte(src.unnest, cte_name)) {
+      return true;
+    }
+  }
+  if (ExpressionReferencesCte(stmt.WhereClause(), cte_name) ||
+      ExpressionReferencesCte(stmt.Having(), cte_name) ||
+      ExpressionReferencesCte(stmt.Qualify(), cte_name)) {
+    return true;
+  }
+  for (const NamedExpression& item : stmt.SelectList()) {
+    if (ExpressionReferencesCte(item.expression, cte_name)) {
+      return true;
+    }
+  }
+  for (const Expression& expr : stmt.GroupBy()) {
+    if (ExpressionReferencesCte(expr, cte_name)) {
+      return true;
+    }
+  }
+  for (const Expression& expr : stmt.DistinctOn()) {
+    if (ExpressionReferencesCte(expr, cte_name)) {
+      return true;
+    }
+  }
+  for (const auto& term : stmt.OrderBy()) {
+    if (ExpressionReferencesCte(term.expression, cte_name)) {
+      return true;
+    }
+  }
+  for (const auto& branch : stmt.UnionAll()) {
+    if (branch != nullptr && StatementReferencesCte(*branch, cte_name)) {
+      return true;
+    }
+  }
+  return SetOpNodeReferencesCte(stmt.GetSetOperationTree().get(), &stmt,
+                                cte_name);
+}
 
 StatusOr<bool> PullStreamChunk(
     PipelineContext* ctx, PipelineSource* src,
@@ -2196,6 +2302,112 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   if (anchor_st == Status::kSuccess) {
     anchor_st = anchor_iter_st;
   }
+
+  std::vector<std::shared_ptr<SelectStatement>> anchor_branches;
+  std::vector<std::shared_ptr<SelectStatement>> recursive_branches;
+  for (const auto& branch_stmt : body_->UnionAll()) {
+    if (!branch_stmt) {
+      continue;
+    }
+    if (StatementReferencesCte(*branch_stmt, cte_name_)) {
+      recursive_branches.push_back(branch_stmt);
+    } else {
+      anchor_branches.push_back(branch_stmt);
+    }
+  }
+  for (const auto& branch_stmt : anchor_branches) {
+    if (anchor_st != Status::kSuccess) {
+      break;
+    }
+    StatusOr<relational_detail::Relation> branch_or =
+        relational_detail::ExecuteQuery(*ctx->txn, *branch_stmt, nullptr, {});
+    if (!branch_or.HasValue()) {
+      anchor_st = branch_or.GetStatus();
+      break;
+    }
+    relational_detail::Relation branch = branch_or.MoveValue();
+    Status br_iter_st = branch.ForEachRow([&](const Row& row) {
+      if (anchor_st != Status::kSuccess) {
+        return;
+      }
+      anchor_st = [&]() -> Status {
+        if (row.Count() != working_cols) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "recursive CTE " + cte_name_ + " term produces " +
+                                 std::to_string(row.Count()) +
+                                 " columns but the working table reads " +
+                                 std::to_string(working_cols));
+        }
+        Row coerced;
+        coerced.values_.reserve(working_cols + (track_depth ? 1U : 0U));
+        for (size_t out_col = 0; out_col < working_cols; ++out_col) {
+          Value cell = row.values_[out_col];
+          if (!cell.IsNull()) {
+            const ValueType target_type = column_types[out_col];
+            if (target_type == ValueType::kNull) {
+              adopt_column_type(out_col, cell.type);
+              delta->schema = work_schema;
+            } else if (cell.type != target_type) {
+              if (target_type == ValueType::kDouble &&
+                  cell.type == ValueType::kInt64) {
+                cell = Value(cell.IsUnsigned()
+                                 ? static_cast<double>(static_cast<uint64_t>(
+                                       cell.value.int_value))
+                                 : static_cast<double>(cell.value.int_value));
+              } else if (target_type == ValueType::kDate &&
+                         cell.type == ValueType::kVarChar) {
+                ASSIGN_OR_RETURN(Value, date_val,
+                                 Value::TryDate(cell.value.varchar_value));
+                cell = std::move(date_val);
+              } else if (target_type == ValueType::kVarChar &&
+                         (cell.type == ValueType::kInt64 ||
+                          cell.type == ValueType::kDouble ||
+                          cell.type == ValueType::kDate)) {
+                cell = Value(cell.AsString());
+              } else {
+                return StatusError(
+                    StatusCode::kInvalidArgument,
+                    "recursive CTE " + cte_name_ + " column " +
+                        work_schema.GetColumn(out_col).Name().name +
+                        " type mismatch: cannot coerce recursive term value "
+                        "to anchor type");
+              }
+            }
+          }
+          coerced.values_.push_back(std::move(cell));
+        }
+        if (distinct) {
+          if (!spilled_seen) {
+            ASSIGN_OR_RETURN(bool, accepted, accept_mem_seen(coerced));
+            if (!accepted) {
+              return Status::kSuccess;
+            }
+            if (spilled_seen) {
+              RETURN_IF_FAIL(ensure_anchor_sorter());
+              return anchor_sorter->AddRow(coerced);
+            }
+          } else {
+            RETURN_IF_FAIL(ensure_anchor_sorter());
+            return anchor_sorter->AddRow(coerced);
+          }
+        }
+        RETURN_IF_FAIL(count_work_row());
+        Row stored = std::move(coerced);
+        if (track_depth) {
+          stored.values_.emplace_back(int64_t{0});
+        }
+        delta->AddRow(stored);
+        if (!track_depth ||
+            (depth_spec_->lower <= 0 && 0 <= depth_spec_->upper)) {
+          RETURN_IF_FAIL(result_store_->AppendRow(stored));
+        }
+        return Status::kSuccess;
+      }();
+    });
+    if (anchor_st == Status::kSuccess) {
+      anchor_st = br_iter_st;
+    }
+  }
   if (anchor_st == Status::kSuccess && spilled_seen &&
       anchor_sorter != nullptr) {
     uint64_t anchor_merged = 0;
@@ -2211,8 +2423,9 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     return status;
   }
 
-  bool converged = false;
-  for (size_t iteration = 0; iteration < kMaxIterations; ++iteration) {
+  bool converged = recursive_branches.empty();
+  for (size_t iteration = 0; !converged && iteration < kMaxIterations;
+       ++iteration) {
     if (delta->TotalRows() == 0) {
       converged = true;
       break;
@@ -2225,6 +2438,17 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
 
     relational_detail::CteMap loop_ctes;
     loop_ctes[cte_name_] = delta;
+    if (auto* runtime = ctx->txn->execution_runtime()) {
+      runtime->uncorrelated_results.clear();
+      runtime->uncorrelated_results_by_fingerprint.clear();
+      runtime->cte_subquery_results.clear();
+      runtime->uncorrelated_key_memo.clear();
+      runtime->uncorrelated_membership_by_node.clear();
+      runtime->uncorrelated_scalar_by_node.clear();
+      runtime->shared_exists_builds.clear();
+      runtime->shared_exists_retained_rows = 0;
+      runtime->correlated_indexes.clear();
+    }
 
     auto next_delta = std::make_shared<relational_detail::Relation>(
         ctx->txn->execution_runtime());
@@ -2334,7 +2558,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     };
 
     uint64_t added_this_round = 0;
-    for (const auto& branch_stmt : body_->UnionAll()) {
+    for (const auto& branch_stmt : recursive_branches) {
       if (!branch_stmt) {
         continue;
       }
