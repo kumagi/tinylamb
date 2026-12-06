@@ -439,9 +439,8 @@ class TransactionManager {
     });
   }
   void SweepCommittedVersionChains() {
-    for (size_t i = 0; i < kGcPassDivisor; ++i) {
-      GarbageCollectVersions();
-    }
+    GarbageCollectVersions(/*out_fence=*/nullptr, /*out_fence_valid=*/nullptr,
+                           /*force_full_scan=*/true);
   }
   // Counts one row served by the index-only visibility-map fast path (see
   // TransactionRuntimeStats::index_only_visible_serves).
@@ -731,7 +730,8 @@ class TransactionManager {
   void AbortVersions(Transaction& txn);
   void ForgetTransaction(Transaction& txn) noexcept;
   void GarbageCollectVersions(mvcc::GcSweepWakeupFence* out_fence = nullptr,
-                              bool* out_fence_valid = nullptr);
+                              bool* out_fence_valid = nullptr,
+                              bool force_full_scan = false);
 
   // ---- commit sequencing ----
   // Timestamps are handed out with a plain atomic fetch_add; versions are

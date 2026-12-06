@@ -1285,21 +1285,27 @@ TEST_F(QueryTest, CollatedOrderByOrdinalRangeChecked) {
        {"SELECT x FROM coll_ord ORDER BY 99 COLLATE 'und:ci'",
         "SELECT x FROM coll_ord ORDER BY 0 COLLATE 'und:ci'",
         "SELECT x FROM coll_ord ORDER BY 2 COLLATE 'und:ci'"}) {
-    // The ordinal check runs when the sort executor is driven, so the
-    // failure surfaces through GetStatus after Next() drains to a stop.
+    // Out-of-range collated ordinals are rejected like bare ordinals (at
+    // Prepare time by the AST visitor, or at sort execution time when an
+    // unexpanded star defers ordinal resolution).
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-    ASSERT_TRUE(prepared.HasValue()) << sql << ": " << engine.LastError();
-    Row row;
-    while (prepared.Value()->Next(&row, nullptr)) {
+    if (!prepared.HasValue()) {
+      EXPECT_NE(engine.LastError().find("ordinal out of range"),
+                std::string::npos)
+          << sql << ": " << engine.LastError();
+    } else {
+      Row row;
+      while (prepared.Value()->Next(&row, nullptr)) {
+      }
+      // Pin the *reason* for the failure, not merely that something failed:
+      // a syntax error or an unrelated runtime fault must not turn this
+      // range-check regression test green.
+      const Status status = prepared.Value()->GetStatus();
+      ASSERT_EQ(status.GetCode(), StatusCode::kInvalidArgument) << sql;
+      EXPECT_NE(status.GetMessage().find("ordinal out of range"),
+                std::string::npos)
+          << sql << ": " << status.GetMessage();
     }
-    // Pin the *reason* for the failure, not merely that something failed:
-    // a syntax error or an unrelated runtime fault must not turn this
-    // range-check regression test green.
-    const Status status = prepared.Value()->GetStatus();
-    ASSERT_EQ(status.GetCode(), StatusCode::kInvalidArgument) << sql;
-    EXPECT_NE(status.GetMessage().find("ordinal out of range"),
-              std::string::npos)
-        << sql << ": " << status.GetMessage();
   }
 
   // The in-range collated ordinal still binds and sorts.
@@ -2177,7 +2183,7 @@ TEST_F(QueryTest, UnsignedInt64_CreateInsertOrderAndIndex) {
     SqlEngine engine(*db_);
     auto prep = engine.Prepare(ctx, "INSERT INTO u_tbl VALUES (-1);");
     EXPECT_FALSE(prep.HasValue());
-    EXPECT_NE(engine.LastError().find("assignment out of range for column u"),
+    EXPECT_NE(engine.LastError().find("integer out of range for column u"),
               std::string::npos);
   }
 

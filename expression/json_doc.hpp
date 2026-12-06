@@ -347,26 +347,24 @@ inline JVal ParseJsonSimple(std::string_view& s, size_t depth) {
       }
       JVal child = ParseJsonSimple(s, depth + 1);
       auto child_ptr = std::make_shared<JVal>(std::move(child));
-      // Deduplicate duplicate object keys with last-wins semantics so
+      // Deduplicate duplicate object keys with first-wins semantics so
       // extraction, JSON_KEYS, JSON_SET, JSON_REMOVE, and canonical output
-      // agree and match JS/PostgreSQL/BigQuery interoperability.
+      // agree and match GoogleSQL compliance (strings.test).
       if (!key_index.empty()) {
-        if (const auto it = key_index.find(key); it != key_index.end()) {
-          v.obj[it->second].second = std::move(child_ptr);
-        } else {
+        if (!key_index.contains(key)) {
           key_index.emplace(key, v.obj.size());
           v.obj.emplace_back(std::move(key), std::move(child_ptr));
         }
       } else {
-        bool replaced = false;
-        for (auto& [existing_key, existing_val] : v.obj) {
+        bool duplicate = false;
+        for (const auto& [existing_key, existing_val] : v.obj) {
+          (void)existing_val;
           if (existing_key == key) {
-            existing_val = std::move(child_ptr);
-            replaced = true;
+            duplicate = true;
             break;
           }
         }
-        if (!replaced) {
+        if (!duplicate) {
           v.obj.emplace_back(std::move(key), std::move(child_ptr));
           if (v.obj.size() >= 16) {
             key_index.reserve(v.obj.size() * 2);

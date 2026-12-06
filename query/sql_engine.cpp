@@ -2478,18 +2478,27 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
       return executor;
     }
     if (select.HasLimit()) {
-      std::vector<TopNExecutor::Key> topn_keys;
-      topn_keys.reserve(keys.size());
-      for (SortExecutor::Key& key : keys) {
-        topn_keys.push_back(
-            TopNExecutor::Key{.expression = std::move(key.expression),
-                              .ascending = key.ascending,
-                              .nulls_first = key.nulls_first,
-                              .collation = key.collation});
+      const size_t capacity =
+          select.Limit() > std::numeric_limits<size_t>::max() - select.Offset()
+              ? std::numeric_limits<size_t>::max()
+              : select.Limit() + select.Offset();
+      const bool fits_topn_budget =
+          capacity <= std::numeric_limits<size_t>::max() / 160 &&
+          QueryMemoryBudget::Global().CanReserve(capacity * 160);
+      if (fits_topn_budget) {
+        std::vector<TopNExecutor::Key> topn_keys;
+        topn_keys.reserve(keys.size());
+        for (SortExecutor::Key& key : keys) {
+          topn_keys.push_back(
+              TopNExecutor::Key{.expression = std::move(key.expression),
+                                .ascending = key.ascending,
+                                .nulls_first = key.nulls_first,
+                                .collation = key.collation});
+        }
+        return std::make_shared<TopNExecutor>(
+            std::move(executor), combined_schema, std::move(topn_keys),
+            select.Limit(), select.Offset());
       }
-      return std::make_shared<TopNExecutor>(
-          std::move(executor), combined_schema, std::move(topn_keys),
-          select.Limit(), select.Offset());
     }
     executor = std::make_shared<SortExecutor>(std::move(executor),
                                               combined_schema, std::move(keys));

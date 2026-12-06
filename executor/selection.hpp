@@ -56,6 +56,10 @@ class Selection : public ExecutorBase {
   void Dump(std::ostream& o, int indent) const override;
   void DumpHeader(std::ostream& o, int indent,
                   bool leading_indent = false) const;
+  void RecordEvaluated(size_t seen, size_t selected) noexcept {
+    rows_seen_ += seen;
+    rows_selected_ += selected;
+  }
   [[nodiscard]] size_t SkippedBatches() const { return skipped_batches_; }
   [[nodiscard]] size_t JitBatches() const { return jit_batches_; }
   [[nodiscard]] size_t SimdBatches() const { return simd_batches_; }

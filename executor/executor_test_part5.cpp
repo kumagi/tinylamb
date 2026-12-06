@@ -353,9 +353,11 @@ TEST_F(ExecutorTest, TypedMorselTopNKeepsNullOrderStableTiesAndPositions) {
     size_t limit = QueryMemoryBudget::Global().Limit();
     ~RestoreBudget() { QueryMemoryBudget::Global().ResetForTest(limit); }
   } restore;
-  QueryMemoryBudget::Global().ResetForTest(128);
+  // Tight enough to reject the typed parallel fold's multi-worker reservation
+  // while still accommodating the single admitted fallback candidate.
+  QueryMemoryBudget::Global().ResetForTest(512);
   auto parallel =
-      std::make_shared<ParallelScan>(reader.txn_, *table, 4, 1, projection);
+      std::make_shared<ParallelScan>(reader.txn_, *table, 16, 1, projection);
   TopNExecutor fallback(
       parallel, schema,
       {{ColumnValueExp(ColumnName("id")), false, std::nullopt}}, 1, 0);

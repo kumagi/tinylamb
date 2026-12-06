@@ -296,7 +296,8 @@ StatusOr<int> FindColumnCached(const Schema& schema, const ColumnName& name,
 // JSON string unescaping).
 StatusOr<bool> JsonExtractField(std::string_view json, std::string_view key,
                                 Value* out) {
-  if (json.size() < 2 || json.front() != '{' || json.back() != '}') {
+  if (json.size() < 2 || json.front() != '{' || json.back() != '}' ||
+      LooksLikeProtoText(json)) {
     return false;
   }
   for (const auto& [member_key, text] :
@@ -329,8 +330,9 @@ StatusOr<Value> TryResolveFieldPath(const Value& base,
     if (current.type == ValueType::kArray) {
       ASSIGN_OR_RETURN(
           Value, flattened,
-          FunctionCallExp("get_field", {ConstantValueExp(current),
-                                        ConstantValueExp(Value(std::string(field)))})
+          FunctionCallExp("get_field",
+                          {ConstantValueExp(current),
+                           ConstantValueExp(Value(std::string(field)))})
               ->TryEvaluate(Row(), Schema()));
       current = std::move(flattened);
       continue;
@@ -341,9 +343,12 @@ StatusOr<Value> TryResolveFieldPath(const Value& base,
           "cannot access field " + field + " of a non-struct value");
     }
     const std::string_view text(current.value.varchar_value);
+    if (TryProtoTextGetField(text, field, &current)) {
+      continue;
+    }
     ASSIGN_OR_RETURN(bool, json_resolved,
                      JsonExtractField(text, field, &current));
-    if (!json_resolved && !TryProtoTextGetField(text, field, &current)) {
+    if (!json_resolved) {
       return StatusError(StatusCode::kInvalidArgument,
                          "field " + field + " not found");
     }

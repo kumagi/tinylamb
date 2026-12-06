@@ -2190,7 +2190,7 @@ TEST(FunctionCallTest, JsonDuplicateKeysLastWinsAndPathEmptyKeyEscapes) {
       "json_remove", {Value(R"({"a":1,"a":2,"b":3})"), Value("$.a")});
 
   ASSERT_TRUE(dup_val.HasValue());
-  EXPECT_EQ(dup_val.Value(), Value("2"));
+  EXPECT_EQ(dup_val.Value(), Value("1"));
   ASSERT_TRUE(dup_keys.HasValue());
   ASSERT_TRUE(dup_keys.Value().IsArray());
   ASSERT_EQ(dup_keys.Value().ArrayElements().size(), 1U);

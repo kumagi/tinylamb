@@ -1395,7 +1395,7 @@ TEST_F(WindowSqlCov, WindowErrorDiagnostics) {
       {"SELECT NTH_VALUE(v, 0) OVER (ORDER BY v)" + from,
        "NthValue function must be positive"},
       // RANGE offsets need exactly one ORDER BY key.
-      {"SELECT SUM(v) OVER (ORDER BY g, v RANGE BETWEEN 1 PRECEDING AND "
+      {"SELECT SUM(v) OVER (ORDER BY v, v + 1 RANGE BETWEEN 1 PRECEDING AND "
        "CURRENT ROW)" +
            from,
        "RANGE offset requires one constant key"},

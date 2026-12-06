@@ -63,6 +63,7 @@ class TopNExecutor final : public ExecutorBase {
   QueryMemoryCharge resident_charge_;
   size_t output_index_{0};
   size_t output_end_{0};
+  size_t output_rows_{0};
   size_t input_rows_{0};
   size_t heap_capacity_{0};
   bool materialized_{false};

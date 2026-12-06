@@ -4444,7 +4444,8 @@ void TransactionManager::ForgetTransaction(Transaction& txn) noexcept {
 }
 
 void TransactionManager::GarbageCollectVersions(
-    mvcc::GcSweepWakeupFence* out_fence, bool* out_fence_valid) {
+    mvcc::GcSweepWakeupFence* out_fence, bool* out_fence_valid,
+    bool force_full_scan) {
   if (out_fence_valid != nullptr) {
     *out_fence_valid = false;
   }
@@ -4535,7 +4536,7 @@ void TransactionManager::GarbageCollectVersions(
         static_cast<uint64_t>(count.load(std::memory_order_relaxed));
   }
   const size_t shards_this_pass =
-      total_chains <= kGcFullScanChainLimit
+      (force_full_scan || total_chains <= kGcFullScanChainLimit)
           ? kVersionShardCount
           : std::max(kVersionShardCount / kGcPassDivisor, size_t{1});
   const bool full_scan = (shards_this_pass == kVersionShardCount);

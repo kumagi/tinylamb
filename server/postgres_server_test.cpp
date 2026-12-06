@@ -3130,14 +3130,14 @@ TEST(PostgresServerTest, PropagatesResourceLimitSqlStates53200And53100) {
     EXPECT_NE(err_nospace.find('E'), std::string::npos);
     EXPECT_NE(err_nospace.find("53100"), std::string::npos) << err_nospace;
 
-    // 2. Trigger kMemoryLimitExceeded (non-streaming unbounded ARRAY_AGG window
-    //    over an overflowed skew partition) -> PG SQLSTATE 53200.
+    // 2. Trigger kMemoryLimitExceeded (sliding ARRAY_AGG window whose frame
+    //    deque exceeds the operator memory budget) -> PG SQLSTATE 53200.
     // Reference `pad` so column pruning keeps the wide column inside Window.
     ProcessMemoryBudget::Global().SetTestOpMemoryBytes(32ULL << 10);
     ASSERT_TRUE(SendAll(
         client,
         QueryMessage("SELECT ARRAY_AGG(pad) OVER (ORDER BY k ROWS BETWEEN "
-                     "UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+                     "200 PRECEDING AND 200 FOLLOWING) "
                      "FROM rlim;")));
     const std::string err_mem = ReadUntilReady(client);
     ProcessMemoryBudget::Global().ResetTestKnobs();

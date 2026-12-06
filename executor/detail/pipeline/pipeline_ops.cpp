@@ -164,11 +164,17 @@ Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
       (input.ColumnCount() == input_schema_.ColumnCount());
   if (always_false_) {
     ++empty_batches_;
+    if (selection_ != nullptr) {
+      selection_->RecordEvaluated(n, 0);
+    }
     return Status::kSuccess;
   }
   if (always_true_ && matching_width) {
     *output = input;
     ++all_pass_batches_;
+    if (selection_ != nullptr) {
+      selection_->RecordEvaluated(n, n);
+    }
     return Status::kSuccess;
   }
   if (bytecode_ && matching_width) {
@@ -200,6 +206,9 @@ Status FilterOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
             selection_vector_.push_back(static_cast<uint32_t>(i));
           }
         }
+      }
+      if (selection_ != nullptr) {
+        selection_->RecordEvaluated(n, selection_vector_.size());
       }
       if (selection_vector_.empty()) {
         ++empty_batches_;

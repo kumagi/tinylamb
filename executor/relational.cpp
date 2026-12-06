@@ -202,6 +202,110 @@ StatusOr<std::vector<size_t>> ResolveNameAlignment(
   return alignment;
 }
 
+bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::string_view cte_name);
+
+bool ExpressionReferencesCte(  // NOLINT(misc-no-recursion)
+    const Expression& expr, std::string_view cte_name) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    const QueryExpression& qe = expr->AsQueryExpression();
+    if (qe.Query() != nullptr &&
+        StatementReferencesCte(*qe.Query(), cte_name)) {
+      return true;
+    }
+    return ExpressionReferencesCte(qe.Test(), cte_name);
+  }
+  for (const Expression& child : ExpressionChildren(expr)) {
+    if (ExpressionReferencesCte(child, cte_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
+    const SetOperationTree* node, const SelectStatement* self,
+    std::string_view cte_name) {
+  if (node == nullptr) {
+    return false;
+  }
+  if (node->first != nullptr && node->first.get() != self &&
+      StatementReferencesCte(*node->first, cte_name)) {
+    return true;
+  }
+  for (const auto& branch : node->branches) {
+    if (branch != nullptr && branch.get() != self &&
+        StatementReferencesCte(*branch, cte_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
+    const SelectStatement& stmt, std::string_view cte_name) {
+  bool shadowed = false;
+  for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+    if (with_body != nullptr && StatementReferencesCte(*with_body, cte_name)) {
+      return true;
+    }
+    if (IdentifierEquals(with_name, cte_name)) {
+      shadowed = true;
+    }
+  }
+  if (shadowed) {
+    return false;
+  }
+  for (const SelectSource& src : stmt.Sources()) {
+    if (src.query != nullptr) {
+      if (StatementReferencesCte(*src.query, cte_name)) {
+        return true;
+      }
+    } else if (!src.table.empty() && IdentifierEquals(src.table, cte_name)) {
+      return true;
+    }
+    if (ExpressionReferencesCte(src.join_condition, cte_name) ||
+        ExpressionReferencesCte(src.unnest, cte_name)) {
+      return true;
+    }
+  }
+  if (ExpressionReferencesCte(stmt.WhereClause(), cte_name) ||
+      ExpressionReferencesCte(stmt.Having(), cte_name) ||
+      ExpressionReferencesCte(stmt.Qualify(), cte_name)) {
+    return true;
+  }
+  for (const NamedExpression& item : stmt.SelectList()) {
+    if (ExpressionReferencesCte(item.expression, cte_name)) {
+      return true;
+    }
+  }
+  for (const Expression& expr : stmt.GroupBy()) {
+    if (ExpressionReferencesCte(expr, cte_name)) {
+      return true;
+    }
+  }
+  for (const Expression& expr : stmt.DistinctOn()) {
+    if (ExpressionReferencesCte(expr, cte_name)) {
+      return true;
+    }
+  }
+  for (const auto& term : stmt.OrderBy()) {
+    if (ExpressionReferencesCte(term.expression, cte_name)) {
+      return true;
+    }
+  }
+  for (const auto& branch : stmt.UnionAll()) {
+    if (branch != nullptr && StatementReferencesCte(*branch, cte_name)) {
+      return true;
+    }
+  }
+  return SetOpNodeReferencesCte(stmt.GetSetOperationTree().get(), &stmt,
+                                cte_name);
+}
+
 }  // namespace
 
 StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
@@ -376,10 +480,137 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     }
   };
   RETURN_IF_FAIL(anchor_result.ForEachRow(add_anchor));
+
+  // Partition UNION branches into non-recursive (anchor) terms and recursive
+  // terms. Non-recursive branches evaluate once at depth 0 alongside the head
+  // anchor rather than re-emitting on every fixpoint iteration.
+  std::vector<size_t> anchor_branch_indices;
+  std::vector<size_t> recursive_branch_indices;
+  for (size_t term_index = 0; term_index < body.UnionAll().size();
+       ++term_index) {
+    const std::shared_ptr<SelectStatement>& branch_statement =
+        body.UnionAll()[term_index];
+    if (!branch_statement) {
+      continue;
+    }
+    if (StatementReferencesCte(*branch_statement, name)) {
+      recursive_branch_indices.push_back(term_index);
+    } else {
+      anchor_branch_indices.push_back(term_index);
+    }
+  }
+
+  auto ingest_branch = [&](size_t term_index, const Relation& branch,
+                           int64_t row_depth, Relation* target_delta,
+                           bool also_append_result) -> Status {
+    const SetOperationMatch& match = term_matches[term_index];
+    std::vector<size_t> alignment;
+    if (NameMatchedUnion(match)) {
+      ASSIGN_OR_RETURN(
+          std::vector<size_t>, resolved_alignment,
+          (ResolveNameAlignment(working_names, branch.schema,
+                                match.by_name && match.columns.empty(),
+                                "recursive CTE " + name + " term")));
+      alignment = std::move(resolved_alignment);
+    } else {
+      for (size_t index = 0; index < working_names.size(); ++index) {
+        alignment.push_back(index);
+      }
+    }
+    const bool name_matched = NameMatchedUnion(match);
+    size_t required_width = 0;
+    for (size_t index : alignment) {
+      required_width = std::max(required_width, index + 1);
+    }
+    Status row_status = Status::kSuccess;
+    RETURN_IF_FAIL(branch.ForEachRow([&](const Row& row) {
+      if (row_status != Status::kSuccess) {
+        return;
+      }
+      if (name_matched ? row.values_.size() < required_width
+                       : row.values_.size() != working_names.size()) {
+        row_status = StatusError(
+            StatusCode::kInvalidArgument,
+            "recursive CTE " + name + " term produces " +
+                std::to_string(row.values_.size()) +
+                " columns but the working table reads " +
+                std::to_string(name_matched ? required_width
+                                            : working_names.size()));
+        return;
+      }
+      Row payload;
+      payload.values_.reserve(working_names.size() + (track_depth ? 1U : 0U));
+      for (size_t out_col = 0; out_col < alignment.size(); ++out_col) {
+        Value cell = row.values_[alignment[out_col]];
+        if (!cell.IsNull()) {
+          const ValueType target_type = column_types[out_col];
+          if (target_type == ValueType::kNull) {
+            adopt_column_type(out_col, cell.type);
+            target_delta->schema = result.schema;
+          } else if (cell.type != target_type) {
+            if (target_type == ValueType::kDouble &&
+                cell.type == ValueType::kInt64) {
+              cell = Value(cell.IsUnsigned()
+                               ? static_cast<double>(static_cast<uint64_t>(
+                                     cell.value.int_value))
+                               : static_cast<double>(cell.value.int_value));
+            } else if (target_type == ValueType::kDate &&
+                       cell.type == ValueType::kVarChar) {
+              StatusOr<Value> date_val =
+                  Value::TryDate(cell.value.varchar_value);
+              if (!date_val.HasValue()) {
+                row_status = date_val.GetStatus();
+                return;
+              }
+              cell = date_val.MoveValue();
+            } else if (target_type == ValueType::kVarChar &&
+                       (cell.type == ValueType::kInt64 ||
+                        cell.type == ValueType::kDouble ||
+                        cell.type == ValueType::kDate)) {
+              cell = Value(cell.AsString());
+            } else {
+              row_status = StatusError(
+                  StatusCode::kInvalidArgument,
+                  "recursive CTE " + name + " column " +
+                      working_names[out_col] +
+                      " type mismatch: cannot coerce recursive term value "
+                      "to anchor type");
+              return;
+            }
+          }
+        }
+        payload.values_.push_back(std::move(cell));
+      }
+      if (already_seen(payload)) {
+        return;
+      }
+      if (track_depth) {
+        payload.values_.emplace_back(row_depth);
+      }
+      target_delta->AddRow(payload);
+      if (also_append_result &&
+          (!track_depth || (depth_spec->lower <= row_depth &&
+                            row_depth <= depth_spec->upper))) {
+        result.AddRow(std::move(payload));
+      }
+    }));
+    return row_status;
+  };
+
+  for (const size_t term_index : anchor_branch_indices) {
+    const std::shared_ptr<SelectStatement>& branch_statement =
+        body.UnionAll()[term_index];
+    ASSIGN_OR_RETURN(
+        Relation, branch,
+        (ExecuteQuery(context, *branch_statement, outer, inherited_ctes)));
+    RETURN_IF_FAIL(ingest_branch(term_index, branch, /*row_depth=*/0, &delta,
+                                 /*also_append_result=*/true));
+  }
   RETURN_IF_FAIL(delta.FinishSpill());
 
-  bool converged = false;
-  for (size_t iteration = 0; iteration < kMaxIterations; ++iteration) {
+  bool converged = recursive_branch_indices.empty();
+  for (size_t iteration = 0; !converged && iteration < kMaxIterations;
+       ++iteration) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     if (delta.TotalRows() == 0) {
       converged = true;
@@ -415,108 +646,14 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     }
     Relation next(context.execution_runtime());
     next.schema = result.schema;
-    for (size_t term_index = 0; term_index < body.UnionAll().size();
-         ++term_index) {
+    for (const size_t term_index : recursive_branch_indices) {
       const std::shared_ptr<SelectStatement>& branch_statement =
           body.UnionAll()[term_index];
-      if (!branch_statement) {
-        continue;
-      }
-      const SetOperationMatch& match = term_matches[term_index];
       ASSIGN_OR_RETURN(
           Relation, branch,
           (ExecuteQuery(context, *branch_statement, outer, loop_ctes)));
-      std::vector<size_t> alignment;
-      if (NameMatchedUnion(match)) {
-        ASSIGN_OR_RETURN(
-            std::vector<size_t>, resolved_alignment,
-            (ResolveNameAlignment(working_names, branch.schema,
-                                  match.by_name && match.columns.empty(),
-                                  "recursive CTE " + name + " term")));
-        alignment = std::move(resolved_alignment);
-      } else {
-        for (size_t index = 0; index < working_names.size(); ++index) {
-          alignment.push_back(index);
-        }
-      }
-      // Name matching reads the columns the working table names, so the term
-      // may carry extra columns (CORRESPONDING drops them); positional
-      // matching requires exactly the working width.
-      const bool name_matched = NameMatchedUnion(match);
-      size_t required_width = 0;
-      for (size_t index : alignment) {
-        required_width = std::max(required_width, index + 1);
-      }
-      Status row_status = Status::kSuccess;
-      RETURN_IF_FAIL(branch.ForEachRow([&](const Row& row) {
-        if (row_status != Status::kSuccess) {
-          return;
-        }
-        if (name_matched ? row.values_.size() < required_width
-                         : row.values_.size() != working_names.size()) {
-          row_status = StatusError(
-              StatusCode::kInvalidArgument,
-              "recursive CTE " + name + " term produces " +
-                  std::to_string(row.values_.size()) +
-                  " columns but the working table reads " +
-                  std::to_string(name_matched ? required_width
-                                              : working_names.size()));
-          return;
-        }
-        Row payload;
-        payload.values_.reserve(working_names.size() + (track_depth ? 1U : 0U));
-        for (size_t out_col = 0; out_col < alignment.size(); ++out_col) {
-          Value cell = row.values_[alignment[out_col]];
-          if (!cell.IsNull()) {
-            const ValueType target_type = column_types[out_col];
-            if (target_type == ValueType::kNull) {
-              adopt_column_type(out_col, cell.type);
-              next.schema = result.schema;
-            } else if (cell.type != target_type) {
-              if (target_type == ValueType::kDouble &&
-                  cell.type == ValueType::kInt64) {
-                cell = Value(cell.IsUnsigned()
-                                 ? static_cast<double>(static_cast<uint64_t>(
-                                       cell.value.int_value))
-                                 : static_cast<double>(cell.value.int_value));
-              } else if (target_type == ValueType::kDate &&
-                         cell.type == ValueType::kVarChar) {
-                StatusOr<Value> date_val =
-                    Value::TryDate(cell.value.varchar_value);
-                if (!date_val.HasValue()) {
-                  row_status = date_val.GetStatus();
-                  return;
-                }
-                cell = date_val.MoveValue();
-              } else if (target_type == ValueType::kVarChar &&
-                         (cell.type == ValueType::kInt64 ||
-                          cell.type == ValueType::kDouble ||
-                          cell.type == ValueType::kDate)) {
-                cell = Value(cell.AsString());
-              } else {
-                row_status = StatusError(
-                    StatusCode::kInvalidArgument,
-                    "recursive CTE " + name + " column " +
-                        working_names[out_col] +
-                        " type mismatch: cannot coerce recursive term value "
-                        "to anchor type");
-                return;
-              }
-            }
-          }
-          payload.values_.push_back(std::move(cell));
-        }
-        if (already_seen(payload)) {
-          return;
-        }
-        if (track_depth) {
-          payload.values_.emplace_back(row_depth);
-        }
-        next.AddRow(std::move(payload));
-      }));
-      if (row_status != Status::kSuccess) {
-        return row_status;
-      }
+      RETURN_IF_FAIL(ingest_branch(term_index, branch, row_depth, &next,
+                                   /*also_append_result=*/false));
     }
     RETURN_IF_FAIL(next.FinishSpill());
     RETURN_IF_FAIL(next.GetStatus());

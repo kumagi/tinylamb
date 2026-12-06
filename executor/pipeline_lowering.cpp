@@ -729,8 +729,11 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
  public:
   LazyAdaptedPipelineSource(
       std::function<StatusOr<Executor>(PipelineContext*)> factory,
-      std::string label)
-      : factory_(std::move(factory)), label_(std::move(label)) {}
+      std::string label,
+      std::function<void(std::ostream&, int)> explain_fn = nullptr)
+      : factory_(std::move(factory)),
+        label_(std::move(label)),
+        explain_fn_(std::move(explain_fn)) {}
 
   Status Open(PipelineContext* ctx) override {
     if (!exec_) {
@@ -758,6 +761,8 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
     if (exec_ != nullptr) {
       exec_->Dump(out, indent);
       out << "\n";
+    } else if (explain_fn_ != nullptr) {
+      explain_fn_(out, indent);
     } else {
       out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
           << label_ << "\n";
@@ -769,6 +774,7 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
  private:
   std::function<StatusOr<Executor>(PipelineContext*)> factory_;
   std::string label_;
+  std::function<void(std::ostream&, int)> explain_fn_;
   Executor exec_;
 };
 
@@ -2343,6 +2349,12 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           LowerNode(lm->Left(), ctx, custom_hook, graph, &left_stream));
       auto lsrc = std::move(left_stream.source);
       auto lops = std::move(left_stream.operators);
+      const std::string lm_header = lm->ToString();
+      const std::string right_table_name(rtbl->GetSchema().Name());
+      const std::string right_index_name =
+          ridx != nullptr ? ridx->sc_.name_ : std::string();
+      auto explain_lsrc = lsrc;
+      auto explain_lops = lops;
       out->source = std::make_shared<LazyAdaptedPipelineSource>(
           [lsrc = std::move(lsrc), lops = std::move(lops), rtbl, ridx,
            lcols = std::move(lcols), rcols = std::move(rcols),
@@ -2390,7 +2402,29 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                 pctx->txn->txn_, std::move(left_exec), lcols, *rtbl, *ridx,
                 rcols, out_schema, pred, unique, rproj, std::move(guard)));
           },
-          "LateMaterializationJoin");
+          "LateMaterializationJoin",
+          [lm_header, right_table_name, right_index_name,
+           explain_lsrc = std::move(explain_lsrc),
+           explain_lops = std::move(explain_lops)](std::ostream& os,
+                                                   int indent) {
+            const std::string pad(static_cast<size_t>(std::max(0, indent)),
+                                  ' ');
+            os << pad << lm_header << "\n";
+            int cur = indent + 2;
+            for (size_t i = explain_lops.size(); i > 0; --i) {
+              explain_lops[i - 1]->DumpExplain(os, cur);
+              cur += 2;
+            }
+            if (explain_lsrc != nullptr) {
+              explain_lsrc->DumpExplain(os, cur);
+            }
+            os << std::string(static_cast<size_t>(std::max(0, indent + 2)), ' ')
+               << "LateMaterializePayload: " << right_table_name;
+            if (!right_index_name.empty()) {
+              os << " via " << right_index_name;
+            }
+            os << "\n";
+          });
       out->operators.clear();
       out->schema = lm->GetSchema();
       out->scan_origin.reset();
