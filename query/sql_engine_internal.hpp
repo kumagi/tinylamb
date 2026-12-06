@@ -98,9 +98,11 @@ struct ExplainRequest {
 std::optional<ExplainRequest> ParseExplain(std::string_view sql);
 std::vector<Row> ExplainRows(std::string_view plan);
 std::vector<ValueType> SchemaColumnTypes(const Schema& schema);
+std::vector<Column> SchemaColumns(const Schema& schema);
 
 Executor WithPlanExplain(Executor executor, Plan plan,
-                         std::vector<ValueType>* output_types = nullptr);
+                         std::vector<ValueType>* output_types = nullptr,
+                         std::vector<Column>* output_columns = nullptr);
 
 // --- ANALYZE Support ---
 struct AnalyzeRequest {

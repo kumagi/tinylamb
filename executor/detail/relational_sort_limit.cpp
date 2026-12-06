@@ -2,6 +2,7 @@
 #include "executor/detail/relational_sort_limit.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -53,6 +54,10 @@ Column ProjectionDomainColumn(std::string_view name, const Column& source) {
   result.SetIntegerBits(source.IntegerBits());
   result.SetInterval(source.IsInterval());
   result.SetTextDomain(source.GetTextDomain());
+  result.SetCollation(source.GetCollation());
+  result.SetDeclaredNumericKind(source.GetDeclaredNumericKind());
+  result.SetNumericParameters(source.NumericPrecision(), source.NumericScale());
+  result.SetMaxLength(source.MaxLength());
   result.SetScale(source.Scale());
   return result;
 }
@@ -72,19 +77,96 @@ Column ProjectionExpressionColumn(std::string_view name,
     const auto& cast = expression->AsCastExpression();
     Column result(name, cast.TargetValueType());
     const std::string target = AsciiToLower(cast.TargetTypeName());
-    result.SetInterval(target == "interval");
-    if (target == "timestamp") {
+    const auto trim = [](std::string_view sv) -> std::string_view {
+      while (!sv.empty() &&
+             std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+        sv.remove_prefix(1);
+      }
+      while (!sv.empty() &&
+             std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+        sv.remove_suffix(1);
+      }
+      return sv;
+    };
+    const auto parse_u64 = [&](std::string_view sv, uint64_t* out) -> bool {
+      sv = trim(sv);
+      if (sv.empty()) {
+        return false;
+      }
+      uint64_t v = 0;
+      for (char ch : sv) {
+        if (ch < '0' || ch > '9') {
+          return false;
+        }
+        const uint64_t d = static_cast<uint64_t>(ch - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) {
+          return false;
+        }
+        v = v * 10 + d;
+      }
+      *out = v;
+      return true;
+    };
+    std::string_view base = trim(target);
+    std::string_view params;
+    if (const size_t open = base.find('('); open != std::string_view::npos) {
+      const size_t close = base.rfind(')');
+      if (close != std::string_view::npos && close > open) {
+        params = trim(base.substr(open + 1, close - open - 1));
+        base = trim(base.substr(0, open));
+      }
+    }
+    result.SetInterval(base == "interval");
+    if (base == "timestamp") {
       result.SetTextDomain(TextDomain::kTimestamp);
-    } else if (target == "string" || target == "varchar" || target == "char") {
+    } else if (base == "string" || base == "varchar" || base == "char") {
       result.SetTextDomain(TextDomain::kString);
     }
-    result.SetUnsigned(target.starts_with("uint"));
-    if (target == "int8" || target == "uint8") {
+    result.SetUnsigned(base.starts_with("uint"));
+    if (base == "int8" || base == "uint8") {
       result.SetIntegerBits(8);
-    } else if (target == "int16" || target == "uint16") {
+    } else if (base == "int16" || base == "uint16") {
       result.SetIntegerBits(16);
-    } else if (target == "int32" || target == "uint32") {
+    } else if (base == "int32" || base == "uint32") {
       result.SetIntegerBits(32);
+    } else if (base == "float32" || base == "float" || base == "real") {
+      result.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+    } else if (base == "numeric" || base == "decimal" ||
+               base == "bignumeric") {
+      const bool is_big = (base == "bignumeric");
+      result.SetDeclaredNumericKind(is_big ? DeclaredNumericKind::kBigNumeric
+                                           : DeclaredNumericKind::kNumeric);
+      if (!params.empty()) {
+        const size_t comma = params.find(',');
+        const std::string_view p_sv =
+            trim(comma == std::string_view::npos ? params
+                                                 : params.substr(0, comma));
+        const std::string_view s_sv =
+            comma == std::string_view::npos ? std::string_view{}
+                                            : trim(params.substr(comma + 1));
+        uint64_t p = 0;
+        const bool p_is_max = (p_sv == "max");
+        if ((p_is_max && is_big) ||
+            (!p_is_max && parse_u64(p_sv, &p) && p >= 1 && p <= 76)) {
+          uint64_t s = 0;
+          if (comma == std::string_view::npos) {
+            if (!p_is_max) {
+              result.SetNumericParameters(static_cast<uint8_t>(p), 0);
+            }
+          } else if (parse_u64(s_sv, &s) && s <= 38) {
+            result.SetNumericParameters(p_is_max ? 0 : static_cast<uint8_t>(p),
+                                        static_cast<uint8_t>(s));
+          }
+        }
+      }
+    }
+    if ((base == "string" || base == "varchar" || base == "char" ||
+         base == "bytes") &&
+        !params.empty() && params != "max") {
+      uint64_t n = 0;
+      if (parse_u64(params, &n) && n > 0) {
+        result.SetMaxLength(n);
+      }
     }
     return result;
   }

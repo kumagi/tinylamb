@@ -897,8 +897,8 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     return {ValueType::kInt64, TypeTag::kBigInt};
   }
   if (upper == "FLOAT64" || upper == "DOUBLE" || upper == "FLOAT" ||
-      upper == "FLOAT32" || upper == "NUMERIC" || upper == "BIGNUMERIC" ||
-      upper == "DECIMAL") {
+      upper == "FLOAT32" || upper == "REAL" || upper == "NUMERIC" ||
+      upper == "BIGNUMERIC" || upper == "DECIMAL") {
     // NUMERIC/DECIMAL/BIGNUMERIC map onto the engine's DOUBLE numeric
     // surface (the same mapping CREATE TABLE uses for numeric columns), so
     // CAST(x AS DECIMAL(p,s)) yields a numeric value, not text.
@@ -907,8 +907,8 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
   if (upper == "BYTES") {
     return {ValueType::kBytes, TypeTag::kBytes};
   }
-  if (upper == "STRING" || upper == "VARCHAR" || upper == "TEXT" ||
-      upper == "JSON" || upper == "DATETIME" ||
+  if (upper == "STRING" || upper == "VARCHAR" || upper == "CHAR" ||
+      upper == "TEXT" || upper == "JSON" || upper == "DATETIME" ||
       upper == "TIMESTAMP" || upper == "TIME" || upper == "INTERVAL" ||
       upper.find("PB") != std::string::npos ||
       upper.find("PROTO") != std::string::npos) {
@@ -1037,6 +1037,121 @@ StatusOr<IntervalValue> TryParseIntervalOperand(std::string_view text) {
     }
   }
   return IntervalValue::TryParse(text);
+}
+
+struct ParsedNumericParams {
+  bool is_numeric{false};
+  bool is_bignumeric{false};
+  uint8_t precision{0};  // 0 = unbounded/MAX
+  uint8_t scale{0xFF};   // 0xFF = unspecified
+};
+
+Status ParseLengthParam(std::string_view upper_type,
+                        std::optional<uint64_t>* max_length) {
+  *max_length = std::nullopt;
+  const size_t open = upper_type.find('(');
+  if (open == std::string_view::npos) {
+    return Status::kSuccess;
+  }
+  if (!upper_type.ends_with(')')) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid type parameters: " + std::string(upper_type));
+  }
+  const std::string_view base = TrimCivilWhitespace(upper_type.substr(0, open));
+  if (base != "STRING" && base != "VARCHAR" && base != "CHAR" &&
+      base != "BYTES") {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "type " + std::string(base) +
+                           " does not accept type parameters");
+  }
+  const std::string_view inner =
+      TrimCivilWhitespace(upper_type.substr(open + 1, upper_type.size() - open - 2));
+  if (inner == "MAX") {
+    return Status::kSuccess;
+  }
+  int64_t len = 0;
+  const auto [ptr, ec] =
+      std::from_chars(inner.data(), inner.data() + inner.size(), len);
+  if (ec != std::errc() || ptr != inner.data() + inner.size() || len <= 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid length parameter in " + std::string(upper_type));
+  }
+  *max_length = static_cast<uint64_t>(len);
+  return Status::kSuccess;
+}
+
+Status ParseNumericParams(std::string_view upper_type,
+                          ParsedNumericParams* out) {
+  *out = ParsedNumericParams{};
+  const size_t open = upper_type.find('(');
+  const std::string_view base = TrimCivilWhitespace(
+      open == std::string_view::npos ? upper_type : upper_type.substr(0, open));
+  out->is_numeric = (base == "NUMERIC" || base == "DECIMAL");
+  out->is_bignumeric = (base == "BIGNUMERIC");
+  if (open == std::string_view::npos) {
+    return Status::kSuccess;
+  }
+  if (!out->is_numeric && !out->is_bignumeric) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "type " + std::string(base) +
+                           " does not accept type parameters");
+  }
+  if (!upper_type.ends_with(')')) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid type parameters: " + std::string(upper_type));
+  }
+  const std::string_view inner =
+      TrimCivilWhitespace(upper_type.substr(open + 1, upper_type.size() - open - 2));
+  if (inner.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "empty type parameters in " + std::string(upper_type));
+  }
+  const size_t comma = inner.find(',');
+  const std::string_view p_tok = TrimCivilWhitespace(
+      comma == std::string_view::npos ? inner : inner.substr(0, comma));
+  const bool has_s = (comma != std::string_view::npos);
+  std::string_view s_tok;
+  if (has_s) {
+    const std::string_view rest = inner.substr(comma + 1);
+    if (rest.find(',') != std::string_view::npos) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "too many type parameters in " +
+                             std::string(upper_type));
+    }
+    s_tok = TrimCivilWhitespace(rest);
+  }
+  const int max_p = out->is_numeric ? 38 : 76;
+  const int max_s = out->is_numeric ? 9 : 38;
+  bool p_is_max = false;
+  int p_val = 0;
+  if (out->is_bignumeric && p_tok == "MAX") {
+    p_is_max = true;
+  } else {
+    const auto [ptr, ec] =
+        std::from_chars(p_tok.data(), p_tok.data() + p_tok.size(), p_val);
+    if (ec != std::errc() || ptr != p_tok.data() + p_tok.size() || p_val < 1 ||
+        p_val > max_p) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid precision in " + std::string(upper_type));
+    }
+  }
+  int s_val = 0;
+  if (has_s) {
+    const auto [ptr, ec] =
+        std::from_chars(s_tok.data(), s_tok.data() + s_tok.size(), s_val);
+    if (ec != std::errc() || ptr != s_tok.data() + s_tok.size() || s_val < 0 ||
+        s_val > max_s) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid scale in " + std::string(upper_type));
+    }
+  }
+  if (!p_is_max && s_val > p_val) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "scale exceeds precision in " + std::string(upper_type));
+  }
+  out->precision = p_is_max ? 0 : static_cast<uint8_t>(p_val);
+  out->scale = static_cast<uint8_t>(s_val);
+  return Status::kSuccess;
 }
 
 StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
@@ -1622,10 +1737,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         break;
       }
       case ValueType::kDouble: {
-        // FLOAT/FLOAT32 targets narrow to IEEE-754 single precision:
+        ParsedNumericParams num_params;
+        RETURN_IF_FAIL(ParseNumericParams(upper, &num_params));
+        // FLOAT/FLOAT32/REAL targets narrow to IEEE-754 single precision:
         // subnormal doubles (e.g. -1e-46) round to signed zero like the
         // reference engine instead of surviving at double precision.
-        const bool is_float32 = upper == "FLOAT" || upper == "FLOAT32";
+        const bool is_float32 =
+            upper == "FLOAT" || upper == "FLOAT32" || upper == "REAL";
         auto finish_double = [&](double d) -> StatusOr<Value> {
           if (is_float32 && std::isfinite(d)) {
             if (d > std::numeric_limits<float>::max() ||
@@ -1634,6 +1752,44 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                                  "float overflow: " + std::to_string(d));
             }
             return Value(static_cast<double>(static_cast<float>(d)));
+          }
+          if (num_params.is_numeric || num_params.is_bignumeric) {
+            if (std::isnan(d) || std::isinf(d)) {
+              return StatusError(StatusCode::kIsInfinity,
+                                 type_name +
+                                     " does not support NaN or Infinity");
+            }
+            double rounded = d;
+            if (num_params.scale != 0xFF) {
+              if (num_params.scale == 0) {
+                rounded = std::round(d);
+              } else {
+                const double factor =
+                    std::pow(10.0, static_cast<double>(num_params.scale));
+                if (std::isfinite(d * factor)) {
+                  rounded = std::round(d * factor) / factor;
+                }
+              }
+            }
+            if (rounded == 0.0) {
+              rounded = 0.0;
+            }
+            if (num_params.precision > 0) {
+              const uint8_t scale =
+                  num_params.scale == 0xFF ? 0 : num_params.scale;
+              const double limit = std::pow(
+                  10.0, static_cast<double>(num_params.precision - scale));
+              if (std::fabs(rounded) >= limit) {
+                return StatusError(StatusCode::kIsInfinity,
+                                   type_name + " out of range: " +
+                                       std::to_string(d));
+              }
+            } else if (num_params.is_numeric && std::fabs(rounded) >= 1e29) {
+              return StatusError(StatusCode::kIsInfinity,
+                                 type_name + " out of range: " +
+                                     std::to_string(d));
+            }
+            return Value(rounded);
           }
           return Value(d);
         };
@@ -1726,6 +1882,27 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         break;
       }
       case ValueType::kVarChar: {
+        std::optional<uint64_t> max_length;
+        RETURN_IF_FAIL(ParseLengthParam(upper, &max_length));
+        auto finish_string = [&](std::string text) -> StatusOr<Value> {
+          if (max_length.has_value()) {
+            size_t code_points = 0;
+            for (const char ch : text) {
+              if ((static_cast<unsigned char>(ch) & 0xC0U) != 0x80U) {
+                ++code_points;
+              }
+            }
+            if (code_points > *max_length) {
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "STRING(" + std::to_string(*max_length) +
+                                     ") has maximum length " +
+                                     std::to_string(*max_length) +
+                                     " but got a value with length " +
+                                     std::to_string(code_points));
+            }
+          }
+          return Value(std::move(text));
+        };
         if (val.type == ValueType::kBytes) {
           if (!IsValidUtf8Text(val.value.varchar_value)) {
             if (safe) {
@@ -1734,7 +1911,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             return StatusError(StatusCode::kInvalidArgument,
                                "CAST(BYTES AS STRING): invalid UTF-8");
           }
-          return Value(std::string(val.value.varchar_value));
+          return finish_string(std::string(val.value.varchar_value));
         }
         // Note: BOOL values are stored as INT64 without a boolean tag, so
         // `is_bool` here cannot identify a BOOL source. GoogleSQL casts them
@@ -1753,7 +1930,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                                          : elements[e].AsString();
           }
           text += "]";
-          return Value(std::move(text));
+          return finish_string(std::move(text));
         }
         std::string s =
             (val.type == ValueType::kDate) ? FormatDateDays(val.DateDays())
@@ -1781,16 +1958,26 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           ASSIGN_OR_RETURN(std::string, iv_text, iv.TryToString());
           return Value(std::move(iv_text)).WithInterval();
         }
-        return Value(std::move(s));
+        return finish_string(std::move(s));
       }
       case ValueType::kBytes: {
-        if (val.type == ValueType::kBytes) {
-          return val;
+        std::optional<uint64_t> max_length;
+        RETURN_IF_FAIL(ParseLengthParam(upper, &max_length));
+        Value out_bytes =
+            val.type == ValueType::kBytes ? val
+            : val.type == ValueType::kVarChar
+                ? Value::Bytes(val.value.varchar_value)
+                : Value::Bytes(val.AsString());
+        if (max_length.has_value() &&
+            out_bytes.value.varchar_value.size() > *max_length) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "BYTES(" + std::to_string(*max_length) +
+                  ") has maximum length " + std::to_string(*max_length) +
+                  " but got a value with length " +
+                  std::to_string(out_bytes.value.varchar_value.size()));
         }
-        if (val.type == ValueType::kVarChar) {
-          return Value::Bytes(val.value.varchar_value);
-        }
-        return Value::Bytes(val.AsString());
+        return out_bytes;
       }
       case ValueType::kDate: {
         if (val.type == ValueType::kDate) {

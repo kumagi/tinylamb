@@ -21,6 +21,7 @@
 #include "executor/executor_base.hpp"
 #include "plan/plan.hpp"
 #include "query/query_data.hpp"
+#include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -57,11 +58,13 @@ class QueryResult {
  public:
   QueryResult(Executor executor, std::optional<StatementType> type,
               std::vector<std::string> column_names,
-              std::vector<ValueType> column_types = {})
+              std::vector<ValueType> column_types = {},
+              std::vector<Column> columns = {})
       : executor_(std::move(executor)),
         statement_type_(type),
         column_names_(std::move(column_names)),
-        column_types_(std::move(column_types)) {}
+        column_types_(std::move(column_types)),
+        columns_(std::move(columns)) {}
 
   bool Next(Row* row);
   // Lean proof:
@@ -90,12 +93,14 @@ class QueryResult {
   [[nodiscard]] const std::vector<ValueType>& ColumnTypes() const {
     return column_types_;
   }
+  [[nodiscard]] const std::vector<Column>& Columns() const { return columns_; }
 
  private:
   Executor executor_;
   std::optional<StatementType> statement_type_;
   std::vector<std::string> column_names_;
   std::vector<ValueType> column_types_;
+  std::vector<Column> columns_;
 };
 
 class SqlEngine {
@@ -364,6 +369,7 @@ class SqlEngine {
   std::string last_dml_table_;
   std::vector<std::string> result_column_names_;
   std::vector<ValueType> result_column_types_;
+  std::vector<Column> result_columns_;
   std::string plan_cache_fingerprint_;
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
@@ -395,6 +401,7 @@ class SqlEngine {
     std::string dml_table_;
     std::vector<std::string> column_names_;
     std::vector<ValueType> column_types_;
+    std::vector<Column> columns_;
     std::string error_;
     std::optional<size_t> parse_input_offset_;
     bool parse_failure_retryable_;
@@ -414,6 +421,7 @@ class SqlEngine {
           dml_table_(engine.last_dml_table_),
           column_names_(engine.result_column_names_),
           column_types_(engine.result_column_types_),
+          columns_(engine.result_columns_),
           error_(engine.last_error_),
           parse_input_offset_(engine.last_parse_input_offset_),
           parse_failure_retryable_(engine.last_parse_failure_retryable_),
@@ -436,6 +444,7 @@ class SqlEngine {
       engine_.last_dml_table_ = std::move(dml_table_);
       engine_.result_column_names_ = std::move(column_names_);
       engine_.result_column_types_ = std::move(column_types_);
+      engine_.result_columns_ = std::move(columns_);
       engine_.last_error_ = std::move(error_);
       engine_.last_parse_input_offset_ = parse_input_offset_;
       engine_.last_parse_failure_retryable_ = parse_failure_retryable_;

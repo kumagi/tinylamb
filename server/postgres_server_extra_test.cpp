@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -4987,6 +4988,105 @@ TEST(PostgresServerExtraTest,
     EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
   database->DeleteAll();
+}
+
+TEST(PostgresServerExtraTest,
+     RowDescriptionReportsFloat4NumericAndVarcharTypmods) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path =
+      "./postgres_server_type_params_" + RandomString() + ".db";
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::jthread server_thread([&] {
+      std::string run_error;
+      server.Run(&run_error);
+    });
+    StopGuard stop_guard(&server);
+
+    const int fd = ConnectClient(server.BoundPort());
+    ASSERT_GE(fd, 0);
+    FdGuard fd_guard(fd);
+
+    auto run = [&](std::string_view sql) {
+      EXPECT_TRUE(SendAll(fd, QueryMessage(std::string(sql))));
+      return ReadUntilReady(fd);
+    };
+
+    ASSERT_EQ(ReadyForQueryStatus(run(
+                  "CREATE TABLE pg_tp("
+                  "f FLOAT32, "
+                  "n NUMERIC(10, 2), "
+                  "s STRING(5), "
+                  "b BYTES(4))")),
+              'I');
+    ASSERT_EQ(ReadyForQueryStatus(run(
+                  "INSERT INTO pg_tp VALUES (1.5, 12.346, 'hello', b'ab')")),
+              'I');
+
+    const std::string reply = run("SELECT f, n, s, b FROM pg_tp");
+    ASSERT_EQ(ReadyForQueryStatus(reply), 'I');
+
+    // Locate the RowDescription ('T') frame in the wire reply.
+    size_t pos = 0;
+    std::string_view row_desc;
+    while (pos + 5 <= reply.size()) {
+      const char tag = reply[pos];
+      const uint32_t len = pgwire::ReadUint32(reply, pos + 1).Value();
+      if (tag == 'T') {
+        row_desc = std::string_view(reply).substr(pos, len + 1);
+        break;
+      }
+      pos += static_cast<size_t>(len) + 1;
+    }
+    ASSERT_FALSE(row_desc.empty());
+    ASSERT_EQ(pgwire::ReadUint16(row_desc, 5).Value(), 4U);
+
+    size_t off = 7;
+    auto read_col = [&](uint32_t* oid, int16_t* len, int32_t* typmod) {
+      const size_t nul = row_desc.find('\0', off);
+      ASSERT_NE(nul, std::string_view::npos);
+      off = nul + 1 + 6;  // skip NUL + table_oid(4) + attr_num(2)
+      *oid = pgwire::ReadUint32(row_desc, off).Value();
+      *len = std::bit_cast<int16_t>(
+          pgwire::ReadUint16(row_desc, off + 4).Value());
+      *typmod = std::bit_cast<int32_t>(
+          pgwire::ReadUint32(row_desc, off + 6).Value());
+      off += 12;
+    };
+
+    uint32_t oid = 0;
+    int16_t len = 0;
+    int32_t typmod = 0;
+    read_col(&oid, &len, &typmod);
+    EXPECT_EQ(oid, 700U);  // float4
+    EXPECT_EQ(len, 4);
+    EXPECT_EQ(typmod, -1);
+
+    read_col(&oid, &len, &typmod);
+    EXPECT_EQ(oid, 1700U);  // numeric(10, 2)
+    EXPECT_EQ(len, -1);
+    EXPECT_EQ(typmod, ((10 << 16) | 2) + 4);
+
+    read_col(&oid, &len, &typmod);
+    EXPECT_EQ(oid, 1043U);  // varchar(5)
+    EXPECT_EQ(len, -1);
+    EXPECT_EQ(typmod, 9);
+
+    read_col(&oid, &len, &typmod);
+    EXPECT_EQ(oid, 17U);  // bytea
+    EXPECT_EQ(len, -1);
+    EXPECT_EQ(typmod, -1);
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
 }
 
 }  // namespace tinylamb

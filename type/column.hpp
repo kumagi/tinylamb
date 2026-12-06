@@ -18,9 +18,11 @@
 #define TINYLAMB_COLUMN_HPP
 
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "common/status_or.hpp"
 #include "page/row_position.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
@@ -42,8 +44,18 @@ enum class AccessHint : uint8_t {
 // the logical type, in which case the domain is unspecified.
 enum class TextDomain : uint8_t { kUnspecified, kString, kTimestamp };
 
+// Declared SQL numeric/float subtype for columns physically stored as kDouble.
+enum class DeclaredNumericKind : uint8_t {
+  kNone = 0,
+  kFloat32 = 1,
+  kNumeric = 2,
+  kBigNumeric = 3,
+};
+
 class Column {
  public:
+  static constexpr uint8_t kUnspecifiedNumericScale = 0xFF;
+
   Column() = default;
   explicit Column(ColumnName name, ValueType type = ValueType::kNull,
                   Constraint cst = Constraint(), uint8_t scale = 0);
@@ -61,9 +73,17 @@ class Column {
       interval_ = false;
       collation_ = 0;
     }
+    if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
+      max_length_ = 0;
+    }
     if (type_ != ValueType::kInt64) {
       unsigned_ = false;
       integer_bits_ = 64;
+    }
+    if (type_ != ValueType::kDouble) {
+      numeric_kind_ = DeclaredNumericKind::kNone;
+      numeric_precision_ = 0;
+      numeric_scale_ = kUnspecifiedNumericScale;
     }
   }
   [[nodiscard]] TextDomain GetTextDomain() const { return text_domain_; }
@@ -71,6 +91,9 @@ class Column {
     text_domain_ = type_ == ValueType::kVarChar && !interval_
                        ? domain
                        : TextDomain::kUnspecified;
+    if (text_domain_ == TextDomain::kTimestamp) {
+      max_length_ = 0;
+    }
   }
   [[nodiscard]] bool IsUnsigned() const { return unsigned_; }
   [[nodiscard]] bool IsInterval() const { return interval_; }
@@ -79,6 +102,7 @@ class Column {
     if (interval_) {
       text_domain_ = TextDomain::kUnspecified;
       collation_ = 0;
+      max_length_ = 0;
     }
   }
   [[nodiscard]] uint8_t GetCollation() const { return collation_; }
@@ -90,8 +114,6 @@ class Column {
   [[nodiscard]] uint8_t IntegerBits() const { return integer_bits_; }
   // Width of the declared integer domain: 8, 16, 32, or 64.
   void SetIntegerBits(uint8_t bits) {
-    // Only 8/16/32/64 are representable in the 2-bit serializer; any other
-    // width normalizes to the default 64-bit domain.
     integer_bits_ =
         type_ == ValueType::kInt64 && (bits == 8 || bits == 16 || bits == 32)
             ? bits
@@ -101,6 +123,65 @@ class Column {
   void SetUnsigned(bool value) {
     unsigned_ = value && type_ == ValueType::kInt64;
   }
+
+  [[nodiscard]] DeclaredNumericKind GetDeclaredNumericKind() const {
+    return numeric_kind_;
+  }
+  [[nodiscard]] bool IsFloat32() const {
+    return type_ == ValueType::kDouble &&
+           numeric_kind_ == DeclaredNumericKind::kFloat32;
+  }
+  void SetDeclaredNumericKind(DeclaredNumericKind kind) {
+    numeric_kind_ =
+        type_ == ValueType::kDouble ? kind : DeclaredNumericKind::kNone;
+    if (numeric_kind_ != DeclaredNumericKind::kNumeric &&
+        numeric_kind_ != DeclaredNumericKind::kBigNumeric) {
+      numeric_precision_ = 0;
+      numeric_scale_ = kUnspecifiedNumericScale;
+    }
+  }
+  [[nodiscard]] uint64_t MaxLength() const { return max_length_; }
+  void SetMaxLength(uint64_t max_length) {
+    const bool supports_length =
+        type_ == ValueType::kBytes ||
+        (type_ == ValueType::kVarChar && !interval_ &&
+         text_domain_ != TextDomain::kTimestamp);
+    max_length_ = supports_length ? max_length : 0;
+  }
+  [[nodiscard]] uint8_t NumericPrecision() const { return numeric_precision_; }
+  [[nodiscard]] uint8_t NumericScale() const { return numeric_scale_; }
+  [[nodiscard]] bool HasNumericScale() const {
+    return numeric_scale_ != kUnspecifiedNumericScale;
+  }
+  void SetNumericParameters(uint8_t precision, uint8_t scale) {
+    if (type_ != ValueType::kDouble ||
+        (numeric_kind_ != DeclaredNumericKind::kNumeric &&
+         numeric_kind_ != DeclaredNumericKind::kBigNumeric)) {
+      numeric_precision_ = 0;
+      numeric_scale_ = kUnspecifiedNumericScale;
+      return;
+    }
+    numeric_precision_ = precision;
+    numeric_scale_ = scale;
+  }
+
+  [[nodiscard]] bool NeedsWriteValidation() const {
+    if (type_ == ValueType::kInt64 && (unsigned_ || integer_bits_ != 64)) {
+      return true;
+    }
+    if (type_ == ValueType::kDouble &&
+        numeric_kind_ != DeclaredNumericKind::kNone) {
+      return true;
+    }
+    if ((type_ == ValueType::kVarChar || type_ == ValueType::kBytes) &&
+        max_length_ > 0) {
+      return true;
+    }
+    return false;
+  }
+  [[nodiscard]] std::string CastTargetTypeName() const;
+  [[nodiscard]] Status ValidateAndCoerceValue(Value* value) const;
+
   [[nodiscard]] Constraint GetConstraint() const { return constraint_; }
   [[nodiscard]] Column WithConstraint(Constraint cst) const {
     Column copy = *this;
@@ -120,7 +201,11 @@ class Column {
            interval_ == rhs.interval_ && col_name_ == rhs.col_name_ &&
            constraint_ == rhs.constraint_ &&
            integer_bits_ == rhs.integer_bits_ &&
-           text_domain_ == rhs.text_domain_ && collation_ == rhs.collation_;
+           text_domain_ == rhs.text_domain_ && collation_ == rhs.collation_ &&
+           numeric_kind_ == rhs.numeric_kind_ &&
+           max_length_ == rhs.max_length_ &&
+           numeric_precision_ == rhs.numeric_precision_ &&
+           numeric_scale_ == rhs.numeric_scale_;
   }
   friend std::ostream& operator<<(std::ostream& o, const Column& c);
   friend Encoder& operator<<(Encoder& a, const Column& c);
@@ -134,6 +219,10 @@ class Column {
   TextDomain text_domain_{TextDomain::kUnspecified};
   uint8_t integer_bits_{64};
   uint8_t collation_{0};
+  DeclaredNumericKind numeric_kind_{DeclaredNumericKind::kNone};
+  uint64_t max_length_{0};
+  uint8_t numeric_precision_{0};
+  uint8_t numeric_scale_{kUnspecifiedNumericScale};
   Constraint constraint_{Constraint::kNothing};
   AccessHint hint_{AccessHint::kUnknown};
   uint8_t scale_{0};
