@@ -9,6 +9,7 @@
 #include "type/collation.hpp"
 
 namespace tinylamb {
+class Schema;
 
 // The collation an expression *statically* asks for: `COLLATE(x, 'und:ci')`
 // is case-insensitive and `COLLATE(x, 'binary')` is binary. Any other spec
@@ -22,6 +23,11 @@ namespace tinylamb {
 // collation of a *value* must use CollationOf(value) instead: the tag on the
 // evaluated value is what actually governs the comparison.
 [[nodiscard]] Collation CollationOfExpression(const Expression& expression);
+
+// Schema-aware overload: returns the explicit COLLATE() wrapper when present,
+// and otherwise falls back to the referenced column's schema collation.
+[[nodiscard]] Collation CollationOfExpression(const Expression& expression,
+                                              const Schema& schema);
 
 // A COLLATE clause over a SELECT-list ordinal: `ORDER BY 1 COLLATE 'und:ci'`
 // parses into COLLATE(<integer>, 'spec'), and the ordinal is only resolved
@@ -55,6 +61,11 @@ struct CollatedOrdinal {
 // case-insensitive as soon as one term asks for it.
 [[nodiscard]] Collation CollationOfOrdering(
     const std::vector<Expression>& keys);
+
+// Schema-aware overload: inspects both explicit COLLATE() wrappers and the
+// schema collation of bare column references.
+[[nodiscard]] Collation CollationOfOrdering(const std::vector<Expression>& keys,
+                                            const Schema& schema);
 
 }  // namespace tinylamb
 

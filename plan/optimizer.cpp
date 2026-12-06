@@ -1540,7 +1540,33 @@ std::optional<bool> EvaluateConstantPredicate(BinaryOperation operation,
                                               const Value& left,
                                               const Value& right);
 
-Expression RewritePrefixLike(const Expression& expression) {
+bool ColumnIsCaseInsensitiveInSchema(const Expression& expr,
+                                     const Schema& schema) {
+  if (!expr || expr->Type() != TypeTag::kColumnValue) {
+    return false;
+  }
+  const int off = schema.Offset(expr->AsColumnValue().GetColumnName());
+  return off >= 0 &&
+         schema.GetColumn(static_cast<size_t>(off)).GetCollation() ==
+             static_cast<uint8_t>(Collation::kCaseInsensitive);
+}
+
+std::optional<Value> NormalizeConstantForKeyCollation(const Expression& key,
+                                                      const Value& constant,
+                                                      const Schema& schema) {
+  if (ColumnIsCaseInsensitiveInSchema(key, schema) &&
+      constant.type == ValueType::kVarChar && !constant.IsInterval()) {
+    if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
+      return std::nullopt;
+    }
+    return constant.WithCollation(
+        static_cast<uint8_t>(Collation::kCaseInsensitive));
+  }
+  return constant;
+}
+
+Expression RewritePrefixLike(const Expression& expression,
+                             const Schema& input_schema) {
   if (!expression || expression->Type() != TypeTag::kBinaryExp) {
     return expression;
   }
@@ -1550,11 +1576,18 @@ Expression RewritePrefixLike(const Expression& expression) {
     return expression;
   }
   const Value pattern = binary.Right()->AsConstantValue().GetValue();
-  // A case-insensitive pattern (COLLATE('abc%', 'und:ci') folded to a
-  // CI-tagged constant) makes LIKE compare folded text; the byte range below
-  // would drop 'ABCxyz'. Leave such predicates as LIKE.
-  if (pattern.IsNull() || pattern.type != ValueType::kVarChar ||
-      pattern.IsCaseInsensitive()) {
+  const bool col_ci = ColumnIsCaseInsensitiveInSchema(binary.Left(), input_schema);
+  if (pattern.IsNull() || pattern.type != ValueType::kVarChar) {
+    return expression;
+  }
+  if (col_ci) {
+    if (pattern.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
+      return expression;
+    }
+  } else if (pattern.IsCaseInsensitive()) {
+    // A case-insensitive pattern (COLLATE('abc%', 'und:ci') folded to a
+    // CI-tagged constant) makes LIKE compare folded text; the byte range below
+    // would drop 'ABCxyz'. Leave such predicates as LIKE.
     return expression;
   }
   const std::string_view text = pattern.value.varchar_value;
@@ -1581,7 +1614,9 @@ Expression RewritePrefixLike(const Expression& expression) {
     return expression;
   }
 
-  std::string lower(text.substr(0, text.size() - 1));
+  std::string lower = col_ci
+                          ? FoldCaseForCollation(text.substr(0, text.size() - 1))
+                          : std::string(text.substr(0, text.size() - 1));
   std::string upper = lower;
   size_t position = upper.size();
   while (position > 0 &&
@@ -1801,6 +1836,11 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
                                          input_schema)) {
       continue;
     }
+    const std::optional<Value> norm_constant = NormalizeConstantForKeyCollation(
+        comparison->key, comparison->constant, input_schema);
+    if (!norm_constant) {
+      continue;
+    }
     const size_t group = FindEqualityClass(&classes, comparison->key);
     EqualityClass& equality_class = classes[group];
     if (ContainsParameterSlot(constant_node) &&
@@ -1813,10 +1853,10 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
       continue;
     }
     if (equality_class.constant &&
-        ConstantsDiffer(*equality_class.constant, comparison->constant)) {
+        ConstantsDiffer(*equality_class.constant, *norm_constant)) {
       return false;
     }
-    equality_class.constant = comparison->constant;
+    equality_class.constant = *norm_constant;
     // Keep the constant node so a one-column equality does not lose its
     // ParameterSlot.
     equality_class.constant_expr = constant_node;
@@ -1976,6 +2016,14 @@ void RemoveSubsumedBounds(std::vector<Expression>* conjuncts,
                                                 input_schema)) {
       cmp.reset();
     }
+    if (cmp) {
+      if (auto norm = NormalizeConstantForKeyCollation(cmp->key, cmp->constant,
+                                                       input_schema)) {
+        cmp->constant = std::move(*norm);
+      } else {
+        cmp.reset();
+      }
+    }
     comparisons.push_back(std::move(cmp));
   }
   std::vector<bool> keep(conjuncts->size(), true);
@@ -2074,7 +2122,7 @@ Expression SimplifyFilterPredicate(const Expression& predicate,
   conjuncts.reserve(parts.size());
   for (const Expression& conjunct : parts) {
     std::vector<Expression> rewritten =
-        SplitConjuncts(RewritePrefixLike(conjunct));
+        SplitConjuncts(RewritePrefixLike(conjunct, input_schema));
     conjuncts.insert(conjuncts.end(), rewritten.begin(), rewritten.end());
   }
   for (Expression& conjunct : conjuncts) {
@@ -2169,7 +2217,11 @@ Expression SimplifyFilterPredicate(const Expression& predicate,
             ExtractSimpleComparison(conjunct)) {
       if (ConstantMatchesExpressionDomain(comparison->key, comparison->constant,
                                           input_schema)) {
-        comparisons.push_back(std::move(*comparison));
+        if (auto norm = NormalizeConstantForKeyCollation(
+                comparison->key, comparison->constant, input_schema)) {
+          comparison->constant = std::move(*norm);
+          comparisons.push_back(std::move(*comparison));
+        }
       }
     }
   }
@@ -4237,8 +4289,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
       properties.ordering = std::move(ordering);
       properties.sort_ascending = query.order_ascending_;
       properties.sort_nulls_first = query.order_nulls_first_;
-      properties.collation = std::string(
-          CollationName(CollationOfOrdering(query.order_expressions_)));
+      properties.collation = std::string(CollationName(
+          CollationOfOrdering(query.order_expressions_, input_schema)));
     }
   }
   if (query.limit_count_ != 0) {

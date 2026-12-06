@@ -75,6 +75,7 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "topn_plan.hpp"
+#include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -308,8 +309,30 @@ bool CanPushLimitIntoFullScan(const Expression& filter,
          !ContainsWindowFunctionExpression(context.query->qualify_);
 }
 
+std::optional<Value> IndexBoundConstantForColumn(const Column& col,
+                                                 const Value& constant) {
+  if (constant.IsNull() || constant.type != col.Type() ||
+      constant.IsUnsigned() != col.IsUnsigned() ||
+      col.Type() == ValueType::kArray) {
+    return std::nullopt;
+  }
+  if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+    if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
+      return std::nullopt;
+    }
+    if (constant.type == ValueType::kVarChar && !constant.IsInterval()) {
+      return Value(FoldCaseForCollation(constant.value.varchar_value));
+    }
+    return constant;
+  }
+  if (constant.IsCaseInsensitive()) {
+    return std::nullopt;
+  }
+  return constant;
+}
+
 std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
-    std::string_view pattern) {
+    std::string_view pattern, bool case_insensitive = false) {
   if (pattern.empty()) {
     return std::nullopt;
   }
@@ -317,13 +340,13 @@ std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
   // escape '\') bounds the index seek to [prefix, next_prefix), while the
   // full LIKE predicate remains as a residual filter.
   const size_t first_wildcard = pattern.find_first_of("%_\\");
-  const std::string_view prefix = first_wildcard == std::string_view::npos
-                                      ? pattern
-                                      : pattern.substr(0, first_wildcard);
-  if (prefix.empty()) {
+  const std::string_view raw_prefix = first_wildcard == std::string_view::npos
+                                          ? pattern
+                                          : pattern.substr(0, first_wildcard);
+  if (raw_prefix.empty()) {
     return std::nullopt;
   }
-  for (const char byte : prefix) {
+  for (const char byte : raw_prefix) {
     // The storage comparison currently has no collation contract. Restrict
     // the rewrite to byte-stable ASCII so a locale/UTF-8 collation cannot
     // turn the computed half-open range into a different language predicate.
@@ -331,18 +354,20 @@ std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
       return std::nullopt;
     }
   }
+  std::string lower = case_insensitive ? FoldCaseForCollation(raw_prefix)
+                                       : std::string(raw_prefix);
   // All bytes are ASCII (< 0x80) by the check above, so incrementing the last
   // byte can never carry. A trailing DEL (0x7f) is the exception: incrementing
   // it crosses 0x80, leaving the ASCII domain the caller relies on, and this
   // Range is an inclusive seek key, so UTF-8 lead/continuation bytes would be
   // pulled into the seek range (the residual would drop them, but the cost
   // would be skewed). Decline the rewrite and let the residual decide.
-  if (static_cast<unsigned char>(prefix.back()) == 0x7f) {
+  if (static_cast<unsigned char>(lower.back()) == 0x7f) {
     return std::nullopt;
   }
-  std::string upper(prefix);
+  std::string upper = lower;
   ++upper.back();
-  return std::pair{std::string(prefix), std::move(upper)};
+  return std::pair{std::move(lower), std::move(upper)};
 }
 
 // Smallest non-NULL value in memcomparable index key order for `col`.
@@ -591,6 +616,7 @@ Plan BuildIndexScan(const Table& table, const Index& index,
     }
   }
   if (!require_row_position && !index.RetainsDeletedEntries() &&
+      !index.sc_.HasCaseInsensitiveKey() &&
       Covered(index.CoveredColumns(), touched_offsets)) {
     return std::make_shared<IndexOnlyScanPlan>(
         table, index, statistics, std::move(begin_key), std::move(end_key),
@@ -802,19 +828,12 @@ std::optional<std::vector<std::vector<Value>>> DisjunctiveIndexPrefixes(
         continue;
       }
       const int offset = schema.Offset(column->GetColumnName());
-      // Only a same-typed, non-NULL, binary-collated constant may occupy a
-      // seek-key slot: NULL encodes as a truncated prefix (over-inclusive), a
-      // cross-typed key can never reach the entries its numeric value would
-      // equal (e.g. `u = 2.0` vs INT64 2), and a CI-tagged VARCHAR constant
-      // would seek on raw bytes and drop case-folded matches (e.g. 'ABC').
-      if (offset >= 0 && !constant->GetValue().IsNull() &&
-          !constant->GetValue().IsCaseInsensitive() &&
-          constant->GetValue().type ==
-              schema.GetColumn(static_cast<size_t>(offset)).Type() &&
-          constant->GetValue().IsUnsigned() ==
-              schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
-        equalities.insert_or_assign(static_cast<slot_t>(offset),
-                                    constant->GetValue());
+      if (offset >= 0) {
+        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+        if (auto bound = IndexBoundConstantForColumn(col, constant->GetValue())) {
+          equalities.insert_or_assign(static_cast<slot_t>(offset),
+                                      std::move(*bound));
+        }
       }
     }
     std::vector<Value> prefix;
@@ -878,14 +897,21 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
         binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
         binary.Right()->Type() == TypeTag::kConstantValue) {
       const Value& pattern = binary.Right()->AsConstantValue().GetValue();
-      if (!pattern.IsNull() && pattern.type == ValueType::kVarChar &&
-          !pattern.IsCaseInsensitive()) {
-        if (const auto bounds = LikePrefixBounds(pattern.value.varchar_value)) {
-          const int offset =
-              schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-          if (offset >= 0 &&
-              schema.GetColumn(static_cast<size_t>(offset)).Type() ==
-                  ValueType::kVarChar) {
+      const int offset =
+          schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+      if (offset >= 0 && !pattern.IsNull() &&
+          pattern.type == ValueType::kVarChar) {
+        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+        const bool col_ci =
+            col.GetCollation() ==
+            static_cast<uint8_t>(Collation::kCaseInsensitive);
+        const bool pattern_ok =
+            col_ci ? pattern.Collation() !=
+                         static_cast<uint8_t>(Collation::kBinary)
+                   : !pattern.IsCaseInsensitive();
+        if (col.Type() == ValueType::kVarChar && pattern_ok) {
+          if (const auto bounds =
+                  LikePrefixBounds(pattern.value.varchar_value, col_ci)) {
             Range& range = result[static_cast<slot_t>(offset)];
             const Value lower(std::string(bounds->first));
             const Value upper(std::string(bounds->second));
@@ -923,18 +949,12 @@ std::unordered_map<slot_t, Range> ComparisonRanges(const Expression& predicate,
     if (offset < 0) {
       continue;
     }
-    // Same cross-type/NULL/collation exclusion as the conjunct collector in
-    // ScanAlternatives: a bound that cannot encode into the index key
-    // domain (or compares case-insensitively against a raw-byte index) must
-    // stay residual-only.
     const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-    if (constant->GetValue().type != col.Type() ||
-        constant->GetValue().IsCaseInsensitive() ||
-        constant->GetValue().IsUnsigned() != col.IsUnsigned()) {
+    const auto bound = IndexBoundConstantForColumn(col, constant->GetValue());
+    if (!bound) {
       continue;
     }
-    result[static_cast<slot_t>(offset)].Update(binary.Op(),
-                                               constant->GetValue(), direction);
+    result[static_cast<slot_t>(offset)].Update(binary.Op(), *bound, direction);
   }
   return result;
 }
@@ -1096,8 +1116,6 @@ std::vector<PlanAlternative> ScanAlternatives(
           continue;
         }
         const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        const ValueType column_type = col.Type();
-        const bool column_unsigned = col.IsUnsigned();
         std::vector<Value> points;
         points.reserve(in.list_.size());
         bool indexable = true;
@@ -1109,20 +1127,12 @@ std::vector<PlanAlternative> ScanAlternatives(
           if (point.IsNull()) {
             continue;
           }
-          // Cross-typed, signed/unsigned mismatched, or case-insensitive
-          // constants cannot be probed through this index's raw-byte key
-          // encoding: `u IN (0, 2.0)` must still match INT64 2 via numeric
-          // comparison, `u64 IN (1, 2)` must match UINT64 entries despite
-          // different memcomparable prefixes, and `s IN (COLLATE('abc',
-          // 'und:ci'))` must still match 'ABC'. Leave the conjunct to the
-          // residual predicate instead.
-          if (point.type != column_type || point.IsCaseInsensitive() ||
-              point.IsUnsigned() != column_unsigned ||
-              column_type == ValueType::kArray) {
+          const auto bound = IndexBoundConstantForColumn(col, point);
+          if (!bound) {
             indexable = false;
             break;
           }
-          points.push_back(point);
+          points.push_back(*bound);
         }
         if (indexable && !points.empty()) {
           auto& bucket = point_sets[static_cast<slot_t>(offset)];
@@ -1158,22 +1168,25 @@ std::vector<PlanAlternative> ScanAlternatives(
           binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue &&
           binary.Right()->Type() == TypeTag::kConstantValue) {
         const Value& pattern = binary.Right()->AsConstantValue().GetValue();
-        // A case-insensitive pattern (e.g. COLLATE('abc%', 'und:ci')) compares
-        // folded text; raw-byte prefix bounds would drop matching rows such as
-        // 'ABCxyz'. Leave such predicates on the residual LIKE path.
-        if (!pattern.IsNull() && pattern.type == ValueType::kVarChar &&
-            !pattern.IsCaseInsensitive()) {
-          if (const auto bounds =
-                  LikePrefixBounds(pattern.value.varchar_value)) {
-            const int offset =
-                schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-            // LIKE bounds are VARCHAR-encoded; they can only probe a
-            // VARCHAR column's index.  On any other column the seek would
-            // silently return nothing where the residual predicate should
-            // have raised a type error.
-            if (offset >= 0 &&
-                schema.GetColumn(static_cast<size_t>(offset)).Type() ==
-                    ValueType::kVarChar) {
+        const int offset =
+            schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
+        if (offset >= 0 && !pattern.IsNull() &&
+            pattern.type == ValueType::kVarChar) {
+          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+          const bool col_ci =
+              col.GetCollation() ==
+              static_cast<uint8_t>(Collation::kCaseInsensitive);
+          const bool pattern_ok =
+              col_ci ? pattern.Collation() !=
+                           static_cast<uint8_t>(Collation::kBinary)
+                     : !pattern.IsCaseInsensitive();
+          // LIKE bounds are VARCHAR-encoded; they can only probe a
+          // VARCHAR column's index.  On any other column the seek would
+          // silently return nothing where the residual predicate should
+          // have raised a type error.
+          if (col.Type() == ValueType::kVarChar && pattern_ok) {
+            if (const auto bounds =
+                    LikePrefixBounds(pattern.value.varchar_value, col_ci)) {
               Range& range = ranges[static_cast<slot_t>(offset)];
               const Value lower(std::string(bounds->first));
               const Value upper(std::string(bounds->second));
@@ -1213,22 +1226,13 @@ std::vector<PlanAlternative> ScanAlternatives(
       if (offset < 0) {
         continue;
       }
-      // A bound whose ValueType differs from the column's, or a CI-tagged
-      // VARCHAR bound, cannot probe a raw-byte index: the memcomparable key
-      // encoding is type-tagged and binary-collated, so e.g. a DOUBLE seek
-      // misses the INT64 entry that `u = 2.0` must find, a CI-tagged bound
-      // misses case-folded matches like 'ABC', and narrowing mixed-type bounds
-      // throws inside Value::operator<. The conjunct stays in the residual
-      // predicate, which is also what the no-index plan does.
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      if (constant->GetValue().type != col.Type() ||
-          constant->GetValue().IsCaseInsensitive() ||
-          constant->GetValue().IsUnsigned() != col.IsUnsigned() ||
-          col.Type() == ValueType::kArray) {
+      const auto bound = IndexBoundConstantForColumn(col, constant->GetValue());
+      if (!bound) {
         continue;
       }
-      ranges[static_cast<slot_t>(offset)].Update(
-          binary.Op(), constant->GetValue(), direction);
+      ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *bound,
+                                                 direction);
       range_predicates.push_back(conjunct);
     }
 
@@ -1773,7 +1777,8 @@ std::vector<PlanAlternative> ScanAlternatives(
       for (size_t index_offset = 0; index_offset < table.IndexCount();
            ++index_offset) {
         const Index& candidate = table.GetIndex(index_offset);
-        if (candidate.RetainsDeletedEntries()) {
+        if (candidate.RetainsDeletedEntries() ||
+            candidate.sc_.HasCaseInsensitiveKey()) {
           continue;
         }
         // A covering participant must contribute a leading-key range; an
@@ -3073,6 +3078,30 @@ std::vector<PlanAlternative> JoinAlternatives(
           if (!probe) {
             continue;
           }
+          bool collation_compatible = true;
+          for (size_t k = 0; k < probe->right_columns.size(); ++k) {
+            const int roff = physical_schema.Offset(probe->right_columns[k]);
+            const int loff = left.plan->GetSchema().Offset(probe->left_columns[k]);
+            if (roff < 0 || loff < 0) {
+              continue;
+            }
+            const uint8_t rcol =
+                physical_schema.GetColumn(static_cast<size_t>(roff)).GetCollation();
+            const uint8_t lcol =
+                left.plan->GetSchema().GetColumn(static_cast<size_t>(loff)).GetCollation();
+            if (rcol == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+              if (lcol == static_cast<uint8_t>(Collation::kBinary)) {
+                collation_compatible = false;
+                break;
+              }
+            } else if (lcol == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+              collation_compatible = false;
+              break;
+            }
+          }
+          if (!collation_compatible) {
+            continue;
+          }
           // Conjuncts this probe decides by itself: the pinned prefix
           // equalities, plus the range bound below when it is admissible.
           std::unordered_set<std::string> enforced;
@@ -3349,7 +3378,7 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
   for (size_t index_offset = 0; index_offset < right_table->IndexCount();
        ++index_offset) {
     const Index& index = right_table->GetIndex(index_offset);
-    if (index.RetainsDeletedEntries()) {
+    if (index.RetainsDeletedEntries() || index.sc_.HasCaseInsensitiveKey()) {
       continue;
     }
     const std::optional<LookupSeek> probe = DeriveLookupSeek(
@@ -4029,7 +4058,8 @@ std::optional<SortShapeInput> PrepareSortShape(
         .nulls_first = i < logical.sort_nulls_first.size()
                            ? logical.sort_nulls_first[i]
                            : std::nullopt,
-        .collation = CollationOfExpression(logical.target_list[i].expression)});
+        .collation = CollationOfExpression(logical.target_list[i].expression,
+                                           children[0].plan->GetSchema())});
   }
   if (cascades::SatisfiesOrderingCollation(children[0].plan, required) &&
       children[0].plan->IsOrderedBy(expressions, logical.sort_ascending,
@@ -4144,7 +4174,8 @@ bool ChildDeliversGroupKeyOrder(const BestPlan& child,
   }
   std::vector<bool> ascending(keys.size(), true);
   std::vector<std::optional<bool>> nulls_first(keys.size(), true);
-  return child.plan->OrderCollation() == CollationOfOrdering(keys) &&
+  return child.plan->OrderCollation() ==
+             CollationOfOrdering(keys, child.plan->GetSchema()) &&
          child.plan->IsOrderedBy(keys, ascending, nulls_first);
 }
 
@@ -5279,8 +5310,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                 .nulls_first = i < logical.sort_nulls_first.size()
                                    ? logical.sort_nulls_first[i]
                                    : std::nullopt,
-                .collation =
-                    CollationOfExpression(logical.target_list[i].expression)});
+                .collation = CollationOfExpression(
+                    logical.target_list[i].expression,
+                    children[0].plan->GetSchema())});
           }
           std::vector<Expression> ordering;
           ordering.reserve(logical.target_list.size());
@@ -5447,9 +5479,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           for (size_t i = 0; i < schema.ColumnCount(); ++i) {
             const ColumnName column = schema.GetColumn(i).Name();
             ordering.push_back(ColumnValueExp(column));
-            keys.push_back(SortKey{.expression = ColumnValueExp(column),
-                                   .ascending = true,
-                                   .nulls_first = std::nullopt});
+            keys.push_back(SortKey{
+                .expression = ColumnValueExp(column),
+                .ascending = true,
+                .nulls_first = std::nullopt,
+                .collation =
+                    CollationOfExpression(ColumnValueExp(column), schema)});
           }
           Plan input = children[0].plan;
           // Adjacent-row comparison avoids building a hash set. Include this
@@ -5457,7 +5492,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           // compare sort+dedup against hash+sort without an artificial tie.
           double cost = children[0].estimated_rows * 0.8;
           const std::vector<bool> ascending(ordering.size(), true);
-          if (input->OrderCollation() != CollationOfOrdering(ordering) ||
+          if (input->OrderCollation() !=
+                  CollationOfOrdering(ordering, schema) ||
               !input->IsOrderedBy(ordering, ascending)) {
             const double rows = children[0].estimated_rows;
             cost += rows * std::log2(std::max(2.0, rows));
@@ -5500,7 +5536,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             return alternatives;
           }
           const Index& index = index_only->GetIndex();
-          if (index.RetainsDeletedEntries() || index.sc_.key_.size() != 1 ||
+          if (index.RetainsDeletedEntries() ||
+              index.sc_.HasCaseInsensitiveKey() ||
+              index.sc_.key_.size() != 1 ||
               !index_only->BeginKey().empty() ||
               !index_only->EndKey().empty()) {
             return alternatives;
@@ -5740,7 +5778,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           if (needs_ordering && !explicit_sort) {
             PhysicalProperties expected_order;
             expected_order.collation = std::string(CollationName(
-                CollationOfOrdering(context.query->order_expressions_)));
+                CollationOfOrdering(context.query->order_expressions_,
+                                    children[0].plan->GetSchema())));
             if (!cascades::SatisfiesOrderingCollation(children[0].plan,
                                                       expected_order) ||
                 !children[0].plan->IsOrderedBy(

@@ -1820,6 +1820,44 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
   return {};
 }
 
+namespace {
+
+Collation CollationOfColumnsInMemo(const Memo& memo, GroupId child_group,
+                                   const std::vector<ColumnName>& columns) {
+  const auto& schemas = memo.GetTableSchemas();
+  for (const ColumnName& col : columns) {
+    if (!col.schema.empty()) {
+      const auto found = schemas.find(col.schema);
+      if (found != schemas.end()) {
+        const int off = found->second.Offset(ColumnName("", col.name));
+        if (off >= 0 &&
+            found->second.GetColumn(static_cast<size_t>(off)).GetCollation() ==
+                static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+          return Collation::kCaseInsensitive;
+        }
+      }
+      continue;
+    }
+    if (child_group < memo.GroupCount()) {
+      for (const std::string& rel : memo.Get(child_group).relations) {
+        const auto found = schemas.find(rel);
+        if (found == schemas.end()) {
+          continue;
+        }
+        const int off = found->second.Offset(ColumnName("", col.name));
+        if (off >= 0 &&
+            found->second.GetColumn(static_cast<size_t>(off)).GetCollation() ==
+                static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+          return Collation::kCaseInsensitive;
+        }
+      }
+    }
+  }
+  return Collation::kNone;
+}
+
+}  // namespace
+
 std::optional<BestPlan> SearchEngine::OptimizeGroup(
     GroupId group, const PhysicalProperties& properties,
     const Implement& implement, const RuleContext& context) {
@@ -1866,10 +1904,20 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
   const Group& memo_group = memo_.Get(group);
   for (size_t index = 0; index < memo_group.expressions.size(); ++index) {
     const LogicalExpression& expression = memo_group.expressions[index];
-    const std::vector<PhysicalProperties> child_properties =
+    std::vector<PhysicalProperties> child_properties =
         RequiredChildProperties(expression, properties);
     if (child_properties.size() != expression.children.size()) {
       continue;
+    }
+    const bool topn_had_explicit_collation =
+        expression.operation == LogicalOperator::kTopN &&
+        child_properties.size() == 1 && !child_properties[0].collation.empty();
+    if (expression.operation == LogicalOperator::kTopN &&
+        child_properties.size() == 1 && !child_properties[0].ordering.empty() &&
+        !topn_had_explicit_collation) {
+      child_properties[0].collation = std::string(CollationName(
+          CollationOfColumnsInMemo(memo_, expression.children[0],
+                                   child_properties[0].ordering)));
     }
     std::vector<std::vector<PhysicalProperties>> property_sets{
         child_properties};
@@ -1887,6 +1935,11 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
         }
         if (!partial[0].sort_nulls_first.empty()) {
           partial[0].sort_nulls_first.resize(prefix);
+        }
+        if (!topn_had_explicit_collation) {
+          partial[0].collation = std::string(CollationName(
+              CollationOfColumnsInMemo(memo_, expression.children[0],
+                                       partial[0].ordering)));
         }
         property_sets.push_back(std::move(partial));
       }
@@ -1922,6 +1975,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
             expression.operation == LogicalOperator::kSort
                 ? expression.sort_nulls_first
                 : std::vector<std::optional<bool>>(keys.size(), true);
+        ordered[0].collation = std::string(CollationName(
+            CollationOfColumnsInMemo(memo_, expression.children[0],
+                                     ordered[0].ordering)));
         if (std::ranges::find(property_sets, ordered) == property_sets.end()) {
           property_sets.push_back(std::move(ordered));
         }
