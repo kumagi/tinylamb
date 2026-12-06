@@ -51,6 +51,15 @@ struct LSTableColumnCacheEntry;
 struct LSTableBlockLayout;
 class TlcsFile;
 
+// Heap-order ordinal of every page linked into a table's row-page chain
+// (live links, so another transaction's uncommitted tail page may be listed),
+// valid while PageManager::RowChainEpoch still reads `epoch`.
+struct TableChainOrdinals {
+  uint64_t epoch{0};
+  page_id_t first_pid{0};
+  std::unordered_map<page_id_t, size_t> ordinal;
+};
+
 struct TablePageDirectory {
   uint64_t layout_generation{0};
   page_id_t first_pid{0};
@@ -178,6 +187,12 @@ class Table {
   // Empty + txn.MarkFailed() on failure when `status_out == nullptr`;
   // when `status_out != nullptr`, records the cause in `*status_out` without
   // poisoning a live transaction on a read-only scan failure.
+  // The chain's page ordinals, cached on the table incarnation and rebuilt
+  // by one chain walk after any row-page chain anywhere changed. Unlike
+  // BuildScanMorsels this ignores snapshot visibility: callers check a page
+  // with PageManager::CheckTableTailPage before trusting it.
+  [[nodiscard]] StatusOr<std::shared_ptr<const TableChainOrdinals>>
+  ChainOrdinals(Transaction& txn) const;
   [[nodiscard]] std::vector<ScanMorsel> BuildScanMorsels(
       Transaction& txn, size_t pages_per_morsel = 8,
       Status* status_out = nullptr) const;

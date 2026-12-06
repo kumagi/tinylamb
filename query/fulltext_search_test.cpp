@@ -305,6 +305,73 @@ TEST_F(FulltextSearchTest, LikeErrorsMatchThePlainTable) {
   }
 }
 
+namespace {
+
+// Ids in the order the statement returns them (heap order, no ORDER BY).
+std::vector<int64_t> UnsortedIds(std::vector<Row> rows) {
+  std::vector<int64_t> ids;
+  for (const Row& row : rows) {
+    ids.push_back(row[0].value.int_value);
+  }
+  return ids;
+}
+
+std::string GrowthInsert(const std::string& table, int first, int count) {
+  std::string sql = "INSERT INTO " + table + " VALUES ";
+  for (int i = 0; i < count; ++i) {
+    sql += (i == 0 ? "(" : ", (") + std::to_string(first + i) + ", '" +
+           (i % 3 == 0 ? "全文検索 " : "その他 ") + std::string(400, 'x') +
+           "')";
+  }
+  return sql + ";";
+}
+
+}  // namespace
+
+// The cached page ordinals (Table::ChainOrdinals) must follow pages added by
+// growth and dropped again by a rollback, and keep heap order.
+TEST_F(FulltextSearchTest, CachedChainFollowsGrowthAndRollback) {
+  Both("INSERT INTO $t VALUES (1, '全文検索');");
+  Index();
+  Commit();
+  const std::string q = " WHERE SEARCH_SUBSTRING(body, '全文')";
+  const auto same_order = [&] {
+    EXPECT_EQ(UnsortedIds(Sql("SELECT id FROM docs" + q)),
+              UnsortedIds(Sql("SELECT id FROM plain" + q)));
+  };
+  same_order();  // builds the cache
+  for (const char* table : {"docs", "plain"}) {
+    Sql(GrowthInsert(table, 100, 300));
+  }
+  same_order();  // own uncommitted growth
+  Commit();
+  same_order();
+  for (const char* table : {"docs", "plain"}) {
+    Sql(GrowthInsert(table, 1000, 300));
+  }
+  same_order();
+  Rollback();  // the grown pages are destroyed
+  same_order();
+  EXPECT_EQ(Search("'全文'").size(), 101U);
+}
+
+// Another transaction's uncommitted growth is invisible and must neither
+// fail nor block the search.
+TEST_F(FulltextSearchTest, OthersUncommittedGrowthIsInvisible) {
+  Both("INSERT INTO $t VALUES (1, '全文検索');");
+  Index();
+  Commit();
+  EXPECT_EQ(Search("'全文'"), std::vector<int64_t>{1});  // builds the cache
+  TransactionContext other = database_->BeginContext();
+  for (const char* table : {"docs", "plain"}) {
+    RunSql(engine_.get(), &other, GrowthInsert(table, 100, 300));
+  }
+  EXPECT_EQ(Search("'全文'"), std::vector<int64_t>{1});
+  ASSERT_EQ(other.PreCommit(), Status::kSuccess);
+  Commit();
+  EXPECT_EQ(Search("'全文'").size(), 101U);
+}
+
 TEST_F(FulltextSearchTest, IndexIsMaintainedByDml) {
   Index();
   Both("INSERT INTO $t VALUES (1, 'alpha beta'), (2, '日本語の文章');");

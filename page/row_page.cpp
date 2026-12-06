@@ -24,6 +24,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "page/page_manager.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
 
@@ -440,6 +441,9 @@ Status RowPage::SetNextPage(page_id_t page_id, Transaction& txn,
       txn.SetRowPageNextLog(page_id, next, next_page_id_).GetStatus());
   next_page_id_ = next;
   ++live_seq_;
+  if (PageManager* pm = txn.GetPageManager(); pm != nullptr) {
+    pm->NoteRowChainChange();
+  }
   return Status::kSuccess;
 }
 

@@ -79,6 +79,7 @@ inline std::optional<SearchIndexPredicate> MatchSearchIndexPredicate(
   }
   SearchIndexPredicate result{
       .column = (*column_arg)->AsColumnValue().GetColumnName(),
+      .query = {},
       .exact = is_search};
   if (is_search) {
     result.query = literal.value.varchar_value;
