@@ -26,6 +26,7 @@
 #include <utility>
 
 #include "common/crc32c.hpp"
+#include "common/log_message.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/serdes.hpp"
 
@@ -133,12 +134,27 @@ struct ScopedFd {
   ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
+struct DeferredUnlinkRegistry {
+  std::mutex mu;
+  std::unordered_map<const OutOfLineStore*, std::unordered_set<uint64_t>>
+      pending;
+};
+
+DeferredUnlinkRegistry& GetDeferredUnlinkRegistry() {
+  static auto* registry = new DeferredUnlinkRegistry();
+  return *registry;
+}
+
 }  // namespace
 
 OutOfLineStore::OutOfLineStore(std::string db_name)
     : db_name_(std::move(db_name)) {}
 
-OutOfLineStore::~OutOfLineStore() = default;
+OutOfLineStore::~OutOfLineStore() {
+  auto& reg = GetDeferredUnlinkRegistry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  reg.pending.erase(this);
+}
 
 std::string OutOfLineStore::SegmentPath(uint64_t segment_id) const {
   return db_name_ + ".blob." + std::to_string(segment_id);
@@ -910,14 +926,19 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
 }
 
 void OutOfLineStore::ResetInMemory() {
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  next_segment_id_ = 1;
-  active_segment_id_ = 0;
-  segments_.clear();
-  committed_disk_.clear();
-  committed_mem_.clear();
-  pending_by_txn_.clear();
-  recovery_staging_.clear();
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    next_segment_id_ = 1;
+    active_segment_id_ = 0;
+    segments_.clear();
+    committed_disk_.clear();
+    committed_mem_.clear();
+    pending_by_txn_.clear();
+    recovery_staging_.clear();
+  }
+  auto& reg = GetDeferredUnlinkRegistry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  reg.pending.erase(this);
 }
 
 std::unordered_set<uint64_t> OutOfLineStore::CollectPinnedSegmentsLocked()
@@ -1118,20 +1139,48 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
 
 void OutOfLineStore::UnlinkReclaimableSegments(
     const std::vector<uint64_t>& segment_ids) {
-  std::unordered_set<uint64_t> protected_segs;
+  std::unordered_set<uint64_t> active_segs;
+  std::unordered_set<uint64_t> pinned_segs;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
-    protected_segs = CollectPinnedSegmentsLocked();
+    pinned_segs = CollectPinnedSegmentsLocked();
     for (const auto& [sid, meta] : segments_) {
-      protected_segs.insert(sid);
+      active_segs.insert(sid);
     }
   }
-  for (const uint64_t sid : segment_ids) {
-    if (protected_segs.contains(sid)) {
+  std::unordered_set<uint64_t> to_unlink(segment_ids.begin(),
+                                         segment_ids.end());
+  {
+    auto& reg = GetDeferredUnlinkRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    if (const auto it = reg.pending.find(this); it != reg.pending.end()) {
+      to_unlink.insert(it->second.begin(), it->second.end());
+      reg.pending.erase(it);
+    }
+  }
+  std::unordered_set<uint64_t> retry_ids;
+  for (const uint64_t sid : to_unlink) {
+    if (active_segs.contains(sid)) {
       continue;
     }
+    if (pinned_segs.contains(sid)) {
+      retry_ids.insert(sid);
+      continue;
+    }
+    const std::string path = SegmentPath(sid);
     std::error_code ec;
-    std::filesystem::remove(SegmentPath(sid), ec);
+    std::filesystem::remove(path, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+      LOG(WARN) << "UnlinkReclaimableSegments: failed to remove " << path
+                << ": " << ec.message() << " (will retry on next GC cycle)";
+      retry_ids.insert(sid);
+    }
+  }
+  if (!retry_ids.empty()) {
+    auto& reg = GetDeferredUnlinkRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto& pending = reg.pending[this];
+    pending.insert(retry_ids.begin(), retry_ids.end());
   }
 }
 

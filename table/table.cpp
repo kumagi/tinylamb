@@ -380,13 +380,9 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
       .dim = dim,
       .params = params,
       .generation = generation,
-      .graph = graph,
+      .graph = std::move(graph),
   };
   vector_indexes_.push_back(std::move(entry));
-  if (incarnation_state_ != nullptr) {
-    incarnation_state_->SetVectorIndexGraphRaw(idx.name_, std::move(graph),
-                                               generation);
-  }
   return Status::kSuccess;
 }
 

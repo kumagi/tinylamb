@@ -130,7 +130,9 @@ std::optional<uint16_t> ExtractCastVectorDimension(
     return std::nullopt;
   }
   const auto& call = expression->AsFunctionCallExpression();
-  if (call.FuncName() != "__cast_vector" || call.Args().size() != 2) {
+  if ((call.FuncName() != "__cast_vector" &&
+       call.FuncName() != "__safe_cast_vector") ||
+      call.Args().size() != 2) {
     return std::nullopt;
   }
   const Expression& dim_arg = call.Args()[1];
@@ -3929,13 +3931,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return StatusError(StatusCode::kInvalidArgument, last_error_);
     }
 
-    Value k_val = spec.top_k->Evaluate(Row{}, Schema("", {}));
+    Value k_val;
+    try {
+      k_val = spec.top_k->Evaluate(Row{}, Schema("", {}));
+    } catch (const std::exception& e) {
+      last_error_ = std::string("VECTOR_SEARCH top_k error: ") + e.what();
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
     if (k_val.IsNull() || k_val.type != ValueType::kInt64 ||
         k_val.value.int_value < 0) {
       last_error_ = "VECTOR_SEARCH top_k must be a non-negative integer";
       return StatusError(StatusCode::kInvalidArgument, last_error_);
     }
-    Value ef_val = spec.ef_search->Evaluate(Row{}, Schema("", {}));
+    Value ef_val;
+    try {
+      ef_val = spec.ef_search->Evaluate(Row{}, Schema("", {}));
+    } catch (const std::exception& e) {
+      last_error_ = std::string("VECTOR_SEARCH ef_search error: ") + e.what();
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
+    }
     if (ef_val.IsNull() || ef_val.type != ValueType::kInt64 ||
         ef_val.value.int_value < 0) {
       last_error_ = "VECTOR_SEARCH ef_search must be a non-negative integer";
@@ -4007,21 +4021,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         }
         if (!executed_) {
           executed_ = true;
+          Status pred_error = Status::kSuccess;
           std::function<bool(const Row&)> pred_fn;
           if (pushed_predicate_) {
             const Schema& tbl_schema = table_.GetSchema();
-            pred_fn = [this, &tbl_schema](const Row& row) -> bool {
+            pred_fn = [this, &tbl_schema, &pred_error](const Row& row) -> bool {
+              if (!pred_error.ok()) {
+                return false;
+              }
               try {
                 const Value v = pushed_predicate_->Evaluate(row, tbl_schema);
                 return !v.IsNull() && v.type == ValueType::kInt64 &&
                        v.value.int_value != 0;
-              } catch (const std::exception&) {
+              } catch (const std::exception& e) {
+                pred_error =
+                    StatusError(StatusCode::kInvalidArgument, e.what());
                 return false;
               }
             };
           }
           auto hits_or = table_.VectorSearch(*txn_, index_name_, query_payload_,
                                              top_k_, ef_search_, pred_fn);
+          if (!pred_error.ok()) {
+            FailWith(pred_error);
+            return 0;
+          }
           if (!hits_or.HasValue()) {
             FailWith(hits_or.GetStatus());
             return 0;

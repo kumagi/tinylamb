@@ -619,7 +619,7 @@ class TableIncarnation {
     vector_deltas_.push_back(VectorDeltaEntry{
         .gen = gen, .txn_id = txn_id, .page_id = page_id, .slot = slot});
   }
-  // Collects all modified (page_id, slot) pairs with generation > since_gen
+  // Collects all modified (page_id, slot) pairs with generation >= since_gen
   // (plus any recorded writes by viewer_txn_id when non-zero). Returns false
   // if the bounded delta log overflowed and the caller must fall back to a
   // full scan.
@@ -631,14 +631,15 @@ class TableIncarnation {
       return false;
     }
     std::scoped_lock lock(vector_index_mu_);
-    if (since_gen < vector_delta_overflow_gen_) {
+    if (vector_delta_overflow_gen_ != 0 &&
+        vector_delta_overflow_gen_ >= since_gen) {
       return false;
     }
     if (viewer_txn_id != 0 && vector_delta_overflow_gen_ != 0) {
       return false;
     }
     for (const VectorDeltaEntry& entry : vector_deltas_) {
-      if (entry.gen > since_gen ||
+      if (entry.gen >= since_gen ||
           (viewer_txn_id != 0 && entry.txn_id == viewer_txn_id)) {
         out->emplace_back(entry.page_id, entry.slot);
       }

@@ -3796,7 +3796,9 @@ class PostgresServer::
             }
             if (!stream->header_sent) {
               stream->column_descriptions = BuildColumnDescriptions(
-                  stream->column_names, stream->chunk.RowAt(0),
+                  stream->column_names,
+                  BuildSampleRowFromChunk(stream->chunk,
+                                          stream->chunk_row_count),
                   stream->column_names.size(), stream->column_types,
                   stream->columns);
               if (stream->emit_row_description) {
@@ -4919,6 +4921,29 @@ class PostgresServer::
     }
   }
 
+  static Row BuildSampleRowFromChunk(const DataChunk& chunk, size_t row_count) {
+    const size_t cols = chunk.ColumnCount();
+    const size_t limit = std::min(row_count, chunk.Size());
+    if (cols == 0 || limit == 0) {
+      return Row();
+    }
+    std::vector<Value> sample_vals;
+    sample_vals.reserve(cols);
+    for (size_t c = 0; c < cols; ++c) {
+      const ColumnVector& col = chunk.ColumnAt(c);
+      const size_t col_limit = std::min(limit, col.Size());
+      Value chosen;
+      for (size_t r = 0; r < col_limit; ++r) {
+        if (!col.IsNull(r)) {
+          chosen = col.ValueAt(r);
+          break;
+        }
+      }
+      sample_vals.push_back(std::move(chosen));
+    }
+    return Row(std::move(sample_vals));
+  }
+
   static std::vector<pgwire::ColumnDescription> BuildColumnDescriptions(
       const std::vector<std::string>& names, const Row& sample,
       size_t fallback_count, const std::vector<ValueType>& declared_types,
@@ -5074,7 +5099,8 @@ class PostgresServer::
           }
           if (!stream->header_sent) {
             stream->column_descriptions = BuildColumnDescriptions(
-                stream->column_names, stream->chunk.RowAt(0),
+                stream->column_names,
+                BuildSampleRowFromChunk(stream->chunk, stream->chunk_row_count),
                 stream->column_names.size(), stream->column_types,
                 stream->columns);
             if (stream->emit_row_description) {

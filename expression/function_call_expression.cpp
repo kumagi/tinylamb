@@ -1896,7 +1896,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     return expected == 3 ? values[2] : values[0];
   }
-  if (name_view == "__cast_vector") {
+  if (name_view == "__cast_vector" || name_view == "__safe_cast_vector") {
+    const bool safe_cast = (name_view == "__safe_cast_vector");
+    auto fail_or_null = [&](Status err) -> StatusOr<Value> {
+      if (safe_cast) {
+        return Value{};
+      }
+      return err;
+    };
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "__cast_vector requires 2 arguments");
@@ -1927,29 +1934,32 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (val.IsVector()) {
       uint16_t actual_dim = 0;
-      RETURN_IF_FAIL(PeekVectorDimension(val.value.varchar_value, &actual_dim));
+      if (Status st = PeekVectorDimension(val.value.varchar_value, &actual_dim);
+          !st.ok()) {
+        return fail_or_null(st);
+      }
       if (actual_dim != dim) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "VECTOR dimension mismatch: expected " +
-                               std::to_string(dim) + ", got " +
-                               std::to_string(actual_dim));
+        return fail_or_null(StatusError(StatusCode::kInvalidArgument,
+                                        "VECTOR dimension mismatch: expected " +
+                                            std::to_string(dim) + ", got " +
+                                            std::to_string(actual_dim)));
       }
       return val;
     }
     if (val.type == ValueType::kArray) {
       const auto& elements = val.ArrayElements();
       if (elements.size() != dim) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "VECTOR dimension mismatch: expected " +
-                               std::to_string(dim) + ", got " +
-                               std::to_string(elements.size()));
+        return fail_or_null(StatusError(StatusCode::kInvalidArgument,
+                                        "VECTOR dimension mismatch: expected " +
+                                            std::to_string(dim) + ", got " +
+                                            std::to_string(elements.size())));
       }
       std::vector<float> floats;
       floats.reserve(dim);
       for (const Value& elem : elements) {
         if (elem.IsNull()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "VECTOR elements cannot be NULL");
+          return fail_or_null(StatusError(StatusCode::kInvalidArgument,
+                                          "VECTOR elements cannot be NULL"));
         }
         if (elem.type == ValueType::kInt64) {
           const float f = elem.IsUnsigned()
@@ -1957,38 +1967,44 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                     static_cast<uint64_t>(elem.value.int_value))
                               : static_cast<float>(elem.value.int_value);
           if (!std::isfinite(f)) {
-            return StatusError(StatusCode::kIsInfinity,
-                               "VECTOR element overflows float32");
+            return fail_or_null(StatusError(
+                StatusCode::kIsInfinity, "VECTOR element overflows float32"));
           }
           floats.push_back(f);
         } else if (elem.type == ValueType::kDouble) {
           const double d = elem.value.double_value;
           if (!std::isfinite(d)) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "VECTOR elements must be finite");
+            return fail_or_null(StatusError(StatusCode::kInvalidArgument,
+                                            "VECTOR elements must be finite"));
           }
           const float f = static_cast<float>(d);
           if (!std::isfinite(f)) {
-            return StatusError(StatusCode::kIsInfinity,
-                               "VECTOR element overflows float32");
+            return fail_or_null(StatusError(
+                StatusCode::kIsInfinity, "VECTOR element overflows float32"));
           }
           floats.push_back(f);
         } else {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "VECTOR array elements must be numeric");
+          return fail_or_null(
+              StatusError(StatusCode::kInvalidArgument,
+                          "VECTOR array elements must be numeric"));
         }
       }
       std::string payload;
-      RETURN_IF_FAIL(EncodeVectorPayload(floats, &payload));
+      if (Status st = EncodeVectorPayload(floats, &payload); !st.ok()) {
+        return fail_or_null(st);
+      }
       return Value::VectorFromPayload(payload);
     }
     if (val.type == ValueType::kVarChar && !val.IsInterval()) {
       std::string payload;
-      RETURN_IF_FAIL(ParseVectorText(val.value.varchar_value, dim, &payload));
+      if (Status st = ParseVectorText(val.value.varchar_value, dim, &payload);
+          !st.ok()) {
+        return fail_or_null(st);
+      }
       return Value::VectorFromPayload(payload);
     }
-    return StatusError(StatusCode::kInvalidArgument,
-                       "cannot cast value to VECTOR");
+    return fail_or_null(StatusError(StatusCode::kInvalidArgument,
+                                    "cannot cast value to VECTOR"));
   }
   if (name_view == "cosine_distance") {
     if (values.size() != 2) {
@@ -8474,7 +8490,7 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       return {TypeTag::kInvalid};
     }
   }
-  if (func_name_ == "__cast_vector") {
+  if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
     return {TypeTag::kBytes};
   }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
@@ -8755,7 +8771,7 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       return {TypeTag::kInvalid};
     }
   }
-  if (func_name_ == "__cast_vector") {
+  if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
     return {TypeTag::kBytes};
   }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||

@@ -4494,6 +4494,8 @@ StatusOr<Expression> VisitExpression(
       return AstError<Expression>(
           "GoogleSQL AST: CAST without operand or type");
     }
+    const bool safe_cast_target =
+        node.detail.find("return_null_on_error=true") != std::string::npos;
     if (node.children[1]->kind == "SimpleType") {
       if (const GoogleSqlAstNode* type_path =
               node.children[1]->Child("PathExpression");
@@ -4524,13 +4526,11 @@ StatusOr<Expression> VisitExpression(
           ASSIGN_OR_RETURN(Expression, inner_expr,
                            (VisitExpression(*node.children[0])));
           return FunctionCallExp(
-              "__cast_vector",
+              safe_cast_target ? "__safe_cast_vector" : "__cast_vector",
               {std::move(inner_expr), ConstantValueExp(Value(int64_t{dim}))});
         }
       }
     }
-    const bool safe_cast_target =
-        node.detail.find("return_null_on_error=true") != std::string::npos;
     // Integer literals beyond INT64_MAX are UINT64-typed in GoogleSQL;
     // narrowing them to any int width raises out_of_range instead of
     // truncating.

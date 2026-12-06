@@ -1615,16 +1615,35 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                           tlcs_file->TotalRows())) {
     return Status::kSuccess;
   }
+  constexpr size_t kMaxVectorSampleRows = 4096;
+  constexpr size_t kMaxVectorSampleTotalBytes = 4ULL * 1024 * 1024;
+  struct VectorReservoir {
+    std::vector<std::string> samples;
+    uint64_t non_null_seen{0};
+    uint64_t null_seen{0};
+    bool overflowed{false};
+    std::mt19937_64 rng{// NOLINT(cert-msc32-c,cert-msc51-cpp)
+                        kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL};
+  };
+
   std::vector<ColumnCollector> collectors;
   collectors.reserve(schema.ColumnCount());
   std::vector<bool> is_vector_col(schema.ColumnCount(), false);
-  std::vector<std::vector<std::optional<std::string>>> vector_payload_storage(
-      schema.ColumnCount());
+  std::vector<VectorReservoir> vector_reservoirs(schema.ColumnCount());
+  size_t total_vector_row_bytes = 0;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     collectors.emplace_back(schema.GetColumn(i).Type());
     if (schema.GetColumn(i).IsVector()) {
       is_vector_col[i] = true;
+      total_vector_row_bytes +=
+          VectorPayloadBytes(schema.GetColumn(i).VectorDimension());
     }
+  }
+  size_t vector_sample_cap = kMaxVectorSampleRows;
+  if (total_vector_row_bytes > 0) {
+    vector_sample_cap = std::min(
+        kMaxVectorSampleRows, std::max<size_t>(1, kMaxVectorSampleTotalBytes /
+                                                      total_vector_row_bytes));
   }
 
   // Collect into locals first so any malformed row leaves the previous
@@ -1650,10 +1669,21 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     for (size_t i = 0; i < collectors.size(); ++i) {
       collectors[i].Add(row[i]);
       if (is_vector_col[i]) {
+        VectorReservoir& res = vector_reservoirs[i];
         if (row[i].IsNull()) {
-          vector_payload_storage[i].push_back(std::nullopt);
+          ++res.null_seen;
         } else {
-          vector_payload_storage[i].emplace_back(row[i].value.varchar_value);
+          ++res.non_null_seen;
+          if (res.samples.size() < vector_sample_cap) {
+            res.samples.emplace_back(row[i].value.varchar_value);
+          } else {
+            res.overflowed = true;
+            const auto slot = platform::UniformInt<uint64_t>(
+                res.rng, 0, res.non_null_seen - 1);
+            if (slot < vector_sample_cap) {
+              res.samples[slot] = row[i].value.varchar_value;
+            }
+          }
         }
       }
     }
@@ -1661,11 +1691,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   // A scan that stopped on an error would otherwise persist partial counts
   // as if they were complete.
   RETURN_IF_FAIL(iterator.GetStatus());
-  const bool stable =
-      generation != 0 && target.LayoutGeneration() == generation;
 
   std::vector<ColumnStats> rebuilt;
   rebuilt.reserve(collectors.size());
+  std::vector<size_t> streaming_cols;
+  std::vector<std::optional<VectorColumnStatistics>> streaming_stats(
+      collectors.size());
   for (size_t i = 0; i < collectors.size(); ++i) {
     CollectedColumn collected = collectors[i].Finish();
     ColumnStats stats(schema.GetColumn(i).Type());
@@ -1677,25 +1708,112 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     stats.highest_values_ = std::move(collected.highest);
     stats.most_common_values_ = std::move(collected.most_common);
     stats.correlation_ = collected.correlation;
-    if (is_vector_col[i] && !vector_payload_storage[i].empty()) {
-      std::vector<std::optional<std::string_view>> payload_views;
-      payload_views.reserve(vector_payload_storage[i].size());
-      for (const auto& payload : vector_payload_storage[i]) {
-        if (payload.has_value()) {
-          payload_views.emplace_back(*payload);
+    if (is_vector_col[i] && scanned_rows > 0) {
+      VectorReservoir& res = vector_reservoirs[i];
+      StatusOr<VectorColumnStatistics> vs_or =
+          VectorColumnStatistics::BuildCentroidsFromSample(
+              schema.GetColumn(i).VectorDimension(), res.samples,
+              VectorColumnStatistics::kDefaultByteBudget);
+      if (vs_or.HasValue()) {
+        if (!res.overflowed) {
+          VectorColumnStatistics vs = vs_or.MoveValue();
+          vs.total_rows = res.null_seen;
+          vs.null_count = res.null_seen;
+          bool ok = true;
+          for (const std::string& payload : res.samples) {
+            if (vs.AccumulateRow(std::string_view(payload)) !=
+                Status::kSuccess) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && !vs.centroids.empty()) {
+            for (const std::string& payload : res.samples) {
+              if (vs.AccumulateHistogramRow(std::string_view(payload)) !=
+                  Status::kSuccess) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            stats.vector_stats_ = std::move(vs);
+          }
         } else {
-          payload_views.emplace_back(std::nullopt);
+          streaming_stats[i] = vs_or.MoveValue();
+          streaming_cols.push_back(i);
         }
       }
-      StatusOr<VectorColumnStatistics> vs_or = VectorColumnStatistics::Build(
-          schema.GetColumn(i).VectorDimension(), payload_views,
-          VectorColumnStatistics::kDefaultByteBudget);
-      if (vs_or.HasValue()) {
-        stats.vector_stats_ = vs_or.MoveValue();
-      }
+      // Free reservoir sample memory before any streaming pass.
+      std::vector<std::string>().swap(res.samples);
     }
     rebuilt.push_back(std::move(stats));
   }
+  if (!streaming_cols.empty()) {
+    Iterator pass1 = target.BeginFullScan(txn);
+    for (; pass1.IsValid(); ++pass1) {
+      const Row& row = *pass1;
+      if (row.Count() != collectors.size()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "row column count does not match table schema");
+      }
+      for (const size_t col_idx : streaming_cols) {
+        if (!streaming_stats[col_idx].has_value()) {
+          continue;
+        }
+        const std::optional<std::string_view> payload =
+            row[col_idx].IsNull() ? std::nullopt
+                                  : std::optional<std::string_view>(
+                                        row[col_idx].value.varchar_value);
+        if (streaming_stats[col_idx]->AccumulateRow(payload) !=
+            Status::kSuccess) {
+          streaming_stats[col_idx].reset();
+        }
+      }
+    }
+    RETURN_IF_FAIL(pass1.GetStatus());
+
+    bool need_hist_pass = false;
+    for (const size_t col_idx : streaming_cols) {
+      if (streaming_stats[col_idx].has_value() &&
+          !streaming_stats[col_idx]->centroids.empty()) {
+        need_hist_pass = true;
+        break;
+      }
+    }
+    if (need_hist_pass) {
+      Iterator pass2 = target.BeginFullScan(txn);
+      for (; pass2.IsValid(); ++pass2) {
+        const Row& row = *pass2;
+        if (row.Count() != collectors.size()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "row column count does not match table schema");
+        }
+        for (const size_t col_idx : streaming_cols) {
+          if (!streaming_stats[col_idx].has_value() ||
+              streaming_stats[col_idx]->centroids.empty()) {
+            continue;
+          }
+          const std::optional<std::string_view> payload =
+              row[col_idx].IsNull() ? std::nullopt
+                                    : std::optional<std::string_view>(
+                                          row[col_idx].value.varchar_value);
+          if (streaming_stats[col_idx]->AccumulateHistogramRow(payload) !=
+              Status::kSuccess) {
+            streaming_stats[col_idx].reset();
+          }
+        }
+      }
+      RETURN_IF_FAIL(pass2.GetStatus());
+    }
+    for (const size_t col_idx : streaming_cols) {
+      if (streaming_stats[col_idx].has_value()) {
+        rebuilt[col_idx].vector_stats_ = std::move(*streaming_stats[col_idx]);
+      }
+    }
+  }
+  const bool stable =
+      generation != 0 && target.LayoutGeneration() == generation;
   row_count_ = scanned_rows;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   layout_generation_ = stable ? generation : 0;

@@ -2598,24 +2598,71 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
     return StatusError(StatusCode::kTooBigData,
                        "index name too long to encode");
   }
-  std::scoped_lock lock(catalog_mu_);
+  // Run table lookup, full scan, and HNSW build outside catalog_mu_ so
+  // concurrent catalog operations are not blocked by the index build.
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
-  tbl.incarnation_ = SchemaEpoch();
   RETURN_IF_FAIL(tbl.CreateVectorIndex(ctx.txn_, idx, params));
-  ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
-  if (const Status st = catalog_.Update(ctx.txn_, canonical, encoded);
-      !st.ok()) {
-    MarkCatalogMutated(ctx);
-    return st;
-  }
+
+  const VectorIndexEntry& created =
+      tbl.GetVectorIndex(tbl.VectorIndexCount() - 1);
+  std::shared_ptr<TableIncarnation> incarnation = tbl.IncarnationState();
+  std::string index_name = created.sc.name_;
+  std::shared_ptr<const void> graph = created.graph;
+  const uint64_t generation = created.generation;
+
   {
-    std::scoped_lock cache_lock(ctx.CacheMutex());
-    EraseCaseVariants(ctx.tables_, canonical);
-    ctx.tables_[AsciiToLower(canonical)] =
-        std::make_shared<Table>(std::move(tbl));
+    std::scoped_lock lock(catalog_mu_);
+    tbl.incarnation_ = SchemaEpoch();
+    ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
+    if (const Status st = catalog_.Update(ctx.txn_, canonical, encoded);
+        !st.ok()) {
+      MarkCatalogMutated(ctx);
+      return st;
+    }
+    if (incarnation != nullptr && graph != nullptr) {
+      class VectorIndexPublishHook final : public TransactionFinishHook {
+       public:
+        VectorIndexPublishHook(std::shared_ptr<TableIncarnation> inc,
+                               std::string name,
+                               std::shared_ptr<const void> built_graph,
+                               uint64_t gen)
+            : incarnation_(std::move(inc)),
+              name_(std::move(name)),
+              graph_(std::move(built_graph)),
+              generation_(gen) {}
+
+        void OnTransactionFinished(TransactionStatus status) noexcept override {
+          if (status == TransactionStatus::kCommitted &&
+              incarnation_ != nullptr && graph_ != nullptr) {
+            try {
+              incarnation_->SetVectorIndexGraphRaw(name_, std::move(graph_),
+                                                   generation_);
+            } catch (...) {
+              // Cache publication is best-effort; VectorSearch rebuilds on
+              // miss.
+            }
+          }
+        }
+
+       private:
+        std::shared_ptr<TableIncarnation> incarnation_;
+        std::string name_;
+        std::shared_ptr<const void> graph_;
+        uint64_t generation_{0};
+      };
+      ctx.txn_.AddFinishHook(std::make_shared<VectorIndexPublishHook>(
+          std::move(incarnation), std::move(index_name), std::move(graph),
+          generation));
+    }
+    {
+      std::scoped_lock cache_lock(ctx.CacheMutex());
+      EraseCaseVariants(ctx.tables_, canonical);
+      ctx.tables_[AsciiToLower(canonical)] =
+          std::make_shared<Table>(std::move(tbl));
+    }
+    MarkCatalogMutated(ctx);
   }
-  MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
 
@@ -2993,7 +3040,7 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
   std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live_ids;
   {
     TransactionContext ctx = BeginReadOnlyContext();
-    ASSIGN_OR_RETURN(std::vector<std::string>, tables, ListTables(ctx));
+    ASSIGN_OR_RETURN(std::vector<std::string>, tables, TryListTables(ctx));
     for (const std::string& tname : tables) {
       StatusOr<std::shared_ptr<Table>> tbl_or = ctx.GetTable(tname);
       if (!tbl_or.HasValue()) {

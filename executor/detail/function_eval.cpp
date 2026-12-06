@@ -1599,7 +1599,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   }
 
   if (name_view == "round" || name_view == "__between" ||
-      name_view == "__cast_vector" || name_view == "cosine_distance") {
+      name_view == "__cast_vector" || name_view == "__safe_cast_vector" ||
+      name_view == "cosine_distance") {
     return ExecuteFunction(name, arguments);
   }
   if (name_view == "__pipe_concat") {
