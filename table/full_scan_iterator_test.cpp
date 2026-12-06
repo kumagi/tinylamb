@@ -1980,8 +1980,9 @@ TEST_F(FullScanIteratorTest,
     ASSERT_SUCCESS(ro.Abort());
   }
 
-  // 2) >255 distinct 1-byte VARCHAR strings compacted to TLCS (non-dict
-  // single-byte fast path) + trailing RowPage after compaction.
+  // 2) Distinct 1-byte VARCHAR strings compacted to TLCS without
+  // compression (non-dict single-byte fast path) + trailing RowPage after
+  // compaction. STRING values must be valid UTF-8, so the bytes stay ASCII.
   Schema sb_schema("SingleByteTbl", {Column("id", ValueType::kInt64),
                                      Column("ch", ValueType::kVarChar)});
   {
@@ -1991,7 +1992,7 @@ TEST_F(FullScanIteratorTest,
     for (int64_t i = 0; i < 270; ++i) {
       uint64_t h = static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL;
       h ^= (h >> 30);
-      std::string one(1, static_cast<char>(1 + (h % 255)));
+      std::string one(1, static_cast<char>(1 + (h % 127)));
       ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(one))}))
                       .HasValue());
     }

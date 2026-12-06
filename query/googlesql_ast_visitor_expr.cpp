@@ -4721,6 +4721,11 @@ StatusOr<Expression> VisitExpression(
               } else if (v.type == ValueType::kDate) {
                 field.text = v.AsString();
                 field.is_string = true;
+              } else if (v.type == ValueType::kBytes) {
+                // Struct text has no BYTES literal: store the raw bytes as
+                // a JSON string, like STRING members (b"..." is not JSON).
+                field.text = std::string(v.value.varchar_value);
+                field.is_string = true;
               } else {
                 field.text = v.AsString();
               }

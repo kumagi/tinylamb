@@ -101,7 +101,7 @@ class SqlParserFeatureCoverageTest : public ::testing::Test {
 
 TEST_F(SqlParserFeatureCoverageTest, LiteralFormsDecode) {
   ExpectScalar("SELECT 0x1F", Value(int64_t{31}));
-  ExpectScalar("SELECT b'abc'", Value(std::string("abc")));
+  ExpectScalar("SELECT b'abc'", Value::Bytes("abc"));
   // Raw strings skip escape processing; plain strings process \t and friends.
   ExpectScalar("SELECT r'raw\\n'", Value(std::string("raw\\n")));
   ExpectScalar("SELECT 'esc\\tab'", Value(std::string("esc\tab")));
