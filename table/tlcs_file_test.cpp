@@ -4232,5 +4232,173 @@ TEST(TlcsFileTest, FullScanRuntimeFilterCapsAndExactRowCountGate) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, VarcharBoundMayMatchCoversComparisonsTruncationAndLike) {
+  auto make_bound = [](std::string_view mn, bool mn_trunc, std::string_view mx,
+                       bool mx_trunc, bool has_null = false) {
+    TlcsFile::VarcharBlockBound b;
+    b.has_min_max = true;
+    b.has_null = has_null;
+    b.min_len = static_cast<uint8_t>(std::min<size_t>(24, mn.size()));
+    b.min_truncated = mn_trunc;
+    std::memcpy(b.min_prefix.data(), mn.data(), b.min_len);
+    b.max_len = static_cast<uint8_t>(std::min<size_t>(24, mx.size()));
+    b.max_truncated = mx_trunc;
+    std::memcpy(b.max_prefix.data(), mx.data(), b.max_len);
+    return b;
+  };
+
+  const TlcsFile::VarcharBlockBound exact =
+      make_bound("banana", false, "cherry", false);
+
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kEquals, "apple"));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kEquals,
+                                             "banana"));
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kEquals, "berry"));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kEquals,
+                                             "cherry"));
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kEquals, "date"));
+
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLessThan,
+                                              "banana"));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(
+      exact, BinaryOperation::kLessThanEquals, "banana"));
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(
+      exact, BinaryOperation::kLessThanEquals, "banan"));
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(
+      exact, BinaryOperation::kGreaterThan, "cherry"));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(
+      exact, BinaryOperation::kGreaterThanEquals, "cherry"));
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(
+      exact, BinaryOperation::kGreaterThanEquals, "cherry0"));
+
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "ap%"));
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "ba%"));
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "ch%"));
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "da%"));
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "apple"));
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "banana"));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike,
+                                             "%anything%"));
+  // Trailing unescaped backslash raises an error at runtime; never prune.
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike, "zz\\"));
+  // All-0xFF prefix has no finite upper bound; lower bound still prunes.
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(exact, BinaryOperation::kLike,
+                                              "\xff\xff%"));
+
+  // Truncated 24-byte prefix bounds must remain sound when the constant
+  // extends the truncated prefix.
+  const std::string p24(24, 'm');
+  const TlcsFile::VarcharBlockBound trunc = make_bound(p24, true, p24, true);
+
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(trunc, BinaryOperation::kEquals, p24));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(trunc, BinaryOperation::kEquals,
+                                             p24 + "z"));
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(
+      trunc, BinaryOperation::kLessThanEquals, p24));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(
+      trunc, BinaryOperation::kGreaterThan, p24));
+  EXPECT_TRUE(TlcsFile::VarcharBoundMayMatch(
+      trunc, BinaryOperation::kGreaterThan, p24 + "z"));
+  EXPECT_FALSE(TlcsFile::VarcharBoundMayMatch(
+      trunc, BinaryOperation::kGreaterThan, std::string(24, 'n')));
+
+  TlcsFile::VarcharBlockBound all_null;
+  all_null.is_const_null = true;
+  all_null.has_null = true;
+
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(all_null, BinaryOperation::kEquals, "a"));
+  EXPECT_FALSE(
+      TlcsFile::VarcharBoundMayMatch(all_null, BinaryOperation::kLike, "a%"));
+  EXPECT_TRUE(
+      TlcsFile::VarcharBoundMayMatch(all_null, BinaryOperation::kLike, "a\\"));
+}
+
+TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesVarcharBlocksByBoundsAndLike) {
+  const std::string prefix = "tlcs_varchar_zm_" + RandomString();
+  Schema schema("vzm_tbl", {Column("id", ValueType::kInt64),
+                            Column("tag", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "vzm_tbl"));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      std::string s = "alpha_" +
+                      std::string(40, static_cast<char>('a' + (i % 4))) + "_" +
+                      std::to_string(i);
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
+              .GetStatus());
+    }
+    for (int64_t i = 64; i < 128; ++i) {
+      std::string s = "omega_" +
+                      std::string(40, static_cast<char>('a' + (i % 4))) + "_" +
+                      std::to_string(i);
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::move(s))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "vzm_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  Schema stored_schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<TlcsFile>, tlcs,
+      TlcsFile::OpenWithStoredSchema(tlcs_path, &stored_schema));
+  ASSERT_GE(tlcs->BlockCount(), 1U);
+
+  const std::vector<VarcharPeekCompare> eq_miss = {
+      {.column = 1,
+       .op = BinaryOperation::kEquals,
+       .constant = "middle_value"}};
+  const std::vector<VarcharPeekCompare> like_alpha = {
+      {.column = 1, .op = BinaryOperation::kLike, .constant = "alpha_%"}};
+  const std::vector<VarcharPeekCompare> like_zzz = {
+      {.column = 1, .op = BinaryOperation::kLike, .constant = "zzz_%"}};
+  size_t alpha_hits = 0;
+  for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+    EXPECT_FALSE(tlcs->BlockMatchesZoneMaps(b, nullptr, nullptr, std::nullopt,
+                                            &like_zzz, &schema));
+    if (tlcs->BlockMatchesZoneMaps(b, nullptr, nullptr, std::nullopt,
+                                   &like_alpha, &schema)) {
+      ++alpha_hits;
+    }
+  }
+  EXPECT_GE(alpha_hits, 1U);
+  // If multiple blocks were emitted, a prefix only in the first half must
+  // prune at least one block (or every block must be checked soundly).
+  if (tlcs->BlockCount() >= 2U) {
+    EXPECT_LT(alpha_hits, tlcs->BlockCount());
+  }
+  (void)eq_miss;
+
+  tlcs.reset();
+  std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
+  cleanup->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

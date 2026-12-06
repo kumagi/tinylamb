@@ -745,14 +745,154 @@ void ColumnarColumn::MaterializeToFlat(size_t row_count,
   *this = std::move(flat);
 }
 
+BytecodeColumnView ColumnarColumn::ToBytecodeViewSlice(
+    size_t row_off, size_t row_cnt, ColumnarColumn* flat_scratch,
+    ChunkStringArena* scratch_arena) const {
+  switch (encoding) {
+    case Encoding::kFlat: {
+      BytecodeColumnView v = AsBytecodeView();
+      if (row_off > 0) {
+        if (v.nulls != nullptr) {
+          v.nulls += row_off;
+        }
+        if (v.ints != nullptr) {
+          v.ints += row_off;
+        }
+        if (v.doubles != nullptr) {
+          v.doubles += row_off;
+        }
+        if (v.strings != nullptr) {
+          v.strings += row_off;
+        }
+        if (v.fallback != nullptr) {
+          v.fallback += row_off;
+        }
+      }
+      return v;
+    }
+    case Encoding::kConstant: {
+      BytecodeColumnView v{};
+      v.type = type;
+      v.is_unsigned = is_unsigned;
+      v.is_interval = is_interval;
+      v.is_uniform = is_uniform;
+      v.has_null = const_is_null || type == ValueType::kNull;
+      v.encoding = BytecodeColumnView::Encoding::kConstant;
+      v.const_is_null = const_is_null;
+      v.const_int = const_int;
+      v.const_double = const_double;
+      v.const_string = const_string;
+      return v;
+    }
+    case Encoding::kFrameOfReference:
+      if (is_uniform &&
+          (type == ValueType::kInt64 || type == ValueType::kDate) &&
+          (for_width == 0 || for_bytes != nullptr)) {
+        BytecodeColumnView v{};
+        v.type = type;
+        v.is_unsigned = is_unsigned;
+        v.is_interval = is_interval;
+        v.is_uniform = true;
+        v.has_null = has_null;
+        v.nulls = (has_null && borrowed_nulls != nullptr)
+                      ? (borrowed_nulls + row_off)
+                      : nullptr;
+        v.encoding = BytecodeColumnView::Encoding::kFrameOfReference;
+        v.for_width = for_width;
+        v.for_base = for_base;
+        v.for_bytes = (for_bytes != nullptr && for_width != 0)
+                          ? (for_bytes + (row_off * for_width))
+                          : for_bytes;
+        return v;
+      }
+      break;
+    case Encoding::kDictionary:
+      if (is_uniform && dict != nullptr &&
+          (type == ValueType::kInt64 || type == ValueType::kDate ||
+           type == ValueType::kDouble || type == ValueType::kVarChar)) {
+        BytecodeColumnView v{};
+        v.type = type;
+        v.is_unsigned = is_unsigned;
+        v.is_interval = is_interval;
+        v.is_uniform = true;
+        v.has_null = has_null;
+        v.encoding = BytecodeColumnView::Encoding::kDictionary;
+        if (borrowed_dict_u8 != nullptr) {
+          if (row_off < borrowed_count) {
+            v.dict_codes_u8 = borrowed_dict_u8 + row_off;
+            v.dict_code_count = borrowed_count - row_off;
+            if (has_null && borrowed_nulls != nullptr) {
+              v.nulls = borrowed_nulls + row_off;
+            }
+          }
+        } else if (row_off < dict_codes.size()) {
+          v.dict_codes_u32 = dict_codes.data() + row_off;
+          v.dict_code_count = dict_codes.size() - row_off;
+        }
+        switch (type) {
+          case ValueType::kInt64:
+          case ValueType::kDate: {
+            const auto entries = dict->IntEntries();
+            v.dict_ints = entries.data();
+            v.dict_entry_count = entries.size();
+            break;
+          }
+          case ValueType::kDouble: {
+            const auto entries = dict->DoubleEntries();
+            v.dict_doubles = entries.data();
+            v.dict_entry_count = entries.size();
+            break;
+          }
+          case ValueType::kVarChar:
+            if (!dict->flat_str_offsets.empty()) {
+              v.dict_flat_str_offsets = dict->flat_str_offsets.data();
+              v.dict_flat_str_bytes = dict->flat_str_bytes.data();
+              v.dict_flat_str_bytes_size = dict->flat_str_bytes.size();
+              v.dict_entry_count = dict->StringEntryCount();
+            } else {
+              v.dict_strings = dict->entries.data();
+              v.dict_entry_count = dict->entries.size();
+            }
+            break;
+          default:
+            break;
+        }
+        return v;
+      }
+      break;
+    case Encoding::kGathered:
+      break;
+  }
+  if (row_off == 0) {
+    MaterializeFlatInto(row_cnt, flat_scratch, scratch_arena);
+    return flat_scratch->AsBytecodeView();
+  }
+  // Subrange materialization fallback for kGathered (or degenerate
+  // non-uniform).
+  MaterializeFlatInto(row_off + row_cnt, flat_scratch, scratch_arena);
+  BytecodeColumnView v = flat_scratch->AsBytecodeView();
+  if (v.nulls != nullptr) {
+    v.nulls += row_off;
+  }
+  if (v.ints != nullptr) {
+    v.ints += row_off;
+  }
+  if (v.doubles != nullptr) {
+    v.doubles += row_off;
+  }
+  if (v.strings != nullptr) {
+    v.strings += row_off;
+  }
+  if (v.fallback != nullptr) {
+    v.fallback += row_off;
+  }
+  return v;
+}
+
 BytecodeColumnView ColumnarColumn::ToBytecodeView(
     size_t row_count, ColumnarColumn* flat_scratch,
     ChunkStringArena* scratch_arena) const {
-  if (encoding == Encoding::kFlat) {
-    return AsBytecodeView();
-  }
-  MaterializeFlatInto(row_count, flat_scratch, scratch_arena);
-  return flat_scratch->AsBytecodeView();
+  return ToBytecodeViewSlice(0, row_count, flat_scratch, scratch_arena);
 }
 
 void ColumnarColumn::AppendConstant(const Value& v, size_t count,
@@ -2220,24 +2360,9 @@ StatusOr<std::optional<std::shared_ptr<ColumnarTable>>> TryProjectColumnarTable(
                 if (full_chunk) {
                   views[c] =
                       sc.ToBytecodeView(src.rows, &view_scratches[c], nullptr);
-                } else if (sc.IsFlat()) {
-                  BytecodeColumnView v = sc.AsBytecodeView();
-                  if (v.nulls != nullptr) {
-                    v.nulls += row_off;
-                  }
-                  if (v.ints != nullptr) {
-                    v.ints += row_off;
-                  }
-                  if (v.doubles != nullptr) {
-                    v.doubles += row_off;
-                  }
-                  if (v.strings != nullptr) {
-                    v.strings += row_off;
-                  }
-                  if (v.fallback != nullptr) {
-                    v.fallback += row_off;
-                  }
-                  views[c] = v;
+                } else if (sc.encoding != ColumnarColumn::Encoding::kGathered) {
+                  views[c] = sc.ToBytecodeViewSlice(
+                      row_off, row_cnt, &view_scratches[c], nullptr);
                 } else {
                   copy_flat_subrange(view_scratches[c], sc, row_off, row_cnt);
                   views[c] = view_scratches[c].AsBytecodeView();

@@ -6432,5 +6432,75 @@ TEST(ColumnarTlcsFastPathTest,
   db->DeleteAll();
 }
 
+TEST(ColumnarTlcsFastPathTest, DirectScanAndTopNPaxCompressedPrefilter) {
+  const std::string prefix = "tlcs_pax_prefilter_" + RandomString();
+  Schema schema(
+      "pax_pf",
+      {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "pax_pf").MoveValue();
+    for (int64_t i = 0; i < 600; ++i) {
+      const Value k_val = (i % 17 == 0) ? Value() : Value(i % 100);
+      const char* tag = (i % 3 == 0) ? "keep_row" : "drop_row";
+      ASSERT_TRUE(table
+                      .Insert(context.txn_, Row({Value(i), k_val, Value(i * 10),
+                                                 Value(std::string(tag))}))
+                      .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "pax_pf"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto exact_scan =
+      RunSql(&engine, &context,
+             "SELECT id, v FROM pax_pf WHERE k >= 10 AND k <= 12 ORDER BY id");
+  const auto partial_scan =
+      RunSql(&engine, &context,
+             "SELECT id FROM pax_pf WHERE k >= 10 AND k <= 12 AND tag LIKE "
+             "'%keep%' ORDER BY id");
+  const auto empty_scan = RunSql(
+      &engine, &context, "SELECT id FROM pax_pf WHERE k > 50 AND k < 40");
+  const auto topn_exact = RunSql(
+      &engine, &context,
+      "SELECT id, k FROM pax_pf WHERE k >= 10 AND k <= 12 ORDER BY id DESC "
+      "LIMIT 3");
+
+  std::vector<Row> expected_exact;
+  std::vector<Row> expected_partial;
+  for (int64_t i = 0; i < 600; ++i) {
+    if (i % 17 == 0) {
+      continue;
+    }
+    const int64_t k = i % 100;
+    if (k >= 10 && k <= 12) {
+      expected_exact.push_back(Row({Value(i), Value(i * 10)}));
+      if (i % 3 == 0) {
+        expected_partial.push_back(Row({Value(i)}));
+      }
+    }
+  }
+  EXPECT_EQ(exact_scan, expected_exact);
+  EXPECT_EQ(partial_scan, expected_partial);
+  EXPECT_TRUE(empty_scan.empty());
+  ASSERT_EQ(topn_exact.size(), 3U);
+  EXPECT_EQ(topn_exact[0][0].AsInt64(),
+            expected_exact[expected_exact.size() - 1][0].AsInt64());
+  EXPECT_EQ(topn_exact[1][0].AsInt64(),
+            expected_exact[expected_exact.size() - 2][0].AsInt64());
+  EXPECT_EQ(topn_exact[2][0].AsInt64(),
+            expected_exact[expected_exact.size() - 3][0].AsInt64());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

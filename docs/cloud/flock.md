@@ -1,5 +1,7 @@
 # flock — 固定したDBをN台で読むMPP
 
+現時点で実機検証した範囲と起動手順は末尾の「実装と実測（TPC-Hの22クエリ）」を参照。
+
 仕様案。flockは、同じ不変のDB状態に固定したN台のtinylambが、単一のSQL接続先を提供する読み取り専用クラスタ。Nはコーディネータを含む総台数で、コーディネータも走査に参加できる。N=1も同じ仕様とする。S3にある永続データを全台が参照し、クエリごとの走査範囲、ハッシュ表、メモリ、spillは担当ノードが所有する。別のクエリでは担当を変えられる。
 
 ## 起動から停止まで
@@ -55,6 +57,18 @@ flockの世代ごとに、コーディネータは各区間の優先担当を決
 例えばW0の担当が圧縮2 TiBでディスク予算が400 GiBなら、初回SQLがなくても最大400 GiBまで取得して待機する。そこに未取得の列を使うSQLが来れば、そのチャンクを未使用の投機分と入れ替える。UIは担当バイト数に対するディスク・RAMそれぞれの被覆と先読みの待機理由を表示する。Lambdaには常駐担当を割り当てず、呼出しに必要なチャンクの取得と実行環境内での再利用を行う。
 
 受け入れ試験では、SQLなしで両層が温まること、容量超過時にS3読取量が頭打ちになること、先読み中のSQLが取得を共有すること、メモリ圧迫で投機分を解放しても同じ結果を返すことを確認する。同じ配置で要求時読取、自動先読み、指定列を優先した先読み、詳細統計付き先読みを比較し、起動から初回結果までの時間、定常時のSQL時間、実要求と投機別のS3読取量、各層のヒット量、統計用CPU時間、spill量、プランの変化を記録する。
+
+## クエリごとに単機完結と分散実行を選ぶ方針
+
+起動時に指定した台数は利用可能なworker数を表す。クエリごとに、固定したsnapshotの全対象区間を最も有利な1台で処理する候補と、起動済みの複数台で区間を分担する候補の完了時間を比べる。単機でも必要な区間はすべて読み、worker内の並列走査を使える。どちらを選んでも、次のクエリのための優先担当や読者pinは維持する。以下は設計方針であり、自動選択とその `EXPLAIN` 表示は今後の実装とする。
+
+**読み出し量と配置。** 同じマニフェストに対し、必要な列・辞書・可視性差分を求め、枝刈り後に実際に読む圧縮バイトを見積もる。述語に合う行が1%でも、全チャンクを読むなら読取量は全チャンク分になる。候補ごとに各workerのRAM・ディスクにある分とS3から取得する分を数える。W0とW1が担当の半分ずつを温めていれば、2台では全量をローカルで読めても、W0単機では残り半分をS3から読む。逆に必要な列がW0に揃っていれば、W0単機はS3取得もworker間交換も省ける。
+
+**S3帯域。** 各workerのS3ミスバイト数を `M_i`、そのworkerから観測した実効読取帯域を `B_i`、同じ接続先から同時に読んだときの合計実効帯域を `B_shared` とする。帯域だけで決まる転送時間の下限は `max(max_i(M_i / B_i), sum_i(M_i) / B_shared)`。1台のNICが飽和していれば、別のworkerへの分担で合計帯域を増やせる。S3側の共通リンクがすでに飽和していれば、同じ総バイトを分担してもその部分は短縮できない。帯域には実測値を使い、小さなRange GETの待ち時間も別に考慮する。
+
+**クエリ全体の判断。** 分散で節約できる走査・演算・spillの時間が、追加の配布・部分行の符号化と復号・shuffle・最終合流の時間を見積もり誤差以上に上回るときに分散を選ぶ。局所集約後の行数と行幅から交換量を見積もり、走査と転送が重なる部分は一度だけ数える。合流を待たせるのは最も遅い区画なので、担当量の偏りやworkerの性能差も反映する。僅差なら単機を選ぶ。SFやテーブル全体の容量に固定の閾値は置かない。
+
+例えば述語付き `COUNT(*)` は各workerから部分件数を1個返せばよい。全量がキャッシュ済みでも、述語評価が重ければCPUの分担で短縮できる。一方、多数の異なるキーが残る `GROUP BY` は、同じバイト数を走査しても部分行の交換と再集約が増え、単機が有利になり得る。将来の `EXPLAIN` には両候補について、担当worker、各層の読取バイト、交換する行数・バイト、推定完了時間と選択理由を表示する。推定式の校正やオプティマイザへの組み込みは後続の設計で扱う。
 
 ## GROUP BYを例にした実行契約
 
@@ -342,6 +356,21 @@ fragment F × 1   E2.Source@W0 → FinalTopK(total DESC, 10) → pgwire
 **E2とF：候補をGatherし、全体の順位を決める。** A0の候補10件はローカル、A1の候補10件はネットワークでW0に届く。Fは到着順に関係なく同じ比較規則で上位10件を保持し、両入力の正常終了後に降順で返す。この例の結果は **100/120, 1/110, 2/109, 3/108, 4/107, 5/106, 6/105, 7/104, 8/103, 9/102**。全体の境界は売上102であり、A0で候補に残った10/101もここで外れる。
 
 正しさの根拠は、最終値で自partitionの11位以下の顧客には、全体でも先行する顧客が少なくとも10件あること。各段は同じNULL順を使う。同額時、このSQLは境界でどの顧客を選ぶかを指定していない。返す顧客まで再現したい利用者は `ORDER BY SUM(amount) DESC, customer_id ASC` とし、AとFの両方にその比較器を渡す。受け入れ試験では上記データでE1の状態数22、最終グループ数21、E2の候補数20、出力10行を照合する。加えて、空入力、全体が10グループ未満、同額境界、全NULLの合計を通常の単一ノード実行と比較する。
+
+### 不変シャードのHNSWを並列探索する
+
+設計案。近似 top-k を明示したクエリは、対象シャードの HNSW を並列に探索し、コーディネータの Gather で最終順位を決める。通常の距離条件と厳密 top-k は同じ分担・集約を使い、各担当で可逆な列データに対する厳密検索を行う。距離関数、圧縮状態での判定、近似検索の契約は[ベクトル検索の設計](../VectorSearch.md)に従う。
+
+**配置。** 固定マニフェストが論理シャード、索引世代、その世代が覆う行と固定点までの差分を識別する。HNSW はシャードごとに構築する。例えば32シャードを8台で読むなら各4個、16台なら各2個を割り当てられる。台数変更は担当とキャッシュの配置を変えるだけでよい。グラフと距離計算用の元の FP32 ベクトルを担当ノードで一緒にキャッシュし、辺をたどるたびに S3 や別ワーカーを読む費用を避ける。テナント条件などで対象シャードを証明できれば配布前に絞る。初版では残る全シャードを対象とし、e-means の中心による探索先の絞り込みは、シャード単位の取りこぼしを伴う追加の近似として別途評価する。
+
+**8台で上位10件を求める例。**
+
+1. コーディネータは固定点、担当シャード、検索ベクトル、フィルタ、距離の比較規則、k と探索予算を配る。対象となる各可視行に担当を一つ割り当てる。
+2. 各担当はシャード内のグラフを探索し、未収録の差分を厳密走査する。同じ snapshot で旧版・削除・フィルタ不一致を除き、元値で求めた距離と共通のタイブレーク（この例では一意の行ID）で併合する。不可視候補が多ければ予算内で追加探索する。グラフ内部の候補数は送信件数と独立に調整する。
+3. 各ワーカーは担当全体の上位10件について距離・順位キー・可視行を再取得できる参照を送る。ローカル11位には同じ担当内に先行する10件があるので、同じ全順序ならこの切り詰めで候補集合の上位10件は保たれる。HNSW が訪問しなかった行は候補集合の外にある。
+4. コーディネータは最大80件から10件を選び、必要な投影列だけを固定点から取得して返す。結果の消費者はコーディネータ1台なので、通信は Gather で完結する。担当が失敗した場合は同じ固定点・シャード集合で再試行し、採用した試行の結果を一度だけ併合する。対象シャードが欠けたまま成功扱いにはしない。
+
+**評価。** 同じ固定点・フィルタの単一ノード厳密検索を正解にして recall@k を測る。厳密経路は行と順序の一致を検証する。全担当の応答を待つため、同じ recall@k でワーカー数を変え、クエリの p95/p99、最遅担当の時間、総CPU時間、Gather の転送量を比較する。キャッシュが冷たい起動直後と温まった後で、S3 読取バイトと遅延を分けて記録する。
 
 ## 通信契約の固定範囲とJOINのスキュー対策
 
@@ -651,3 +680,153 @@ SELECT snapshot_id, query_digest, target_id, accepted_count
 照会自体が失敗した場合や再試行のCOMMIT応答も失われた場合は、同じRの照会へ戻る。採用済みならSが既に解放されていても記録から復旧できる。未採用で正常終了した値も失い、Sを開けなければ未採用のまま止める。業務集計の現在値は他要求でも変わるため、Rの完了判定には使わない。
 
 [Leanの業務DBモデル](../../lean/flock/DurableCount.lean)では、`receipt_and_effect` が任意の再起動・応答・競合試行の列について、要求Rの永続状態は「未採用で加算0回」か「採用値nを記録し、同じnをちょうど1回加算」のいずれかになることを示す。`ambiguous_commit` は応答を失った最初の処理がコミット・ロールバックのどちらでも、同じ値で再試行が成功すれば同じ永続状態に達することを示す。前提は業務DBによる両更新の原子的・永続的なコミットと、Rの条件付き更新の直列化である。証明はこのDB内の反映を対象とし、外部サービスへの送信は含まない。再検証は `lean/` で `lake build flock.DurableCount` を実行する。
+
+## 実装と実測（TPC-Hの22クエリ）
+
+ThunderでSQLを受け取り、evo-x2とstroboをrank 0、1として起動する実装が
+[cloud/flock](../../cloud/flock/) にある。この構成ではThunderは調停専用で、
+走査並列度は2。入口は `coordinator.py --sql`。TPC-H用画像で受理するSQLは
+[ベンチマークのQ1〜Q22](../../benchmark/tpch_queries.hpp) の固定パラメータ版で、
+Q11の係数には入力のSFを使う。pgwireからの呼び出しや任意のSQLからのfragment生成は今後の実装となる。
+
+1. **Prepare**　Thunderがsnapshotマニフェスト、そのSHA-256、担当rank、画像の期限付きGET URLを各workerへ渡す。両台がstroboのS3から直接ダウンロードし、サイズとSHA-256を照合して専用ディレクトリに展開する。各台でネイティブの `tinylamb_worker` を起動し、同じsnapshotとfragmentカタログを確認してからクエリを開始する。ThunderはSSH上で各rankの待受アドレスと一時証明書を配り、全rankの直接接続が成立してからクエリを開始する。各workerは相手の証明書とrankの対応を確認する。画像と相互TLS接続はセッション中の全クエリで再利用する。
+2. **Scan・Join・Partial Aggregate**　各workerで読み取り専用トランザクションを開き、Tinylambの `SqlEngine` とexecutorでfragmentを実行する。例えばQ1では `l_orderkey % 2` で分けたlineitemを走査し、グループごとのSUMと件数を送る。Q16では `ps_suppkey` を分割キーとするので、あるsupplierを両台でDISTINCTに数えることがない。Q17の相関平均やQ22のスカラー平均は完全な参照テーブルから計算する。
+   各rank内では `tinylamb_worker --batch` が部分行を順にパイプへ書く。Pythonは1回のJSON復号で最大128行を受け取る。フレームは改行込み64 KiBまでとし、1行でも収まらない場合は従来の単一行フレームを使う（改行を除き最大8 MiB）。各行には単一行形式でのバイト数を添え、バッチの切り方にかかわらず同じサイズで予算を消費する。最後の端数も送信し、PythonがEndの件数と受信した行の総数を照合する。
+3. **Hash shuffle・Reduce**　送信元workerが部分行のグループキーをハッシュして担当rankを決める。自分宛ての行はローカルに残し、他rank宛ての行は最大128行のバッチで相手へ直接送る。送信と並行して各peerから受信し、query・attempt・End件数と各行の所有rankを照合する。空区画もEndを送る。worker側のPythonプロセスが同一キーの部分状態を合成する。Q1のAVGは合計と件数を合成した後に求める。Q11のしきい値、Q15の最大値、Q21の上位100件も全体の状態が揃ってから判定する。
+4. **Gather**　Thunderは全rankで同一attemptのEndと送信件数を確認してから、最終の式、ORDER BY、LIMITを適用し、1クエリにつき1行のJSONを返す。切断、件数の不一致、時間切れではそのクエリは失敗する。再実行は固定した同じsnapshotでクエリ全体をやり直す。
+
+### 再実行
+
+入力は `tinylamb_import` 形式の `schema.txt` と、不変の8テーブルの `.tbl`。
+`--scale` にはdbgenで生成したときのSFを指定する。Python 3.11以降を使い、
+公開を行うマシンにはboto3、結果を照合するマシンにはDuckDBのPythonパッケージを用意する。
+
+```sh
+cmake --build build-rel -j --target tinylamb_import tinylamb_worker
+python3 cloud/flock/snapshot.py INPUT images --workers 2 --scale 0.02 --binary build-rel/tinylamb_import
+python3 cloud/flock/publish.py images BUCKET capabilities.json --endpoint "$S3_ENDPOINT"
+```
+
+公開には既存bucketへの書き込み権限と、プライベートCAの場合は `AWS_CA_BUNDLE` が必要。
+画像をアップロードしてから、マニフェストを `flock/<SHA-256>/manifest.json` に置く。
+`capabilities.json` は1時間有効。再発行は同じ画像ディレクトリを指定して新しい出力ファイルに書く。
+
+各workerホストの同一ディレクトリに `tinylamb_worker`、`node.py`、`join.py`、`join_task.py`、
+`protocol.py`、`exchange.py`、`tpch.py`、`benchmark/tpch_queries.hpp`、S3のCA証明書を置く。
+各workerには一時鍵と証明書を作るOpenSSL CLI、ビルドと互換のLLVMランタイムとGoogleSQLの `execute_query` が必要。
+Thunder上の `cluster.json` にはrank順で起動コマンドを書く。配置先を
+`~/flock` とした例を示す。
+
+```json
+[
+  ["ssh","-T","-o","BatchMode=yes","evo-x2","cd ~/flock && export TINYLAMB_GOOGLESQL_BIN=$HOME/flock/execute_query && exec python3 node.py --binary ./tinylamb_worker --header tpch_queries.hpp --ca ca.pem --peer-host 192.168.3.56"],
+  ["ssh","-T","-o","BatchMode=yes","strobo","cd ~/flock && export TINYLAMB_GOOGLESQL_BIN=$HOME/flock/execute_query && exec python3 node.py --binary ./tinylamb_worker --header tpch_queries.hpp --ca ca.pem --peer-host 192.168.3.62"]
+]
+```
+
+```sh
+python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot capabilities.json --sql q1.sql
+python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot capabilities.json --all > results.jsonl
+python3 cloud/flock/verify_tpch.py INPUT results.jsonl --scale 0.02
+```
+
+`--peer-host` は相互に到達できるIPv4アドレスまたはホスト名で、省略時は各workerのホスト名を使う。指定アドレスの一時TCPポートにworker間で接続できるようにする。各rank対が方向ごとに1本の接続を持つため、1台あたり送受信合わせて2(N−1)本、クラスタ全体でN(N−1)本になる。単一rankではソケットを開かない。接続不能・切断・Endの欠落では試行全体を失敗させる。
+
+Thunderへ流れるのは起動・命令・件数などの制御情報と、reduce完了後のGather出力。`local` は自rankに残した行数、`cross` は他rankへ送った行数、`peer_bytes_sent` と `peer_bytes_received` はTLSの外装を除く直接通信のバイト数（Endを含む）。全rankの送受信件数およびバイト総数を照合してから結果を返す。
+
+### 実機で確認した範囲
+
+SF=0.02（lineitem 120,515行、orders 30,000行）の同じ入力からDuckDBで
+参照結果を生成し、22問すべてで行数、値、ORDER BYが一致した。浮動小数の照合には
+相対誤差1e-9・絶対誤差1e-8を許容する。worker間の直接shuffleではstroboのaws-emulator（9397）を使って同じ22問を照合した。各実行で両台がそれぞれ7,034,880バイトをS3から取得した。
+Q16の `cross` は相手のrankに渡した部分行の数で、ネットワークバイト数とは単位が異なる。
+
+| Q16 | map出力 | ローカル保持 | 相手rank宛 | peer送信バイト | reduce入力 | 最終グループ |
+|---|---:|---:|---:|---:|---:|---:|
+| evo-x2 | 428 | 230 | 198 | 8,324 | 472 | 310 |
+| strobo | 435 | 193 | 242 | 10,148 | 391 | 257 |
+
+現実装ではrank別画像に駆動表の担当区画と、参照側に使う全8表のコピーを入れる。
+準備時の容量と参照表の走査コストは台数に応じて増える。Treeの通常のsnapshotから
+必要なチャンクだけを開く経路は未実装。両入力を直接shuffleする等値JOINには、以下のシャード専用画像を使う。
+交換データはJSONで、1フレーム8 MiB、Thunderでの各収集段階は全rank合計64 MiB相当の
+固定予算を均等配分する。メモリ内の行オブジェクトの実サイズはこれより大きい。
+この実測が確認したのは2台での結果の正しさで、SF=1以上の処理能力やスケールアウト効率は未計測。
+
+
+## シャード専用画像での分散INNER JOIN（実装済み）
+
+`snapshot.py --shards-only` は各表を入力行の通番でラウンドロビンに分け、各行を1台だけに置く。マニフェストには表ごとの列名・型・総行数と、列ごとの入力バイト数（区切り1バイトを含む）を記録する。workerは従来と同じ経路で固定画像を復元する。`tinylamb_import` は画像の作成時に使う。クエリ時は各rankの `tinylamb_worker` が走査とJOINを実行する。
+
+```sh
+python3 cloud/flock/snapshot.py INPUT join-images --shards-only --workers 2 --binary build-rel/tinylamb_import
+python3 cloud/flock/publish.py join-images BUCKET join-cap.json --endpoint "$S3_ENDPOINT"
+python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot join-cap.json --sql join.sql
+```
+
+例えば `join.sql` に `SELECT a.payload, b.payload FROM a INNER JOIN b ON a.k = b.k` を書く。入口が扱うのは、異なる2表、単一の同型INT64または文字列キーの等値条件、および `COUNT(*)`・修飾列のリスト・`*`。投影列の型はINT64と文字列に対応する。入力形式は非NULLのインポータ形式とし、空文字列を値として保存する。表別名、WHERE、複合キー、外部結合、3表以上のJOINは後続の対象とする。
+
+1. **交換方法を選ぶ。** 各表についてキーと出力に必要な列だけのバイト数を合計する。小さい側を `B` バイト、両側合計を `T` バイト、worker数を `N` とする。均等分布ならリモート送信量の目安はbroadcastで `B × (N−1)`、両側shuffleで `T × (N−1)/N`。初版は `B × N < T` かつ、小さい側の `B + 行数 × 32バイト` が16 MiB以内ならbroadcastを選ぶ。この上限は複製用の簡易見積もりで、各ノードの空きメモリや実際のハッシュ表サイズの測定は今後の課題。
+2. **worker同士で直接送る。** broadcastでは小さい表の各シャードを全rankへ一度ずつ届け、大きい表は元のrankに置く。shuffleでは各入力行を結合キーでハッシュし、両表で共通の所有rankへ送る。同じキーの左行が `m` 件、右行が `n` 件あれば、どちらの方式でもそのキーの結合結果は `m × n` 件になる。受信は送信と並行し、入力ごとにEnd件数を照合する。
+3. **ローカルJOINと確定。** 各rankのPythonルータは、自rank宛の行と相手から届いた行を同じ型付きバイナリパイプで `tinylamb_worker --join` へ渡す。最初にbuild入力を送り、全送信元のEndを確認して総件数を通知する。次にprobe入力を同じ手順で送る。ネイティブ側のExchangeSourceはバッチを `DataChunk` に復号し、既存の `OocHashBuildSink` と `OocAdaptiveHashProbeSource` に接続する。buildがメモリ予算内ならprobe到着中に結合し、予算を超えればGrace分割のspillを使う。Pythonはパイプへの書き込みと並行して出力を読み、両入力と出力の件数照合およびJOINプロセスの正常終了後に結果を報告する。COUNTは各rankの部分件数を加算し、列投影は重複を保ったままGatherする。コーディネータは全rankのEndと、表ごとの期待受信件数（broadcast側だけ全表行数のN倍）を照合してから返す。出力のGatherには従来の64 MiB予算が適用される。応答の `strategy` と `workers[].inputs` で経路と各表の実転送件数を、`workers[].spill_bytes` でJOINのspill量を確認できる。
+
+**2台での検証。** stroboのS3から別々のシャードを開き、evo-x2とstroboで実行した。入力表a・bは各60万行、各表の1,000行以上でキー42が重複する。表tinyは3行。下表は強制spillなしの実行で、クロス送信は制御フレームを除いたデータ行の合計。
+
+| COUNT対象 | 選択 | 他rankへ送った行 | 分散COUNT | 単機COUNT |
+|---|---|---:|---:|---:|
+| a JOIN b | 両側hash shuffle | 601,032 | 2,200,503 | 2,200,503 |
+| a JOIN tiny | tinyをbroadcast | 3（aは0） | 1,006 | 1,006 |
+
+直接入力の通常実行では、両クエリとも両rankの `spill_bytes` は0だった。`TINYLAMB_ALWAYS_SPILL=1`、`TINYLAMB_OP_MEMORY_BYTES=65536` では、両側shuffleのspill量はrank 0で24,868,510バイト、rank 1で24,694,483バイトとなり、どちらのクエリも単機の件数と一致した。偏ったキーを実行途中で別workerに再分配する適応手順は引き続き設計段階にある。
+
+## 12スイートの固定スナップショット読取
+
+2026-12-06、Thunderをコーディネータ、evo-x2をrank 0、stroboをrank 1として、stroboのS3に公開した画像で266件の結果を照合した。対象はリポジトリの比較ベンチマークが採用しているクエリと派生ワークロード。TPC-HはSF=1、TPC-DSはSF=0.1、ClickBenchは10万行を使った。
+
+| スイート | 照合件数 | workerで部分集約（うちJOIN付き） | 分散スキャン後にrank 0でSQLを完結 |
+|---|---:|---:|---:|
+| TPC-H | 22 | 専用の22プラン | — |
+| TPC-DS | 99 | 0 | 99 |
+| ClickBench | 43 | 17 | 26 |
+| JOB | 5 | 3（3） | 2 |
+| STATS-CEB | 5 | 3（3） | 2 |
+| H2O | 6 | 4（1） | 2 |
+| LDBC SNB | 5 | 2（2） | 3 |
+| BigBench | 5 | 3（2） | 2 |
+| Public BI / MLB | 6 | 1 | 5 |
+| PBench | 4 | 0 | 4 |
+| Iceberg | 4 | 1（1） | 3 |
+| CostBench | 62 | 61 | 1 |
+
+CostBenchは13バッチ投入済みの固定状態を作り、各バッチのrefreshの読取13件、dashboard・drilldownの48件、最終rollupの読取1件を検証した。更新、同時更新下の鮮度、遅延測定は対象外。Icebergの4件はTinylamb表にロードしたデータとposition/equality deleteの関係演算。PBenchは32・128・256分岐および256分岐の因数分解版の実行結果を対象とする。
+
+### カタログからの実行経路
+
+1. 作成者が書き込みとプロセスを停止したDBのprefix、SQLファイル群、rank数を指定する。作成器はDBのコピーを開き、SQLのスコープを解決し、実表の出現箇所から統計行数が最大のものを駆動入力に選ぶ。各rank画像に、固定した参照表と、元の走査順の通番をrank数で割った余りがそのrankに等しい駆動行を保存する。重複行とNULLもそのまま割り当てる。カタログのSQL・型の出所・map/reduceと画像のSHA-256をマニフェストに格納する。
+2. 単純なグループキーとマージ可能な `COUNT`・`SUM`・`MIN`・`MAX` には、各rankが担当行のフィルタ・集約を実行する。対応する明示的な内部結合では、駆動側の自rank分と参照側の完全なコピーをローカルでJOINしてから集約する。例えばJOB J5は両rankがそれぞれ部分COUNTを1行返し、rank 0が合計する。グループの最終順位とLIMITはマージ後に判定する。
+3. その他の形では、駆動入力の一つの出現箇所を交換用の表に置き換える。各rankが担当行の必要列をネイティブ表イテレータから読み、rank 0がその和集合で残りのSQLを実行する。別名、CTE、同じ表の他の参照は元のスコープを保つ。TPC-DS Q6の場合、各rankが `store_sales` の144,232行ずつから顧客・商品・販売日のキーを送り、rank 0で相関を含む条件、JOIN、州別COUNTを評価する。
+4. ワーカーは同一バイナリ・little endianであることを開始前に照合する。ネイティブの型付き行ブロックを既存のTLS交換フレームにbase64で格納する。rank 0は受信ブロックをローカル一時ファイルへ順次書き、各送信元のEndまで受け取ってから専用DB内の一時表を構築する。コーディネータは全rankの終了、送受信件数・バイト数、`map_rows` の合計と `gather_rows` の一致を確認して最終結果を返す。
+
+この経路の容量見積りには、参照表を含むrank画像、rank 0のスプール、一時表とそのWALを含める。特にTPC-DSの99問ではJOIN・ソート・ウィンドウの計算がrank 0に集中する。今回の照合から速度向上や大規模入力でのスケール効率は推定できない。既存のシャード専用画像では両側shuffle・broadcast JOINを選べる。カタログ経路で多段JOINをその経路へ自動変換する機能は今後の課題。
+
+### 再現
+
+カタログ作成環境に `sqlglot==28.10.1` をインストールする。通常のworkerでの実行にはPython標準ライブラリと前節のネイティブ実行環境を使用する。
+
+```sh
+python3 cloud/flock/catalog_snapshot.py /path/to/closed/data catalog-images \
+  --sql queries/q1.sql queries/q2.sql --workers 2 --worker build-rel/tinylamb_worker
+python3 cloud/flock/publish.py catalog-images BUCKET capabilities.json --endpoint "$S3_ENDPOINT"
+python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot capabilities.json --all > results.jsonl
+```
+
+比較用の画像をまとめて作るには `benchmark/comparison/flock_suite_fixtures.py FIXTURES OUT --loader build-rel/tinylamb_tpcds_compare --worker build-rel/tinylamb_worker` を使う。入力は比較ハーネスの成果物を `FIXTURES/{ds,cb}-db/tinylamb.*`、GoogleSQL版を `{ds,cb}-sql/q1.sql` 以下、analyticsのCSVを `analytics/<family>/<table>.csv` に置く。Public BIとPBenchの入力は既存のチェックサム付きfixtureローダーが取得する。TPC-Hは前節の専用画像を使う。
+
+```sh
+python3 benchmark/comparison/flock_suite_check.py OUT/ds OUT/ds-source/cases.json \
+  FIXTURES/ds-db/tinylamb --worker build-rel/tinylamb_worker --report results.jsonl
+```
+
+TPC-HはDuckDBの参照結果、TPC-DS・ClickBench・analytics 5本は同じ元DBを単機で読んだ結果、残り4本はfixtureから計算した期待値と照合した。比較の基本単位は行の多重集合。ClickBenchの同順位・順序未指定のLIMITで部分集合が変わる場合は、取得件数、指定されたソートキーの列、およびLIMITを外した参照結果で各行の値と多重度を検査する。レポートには各ケースのSQL番号、スナップショット識別子、実行経路、両rankのホスト名・カウンタが残る。
+
+[266件の実行明細](flock-suites.tsv)には各rankが出した行数と最終結果行数を載せた。TPC-H専用プランでは既存の `mapped`、他のプランでは `map_rows` を記録した。

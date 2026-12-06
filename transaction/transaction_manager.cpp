@@ -4308,13 +4308,22 @@ void TransactionManager::ReleaseIndexUndoReservations(Transaction& txn) {
       const auto summary = shard.owner_pages.find(txn.ID());
       if (summary == shard.owner_pages.end() || summary->second == 0) {
         // assert() disappears in NDEBUG builds; silently dereferencing end()
-        // or underflowing the counter would corrupt the accounting.
+        // or underflowing the counter would corrupt the accounting. Do not
+        // decrement the global owner-entry counter or bump the release epoch
+        // when no accounted summary entry exists, or size_t underflows to
+        // SIZE_MAX and permanently disables the == 0 fast path.
         LOG(ERROR) << "missing index-undo owner summary on release";
-      } else if (--summary->second == 0) {
-        shard.owner_pages.erase(summary);
+        if (summary != shard.owner_pages.end()) {
+          shard.owner_pages.erase(summary);
+        }
+      } else {
+        if (--summary->second == 0) {
+          shard.owner_pages.erase(summary);
+        }
+        index_reservation_owner_entries_.fetch_sub(1,
+                                                   std::memory_order_acq_rel);
+        released_owner_entry = true;
       }
-      index_reservation_owner_entries_.fetch_sub(1, std::memory_order_acq_rel);
-      released_owner_entry = true;
       if (page->second.empty()) {
         shard.bytes.erase(page);
       }

@@ -35,6 +35,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/column_value.hpp"
+#include "expression/pax_jit.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -43,6 +44,7 @@
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "table/table.hpp"
+#include "table/tlcs_compression.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 #include "type/schema.hpp"
@@ -257,6 +259,216 @@ struct DirectColumnarScanSpec {
   size_t offset{0};
 };
 
+void BuildPaxIntRangePreds(const relational_detail::ColumnarPredicateSet& preds,
+                           const Schema& table_schema,
+                           std::vector<PaxIntRangePred>* out_preds,
+                           bool* covers_all_out) {
+  out_preds->clear();
+  *covers_all_out = false;
+  if (!PaxCompressedJit::IsAvailable() || preds.compares.empty()) {
+    return;
+  }
+  size_t covered_compares = 0;
+  for (const auto& fc : preds.compares) {
+    if (!fc.constant_payload || fc.is_double || fc.string_payload ||
+        fc.left >= table_schema.ColumnCount()) {
+      continue;
+    }
+    const Column& col = table_schema.GetColumn(fc.left);
+    if (col.IsUnsigned() ||
+        (col.Type() != ValueType::kInt64 && col.Type() != ValueType::kDate)) {
+      continue;
+    }
+    PaxIntRangePred p{};
+    p.col = fc.left;
+    switch (fc.op) {
+      case BinaryOperation::kEquals:
+        p.has_lo = true;
+        p.lo_inclusive = true;
+        p.lo = fc.int_constant;
+        p.has_hi = true;
+        p.hi_inclusive = true;
+        p.hi = fc.int_constant;
+        break;
+      case BinaryOperation::kGreaterThan:
+        p.has_lo = true;
+        p.lo_inclusive = false;
+        p.lo = fc.int_constant;
+        break;
+      case BinaryOperation::kGreaterThanEquals:
+        p.has_lo = true;
+        p.lo_inclusive = true;
+        p.lo = fc.int_constant;
+        break;
+      case BinaryOperation::kLessThan:
+        p.has_hi = true;
+        p.hi_inclusive = false;
+        p.hi = fc.int_constant;
+        break;
+      case BinaryOperation::kLessThanEquals:
+        p.has_hi = true;
+        p.hi_inclusive = true;
+        p.hi = fc.int_constant;
+        break;
+      default:
+        continue;
+    }
+    ++covered_compares;
+    bool merged = false;
+    for (PaxIntRangePred& existing : *out_preds) {
+      if (existing.col != p.col) {
+        continue;
+      }
+      if (p.has_lo) {
+        if (!existing.has_lo || p.lo > existing.lo ||
+            (p.lo == existing.lo && !p.lo_inclusive)) {
+          existing.has_lo = true;
+          existing.lo = p.lo;
+          existing.lo_inclusive = p.lo_inclusive;
+        }
+      }
+      if (p.has_hi) {
+        if (!existing.has_hi || p.hi < existing.hi ||
+            (p.hi == existing.hi && !p.hi_inclusive)) {
+          existing.has_hi = true;
+          existing.hi = p.hi;
+          existing.hi_inclusive = p.hi_inclusive;
+        }
+      }
+      merged = true;
+      break;
+    }
+    if (!merged) {
+      out_preds->push_back(p);
+    }
+  }
+  *covers_all_out =
+      !out_preds->empty() && covered_compares == preds.compares.size() &&
+      preds.inlists.empty() && preds.nulls.empty() &&
+      preds.derived_compares.empty() && preds.contains_prechecks.empty();
+}
+
+enum class PaxPrefilterOutcome : uint8_t {
+  kNotApplied = 0,
+  kEmpty = 1,
+  kPartial = 2,
+  kExact = 3,
+};
+
+struct PaxPrefilterScratch {
+  TlcsFile::MmapReadContext read_ctx;
+  std::vector<uint8_t> data_scratch;
+  std::vector<std::vector<uint8_t>> nulls_scratches;
+  std::vector<TlcsFile::MmapPaxNativeColumn> applied_null_cols;
+  std::vector<uint64_t> mask_words;
+  std::vector<uint8_t> null_gather_buf;
+};
+
+PaxPrefilterOutcome TryPaxCompressedPrefilterBlock(
+    const TlcsFile& tlcs, uint32_t bidx,
+    std::span<const PaxIntRangePred> pax_preds, bool pax_covers_all,
+    PaxPrefilterScratch* scratch, std::vector<uint32_t>* surviving_rows) {
+  if (pax_preds.empty() || !PaxCompressedJit::IsAvailable()) {
+    return PaxPrefilterOutcome::kNotApplied;
+  }
+  if (scratch->nulls_scratches.size() < pax_preds.size()) {
+    scratch->nulls_scratches.resize(pax_preds.size());
+  }
+  scratch->applied_null_cols.clear();
+  bool has_mask = false;
+  bool all_applied = true;
+  uint32_t rc = 0;
+  uint32_t alive = 0;
+  for (size_t pi = 0; pi < pax_preds.size(); ++pi) {
+    const PaxIntRangePred& pred = pax_preds[pi];
+    TlcsFile::MmapPaxNativeColumn mc;
+    if (!tlcs.TryGetMmapPaxNativeColumn(
+            bidx, pred.col, &mc, &scratch->data_scratch,
+            &scratch->nulls_scratches[pi], &scratch->read_ctx) ||
+        mc.encoding != TlcsColumnEncoding::kPaxNativeNumeric ||
+        mc.is_unsigned ||
+        (mc.type != ValueType::kInt64 && mc.type != ValueType::kDate)) {
+      all_applied = false;
+      continue;
+    }
+    if (!has_mask) {
+      rc = mc.row_count;
+      if (rc == 0) {
+        surviving_rows->clear();
+        return PaxPrefilterOutcome::kEmpty;
+      }
+      scratch->mask_words.resize((rc + 63) / 64);
+    } else if (mc.row_count != rc) {
+      all_applied = false;
+      continue;
+    }
+    if (!PaxCompressedJit::FilterRangeNativeBlock(
+            mc.raw_bytes, rc, pred, has_mask, scratch->mask_words.data(),
+            &alive)) {
+      all_applied = false;
+      continue;
+    }
+    has_mask = true;
+    if (mc.has_null) {
+      scratch->applied_null_cols.push_back(std::move(mc));
+    }
+    if (alive == 0) {
+      surviving_rows->clear();
+      return PaxPrefilterOutcome::kEmpty;
+    }
+  }
+  if (!has_mask) {
+    return PaxPrefilterOutcome::kNotApplied;
+  }
+  surviving_rows->clear();
+  surviving_rows->reserve(alive);
+  const uint32_t nwords = (rc + 63) / 64;
+  for (uint32_t wi = 0; wi < nwords; ++wi) {
+    uint64_t word = scratch->mask_words[wi];
+    const uint32_t rbase = wi * 64;
+    while (word != 0) {
+      const auto bit = static_cast<uint32_t>(std::countr_zero(word));
+      word &= word - 1;
+      if (rbase + bit < rc) {
+        surviving_rows->push_back(rbase + bit);
+      }
+    }
+  }
+  for (const auto& mc : scratch->applied_null_cols) {
+    if (surviving_rows->empty()) {
+      break;
+    }
+    size_t out_n = 0;
+    if (mc.nulls_bytes.size() == rc) {
+      const uint8_t* np = mc.nulls_bytes.data();
+      for (const uint32_t r : *surviving_rows) {
+        if (np[r] == 0U) {
+          (*surviving_rows)[out_n++] = r;
+        }
+      }
+    } else {
+      scratch->null_gather_buf.resize(surviving_rows->size());
+      if (!tlcs_compression::GatherCompactNulls(
+              mc.nulls_bytes, rc, *surviving_rows,
+              scratch->null_gather_buf.data())) {
+        surviving_rows->clear();
+        return PaxPrefilterOutcome::kNotApplied;
+      }
+      for (size_t i = 0; i < surviving_rows->size(); ++i) {
+        if (scratch->null_gather_buf[i] == 0U) {
+          (*surviving_rows)[out_n++] = (*surviving_rows)[i];
+        }
+      }
+    }
+    surviving_rows->resize(out_n);
+  }
+  if (surviving_rows->empty()) {
+    return PaxPrefilterOutcome::kEmpty;
+  }
+  return (all_applied && pax_covers_all) ? PaxPrefilterOutcome::kExact
+                                         : PaxPrefilterOutcome::kPartial;
+}
+
 class ColumnarTlcsScanExecutor final : public ExecutorBase {
  public:
   ColumnarTlcsScanExecutor(DirectColumnarScanSpec spec, Plan fallback_plan,
@@ -338,6 +550,8 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       finished_ = true;
       return Status::kSuccess;
     }
+    BuildPaxIntRangePreds(spec_.preds, spec_.table_schema, &pax_int_preds_,
+                          &pax_covers_all_preds_);
     if (!spec_.has_sort) {
       PrepareFilteredScanStage();
       return Status::kSuccess;
@@ -348,9 +562,11 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
   void PrepareFilteredScanStage() {
     stage1_cols_.clear();
     stage1_lengths_only_.clear();
+    output_only_cols_.clear();
     const size_t ncols = spec_.table_schema.ColumnCount();
     std::vector<uint8_t> needed(ncols, 0);
     std::vector<uint8_t> needs_bytes(ncols, 0);
+    std::vector<uint8_t> in_output(ncols, 0);
     for (size_t c = 0; c < ncols; ++c) {
       if (spec_.preds.col_referenced[c] != 0U) {
         needed[c] = 1;
@@ -360,6 +576,10 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
     for (const slot_t c : spec_.visible_to_full) {
       if (c < ncols) {
         needed[c] = 1;
+        if (in_output[c] == 0U) {
+          in_output[c] = 1;
+          output_only_cols_.push_back(c);
+        }
         if (spec_.table_schema.GetColumn(c).Type() == ValueType::kVarChar) {
           needs_bytes[c] = 1;
         }
@@ -417,6 +637,12 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         for (size_t i = 0; i < stage1_cols_.size(); ++i) {
           col_to_chunk[stage1_cols_[i]] = static_cast<int32_t>(i);
         }
+        std::vector<int32_t> out_col_to_chunk(ncols, -1);
+        for (size_t i = 0; i < output_only_cols_.size(); ++i) {
+          out_col_to_chunk[output_only_cols_[i]] = static_cast<int32_t>(i);
+        }
+        PaxPrefilterScratch pax_scratch;
+        std::vector<uint32_t> prefilter_rows;
         std::vector<uint32_t> matching_rows;
         std::vector<int64_t> int_buf;
         std::vector<double> dbl_buf;
@@ -425,63 +651,111 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
 
         for (size_t bi = tid; bi < win_blocks; bi += active_workers) {
           const uint32_t bidx = candidate_blocks_[win_begin + bi];
-          Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
-              bidx, stage1_cols_, spec_.table_schema, &blk, true, &io_scratch,
-              stage1_lengths_only_);
-          if (st != Status::kSuccess) {
-            worker_status[tid] = std::move(st);
-            return;
+          const PaxPrefilterOutcome pf = TryPaxCompressedPrefilterBlock(
+              *spec_.tlcs, bidx, pax_int_preds_, pax_covers_all_preds_,
+              &pax_scratch, &prefilter_rows);
+          if (pf == PaxPrefilterOutcome::kEmpty) {
+            continue;
           }
-          for (size_t i = 0; i < stage1_cols_.size(); ++i) {
-            col_ptrs[stage1_cols_[i]] = &blk.columns[i];
-          }
-          matching_rows.clear();
-          if (!relational_detail::TryJitContainsRows(spec_.preds, col_ptrs,
-                                                     blk.row_count, false,
-                                                     &matching_rows)) {
-            bool precheck_ok = true;
-            for (const auto& pc : spec_.preds.contains_prechecks) {
-              const auto* ch = col_ptrs[pc.full_col];
-              if (ch != nullptr &&
-                  !relational_detail::BlockPassesContainsPrecheck(*ch,
-                                                                  pc.needle)) {
-                precheck_ok = false;
-                break;
+          const std::vector<int32_t>* emit_col_map = &col_to_chunk;
+          if (pf == PaxPrefilterOutcome::kExact) {
+            matching_rows.swap(prefilter_rows);
+            if (!output_only_cols_.empty()) {
+              Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
+                  bidx, output_only_cols_, spec_.table_schema, &blk, true,
+                  &io_scratch, {});
+              if (st != Status::kSuccess) {
+                worker_status[tid] = std::move(st);
+                return;
               }
             }
-            if (!precheck_ok) {
-              continue;
+            emit_col_map = &out_col_to_chunk;
+          } else {
+            Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
+                bidx, stage1_cols_, spec_.table_schema, &blk, true, &io_scratch,
+                stage1_lengths_only_);
+            if (st != Status::kSuccess) {
+              worker_status[tid] = std::move(st);
+              return;
             }
-
-            if (spec_.preds.Empty()) {
-              matching_rows.resize(blk.row_count);
-              for (uint32_t r = 0; r < blk.row_count; ++r) {
-                matching_rows[r] = r;
-              }
-            } else if (spec_.preds.nulls.empty() &&
-                       spec_.preds.inlists.empty() &&
-                       spec_.preds.derived_compares.empty() &&
-                       spec_.preds.compares.size() == 1 &&
-                       spec_.preds.compares[0].constant_payload &&
-                       !spec_.preds.compares[0].is_double &&
-                       !spec_.preds.compares[0].string_payload &&
-                       spec_.preds.compares[0].op == BinaryOperation::kEquals &&
-                       col_ptrs[spec_.preds.compares[0].left] != nullptr &&
-                       !col_ptrs[spec_.preds.compares[0].left]->has_null) {
-              const int64_t target = spec_.preds.compares[0].int_constant;
-              const int64_t* cells =
-                  col_ptrs[spec_.preds.compares[0].left]->int_cells.data();
-              const uint32_t rc = blk.row_count;
-              for (uint32_t r = 0; r < rc; ++r) {
-                if (cells[r] == target) {
-                  matching_rows.push_back(r);
+            for (size_t i = 0; i < stage1_cols_.size(); ++i) {
+              col_ptrs[stage1_cols_[i]] = &blk.columns[i];
+            }
+            matching_rows.clear();
+            if (pf == PaxPrefilterOutcome::kPartial) {
+              if (relational_detail::TryJitContainsRows(spec_.preds, col_ptrs,
+                                                        blk.row_count, true,
+                                                        &prefilter_rows)) {
+                matching_rows.swap(prefilter_rows);
+              } else {
+                bool precheck_ok = true;
+                for (const auto& pc : spec_.preds.contains_prechecks) {
+                  const auto* ch = col_ptrs[pc.full_col];
+                  if (ch != nullptr &&
+                      !relational_detail::BlockPassesContainsPrecheck(
+                          *ch, pc.needle)) {
+                    precheck_ok = false;
+                    break;
+                  }
+                }
+                if (!precheck_ok) {
+                  continue;
+                }
+                for (const uint32_t r : prefilter_rows) {
+                  if (relational_detail::RowMatchesColPtrs(spec_.preds,
+                                                           col_ptrs, r)) {
+                    matching_rows.push_back(r);
+                  }
                 }
               }
-            } else {
-              for (uint32_t r = 0; r < blk.row_count; ++r) {
-                if (relational_detail::RowMatchesColPtrs(spec_.preds, col_ptrs,
-                                                         r)) {
-                  matching_rows.push_back(r);
+            } else if (!relational_detail::TryJitContainsRows(
+                           spec_.preds, col_ptrs, blk.row_count, false,
+                           &matching_rows)) {
+              bool precheck_ok = true;
+              for (const auto& pc : spec_.preds.contains_prechecks) {
+                const auto* ch = col_ptrs[pc.full_col];
+                if (ch != nullptr &&
+                    !relational_detail::BlockPassesContainsPrecheck(
+                        *ch, pc.needle)) {
+                  precheck_ok = false;
+                  break;
+                }
+              }
+              if (!precheck_ok) {
+                continue;
+              }
+
+              if (spec_.preds.Empty()) {
+                matching_rows.resize(blk.row_count);
+                for (uint32_t r = 0; r < blk.row_count; ++r) {
+                  matching_rows[r] = r;
+                }
+              } else if (spec_.preds.nulls.empty() &&
+                         spec_.preds.inlists.empty() &&
+                         spec_.preds.derived_compares.empty() &&
+                         spec_.preds.compares.size() == 1 &&
+                         spec_.preds.compares[0].constant_payload &&
+                         !spec_.preds.compares[0].is_double &&
+                         !spec_.preds.compares[0].string_payload &&
+                         spec_.preds.compares[0].op ==
+                             BinaryOperation::kEquals &&
+                         col_ptrs[spec_.preds.compares[0].left] != nullptr &&
+                         !col_ptrs[spec_.preds.compares[0].left]->has_null) {
+                const int64_t target = spec_.preds.compares[0].int_constant;
+                const int64_t* cells =
+                    col_ptrs[spec_.preds.compares[0].left]->int_cells.data();
+                const uint32_t rc = blk.row_count;
+                for (uint32_t r = 0; r < rc; ++r) {
+                  if (cells[r] == target) {
+                    matching_rows.push_back(r);
+                  }
+                }
+              } else {
+                for (uint32_t r = 0; r < blk.row_count; ++r) {
+                  if (relational_detail::RowMatchesColPtrs(spec_.preds,
+                                                           col_ptrs, r)) {
+                    matching_rows.push_back(r);
+                  }
                 }
               }
             }
@@ -503,7 +777,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
             const std::span<const uint32_t> slice(matching_rows.data() + off,
                                                   take);
             for (size_t oc = 0; oc < spec_.visible_to_full.size(); ++oc) {
-              const int32_t ci = col_to_chunk[spec_.visible_to_full[oc]];
+              const int32_t ci = (*emit_col_map)[spec_.visible_to_full[oc]];
               AppendDecodedColumnRows(blk.columns[static_cast<size_t>(ci)],
                                       slice, &dst.ColumnAt(oc), &int_buf,
                                       &dbl_buf, &sv_buf, &null_buf);
@@ -829,6 +1103,19 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         stage1b_len_only.push_back(stage1b_needs_bytes[c] != 0U ? 0 : 1);
       }
     }
+    std::vector<slot_t> sort_only_stage1b_cols;
+    {
+      std::vector<uint8_t> in_sort_only(ncols, 0);
+      in_sort_only[key0_col] = 1;
+      sort_only_stage1b_cols.push_back(key0_col);
+      for (size_t k = 1; k < spec_.sort_specs.size(); ++k) {
+        const slot_t kc = spec_.sort_specs[k].full_col;
+        if (is_deferred_sort_col[kc] == 0U && in_sort_only[kc] == 0U) {
+          in_sort_only[kc] = 1;
+          sort_only_stage1b_cols.push_back(kc);
+        }
+      }
+    }
 
     const size_t workers = std::max<size_t>(
         1, std::min<size_t>(
@@ -926,6 +1213,8 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         return TopKWinnerComesFirst(a, b, spec_.sort_specs);
       };
 
+      PaxPrefilterScratch pax_scratch;
+      std::vector<uint32_t> prefilter_rows;
       std::vector<uint32_t> cand_rows;
       while (true) {
         const size_t bi = next_idx.fetch_add(1, std::memory_order_relaxed);
@@ -1018,53 +1307,95 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         }
 
         cand_rows.clear();
-        if (!stage1a_cols.empty()) {
+        const PaxPrefilterOutcome pf = TryPaxCompressedPrefilterBlock(
+            *spec_.tlcs, bidx, pax_int_preds_, pax_covers_all_preds_,
+            &pax_scratch, &prefilter_rows);
+        if (pf == PaxPrefilterOutcome::kEmpty) {
+          continue;
+        }
+        bool has_cand_rows = false;
+        bool skip_pred_check = false;
+        if (pf == PaxPrefilterOutcome::kExact) {
+          cand_rows.swap(prefilter_rows);
+          has_cand_rows = true;
+          skip_pred_check = true;
           Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
-              bidx, stage1a_cols, spec_.table_schema, &blk1a, true, &io1a, {});
+              bidx, sort_only_stage1b_cols, spec_.table_schema, &blk1b, true,
+              &io1b, {});
           if (st != Status::kSuccess) {
             worker_status[tid] = std::move(st);
             return;
           }
-          for (size_t i = 0; i < stage1a_cols.size(); ++i) {
-            col_ptrs[stage1a_cols[i]] = &blk1a.columns[i];
+          for (size_t i = 0; i < sort_only_stage1b_cols.size(); ++i) {
+            col_ptrs[sort_only_stage1b_cols[i]] = &blk1b.columns[i];
           }
-          if (!relational_detail::TryJitContainsRows(
-                  spec_.preds, col_ptrs, blk1a.row_count, false, &cand_rows)) {
-            bool precheck_ok = true;
-            for (const auto& pc : spec_.preds.contains_prechecks) {
-              const auto* ch = col_ptrs[pc.full_col];
-              if (ch != nullptr &&
-                  !relational_detail::BlockPassesContainsPrecheck(*ch,
-                                                                  pc.needle)) {
-                precheck_ok = false;
-                break;
+        } else {
+          if (pf == PaxPrefilterOutcome::kPartial) {
+            cand_rows.swap(prefilter_rows);
+            has_cand_rows = true;
+          }
+          if (!stage1a_cols.empty()) {
+            Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
+                bidx, stage1a_cols, spec_.table_schema, &blk1a, true, &io1a,
+                {});
+            if (st != Status::kSuccess) {
+              worker_status[tid] = std::move(st);
+              return;
+            }
+            for (size_t i = 0; i < stage1a_cols.size(); ++i) {
+              col_ptrs[stage1a_cols[i]] = &blk1a.columns[i];
+            }
+            if (!relational_detail::TryJitContainsRows(
+                    spec_.preds, col_ptrs, blk1a.row_count, has_cand_rows,
+                    &cand_rows)) {
+              bool precheck_ok = true;
+              for (const auto& pc : spec_.preds.contains_prechecks) {
+                const auto* ch = col_ptrs[pc.full_col];
+                if (ch != nullptr &&
+                    !relational_detail::BlockPassesContainsPrecheck(
+                        *ch, pc.needle)) {
+                  precheck_ok = false;
+                  break;
+                }
+              }
+              if (!precheck_ok) {
+                continue;
+              }
+              if (has_cand_rows) {
+                size_t out_n = 0;
+                for (const uint32_t r : cand_rows) {
+                  if (relational_detail::RowMatchesColPtrs(spec_.preds,
+                                                           col_ptrs, r)) {
+                    cand_rows[out_n++] = r;
+                  }
+                }
+                cand_rows.resize(out_n);
+              } else {
+                for (uint32_t r = 0; r < blk1a.row_count; ++r) {
+                  if (relational_detail::RowMatchesColPtrs(spec_.preds,
+                                                           col_ptrs, r)) {
+                    cand_rows.push_back(r);
+                  }
+                }
               }
             }
-            if (!precheck_ok) {
+            has_cand_rows = true;
+            if (cand_rows.empty()) {
               continue;
             }
-            for (uint32_t r = 0; r < blk1a.row_count; ++r) {
-              if (relational_detail::RowMatchesColPtrs(spec_.preds, col_ptrs,
-                                                       r)) {
-                cand_rows.push_back(r);
-              }
-            }
           }
-          if (cand_rows.empty()) {
-            continue;
-          }
-        }
 
-        if (!stage1b_cols.empty()) {
-          Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
-              bidx, stage1b_cols, spec_.table_schema, &blk1b, true, &io1b,
-              stage1b_len_only);
-          if (st != Status::kSuccess) {
-            worker_status[tid] = std::move(st);
-            return;
-          }
-          for (size_t i = 0; i < stage1b_cols.size(); ++i) {
-            col_ptrs[stage1b_cols[i]] = &blk1b.columns[i];
+          if (!stage1b_cols.empty()) {
+            Status st = spec_.tlcs->DecodeBlockColumnsWithOptions(
+                bidx, stage1b_cols, spec_.table_schema, &blk1b, true, &io1b,
+                stage1b_len_only);
+            if (st != Status::kSuccess) {
+              worker_status[tid] = std::move(st);
+              return;
+            }
+            for (size_t i = 0; i < stage1b_cols.size(); ++i) {
+              col_ptrs[stage1b_cols[i]] = &blk1b.columns[i];
+            }
           }
         }
         const uint32_t block_rows =
@@ -1072,7 +1403,8 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         bool deferred_loaded = deferred_sort_cols.empty();
 
         auto process_row = [&](uint32_t r) -> bool {
-          if (!stage1b_cols.empty() && !spec_.preds.Empty() &&
+          if (!skip_pred_check && !stage1b_cols.empty() &&
+              !spec_.preds.Empty() &&
               !relational_detail::RowMatchesColPtrs(spec_.preds, col_ptrs, r)) {
             return true;
           }
@@ -1184,7 +1516,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
           return true;
         };
 
-        if (stage1a_cols.empty()) {
+        if (!has_cand_rows) {
           for (uint32_t r = 0; r < block_rows; ++r) {
             if (!process_row(r)) {
               return;
@@ -1328,6 +1660,9 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
   std::vector<uint32_t> candidate_blocks_;
   std::vector<slot_t> stage1_cols_;
   std::vector<uint8_t> stage1_lengths_only_;
+  std::vector<slot_t> output_only_cols_;
+  std::vector<PaxIntRangePred> pax_int_preds_;
+  bool pax_covers_all_preds_{false};
   size_t block_cursor_{0};
   size_t emitted_rows_seen_{0};
 

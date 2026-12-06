@@ -131,7 +131,10 @@ class ExternalSorter {
                                  const Row& rhs) const noexcept {
     return CompareRows(lhs, rhs) < 0;
   }
-  [[nodiscard]] bool TrySortRowsPackedTwoKey(std::vector<Row>* rows) const;
+  [[nodiscard]] bool TrySortRowsPackedTwoKey(
+      const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const;
+  void BuildSortedOrder(const std::vector<Row>& rows,
+                        std::vector<uint32_t>* order_out) const;
 
   [[nodiscard]] Status FlushCurrentRun();
   [[nodiscard]] int CompareKeyCells(const MergeStream& lhs,
@@ -159,6 +162,7 @@ class ExternalSorter {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 
   std::vector<Row> run_rows_;
+  std::vector<uint32_t> in_mem_order_;
   size_t run_bytes_{0};
   bool in_limit_heap_{false};
 

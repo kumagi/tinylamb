@@ -31,6 +31,7 @@
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
+#include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -38,9 +39,14 @@
 #include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "query/statement.hpp"
 #include "table/tlcs_file.hpp"
@@ -4814,6 +4820,557 @@ TEST(PipelineP3bTest, PipelineLoweringFusesHavingAndLimitIntoGroupAgg) {
   for (const Row& r : lim_spill) {
     EXPECT_GE(r[1].AsInt64(), 5);
   }
+}
+
+TEST(PipelineP3bTest,
+     OocGroupAggSinkInputFilterSkipsRowsInPlaceForUngroupedAndGrouped) {
+  const Schema input_schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema ungrouped_schema(
+      "u",
+      {Column("cnt", ValueType::kInt64), Column("sum_v", ValueType::kInt64),
+       Column("min_v", ValueType::kInt64), Column("max_v", ValueType::kInt64),
+       Column("avg_v", ValueType::kDouble)});
+  const Schema grouped_schema("g_out", {Column("g", ValueType::kInt64),
+                                        Column("cnt", ValueType::kInt64),
+                                        Column("sum_v", ValueType::kInt64)});
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  const std::vector<Row> rows{
+      Row({Value(int64_t{1}), Value(int64_t{5})}),
+      Row({Value(int64_t{1}), Value(int64_t{20})}),
+      Row({Value(int64_t{1}), Value()}),
+      Row({Value(int64_t{2}), Value(int64_t{30})}),
+      Row({Value(int64_t{2}), Value(int64_t{40})}),
+      Row({Value(int64_t{3}), Value(int64_t{10})}),
+  };
+
+  auto make_agg = [](AggregationType type, Expression child) -> Expression {
+    return std::make_shared<AggregateExpression>(type, std::move(child));
+  };
+  auto ungrouped_sink = std::make_shared<OocGroupAggSink>(
+      input_schema, std::vector<Expression>{},
+      std::vector<Expression>{
+          make_agg(AggregationType::kCount, ColumnValueExp("*")),
+          make_agg(AggregationType::kSum, ColumnValueExp("v")),
+          make_agg(AggregationType::kMin, ColumnValueExp("v")),
+          make_agg(AggregationType::kMax, ColumnValueExp("v")),
+          make_agg(AggregationType::kAvg, ColumnValueExp("v")),
+      },
+      ungrouped_schema, "UngroupedFiltered");
+  ungrouped_sink->SetInputFilter(pred);
+
+  Status st_u;
+  const std::vector<Row> u_out =
+      ExecuteSink(ungrouped_schema, rows, ungrouped_sink, &st_u);
+
+  ASSERT_EQ(st_u, Status::kSuccess);
+  EXPECT_EQ(ungrouped_sink->FilteredInputRows(), 3U);
+  ASSERT_EQ(u_out.size(), 1U);
+  EXPECT_EQ(u_out[0][0], Value(int64_t{3}));
+  EXPECT_EQ(u_out[0][1], Value(int64_t{90}));
+  EXPECT_EQ(u_out[0][2], Value(int64_t{20}));
+  EXPECT_EQ(u_out[0][3], Value(int64_t{40}));
+  EXPECT_DOUBLE_EQ(u_out[0][4].AsDouble(), 30.0);
+
+  auto count_only = std::make_shared<OocGroupAggSink>(
+      input_schema, std::vector<Expression>{},
+      std::vector<Expression>{
+          make_agg(AggregationType::kCount, ColumnValueExp("*"))},
+      Schema("c", {Column("cnt", ValueType::kInt64)}), "CountFiltered");
+  count_only->SetInputFilter(pred);
+  auto shortcut = count_only->TryConsumeExactRowCount(nullptr, 6);
+  ASSERT_EQ(shortcut.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(shortcut.Value(), nullptr);
+
+  for (const bool always_spill : {false, true}) {
+    TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
+    auto grouped_sink = std::make_shared<OocGroupAggSink>(
+        input_schema, std::vector<Expression>{ColumnValueExp("g")},
+        std::vector<Expression>{
+            make_agg(AggregationType::kCount, ColumnValueExp("*")),
+            make_agg(AggregationType::kSum, ColumnValueExp("v")),
+        },
+        grouped_schema, "GroupedFiltered");
+    grouped_sink->SetInputFilter(pred);
+
+    Status st_g;
+    std::vector<Row> g_out =
+        ExecuteSink(grouped_schema, rows, grouped_sink, &st_g);
+    std::sort(g_out.begin(), g_out.end(), [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+
+    ASSERT_EQ(st_g, Status::kSuccess);
+    EXPECT_EQ(grouped_sink->FilteredInputRows(), 3U);
+    ASSERT_EQ(g_out.size(), 2U);
+    EXPECT_EQ(g_out[0],
+              Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{20})}));
+    EXPECT_EQ(g_out[1],
+              Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{70})}));
+  }
+}
+
+TEST(PipelineP3bTest, PipelineLoweringFusesFilterIntoGroupAggSink) {
+  const std::string prefix = "p3b_fuse_filter_agg_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext txn = db->BeginContext();
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Plan values = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{5})}),
+                               Row({Value(int64_t{1}), Value(int64_t{15})}),
+                               Row({Value(int64_t{2}), Value(int64_t{25})})});
+  Plan sel = std::make_shared<SelectionPlan>(
+      values,
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10}))),
+      values->GetStats());
+  AggregatePayload payload;
+  payload.group_keys = {{"g", ColumnValueExp("g")}};
+  payload.aggregates = {
+      {"cnt", std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                    ColumnValueExp("*"))}};
+  Plan agg = std::make_shared<HashAggregatePlan>(sel, std::move(payload));
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(agg, txn));
+
+  ASSERT_GE(graph.stages.size(), 2U);
+  EXPECT_TRUE(graph.stages[0].operators.empty());
+  const auto* agg_sink =
+      dynamic_cast<const OocGroupAggSink*>(graph.stages[0].sink.get());
+  ASSERT_NE(agg_sink, nullptr);
+  EXPECT_NE(agg_sink->InputFilter(), nullptr);
+
+  PipelineExecutor exec(&txn, std::move(graph));
+  std::vector<Row> out = DrainExecutor(&exec);
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 2U);
+}
+
+TEST(PipelineP3bTest,
+     OocStreamGroupAggSourceStreamsOrderedGroupsWithNullsHavingAndOrderCheck) {
+  const Schema input_schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema output_schema(
+      "o", {Column("g", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+            Column("sum_v", ValueType::kInt64)});
+  const std::vector<Row> ordered_rows{
+      Row({Value(), Value(int64_t{3})}),
+      Row({Value(), Value(int64_t{7})}),
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(int64_t{2}), Value(int64_t{30})}),
+  };
+  auto stream_src = std::make_shared<OocStreamGroupAggSource>(
+      std::make_shared<RowVectorSource>(ordered_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, input_schema,
+      std::vector<Expression>{ColumnValueExp("g")},
+      std::vector<Expression>{
+          std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                ColumnValueExp("*")),
+          std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                ColumnValueExp("v")),
+      },
+      BinaryExpressionExp(ColumnValueExp("cnt"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{2}))),
+      output_schema, "StreamAggregate", "", /*require_ordered_input=*/true);
+  PipelineGraph graph;
+  graph.output_schema = output_schema;
+  graph.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "Root",
+                                       .source = stream_src,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+  PipelineExecutor exec(nullptr, std::move(graph));
+  std::vector<Row> out;
+  DataChunk batch;
+
+  while (exec.NextBatch(&batch, 1) > 0) {
+    ASSERT_EQ(batch.Size(), 1U);
+    out.push_back(batch.RowAt(0));
+    batch.Reset();
+  }
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0], Row({Value(), Value(int64_t{2}), Value(int64_t{10})}));
+  EXPECT_EQ(out[1],
+            Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{50})}));
+
+  auto bad_src = std::make_shared<OocStreamGroupAggSource>(
+      std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{1})}),
+                           Row({Value(int64_t{1}), Value(int64_t{2})})}),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, input_schema,
+      std::vector<Expression>{ColumnValueExp("g")},
+      std::vector<Expression>{std::make_shared<AggregateExpression>(
+          AggregationType::kCount, ColumnValueExp("*"))},
+      Expression{},
+      Schema("o2", {Column("g", ValueType::kInt64),
+                    Column("cnt", ValueType::kInt64)}),
+      "StreamAggregate", "", /*require_ordered_input=*/true);
+  PipelineGraph bad_graph;
+  bad_graph.output_schema = Schema(
+      "o2", {Column("g", ValueType::kInt64), Column("cnt", ValueType::kInt64)});
+  bad_graph.stages.push_back(PipelineStage{.id = 0,
+                                           .name = "Root",
+                                           .source = bad_src,
+                                           .operators = {},
+                                           .sink = nullptr,
+                                           .output_binding = nullptr});
+  PipelineExecutor bad_exec(nullptr, std::move(bad_graph));
+  (void)DrainExecutor(&bad_exec);
+  EXPECT_EQ(bad_exec.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST(PipelineP3bTest,
+     PipelineLoweringStreamsOrderedStreamAggregateWithoutHashOrResort) {
+  const std::string prefix = "p3b_stream_agg_lower_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext txn = db->BeginContext();
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Plan values = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{20})}),
+                               Row({Value(), Value(int64_t{5})}),
+                               Row({Value(int64_t{1}), Value(int64_t{10})}),
+                               Row({Value(int64_t{2}), Value(int64_t{30})})});
+  Plan sorted = std::make_shared<SortPlan>(
+      values, std::vector<SortKey>{SortKey{.expression = ColumnValueExp("g"),
+                                           .ascending = true,
+                                           .nulls_first = true}});
+  AggregatePayload payload;
+  payload.group_keys = {{"g", ColumnValueExp("g")}};
+  payload.aggregates = {
+      {"sum_v", std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                      ColumnValueExp("v"))}};
+  Plan stream_agg =
+      std::make_shared<StreamAggregatePlan>(sorted, std::move(payload));
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(stream_agg, txn));
+
+  // Stage 0 is the SortPlan; Stage 1 is the root streaming output driven by
+  // OocStreamGroupAggSource (no OocGroupAggSink and no AggregateOrder sort).
+  ASSERT_EQ(graph.stages.size(), 2U);
+  EXPECT_NE(dynamic_cast<const OocStreamGroupAggSource*>(
+                graph.stages.back().source.get()),
+            nullptr);
+
+  PipelineExecutor exec(&txn, std::move(graph));
+  const std::vector<Row> out = DrainExecutor(&exec);
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(out.size(), 3U);
+  EXPECT_EQ(out[0], Row({Value(), Value(int64_t{5})}));
+  EXPECT_EQ(out[1], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(out[2], Row({Value(int64_t{2}), Value(int64_t{50})}));
+}
+
+TEST(PipelineP3bTest,
+     OocWindowSinkPartitionStreamingShortcutFinalizesPerPartition) {
+  const std::string prefix = "p3b_win_part_stream_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext txn = db->BeginContext();
+  const Schema input_schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema output_schema(
+      "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("s", ValueType::kInt64)});
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "SUM";
+  call->args = {ColumnValueExp("v")};
+  call->partition_by = {ColumnValueExp("p")};
+  const std::vector<NamedExpression> outputs{{"s", call}};
+  const std::vector<Row> inputs{
+      Row({Value(), Value(int64_t{4})}),
+      Row({Value(), Value(int64_t{6})}),
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{1}), Value(int64_t{20})}),
+      Row({Value(int64_t{2}), Value(int64_t{7})}),
+      Row({Value(int64_t{2}), Value(int64_t{8})}),
+  };
+
+  for (const bool always_spill : {false, true}) {
+    TestKnobsGuard guard(always_spill ? 32768 : 0, always_spill);
+    auto sink = std::make_shared<OocWindowSink>(
+        input_schema, output_schema, outputs, /*preserve_input_order=*/true,
+        /*spill_capable_plan=*/false, /*plan_memory_budget_bytes=*/0,
+        /*input_partition_ordered=*/true);
+    Status st;
+
+    const std::vector<Row> actual =
+        ExecuteSink(output_schema, inputs, sink, &st, nullptr, &txn);
+
+    ASSERT_EQ(st, Status::kSuccess);
+    EXPECT_EQ(sink->StreamedPartitionCount(), 3U);
+    EXPECT_LE(sink->PeakResidentRows(), 2U);
+    ASSERT_EQ(actual.size(), 6U);
+    EXPECT_EQ(actual[0][2], Value(int64_t{10}));
+    EXPECT_EQ(actual[1][2], Value(int64_t{10}));
+    EXPECT_EQ(actual[2][2], Value(int64_t{30}));
+    EXPECT_EQ(actual[3][2], Value(int64_t{30}));
+    EXPECT_EQ(actual[4][2], Value(int64_t{15}));
+    EXPECT_EQ(actual[5][2], Value(int64_t{15}));
+  }
+
+  Plan values = std::make_shared<ValuesPlan>(input_schema, inputs);
+  Plan sorted = std::make_shared<SortPlan>(
+      values, std::vector<SortKey>{SortKey{.expression = ColumnValueExp("p"),
+                                           .ascending = true,
+                                           .nulls_first = true}});
+  Plan win = std::make_shared<WindowPlan>(sorted, outputs);
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, lowered,
+                        PipelineLowering::Lower(win, txn));
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+
+  ASSERT_GE(lowered.stages.size(), 2U);
+  const auto* win_sink =
+      dynamic_cast<const OocWindowSink*>(lowered.stages[1].sink.get());
+  ASSERT_NE(win_sink, nullptr);
+  EXPECT_TRUE(win_sink->InputPartitionOrdered());
+}
+
+TEST(PipelineP3bTest,
+     OocSortSinkFusesTrailingPureColumnProjectionInMemoryAndSpilled) {
+  const std::string prefix = "p3b_sort_proj_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext txn = db->BeginContext();
+  const Schema input_schema(
+      "t", {Column("v", ValueType::kVarChar), Column("ord", ValueType::kInt64),
+            Column("extra", ValueType::kInt64)});
+  const Schema out_schema("out", {Column("v", ValueType::kVarChar)});
+  const Schema dup_schema("dup", {Column("v1", ValueType::kVarChar),
+                                  Column("v2", ValueType::kVarChar)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    const int64_t ord = (i * 17) % 64;
+    rows.push_back(
+        Row({Value("val_" + std::to_string(ord)), Value(ord), Value(i * 100)}));
+  }
+
+  for (const bool always_spill : {false, true}) {
+    TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
+    auto direct_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            OocSortSink::KeySpec{.expression = ColumnValueExp("ord"),
+                                 .ascending = true,
+                                 .nulls_first = true,
+                                 .column_slot = 1}},
+        input_schema);
+    direct_sink->SetOutputProjection({0}, out_schema);
+    Status st;
+
+    const std::vector<Row> direct_out =
+        ExecuteSink(out_schema, rows, direct_sink, &st, nullptr, &txn);
+
+    ASSERT_EQ(st, Status::kSuccess);
+    ASSERT_EQ(direct_out.size(), 64U);
+    for (int64_t i = 0; i < 64; ++i) {
+      EXPECT_EQ(direct_out[static_cast<size_t>(i)],
+                Row({Value("val_" + std::to_string(i))}));
+    }
+
+    auto dup_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            OocSortSink::KeySpec{.expression = ColumnValueExp("ord"),
+                                 .ascending = true,
+                                 .nulls_first = true,
+                                 .column_slot = 1}},
+        input_schema);
+    dup_sink->SetOutputProjection({0, 0}, dup_schema);
+
+    const std::vector<Row> dup_out =
+        ExecuteSink(dup_schema, rows, dup_sink, &st, nullptr, &txn);
+
+    ASSERT_EQ(st, Status::kSuccess);
+    ASSERT_EQ(dup_out.size(), 64U);
+    EXPECT_EQ(dup_out[0], Row({Value("val_0"), Value("val_0")}));
+    EXPECT_EQ(dup_out[63], Row({Value("val_63"), Value("val_63")}));
+
+    Plan values = std::make_shared<ValuesPlan>(input_schema, rows);
+    Plan sorted = std::make_shared<SortPlan>(
+        values,
+        std::vector<SortKey>{SortKey{.expression = ColumnValueExp("ord"),
+                                     .ascending = true,
+                                     .nulls_first = true}});
+    Plan projected = std::make_shared<ProjectionPlan>(
+        sorted, std::vector<NamedExpression>{{"v", ColumnValueExp("v")}});
+
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(projected, txn));
+
+    ASSERT_EQ(graph.stages.size(), 2U);
+    const auto* sort_sink =
+        dynamic_cast<const OocSortSink*>(graph.stages[0].sink.get());
+    ASSERT_NE(sort_sink, nullptr);
+    EXPECT_TRUE(sort_sink->HasOutputProjection());
+    EXPECT_TRUE(graph.stages.back().operators.empty());
+
+    PipelineExecutor exec(&txn, std::move(graph));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(actual.size(), 64U);
+    for (int64_t i = 0; i < 64; ++i) {
+      EXPECT_EQ(actual[static_cast<size_t>(i)],
+                Row({Value("val_" + std::to_string(i))}));
+    }
+  }
+
+  Plan values = std::make_shared<ValuesPlan>(input_schema, rows);
+  PipelineLoweringOptions post_opts;
+  post_opts.post_sort_keys = {
+      OocSortSink::KeySpec{.expression = ColumnValueExp("ord"),
+                           .ascending = true,
+                           .nulls_first = true,
+                           .column_slot = 1}};
+  post_opts.post_projection = {{"v", ColumnValueExp("v")}};
+  post_opts.post_projection_schema = out_schema;
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, post_graph,
+                        PipelineLowering::Lower(values, txn, post_opts));
+
+  ASSERT_EQ(post_graph.stages.size(), 2U);
+  const auto* post_sort_sink =
+      dynamic_cast<const OocSortSink*>(post_graph.stages[0].sink.get());
+  ASSERT_NE(post_sort_sink, nullptr);
+  EXPECT_TRUE(post_sort_sink->HasOutputProjection());
+  EXPECT_TRUE(post_graph.stages.back().operators.empty());
+
+  PipelineExecutor post_exec(&txn, std::move(post_graph));
+  const std::vector<Row> post_actual = DrainExecutor(&post_exec);
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+
+  ASSERT_EQ(post_exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(post_actual.size(), 64U);
+  EXPECT_EQ(post_actual[0], Row({Value("val_0")}));
+  EXPECT_EQ(post_actual[63], Row({Value("val_63")}));
+}
+
+TEST(PipelineP3bTest,
+     SemiReductionRescansResettableProbeSourceWithoutSpillStore) {
+  const std::string prefix = "p3b_semi_rescan_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  TransactionContext txn = db->BeginContext();
+  const Schema probe_schema(
+      "l", {Column("k", ValueType::kInt64), Column("p", ValueType::kVarChar)});
+  const Schema build_schema(
+      "r", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  std::vector<Row> probe_rows;
+  std::vector<Row> build_rows;
+  for (int64_t i = 0; i < 40; ++i) {
+    probe_rows.push_back(Row({Value(i), Value("probe_" + std::to_string(i))}));
+  }
+  for (int64_t i = 0; i < 80; i += 2) {
+    build_rows.push_back(Row({Value(i), Value(i * 10)}));
+  }
+
+  for (const bool always_spill : {false, true}) {
+    TestKnobsGuard guard(always_spill ? 32768 : 0, always_spill);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.kind = JoinKind::kSemi;
+    spec.build_left = false;
+    spec.semi_reduction = true;
+    auto join_ctx = std::make_shared<OocHashJoinContext>(spec);
+    join_ctx->semi_probe_rescan = true;
+
+    size_t reset_count = 0;
+    auto probe_source = std::make_shared<StreamingExecutorSource>(
+        std::make_shared<ValuesExecutor>(probe_rows), "ValuesProbe",
+        [probe_rows, &reset_count](PipelineContext*) -> Executor {
+          ++reset_count;
+          return std::make_shared<ValuesExecutor>(probe_rows);
+        });
+    ASSERT_TRUE(probe_source->CanReset());
+
+    PipelineGraph direct_graph;
+    direct_graph.output_schema = probe_schema;
+    direct_graph.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "SemiProbeIntake",
+        .source = probe_source,
+        .operators = {},
+        .sink = std::make_shared<OocSemiProbeIntakeSink>(join_ctx),
+        .output_binding = nullptr,
+    });
+    direct_graph.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "HashBuild",
+        .source = std::make_shared<RowVectorSource>(build_rows),
+        .operators = {},
+        .sink = std::make_shared<OocHashBuildSink>(join_ctx),
+        .output_binding = nullptr,
+    });
+    direct_graph.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "Output",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            join_ctx, probe_source,
+            std::vector<std::shared_ptr<PipelineOperator>>{}),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    PipelineExecutor direct_exec(&txn, std::move(direct_graph));
+    const std::vector<Row> direct_out = DrainExecutor(&direct_exec);
+
+    ASSERT_EQ(direct_exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(reset_count, 1U);
+    EXPECT_EQ(join_ctx->reduced_probe_store, nullptr);
+    ASSERT_EQ(direct_out.size(), 20U);
+
+    Plan left_plan = std::make_shared<ValuesPlan>(probe_schema, probe_rows);
+    Plan right_plan = std::make_shared<ValuesPlan>(build_schema, build_rows);
+    auto join_plan = std::make_shared<ProductPlan>(
+        left_plan, std::vector<ColumnName>{ColumnName("l", "k")}, right_plan,
+        std::vector<ColumnName>{ColumnName("r", "k")}, JoinKind::kSemi);
+    join_plan->PreferSemiReduction();
+
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, lowered,
+                          PipelineLowering::Lower(join_plan, txn));
+
+    ASSERT_EQ(lowered.stages.size(), 3U);
+    ASSERT_NE(lowered.stages[0].source, nullptr);
+    EXPECT_TRUE(lowered.stages[0].source->CanReset());
+
+    PipelineExecutor exec(&txn, std::move(lowered));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(actual.size(), 20U);
+    std::unordered_set<int64_t> seen_keys;
+    for (const Row& row : actual) {
+      seen_keys.insert(row[0].value.int_value);
+    }
+    EXPECT_EQ(seen_keys.size(), 20U);
+    for (int64_t i = 0; i < 40; i += 2) {
+      EXPECT_TRUE(seen_keys.contains(i));
+    }
+  }
+
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
 }
 
 }  // namespace

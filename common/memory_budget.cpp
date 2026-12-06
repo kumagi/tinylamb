@@ -609,7 +609,8 @@ bool ProcessMemoryBudget::CanReserve(MemoryPoolKind pool,
     if (rss >= rss_soft) {
       return false;
     }
-    // Check live headroom when the request itself could breach the RSS cap.
+    // Check cached RSS headroom when the request itself could breach the RSS
+    // cap.
     if (bytes > (rss_soft - static_cast<size_t>(rss))) {
       return false;
     }

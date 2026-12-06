@@ -27,6 +27,7 @@
 #include "executor/hash_join.hpp"
 #include "executor/join_kind.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
@@ -80,6 +81,19 @@ class OocSortSink final : public PipelineSink {
     return sorter_ && sorter_->Spilled();
   }
 
+  void SetOutputProjection(std::vector<slot_t> output_slots,
+                           Schema output_schema);
+  [[nodiscard]] bool HasOutputProjection() const noexcept {
+    return output_projection_.has_value();
+  }
+  [[nodiscard]] const std::optional<std::vector<slot_t>>& OutputProjection()
+      const noexcept {
+    return output_projection_;
+  }
+  [[nodiscard]] const Schema& OutputSchema() const noexcept {
+    return output_schema_.has_value() ? *output_schema_ : input_schema_;
+  }
+
  private:
   [[nodiscard]] Status EnsureSorter(PipelineContext* ctx, size_t payload_cols);
 
@@ -88,6 +102,8 @@ class OocSortSink final : public PipelineSink {
   std::optional<size_t> limit_;
   size_t offset_{0};
   std::string label_;
+  std::optional<std::vector<slot_t>> output_projection_;
+  std::optional<Schema> output_schema_;
 
   std::vector<std::optional<slot_t>> direct_slots_;
   std::vector<size_t> computed_key_indices_;
@@ -180,6 +196,13 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] const Expression& HavingPredicate() const noexcept {
     return having_predicate_;
   }
+  void SetInputFilter(Expression predicate);
+  [[nodiscard]] const Expression& InputFilter() const noexcept {
+    return input_filter_;
+  }
+  [[nodiscard]] uint64_t FilteredInputRows() const noexcept {
+    return filtered_input_rows_;
+  }
   void SetOutputLimit(size_t limit) noexcept { output_limit_ = limit; }
   [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
     return output_limit_;
@@ -214,6 +237,13 @@ class OocGroupAggSink final : public PipelineSink {
   std::string explain_header_;
   Expression having_predicate_;
   std::vector<Expression> having_conjuncts_;
+  Expression input_filter_;
+  std::vector<Expression> input_filter_conjuncts_;
+  bool input_filter_always_true_{false};
+  bool input_filter_always_false_{false};
+  std::optional<BytecodeProgram> input_filter_bytecode_;
+  std::vector<uint32_t> input_filter_selected_;
+  uint64_t filtered_input_rows_{0};
   std::optional<size_t> output_limit_;
 
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
@@ -253,6 +283,62 @@ class OocGroupAggSink final : public PipelineSink {
   // ExtractCanonicalGroupKeys failures must reach Finalize instead of being
   // swallowed into bucket 0 and producing a wrong grouping.
   Status partition_key_status_{Status::kSuccess};
+};
+
+// Streaming ordered-input grouped aggregation source (`StreamAggregatePlan`):
+// holds at most one active group in O(1) memory and emits completed groups on
+// key boundaries without a full hash table or re-sort pass.
+class OocStreamGroupAggSource final : public PipelineSource {
+ public:
+  OocStreamGroupAggSource(
+      std::shared_ptr<PipelineSource> upstream_source,
+      std::vector<std::shared_ptr<PipelineOperator>> upstream_ops,
+      Schema input_schema, std::vector<Expression> group_keys,
+      std::vector<Expression> agg_expressions, Expression having_predicate,
+      Schema output_schema, std::string label = "StreamAggregate",
+      std::string explain_header = "", bool require_ordered_input = false);
+
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+  [[nodiscard]] uint64_t OutputGroups() const noexcept {
+    return output_groups_;
+  }
+
+ private:
+  [[nodiscard]] Status ExtractCanonicalGroupKeys(const Row& input_row,
+                                                 Row* canonical_out) const;
+  [[nodiscard]] StatusOr<bool> PullNextUpstreamChunk(PipelineContext* ctx);
+
+  std::shared_ptr<PipelineSource> upstream_source_;
+  std::vector<std::shared_ptr<PipelineOperator>> upstream_ops_;
+  Schema input_schema_;
+  std::vector<Expression> group_keys_;
+  std::vector<std::optional<slot_t>> group_key_slots_;
+  std::vector<Expression> aggregate_owners_;
+  std::vector<const AggregateExpression*> aggregates_;
+  Expression having_predicate_;
+  std::vector<Expression> having_conjuncts_;
+  Schema output_schema_;
+  std::string label_;
+  std::string explain_header_;
+  bool require_ordered_input_{false};
+
+  std::unique_ptr<AggregateGroupTable> active_table_;
+  Row active_key_;
+  bool have_active_group_{false};
+  DataChunk in_chunk_;
+  DataChunk scratch_chunk_;
+  size_t in_idx_{0};
+  bool opened_{false};
+  bool upstream_eof_{false};
+  bool finished_{false};
+  uint64_t input_rows_{0};
+  uint64_t output_groups_{0};
 };
 
 // --- 4. OOC Adaptive Grace Hash Join (`OocHashBuildSink` + the OOC hash-join
@@ -352,6 +438,7 @@ struct OocHashJoinContext {
   bool any_null_safe{false};
   bool build_has_null_key{false};
   bool semi_intake_completed{false};
+  bool semi_probe_rescan{false};
   bool semi_reduction_active{false};
   bool dynamic_filter_published{false};
   bool small_build_runtime_filter{false};
@@ -608,7 +695,18 @@ class OocWindowSink final : public PipelineSink {
                 std::vector<NamedExpression> outputs,
                 bool preserve_input_order = false,
                 bool spill_capable_plan = false,
-                size_t plan_memory_budget_bytes = 0);
+                size_t plan_memory_budget_bytes = 0,
+                bool input_partition_ordered = false);
+
+  void SetInputPartitionOrdered(bool ordered) noexcept {
+    input_partition_ordered_ = ordered;
+  }
+  [[nodiscard]] bool InputPartitionOrdered() const noexcept {
+    return input_partition_ordered_;
+  }
+  [[nodiscard]] uint64_t StreamedPartitionCount() const noexcept {
+    return runtime_streamed_partitions_->load(std::memory_order_relaxed);
+  }
 
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
@@ -645,6 +743,7 @@ class OocWindowSink final : public PipelineSink {
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
   Status TransitionToOoc(PipelineContext* ctx);
+  Status FlushCurrentStreamPartition(PipelineContext* ctx);
 
   Schema input_schema_;
   Schema output_schema_;
@@ -652,6 +751,8 @@ class OocWindowSink final : public PipelineSink {
   bool preserve_input_order_{false};
   bool spill_capable_plan_{false};
   size_t plan_memory_budget_bytes_{0};
+  bool input_partition_ordered_{false};
+  bool partition_stream_mode_{false};
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
@@ -667,12 +768,23 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<ExternalSorter> stage0_sorter_;
   std::unique_ptr<SpillableStore> passthrough_store_;
 
+  // Partition-at-a-time streaming state (active when `partition_stream_mode_`
+  // is true: upstream guarantees rows sharing `PARTITION BY` arrive together).
+  bool have_cur_part_key_{false};
+  std::vector<Value> cur_part_key_;
+  std::vector<Row> cur_part_rows_;
+  size_t cur_part_bytes_{0};
+  std::unique_ptr<ExternalSorter> cur_part_sorter_;
+  std::unique_ptr<SpillableStore> streamed_output_store_;
+
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{
       std::make_shared<std::atomic<bool>>(false)};
   std::shared_ptr<std::atomic<uint64_t>> runtime_partitions_{
       std::make_shared<std::atomic<uint64_t>>(0)};
   std::shared_ptr<std::atomic<size_t>> runtime_peak_resident_rows_{
       std::make_shared<std::atomic<size_t>>(0)};
+  std::shared_ptr<std::atomic<uint64_t>> runtime_streamed_partitions_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
 };
 
 // --- 6. OOC SetOperations, IncrementalSort & Multi-Index/Scan Leaves (P3b) ---

@@ -3092,5 +3092,42 @@ TEST(PaxCompressedJitTest, MatchVarcharInDirectZeroFullDecodeParity) {
   }
 }
 
+TEST(PaxCompressedJitTest, VectorizedPlainAndForBpTailLengthsMatchScalar) {
+  const Schema sc = MakeLineitemLikeSchema();
+  for (const size_t n : {1U, 2U, 3U, 4U, 5U, 7U, 63U, 64U, 65U, 67U, 131U}) {
+    const auto rows = GenerateRows(n);
+    for (const char* scheme_name : {"PLAIN", "FORBP"}) {
+      setenv("TINYLAMB_FORCE_SCHEME", scheme_name, 1);
+      auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+      unsetenv("TINYLAMB_FORCE_SCHEME");
+      ASSERT_TRUE(chunk_or.HasValue())
+          << "n=" << n << " scheme=" << scheme_name;
+      const PaxChunk chunk = chunk_or.MoveValue();
+
+      const PaxIntRangePred pred{.col = 2,
+                                 .has_lo = true,
+                                 .lo = 2000000,
+                                 .has_hi = true,
+                                 .hi = 7000000};
+      uint64_t expected_cnt = 0;
+      __int128 expected_sum = 0;
+      for (const Row& r : rows) {
+        const int64_t v = r[2].value.int_value;
+        if (v >= pred.lo && v <= pred.hi) {
+          ++expected_cnt;
+          expected_sum += v;
+        }
+      }
+
+      const auto got = PaxCompressedJit::FilterCountSumColumn(chunk, pred);
+
+      EXPECT_EQ(got.count, expected_cnt)
+          << "n=" << n << " scheme=" << scheme_name;
+      EXPECT_EQ(got.sum, expected_sum)
+          << "n=" << n << " scheme=" << scheme_name;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

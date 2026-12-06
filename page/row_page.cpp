@@ -33,6 +33,32 @@ namespace {
 // Instrumentation for the #1110 first-fit contract (see
 // RowPage::HoleAcquireProbesForTest); one relaxed store per acquire attempt.
 thread_local uint64_t g_hole_acquire_probes{0};
+
+// Releases an unstaged write intent on early return before RegisterVersionWrite
+// marks the pending version as staged. If the transaction already staged an
+// earlier write on the same row, ReleaseWriteIntent is a no-op and preserves
+// it.
+class UnstagedWriteIntentGuard {
+ public:
+  UnstagedWriteIntentGuard(Transaction& txn, RowPosition pos)
+      : txn_(txn), pos_(pos) {}
+  ~UnstagedWriteIntentGuard() { Release(); }
+  UnstagedWriteIntentGuard(const UnstagedWriteIntentGuard&) = delete;
+  UnstagedWriteIntentGuard& operator=(const UnstagedWriteIntentGuard&) = delete;
+
+  void Release() {
+    if (armed_) {
+      armed_ = false;
+      txn_.ReleaseWriteIntent(pos_);
+    }
+  }
+  void Disarm() { armed_ = false; }
+
+ private:
+  Transaction& txn_;
+  RowPosition pos_;
+  bool armed_{true};
+};
 }  // namespace
 
 void RowPage::ResetHoleAcquireProbesForTest() { g_hole_acquire_probes = 0; }
@@ -137,7 +163,10 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
         txn.RegisterVersionWrite(inserted_pos, std::nullopt, record);
     if (reg_status != Status::kSuccess) {
       RestoreLiveSlot(inserted.Value(), {});
-      (void)txn.CancelStagedVersion(inserted_pos);
+      // RegisterVersionWrite failed before marking pending->staged = true, so
+      // ReleaseWriteIntent cleanly drops the unstaged intent instead of
+      // CancelStagedVersion leaving it behind.
+      txn.ReleaseWriteIntent(inserted_pos);
       txn.MarkFailed();
       return reg_status;
     }
@@ -167,7 +196,10 @@ StatusOr<slot_t> RowPage::Insert(page_id_t page_id, Transaction& txn,
   Status reg_status = txn.RegisterVersionWrite(pos, std::nullopt, record);
   if (reg_status != Status::kSuccess) {
     RestoreLiveSlot(inserted.Value(), {});
-    (void)txn.CancelStagedVersion(pos);
+    // RegisterVersionWrite failed before marking pending->staged = true, so
+    // ReleaseWriteIntent cleanly drops the unstaged intent instead of
+    // CancelStagedVersion leaving it behind.
+    txn.ReleaseWriteIntent(pos);
     txn.MarkFailed();
     return reg_status;
   }
@@ -243,6 +275,7 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
   if (!txn.AddWriteSet(pos, prev_row)) {
     return txn.LastWriteSetFailureStatus();
   }
+  UnstagedWriteIntentGuard intent_guard(txn, pos);
   StatusOr<std::string_view> head = txn.ReadVersion(
       pos, std::string_view(GetRow(slot)), /*resolve_head=*/true);
   RETURN_IF_FAIL(head.GetStatus());
@@ -264,7 +297,7 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     // RegisterVersionWrite failed before marking pending->staged = true, so
     // ReleaseWriteIntent cleanly drops the unstaged intent instead of
     // CancelStagedVersion turning the error into kCorrupt.
-    txn.ReleaseWriteIntent(pos);
+    intent_guard.Release();
     txn.MarkFailed();
     if (rollback != Status::kSuccess) {
       // NOLINTNEXTLINE(performance-no-automatic-move) move not beneficial for
@@ -273,6 +306,7 @@ Status RowPage::Update(page_id_t page_id, Transaction& txn, slot_t slot,
     }
     return reg_status;
   }
+  intent_guard.Disarm();
   Status append = txn.UpdateLog(page_id, slot, record, prev_row).GetStatus();
   if (append != Status::kSuccess) {
     // Report a rollback failure rather than hiding it: otherwise the page
@@ -371,6 +405,7 @@ Status RowPage::Delete(page_id_t page_id, Transaction& txn, slot_t slot) {
   if (!txn.AddWriteSet(pos, previous)) {
     return txn.LastWriteSetFailureStatus();
   }
+  UnstagedWriteIntentGuard intent_guard(txn, pos);
   StatusOr<std::string_view> head = txn.ReadVersion(
       pos, std::string_view(GetRow(slot)), /*resolve_head=*/true);
   RETURN_IF_FAIL(head.GetStatus());
@@ -379,10 +414,14 @@ Status RowPage::Delete(page_id_t page_id, Transaction& txn, slot_t slot) {
   }
   Status reg_status = txn.RegisterVersionWrite(pos, previous, std::nullopt);
   if (reg_status != Status::kSuccess) {
-    (void)txn.CancelStagedVersion(pos);
+    // RegisterVersionWrite failed before marking pending->staged = true, so
+    // ReleaseWriteIntent cleanly drops the unstaged intent instead of
+    // CancelStagedVersion leaving it behind.
+    intent_guard.Release();
     txn.MarkFailed();
     return reg_status;
   }
+  intent_guard.Disarm();
   Status append = txn.DeleteLog(page_id, slot, previous).GetStatus();
   if (append != Status::kSuccess) {
     (void)txn.CancelStagedVersion(pos);

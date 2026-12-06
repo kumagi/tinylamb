@@ -2845,6 +2845,227 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
       },
       LogicalOperator::kTopN));
 
+  // limit_push_through_proven_one_to_one_join:
+  // Unordered Limit(limit, offset) over an inner Join(L, R) gains an
+  // alternative Limit(Join(Limit(S, limit+offset, 0), O), limit, offset) when
+  // the join is proven 1:1 from S to O (every S row matches exactly one O row:
+  // snapshot proof or declared NOT NULL FOREIGN KEY with filter-free O).
+  built.Add(Rule(
+      "limit_push_through_proven_one_to_one_join", Limit(Any("input")),
+      [](const Bindings& bindings, Memo& memo, GroupId group,
+         const LogicalExpression& expression) {
+        if (expression.operation != LogicalOperator::kLimit ||
+            expression.children.size() != 1 ||
+            expression.prior_limit_offset != 0) {
+          return;
+        }
+        if (expression.limit_offset >
+            std::numeric_limits<size_t>::max() - expression.limit_count) {
+          return;
+        }
+        const size_t total_limit =
+            expression.limit_count + expression.limit_offset;
+        if (total_limit == 0) {
+          return;
+        }
+        const size_t limit_count = expression.limit_count;
+        const size_t limit_offset = expression.limit_offset;
+        const GroupId input_id = bindings.at("input");
+        const std::vector<LogicalExpression> join_candidates =
+            memo.Get(input_id).expressions;
+        const std::vector<std::string> input_relations =
+            memo.Get(input_id).relations;
+        for (const LogicalExpression& join_expr : join_candidates) {
+          if (join_expr.operation != LogicalOperator::kJoin ||
+              join_expr.children.size() != 2 ||
+              !join_expr.predicate.has_value() || !*join_expr.predicate) {
+            continue;
+          }
+          const GroupId left_id = join_expr.children[0];
+          const GroupId right_id = join_expr.children[1];
+          if (memo.Get(left_id).sample_barrier ||
+              memo.Get(right_id).sample_barrier) {
+            continue;
+          }
+          const std::vector<std::string> left_relations =
+              memo.Get(left_id).relations;
+          const std::vector<std::string> right_relations =
+              memo.Get(right_id).relations;
+          if (left_relations.size() != 1 || right_relations.size() != 1) {
+            continue;
+          }
+          const Expression join_predicate = *join_expr.predicate;
+          for (int side = 0; side < 2; ++side) {
+            const GroupId pushed_id = side == 0 ? left_id : right_id;
+            const GroupId other_id = side == 0 ? right_id : left_id;
+            if (memo.Get(input_id).tag.starts_with("limit_proven_join:") ||
+                memo.Get(pushed_id).tag.starts_with(
+                    "limit_proven_one_to_one:")) {
+              continue;
+            }
+            const std::string pushed_rel =
+                side == 0 ? left_relations.front() : right_relations.front();
+            const std::string other_rel =
+                side == 0 ? right_relations.front() : left_relations.front();
+            std::unordered_set<std::string> pushed_join_cols;
+            std::unordered_set<std::string> other_join_cols;
+            size_t equi_join_count = 0;
+            const std::vector<Expression> join_conjuncts =
+                SplitConjuncts(join_predicate);
+            pushed_join_cols.reserve(join_conjuncts.size() * 2);
+            other_join_cols.reserve(join_conjuncts.size() * 2);
+            for (const Expression& conjunct : join_conjuncts) {
+              if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
+                continue;
+              }
+              const auto& binary = conjunct->AsBinaryExpression();
+              if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
+                  !binary.Right() ||
+                  binary.Left()->Type() != TypeTag::kColumnValue ||
+                  binary.Right()->Type() != TypeTag::kColumnValue) {
+                continue;
+              }
+              const ColumnName& left_col =
+                  binary.Left()->AsColumnValue().GetColumnName();
+              const ColumnName& right_col =
+                  binary.Right()->AsColumnValue().GetColumnName();
+              const ColumnName* pushed_col = nullptr;
+              const ColumnName* other_col = nullptr;
+              if (left_col.schema == pushed_rel &&
+                  right_col.schema == other_rel) {
+                pushed_col = &left_col;
+                other_col = &right_col;
+              } else if (left_col.schema == other_rel &&
+                         right_col.schema == pushed_rel) {
+                pushed_col = &right_col;
+                other_col = &left_col;
+              } else {
+                continue;
+              }
+              InsertColumnMatcherNames(pushed_join_cols, *pushed_col);
+              InsertColumnMatcherNames(other_join_cols, *other_col);
+              ++equi_join_count;
+            }
+            if (pushed_join_cols.empty() || other_join_cols.empty() ||
+                equi_join_count != join_conjuncts.size()) {
+              continue;
+            }
+            if (!memo.Get(other_id).logical_properties.IsUniqueOn(
+                    other_join_cols)) {
+              continue;
+            }
+            bool other_not_null = true;
+            for (const std::string& column : other_join_cols) {
+              if (!memo.Get(other_id).logical_properties.IsNotNull(column)) {
+                other_not_null = false;
+                break;
+              }
+            }
+            if (!other_not_null) {
+              continue;
+            }
+            bool proven = memo.IsProvenOneToOne(pushed_rel, other_rel);
+            if (!proven) {
+              if (memo.Get(other_id).filter) {
+                continue;
+              }
+              const std::vector<LogicalExpression> pushed_exprs =
+                  memo.Get(pushed_id).expressions;
+              for (const auto& candidate : pushed_exprs) {
+                for (size_t i = 0; i < candidate.output_schema.ColumnCount();
+                     ++i) {
+                  const auto& column = candidate.output_schema.GetColumn(i);
+                  if (!pushed_join_cols.contains(column.Name().ToString()) &&
+                      !pushed_join_cols.contains(column.Name().name)) {
+                    continue;
+                  }
+                  if (column.GetConstraint().ctype != Constraint::kForeign) {
+                    continue;
+                  }
+                  std::string ref_table;
+                  std::vector<std::string> ref_columns;
+                  if (!ParseForeignKeyReference(column.GetConstraint(),
+                                                &ref_table, &ref_columns)) {
+                    continue;
+                  }
+                  bool references_join_keys =
+                      ref_columns.size() == join_conjuncts.size();
+                  for (const std::string& ref_column : ref_columns) {
+                    references_join_keys = references_join_keys &&
+                                           other_join_cols.contains(ref_column);
+                  }
+                  if (ref_table == other_rel && references_join_keys) {
+                    if (memo.Get(pushed_id).logical_properties.IsNotNull(
+                            column.Name().ToString()) ||
+                        memo.Get(pushed_id).logical_properties.IsNotNull(
+                            column.Name().name)) {
+                      proven = true;
+                    }
+                    break;
+                  }
+                }
+                if (proven) {
+                  break;
+                }
+              }
+            }
+            if (!proven) {
+              continue;
+            }
+            const std::vector<std::string> pushed_relations =
+                memo.Get(pushed_id).relations;
+            std::string tag = "limit_proven_one_to_one:";
+            AppendInteger(tag, total_limit);
+            tag += ':';
+            tag += pushed_rel;
+            tag += ':';
+            tag += other_rel;
+            tag += ':';
+            tag += std::to_string(input_id);
+            const GroupId pushed_limit_group =
+                memo.EnsureDerivedGroup(pushed_relations, tag);
+            if (pushed_limit_group == pushed_id ||
+                pushed_limit_group == group) {
+              continue;
+            }
+            InheritBranchLocal(memo, pushed_limit_group, group);
+            memo.AddExpression(
+                pushed_limit_group,
+                LogicalExpression{.operation = LogicalOperator::kLimit,
+                                  .children = {pushed_id},
+                                  .limit_count = total_limit,
+                                  .limit_offset = 0});
+            LogicalExpression pushed_join = join_expr;
+            pushed_join.children =
+                side == 0 ? std::vector<GroupId>{pushed_limit_group, other_id}
+                          : std::vector<GroupId>{other_id, pushed_limit_group};
+            std::string pushed_join_tag = "limit_proven_join:";
+            AppendInteger(pushed_join_tag, total_limit);
+            pushed_join_tag += ':';
+            pushed_join_tag += pushed_rel;
+            pushed_join_tag += ':';
+            pushed_join_tag += other_rel;
+            pushed_join_tag += ':';
+            pushed_join_tag += std::to_string(input_id);
+            pushed_join_tag += ':';
+            pushed_join_tag += join_predicate->ToString();
+            const GroupId pushed_join_group =
+                memo.EnsureDerivedGroup(input_relations, pushed_join_tag);
+            if (pushed_join_group == group || pushed_join_group == input_id) {
+              continue;
+            }
+            InheritBranchLocal(memo, pushed_join_group, group);
+            memo.AddExpression(pushed_join_group, std::move(pushed_join));
+            memo.AddExpression(
+                group, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                         .children = {pushed_join_group},
+                                         .limit_count = limit_count,
+                                         .limit_offset = limit_offset});
+          }
+        }
+      },
+      LogicalOperator::kLimit));
+
   // or_to_union: Selection(OR(d0, d1)) over a
   // relation set gains a UNION ALL alternative: UnionAll(Selection(d0),
   // Selection(d1)). Each branch can then use its own index range while
