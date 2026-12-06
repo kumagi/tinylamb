@@ -3200,8 +3200,10 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
 }  // namespace
 #endif
 
-JitBranchlessProgram::JitBranchlessProgram(std::shared_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+JitBranchlessProgram::JitBranchlessProgram(
+    std::shared_ptr<Impl> impl, std::vector<uint16_t> referenced_columns)
+    : impl_(std::move(impl)),
+      referenced_columns_(std::move(referenced_columns)) {}
 JitBranchlessProgram::JitBranchlessProgram(JitBranchlessProgram&&) noexcept =
     default;
 JitBranchlessProgram& JitBranchlessProgram::operator=(
@@ -3226,7 +3228,8 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
     return it == branchless_program_cache.end() ? nullptr : it->second;
   };
   if (auto cached = find_compiled()) {
-    return JitBranchlessProgram(std::move(cached));
+    return JitBranchlessProgram(std::move(cached),
+                                std::move(validated->referenced_columns));
   }
 
   // Only the first miss for a key needs to build the LLVM module. Shard the
@@ -3236,7 +3239,8 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
       std::hash<std::string>{}(validated->cache_key) % compile_mutexes.size();
   std::unique_lock compile_lock(compile_mutexes[stripe]);
   if (auto cached = find_compiled()) {
-    return JitBranchlessProgram(std::move(cached));
+    return JitBranchlessProgram(std::move(cached),
+                                std::move(validated->referenced_columns));
   }
 
   InitializeLlvm();
@@ -3343,6 +3347,7 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
     impl->filter_nullable_unchecked = impl->filter_nullable_checked;
   }
 
+  std::vector<uint16_t> refs = validated->referenced_columns;
   impl->spec = std::move(*validated);
   impl->compile_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - begin)
@@ -3361,14 +3366,13 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
   }
   // LLJIT destruction can be expensive; do it outside the shared cache lock.
   compile_lock.unlock();
-  return JitBranchlessProgram(std::move(impl));
+  return JitBranchlessProgram(std::move(impl), std::move(refs));
 #endif
 }
 
 const std::vector<uint16_t>& JitBranchlessProgram::ReferencedColumns()
     const noexcept {
-  static const std::vector<uint16_t> kEmpty;
-  return impl_ ? impl_->spec.referenced_columns : kEmpty;
+  return referenced_columns_;
 }
 
 double JitBranchlessProgram::CompileMilliseconds() const noexcept {

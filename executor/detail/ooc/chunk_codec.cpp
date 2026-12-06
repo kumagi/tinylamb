@@ -2,6 +2,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -37,9 +38,315 @@ constexpr uint8_t kFlagUnsigned = 1U << 0;
 constexpr uint8_t kFlagHeterogeneous = 1U << 1;
 constexpr uint8_t kFlagFallbackValues = 1U << 2;
 constexpr uint8_t kFlagHasNulls = 1U << 3;
+// Bits 4 and 7 encode the per-column compact representation (00 = flat,
+// backwards-compatible with existing frames; bits 5..6 remain collation).
+constexpr uint8_t kFlagEncodingBit0 = 1U << 4;
 constexpr unsigned kCollationShift = 5;
 constexpr uint8_t kCollationMask = 0x03U;
+constexpr uint8_t kFlagEncodingBit1 = 1U << 7;
 constexpr uint32_t kMaxFrameRows = 1U << 16;
+constexpr uint32_t kMinCompactRows = 4;
+constexpr size_t kMaxDictEntries = 256;
+constexpr size_t kDictHashSlots = 512;
+constexpr size_t kDictHashMask = kDictHashSlots - 1;
+constexpr uint16_t kDictEmptySlot = 0xFFFFU;
+
+enum class ColumnEncoding : uint8_t {
+  kFlat = 0,
+  kConstant = 1,
+  kDictionary = 2,
+  kRle = 3,
+};
+
+[[nodiscard]] constexpr uint8_t EncodeColumnEncodingFlags(
+    ColumnEncoding enc) noexcept {
+  const auto bits = static_cast<uint8_t>(enc);
+  return static_cast<uint8_t>(((bits & 1U) != 0U ? kFlagEncodingBit0 : 0U) |
+                              ((bits & 2U) != 0U ? kFlagEncodingBit1 : 0U));
+}
+
+[[nodiscard]] constexpr ColumnEncoding DecodeColumnEncodingFlags(
+    uint8_t flags) noexcept {
+  const uint8_t bits =
+      static_cast<uint8_t>(((flags & kFlagEncodingBit0) != 0U ? 1U : 0U) |
+                           ((flags & kFlagEncodingBit1) != 0U ? 2U : 0U));
+  return static_cast<ColumnEncoding>(bits);
+}
+
+[[nodiscard]] inline uint64_t HashInt64ForDict(int64_t v) noexcept {
+  uint64_t x = static_cast<uint64_t>(v);
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return x;
+}
+
+[[nodiscard]] inline uint64_t HashStringForDict(std::string_view s) noexcept {
+  uint64_t h = 14695981039346656037ULL ^ s.size();
+  for (const char ch : s) {
+    h ^= static_cast<unsigned char>(ch);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+struct IntColumnPlan {
+  ColumnEncoding encoding{ColumnEncoding::kFlat};
+  int64_t constant_val{0};
+  uint16_t dict_size{0};
+  std::array<int64_t, kMaxDictEntries> dict_vals{};
+  std::vector<uint8_t> dict_codes;
+  uint32_t run_count{0};
+};
+
+IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
+                               bool any_null) {
+  IntColumnPlan plan;
+  if (row_count < kMinCompactRows) {
+    return plan;
+  }
+  const int64_t* vals = col.IntegerData().data();
+
+  bool has_non_null = false;
+  bool is_constant = true;
+  int64_t const_val = 0;
+
+  // Track RLE runs (nulls extend the current run so nulls don't split runs).
+  uint32_t runs = 0;
+  int64_t run_val = 0;
+  bool run_started = false;
+
+  // Stack-allocated open-addressed dictionary (up to 256 distinct values).
+  std::array<uint16_t, kDictHashSlots> table{};
+  table.fill(kDictEmptySlot);
+  bool dict_ok = true;
+  uint16_t dict_size = 0;
+
+  for (uint32_t r = 0; r < row_count; ++r) {
+    if (any_null && col.IsNull(r)) {
+      if (!run_started) {
+        // Leading nulls will adopt the first non-null value (or 0 if all-null).
+        runs = 1;
+      }
+      continue;
+    }
+    const int64_t v = vals[r];
+    if (!has_non_null) {
+      has_non_null = true;
+      const_val = v;
+      run_val = v;
+      run_started = true;
+      if (runs == 0) {
+        runs = 1;
+      }
+    } else {
+      if (v != const_val) {
+        is_constant = false;
+      }
+      if (v != run_val) {
+        run_val = v;
+        ++runs;
+      }
+    }
+    if (dict_ok) {
+      size_t slot = static_cast<size_t>(HashInt64ForDict(v)) & kDictHashMask;
+      while (true) {
+        const uint16_t entry = table[slot];
+        if (entry == kDictEmptySlot) {
+          if (dict_size >= kMaxDictEntries) {
+            dict_ok = false;
+            break;
+          }
+          plan.dict_vals[dict_size] = v;
+          table[slot] = dict_size;
+          ++dict_size;
+          break;
+        }
+        if (plan.dict_vals[entry] == v) {
+          break;
+        }
+        slot = (slot + 1) & kDictHashMask;
+      }
+    }
+  }
+
+  if (is_constant) {
+    plan.encoding = ColumnEncoding::kConstant;
+    plan.constant_val = has_non_null ? const_val : 0;
+    return plan;
+  }
+
+  const size_t flat_bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
+  const size_t threshold = (flat_bytes * 3) / 4;
+  const size_t rle_bytes =
+      sizeof(uint32_t) +
+      (static_cast<size_t>(runs) * (sizeof(uint32_t) + sizeof(int64_t)));
+  const size_t dict_bytes =
+      dict_ok && dict_size > 0
+          ? (sizeof(uint16_t) +
+             (static_cast<size_t>(dict_size) * sizeof(int64_t)) + row_count)
+          : std::numeric_limits<size_t>::max();
+
+  if (rle_bytes < threshold && rle_bytes <= dict_bytes) {
+    plan.encoding = ColumnEncoding::kRle;
+    plan.run_count = runs;
+    return plan;
+  }
+  if (dict_bytes < threshold) {
+    plan.encoding = ColumnEncoding::kDictionary;
+    plan.dict_size = dict_size;
+    plan.dict_codes.resize(row_count);
+    for (uint32_t r = 0; r < row_count; ++r) {
+      if (any_null && col.IsNull(r)) {
+        plan.dict_codes[r] = 0;
+        continue;
+      }
+      const int64_t v = vals[r];
+      size_t slot = static_cast<size_t>(HashInt64ForDict(v)) & kDictHashMask;
+      while (plan.dict_vals[table[slot]] != v) {
+        slot = (slot + 1) & kDictHashMask;
+      }
+      plan.dict_codes[r] = static_cast<uint8_t>(table[slot]);
+    }
+    return plan;
+  }
+  return plan;
+}
+
+struct StringColumnPlan {
+  ColumnEncoding encoding{ColumnEncoding::kFlat};
+  std::string_view constant_val;
+  uint16_t dict_size{0};
+  std::array<std::string_view, kMaxDictEntries> dict_vals{};
+  std::vector<uint8_t> dict_codes;
+  uint32_t run_count{0};
+};
+
+StringColumnPlan AnalyzeStringColumn(const ColumnVector& col,
+                                     uint32_t row_count, bool any_null) {
+  StringColumnPlan plan;
+  if (row_count < kMinCompactRows) {
+    return plan;
+  }
+  const auto& strs = col.StringData();
+
+  bool has_non_null = false;
+  bool is_constant = true;
+  std::string_view const_val;
+
+  uint32_t runs = 0;
+  std::string_view run_val;
+  bool run_started = false;
+  size_t rle_payload_bytes = sizeof(uint32_t);
+  size_t flat_bytes = 0;
+
+  std::array<uint16_t, kDictHashSlots> table{};
+  table.fill(kDictEmptySlot);
+  std::array<uint64_t, kMaxDictEntries> dict_hashes{};
+  bool dict_ok = true;
+  uint16_t dict_size = 0;
+  size_t dict_payload_bytes = sizeof(uint16_t) + row_count;
+
+  for (uint32_t r = 0; r < row_count; ++r) {
+    if (any_null && col.IsNull(r)) {
+      flat_bytes += sizeof(uint32_t);
+      if (!run_started) {
+        runs = 1;
+      }
+      continue;
+    }
+    const std::string_view sv = strs[r];
+    flat_bytes += sizeof(uint32_t) + sv.size();
+    if (!has_non_null) {
+      has_non_null = true;
+      const_val = sv;
+      run_val = sv;
+      run_started = true;
+      if (runs == 0) {
+        runs = 1;
+      }
+      rle_payload_bytes += (sizeof(uint32_t) * 2) + sv.size();
+    } else {
+      if (sv != const_val) {
+        is_constant = false;
+      }
+      if (sv != run_val) {
+        run_val = sv;
+        ++runs;
+        rle_payload_bytes += (sizeof(uint32_t) * 2) + sv.size();
+      }
+    }
+    if (dict_ok) {
+      const uint64_t h = HashStringForDict(sv);
+      size_t slot = static_cast<size_t>(h) & kDictHashMask;
+      while (true) {
+        const uint16_t entry = table[slot];
+        if (entry == kDictEmptySlot) {
+          if (dict_size >= kMaxDictEntries) {
+            dict_ok = false;
+            break;
+          }
+          plan.dict_vals[dict_size] = sv;
+          dict_hashes[dict_size] = h;
+          dict_payload_bytes += sizeof(uint32_t) + sv.size();
+          table[slot] = dict_size;
+          ++dict_size;
+          break;
+        }
+        if (dict_hashes[entry] == h && plan.dict_vals[entry] == sv) {
+          break;
+        }
+        slot = (slot + 1) & kDictHashMask;
+      }
+    }
+  }
+
+  if (is_constant) {
+    const size_t const_bytes =
+        sizeof(uint32_t) + (has_non_null ? const_val.size() : 0);
+    if (const_bytes < flat_bytes) {
+      plan.encoding = ColumnEncoding::kConstant;
+      plan.constant_val = has_non_null ? const_val : std::string_view{};
+      return plan;
+    }
+    return plan;
+  }
+
+  const size_t threshold = (flat_bytes * 3) / 4;
+  const size_t dict_bytes = (dict_ok && dict_size > 0)
+                                ? dict_payload_bytes
+                                : std::numeric_limits<size_t>::max();
+
+  if (rle_payload_bytes < threshold && rle_payload_bytes <= dict_bytes) {
+    plan.encoding = ColumnEncoding::kRle;
+    plan.run_count = runs;
+    return plan;
+  }
+  if (dict_bytes < threshold) {
+    plan.encoding = ColumnEncoding::kDictionary;
+    plan.dict_size = dict_size;
+    plan.dict_codes.resize(row_count);
+    for (uint32_t r = 0; r < row_count; ++r) {
+      if (any_null && col.IsNull(r)) {
+        plan.dict_codes[r] = 0;
+        continue;
+      }
+      const std::string_view sv = strs[r];
+      const uint64_t h = HashStringForDict(sv);
+      size_t slot = static_cast<size_t>(h) & kDictHashMask;
+      while (true) {
+        const uint16_t entry = table[slot];
+        if (dict_hashes[entry] == h && plan.dict_vals[entry] == sv) {
+          plan.dict_codes[r] = static_cast<uint8_t>(entry);
+          break;
+        }
+        slot = (slot + 1) & kDictHashMask;
+      }
+    }
+    return plan;
+  }
+  return plan;
+}
 
 }  // namespace
 
@@ -85,7 +392,8 @@ Status ValidateChunkColumns(const DataChunk& chunk) {
     const ColumnVector& column = chunk.ColumnAt(i);
     if (column.Size() != chunk.Size() ||
         (!column.IsHeterogeneous() &&
-         ((column.Type() == ValueType::kVarChar &&
+         (((column.Type() == ValueType::kVarChar ||
+            column.Type() == ValueType::kBytes) &&
            column.StringData().size() != chunk.Size()) ||
           ((column.Type() == ValueType::kInt64 ||
             column.Type() == ValueType::kDate) &&
@@ -160,6 +468,30 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
     if (any_null) {
       flags |= kFlagHasNulls;
     }
+
+    IntColumnPlan int_plan;
+    StringColumnPlan str_plan;
+    ColumnEncoding col_encoding = ColumnEncoding::kFlat;
+    if (!use_fallback && row_count >= kMinCompactRows) {
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+        if (col.IntegerData().size() < row_count) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "inconsistent integer column width in DataChunk spill input");
+        }
+        int_plan = AnalyzeIntColumn(col, row_count, any_null);
+        col_encoding = int_plan.encoding;
+      } else if (vt == ValueType::kVarChar || vt == ValueType::kBytes) {
+        if (col.StringData().size() < row_count) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "inconsistent string column width in DataChunk spill input");
+        }
+        str_plan = AnalyzeStringColumn(col, row_count, any_null);
+        col_encoding = str_plan.encoding;
+      }
+    }
+    flags |= EncodeColumnEncodingFlags(col_encoding);
     AppendPod(static_cast<uint8_t>(vt), dst);
     AppendPod(flags, dst);
 
@@ -191,11 +523,50 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
               StatusCode::kInvalidArgument,
               "inconsistent integer column width in DataChunk spill input");
         }
-        const size_t bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
-        const size_t off = dst->size();
-        dst->resize(off + bytes);
-        if (bytes > 0) {
-          std::memcpy(dst->data() + off, col.IntegerData().data(), bytes);
+        const int64_t* vals = col.IntegerData().data();
+        if (col_encoding == ColumnEncoding::kConstant) {
+          AppendPod(int_plan.constant_val, dst);
+        } else if (col_encoding == ColumnEncoding::kDictionary) {
+          AppendPod(int_plan.dict_size, dst);
+          const size_t dict_bytes =
+              static_cast<size_t>(int_plan.dict_size) * sizeof(int64_t);
+          const size_t dict_off = dst->size();
+          dst->resize(dict_off + dict_bytes);
+          std::memcpy(dst->data() + dict_off, int_plan.dict_vals.data(),
+                      dict_bytes);
+          const size_t codes_off = dst->size();
+          dst->resize(codes_off + row_count);
+          std::memcpy(dst->data() + codes_off, int_plan.dict_codes.data(),
+                      row_count);
+        } else if (col_encoding == ColumnEncoding::kRle) {
+          AppendPod(int_plan.run_count, dst);
+          int64_t cur_val = 0;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (!any_null || !col.IsNull(r)) {
+              cur_val = vals[r];
+              break;
+            }
+          }
+          uint32_t cur_len = 0;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if ((any_null && col.IsNull(r)) || vals[r] == cur_val) {
+              ++cur_len;
+            } else {
+              AppendPod(cur_len, dst);
+              AppendPod(cur_val, dst);
+              cur_val = vals[r];
+              cur_len = 1;
+            }
+          }
+          AppendPod(cur_len, dst);
+          AppendPod(cur_val, dst);
+        } else {
+          const size_t bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
+          const size_t off = dst->size();
+          dst->resize(off + bytes);
+          if (bytes > 0) {
+            std::memcpy(dst->data() + off, vals, bytes);
+          }
         }
         break;
       }
@@ -216,20 +587,59 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
       case ValueType::kVarChar:
       case ValueType::kBytes: {
         const auto& strs = col.StringData();
-        for (uint32_t r = 0; r < row_count; ++r) {
-          if (any_null && col.IsNull(r)) {
-            AppendPod(uint32_t{0}, dst);
-            continue;
-          }
-          const std::string& s = strs[r];
-          if (s.size() > std::numeric_limits<uint32_t>::max()) {
+        auto append_sv = [&](std::string_view sv) -> Status {
+          if (sv.size() > std::numeric_limits<uint32_t>::max()) {
             return StatusError(StatusCode::kTooBigData,
                                "string exceeds 4GiB DataChunk spill limit");
           }
-          const auto slen = static_cast<uint32_t>(s.size());
+          const auto slen = static_cast<uint32_t>(sv.size());
           AppendPod(slen, dst);
           if (slen > 0) {
-            dst->append(s.data(), slen);
+            dst->append(sv.data(), slen);
+          }
+          return Status::kSuccess;
+        };
+        if (col_encoding == ColumnEncoding::kConstant) {
+          RETURN_IF_FAIL(append_sv(str_plan.constant_val));
+        } else if (col_encoding == ColumnEncoding::kDictionary) {
+          AppendPod(str_plan.dict_size, dst);
+          for (uint16_t i = 0; i < str_plan.dict_size; ++i) {
+            RETURN_IF_FAIL(append_sv(str_plan.dict_vals[i]));
+          }
+          const size_t codes_off = dst->size();
+          dst->resize(codes_off + row_count);
+          std::memcpy(dst->data() + codes_off, str_plan.dict_codes.data(),
+                      row_count);
+        } else if (col_encoding == ColumnEncoding::kRle) {
+          AppendPod(str_plan.run_count, dst);
+          std::string_view cur_val;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (!any_null || !col.IsNull(r)) {
+              cur_val = strs[r];
+              break;
+            }
+          }
+          uint32_t cur_len = 0;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if ((any_null && col.IsNull(r)) ||
+                std::string_view(strs[r]) == cur_val) {
+              ++cur_len;
+            } else {
+              AppendPod(cur_len, dst);
+              RETURN_IF_FAIL(append_sv(cur_val));
+              cur_val = strs[r];
+              cur_len = 1;
+            }
+          }
+          AppendPod(cur_len, dst);
+          RETURN_IF_FAIL(append_sv(cur_val));
+        } else {
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (any_null && col.IsNull(r)) {
+              AppendPod(uint32_t{0}, dst);
+              continue;
+            }
+            RETURN_IF_FAIL(append_sv(strs[r]));
           }
         }
         break;
@@ -341,6 +751,17 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
     const bool is_hetero = (flags & kFlagHeterogeneous) != 0;
     const bool use_fallback = (flags & kFlagFallbackValues) != 0;
     const bool has_nulls = (flags & kFlagHasNulls) != 0;
+    const ColumnEncoding col_encoding = DecodeColumnEncodingFlags(flags);
+
+    if (col_encoding != ColumnEncoding::kFlat) {
+      if (use_fallback || row_count == 0 ||
+          (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+           vt != ValueType::kVarChar && vt != ValueType::kBytes)) {
+        return StatusError(
+            StatusCode::kCorrupt,
+            "invalid compact column encoding in DataChunk frame");
+      }
+    }
 
     ColumnVector& col = chunk_out->ColumnAt(c);
     ZoneMap* zm = chunk_out->MutableZoneMapAt(c);
@@ -405,23 +826,114 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
         break;
       case ValueType::kInt64:
       case ValueType::kDate: {
-        const size_t bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
-        if (src->size() < bytes) {
-          return StatusError(StatusCode::kCorrupt,
-                             "truncated integer column in DataChunk frame");
-        }
-        ints_scratch.resize(row_count);
-        std::memcpy(ints_scratch.data(), src->data(), bytes);
-        src->remove_prefix(bytes);
-        if (vt == ValueType::kDate) {
+        if (col_encoding == ColumnEncoding::kConstant) {
+          int64_t val = 0;
+          RETURN_IF_FAIL(ReadPod(src, &val));
+          if (vt == ValueType::kDate &&
+              Value::DateFromDays(val).DateDays() != val) {
+            return StatusError(StatusCode::kCorrupt,
+                               "out-of-range DATE in DataChunk frame");
+          }
+          ints_scratch.assign(row_count, val);
+        } else if (col_encoding == ColumnEncoding::kDictionary) {
+          uint16_t dict_size = 0;
+          RETURN_IF_FAIL(ReadPod(src, &dict_size));
+          if (dict_size == 0 || dict_size > kMaxDictEntries) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "invalid dictionary size in integer DataChunk frame");
+          }
+          const size_t dict_bytes =
+              static_cast<size_t>(dict_size) * sizeof(int64_t);
+          if (src->size() < dict_bytes + row_count) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "truncated dictionary integer column in DataChunk frame");
+          }
+          std::array<int64_t, kMaxDictEntries> dict{};
+          std::memcpy(dict.data(), src->data(), dict_bytes);
+          src->remove_prefix(dict_bytes);
+          if (vt == ValueType::kDate) {
+            for (uint16_t i = 0; i < dict_size; ++i) {
+              const int64_t days = dict[i];
+              if (Value::DateFromDays(days).DateDays() != days) {
+                return StatusError(StatusCode::kCorrupt,
+                                   "out-of-range DATE in DataChunk frame");
+              }
+            }
+          }
+          const auto* codes = reinterpret_cast<const uint8_t*>(src->data());
+          src->remove_prefix(row_count);
+          ints_scratch.resize(row_count);
           for (uint32_t r = 0; r < row_count; ++r) {
             if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+              ints_scratch[r] = 0;
               continue;
             }
-            const int64_t days = ints_scratch[r];
-            if (Value::DateFromDays(days).DateDays() != days) {
+            const uint8_t code = codes[r];
+            if (code >= dict_size) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "out-of-range dictionary code in DataChunk frame");
+            }
+            ints_scratch[r] = dict[code];
+          }
+        } else if (col_encoding == ColumnEncoding::kRle) {
+          uint32_t run_count = 0;
+          RETURN_IF_FAIL(ReadPod(src, &run_count));
+          if (run_count == 0 || run_count > row_count) {
+            return StatusError(StatusCode::kCorrupt,
+                               "invalid RLE run count in DataChunk frame");
+          }
+          const size_t min_bytes = static_cast<size_t>(run_count) *
+                                   (sizeof(uint32_t) + sizeof(int64_t));
+          if (src->size() < min_bytes) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "truncated RLE integer column in DataChunk frame");
+          }
+          ints_scratch.resize(row_count);
+          uint64_t pos = 0;
+          for (uint32_t i = 0; i < run_count; ++i) {
+            uint32_t run_len = 0;
+            int64_t val = 0;
+            RETURN_IF_FAIL(ReadPod(src, &run_len));
+            RETURN_IF_FAIL(ReadPod(src, &val));
+            if (run_len == 0 || pos + run_len > row_count) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "invalid RLE run length in DataChunk frame");
+            }
+            if (vt == ValueType::kDate &&
+                Value::DateFromDays(val).DateDays() != val) {
               return StatusError(StatusCode::kCorrupt,
                                  "out-of-range DATE in DataChunk frame");
+            }
+            std::fill_n(ints_scratch.data() + pos, run_len, val);
+            pos += run_len;
+          }
+          if (pos != row_count) {
+            return StatusError(StatusCode::kCorrupt,
+                               "RLE row count mismatch in DataChunk frame");
+          }
+        } else {
+          const size_t bytes = static_cast<size_t>(row_count) * sizeof(int64_t);
+          if (src->size() < bytes) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated integer column in DataChunk frame");
+          }
+          ints_scratch.resize(row_count);
+          std::memcpy(ints_scratch.data(), src->data(), bytes);
+          src->remove_prefix(bytes);
+          if (vt == ValueType::kDate) {
+            for (uint32_t r = 0; r < row_count; ++r) {
+              if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+                continue;
+              }
+              const int64_t days = ints_scratch[r];
+              if (Value::DateFromDays(days).DateDays() != days) {
+                return StatusError(StatusCode::kCorrupt,
+                                   "out-of-range DATE in DataChunk frame");
+              }
             }
           }
         }
@@ -443,22 +955,115 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
       }
       case ValueType::kVarChar:
       case ValueType::kBytes: {
-        // Every cell carries at least a 4-byte length prefix (null cells
-        // encode a zero length), so the scratch cannot exceed the payload.
-        if (static_cast<size_t>(row_count) * 4 > src->size()) {
-          return StatusError(StatusCode::kCorrupt,
-                             "truncated varchar column in DataChunk frame");
-        }
-        sv_scratch.resize(row_count);
-        for (uint32_t r = 0; r < row_count; ++r) {
+        if (col_encoding == ColumnEncoding::kConstant) {
           uint32_t slen = 0;
           RETURN_IF_FAIL(ReadPod(src, &slen));
           if (src->size() < slen) {
             return StatusError(StatusCode::kCorrupt,
-                               "truncated varchar cell in DataChunk frame");
+                               "truncated constant varchar in DataChunk frame");
           }
-          sv_scratch[r] = src->substr(0, slen);
+          const std::string_view sv = src->substr(0, slen);
           src->remove_prefix(slen);
+          sv_scratch.assign(row_count, sv);
+        } else if (col_encoding == ColumnEncoding::kDictionary) {
+          uint16_t dict_size = 0;
+          RETURN_IF_FAIL(ReadPod(src, &dict_size));
+          if (dict_size == 0 || dict_size > kMaxDictEntries) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "invalid dictionary size in varchar DataChunk frame");
+          }
+          if (src->size() <
+              (static_cast<size_t>(dict_size) * sizeof(uint32_t)) + row_count) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "truncated dictionary varchar column in DataChunk frame");
+          }
+          std::array<std::string_view, kMaxDictEntries> dict{};
+          for (uint16_t i = 0; i < dict_size; ++i) {
+            uint32_t slen = 0;
+            RETURN_IF_FAIL(ReadPod(src, &slen));
+            if (src->size() < slen) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "truncated dictionary varchar entry in DataChunk frame");
+            }
+            dict[i] = src->substr(0, slen);
+            src->remove_prefix(slen);
+          }
+          if (src->size() < row_count) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "truncated dictionary varchar codes in DataChunk frame");
+          }
+          const auto* codes = reinterpret_cast<const uint8_t*>(src->data());
+          src->remove_prefix(row_count);
+          sv_scratch.resize(row_count);
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (nulls_ptr != nullptr && nulls_ptr[r] != 0) {
+              sv_scratch[r] = {};
+              continue;
+            }
+            const uint8_t code = codes[r];
+            if (code >= dict_size) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "out-of-range dictionary code in DataChunk frame");
+            }
+            sv_scratch[r] = dict[code];
+          }
+        } else if (col_encoding == ColumnEncoding::kRle) {
+          uint32_t run_count = 0;
+          RETURN_IF_FAIL(ReadPod(src, &run_count));
+          if (run_count == 0 || run_count > row_count) {
+            return StatusError(StatusCode::kCorrupt,
+                               "invalid RLE run count in DataChunk frame");
+          }
+          if (src->size() <
+              static_cast<size_t>(run_count) * (sizeof(uint32_t) * 2)) {
+            return StatusError(
+                StatusCode::kCorrupt,
+                "truncated RLE varchar column in DataChunk frame");
+          }
+          sv_scratch.resize(row_count);
+          uint64_t pos = 0;
+          for (uint32_t i = 0; i < run_count; ++i) {
+            uint32_t run_len = 0;
+            uint32_t slen = 0;
+            RETURN_IF_FAIL(ReadPod(src, &run_len));
+            RETURN_IF_FAIL(ReadPod(src, &slen));
+            if (run_len == 0 || pos + run_len > row_count ||
+                src->size() < slen) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "invalid RLE varchar run in DataChunk frame");
+            }
+            const std::string_view sv = src->substr(0, slen);
+            src->remove_prefix(slen);
+            std::fill_n(sv_scratch.data() + pos, run_len, sv);
+            pos += run_len;
+          }
+          if (pos != row_count) {
+            return StatusError(StatusCode::kCorrupt,
+                               "RLE row count mismatch in DataChunk frame");
+          }
+        } else {
+          // Every cell carries at least a 4-byte length prefix (null cells
+          // encode a zero length), so the scratch cannot exceed the payload.
+          if (static_cast<size_t>(row_count) * 4 > src->size()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated varchar column in DataChunk frame");
+          }
+          sv_scratch.resize(row_count);
+          for (uint32_t r = 0; r < row_count; ++r) {
+            uint32_t slen = 0;
+            RETURN_IF_FAIL(ReadPod(src, &slen));
+            if (src->size() < slen) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "truncated varchar cell in DataChunk frame");
+            }
+            sv_scratch[r] = src->substr(0, slen);
+            src->remove_prefix(slen);
+          }
         }
         if (vt == ValueType::kBytes) {
           for (uint32_t r = 0; r < row_count; ++r) {
@@ -469,7 +1074,8 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
             }
           }
         } else {
-          col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count, zm);
+          col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count,
+                                    zm);
         }
         break;
       }

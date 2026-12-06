@@ -24,6 +24,67 @@ constexpr size_t kWriteBatchRows = 256;
 constexpr size_t kWriteBatchMaxBytes = 16ULL
                                        << 10;  // 16 KiB bounded decode unit
 
+// Encodes `rows[order_slice[i]]` directly into a `ReadRowBlock`-compatible
+// framed block without copying or permuting `Row` payloads. Leaves `rows`
+// untouched if encoding or writing fails so callers can safely retry.
+Status WriteIndexedRowBlock(SpillSegmentWriter* writer,
+                            const std::vector<Row>& rows,
+                            std::span<const uint32_t> order_slice,
+                            std::string* scratch) {
+  if (order_slice.size() > std::numeric_limits<uint32_t>::max()) {
+    return StatusError(StatusCode::kTooBigData,
+                       "row block count exceeds uint32_t");
+  }
+  scratch->clear();
+  const auto count = static_cast<uint32_t>(order_slice.size());
+  const uint32_t zero = 0;
+  scratch->append(reinterpret_cast<const char*>(&count), sizeof(count));
+  scratch->append(reinterpret_cast<const char*>(&zero), sizeof(zero));
+  const size_t payload_start = scratch->size();
+  for (const uint32_t row_idx : order_slice) {
+    RETURN_IF_FAIL(EncodeSpillRow(rows[row_idx], scratch));
+  }
+  const size_t payload_bytes = scratch->size() - payload_start;
+  if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+    return StatusError(StatusCode::kTooBigData,
+                       "row block payload exceeds uint32_t");
+  }
+  const auto pbytes = static_cast<uint32_t>(payload_bytes);
+  std::memcpy(scratch->data() + sizeof(uint32_t), &pbytes, sizeof(uint32_t));
+  return writer->Write(scratch->data(), scratch->size());
+}
+
+[[nodiscard]] inline uint64_t EncodeDoublePreview(double d, bool asc) noexcept {
+  uint64_t u = 0;
+  if (std::isnan(d)) {
+    u = 0;
+  } else {
+    if (d == 0.0) {
+      d = 0.0;
+    }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    if ((bits >> 63) != 0) {
+      u = ~bits;
+    } else {
+      u = bits | (uint64_t{1} << 63);
+    }
+  }
+  return asc ? u : ~u;
+}
+
+[[nodiscard]] inline uint64_t EncodeVarCharPreview(std::string_view s, bool ci,
+                                                   bool asc) noexcept {
+  uint64_t u = 0;
+  const size_t n = std::min<size_t>(s.size(), 8);
+  for (size_t i = 0; i < n; ++i) {
+    const char ch = ci ? AsciiToLower(s[i]) : s[i];
+    u |= static_cast<uint64_t>(static_cast<unsigned char>(ch))
+         << (56U - (i * 8U));
+  }
+  return asc ? u : ~u;
+}
+
 }  // namespace
 
 // P34/61: loser tree over the merge streams (memory.md §3.4 requirement,
@@ -182,14 +243,15 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
 
 // Lean proof: lean/TinylambOpt/ResearchProofs/PackedOrderKey.lean (sound)
 // Lean proof: lean/TinylambOpt/ResearchProofs/StableRadix.lean (sound)
-bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
+bool ExternalSorter::TrySortRowsPackedTwoKey(
+    const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const {
   const char* disable_env =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PACKED_ORDER_KEY");
   if (disable_env != nullptr && disable_env[0] != '\0' &&
       disable_env[0] != '0') {
     return false;
   }
-  const size_t n = rows->size();
+  const size_t n = rows.size();
   if (n < 64 || n > std::numeric_limits<uint32_t>::max()) {
     return false;
   }
@@ -256,7 +318,7 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
   };
 
   for (size_t i = 0; i < n; ++i) {
-    const Row& row = (*rows)[i];
+    const Row& row = rows[i];
     if (has_seq_col) {
       if (col2 >= row.Count() || row[col2].IsNull() ||
           row[col2].type != ValueType::kInt64 || row[col2].IsUnsigned()) {
@@ -280,6 +342,7 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
   }
 
   if (entries.empty()) {
+    order_out->clear();
     return true;
   }
   for (unsigned shift = 0; shift < 64; shift += 8) {
@@ -310,22 +373,199 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(std::vector<Row>* rows) const {
     entries.swap(scratch);
   }
 
-  for (size_t i = 0; i < n; ++i) {
-    if (entries[i].idx == i) {
-      continue;
-    }
-    Row tmp = std::move((*rows)[i]);
-    size_t cur = i;
-    while (entries[cur].idx != i) {
-      const size_t nxt = entries[cur].idx;
-      (*rows)[cur] = std::move((*rows)[nxt]);
-      entries[cur].idx = static_cast<uint32_t>(cur);
-      cur = nxt;
-    }
-    (*rows)[cur] = std::move(tmp);
-    entries[cur].idx = static_cast<uint32_t>(cur);
+  const size_t keep_n =
+      options_.limit.has_value() ? std::min(n, *options_.limit) : n;
+  order_out->resize(keep_n);
+  for (size_t i = 0; i < keep_n; ++i) {
+    (*order_out)[i] = entries[i].idx;
   }
   return true;
+}
+
+void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
+                                      std::vector<uint32_t>* order_out) const {
+  const size_t n = rows.size();
+  const size_t keep_n =
+      options_.limit.has_value() ? std::min(n, *options_.limit) : n;
+  if (n == 0 || keep_n == 0) {
+    order_out->clear();
+    return;
+  }
+  if (options_.keys.empty()) {
+    order_out->resize(keep_n);
+    for (size_t i = 0; i < keep_n; ++i) {
+      (*order_out)[i] = static_cast<uint32_t>(i);
+    }
+    return;
+  }
+  if (TrySortRowsPackedTwoKey(rows, order_out)) {
+    return;
+  }
+
+  // Sort a compact 16-byte (key_preview, row_idx, null_rank) index vector so
+  // multi-column Row payloads are never swapped or moved during sorting.
+  struct SortIndexEntry {
+    uint64_t key_preview;
+    uint32_t row_idx;
+    uint8_t null_rank;  // 0 = NULLS FIRST, 1 = non-NULL, 2 = NULLS LAST
+  };
+  std::vector<SortIndexEntry> entries(n);
+
+  const slot_t col0 = options_.keys[0].column_index;
+  const bool asc0 = key_orders_[0].Ascending();
+  const bool nf0 = key_orders_[0].NullsFirst();
+  const bool ignore_coll0 = options_.keys[0].ignore_collation_tags;
+  const Collation key_coll0 = key_orders_[0].KeyCollation();
+  const uint8_t null_rank_val = nf0 ? 0 : 2;
+
+  enum class PreviewKind : uint8_t {
+    kNone,
+    kSignedInt,
+    kUnsignedInt,
+    kDate,
+    kDouble,
+    kVarCharBinary,
+    kVarCharCi,
+  };
+  PreviewKind kind = PreviewKind::kNone;
+  bool use_preview = true;
+
+  for (size_t i = 0; i < n; ++i) {
+    const Row& row = rows[i];
+    if (col0 >= row.Count() || row[col0].IsNull()) {
+      entries[i] = SortIndexEntry{
+          .key_preview = 0,
+          .row_idx = static_cast<uint32_t>(i),
+          .null_rank = null_rank_val,
+      };
+      continue;
+    }
+    uint64_t preview = 0;
+    if (use_preview) {
+      const Value& v = row[col0];
+      PreviewKind row_kind = PreviewKind::kNone;
+      switch (v.type) {
+        case ValueType::kInt64:
+          row_kind = v.IsUnsigned() ? PreviewKind::kUnsignedInt
+                                    : PreviewKind::kSignedInt;
+          break;
+        case ValueType::kDate:
+          row_kind = PreviewKind::kDate;
+          break;
+        case ValueType::kDouble:
+          row_kind = PreviewKind::kDouble;
+          break;
+        case ValueType::kVarChar: {
+          if (v.IsInterval()) {
+            use_preview = false;
+            break;
+          }
+          const std::string_view sv = v.value.varchar_value;
+          if (!ignore_coll0 && EnumRank(sv) >= 0) {
+            use_preview = false;
+            break;
+          }
+          const bool ci =
+              !ignore_coll0 && ResolveCollation(key_coll0, CollationOf(v)) ==
+                                   Collation::kCaseInsensitive;
+          row_kind = ci ? PreviewKind::kVarCharCi : PreviewKind::kVarCharBinary;
+          break;
+        }
+        default:
+          use_preview = false;
+          break;
+      }
+      if (use_preview) {
+        if (kind == PreviewKind::kNone) {
+          kind = row_kind;
+        } else if (kind != row_kind) {
+          use_preview = false;
+        }
+      }
+      if (use_preview) {
+        switch (kind) {
+          case PreviewKind::kSignedInt:
+          case PreviewKind::kDate: {
+            const uint64_t u =
+                static_cast<uint64_t>(v.value.int_value) ^ (uint64_t{1} << 63);
+            preview = asc0 ? u : ~u;
+            break;
+          }
+          case PreviewKind::kUnsignedInt: {
+            const uint64_t u = static_cast<uint64_t>(v.value.int_value);
+            preview = asc0 ? u : ~u;
+            break;
+          }
+          case PreviewKind::kDouble:
+            preview = EncodeDoublePreview(v.value.double_value, asc0);
+            break;
+          case PreviewKind::kVarCharBinary:
+            preview = EncodeVarCharPreview(v.value.varchar_value, false, asc0);
+            break;
+          case PreviewKind::kVarCharCi:
+            preview = EncodeVarCharPreview(v.value.varchar_value, true, asc0);
+            break;
+          case PreviewKind::kNone:
+            break;
+        }
+      }
+    }
+    entries[i] = SortIndexEntry{
+        .key_preview = preview,
+        .row_idx = static_cast<uint32_t>(i),
+        .null_rank = 1,
+    };
+  }
+
+  const bool exact_single_key =
+      use_preview && options_.keys.size() == 1 &&
+      (kind == PreviewKind::kSignedInt || kind == PreviewKind::kUnsignedInt ||
+       kind == PreviewKind::kDate || kind == PreviewKind::kDouble ||
+       kind == PreviewKind::kNone);
+
+  if (exact_single_key) {
+    std::sort(entries.begin(), entries.end(),
+              [](const SortIndexEntry& a, const SortIndexEntry& b) noexcept {
+                if (a.null_rank != b.null_rank) {
+                  return a.null_rank < b.null_rank;
+                }
+                if (a.key_preview != b.key_preview) {
+                  return a.key_preview < b.key_preview;
+                }
+                return a.row_idx < b.row_idx;
+              });
+  } else if (use_preview) {
+    std::sort(entries.begin(), entries.end(),
+              [this, &rows](const SortIndexEntry& a,
+                            const SortIndexEntry& b) noexcept {
+                if (a.null_rank != b.null_rank) {
+                  return a.null_rank < b.null_rank;
+                }
+                if (a.null_rank == 1 && a.key_preview != b.key_preview) {
+                  return a.key_preview < b.key_preview;
+                }
+                const int cmp = CompareRows(rows[a.row_idx], rows[b.row_idx]);
+                if (cmp != 0) {
+                  return cmp < 0;
+                }
+                return a.row_idx < b.row_idx;
+              });
+  } else {
+    std::sort(entries.begin(), entries.end(),
+              [this, &rows](const SortIndexEntry& a,
+                            const SortIndexEntry& b) noexcept {
+                const int cmp = CompareRows(rows[a.row_idx], rows[b.row_idx]);
+                if (cmp != 0) {
+                  return cmp < 0;
+                }
+                return a.row_idx < b.row_idx;
+              });
+  }
+
+  order_out->resize(keep_n);
+  for (size_t i = 0; i < keep_n; ++i) {
+    (*order_out)[i] = entries[i].row_idx;
+  }
 }
 
 // P34/61: identical to CompareRows but over the per-stream cached key cells
@@ -565,6 +805,8 @@ void ExternalSorter::Reset() noexcept {
   // T3462: Reset is noexcept; shrink_to_fit's realloc could throw (and
   // terminate).  Swap with an empty vector instead.
   std::vector<Row>().swap(run_rows_);
+  in_mem_order_.clear();
+  std::vector<uint32_t>().swap(in_mem_order_);
   run_bytes_ = 0;
   in_limit_heap_ = false;
   in_mem_cursor_ = 0;
@@ -594,14 +836,18 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
         StatusCode::kMemoryLimitExceeded,
         "ExternalSorter exceeded memory budget with no SpillStore");
   }
+  std::vector<uint32_t> order;
+  const bool use_indexed = rows->size() <= std::numeric_limits<uint32_t>::max();
   try {
-    if (!TrySortRowsPackedTwoKey(rows)) {
+    if (use_indexed) {
+      BuildSortedOrder(*rows, &order);
+    } else {
       std::stable_sort(
           rows->begin(), rows->end(),
           [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
-    }
-    if (options_.limit.has_value() && rows->size() > *options_.limit) {
-      rows->resize(*options_.limit);
+      if (options_.limit.has_value() && rows->size() > *options_.limit) {
+        rows->resize(*options_.limit);
+      }
     }
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
@@ -620,28 +866,53 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
   RETURN_IF_FAIL(writer.EnsureOpen());
 
   std::string scratch;
-  size_t idx = 0;
-  while (idx < rows->size()) {
-    size_t batch_end = idx;
-    // Reset per batch: leaving this outside the loop makes every row after
-    // the first batch flush individually once the threshold is reached,
-    // exhausting the temporary-space budget.
-    size_t batch_bytes = 0;
-    while (batch_end < rows->size() && (batch_end - idx) < kWriteBatchRows) {
-      const size_t row_bytes = EstimateRowMemoryBytes((*rows)[batch_end]);
-      // A wide row must still form its own batch so the merge can progress.
-      if (batch_end != idx &&
-          row_bytes > kWriteBatchMaxBytes -
-                          std::min(batch_bytes, kWriteBatchMaxBytes)) {
-        break;
+  if (use_indexed) {
+    size_t idx = 0;
+    while (idx < order.size()) {
+      size_t batch_end = idx;
+      size_t batch_bytes = 0;
+      while (batch_end < order.size() && (batch_end - idx) < kWriteBatchRows) {
+        const size_t row_bytes =
+            EstimateRowMemoryBytes((*rows)[order[batch_end]]);
+        // A wide row must still form its own batch so the merge can progress.
+        if (batch_end != idx &&
+            row_bytes > kWriteBatchMaxBytes -
+                            std::min(batch_bytes, kWriteBatchMaxBytes)) {
+          break;
+        }
+        batch_bytes += row_bytes;
+        ++batch_end;
       }
-      batch_bytes += row_bytes;
-      ++batch_end;
+      RETURN_IF_FAIL(WriteIndexedRowBlock(
+          &writer, *rows,
+          std::span<const uint32_t>(order.data() + idx, batch_end - idx),
+          &scratch));
+      idx = batch_end;
     }
-    RETURN_IF_FAIL(WriteRowBlock(
-        &writer, std::span<const Row>(rows->data() + idx, batch_end - idx),
-        &scratch));
-    idx = batch_end;
+  } else {
+    size_t idx = 0;
+    while (idx < rows->size()) {
+      size_t batch_end = idx;
+      // Reset per batch: leaving this outside the loop makes every row after
+      // the first batch flush individually once the threshold is reached,
+      // exhausting the temporary-space budget.
+      size_t batch_bytes = 0;
+      while (batch_end < rows->size() && (batch_end - idx) < kWriteBatchRows) {
+        const size_t row_bytes = EstimateRowMemoryBytes((*rows)[batch_end]);
+        // A wide row must still form its own batch so the merge can progress.
+        if (batch_end != idx &&
+            row_bytes > kWriteBatchMaxBytes -
+                            std::min(batch_bytes, kWriteBatchMaxBytes)) {
+          break;
+        }
+        batch_bytes += row_bytes;
+        ++batch_end;
+      }
+      RETURN_IF_FAIL(WriteRowBlock(
+          &writer, std::span<const Row>(rows->data() + idx, batch_end - idx),
+          &scratch));
+      idx = batch_end;
+    }
   }
   ASSIGN_OR_RETURN(SpillSegmentId, id, writer.Finish(true));
   spilled_bytes_ += writer.BytesWritten();
@@ -1032,23 +1303,29 @@ Status ExternalSorter::Finish() {
   }
   if (!spilled_) {
     try {
+      in_mem_order_.clear();
       if (in_limit_heap_) {
         auto less_fn = [this](const Row& a, const Row& b) {
           return RowPrecedes(a, b);
         };
         std::sort_heap(run_rows_.begin(), run_rows_.end(), less_fn);
         in_limit_heap_ = false;
-      } else if (!TrySortRowsPackedTwoKey(&run_rows_)) {
+        if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
+          run_rows_.resize(*options_.limit);
+        }
+      } else if (run_rows_.size() <= std::numeric_limits<uint32_t>::max()) {
+        BuildSortedOrder(run_rows_, &in_mem_order_);
+      } else {
         std::stable_sort(
             run_rows_.begin(), run_rows_.end(),
             [this](const Row& a, const Row& b) { return RowPrecedes(a, b); });
+        if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
+          run_rows_.resize(*options_.limit);
+        }
       }
     } catch (const std::bad_alloc&) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "ExternalSorter::Finish out of memory");
-    }
-    if (options_.limit.has_value() && run_rows_.size() > *options_.limit) {
-      run_rows_.resize(*options_.limit);
     }
     in_mem_cursor_ = 0;
     emitted_rows_ = 0;
@@ -1126,6 +1403,24 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
   }
 
   if (!spilled_) {
+    if (!in_mem_order_.empty()) {
+      if (in_mem_cursor_ >= in_mem_order_.size()) {
+        return false;
+      }
+      *row_out = std::move(run_rows_[in_mem_order_[in_mem_cursor_++]]);
+      ++emitted_rows_;
+      if (in_mem_cursor_ == in_mem_order_.size()) {
+        run_rows_.clear();
+        std::vector<Row>().swap(run_rows_);
+        in_mem_order_.clear();
+        std::vector<uint32_t>().swap(in_mem_order_);
+        run_bytes_ = 0;
+        if (grant_cache_.has_value()) {
+          grant_cache_->ReleaseAll();
+        }
+      }
+      return true;
+    }
     if (in_mem_cursor_ >= run_rows_.size()) {
       return false;
     }

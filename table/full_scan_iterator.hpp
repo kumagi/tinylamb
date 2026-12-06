@@ -48,6 +48,16 @@ struct IntegerPeekCompare {
   bool operator==(const IntegerPeekCompare&) const = default;
 };
 
+// Block-level zone-map reject for binary-collated, non-interval, non-timestamp
+// VARCHAR `column <op> constant` (or literal-prefix `LIKE`) in full schema
+// index. Callers must keep the exact residual filter for surviving blocks.
+struct VarcharPeekCompare {
+  slot_t column{0};
+  BinaryOperation op{BinaryOperation::kEquals};
+  std::string constant;
+  bool operator==(const VarcharPeekCompare&) const = default;
+};
+
 [[nodiscard]] inline bool MatchIntegerCompare(int64_t left, BinaryOperation op,
                                               int64_t right,
                                               bool left_unsigned = false) {
@@ -246,6 +256,10 @@ class FullScanIterator : public IteratorBase {
       const RuntimeFilterGroup* group, std::vector<slot_t> columns,
       std::vector<uint8_t> case_insensitive) override;
   [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept override;
+  // Borrowed. The vector must outlive the scan. Applies block-level VARCHAR
+  // zone-map pruning on TLCS stub pages; callers must still evaluate the exact
+  // residual predicate on surviving rows.
+  void SetVarcharPeekCompares(const std::vector<VarcharPeekCompare>* peeks);
 
   struct MaterializeTelemetry {
     uint64_t materialized_rows{0};
@@ -388,6 +402,7 @@ class FullScanIterator : public IteratorBase {
   const std::unordered_set<int64_t>* key_filter_{nullptr};
   std::optional<slot_t> key_column_;
   const std::vector<IntegerPeekCompare>* peek_compares_{nullptr};
+  const std::vector<VarcharPeekCompare>* varchar_peek_compares_{nullptr};
   // Dynamic join filter (common/runtime_filter.hpp). Takes precedence over
   // key_filter_ when set: a group covers the exact-set, min/max and Bloom
   // shapes uniformly, so the pre-decode peek below is one call either way.

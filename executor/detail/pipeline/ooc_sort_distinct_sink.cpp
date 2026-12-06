@@ -41,14 +41,30 @@ class ExternalSorterOutputSource final : public PipelineSource {
   ExternalSorterOutputSource(
       std::unique_ptr<ExternalSorter> sorter, size_t payload_cols,
       size_t offset, std::optional<size_t> limit,
+      std::optional<std::vector<slot_t>> output_projection = std::nullopt,
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
       std::string label = "SortOutput")
       : sorter_(std::move(sorter)),
         payload_cols_(payload_cols),
         offset_(offset),
         limit_(limit),
+        output_projection_(std::move(output_projection)),
         guard_(std::move(guard)),
         label_(std::move(label)) {
+    if (output_projection_.has_value()) {
+      output_projection_unique_ = true;
+      for (size_t i = 0; i < output_projection_->size(); ++i) {
+        for (size_t j = i + 1; j < output_projection_->size(); ++j) {
+          if ((*output_projection_)[i] == (*output_projection_)[j]) {
+            output_projection_unique_ = false;
+            break;
+          }
+        }
+        if (!output_projection_unique_) {
+          break;
+        }
+      }
+    }
     // Release writer consumer guard before streaming output so downstream joins
     // / pipelines gain full memory share if any.
     guard_.reset();
@@ -77,10 +93,27 @@ class ExternalSorterOutputSource final : public PipelineSource {
         ++skipped_;
         continue;
       }
-      if (row.Count() > payload_cols_) {
-        row.values_.resize(payload_cols_);
+      if (output_projection_.has_value()) {
+        std::vector<Value> projected;
+        projected.reserve(output_projection_->size());
+        if (output_projection_unique_) {
+          for (const slot_t slot : *output_projection_) {
+            projected.push_back(
+                slot < row.Count() ? std::move(row.values_[slot]) : Value());
+          }
+        } else {
+          for (const slot_t slot : *output_projection_) {
+            projected.push_back(slot < row.Count() ? row.values_[slot]
+                                                   : Value());
+          }
+        }
+        out->Append(Row(std::move(projected)));
+      } else {
+        if (row.Count() > payload_cols_) {
+          row.values_.resize(payload_cols_);
+        }
+        out->Append(std::move(row));
       }
-      out->Append(std::move(row));
       ++emitted_;
     }
     if (out->Empty()) {
@@ -99,6 +132,8 @@ class ExternalSorterOutputSource final : public PipelineSource {
   size_t payload_cols_{0};
   size_t offset_{0};
   std::optional<size_t> limit_;
+  std::optional<std::vector<slot_t>> output_projection_;
+  bool output_projection_unique_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   size_t skipped_{0};
   size_t emitted_{0};
@@ -430,6 +465,12 @@ OocSortSink::OocSortSink(std::vector<KeySpec> keys, Schema input_schema,
       label_(std::move(label)),
       payload_cols_(input_schema_.ColumnCount()) {}
 
+void OocSortSink::SetOutputProjection(std::vector<slot_t> output_slots,
+                                      Schema output_schema) {
+  output_projection_ = std::move(output_slots);
+  output_schema_ = std::move(output_schema);
+}
+
 Status OocSortSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
   consumer_guard_.emplace(&ctx->grant);
   direct_slots_.assign(keys_.size(), std::nullopt);
@@ -477,6 +518,14 @@ Status OocSortSink::EnsureSorter(PipelineContext* ctx, size_t payload_cols) {
     return Status::kSuccess;
   }
   payload_cols_ = payload_cols;
+  if (output_projection_.has_value()) {
+    for (const slot_t slot : *output_projection_) {
+      if (slot >= payload_cols_) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "sort output projection slot is out of range");
+      }
+    }
+  }
   // Computed-key and seq columns are appended after the payload; every
   // sorter index must fit slot_t or it aliases a real column.
   constexpr size_t kSlotCount =
@@ -603,7 +652,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
   std::shared_ptr<PipelineSource> src =
       std::make_shared<ExternalSorterOutputSource>(
           std::move(sorter_), payload_cols_, offset_, limit_,
-          std::move(consumer_guard_), label_ + "Output");
+          output_projection_, std::move(consumer_guard_), label_ + "Output");
   consumer_guard_.reset();
   return src;
 }

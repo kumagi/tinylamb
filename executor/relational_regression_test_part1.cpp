@@ -1701,5 +1701,201 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
+TEST_F(RelationalRegressionTest,
+       GroupedNumericHashSupportsDateAndBinaryVarcharKeys) {
+  const size_t before = QueryMemoryBudget::Global().Used();
+  {
+    relational_detail::GroupedNumericHash table({0, 1, 2, 3, 4, 5});
+    auto sink = table.Sink();
+    Schema schema(
+        "", {Column("d", ValueType::kDate), Column("s", ValueType::kVarChar),
+             Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("k3", ValueType::kInt64), Column("k4", ValueType::kInt64),
+             Column("v", ValueType::kVarChar)});
+    auto begun = sink.begin(schema, 4, 2);
+    ASSERT_TRUE(begun.HasValue());
+    ASSERT_TRUE(begun.Value());
+
+    const std::vector<Value> row0{Value::DateFromDays(19000),
+                                  Value("Alpha"),
+                                  Value(int64_t{1}),
+                                  Value(int64_t{2}),
+                                  Value(int64_t{3}),
+                                  Value(int64_t{4}),
+                                  Value("hit0")};
+    const std::vector<Value> row1{Value::DateFromDays(19000),
+                                  Value("alpha"),
+                                  Value(int64_t{1}),
+                                  Value(int64_t{2}),
+                                  Value(int64_t{3}),
+                                  Value(int64_t{4}),
+                                  Value("lower")};
+    const std::vector<Value> row2{Value::DateFromDays(19000), Value(),
+                                  Value(int64_t{1}),          Value(int64_t{2}),
+                                  Value(int64_t{3}),          Value(int64_t{4}),
+                                  Value("null_key")};
+    const std::vector<Value> row3{Value::DateFromDays(19001), Value(""),
+                                  Value(int64_t{1}),          Value(int64_t{2}),
+                                  Value(int64_t{3}),          Value(int64_t{4}),
+                                  Value("empty_str")};
+    ASSERT_EQ(sink.push(0, 0, row0), Status::kSuccess);
+    ASSERT_EQ(sink.push(0, 1, row1), Status::kSuccess);
+    ASSERT_EQ(sink.push(1, 2, row2), Status::kSuccess);
+    ASSERT_EQ(sink.push(1, 3, row3), Status::kSuccess);
+    ASSERT_TRUE(table.Supported());
+
+    const std::array<size_t, 6> keys{0, 1, 2, 3, 4, 5};
+    std::vector<std::string> matched;
+    table.Matches(row0, keys, [&](auto row) {
+      matched.emplace_back(row[6].Get().AsStringView());
+    });
+    EXPECT_EQ(matched, std::vector<std::string>({"hit0"}));
+
+    // INT64 probe must not match a DATE key with the same numeric days value.
+    std::vector<Value> wrong_type_probe = row0;
+    wrong_type_probe[0] = Value(int64_t{19000});
+    size_t wrong_type_hits = 0;
+    table.Matches(wrong_type_probe, keys, [&](auto) { ++wrong_type_hits; });
+    EXPECT_EQ(wrong_type_hits, 0U);
+
+    // ForEachKeyRow visits the 3 non-NULL key rows.
+    size_t non_null_keys = 0;
+    table.ForEachKeyRow([&](auto) { ++non_null_keys; });
+    EXPECT_EQ(non_null_keys, 3U);
+  }
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), before);
+
+  // Case-insensitive VARCHAR key column must decline the binary fast path.
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(2);
+  relational_detail::GroupedNumericHash ci_hash({0});
+  auto ci_sink = ci_hash.Sink();
+  auto ci_begun = ci_sink.begin(Schema("", {ci_col}), 4, 1);
+  ASSERT_TRUE(ci_begun.HasValue());
+  EXPECT_FALSE(ci_begun.Value());
+}
+
+TEST_F(RelationalRegressionTest,
+       PredicateTransferSupportsDateAndBinaryVarcharKeys) {
+  {
+    auto context = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        rs_->CreateTable(context, Schema("TransferDateStrFact",
+                                         {Column("d", ValueType::kInt64),
+                                          Column("dt", ValueType::kDate),
+                                          Column("tag", ValueType::kVarChar),
+                                          Column("v", ValueType::kInt64)})));
+    for (int64_t k = 0; k < 2048; ++k) {
+      const Value dt = Value::DateFromDays(19000 + (k % 512));
+      const Value tag("k" + std::to_string(k));
+      for (int n = 0; n < 3; ++n) {
+        ASSERT_SUCCESS(
+            fact.Insert(context.txn_, Row({Value(1), dt, tag, Value(1)}))
+                .GetStatus());
+      }
+    }
+    ASSERT_SUCCESS(
+        fact.Insert(context.txn_, Row({Value(1), Value::DateFromDays(19007),
+                                       Value("K7"), Value(100)}))
+            .GetStatus());
+    ASSERT_SUCCESS(fact.Insert(context.txn_,
+                               Row({Value(1), Value(), Value("k7"), Value(50)}))
+                       .GetStatus());
+    ASSERT_SUCCESS(context.PreCommit());
+  }
+  RelationalRun(*rs_, "CREATE TABLE TransferDateStrDim(d INT64)");
+  RelationalRun(*rs_, "INSERT INTO TransferDateStrDim VALUES(1)");
+  RelationalRun(
+      *rs_,
+      "CREATE TABLE TransferDateStrB(dt DATE,tag STRING,g INT64,v INT64)");
+  RelationalRun(
+      *rs_,
+      "CREATE TABLE TransferDateStrC(dt DATE,tag STRING,g INT64,v INT64)");
+  {
+    auto context = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_b,
+                          context.GetTable("TransferDateStrB"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_c,
+                          context.GetTable("TransferDateStrC"));
+    ASSERT_SUCCESS(
+        tbl_b
+            ->Insert(context.txn_, Row({Value::DateFromDays(19007), Value("k7"),
+                                        Value(1), Value(-3)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl_b
+            ->Insert(context.txn_, Row({Value::DateFromDays(19007), Value("k7"),
+                                        Value(2), Value(4)}))
+            .GetStatus());
+    ASSERT_SUCCESS(tbl_b
+                       ->Insert(context.txn_, Row({Value(), Value("k7"),
+                                                   Value(3), Value(100)}))
+                       .GetStatus());
+    for (int64_t k = 10000; k < 12048; ++k) {
+      ASSERT_SUCCESS(tbl_b
+                         ->Insert(context.txn_,
+                                  Row({Value::DateFromDays(20000 + (k % 512)),
+                                       Value("k" + std::to_string(k)), Value(1),
+                                       Value(1)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        tbl_c
+            ->Insert(context.txn_, Row({Value::DateFromDays(19007), Value("k7"),
+                                        Value(1), Value(5)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl_c
+            ->Insert(context.txn_, Row({Value::DateFromDays(19017),
+                                        Value("k17"), Value(1), Value(2)}))
+            .GetStatus());
+    ASSERT_SUCCESS(context.PreCommit());
+  }
+
+  const std::string prefix =
+      "WITH a AS (SELECT f.dt,f.tag,SUM(f.v) AS v FROM TransferDateStrFact f "
+      "JOIN TransferDateStrDim d ON f.d=d.d GROUP BY f.dt,f.tag),"
+      "b AS (SELECT f.dt,f.tag,f.g,SUM(f.v) AS v FROM TransferDateStrB f "
+      "JOIN TransferDateStrDim d ON d.d=1 GROUP BY f.dt,f.tag,f.g),"
+      "c AS (SELECT f.dt,f.tag,f.g,SUM(f.v) AS v FROM TransferDateStrC f "
+      "JOIN TransferDateStrDim d ON d.d=1 GROUP BY f.dt,f.tag,f.g) ";
+  const std::string tail =
+      "SELECT a.dt,a.tag,a.v,b.v,c.v FROM a LEFT JOIN b ON a.dt=b.dt AND "
+      "a.tag=b.tag LEFT JOIN c ON c.tag=a.tag AND c.dt=a.dt ";
+  const std::string sql =
+      prefix + tail +
+      "WHERE COALESCE(b.v,0)>0 OR COALESCE(c.v,0)>0 ORDER BY a.tag,b.v";
+  const std::vector<Row> expected{Row({Value::DateFromDays(19017), Value("k17"),
+                                       Value(3), Value(), Value(2)}),
+                                  Row({Value::DateFromDays(19007), Value("k7"),
+                                       Value(3), Value(-3), Value(5)}),
+                                  Row({Value::DateFromDays(19007), Value("k7"),
+                                       Value(3), Value(4), Value(5)})};
+  const auto counter = [](const std::string& explain, std::string_view name) {
+    const auto at = explain.find(name);
+    if (at == std::string::npos) {
+      return size_t{0};
+    }
+    return static_cast<size_t>(std::stoull(explain.substr(at + name.size())));
+  };
+
+  EXPECT_EQ(RelationalRun(*rs_, sql, /*force_relational=*/true), expected);
+  const auto explain = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
+  EXPECT_GE(counter(explain, "transfer_scan_tested="), 6146U) << explain;
+  EXPECT_GT(counter(explain, "transfer_scan_rejected="), 6000U) << explain;
+  EXPECT_EQ(counter(explain, "transfer_seed_rows="), 6146U) << explain;
+
+  // Without a null-rejecting WHERE, unmatched LEFT rows (including 'K7' and
+  // NULL dt) must be preserved and transfer must not prune the scan.
+  EXPECT_EQ(
+      RelationalRun(*rs_, prefix + tail, /*force_relational=*/true).size(),
+      2051U);
+  EXPECT_EQ(
+      counter(ExplainAnalyze(*rs_, prefix + tail, /*force_relational=*/true),
+              "transfer_scan_tested="),
+      0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

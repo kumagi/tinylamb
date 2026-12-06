@@ -305,8 +305,9 @@ class ProcessMemoryBudget {
   // enforce the budget and may refresh the RSS sample.
   [[nodiscard]] size_t Available() const noexcept;
 
-  // True if `bytes` could be admitted into `pool` under the soft cap and live
-  // OS RSS pressure.
+  // True if `bytes` could be admitted into `pool` under the soft cap and the
+  // most recent cached OS RSS sample (pure read; does not refresh /proc —
+  // reservation paths and UnderMemoryPressure() refresh the sample).
   [[nodiscard]] bool CanReserve(MemoryPoolKind pool,
                                 size_t bytes) const noexcept;
   [[nodiscard]] bool CanReserve(size_t bytes) const noexcept {

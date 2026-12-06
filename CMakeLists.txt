@@ -910,6 +910,10 @@ set(_import_layers ${TINYLAMB_LAYER_LIBS})
 list(REMOVE_ITEM _import_layers tinylamb_executor)
 tinylamb_link_layer_group(tinylamb_import PRIVATE ${_import_layers})
 
+add_executable(tinylamb_worker cloud/flock/worker.cpp)
+tinylamb_apply_options(tinylamb_worker)
+target_link_libraries(tinylamb_worker PRIVATE tinylamb::sql)
+
 add_executable(tinylamb_server server/postgres_server_main.cpp)
 tinylamb_apply_options(tinylamb_server)
 target_link_libraries(tinylamb_server PRIVATE tinylamb::postgres_server)
@@ -1713,6 +1717,21 @@ endif()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME tinylamb_flock_protocol
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/flock_test.py")
+    set_tests_properties(tinylamb_flock_protocol PROPERTIES TIMEOUT 60)
+    add_test(NAME tinylamb_flock_join
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/join_test.py"
+                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
+    set_tests_properties(tinylamb_flock_join PROPERTIES TIMEOUT 60)
+    add_test(NAME tinylamb_flock_catalog
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/catalog_test.py"
+                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
+    set_tests_properties(tinylamb_flock_catalog PROPERTIES TIMEOUT 60)
+    add_test(NAME tinylamb_flock_native_batch
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/native_batch_test.py"
+                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
+    set_tests_properties(tinylamb_flock_native_batch PROPERTIES TIMEOUT 60)
     add_test(NAME tinylamb_offline_import
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/import_test.py"
                      "$<TARGET_FILE:tinylamb_import>")

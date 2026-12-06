@@ -1729,12 +1729,35 @@ bool TryParallelTableScan(
                   block_starts[b] + lstable_store->blocks[b].row_count;
             }
 
+            bool use_columnar_gather = columnar_output && ncols > 0 &&
+                                       Relation::HasAmpleMemoryBudget();
+            for (size_t c = 0; c < ncols && use_columnar_gather; ++c) {
+              const Column& col = result_schema.GetColumn(c);
+              const ValueType vt = col.Type();
+              if ((vt != ValueType::kInt64 && vt != ValueType::kDate &&
+                   vt != ValueType::kDouble && vt != ValueType::kVarChar) ||
+                  col.IsUnsigned()) {
+                use_columnar_gather = false;
+              }
+            }
+            const bool can_try_bc_filter =
+                use_columnar_gather && scan_filter->simple.empty() &&
+                scan_filter->prefix_in.empty() &&
+                scan_filter->prebuilt_membership.empty() &&
+                scan_filter->prebuilt_scalar_compare.empty() &&
+                scan_filter->disjunctive_branches.empty() &&
+                scan_filter->residual_bytecode.has_value() &&
+                scan_filter->residual_bytecode->FastInterpretable();
+
             const size_t nmat_workers =
                 (threads > 1 && nsurv >= 256)
                     ? std::min<size_t>(static_cast<size_t>(threads),
                                        (nsurv + 255) / 256)
                     : 1;
-            std::vector<std::vector<Row>> shard_rows(nmat_workers);
+            std::vector<std::vector<Row>> shard_rows(
+                use_columnar_gather ? 0 : nmat_workers);
+            std::vector<ColumnarTable> shard_columnar(
+                use_columnar_gather ? nmat_workers : 0);
             std::vector<Status> shard_err(nmat_workers, Status::kSuccess);
 
             auto mat_worker = [&](size_t wid) {
@@ -1743,8 +1766,6 @@ bool TryParallelTableScan(
               if (begin >= end) {
                 return;
               }
-              auto& out_rows = shard_rows[wid];
-              out_rows.reserve(end - begin);
               LSTableStore::LazyBlockScratch scratch;
               const uint32_t first_gi = filtered.row_indices[begin];
               auto it =
@@ -1760,6 +1781,300 @@ bool TryParallelTableScan(
               std::vector<Value> row_vals;
               row_vals.reserve(ncols);
               Status filter_status = Status::kSuccess;
+
+              if (use_columnar_gather) {
+                ColumnarChunk cur_chunk;
+                bool cur_init = false;
+                auto flush_chunk = [&]() {
+                  if (!cur_init || cur_chunk.rows == 0) {
+                    return;
+                  }
+                  shard_columnar[wid].AppendChunk(std::move(cur_chunk));
+                  cur_chunk = ColumnarChunk{};
+                  cur_init = false;
+                };
+
+                std::vector<uint32_t> blk_sel;
+                std::vector<uint32_t> passed_sel;
+                std::vector<BytecodeColumnView> bc_views;
+                std::vector<int64_t> bc_out_ints;
+                std::vector<uint8_t> bc_out_nulls;
+                std::vector<Value> bc_out_fallback;
+
+                auto process_block = [&](const LSTablePageBlock& blk) -> bool {
+                  if (blk_sel.empty()) {
+                    return true;
+                  }
+                  passed_sel.clear();
+                  bool filtered_by_bc = false;
+                  if (can_try_bc_filter) {
+                    bc_views.resize(ncols);
+                    bool views_ok = true;
+                    for (size_t c = 0; c < ncols; ++c) {
+                      const auto& cb = blk.columns[proj_to_full[c]];
+                      const ValueType vt = result_schema.GetColumn(c).Type();
+                      BytecodeColumnView v{};
+                      if (cb.type == ValueType::kNull) {
+                        v.type = ValueType::kNull;
+                        v.has_null = true;
+                        v.is_uniform = true;
+                      } else if (cb.is_unsigned || !cb.HasRawIntCells() ||
+                                 cb.type != vt ||
+                                 (vt != ValueType::kInt64 &&
+                                  vt != ValueType::kDate &&
+                                  vt != ValueType::kDouble)) {
+                        views_ok = false;
+                        break;
+                      } else {
+                        v.type = vt;
+                        v.is_uniform = true;
+                        v.has_null = cb.has_null;
+                        if (cb.has_null) {
+                          v.nulls = !cb.nulls_view.empty()
+                                        ? cb.nulls_view.data()
+                                        : (cb.nulls.empty() ? nullptr
+                                                            : cb.nulls.data());
+                          if (v.nulls == nullptr) {
+                            views_ok = false;
+                            break;
+                          }
+                        }
+                        if (vt == ValueType::kDouble) {
+                          v.raw_double_bits = cb.int_cells.data();
+                        } else {
+                          v.ints = cb.int_cells.data();
+                        }
+                      }
+                      bc_views[c] = v;
+                    }
+                    if (views_ok) {
+                      bc_out_ints.clear();
+                      bc_out_nulls.clear();
+                      bc_out_fallback.clear();
+                      BytecodeColumnSink sink;
+                      sink.ints = &bc_out_ints;
+                      sink.nulls = &bc_out_nulls;
+                      sink.fallback = &bc_out_fallback;
+                      Status bc_err = Status::kSuccess;
+                      const auto st = scan_filter->residual_bytecode
+                                          ->TryEvaluateColumnarBatch(
+                                              bc_views, blk_sel.data(),
+                                              blk_sel.size(), &sink, &bc_err);
+                      if (st == BytecodeProgram::FastEval::kDone) {
+                        filtered_by_bc = true;
+                        passed_sel.reserve(blk_sel.size());
+                        if (sink.is_uniform && sink.type == ValueType::kInt64 &&
+                            bc_out_ints.size() == blk_sel.size()) {
+                          if (!sink.has_null) {
+                            for (size_t i = 0; i < blk_sel.size(); ++i) {
+                              if (bc_out_ints[i] != 0) {
+                                passed_sel.push_back(blk_sel[i]);
+                              }
+                            }
+                          } else {
+                            for (size_t i = 0; i < blk_sel.size(); ++i) {
+                              if (bc_out_nulls[i] == 0 && bc_out_ints[i] != 0) {
+                                passed_sel.push_back(blk_sel[i]);
+                              }
+                            }
+                          }
+                        } else if (!sink.is_uniform &&
+                                   bc_out_fallback.size() == blk_sel.size()) {
+                          for (size_t i = 0; i < blk_sel.size(); ++i) {
+                            if (!bc_out_fallback[i].IsNull() &&
+                                bc_out_fallback[i].Truthy()) {
+                              passed_sel.push_back(blk_sel[i]);
+                            }
+                          }
+                        }
+                      }
+                      // On kError or kUnsupported, fall through to
+                      // MatchScanFilter so tolerant-WHERE error suppression
+                      // and canonical fallback semantics are preserved.
+                    }
+                  }
+                  if (!filtered_by_bc) {
+                    passed_sel.reserve(blk_sel.size());
+                    for (const uint32_t lr : blk_sel) {
+                      row_vals.clear();
+                      for (size_t c = 0; c < ncols; ++c) {
+                        const auto& cb = blk.columns[proj_to_full[c]];
+                        if (cb.type == ValueType::kNull || cb.IsNull(lr)) {
+                          row_vals.emplace_back();
+                          continue;
+                        }
+                        switch (result_schema.GetColumn(c).Type()) {
+                          case ValueType::kInt64: {
+                            Value v(cb.IntAt(lr));
+                            if (cb.is_unsigned) {
+                              v.SetUnsigned();
+                            }
+                            row_vals.push_back(std::move(v));
+                            break;
+                          }
+                          case ValueType::kDate:
+                            row_vals.push_back(
+                                Value::DateFromDays(cb.IntAt(lr)));
+                            break;
+                          case ValueType::kDouble: {
+                            const int64_t bits = cb.IntAt(lr);
+                            double d = 0.0;
+                            std::memcpy(&d, &bits, sizeof(d));
+                            row_vals.emplace_back(d);
+                            break;
+                          }
+                          case ValueType::kVarChar:
+                            row_vals.emplace_back(
+                                std::string(cb.VarcharAt(lr)));
+                            break;
+                          default:
+                            row_vals.emplace_back();
+                            break;
+                        }
+                      }
+                      Row row(row_vals);
+                      if (MatchScanFilter(row, result_schema, *scan_filter,
+                                          outer, context, ctes, &filter_status,
+                                          &lookup_cache)) {
+                        passed_sel.push_back(lr);
+                      } else if (filter_status != Status::kSuccess) {
+                        shard_err[wid] = filter_status;
+                        return false;
+                      }
+                    }
+                  }
+                  if (passed_sel.empty()) {
+                    return true;
+                  }
+
+                  // Gather surviving rows directly into typed ColumnarColumn
+                  // buffers (preserving dictionary/zero-copy slices for
+                  // resident blocks, and arena-backed strings for lazy blocks).
+                  size_t off = 0;
+                  while (off < passed_sel.size()) {
+                    if (!cur_init) {
+                      cur_chunk.InitFromSchema(result_schema, 0);
+                      cur_init = true;
+                    }
+                    const size_t prev_rows = cur_chunk.rows;
+                    const size_t n = std::min(kColumnarChunkRows - prev_rows,
+                                              passed_sel.size() - off);
+                    const uint32_t* sel_slice = passed_sel.data() + off;
+                    if (!lstable_store->is_block_lazy) {
+                      cur_chunk.AppendKeepaliveUnique(lstable_store);
+                      for (size_t c = 0; c < ncols; ++c) {
+                        AppendLSTableColumnSlice(
+                            blk.columns[proj_to_full[c]], lstable_store, 0,
+                            sel_slice, n, &cur_chunk.columns[c], prev_rows);
+                      }
+                    } else {
+                      for (size_t c = 0; c < ncols; ++c) {
+                        const auto& cb = blk.columns[proj_to_full[c]];
+                        ColumnarColumn& dst = cur_chunk.columns[c];
+                        if (cb.type == ValueType::kNull) {
+                          for (size_t i = 0; i < n; ++i) {
+                            dst.AppendNull(prev_rows + i);
+                          }
+                          continue;
+                        }
+                        if (dst.type == ValueType::kInt64 ||
+                            dst.type == ValueType::kDate) {
+                          if (dst.ints.capacity() < prev_rows + n) {
+                            dst.ints.reserve(
+                                std::max(kColumnarChunkRows, prev_rows + n));
+                          }
+                        } else if (dst.type == ValueType::kDouble) {
+                          if (dst.doubles.capacity() < prev_rows + n) {
+                            dst.doubles.reserve(
+                                std::max(kColumnarChunkRows, prev_rows + n));
+                          }
+                        } else if (dst.type == ValueType::kVarChar) {
+                          if (dst.strings.capacity() < prev_rows + n) {
+                            dst.strings.reserve(
+                                std::max(kColumnarChunkRows, prev_rows + n));
+                          }
+                        }
+                        for (size_t i = 0; i < n; ++i) {
+                          const uint32_t lr = sel_slice[i];
+                          if (cb.IsNull(lr)) {
+                            dst.AppendNull(prev_rows + i);
+                            continue;
+                          }
+                          if (dst.has_null) {
+                            dst.nulls.push_back(0);
+                          }
+                          if (dst.type == ValueType::kInt64 ||
+                              dst.type == ValueType::kDate) {
+                            dst.ints.push_back(cb.IntAt(lr));
+                          } else if (dst.type == ValueType::kDouble) {
+                            dst.doubles.push_back(
+                                std::bit_cast<double>(cb.IntAt(lr)));
+                          } else if (dst.type == ValueType::kVarChar) {
+                            dst.strings.push_back(dst.EnsureLocalArena()->Store(
+                                cb.VarcharAt(lr)));
+                          }
+                        }
+                      }
+                    }
+                    cur_chunk.rows += n;
+                    off += n;
+                    if (cur_chunk.rows >= kColumnarChunkRows) {
+                      flush_chunk();
+                    }
+                  }
+                  return true;
+                };
+
+                size_t idx = begin;
+                while (idx < end) {
+                  const uint32_t first_block_gi = filtered.row_indices[idx];
+                  while (bi < lstable_store->blocks.size() &&
+                         first_block_gi >= block_starts[bi + 1]) {
+                    ++bi;
+                  }
+                  if (bi >= lstable_store->blocks.size()) {
+                    break;
+                  }
+                  if (const Status ts =
+                          Transaction::CheckThreadStatementTimeout();
+                      ts != Status::kSuccess) {
+                    shard_err[wid] = ts;
+                    return;
+                  }
+                  cur_blk = lstable_store->is_block_lazy
+                                ? lstable_store->MaterializeBlockView(
+                                      bi, &scratch, needed_cols)
+                                : &lstable_store->blocks[bi];
+                  const uint64_t blk_begin_gi = block_starts[bi];
+                  const uint64_t blk_end_gi = block_starts[bi + 1];
+                  blk_sel.clear();
+                  while (idx < end && filtered.row_indices[idx] < blk_end_gi) {
+                    const auto lr = static_cast<uint32_t>(
+                        filtered.row_indices[idx] - blk_begin_gi);
+                    ++idx;
+                    if (cur_blk == nullptr) {
+                      continue;
+                    }
+                    if (active_lstable_rf != nullptr &&
+                        full_key_column.has_value()) {
+                      const auto& kcol = cur_blk->columns[*full_key_column];
+                      if (kcol.IsNull(lr) ||
+                          active_lstable_rf->Reject(kcol.IntAt(lr))) {
+                        continue;
+                      }
+                    }
+                    blk_sel.push_back(lr);
+                  }
+                  if (cur_blk != nullptr && !process_block(*cur_blk)) {
+                    return;
+                  }
+                }
+                flush_chunk();
+                return;
+              }
+
+              auto& out_rows = shard_rows[wid];
+              out_rows.reserve(end - begin);
 
               for (size_t idx = begin; idx < end; ++idx) {
                 const uint32_t gi = filtered.row_indices[idx];
@@ -1856,14 +2171,32 @@ bool TryParallelTableScan(
               }
             }
             size_t total_out = 0;
-            for (const auto& sr : shard_rows) {
-              total_out += sr.size();
-            }
-            result->schema = result_schema;
-            result->rows.reserve(total_out);
-            for (auto& sr : shard_rows) {
-              for (auto& r : sr) {
-                result->AddRow(std::move(r));
+            if (use_columnar_gather) {
+              auto merged = std::make_shared<ColumnarTable>();
+              for (size_t w = 0; w < nmat_workers; ++w) {
+                merged->AppendTable(std::move(shard_columnar[w]));
+              }
+              total_out = merged->total_rows;
+              bool all_uniform_non_null = false;
+              if (total_out > 0) {
+                result->schema = RefineSchemaFromColumnarTable(
+                    result_schema, *merged, &all_uniform_non_null);
+              } else {
+                result->schema = result_schema;
+              }
+              result->SetColumnarTable(std::move(merged), all_uniform_non_null);
+              result->peak_intermediate_rows =
+                  std::max(result->peak_intermediate_rows, total_out);
+            } else {
+              for (const auto& sr : shard_rows) {
+                total_out += sr.size();
+              }
+              result->schema = result_schema;
+              result->rows.reserve(total_out);
+              for (auto& sr : shard_rows) {
+                for (auto& r : sr) {
+                  result->AddRow(std::move(r));
+                }
               }
             }
             if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") !=
@@ -1881,14 +2214,13 @@ bool TryParallelTableScan(
                   "[pax-jit-scan] rows=%llu surv=%zu out=%zu "
                   "jit_ms=%.3f mat_ms=%.3f str=%zu dbl=%zu int=%zu\n",
                   static_cast<unsigned long long>(lstable_store->total_rows),
-                  nsurv, result->rows.size(), jit_ms, mat_ms, str_preds.size(),
+                  nsurv, total_out, jit_ms, mat_ms, str_preds.size(),
                   dbl_preds.size(), int_preds.size());
             }
             if (context.execution_runtime() != nullptr) {
               context.execution_runtime()->scan_rows +=
                   lstable_store->total_rows;
-              context.execution_runtime()->scan_output_rows +=
-                  result->rows.size();
+              context.execution_runtime()->scan_output_rows += total_out;
             }
             return true;
           }

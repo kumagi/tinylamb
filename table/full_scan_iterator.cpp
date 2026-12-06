@@ -735,7 +735,9 @@ void FullScanIterator::SeekVisibleRow() {
     }
     if (!stub_zone_maps_pass_ && pos_.slot < stub_block_row_count_) {
       stub_zone_maps_pass_ = backing_tlcs_->BlockMatchesZoneMaps(
-          stub_block_idx_, peek_compares_, runtime_filter_, key_column_);
+          stub_block_idx_, peek_compares_, runtime_filter_, key_column_,
+          varchar_peek_compares_,
+          table_ != nullptr ? &table_->GetSchema() : nullptr);
     }
     if (!stub_zone_maps_pass_ || pos_.slot >= stub_block_row_count_) {
       if (!AdvanceFromStubPage()) {
@@ -1677,6 +1679,14 @@ void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
     key_peek_built_ = false;
   }
   if (runtime_filter_ != nullptr) {
+    ReseekWithRuntimeFilters();
+  }
+}
+
+void FullScanIterator::SetVarcharPeekCompares(
+    const std::vector<VarcharPeekCompare>* peeks) {
+  varchar_peek_compares_ = peeks;
+  if (varchar_peek_compares_ != nullptr && !varchar_peek_compares_->empty()) {
     ReseekWithRuntimeFilters();
   }
 }
@@ -3123,8 +3133,10 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
     ClearStubBlockState();
     return 0;
   }
-  if (!tlcs->BlockMatchesZoneMaps(stub_block_idx_, peek_compares_,
-                                  runtime_filter_, key_column_) ||
+  if (!tlcs->BlockMatchesZoneMaps(
+          stub_block_idx_, peek_compares_, runtime_filter_, key_column_,
+          varchar_peek_compares_,
+          table_ != nullptr ? &table_->GetSchema() : nullptr) ||
       pos_.slot >= stub_block_row_count_) {
     if (!AdvanceFromStubPage()) {
       pos_.page_id = ~0ULL;

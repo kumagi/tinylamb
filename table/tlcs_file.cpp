@@ -3659,10 +3659,181 @@ bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
   return false;
 }
 
+namespace {
+
+bool HasTrailingUnescapedBackslashLocal(std::string_view pattern) noexcept {
+  size_t trailing = 0;
+  for (size_t i = pattern.size(); i > 0 && pattern[i - 1] == '\\'; --i) {
+    ++trailing;
+  }
+  return (trailing & 1U) != 0;
+}
+
+bool ExtractLikeLiteralPrefix(std::string_view pattern, std::string* prefix_out,
+                              bool* has_wildcard_out) {
+  prefix_out->clear();
+  *has_wildcard_out = false;
+  if (HasTrailingUnescapedBackslashLocal(pattern)) {
+    return false;
+  }
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char ch = pattern[i];
+    if (ch == '\\') {
+      if (i + 1 < pattern.size()) {
+        prefix_out->push_back(pattern[++i]);
+      } else {
+        return false;
+      }
+    } else if (ch == '%' || ch == '_') {
+      *has_wildcard_out = true;
+      break;
+    } else {
+      prefix_out->push_back(ch);
+    }
+  }
+  return true;
+}
+
+bool ComputePrefixUpperBound(std::string_view prefix, std::string* upper_out) {
+  for (size_t i = prefix.size(); i > 0; --i) {
+    const auto byte = static_cast<uint8_t>(prefix[i - 1]);
+    if (byte < 0xFFU) {
+      upper_out->assign(prefix.substr(0, i));
+      (*upper_out)[i - 1] = static_cast<char>(byte + 1U);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool NarrowDictStringMayMatch(std::string_view entry, BinaryOperation op,
+                              std::string_view constant,
+                              std::string_view like_prefix,
+                              bool like_has_wildcard, bool like_has_upper,
+                              std::string_view like_upper) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return entry == constant;
+    case BinaryOperation::kNotEquals:
+      return entry != constant;
+    case BinaryOperation::kLessThan:
+      return entry < constant;
+    case BinaryOperation::kLessThanEquals:
+      return entry <= constant;
+    case BinaryOperation::kGreaterThan:
+      return entry > constant;
+    case BinaryOperation::kGreaterThanEquals:
+      return entry >= constant;
+    case BinaryOperation::kLike:
+      if (!like_has_wildcard) {
+        return entry == like_prefix;
+      }
+      if (like_prefix.empty()) {
+        return true;
+      }
+      if (entry < like_prefix) {
+        return false;
+      }
+      if (like_has_upper && entry >= like_upper) {
+        return false;
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
+}  // namespace
+
+bool TlcsFile::VarcharBoundMayMatch(const VarcharBlockBound& bound,
+                                    BinaryOperation op,
+                                    std::string_view constant) noexcept try {
+  if (op == BinaryOperation::kLike) {
+    std::string prefix;
+    bool has_wildcard = false;
+    if (!ExtractLikeLiteralPrefix(constant, &prefix, &has_wildcard)) {
+      return true;
+    }
+    if (bound.is_const_null) {
+      return false;
+    }
+    if (!bound.has_min_max) {
+      return true;
+    }
+    const std::string_view min_sv(bound.min_prefix.data(), bound.min_len);
+    const std::string_view max_sv(bound.max_prefix.data(), bound.max_len);
+    const auto min_gt = [&](std::string_view c) noexcept {
+      return bound.min_truncated ? (min_sv >= c) : (min_sv > c);
+    };
+    const auto min_ge = [&](std::string_view c) noexcept {
+      return min_sv >= c;
+    };
+    const auto max_lt = [&](std::string_view c) noexcept {
+      return bound.max_truncated ? (max_sv < c && !c.starts_with(max_sv))
+                                 : (max_sv < c);
+    };
+    if (!has_wildcard) {
+      return !min_gt(prefix) && !max_lt(prefix);
+    }
+    if (prefix.empty()) {
+      return true;
+    }
+    if (max_lt(prefix)) {
+      return false;
+    }
+    std::string upper;
+    if (ComputePrefixUpperBound(prefix, &upper) && min_ge(upper)) {
+      return false;
+    }
+    return true;
+  }
+  if (bound.is_const_null) {
+    return false;
+  }
+  if (!bound.has_min_max) {
+    return true;
+  }
+  const std::string_view min_sv(bound.min_prefix.data(), bound.min_len);
+  const std::string_view max_sv(bound.max_prefix.data(), bound.max_len);
+  const auto min_gt = [&](std::string_view c) noexcept {
+    return bound.min_truncated ? (min_sv >= c) : (min_sv > c);
+  };
+  const auto min_ge = [&](std::string_view c) noexcept { return min_sv >= c; };
+  const auto max_lt = [&](std::string_view c) noexcept {
+    return bound.max_truncated ? (max_sv < c && !c.starts_with(max_sv))
+                               : (max_sv < c);
+  };
+  const auto max_le = [&](std::string_view c) noexcept {
+    return bound.max_truncated ? (max_sv < c && !c.starts_with(max_sv))
+                               : (max_sv <= c);
+  };
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return !min_gt(constant) && !max_lt(constant);
+    case BinaryOperation::kNotEquals:
+      return bound.has_null || bound.min_truncated || bound.max_truncated ||
+             min_sv != constant || max_sv != constant;
+    case BinaryOperation::kLessThan:
+      return !min_ge(constant);
+    case BinaryOperation::kLessThanEquals:
+      return !min_gt(constant);
+    case BinaryOperation::kGreaterThan:
+      return !max_le(constant);
+    case BinaryOperation::kGreaterThanEquals:
+      return !max_lt(constant);
+    default:
+      return true;
+  }
+} catch (...) {
+  return true;
+}
+
 bool TlcsFile::BlockMatchesZoneMaps(
     uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
     const RuntimeFilterGroup* runtime_filter,
-    std::optional<slot_t> runtime_filter_column) const noexcept try {
+    std::optional<slot_t> runtime_filter_column,
+    const std::vector<VarcharPeekCompare>* varchar_peeks,
+    const Schema* schema) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
     return false;
   }
@@ -3761,6 +3932,77 @@ bool TlcsFile::BlockMatchesZoneMaps(
           return false;
         }
       } else if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
+        return false;
+      }
+    }
+  }
+  if (varchar_peeks != nullptr && !varchar_peeks->empty()) {
+    for (const VarcharPeekCompare& vcmp : *varchar_peeks) {
+      if (vcmp.column >= blk.columns.size()) {
+        continue;
+      }
+      const ColumnMeta& col = blk.columns[vcmp.column];
+      if (col.type != ValueType::kVarChar) {
+        continue;
+      }
+      std::string like_prefix;
+      std::string like_upper;
+      bool like_has_wildcard = false;
+      bool like_has_upper = false;
+      if (vcmp.op == BinaryOperation::kLike) {
+        if (!ExtractLikeLiteralPrefix(vcmp.constant, &like_prefix,
+                                      &like_has_wildcard)) {
+          continue;
+        }
+        if (like_has_wildcard && !like_prefix.empty()) {
+          like_has_upper = ComputePrefixUpperBound(like_prefix, &like_upper);
+        }
+      }
+      if (col.encoding == TlcsColumnEncoding::kConstNull) {
+        return false;
+      }
+      if (col.encoding == TlcsColumnEncoding::kNarrowDict &&
+          dict_kinds_[vcmp.column] == TlcsDictKind::kCompleteNarrow) {
+        const LSTableColumnDictionary& dict = dicts_[vcmp.column];
+        const size_t entry_count = dict.StringEntryCount();
+        bool any_match = false;
+        for (size_t word_idx = 0; word_idx < col.dict_mask.size(); ++word_idx) {
+          uint64_t mask = col.dict_mask[word_idx];
+          while (mask != 0) {
+            const auto bit = static_cast<size_t>(std::countr_zero(mask));
+            mask &= (mask - 1ULL);
+            const size_t code = (word_idx << 6U) + bit;
+            if (code >= entry_count) {
+              any_match = true;
+              break;
+            }
+            if (NarrowDictStringMayMatch(dict.StringEntryAt(code), vcmp.op,
+                                         vcmp.constant, like_prefix,
+                                         like_has_wildcard, like_has_upper,
+                                         like_upper)) {
+              any_match = true;
+              break;
+            }
+          }
+          if (any_match) {
+            break;
+          }
+        }
+        if (!any_match) {
+          return false;
+        }
+        continue;
+      }
+      std::shared_ptr<const std::vector<VarcharBlockBound>> bounds =
+          GetCachedVarcharBlockBounds(vcmp.column);
+      if (!bounds && schema != nullptr) {
+        auto vb_or = GetOrComputeVarcharBlockBounds(vcmp.column, *schema);
+        if (vb_or.HasValue()) {
+          bounds = vb_or.MoveValue();
+        }
+      }
+      if (bounds && block_idx < bounds->size() &&
+          !VarcharBoundMayMatch((*bounds)[block_idx], vcmp.op, vcmp.constant)) {
         return false;
       }
     }

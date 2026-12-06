@@ -176,8 +176,9 @@ TEST(PipelineP3bTest, OocWindowSkewPartitionStreamingAndRejectsNonStreaming) {
     }
   }
 
-  // 3. Unbounded non-streaming ARRAY_AGG on an overflowing single partition
-  //    must fail explicitly with kMemoryLimitExceeded rather than OOM.
+  // 3. Unbounded ARRAY_AGG on an overflowing single partition whose single
+  //    materialized array exceeds the memory budget must fail explicitly with
+  //    kTooBigData rather than OOM.
   {
     TestKnobsGuard tight_guard(96ULL << 10);
     std::vector<NamedExpression> arr_out;
@@ -198,7 +199,7 @@ TEST(PipelineP3bTest, OocWindowSkewPartitionStreamingAndRejectsNonStreaming) {
     std::vector<Row> out =
         ExecuteSink(arr_schema, input, sink, &st, nullptr, &txn);
     EXPECT_TRUE(out.empty());
-    EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(st.GetCode(), StatusCode::kTooBigData);
   }
   EXPECT_EQ(Status::kSuccess, txn.txn_.Abort());
 }

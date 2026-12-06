@@ -300,8 +300,10 @@ class JitBranchlessProgram {
   [[nodiscard]] bool HasUncheckedFastPath() const noexcept;
 
  private:
-  explicit JitBranchlessProgram(std::shared_ptr<Impl> impl);
+  JitBranchlessProgram(std::shared_ptr<Impl> impl,
+                       std::vector<uint16_t> referenced_columns);
   std::shared_ptr<Impl> impl_;
+  std::vector<uint16_t> referenced_columns_;
 };
 
 // Shared SplitMix64 finalizer for packed 2x32 keys so C++ hash-table/radix

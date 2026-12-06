@@ -1165,4 +1165,36 @@ TEST(JitTest, KernelAndDenseSplitRadixAggAndPackedProbeCoverBranches) {
   EXPECT_TRUE(accum.has_value());
 }
 
+TEST(JitTest, BranchlessCachePreservesReferencedColumnsAcrossColumnOffsets) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kInt64)});
+  const auto bc_a = BytecodeCompiler::Compile(ColumnValueExp("a"), schema);
+  const auto bc_b = BytecodeCompiler::Compile(ColumnValueExp("b"), schema);
+  const auto bc_ca = BytecodeCompiler::Compile(
+      BinaryExpressionExp(ColumnValueExp("c"), BinaryOperation::kAdd,
+                          ColumnValueExp("a")),
+      schema);
+  const auto bc_bc = BytecodeCompiler::Compile(
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
+                          ColumnValueExp("c")),
+      schema);
+  ASSERT_TRUE(bc_a.has_value() && bc_b.has_value() && bc_ca.has_value() &&
+              bc_bc.has_value());
+
+  auto jit_a = JitBranchlessProgram::Compile(*bc_a, schema);
+  if (!jit_a) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  auto jit_b = JitBranchlessProgram::Compile(*bc_b, schema);
+  auto jit_ca = JitBranchlessProgram::Compile(*bc_ca, schema);
+  auto jit_bc = JitBranchlessProgram::Compile(*bc_bc, schema);
+  ASSERT_TRUE(jit_b.has_value() && jit_ca.has_value() && jit_bc.has_value());
+
+  EXPECT_EQ(jit_a->ReferencedColumns(), (std::vector<uint16_t>{0}));
+  EXPECT_EQ(jit_b->ReferencedColumns(), (std::vector<uint16_t>{1}));
+  EXPECT_EQ(jit_ca->ReferencedColumns(), (std::vector<uint16_t>{2, 0}));
+  EXPECT_EQ(jit_bc->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));
+}
+
 }  // namespace tinylamb

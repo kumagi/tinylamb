@@ -999,6 +999,10 @@ struct ColumnarColumn {
       size_t row_count, ColumnarColumn* flat_scratch,
       ChunkStringArena* scratch_arena) const;
 
+  [[nodiscard]] BytecodeColumnView ToBytecodeViewSlice(
+      size_t row_off, size_t row_cnt, ColumnarColumn* flat_scratch,
+      ChunkStringArena* scratch_arena) const;
+
   BytecodeColumnSink AsBytecodeSink(size_t prev_rows) noexcept {
     if (encoding != Encoding::kFlat) {
       MaterializeToFlat(prev_rows);

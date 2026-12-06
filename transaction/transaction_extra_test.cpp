@@ -37,6 +37,7 @@
 #include "gtest/gtest.h"
 #include "index/index.hpp"
 #include "index/index_schema.hpp"
+#include "page/row_page.hpp"
 #include "page/row_position.hpp"
 #include "recovery/logger.hpp"
 #include "table/iterator.hpp"
@@ -1058,6 +1059,102 @@ TEST(WriteIntentWaitTest, HolderAbortGraceAnchoredToAbortStart) {
   waiter.join();
 
   EXPECT_TRUE(waiter_acquired);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(RowPageWriteIntentTest, UpdateReleasesWriteIntentOnMvccConflict) {
+  const std::string log_name =
+      "row_page_update_intent-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  RowPage page;
+  constexpr page_id_t kPageId = 101;
+  Transaction t1 = tm.Begin();
+  const StatusOr<slot_t> inserted = page.Insert(kPageId, t1, "v1");
+  ASSERT_TRUE(inserted.HasValue());
+  const slot_t slot = inserted.Value();
+  const RowPosition pos(kPageId, slot);
+  ASSERT_EQ(tm.PreCommit(t1), Status::kSuccess);
+  Transaction t2 = tm.Begin();
+  ASSERT_EQ(page.Update(kPageId, t2, slot, "v2"), Status::kSuccess);
+  ASSERT_EQ(tm.PreCommit(t2), Status::kSuccess);
+  page.RestoreLiveSlot(slot, "v1");
+
+  Transaction t3 = tm.Begin();
+  const Status update_status = page.Update(kPageId, t3, slot, "v3");
+
+  EXPECT_EQ(update_status, Status::kConflicts);
+  EXPECT_FALSE(t3.HasWriteSet(pos));
+  Transaction t4 = tm.Begin();
+  EXPECT_TRUE(t4.TryAddWriteSet(pos));
+  EXPECT_EQ(tm.Abort(t4), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t3), Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(RowPageWriteIntentTest, DeleteReleasesWriteIntentOnMvccConflict) {
+  const std::string log_name =
+      "row_page_delete_intent-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  RowPage page;
+  constexpr page_id_t kPageId = 102;
+  Transaction t1 = tm.Begin();
+  const StatusOr<slot_t> inserted = page.Insert(kPageId, t1, "v1");
+  ASSERT_TRUE(inserted.HasValue());
+  const slot_t slot = inserted.Value();
+  const RowPosition pos(kPageId, slot);
+  ASSERT_EQ(tm.PreCommit(t1), Status::kSuccess);
+  Transaction t2 = tm.Begin();
+  ASSERT_EQ(page.Update(kPageId, t2, slot, "v2"), Status::kSuccess);
+  ASSERT_EQ(tm.PreCommit(t2), Status::kSuccess);
+  page.RestoreLiveSlot(slot, "v1");
+
+  Transaction t3 = tm.Begin();
+  const Status delete_status = page.Delete(kPageId, t3, slot);
+
+  EXPECT_EQ(delete_status, Status::kConflicts);
+  EXPECT_FALSE(t3.HasWriteSet(pos));
+  Transaction t4 = tm.Begin();
+  EXPECT_TRUE(t4.TryAddWriteSet(pos));
+  EXPECT_EQ(tm.Abort(t4), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t3), Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(IndexReservationTest,
+     ReleaseMissingOrZeroSummaryDoesNotUnderflowGlobalCounter) {
+  const std::string log_name =
+      "reservation_missing_summary-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  Transaction t1 = tm.Begin();
+  ASSERT_SUCCESS(t1.ReserveIndexUndoBytes(17, 64));
+  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
+  tm.CorruptIndexReservationOwnerSummaryForTest(17, t1.ID(),
+                                                /*erase_entry=*/true);
+  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
+
+  const Status abort1 = tm.Abort(t1);
+
+  EXPECT_EQ(abort1, Status::kSuccess);
+  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
+
+  Transaction t2 = tm.Begin();
+  ASSERT_SUCCESS(t2.ReserveIndexUndoBytes(19, 64));
+  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
+  tm.CorruptIndexReservationOwnerSummaryForTest(19, t2.ID(),
+                                                /*erase_entry=*/false);
+  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
+
+  const Status abort2 = tm.Abort(t2);
+
+  EXPECT_EQ(abort2, Status::kSuccess);
+  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
+  EXPECT_FALSE(tm.HasForeignIndexReservations(0));
   RemoveLogAndSegments(log_name);
 }
 

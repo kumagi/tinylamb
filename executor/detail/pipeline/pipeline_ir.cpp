@@ -62,6 +62,27 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   return m;
 }
 
+Status StreamingExecutorSource::Reset(PipelineContext* ctx) {
+  if (!reset_factory_) {
+    return StatusError(StatusCode::kNotImplemented,
+                       "StreamingExecutorSource does not support Reset");
+  }
+  Executor rebuilt = reset_factory_(ctx);
+  if (!rebuilt) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "StreamingExecutorSource reset factory returned null");
+  }
+  for (const auto& rf : attached_runtime_filters_) {
+    (void)rebuilt->AttachRuntimeFilter(rf.group, rf.column, rf.type);
+  }
+  for (const auto& cf : attached_composite_filters_) {
+    (void)rebuilt->AttachCompositeRuntimeFilter(cf.group, cf.columns, cf.types,
+                                                cf.case_insensitive);
+  }
+  exec_ = std::move(rebuilt);
+  return Status::kSuccess;
+}
+
 StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
                                                   DataChunk* out,
                                                   size_t max_rows) {
@@ -82,15 +103,29 @@ StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
 bool StreamingExecutorSource::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
-  return exec_ && exec_->AttachRuntimeFilter(group, column, type);
+  const bool attached =
+      exec_ && exec_->AttachRuntimeFilter(group, column, type);
+  if (attached && reset_factory_) {
+    attached_runtime_filters_.push_back(
+        AttachedRuntimeFilter{.group = group, .column = column, .type = type});
+  }
+  return attached;
 }
 
 bool StreamingExecutorSource::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
-  return exec_ && exec_->AttachCompositeRuntimeFilter(group, columns, types,
-                                                      case_insensitive);
+  const bool attached = exec_ && exec_->AttachCompositeRuntimeFilter(
+                                     group, columns, types, case_insensitive);
+  if (attached && reset_factory_) {
+    attached_composite_filters_.push_back(
+        AttachedCompositeRuntimeFilter{.group = group,
+                                       .columns = columns,
+                                       .types = types,
+                                       .case_insensitive = case_insensitive});
+  }
+  return attached;
 }
 
 std::optional<uint64_t> StreamingExecutorSource::TryExactUnfilteredRowCount(

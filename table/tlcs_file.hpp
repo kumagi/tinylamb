@@ -48,6 +48,7 @@ class RuntimeFilterGroup;
 class Table;
 class Transaction;
 struct IntegerPeekCompare;
+struct VarcharPeekCompare;
 
 // On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
 // Default writer reachability (with PaxNative enabled, the default):
@@ -388,7 +389,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] bool BlockMatchesZoneMaps(
       uint32_t block_idx, const std::vector<IntegerPeekCompare>* peek_compares,
       const RuntimeFilterGroup* runtime_filter,
-      std::optional<slot_t> runtime_filter_column) const noexcept;
+      std::optional<slot_t> runtime_filter_column,
+      const std::vector<VarcharPeekCompare>* varchar_peeks = nullptr,
+      const Schema* schema = nullptr) const noexcept;
 
   // Reads the integer/date zone-map [min_out, max_out] for `(block_idx, col)`.
   // Returns false if the block is empty, out of range, non-integer, or lacks
@@ -518,6 +521,14 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   GetCachedVarcharBlockBounds(slot_t col_idx) const noexcept;
   [[nodiscard]] StatusOr<std::shared_ptr<const std::vector<VarcharBlockBound>>>
   GetOrComputeVarcharBlockBounds(slot_t col_idx, const Schema& schema) const;
+  // Sound byte-order zone-map pruning over a single block's VarcharBlockBound
+  // for binary-collated, non-interval, non-timestamp VARCHAR comparisons
+  // (`=`, `!=`, `<`, `<=`, `>`, `>=`) and literal-prefix `LIKE`.
+  // Returns false only when NO row in the block can satisfy `col <op>
+  // constant`.
+  [[nodiscard]] static bool VarcharBoundMayMatch(
+      const VarcharBlockBound& bound, BinaryOperation op,
+      std::string_view constant) noexcept;
 
   // Bounded-cache lookup helpers for stub RowPage point reads, stub full scans,
   // and lazy page hydration on UPDATE/DELETE.

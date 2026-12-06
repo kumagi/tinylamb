@@ -801,6 +801,43 @@ llvm::Value* EmitLoadForBpOffset(llvm::IRBuilder<>& b, llvm::Value* payload_ptr,
   return b.getInt64(0);
 }
 
+// Loads 4 contiguous little-endian FOR+BP offsets (for power-of-two byte
+// widths bpv in {1, 2, 4, 8}) as `<4 x i64>`.
+llvm::Value* EmitLoadForBpOffsetVec4(llvm::IRBuilder<>& b,
+                                     llvm::Value* payload_ptr,
+                                     llvm::Value* idx_i64, uint32_t bpv) {
+  llvm::Type* i8 = b.getInt8Ty();
+  llvm::Type* i16 = b.getInt16Ty();
+  llvm::Type* i32 = b.getInt32Ty();
+  llvm::Type* i64 = b.getInt64Ty();
+  auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+  if (bpv == 1) {
+    auto* v4i8 = llvm::FixedVectorType::get(i8, 4);
+    llvm::Value* p = b.CreateInBoundsGEP(i8, payload_ptr, idx_i64);
+    return b.CreateZExt(b.CreateAlignedLoad(v4i8, p, llvm::Align(1)), v4i64);
+  }
+  if (bpv == 2) {
+    auto* v4i16 = llvm::FixedVectorType::get(i16, 4);
+    llvm::Value* p = b.CreateInBoundsGEP(i16, payload_ptr, idx_i64);
+    return b.CreateZExt(b.CreateAlignedLoad(v4i16, p, llvm::Align(1)), v4i64);
+  }
+  if (bpv == 4) {
+    auto* v4i32 = llvm::FixedVectorType::get(i32, 4);
+    llvm::Value* p = b.CreateInBoundsGEP(i32, payload_ptr, idx_i64);
+    return b.CreateZExt(b.CreateAlignedLoad(v4i32, p, llvm::Align(1)), v4i64);
+  }
+  llvm::Value* p = b.CreateInBoundsGEP(i64, payload_ptr, idx_i64);
+  return b.CreateAlignedLoad(v4i64, p, llvm::Align(1));
+}
+
+llvm::Value* EmitHorizontalSumV4I64(llvm::IRBuilder<>& b, llvm::Value* v) {
+  llvm::Value* e0 = b.CreateExtractElement(v, b.getInt64(0));
+  llvm::Value* e1 = b.CreateExtractElement(v, b.getInt64(1));
+  llvm::Value* e2 = b.CreateExtractElement(v, b.getInt64(2));
+  llvm::Value* e3 = b.CreateExtractElement(v, b.getInt64(3));
+  return b.CreateAdd(b.CreateAdd(e0, e1), b.CreateAdd(e2, e3));
+}
+
 // ============================================================================
 // 1. Compressed Single-Column Filter + Count + OffsetSum JIT Kernels
 // ============================================================================
@@ -979,21 +1016,71 @@ std::shared_ptr<KernelOwner> GetForBpFilterSumKernel(uint32_t bpv,
   auto* arg_out = fn->getArg(4);
   // For non-power-of-two widths (bpv in {3,5,6,7}), leave the last element for
   // a byte-safe tail so the fast loop can use unaligned 32/64-bit loads.
+  // For power-of-two widths (bpv in {1,2,4,8}), emit explicit `<4 x i64>`
+  // vector IR for the bulk loop and a clean scalar tail for `n % 4`.
   const bool needs_tail = (bpv == 3 || bpv == 5 || bpv == 6 || bpv == 7);
+  const bool use_vec4 = (bpv == 1 || bpv == 2 || bpv == 4 || bpv == 8);
   llvm::Value* fast_limit =
       needs_tail
           ? b.CreateSelect(b.CreateICmpUGT(arg_n, b.getInt64(0)),
                            b.CreateSub(arg_n, b.getInt64(1)), b.getInt64(0))
           : arg_n;
-  b.CreateBr(loop_hdr);
+
+  llvm::BasicBlock* scalar_pred = entry;
+  llvm::Value* init_idx = b.getInt64(0);
+  llvm::Value* init_cnt = b.getInt64(0);
+  llvm::Value* init_sum = b.getInt64(0);
+  if (use_vec4) {
+    auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+    auto* vloop_hdr = llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn, loop_hdr);
+    auto* vloop_body =
+        llvm::BasicBlock::Create(*ctx, "vloop.body", fn, loop_hdr);
+    auto* vloop_done =
+        llvm::BasicBlock::Create(*ctx, "vloop.done", fn, loop_hdr);
+    llvm::Value* vec_limit = b.CreateAnd(arg_n, b.getInt64(~uint64_t{3}));
+    llvm::Value* v_ulo = b.CreateVectorSplat(4, arg_ulo);
+    llvm::Value* v_uspan = b.CreateVectorSplat(4, arg_uspan);
+    llvm::Value* v_zero = llvm::ConstantInt::get(v4i64, 0);
+    b.CreateBr(vloop_hdr);
+
+    b.SetInsertPoint(vloop_hdr);
+    auto* v_idx = b.CreatePHI(i64, 2);
+    auto* v_cnt = b.CreatePHI(v4i64, 2);
+    auto* v_sum = b.CreatePHI(v4i64, 2);
+    v_idx->addIncoming(b.getInt64(0), entry);
+    v_cnt->addIncoming(v_zero, entry);
+    v_sum->addIncoming(v_zero, entry);
+    b.CreateCondBr(b.CreateICmpULT(v_idx, vec_limit), vloop_body, vloop_done);
+
+    b.SetInsertPoint(vloop_body);
+    llvm::Value* off4 = EmitLoadForBpOffsetVec4(b, arg_payload, v_idx, bpv);
+    llvm::Value* hit4 = b.CreateICmpULE(b.CreateSub(off4, v_ulo), v_uspan);
+    llvm::Value* next_v_cnt = b.CreateAdd(v_cnt, b.CreateZExt(hit4, v4i64));
+    llvm::Value* next_v_sum =
+        b.CreateAdd(v_sum, b.CreateSelect(hit4, off4, v_zero));
+    llvm::Value* next_v_idx = b.CreateAdd(v_idx, b.getInt64(4));
+    v_idx->addIncoming(next_v_idx, vloop_body);
+    v_cnt->addIncoming(next_v_cnt, vloop_body);
+    v_sum->addIncoming(next_v_sum, vloop_body);
+    b.CreateBr(vloop_hdr);
+
+    b.SetInsertPoint(vloop_done);
+    init_idx = v_idx;
+    init_cnt = EmitHorizontalSumV4I64(b, v_cnt);
+    init_sum = EmitHorizontalSumV4I64(b, v_sum);
+    scalar_pred = vloop_done;
+    b.CreateBr(loop_hdr);
+  } else {
+    b.CreateBr(loop_hdr);
+  }
 
   b.SetInsertPoint(loop_hdr);
   auto* idx = b.CreatePHI(i64, 2);
   auto* cnt = b.CreatePHI(i64, 2);
   auto* sum = b.CreatePHI(i64, 2);
-  idx->addIncoming(b.getInt64(0), entry);
-  cnt->addIncoming(b.getInt64(0), entry);
-  sum->addIncoming(b.getInt64(0), entry);
+  idx->addIncoming(init_idx, scalar_pred);
+  cnt->addIncoming(init_cnt, scalar_pred);
+  sum->addIncoming(init_sum, scalar_pred);
   b.CreateCondBr(b.CreateICmpULT(idx, fast_limit), loop_body, exit_bb);
 
   b.SetInsertPoint(loop_body);
@@ -2879,53 +2966,97 @@ PlainFilterSumFn GetPlainFilterSumKernel(double* compile_ms) {
         auto* sum_lo_p = fn->getArg(4);
         auto* sum_hi_p = fn->getArg(5);
 
+        auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
-        auto* loop = llvm::BasicBlock::Create(*ctx, "loop", fn);
+        auto* vloop_hdr = llvm::BasicBlock::Create(*ctx, "vloop.hdr", fn);
+        auto* vloop_body = llvm::BasicBlock::Create(*ctx, "vloop.body", fn);
+        auto* vloop_done = llvm::BasicBlock::Create(*ctx, "vloop.done", fn);
+        auto* sloop_hdr = llvm::BasicBlock::Create(*ctx, "sloop.hdr", fn);
+        auto* sloop_body = llvm::BasicBlock::Create(*ctx, "sloop.body", fn);
         auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
-        b.SetInsertPoint(entry);
-        auto* has_rows = b.CreateICmpNE(n_arg, b.getInt32(0));
-        b.CreateCondBr(has_rows, loop, exit);
 
-        b.SetInsertPoint(loop);
+        b.SetInsertPoint(entry);
+        auto* vec_n = b.CreateAnd(n_arg, b.getInt32(~uint32_t{3}));
+        auto* lo_v = b.CreateVectorSplat(4, lo_arg);
+        auto* hi_v = b.CreateVectorSplat(4, hi_arg);
+        auto* zero_v4 = llvm::ConstantInt::get(v4i64, 0);
+        auto* zero_i128 = llvm::ConstantInt::get(i128, 0);
+        auto* bswap_v4 =
+            IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
+        auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
+        b.CreateBr(vloop_hdr);
+
+        b.SetInsertPoint(vloop_hdr);
+        auto* vi = b.CreatePHI(i32, 2);
+        auto* vcnt = b.CreatePHI(v4i64, 2);
+        auto* vsum = b.CreatePHI(i128, 2);
+        vi->addIncoming(b.getInt32(0), entry);
+        vcnt->addIncoming(zero_v4, entry);
+        vsum->addIncoming(zero_i128, entry);
+        b.CreateCondBr(b.CreateICmpULT(vi, vec_n), vloop_body, vloop_done);
+
+        b.SetInsertPoint(vloop_body);
+        auto* v_elem_p = b.CreateGEP(i64, data_p, b.CreateZExt(vi, i64));
+        auto* raw_v = b.CreateAlignedLoad(v4i64, v_elem_p, llvm::Align(1));
+        auto* val_v = b.CreateCall(bswap_v4, {raw_v});
+        auto* ok_v = b.CreateAnd(b.CreateICmpSGE(val_v, lo_v),
+                                 b.CreateICmpSLE(val_v, hi_v));
+        auto* next_vcnt = b.CreateAdd(vcnt, b.CreateZExt(ok_v, v4i64));
+        auto* masked_v = b.CreateSelect(ok_v, val_v, zero_v4);
+        auto* s0 =
+            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(0)), i128);
+        auto* s1 =
+            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(1)), i128);
+        auto* s2 =
+            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(2)), i128);
+        auto* s3 =
+            b.CreateSExt(b.CreateExtractElement(masked_v, b.getInt64(3)), i128);
+        auto* next_vsum = b.CreateAdd(
+            vsum, b.CreateAdd(b.CreateAdd(s0, s1), b.CreateAdd(s2, s3)));
+        auto* next_vi = b.CreateAdd(vi, b.getInt32(4));
+        vi->addIncoming(next_vi, vloop_body);
+        vcnt->addIncoming(next_vcnt, vloop_body);
+        vsum->addIncoming(next_vsum, vloop_body);
+        b.CreateBr(vloop_hdr);
+
+        b.SetInsertPoint(vloop_done);
+        auto* init_cnt = EmitHorizontalSumV4I64(b, vcnt);
+        b.CreateBr(sloop_hdr);
+
+        b.SetInsertPoint(sloop_hdr);
         auto* i_phi = b.CreatePHI(i32, 2);
         auto* cnt_phi = b.CreatePHI(i64, 2);
         auto* sum_phi = b.CreatePHI(i128, 2);
-        i_phi->addIncoming(b.getInt32(0), entry);
-        cnt_phi->addIncoming(b.getInt64(0), entry);
-        sum_phi->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
+        i_phi->addIncoming(vi, vloop_done);
+        cnt_phi->addIncoming(init_cnt, vloop_done);
+        sum_phi->addIncoming(vsum, vloop_done);
+        b.CreateCondBr(b.CreateICmpULT(i_phi, n_arg), sloop_body, exit);
 
+        b.SetInsertPoint(sloop_body);
         auto* i64_idx = b.CreateZExt(i_phi, i64);
         auto* elem_p = b.CreateGEP(i64, data_p, i64_idx);
         auto* raw_be = b.CreateAlignedLoad(i64, elem_p, llvm::Align(1));
-        auto* bswap = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
-        auto* val = b.CreateCall(bswap, {raw_be});
+        auto* val = b.CreateCall(bswap_s, {raw_be});
         auto* ge_lo = b.CreateICmpSGE(val, lo_arg);
         auto* le_hi = b.CreateICmpSLE(val, hi_arg);
         auto* ok = b.CreateAnd(ge_lo, le_hi);
         auto* next_cnt = b.CreateAdd(cnt_phi, b.CreateZExt(ok, i64));
         auto* val128 = b.CreateSExt(val, i128);
-        auto* next_sum = b.CreateAdd(
-            sum_phi,
-            b.CreateSelect(ok, val128, llvm::ConstantInt::get(i128, 0)));
+        auto* next_sum =
+            b.CreateAdd(sum_phi, b.CreateSelect(ok, val128, zero_i128));
         auto* next_i = b.CreateAdd(i_phi, b.getInt32(1));
-        i_phi->addIncoming(next_i, loop);
-        cnt_phi->addIncoming(next_cnt, loop);
-        sum_phi->addIncoming(next_sum, loop);
-        b.CreateCondBr(b.CreateICmpULT(next_i, n_arg), loop, exit);
+        i_phi->addIncoming(next_i, sloop_body);
+        cnt_phi->addIncoming(next_cnt, sloop_body);
+        sum_phi->addIncoming(next_sum, sloop_body);
+        b.CreateBr(sloop_hdr);
 
         b.SetInsertPoint(exit);
-        auto* final_cnt = b.CreatePHI(i64, 2);
-        auto* final_sum = b.CreatePHI(i128, 2);
-        final_cnt->addIncoming(b.getInt64(0), entry);
-        final_cnt->addIncoming(next_cnt, loop);
-        final_sum->addIncoming(llvm::ConstantInt::get(i128, 0), entry);
-        final_sum->addIncoming(next_sum, loop);
-        b.CreateStore(b.CreateTrunc(final_sum, i64), sum_lo_p);
+        b.CreateStore(b.CreateTrunc(sum_phi, i64), sum_lo_p);
         b.CreateStore(
             b.CreateTrunc(
-                b.CreateLShr(final_sum, llvm::ConstantInt::get(i128, 64)), i64),
+                b.CreateLShr(sum_phi, llvm::ConstantInt::get(i128, 64)), i64),
             sum_hi_p);
-        b.CreateRet(final_cnt);
+        b.CreateRet(cnt_phi);
 
         auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
         if (!jit) {
@@ -2963,14 +3094,24 @@ PlainMaskFn GetPlainMaskKernel(bool and_mode, double* compile_ms) {
         auto* hi_arg = fn->getArg(3);
         auto* mask_p = fn->getArg(4);
 
+        auto* v4i64 = llvm::FixedVectorType::get(i64, 4);
+        auto* i4 = llvm::Type::getIntNTy(*ctx, 4);
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
         auto* wloop = llvm::BasicBlock::Create(*ctx, "wloop", fn);
-        auto* bloop = llvm::BasicBlock::Create(*ctx, "bloop", fn);
+        auto* vbloop_hdr = llvm::BasicBlock::Create(*ctx, "vbloop.hdr", fn);
+        auto* vbloop_body = llvm::BasicBlock::Create(*ctx, "vbloop.body", fn);
+        auto* bloop_hdr = llvm::BasicBlock::Create(*ctx, "bloop.hdr", fn);
+        auto* bloop_body = llvm::BasicBlock::Create(*ctx, "bloop.body", fn);
         auto* wstore = llvm::BasicBlock::Create(*ctx, "wstore", fn);
         auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
         b.SetInsertPoint(entry);
         auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+        auto* lo_v = b.CreateVectorSplat(4, lo_arg);
+        auto* hi_v = b.CreateVectorSplat(4, hi_arg);
+        auto* bswap_v4 =
+            IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {v4i64});
+        auto* bswap_s = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
         b.CreateCondBr(b.CreateICmpNE(nwords, b.getInt32(0)), wloop, exit);
 
         b.SetInsertPoint(wloop);
@@ -2982,32 +3123,57 @@ PlainMaskFn GetPlainMaskKernel(bool and_mode, double* compile_ms) {
         auto* rem = b.CreateSub(n_arg, base_r);
         auto* wlen = b.CreateSelect(b.CreateICmpUGT(rem, b.getInt32(64)),
                                     b.getInt32(64), rem);
-        b.CreateBr(bloop);
+        auto* vec_wlen = b.CreateAnd(wlen, b.getInt32(~uint32_t{3}));
+        b.CreateBr(vbloop_hdr);
 
-        b.SetInsertPoint(bloop);
+        b.SetInsertPoint(vbloop_hdr);
+        auto* vbi = b.CreatePHI(i32, 2);
+        auto* vword = b.CreatePHI(i64, 2);
+        vbi->addIncoming(b.getInt32(0), wloop);
+        vword->addIncoming(b.getInt64(0), wloop);
+        b.CreateCondBr(b.CreateICmpULT(vbi, vec_wlen), vbloop_body, bloop_hdr);
+
+        b.SetInsertPoint(vbloop_body);
+        auto* vr_idx = b.CreateZExt(b.CreateAdd(base_r, vbi), i64);
+        auto* raw_v = b.CreateAlignedLoad(
+            v4i64, b.CreateGEP(i64, data_p, vr_idx), llvm::Align(1));
+        auto* val_v = b.CreateCall(bswap_v4, {raw_v});
+        auto* ok_v = b.CreateAnd(b.CreateICmpSGE(val_v, lo_v),
+                                 b.CreateICmpSLE(val_v, hi_v));
+        auto* bits4 = b.CreateZExt(b.CreateBitCast(ok_v, i4), i64);
+        auto* next_vword =
+            b.CreateOr(vword, b.CreateShl(bits4, b.CreateZExt(vbi, i64)));
+        auto* next_vbi = b.CreateAdd(vbi, b.getInt32(4));
+        vbi->addIncoming(next_vbi, vbloop_body);
+        vword->addIncoming(next_vword, vbloop_body);
+        b.CreateBr(vbloop_hdr);
+
+        b.SetInsertPoint(bloop_hdr);
         auto* bi = b.CreatePHI(i32, 2);
         auto* word = b.CreatePHI(i64, 2);
-        bi->addIncoming(b.getInt32(0), wloop);
-        word->addIncoming(b.getInt64(0), wloop);
+        bi->addIncoming(vbi, vbloop_hdr);
+        word->addIncoming(vword, vbloop_hdr);
+        b.CreateCondBr(b.CreateICmpULT(bi, wlen), bloop_body, wstore);
+
+        b.SetInsertPoint(bloop_body);
         auto* r_idx = b.CreateZExt(b.CreateAdd(base_r, bi), i64);
         auto* raw_be = b.CreateAlignedLoad(i64, b.CreateGEP(i64, data_p, r_idx),
                                            llvm::Align(1));
-        auto* bswap = IntrinsicDecl(mod.get(), llvm::Intrinsic::bswap, {i64});
-        auto* val = b.CreateCall(bswap, {raw_be});
+        auto* val = b.CreateCall(bswap_s, {raw_be});
         auto* ok = b.CreateAnd(b.CreateICmpSGE(val, lo_arg),
                                b.CreateICmpSLE(val, hi_arg));
         auto* bit = b.CreateShl(b.CreateZExt(ok, i64), b.CreateZExt(bi, i64));
         auto* next_word = b.CreateOr(word, bit);
         auto* next_bi = b.CreateAdd(bi, b.getInt32(1));
-        bi->addIncoming(next_bi, bloop);
-        word->addIncoming(next_word, bloop);
-        b.CreateCondBr(b.CreateICmpULT(next_bi, wlen), bloop, wstore);
+        bi->addIncoming(next_bi, bloop_body);
+        word->addIncoming(next_word, bloop_body);
+        b.CreateBr(bloop_hdr);
 
         b.SetInsertPoint(wstore);
         auto* mp = b.CreateGEP(i64, mask_p, b.CreateZExt(wi, i64));
-        llvm::Value* out_w = next_word;
+        llvm::Value* out_w = word;
         if (and_mode) {
-          out_w = b.CreateAnd(b.CreateLoad(i64, mp), next_word);
+          out_w = b.CreateAnd(b.CreateLoad(i64, mp), word);
         }
         b.CreateStore(out_w, mp);
         auto* ctpop = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});
@@ -3061,14 +3227,22 @@ ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
         auto* uspan_arg = fn->getArg(3);
         auto* mask_p = fn->getArg(4);
 
+        const bool use_vec4 = (bpv == 1 || bpv == 2 || bpv == 4 || bpv == 8);
         auto* entry = llvm::BasicBlock::Create(*ctx, "entry", fn);
         auto* wloop = llvm::BasicBlock::Create(*ctx, "wloop", fn);
-        auto* bloop = llvm::BasicBlock::Create(*ctx, "bloop", fn);
+        auto* bloop_hdr = llvm::BasicBlock::Create(*ctx, "bloop.hdr", fn);
+        auto* bloop_body = llvm::BasicBlock::Create(*ctx, "bloop.body", fn);
         auto* wstore = llvm::BasicBlock::Create(*ctx, "wstore", fn);
         auto* exit = llvm::BasicBlock::Create(*ctx, "exit", fn);
 
         b.SetInsertPoint(entry);
         auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+        llvm::Value* ulo_v = nullptr;
+        llvm::Value* uspan_v = nullptr;
+        if (use_vec4) {
+          ulo_v = b.CreateVectorSplat(4, ulo_arg);
+          uspan_v = b.CreateVectorSplat(4, uspan_arg);
+        }
         b.CreateCondBr(b.CreateICmpNE(nwords, b.getInt32(0)), wloop, exit);
 
         b.SetInsertPoint(wloop);
@@ -3080,28 +3254,69 @@ ForBpMaskFn GetForBpMaskKernel(uint32_t bpv, bool and_mode,
         auto* rem = b.CreateSub(n_arg, base_r);
         auto* wlen = b.CreateSelect(b.CreateICmpUGT(rem, b.getInt32(64)),
                                     b.getInt32(64), rem);
-        b.CreateBr(bloop);
 
-        b.SetInsertPoint(bloop);
+        llvm::BasicBlock* scalar_pred = wloop;
+        llvm::Value* init_bi = b.getInt32(0);
+        llvm::Value* init_word = b.getInt64(0);
+        if (use_vec4) {
+          auto* i4 = llvm::Type::getIntNTy(*ctx, 4);
+          auto* vbloop_hdr =
+              llvm::BasicBlock::Create(*ctx, "vbloop.hdr", fn, bloop_hdr);
+          auto* vbloop_body =
+              llvm::BasicBlock::Create(*ctx, "vbloop.body", fn, bloop_hdr);
+          auto* vec_wlen = b.CreateAnd(wlen, b.getInt32(~uint32_t{3}));
+          b.CreateBr(vbloop_hdr);
+
+          b.SetInsertPoint(vbloop_hdr);
+          auto* vbi = b.CreatePHI(i32, 2);
+          auto* vword = b.CreatePHI(i64, 2);
+          vbi->addIncoming(b.getInt32(0), wloop);
+          vword->addIncoming(b.getInt64(0), wloop);
+          b.CreateCondBr(b.CreateICmpULT(vbi, vec_wlen), vbloop_body,
+                         bloop_hdr);
+
+          b.SetInsertPoint(vbloop_body);
+          auto* vr_idx = b.CreateZExt(b.CreateAdd(base_r, vbi), i64);
+          llvm::Value* off_v = EmitLoadForBpOffsetVec4(b, pay_p, vr_idx, bpv);
+          auto* ok_v = b.CreateICmpULE(b.CreateSub(off_v, ulo_v), uspan_v);
+          auto* bits4 = b.CreateZExt(b.CreateBitCast(ok_v, i4), i64);
+          auto* next_vword =
+              b.CreateOr(vword, b.CreateShl(bits4, b.CreateZExt(vbi, i64)));
+          auto* next_vbi = b.CreateAdd(vbi, b.getInt32(4));
+          vbi->addIncoming(next_vbi, vbloop_body);
+          vword->addIncoming(next_vword, vbloop_body);
+          b.CreateBr(vbloop_hdr);
+
+          scalar_pred = vbloop_hdr;
+          init_bi = vbi;
+          init_word = vword;
+        } else {
+          b.CreateBr(bloop_hdr);
+        }
+
+        b.SetInsertPoint(bloop_hdr);
         auto* bi = b.CreatePHI(i32, 2);
         auto* word = b.CreatePHI(i64, 2);
-        bi->addIncoming(b.getInt32(0), wloop);
-        word->addIncoming(b.getInt64(0), wloop);
+        bi->addIncoming(init_bi, scalar_pred);
+        word->addIncoming(init_word, scalar_pred);
+        b.CreateCondBr(b.CreateICmpULT(bi, wlen), bloop_body, wstore);
+
+        b.SetInsertPoint(bloop_body);
         auto* r_idx = b.CreateZExt(b.CreateAdd(base_r, bi), i64);
         llvm::Value* off = EmitLoadForBpOffset(b, pay_p, r_idx, bpv, false);
         auto* ok = b.CreateICmpULE(b.CreateSub(off, ulo_arg), uspan_arg);
         auto* bit = b.CreateShl(b.CreateZExt(ok, i64), b.CreateZExt(bi, i64));
         auto* next_word = b.CreateOr(word, bit);
         auto* next_bi = b.CreateAdd(bi, b.getInt32(1));
-        bi->addIncoming(next_bi, bloop);
-        word->addIncoming(next_word, bloop);
-        b.CreateCondBr(b.CreateICmpULT(next_bi, wlen), bloop, wstore);
+        bi->addIncoming(next_bi, bloop_body);
+        word->addIncoming(next_word, bloop_body);
+        b.CreateBr(bloop_hdr);
 
         b.SetInsertPoint(wstore);
         auto* mp = b.CreateGEP(i64, mask_p, b.CreateZExt(wi, i64));
-        llvm::Value* out_w = next_word;
+        llvm::Value* out_w = word;
         if (and_mode) {
-          out_w = b.CreateAnd(b.CreateLoad(i64, mp), next_word);
+          out_w = b.CreateAnd(b.CreateLoad(i64, mp), word);
         }
         b.CreateStore(out_w, mp);
         auto* ctpop = IntrinsicDecl(mod.get(), llvm::Intrinsic::ctpop, {i64});

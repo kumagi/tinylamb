@@ -619,6 +619,36 @@ void ApplyLimitHint(const Plan& plan, const PhysicalProperties& required,
       context.query == nullptr) {
     return;
   }
+  const auto rows = static_cast<double>(required.limit_hint);
+  const double finite_selectivity =
+      std::isfinite(selectivity) ? std::clamp(selectivity, 0.0, 1.0) : 0.01;
+  // Unordered LIMIT n: a streaming scan/filter stops as soon as `limit_hint`
+  // surviving rows are produced, so cost reflects the expected prefix read
+  // (`limit_hint / selectivity`) rather than a full table scan.
+  if (context.query->order_expressions_.empty()) {
+    if (context.query->limit_count_ == 0 || context.query->distinct_ ||
+        !context.query->grouping_keys_.empty() ||
+        !context.query->samples_.empty() || required.require_row_position ||
+        required.limit_hint == 0) {
+      return;
+    }
+    const bool holistic =
+        std::ranges::any_of(
+            context.query->select_,
+            [](const auto& output) {
+              return ContainsAggregateExpression(output.expression) ||
+                     ContainsWindowFunctionExpression(output.expression);
+            }) ||
+        ContainsAggregateExpression(context.query->qualify_) ||
+        ContainsWindowFunctionExpression(context.query->qualify_);
+    if (holistic) {
+      return;
+    }
+    *local_cost = std::min(*local_cost,
+                           16.0 + (rows / std::max(finite_selectivity, 1e-6)));
+    *estimated_rows = std::min(*estimated_rows, rows);
+    return;
+  }
   if (!plan->IsOrderedBy(context.query->order_expressions_,
                          context.query->order_ascending_,
                          context.query->order_nulls_first_)) {
@@ -636,9 +666,6 @@ void ApplyLimitHint(const Plan& plan, const PhysicalProperties& required,
   if (plan->OrderIsMeasured()) {
     return;
   }
-  const auto rows = static_cast<double>(required.limit_hint);
-  const double finite_selectivity =
-      std::isfinite(selectivity) ? std::clamp(selectivity, 0.0, 1.0) : 0.01;
   // Even a contradictory filter may need to inspect the complete ordered
   // input before proving that it yields no rows; retain a small floor instead
   // of treating it as a zero-cost access path.
@@ -2250,8 +2277,14 @@ constexpr double kDynamicFilterPrunedRowSaving = 0.75;
   const double probe_domain = JoinKeyDomainEstimate(probe_plan, probe_columns);
   const double effective_build_domain =
       build_domain >= 1.0 ? std::min(build_domain, build_rows) : build_rows;
+  // JoinStats linearly scales non-join ColumnStats::Distinct() by the join
+  // selectivity, which underestimates the domain of an independent key column
+  // pushed through a multi-table join chain. Fall back to `probe_rows` when
+  // the probe side is itself a join so chain-join dynamic filters stay viable.
+  const bool probe_is_join =
+      dynamic_cast<const ProductPlan*>(probe_plan.get()) != nullptr;
   double survival = 1.0;
-  if (probe_domain >= 1.0) {
+  if (!probe_is_join && probe_domain >= 1.0) {
     const double effective_probe_domain = std::min(probe_domain, probe_rows);
     survival =
         std::clamp(effective_build_domain / effective_probe_domain, 0.0, 1.0);
@@ -2847,6 +2880,20 @@ std::vector<PlanAlternative> JoinAlternatives(
                 (probe_rows * kDynamicFilterProbeMembershipCost) -
                 (prunable * kDynamicFilterPrunedRowSaving);
             local_cost = l_rows + r_rows + filtered_cost;
+          } else if (dynamic_cast<const ProductPlan*>(left.plan.get()) !=
+                         nullptr &&
+                     any_key_supported &&
+                     DynamicFilterIsProfitable(right.plan, right_columns,
+                                               r_rows, left.plan, left_columns,
+                                               l_rows, &survival_rate)) {
+            pp->PreferDynamicFilter(/*build_left=*/false);
+            const double prunable =
+                DynamicFilterPrunableRows(l_rows, survival_rate);
+            const double filtered_cost =
+                (r_rows * kDynamicFilterBuildRowCost) +
+                (l_rows * kDynamicFilterProbeMembershipCost) -
+                (prunable * kDynamicFilterPrunedRowSaving);
+            local_cost = l_rows + r_rows + filtered_cost;
           }
         }
         // Hash semi reduction (Phase 2 "Hash Semi Reduction"). Only an
@@ -3164,7 +3211,6 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
     const BestPlan& right, const cascades::PhysicalProperties& required,
     const cascades::RuleContext& context) {
   if (!condition || !*condition || required.require_row_position ||
-      memo.Get(right_group).filter ||
       !IsDirectBaseScanGroup(memo, right_group, /*allow_filter=*/false)) {
     return {};
   }
@@ -3175,6 +3221,31 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
   const Schema& left_schema = left.plan->GetSchema();
   const Schema& right_schema = right.plan->GetSchema();
   const Schema& physical_schema = right_table->GetSchema();
+  const Expression& inner_filter = memo.Get(right_group).filter;
+  Expression effective_predicate = *condition;
+  if (inner_filter) {
+    if (ResidualContainsQuery(inner_filter) ||
+        !DeterministicForPushdown(inner_filter)) {
+      return {};
+    }
+    for (const ColumnName& column : inner_filter->TouchedColumns()) {
+      if (right_schema.Offset(column) < 0 || left_schema.Offset(column) >= 0) {
+        return {};
+      }
+    }
+    std::vector<Expression> combined = SplitConjuncts(*condition);
+    std::unordered_set<std::string> seen;
+    seen.reserve(combined.size());
+    for (const Expression& c : combined) {
+      seen.insert(c->ToString());
+    }
+    for (const Expression& c : SplitConjuncts(inner_filter)) {
+      if (c && seen.insert(c->ToString()).second) {
+        combined.push_back(c);
+      }
+    }
+    effective_predicate = CombineConjuncts(combined);
+  }
   const auto has_array = [](const Schema& schema) {
     return std::ranges::any_of(
         std::views::iota(size_t{0}, schema.ColumnCount()),
@@ -3274,6 +3345,7 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
   for (const ColumnName& column : right_columns) {
     physical_right_columns.push_back(to_physical(column));
   }
+  std::vector<PlanAlternative> alternatives;
   for (size_t index_offset = 0; index_offset < right_table->IndexCount();
        ++index_offset) {
     const Index& index = right_table->GetIndex(index_offset);
@@ -3319,7 +3391,8 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
     if (!supported) {
       continue;
     }
-    double equi_estimate = JoinCardinality(left, right, equalities, *condition);
+    double equi_estimate =
+        JoinCardinality(left, right, equalities, effective_predicate);
     const size_t estimated_rows = RowEstimate(equi_estimate);
     const bool unique_winner =
         index.StoresSingleValue() &&
@@ -3327,15 +3400,16 @@ std::vector<PlanAlternative> LateMaterializationAlternative(
     const Schema declared_output = left_schema + right_schema;
     Plan late = std::make_shared<LateMaterializationJoinPlan>(
         left.plan, probe->left_columns, *right_table, index,
-        probe->right_columns, *statistics->second, *condition, declared_output,
-        std::move(right_projection), unique_winner, estimated_rows);
+        probe->right_columns, *statistics->second, effective_predicate,
+        declared_output, std::move(right_projection), unique_winner,
+        estimated_rows);
     double local_cost = (left_rows * 0.5) + (equi_estimate * 0.5);
     ApplyLimitHint(late, required, context, 1.0, &local_cost, &equi_estimate);
-    return {PlanAlternative{.plan = std::move(late),
-                            .local_cost = local_cost,
-                            .estimated_rows = equi_estimate}};
+    alternatives.push_back(PlanAlternative{.plan = std::move(late),
+                                           .local_cost = local_cost,
+                                           .estimated_rows = equi_estimate});
   }
-  return {};
+  return alternatives;
 }
 
 struct ZigZagJoinSpec {

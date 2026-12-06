@@ -75,9 +75,10 @@
 
 namespace tinylamb::relational_detail {
 namespace {
-// Tolerate the numeric/NULL cells accepted below. In particular, an
-// independent rejecting conjunct must not hide overflow/division/cast errors
-// elsewhere in the WHERE expression when skipping all-unmatched tuples.
+// Tolerate the numeric/DATE/binary-VARCHAR/NULL cells accepted below. In
+// particular, an independent rejecting conjunct must not hide
+// overflow/division/cast errors elsewhere in the WHERE expression when
+// skipping all-unmatched tuples.
 bool NumericPushPredicate(const Expression& expression) {
   if (!expression) {
     return true;
@@ -87,8 +88,10 @@ bool NumericPushPredicate(const Expression& expression) {
       return true;
     case TypeTag::kConstantValue: {
       const auto& v = expression->AsConstantValue().GetValue();
-      return v.IsNull() || v.type == ValueType::kInt64 ||
-             v.type == ValueType::kDouble;
+      return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned()) ||
+             v.type == ValueType::kDouble || v.type == ValueType::kDate ||
+             (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
+              !v.IsInterval());
     }
     case TypeTag::kBinaryExp: {
       const auto op = expression->AsBinaryExpression().Op();
@@ -124,20 +127,158 @@ bool NumericPushPredicate(const Expression& expression) {
                              NumericPushPredicate);
 }
 
+enum class PushDomain : uint8_t {
+  kUnknown,
+  kNull,
+  kNumeric,
+  kDate,
+  kBinaryVarChar,
+  kBool,
+};
+
+bool IsBooleanCompatibleDomain(PushDomain domain) noexcept {
+  return domain == PushDomain::kBool || domain == PushDomain::kNumeric ||
+         domain == PushDomain::kNull;
+}
+
+template <typename ResolveDomainFn>
+PushDomain TotalPushExprDomain(  // NOLINT(misc-no-recursion)
+    const Expression& expression, const ResolveDomainFn& resolve_domain) {
+  if (!expression) {
+    return PushDomain::kBool;
+  }
+  switch (expression->Type()) {
+    case TypeTag::kColumnValue:
+      return resolve_domain(expression->AsColumnValue().GetColumnName());
+    case TypeTag::kConstantValue: {
+      const auto& v = expression->AsConstantValue().GetValue();
+      if (v.IsNull()) {
+        return PushDomain::kNull;
+      }
+      if ((v.type == ValueType::kInt64 && !v.IsUnsigned()) ||
+          v.type == ValueType::kDouble) {
+        return PushDomain::kNumeric;
+      }
+      if (v.type == ValueType::kDate) {
+        return PushDomain::kDate;
+      }
+      if (v.type == ValueType::kVarChar && !v.IsCaseInsensitive() &&
+          !v.IsInterval()) {
+        return PushDomain::kBinaryVarChar;
+      }
+      return PushDomain::kUnknown;
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& binary = expression->AsBinaryExpression();
+      const PushDomain lhs = TotalPushExprDomain(binary.Left(), resolve_domain);
+      const PushDomain rhs =
+          TotalPushExprDomain(binary.Right(), resolve_domain);
+      if (lhs == PushDomain::kUnknown || rhs == PushDomain::kUnknown) {
+        return PushDomain::kUnknown;
+      }
+      switch (binary.Op()) {
+        case BinaryOperation::kAnd:
+        case BinaryOperation::kOr:
+          return IsBooleanCompatibleDomain(lhs) &&
+                         IsBooleanCompatibleDomain(rhs)
+                     ? PushDomain::kBool
+                     : PushDomain::kUnknown;
+        case BinaryOperation::kEquals:
+        case BinaryOperation::kNotEquals:
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+          if (lhs == PushDomain::kNull || rhs == PushDomain::kNull ||
+              lhs == rhs) {
+            return PushDomain::kBool;
+          }
+          return PushDomain::kUnknown;
+        default:
+          return PushDomain::kUnknown;
+      }
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& unary = expression->AsUnaryExpression();
+      const PushDomain child =
+          TotalPushExprDomain(unary.Child(), resolve_domain);
+      if (child == PushDomain::kUnknown) {
+        return PushDomain::kUnknown;
+      }
+      switch (unary.Op()) {
+        case UnaryOperation::kIsNull:
+        case UnaryOperation::kIsNotNull:
+          return PushDomain::kBool;
+        case UnaryOperation::kNot:
+          return IsBooleanCompatibleDomain(child) ? PushDomain::kBool
+                                                  : PushDomain::kUnknown;
+        default:
+          return PushDomain::kUnknown;
+      }
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fn = expression->AsFunctionCallExpression();
+      const auto children = ExpressionChildren(expression);
+      if (!IdentifierEquals(fn.FuncName(), "COALESCE") || children.empty()) {
+        return PushDomain::kUnknown;
+      }
+      PushDomain unified = PushDomain::kNull;
+      for (const auto& child : children) {
+        const PushDomain d = TotalPushExprDomain(child, resolve_domain);
+        if (d == PushDomain::kUnknown) {
+          return PushDomain::kUnknown;
+        }
+        if (d == PushDomain::kNull) {
+          continue;
+        }
+        if (unified == PushDomain::kNull) {
+          unified = d;
+        } else if (unified != d) {
+          return PushDomain::kUnknown;
+        }
+      }
+      return unified;
+    }
+    default:
+      return PushDomain::kUnknown;
+  }
+}
+
+bool IsBinaryVarCharColumn(const Column& col) noexcept {
+  return col.Type() == ValueType::kVarChar && !col.IsInterval() &&
+         col.GetCollation() <= 1 &&
+         col.GetTextDomain() != TextDomain::kTimestamp;
+}
+
+bool IsSupportedTransferKeyColumn(const Column& col) noexcept {
+  if (col.Type() == ValueType::kInt64) {
+    return !col.IsUnsigned();
+  }
+  if (col.Type() == ValueType::kDate) {
+    return true;
+  }
+  return IsBinaryVarCharColumn(col);
+}
+
 // Transfer a necessary right-side match domain through GROUP BY only when it
 // depends on preserved base group keys and every skipped computation is total.
 // Catalog estimates are never used as correctness bounds.
+struct TransferColumn {
+  slot_t column{0};
+  ValueType type{ValueType::kNull};
+};
+
 struct GroupedTransferProof {
   std::string source;
   std::shared_ptr<const LSTableStore> store;
-  std::unordered_map<size_t, slot_t> output_columns;
+  std::unordered_map<size_t, TransferColumn> output_columns;
 };
 
 std::optional<GroupedTransferProof> ProveGroupedTransfer(
     TransactionContext& context, const SelectStatement& body) {
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PREDICATE_TRANSFER") !=
           nullptr ||
-      body.Sources().empty() || body.Sources().size() > 8 ||
+      body.Sources().empty() || body.Sources().size() > 16 ||
       !context.txn_.WriteSetEmpty()) {
     return std::nullopt;
   }
@@ -258,11 +399,12 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
             (backing_tlcs != nullptr &&
              key.right < backing_tlcs->ColumnSynopses().size() &&
              backing_tlcs->ColumnSynopses()[key.right].is_unique_nonnull);
+        const Column& left_col = joined_prefix.GetColumn(key.left);
+        const Column& right_col = schema.GetColumn(key.right);
         if (!key.null_safe && key.left_offset == 0 && key.right_offset == 0 &&
-            joined_prefix.GetColumn(key.left).Type() == ValueType::kInt64 &&
-            schema.GetColumn(key.right).Type() == ValueType::kInt64 &&
-            !joined_prefix.GetColumn(key.left).IsUnsigned() &&
-            !schema.GetColumn(key.right).IsUnsigned() && key_unique_nonnull) {
+            left_col.Type() == right_col.Type() &&
+            IsSupportedTransferKeyColumn(left_col) &&
+            IsSupportedTransferKeyColumn(right_col) && key_unique_nonnull) {
           multiplier = 1;
           break;
         }
@@ -278,34 +420,73 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
   const auto resolve = [&](const ColumnName& name) {
     return LocalColumnOffset(joined, name);
   };
-  const auto numeric_column = [&](size_t slot) {
+  const auto column_domain = [&](size_t slot) -> PushDomain {
     const auto [source, col] = locations[slot];
     const auto& declared = schemas[source].GetColumn(col);
-    if (declared.IsUnsigned() ||
-        (declared.Type() != ValueType::kInt64 &&
-         declared.Type() != ValueType::kDouble) ||
-        !stores[source]->HasColumn(col)) {
-      return false;
+    if (!stores[source]->HasColumn(col)) {
+      return PushDomain::kUnknown;
     }
-    return std::ranges::all_of(stores[source]->blocks, [&](const auto& block) {
-      return col < block.columns.size() && !block.columns[col].is_unsigned &&
-             block.columns[col].type == declared.Type();
-    });
+    if (declared.Type() == ValueType::kInt64 ||
+        declared.Type() == ValueType::kDouble) {
+      if (declared.IsUnsigned()) {
+        return PushDomain::kUnknown;
+      }
+      const bool blocks_ok =
+          std::ranges::all_of(stores[source]->blocks, [&](const auto& block) {
+            return col < block.columns.size() &&
+                   !block.columns[col].is_unsigned &&
+                   block.columns[col].type == declared.Type();
+          });
+      return blocks_ok ? PushDomain::kNumeric : PushDomain::kUnknown;
+    }
+    if (declared.Type() == ValueType::kDate) {
+      const bool blocks_ok =
+          std::ranges::all_of(stores[source]->blocks, [&](const auto& block) {
+            return col < block.columns.size() &&
+                   block.columns[col].type == ValueType::kDate;
+          });
+      return blocks_ok ? PushDomain::kDate : PushDomain::kUnknown;
+    }
+    if (IsBinaryVarCharColumn(declared)) {
+      const bool blocks_ok =
+          std::ranges::all_of(stores[source]->blocks, [&](const auto& block) {
+            return col < block.columns.size() &&
+                   block.columns[col].type == ValueType::kVarChar;
+          });
+      return blocks_ok ? PushDomain::kBinaryVarChar : PushDomain::kUnknown;
+    }
+    return PushDomain::kUnknown;
+  };
+  const auto numeric_column = [&](size_t slot) {
+    return column_domain(slot) == PushDomain::kNumeric;
+  };
+  const auto transferable_key_type =
+      [&](size_t slot) -> std::optional<ValueType> {
+    const PushDomain domain = column_domain(slot);
+    if (domain == PushDomain::kUnknown) {
+      return std::nullopt;
+    }
+    const auto [source, col] = locations[slot];
+    const ValueType type = schemas[source].GetColumn(col).Type();
+    if (type == ValueType::kInt64 || type == ValueType::kDate ||
+        type == ValueType::kVarChar) {
+      return type;
+    }
+    return std::nullopt;
+  };
+  const auto resolve_domain = [&](const ColumnName& name) -> PushDomain {
+    const auto slot = resolve(name);
+    if (!slot) {
+      return PushDomain::kUnknown;
+    }
+    return column_domain(*slot);
   };
   const auto total_predicate = [&](const Expression& predicate) {
-    if (!NumericPushPredicate(predicate)) {
-      return false;
-    }
     if (!predicate) {
       return true;
     }
-    for (const auto& name : predicate->TouchedColumns()) {
-      auto slot = resolve(name);
-      if (!slot || !numeric_column(*slot)) {
-        return false;
-      }
-    }
-    return true;
+    return IsBooleanCompatibleDomain(
+        TotalPushExprDomain(predicate, resolve_domain));
   };
   if (!total_predicate(body.WhereClause())) {
     return std::nullopt;
@@ -321,7 +502,7 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
       return std::nullopt;
     }
     const auto slot = resolve(key->AsColumnValue().GetColumnName());
-    if (!slot || !numeric_column(*slot)) {
+    if (!slot || column_domain(*slot) == PushDomain::kUnknown) {
       return std::nullopt;
     }
     group_columns.insert(*slot);
@@ -339,7 +520,7 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
       return std::nullopt;
     }
     const auto slot = resolve(agg.Child()->AsColumnValue().GetColumnName());
-    if (!slot || !numeric_column(*slot)) {
+    if (!slot || column_domain(*slot) == PushDomain::kUnknown) {
       return std::nullopt;
     }
     if (agg.GetType() == AggregationType::kCount ||
@@ -347,7 +528,7 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
         agg.GetType() == AggregationType::kMax) {
       continue;
     }
-    if (agg.GetType() != AggregationType::kSum) {
+    if (agg.GetType() != AggregationType::kSum || !numeric_column(*slot)) {
       return std::nullopt;
     }
     const auto [source, col] = locations[*slot];
@@ -417,9 +598,12 @@ std::optional<GroupedTransferProof> ProveGroupedTransfer(
       continue;
     }
     const auto slot = resolve(item->AsColumnValue().GetColumnName());
-    if (slot && group_columns.contains(*slot) && locations[*slot].first == 0 &&
-        joined.GetColumn(*slot).Type() == ValueType::kInt64) {
-      proof.output_columns.emplace(output, locations[*slot].second);
+    if (slot && group_columns.contains(*slot) && locations[*slot].first == 0) {
+      if (const auto key_type = transferable_key_type(*slot)) {
+        proof.output_columns.emplace(
+            output, TransferColumn{.column = locations[*slot].second,
+                                   .type = *key_type});
+      }
     }
   }
   return proof;
@@ -436,6 +620,7 @@ std::shared_ptr<const ScanTupleFilter> TryGroupedPredicateTransfer(
   std::vector<size_t> selected;
   selected.reserve(probe_keys[1].size());
   std::vector<slot_t> columns;
+  std::vector<ValueType> column_types;
   for (size_t output : probe_keys[1]) {
     const auto column = proof->output_columns.find(output);
     if (column == proof->output_columns.end()) {
@@ -450,10 +635,29 @@ std::shared_ptr<const ScanTupleFilter> TryGroupedPredicateTransfer(
     if (std::ranges::find(selected, output) != selected.end()) {
       continue;
     }
+    bool builds_compatible = true;
+    for (size_t i = 1; i < builds.size(); ++i) {
+      const size_t pos =
+          std::ranges::find(probe_keys[i], output) - probe_keys[i].begin();
+      const size_t build_col_idx = builds[i]->KeyColumns()[pos];
+      const Column& bcol = builds[i]->OutputSchema().GetColumn(build_col_idx);
+      if (bcol.Type() == ValueType::kNull && builds[i]->Size() == 0) {
+        continue;
+      }
+      if (bcol.Type() != column->second.type ||
+          !IsSupportedTransferKeyColumn(bcol)) {
+        builds_compatible = false;
+        break;
+      }
+    }
+    if (!builds_compatible) {
+      continue;
+    }
     selected.push_back(output);
-    columns.push_back(column->second);
+    columns.push_back(column->second.column);
+    column_types.push_back(column->second.type);
   }
-  if (columns.empty() || columns.size() > 4) {
+  if (columns.empty() || columns.size() > ScanTupleFilter::kMaxColumns) {
     return nullptr;
   }
   size_t count = 0;
@@ -476,26 +680,45 @@ std::shared_ptr<const ScanTupleFilter> TryGroupedPredicateTransfer(
   filter->source = proof->source;
   filter->store = proof->store;
   filter->columns = std::move(columns);
+  filter->column_types = column_types;
   std::vector<uint64_t> words(bits / 64, 0);
-  for (size_t i = 1; i < builds.size(); ++i) {
-    std::array<size_t, 4> positions{};
+  bool type_mismatch = false;
+  for (size_t i = 1; i < builds.size() && !type_mismatch; ++i) {
+    std::array<size_t, ScanTupleFilter::kMaxColumns> positions{};
     for (size_t k = 0; k < selected.size(); ++k) {
       positions[k] =
           std::ranges::find(probe_keys[i], selected[k]) - probe_keys[i].begin();
     }
-    builds[i]->ForEachKey([&](std::span<const int64_t> key) {
-      std::array<int64_t, 4> projected{};
-      for (size_t k = 0; k < selected.size(); ++k) {
-        projected[k] = key[positions[k]];
-      }
-      const int64_t fingerprint = ScanTupleFilter::Fingerprint(
-          std::span(projected).first(selected.size()));
-      for (unsigned h = 0; h < BloomRuntimeFilter::kHashProbes; ++h) {
-        const size_t bit =
-            BloomRuntimeFilter::Hash(fingerprint, h) & (bits - 1);
-        words[bit / 64] |= uint64_t{1} << (bit % 64);
-      }
-    });
+    builds[i]->ForEachKeyRow(
+        [&](std::span<const GroupedNumericHash::Cell> key) {
+          if (type_mismatch) {
+            return;
+          }
+          std::array<uint64_t, ScanTupleFilter::kMaxColumns> hashes{};
+          for (size_t k = 0; k < selected.size(); ++k) {
+            const GroupedNumericHash::Cell& cell = key[positions[k]];
+            if (cell.type != column_types[k]) {
+              type_mismatch = true;
+              return;
+            }
+            if (cell.type == ValueType::kVarChar) {
+              hashes[k] = ScanTupleFilter::HashStringKey(cell.StringView());
+            } else {
+              hashes[k] = ScanTupleFilter::HashIntKey(
+                  std::bit_cast<int64_t>(cell.bits));
+            }
+          }
+          const int64_t fingerprint = ScanTupleFilter::FingerprintHashes(
+              std::span(hashes).first(selected.size()));
+          for (unsigned h = 0; h < BloomRuntimeFilter::kHashProbes; ++h) {
+            const size_t bit =
+                BloomRuntimeFilter::Hash(fingerprint, h) & (bits - 1);
+            words[bit / 64] |= uint64_t{1} << (bit % 64);
+          }
+        });
+  }
+  if (type_mismatch) {
+    return nullptr;
   }
   filter->bloom =
       std::make_shared<BloomRuntimeFilter>(std::move(words), bits, count);
@@ -531,7 +754,7 @@ BuildReverseGroupedTransfers(
       selected.push_back(output);
     }
   }
-  if (selected.empty() || selected.size() > 4) {
+  if (selected.empty() || selected.size() > ScanTupleFilter::kMaxColumns) {
     return filters;
   }
   std::vector<std::shared_ptr<ScanTupleFilter>> targets(bodies.size());
@@ -548,10 +771,12 @@ BuildReverseGroupedTransfers(
           std::ranges::find(probe_keys[i], output) - probe_keys[i].begin();
       const auto column =
           right->output_columns.find(builds[i]->KeyColumns()[position]);
-      if (column == right->output_columns.end()) {
+      if (column == right->output_columns.end() ||
+          column->second.type != left->output_columns.at(output).type) {
         break;
       }
-      filter->columns.push_back(column->second);
+      filter->columns.push_back(column->second.column);
+      filter->column_types.push_back(column->second.type);
     }
     if (filter->columns.size() != selected.size()) {
       continue;
@@ -584,9 +809,13 @@ BuildReverseGroupedTransfers(
     words.emplace_back(bits / 64, 0);
   }
   std::vector<slot_t> columns;
+  std::vector<ValueType> left_types;
   columns.reserve(selected.size());
+  left_types.reserve(selected.size());
   for (size_t output : selected) {
-    columns.push_back(left->output_columns.at(output));
+    const TransferColumn& tc = left->output_columns.at(output);
+    columns.push_back(tc.column);
+    left_types.push_back(tc.type);
   }
   std::atomic<bool> incomplete{false};
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
@@ -597,7 +826,8 @@ BuildReverseGroupedTransfers(
       }
       const auto& block = left->store->blocks[b];
       std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
-      std::array<const LSTableColumnBlock*, 4> resolved_cols{};
+      std::array<const LSTableColumnBlock*, ScanTupleFilter::kMaxColumns>
+          resolved_cols{};
       bool block_ready = true;
       for (size_t k = 0; k < columns.size(); ++k) {
         const slot_t col_idx = columns[k];
@@ -605,7 +835,10 @@ BuildReverseGroupedTransfers(
             left->store->ColumnIsLazy(col_idx)
                 ? left->store->ResolveBlockColumn(b, col_idx, &transient)
                 : &block.columns[col_idx];
-        if (resolved_cols[k] == nullptr) {
+        if (resolved_cols[k] == nullptr ||
+            resolved_cols[k]->type != left_types[k] ||
+            (left_types[k] == ValueType::kInt64 &&
+             resolved_cols[k]->is_unsigned)) {
           incomplete.store(true, std::memory_order_relaxed);
           block_ready = false;
           break;
@@ -615,7 +848,7 @@ BuildReverseGroupedTransfers(
         break;
       }
       for (size_t r = 0; r < block.row_count; ++r) {
-        std::array<int64_t, 4> key{};
+        std::array<uint64_t, ScanTupleFilter::kMaxColumns> hashes{};
         bool valid = true;
         for (size_t k = 0; k < columns.size(); ++k) {
           const LSTableColumnBlock& column = *resolved_cols[k];
@@ -623,11 +856,15 @@ BuildReverseGroupedTransfers(
             valid = false;
             break;
           }
-          key[k] = column.IntAt(r);
+          if (column.type == ValueType::kVarChar) {
+            hashes[k] = ScanTupleFilter::HashStringKey(column.VarcharAt(r));
+          } else {
+            hashes[k] = ScanTupleFilter::HashIntKey(column.IntAt(r));
+          }
         }
         if (!valid) continue;
-        const int64_t fingerprint =
-            ScanTupleFilter::Fingerprint(std::span(key).first(columns.size()));
+        const int64_t fingerprint = ScanTupleFilter::FingerprintHashes(
+            std::span(hashes).first(columns.size()));
         for (unsigned h = 0; h < BloomRuntimeFilter::kHashProbes; ++h) {
           const size_t bit =
               BloomRuntimeFilter::Hash(fingerprint, h) & (bits - 1);
@@ -686,7 +923,7 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
   const auto& sources = statement.Sources();
   if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH") !=
           nullptr ||
-      sources.size() < 2 || sources.size() > 4 ||
+      sources.size() < 2 || sources.size() > 8 ||
       (!statement.WithQueries().empty() &&
        statement.WithQueries().size() != sources.size()) ||
       (statement.WithQueries().empty() &&
@@ -789,7 +1026,8 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
   for (size_t i = 1; i < sources.size(); ++i) {
     const auto terms = SplitConjuncts(sources[i].join_condition);
     const auto keys = EqualityKeys(shapes[0].schema, shapes[i].schema, terms);
-    if (keys.empty() || keys.size() != terms.size() || keys.size() > 4) {
+    if (keys.empty() || keys.size() != terms.size() ||
+        keys.size() > ScanTupleFilter::kMaxColumns) {
       return decline(__LINE__);
     }
     std::vector<size_t> build_keys;
@@ -1011,6 +1249,25 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
                    size_t workers) -> StatusOr<bool> {
         if (schema.ColumnCount() != shapes[0].schema.ColumnCount()) {
           return false;
+        }
+        for (size_t i = 1; i < sources.size(); ++i) {
+          const Schema& build_schema = builds[i]->OutputSchema();
+          const auto& build_keys = builds[i]->KeyColumns();
+          for (size_t k = 0; k < probe_keys[i].size(); ++k) {
+            const Column& pcol = schema.GetColumn(probe_keys[i][k]);
+            const Column& bcol = build_schema.GetColumn(build_keys[k]);
+            const bool p_ok = pcol.Type() == ValueType::kNull ||
+                              IsSupportedTransferKeyColumn(pcol);
+            const bool b_ok = bcol.Type() == ValueType::kNull ||
+                              IsSupportedTransferKeyColumn(bcol);
+            if (!p_ok || !b_ok) {
+              return false;
+            }
+            if (pcol.Type() != ValueType::kNull &&
+                bcol.Type() != ValueType::kNull && pcol.Type() != bcol.Type()) {
+              return false;
+            }
+          }
         }
         const auto qualifier =
             sources[0].alias.empty() ? sources[0].table : sources[0].alias;
@@ -1310,14 +1567,12 @@ StatusOr<std::optional<Relation>> TryPushGroupedCteJoins(
           const auto input = cells.subspan(r * width, width);
           bool valid = true;
           for (const Value& cell : input) {
-            valid &= cell.IsNull() || cell.type == ValueType::kInt64 ||
-                     cell.type == ValueType::kDouble;
+            valid &= GroupedNumericHash::IsSupportedPayloadValue(cell);
           }
           for (size_t i = 1; i < sources.size(); ++i) {
             for (size_t k : probe_keys[i]) {
-              valid &=
-                  input[k].IsNull() || (input[k].type == ValueType::kInt64 &&
-                                        !input[k].IsUnsigned());
+              valid &= input[k].IsNull() ||
+                       GroupedNumericHash::IsSupportedKeyValue(input[k]);
             }
           }
           if (!valid) {

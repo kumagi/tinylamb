@@ -2,7 +2,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -1562,6 +1565,194 @@ TEST(ChunkCodecTest, ValidatesNullDstAndCorruptHeaders) {
   ASSERT_EQ(sstore.Seal(), Status::kSuccess);
   EXPECT_EQ(sstore.Seal(), Status::kSuccess);
   EXPECT_EQ(sstore.ResetCursor(), Status::kSuccess);
+}
+
+TEST(ChunkCodecTest, CompactEncodingsConstantDictRleRoundTripAndShrink) {
+  constexpr size_t kRows = 256;
+  const std::string kLongConst(64, 'C');
+  const std::array<std::string, 4> kDictStrs = {
+      std::string(40, 'A'), std::string(40, 'B'), std::string(40, 'D'),
+      std::string(40, 'E')};
+  const std::array<std::string, 4> kRleStrs = {
+      std::string(48, 'W'), std::string(48, 'X'), std::string(48, 'Y'),
+      std::string(48, 'Z')};
+
+  DataChunk chunk;
+  for (size_t r = 0; r < kRows; ++r) {
+    const bool is_null = (r % 17 == 0);
+    const size_t run_id = r / 64;
+    chunk.Append(Row({
+        Value(int64_t{42}),
+        is_null ? Value() : Value::DateFromDays(19500),
+        Value(std::string(kLongConst)),
+        is_null ? Value() : Value(static_cast<int64_t>(r % 5) * 1000LL),
+        Value(std::string(kDictStrs[r % kDictStrs.size()])),
+        is_null ? Value() : Value(static_cast<int64_t>(run_id) * 777LL),
+        is_null ? Value()
+                : Value::DateFromDays(19000 + static_cast<int64_t>(run_id)),
+        is_null ? Value() : Value(std::string(kRleStrs[run_id])),
+    }));
+  }
+
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+  std::string_view sv(encoded);
+  DataChunk decoded;
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+  EXPECT_TRUE(sv.empty());
+  // Flat size would be > 45 KiB for 256 rows of 3 long strings + 5 ints/dates;
+  // compact constant/dict/RLE encodings should compress well below 4 KiB.
+  EXPECT_LT(encoded.size(), 4096U);
+  ASSERT_EQ(decoded.Size(), kRows);
+  ASSERT_EQ(decoded.ColumnCount(), chunk.ColumnCount());
+  for (size_t r = 0; r < kRows; ++r) {
+    EXPECT_EQ(decoded.RowAt(r), chunk.RowAt(r)) << "row=" << r;
+  }
+  EXPECT_EQ(decoded.ZoneMapAt(0).Minimum(), Value(int64_t{42}));
+  EXPECT_EQ(decoded.ZoneMapAt(0).Maximum(), Value(int64_t{42}));
+  EXPECT_GT(decoded.ZoneMapAt(1).NullCount(), 0U);
+}
+
+TEST(ChunkCodecTest, CompactEncodingsRejectCorruptFrames) {
+  DataChunk dict_chunk;
+  for (int i = 0; i < 64; ++i) {
+    dict_chunk.Append(
+        Row({Value(static_cast<int64_t>(i % 4)),
+             Value(std::string(32, static_cast<char>('a' + (i % 4))))}));
+  }
+  std::string dict_encoded;
+  ASSERT_EQ(EncodeDataChunk(dict_chunk, &dict_encoded), Status::kSuccess);
+
+  // Truncating any prefix of a compact-encoded frame must fail with kCorrupt.
+  for (size_t cut = 1; cut <= 12 && cut < dict_encoded.size(); ++cut) {
+    std::string_view sv(dict_encoded.data(), dict_encoded.size() - cut);
+    DataChunk out;
+    EXPECT_EQ(DecodeDataChunk(&sv, &out).GetCode(), StatusCode::kCorrupt)
+        << "cut=" << cut;
+  }
+
+  // Out-of-range dictionary code on the last byte of the varchar codes array.
+  {
+    std::string bad = dict_encoded;
+    bad.back() = static_cast<char>(200);
+    std::string_view sv(bad);
+    DataChunk out;
+    EXPECT_EQ(DecodeDataChunk(&sv, &out).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Setting compact encoding bits on a DOUBLE column must be rejected.
+  {
+    DataChunk dbl_chunk;
+    for (int i = 0; i < 8; ++i) {
+      dbl_chunk.Append(Row({Value(static_cast<double>(i))}));
+    }
+    std::string encoded;
+    ASSERT_EQ(EncodeDataChunk(dbl_chunk, &encoded), Status::kSuccess);
+    ASSERT_GT(encoded.size(), 10U);
+    encoded[10] = static_cast<char>(encoded[10] | 0x10);
+    std::string_view sv(encoded);
+    DataChunk out;
+    EXPECT_EQ(DecodeDataChunk(&sv, &out).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Out-of-range DATE in a constant-encoded DATE column must be rejected.
+  {
+    DataChunk date_chunk;
+    for (int i = 0; i < 16; ++i) {
+      date_chunk.Append(Row({Value::DateFromDays(19500)}));
+    }
+    std::string encoded;
+    ASSERT_EQ(EncodeDataChunk(date_chunk, &encoded), Status::kSuccess);
+    ASSERT_EQ(encoded.size(), 9U + 2U + sizeof(int64_t));
+    const int64_t bad_days = std::numeric_limits<int64_t>::max();
+    std::memcpy(encoded.data() + 11, &bad_days, sizeof(bad_days));
+    std::string_view sv(encoded);
+    DataChunk out;
+    EXPECT_EQ(DecodeDataChunk(&sv, &out).GetCode(), StatusCode::kCorrupt);
+  }
+}
+
+TEST(OocPrimitivesSorterTest,
+     KeyPreviewIndirectionCoversDoubleUnsignedVarCharAndSpill) {
+  TempDirGuard dir("ooc_sorter_indirection");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+
+  // DOUBLE DESC with NaN, -inf, -0.0, +0.0, +inf, NULLS LAST, plus stability.
+  {
+    ExternalSorter sorter(ExternalSorter::Options{
+        .spill_store = &store,
+        .memory_budget_bytes = 4ULL << 20,
+        .keys = {OocSortKey{
+            .column_index = 0, .ascending = false, .nulls_first = false}},
+    });
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_EQ(sorter.AddRow(Row({Value(0.0), Value(int64_t{1})})),
+              Status::kSuccess);
+    ASSERT_EQ(sorter.AddRow(Row({Value(-0.0), Value(int64_t{2})})),
+              Status::kSuccess);
+    ASSERT_EQ(sorter.AddRow(Row({Value(), Value(int64_t{3})})),
+              Status::kSuccess);
+    ASSERT_EQ(sorter.AddRow(Row({Value(nan), Value(int64_t{4})})),
+              Status::kSuccess);
+    ASSERT_EQ(sorter.AddRow(Row({Value(-inf), Value(int64_t{5})})),
+              Status::kSuccess);
+    ASSERT_EQ(sorter.AddRow(Row({Value(inf), Value(int64_t{6})})),
+              Status::kSuccess);
+
+    ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+    std::vector<int64_t> ids;
+    Row r;
+    while (true) {
+      auto has = sorter.NextRow(&r);
+      ASSERT_EQ(has.GetStatus(), Status::kSuccess);
+      if (!has.Value()) {
+        break;
+      }
+      ids.push_back(r[1].AsInt64());
+    }
+
+    // DESC order: +inf (6), 0.0 (1), -0.0 (2, stable), -inf (5), NaN (4),
+    // NULL (3).
+    EXPECT_EQ(ids, (std::vector<int64_t>{6, 1, 2, 5, 4, 3}));
+  }
+
+  // Long VARCHAR with shared 8-byte prefix and forced spill.
+  {
+    ExternalSorter sorter(ExternalSorter::Options{
+        .spill_store = &store,
+        .memory_budget_bytes = 64ULL << 10,
+        .keys = {OocSortKey{
+            .column_index = 0, .ascending = true, .nulls_first = true}},
+        .force_spill = true,
+    });
+    const std::string payload(512, 'P');
+    for (int i = 0; i < 200; ++i) {
+      const int key_num = (i * 37) % 200;
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "shared8_%04d", key_num);
+      ASSERT_EQ(
+          sorter.AddRow(Row({Value(std::string(buf)), Value(int64_t{key_num}),
+                             Value(std::string(payload))})),
+          Status::kSuccess);
+    }
+
+    ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+    EXPECT_TRUE(sorter.Spilled());
+    int64_t expected = 0;
+    Row r;
+    while (true) {
+      auto has = sorter.NextRow(&r);
+      ASSERT_EQ(has.GetStatus(), Status::kSuccess);
+      if (!has.Value()) {
+        break;
+      }
+      EXPECT_EQ(r[1].AsInt64(), expected++);
+    }
+
+    EXPECT_EQ(expected, 200);
+  }
 }
 
 }  // namespace

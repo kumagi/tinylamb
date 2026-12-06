@@ -2465,4 +2465,258 @@ TEST(BytecodeTest, ColumnarBatchFallbackCoversXorDistinctAndRowFastOps) {
             BytecodeProgram::FastEval::kDone);
 }
 
+TEST(BytecodeTest, VectorizedTryEvaluateBatchParity) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("x", ValueType::kDouble), Column("y", ValueType::kDouble),
+            Column("d1", ValueType::kDate), Column("d2", ValueType::kDate)});
+  const double kNan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<Row> rows{
+      Row({Value(int64_t{10}), Value(int64_t{3}), Value(1.5), Value(2.5),
+           Value::DateFromDays(100), Value::DateFromDays(200)}),
+      Row({Value(int64_t{-5}), Value(int64_t{0}), Value(kNan), Value(2.5),
+           Value::DateFromDays(200), Value::DateFromDays(200)}),
+      Row({Value(), Value(int64_t{7}), Value(3.0), Value(), Value(),
+           Value::DateFromDays(150)}),
+      Row({Value(int64_t{0}), Value(std::numeric_limits<int64_t>::max()),
+           Value(4.0), Value(kNan), Value::DateFromDays(300),
+           Value::DateFromDays(100)}),
+  };
+  DataChunk chunk(schema);
+  for (const Row& r : rows) {
+    chunk.Append(r);
+  }
+
+  const auto check_expr = [&](const Expression& expr) {
+    const auto prog = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(prog.has_value());
+    const auto batch = prog->TryEvaluateBatch(chunk);
+    bool expected_err = false;
+    std::vector<Value> expected;
+    for (const Row& r : rows) {
+      const auto v = expr->TryEvaluate(r, schema);
+      if (!v.HasValue()) {
+        expected_err = true;
+        break;
+      }
+      expected.push_back(v.Value());
+    }
+    if (expected_err) {
+      EXPECT_FALSE(batch.HasValue());
+      return;
+    }
+    ASSERT_TRUE(batch.HasValue());
+    ASSERT_EQ(batch.Value().Size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const Value actual = batch.Value().ValueAt(i);
+      if (expected[i].IsNull()) {
+        EXPECT_TRUE(actual.IsNull()) << "row " << i;
+      } else if (expected[i].type == ValueType::kDouble &&
+                 std::isnan(expected[i].value.double_value)) {
+        EXPECT_EQ(actual.type, ValueType::kDouble);
+        EXPECT_TRUE(std::isnan(actual.value.double_value)) << "row " << i;
+      } else {
+        EXPECT_EQ(actual, expected[i]) << "row " << i;
+      }
+    }
+  };
+
+  // Arithmetic + comparison + logical AND/OR/NOT chains with NULLs and NaN.
+  const Expression int_chain = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{2}))),
+      BinaryOperation::kMultiply,
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kSubtract,
+                          ConstantValueExp(Value(int64_t{1}))));
+  check_expr(int_chain);
+
+  const Expression dbl_cmp_chain = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kLessThan,
+                          ColumnValueExp("y")),
+      BinaryOperation::kOr,
+      UnaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kEquals,
+                              ColumnValueExp("y")),
+          UnaryOperation::kNot));
+  check_expr(dbl_cmp_chain);
+
+  const Expression date_and_chain = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("d1"),
+                          BinaryOperation::kLessThanEquals,
+                          ColumnValueExp("d2")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("d1"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value::DateFromDays(50))));
+  check_expr(date_and_chain);
+
+  // Short-circuit overflow suppression: row 3 has a == 0, so (a > 0) is FALSE
+  // and (b + 1 > 0) MUST NOT raise integer overflow.
+  const Expression short_circuit_ovf = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0}))));
+  check_expr(short_circuit_ovf);
+
+  // Unprotected overflow on row 3 must still fail.
+  check_expr(BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
+                                 ConstantValueExp(Value(int64_t{1}))));
+}
+
+TEST(BytecodeTest, TryEvaluateColumnarBatchZeroCopyConstantForAndDict) {
+  const Schema schema("t", {Column("c_int", ValueType::kInt64),
+                            Column("f_int", ValueType::kInt64),
+                            Column("d_int", ValueType::kInt64),
+                            Column("d_str", ValueType::kVarChar)});
+
+  constexpr size_t kRows = 24;
+  std::vector<uint8_t> for_u8(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    for_u8[i] = static_cast<uint8_t>(i * 3);
+  }
+  const std::vector<int64_t> dict_ints = {10, 20, 0};  // code 2 unused (div 0)
+  std::vector<uint8_t> dict_u8(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    dict_u8[i] = (i % 5 == 0) ? BytecodeColumnView::kNarrowNullCode
+                              : static_cast<uint8_t>(i % 2);
+  }
+  const std::string flat_bytes = "alphabeta";
+  const std::vector<uint64_t> flat_offsets = {0, 5, 9};
+  std::vector<uint32_t> dict_u32(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    dict_u32[i] = (i % 4 == 0) ? BytecodeColumnView::kNullDictCode
+                               : static_cast<uint32_t>(i % 2);
+  }
+
+  BytecodeColumnView const_v{};
+  const_v.type = ValueType::kInt64;
+  const_v.encoding = BytecodeColumnView::Encoding::kConstant;
+  const_v.const_is_null = false;
+  const_v.const_int = 7;
+
+  BytecodeColumnView for_v{};
+  for_v.type = ValueType::kInt64;
+  for_v.encoding = BytecodeColumnView::Encoding::kFrameOfReference;
+  for_v.for_width = 1;
+  for_v.for_base = 100;
+  for_v.for_bytes = for_u8.data();
+
+  BytecodeColumnView dict_int_v{};
+  dict_int_v.type = ValueType::kInt64;
+  dict_int_v.has_null = true;
+  dict_int_v.encoding = BytecodeColumnView::Encoding::kDictionary;
+  dict_int_v.dict_codes_u8 = dict_u8.data();
+  dict_int_v.dict_code_count = dict_u8.size();
+  dict_int_v.dict_entry_count = dict_ints.size();
+  dict_int_v.dict_ints = dict_ints.data();
+
+  BytecodeColumnView dict_str_v{};
+  dict_str_v.type = ValueType::kVarChar;
+  dict_str_v.has_null = true;
+  dict_str_v.encoding = BytecodeColumnView::Encoding::kDictionary;
+  dict_str_v.dict_codes_u32 = dict_u32.data();
+  dict_str_v.dict_code_count = dict_u32.size();
+  dict_str_v.dict_entry_count = 2;
+  dict_str_v.dict_flat_str_offsets = flat_offsets.data();
+  dict_str_v.dict_flat_str_bytes = flat_bytes.data();
+  dict_str_v.dict_flat_str_bytes_size = flat_bytes.size();
+
+  const std::array<BytecodeColumnView, 4> views{
+      {const_v, for_v, dict_int_v, dict_str_v}};
+
+  const auto eval_int = [&](const Expression& expr, const uint32_t* sel,
+                            size_t n, std::vector<int64_t>* out_i,
+                            std::vector<uint8_t>* out_n) {
+    auto prog = BytecodeCompiler::Compile(expr, schema);
+    EXPECT_TRUE(prog.has_value());
+    out_i->clear();
+    out_n->clear();
+    std::vector<double> out_d;
+    std::vector<std::string_view> out_s;
+    std::vector<Value> out_fb;
+    BytecodeColumnSink sink{.type = ValueType::kInt64,
+                            .is_uniform = true,
+                            .has_null = false,
+                            .nulls = out_n,
+                            .ints = out_i,
+                            .doubles = &out_d,
+                            .strings = &out_s,
+                            .fallback = &out_fb};
+    Status err;
+    return prog->TryEvaluateColumnarBatch(views, sel, n, &sink, &err);
+  };
+
+  std::vector<int64_t> out_i;
+  std::vector<uint8_t> out_n;
+  const Expression const_expr =
+      BinaryExpressionExp(ColumnValueExp("c_int"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{6})));
+  ASSERT_EQ(eval_int(const_expr, nullptr, kRows, &out_i, &out_n),
+            BytecodeProgram::FastEval::kDone);
+  ASSERT_EQ(out_i.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(out_i[i], 42);
+  }
+
+  const Expression for_expr = BinaryExpressionExp(
+      ColumnValueExp("f_int"), BinaryOperation::kAdd, ColumnValueExp("c_int"));
+  ASSERT_EQ(eval_int(for_expr, nullptr, kRows, &out_i, &out_n),
+            BytecodeProgram::FastEval::kDone);
+  ASSERT_EQ(out_i.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(out_i[i], 107 + static_cast<int64_t>(i * 3));
+  }
+
+  // Single-dict-column memoization: 115 % d_int must skip unused dict entry 0.
+  const Expression dict_mod =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{115})),
+                          BinaryOperation::kModulo, ColumnValueExp("d_int"));
+  ASSERT_EQ(eval_int(dict_mod, nullptr, kRows, &out_i, &out_n),
+            BytecodeProgram::FastEval::kDone);
+  ASSERT_EQ(out_i.size(), kRows);
+  ASSERT_EQ(out_n.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i % 5 == 0) {
+      EXPECT_EQ(out_n[i], 1U);
+    } else {
+      EXPECT_EQ(out_n[i], 0U);
+      EXPECT_EQ(out_i[i], (i % 2 == 0) ? 5 : 15);
+    }
+  }
+
+  // Flat-buffer VARCHAR dictionary + SUBSTR via single-dict memoized path.
+  auto str_prog = BytecodeCompiler::Compile(
+      FunctionCallExp("substr", {ColumnValueExp("d_str"),
+                                 ConstantValueExp(Value(int64_t{2})),
+                                 ConstantValueExp(Value(int64_t{3}))}),
+      schema);
+  ASSERT_TRUE(str_prog.has_value());
+  std::vector<uint8_t> str_nulls;
+  std::vector<std::string_view> str_out;
+  std::vector<Value> str_fb;
+  BytecodeColumnSink str_sink{.type = ValueType::kVarChar,
+                              .is_uniform = true,
+                              .has_null = false,
+                              .nulls = &str_nulls,
+                              .strings = &str_out,
+                              .fallback = &str_fb};
+  Status str_err;
+  ASSERT_EQ(str_prog->TryEvaluateColumnarBatch(views, nullptr, kRows, &str_sink,
+                                               &str_err),
+            BytecodeProgram::FastEval::kDone);
+  ASSERT_EQ(str_out.size(), kRows);
+  ASSERT_EQ(str_nulls.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i % 4 == 0) {
+      EXPECT_EQ(str_nulls[i], 1U);
+    } else {
+      EXPECT_EQ(str_nulls[i], 0U);
+      EXPECT_EQ(str_out[i], (i % 2 == 0) ? "lph" : "eta");
+    }
+  }
+}
+
 }  // namespace tinylamb

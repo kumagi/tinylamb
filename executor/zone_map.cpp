@@ -2,6 +2,7 @@
 #include "executor/zone_map.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -361,6 +362,55 @@ void ZoneMap::Reset() {
   has_collated_values_ = false;
 }
 
+namespace {
+
+bool HasTrailingUnescapedBackslash(std::string_view pattern) noexcept {
+  size_t trailing = 0;
+  for (size_t i = pattern.size(); i > 0 && pattern[i - 1] == '\\'; --i) {
+    ++trailing;
+  }
+  return (trailing & 1U) != 0U;
+}
+
+bool ExtractLikeLiteralPrefix(std::string_view pattern, std::string* prefix_out,
+                              bool* has_wildcard_out) {
+  prefix_out->clear();
+  *has_wildcard_out = false;
+  if (HasTrailingUnescapedBackslash(pattern)) {
+    return false;
+  }
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char ch = pattern[i];
+    if (ch == '\\') {
+      if (i + 1 < pattern.size()) {
+        prefix_out->push_back(pattern[++i]);
+      } else {
+        return false;
+      }
+    } else if (ch == '%' || ch == '_') {
+      *has_wildcard_out = true;
+      break;
+    } else {
+      prefix_out->push_back(ch);
+    }
+  }
+  return true;
+}
+
+bool ComputePrefixUpperBound(std::string_view prefix, std::string* upper_out) {
+  for (size_t i = prefix.size(); i > 0; --i) {
+    const auto byte = static_cast<uint8_t>(prefix[i - 1]);
+    if (byte < 0xFFU) {
+      upper_out->assign(prefix.substr(0, i));
+      (*upper_out)[i - 1] = static_cast<char>(byte + 1U);
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
   // An uninitialized zone map proves nothing: the producing operator may not
   // have maintained it, so pruning would silently drop matching rows.
@@ -402,6 +452,39 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
   // the zone carries an envelope for each collation, retain such batches.
   if (has_collated_values_ ||
       CollationOf(constant) == Collation::kCaseInsensitive) {
+    return true;
+  }
+  if (operation == BinaryOperation::kLike) {
+    if (minimum_->type != ValueType::kVarChar) {
+      return true;
+    }
+    std::string prefix;
+    bool has_wildcard = false;
+    if (!ExtractLikeLiteralPrefix(constant.value.varchar_value, &prefix,
+                                  &has_wildcard)) {
+      return true;
+    }
+    if (!has_wildcard) {
+      return minimum_->value.varchar_value <= prefix &&
+             prefix <= maximum_->value.varchar_value;
+    }
+    if (prefix.empty()) {
+      return true;
+    }
+    if (maximum_->value.varchar_value < prefix) {
+      return false;
+    }
+    std::string upper;
+    if (ComputePrefixUpperBound(prefix, &upper) &&
+        minimum_->value.varchar_value >= upper) {
+      return false;
+    }
+    return true;
+  }
+  // Timestamp-formatted strings compare by instant rather than raw byte order
+  // when both operands look like timestamps; keep the zone conservative.
+  if (minimum_->type == ValueType::kVarChar &&
+      LooksLikeTimestampText(constant.value.varchar_value)) {
     return true;
   }
   switch (operation) {
@@ -682,6 +765,116 @@ KleeneMask EvalColConstCompare(const LSTableColumnBlock& col,
     }
     return out;
   }
+  if (col.type == ValueType::kVarChar) {
+    if (cval.type != ValueType::kVarChar || cval.IsCaseInsensitive() ||
+        cval.IsInterval()) {
+      return kKleeneAll;
+    }
+    std::string like_prefix;
+    std::string like_upper;
+    bool like_has_wildcard = false;
+    bool like_has_upper = false;
+    if (op == BinaryOperation::kLike) {
+      if (!ExtractLikeLiteralPrefix(cval.value.varchar_value, &like_prefix,
+                                    &like_has_wildcard)) {
+        return kKleeneAll;
+      }
+      if (like_has_wildcard && !like_prefix.empty()) {
+        like_has_upper = ComputePrefixUpperBound(like_prefix, &like_upper);
+      }
+    } else if (LooksLikeTimestampText(cval.value.varchar_value)) {
+      return kKleeneAll;
+    }
+    if (col.dict == nullptr) {
+      return kKleeneAll;
+    }
+    const size_t entry_count = col.dict->StringEntryCount();
+    const uint64_t any_bits = col.dict_mask[0] | col.dict_mask[1] |
+                              col.dict_mask[2] | col.dict_mask[3];
+    if (!col.is_const_code && any_bits == 0) {
+      return kKleeneAll;
+    }
+    KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
+    bool may_t = false;
+    bool may_f = false;
+    const std::string_view c = cval.value.varchar_value;
+    auto eval_entry = [&](std::string_view entry) {
+      if (op == BinaryOperation::kLike) {
+        if (!like_has_wildcard) {
+          if (entry == like_prefix) {
+            may_t = true;
+          } else {
+            may_f = true;
+          }
+          return;
+        }
+        if (!like_prefix.empty() &&
+            (entry < like_prefix || (like_has_upper && entry >= like_upper))) {
+          may_f = true;
+          return;
+        }
+        may_t = true;
+        may_f = true;
+        return;
+      }
+      bool matched = false;
+      switch (op) {
+        case BinaryOperation::kEquals:
+          matched = (entry == c);
+          break;
+        case BinaryOperation::kNotEquals:
+          matched = (entry != c);
+          break;
+        case BinaryOperation::kLessThan:
+          matched = (entry < c);
+          break;
+        case BinaryOperation::kLessThanEquals:
+          matched = (entry <= c);
+          break;
+        case BinaryOperation::kGreaterThan:
+          matched = (entry > c);
+          break;
+        case BinaryOperation::kGreaterThanEquals:
+          matched = (entry >= c);
+          break;
+        default:
+          may_t = true;
+          may_f = true;
+          return;
+      }
+      if (matched) {
+        may_t = true;
+      } else {
+        may_f = true;
+      }
+    };
+    if (col.is_const_code) {
+      if (col.const_code >= entry_count) {
+        return kKleeneAll;
+      }
+      eval_entry(col.dict->StringEntryAt(col.const_code));
+    } else {
+      for (size_t word_idx = 0; word_idx < col.dict_mask.size(); ++word_idx) {
+        uint64_t mask = col.dict_mask[word_idx];
+        while (mask != 0) {
+          const auto bit = static_cast<size_t>(std::countr_zero(mask));
+          mask &= (mask - 1ULL);
+          const size_t code = (word_idx << 6U) + bit;
+          if (code >= entry_count) {
+            return kKleeneAll;
+          }
+          eval_entry(col.dict->StringEntryAt(code));
+        }
+      }
+    }
+    if (may_t) {
+      out |= kKleeneT;
+    }
+    if (may_f) {
+      out |= kKleeneF;
+    }
+    return out;
+  }
   return kKleeneAll;
 }
 
@@ -784,6 +977,7 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
       Expression col_expr;
       Expression const_expr;
       BinaryOperation op = bin.Op();
+      bool flipped = false;
       if (bin.Left() && bin.Left()->Type() == TypeTag::kColumnValue &&
           bin.Right() && bin.Right()->Type() == TypeTag::kConstantValue) {
         col_expr = bin.Left();
@@ -793,6 +987,7 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
         col_expr = bin.Right();
         const_expr = bin.Left();
         op = FlipOp(op);
+        flipped = true;
       } else {
         // Lean-backed (ExecutionStrategies/IndexPreimages.lean:
         // CheckedDistanceBand, TruncBucket): derive exact integer preimage
@@ -910,7 +1105,8 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
           op != BinaryOperation::kLessThan &&
           op != BinaryOperation::kLessThanEquals &&
           op != BinaryOperation::kGreaterThan &&
-          op != BinaryOperation::kGreaterThanEquals) {
+          op != BinaryOperation::kGreaterThanEquals &&
+          !(op == BinaryOperation::kLike && !flipped)) {
         return kKleeneAll;
       }
       const int off = schema.Offset(col_expr->AsColumnValue().GetColumnName());

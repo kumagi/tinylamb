@@ -625,6 +625,29 @@ class TransactionManager {
         index_key_history_[IndexMutationShardIndex(index_root)];
     return {history.forgotten_through_ts, history.precise};
   }
+  [[nodiscard]] size_t IndexReservationOwnerEntriesForTest() const noexcept {
+    return index_reservation_owner_entries_.load(std::memory_order_acquire);
+  }
+  void CorruptIndexReservationOwnerSummaryForTest(page_id_t pid, txn_id_t owner,
+                                                  bool erase_entry) {
+    IndexReservationShard& shard =
+        index_reservations_[IndexReservationShardIndex(pid)];
+    std::scoped_lock lock(shard.mutex);
+    const auto it = shard.owner_pages.find(owner);
+    if (it == shard.owner_pages.end()) {
+      return;
+    }
+    const size_t removed = it->second;
+    if (erase_entry) {
+      shard.owner_pages.erase(it);
+    } else {
+      it->second = 0;
+    }
+    if (removed > 0) {
+      index_reservation_owner_entries_.fetch_sub(removed,
+                                                 std::memory_order_acq_rel);
+    }
+  }
   [[nodiscard]] IndexReadGuard AcquireIndexReadGuard(
       page_id_t index_root) const;
   [[nodiscard]] std::unique_lock<std::shared_mutex> AcquireIndexWriteGuard(

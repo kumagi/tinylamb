@@ -87,6 +87,12 @@ class PipelineSource {
     (void)ctx;
     return Status::kSuccess;
   }
+  [[nodiscard]] virtual bool CanReset() const noexcept { return false; }
+  [[nodiscard]] virtual Status Reset(PipelineContext* ctx) {
+    (void)ctx;
+    return StatusError(StatusCode::kNotImplemented,
+                       "PipelineSource does not support Reset");
+  }
   // The executor passes a positive max_rows, where false signals EOF.
   // A false result from a direct zero-row request does not imply EOF.
   [[nodiscard]] virtual StatusOr<bool> NextBatch(
@@ -238,6 +244,16 @@ class DeferredPipelineSource final : public PipelineSource {
     }
     return bound_->Open(ctx);
   }
+  [[nodiscard]] bool CanReset() const noexcept override {
+    return bound_ != nullptr && bound_->CanReset();
+  }
+  Status Reset(PipelineContext* ctx) override {
+    if (!bound_) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "DeferredPipelineSource reset before Finalize");
+    }
+    return bound_->Reset(ctx);
+  }
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
@@ -265,9 +281,23 @@ class DeferredPipelineSource final : public PipelineSource {
 // IndexOnlyScan, Values, Empty). Does not record `legacy_source_ms`.
 class StreamingExecutorSource final : public PipelineSource {
  public:
-  StreamingExecutorSource(Executor exec, std::string label)
-      : exec_(std::move(exec)), label_(std::move(label)) {}
+  using ResetFactory = std::function<Executor(PipelineContext*)>;
 
+  StreamingExecutorSource(Executor exec, std::string label,
+                          ResetFactory reset_factory = {})
+      : exec_(std::move(exec)),
+        label_(std::move(label)),
+        reset_factory_(std::move(reset_factory)) {}
+
+  [[nodiscard]] bool CanReset() const noexcept override {
+    return static_cast<bool>(reset_factory_);
+  }
+  Status Reset(PipelineContext* ctx) override;
+  void DisableReset() noexcept {
+    reset_factory_ = {};
+    attached_runtime_filters_.clear();
+    attached_composite_filters_.clear();
+  }
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
   bool AttachRuntimeFilter(
@@ -285,8 +315,22 @@ class StreamingExecutorSource final : public PipelineSource {
   [[nodiscard]] const Executor& Underlying() const noexcept { return exec_; }
 
  private:
+  struct AttachedRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t column{0};
+    ValueType type{ValueType::kNull};
+  };
+  struct AttachedCompositeRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    std::vector<slot_t> columns;
+    std::vector<ValueType> types;
+    std::vector<bool> case_insensitive;
+  };
   Executor exec_;
   std::string label_;
+  ResetFactory reset_factory_;
+  std::vector<AttachedRuntimeFilter> attached_runtime_filters_;
+  std::vector<AttachedCompositeRuntimeFilter> attached_composite_filters_;
 };
 
 // Explicit fallback adapter wrapping an unmigrated `Executor` tree into a

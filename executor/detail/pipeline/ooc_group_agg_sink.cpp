@@ -17,6 +17,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/rewrite.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
@@ -2087,6 +2088,31 @@ void OocGroupAggSink::SetHavingPredicate(Expression predicate) {
                                         : std::vector<Expression>{};
 }
 
+void OocGroupAggSink::SetInputFilter(Expression predicate) {
+  input_filter_ = std::move(predicate);
+  input_filter_conjuncts_ =
+      input_filter_ ? SplitConjuncts(input_filter_) : std::vector<Expression>{};
+  input_filter_always_true_ = false;
+  input_filter_always_false_ = false;
+  input_filter_bytecode_.reset();
+  if (!input_filter_) {
+    return;
+  }
+  if (input_filter_->Type() == TypeTag::kConstantValue) {
+    const Value& v = input_filter_->AsConstantValue().GetValue();
+    if (!v.IsNull() && v.Truthy()) {
+      input_filter_always_true_ = true;
+    } else {
+      input_filter_always_false_ = true;
+    }
+    return;
+  }
+  if (BytecodeEnabled()) {
+    input_filter_bytecode_ = BytecodeCompiler::Compile(
+        input_filter_, input_schema_, BytecodeCompiler::Context::kFilter);
+  }
+}
+
 StatusOr<bool> OocGroupAggSink::KeepsGroupRow(const Row& group_row) const {
   return EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
                              output_schema_, group_row);
@@ -2235,6 +2261,8 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
   flushed_groups_ = 0;
   mem_bytes_ = 0;
   total_input_rows_ = 0;
+  filtered_input_rows_ = 0;
+  input_filter_selected_.clear();
   spilled_ = false;
   return Status::kSuccess;
 }
@@ -2349,7 +2377,74 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  total_input_rows_ += input.Size();
+  bool use_selection = false;
+  if (input_filter_) {
+    if (input_filter_always_false_) {
+      filtered_input_rows_ += input.Size();
+      return Status::kSuccess;
+    }
+    if (!input_filter_always_true_) {
+      const size_t n = input.Size();
+      input_filter_selected_.clear();
+      input_filter_selected_.reserve(n);
+      bool used_bytecode = false;
+      if (input_filter_bytecode_.has_value() &&
+          input.ColumnCount() == input_schema_.ColumnCount()) {
+        StatusOr<ColumnVector> batch =
+            input_filter_bytecode_->TryEvaluateBatch(input);
+        if (batch.HasValue()) {
+          used_bytecode = true;
+          const ColumnVector& column = batch.Value();
+          if (column.Type() == ValueType::kInt64 && !column.IsHeterogeneous() &&
+              column.IntegerData().size() == n) {
+            const int64_t* bits = column.IntegerData().data();
+            if (column.NullBitmap().empty()) {
+              for (size_t i = 0; i < n; ++i) {
+                if (bits[i] != 0) {
+                  input_filter_selected_.push_back(static_cast<uint32_t>(i));
+                }
+              }
+            } else {
+              for (size_t i = 0; i < n; ++i) {
+                if (!column.IsNull(i) && bits[i] != 0) {
+                  input_filter_selected_.push_back(static_cast<uint32_t>(i));
+                }
+              }
+            }
+          } else {
+            for (size_t i = 0; i < n; ++i) {
+              const Value v = column.ValueAt(i);
+              if (!v.IsNull() && v.Truthy()) {
+                input_filter_selected_.push_back(static_cast<uint32_t>(i));
+              }
+            }
+          }
+        }
+      }
+      if (!used_bytecode) {
+        for (size_t i = 0; i < n; ++i) {
+          ASSIGN_OR_RETURN(
+              bool, keep,
+              EvaluateHavingOnRow(input_filter_, input_filter_conjuncts_,
+                                  input_schema_, input.RowAt(i)));
+          if (keep) {
+            input_filter_selected_.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      }
+      if (input_filter_selected_.empty()) {
+        filtered_input_rows_ += n;
+        return Status::kSuccess;
+      }
+      if (input_filter_selected_.size() < n) {
+        filtered_input_rows_ += (n - input_filter_selected_.size());
+        use_selection = true;
+      }
+    }
+  }
+  const size_t active_rows =
+      use_selection ? input_filter_selected_.size() : input.Size();
+  total_input_rows_ += active_rows;
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
   if (group_keys_.empty() && all_combinable_) {
@@ -2363,6 +2458,32 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     }
     std::vector<uint8_t> handled_mask(aggregates_.size(), 0);
     size_t handled_count = 0;
+    if (!use_selection) {
+      for (size_t a = 0; a < aggregates_.size(); ++a) {
+        if (aggregates_[a] == nullptr) {
+          handled_mask[a] = 1;
+          ++handled_count;
+          continue;
+        }
+        ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, state,
+                         agg_table_->StateFor(0, a));
+        ASSIGN_OR_RETURN(bool, handled,
+                         TryBulkAccumulateUngroupedColumn(
+                             aggregates_[a], state, input, input_schema_));
+        if (handled) {
+          handled_mask[a] = 1;
+          ++handled_count;
+        }
+      }
+      if (handled_count == aggregates_.size()) {
+        return Status::kSuccess;
+      }
+      for (size_t r = 0; r < input.Size(); ++r) {
+        RETURN_IF_FAIL(agg_table_->AccumulateExcludingMask(0, input.RowAt(r),
+                                                           handled_mask));
+      }
+      return Status::kSuccess;
+    }
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) {
         handled_mask[a] = 1;
@@ -2371,10 +2492,27 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
       }
       ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, state,
                        agg_table_->StateFor(0, a));
-      ASSIGN_OR_RETURN(bool, handled,
-                       TryBulkAccumulateUngroupedColumn(aggregates_[a], state,
-                                                        input, input_schema_));
-      if (handled) {
+      if (state->IsDone()) {
+        handled_mask[a] = 1;
+        ++handled_count;
+        continue;
+      }
+      if (agg_direct_slots_[a].is_count_star) {
+        state->count += static_cast<int64_t>(active_rows);
+        handled_mask[a] = 1;
+        ++handled_count;
+        continue;
+      }
+      if (agg_direct_slots_[a].child_slot.has_value() &&
+          *agg_direct_slots_[a].child_slot < input.ColumnCount() &&
+          input.ColumnAt(*agg_direct_slots_[a].child_slot).Size() ==
+              input.Size()) {
+        const ColumnVector& col =
+            input.ColumnAt(*agg_direct_slots_[a].child_slot);
+        for (const uint32_t r : input_filter_selected_) {
+          RETURN_IF_FAIL(
+              AccumulateDirectColumnCell(aggregates_[a], state, col, r));
+        }
         handled_mask[a] = 1;
         ++handled_count;
       }
@@ -2382,7 +2520,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     if (handled_count == aggregates_.size()) {
       return Status::kSuccess;
     }
-    for (size_t r = 0; r < input.Size(); ++r) {
+    for (const uint32_t r : input_filter_selected_) {
       RETURN_IF_FAIL(
           agg_table_->AccumulateExcludingMask(0, input.RowAt(r), handled_mask));
     }
@@ -2501,7 +2639,10 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
         const int64_t* key_data =
             all_null_keys ? nullptr : key_col.IntegerData().data();
         std::vector<Value> key_scratch(1);
-        for (size_t r = 0; r < input.Size(); ++r) {
+        for (size_t idx = 0; idx < active_rows; ++idx) {
+          const size_t r =
+              use_selection ? static_cast<size_t>(input_filter_selected_[idx])
+                            : idx;
           const bool is_null_key =
               all_null_keys || (key_has_nulls && key_col.IsNull(r));
           size_t gid = 0;
@@ -2586,7 +2727,10 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
     }
 
     Row key;
-    for (size_t r = 0; r < input.Size(); ++r) {
+    for (size_t idx = 0; idx < active_rows; ++idx) {
+      const size_t r = use_selection
+                           ? static_cast<size_t>(input_filter_selected_[idx])
+                           : idx;
       const Row row = input.RowAt(r);
       RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
       const size_t old_groups = agg_table_->size();
@@ -2621,7 +2765,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
   if (!spilled_ && always_spill) {
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
   }
-  for (size_t r = 0; r < input.Size(); ++r) {
+  for (size_t idx = 0; idx < active_rows; ++idx) {
+    const size_t r =
+        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
     Row row = input.RowAt(r);
     if (spilled_) {
       RETURN_IF_FAIL(partition_key_status_);
@@ -2740,6 +2886,7 @@ StatusOr<std::shared_ptr<PipelineSource>>
 OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
                                          uint64_t row_count) {
   if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
+      (input_filter_ && !input_filter_always_true_) ||
       row_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::shared_ptr<PipelineSource>{};
   }
@@ -2796,6 +2943,9 @@ void OocGroupAggSink::Explain(std::ostream& out, int indent) const {
                              : (group_keys_.empty() ? "scalar" : "hash");
   out << pad << (explain_header_.empty() ? label_ : explain_header_)
       << " Aggregate strategy=" << strategy;
+  if (input_filter_) {
+    out << " filter=" << input_filter_->ToString();
+  }
   if (having_predicate_) {
     out << " having=" << having_predicate_->ToString();
   }
@@ -2814,6 +2964,235 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
         << " (groups=" << groups << ", input_rows=" << total_input_rows_
         << ")\n";
+  }
+}
+
+// --- OocStreamGroupAggSource ---
+
+OocStreamGroupAggSource::OocStreamGroupAggSource(
+    std::shared_ptr<PipelineSource> upstream_source,
+    std::vector<std::shared_ptr<PipelineOperator>> upstream_ops,
+    Schema input_schema, std::vector<Expression> group_keys,
+    std::vector<Expression> agg_expressions, Expression having_predicate,
+    Schema output_schema, std::string label, std::string explain_header,
+    bool require_ordered_input)
+    : upstream_source_(std::move(upstream_source)),
+      upstream_ops_(std::move(upstream_ops)),
+      input_schema_(std::move(input_schema)),
+      group_keys_(std::move(group_keys)),
+      aggregate_owners_(std::move(agg_expressions)),
+      having_predicate_(std::move(having_predicate)),
+      output_schema_(std::move(output_schema)),
+      label_(std::move(label)),
+      explain_header_(std::move(explain_header)),
+      require_ordered_input_(require_ordered_input) {
+  aggregates_.reserve(aggregate_owners_.size());
+  for (const Expression& expr : aggregate_owners_) {
+    if (expr && expr->Type() == TypeTag::kAggregateExp) {
+      aggregates_.push_back(&expr->AsAggregateExpression());
+    } else {
+      aggregates_.push_back(nullptr);
+    }
+  }
+  having_conjuncts_ = having_predicate_ ? SplitConjuncts(having_predicate_)
+                                        : std::vector<Expression>{};
+  group_key_slots_.assign(group_keys_.size(), std::nullopt);
+  for (size_t i = 0; i < group_keys_.size(); ++i) {
+    if (group_keys_[i] && group_keys_[i]->Type() == TypeTag::kColumnValue) {
+      const int offset =
+          input_schema_.Offset(group_keys_[i]->AsColumnValue().GetColumnName());
+      if (offset >= 0 &&
+          std::cmp_less_equal(offset, std::numeric_limits<slot_t>::max())) {
+        group_key_slots_[i] = static_cast<slot_t>(offset);
+      }
+    }
+  }
+}
+
+Status OocStreamGroupAggSource::Open(PipelineContext* ctx) {
+  if (upstream_source_ != nullptr) {
+    RETURN_IF_FAIL(upstream_source_->Open(ctx));
+  }
+  for (const auto& op : upstream_ops_) {
+    RETURN_IF_FAIL(op->Open(ctx));
+  }
+  active_table_ =
+      std::make_unique<AggregateGroupTable>(&input_schema_, &aggregates_);
+  active_key_ = Row();
+  have_active_group_ = false;
+  in_chunk_.Reset();
+  scratch_chunk_.Reset();
+  in_idx_ = 0;
+  upstream_eof_ = (upstream_source_ == nullptr);
+  finished_ = false;
+  opened_ = true;
+  input_rows_ = 0;
+  output_groups_ = 0;
+  return Status::kSuccess;
+}
+
+Status OocStreamGroupAggSource::ExtractCanonicalGroupKeys(
+    const Row& input_row, Row* canonical_out) const {
+  canonical_out->values_.clear();
+  canonical_out->values_.reserve(group_keys_.size());
+  for (size_t i = 0; i < group_keys_.size(); ++i) {
+    Value v;
+    const std::optional<slot_t> key_slot = group_key_slots_[i];
+    if (key_slot.has_value() && *key_slot < input_row.Count()) {
+      v = input_row[*key_slot];
+    } else {
+      ASSIGN_OR_RETURN(
+          Value, eval_val,
+          EvalRowExpression(group_keys_[i], input_schema_, input_row));
+      v = std::move(eval_val);
+    }
+    canonical_out->values_.push_back(
+        relational_detail::CanonicalDistinctValue(v));
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocStreamGroupAggSource::PullNextUpstreamChunk(
+    PipelineContext* ctx) {
+  while (!upstream_eof_) {
+    in_chunk_.Reset();
+    ASSIGN_OR_RETURN(
+        bool, got,
+        upstream_source_->NextBatch(ctx, &in_chunk_, kDefaultVectorSize));
+    if (!got || in_chunk_.Empty()) {
+      upstream_eof_ = true;
+      return false;
+    }
+    bool exhausted = false;
+    for (const auto& op : upstream_ops_) {
+      if (in_chunk_.Empty()) {
+        break;
+      }
+      if (op->IsPassThrough()) {
+        continue;
+      }
+      scratch_chunk_.Reset();
+      RETURN_IF_FAIL(op->Process(ctx, in_chunk_, &scratch_chunk_, &exhausted));
+      std::swap(in_chunk_, scratch_chunk_);
+      if (exhausted) {
+        upstream_eof_ = true;
+      }
+    }
+    if (!in_chunk_.Empty()) {
+      in_idx_ = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+StatusOr<bool> OocStreamGroupAggSource::NextBatch(PipelineContext* ctx,
+                                                  DataChunk* out,
+                                                  size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  if (!opened_) {
+    RETURN_IF_FAIL(Open(ctx));
+  }
+  if (finished_) {
+    return false;
+  }
+  out->Reserve(std::min<size_t>(max_rows, kDefaultVectorSize));
+
+  Row cur_key;
+  while (out->Size() < max_rows) {
+    if (in_idx_ >= in_chunk_.Size()) {
+      if (upstream_eof_) {
+        if (have_active_group_) {
+          ASSIGN_OR_RETURN(Row, finished_row, active_table_->Finish(0));
+          active_table_->Clear();
+          have_active_group_ = false;
+          ASSIGN_OR_RETURN(
+              bool, keep,
+              EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
+                                  output_schema_, finished_row));
+          if (keep) {
+            out->Append(std::move(finished_row), RowPosition());
+            ++output_groups_;
+          }
+        }
+        finished_ = true;
+        break;
+      }
+      ASSIGN_OR_RETURN(bool, got, PullNextUpstreamChunk(ctx));
+      if (!got) {
+        continue;
+      }
+    }
+
+    const Row row = in_chunk_.RowAt(in_idx_);
+    RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &cur_key));
+    if (have_active_group_ &&
+        !relational_detail::GroupKeyEqual{}(active_key_, cur_key)) {
+      if (require_ordered_input_ &&
+          CompareCanonicalGroupKeys(active_key_, cur_key) > 0) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "StreamAggregate input is not ordered by the group keys");
+      }
+      ASSIGN_OR_RETURN(Row, finished_row, active_table_->Finish(0));
+      active_table_->Clear();
+      have_active_group_ = false;
+      ASSIGN_OR_RETURN(bool, keep,
+                       EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
+                                           output_schema_, finished_row));
+      if (keep) {
+        out->Append(std::move(finished_row), RowPosition());
+        ++output_groups_;
+      }
+      // Re-examine row at `in_idx_` on the next iteration (or next NextBatch
+      // call if `out` is now full) so the new group opens cleanly.
+      continue;
+    }
+    if (!have_active_group_) {
+      active_key_ = std::move(cur_key);
+      RETURN_IF_FAIL(active_table_->FindOrCreate(active_key_).GetStatus());
+      have_active_group_ = true;
+    }
+    RETURN_IF_FAIL(active_table_->Accumulate(0, row));
+    ++input_rows_;
+    ++in_idx_;
+  }
+  return !out->Empty();
+}
+
+void OocStreamGroupAggSource::Explain(std::ostream& out, int indent) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  out << pad << (explain_header_.empty() ? label_ : explain_header_)
+      << " Aggregate strategy=stream";
+  if (having_predicate_) {
+    out << " having=" << having_predicate_->ToString();
+  }
+  out << "\n";
+  for (size_t i = upstream_ops_.size(); i > 0; --i) {
+    upstream_ops_[i - 1]->Explain(out, indent + 2);
+  }
+  if (upstream_source_ != nullptr) {
+    upstream_source_->Explain(out, indent + 2);
+  }
+}
+
+void OocStreamGroupAggSource::DumpExplain(std::ostream& out, int indent) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  out << pad << (explain_header_.empty() ? label_ : explain_header_)
+      << " Aggregate strategy=stream";
+  if (having_predicate_) {
+    out << " having=" << having_predicate_->ToString();
+  }
+  out << " (groups=" << output_groups_ << ", input_rows=" << input_rows_
+      << ")\n";
+  for (size_t i = upstream_ops_.size(); i > 0; --i) {
+    upstream_ops_[i - 1]->DumpExplain(out, indent + 2);
+  }
+  if (upstream_source_ != nullptr) {
+    upstream_source_->DumpExplain(out, indent + 2);
   }
 }
 

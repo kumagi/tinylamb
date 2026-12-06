@@ -64,6 +64,53 @@ bool ContainsUnmatchableNaN(const Value& value) {
 
 uint64_t BSwap64(uint64_t v) { return __builtin_bswap64(v); }
 
+void AppendJoinComparableVarCharBytes(std::string_view s, std::string* out,
+                                      bool force_ci) {
+  std::string folded;
+  if (force_ci) {
+    folded = FoldCaseForCollation(s);
+    s = folded;
+  }
+  out->push_back(static_cast<char>(ValueType::kVarChar));
+  if (s.empty()) {
+    out->append(9, '\0');
+    return;
+  }
+  for (size_t i = 0;; i += 8) {
+    if (9 <= s.size() - i) {
+      out->append(s.substr(i, 8));
+      out->push_back('\x09');
+    } else {
+      const size_t tail = s.size() - i;
+      out->append(s.substr(i, tail));
+      out->append(8 - tail, '\0');
+      out->push_back(
+          static_cast<char>((s.size() % 8) + (s.size() % 8 == 0 ? 8 : 0)));
+      return;
+    }
+  }
+}
+
+[[nodiscard]] bool EvalSimpleIntCompare(int64_t lhs, BinaryOperation op,
+                                        int64_t rhs) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return lhs == rhs;
+    case BinaryOperation::kNotEquals:
+      return lhs != rhs;
+    case BinaryOperation::kLessThan:
+      return lhs < rhs;
+    case BinaryOperation::kLessThanEquals:
+      return lhs <= rhs;
+    case BinaryOperation::kGreaterThan:
+      return lhs > rhs;
+    case BinaryOperation::kGreaterThanEquals:
+      return lhs >= rhs;
+    default:
+      return false;
+  }
+}
+
 void AppendJoinComparableValue(const Value& v, std::string* out,
                                bool force_ci = false) {
   switch (v.type) {
@@ -87,31 +134,10 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
       break;
     }
     case ValueType::kVarChar: {
-      std::string folded;
-      std::string_view s(v.value.varchar_value.data(),
-                         v.value.varchar_value.size());
-      if ((force_ci || v.IsCaseInsensitive()) && !v.IsInterval()) {
-        folded = FoldCaseForCollation(s);
-        s = folded;
-      }
-      out->push_back(static_cast<char>(ValueType::kVarChar));
-      if (s.empty()) {
-        out->append(9, '\0');
-        break;
-      }
-      for (size_t i = 0;; i += 8) {
-        if (9 <= s.size() - i) {
-          out->append(s.substr(i, 8));
-          out->push_back('\x09');
-        } else {
-          const size_t tail = s.size() - i;
-          out->append(s.substr(i, tail));
-          out->append(8 - tail, '\0');
-          out->push_back(
-              static_cast<char>((s.size() % 8) + (s.size() % 8 == 0 ? 8 : 0)));
-          break;
-        }
-      }
+      const std::string_view s(v.value.varchar_value.data(),
+                               v.value.varchar_value.size());
+      AppendJoinComparableVarCharBytes(
+          s, out, (force_ci || v.IsCaseInsensitive()) && !v.IsInterval());
       break;
     }
     case ValueType::kBytes: {
@@ -275,8 +301,75 @@ Row CombineRows(const Row& left, const Row& right) { return left + right; }
 
 Row MakeNullRow(size_t width) { return Row(std::vector<Value>(width)); }
 
+// Appends (left || right) directly into `out`'s columns without constructing an
+// intermediate combined Row on rows after the first (the first row delegates to
+// `DataChunk::Append` so inferred layout/unsigned/hetero setup stays
+// identical).
+void AppendCombinedRow(DataChunk* out, const Row& left, const Row& right,
+                       const RowPosition& pos) {
+  const size_t left_cols = left.Count();
+  const size_t right_cols = right.Count();
+  const size_t total_cols = left_cols + right_cols;
+  if (out->Empty() || out->ColumnCount() != total_cols) {
+    out->Append(CombineRows(left, right), pos);
+    return;
+  }
+  const size_t row_idx = out->Size();
+  for (size_t i = 0; i < left_cols; ++i) {
+    const Value& v = left[i];
+    out->ColumnAt(i).Append(v);
+    out->MutableZoneMapAt(i)->Add(v);
+  }
+  for (size_t i = 0; i < right_cols; ++i) {
+    const Value& v = right[i];
+    out->ColumnAt(left_cols + i).Append(v);
+    out->MutableZoneMapAt(left_cols + i)->Add(v);
+  }
+  out->CommitBatchAppend(1);
+  out->SetPositionAt(row_idx, pos);
+}
+
+void AppendNullPaddedRow(DataChunk* out, const Row& present, size_t null_width,
+                         bool null_on_left, const RowPosition& pos) {
+  const size_t total_cols = present.Count() + null_width;
+  if (out->Empty() || out->ColumnCount() != total_cols) {
+    const Row nulls = MakeNullRow(null_width);
+    if (null_on_left) {
+      out->Append(CombineRows(nulls, present), pos);
+    } else {
+      out->Append(CombineRows(present, nulls), pos);
+    }
+    return;
+  }
+  const size_t row_idx = out->Size();
+  const Value null_val;
+  if (null_on_left) {
+    for (size_t i = 0; i < null_width; ++i) {
+      out->ColumnAt(i).Append(null_val);
+      out->MutableZoneMapAt(i)->Add(null_val);
+    }
+    for (size_t i = 0; i < present.Count(); ++i) {
+      const Value& v = present[i];
+      out->ColumnAt(null_width + i).Append(v);
+      out->MutableZoneMapAt(null_width + i)->Add(v);
+    }
+  } else {
+    for (size_t i = 0; i < present.Count(); ++i) {
+      const Value& v = present[i];
+      out->ColumnAt(i).Append(v);
+      out->MutableZoneMapAt(i)->Add(v);
+    }
+    for (size_t i = 0; i < null_width; ++i) {
+      out->ColumnAt(present.Count() + i).Append(null_val);
+      out->MutableZoneMapAt(present.Count() + i)->Add(null_val);
+    }
+  }
+  out->CommitBatchAppend(1);
+  out->SetPositionAt(row_idx, pos);
+}
+
 StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
-                            const Row& right) {
+                            const Row& right, Row* combined_out = nullptr) {
   if (!spec.residual_predicate) {
     return true;
   }
@@ -286,7 +379,11 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
                              : Schema();
   ASSIGN_OR_RETURN(Value, v,
                    spec.residual_predicate->TryEvaluate(combined, schema));
-  return relational_detail::Truthy(v);
+  const bool pass = relational_detail::Truthy(v);
+  if (pass && combined_out != nullptr) {
+    *combined_out = std::move(combined);
+  }
+  return pass;
 }
 
 constexpr size_t kSmallBuildThreshold = 64;
@@ -307,7 +404,25 @@ void EmitJoinTuple(const OocHashJoinSpec& spec, const Row& left,
     out->Append(left, left_pos);
     return;
   }
-  out->Append(CombineRows(left, right), left_pos);
+  AppendCombinedRow(out, left, right, left_pos);
+}
+
+void EmitUnmatchedProbeTuple(const OocHashJoinSpec& spec, const Row& probe_row,
+                             const RowPosition& probe_pos, DataChunk* out) {
+  if (IsSemiJoinKind(spec.kind) || IsAntiJoinKind(spec.kind) ||
+      IsNullAwareAntiJoinKind(spec.kind)) {
+    out->Append(probe_row, probe_pos);
+    return;
+  }
+  const size_t pad_w = spec.build_left ? spec.left_schema.ColumnCount()
+                                       : spec.right_schema.ColumnCount();
+  if (spec.build_left) {
+    AppendNullPaddedRow(out, probe_row, pad_w, /*null_on_left=*/true,
+                        RowPosition());
+  } else {
+    AppendNullPaddedRow(out, probe_row, pad_w, /*null_on_left=*/false,
+                        probe_pos);
+  }
 }
 
 bool ShouldKeepProbeOnlyUnmatched(JoinKind kind, bool build_left) noexcept {
@@ -411,7 +526,14 @@ Status StepActiveProbeRow(
     const Row& brow = build_rows[bi];
     const Row& left_r = spec.build_left ? brow : state->row;
     const Row& right_r = spec.build_left ? state->row : brow;
-    ASSIGN_OR_RETURN(bool, pass, EvalResidual(spec, left_r, right_r));
+    Row residual_combined;
+    const bool reuse_combined =
+        spec.residual_predicate && !IsSemiJoinKind(spec.kind) &&
+        !IsAntiJoinKind(spec.kind) && !IsNullAwareAntiJoinKind(spec.kind);
+    ASSIGN_OR_RETURN(
+        bool, pass,
+        EvalResidual(spec, left_r, right_r,
+                     reuse_combined ? &residual_combined : nullptr));
     if (!pass) {
       continue;
     }
@@ -439,8 +561,13 @@ Status StepActiveProbeRow(
       state->next_entry = JoinHashIndex::kNil;
       break;
     }
-    out->Append(CombineRows(left_r, right_r),
-                spec.build_left ? build_positions[bi] : state->pos);
+    const RowPosition emit_pos =
+        spec.build_left ? build_positions[bi] : state->pos;
+    if (reuse_combined) {
+      out->Append(std::move(residual_combined), emit_pos);
+    } else {
+      AppendCombinedRow(out, left_r, right_r, emit_pos);
+    }
   }
 
   if (state->next_entry != JoinHashIndex::kNil) {
@@ -454,13 +581,7 @@ Status StepActiveProbeRow(
       if (out->Size() >= max_rows) {
         return Status::kSuccess;
       }
-      const size_t pad_w = spec.build_left ? spec.left_schema.ColumnCount()
-                                           : spec.right_schema.ColumnCount();
-      if (spec.build_left) {
-        EmitJoinTuple(spec, MakeNullRow(pad_w), RowPosition(), state->row, out);
-      } else {
-        EmitJoinTuple(spec, state->row, state->pos, MakeNullRow(pad_w), out);
-      }
+      EmitUnmatchedProbeTuple(spec, state->row, state->pos, out);
     }
   }
 
@@ -650,14 +771,19 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
           : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
   grant_cache_.emplace(&ctx->grant, refill);
 
-  SpillableStore::Options store_opts;
-  store_opts.spill_store = &ctx->spill_store;
-  store_opts.memory_budget_bytes =
-      budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2, 16384)
-                        : (size_t{64} << 20);
-  store_opts.grant = &ctx->grant;
-  store_opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  join_ctx_->reduced_probe_store = std::make_unique<SpillableStore>(store_opts);
+  if (join_ctx_->semi_probe_rescan) {
+    join_ctx_->reduced_probe_store.reset();
+  } else {
+    SpillableStore::Options store_opts;
+    store_opts.spill_store = &ctx->spill_store;
+    store_opts.memory_budget_bytes =
+        budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2, 16384)
+                          : (size_t{64} << 20);
+    store_opts.grant = &ctx->grant;
+    store_opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    join_ctx_->reduced_probe_store =
+        std::make_unique<SpillableStore>(store_opts);
+  }
 
   domain_ = std::make_unique<JoinHashIndex>();
   domain_->Init(JoinHashIndex::KeyMode::kBytes, 0);
@@ -673,7 +799,9 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* /*ctx*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  RETURN_IF_FAIL(join_ctx_->reduced_probe_store->AppendChunk(input));
+  if (join_ctx_->reduced_probe_store != nullptr) {
+    RETURN_IF_FAIL(join_ctx_->reduced_probe_store->AppendChunk(input));
+  }
   if (domain_capped_ || domain_ == nullptr) {
     return Status::kSuccess;
   }
@@ -724,8 +852,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
     PipelineContext* /*ctx*/) {
   CaptureSourceDumpSnapshot(join_ctx_->probe_source_weak,
                             &join_ctx_->probe_explain_snapshot);
-  RETURN_IF_FAIL(join_ctx_->reduced_probe_store->Seal());
-  RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ResetCursor());
+  if (join_ctx_->reduced_probe_store != nullptr) {
+    RETURN_IF_FAIL(join_ctx_->reduced_probe_store->Seal());
+    RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ResetCursor());
+  }
 
   if (domain_capped_) {
     join_ctx_->semi_probe_domain.reset();
@@ -1871,34 +2001,23 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
                 continue;
               }
             }
-            const size_t pad_w = spec->build_left
-                                     ? spec->left_schema.ColumnCount()
-                                     : spec->right_schema.ColumnCount();
-            if (spec->build_left) {
-              EmitJoinTuple(*spec, MakeNullRow(pad_w), RowPosition(), prow,
-                            out);
-            } else {
-              EmitJoinTuple(*spec, prow, ppos, MakeNullRow(pad_w), out);
-            }
+            EmitUnmatchedProbeTuple(*spec, prow, ppos, out);
           }
         }
         continue;
       }
 
       if (draining_unmatched_build) {
+        const size_t null_probe_w = spec->build_left
+                                        ? spec->right_schema.ColumnCount()
+                                        : spec->left_schema.ColumnCount();
         while (out->Size() < max_rows &&
                unmatched_build_cursor < slice_build_rows.size()) {
           const size_t bi = unmatched_build_cursor++;
           if (slice_build_matched[bi] == 0) {
-            const Row null_probe =
-                MakeNullRow(spec->build_left ? spec->right_schema.ColumnCount()
-                                             : spec->left_schema.ColumnCount());
-            const Row& left_r =
-                spec->build_left ? slice_build_rows[bi] : null_probe;
-            const Row& right_r =
-                spec->build_left ? null_probe : slice_build_rows[bi];
-            out->Append(
-                CombineRows(left_r, right_r),
+            AppendNullPaddedRow(
+                out, slice_build_rows[bi], null_probe_w,
+                /*null_on_left=*/!spec->build_left,
                 spec->build_left ? slice_build_positions[bi] : RowPosition());
           }
         }
@@ -2138,11 +2257,20 @@ void OocAdaptiveHashProbeSource::EnableFilteredProbe() {
       state.any_null_safe || spec.residual_predicate ||
       (state.runtime_filter && !exact_filter) ||
       state.small_build_runtime_filter || keys.size() != 1 ||
-      keys.front() >= schema.ColumnCount() ||
-      state.key_mode != JoinHashIndex::KeyMode::kInt64 ||
-      state.int_key_type != ValueType::kInt64 || probe_ops_.empty() ||
-      !BytecodeEnabled() || schema.GetColumn(keys[0]).IsUnsigned() ||
-      schema.GetColumn(keys[0]).Type() != ValueType::kInt64) {
+      keys.front() >= schema.ColumnCount() || probe_ops_.empty() ||
+      !BytecodeEnabled()) {
+    return;
+  }
+  const auto& key_col = schema.GetColumn(keys[0]);
+  const bool int_or_date_key =
+      state.key_mode == JoinHashIndex::KeyMode::kInt64 &&
+      (state.int_key_type == ValueType::kInt64 ||
+       state.int_key_type == ValueType::kDate) &&
+      !key_col.IsUnsigned() && key_col.Type() == state.int_key_type;
+  const bool varchar_key = state.key_mode == JoinHashIndex::KeyMode::kBytes &&
+                           key_col.Type() == ValueType::kVarChar &&
+                           state.build_key_ci.size() == 1;
+  if (!int_or_date_key && !varchar_key) {
     return;
   }
   const char* option =
@@ -2201,7 +2329,11 @@ void OocAdaptiveHashProbeSource::EnableFilteredProbe() {
   }
   const slot_t key = raw_slots[keys[0]];
   const auto& raw_key = input.GetColumn(key);
-  if (raw_key.IsUnsigned() || raw_key.Type() != ValueType::kInt64) {
+  if (int_or_date_key) {
+    if (raw_key.IsUnsigned() || raw_key.Type() != state.int_key_type) {
+      return;
+    }
+  } else if (raw_key.Type() != ValueType::kVarChar) {
     return;
   }
   Expression predicate = filter->Predicate();
@@ -2228,9 +2360,11 @@ void OocAdaptiveHashProbeSource::EnableFilteredProbe() {
   const auto pred =
       relational_detail::TryCompileSimpleCompare(predicate, input);
   if (!pred || !pred->int_payload || pred->column_payload ||
-      pred->constant.type != ValueType::kInt64 || pred->constant.IsUnsigned() ||
-      !IsComparison(pred->op) || input.GetColumn(pred->column).IsUnsigned() ||
-      input.GetColumn(pred->column).Type() != ValueType::kInt64) {
+      (pred->constant.type != ValueType::kInt64 &&
+       pred->constant.type != ValueType::kDate) ||
+      pred->constant.IsUnsigned() || !IsComparison(pred->op) ||
+      input.GetColumn(pred->column).IsUnsigned() ||
+      input.GetColumn(pred->column).Type() != pred->constant.type) {
     return;
   }
   filtered_probe_predicate_ = {.column = pred->column,
@@ -2253,17 +2387,44 @@ bool OocAdaptiveHashProbeSource::StartFilteredProbe(const DataChunk& batch) {
     return false;
   }
   const auto& pred = *filtered_probe_predicate_;
-  const auto valid = [&](slot_t slot) {
+  const ValueType filter_type =
+      filtered_probe_input_->GetColumn(pred.column).Type();
+  const auto valid_int_col = [&](slot_t slot, ValueType expected_type) {
     const auto& column = batch.ColumnAt(slot);
     const auto& zone = batch.ZoneMapAt(slot);
-    return column.Type() == ValueType::kInt64 && !column.IsUnsigned() &&
+    return column.Type() == expected_type && !column.IsUnsigned() &&
            !column.IsHeterogeneous() && zone.Initialized() &&
            zone.NullCount() == 0;
   };
-  if (!batch.HasLayout(*filtered_probe_input_) || !valid(pred.column) ||
-      !valid(pred.key) ||
-      !batch.ZoneMapAt(pred.column)
-           .MayMatch(pred.operation, Value(pred.constant))) {
+  const Value filter_const = filter_type == ValueType::kDate
+                                 ? Value::DateFromDays(pred.constant)
+                                 : Value(pred.constant);
+  if (!batch.HasLayout(*filtered_probe_input_) ||
+      !valid_int_col(pred.column, filter_type) ||
+      !batch.ZoneMapAt(pred.column).MayMatch(pred.operation, filter_const)) {
+    return false;
+  }
+  if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+    const ColumnVector& key_col = batch.ColumnAt(pred.key);
+    if (key_col.Type() != ValueType::kVarChar || key_col.IsHeterogeneous() ||
+        key_col.HasMixedCollation() ||
+        key_col.StringData().size() < batch.Size()) {
+      return false;
+    }
+    if (key_col.ColumnCollation() == Collation::kCaseInsensitive &&
+        (join_ctx_->build_key_ci.empty() || join_ctx_->build_key_ci[0] == 0U)) {
+      return false;
+    }
+    constexpr size_t kCompileAfterRows = 65536;
+    if (!forced_probe_mode_ && filtered_probe_rows_seen_ < kCompileAfterRows) {
+      filtered_probe_rows_seen_ += batch.Size();
+      return false;
+    }
+    filtered_probe_active_ = true;
+    ++direct_probe_batches_;
+    return true;
+  }
+  if (!valid_int_col(pred.key, join_ctx_->int_key_type)) {
     return false;
   }
   constexpr size_t kCompileAfterRows = 65536;
@@ -2744,6 +2905,14 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
       join_ctx_->reduced_probe_store != nullptr) {
     RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ResetCursor());
   } else {
+    if (join_ctx_->semi_intake_completed && join_ctx_->semi_probe_rescan) {
+      if (probe_source_ == nullptr || !probe_source_->CanReset()) {
+        return StatusError(
+            StatusCode::kRuntimeError,
+            "semi-reduction rescan probe source is not resettable");
+      }
+      RETURN_IF_FAIL(probe_source_->Reset(ctx));
+    }
     if (probe_source_) {
       RETURN_IF_FAIL(probe_source_->Open(ctx));
     }
@@ -2819,19 +2988,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
 
   while (out->Size() < max_rows) {
     if (drain_unmatched_build_) {
+      const size_t null_probe_w = spec.build_left
+                                      ? spec.right_schema.ColumnCount()
+                                      : spec.left_schema.ColumnCount();
       while (out->Size() < max_rows &&
              unmatched_build_idx_ < join_ctx_->build_rows.size()) {
         const size_t bi = unmatched_build_idx_++;
         if (join_ctx_->build_matched[bi] == 0) {
-          const Row null_probe =
-              MakeNullRow(spec.build_left ? spec.right_schema.ColumnCount()
-                                          : spec.left_schema.ColumnCount());
-          const Row& left_r =
-              spec.build_left ? join_ctx_->build_rows[bi] : null_probe;
-          const Row& right_r =
-              spec.build_left ? null_probe : join_ctx_->build_rows[bi];
-          out->Append(
-              CombineRows(left_r, right_r),
+          AppendNullPaddedRow(
+              out, join_ctx_->build_rows[bi], null_probe_w,
+              /*null_on_left=*/!spec.build_left,
               spec.build_left ? join_ctx_->build_positions[bi] : RowPosition());
         }
       }
@@ -2864,7 +3030,40 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
       if (filtered_probe_active_) {
         size_t row = 0;
         size_t accepted = 0;
-        const size_t head = filtered_probe_.Next(&row, &accepted);
+        size_t head = JoinHashIndex::kNil;
+        if (join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes) {
+          const auto& pred = *filtered_probe_predicate_;
+          const int64_t* filter_vals =
+              active_probe_chunk_.ColumnAt(pred.column).IntegerData().data();
+          const ColumnVector& key_col = active_probe_chunk_.ColumnAt(pred.key);
+          const auto& key_strs = key_col.StringData();
+          const bool force_ci = !join_ctx_->build_key_ci.empty() &&
+                                join_ctx_->build_key_ci[0] != 0U;
+          const bool key_has_nulls = !key_col.NullBitmap().empty();
+          for (size_t r = active_probe_row_; r < active_probe_chunk_.Size();
+               ++r) {
+            if (!EvalSimpleIntCompare(filter_vals[r], pred.operation,
+                                      pred.constant)) {
+              continue;
+            }
+            ++accepted;
+            if (key_has_nulls && key_col.IsNull(r)) {
+              continue;
+            }
+            key_scratch_.clear();
+            AppendJoinComparableVarCharBytes(key_strs[r], &key_scratch_,
+                                             force_ci);
+            const uint64_t h = HashBytesKey(key_scratch_);
+            const size_t found = join_ctx_->hash_index.Find(h, 0, key_scratch_);
+            if (found != JoinHashIndex::kNil) {
+              row = r;
+              head = found;
+              break;
+            }
+          }
+        } else {
+          head = filtered_probe_.Next(&row, &accepted);
+        }
         join_ctx_->actual_probe_rows += accepted;
         if (filtered_probe_exact_runtime_filter_) {
           // Both the exact filter and the resident index contain the same
