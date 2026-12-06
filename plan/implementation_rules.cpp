@@ -4226,10 +4226,7 @@ StatusOr<Plan> OptimizeMinMaxIndex(
         const bool index_order_matches_minmax =
             target_column.Type() == ValueType::kDate ||
             target_column.Type() == ValueType::kInt64;
-        const auto& column_constraint = target_column.GetConstraint();
-        const bool non_null =
-            column_constraint.ctype == Constraint::kNotNull ||
-            column_constraint.ctype == Constraint::kPrimaryKey;
+        const bool non_null = target_column.IsNotNull();
         if (non_null && index_order_matches_minmax) {
           const TableStatistics& statistics = *context.statistics.at(relation);
           for (size_t index_offset = 0; index_offset < table.IndexCount();

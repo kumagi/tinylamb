@@ -285,10 +285,40 @@ TEST(ColumnTest, CorruptColumnDecoderRejectsInvalidMetadata) {
       << static_cast<uint8_t>(0x80U)
       << static_cast<uint8_t>(0)  // invalid integer_bits for kDouble
       << static_cast<uint64_t>(0) << static_cast<uint8_t>(0)
-      << Column::kUnspecifiedNumericScale << Constraint();
+      << Column::kUnspecifiedNumericScale << Constraint()
+      << static_cast<uint8_t>(0);
   Decoder dec(ss);
   Column out;
   dec >> out;
   EXPECT_TRUE(dec.Failed());
+}
+
+TEST(ColumnTest, IndependentNotNullAndDefaultSurviveSerializationAndCombine) {
+  Column col("x", ValueType::kInt64);
+  col.SetNotNull(true);
+  col.SetDefaultValue(Value(int64_t{42}));
+  col = col.WithConstraint(Constraint(Constraint::kForeign,
+                                      Value("parent(id)")));
+  EXPECT_TRUE(col.IsNotNull());
+  EXPECT_TRUE(col.HasDefault());
+  ASSERT_TRUE(col.DefaultValue().has_value());
+  EXPECT_EQ(*col.DefaultValue(), Value(int64_t{42}));
+  EXPECT_EQ(col.GetConstraint().ctype, Constraint::kForeign);
+  SerializeDeserializeTest(col);
+
+  Column nullable_same("x", ValueType::kInt64);
+  nullable_same.SetDefaultValue(Value(int64_t{42}));
+  nullable_same = nullable_same.WithConstraint(
+      Constraint(Constraint::kForeign, Value("parent(id)")));
+  EXPECT_NE(col, nullable_same);
+  EXPECT_NE(std::hash<Column>{}(col), std::hash<Column>{}(nullable_same));
+
+  // NULL default clears default_value_.
+  Column cleared = col;
+  cleared.SetDefaultValue(Value());
+  EXPECT_FALSE(cleared.HasDefault());
+  EXPECT_FALSE(cleared.DefaultValue().has_value());
+  EXPECT_TRUE(cleared.IsNotNull());
+  SerializeDeserializeTest(cleared);
 }
 }  // namespace tinylamb

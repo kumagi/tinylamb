@@ -281,12 +281,9 @@ std::vector<NamedExpression> RewriteNotNullCounts(
             const int offset =
                 table.GetSchema().Offset(ColumnName("", column.name));
             if (offset >= 0) {
-              const Constraint& constraint =
-                  table.GetSchema()
+              if (table.GetSchema()
                       .GetColumn(static_cast<size_t>(offset))
-                      .GetConstraint();
-              if (constraint.ctype == Constraint::kNotNull ||
-                  constraint.ctype == Constraint::kPrimaryKey) {
+                      .IsNotNull()) {
                 expression = AggregateExpressionExp(AggregationType::kCount,
                                                     nullptr, false);
                 // COUNT(col) -> COUNT(*) is only value-preserving when every
@@ -1028,18 +1025,15 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
     if (outer_offset < 0 || inner_offset < 0) {
       continue;
     }
-    const Constraint& inner_constraint =
-        inner_table.GetSchema()
-            .GetColumn(static_cast<size_t>(inner_offset))
-            .GetConstraint();
+    const Column& inner_column =
+        inner_table.GetSchema().GetColumn(static_cast<size_t>(inner_offset));
+    const Constraint& inner_constraint = inner_column.GetConstraint();
     // At most one match: UNIQUE (+NOT NULL; a nullable UNIQUE admits
     // duplicate NULLs, and NULL keys never match under equi semantics).
     const bool inner_unique =
         inner_constraint.ctype == Constraint::kPrimaryKey ||
         inner_constraint.IsUnique();
-    const bool inner_not_null =
-        inner_constraint.ctype == Constraint::kPrimaryKey ||
-        inner_constraint.ctype == Constraint::kNotNull;
+    const bool inner_not_null = inner_column.IsNotNull();
     if (!inner_unique || !inner_not_null) {
       continue;
     }
@@ -1052,19 +1046,16 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
     // also provably NOT NULL (constraint or an IS NOT NULL conjunct).
     // Otherwise fall through to the snapshot scan, which verifies the
     // non-NULL containment on the data.
-    const Constraint& outer_constraint =
-        outer_table.GetSchema()
-            .GetColumn(static_cast<size_t>(outer_offset))
-            .GetConstraint();
+    const Column& outer_column =
+        outer_table.GetSchema().GetColumn(static_cast<size_t>(outer_offset));
+    const Constraint& outer_constraint = outer_column.GetConstraint();
     std::string ref_table;
     std::vector<std::string> ref_columns;
     if (ParseForeignKeyReference(outer_constraint, &ref_table, &ref_columns) &&
         ref_columns.size() == 1 && ref_columns.front() == inner_col.name &&
         (ref_table == inner_rel || ref_table == physical_of[inner_rel] ||
          ref_table == inner_table.GetSchema().Name())) {
-      bool outer_proves_not_null =
-          outer_constraint.ctype == Constraint::kNotNull ||
-          outer_constraint.ctype == Constraint::kPrimaryKey;
+      bool outer_proves_not_null = outer_column.IsNotNull();
       for (const Expression& conjunct : where_conjuncts) {
         if (!conjunct || conjunct->Type() != TypeTag::kUnaryExp ||
             conjunct->AsUnaryExpression().Op() != UnaryOperation::kIsNotNull) {
@@ -2635,13 +2626,10 @@ bool ColumnIsNonNull(const ScopeMaps& scope, const ColumnName& column,
   if (offset < 0) {
     return false;
   }
-  const Constraint::ConstraintType ctype =
-      table.Value()
-          ->GetSchema()
-          .GetColumn(static_cast<size_t>(offset))
-          .GetConstraint()
-          .ctype;
-  return ctype == Constraint::kNotNull || ctype == Constraint::kPrimaryKey;
+  return table.Value()
+      ->GetSchema()
+      .GetColumn(static_cast<size_t>(offset))
+      .IsNotNull();
 }
 
 enum class ConjunctClass : uint8_t { kInnerOnly, kCrossEquality, kReject };

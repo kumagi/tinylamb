@@ -1821,8 +1821,9 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
   ASSERT_EQ(create.Columns().size(), 6U);
 
   EXPECT_TRUE(create.Columns()[0].IsFloat32());
-  EXPECT_EQ(create.Columns()[0].GetConstraint().ctype, Constraint::kDefault);
-  EXPECT_DOUBLE_EQ(create.Columns()[0].GetConstraint().value.value.double_value,
+  EXPECT_TRUE(create.Columns()[0].HasDefault());
+  ASSERT_TRUE(create.Columns()[0].DefaultValue().has_value());
+  EXPECT_DOUBLE_EQ(create.Columns()[0].DefaultValue()->value.double_value,
                    static_cast<double>(static_cast<float>(1.234567890123456)));
 
   EXPECT_EQ(create.Columns()[1].MaxLength(), 5U);
@@ -1834,7 +1835,8 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
             DeclaredNumericKind::kNumeric);
   EXPECT_EQ(create.Columns()[4].NumericPrecision(), 10U);
   EXPECT_EQ(create.Columns()[4].NumericScale(), 2U);
-  EXPECT_DOUBLE_EQ(create.Columns()[4].GetConstraint().value.value.double_value,
+  ASSERT_TRUE(create.Columns()[4].DefaultValue().has_value());
+  EXPECT_DOUBLE_EQ(create.Columns()[4].DefaultValue()->value.double_value,
                    12.35);
 
   EXPECT_EQ(create.Columns()[5].GetDeclaredNumericKind(),

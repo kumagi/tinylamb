@@ -18,6 +18,7 @@
 #define TINYLAMB_COLUMN_HPP
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -197,6 +198,42 @@ class Column {
   [[nodiscard]] std::string CastTargetTypeName() const;
   [[nodiscard]] Status ValidateAndCoerceValue(Value* value) const;
 
+  [[nodiscard]] bool IsNotNull() const {
+    return not_null_ || constraint_.ctype == Constraint::kNotNull ||
+           constraint_.ctype == Constraint::kPrimaryKey;
+  }
+  void SetNotNull(bool value) { not_null_ = value; }
+  [[nodiscard]] Column WithNotNull(bool value = true) const {
+    Column copy = *this;
+    copy.not_null_ = value;
+    return copy;
+  }
+  [[nodiscard]] bool HasDefault() const {
+    return default_value_.has_value() ||
+           constraint_.ctype == Constraint::kDefault;
+  }
+  [[nodiscard]] std::optional<Value> DefaultValue() const {
+    if (default_value_.has_value()) {
+      return default_value_;
+    }
+    if (constraint_.ctype == Constraint::kDefault) {
+      return constraint_.value;
+    }
+    return std::nullopt;
+  }
+  void SetDefaultValue(std::optional<Value> value) {
+    if (value.has_value() && !value->IsNull()) {
+      default_value_ = std::move(value);
+    } else {
+      default_value_.reset();
+    }
+  }
+  [[nodiscard]] Column WithDefaultValue(Value value) const {
+    Column copy = *this;
+    copy.SetDefaultValue(std::move(value));
+    return copy;
+  }
+
   [[nodiscard]] Constraint GetConstraint() const { return constraint_; }
   [[nodiscard]] Column WithConstraint(Constraint cst) const {
     Column copy = *this;
@@ -214,7 +251,8 @@ class Column {
   bool operator==(const Column& rhs) const {
     return type_ == rhs.type_ && unsigned_ == rhs.unsigned_ &&
            interval_ == rhs.interval_ && col_name_ == rhs.col_name_ &&
-           constraint_ == rhs.constraint_ &&
+           constraint_ == rhs.constraint_ && not_null_ == rhs.not_null_ &&
+           default_value_ == rhs.default_value_ &&
            integer_bits_ == rhs.integer_bits_ &&
            text_domain_ == rhs.text_domain_ && collation_ == rhs.collation_ &&
            numeric_kind_ == rhs.numeric_kind_ &&
@@ -240,6 +278,8 @@ class Column {
   uint8_t numeric_precision_{0};
   uint8_t numeric_scale_{kUnspecifiedNumericScale};
   Constraint constraint_{Constraint::kNothing};
+  bool not_null_{false};
+  std::optional<Value> default_value_{std::nullopt};
   AccessHint hint_{AccessHint::kUnknown};
   uint8_t scale_{0};
 };

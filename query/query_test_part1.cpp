@@ -166,6 +166,89 @@ TEST_F(QueryTest, NotNullColumnEnforcesInsertAndUpdateAndRewritesCount) {
   ASSERT_SUCCESS(ctx.txn_.Abort());
 }
 
+TEST_F(QueryTest, DefaultAndNotNullCombineAndSurviveReopen) {
+  // GoogleSQL grammar puts DEFAULT before NOT NULL; NOT NULL before DEFAULT
+  // stays a syntax error matching GoogleSQL.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    StatusOr<Executor> bad = engine.Prepare(
+        ctx, "CREATE TABLE bad_order (x INT64 NOT NULL DEFAULT 1);");
+    EXPECT_FALSE(bad.HasValue());
+    ASSERT_SUCCESS(ctx.txn_.Abort());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    RunSql(ctx, *db_,
+           "CREATE TABLE dnn ("
+           "id INT64 DEFAULT 100 PRIMARY KEY, "
+           "x INT64 DEFAULT 42 NOT NULL, "
+           "s STRING DEFAULT 'ok' NOT NULL);");
+    // Omitting columns substitutes declared defaults.
+    RunSql(ctx, *db_, "INSERT INTO dnn (id) VALUES (1);");
+    RunSql(ctx, *db_, "INSERT INTO dnn (x) VALUES (7);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto expect_dml_rejection = [&](std::string_view sql) {
+    TransactionContext probe = db_->BeginContext();
+    SqlEngine probe_engine(*db_);
+    StatusOr<QueryResult> result = probe_engine.Execute(probe, sql);
+    if (result.HasValue()) {
+      QueryResult drained = result.MoveValue();
+      Row row;
+      while (drained.Next(&row)) {
+      }
+      EXPECT_NE(drained.GetStatus(), Status::kSuccess) << sql;
+    } else {
+      EXPECT_NE(result.GetStatus(), Status::kSuccess) << sql;
+    }
+    ASSERT_SUCCESS(probe.txn_.Abort());
+  };
+
+  // Explicit NULL is rejected on both INSERT and UPDATE.
+  expect_dml_rejection("INSERT INTO dnn VALUES (2, NULL, 'a');");
+  expect_dml_rejection("INSERT INTO dnn VALUES (2, 1, NULL);");
+  expect_dml_rejection("UPDATE dnn SET x = NULL WHERE id = 1;");
+
+  // UPDATE ... SET col = DEFAULT restores the declared default.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    RunSql(ctx, *db_, "UPDATE dnn SET x = 99 WHERE id = 1;");
+    RunSql(ctx, *db_, "UPDATE dnn SET x = DEFAULT WHERE id = 1;");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Close and reopen the database: both DEFAULT and NOT NULL must persist.
+  engines_.clear();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+  engines_.push_back(std::make_unique<SqlEngine>(*db_));
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    RunSql(ctx, *db_, "INSERT INTO dnn (id) VALUES (3);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  expect_dml_rejection("INSERT INTO dnn VALUES (4, NULL, 'z');");
+  expect_dml_rejection("UPDATE dnn SET s = NULL WHERE id = 3;");
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    const auto rows =
+        RunSql(ctx, *db_, "SELECT id, x, s FROM dnn ORDER BY id;");
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0], (Row({Value(int64_t{1}), Value(int64_t{42}),
+                             Value("ok")})));
+    EXPECT_EQ(rows[1], (Row({Value(int64_t{3}), Value(int64_t{42}),
+                             Value("ok")})));
+    EXPECT_EQ(rows[2], (Row({Value(int64_t{100}), Value(int64_t{7}),
+                             Value("ok")})));
+    ASSERT_SUCCESS(ctx.txn_.Abort());
+  }
+}
+
 // Error-absorbing calls (ISERROR / NULLIFERROR) in a grouped HAVING must be
 // evaluated per group, per row: `A + 1/A` raises only for the A == 0 group,
 // ISERROR keeps it and NULLIFERROR's absorbed-NULL comparison rejects it.

@@ -1200,8 +1200,8 @@ std::optional<Executor> ServeCompiledInsert(TransactionContext& ctx,
       // replayed statement stored NULL in those columns.
       for (size_t i = 0; i < reordered.size(); ++i) {
         const Column& col = shape.schema.GetColumn(static_cast<slot_t>(i));
-        if (col.GetConstraint().ctype == Constraint::kDefault) {
-          reordered[i] = col.GetConstraint().value;
+        if (auto def = col.DefaultValue(); def.has_value()) {
+          reordered[i] = std::move(*def);
         }
       }
       for (size_t i = 0; i < evaluated.size(); ++i) {
@@ -2406,9 +2406,7 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
               "__column_default") {
         const Column& col = schema.GetColumn(static_cast<slot_t>(target_index));
         updated.values_[static_cast<size_t>(target_index)] =
-            col.GetConstraint().ctype == Constraint::kDefault
-                ? col.GetConstraint().value
-                : Value();
+            col.DefaultValue().value_or(Value());
         continue;
       }
       ASSIGN_OR_RETURN(
@@ -2482,8 +2480,8 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
         continue;
       }
       const Column& column = schema.GetColumn(static_cast<slot_t>(i));
-      if (column.GetConstraint().ctype == Constraint::kDefault) {
-        values[i] = column.GetConstraint().value;
+      if (auto def = column.DefaultValue(); def.has_value()) {
+        values[i] = std::move(*def);
       }
     }
     return Row(std::move(values));
@@ -3855,10 +3853,7 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
   }
   const auto column_default = [&table](size_t column_index) -> Value {
     const Column& column = table->GetSchema().GetColumn(column_index);
-    if (column.GetConstraint().ctype == Constraint::kDefault) {
-      return column.GetConstraint().value;
-    }
-    return {};
+    return column.DefaultValue().value_or(Value());
   };
   if (insert.Query() != nullptr) {
     // A plain projection has a statically known arity. Reject an obvious
@@ -4273,13 +4268,10 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
           value->AsFunctionCallExpression().FuncName() == "__column_default") {
         const int target_offset = update_schema.Offset(ColumnName(target.name));
         value = ConstantValueExp(
-            target_offset >= 0 &&
-                    update_schema.GetColumn(static_cast<slot_t>(target_offset))
-                            .GetConstraint()
-                            .ctype == Constraint::kDefault
+            target_offset >= 0
                 ? update_schema.GetColumn(static_cast<slot_t>(target_offset))
-                      .GetConstraint()
-                      .value
+                      .DefaultValue()
+                      .value_or(Value())
                 : Value());
       }
     }
