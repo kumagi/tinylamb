@@ -393,6 +393,7 @@ std::optional<Value> MinNonNullValueForColumn(const Column& col) {
       return Value(-std::numeric_limits<double>::infinity());
     case ValueType::kNull:
     case ValueType::kArray:
+    case ValueType::kStruct:
       return std::nullopt;
   }
   return std::nullopt;

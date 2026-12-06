@@ -35,6 +35,7 @@ namespace tinylamb {
 class Encoder;
 class Decoder;
 struct ArrayPayload;
+struct StructPayload;
 struct ValuePayload;
 
 // One owner pointer covers either strings or immutable arrays. Scalar
@@ -80,6 +81,8 @@ class OwnedValuePayload {
   [[nodiscard]] std::string Take();
   void SetArray(std::unique_ptr<ArrayPayload> payload) noexcept;
   [[nodiscard]] ArrayPayload* Array() const noexcept;
+  void SetStruct(std::unique_ptr<StructPayload> payload) noexcept;
+  [[nodiscard]] StructPayload* Struct() const noexcept;
   [[nodiscard]] size_t RetainedHeapBytes() const noexcept;
 
  private:
@@ -258,6 +261,8 @@ class Value {
   [[nodiscard]] static Value DateFromDays(int64_t days);
   [[nodiscard]] static Value Array(std::vector<Value> elements,
                                    std::string element_sql_type);
+  [[nodiscard]] static Value Struct(
+      std::vector<std::pair<std::string, Value>> fields);
   [[nodiscard]] static Value Bytes(std::string bytes);
   [[nodiscard]] static Value Bytes(std::string_view bytes);
   [[nodiscard]] static Value Bytes(const char* bytes) {
@@ -265,6 +270,7 @@ class Value {
   }
   [[nodiscard]] int64_t DateDays() const;
   [[nodiscard]] bool IsArray() const { return type == ValueType::kArray; }
+  [[nodiscard]] bool IsStruct() const { return type == ValueType::kStruct; }
   [[nodiscard]] bool IsBytes() const {
     return type == ValueType::kBytes && collation_ != 5;
   }
@@ -283,18 +289,21 @@ class Value {
   }
   [[nodiscard]] const std::vector<Value>& ArrayElements() const;
   [[nodiscard]] const std::string& ArrayElementSqlType() const;
+  [[nodiscard]] const std::vector<std::pair<std::string, Value>>&
+  StructFields() const;
   // The copy/move quartet below keeps scalars (kNull/kInt64/kDouble/kDate) on
   // a straight-line fast path: scalar payloads carry no heap state, so only
-  // value/type/collation move.  The heap paths (VarChar/Bytes/Array) live in
-  // noinline cold functions in value.cpp -- hot scan/fold callers exhaust
-  // their inliner budget long before reaching these, and an out-of-line
-  // scalar assign showed up as a top profile entry on multi-million-row
-  // aggregate folds.  A scalar overwrite leaves any stale owned_data
-  // payload in place: it stays unreachable behind the type tag (bounded to
-  // one old payload per slot) and the implicit destructor releases it.
-#define TINYLAMB_VALUE_SCALAR(t)                             \
-  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes && \
-   (t) != ValueType::kArray)
+  // value/type/collation move.  The heap paths (VarChar/Bytes/Array/Struct)
+  // live in noinline cold functions in value.cpp -- hot scan/fold callers
+  // exhaust their inliner budget long before reaching these, and an
+  // out-of-line scalar assign showed up as a top profile entry on
+  // multi-million-row aggregate folds.  A scalar overwrite leaves any stale
+  // owned_data payload in place: it stays unreachable behind the type tag
+  // (bounded to one old payload per slot) and the implicit destructor releases
+  // it.
+#define TINYLAMB_VALUE_SCALAR(t)                                         \
+  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes &&             \
+   (t) != ValueType::kArray && (t) != ValueType::kStruct)
   [[gnu::always_inline]] Value(const Value& o) : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
       collation_ = o.collation_;

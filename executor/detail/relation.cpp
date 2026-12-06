@@ -972,11 +972,13 @@ bool ColumnTypeTracker::FinalizeColumns(
       columns[i].SetInterval(merged.is_interval);
       columns[i].SetUnsigned(merged.is_unsigned);
       if (merged.saw_unsafe || merged.type == ValueType::kNull ||
-          merged.type == ValueType::kArray) {
+          merged.type == ValueType::kArray ||
+          merged.type == ValueType::kStruct) {
         all_uniform = false;
       }
     } else if (merged.saw_unsafe || columns[i].Type() == ValueType::kNull ||
-               columns[i].Type() == ValueType::kArray) {
+               columns[i].Type() == ValueType::kArray ||
+               columns[i].Type() == ValueType::kStruct) {
       all_uniform = false;
     }
   }

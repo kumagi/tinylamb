@@ -417,6 +417,22 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
     }
     case ValueType::kDate:
       return EncodeJsonString(value.AsString());
+    case ValueType::kStruct: {
+      const auto& fields = value.StructFields();
+      std::string out = "{";
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (i != 0U) {
+          out += ',';
+        }
+        out += EncodeJsonString(fields[i].first);
+        out += ':';
+        ASSIGN_OR_RETURN(std::string, field_json,
+                         TryToJsonText(fields[i].second));
+        out += field_json;
+      }
+      out += '}';
+      return out;
+    }
   }
   return StatusError(StatusCode::kInvalidArgument,
                      "TO_JSON: unsupported value type");

@@ -180,10 +180,11 @@ void AppendPod(T val, std::string* dst) {
 }
 
 Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
-  // Only arrays consume a nesting level. A scalar at depth 0 is valid and
-  // matches Value::CheckSerializableWithDepth / DecodeSpillValue, so a very
-  // deeply nested array's scalar elements are not rejected at the boundary.
-  if (val.type == ValueType::kArray && depth <= 0) {
+  // Only arrays/structs consume a nesting level. A scalar at depth 0 is valid
+  // and matches Value::CheckSerializableWithDepth / DecodeSpillValue, so a very
+  // deeply nested container's scalar elements are not rejected at the boundary.
+  if ((val.type == ValueType::kArray || val.type == ValueType::kStruct) &&
+      depth <= 0) {
     return StatusError(StatusCode::kTooBigData,
                        "value nesting depth exceeds spill codec limit");
   }
@@ -238,6 +239,27 @@ Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
       }
       return Status::kSuccess;
     }
+    case ValueType::kStruct: {
+      const auto& fields = val.StructFields();
+      if (fields.size() > std::numeric_limits<uint32_t>::max()) {
+        return StatusError(StatusCode::kTooBigData,
+                           "struct field count exceeds spill limit");
+      }
+      AppendPod(static_cast<uint32_t>(fields.size()), dst);
+      for (const auto& [name, field] : fields) {
+        if (name.size() > std::numeric_limits<uint32_t>::max()) {
+          return StatusError(StatusCode::kTooBigData,
+                             "struct field name exceeds 4GiB spill limit");
+        }
+        const auto name_len = static_cast<uint32_t>(name.size());
+        AppendPod(name_len, dst);
+        if (name_len > 0) {
+          dst->append(name);
+        }
+        RETURN_IF_FAIL(EncodeValueImpl(field, dst, depth - 1));
+      }
+      return Status::kSuccess;
+    }
   }
   return StatusError(StatusCode::kUnknownType,
                      "unsupported ValueType in row spill codec");
@@ -266,6 +288,7 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
     case ValueType::kBytes:
       break;
     case ValueType::kArray:
+    case ValueType::kStruct:
       if (max_depth <= 0) {
         return StatusError(StatusCode::kCorrupt,
                            "array nesting depth exceeded during spill decode");
@@ -383,6 +406,43 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
       out.SetCollation(collation);
       return out;
     }
+    case ValueType::kStruct: {
+      if (max_depth <= 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "struct nesting depth exceeded during spill decode");
+      }
+      uint32_t count = 0;
+      RETURN_IF_FAIL(src->ReadPod(&count));
+      if (src->Remaining() < count) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt struct count in row spill stream");
+      }
+      RETURN_IF_FAIL(budget->Charge(kHeapPayloadOverhead));
+      const auto reserve_n = std::min<size_t>(
+          {count, kUpfrontReserveCap,
+           (budget->Remaining() / sizeof(std::pair<std::string, Value>)) + 1});
+      std::vector<std::pair<std::string, Value>> fields;
+      fields.reserve(reserve_n);
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t name_len = 0;
+        RETURN_IF_FAIL(src->ReadPod(&name_len));
+        if (src->Remaining() < name_len) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated struct field name in row spill stream");
+        }
+        if (name_len > 0) {
+          RETURN_IF_FAIL(budget->Charge(name_len));
+        }
+        std::string name;
+        RETURN_IF_FAIL(src->ReadString(name_len, &name));
+        ASSIGN_OR_RETURN(Value, field_val,
+                         DecodeValueImpl(src, max_depth - 1, budget));
+        fields.emplace_back(std::move(name), std::move(field_val));
+      }
+      Value out = Value::Struct(std::move(fields));
+      out.SetCollation(collation);
+      return out;
+    }
   }
   return StatusError(StatusCode::kCorrupt,
                      "invalid ValueType in row spill stream");
@@ -492,6 +552,19 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
       }
       for (const Value& elem : elements) {
         total += EstimateValueMemoryBytes(elem);
+      }
+      break;
+    }
+    case ValueType::kStruct: {
+      const auto& fields = val.StructFields();
+      total += kHeapPayloadOverhead;
+      if (fields.capacity() > fields.size()) {
+        total += (fields.capacity() - fields.size()) *
+                 sizeof(std::pair<std::string, Value>);
+      }
+      for (const auto& [name, field] : fields) {
+        total += sizeof(std::string) + std::max(name.size(), name.capacity()) +
+                 EstimateValueMemoryBytes(field);
       }
       break;
     }

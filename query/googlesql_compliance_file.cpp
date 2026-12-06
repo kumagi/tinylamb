@@ -1095,6 +1095,18 @@ std::string FormatComplianceValue(const Value& value) {
       }
       return "ARRAY<" + sql_type + ">[" + inner + "]";
     }
+    case ValueType::kStruct: {
+      const auto& fields = value.StructFields();
+      std::string out = "{";
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (i != 0) {
+          out += ", ";
+        }
+        out += FormatComplianceValue(fields[i].second);
+      }
+      out += "}";
+      return out;
+    }
     case ValueType::kNull:
       return "NULL";
   }
@@ -1644,12 +1656,16 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     if (!lower_type.empty() && lower_type != lower_actual_type) {
       const bool struct_or_proto =
           lower_type.starts_with("struct<") || lower_type.starts_with("proto<");
-      bool encoded_message_elements = lower_actual_type == "string";
+      bool encoded_message_elements =
+          lower_actual_type == "string" || lower_actual_type == "struct";
       if (!encoded_message_elements && lower_actual_type == "int64") {
         encoded_message_elements = std::ranges::all_of(
             actual.ArrayElements(), [](const Value& element) {
-              if (element.IsNull() || element.type != ValueType::kVarChar) {
-                return element.IsNull();
+              if (element.IsNull() || element.type == ValueType::kStruct) {
+                return true;
+              }
+              if (element.type != ValueType::kVarChar) {
+                return false;
               }
               const std::string_view text = element.value.varchar_value;
               return text.find(':') != std::string_view::npos ||
@@ -1842,6 +1858,30 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
       return std::string(actual.value.varchar_value) == Unquote(want.substr(1));
     }
     return false;
+  }
+
+  if (actual.type == ValueType::kStruct) {
+    if (want.size() >= 2 && want.front() == '{' && want.back() == '}') {
+      const auto& actual_fields = actual.StructFields();
+      const std::vector<std::string> expected_fields =
+          SplitTopLevel(want.substr(1, want.size() - 2));
+      if (actual_fields.size() == expected_fields.size()) {
+        bool matched = true;
+        for (size_t i = 0; i < actual_fields.size(); ++i) {
+          if (!ComplianceValueMatches(actual_fields[i].second,
+                                      expected_fields[i])) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          return true;
+        }
+      }
+      // Named / order-insensitive fallback via canonical JSON text.
+      return ComplianceValueMatches(Value(actual.AsString()), want);
+    }
+    return ComplianceValueMatches(Value(actual.AsString()), want);
   }
 
   if (actual.type == ValueType::kVarChar) {

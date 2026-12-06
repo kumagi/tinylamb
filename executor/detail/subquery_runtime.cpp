@@ -310,7 +310,7 @@ Value ProjectSubqueryRow(const Row& row, bool as_struct, const Schema* schema) {
   for (size_t i = 0; i < row.Count(); ++i) {
     fields.emplace_back(field_key(i), row[i]);
   }
-  return Value(EncodeStructJson(fields));
+  return Value::Struct(std::move(fields));
 }
 
 double ElapsedMs(std::chrono::steady_clock::time_point begin) {

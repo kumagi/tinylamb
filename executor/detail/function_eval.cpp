@@ -2959,8 +2959,28 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
-    std::string object = raw_str(arguments[0]);
     const std::string field_name = raw_str(arguments[1]);
+    if (arguments[0].type == ValueType::kStruct) {
+      const auto& fields = arguments[0].StructFields();
+      bool has_named = false;
+      for (const auto& [key, val] : fields) {
+        if (!key.empty()) {
+          has_named = true;
+        }
+        if (IdentifierEquals(key, field_name)) {
+          return val;
+        }
+      }
+      if (fields.size() == 1 && fields.front().first.empty()) {
+        return fields.front().second;
+      }
+      if (has_named) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + field_name);
+      }
+      return Value();
+    }
+    std::string object = raw_str(arguments[0]);
     Value proto_field;
     if (object.size() >= 2 && object.front() == '{' && object.back() == '}') {
       const auto members =
@@ -3050,10 +3070,14 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             return "DOUBLE";
           case ValueType::kVarChar:
             return "STRING";
+          case ValueType::kBytes:
+            return "BYTES";
           case ValueType::kDate:
             return "DATE";
           case ValueType::kArray:
             return "ARRAY<" + v.ArrayElementSqlType() + ">";
+          case ValueType::kStruct:
+            return "STRUCT";
           default:
             return "";
         }
@@ -3101,6 +3125,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         }
       }
       return Value::Array(std::move(flattened), std::move(elem_type));
+    }
+    if (arguments[0].type == ValueType::kStruct) {
+      const std::string field_name = raw_str(arguments[1]);
+      const auto& fields = arguments[0].StructFields();
+      for (const auto& [key, val] : fields) {
+        if (IdentifierEquals(key, field_name)) {
+          return val;
+        }
+      }
+      if (fields.size() == 1 && fields.front().first.empty()) {
+        return fields.front().second;
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "field not found: " + field_name);
     }
     std::string s0 = raw_str(arguments[0]);
     if (s0.find("\x18\x00") != std::string::npos ||
@@ -8266,6 +8304,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       // ARRAY<STRUCT<key, value>> elements stay JSON-encoded: the distance
       // runs over the numeric payload (last member); the leading member is
       // only the pair key.
+      if (v.type == ValueType::kStruct) {
+        const auto& sfields = v.StructFields();
+        if (!sfields.empty()) {
+          const Value& payload = sfields.back().second;
+          if (payload.IsNull()) {
+            return 0.0;
+          }
+          if (payload.type == ValueType::kDouble) {
+            return payload.value.double_value;
+          }
+          if (payload.type == ValueType::kInt64) {
+            return payload.IsUnsigned()
+                       ? static_cast<double>(
+                             static_cast<uint64_t>(payload.value.int_value))
+                       : static_cast<double>(payload.value.int_value);
+          }
+        }
+      }
       if (v.type == ValueType::kVarChar) {
         const std::string text(v.value.varchar_value);
         if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {

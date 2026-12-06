@@ -233,7 +233,7 @@ std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
     for (size_t c = 0; c < rel.schema.ColumnCount(); ++c) {
       const ValueType t = rel.schema.GetColumn(c).Type();
       if (t == ValueType::kVarChar || t == ValueType::kArray ||
-          t == ValueType::kNull) {
+          t == ValueType::kStruct || t == ValueType::kNull) {
         cols.push_back(c);
       }
     }
@@ -247,7 +247,8 @@ std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
         for (const size_t c : *restricted_cols) {
           if (c < row.values_.size()) {
             const Value& value = row.values_[c];
-            if (value.type == ValueType::kArray || value.IsCaseInsensitive()) {
+            if (value.type == ValueType::kArray ||
+                value.type == ValueType::kStruct || value.IsCaseInsensitive()) {
               return true;
             }
           }
@@ -257,7 +258,8 @@ std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
     }
     for (size_t r = begin; r < end; ++r) {
       for (const auto& value : rel->rows[r].values_) {
-        if (value.type == ValueType::kArray || value.IsCaseInsensitive()) {
+        if (value.type == ValueType::kArray ||
+            value.type == ValueType::kStruct || value.IsCaseInsensitive()) {
           return true;
         }
       }

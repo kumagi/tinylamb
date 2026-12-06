@@ -178,6 +178,10 @@ std::string EncodeStructJson(
       out += ']';
       return;
     }
+    if (value.type == ValueType::kStruct) {
+      out += EncodeStructJson(value.StructFields());
+      return;
+    }
     std::string text;
     bool is_string = false;
     switch (value.type) {

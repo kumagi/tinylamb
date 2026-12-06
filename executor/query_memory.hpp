@@ -83,8 +83,9 @@ class QueryMemoryBudget {
 [[nodiscard]] inline size_t EstimateRowBytesFast(const Row& row) {
   size_t total = 64;  // vector / Row overhead
   for (const Value& value : row.values_) {
-    total += value.type == ValueType::kArray ? EstimateValueBytes(value)
-                                             : EstimateScalarValueBytes(value);
+    total += (value.type == ValueType::kArray || value.type == ValueType::kStruct)
+                 ? EstimateValueBytes(value)
+                 : EstimateScalarValueBytes(value);
   }
   return total;
 }

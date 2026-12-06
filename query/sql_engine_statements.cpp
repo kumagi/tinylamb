@@ -472,6 +472,19 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
     *out = std::vector<Value>(width);
     return true;
   }
+  if (single.type == ValueType::kStruct) {
+    const auto& fields = single.StructFields();
+    if (fields.size() != width) {
+      return false;
+    }
+    out->clear();
+    out->reserve(width);
+    for (const auto& [name, val] : fields) {
+      (void)name;
+      out->push_back(val);
+    }
+    return true;
+  }
   const auto json_value_to_value = [](const std::string& token,
                                       Value* parsed) -> bool {
     const std::string trimmed = [&] {
@@ -3713,6 +3726,9 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
             }
           }
         }
+        if (vtype == ValueType::kStruct) {
+          vtype = ValueType::kVarChar;
+        }
         const Constraint constraint = CompliancePrimaryKeyMode() && i == 0
                                           ? Constraint(Constraint::kPrimaryKey)
                                           : Constraint();
@@ -4954,6 +4970,9 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
         }
       }
     }
+    if (vtype == ValueType::kStruct) {
+      vtype = ValueType::kVarChar;
+    }
     columns.emplace_back(col_name, vtype, Constraint());
     if (std::ranges::any_of(rows, [i](const Row& row) {
           return i < row.Count() && row[i].IsUnsigned();
@@ -4965,6 +4984,13 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
                    database_->CreateTable(
                        ctx, Schema(create.ViewName(), std::move(columns))));
   for (auto& row : rows) {
+    for (size_t i = 0; i < row.Count() && i < table.GetSchema().ColumnCount();
+         ++i) {
+      if (row[i].type == ValueType::kStruct &&
+          table.GetSchema().GetColumn(i).Type() == ValueType::kVarChar) {
+        row[i] = Value(row[i].AsString());
+      }
+    }
     RETURN_IF_FAIL(table.Insert(ctx.txn_, row).GetStatus());
   }
   // Persist the defining text last: a CREATE that failed midway leaves

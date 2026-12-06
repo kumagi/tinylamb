@@ -433,12 +433,14 @@ bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
       !DoubleKeyOrderIsSound()) {
     return false;
   }
-  // ARRAY memcomparable keys are count-first whereas ORDER BY is lexicographic.
+  // ARRAY/STRUCT memcomparable keys are count-first whereas ORDER BY is lexicographic.
   for (size_t i = 0; i < expressions.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
-      return false;
+    if (off >= 0) {
+      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
+      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
+        return false;
+      }
     }
   }
   return true;
@@ -455,9 +457,11 @@ bool IndexScanPlan::IsOrderedBy(
   }
   for (size_t i = 0; i < expressions.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
-      return false;
+    if (off >= 0) {
+      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
+      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
+        return false;
+      }
     }
   }
   return true;
@@ -553,7 +557,7 @@ struct BoundRange {
   void Update(BinaryOperation operation, const Value& value,
               Direction direction) {
     if (value.IsNull() || value.IsCaseInsensitive() ||
-        value.type == ValueType::kArray) {
+        value.type == ValueType::kArray || value.type == ValueType::kStruct) {
       return;
     }
     switch (operation) {
@@ -614,7 +618,7 @@ std::optional<Value> IndexBoundConstantForColumn(const Column& col,
                                                  const Value& constant) {
   if (constant.IsNull() || constant.type != col.Type() ||
       constant.IsUnsigned() != col.IsUnsigned() ||
-      col.Type() == ValueType::kArray) {
+      col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct) {
     return std::nullopt;
   }
   if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
@@ -676,6 +680,7 @@ std::optional<Value> MinNonNullValueForColumn(const Column& col) {
       return Value(-std::numeric_limits<double>::infinity());
     case ValueType::kNull:
     case ValueType::kArray:
+    case ValueType::kStruct:
       return std::nullopt;
   }
   return std::nullopt;

@@ -504,7 +504,10 @@ TEST(RowBlockCodecTest, EnforcesMemoryBudgetAndDistinguishesCorruption) {
 }
 
 TEST(RowBlockCodecTest, CorruptTagAndDepthPrecedesDecodeBudget) {
-  const std::string invalid_vt(1, '\x07');
+  // All 8 3-bit ValueType slots (0..7, kNull..kStruct) are valid; collation
+  // tag 5 (0x28 = 5 << 3) is out of range (> 4) and must fail as kCorrupt
+  // before charging the decode budget.
+  const std::string invalid_vt(1, '\x28');
   const std::string array_tag(1, static_cast<char>(ValueType::kArray));
   std::string_view invalid_sv(invalid_vt);
   std::string_view array_sv(array_tag);

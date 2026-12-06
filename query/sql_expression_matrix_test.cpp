@@ -379,8 +379,8 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       {"SELECT STRUCT(1 AS a, 'x' AS b).a", "1"},
       {"SELECT STRUCT(1 AS a, 'x' AS b).b", R"sql("x")sql"},
       {"SELECT (STRUCT(1 AS a, 2 AS b)).b", "2"},
-      // Repr goes through AsString(), which JSON-escapes the STRUCT text.
-      {"SELECT STRUCT<INT64>(1)", R"("{\"f1\":1}")"},
+      // STRUCT is a typed ValueType::kStruct; Repr formats it via AsString().
+      {"SELECT STRUCT<INT64>(1)", R"({"f1":1})"},
       {R"(SELECT JSON_EXTRACT('{"a": [1, 2.5, null, "s"]}', '$.a[0]'))",
        R"sql("1")sql"},
       {R"(SELECT JSON_EXTRACT('{"a": [1, 2.5, null, "s"]}', '$.a[1]'))",

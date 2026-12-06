@@ -1583,6 +1583,16 @@ void AppendIdentityValue(IdentityBuffer& out, const Value& value) {
       AppendIdentityString(out, value.ArrayElementSqlType());
       break;
     }
+    case ValueType::kStruct: {
+      out << value.StructFields().size() << ':';
+      for (const auto& [name, field] : value.StructFields()) {
+        AppendIdentityString(out, name);
+        out << '=';
+        AppendIdentityValue(out, field);
+        out << ';';
+      }
+      break;
+    }
   }
 }
 }  // namespace

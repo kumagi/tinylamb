@@ -337,6 +337,27 @@ StatusOr<Value> TryResolveFieldPath(const Value& base,
       current = std::move(flattened);
       continue;
     }
+    if (current.type == ValueType::kStruct) {
+      const auto& struct_fields = current.StructFields();
+      bool found = false;
+      for (const auto& [key, val] : struct_fields) {
+        if (IdentifierEquals(key, field)) {
+          current = val;
+          found = true;
+          break;
+        }
+      }
+      if (!found && struct_fields.size() == 1 &&
+          struct_fields.front().first.empty()) {
+        current = struct_fields.front().second;
+        found = true;
+      }
+      if (!found) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field " + field + " not found");
+      }
+      continue;
+    }
     if (current.type != ValueType::kVarChar) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -371,117 +392,13 @@ std::vector<std::string> SplitDottedName(const std::string& name) {
   return parts;
 }
 
-// Encodes one row as a struct-like JSON object keyed by column name.  Used to
+// Encodes one row as a typed STRUCT Value keyed by column name.  Used to
 // resolve a bare alias reference (`FROM (...) t ... SELECT t`) to the whole
 // row, mirroring GoogleSQL's structural treatment of rows as structs.
 Value RowAsStructValue(const Row& row, const Schema& schema) {
-  auto normalize_encoded_arrays = [](std::string_view text) {
-    std::string result;
-    result.reserve(text.size());
-    for (size_t i = 0; i < text.size();) {
-      if (text.substr(i, 6) == "ARRAY<") {
-        const size_t open = text.find('[', i + 6);
-        if (open != std::string_view::npos) {
-          size_t close = open;
-          int depth = 0;
-          for (; close < text.size(); ++close) {
-            if (text[close] == '[') {
-              ++depth;
-            } else if (text[close] == ']' && --depth == 0) {
-              break;
-            }
-          }
-          if (close < text.size()) {
-            result.push_back('[');
-            result.append(text.substr(open + 1, close - open - 1));
-            result.push_back(']');
-            i = close + 1;
-            continue;
-          }
-        }
-      }
-      result.push_back(text[i++]);
-    }
-    return result;
-  };
-  auto scalar_to_json =
-      [&normalize_encoded_arrays](const Value& v) -> std::string {
-    switch (v.type) {
-      case ValueType::kNull:
-        return "null";
-      case ValueType::kInt64:
-        return v.IsUnsigned()
-                   ? std::to_string(static_cast<uint64_t>(v.value.int_value))
-                   : std::to_string(v.value.int_value);
-      case ValueType::kDouble:
-        return FormatDoubleShortest(v.value.double_value);
-      case ValueType::kDate:
-        return "\"__tinylamb_date__:" + FormatDateDays(v.value.int_value) +
-               "\"";
-      case ValueType::kVarChar:
-        if (v.value.varchar_value.size() >= 2 &&
-            ((v.value.varchar_value.front() == '{' &&
-              v.value.varchar_value.back() == '}') ||
-             (v.value.varchar_value.front() == '[' &&
-              v.value.varchar_value.back() == ']'))) {
-          return normalize_encoded_arrays(v.value.varchar_value);
-        }
-        if (LooksLikeProtoText(v.value.varchar_value)) {
-          return "{" + NormalizeProtoText(v.value.varchar_value).value_or("") +
-                 "}";
-        }
-        return json_text::EncodeJsonString(v.value.varchar_value);
-      case ValueType::kArray: {
-        std::string inner;
-        const std::vector<Value>& elements = v.ArrayElements();
-        inner.reserve(elements.size() * 16);
-        for (size_t i = 0; i < elements.size(); ++i) {
-          if (i > 0) {
-            inner += ",";
-          }
-          const Value& element = elements[i];
-          switch (element.type) {
-            case ValueType::kNull:
-              inner += "null";
-              break;
-            case ValueType::kInt64:
-              inner += element.IsUnsigned()
-                           ? std::to_string(
-                                 static_cast<uint64_t>(element.value.int_value))
-                           : std::to_string(element.value.int_value);
-              break;
-            case ValueType::kDouble:
-              inner += FormatDoubleShortest(element.value.double_value);
-              break;
-            case ValueType::kVarChar:
-              inner += json_text::EncodeJsonString(element.value.varchar_value);
-              break;
-            case ValueType::kDate:
-              // ScalarFromText decodes this marker back to a DATE; without it
-              // a row-encoded DATE is read back as a plain INT64 day count.
-              inner += "\"__tinylamb_date__:";
-              inner += FormatDateDays(element.value.int_value);
-              inner += "\"";
-              break;
-            default:
-              inner += element.AsString();
-          }
-        }
-        return "[" + inner + "]";
-      }
-      default:
-        return v.AsString();
-    }
-  };
-  std::string json = "{";
-  // One append chain per field instead of several temporary concatenations,
-  // and a capacity hint to avoid repeated full-string reallocations.
-  json.reserve(2 + (row.values_.size() *
-                    32));  // NOLINT(readability-math-missing-parentheses)
+  std::vector<std::pair<std::string, Value>> fields;
+  fields.reserve(row.values_.size());
   for (size_t i = 0; i < row.values_.size(); ++i) {
-    if (i > 0) {
-      json += ",";
-    }
     std::string key;
     if (i < schema.ColumnCount()) {
       key = schema.GetColumn(i).Name().name;
@@ -490,13 +407,9 @@ Value RowAsStructValue(const Row& row, const Schema& schema) {
       key.push_back('f');
       AppendInteger(key, i + 1);
     }
-    json.push_back('"');
-    json.append(key);
-    json.append("\":");
-    json.append(scalar_to_json(row.values_[i]));
+    fields.emplace_back(std::move(key), row.values_[i]);
   }
-  json += "}";
-  return Value(std::move(json));
+  return Value::Struct(std::move(fields));
 }
 
 // ---- Three-valued SQL equality over struct-encoded values ------------------
@@ -710,6 +623,25 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
         return 0;
       }
       if (element < 0) {
+        saw_unknown = true;
+      }
+    }
+    return saw_unknown ? -1 : 1;
+  }
+  if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+    const auto& lf = left.StructFields();
+    const auto& rf = right.StructFields();
+    if (lf.size() != rf.size()) {
+      return 0;
+    }
+    bool saw_unknown = false;
+    for (size_t i = 0; i < lf.size(); ++i) {
+      ASSIGN_OR_RETURN(int, field,
+                       ThreeValuedEqualsImpl(lf[i].second, rf[i].second));
+      if (field == 0) {
+        return 0;
+      }
+      if (field < 0) {
         saw_unknown = true;
       }
     }
@@ -1042,8 +974,10 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
               current->schema->GetColumn(owned.front()).Type();
           const Value& col_val = (*current->row)[owned.front()];
           if (col_type == ValueType::kVarChar ||
+              col_type == ValueType::kStruct ||
               (col_type == ValueType::kNull &&
-               (col_val.IsNull() || col_val.type == ValueType::kVarChar))) {
+               (col_val.IsNull() || col_val.type == ValueType::kVarChar ||
+                col_val.type == ValueType::kStruct))) {
             return TryResolveFieldPath(col_val, fields);
           }
         }
@@ -1075,8 +1009,10 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
               current->schema->GetColumn(static_cast<size_t>(offset)).Type();
           const bool traversable_base =
               col_type == ValueType::kVarChar ||
+              col_type == ValueType::kStruct ||
               (col_type == ValueType::kNull &&
-               (base_value.IsNull() || base_value.type == ValueType::kVarChar));
+               (base_value.IsNull() || base_value.type == ValueType::kVarChar ||
+                base_value.type == ValueType::kStruct));
           // Only textual STRUCT/PROTO values carry traversable fields; a
           // scalar match here came from a qualifier/alias fallback, so keep
           // searching other scopes instead of failing the whole lookup.
@@ -1203,7 +1139,18 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
       }
       for (size_t i = 0; i < current->schema->ColumnCount(); ++i) {
         const Value& candidate = (*current->row)[i];
-        if (candidate.IsNull() || candidate.type != ValueType::kVarChar) {
+        if (candidate.IsNull()) {
+          continue;
+        }
+        if (candidate.type == ValueType::kStruct) {
+          for (const auto& [key, val] : candidate.StructFields()) {
+            if (IdentifierEquals(key, name.name)) {
+              return val;
+            }
+          }
+          continue;
+        }
+        if (candidate.type != ValueType::kVarChar) {
           continue;
         }
         const std::string_view text(candidate.value.varchar_value);

@@ -513,6 +513,28 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       return StatusError(StatusCode::kInvalidArgument,
                          "Collation conflict between comparison operands");
     }
+    if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+      const auto& lf = left.StructFields();
+      const auto& rf = right.StructFields();
+      bool equal = (lf.size() == rf.size());
+      for (size_t i = 0; equal && i < lf.size(); ++i) {
+        ASSIGN_OR_RETURN(Value, elem_eq,
+                         TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom,
+                                           lf[i].second, rf[i].second));
+        equal = !elem_eq.IsNull() && elem_eq.Truthy();
+      }
+      return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
+    }
+    if ((left.type == ValueType::kStruct && right.type == ValueType::kVarChar &&
+         IsStructJson(right.value.varchar_value)) ||
+        (right.type == ValueType::kStruct && left.type == ValueType::kVarChar &&
+         IsStructJson(left.value.varchar_value))) {
+      const Value lhs_json =
+          left.type == ValueType::kStruct ? Value(left.AsString()) : left;
+      const Value rhs_json =
+          right.type == ValueType::kStruct ? Value(right.AsString()) : right;
+      return TryEvaluateBinary(op, lhs_json, rhs_json);
+    }
     if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
         IsStructJson(left.value.varchar_value) &&
         IsStructJson(right.value.varchar_value)) {
@@ -1281,6 +1303,17 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       // out of TryDateArithmetic, so nothing else rephrases it.
       return date_arith;
     }
+    if (IsComparisonOp(op) &&
+        ((left.type == ValueType::kStruct && right.type == ValueType::kVarChar &&
+          IsStructJson(right.value.varchar_value)) ||
+         (right.type == ValueType::kStruct && left.type == ValueType::kVarChar &&
+          IsStructJson(left.value.varchar_value)))) {
+      const Value lhs_json =
+          left.type == ValueType::kStruct ? Value(left.AsString()) : left;
+      const Value rhs_json =
+          right.type == ValueType::kStruct ? Value(right.AsString()) : right;
+      return TryEvaluateBinary(op, lhs_json, rhs_json);
+    }
     return StatusError(StatusCode::kInvalidArgument, "type mismatch");
   }
   if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
@@ -1429,6 +1462,82 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
       default:
         break;
+    }
+  }
+  if (folded_left->type == ValueType::kStruct &&
+      folded_right->type == ValueType::kStruct) {
+    const auto& lf = folded_left->StructFields();
+    const auto& rf = folded_right->StructFields();
+    if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+      if (lf.size() != rf.size()) {
+        return Value(op == BinaryOperation::kNotEquals);
+      }
+      bool saw_null = false;
+      for (size_t i = 0; i < lf.size(); ++i) {
+        if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
+          saw_null = true;
+          continue;
+        }
+        ASSIGN_OR_RETURN(Value, eq,
+                         TryEvaluateBinary(BinaryOperation::kEquals,
+                                           lf[i].second, rf[i].second));
+        if (eq.IsNull()) {
+          saw_null = true;
+        } else if (!eq.Truthy()) {
+          return Value(op == BinaryOperation::kNotEquals);
+        }
+      }
+      if (saw_null) {
+        return Value();
+      }
+      return Value(op == BinaryOperation::kEquals);
+    }
+    if (op == BinaryOperation::kLessThan ||
+        op == BinaryOperation::kLessThanEquals ||
+        op == BinaryOperation::kGreaterThan ||
+        op == BinaryOperation::kGreaterThanEquals) {
+      const size_t n = std::min(lf.size(), rf.size());
+      int cmp = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
+          return Value();
+        }
+        ASSIGN_OR_RETURN(Value, lt,
+                         TryEvaluateBinary(BinaryOperation::kLessThan,
+                                           lf[i].second, rf[i].second));
+        if (lt.IsNull()) {
+          return Value();
+        }
+        if (lt.Truthy()) {
+          cmp = -1;
+          break;
+        }
+        ASSIGN_OR_RETURN(Value, gt,
+                         TryEvaluateBinary(BinaryOperation::kGreaterThan,
+                                           lf[i].second, rf[i].second));
+        if (gt.IsNull()) {
+          return Value();
+        }
+        if (gt.Truthy()) {
+          cmp = 1;
+          break;
+        }
+      }
+      if (cmp == 0 && lf.size() != rf.size()) {
+        cmp = lf.size() < rf.size() ? -1 : 1;
+      }
+      switch (op) {
+        case BinaryOperation::kLessThan:
+          return Value(cmp < 0);
+        case BinaryOperation::kLessThanEquals:
+          return Value(cmp <= 0);
+        case BinaryOperation::kGreaterThan:
+          return Value(cmp > 0);
+        case BinaryOperation::kGreaterThanEquals:
+          return Value(cmp >= 0);
+        default:
+          break;
+      }
     }
   }
   switch (op) {

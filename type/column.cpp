@@ -265,6 +265,9 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
     }
     return Status::kSuccess;
   }
+  if (type_ == ValueType::kVarChar && value->type == ValueType::kStruct) {
+    *value = Value(value->AsString());
+  }
   if (type_ == ValueType::kVarChar && max_length_ > 0 &&
       value->type == ValueType::kVarChar) {
     const size_t code_points = CountUtf8CodePoints(value->value.varchar_value);

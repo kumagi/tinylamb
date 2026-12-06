@@ -2105,10 +2105,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             return "DOUBLE";
           case ValueType::kVarChar:
             return "STRING";
+          case ValueType::kBytes:
+            return "BYTES";
           case ValueType::kDate:
             return "DATE";
           case ValueType::kArray:
             return "ARRAY<" + v.ArrayElementSqlType() + ">";
+          case ValueType::kStruct:
+            return "STRUCT";
           default:
             return "";
         }
@@ -2153,6 +2157,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
       }
       return Value::Array(std::move(flattened), std::move(elem_type));
+    }
+    if (values[0].type == ValueType::kStruct) {
+      const auto& fields = values[0].StructFields();
+      for (const auto& [key, val] : fields) {
+        if (IdentifierEquals(key, field)) {
+          return val;
+        }
+      }
+      if (fields.size() == 1 && fields.front().first.empty()) {
+        return fields.front().second;
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "field not found: " + field);
     }
     const std::string object = raw_str(values[0]);
     // Proto TEXT payloads resolve through the shared extractor (defaults,
@@ -2227,8 +2244,28 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
-    const std::string object = raw_str(values[0]);
     const std::string field = raw_str(values[1]);
+    if (values[0].type == ValueType::kStruct) {
+      const auto& fields = values[0].StructFields();
+      bool has_named = false;
+      for (const auto& [key, val] : fields) {
+        if (!key.empty()) {
+          has_named = true;
+        }
+        if (IdentifierEquals(key, field)) {
+          return val;
+        }
+      }
+      if (fields.size() == 1 && fields.front().first.empty()) {
+        return fields.front().second;
+      }
+      if (has_named) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + field);
+      }
+      return Value();
+    }
+    const std::string object = raw_str(values[0]);
     // Proto field reads need scalar defaults even when an empty proto is
     // represented by an empty text payload.
     Value proto_field;
@@ -5945,7 +5982,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           values[i].IsNull() ? std::string() : raw_str(values[i]),
           std::move(value));
     }
-    return Value(EncodeStructJson(fields));
+    return Value::Struct(std::move(fields));
   }
 
   if (name_view == "__proto_new") {
@@ -7562,7 +7599,8 @@ StatusOr<std::string> TryEncodeStructMemberJson(const Value& value) {
       // string, the way STRING members are stored (b"..." is not JSON).
       return "\"" + EscapeJsonText(value.value.varchar_value) + "\"";
     case ValueType::kArray:
-      // A struct member that is an ARRAY must render as a JSON array;
+    case ValueType::kStruct:
+      // A struct member that is an ARRAY or STRUCT must render as JSON;
       // Value::AsString()'s "ARRAY<INT64>[1, 2]" display text is not JSON
       // and broke every later struct-field read.
       return json_text::TryToJsonText(value);
@@ -7590,6 +7628,39 @@ StatusOr<Value> TryStructSetFieldDepth(const Value& json,
     return StatusError(StatusCode::kInvalidArgument,
                        "struct field path exceeds " +
                            std::to_string(kMaxStructPathDepth) + " segments");
+  }
+  if (json.type == ValueType::kStruct) {
+    const size_t dot = path.find('.');
+    const std::string head =
+        dot == std::string::npos ? path : path.substr(0, dot);
+    const std::string rest =
+        dot == std::string::npos ? std::string() : path.substr(dot + 1);
+    std::vector<std::pair<std::string, Value>> fields = json.StructFields();
+    bool replaced = false;
+    for (auto& [key, val] : fields) {
+      if (IdentifierEquals(key, head)) {
+        replaced = true;
+        if (rest.empty()) {
+          val = new_value;
+        } else {
+          ASSIGN_OR_RETURN(Value, sub,
+                           TryStructSetFieldDepth(val, rest, new_value, depth + 1));
+          val = std::move(sub);
+        }
+        break;
+      }
+    }
+    if (!replaced) {
+      if (rest.empty()) {
+        fields.emplace_back(head, new_value);
+      } else {
+        ASSIGN_OR_RETURN(
+            Value, sub,
+            TryStructSetFieldDepth(Value::Struct({}), rest, new_value, depth + 1));
+        fields.emplace_back(head, std::move(sub));
+      }
+    }
+    return Value::Struct(std::move(fields));
   }
   if (json.type != ValueType::kVarChar) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -7770,7 +7841,7 @@ StatusOr<Value> EvaluateRowStruct(const Value& alias_value, const Row& row,
     }
     fields.emplace_back(std::move(key), row.values_[i]);
   }
-  return Value(EncodeStructJson(fields));
+  return Value::Struct(std::move(fields));
 }
 
 // The two non-context overloads keep the original literal-only contract: the

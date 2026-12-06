@@ -401,7 +401,8 @@ struct ColumnTypeTracker {
   bool is_interval{false};
 
   void Observe(const Value& cell) {
-    if (cell.type == ValueType::kArray || cell.IsCaseInsensitive()) {
+    if (cell.type == ValueType::kArray || cell.type == ValueType::kStruct ||
+        cell.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
     if (cell.IsNull()) {

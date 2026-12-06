@@ -53,14 +53,19 @@
 namespace tinylamb {
 
 struct ValuePayload {
-  explicit ValuePayload(bool is_arr) : is_array(is_arr) {}
+  enum class Kind : uint8_t {
+    kString = 0,
+    kArray = 1,
+    kStruct = 2,
+  };
+  explicit ValuePayload(Kind k) : kind(k) {}
   std::atomic<size_t> references{1};
-  bool is_array;
+  Kind kind;
 };
 
 struct StringPayload : ValuePayload {
   explicit StringPayload(std::string text_in)
-      : ValuePayload(false), text(std::move(text_in)) {}
+      : ValuePayload(Kind::kString), text(std::move(text_in)) {}
   std::string text;
   // Zero means uncomputed. UINT64_MAX disables caching after exposing a
   // mutable string reference, which a caller may retain across hash calls.
@@ -69,9 +74,14 @@ struct StringPayload : ValuePayload {
 };
 
 struct ArrayPayload : ValuePayload {
-  ArrayPayload() : ValuePayload(true) {}
+  ArrayPayload() : ValuePayload(Kind::kArray) {}
   std::string element_sql_type;
   std::vector<Value> elements;
+};
+
+struct StructPayload : ValuePayload {
+  StructPayload() : ValuePayload(Kind::kStruct) {}
+  std::vector<std::pair<std::string, Value>> fields;
 };
 
 size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
@@ -79,22 +89,40 @@ size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
     return 0;
   }
   constexpr size_t kHeapPayloadOverhead = 96;
-  if (!payload_->is_array) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-    const auto* str = static_cast<const StringPayload*>(payload_);
-    return kHeapPayloadOverhead +
-           std::max(str->text.size(), str->text.capacity());
+  switch (payload_->kind) {
+    case ValuePayload::Kind::kString: {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+      const auto* str = static_cast<const StringPayload*>(payload_);
+      return kHeapPayloadOverhead +
+             std::max(str->text.size(), str->text.capacity());
+    }
+    case ValuePayload::Kind::kArray: {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+      const auto* arr = static_cast<const ArrayPayload*>(payload_);
+      size_t total =
+          kHeapPayloadOverhead +
+          std::max(arr->element_sql_type.size(),
+                   arr->element_sql_type.capacity()) +
+          (arr->elements.capacity() * sizeof(Value));
+      for (const Value& elem : arr->elements) {
+        total += elem.owned_data.RetainedHeapBytes();
+      }
+      return total;
+    }
+    case ValuePayload::Kind::kStruct: {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+      const auto* st = static_cast<const StructPayload*>(payload_);
+      size_t total =
+          kHeapPayloadOverhead +
+          (st->fields.capacity() * sizeof(std::pair<std::string, Value>));
+      for (const auto& [name, field] : st->fields) {
+        total += std::max(name.size(), name.capacity()) +
+                 field.owned_data.RetainedHeapBytes();
+      }
+      return total;
+    }
   }
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-  const auto* arr = static_cast<const ArrayPayload*>(payload_);
-  size_t total =
-      kHeapPayloadOverhead +
-      std::max(arr->element_sql_type.size(), arr->element_sql_type.capacity()) +
-      (arr->elements.capacity() * sizeof(Value));
-  for (const Value& elem : arr->elements) {
-    total += elem.owned_data.RetainedHeapBytes();
-  }
-  return total;
+  return 0;
 }
 
 OwnedValuePayload::OwnedValuePayload(std::string text) {
@@ -131,38 +159,48 @@ OwnedValuePayload& OwnedValuePayload::operator=(std::string text) {
   return *this;
 }
 
-// NOLINTBEGIN(cppcoreguidelines-pro-type-static-cast-downcast): is_array and
+// NOLINTBEGIN(cppcoreguidelines-pro-type-static-cast-downcast): kind and
 // null checks above each cast select the matching payload subtype.
 void OwnedValuePayload::Release() noexcept {
   ValuePayload* previous = std::exchange(payload_, nullptr);
   if (previous->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    if (previous->is_array) {
-      const std::unique_ptr<ArrayPayload> last_owner(static_cast<ArrayPayload*>(
-          previous));  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
-    } else {
-      const std::unique_ptr<StringPayload> last_owner(static_cast<
-                                                      StringPayload*>(
-          previous));  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+    switch (previous->kind) {
+      case ValuePayload::Kind::kString: {
+        const std::unique_ptr<StringPayload> last_owner(
+            static_cast<StringPayload*>(previous));
+        break;
+      }
+      case ValuePayload::Kind::kArray: {
+        const std::unique_ptr<ArrayPayload> last_owner(
+            static_cast<ArrayPayload*>(previous));
+        break;
+      }
+      case ValuePayload::Kind::kStruct: {
+        const std::unique_ptr<StructPayload> last_owner(
+            static_cast<StructPayload*>(previous));
+        break;
+      }
     }
   }
 }
 
 bool OwnedValuePayload::empty() const {
-  return payload_ == nullptr || payload_->is_array ||
+  return payload_ == nullptr ||
+         payload_->kind != ValuePayload::Kind::kString ||
          static_cast<const StringPayload*>(payload_)
              ->text
              .empty();  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
 }
 
 OwnedValuePayload::operator std::string_view() const {
-  return payload_ == nullptr || payload_->is_array
+  return payload_ == nullptr || payload_->kind != ValuePayload::Kind::kString
              ? std::string_view("")
              : static_cast<const StringPayload*>(payload_)
                    ->text;  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
 }
 
 std::string& OwnedValuePayload::Mutable() {
-  if (payload_ == nullptr || payload_->is_array) {
+  if (payload_ == nullptr || payload_->kind != ValuePayload::Kind::kString) {
     auto next = std::make_unique<StringPayload>(std::string{});
     clear();
     payload_ = next.release();
@@ -180,7 +218,7 @@ std::string& OwnedValuePayload::Mutable() {
 }
 
 bool OwnedValuePayload::HasRetainedMutableReference() const noexcept {
-  return payload_ != nullptr && !payload_->is_array &&
+  return payload_ != nullptr && payload_->kind == ValuePayload::Kind::kString &&
          static_cast<const StringPayload*>(payload_)->hash.load(
              std::memory_order_relaxed) == UINT64_MAX;
 }
@@ -197,7 +235,7 @@ void OwnedValuePayload::assign(std::string_view text) {
     *this = std::move(next);
     return;
   }
-  if (payload_ != nullptr && !payload_->is_array &&
+  if (payload_ != nullptr && payload_->kind == ValuePayload::Kind::kString &&
       payload_->references.load(std::memory_order_acquire) == 1) {
     auto* string = static_cast<StringPayload*>(
         payload_);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
@@ -212,7 +250,7 @@ void OwnedValuePayload::assign(std::string_view text) {
 }
 
 std::string OwnedValuePayload::Take() {
-  if (payload_ == nullptr || payload_->is_array) {
+  if (payload_ == nullptr || payload_->kind != ValuePayload::Kind::kString) {
     return {};
   }
   auto& text =
@@ -235,14 +273,28 @@ void OwnedValuePayload::SetArray(
 }
 
 ArrayPayload* OwnedValuePayload::Array() const noexcept {
-  return payload_ != nullptr && payload_->is_array
+  return payload_ != nullptr && payload_->kind == ValuePayload::Kind::kArray
              ? static_cast<ArrayPayload*>(
+                   payload_)  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
+             : nullptr;
+}
+
+void OwnedValuePayload::SetStruct(
+    std::unique_ptr<StructPayload> payload) noexcept {
+  clear();
+  payload_ = payload.release();
+}
+
+StructPayload* OwnedValuePayload::Struct() const noexcept {
+  return payload_ != nullptr && payload_->kind == ValuePayload::Kind::kStruct
+             ? static_cast<StructPayload*>(
                    payload_)  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
              : nullptr;
 }
 
 namespace {
 const std::vector<Value> kEmptyArrayElements{};
+const std::vector<std::pair<std::string, Value>> kEmptyStructFields{};
 }  // namespace
 
 std::string ToString(UnaryOperation type) {
@@ -580,6 +632,21 @@ const std::string& Value::ArrayElementSqlType() const {
   return owned_data.Array()->element_sql_type;
 }
 
+Value Value::Struct(std::vector<std::pair<std::string, Value>> fields) {
+  Value result;
+  result.type = ValueType::kStruct;
+  result.owned_data.SetStruct(std::make_unique<StructPayload>());
+  result.owned_data.Struct()->fields = std::move(fields);
+  return result;
+}
+
+const std::vector<std::pair<std::string, Value>>& Value::StructFields() const {
+  if (owned_data.Struct() == nullptr) {
+    return kEmptyStructFields;
+  }
+  return owned_data.Struct()->fields;
+}
+
 // The scalar halves of the copy/move quartet are always_inline in value.hpp;
 // these are the cold VarChar/Array halves (kept out of line so every hot call
 // site is a straight-line scalar move).  VarChar keeps the materialize-on-move
@@ -725,6 +792,16 @@ bool Value::Truthy() const {
       }
       return bytes;
     }
+    case ValueType::kStruct: {
+      size_t bytes = sizeof(uint32_t);
+      for (const auto& [name, field] : StructFields()) {
+        bytes += SerializeSize(name) + 1;
+        if (!field.IsNull()) {
+          bytes += 1 + field.Size();
+        }
+      }
+      return bytes;
+    }
   }
   // An out-of-range type can only come from corrupt storage data. Size() has
   // no Status channel; aborting here would turn a recoverable kCorrupt into a
@@ -751,7 +828,8 @@ Status Value::CheckLogicalSerializable() const {
 }
 
 Status Value::CheckSerializableWithDepth(size_t depth) const {
-  if (type == ValueType::kArray && depth >= kMaxArrayNestingDepth) {
+  if ((type == ValueType::kArray || type == ValueType::kStruct) &&
+      depth >= kMaxArrayNestingDepth) {
     return StatusError(StatusCode::kTooBigData,
                        "array nesting depth exceeds persistence limit");
   }
@@ -768,7 +846,7 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
                            "string too long to serialize");
       }
       return Status::kSuccess;
-    case ValueType::kArray:
+    case ValueType::kArray: {
       constexpr size_t kMaxEncodedArrayElements = size_t{1} << 20;
       if (ArrayElements().size() > kMaxEncodedArrayElements) {
         return StatusError(StatusCode::kTooBigData,
@@ -783,6 +861,22 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
         RETURN_IF_FAIL(element.CheckSerializableWithDepth(depth + 1));
       }
       return Status::kSuccess;
+    }
+    case ValueType::kStruct: {
+      constexpr size_t kMaxEncodedStructFields = size_t{1} << 20;
+      if (StructFields().size() > kMaxEncodedStructFields) {
+        return StatusError(StatusCode::kTooBigData,
+                           "struct field count exceeds persistence limit");
+      }
+      for (const auto& [name, field] : StructFields()) {
+        if (name.size() > std::numeric_limits<bin_size_t>::max()) {
+          return StatusError(StatusCode::kTooBigData,
+                             "struct field name too long to serialize");
+        }
+        RETURN_IF_FAIL(field.CheckSerializableWithDepth(depth + 1));
+      }
+      return Status::kSuccess;
+    }
   }
   return StatusError(StatusCode::kCorrupt, "invalid value type tag");
 }
@@ -819,6 +913,23 @@ size_t Value::Serialize(char* dst) const {
       }
       return static_cast<size_t>(cursor - dst);
     }
+    case ValueType::kStruct: {
+      char* cursor = dst;
+      const auto& fields = StructFields();
+      cursor += SerializeU32(cursor, static_cast<uint32_t>(fields.size()));
+      for (const auto& [name, field] : fields) {
+        cursor += SerializeStringView(cursor, name);
+        if (field.IsNull()) {
+          *cursor++ = 0;
+          continue;
+        }
+        *cursor++ = 1;
+        *cursor++ = static_cast<char>(static_cast<uint8_t>(field.type) |
+                                      (field.Collation() << 3));
+        cursor += field.Serialize(cursor);
+      }
+      return static_cast<size_t>(cursor - dst);
+    }
   }
   // Callers must validate with CheckSerializable() at the Status boundary.
   // If they violate that precondition, fail-stop rather than write a truncated
@@ -831,7 +942,7 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
                               Status* out_status) {
   // Reject a corrupt type tag before touching `this`: leaving an invalid
   // ValueType installed makes a later Size()/CheckSerializable() CHECK-fail.
-  if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(ValueType::kBytes)) {
+  if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(ValueType::kStruct)) {
     *out_status = StatusError(StatusCode::kCorrupt, "corrupt value type tag");
     // Drop any payload from a previous decode into this slot.  Leaving a
     // large VARCHAR/ARRAY buffer alive behind a kNull tag keeps it pinned
@@ -927,6 +1038,65 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
       owned_data.Array()->elements = std::move(elements);
       return static_cast<size_t>(cursor - src);
     }
+    case ValueType::kStruct: {
+      static thread_local size_t deserialize_depth = 0;
+      if (deserialize_depth >= kMaxArrayNestingDepth) {
+        owned_data.clear();
+        type = ValueType::kNull;
+        *out_status = StatusError(StatusCode::kCorrupt,
+                                  "corrupt struct: nesting depth exceeded");
+        return 0;
+      }
+      struct DepthGuard {
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard(DepthGuard&&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+        DepthGuard& operator=(DepthGuard&&) = delete;
+        DepthGuard() { ++deserialize_depth; }
+        ~DepthGuard() { --deserialize_depth; }
+      } guard;
+      owned_data.clear();
+      const char* cursor = src;
+      uint32_t count = 0;
+      cursor += DeserializeU32(cursor, &count);
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (count > kMaxEncodedStructFields) {
+        *out_status =
+            StatusError(StatusCode::kCorrupt, "corrupt struct field count");
+        return 0;
+      }
+      std::vector<std::pair<std::string, Value>> fields;
+      fields.reserve(std::min<uint32_t>(count, 1024));
+      for (uint32_t i = 0; i < count; ++i) {
+        std::string_view name;
+        cursor += DeserializeStringView(cursor, &name);
+        const bool present = *cursor++ != 0;
+        if (!present) {
+          fields.emplace_back(std::string(name), Value{});
+          continue;
+        }
+        const auto encoded_type = static_cast<uint8_t>(*cursor++);
+        if ((encoded_type >> 3) > 4) {
+          *out_status = Status::kCorrupt;
+          return 0;
+        }
+        const auto field_type = static_cast<ValueType>(encoded_type & 7);
+        auto& [_, field_val] = fields.emplace_back(std::string(name), Value{});
+        const size_t consumed =
+            field_val.DeserializeInto(cursor, field_type, out_status);
+        if (!field_val.SetCollation(encoded_type >> 3)) {
+          *out_status = Status::kCorrupt;
+          return 0;
+        }
+        if (*out_status != Status::kSuccess) {
+          return 0;
+        }
+        cursor += consumed;
+      }
+      owned_data.SetStruct(std::make_unique<StructPayload>());
+      owned_data.Struct()->fields = std::move(fields);
+      return static_cast<size_t>(cursor - src);
+    }
   }
   *out_status = StatusError(StatusCode::kCorrupt, "undefined type");
   return 0;
@@ -998,6 +1168,52 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
         const auto elem_type = static_cast<ValueType>(encoded_type & 7);
         const size_t consumed =
             SkipSerializedInto(cursor, elem_type, out_status);
+        if (*out_status != Status::kSuccess) {
+          return 0;
+        }
+        cursor += consumed;
+      }
+      return static_cast<size_t>(cursor - src);
+    }
+    case ValueType::kStruct: {
+      static thread_local size_t skip_depth = 0;
+      if (skip_depth >= kMaxArrayNestingDepth) {
+        *out_status = StatusError(StatusCode::kCorrupt,
+                                  "corrupt struct: nesting depth exceeded");
+        return 0;
+      }
+      struct DepthGuard {
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard(DepthGuard&&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+        DepthGuard& operator=(DepthGuard&&) = delete;
+        DepthGuard() { ++skip_depth; }
+        ~DepthGuard() { --skip_depth; }
+      } guard;
+      const char* cursor = src;
+      uint32_t count = 0;
+      cursor += DeserializeU32(cursor, &count);
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (count > kMaxEncodedStructFields) {
+        *out_status =
+            StatusError(StatusCode::kCorrupt, "corrupt struct field count");
+        return 0;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        std::string_view name;
+        cursor += DeserializeStringView(cursor, &name);
+        const bool present = *cursor++ != 0;
+        if (!present) {
+          continue;
+        }
+        const auto encoded_type = static_cast<uint8_t>(*cursor++);
+        if ((encoded_type >> 3) > 4) {
+          *out_status = Status::kCorrupt;
+          return 0;
+        }
+        const auto field_type = static_cast<ValueType>(encoded_type & 7);
+        const size_t consumed =
+            SkipSerializedInto(cursor, field_type, out_status);
         if (*out_status != Status::kSuccess) {
           return 0;
         }
@@ -1112,6 +1328,41 @@ std::string FormatDoubleShortest(double value) {
       out += "]";
       return out;
     }
+    case ValueType::kStruct: {
+      std::string out = "{";
+      const auto& fields = StructFields();
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (i != 0) {
+          out += ",";
+        }
+        json_text::AppendJsonString(out, fields[i].first);
+        out.push_back(':');
+        const Value& field = fields[i].second;
+        if (field.IsNull()) {
+          out += "null";
+        } else if (field.type == ValueType::kVarChar) {
+          json_text::AppendJsonString(out, field.AsStringView());
+        } else if (field.type == ValueType::kDate) {
+          json_text::AppendJsonString(
+              out, FormatDateDaysForDisplay(field.value.int_value));
+        } else if (field.type == ValueType::kBytes) {
+          json_text::AppendJsonString(out, field.AsStringView());
+        } else if (field.type == ValueType::kDouble) {
+          const double d = field.value.double_value;
+          if (std::isnan(d)) {
+            out += "\"NaN\"";
+          } else if (std::isinf(d)) {
+            out += d > 0 ? "\"Infinity\"" : "\"-Infinity\"";
+          } else {
+            out += FormatDoubleShortest(d);
+          }
+        } else {
+          out += field.AsString();
+        }
+      }
+      out.push_back('}');
+      return out;
+    }
   }
   CHECK_MSG(false, "undefined type");
   return "";
@@ -1190,7 +1441,7 @@ std::string_view CanonicalArrayElementType(std::string_view type) {
 
 uint64_t OwnedValuePayload::StringHash(std::string_view text) const {
   StringPayload* owned =
-      payload_ != nullptr && !payload_->is_array
+      payload_ != nullptr && payload_->kind == ValuePayload::Kind::kString
           ? static_cast<StringPayload*>(
                 payload_)  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
           : nullptr;
@@ -1278,6 +1529,19 @@ bool Value::EqualsSlow(const Value& rhs) const {
       return CanonicalArrayElementType(ArrayElementSqlType()) ==
                  CanonicalArrayElementType(rhs.ArrayElementSqlType()) &&
              ArrayElements() == rhs.ArrayElements();
+    case ValueType::kStruct: {
+      const auto& lhs_fields = StructFields();
+      const auto& rhs_fields = rhs.StructFields();
+      if (lhs_fields.size() != rhs_fields.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < lhs_fields.size(); ++i) {
+        if (lhs_fields[i].second != rhs_fields[i].second) {
+          return false;
+        }
+      }
+      return true;
+    }
   }
   CHECK_MSG(false, "undefined type");
   return false;
@@ -1297,6 +1561,7 @@ constexpr uint8_t kMemcomparableUint64 = 6;
 constexpr uint8_t kMemcomparableInterval = 7;
 constexpr uint8_t kMemcomparableBytes = 8;
 constexpr uint8_t kMemcomparableVector = 9;
+constexpr uint8_t kMemcomparableStruct = 10;
 
 std::string EncodeMemcomparableFormatUint64(int64_t in) {
   std::string ret(1 + 8, '\0');
@@ -1499,6 +1764,35 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
       }
       return encoded;
     }
+    case ValueType::kStruct: {
+      std::string encoded(1, static_cast<char>(kMemcomparableStruct));
+      const auto& fields = StructFields();
+      constexpr size_t kMaxEncodedStructFields = 1U << 20;
+      if (fields.size() > kMaxEncodedStructFields) {
+        return StatusError(StatusCode::kTooBigData,
+                           "struct has too many fields to encode");
+      }
+      const uint32_t be_count = htobe32(static_cast<uint32_t>(fields.size()));
+      encoded.append(reinterpret_cast<const char*>(&be_count), sizeof(be_count));
+      for (const auto& [name, field] : fields) {
+        if (name.size() > std::numeric_limits<bin_size_t>::max()) {
+          return StatusError(StatusCode::kTooBigData,
+                             "struct field name too long to encode");
+        }
+        const uint16_t be_len = htobe16(static_cast<uint16_t>(name.size()));
+        encoded.append(reinterpret_cast<const char*>(&be_len), sizeof(be_len));
+        encoded.append(name);
+        if (field.IsNull()) {
+          encoded.push_back(0);
+          continue;
+        }
+        encoded.push_back(1);
+        ASSIGN_OR_RETURN(std::string, field_encoded,
+                         field.TryEncodeMemcomparableFormat());
+        encoded += field_encoded;
+      }
+      return encoded;
+    }
   }
   CHECK_MSG(false, "undefined type");
   return std::string();
@@ -1596,6 +1890,33 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
         *cursor++ = element.IsNull() ? 0 : 1;
         if (!element.IsNull()) {
           cursor += element.EncodeMemcomparableFormatTo(cursor);
+        }
+      }
+      return static_cast<size_t>(cursor - dst);
+    }
+    case ValueType::kStruct: {
+      const auto& fields = StructFields();
+      constexpr size_t kMaxEncodedStructFields = 1U << 20;
+      if (fields.size() > kMaxEncodedStructFields) {
+        throw std::runtime_error("struct has too many fields to encode");
+      }
+      char* cursor = dst;
+      *cursor++ = static_cast<char>(kMemcomparableStruct);
+      const uint32_t be_count = htobe32(static_cast<uint32_t>(fields.size()));
+      std::memcpy(cursor, &be_count, sizeof(be_count));
+      cursor += sizeof(be_count);
+      for (const auto& [name, field] : fields) {
+        if (name.size() > std::numeric_limits<bin_size_t>::max()) {
+          throw std::runtime_error("struct field name too long to encode");
+        }
+        const uint16_t be_len = htobe16(static_cast<uint16_t>(name.size()));
+        std::memcpy(cursor, &be_len, sizeof(be_len));
+        cursor += sizeof(be_len);
+        std::memcpy(cursor, name.data(), name.size());
+        cursor += name.size();
+        *cursor++ = field.IsNull() ? 0 : 1;
+        if (!field.IsNull()) {
+          cursor += field.EncodeMemcomparableFormatTo(cursor);
         }
       }
       return static_cast<size_t>(cursor - dst);
@@ -1799,6 +2120,79 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       decoded.owned_data.Array()->elements = std::move(elements);
       return publish(static_cast<size_t>(p - cursor) + 1);
     }
+    case kMemcomparableStruct: {
+      static thread_local size_t memcmp_decode_depth = 0;
+      if (memcmp_decode_depth >= kMaxArrayNestingDepth) {
+        return StatusError(
+            StatusCode::kCorrupt,
+            "corrupt memcomparable struct: nesting depth exceeded");
+      }
+      struct DepthGuard {
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard(DepthGuard&&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+        DepthGuard& operator=(DepthGuard&&) = delete;
+        DepthGuard() { ++memcmp_decode_depth; }
+        ~DepthGuard() { --memcmp_decode_depth; }
+      } guard;
+      decoded.type = ValueType::kStruct;
+      const char* p = cursor;
+      uint32_t be_count = 0;
+      if (static_cast<size_t>(end - p) < sizeof(be_count)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt memcomparable struct: truncated");
+      }
+      std::memcpy(&be_count, p, sizeof(be_count));
+      p += sizeof(be_count);
+      const uint32_t count = be32toh(be_count);
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (count > kMaxEncodedStructFields ||
+          std::cmp_greater(count, end - p)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt memcomparable struct field count");
+      }
+      std::vector<std::pair<std::string, Value>> fields;
+      fields.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        uint16_t be_len = 0;
+        if (static_cast<size_t>(end - p) < sizeof(be_len)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt memcomparable struct: truncated");
+        }
+        std::memcpy(&be_len, p, sizeof(be_len));
+        p += sizeof(be_len);
+        const uint16_t name_len = be16toh(be_len);
+        if (static_cast<size_t>(end - p) < name_len + 1U) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt memcomparable struct: truncated");
+        }
+        std::string name(p, name_len);
+        p += name_len;
+        const auto present = static_cast<uint8_t>(*p++);
+        if (present == 0) {
+          fields.emplace_back(std::move(name), Value{});
+          continue;
+        }
+        if (present != 1) {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt memcomparable struct field presence");
+        }
+        Value field_val;
+        std::string_view rest(p, static_cast<size_t>(end - p));
+        ASSIGN_OR_RETURN(size_t, advanced,
+                         field_val.TryDecodeMemcomparableFormat(rest));
+        if (field_val.IsNull()) {
+          return StatusError(
+              StatusCode::kCorrupt,
+              "corrupt memcomparable struct non-null field is null");
+        }
+        p += advanced;
+        fields.emplace_back(std::move(name), std::move(field_val));
+      }
+      decoded.owned_data.SetStruct(std::make_unique<StructPayload>());
+      decoded.owned_data.Struct()->fields = std::move(fields);
+      return publish(static_cast<size_t>(p - cursor) + 1);
+    }
     default:
       break;
   }
@@ -1913,6 +2307,42 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
       }
       return lhs_elements.size() < rhs_elements.size();
     }
+    case ValueType::kStruct: {
+      const auto& lhs_fields = StructFields();
+      const auto& rhs_fields = rhs.StructFields();
+      const size_t common = std::min(lhs_fields.size(), rhs_fields.size());
+      for (size_t i = 0; i < common; ++i) {
+        const Value& lf = lhs_fields[i].second;
+        const Value& rf = rhs_fields[i].second;
+        if (lf == rf) {
+          continue;
+        }
+        if (lf.IsNull() || rf.IsNull()) {
+          return lf.IsNull();
+        }
+        if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
+            (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
+          const double ld = lf.type == ValueType::kDouble
+                                ? lf.value.double_value
+                                : (lf.IsUnsigned()
+                                       ? static_cast<double>(static_cast<uint64_t>(
+                                             lf.value.int_value))
+                                       : static_cast<double>(lf.value.int_value));
+          const double rd = rf.type == ValueType::kDouble
+                                ? rf.value.double_value
+                                : (rf.IsUnsigned()
+                                       ? static_cast<double>(static_cast<uint64_t>(
+                                             rf.value.int_value))
+                                       : static_cast<double>(rf.value.int_value));
+          if (ld != rd) {
+            return ld < rd;
+          }
+          continue;
+        }
+        return lf.TryLess(rf);
+      }
+      return lhs_fields.size() < rhs_fields.size();
+    }
   }
   return StatusError(StatusCode::kInvalidArgument, "undefined type");
 }
@@ -1998,6 +2428,42 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
         return lhs_elements[i].TryGreater(rhs_elements[i]);
       }
       return lhs_elements.size() > rhs_elements.size();
+    }
+    case ValueType::kStruct: {
+      const auto& lhs_fields = StructFields();
+      const auto& rhs_fields = rhs.StructFields();
+      const size_t common = std::min(lhs_fields.size(), rhs_fields.size());
+      for (size_t i = 0; i < common; ++i) {
+        const Value& lf = lhs_fields[i].second;
+        const Value& rf = rhs_fields[i].second;
+        if (lf == rf) {
+          continue;
+        }
+        if (lf.IsNull() || rf.IsNull()) {
+          return rf.IsNull();
+        }
+        if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
+            (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
+          const double ld = lf.type == ValueType::kDouble
+                                ? lf.value.double_value
+                                : (lf.IsUnsigned()
+                                       ? static_cast<double>(static_cast<uint64_t>(
+                                             lf.value.int_value))
+                                       : static_cast<double>(lf.value.int_value));
+          const double rd = rf.type == ValueType::kDouble
+                                ? rf.value.double_value
+                                : (rf.IsUnsigned()
+                                       ? static_cast<double>(static_cast<uint64_t>(
+                                             rf.value.int_value))
+                                       : static_cast<double>(rf.value.int_value));
+          if (ld != rd) {
+            return ld > rd;
+          }
+          continue;
+        }
+        return lf.TryGreater(rf);
+      }
+      return lhs_fields.size() > rhs_fields.size();
     }
   }
   return StatusError(StatusCode::kInvalidArgument, "undefined type");
@@ -2269,12 +2735,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
 int CompareForOrderBy(const Value& a, const Value& b) {
   // Type rank keeps cross-type keys in a deterministic total order; matching
   // types compare by value.
-  static constexpr std::array<int, 6> kRank = {
-      0, 1, 4, 3, 5, 6};  // null,int,string,double,date,array
+  static constexpr std::array<int, 8> kRank = {
+      0, 1, 4, 3, 5, 6, 7, 8};  // null,int,string,double,date,array,bytes,struct
   auto rank_of = [](const Value& v) {
     return v.type == ValueType::kNull
                ? 0
-               : (static_cast<int>(v.type) < 6
+               : (static_cast<int>(v.type) < 8
                       ? kRank[static_cast<size_t>(v.type)]
                       : 9);
   };
@@ -2375,6 +2841,18 @@ int CompareForOrderBy(const Value& a, const Value& b) {
       }
       return xs.size() < ys.size() ? -1 : (ys.size() < xs.size() ? 1 : 0);
     }
+    case ValueType::kStruct: {
+      const auto& xs = a.StructFields();
+      const auto& ys = b.StructFields();
+      const size_t n = std::min(xs.size(), ys.size());
+      for (size_t i = 0; i < n; ++i) {
+        const int c = CompareForOrderBy(xs[i].second, ys[i].second);
+        if (c != 0) {
+          return c;
+        }
+      }
+      return xs.size() < ys.size() ? -1 : (ys.size() < xs.size() ? 1 : 0);
+    }
     default:
       return 0;
   }
@@ -2386,10 +2864,11 @@ std::ostream& operator<<(std::ostream& o, const Value& v) {
 }
 
 Encoder& operator<<(Encoder& a, const Value& v) {
-  if (v.type == tinylamb::ValueType::kArray) {
+  if (v.type == tinylamb::ValueType::kArray ||
+      v.type == tinylamb::ValueType::kStruct) {
     static thread_local size_t encoder_depth = 0;
     if (encoder_depth >= Value::kMaxArrayNestingDepth) {
-      a.SetFormatError("array nesting depth exceeds maximum");
+      a.SetFormatError("container nesting depth exceeds maximum");
       return a;
     }
     struct DepthGuard {
@@ -2402,7 +2881,15 @@ Encoder& operator<<(Encoder& a, const Value& v) {
     } guard;
     a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
                               (v.Collation() << 3));
-    a << v.ArrayElementSqlType() << v.ArrayElements();
+    if (v.type == tinylamb::ValueType::kArray) {
+      a << v.ArrayElementSqlType() << v.ArrayElements();
+    } else {
+      const auto& fields = v.StructFields();
+      a << static_cast<uint32_t>(fields.size());
+      for (const auto& [name, field] : fields) {
+        a << name << field;
+      }
+    }
     return a;
   }
   a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
@@ -2422,6 +2909,7 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       a << v.value.double_value;
       break;
     case tinylamb::ValueType::kArray:
+    case tinylamb::ValueType::kStruct:
       break;
   }
   return a;
@@ -2438,7 +2926,7 @@ Decoder& operator>>(Decoder& e, Value& v) {
   const uint8_t collation = encoded_type >> 3;
   // Reject a corrupt type/collation tag before touching `v`: leaving an
   // invalid ValueType installed makes a later Size()/hash CHECK-fail.
-  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) || collation > 5) {
+  if (raw_type > static_cast<uint8_t>(ValueType::kStruct) || collation > 5) {
     v = Value{};
     e.Fail();
     return e;
@@ -2498,6 +2986,45 @@ Decoder& operator>>(Decoder& e, Value& v) {
       // through Encoder/Decoder without losing its collation.
       const uint8_t saved_collation = v.collation_;
       v = Value::Array(std::move(elements), std::move(sql_type));
+      if (!v.SetCollation(saved_collation)) {
+        e.Fail();
+      }
+      break;
+    }
+    case tinylamb::ValueType::kStruct: {
+      static thread_local size_t decoder_depth = 0;
+      if (decoder_depth >= Value::kMaxArrayNestingDepth) {
+        e.Fail();
+        return e;
+      }
+      struct DepthGuard {
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard(DepthGuard&&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+        DepthGuard& operator=(DepthGuard&&) = delete;
+        DepthGuard() { ++decoder_depth; }
+        ~DepthGuard() { --decoder_depth; }
+      } guard;
+      uint32_t count = 0;
+      e >> count;
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (e.Failed() || count > kMaxEncodedStructFields) {
+        e.Fail();
+        return e;
+      }
+      std::vector<std::pair<std::string, Value>> fields;
+      fields.reserve(std::min<uint32_t>(count, 1024));
+      for (uint32_t i = 0; i < count; ++i) {
+        std::string name;
+        Value field_val;
+        e >> name >> field_val;
+        if (e.Failed()) {
+          return e;
+        }
+        fields.emplace_back(std::move(name), std::move(field_val));
+      }
+      const uint8_t saved_collation = v.collation_;
+      v = Value::Struct(std::move(fields));
       if (!v.SetCollation(saved_collation)) {
         e.Fail();
       }
@@ -2565,6 +3092,14 @@ uint64_t std::hash<tinylamb::Value>::operator()(
           tinylamb::CanonicalArrayElementType(v.ArrayElementSqlType()));
       for (const tinylamb::Value& element : v.ArrayElements()) {
         h ^= std::hash<tinylamb::Value>()(element) + 0x9e3779b97f4a7c15ULL +
+             (h << 6) + (h >> 2);
+      }
+      return h;
+    }
+    case tinylamb::ValueType::kStruct: {
+      uint64_t h = 0x517cc1b727220a95ULL ^ v.StructFields().size();
+      for (const auto& [_, field] : v.StructFields()) {
+        h ^= std::hash<tinylamb::Value>()(field) + 0x9e3779b97f4a7c15ULL +
              (h << 6) + (h >> 2);
       }
       return h;
