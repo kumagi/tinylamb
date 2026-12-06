@@ -339,25 +339,27 @@ TEST_F(TableTest, Update_NoSpaceRecovery_PreservesRowWithoutIndex) {
   // silently destroying the row.
   TransactionContext ctx = rs_->BeginContext();
   Schema schema("no_idx_tbl", {Column("c1", ValueType::kInt64),
-                               Column("c2", ValueType::kVarChar)});
+                               Column("c2", ValueType::kArray)});
   ASSIGN_OR_ASSERT_FAIL(Table, created, rs_->CreateTable(ctx, schema));
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
 
   TransactionContext ctx2 = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
                               ctx2.GetTable("no_idx_tbl"));
+  const Value orig_arr = Value::Array({Value(int64_t{1})}, "INT64");
   const RowPosition rp =
-      tbl->Insert(ctx2.txn_, Row({Value(1), Value("original")})).Value();
+      tbl->Insert(ctx2.txn_, Row({Value(1), orig_arr})).Value();
 
-  // A 40000-byte varchar exceeds any page body; relocation must fail with
-  // kNoSpace and the original row must survive.
+  // An inline-only 5000-element ARRAY<INT64> (~50 KiB) exceeds any empty page
+  // body and cannot be moved out-of-line; update must fail and the original
+  // row must survive intact.
+  std::vector<Value> huge_elems(5000, Value(int64_t{7}));
   const Status status =
       tbl->Update(ctx2.txn_, rp,
-                  Row({Value(1), Value(std::string(40000, 'y'))}))
+                  Row({Value(1), Value::Array(std::move(huge_elems), "INT64")}))
           .GetStatus();
-  EXPECT_EQ(status, Status::kNoSpace);
-  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, rp),
-                        Row({Value(1), Value("original")}));
+  EXPECT_EQ(status.GetCode(), StatusCode::kTooBigData);
+  ASSERT_SUCCESS_AND_EQ(tbl->Read(ctx2.txn_, rp), Row({Value(1), orig_arr}));
 }
 
 TEST_F(TableTest,

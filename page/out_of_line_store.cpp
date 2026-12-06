@@ -1,0 +1,1185 @@
+/**
+ * Copyright 2026 KUMAZAKI Hiroki
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "page/out_of_line_store.hpp"
+
+#include <fcntl.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <utility>
+
+#include "common/crc32c.hpp"
+#include "common/platform/file_io.hpp"
+#include "common/serdes.hpp"
+
+namespace tinylamb {
+namespace {
+
+void AppendU32(std::string* dst, uint32_t v) {
+  char buf[sizeof(uint32_t)];
+  std::memcpy(buf, &v, sizeof(v));
+  dst->append(buf, sizeof(v));
+}
+
+void AppendU64(std::string* dst, uint64_t v) {
+  char buf[sizeof(uint64_t)];
+  std::memcpy(buf, &v, sizeof(v));
+  dst->append(buf, sizeof(v));
+}
+
+bool ReadU32(std::string_view* src, uint32_t* out) noexcept {
+  if (src->size() < sizeof(uint32_t)) {
+    return false;
+  }
+  std::memcpy(out, src->data(), sizeof(uint32_t));
+  src->remove_prefix(sizeof(uint32_t));
+  return true;
+}
+
+bool ReadU64(std::string_view* src, uint64_t* out) noexcept {
+  if (src->size() < sizeof(uint64_t)) {
+    return false;
+  }
+  std::memcpy(out, src->data(), sizeof(uint64_t));
+  src->remove_prefix(sizeof(uint64_t));
+  return true;
+}
+
+Status WriteAllAt(int fd, const void* buf, size_t len, uint64_t offset) {
+  const auto* p = static_cast<const char*>(buf);
+  size_t written = 0;
+  while (written < len) {
+    const ssize_t rc = platform::Pwrite(fd, p + written, len - written,
+                                        static_cast<int64_t>(offset + written));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == ENOSPC) {
+        return StatusError(StatusCode::kIOError,
+                           "no space left on device writing blob segment");
+      }
+      return StatusError(StatusCode::kIOError, "pwrite failed on blob segment");
+    }
+    if (rc == 0) {
+      return StatusError(StatusCode::kIOError, "short pwrite on blob segment");
+    }
+    written += static_cast<size_t>(rc);
+  }
+  return Status::kSuccess;
+}
+
+Status ReadAllAt(int fd, void* buf, size_t len, uint64_t offset) {
+  auto* p = static_cast<char*>(buf);
+  size_t read_bytes = 0;
+  while (read_bytes < len) {
+    const ssize_t rc =
+        platform::Pread(fd, p + read_bytes, len - read_bytes,
+                        static_cast<int64_t>(offset + read_bytes));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return StatusError(StatusCode::kIOError, "pread failed on blob segment");
+    }
+    if (rc == 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "unexpected EOF reading blob segment frame");
+    }
+    read_bytes += static_cast<size_t>(rc);
+  }
+  return Status::kSuccess;
+}
+
+int OpenBlobReadOnly(const std::string& path) {
+  platform::OpenFlags flags;
+  flags.mode = platform::OpenMode::kReadOnly;
+  return platform::OpenFile(path, flags);
+}
+
+int OpenBlobReadWriteCreate(const std::string& path) {
+  platform::OpenFlags flags;
+  flags.mode = platform::OpenMode::kReadWrite;
+  flags.create = true;
+  return platform::OpenFile(path, flags);
+}
+
+struct ScopedFd {
+  int fd{-1};
+  explicit ScopedFd(int f) : fd(f) {}
+  ~ScopedFd() {
+    if (fd >= 0) {
+      platform::CloseFile(fd);
+    }
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+}  // namespace
+
+OutOfLineStore::OutOfLineStore(std::string db_name)
+    : db_name_(std::move(db_name)) {}
+
+OutOfLineStore::~OutOfLineStore() = default;
+
+std::string OutOfLineStore::SegmentPath(uint64_t segment_id) const {
+  return db_name_ + ".blob." + std::to_string(segment_id);
+}
+
+uint32_t OutOfLineStore::EffectiveChunkSize(size_t max_wal_payload) const {
+  const uint32_t target = std::max<uint32_t>(
+      256, chunk_target_bytes_.load(std::memory_order_relaxed));
+  // Reserve 1 KiB headroom for WAL record header + key + CRC.
+  const size_t safe_wal =
+      max_wal_payload > 1024 ? (max_wal_payload - 1024) : 256;
+  const size_t clamped = std::min<size_t>(target, safe_wal);
+  return static_cast<uint32_t>(std::max<size_t>(256, clamped));
+}
+
+OutOfLineValueId OutOfLineStore::GenerateUniqueIdLocked() {
+  thread_local std::mt19937_64 rng([] {
+    std::random_device rd;
+    std::seed_seq seq{rd(), rd(), rd(), rd()};
+    return std::mt19937_64(seq);
+  }());
+  for (;;) {
+    OutOfLineValueId id;
+    const uint64_t lo = rng();
+    const uint64_t hi = rng();
+    std::memcpy(id.bytes.data(), &lo, sizeof(lo));
+    std::memcpy(id.bytes.data() + sizeof(lo), &hi, sizeof(hi));
+    if (id.IsZero()) {
+      continue;
+    }
+    if (committed_disk_.contains(id) || committed_mem_.contains(id)) {
+      continue;
+    }
+    bool pending_collision = false;
+    for (const auto& [tid, tmap] : pending_by_txn_) {
+      if (tmap.contains(id)) {
+        pending_collision = true;
+        break;
+      }
+    }
+    if (!pending_collision) {
+      return id;
+    }
+  }
+}
+
+StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
+    txn_id_t txn_id, std::string_view payload, uint32_t chunk_size,
+    uint32_t* out_chunk_count, uint32_t* out_whole_crc32c) {
+  if (payload.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "empty values must stay inline");
+  }
+  if (chunk_size == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "out-of-line chunk size must be positive");
+  }
+  const uint32_t chunk_count =
+      static_cast<uint32_t>((payload.size() + chunk_size - 1) / chunk_size);
+  const uint32_t whole_crc = Crc32cOf(payload.data(), payload.size());
+  MemValueEntry entry;
+  entry.total_length = payload.size();
+  entry.chunk_size = chunk_size;
+  entry.chunk_count = chunk_count;
+  entry.whole_crc32c = whole_crc;
+  entry.chunks.reserve(chunk_count);
+  size_t pos = 0;
+  for (uint32_t i = 0; i < chunk_count; ++i) {
+    const size_t n = std::min<size_t>(chunk_size, payload.size() - pos);
+    MemChunk chunk;
+    chunk.data.assign(payload.data() + pos, n);
+    chunk.crc32c = Crc32cOf(chunk.data.data(), chunk.data.size());
+    entry.chunks.push_back(std::move(chunk));
+    pos += n;
+  }
+
+  OutOfLineValueId id;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    id = GenerateUniqueIdLocked();
+    pending_by_txn_[txn_id].emplace(id, std::move(entry));
+  }
+  logical_bytes_written_.fetch_add(payload.size(), std::memory_order_relaxed);
+  if (out_chunk_count != nullptr) {
+    *out_chunk_count = chunk_count;
+  }
+  if (out_whole_crc32c != nullptr) {
+    *out_whole_crc32c = whole_crc;
+  }
+  return id;
+}
+
+void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  const auto it = pending_by_txn_.find(txn_id);
+  if (it == pending_by_txn_.end()) {
+    return;
+  }
+  for (auto& [id, entry] : it->second) {
+    committed_mem_.emplace(id, std::move(entry));
+  }
+  pending_by_txn_.erase(it);
+}
+
+void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  pending_by_txn_.erase(txn_id);
+}
+
+std::shared_ptr<const OutOfLineGenerationPin> OutOfLineStore::AcquirePin() {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  auto pin = std::make_shared<OutOfLineGenerationPin>();
+  pin->segment_ids.reserve(segments_.size());
+  for (const auto& [seg_id, meta] : segments_) {
+    pin->segment_ids.push_back(seg_id);
+  }
+  std::erase_if(active_pins_,
+                [](const std::weak_ptr<const OutOfLineGenerationPin>& wp) {
+                  return wp.expired();
+                });
+  active_pins_.push_back(pin);
+  return pin;
+}
+
+StatusOr<uint64_t> OutOfLineStore::LogicalLength(
+    txn_id_t txn_id, const OutOfLineValueId& id) const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  if (txn_id != 0) {
+    if (const auto tit = pending_by_txn_.find(txn_id);
+        tit != pending_by_txn_.end()) {
+      if (const auto vit = tit->second.find(id); vit != tit->second.end()) {
+        return vit->second.total_length;
+      }
+    }
+  }
+  if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
+    return mit->second.total_length;
+  }
+  if (const auto dit = committed_disk_.find(id); dit != committed_disk_.end()) {
+    return dit->second.total_length;
+  }
+  return StatusError(StatusCode::kCorrupt,
+                     "out-of-line value id not found: " + id.ToHex());
+}
+
+Status OutOfLineStore::ReadChunkFromDisk(const OutOfLineValueId& id,
+                                         uint32_t chunk_no, const ChunkLoc& loc,
+                                         std::string* out) const {
+  const std::string path = SegmentPath(loc.segment_id);
+  const ScopedFd sfd(OpenBlobReadOnly(path));
+  if (sfd.fd < 0) {
+    return StatusError(StatusCode::kCorrupt,
+                       "missing blob segment file: " + path);
+  }
+  if (loc.frame_length < kFrameOverheadBytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "invalid blob frame length in directory");
+  }
+  std::string frame(loc.frame_length, '\0');
+  RETURN_IF_FAIL(ReadAllAt(sfd.fd, frame.data(), frame.size(), loc.offset));
+  std::string_view view(frame);
+  uint32_t magic = 0;
+  if (!ReadU32(&view, &magic) || magic != kFrameMagic) {
+    return StatusError(StatusCode::kCorrupt, "bad blob frame magic");
+  }
+  const auto version = static_cast<uint8_t>(view[0]);
+  view.remove_prefix(1);
+  if (version != kFrameVersion) {
+    return StatusError(StatusCode::kCorrupt, "unsupported blob frame version");
+  }
+  OutOfLineValueId disk_id;
+  if (!OutOfLineValueId::FromRawBytes(
+          view.substr(0, OutOfLineValueId::kByteSize), &disk_id) ||
+      disk_id != id) {
+    return StatusError(StatusCode::kCorrupt, "blob frame value_id mismatch");
+  }
+  view.remove_prefix(OutOfLineValueId::kByteSize);
+  uint32_t disk_chunk_no = 0;
+  uint32_t payload_len = 0;
+  if (!ReadU32(&view, &disk_chunk_no) || !ReadU32(&view, &payload_len)) {
+    return StatusError(StatusCode::kCorrupt, "truncated blob frame header");
+  }
+  if (disk_chunk_no != chunk_no || payload_len != loc.payload_length ||
+      view.size() != payload_len + kFrameFooterBytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "blob frame chunk number or length mismatch");
+  }
+  const std::string_view payload = view.substr(0, payload_len);
+  uint32_t stored_crc = 0;
+  std::memcpy(&stored_crc, payload.data() + payload_len, sizeof(stored_crc));
+  // CRC covers [version .. payload].
+  const uint32_t computed_crc =
+      Crc32cOf(frame.data() + 4, frame.size() - 4 - kFrameFooterBytes);
+  if (computed_crc != stored_crc || computed_crc != loc.crc32c) {
+    return StatusError(StatusCode::kCorrupt, "blob frame CRC32C mismatch");
+  }
+  out->assign(payload);
+  chunks_read_.fetch_add(1, std::memory_order_relaxed);
+  bytes_read_.fetch_add(payload.size(), std::memory_order_relaxed);
+  return Status::kSuccess;
+}
+
+StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
+                                                const OutOfLineValueId& id,
+                                                uint64_t offset,
+                                                uint64_t count) const {
+  // Snapshot either an in-memory slice directly under dir_mu_, or copy the
+  // needed ChunkLoc descriptors so disk I/O runs completely outside dir_mu_.
+  uint64_t total_length = 0;
+  uint32_t chunk_size = 0;
+  std::vector<std::pair<uint32_t, ChunkLoc>> disk_chunks;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    const MemValueEntry* mem = nullptr;
+    if (txn_id != 0) {
+      if (const auto tit = pending_by_txn_.find(txn_id);
+          tit != pending_by_txn_.end()) {
+        if (const auto vit = tit->second.find(id); vit != tit->second.end()) {
+          mem = &vit->second;
+        }
+      }
+    }
+    if (mem == nullptr) {
+      if (const auto mit = committed_mem_.find(id);
+          mit != committed_mem_.end()) {
+        mem = &mit->second;
+      }
+    }
+    if (mem != nullptr) {
+      if (offset > mem->total_length || count > mem->total_length - offset) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "out-of-line read range out of bounds");
+      }
+      if (count == 0) {
+        return std::string();
+      }
+      const uint32_t first_chunk =
+          static_cast<uint32_t>(offset / mem->chunk_size);
+      const uint32_t last_chunk =
+          static_cast<uint32_t>((offset + count - 1) / mem->chunk_size);
+      if (last_chunk >= mem->chunks.size()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-line chunk index out of range");
+      }
+      std::string out;
+      out.reserve(count);
+      uint64_t cur = offset;
+      uint64_t rem = count;
+      for (uint32_t c = first_chunk; c <= last_chunk && rem > 0; ++c) {
+        const MemChunk& mc = mem->chunks[c];
+        const uint32_t crc = Crc32cOf(mc.data.data(), mc.data.size());
+        if (crc != mc.crc32c) {
+          return StatusError(StatusCode::kCorrupt,
+                             "in-memory out-of-line chunk CRC32C mismatch");
+        }
+        const size_t in_chunk = static_cast<size_t>(cur % mem->chunk_size);
+        const size_t take = std::min<size_t>(rem, mc.data.size() - in_chunk);
+        out.append(mc.data.data() + in_chunk, take);
+        chunks_read_.fetch_add(1, std::memory_order_relaxed);
+        bytes_read_.fetch_add(take, std::memory_order_relaxed);
+        cur += take;
+        rem -= take;
+      }
+      return out;
+    }
+
+    const auto dit = committed_disk_.find(id);
+    if (dit == committed_disk_.end()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line value id not found: " + id.ToHex());
+    }
+    const DiskValueEntry& disk = dit->second;
+    if (offset > disk.total_length || count > disk.total_length - offset) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "out-of-line read range out of bounds");
+    }
+    if (count == 0) {
+      return std::string();
+    }
+    total_length = disk.total_length;
+    chunk_size = disk.chunk_size;
+    const uint32_t first_chunk = static_cast<uint32_t>(offset / chunk_size);
+    const uint32_t last_chunk =
+        static_cast<uint32_t>((offset + count - 1) / chunk_size);
+    if (last_chunk >= disk.chunks.size()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line disk chunk table truncated");
+    }
+    disk_chunks.reserve(last_chunk - first_chunk + 1);
+    for (uint32_t c = first_chunk; c <= last_chunk; ++c) {
+      disk_chunks.emplace_back(c, disk.chunks[c]);
+    }
+  }
+
+  (void)total_length;
+  std::string out;
+  out.reserve(count);
+  uint64_t cur = offset;
+  uint64_t rem = count;
+  std::string chunk_buf;
+  for (const auto& [chunk_no, loc] : disk_chunks) {
+    RETURN_IF_FAIL(ReadChunkFromDisk(id, chunk_no, loc, &chunk_buf));
+    const size_t in_chunk = static_cast<size_t>(cur % chunk_size);
+    if (in_chunk > chunk_buf.size()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line chunk shorter than offset");
+    }
+    const size_t take = std::min<size_t>(rem, chunk_buf.size() - in_chunk);
+    out.append(chunk_buf.data() + in_chunk, take);
+    cur += take;
+    rem -= take;
+  }
+  return out;
+}
+
+StatusOr<std::string> OutOfLineStore::ReadFull(txn_id_t txn_id,
+                                               const OutOfLineValueId& id,
+                                               uint64_t expected_length) const {
+  ASSIGN_OR_RETURN(uint64_t, len, LogicalLength(txn_id, id));
+  if (len != expected_length) {
+    return StatusError(StatusCode::kCorrupt,
+                       "out-of-line value length mismatch");
+  }
+  return ReadRange(txn_id, id, 0, len);
+}
+
+bool OutOfLineStore::HasCommittedValue(const OutOfLineValueId& id,
+                                       uint64_t expected_length) const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
+    return mit->second.total_length == expected_length;
+  }
+  if (const auto dit = committed_disk_.find(id); dit != committed_disk_.end()) {
+    return dit->second.total_length == expected_length;
+  }
+  return false;
+}
+
+Status OutOfLineStore::VerifyAll() const {
+  std::vector<std::pair<OutOfLineValueId, std::pair<uint64_t, uint32_t>>> items;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    items.reserve(committed_mem_.size() + committed_disk_.size());
+    for (const auto& [id, e] : committed_mem_) {
+      items.emplace_back(id, std::make_pair(e.total_length, e.whole_crc32c));
+    }
+    for (const auto& [id, e] : committed_disk_) {
+      items.emplace_back(id, std::make_pair(e.total_length, e.whole_crc32c));
+    }
+  }
+  for (const auto& [id, meta] : items) {
+    ASSIGN_OR_RETURN(std::string, data, ReadFull(0, id, meta.first));
+    const uint32_t crc = Crc32cOf(data.data(), data.size());
+    if (crc != meta.second) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "out-of-line whole-value CRC32C mismatch for " + id.ToHex());
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
+                                          const OutOfLineValueId& id,
+                                          uint32_t chunk_no,
+                                          std::string_view payload) {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  auto& pending = recovery_staging_[owner][id];
+  const auto it = pending.chunks.find(chunk_no);
+  if (it != pending.chunks.end()) {
+    if (it->second != payload) {
+      return StatusError(StatusCode::kCorrupt,
+                         "conflicting duplicate WAL value chunk");
+    }
+    return Status::kSuccess;
+  }
+  pending.chunks.emplace(chunk_no, std::string(payload));
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::SealRecoveryValue(
+    txn_id_t owner, const OutOfLineValueId& id, uint64_t total_length,
+    uint32_t chunk_size, uint32_t chunk_count, uint32_t whole_crc32c) {
+  if (total_length == 0 || chunk_size == 0 || chunk_count == 0) {
+    return StatusError(StatusCode::kCorrupt, "invalid WAL ValueSeal metadata");
+  }
+  // Check idempotent replay against an already-committed value (e.g. WAL
+  // overlapping checkpoint).
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    if (const auto dit = committed_disk_.find(id);
+        dit != committed_disk_.end()) {
+      const DiskValueEntry& existing = dit->second;
+      if (existing.total_length != total_length ||
+          existing.chunk_size != chunk_size ||
+          existing.chunk_count != chunk_count ||
+          existing.whole_crc32c != whole_crc32c) {
+        return StatusError(StatusCode::kCorrupt,
+                           "WAL ValueSeal conflicts with checkpointed value");
+      }
+      if (const auto oit = recovery_staging_.find(owner);
+          oit != recovery_staging_.end()) {
+        oit->second.erase(id);
+      }
+      return Status::kSuccess;
+    }
+    if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
+      const MemValueEntry& existing = mit->second;
+      if (existing.total_length != total_length ||
+          existing.chunk_size != chunk_size ||
+          existing.chunk_count != chunk_count ||
+          existing.whole_crc32c != whole_crc32c) {
+        return StatusError(StatusCode::kCorrupt,
+                           "WAL ValueSeal conflicts with replayed value");
+      }
+      if (const auto oit = recovery_staging_.find(owner);
+          oit != recovery_staging_.end()) {
+        oit->second.erase(id);
+      }
+      return Status::kSuccess;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  const auto oit = recovery_staging_.find(owner);
+  if (oit == recovery_staging_.end()) {
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL ValueSeal missing staged chunks");
+  }
+  const auto vit = oit->second.find(id);
+  if (vit == oit->second.end()) {
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL ValueSeal missing staged value chunks");
+  }
+  auto& staged = vit->second.chunks;
+  if (staged.size() != chunk_count) {
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL ValueSeal chunk count mismatch");
+  }
+  MemValueEntry entry;
+  entry.total_length = total_length;
+  entry.chunk_size = chunk_size;
+  entry.chunk_count = chunk_count;
+  entry.whole_crc32c = whole_crc32c;
+  entry.chunks.reserve(chunk_count);
+  uint64_t sum_len = 0;
+  Crc32c whole_hasher;
+  for (uint32_t i = 0; i < chunk_count; ++i) {
+    const auto cit = staged.find(i);
+    if (cit == staged.end()) {
+      return StatusError(StatusCode::kCorrupt, "WAL ValueSeal missing chunk");
+    }
+    const std::string& data = cit->second;
+    if (i + 1 < chunk_count && data.size() != chunk_size) {
+      return StatusError(StatusCode::kCorrupt,
+                         "non-final WAL value chunk length mismatch");
+    }
+    if (data.empty() || data.size() > chunk_size) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid WAL value chunk length");
+    }
+    sum_len += data.size();
+    whole_hasher.Update(data.data(), data.size());
+    MemChunk mc;
+    mc.crc32c = Crc32cOf(data.data(), data.size());
+    mc.data = std::move(cit->second);
+    entry.chunks.push_back(std::move(mc));
+  }
+  if (sum_len != total_length) {
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL ValueSeal total length mismatch");
+  }
+  if (whole_hasher.Finalize() != whole_crc32c) {
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL ValueSeal whole CRC32C mismatch");
+  }
+  committed_mem_.emplace(id, std::move(entry));
+  oit->second.erase(vit);
+  return Status::kSuccess;
+}
+
+void OutOfLineStore::DiscardRecoveryStaging() {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  recovery_staging_.clear();
+}
+
+Status OutOfLineStore::AppendFrameToSegment(
+    uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
+    uint32_t chunk_no, std::string_view payload, uint32_t* out_crc,
+    uint32_t* out_frame_len) const {
+  const std::string path = SegmentPath(segment_id);
+  const ScopedFd sfd(OpenBlobReadWriteCreate(path));
+  if (sfd.fd < 0) {
+    return StatusError(StatusCode::kIOError,
+                       "failed to open blob segment for append: " + path);
+  }
+  std::string frame;
+  frame.reserve(kFrameOverheadBytes + payload.size());
+  AppendU32(&frame, kFrameMagic);
+  frame.push_back(static_cast<char>(kFrameVersion));
+  frame.append(reinterpret_cast<const char*>(id.bytes.data()),
+               OutOfLineValueId::kByteSize);
+  AppendU32(&frame, chunk_no);
+  AppendU32(&frame, static_cast<uint32_t>(payload.size()));
+  frame.append(payload.data(), payload.size());
+  const uint32_t crc = Crc32cOf(frame.data() + 4, frame.size() - 4);
+  AppendU32(&frame, crc);
+
+  RETURN_IF_FAIL(WriteAllAt(sfd.fd, frame.data(), frame.size(), offset));
+  *out_crc = crc;
+  *out_frame_len = static_cast<uint32_t>(frame.size());
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::PackCommittedToSegments() {
+  std::lock_guard<std::mutex> pack_lock(pack_mu_);
+  std::vector<std::pair<OutOfLineValueId, MemValueEntry>> to_pack;
+  uint64_t cur_seg = 0;
+  uint64_t cur_offset = 0;
+  uint64_t next_seg = 1;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    if (committed_mem_.empty()) {
+      return Status::kSuccess;
+    }
+    to_pack.reserve(committed_mem_.size());
+    for (const auto& [id, entry] : committed_mem_) {
+      to_pack.emplace_back(id, entry);
+    }
+    cur_seg = active_segment_id_;
+    if (cur_seg != 0) {
+      cur_offset = segments_[cur_seg].committed_end;
+    }
+    next_seg = next_segment_id_;
+  }
+
+  const size_t seg_cap =
+      std::max<size_t>(4096, segment_capacity_.load(std::memory_order_relaxed));
+  std::unordered_map<uint64_t, SegmentMeta> updated_segments;
+  std::unordered_set<uint64_t> dirty_segments;
+  std::vector<std::pair<OutOfLineValueId, DiskValueEntry>> packed_entries;
+  packed_entries.reserve(to_pack.size());
+
+  auto ensure_segment_loaded = [&](uint64_t seg_id) -> SegmentMeta& {
+    auto it = updated_segments.find(seg_id);
+    if (it != updated_segments.end()) {
+      return it->second;
+    }
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    auto existing = segments_.find(seg_id);
+    if (existing != segments_.end()) {
+      return updated_segments.emplace(seg_id, existing->second).first->second;
+    }
+    SegmentMeta fresh;
+    fresh.segment_id = seg_id;
+    return updated_segments.emplace(seg_id, fresh).first->second;
+  };
+
+  uint64_t packed_bytes = 0;
+  for (const auto& [id, mem] : to_pack) {
+    DiskValueEntry disk;
+    disk.total_length = mem.total_length;
+    disk.chunk_size = mem.chunk_size;
+    disk.chunk_count = mem.chunk_count;
+    disk.whole_crc32c = mem.whole_crc32c;
+    disk.chunks.reserve(mem.chunks.size());
+    for (uint32_t c = 0; c < mem.chunks.size(); ++c) {
+      const std::string& payload = mem.chunks[c].data;
+      const size_t frame_bytes = kFrameOverheadBytes + payload.size();
+      if (cur_seg == 0 ||
+          (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
+        if (cur_seg != 0) {
+          ensure_segment_loaded(cur_seg).sealed = true;
+        }
+        cur_seg = next_seg++;
+        cur_offset = 0;
+        ensure_segment_loaded(cur_seg);
+      }
+      uint32_t crc = 0;
+      uint32_t written_len = 0;
+      RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, id, c, payload,
+                                          &crc, &written_len));
+      ChunkLoc loc;
+      loc.segment_id = cur_seg;
+      loc.offset = cur_offset;
+      loc.frame_length = written_len;
+      loc.payload_length = static_cast<uint32_t>(payload.size());
+      loc.crc32c = crc;
+      disk.chunks.push_back(loc);
+      cur_offset += written_len;
+      SegmentMeta& meta = ensure_segment_loaded(cur_seg);
+      meta.committed_end = cur_offset;
+      meta.stored_frame_bytes += written_len;
+      dirty_segments.insert(cur_seg);
+      packed_bytes += written_len;
+    }
+    packed_entries.emplace_back(id, std::move(disk));
+  }
+
+  // Sync every modified segment before publishing the directory entries.
+  for (const uint64_t seg_id : dirty_segments) {
+    const std::string path = SegmentPath(seg_id);
+    const ScopedFd sfd(OpenBlobReadWriteCreate(path));
+    if (sfd.fd < 0 || platform::DataSync(sfd.fd) != 0) {
+      return StatusError(StatusCode::kIOError,
+                         "failed to fsync blob segment: " + path);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    for (const auto& [seg_id, meta] : updated_segments) {
+      segments_[seg_id] = meta;
+    }
+    active_segment_id_ = cur_seg;
+    next_segment_id_ = std::max(next_segment_id_, next_seg);
+    for (auto& [id, disk] : packed_entries) {
+      committed_disk_.emplace(id, std::move(disk));
+      committed_mem_.erase(id);
+    }
+  }
+  initial_pack_bytes_.fetch_add(packed_bytes, std::memory_order_relaxed);
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::SerializeDirectory(std::string* out) const {
+  out->clear();
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  AppendU32(out, kDirectoryMagic);
+  AppendU32(out, kDirectoryVersion);
+  AppendU64(out, next_segment_id_);
+  AppendU64(out, active_segment_id_);
+
+  std::vector<SegmentMeta> segs;
+  segs.reserve(segments_.size());
+  for (const auto& [sid, meta] : segments_) {
+    segs.push_back(meta);
+  }
+  std::ranges::sort(segs, {}, &SegmentMeta::segment_id);
+  AppendU32(out, static_cast<uint32_t>(segs.size()));
+  for (const SegmentMeta& m : segs) {
+    AppendU64(out, m.segment_id);
+    AppendU64(out, m.committed_end);
+    AppendU64(out, m.stored_frame_bytes);
+    out->push_back(m.sealed ? 1 : 0);
+  }
+
+  AppendU32(out, static_cast<uint32_t>(committed_disk_.size()));
+  for (const auto& [id, entry] : committed_disk_) {
+    out->append(reinterpret_cast<const char*>(id.bytes.data()),
+                OutOfLineValueId::kByteSize);
+    AppendU64(out, entry.total_length);
+    AppendU32(out, entry.chunk_size);
+    AppendU32(out, entry.chunk_count);
+    AppendU32(out, entry.whole_crc32c);
+    for (const ChunkLoc& loc : entry.chunks) {
+      AppendU64(out, loc.segment_id);
+      AppendU64(out, loc.offset);
+      AppendU32(out, loc.frame_length);
+      AppendU32(out, loc.payload_length);
+      AppendU32(out, loc.crc32c);
+    }
+  }
+  const_cast<std::atomic<uint64_t>&>(directory_bytes_written_)
+      .fetch_add(out->size(), std::memory_order_relaxed);
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::LoadDirectory(std::string_view data) {
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  uint64_t next_seg = 1;
+  uint64_t active_seg = 0;
+  uint32_t seg_count = 0;
+  if (!ReadU32(&data, &magic) || magic != kDirectoryMagic ||
+      !ReadU32(&data, &version) || version != kDirectoryVersion ||
+      !ReadU64(&data, &next_seg) || !ReadU64(&data, &active_seg) ||
+      !ReadU32(&data, &seg_count)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt out-of-line directory header");
+  }
+  std::unordered_map<uint64_t, SegmentMeta> loaded_segs;
+  loaded_segs.reserve(seg_count);
+  for (uint32_t i = 0; i < seg_count; ++i) {
+    SegmentMeta m;
+    if (!ReadU64(&data, &m.segment_id) || !ReadU64(&data, &m.committed_end) ||
+        !ReadU64(&data, &m.stored_frame_bytes) || data.empty()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated out-of-line segment manifest");
+    }
+    m.sealed = (data[0] != 0);
+    data.remove_prefix(1);
+    // Validate companion segment file exists and covers committed_end.
+    const std::string path = SegmentPath(m.segment_id);
+    const ScopedFd sfd(OpenBlobReadOnly(path));
+    if (sfd.fd < 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "missing referenced blob segment: " + path);
+    }
+    int64_t file_size = 0;
+    if (platform::FileSize(sfd.fd, &file_size) != 0 ||
+        file_size < static_cast<int64_t>(m.committed_end)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated blob segment file: " + path);
+    }
+    loaded_segs.emplace(m.segment_id, m);
+  }
+
+  uint32_t val_count = 0;
+  if (!ReadU32(&data, &val_count)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "truncated out-of-line value count");
+  }
+  std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
+      loaded_vals;
+  loaded_vals.reserve(val_count);
+  for (uint32_t i = 0; i < val_count; ++i) {
+    if (data.size() < OutOfLineValueId::kByteSize) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated out-of-line value id");
+    }
+    OutOfLineValueId id;
+    std::memcpy(id.bytes.data(), data.data(), OutOfLineValueId::kByteSize);
+    data.remove_prefix(OutOfLineValueId::kByteSize);
+    DiskValueEntry e;
+    if (!ReadU64(&data, &e.total_length) || !ReadU32(&data, &e.chunk_size) ||
+        !ReadU32(&data, &e.chunk_count) || !ReadU32(&data, &e.whole_crc32c)) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated out-of-line value metadata");
+    }
+    if (e.chunk_count == 0 || e.chunk_size == 0 || e.total_length == 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid out-of-line value metadata");
+    }
+    e.chunks.reserve(e.chunk_count);
+    for (uint32_t c = 0; c < e.chunk_count; ++c) {
+      ChunkLoc loc;
+      if (!ReadU64(&data, &loc.segment_id) || !ReadU64(&data, &loc.offset) ||
+          !ReadU32(&data, &loc.frame_length) ||
+          !ReadU32(&data, &loc.payload_length) ||
+          !ReadU32(&data, &loc.crc32c)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated out-of-line chunk location");
+      }
+      const auto sit = loaded_segs.find(loc.segment_id);
+      if (sit == loaded_segs.end() ||
+          loc.offset + loc.frame_length > sit->second.committed_end) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-line chunk exceeds segment committed_end");
+      }
+      e.chunks.push_back(loc);
+    }
+    loaded_vals.emplace(id, std::move(e));
+  }
+  if (!data.empty()) {
+    return StatusError(StatusCode::kCorrupt,
+                       "trailing bytes in out-of-line directory");
+  }
+
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  next_segment_id_ = next_seg;
+  active_segment_id_ = active_seg;
+  segments_ = std::move(loaded_segs);
+  committed_disk_ = std::move(loaded_vals);
+  committed_mem_.clear();
+  pending_by_txn_.clear();
+  recovery_staging_.clear();
+  return Status::kSuccess;
+}
+
+void OutOfLineStore::ResetInMemory() {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  next_segment_id_ = 1;
+  active_segment_id_ = 0;
+  segments_.clear();
+  committed_disk_.clear();
+  committed_mem_.clear();
+  pending_by_txn_.clear();
+  recovery_staging_.clear();
+}
+
+std::unordered_set<uint64_t> OutOfLineStore::CollectPinnedSegmentsLocked()
+    const {
+  std::unordered_set<uint64_t> pinned;
+  std::erase_if(active_pins_,
+                [](const std::weak_ptr<const OutOfLineGenerationPin>& wp) {
+                  return wp.expired();
+                });
+  for (const auto& wp : active_pins_) {
+    if (auto sp = wp.lock()) {
+      for (const uint64_t sid : sp->segment_ids) {
+        pinned.insert(sid);
+      }
+    }
+  }
+  return pinned;
+}
+
+StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
+    const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>& live_ids,
+    size_t move_budget_bytes,
+    const std::unordered_set<uint64_t>& extra_pinned_segments) {
+  // First pack any committed in-memory values so everything live is on disk.
+  RETURN_IF_FAIL(PackCommittedToSegments());
+
+  std::lock_guard<std::mutex> pack_lock(pack_mu_);
+  OutOfLineGcResult result;
+
+  // Snapshot directory & pin state under dir_mu_.
+  std::unordered_map<uint64_t, SegmentMeta> segs_snap;
+  std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
+      disk_snap;
+  std::unordered_set<uint64_t> pinned;
+  uint64_t active_seg = 0;
+  uint64_t next_seg = 1;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    segs_snap = segments_;
+    disk_snap = committed_disk_;
+    pinned = CollectPinnedSegmentsLocked();
+    for (const uint64_t s : extra_pinned_segments) {
+      pinned.insert(s);
+    }
+    active_seg = active_segment_id_;
+    next_seg = next_segment_id_;
+  }
+
+  // Drop dead value entries and tally per-segment live frame bytes L.
+  std::unordered_map<uint64_t, uint64_t> live_bytes_by_seg;
+  for (auto it = disk_snap.begin(); it != disk_snap.end();) {
+    if (!live_ids.contains(it->first)) {
+      ++result.dead_values_removed;
+      it = disk_snap.erase(it);
+      continue;
+    }
+    ++result.live_values;
+    for (const ChunkLoc& loc : it->second.chunks) {
+      live_bytes_by_seg[loc.segment_id] += loc.frame_length;
+    }
+    ++it;
+  }
+
+  // Classify sealed, unpinned segments:
+  //   L == 0          -> drop (0 B copied)
+  //   0 < L <= S / 4  -> candidate for selective compaction (sort by L / (S-L))
+  //   L > S / 4       -> inherit unchanged
+  struct Candidate {
+    uint64_t segment_id;
+    uint64_t live_bytes;
+    uint64_t stored_bytes;
+  };
+  std::vector<Candidate> candidates;
+  std::unordered_set<uint64_t> dropped_segments;
+  for (const auto& [sid, meta] : segs_snap) {
+    if (sid == active_seg || !meta.sealed || pinned.contains(sid)) {
+      ++result.segments_inherited;
+      continue;
+    }
+    const uint64_t live_b =
+        live_bytes_by_seg.contains(sid) ? live_bytes_by_seg[sid] : 0;
+    const uint64_t stored_b = meta.stored_frame_bytes;
+    if (live_b == 0) {
+      dropped_segments.insert(sid);
+      ++result.segments_dropped_empty;
+    } else if (stored_b > 0 && live_b * 4 <= stored_b) {
+      candidates.push_back({sid, live_b, stored_b});
+    } else {
+      ++result.segments_inherited;
+    }
+  }
+
+  // Sort candidates by ascending L / (S - L).
+  std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+    const double lhs = static_cast<double>(a.live_bytes) *
+                       static_cast<double>(b.stored_bytes - b.live_bytes);
+    const double rhs = static_cast<double>(b.live_bytes) *
+                       static_cast<double>(a.stored_bytes - a.live_bytes);
+    if (lhs != rhs) {
+      return lhs < rhs;
+    }
+    return a.segment_id < b.segment_id;
+  });
+
+  // Select candidates fitting within move_budget_bytes.
+  std::unordered_set<uint64_t> compact_segments;
+  uint64_t planned_move = 0;
+  for (const Candidate& cand : candidates) {
+    if (planned_move + cand.live_bytes <= move_budget_bytes) {
+      compact_segments.insert(cand.segment_id);
+      planned_move += cand.live_bytes;
+    } else {
+      ++result.segments_inherited;
+    }
+  }
+
+  // Copy only the live frames residing in `compact_segments` into the active
+  // pack segment (leaving chunks of the same value in other segments intact).
+  const size_t seg_cap =
+      std::max<size_t>(4096, segment_capacity_.load(std::memory_order_relaxed));
+  uint64_t cur_seg = active_seg;
+  uint64_t cur_offset = cur_seg != 0 && segs_snap.contains(cur_seg)
+                            ? segs_snap[cur_seg].committed_end
+                            : 0;
+  std::unordered_set<uint64_t> dirty_segments;
+
+  if (!compact_segments.empty()) {
+    std::string chunk_buf;
+    for (auto& [id, entry] : disk_snap) {
+      for (uint32_t c = 0; c < entry.chunks.size(); ++c) {
+        ChunkLoc& loc = entry.chunks[c];
+        if (!compact_segments.contains(loc.segment_id)) {
+          continue;
+        }
+        RETURN_IF_FAIL(ReadChunkFromDisk(id, c, loc, &chunk_buf));
+        const size_t frame_bytes = kFrameOverheadBytes + chunk_buf.size();
+        if (cur_seg == 0 ||
+            (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
+          if (cur_seg != 0) {
+            segs_snap[cur_seg].sealed = true;
+          }
+          cur_seg = next_seg++;
+          cur_offset = 0;
+          SegmentMeta fresh;
+          fresh.segment_id = cur_seg;
+          segs_snap.emplace(cur_seg, fresh);
+        }
+        uint32_t crc = 0;
+        uint32_t written_len = 0;
+        RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, id, c,
+                                            chunk_buf, &crc, &written_len));
+        loc.segment_id = cur_seg;
+        loc.offset = cur_offset;
+        loc.frame_length = written_len;
+        loc.payload_length = static_cast<uint32_t>(chunk_buf.size());
+        loc.crc32c = crc;
+        cur_offset += written_len;
+        SegmentMeta& dst_meta = segs_snap[cur_seg];
+        dst_meta.committed_end = cur_offset;
+        dst_meta.stored_frame_bytes += written_len;
+        dirty_segments.insert(cur_seg);
+        result.bytes_relocated += written_len;
+      }
+    }
+    for (const uint64_t sid : dirty_segments) {
+      const std::string path = SegmentPath(sid);
+      const ScopedFd sfd(OpenBlobReadWriteCreate(path));
+      if (sfd.fd < 0 || platform::DataSync(sfd.fd) != 0) {
+        return StatusError(StatusCode::kIOError,
+                           "failed to fsync compacted blob segment: " + path);
+      }
+    }
+  }
+
+  for (const uint64_t sid : dropped_segments) {
+    segs_snap.erase(sid);
+    result.reclaimable_segment_ids.push_back(sid);
+  }
+  for (const uint64_t sid : compact_segments) {
+    segs_snap.erase(sid);
+    result.reclaimable_segment_ids.push_back(sid);
+    ++result.segments_compacted;
+  }
+
+  // Publish updated directory in memory (caller will now write & publish the
+  // full checkpoint before unlinking `reclaimable_segment_ids`).
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    segments_ = std::move(segs_snap);
+    committed_disk_ = std::move(disk_snap);
+    active_segment_id_ = cur_seg;
+    next_segment_id_ = std::max(next_segment_id_, next_seg);
+  }
+  gc_relocated_bytes_.fetch_add(result.bytes_relocated,
+                                std::memory_order_relaxed);
+  return result;
+}
+
+void OutOfLineStore::UnlinkReclaimableSegments(
+    const std::vector<uint64_t>& segment_ids) {
+  std::unordered_set<uint64_t> protected_segs;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    protected_segs = CollectPinnedSegmentsLocked();
+    for (const auto& [sid, meta] : segments_) {
+      protected_segs.insert(sid);
+    }
+  }
+  for (const uint64_t sid : segment_ids) {
+    if (protected_segs.contains(sid)) {
+      continue;
+    }
+    std::error_code ec;
+    std::filesystem::remove(SegmentPath(sid), ec);
+  }
+}
+
+OutOfLineIoStatsSnapshot OutOfLineStore::IoStats() const noexcept {
+  OutOfLineIoStatsSnapshot s;
+  s.logical_bytes_written =
+      logical_bytes_written_.load(std::memory_order_relaxed);
+  s.wal_payload_bytes = wal_payload_bytes_.load(std::memory_order_relaxed);
+  s.pending_spill_bytes = pending_spill_bytes_.load(std::memory_order_relaxed);
+  s.initial_pack_bytes = initial_pack_bytes_.load(std::memory_order_relaxed);
+  s.gc_relocated_bytes = gc_relocated_bytes_.load(std::memory_order_relaxed);
+  s.directory_bytes_written =
+      directory_bytes_written_.load(std::memory_order_relaxed);
+  s.chunks_read = chunks_read_.load(std::memory_order_relaxed);
+  s.bytes_read = bytes_read_.load(std::memory_order_relaxed);
+  return s;
+}
+
+void OutOfLineStore::ResetIoStats() noexcept {
+  logical_bytes_written_.store(0, std::memory_order_relaxed);
+  wal_payload_bytes_.store(0, std::memory_order_relaxed);
+  pending_spill_bytes_.store(0, std::memory_order_relaxed);
+  initial_pack_bytes_.store(0, std::memory_order_relaxed);
+  gc_relocated_bytes_.store(0, std::memory_order_relaxed);
+  directory_bytes_written_.store(0, std::memory_order_relaxed);
+  chunks_read_.store(0, std::memory_order_relaxed);
+  bytes_read_.store(0, std::memory_order_relaxed);
+}
+
+size_t OutOfLineStore::CommittedValueCount() const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  return committed_disk_.size() + committed_mem_.size();
+}
+
+size_t OutOfLineStore::SegmentCount() const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  return segments_.size();
+}
+
+std::vector<uint64_t> OutOfLineStore::ActiveSegmentIds() const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  std::vector<uint64_t> ids;
+  ids.reserve(segments_.size());
+  for (const auto& [sid, meta] : segments_) {
+    ids.push_back(sid);
+  }
+  std::ranges::sort(ids);
+  return ids;
+}
+
+}  // namespace tinylamb

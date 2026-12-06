@@ -36,6 +36,10 @@ waiting on an outer one.
    flush/compaction; acquired before per-tree `LsmTreeState::mutex` on flush
    and before `PageManager::lsm_file_mu_`) → per-tree `LsmTreeState::mutex`
 4. Table-tail ownership mutex (`PageManager::table_tails_mu_`, leaf lock)
+4a. Out-of-line blob store (`OutOfLineStore::pack_mu_` → `OutOfLineStore::dir_mu_`,
+    leaf lock): `dir_mu_` protects only in-memory directory maps, pending txn
+    maps, and generation pin lists; it is never held across page latches, WAL
+    durability waits, segment file I/O, or memory budget reclamation.
 5. Logger enqueue latch → Logger work mutex (D1, see below)
 6. MVCC version shard mutex (`VersionShard::mutex`) → transaction table lock
    (Wound-Wait preemption and the deadlock detector's victim wounding and the diagnostics listed below).

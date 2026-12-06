@@ -38,6 +38,7 @@
 
 #include "common/incarnation.hpp"
 #include "common/memory_budget.hpp"
+#include "page/out_of_line_store.hpp"
 #include "page/page.hpp"
 #include "page/row_position.hpp"
 #include "recovery/log_record.hpp"
@@ -862,6 +863,13 @@ class Transaction final {
 
   // Log the action. Returns LSN.
   StatusOr<lsn_t> InsertLog(page_id_t pid, slot_t slot, std::string_view redo);
+  // Stages an out-of-line BYTES/VARCHAR value in the DB's OutOfLineStore and
+  // emits kValueChunk + kValueSeal WAL records under this transaction's owner
+  // chain. Updating FirstLSN on the first chunk prevents checkpoint WAL
+  // recycling from truncating chunks before the row image is written.
+  StatusOr<OutOfLineValueId> WriteOutOfLineValue(std::string_view payload);
+  [[nodiscard]] TxnOutOfLineResolver MakeOutOfLineResolver() const;
+  [[nodiscard]] OutOfLineStore* OutOfLineStorePtr() const noexcept;
   StatusOr<lsn_t> UpdateLog(page_id_t pid, slot_t slot, std::string_view redo,
                             std::string_view undo);
   StatusOr<lsn_t> AppendPhysicalUpdateCompensation(page_id_t pid, slot_t slot,

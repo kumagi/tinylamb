@@ -125,7 +125,7 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
   // Every DeserializeSlot below (the header count and both VARCHAR lengths)
   // is preceded by an explicit end-of-image bounds check; a short/forged
   // image returns false here rather than feeding decoded junk downstream.
-  if (image.size() < sizeof(slot_t)) {
+  if (image.size() < sizeof(slot_t) || Row::HasOutOfLineRefs(image)) {
     return false;
   }
   const char* cursor = image.data();

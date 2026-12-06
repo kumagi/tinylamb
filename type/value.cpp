@@ -735,6 +735,20 @@ Status Value::CheckSerializable() const {
   return CheckSerializableWithDepth(0);
 }
 
+Status Value::CheckLogicalSerializable() const {
+  if ((type == ValueType::kBytes ||
+       (type == ValueType::kVarChar && !IsInterval()))) {
+    // 64 MiB initial single-value logical limit for out-of-line storage.
+    constexpr size_t kMaxLogicalBytes = size_t{64} << 20;
+    if (value.varchar_value.size() > kMaxLogicalBytes) {
+      return StatusError(StatusCode::kTooBigData,
+                         "value exceeds maximum out-of-line byte length");
+    }
+    return Status::kSuccess;
+  }
+  return CheckSerializableWithDepth(0);
+}
+
 Status Value::CheckSerializableWithDepth(size_t depth) const {
   if (type == ValueType::kArray && depth >= kMaxArrayNestingDepth) {
     return StatusError(StatusCode::kTooBigData,

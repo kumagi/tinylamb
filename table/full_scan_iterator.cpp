@@ -307,6 +307,11 @@ FullScanIterator::PeekOutcome FullScanIterator::PeekIntegerPlanned(
   const char* const row_end = row_data + row.size();
   slot_t encoded_count = 0;
   DeserializeSlot(row_data, &encoded_count);
+  if (encoded_count == kRowExtHeaderSentinel) [[unlikely]] {
+    // Extended out-of-line row header: take the walked Row::TryPeekInteger
+    // fallback which parses the reference table without resolving blobs.
+    return {.kind = PeekOutcome::Kind::kFallback, .value = 0};
+  }
   const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
   const auto count = static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
   if (count != peek.stored_count) {
@@ -955,7 +960,21 @@ void FullScanIterator::DeserializeCurrent(std::string_view row) {
   const std::vector<slot_t>* const kept =
       projection_.has_value() ? &*projection_ : nullptr;
   StatusOr<size_t> decoded = Status::kCorrupt;
-  if (kept != nullptr) {
+  if (Row::HasOutOfLineRefs(row)) [[unlikely]] {
+    const TxnOutOfLineResolver resolver = txn_->MakeOutOfLineResolver();
+    if (kept != nullptr) {
+      if (const RowDecodePlan* plan = RowPlan()) {
+        decoded = current_row_.TryDeserializePlannedWithResolver(row, *plan,
+                                                                 &resolver);
+      } else {
+        decoded = current_row_.TryDeserializeProjectedWithResolver(
+            row, table_->schema_, *kept, &resolver);
+      }
+    } else {
+      decoded = current_row_.TryDeserializeWithResolver(row, table_->schema_,
+                                                        &resolver);
+    }
+  } else if (kept != nullptr) {
     if (const RowDecodePlan* plan = RowPlan()) {
       decoded = current_row_.TryDeserializePlanned(
           row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
@@ -1314,6 +1333,67 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     }
     slot_t encoded_count = 0;
     cursor += DeserializeSlot(cursor, &encoded_count);
+    if (encoded_count == kRowExtHeaderSentinel) [[unlikely]] {
+      const TxnOutOfLineResolver resolver = txn_->MakeOutOfLineResolver();
+      Row decoded_row;
+      const auto st = decoded_row.TryDeserializeProjectedWithResolver(
+          *row, schema, typed_keep_slots_, &resolver);
+      if (!st.HasValue()) {
+        status_ = st.GetStatus();
+        pos_.page_id = ~0ULL;
+        batch->rows = count;
+        return count;
+      }
+      for (size_t k = 0; k < typed_keep_slots_.size(); ++k) {
+        const Value& v = decoded_row[k];
+        if (v.IsNull()) {
+          batch->nulls[base + k] = 1;
+          if (typed_varchar_slot_[k] != SIZE_MAX) {
+            const size_t varchar_slot = typed_varchar_slot_[k];
+            batch->varchar_ends[varchar_slot][index] = static_cast<uint32_t>(
+                batch->varchar_bytes[varchar_slot].size());
+          } else {
+            batch->cells[base + k] = 0;
+          }
+          continue;
+        }
+        switch (typed_slot_types_[k]) {
+          case ValueType::kInt64:
+          case ValueType::kDate:
+            batch->cells[base + k] = v.value.int_value;
+            break;
+          case ValueType::kDouble:
+            batch->cells[base + k] =
+                std::bit_cast<int64_t>(v.value.double_value);
+            break;
+          case ValueType::kVarChar: {
+            const size_t varchar_slot = typed_varchar_slot_[k];
+            auto& bytes = batch->varchar_bytes[varchar_slot];
+            const auto sv = v.value.varchar_value;
+            const auto* raw = reinterpret_cast<const unsigned char*>(sv.data());
+            bytes.insert(bytes.end(), raw, raw + sv.size());
+            batch->varchar_ends[varchar_slot][index] =
+                static_cast<uint32_t>(bytes.size());
+            break;
+          }
+          default:
+            status_ = StatusError(StatusCode::kCorrupt,
+                                  "typed batch decode met an unplanned type");
+            pos_.page_id = ~0ULL;
+            batch->rows = count;
+            return count;
+        }
+      }
+      if (batch->capture_positions) {
+        batch->positions.push_back(pos_);
+      }
+      ++count;
+      ++pos_.slot;
+      if (!txn_->IsReadOnly() && !pages_) {
+        page_.reset();
+      }
+      continue;
+    }
     const bool has_null = (encoded_count & kNullBitmapFlag) != 0;
     const auto stored_count =
         static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);

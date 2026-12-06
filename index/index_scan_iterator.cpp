@@ -273,9 +273,9 @@ StatusOr<std::vector<Row>> IndexScanIterator::PartitionBoundaries(
     const std::vector<Value>& end_key, size_t leaves_per_partition) {
   BPlusTree tree(index.Root());
   ASSIGN_OR_RETURN(std::vector<std::string>, encoded,
-                   tree.ScanPartitionBoundaries(txn, EncodeParts(index, begin_key),
-                                                EncodeEndParts(index, end_key),
-                                                leaves_per_partition));
+                   tree.ScanPartitionBoundaries(
+                       txn, EncodeParts(index, begin_key),
+                       EncodeEndParts(index, end_key), leaves_per_partition));
   std::vector<Row> boundaries;
   boundaries.reserve(encoded.size());
   for (std::string& key : encoded) {
@@ -719,21 +719,36 @@ void IndexScanIterator::DecodeVisibleRow(std::string_view image) const {
     }
   }
   // Length-prefixed page images: decoded by offsets, never as C strings.
-  const auto st =
-      projection_
-          ? current_row_.TryDeserializeProjected(
-                image
-                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                table_.schema_, *projection_)
-          : (sparse_projection_
-                 ? current_row_.TryDeserializeSparse(
-                       image
-                           .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                       table_.schema_, *sparse_projection_)
-                 : current_row_.TryDeserialize(
-                       image
-                           .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                       table_.schema_));
+  StatusOr<size_t> st = Status::kCorrupt;
+  if (Row::HasOutOfLineRefs(image)) [[unlikely]] {
+    const TxnOutOfLineResolver resolver = txn_.MakeOutOfLineResolver();
+    if (projection_) {
+      st = current_row_.TryDeserializeProjectedWithResolver(
+          image, table_.schema_, *projection_, &resolver);
+    } else if (sparse_projection_) {
+      st = current_row_.TryDeserializeSparseWithResolver(
+          image, table_.schema_, *sparse_projection_, &resolver);
+    } else {
+      st = current_row_.TryDeserializeWithResolver(image, table_.schema_,
+                                                   &resolver);
+    }
+  } else {
+    st =
+        projection_
+            ? current_row_.TryDeserializeProjected(
+                  image
+                      .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                  table_.schema_, *projection_)
+            : (sparse_projection_
+                   ? current_row_.TryDeserializeSparse(
+                         image
+                             .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                         table_.schema_, *sparse_projection_)
+                   : current_row_.TryDeserialize(
+                         image
+                             .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+                         table_.schema_));
+  }
   if (!st.HasValue()) {
     status_ = st.GetStatus();
     const_cast<IndexScanIterator*>(this)->Clear();

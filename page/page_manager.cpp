@@ -81,7 +81,7 @@ namespace {
 // unit's anonymous namespace just below (not in page_manager.hpp).
 constexpr std::array<char, 8> kFuzzyCheckpointMagic = {'T', 'L', 'S', 'M',
                                                        'C', 'K', 'P', '1'};
-constexpr uint32_t kFuzzyCheckpointVersion = 4;
+constexpr uint32_t kFuzzyCheckpointVersion = 5;
 constexpr uint32_t kColumnarStubSlotTag = 0x80000000U;
 constexpr uint32_t kDiskBackedSlotTag = 0x40000000U;
 constexpr uint32_t kBlocksFileRecordMagic = 0x544C424BU;    // 'TLBK'
@@ -1610,7 +1610,8 @@ StatusOr<std::unique_ptr<PageManager>> PageManager::Create(
 PageManager::PageManager(std::string db_name, int lock_fd)
     : db_name_(std::move(db_name)),
       lock_fd_(lock_fd),
-      reclaim_bridge_(std::make_shared<ReclaimBridge>()) {
+      reclaim_bridge_(std::make_shared<ReclaimBridge>()),
+      ool_store_(db_name_) {
   reclaim_bridge_->pm = this;
   std::weak_ptr<ReclaimBridge> weak = reclaim_bridge_;
   reclaim_hook_ = ScopedReclaimHook(
@@ -2761,6 +2762,7 @@ Status PageManager::EnsureRecoveryStubHydrated(page_id_t pid, lsn_t lsn,
 }
 
 void PageManager::DropAllState() {
+  ool_store_.ResetInMemory();
   max_committed_txn_id_.store(0, std::memory_order_release);
   unpersisted_committed_ops_.store(0, std::memory_order_relaxed);
   max_reflected_commit_end_.store(0, std::memory_order_release);
@@ -4411,6 +4413,9 @@ Status PageManager::ApplyTransactionCommitRecord(
     }
   };
   switch (r.type) {
+    case LogType::kValueChunk:
+    case LogType::kValueSeal:
+      return Status::kSuccess;
     case LogType::kSystemAllocPage: {
       RETURN_IF_FAIL(with_committed_page(
           r.pid, /*track_max_pid=*/true,
@@ -4805,6 +4810,9 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     }
   };
   switch (r.type) {
+    case LogType::kValueChunk:
+    case LogType::kValueSeal:
+      return Status::kSuccess;
     case LogType::kInsertRow: {
       return with_resident_page_locked(r.pid, [&](Page& page) {
         // Aborting an INSERT must restore the empty slot it came from, not
@@ -6253,23 +6261,33 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     }
   }
 
+  // Final gate: emission above is fuzzy, so commits reflected after the
+  // earlier waits may be in this snapshot (row images, LSM entries, freed or
+  // allocated pages). Wait for WAL durability BEFORE packing committed
+  // out-of-line blobs and finalizing the checkpoint so every committed blob
+  // referenced by any captured row is packed and synced before <db>.db publish.
+  const lsn_t final_wait_lsn = std::max(
+      {max_dirty_lsn, streamed_dirty_lsn, ReflectedCommitDurableTarget()});
+  if (write_status == Status::kSuccess) {
+    write_status = WaitForDurableLSN(final_wait_lsn);
+  }
+  if (write_status == Status::kSuccess) {
+    write_status = ool_store_.PackCommittedToSegments();
+  }
+  if (write_status == Status::kSuccess) {
+    std::string ool_dir;
+    write_status = ool_store_.SerializeDirectory(&ool_dir);
+    if (write_status == Status::kSuccess) {
+      write_status = writer.AppendString(ool_dir);
+    }
+  }
+
   if (write_status == Status::kSuccess) {
     write_status = writer.Finalize();
   }
   if (write_status != Status::kSuccess) {
     cleanup_tmp(tmp_fd);
     return write_status;
-  }
-
-  // Final gate: emission above is fuzzy, so commits reflected after the
-  // earlier waits may be in this snapshot (row images, LSM entries, freed or
-  // allocated pages). Publish it only once all of them are durable.
-  const lsn_t final_wait_lsn = std::max(
-      {max_dirty_lsn, streamed_dirty_lsn, ReflectedCommitDurableTarget()});
-  if (const Status st = WaitForDurableLSN(final_wait_lsn);
-      st != Status::kSuccess) {
-    cleanup_tmp(tmp_fd);
-    return st;
   }
   if (platform::DataSync(tmp_fd) != 0) {
     const int err = errno;
@@ -6935,6 +6953,12 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     lsm_trees_[tid] = std::move(tree);
   }
 
+  std::string ool_dir;
+  if (!reader.ReadString(&ool_dir)) {
+    return Status::kCorrupt;
+  }
+  RETURN_IF_FAIL(ool_store_.LoadDirectory(ool_dir));
+
   if (reader.Remaining() != 0) {
     return Status::kCorrupt;
   }
@@ -6975,6 +6999,30 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
   // trees_mu_ acquisition below belongs to exactly one case and is released
   // before the next record, so no two of these scopes are ever nested.
   switch (r.type) {
+    case LogType::kValueChunk: {
+      OutOfLineValueId id;
+      if (!OutOfLineValueId::FromRawBytes(r.key, &id)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "invalid out-of-line value id in WAL ValueChunk");
+      }
+      return ool_store_.StageRecoveryChunk(
+          r.owner, id, static_cast<uint32_t>(r.pid), r.redo_data);
+    }
+    case LogType::kValueSeal: {
+      OutOfLineValueId id;
+      uint64_t total_len = 0;
+      uint32_t chunk_size = 0;
+      uint32_t chunk_count = 0;
+      uint32_t whole_crc = 0;
+      if (!OutOfLineValueId::FromRawBytes(r.key, &id) ||
+          !r.DecodeValueSeal(&total_len, &chunk_size, &chunk_count,
+                             &whole_crc)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "invalid WAL ValueSeal record");
+      }
+      return ool_store_.SealRecoveryValue(r.owner, id, total_len, chunk_size,
+                                          chunk_count, whole_crc);
+    }
     case LogType::kSystemAllocPage: {
       bool need_fault_in = IsRecoveryDestroyFloorCandidate(r.pid);
       if (!need_fault_in) {
@@ -7059,6 +7107,64 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
     case LogType::kInsertRow:
     case LogType::kUpdateRow:
     case LogType::kCompensateUpdate: {
+      // Verify that every out-of-line reference in a replayed committed row
+      // resolves to a sealed/persisted value with matching logical length.
+      if (r.redo_data.size() >= sizeof(slot_t)) {
+        slot_t sentinel = 0;
+        DeserializeSlot(r.redo_data.data(), &sentinel);
+        if (sentinel == kRowExtHeaderSentinel) {
+          size_t off = sizeof(slot_t);
+          if (r.redo_data.size() < off + 1 + sizeof(slot_t) + sizeof(slot_t)) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated out-of-line row in WAL replay");
+          }
+          const auto ver = static_cast<uint8_t>(r.redo_data[off++]);
+          if (ver != kRowOutOfLineFormatVersion) {
+            return StatusError(StatusCode::kCorrupt,
+                               "unsupported out-of-line row version in WAL");
+          }
+          slot_t enc_cnt = 0;
+          off += DeserializeSlot(r.redo_data.data() + off, &enc_cnt);
+          const bool has_null = (enc_cnt & kRowNullBitmapFlag) != 0;
+          const auto col_cnt =
+              static_cast<slot_t>(enc_cnt & kRowColumnCountMask);
+          if (has_null) {
+            const size_t bmp = (static_cast<size_t>(col_cnt) + 7) / 8;
+            if (r.redo_data.size() - off < bmp) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "truncated nullmap in out-of-line WAL row");
+            }
+            off += bmp;
+          }
+          if (r.redo_data.size() - off < sizeof(slot_t)) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated ref_count in out-of-line WAL row");
+          }
+          slot_t ref_cnt = 0;
+          off += DeserializeSlot(r.redo_data.data() + off, &ref_cnt);
+          if (ref_cnt == 0 ||
+              r.redo_data.size() - off <
+                  static_cast<size_t>(ref_cnt) * OutOfLineRef::kWireBytes) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated ref table in out-of-line WAL row");
+          }
+          for (slot_t i = 0; i < ref_cnt; ++i) {
+            off += sizeof(slot_t);  // column
+            OutOfLineValueId id;
+            std::memcpy(id.bytes.data(), r.redo_data.data() + off,
+                        OutOfLineValueId::kByteSize);
+            off += OutOfLineValueId::kByteSize;
+            uint64_t logical_len = 0;
+            off += DeserializeU64(r.redo_data.data() + off, &logical_len);
+            if (!ool_store_.HasCommittedValue(id, logical_len)) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "replayed row references missing out-of-line value: " +
+                      id.ToHex());
+            }
+          }
+        }
+      }
       // Only kNotExists is benign (no evicted descriptor; a fresh page will
       // be created below). Any other failure -- notably kIOError from a
       // pread of the evicted image -- must abort recovery: continuing would

@@ -1397,7 +1397,9 @@ StatusOr<lsn_t> Transaction::AppendLog(const LogRecord& lr) {
       record.type != LogType::kBegin && record.type != LogType::kCommit &&
       record.type != LogType::kAbort &&
       record.type != LogType::kBeginCheckpoint &&
-      record.type != LogType::kEndCheckpoint && !wal_reread_mode_;
+      record.type != LogType::kEndCheckpoint &&
+      record.type != LogType::kValueChunk &&
+      record.type != LogType::kValueSeal && !wal_reread_mode_;
   bool staged = false;
   if (needs_staging) {
     const bool can_reread = transaction_manager_->CanWalReread();
@@ -1455,6 +1457,64 @@ StatusOr<lsn_t> Transaction::InsertLog(page_id_t pid, slot_t slot,
                                        std::string_view redo) {
   return AppendLog(
       LogRecord::InsertingLogRecord(prev_lsn_, txn_id_, pid, slot, redo));
+}
+
+OutOfLineStore* Transaction::OutOfLineStorePtr() const noexcept {
+  PageManager* pm = transaction_manager_ != nullptr
+                        ? transaction_manager_->page_manager_
+                        : nullptr;
+  return pm != nullptr ? &pm->GetOutOfLineStore() : nullptr;
+}
+
+TxnOutOfLineResolver Transaction::MakeOutOfLineResolver() const {
+  OutOfLineStore* store = OutOfLineStorePtr();
+  if (store == nullptr) {
+    return TxnOutOfLineResolver(nullptr, txn_id_, nullptr);
+  }
+  return TxnOutOfLineResolver(store, txn_id_, store->AcquirePin());
+}
+
+StatusOr<OutOfLineValueId> Transaction::WriteOutOfLineValue(
+    std::string_view payload) {
+  OutOfLineStore* store = OutOfLineStorePtr();
+  if (store == nullptr) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "out-of-line store unavailable");
+  }
+  if (transaction_manager_ == nullptr ||
+      transaction_manager_->logger_ == nullptr) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "transaction logger unavailable for out-of-line write");
+  }
+  const size_t max_wal = std::min(Logger::kMaxRecordSize,
+                                  transaction_manager_->logger_->SegmentSize());
+  const uint32_t chunk_size = store->EffectiveChunkSize(max_wal);
+  uint32_t chunk_count = 0;
+  uint32_t whole_crc = 0;
+  ASSIGN_OR_RETURN(OutOfLineValueId, id,
+                   store->StagePendingValue(txn_id_, payload, chunk_size,
+                                            &chunk_count, &whole_crc));
+  const std::string raw_id = id.ToRawBytes();
+  size_t pos = 0;
+  for (uint32_t c = 0; c < chunk_count; ++c) {
+    const size_t n = std::min<size_t>(chunk_size, payload.size() - pos);
+    const std::string_view slice(payload.data() + pos, n);
+    StatusOr<lsn_t> lsn =
+        AppendLog(LogRecord::ValueChunkLogRecord(0, txn_id_, raw_id, c, slice));
+    if (!lsn.HasValue()) {
+      MarkFailed();
+      return lsn.GetStatus();
+    }
+    store->RecordWalPayloadBytes(n);
+    pos += n;
+  }
+  StatusOr<lsn_t> seal_lsn = AppendLog(LogRecord::ValueSealLogRecord(
+      0, txn_id_, raw_id, payload.size(), chunk_size, chunk_count, whole_crc));
+  if (!seal_lsn.HasValue()) {
+    MarkFailed();
+    return seal_lsn.GetStatus();
+  }
+  return id;
 }
 
 StatusOr<lsn_t> Transaction::UpdateLog(page_id_t pid, slot_t slot,
