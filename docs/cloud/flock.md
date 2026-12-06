@@ -830,3 +830,48 @@ python3 benchmark/comparison/flock_suite_check.py OUT/ds OUT/ds-source/cases.jso
 TPC-HはDuckDBの参照結果、TPC-DS・ClickBench・analytics 5本は同じ元DBを単機で読んだ結果、残り4本はfixtureから計算した期待値と照合した。比較の基本単位は行の多重集合。ClickBenchの同順位・順序未指定のLIMITで部分集合が変わる場合は、取得件数、指定されたソートキーの列、およびLIMITを外した参照結果で各行の値と多重度を検査する。レポートには各ケースのSQL番号、スナップショット識別子、実行経路、両rankのホスト名・カウンタが残る。
 
 [266件の実行明細](flock-suites.tsv)には各rankが出した行数と最終結果行数を載せた。TPC-H専用プランでは既存の `mapped`、他のプランでは `map_rows` を記録した。
+
+## JOIN前の述語転送
+
+**複製された参照表。** カタログ作成時、既存の部分集約に下ろせず、内側の等値JOINと決定的な単表の比較条件に分解できるSELECTでは、駆動表へ `replica-semijoin` を適用する。TPC-DS Q3なら各rankがローカルの `item` からメーカー128の商品キーを、`date_dim` から11月の日付キーを読み、両集合に属する売上行だけをGatherする。rank 0で元のJOINとGROUP BYを実行し、参照キーが重複する場合の多重度も保つ。
+
+**分割された参照表。** `snapshot.py --shards-only --sql ...` は全表の各行を1台だけに置く。対象は符号付きINT64の単一キーで結ぶ木状の内部等値JOINと、スカラーのCOUNT(*)、整数列のSUM、COALESCE(SUM(...),0)。この画像の数値入力は非NULL。文字列との比較などの単表条件は元の型で評価する。対象外のSQLは画像公開前にエラーになる。
+
+各rankは単表条件の適用後、必要列をローカルディスクに保存する。統計行数が最大の表を根にし、そこから接続可能な小さいbuild表を先に加える。各段のJOINとspillには既存のネイティブhash joinを使う。
+
+- `off` は各辺で両入力をハッシュ分割する。
+- `forward`（既定）はその前に葉から根へキーを転送する。各辺で全rankから一つずつの寄与とEndを受け取ってから受信表を絞り、次の辺へは残った行のキーを送る。
+- `both` は根から葉への復路を加える。フィルタ適用後も元の等値条件でJOINする。
+
+異なるキーがローカルで2,048個までなら正確な集合を送り、超えると共通の64 KiB・5プローブのBloom filterへ昇格する。集合の和またはBloomのビットORで全rank分を統合する。偽陽性は余分なJOIN入力を残す。転送とshuffleはともにworker間の直接TLS通信。各JOINの結果を次の段用にディスクへ順次書き、使い終わった入力を解放する。キー抽出、フィルタ操作、スプールの読み書き、部分整数集約はPythonルータで行う。
+
+RPTの往復セミジョインを、結合グラフ自体が木になる範囲に採用した。一般の非巡回ハイパーグラフのjoin tree探索、SafeSubjoin、辺ごとの復路の自動選択は未実装。[Zhaoほか「Debunking the Myth of Join Ordering」](https://arxiv.org/pdf/2502.15181)
+
+```sh
+# 画像作成環境にはsqlglot==28.10.1をインストールする。
+python3 cloud/flock/snapshot.py INPUT images --shards-only --workers 2 \
+  --sql j1.sql --binary build-rel/tinylamb_import
+python3 cloud/flock/publish.py images BUCKET cap.json --endpoint "$S3_ENDPOINT"
+for mode in off forward both; do
+  python3 cloud/flock/coordinator.py --cluster cluster.json --snapshot cap.json \
+    --sql j1.sql --transfer "$mode" > "j1-$mode.jsonl"
+done
+```
+
+### 2台での比較（2026-12-06）
+
+Thunderからevo-x2とstroboに指示し、stroboのS3から画像を復元した。経過時間は準備済みセッションへのクエリ発行から結果受信まで。通信量はTLS外装を除くフレームサイズ。
+
+**TPC-DS Q3（SF=0.1）。** 既存経路と自動生成プランを各3回実行した。中央値は1.399秒から0.285秒、Gather入力は288,464行から134行、stroboからの送信は約5.83 MBから約2.92 KBに減った。15行の結果は一致。12スイートの元のカタログを再コンパイルして経路が変わった全10件（TPC-DS Q3/25/42/43/52/55/96、JOB J1、LDBC L3/L5）も元の結果と照合した。
+
+**JOB J1（分割画像）。** 派生JOB fixtureの5表から使用列を取り込み、全表を行通番で2分割した。各方式1回の暖機後、3方式の全6通りの順序で実行した。以下は各方式6回の中央値。JOIN順を固定し、すべての実行でCOUNTは266、年のSUMは530,639になった。
+
+| 転送 | rankをまたぐJOIN行 | JOIN通信・両方向 | フィルタ通信・両方向 | 経過時間 | 最小–最大 |
+|---|---:|---:|---:|---:|---:|
+| off | 11,195 | 121,408 B | 0 B | 0.347秒 | 0.143–0.537秒 |
+| forward | 908 | 10,324 B | 10,200 B | 0.247秒 | 0.228–0.611秒 |
+| both | 636 | 7,146 B | 15,336 B | 0.494秒 | 0.355–0.783秒 |
+
+片方向でJOIN通信とフィルタ通信の合計は約83%減った。復路を加えるとJOIN入力の通信はさらに272行減るものの、フィルタ配布の追加バイト数が削減分を上回った。最終Gatherの部分状態（各rank 1行）は表の通信量から除いた。
+
+応答の `transfer_mode` と `workers[].stages[]` から辺ごとの経過時間、フィルタ適用前後の行数と表現、JOIN出力行数、送受信バイト数、spill量を確認できる。`drain_seconds` は当該rankがEndを書いた後に受信スレッドの完了を待った時間で、送信中のブロック時間は含まない。
