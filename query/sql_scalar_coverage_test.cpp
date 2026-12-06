@@ -208,15 +208,13 @@ TEST_F(SqlScalarCoverageTest, StringFunctionSuite) {
 TEST_F(SqlScalarCoverageTest, ByteFunctionSuiteOperatesOnBytes) {
   ExpectValue("SELECT byte_length(CAST('あ' AS BYTES))", Value(int64_t{3}));
   ExpectValue("SELECT byte_substr(CAST('abcdef' AS BYTES), 2, 3)",
-              Value(std::string("bcd")));
+              Value::Bytes("bcd"));
   ExpectValue("SELECT byte_left(CAST('abcdef' AS BYTES), 2)",
-              Value(std::string("ab")));
+              Value::Bytes("ab"));
   ExpectValue("SELECT byte_right(CAST('abcdef' AS BYTES), 2)",
-              Value(std::string("ef")));
-  ExpectValue("SELECT byte_reverse(CAST('abc' AS BYTES))",
-              Value(std::string("cba")));
-  ExpectValue("SELECT code_points_to_bytes([97, 98])",
-              Value(std::string("ab")));
+              Value::Bytes("ef"));
+  ExpectValue("SELECT byte_reverse(CAST('abc' AS BYTES))", Value::Bytes("cba"));
+  ExpectValue("SELECT code_points_to_bytes([97, 98])", Value::Bytes("ab"));
 }
 
 TEST_F(SqlScalarCoverageTest, SplitProducesAnArray) {

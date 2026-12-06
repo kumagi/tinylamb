@@ -1831,17 +1831,21 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     return false;
   }
 
+  // A bytes golden is b"..." or, when the payload holds a double quote,
+  // b'...'.
+  const auto is_bytes_golden = [&] {
+    return want.size() >= 3 && (want[0] == 'b' || want[0] == 'B') &&
+           (want[1] == '"' || want[1] == '\'') && want.back() == want[1];
+  };
   if (actual.type == ValueType::kBytes) {
-    if (want.size() >= 3 && (want[0] == 'b' || want[0] == 'B') &&
-        want[1] == '"' && want.back() == '"') {
+    if (is_bytes_golden()) {
       return std::string(actual.value.varchar_value) == Unquote(want.substr(1));
     }
     return false;
   }
 
   if (actual.type == ValueType::kVarChar) {
-    if (want.size() >= 3 && (want[0] == 'b' || want[0] == 'B') &&
-        want[1] == '"' && want.back() == '"') {
+    if (is_bytes_golden()) {
       return std::string(actual.value.varchar_value) == Unquote(want.substr(1));
     }
     // A bare numeric golden (2, -3.5, 1e3) declares an INT64/DOUBLE

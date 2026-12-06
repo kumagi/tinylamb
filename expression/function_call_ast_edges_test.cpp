@@ -65,20 +65,20 @@ StatusOr<Value> Eval(const char* name, const std::vector<Value>& args) {
 TEST(FunctionCallAstEdges, HashAndEncodingFunctions) {
   auto md5 = Eval("md5", {Str("abc")});
   ASSERT_TRUE(md5.HasValue());
-  // The digest returns as a raw binary string (AsString() would JSON-escape
-  // the non-printable digest bytes, so measure the payload itself). Pin the
+  // The digest returns as BYTES (AsString() would render the non-printable
+  // digest bytes escaped, so measure the payload itself). Pin the
   // classic RFC 1321/3174/4634 vectors for "abc", not just their lengths.
-  EXPECT_EQ(digest::ToHex(md5.Value().AsStringView()),
+  EXPECT_EQ(digest::ToHex(md5.Value().AsBytesView()),
             "900150983cd24fb0d6963f7d28e17f72");
 
   auto sha1 = Eval("sha1", {Str("abc")});
   ASSERT_TRUE(sha1.HasValue());
-  EXPECT_EQ(digest::ToHex(sha1.Value().AsStringView()),
+  EXPECT_EQ(digest::ToHex(sha1.Value().AsBytesView()),
             "a9993e364706816aba3e25717850c26c9cd0d89d");
 
   auto sha256 = Eval("sha256", {Str("abc")});
   ASSERT_TRUE(sha256.HasValue());
-  EXPECT_EQ(digest::ToHex(sha256.Value().AsStringView()),
+  EXPECT_EQ(digest::ToHex(sha256.Value().AsBytesView()),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 
   EXPECT_FALSE(Eval("md5", {}).HasValue());

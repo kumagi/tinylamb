@@ -33,8 +33,22 @@ namespace tinylamb {
 
 namespace {
 
-constexpr uint32_t kLsmDataBlockMagic = 0x544C5242U;  // 'TLRB'
-constexpr size_t kLsmBlockTargetBytes = 32U << 10;    // 32 KiB
+// v1 ('TLRB'): fixed-width entries (u64 lsn, u8 deleted, u32+key, u32+value).
+// v2 ('TLR2', written since docs/FulltextSearch.md step 3): every entry is
+//   varint shared  -- bytes of the key shared with the previous entry's key
+//   varint suffix_len, suffix bytes
+//   varint value_len, value bytes
+//   varint (zigzag(lsn - previous lsn) << 1 | deleted)
+// The first entry of a block shares nothing and deltas from LSN 0. Sorted
+// runs keep keys adjacent, so search-index postings (gram + row position)
+// shrink from ~37 to a handful of bytes. Both decode to the same
+// DecodedLsmBlock, so readers are unaffected.
+constexpr uint32_t kLsmDataBlockMagic = 0x544C5242U;    // 'TLRB'
+constexpr uint32_t kLsmDataBlockMagicV2 = 0x544C5232U;  // 'TLR2'
+constexpr size_t kLsmBlockTargetBytes = 32U << 10;      // 32 KiB
+// v2 packs small entries densely; cap the entry count so a decoded block
+// (one std::string pair per entry) stays near the v1 footprint.
+constexpr uint32_t kLsmBlockMaxEntries = 1024;
 constexpr size_t kMaxDecodedBlockBytes = 64U << 20;
 constexpr size_t kWriteBatchBytes = 512U << 10;  // 512 KiB
 
@@ -98,6 +112,42 @@ bool ConsumeLe(const char* data, size_t size, size_t* off, T* out) {
   return true;
 }
 
+void AppendVarint(std::string* dst, uint64_t v) {
+  while (v >= 0x80) {
+    dst->push_back(static_cast<char>((v & 0x7FU) | 0x80U));
+    v >>= 7U;
+  }
+  dst->push_back(static_cast<char>(v));
+}
+
+bool ConsumeVarint(const char* data, size_t size, size_t* off, uint64_t* out) {
+  uint64_t v = 0;
+  for (unsigned shift = 0; shift < 64; shift += 7) {
+    if (*off >= size) {
+      return false;
+    }
+    const auto byte = static_cast<unsigned char>(data[(*off)++]);
+    v |= static_cast<uint64_t>(byte & 0x7FU) << shift;
+    if ((byte & 0x80U) == 0) {
+      // The tenth byte may only carry the top bit of a 64-bit value.
+      if (shift == 63 && byte > 1) {
+        return false;
+      }
+      *out = v;
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t ZigZag(int64_t v) {
+  return (static_cast<uint64_t>(v) << 1U) ^ static_cast<uint64_t>(v >> 63);
+}
+
+int64_t UnZigZag(uint64_t v) {
+  return static_cast<int64_t>(v >> 1U) ^ -static_cast<int64_t>(v & 1U);
+}
+
 bool ConsumeString(const char* data, size_t size, size_t* off,
                    std::string* out) {
   uint32_t len = 0;
@@ -142,7 +192,9 @@ class LsmRunStreamWriter {
         e.value.size() > kMaxPayload - e.key.size()) {
       return Status::kTooBigData;
     }
-    const size_t entry_bytes = kEntryOverhead + e.key.size() + e.value.size();
+    // Upper bound of the v2 encoding (four maximal varints + bytes).
+    const size_t entry_bytes =
+        kEntryOverhead + (3 * 10) + e.key.size() + e.value.size();
     // Readers use lower_bound on block last_keys; an unsorted producer would
     // silently break Find/Seek. Catch it at the primitive boundary.
     if (has_prev_key_ && e.key < prev_key_) {
@@ -153,6 +205,7 @@ class LsmRunStreamWriter {
     has_prev_key_ = true;
     if (block_count_ > 0 &&
         (block_buf_.size() >= kLsmBlockTargetBytes ||
+         block_count_ >= kLsmBlockMaxEntries ||
          entry_bytes >
              kMaxDecodedBlockBytes - sizeof(uint32_t) - block_buf_.size())) {
       RETURN_IF_FAIL(FlushCurrentBlock());
@@ -161,19 +214,34 @@ class LsmRunStreamWriter {
       has_tombstones_ = true;
     }
     ++total_entries_;
-    AppendLe(&block_buf_, static_cast<uint64_t>(e.committed_lsn));
-    AppendLe(&block_buf_, static_cast<uint8_t>(e.deleted ? 1U : 0U));
-    AppendLe(&block_buf_, static_cast<uint32_t>(e.key.size()));
-    block_buf_.append(e.key);
-    AppendLe(&block_buf_, static_cast<uint32_t>(e.value.size()));
+    if (!v2_) {
+      AppendLe(&block_buf_, static_cast<uint64_t>(e.committed_lsn));
+      AppendLe(&block_buf_, static_cast<uint8_t>(e.deleted ? 1U : 0U));
+      AppendLe(&block_buf_, static_cast<uint32_t>(e.key.size()));
+      block_buf_.append(e.key);
+      AppendLe(&block_buf_, static_cast<uint32_t>(e.value.size()));
+      block_buf_.append(e.value);
+      block_last_key_ = e.key;
+      ++block_count_;
+      return Status::kSuccess;
+    }
+    size_t shared = 0;
+    if (block_count_ > 0) {
+      const size_t limit = std::min(block_last_key_.size(), e.key.size());
+      while (shared < limit && block_last_key_[shared] == e.key[shared]) {
+        ++shared;
+      }
+    }
+    AppendVarint(&block_buf_, shared);
+    AppendVarint(&block_buf_, e.key.size() - shared);
+    block_buf_.append(e.key, shared, std::string::npos);
+    AppendVarint(&block_buf_, e.value.size());
     block_buf_.append(e.value);
-    // Remember where the key bytes live in the block buffer; only the last
-    // entry's key is needed, and only when the block is flushed.
-    // Layout: lsn(u64) deleted(u8) key_len(u32) key value_len(u32) value, so
-    // the key ends right before value_len.
-    last_key_offset_ = block_buf_.size() - static_cast<size_t>(e.value.size()) -
-                       sizeof(uint32_t) - e.key.size();
-    last_key_len_ = e.key.size();
+    const auto lsn = static_cast<int64_t>(e.committed_lsn);
+    AppendVarint(&block_buf_,
+                 (ZigZag(lsn - block_last_lsn_) << 1U) | (e.deleted ? 1U : 0U));
+    block_last_lsn_ = lsn;
+    block_last_key_ = e.key;
     ++block_count_;
     return Status::kSuccess;
   }
@@ -191,11 +259,10 @@ class LsmRunStreamWriter {
  private:
   void ResetBlock() {
     block_buf_.clear();
-    AppendLe(&block_buf_, kLsmDataBlockMagic);
+    AppendLe(&block_buf_, v2_ ? kLsmDataBlockMagicV2 : kLsmDataBlockMagic);
     AppendLe(&block_buf_, uint32_t{0});  // placeholder for entry_count
     block_count_ = 0;
-    last_key_offset_ = 0;
-    last_key_len_ = 0;
+    block_last_lsn_ = 0;
   }
 
   Status FlushCurrentBlock() {
@@ -207,8 +274,7 @@ class LsmRunStreamWriter {
     const uint32_t crc = Crc32C(block_buf_.data(), block_buf_.size());
     AppendLe(&block_buf_, crc);
     pending_metas_.push_back(PendingBlock{
-        .last_key =
-            std::string(block_buf_.data() + last_key_offset_, last_key_len_),
+        .last_key = block_last_key_,
         .rel_offset = io_buf_.size(),
         .length = static_cast<uint32_t>(block_buf_.size()),
         .entry_count = block_count_,
@@ -263,8 +329,11 @@ class LsmRunStreamWriter {
   std::string block_buf_;
   std::string prev_key_;  // last key seen across all blocks (sortedness guard)
   bool has_prev_key_{false};
-  size_t last_key_offset_{0};
-  size_t last_key_len_{0};
+  // TINYLAMB_LSM_RUN_FORMAT_V1=1 writes v1 blocks (A/B measurements).
+  const bool v2_ =
+      ::tinylamb::platform::GetEnv("TINYLAMB_LSM_RUN_FORMAT_V1") == nullptr;
+  std::string block_last_key_;  // key of the block's latest entry
+  int64_t block_last_lsn_{0};
   uint32_t block_count_{0};
   uint64_t total_entries_{0};
   bool has_tombstones_{false};
@@ -298,19 +367,65 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
   uint32_t magic = 0;
   uint32_t count = 0;
   if (!ConsumeLe(raw.data(), payload_size, &off, &magic) ||
-      magic != kLsmDataBlockMagic ||
+      (magic != kLsmDataBlockMagic && magic != kLsmDataBlockMagicV2) ||
       !ConsumeLe(raw.data(), payload_size, &off, &count) ||
       count != meta.entry_count) {
     return Status::kCorrupt;
   }
-  constexpr size_t kMinimumEntryBytes =
-      sizeof(uint64_t) + sizeof(uint8_t) + (2 * sizeof(uint32_t));
-  if (count > (payload_size - off) / kMinimumEntryBytes) {
+  const bool v2 = magic == kLsmDataBlockMagicV2;
+  // v2: four varints of at least one byte each.
+  const size_t minimum_entry_bytes =
+      v2 ? 4 : sizeof(uint64_t) + sizeof(uint8_t) + (2 * sizeof(uint32_t));
+  if (count > (payload_size - off) / minimum_entry_bytes) {
     return Status::kCorrupt;
   }
   auto blk = std::make_shared<DecodedLsmBlock>();
   blk->entries.resize(count);
   size_t bytes = sizeof(DecodedLsmBlock) + (count * sizeof(LsmRunEntry));
+  if (v2) {
+    int64_t lsn = 0;
+    const char* const data = raw.data();
+    for (uint32_t i = 0; i < count; ++i) {
+      uint64_t shared = 0;
+      uint64_t suffix = 0;
+      uint64_t value_len = 0;
+      uint64_t packed = 0;
+      LsmRunEntry& entry = blk->entries[i];
+      if (!ConsumeVarint(data, payload_size, &off, &shared) ||
+          !ConsumeVarint(data, payload_size, &off, &suffix) ||
+          (i == 0 ? shared != 0 : shared > blk->entries[i - 1].key.size()) ||
+          suffix > payload_size - off) {
+        return Status::kCorrupt;
+      }
+      if (i > 0) {
+        entry.key.assign(blk->entries[i - 1].key, 0, shared);
+      }
+      entry.key.append(data + off, suffix);
+      off += suffix;
+      if (!ConsumeVarint(data, payload_size, &off, &value_len) ||
+          value_len > payload_size - off) {
+        return Status::kCorrupt;
+      }
+      entry.value.assign(data + off, value_len);
+      off += value_len;
+      if (!ConsumeVarint(data, payload_size, &off, &packed)) {
+        return Status::kCorrupt;
+      }
+      lsn += UnZigZag(packed >> 1U);
+      // Keys must not descend inside a block (Find binary-searches).
+      if (lsn < 0 || (i > 0 && entry.key < blk->entries[i - 1].key)) {
+        return Status::kCorrupt;
+      }
+      entry.committed_lsn = static_cast<lsn_t>(lsn);
+      entry.deleted = (packed & 1U) != 0;
+      bytes += entry.key.size() + entry.value.size();
+    }
+    if (off != payload_size) {
+      return Status::kCorrupt;
+    }
+    blk->approx_bytes = bytes;
+    return std::shared_ptr<const DecodedLsmBlock>(std::move(blk));
+  }
   for (uint32_t i = 0; i < count; ++i) {
     uint64_t elsn = 0;
     uint8_t del = 0;
@@ -742,12 +857,14 @@ void LsmBlockCache::Clear() noexcept {
 LsmRunCursor::LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
                            uint64_t run_id,
                            std::span<const LsmRunBlockMeta> blocks,
-                           size_t cache_limit_bytes, bool populate_cache)
+                           size_t cache_limit_bytes, bool populate_cache,
+                           uint32_t first_block)
     : fd_(fd),
       file_mu_(file_mu),
       cache_(cache),
       run_id_(run_id),
       blocks_(blocks),
+      first_block_(first_block),
       cache_limit_bytes_(cache_limit_bytes),
       populate_cache_(populate_cache) {}
 
@@ -760,7 +877,8 @@ Status LsmRunCursor::LoadBlock(size_t bidx) {
   }
   ASSIGN_OR_RETURN(
       std::shared_ptr<const DecodedLsmBlock>, decoded,
-      cache_.GetOrLoad(fd_, file_mu_, run_id_, static_cast<uint32_t>(bidx),
+      cache_.GetOrLoad(fd_, file_mu_, run_id_,
+                       first_block_ + static_cast<uint32_t>(bidx),
                        blocks_[bidx], cache_limit_bytes_, populate_cache_));
   block_ = std::move(decoded);
   block_idx_ = bidx;

@@ -33,15 +33,18 @@ full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).
 
-## Record version 7
+## Record version 8
 
-Only `LogRecord::kCurrentVersion = 7` is accepted. Versions 1–6 from the retired
-storage implementation are rejected, not transparently upgraded.
+Only `LogRecord::kCurrentVersion = 8` is accepted. Versions 1–6 from the retired
+storage implementation are rejected, not transparently upgraded. Version 8
+added `kLsmPutBatch` (below); a version-7 WAL is not read, and a version-7
+binary fails its version check on a version-8 record instead of decoding it
+(ADR 0011: reload the database).
 
 | Offset | Field | Bytes | Encoding |
 |---:|---|---:|---|
 | 0 | magic | 2 | native-endian integer `0x4C53` |
-| 2 | version | 2 | native-endian integer 7 |
+| 2 | version | 2 | native-endian integer 8 |
 | 4 | total length, including CRC | 4 | native-endian unsigned |
 | 8 | previous transaction-record LSN | 8 | big-endian |
 | 16 | owner transaction ID | 8 | big-endian |
@@ -52,7 +55,7 @@ storage implementation are rejected, not transparently upgraded.
 
 The minimum record length is 30 bytes. Page IDs and slots use the big-endian
 serdes helpers. Strings use a native-endian uint32 length followed by bytes.
-Thus version 7 is **not an architecture-independent interchange format**: its
+Thus version 8 is **not an architecture-independent interchange format**: its
 header, string lengths and CRC retain host byte order. Do not copy WAL between
 hosts of different endianness. A portable encoding needs a new version and an
 explicit migration; changing readers alone would reinterpret existing records.
@@ -73,6 +76,23 @@ returns zero consumed bytes and is handled by recovery's tail policy.
 | `kUpdateRow` | page ID, slot, new row string, old row string |
 | `kLsmPut` | tree ID, key, new value, old value |
 | `kLsmDelete` | tree ID, key, old value |
+| `kLsmPutBatch` | tree ID, common key suffix, packed key prefixes |
+
+`kLsmPutBatch` (type 17) stands for one `kLsmPut` with an empty new value and
+no old value (`lsm_had_prev` must be clear) per key, all carrying the record's
+LSN. The packed prefixes are a native-endian uint32 count (1–4096) followed,
+per key, by a little-endian uint16 length and the prefix bytes; key *i* is
+prefix *i* followed by the suffix. Decoding rejects a count out of range,
+lengths past the payload, trailing bytes, and full keys that are not strictly
+ascending (so no duplicates). Commit, abort, restart replay and the
+pending-write lookups (staged records and WAL re-read alike) expand the record
+into those `kLsmPut`s and run the single-key code, so the two forms cannot
+diverge. The writer (`PageManager::LsmInsertBatch`, used for search-index
+postings, docs/FulltextSearch.md) logs only keys that are not live in memory
+(memtable and committed overlays; a key only a sorted run holds is written
+again, an idempotent overwrite for an empty value), skips the record entirely
+when there are none, and reports a conflict when a key is held only by other
+running transactions.
 
 `kUnknown` is not a valid decoded type. Checkpoint enumerators remain but the
 current checkpoint writer does not emit them. `kCompensateUpdate` is the only

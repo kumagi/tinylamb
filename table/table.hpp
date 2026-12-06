@@ -51,6 +51,15 @@ struct LSTableColumnCacheEntry;
 struct LSTableBlockLayout;
 class TlcsFile;
 
+// Heap-order ordinal of every page linked into a table's row-page chain
+// (live links, so another transaction's uncommitted tail page may be listed),
+// valid while PageManager::RowChainEpoch still reads `epoch`.
+struct TableChainOrdinals {
+  uint64_t epoch{0};
+  page_id_t first_pid{0};
+  std::unordered_map<page_id_t, size_t> ordinal;
+};
+
 struct TablePageDirectory {
   uint64_t layout_generation{0};
   page_id_t first_pid{0};
@@ -96,6 +105,10 @@ class Table {
   ~Table() = default;
 
   Status CreateIndex(Transaction& txn, const IndexSchema& idx);
+  // CREATE SEARCH INDEX: a bigram posting index over one STRING column
+  // (table/search_index.hpp). Kept apart from indexes_ so no ordinary access
+  // path (equality/range/index-only scans, unique checks) ever sees it.
+  Status CreateSearchIndex(Transaction& txn, const IndexSchema& idx);
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
@@ -174,6 +187,12 @@ class Table {
   // Empty + txn.MarkFailed() on failure when `status_out == nullptr`;
   // when `status_out != nullptr`, records the cause in `*status_out` without
   // poisoning a live transaction on a read-only scan failure.
+  // The chain's page ordinals, cached on the table incarnation and rebuilt
+  // by one chain walk after any row-page chain anywhere changed. Unlike
+  // BuildScanMorsels this ignores snapshot visibility: callers check a page
+  // with PageManager::CheckTableTailPage before trusting it.
+  [[nodiscard]] StatusOr<std::shared_ptr<const TableChainOrdinals>>
+  ChainOrdinals(Transaction& txn) const;
   [[nodiscard]] std::vector<ScanMorsel> BuildScanMorsels(
       Transaction& txn, size_t pages_per_morsel = 8,
       Status* status_out = nullptr) const;
@@ -267,6 +286,12 @@ class Table {
   std::shared_ptr<const LSTableStore> RebuildLSTableStore(
       Transaction& txn) const;
   [[nodiscard]] size_t IndexCount() const { return indexes_.size(); }
+  [[nodiscard]] size_t SearchIndexCount() const {
+    return search_indexes_.size();
+  }
+  [[nodiscard]] const Index& GetSearchIndex(size_t offset) const {
+    return search_indexes_.at(offset);
+  }
   // Diagnostics: the row-page chain head/tail (for corruption reports).
   [[nodiscard]] page_id_t FirstPageId() const { return first_pid_; }
   [[nodiscard]] page_id_t LastPageId() const { return last_pid_; }
@@ -307,6 +332,12 @@ class Table {
       Transaction& txn, const std::vector<ScanMorsel>& morsels, slot_t column,
       int64_t minimum, size_t span, bool cached_pages_only) const;
   [[nodiscard]] Status CheckRowConstraints(const Row& row) const;
+  // Update() minus search-index maintenance, which Update() applies to the
+  // row's final position afterwards.
+  StatusOr<RowPosition> UpdateWithoutSearch(Transaction& txn,
+                                            const RowPosition& pos,
+                                            const Row& input_row,
+                                            Row original_row);
   Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                PageRef& successor,
                                bool best_effort = false) const;
@@ -377,6 +408,7 @@ class Table {
   page_id_t last_pid_{};
   uint64_t incarnation_{0};
   std::vector<Index> indexes_{};
+  std::vector<Index> search_indexes_{};
   std::shared_ptr<TableIncarnation> incarnation_state_;
 };
 

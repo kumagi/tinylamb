@@ -2865,6 +2865,11 @@ StatusOr<PageRef> PageManager::GetPage(page_id_t page_id, bool shared) {
 
 StatusOr<PageRef> PageManager::AllocateNewPage(Transaction& txn,
                                                PageType new_page_type) {
+  // A recycled id may still be listed in a cached chain; see RowChainEpoch.
+  struct EpochBump {
+    PageManager* pm;
+    ~EpochBump() { pm->NoteRowChainChange(); }
+  } epoch_bump{this};
   MaybeEvictIfOverBudget(EffectiveBufferPoolLimit());
   std::shared_ptr<Page> page_sp;
   page_id_t pid = 0;
@@ -2994,6 +2999,10 @@ Status PageManager::DestroyPage(Transaction& txn, Page* target) {
   if (target == nullptr) {
     return Status::kInvalidArgument;
   }
+  struct EpochBump {
+    PageManager* pm;
+    ~EpochBump() { pm->NoteRowChainChange(); }
+  } epoch_bump{this};
   const page_id_t pid = target->PageID();
   ASSIGN_OR_RETURN(lsn_t, lsn, txn.DestroyPageLog(pid));
   std::shared_ptr<Page> live_holder;
@@ -3447,6 +3456,154 @@ Status PageManager::LsmInsert(Transaction& txn, page_id_t tree_id,
   return Status::kSuccess;
 }
 
+size_t PageManager::LsmUncommittedStateForTest(page_id_t tree_id) const {
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = FindTreeLocked(tree_id);
+  }
+  if (tree == nullptr) {
+    return 0;
+  }
+  std::shared_lock tree_lk(tree->mutex);
+  return tree->memtable.size() + tree->active_uncommitted_ops;
+}
+
+namespace {
+// Live (not tombstoned) in the memtable or a committed/immutable overlay;
+// sorted runs are not consulted. Requires the tree latch (either mode).
+bool LiveInMemoryLocked(const LsmTreeState& tree, std::string_view key) {
+  if (tree.destroyed) {
+    return false;
+  }
+  if (auto it = tree.memtable.find(key); it != tree.memtable.end()) {
+    return !it->second.deleted;
+  }
+  if (auto it = tree.committed_mem.find(key); it != tree.committed_mem.end()) {
+    return !it->second.deleted;
+  }
+  if (auto it = tree.immutable_mem.find(key); it != tree.immutable_mem.end()) {
+    return !it->second.deleted;
+  }
+  return false;
+}
+}  // namespace
+
+Status PageManager::LsmInsertBatch(Transaction& txn, page_id_t tree_id,
+                                   std::string_view suffix,
+                                   const std::vector<std::string>& prefixes,
+                                   size_t* inserted) {
+  if (inserted != nullptr) {
+    *inserted = 0;
+  }
+  if (prefixes.empty()) {
+    return Status::kSuccess;
+  }
+  if (prefixes.size() > LogRecord::kMaxLsmBatchKeys) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "too many keys for one kLsmPutBatch record");
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = GetOrCreateTreeLocked(tree_id);
+  }
+  // Same two-phase probe as LsmInsert, over the whole set: probe under the
+  // shared latch, then re-probe under the exclusive latch only if a
+  // lookup-visible transition happened in between.
+  std::vector<std::string> fresh;
+  std::string full;
+  const auto probe = [&]() -> Status {
+    fresh.clear();
+    for (const std::string& prefix : prefixes) {
+      full.assign(prefix);
+      full.append(suffix);
+      if (auto mit = tree->memtable.find(full);
+          mit != tree->memtable.end() && !mit->second.deleted &&
+          !mit->second.uncommitted_owners.empty() &&
+          std::ranges::find(mit->second.uncommitted_owners, txn.ID()) ==
+              mit->second.uncommitted_owners.end()) {
+        return StatusError(StatusCode::kConflicts,
+                           "LSM key is held by an uncommitted transaction");
+      }
+      // Only the in-memory layers are consulted. Every batch key carries the
+      // empty value, so writing a key that a sorted run already holds is an
+      // idempotent overwrite (commit, abort and replay all leave the same
+      // committed image), while probing every run per key would dominate
+      // ingest cost.
+      if (!LiveInMemoryLocked(*tree, full)) {
+        fresh.push_back(prefix);
+      }
+    }
+    return Status::kSuccess;
+  };
+  uint64_t epoch = 0;
+  {
+    std::shared_lock tree_lk(tree->mutex);
+    RETURN_IF_FAIL(probe());
+    epoch = tree->next_generation;
+  }
+  // A destroyed tree has no live keys, so an empty `fresh` implies a live
+  // tree whose every key already exists.
+  if (fresh.empty()) {
+    return Status::kSuccess;
+  }
+  std::unique_lock tree_lk(tree->mutex);
+  const bool prev_destroyed = tree->destroyed;
+  const txn_id_t prev_destroyed_by_txn = tree->destroyed_by_txn;
+  const uint64_t prev_generation = tree->next_generation;
+  bool reopened_destroyed = false;
+  if (tree->destroyed) {
+    if (tree->destroyed_by_txn != 0 && tree->destroyed_by_txn != txn.ID()) {
+      return Status::kConflicts;
+    }
+    tree->destroyed = false;
+    tree->destroyed_by_txn = 0;
+    ++tree->next_generation;
+    reopened_destroyed = true;
+  }
+  auto restore_destroyed_on_error = [&]() {
+    if (reopened_destroyed) {
+      tree->destroyed = prev_destroyed;
+      tree->destroyed_by_txn = prev_destroyed_by_txn;
+      tree->next_generation = prev_generation;
+    }
+  };
+  if (reopened_destroyed || tree->next_generation != epoch) {
+    if (const Status reprobe = probe(); reprobe != Status::kSuccess) {
+      restore_destroyed_on_error();
+      return reprobe;
+    }
+  }
+  if (fresh.empty()) {
+    restore_destroyed_on_error();
+    return Status::kSuccess;
+  }
+  StatusOr<lsn_t> lsn_or = txn.LsmPutBatchLog(tree_id, suffix, fresh);
+  if (!lsn_or.HasValue()) {
+    restore_destroyed_on_error();
+    return lsn_or.GetStatus();
+  }
+  const lsn_t lsn = lsn_or.Value();
+  for (const std::string& prefix : fresh) {
+    full.assign(prefix);
+    full.append(suffix);
+    tree->MutateMemtableEntryLocked(full, [&](LsmTreeState::MemEntry& entry) {
+      entry.value.clear();
+      entry.deleted = false;
+      entry.generation = tree->next_generation++;
+      entry.write_lsn = lsn;
+      entry.uncommitted_owners.push_back(txn.ID());
+    });
+    ++tree->active_uncommitted_ops;
+  }
+  AccountTreeMemoryLocked(*tree);
+  if (inserted != nullptr) {
+    *inserted = fresh.size();
+  }
+  return Status::kSuccess;
+}
+
 Status PageManager::LsmUpdate(Transaction& txn, page_id_t tree_id,
                               std::string_view key, std::string_view value) {
   LsmTreeState* tree = nullptr;
@@ -3606,6 +3763,7 @@ class
                            size_t cache_limit, CommittedSnap committed,
                            CommittedSnap immutable, MemSnap memtable,
                            std::vector<std::unique_ptr<LsmSortedRun>> runs,
+                           std::vector<uint32_t> run_first_blocks,
                            std::string begin, std::string end, Status status)
       : fd_(fd),
         file_mu_(file_mu),
@@ -3615,18 +3773,21 @@ class
         immutable_(std::move(immutable)),
         memtable_(std::move(memtable)),
         runs_(std::move(runs)),
+        run_first_blocks_(std::move(run_first_blocks)),
         begin_(std::move(begin)),
         end_(std::move(end)),
         status_(std::move(status)) {
     run_cursors_.reserve(runs_.size());
-    for (const auto& run : runs_) {
+    for (size_t i = 0; i < runs_.size(); ++i) {
+      const auto& run = runs_[i];
       // runs_ elements are heap-allocated, so the blocks span and run->file
       // stay valid for the cursor's lifetime regardless of vector moves.
       const int run_fd = run->file ? run->file->fd : fd_.fd;
-      run_cursors_.emplace_back(run_fd, file_mu_, cache_, run->run_id,
-                                std::span<const LsmRunBlockMeta>(run->blocks),
-                                cache_limit_,
-                                /*populate_cache=*/true);
+      run_cursors_.emplace_back(
+          run_fd, file_mu_, cache_, run->run_id,
+          std::span<const LsmRunBlockMeta>(run->blocks), cache_limit_,
+          /*populate_cache=*/true,
+          i < run_first_blocks_.size() ? run_first_blocks_[i] : 0);
     }
     SeedHeap();
   }
@@ -3829,6 +3990,8 @@ class
   // Heap-allocated so LsmRunCursor block spans stay valid for the cursor's
   // whole lifetime.
   std::vector<std::unique_ptr<LsmSortedRun>> runs_;
+  // Index of runs_[i]->blocks.front() in the run's own block list.
+  std::vector<uint32_t> run_first_blocks_;
   std::vector<LsmRunCursor> run_cursors_;
   std::string begin_;
   std::string end_;
@@ -3841,6 +4004,57 @@ class
 
 }  // namespace
 
+size_t PageManager::LsmEstimateRangeCount(page_id_t tree_id,
+                                          std::string_view begin,
+                                          std::string_view end,
+                                          size_t cap) const {
+  if (!begin.empty() && !end.empty() && end < begin) {
+    return 0;
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = FindTreeLocked(tree_id);
+  }
+  if (tree == nullptr) {
+    return 0;
+  }
+  std::shared_lock tree_lk(tree->mutex);
+  size_t total = 0;
+  const auto count_map = [&](const auto& map) {
+    for (auto it = map.lower_bound(begin);
+         it != map.end() && (end.empty() || it->first <= end) && total < cap;
+         ++it) {
+      ++total;
+    }
+  };
+  count_map(tree->committed_mem);
+  count_map(tree->immutable_mem);
+  count_map(tree->memtable);
+  for (const LsmSortedRun& run : tree->runs) {
+    if (total >= cap) {
+      break;
+    }
+    const std::vector<LsmRunBlockMeta>& blocks = run.blocks;
+    // Blocks are ordered by last key; the first one whose last key reaches
+    // `begin` is the first that can hold an entry of the range.
+    const auto first = std::ranges::lower_bound(
+        blocks, begin, std::less<>{},
+        [](const LsmRunBlockMeta& meta) -> std::string_view {
+          return meta.last_key;
+        });
+    for (auto it = first; it != blocks.end(); ++it) {
+      const bool last = !end.empty() && std::string_view(it->last_key) >= end;
+      const bool partial = it == first || last;
+      total += partial ? (it->entry_count + 1) / 2 : it->entry_count;
+      if (last || total >= cap) {
+        break;
+      }
+    }
+  }
+  return std::min(total, cap);
+}
+
 std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
     page_id_t tree_id, std::string_view begin, std::string_view end,
     const Transaction* reader) const {
@@ -3852,6 +4066,7 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
   Cursor::CommittedSnap immutable_snap;
   Cursor::MemSnap memtable_snap;
   std::vector<std::unique_ptr<LsmSortedRun>> runs_snap;
+  std::vector<uint32_t> run_first_blocks;
   int fd_copy = -1;
   Status status = Status::kSuccess;
 
@@ -3872,8 +4087,40 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
       CopyLsmSnapshotRange(tree->immutable_mem, begin, end, &immutable_snap);
       CopyLsmSnapshotRange(tree->memtable, begin, end, &memtable_snap);
       runs_snap.reserve(tree->runs.size());
+      run_first_blocks.reserve(tree->runs.size());
       for (const LsmSortedRun& run : tree->runs) {
-        runs_snap.push_back(std::make_unique<LsmSortedRun>(run));
+        // Copy only the blocks that can hold a key of [begin, end]: a run
+        // of a large tree has thousands of fence keys, and copying them all
+        // dominated short scans (search-index postings, 2026-12-06).
+        auto first = run.blocks.begin();
+        if (!begin.empty()) {
+          first = std::ranges::lower_bound(
+              run.blocks, begin, std::less<>{},
+              [](const LsmRunBlockMeta& meta) -> std::string_view {
+                return meta.last_key;
+              });
+        }
+        auto last = run.blocks.end();
+        if (!end.empty()) {
+          last = std::ranges::lower_bound(
+              first, run.blocks.end(), end, std::less<>{},
+              [](const LsmRunBlockMeta& meta) -> std::string_view {
+                return meta.last_key;
+              });
+          if (last != run.blocks.end()) {
+            ++last;  // the block whose last key reaches `end` may hold it
+          }
+        }
+        auto slice = std::make_unique<LsmSortedRun>();
+        slice->generation = run.generation;
+        slice->run_id = run.run_id;
+        slice->entry_count = run.entry_count;
+        slice->has_tombstones = run.has_tombstones;
+        slice->file = run.file;
+        slice->blocks.assign(first, last);
+        run_first_blocks.push_back(
+            static_cast<uint32_t>(first - run.blocks.begin()));
+        runs_snap.push_back(std::move(slice));
       }
       const bool needs_shared_fd = std::ranges::any_of(
           runs_snap, [](const auto& r) { return r->file == nullptr; });
@@ -3966,11 +4213,12 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
 
   std::string begin_str(begin);
   std::string end_str(end);
-  return std::unique_ptr<LsmScanCursor>(new Cursor(
-      scoped_fd.Release(), lsm_file_mu_, lsm_cache_,
-      EffectiveLsmBlockCacheLimit(), std::move(committed_snap),
-      std::move(immutable_snap), std::move(memtable_snap), std::move(runs_snap),
-      std::move(begin_str), std::move(end_str), status));
+  return std::unique_ptr<LsmScanCursor>(
+      new Cursor(scoped_fd.Release(), lsm_file_mu_, lsm_cache_,
+                 EffectiveLsmBlockCacheLimit(), std::move(committed_snap),
+                 std::move(immutable_snap), std::move(memtable_snap),
+                 std::move(runs_snap), std::move(run_first_blocks),
+                 std::move(begin_str), std::move(end_str), status));
 }
 
 std::vector<std::pair<std::string, std::string>> PageManager::LsmScanRange(
@@ -4025,6 +4273,63 @@ Status PageManager::LsmDestroy(Transaction& txn, page_id_t tree_id) {
   return Status::kSuccess;
 }
 
+Status PageManager::ApplyLsmPutBatchCommit(txn_id_t txn_id, lsn_t commit_lsn,
+                                           const LogRecord& r,
+                                           TransactionCommitState* state) {
+  // What one kLsmPut commit per key would do, under one tree latch. Every key
+  // is an empty-valued put with no pre-image, so the committed image is
+  // "live, empty" whatever else committed on the key; only the in-memory
+  // overlays are consulted for the newer committed LSN. A sorted run cannot
+  // hold a different value for a key of a tree written by LsmInsertBatch
+  // (see page_manager.hpp), so it is not probed per key.
+  NoteCommitReflected(commit_lsn);
+  const lsn_t rec_lsn =
+      r.record_lsn == LogRecord::kUnknownRecordLsn ? commit_lsn : r.record_lsn;
+  const std::vector<std::string> keys = r.LsmBatchKeys();
+  if (keys.empty()) {
+    return StatusError(StatusCode::kCorrupt, "malformed kLsmPutBatch record");
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = GetOrCreateTreeLocked(r.pid);
+  }
+  {
+    std::unique_lock tree_lk(tree->mutex);
+    tree->committed_destroyed = false;
+    for (const std::string& key : keys) {
+      lsn_t existing_lsn = 0;
+      if (auto it = tree->committed_mem.find(key);
+          it != tree->committed_mem.end()) {
+        existing_lsn = it->second.committed_lsn;
+      } else if (auto im = tree->immutable_mem.find(key);
+                 im != tree->immutable_mem.end()) {
+        existing_lsn = im->second.committed_lsn;
+      }
+      tree->SetCommittedEntryLocked(
+          key, LsmTreeState::CommittedEntry{
+                   .value = std::string(),
+                   .deleted = false,
+                   .committed_lsn = std::max(rec_lsn, existing_lsn),
+               });
+      tree->UpdateOrEraseMemtableEntryLocked(
+          key, [&](LsmTreeState::MemEntry& me) {
+            RemoveOneOwnerFromFront(&me.uncommitted_owners, txn_id);
+            return !me.uncommitted_owners.empty();
+          });
+      if (tree->active_uncommitted_ops > 0) {
+        --tree->active_uncommitted_ops;
+      }
+    }
+    AccountTreeMemoryLocked(*tree);
+  }
+  if (state != nullptr) {
+    state->any_lsm_commit = true;
+    state->last_lsm_tree = r.pid;
+  }
+  return Status::kSuccess;
+}
+
 void PageManager::BeginTransactionCommit(txn_id_t txn_id) {
   txn_id_t cur_max = max_committed_txn_id_.load(std::memory_order_relaxed);
   while (txn_id > cur_max && !max_committed_txn_id_.compare_exchange_weak(
@@ -4036,6 +4341,9 @@ void PageManager::BeginTransactionCommit(txn_id_t txn_id) {
 Status PageManager::ApplyTransactionCommitRecord(
     txn_id_t txn_id, lsn_t commit_lsn, const LogRecord& r,
     TransactionCommitState* state) {
+  if (r.type == LogType::kLsmPutBatch) {
+    return ApplyLsmPutBatchCommit(txn_id, commit_lsn, r, state);
+  }
   // Lock-order note: every switch case acquires Page::Latch() BEFORE
   // blocks_mu_ (docs/lock_order.md) and releases blocks_mu_ before faulting an
   // evicted page back in.
@@ -4415,6 +4723,13 @@ void PageManager::BeginTransactionAbort(txn_id_t txn_id) {
 
 void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
                                               const LogRecord& r) {
+  if (r.type == LogType::kLsmPutBatch) {
+    const std::vector<LogRecord> puts = r.ExpandLsmPutBatch();
+    for (const LogRecord& put : std::views::reverse(puts)) {
+      ApplyTransactionAbortRecord(txn_id, put);
+    }
+    return;
+  }
   // Lock-order note: each switch case acquires Page::Latch() BEFORE
   // blocks_mu_ (docs/lock_order.md) and releases blocks_mu_ before faulting an
   // evicted page back in.
@@ -4479,6 +4794,7 @@ void PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
       with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetNextPageImpl(r.undo_pid);
       });
+      NoteRowChainChange();
       break;
     }
     case LogType::kSetRowPagePrev: {
@@ -6601,6 +6917,12 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
 }
 
 Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
+  if (r.type == LogType::kLsmPutBatch) {
+    for (const LogRecord& put : r.ExpandLsmPutBatch()) {
+      RETURN_IF_FAIL(ReplayCommittedRecord(lsn, put));
+    }
+    return Status::kSuccess;
+  }
   // Single-threaded Pass 2 recovery invariant: ReplayCommittedRecord is
   // invoked sequentially in LSN order before the database opens to concurrent
   // traffic, so page content latches are not acquired here.

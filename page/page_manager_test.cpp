@@ -351,6 +351,121 @@ TEST_F(PageManagerTest, AuditLsmScanKeepsOwnWriteUnderForeignOverwrite) {
   ASSERT_SUCCESS(observer.Abort());
 }
 
+TEST_F(PageManagerTest, LsmInsertBatchSkipsLiveKeysAndCommitsTheRest) {
+  constexpr page_id_t tree = 772001;
+  auto seed = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmInsert(seed, tree, "a@p", ""));
+  ASSERT_SUCCESS(seed.PreCommit());
+  auto writer = tm_->Begin();
+  size_t inserted = 0;
+
+  ASSERT_SUCCESS(
+      pm_->LsmInsertBatch(writer, tree, "@p", {"a", "b", "c"}, &inserted));
+
+  EXPECT_EQ(inserted, 2U);
+  EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &writer).size(), 3U);
+  ASSERT_SUCCESS(
+      pm_->LsmInsertBatch(writer, tree, "@p", {"b", "c"}, &inserted));
+  EXPECT_EQ(inserted, 0U);
+  ASSERT_SUCCESS(writer.PreCommit());
+  EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U);
+  auto reader = tm_->Begin();
+  EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &reader).size(), 3U);
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(PageManagerTest, LsmEstimateRangeCountRanksRangesBySize) {
+  constexpr page_id_t tree = 772004;
+  auto writer = tm_->Begin();
+  for (int chunk = 0; chunk < 100; ++chunk) {
+    std::vector<std::string> keys;
+    for (int i = 0; i < 200; ++i) {
+      keys.push_back("b" + std::to_string(100000 + chunk * 200 + i));
+    }
+    ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", keys));
+  }
+  ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", {"a1", "a2", "c1"}));
+  ASSERT_SUCCESS(writer.PreCommit());
+  // Whether the keys sit in memory (exact) or in a run (two half blocks of
+  // slack per run), the long range stays far apart from the short one.
+  for (int pass = 0; pass < 2; ++pass) {
+    const size_t big = pm_->LsmEstimateRangeCount(tree, "b", "c", 1U << 30);
+    const size_t small =
+        pm_->LsmEstimateRangeCount(tree, "a", "a\xFF", 1U << 30);
+    EXPECT_GE(big, 18000U);
+    EXPECT_LE(big, 22100U);
+    EXPECT_GE(small, 1U);
+    EXPECT_LE(small, 2100U);
+    EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "b", "c", 100), 100U);
+    EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "d", "", 1U << 30), 0U);
+    pm_->FlushLsmBuffersForTest(tree);
+  }
+  EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "c", "b", 1U << 30), 0U);
+}
+
+TEST_F(PageManagerTest, LsmInsertBatchRewritesKeysOnlyASortedRunHolds) {
+  constexpr page_id_t tree = 772003;
+  auto first = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmInsertBatch(first, tree, "@p", {"a", "b"}));
+  ASSERT_SUCCESS(first.PreCommit());
+  pm_->FlushLsmBuffersForTest(tree);
+  auto second = tm_->Begin();
+  size_t inserted = 0;
+
+  ASSERT_SUCCESS(
+      pm_->LsmInsertBatch(second, tree, "@p", {"a", "b", "c"}, &inserted));
+  ASSERT_SUCCESS(second.PreCommit());
+
+  EXPECT_GE(inserted, 1U);
+  EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U);
+  auto reader = tm_->Begin();
+  const auto rows = pm_->LsmScanRange(tree, "", "", true, &reader);
+  ASSERT_EQ(rows.size(), 3U);
+  for (const auto& [key, value] : rows) {
+    EXPECT_TRUE(value.empty()) << key;
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(PageManagerTest, LsmInsertBatchConflictsOnKeysHeldByOthers) {
+  constexpr page_id_t tree = 772002;
+  auto first = tm_->Begin();
+  auto second = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmInsertBatch(first, tree, "@p", {"k", "m"}));
+
+  EXPECT_EQ(pm_->LsmInsertBatch(second, tree, "@p", {"j", "k"}).GetCode(),
+            StatusCode::kConflicts);
+
+  EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &second).empty());
+  ASSERT_SUCCESS(first.Abort());
+  size_t inserted = 0;
+  ASSERT_SUCCESS(
+      pm_->LsmInsertBatch(second, tree, "@p", {"j", "k"}, &inserted));
+  EXPECT_EQ(inserted, 2U);
+  ASSERT_SUCCESS(second.PreCommit());
+  EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U);
+}
+
+TEST_F(PageManagerTest, LsmInsertBatchAbortLeavesNoKeyOrOwner) {
+  for (const size_t threshold : {size_t{0}, size_t{1}}) {
+    if (threshold != 0) {
+      tm_->SetWalRereadThresholdBytesForTest(threshold);  // WAL re-read path
+    }
+    const page_id_t tree = 772010 + threshold;
+    auto writer = tm_->Begin();
+    ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "@p", {"x", "y", "z"}));
+    ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "@q", {"x"}));
+    EXPECT_EQ(pm_->LsmScanRange(tree, "", "", true, &writer).size(), 4U);
+
+    ASSERT_SUCCESS(writer.Abort());
+
+    EXPECT_EQ(pm_->LsmUncommittedStateForTest(tree), 0U) << threshold;
+    auto reader = tm_->Begin();
+    EXPECT_TRUE(pm_->LsmScanRange(tree, "", "", true, &reader).empty());
+    ASSERT_SUCCESS(reader.Abort());
+  }
+}
+
 TEST_F(PageManagerTest, PendingLsmDestroyIsVisibleOnlyToItsOwner) {
   constexpr page_id_t tree = 991387;
   auto seed = tm_->Begin();

@@ -475,15 +475,20 @@ bool Transaction::FindPendingLsmWrite(page_id_t root, std::string_view key,
       const auto records = std::views::reverse(staged_records_);
       const auto found =
           std::ranges::find_if(records, [&](const LogRecord& record) {
-            return record.pid == root && record.key == key &&
-                   (record.type == LogType::kLsmPut ||
-                    record.type == LogType::kLsmDelete);
+            return record.pid == root &&
+                   ((record.key == key &&
+                     (record.type == LogType::kLsmPut ||
+                      record.type == LogType::kLsmDelete)) ||
+                    record.LsmBatchContainsKey(key));
           });
       if (found == records.end()) {
         return false;
       }
       *deleted = found->type == LogType::kLsmDelete;
-      *value = *deleted ? std::string() : found->redo_data;
+      // A kLsmPutBatch key always carries the empty value.
+      *value = *deleted || found->type == LogType::kLsmPutBatch
+                   ? std::string()
+                   : found->redo_data;
       return true;
     }
   }
@@ -505,6 +510,11 @@ Status Transaction::ForEachPendingLsmWrite(
             (record.type == LogType::kLsmPut ||
              record.type == LogType::kLsmDelete)) {
           fn(record);
+        } else if (record.pid == root && record.LsmBatchContainsKey(key)) {
+          LogRecord put = LogRecord::LsmPutLogRecord(
+              record.prev_lsn, record.owner, root, key, {});
+          put.record_lsn = record.record_lsn;
+          fn(put);
         }
       }
       return Status::kSuccess;
@@ -1489,6 +1499,13 @@ StatusOr<lsn_t> Transaction::LsmDeleteLog(page_id_t root, std::string_view key,
                                           std::string_view prev_value) {
   return AppendLog(
       LogRecord::LsmDeleteLogRecord(prev_lsn_, txn_id_, root, key, prev_value));
+}
+
+StatusOr<lsn_t> Transaction::LsmPutBatchLog(
+    page_id_t root, std::string_view suffix,
+    const std::vector<std::string>& prefixes) {
+  return AppendLog(LogRecord::LsmPutBatchLogRecord(prev_lsn_, txn_id_, root,
+                                                   suffix, prefixes));
 }
 
 StatusOr<lsn_t> Transaction::LsmDestroyLog(page_id_t root) {

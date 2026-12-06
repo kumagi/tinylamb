@@ -216,9 +216,12 @@ class LsmBlockCache {
 // bytes per cursor (plus decoded rows)).
 class LsmRunCursor {
  public:
+  // `blocks` may be a slice of the run's block list starting at block
+  // `first_block`; the block cache is keyed by the run's own block index.
   LsmRunCursor(int fd, std::mutex& file_mu, LsmBlockCache& cache,
                uint64_t run_id, std::span<const LsmRunBlockMeta> blocks,
-               size_t cache_limit_bytes, bool populate_cache);
+               size_t cache_limit_bytes, bool populate_cache,
+               uint32_t first_block = 0);
 
   Status SeekToFirst();
   Status Seek(std::string_view key);
@@ -246,6 +249,7 @@ class LsmRunCursor {
   LsmBlockCache& cache_;
   uint64_t run_id_{0};
   std::span<const LsmRunBlockMeta> blocks_;
+  uint32_t first_block_{0};
   size_t cache_limit_bytes_{0};
   bool populate_cache_{false};
   size_t block_idx_{0};

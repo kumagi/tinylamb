@@ -1239,8 +1239,11 @@ std::string TopEntryString(const Value& value, std::string_view metric_name,
   std::string out = "{\"value\":";
   if (value.IsNull()) {
     out += "null";
-  } else if (value.type == ValueType::kVarChar) {
-    out += json_text::EncodeJsonString(value.AsStringView());
+  } else if (value.type == ValueType::kVarChar ||
+             value.type == ValueType::kBytes) {
+    // BYTES members are stored like STRING ones: struct text has no BYTES
+    // literal, and b"..." would not be JSON.
+    out += json_text::EncodeJsonString(value.RawBytesView());
   } else if (value.type == ValueType::kDate) {
     out += json_text::EncodeJsonString(FormatDateDays(value.DateDays()));
   } else {
@@ -1955,7 +1958,8 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         if (!row.auxiliary.IsNull()) {
           // Raw text: AsString wraps VARCHAR values in display quotes.
           const Value& delim = row.auxiliary;
-          delimiter_ = delim.type == ValueType::kVarChar
+          delimiter_ = delim.type == ValueType::kVarChar ||
+                               delim.type == ValueType::kBytes
                            ? std::string(delim.value.varchar_value)
                            : delim.AsString();
         } else if (expression->SecondaryArg()) {
@@ -2051,6 +2055,15 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       if (array_values_.empty()) {
         return Value();
       }
+      // STRING_AGG(BYTES[, BYTES]) concatenates raw bytes and returns BYTES;
+      // AsString() would splice the b"..." display form into the result.
+      bool bytes = false;
+      for (const Value& element : array_values_) {
+        if (!element.IsNull()) {
+          bytes = element.type == ValueType::kBytes;
+          break;
+        }
+      }
       std::string out;
       out.reserve(array_values_.size());
       for (size_t i = 0; i < array_values_.size(); ++i) {
@@ -2062,11 +2075,12 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         if (element.IsNull()) {
           continue;
         }
-        out += element.type == ValueType::kVarChar
+        out += element.type == ValueType::kVarChar ||
+                       element.type == ValueType::kBytes
                    ? std::string(element.value.varchar_value)
                    : element.AsString();
       }
-      return Value(std::move(out));
+      return bytes ? Value::Bytes(std::move(out)) : Value(std::move(out));
     }
     case AggregationType::kCountIf:
       return Value(count);

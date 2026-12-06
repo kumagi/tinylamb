@@ -3914,6 +3914,12 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
       *value = *deleted ? std::string() : record.redo_data;
       return true;
     }
+    if (record.owner == txn.ID() && record.pid == root &&
+        record.LsmBatchContainsKey(key)) {
+      *deleted = false;
+      value->clear();
+      return true;
+    }
     // LSN 0 is a valid first record. The transaction's explicit first LSN,
     // not a zero predecessor, identifies the end of its chain. A corrupt
     // prev_lsn that points below first (including 0 when first != 0) is
@@ -3949,6 +3955,11 @@ Status TransactionManager::ForEachPendingLsmWriteViaWal(
             (record.type == LogType::kLsmPut ||
              record.type == LogType::kLsmDelete)) {
           fn(record);
+        } else if (record.pid == root && record.LsmBatchContainsKey(key)) {
+          LogRecord put = LogRecord::LsmPutLogRecord(
+              record.prev_lsn, record.owner, root, key, {});
+          put.record_lsn = record.record_lsn;
+          fn(put);
         }
       },
       "WAL re-read pending LSM scan");
