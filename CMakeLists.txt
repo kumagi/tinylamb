@@ -461,6 +461,7 @@ tinylamb_add_layer(tinylamb_type
         type/column_name.cpp
         type/function.cpp
         type/type.cpp
+        type/vector.cpp
         DEPENDS tinylamb::common)
 
 # Layer 3: page + recovery + transaction (tightly coupled storage foundation).
@@ -489,6 +490,7 @@ tinylamb_add_layer(tinylamb_index
         index/lsm_index.cpp
         index/index.cpp
         index/index_schema.cpp
+        index/hnsw_index.cpp
         DEPENDS tinylamb::page)
 
 # Layer 5: table access (includes index_scan_iterator to avoid table<->index cycle).
@@ -531,6 +533,7 @@ tinylamb_add_layer(tinylamb_table
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
         table/table_statistics.cpp
+        table/vector_statistics.cpp
         index/index_scan_iterator.cpp
         ${TINYLAMB_PAX_SOURCES}
         DEPENDS tinylamb::index)
@@ -1494,6 +1497,7 @@ add_simple_test(plan/plan_extra_test.cpp)
 add_simple_test(executor/executor_extra_test.cpp)
 add_simple_test(database/database_extra_test.cpp)
 add_simple_test(database/out_of_line_storage_test.cpp)
+add_simple_test(database/vector_test.cpp)
 add_simple_test(transaction/transaction_extra_test.cpp)
 add_simple_test(transaction/index_key_history_test.cpp)
 add_simple_test(query/sql_function_coverage_test.cpp)

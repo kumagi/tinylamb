@@ -20,9 +20,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -31,6 +33,7 @@
 #include "common/incarnation.hpp"
 #include "common/status_or.hpp"
 #include "full_scan_iterator.hpp"
+#include "index/hnsw_index.hpp"
 #include "index/index.hpp"
 #include "iterator.hpp"
 #include "page/row_position.hpp"
@@ -82,6 +85,22 @@ struct TablePageDirectory {
   }
 };
 
+struct VectorIndexEntry {
+  IndexSchema sc;
+  uint16_t dim{0};
+  HnswParams params{};
+  uint64_t generation{0};
+  std::shared_ptr<HnswIndex> graph;
+
+  bool operator==(const VectorIndexEntry& rhs) const {
+    return sc == rhs.sc && dim == rhs.dim && params == rhs.params &&
+           generation == rhs.generation;
+  }
+  friend Encoder& operator<<(Encoder& e, const VectorIndexEntry& v);
+  friend Decoder& operator>>(Decoder& d, VectorIndexEntry& v);
+  friend std::ostream& operator<<(std::ostream& o, const VectorIndexEntry& v);
+};
+
 class Table {
  public:
   using ScanMorsel = std::vector<page_id_t>;
@@ -109,6 +128,17 @@ class Table {
   // (table/search_index.hpp). Kept apart from indexes_ so no ordinary access
   // path (equality/range/index-only scans, unique checks) ever sees it.
   Status CreateSearchIndex(Transaction& txn, const IndexSchema& idx);
+  // CREATE VECTOR INDEX: an HNSW cosine-distance index over one VECTOR(n)
+  // column (index/hnsw_index.hpp). Metadata persists in catalog; the in-memory
+  // graph generation is shared via TableIncarnation and rebuilt lazily after
+  // reopen.
+  Status CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
+                           const HnswParams& params = {});
+  [[nodiscard]] StatusOr<std::vector<std::pair<Row, double>>> VectorSearch(
+      Transaction& txn, std::string_view index_name,
+      std::string_view query_payload, size_t k, size_t ef_search = 0,
+      const std::function<bool(const Row&)>& predicate = nullptr,
+      HnswSearchStats* stats = nullptr) const;
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
@@ -292,6 +322,16 @@ class Table {
   [[nodiscard]] const Index& GetSearchIndex(size_t offset) const {
     return search_indexes_.at(offset);
   }
+  [[nodiscard]] size_t VectorIndexCount() const {
+    return vector_indexes_.size();
+  }
+  [[nodiscard]] const VectorIndexEntry& GetVectorIndex(size_t offset) const {
+    return vector_indexes_.at(offset);
+  }
+  [[nodiscard]] const VectorIndexEntry* FindVectorIndex(
+      std::string_view name) const;
+  [[nodiscard]] const VectorIndexEntry* FindVectorIndexForColumn(
+      slot_t col) const;
   // Diagnostics: the row-page chain head/tail (for corruption reports).
   [[nodiscard]] page_id_t FirstPageId() const { return first_pid_; }
   [[nodiscard]] page_id_t LastPageId() const { return last_pid_; }
@@ -410,6 +450,7 @@ class Table {
   uint64_t incarnation_{0};
   std::vector<Index> indexes_{};
   std::vector<Index> search_indexes_{};
+  std::vector<VectorIndexEntry> vector_indexes_{};
   std::shared_ptr<TableIncarnation> incarnation_state_;
 };
 

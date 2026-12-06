@@ -36,6 +36,7 @@
 #include "database/catalog_reader.hpp"
 #include "database/page_storage.hpp"
 #include "database/transaction_context.hpp"
+#include "index/hnsw_index.hpp"
 #include "index/lsm_index.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -178,6 +179,9 @@ class Database final : public CatalogReader {
 
   Status CreateIndex(TransactionContext& ctx, std::string_view schema_name,
                      const IndexSchema& idx);
+  Status CreateVectorIndex(TransactionContext& ctx,
+                           std::string_view schema_name, const IndexSchema& idx,
+                           const HnswParams& params = {});
 
   // ALTER TABLE ... RENAME TO: a catalog-level operation (the Table value
   // is re-serialized under the new canonical name; data and index pages are

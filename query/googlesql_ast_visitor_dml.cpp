@@ -69,6 +69,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb::ast_visitor_detail {
 
@@ -1217,6 +1218,7 @@ struct ColumnTypeInfo {
   TextDomain text_domain{TextDomain::kUnspecified};
   DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
   uint64_t max_length{0};
+  uint16_t vector_dimension{0};
   uint8_t numeric_precision{0};
   uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
 };
@@ -1261,6 +1263,20 @@ Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
       return Status::kSuccess;
     }
     return AstStatus("GoogleSQL AST: invalid length parameter for " + type);
+  }
+  if (type == "vector") {
+    if (params.size() != 1 || params[0]->kind != "IntLiteral") {
+      return AstStatus(
+          "GoogleSQL AST: vector requires a single integer dimension "
+          "VECTOR(n)");
+    }
+    ASSIGN_OR_RETURN(int64_t, dim, (ParseIntLiteral(*params[0])));
+    if (dim < 1 || dim > static_cast<int64_t>(kMaxVectorDimension)) {
+      return AstStatus("GoogleSQL AST: vector dimension out of range (1.." +
+                       std::to_string(kMaxVectorDimension) + ")");
+    }
+    info->vector_dimension = static_cast<uint16_t>(dim);
+    return Status::kSuccess;
   }
   if (type == "numeric" || type == "decimal" || type == "bignumeric") {
     const bool is_big = (type == "bignumeric");
@@ -1397,6 +1413,8 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
                           .text_domain = TextDomain::kTimestamp};
   } else if (type == "bytes") {
     info = ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
+  } else if (type == "vector") {
+    info = ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
   } else if (type == "datetime" || type == "time" || type == "json") {
     info = ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
   } else if (type == "array" || type.starts_with("array<")) {
@@ -1408,6 +1426,11 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
   if (const GoogleSqlAstNode* type_params = schema->Child("TypeParameterList");
       type_params != nullptr) {
     RETURN_IF_FAIL(ParseColumnTypeParameters(*type_params, type, &info));
+  }
+  if (type == "vector" && info.vector_dimension == 0) {
+    return AstError<ColumnTypeInfo>(
+        "GoogleSQL AST: VECTOR column type requires a dimension parameter "
+        "VECTOR(n)");
   }
   return info;
 }
@@ -1685,6 +1708,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       col.SetTextDomain(col_info.text_domain);
       col.SetDeclaredNumericKind(col_info.numeric_kind);
       col.SetMaxLength(col_info.max_length);
+      if (col_info.vector_dimension > 0) {
+        col.SetVectorDimension(col_info.vector_dimension);
+      }
       col.SetNumericParameters(col_info.numeric_precision,
                                col_info.numeric_scale);
       if (column_collation.has_value()) {
@@ -1707,10 +1733,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (attrs != nullptr) {
         if (attrs->Child("PrimaryKeyColumnAttribute") != nullptr &&
             attrs->detail.find("NOT ENFORCED") == std::string::npos) {
-          columns.back() = columns.back()
-                               .WithNotNull(true)
-                               .WithConstraint(
-                                   Constraint(Constraint::kPrimaryKey));
+          columns.back() = columns.back().WithNotNull(true).WithConstraint(
+              Constraint(Constraint::kPrimaryKey));
         }
         if (attrs->Child("NotNullColumnAttribute") != nullptr) {
           columns.back().SetNotNull(true);

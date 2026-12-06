@@ -935,8 +935,10 @@ const RowDecodePlan* FullScanIterator::RowPlan() {
   plan.kept_count = kept.size();
   plan.slot_unsigned.resize(kept.size());
   plan.slot_interval.resize(kept.size());
+  plan.slot_vector.resize(kept.size());
   bool has_unsigned = false;
   bool has_interval = false;
+  bool has_vector = false;
   for (size_t k = 0; k < kept.size(); ++k) {
     plan.stored_slot[kept[k]] = k;
     plan.slot_unsigned[k] =
@@ -948,9 +950,13 @@ const RowDecodePlan* FullScanIterator::RowPlan() {
     plan.slot_interval[k] =
         schema.GetColumn(kept[k]).IsInterval() ? uint8_t{1} : uint8_t{0};
     has_interval = has_interval || plan.slot_interval[k] != 0;
+    plan.slot_vector[k] =
+        schema.GetColumn(kept[k]).IsVector() ? uint8_t{1} : uint8_t{0};
+    has_vector = has_vector || plan.slot_vector[k] != 0;
   }
   plan.has_unsigned = has_unsigned;
   plan.has_interval = has_interval;
+  plan.has_vector = has_vector;
   row_plan_.emplace(std::move(plan));
   return &*row_plan_;
 }

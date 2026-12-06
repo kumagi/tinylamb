@@ -24,6 +24,7 @@
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb::pgwire {
 namespace {
@@ -60,6 +61,12 @@ std::string ValueText(const Value& value) {
     case ValueType::kVarChar:
       return std::string(value.value.varchar_value);
     case ValueType::kBytes: {
+      if (value.IsVector()) {
+        auto formatted = FormatVectorText(value.value.varchar_value);
+        if (formatted.HasValue()) {
+          return formatted.MoveValue();
+        }
+      }
       static constexpr std::string_view kHex = "0123456789abcdef";
       const std::string_view sv = value.value.varchar_value;
       std::string out;
@@ -519,8 +526,31 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
       AppendUint32(wire_out, std::bit_cast<uint32_t>(pg_days));
       return Status::kSuccess;
     }
-    case ValueType::kVarChar:
+    case ValueType::kVarChar: {
+      const std::string_view sv = value.value.varchar_value;
+      if (sv.size() > std::numeric_limits<uint32_t>::max()) {
+        return StatusError(
+            StatusCode::kTooBigData,
+            "PostgreSQL binary DataRow cell exceeds uint32 length");
+      }
+      AppendUint32(wire_out, static_cast<uint32_t>(sv.size()));
+      wire_out->append(sv);
+      return Status::kSuccess;
+    }
     case ValueType::kBytes: {
+      if (value.IsVector()) {
+        std::string encoded;
+        RETURN_IF_FAIL(
+            EncodeVectorPgBinary(value.value.varchar_value, &encoded));
+        if (encoded.size() > std::numeric_limits<uint32_t>::max()) {
+          return StatusError(
+              StatusCode::kTooBigData,
+              "PostgreSQL binary DataRow cell exceeds uint32 length");
+        }
+        AppendUint32(wire_out, static_cast<uint32_t>(encoded.size()));
+        wire_out->append(encoded);
+        return Status::kSuccess;
+      }
       const std::string_view sv = value.value.varchar_value;
       if (sv.size() > std::numeric_limits<uint32_t>::max()) {
         return StatusError(

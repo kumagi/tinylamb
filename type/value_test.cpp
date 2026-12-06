@@ -281,7 +281,7 @@ TEST(ValueTest, ArrayElementTypeMismatchHasTotalOrder) {
 TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   Value value("text");
   EXPECT_TRUE(value.SetCollation(2));
-  EXPECT_FALSE(value.SetCollation(5));
+  EXPECT_FALSE(value.SetCollation(6));
   EXPECT_FALSE(value.SetCollation(255));
   EXPECT_EQ(value.Collation(), 2);
   EXPECT_EQ(value.WithCollation(255).Collation(), 2);
@@ -293,6 +293,9 @@ TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   EXPECT_TRUE(value.SetCollation(4));
   EXPECT_EQ(value.Collation(), 4);
   EXPECT_FALSE(value.IsUnsigned());
+  EXPECT_TRUE(value.SetCollation(5));
+  EXPECT_EQ(value.Collation(), 5);
+  EXPECT_FALSE(value.IsVector());
   // NULL never takes a tag: WithCollation leaves it untouched, and even a
   // direct SetCollation(3) cannot make NULL masquerade as UINT64.
   Value null_value;

@@ -89,6 +89,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -1894,6 +1895,117 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       RETURN_IF_FAIL(checked->TryEvaluate(dummy_row, dummy_schema).GetStatus());
     }
     return expected == 3 ? values[2] : values[0];
+  }
+  if (name_view == "__cast_vector") {
+    if (values.size() != 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__cast_vector requires 2 arguments");
+    }
+    if (values[1].IsNull() || values[1].type != ValueType::kInt64) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__cast_vector requires integer dimension");
+    }
+    uint16_t dim = 0;
+    if (values[1].IsUnsigned()) {
+      const auto udim = static_cast<uint64_t>(values[1].value.int_value);
+      if (udim < 1 || udim > kMaxVectorDimension) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension out of range");
+      }
+      dim = static_cast<uint16_t>(udim);
+    } else {
+      const int64_t sdim = values[1].value.int_value;
+      if (sdim < 1 || sdim > static_cast<int64_t>(kMaxVectorDimension)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension out of range");
+      }
+      dim = static_cast<uint16_t>(sdim);
+    }
+    const Value& val = values[0];
+    if (val.IsNull()) {
+      return Value{};
+    }
+    if (val.IsVector()) {
+      uint16_t actual_dim = 0;
+      RETURN_IF_FAIL(PeekVectorDimension(val.value.varchar_value, &actual_dim));
+      if (actual_dim != dim) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension mismatch: expected " +
+                               std::to_string(dim) + ", got " +
+                               std::to_string(actual_dim));
+      }
+      return val;
+    }
+    if (val.type == ValueType::kArray) {
+      const auto& elements = val.ArrayElements();
+      if (elements.size() != dim) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension mismatch: expected " +
+                               std::to_string(dim) + ", got " +
+                               std::to_string(elements.size()));
+      }
+      std::vector<float> floats;
+      floats.reserve(dim);
+      for (const Value& elem : elements) {
+        if (elem.IsNull()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR elements cannot be NULL");
+        }
+        if (elem.type == ValueType::kInt64) {
+          const float f = elem.IsUnsigned()
+                              ? static_cast<float>(
+                                    static_cast<uint64_t>(elem.value.int_value))
+                              : static_cast<float>(elem.value.int_value);
+          if (!std::isfinite(f)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "VECTOR element overflows float32");
+          }
+          floats.push_back(f);
+        } else if (elem.type == ValueType::kDouble) {
+          const double d = elem.value.double_value;
+          if (!std::isfinite(d)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "VECTOR elements must be finite");
+          }
+          const float f = static_cast<float>(d);
+          if (!std::isfinite(f)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "VECTOR element overflows float32");
+          }
+          floats.push_back(f);
+        } else {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR array elements must be numeric");
+        }
+      }
+      std::string payload;
+      RETURN_IF_FAIL(EncodeVectorPayload(floats, &payload));
+      return Value::VectorFromPayload(payload);
+    }
+    if (val.type == ValueType::kVarChar && !val.IsInterval()) {
+      std::string payload;
+      RETURN_IF_FAIL(ParseVectorText(val.value.varchar_value, dim, &payload));
+      return Value::VectorFromPayload(payload);
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot cast value to VECTOR");
+  }
+  if (name_view == "cosine_distance") {
+    if (values.size() != 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "COSINE_DISTANCE requires 2 arguments");
+    }
+    if (values[0].IsNull() || values[1].IsNull()) {
+      return Value{};
+    }
+    if (!values[0].IsVector() || !values[1].IsVector()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "COSINE_DISTANCE requires VECTOR arguments");
+    }
+    ASSIGN_OR_RETURN(double, dist,
+                     VectorCosineDistance(values[0].value.varchar_value,
+                                          values[1].value.varchar_value));
+    return Value(dist);
   }
   if (name_view == "__pipe_concat") {
     if (values.size() != 2 || !values[0].IsArray()) {
@@ -8362,6 +8474,9 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       return {TypeTag::kInvalid};
     }
   }
+  if (func_name_ == "__cast_vector") {
+    return {TypeTag::kBytes};
+  }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
       func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
@@ -8372,7 +8487,7 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
       func_name_ == "radians" || func_name_ == "degrees" ||
       func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "safe_divide") {
+      func_name_ == "safe_divide" || func_name_ == "cosine_distance") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
@@ -8640,6 +8755,9 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       return {TypeTag::kInvalid};
     }
   }
+  if (func_name_ == "__cast_vector") {
+    return {TypeTag::kBytes};
+  }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
       func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
@@ -8650,7 +8768,7 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
       func_name_ == "radians" || func_name_ == "degrees" ||
       func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "safe_divide") {
+      func_name_ == "safe_divide" || func_name_ == "cosine_distance") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {

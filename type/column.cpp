@@ -16,6 +16,8 @@
 
 #include "type/column.hpp"
 
+#include "type/vector.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -138,6 +140,9 @@ std::string Column::CastTargetTypeName() const {
       return "STRING";
     }
     case ValueType::kBytes: {
+      if (IsVector()) {
+        return "VECTOR(" + std::to_string(max_length_) + ")";
+      }
       if (max_length_ > 0) {
         return "BYTES(" + std::to_string(max_length_) + ")";
       }
@@ -153,6 +158,30 @@ std::string Column::CastTargetTypeName() const {
 Status Column::ValidateAndCoerceValue(Value* value) const {
   if (value == nullptr || value->IsNull()) {
     return Status::kSuccess;
+  }
+  if (IsVector()) {
+    if (value->IsVector()) {
+      uint16_t dim = 0;
+      RETURN_IF_FAIL(PeekVectorDimension(value->value.varchar_value, &dim));
+      if (dim != VectorDimension()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "vector dimension mismatch for column " +
+                               col_name_.name + ": expected " +
+                               std::to_string(VectorDimension()) + ", got " +
+                               std::to_string(dim));
+      }
+      return Status::kSuccess;
+    }
+    if (value->type == ValueType::kVarChar && !value->IsInterval()) {
+      std::string payload;
+      RETURN_IF_FAIL(ParseVectorText(value->value.varchar_value,
+                                     VectorDimension(), &payload));
+      *value = Value::VectorFromPayload(payload);
+      return Status::kSuccess;
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "VECTOR column requires a VECTOR value for column " +
+                           col_name_.name);
   }
   if (type_ == ValueType::kInt64) {
     if (value->type == ValueType::kInt64) {
@@ -279,7 +308,8 @@ Encoder& operator<<(Encoder& a, const Column& c) {
                                 << 6U);
   const uint8_t attr_flags =
       static_cast<uint8_t>((c.not_null_ ? 0x01U : 0U) |
-                           (c.default_value_.has_value() ? 0x02U : 0U));
+                           (c.default_value_.has_value() ? 0x02U : 0U) |
+                           (c.is_vector_ ? 0x04U : 0U));
   a << c.col_name_ << raw_type << flags << c.integer_bits_ << c.max_length_
     << c.numeric_precision_ << c.numeric_scale_ << c.constraint_ << attr_flags;
   if (c.default_value_.has_value()) {
@@ -300,6 +330,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
       numeric_precision >> numeric_scale >> c.constraint_ >> attr_flags;
   const bool attr_not_null = (attr_flags & 0x01U) != 0U;
   const bool attr_has_default = (attr_flags & 0x02U) != 0U;
+  const bool attr_is_vector = (attr_flags & 0x04U) != 0U;
   std::optional<Value> decoded_default;
   if (attr_has_default) {
     Value v;
@@ -383,7 +414,11 @@ Decoder& operator>>(Decoder& e, Column& c) {
     }
   }
 
-  if ((attr_flags & ~0x03U) != 0U) {
+  if ((attr_flags & ~0x07U) != 0U) {
+    valid = false;
+  }
+  if (attr_is_vector &&
+      (!is_bytes || max_length == 0 || max_length > kMaxVectorDimension)) {
     valid = false;
   }
   if (!valid) {
@@ -401,6 +436,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
     c.numeric_precision_ = 0;
     c.numeric_scale_ = Column::kUnspecifiedNumericScale;
     c.not_null_ = false;
+    c.is_vector_ = false;
     c.default_value_.reset();
     return e;
   }
@@ -416,6 +452,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
   c.numeric_precision_ = numeric_precision;
   c.numeric_scale_ = numeric_scale;
   c.not_null_ = attr_not_null;
+  c.is_vector_ = attr_is_vector;
   c.default_value_ = std::move(decoded_default);
   return e;
 }

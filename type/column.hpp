@@ -77,6 +77,9 @@ class Column {
     if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
       max_length_ = 0;
     }
+    if (type_ != ValueType::kBytes) {
+      is_vector_ = false;
+    }
     if (type_ != ValueType::kInt64) {
       unsigned_ = false;
       integer_bits_ = 64;
@@ -198,6 +201,21 @@ class Column {
   [[nodiscard]] std::string CastTargetTypeName() const;
   [[nodiscard]] Status ValidateAndCoerceValue(Value* value) const;
 
+  [[nodiscard]] bool IsVector() const {
+    return type_ == ValueType::kBytes && is_vector_ && max_length_ > 0;
+  }
+  [[nodiscard]] uint16_t VectorDimension() const {
+    return IsVector() ? static_cast<uint16_t>(max_length_) : 0;
+  }
+  void SetVectorDimension(uint16_t dim) {
+    if (dim == 0) {
+      is_vector_ = false;
+      return;
+    }
+    type_ = ValueType::kBytes;
+    is_vector_ = true;
+    max_length_ = dim;
+  }
   [[nodiscard]] bool IsNotNull() const {
     return not_null_ || constraint_.ctype == Constraint::kNotNull ||
            constraint_.ctype == Constraint::kPrimaryKey;
@@ -250,7 +268,8 @@ class Column {
   // excluded from equality to keep round-trips value-stable.
   bool operator==(const Column& rhs) const {
     return type_ == rhs.type_ && unsigned_ == rhs.unsigned_ &&
-           interval_ == rhs.interval_ && col_name_ == rhs.col_name_ &&
+           interval_ == rhs.interval_ && is_vector_ == rhs.is_vector_ &&
+           col_name_ == rhs.col_name_ &&
            constraint_ == rhs.constraint_ && not_null_ == rhs.not_null_ &&
            default_value_ == rhs.default_value_ &&
            integer_bits_ == rhs.integer_bits_ &&
@@ -279,6 +298,7 @@ class Column {
   uint8_t numeric_scale_{kUnspecifiedNumericScale};
   Constraint constraint_{Constraint::kNothing};
   bool not_null_{false};
+  bool is_vector_{false};
   std::optional<Value> default_value_{std::nullopt};
   AccessHint hint_{AccessHint::kUnknown};
   uint8_t scale_{0};

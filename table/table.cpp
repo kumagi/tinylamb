@@ -59,6 +59,7 @@
 #include "type/row.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -285,6 +286,253 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
   return Status::kSuccess;
 }
 
+const VectorIndexEntry* Table::FindVectorIndex(std::string_view name) const {
+  const std::string target = AsciiToLower(name);
+  for (const VectorIndexEntry& entry : vector_indexes_) {
+    if (AsciiToLower(entry.sc.name_) == target) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+const VectorIndexEntry* Table::FindVectorIndexForColumn(slot_t col) const {
+  for (const VectorIndexEntry& entry : vector_indexes_) {
+    if (entry.sc.key_.size() == 1 && entry.sc.key_[0] == col) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
+                                const HnswParams& params) {
+  if (idx.key_.size() != 1 || !idx.include_.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "a vector index covers exactly one column");
+  }
+  if (idx.key_[0] >= schema_.ColumnCount()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector index column out of range");
+  }
+  const Column& col = schema_.GetColumn(idx.key_[0]);
+  if (!col.IsVector()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "a vector index requires a VECTOR column");
+  }
+  const std::string lower_name = AsciiToLower(idx.name_);
+  for (const Index& existing : indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
+  for (const Index& existing : search_indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
+  for (const VectorIndexEntry& existing : vector_indexes_) {
+    if (AsciiToLower(existing.sc.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + idx.name_);
+    }
+  }
+  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  const uint64_t generation = LayoutGeneration();
+  const slot_t col_slot = idx.key_[0];
+  const uint16_t dim = col.VectorDimension();
+  std::vector<std::pair<RowPosition, std::string>> rows;
+  Iterator it = BeginFullScan(txn);
+  while (it.IsValid()) {
+    const Row& row = *it;
+    if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
+        row[col_slot].IsVector()) {
+      const std::string_view payload = row[col_slot].value.varchar_value;
+      rows.emplace_back(it.Position(), std::string(payload));
+    }
+    ++it;
+  }
+  RETURN_IF_FAIL(it.GetStatus());
+  ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, graph,
+                   HnswIndex::Build(dim, rows, params));
+  VectorIndexEntry entry{
+      .sc = idx,
+      .dim = dim,
+      .params = params,
+      .generation = generation,
+      .graph = graph,
+  };
+  vector_indexes_.push_back(std::move(entry));
+  if (incarnation_state_ != nullptr) {
+    incarnation_state_->SetVectorIndexGraphRaw(idx.name_, std::move(graph));
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
+    Transaction& txn, std::string_view index_name,
+    std::string_view query_payload, size_t k, size_t ef_search,
+    const std::function<bool(const Row&)>& predicate,
+    HnswSearchStats* stats) const {
+  const VectorIndexEntry* entry = FindVectorIndex(index_name);
+  if (entry == nullptr) {
+    return StatusError(StatusCode::kNotExists,
+                       "vector index not found: " + std::string(index_name));
+  }
+  uint16_t query_dim = 0;
+  RETURN_IF_FAIL(PeekVectorDimension(query_payload, &query_dim));
+  if (query_dim != entry->dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "vector dimension mismatch: expected " +
+                           std::to_string(entry->dim) + ", got " +
+                           std::to_string(query_dim));
+  }
+  if (k == 0) {
+    return std::vector<std::pair<Row, double>>{};
+  }
+  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  const slot_t col_slot = entry->sc.key_[0];
+
+  std::shared_ptr<const HnswIndex> graph = entry->graph;
+  if (!graph && incarnation_state_ != nullptr) {
+    graph = std::static_pointer_cast<const HnswIndex>(
+        incarnation_state_->GetVectorIndexGraphRaw(entry->sc.name_));
+  }
+  bool rebuilt_now = false;
+  if (!graph) {
+    std::vector<std::pair<RowPosition, std::string>> rows;
+    Iterator it = BeginFullScan(txn);
+    while (it.IsValid()) {
+      const Row& row = *it;
+      if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
+          row[col_slot].IsVector()) {
+        const std::string_view payload = row[col_slot].value.varchar_value;
+        rows.emplace_back(it.Position(), std::string(payload));
+      }
+      ++it;
+    }
+    RETURN_IF_FAIL(it.GetStatus());
+    ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, built,
+                     HnswIndex::Build(entry->dim, rows, entry->params));
+    graph = built;
+    if (incarnation_state_ != nullptr) {
+      incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph);
+    }
+    rebuilt_now = true;
+  }
+
+  std::unordered_map<RowPosition, std::pair<Row, double>> candidate_cache;
+  std::unordered_set<RowPosition> rejected_positions;
+  const auto is_visible = [&](RowPosition pos) -> bool {
+    if (candidate_cache.contains(pos)) {
+      return true;
+    }
+    if (rejected_positions.contains(pos)) {
+      return false;
+    }
+    StatusOr<Row> row_or = Read(txn, pos);
+    if (!row_or.HasValue()) {
+      rejected_positions.insert(pos);
+      return false;
+    }
+    Row& row = row_or.Value();
+    if (col_slot >= row.values_.size() || row[col_slot].IsNull() ||
+        !row[col_slot].IsVector()) {
+      rejected_positions.insert(pos);
+      return false;
+    }
+    if (predicate && !predicate(row)) {
+      rejected_positions.insert(pos);
+      return false;
+    }
+    StatusOr<double> dist_or =
+        VectorCosineDistance(row[col_slot].value.varchar_value, query_payload);
+    if (!dist_or.HasValue() || std::isnan(dist_or.Value())) {
+      rejected_positions.insert(pos);
+      return false;
+    }
+    candidate_cache.emplace(pos,
+                            std::make_pair(std::move(row), dist_or.Value()));
+    return true;
+  };
+
+  std::vector<HnswHit> hits;
+  RETURN_IF_FAIL(
+      graph->Search(query_payload, k, ef_search, is_visible, &hits, stats));
+
+  std::unordered_map<RowPosition, std::pair<Row, double>> merged;
+  merged.reserve(hits.size());
+  for (const HnswHit& hit : hits) {
+    auto it = candidate_cache.find(hit.pos);
+    if (it != candidate_cache.end()) {
+      merged.emplace(hit.pos, std::move(it->second));
+    }
+  }
+
+  // Cover delta rows inserted/updated since the graph generation was built,
+  // or uncommitted writes in the current transaction.
+  const bool need_delta_scan =
+      !rebuilt_now && (LayoutGeneration() != entry->generation ||
+                       RowsRewrittenInPlace() || !txn.IsReadOnly());
+  if (need_delta_scan) {
+    const bool check_rewritten = RowsRewrittenInPlace();
+    Iterator it = BeginFullScan(txn);
+    while (it.IsValid()) {
+      const RowPosition pos = it.Position();
+      if (!merged.contains(pos) &&
+          (check_rewritten || !graph->ContainsPosition(pos))) {
+        const Row& row = *it;
+        if (col_slot < row.values_.size() && !row[col_slot].IsNull() &&
+            row[col_slot].IsVector() && (!predicate || predicate(row))) {
+          StatusOr<double> dist_or = VectorCosineDistance(
+              row[col_slot].value.varchar_value, query_payload);
+          if (dist_or.HasValue() && !std::isnan(dist_or.Value())) {
+            merged.emplace(pos, std::make_pair(row, dist_or.Value()));
+          }
+        }
+      }
+      ++it;
+    }
+    RETURN_IF_FAIL(it.GetStatus());
+  }
+
+  struct RankedCandidate {
+    RowPosition pos;
+    Row row;
+    double distance{0.0};
+  };
+  std::vector<RankedCandidate> ranked;
+  ranked.reserve(merged.size());
+  for (auto& [pos, entry_val] : merged) {
+    ranked.push_back(RankedCandidate{
+        .pos = pos,
+        .row = std::move(entry_val.first),
+        .distance = entry_val.second,
+    });
+  }
+  std::ranges::sort(ranked,
+                    [](const RankedCandidate& a, const RankedCandidate& b) {
+                      if (a.distance != b.distance) {
+                        return a.distance < b.distance;
+                      }
+                      if (a.pos.page_id != b.pos.page_id) {
+                        return a.pos.page_id < b.pos.page_id;
+                      }
+                      return a.pos.slot < b.pos.slot;
+                    });
+  if (ranked.size() > k) {
+    ranked.resize(k);
+  }
+  std::vector<std::pair<Row, double>> result;
+  result.reserve(ranked.size());
+  for (auto& cand : ranked) {
+    result.emplace_back(std::move(cand.row), cand.distance);
+  }
+  return result;
+}
+
 namespace {
 // Canonicalize INT64 signedness tags on write so heap rows and index keys agree
 // with Column::IsUnsigned() (matching Row::TryDeserialize).
@@ -457,9 +705,29 @@ Status Table::CheckRowConstraints(const Row& row) const {
   for (slot_t i = 0; i < schema_.ColumnCount(); ++i) {
     const Column& col = schema_.GetColumn(i);
     if (!row[i].IsNull()) {
-      if (col.Type() == ValueType::kBytes && row[i].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "BYTES column requires a BYTES value");
+      if (col.IsVector()) {
+        if (!row[i].IsVector()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR column requires a VECTOR value");
+        }
+        uint16_t dim = 0;
+        RETURN_IF_FAIL(PeekVectorDimension(row[i].value.varchar_value, &dim));
+        if (dim != col.VectorDimension()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "vector dimension mismatch for column " +
+                                 col.Name().name + ": expected " +
+                                 std::to_string(col.VectorDimension()) +
+                                 ", got " + std::to_string(dim));
+        }
+      } else if (col.Type() == ValueType::kBytes) {
+        if (row[i].type != ValueType::kBytes) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "BYTES column requires a BYTES value");
+        }
+        if (row[i].IsVector()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "BYTES column cannot accept a VECTOR value");
+        }
       }
       if (col.Type() == ValueType::kVarChar &&
           row[i].type == ValueType::kBytes) {
@@ -2731,15 +2999,39 @@ std::unordered_map<slot_t, size_t> Table::AvailableKeyIndex() const {
   return ret;
 }
 
+Encoder& operator<<(Encoder& e, const VectorIndexEntry& v) {
+  e << v.sc << v.dim << v.params.m << v.params.ef_construction
+    << v.params.ef_search << v.params.seed << v.generation;
+  return e;
+}
+
+Decoder& operator>>(Decoder& d, VectorIndexEntry& v) {
+  v.graph.reset();
+  d >> v.sc >> v.dim >> v.params.m >> v.params.ef_construction >>
+      v.params.ef_search >> v.params.seed >> v.generation;
+  return d;
+}
+
+std::ostream& operator<<(std::ostream& o, const VectorIndexEntry& v) {
+  o << "VectorIndexEntry(sc=" << v.sc << ", dim=" << v.dim
+    << ", m=" << v.params.m << ", ef_construction=" << v.params.ef_construction
+    << ", ef_search=" << v.params.ef_search << ")";
+  return o;
+}
+
 bool Table::operator==(const Table& rhs) const {
   return schema_ == rhs.schema_ && first_pid_ == rhs.first_pid_ &&
          last_pid_ == rhs.last_pid_ && incarnation_ == rhs.incarnation_ &&
-         indexes_ == rhs.indexes_ && search_indexes_ == rhs.search_indexes_;
+         indexes_ == rhs.indexes_ && search_indexes_ == rhs.search_indexes_ &&
+         vector_indexes_ == rhs.vector_indexes_;
 }
 
 Encoder& operator<<(Encoder& e, const Table& t) {
   e << t.schema_ << t.first_pid_ << t.last_pid_ << t.indexes_ << t.incarnation_
     << t.search_indexes_;
+  if (!t.vector_indexes_.empty()) {
+    e << t.vector_indexes_;
+  }
   return e;
 }
 
@@ -2775,6 +3067,16 @@ std::ostream& operator<<(std::ostream& o, const Table& t) {
     }
     o << "]";
   }
+  if (!t.vector_indexes_.empty()) {
+    o << ", vector_indexes=[";
+    for (size_t i = 0; i < t.vector_indexes_.size(); i++) {
+      if (i != 0) {
+        o << ", ";
+      }
+      o << t.vector_indexes_[i];
+    }
+    o << "]";
+  }
   o << ")";
   return o;
 }
@@ -2783,12 +3085,16 @@ Decoder& operator>>(Decoder& d, Table& t) {
   d >> t.schema_ >> t.first_pid_ >> t.last_pid_ >> t.indexes_;
   t.incarnation_ = 0;
   t.search_indexes_.clear();
+  t.vector_indexes_.clear();
   // Optional trailing fields, oldest first. AtEnd() must not be asked again
   // once it reported the end: peek() past EOF sets failbit.
   if (!d.AtEnd()) {
     d >> t.incarnation_;
     if (!d.AtEnd()) {
       d >> t.search_indexes_;
+      if (!d.AtEnd()) {
+        d >> t.vector_indexes_;
+      }
     }
   }
   return d;
@@ -2799,10 +3105,14 @@ Decoder& DecodeLegacyTable(Decoder& d, Table& t) {
   d >> t.first_pid_ >> t.last_pid_ >> t.indexes_;
   t.incarnation_ = 0;
   t.search_indexes_.clear();
+  t.vector_indexes_.clear();
   if (!d.AtEnd()) {
     d >> t.incarnation_;
     if (!d.AtEnd()) {
       d >> t.search_indexes_;
+      if (!d.AtEnd()) {
+        d >> t.vector_indexes_;
+      }
     }
   }
   return d;

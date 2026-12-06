@@ -5342,10 +5342,17 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
         return true;
       }
     }
+    for (size_t i = 0; i < table->VectorIndexCount(); ++i) {
+      if (lowercase(table->GetVectorIndex(i).sc.name_) ==
+          lowercase(create.Name())) {
+        return true;
+      }
+    }
     return false;
   };
-  const std::string_view tag =
-      create.Search() ? "CREATE SEARCH INDEX" : "CREATE INDEX";
+  const std::string_view tag = create.Vector()   ? "CREATE VECTOR INDEX"
+                               : create.Search() ? "CREATE SEARCH INDEX"
+                                                 : "CREATE INDEX";
   {
     if (name_taken()) {
       if (!create.IfNotExists()) {
@@ -5378,12 +5385,19 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   RETURN_IF_FAIL(resolve(create.Keys(), &keys, used_keys));
   RETURN_IF_FAIL(resolve(create.Storing(), &storing, used_storing));
   const std::string physical_table(table->GetSchema().Name());
-  const IndexMode mode = create.Search()   ? IndexMode::kSearchBigram
-                         : create.Unique() ? IndexMode::kUnique
-                                           : IndexMode::kNonUnique;
-  RETURN_IF_FAIL(database_->CreateIndex(
-      ctx, physical_table,
-      IndexSchema(create.Name(), std::move(keys), std::move(storing), mode)));
+  if (create.Vector()) {
+    RETURN_IF_FAIL(database_->CreateVectorIndex(
+        ctx, physical_table,
+        IndexSchema(create.Name(), std::move(keys), std::move(storing),
+                    IndexMode::kNonUnique)));
+  } else {
+    const IndexMode mode = create.Search()   ? IndexMode::kSearchBigram
+                           : create.Unique() ? IndexMode::kUnique
+                                             : IndexMode::kNonUnique;
+    RETURN_IF_FAIL(database_->CreateIndex(
+        ctx, physical_table,
+        IndexSchema(create.Name(), std::move(keys), std::move(storing), mode)));
+  }
   ctx.EraseCachedRelation(create.TableName());
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value(std::string(tag)), Value(0)})));

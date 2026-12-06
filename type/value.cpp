@@ -48,6 +48,7 @@
 #include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -904,7 +905,7 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 4) {
+        if ((encoded_type >> 3) > 5) {
           *out_status = Status::kCorrupt;
           return 0;
         }
@@ -990,7 +991,7 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 4) {
+        if ((encoded_type >> 3) > 5) {
           *out_status = Status::kCorrupt;
           return 0;
         }
@@ -1052,6 +1053,12 @@ std::string FormatDoubleShortest(double value) {
       return escaped;
     }
     case ValueType::kBytes: {
+      if (IsVector()) {
+        auto formatted = FormatVectorText(value.varchar_value);
+        if (formatted.HasValue()) {
+          return formatted.MoveValue();
+        }
+      }
       static constexpr std::string_view kHex = "0123456789abcdef";
       std::string out;
       out.reserve(value.varchar_value.size() + 3);
@@ -1249,6 +1256,9 @@ bool Value::EqualsSlow(const Value& rhs) const {
       return false;
     }
     case ValueType::kBytes:
+      if (IsVector() != rhs.IsVector()) {
+        return false;
+      }
       return value.varchar_value == rhs.value.varchar_value;
     case ValueType::kDouble: {
       const double lhs = value.double_value;
@@ -1286,6 +1296,7 @@ std::string EncodeMemcomparableFormatInteger(int64_t in) {
 constexpr uint8_t kMemcomparableUint64 = 6;
 constexpr uint8_t kMemcomparableInterval = 7;
 constexpr uint8_t kMemcomparableBytes = 8;
+constexpr uint8_t kMemcomparableVector = 9;
 
 std::string EncodeMemcomparableFormatUint64(int64_t in) {
   std::string ret(1 + 8, '\0');
@@ -1451,7 +1462,8 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
     case ValueType::kBytes: {
       std::string encoded =
           EncodeMemcomparableFormatVarchar(value.varchar_value);
-      encoded[0] = static_cast<char>(kMemcomparableBytes);
+      encoded[0] = static_cast<char>(IsVector() ? kMemcomparableVector
+                                                : kMemcomparableBytes);
       return encoded;
     }
     case ValueType::kDouble:
@@ -1558,7 +1570,8 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
     case ValueType::kBytes: {
       const size_t n =
           EncodeMemcomparableFormatVarcharTo(dst, value.varchar_value);
-      dst[0] = static_cast<char>(kMemcomparableBytes);
+      dst[0] = static_cast<char>(IsVector() ? kMemcomparableVector
+                                            : kMemcomparableBytes);
       return n;
     }
     case ValueType::kDouble:
@@ -1677,8 +1690,12 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       decoded.value.varchar_value = decoded.owned_data;
       return publish(len + 1);
     }
-    case kMemcomparableBytes: {
+    case kMemcomparableBytes:
+    case kMemcomparableVector: {
       decoded.type = ValueType::kBytes;
+      if (prefix == kMemcomparableVector) {
+        decoded.collation_ = kVectorCollationTag;
+      }
       ASSIGN_OR_RETURN(size_t, len,
                        DecodeMemcomparableFormatVarchar(
                            cursor, end, &decoded.owned_data.Mutable()));
@@ -1849,6 +1866,9 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
       return CompareWithCollation(*this, rhs) < 0;
     }
     case ValueType::kBytes:
+      if (IsVector() != rhs.IsVector()) {
+        return !IsVector();
+      }
       return value.varchar_value < rhs.value.varchar_value;
     case ValueType::kDouble: {
       // Match CompareForOrderBy's canonical order: NULL < NaN < numbers.
@@ -1946,6 +1966,9 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
       return CompareWithCollation(*this, rhs) > 0;
     }
     case ValueType::kBytes:
+      if (IsVector() != rhs.IsVector()) {
+        return IsVector();
+      }
       return value.varchar_value > rhs.value.varchar_value;
     case ValueType::kDouble: {
       const bool l_nan = std::isnan(value.double_value);
@@ -2324,6 +2347,9 @@ int CompareForOrderBy(const Value& a, const Value& b) {
                                       b.value.varchar_value,
                                       /*case_insensitive=*/false);
     case ValueType::kBytes:
+      if (a.IsVector() != b.IsVector()) {
+        return a.IsVector() ? 1 : -1;
+      }
       return a.value.varchar_value < b.value.varchar_value
                  ? -1
                  : (b.value.varchar_value < a.value.varchar_value ? 1 : 0);
@@ -2412,7 +2438,7 @@ Decoder& operator>>(Decoder& e, Value& v) {
   const uint8_t collation = encoded_type >> 3;
   // Reject a corrupt type/collation tag before touching `v`: leaving an
   // invalid ValueType installed makes a later Size()/hash CHECK-fail.
-  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) || collation > 4) {
+  if (raw_type > static_cast<uint8_t>(ValueType::kBytes) || collation > 5) {
     v = Value{};
     e.Fail();
     return e;
@@ -2519,8 +2545,10 @@ uint64_t std::hash<tinylamb::Value>::operator()(
       // unordered containers. Collation-aware callers fold or canonicalize
       // explicitly (HashFoldedForCollation / CanonicalDistinctValue).
       return v.owned_data.StringHash(v.value.varchar_value);
-    case tinylamb::ValueType::kBytes:
-      return v.owned_data.StringHash(v.value.varchar_value);
+    case tinylamb::ValueType::kBytes: {
+      const uint64_t h = v.owned_data.StringHash(v.value.varchar_value);
+      return v.IsVector() ? (h ^ 0x564543544f525631ULL) : h;
+    }
     case tinylamb::ValueType::kDouble: {
       // Canonicalize before hashing so group-key buckets agree with SQL
       // equality: every NaN folds to one pattern and -0/+0 share a bucket.

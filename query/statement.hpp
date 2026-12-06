@@ -248,7 +248,8 @@ class CreateIndexStatement : public Statement {
   CreateIndexStatement(std::string name, std::string table,
                        std::vector<std::string> keys,
                        std::vector<std::string> storing, bool unique,
-                       bool if_not_exists, bool search = false)
+                       bool if_not_exists, bool search = false,
+                       bool vector = false)
       : Statement(StatementType::kCreateIndex),
         name_(std::move(name)),
         table_(std::move(table)),
@@ -256,7 +257,8 @@ class CreateIndexStatement : public Statement {
         storing_(std::move(storing)),
         unique_(unique),
         if_not_exists_(if_not_exists),
-        search_(search) {}
+        search_(search),
+        vector_(vector) {}
   [[nodiscard]] const std::string& Name() const { return name_; }
   [[nodiscard]] const std::string& TableName() const { return table_; }
   [[nodiscard]] const std::vector<std::string>& Keys() const { return keys_; }
@@ -267,10 +269,16 @@ class CreateIndexStatement : public Statement {
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
   // CREATE SEARCH INDEX: a bigram posting index for SEARCH_SUBSTRING.
   [[nodiscard]] bool Search() const { return search_; }
+  // CREATE VECTOR INDEX: an HNSW cosine-distance index over one VECTOR column.
+  [[nodiscard]] bool Vector() const { return vector_; }
+  void SetVector(bool vector) { vector_ = vector; }
   void Dump(std::ostream& o) const override {
     o << "name=" << name_ << " table=" << table_ << " unique=" << unique_;
     if (search_) {
       o << " search=true";
+    }
+    if (vector_) {
+      o << " vector=true";
     }
     if (if_not_exists_) {
       o << " if_not_exists=true";
@@ -297,6 +305,7 @@ class CreateIndexStatement : public Statement {
   std::vector<std::string> keys_, storing_;
   bool unique_, if_not_exists_;
   bool search_{false};
+  bool vector_{false};
 };
 
 class CreateTableStatement : public Statement {

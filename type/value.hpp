@@ -265,7 +265,22 @@ class Value {
   }
   [[nodiscard]] int64_t DateDays() const;
   [[nodiscard]] bool IsArray() const { return type == ValueType::kArray; }
-  [[nodiscard]] bool IsBytes() const { return type == ValueType::kBytes; }
+  [[nodiscard]] bool IsBytes() const {
+    return type == ValueType::kBytes && collation_ != 5;
+  }
+  [[nodiscard]] bool IsVector() const {
+    return type == ValueType::kBytes && collation_ == 5;
+  }
+  void SetVector() {
+    if (type == ValueType::kBytes) {
+      collation_ = 5;
+    }
+  }
+  [[nodiscard]] static Value VectorFromPayload(std::string_view payload) {
+    Value v = Bytes(payload);
+    v.SetVector();
+    return v;
+  }
   [[nodiscard]] const std::vector<Value>& ArrayElements() const;
   [[nodiscard]] const std::string& ArrayElementSqlType() const;
   // The copy/move quartet below keeps scalars (kNull/kInt64/kDouble/kDate) on
@@ -445,6 +460,9 @@ class Value {
         return value.varchar_value == rhs.value.varchar_value;
       }
       case ValueType::kBytes:
+        if (IsVector() != rhs.IsVector()) {
+          return false;
+        }
         return value.varchar_value == rhs.value.varchar_value;
       default:
         break;
@@ -485,6 +503,9 @@ class Value {
           break;
         }
         case ValueType::kBytes:
+          if (IsVector() != rhs.IsVector()) {
+            break;
+          }
           return value.varchar_value < rhs.value.varchar_value;
         default:
           break;
@@ -674,7 +695,7 @@ class Value {
   [[nodiscard]] uint8_t Collation() const { return collation_; }
   // Reject unknown serialized tags without changing the existing value.
   bool SetCollation(uint8_t collation) {
-    if (collation > 4) {
+    if (collation > 5) {
       return false;
     }
     collation_ = collation;
