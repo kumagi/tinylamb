@@ -37,6 +37,7 @@
 #include "common/platform/time_zone.hpp"
 #include "common/set_operation.hpp"
 #include "common/string_util.hpp"
+#include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -1072,7 +1073,12 @@ StatusOr<SelectSource> VisitTableSource(
     const auto* views = FindViewRegistry();
     if (views != nullptr) {
       const auto found_view = views->find(Lower(dotted));
-      if (found_view != views->end()) {
+      const bool shadowed_by_temp_table =
+          found_view != views->end() && !found_view->second.is_temp &&
+          ActiveTempTableDatabaseId() != 0 &&
+          ResolveSessionTempTable(ActiveTempTableDatabaseId(), dotted)
+              .has_value();
+      if (found_view != views->end() && !shadowed_by_temp_table) {
         if (found_view->second.query == nullptr) {
           std::string message =
               "view definition could not be loaded: " + dotted;
@@ -2131,10 +2137,11 @@ UdfRegistryState& UdfRegistryStateForThread() {
 
 void SetUdfSessionScope(uint64_t session_id) {
   UdfRegistryStateForThread().session_id = session_id;
-  // Keep the legacy string-constant ledger in lockstep with the typed,
-  // scope-keyed registries: a name defined by one connection must not resolve
-  // in another that shares the event-loop thread.
+  // Keep the legacy string-constant ledger and TEMP TABLE registry in lockstep
+  // with the typed, scope-keyed registries: a name defined by one connection
+  // must not resolve in another that shares the event-loop thread.
   SetSessionConstantScope(session_id);
+  SetTempTableSessionScope(session_id);
 }
 
 uint64_t UdfSessionScope() { return UdfRegistryStateForThread().session_id; }
@@ -2338,6 +2345,19 @@ std::optional<std::string> FirstSessionTempViewReference(
       node, &shadowed_ctes, [&](const std::string& lowered) {
         auto it = views->find(lowered);
         return it != views->end() && it->second.is_temp;
+      });
+}
+
+std::optional<std::string> FirstSessionTempTableReference(
+    const GoogleSqlAstNode& node, uint64_t db_instance_id) {
+  const auto* temp_tables = FindTempTableRegistry(db_instance_id);
+  if (temp_tables == nullptr || temp_tables->empty()) {
+    return std::nullopt;
+  }
+  std::unordered_set<std::string> shadowed_ctes;
+  return FirstUnshadowedTableRef(
+      node, &shadowed_ctes, [&](const std::string& lowered) {
+        return temp_tables->contains(lowered);
       });
 }
 
@@ -4482,6 +4502,9 @@ bool HasSessionLocalDefinitions() {
       constants != nullptr && !constants->empty()) {
     return true;
   }
+  if (HasAnySessionTempTables()) {
+    return true;
+  }
   return false;
 }
 
@@ -4881,6 +4904,7 @@ void ClearSessionRegistries() {
   t_udf_frames.clear();
   t_udf_bound_masks.clear();
   ClearSessionConstants();
+  ClearSessionTempTables();
 }
 
 }  // namespace tinylamb

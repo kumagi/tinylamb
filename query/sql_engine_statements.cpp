@@ -165,6 +165,54 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     Database* database, TransactionContext& ctx, const Table& target) {
   std::vector<ReferencedByCheck> checks;
   const std::string target_name = std::string(target.GetSchema().Name());
+  // Session-local TEMP TABLEs are hidden from Database::TryListTables and must
+  // never pollute the process-global ReferencedByCache, so scan the current
+  // session's temp registry separately for child FK edges referencing target.
+  const auto append_session_temp_children = [&]() -> Status {
+    if (database == nullptr) {
+      return Status::kSuccess;
+    }
+    const auto* temp_reg = FindTempTableRegistry(database->CatalogInstanceId());
+    if (temp_reg == nullptr || temp_reg->empty()) {
+      return Status::kSuccess;
+    }
+    for (const auto& [logical_name, physical_name] : *temp_reg) {
+      (void)logical_name;
+      StatusOr<std::shared_ptr<Table>> h_child = ctx.GetTable(physical_name);
+      if (!h_child.HasValue()) {
+        if (h_child.GetStatus() == Status::kNotExists) {
+          continue;
+        }
+        return h_child.GetStatus();
+      }
+      Table* child = h_child.Value().get();
+      const Schema& schema = child->GetSchema();
+      for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+        const Constraint& constraint = schema.GetColumn(i).GetConstraint();
+        if (constraint.ctype != Constraint::kForeign) {
+          continue;
+        }
+        std::string parent_table;
+        std::vector<std::string> parent_columns;
+        if (!ParseForeignKeyReference(constraint, &parent_table,
+                                      &parent_columns) ||
+            parent_columns.size() != 1 ||
+            !IdentifierEquals(parent_table, target_name)) {
+          continue;
+        }
+        const int parent_offset =
+            target.GetSchema().Offset(ColumnName("", parent_columns[0]));
+        if (parent_offset < 0) {
+          continue;
+        }
+        checks.push_back(ReferencedByCheck{
+            .child = child,
+            .child_offset = i,
+            .parent_offset = static_cast<size_t>(parent_offset)});
+      }
+    }
+    return Status::kSuccess;
+  };
   if (database != nullptr && !ctx.txn_.IsCatalogDirty() &&
       ctx.txn_.SnapshotTimestamp() >= database->LastCatalogCommitTimestamp()) {
     const uint64_t epoch = database->SchemaEpoch();
@@ -174,17 +222,17 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
       const CachedReferencedByEntry& cache = ReferencedByCache();
       if (cache.database == database && cache.schema_epoch == epoch) {
         const auto found = cache.edges.find(target_lower);
-        if (found == cache.edges.end()) {
-          return checks;
+        if (found != cache.edges.end()) {
+          for (const auto& [child_name, child_offset, parent_offset] :
+               found->second) {
+            ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child,
+                             (ctx.GetTable(child_name)));
+            checks.push_back(ReferencedByCheck{.child = h_child.get(),
+                                               .child_offset = child_offset,
+                                               .parent_offset = parent_offset});
+          }
         }
-        for (const auto& [child_name, child_offset, parent_offset] :
-             found->second) {
-          ASSIGN_OR_RETURN(std::shared_ptr<Table>, h_child,
-                           (ctx.GetTable(child_name)));
-          checks.push_back(ReferencedByCheck{.child = h_child.get(),
-                                             .child_offset = child_offset,
-                                             .parent_offset = parent_offset});
-        }
+        RETURN_IF_FAIL(append_session_temp_children());
         return checks;
       }
     }
@@ -238,6 +286,7 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
       cache.schema_epoch = epoch;
       cache.edges = std::move(built);
     }
+    RETURN_IF_FAIL(append_session_temp_children());
     return checks;
   }
   ASSIGN_OR_RETURN(std::vector<std::string>, table_names,
@@ -271,6 +320,7 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
           .parent_offset = static_cast<size_t>(parent_offset)});
     }
   }
+  RETURN_IF_FAIL(append_session_temp_children());
   return checks;
 }
 
@@ -1045,14 +1095,21 @@ StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
   rows.reserve(tables.size());
   bool any_compacted = false;
   for (const std::string& table : tables) {
-    if (database.AutoCompactTableForAnalyze(ctx, table)) {
+    const std::optional<std::string> temp_phys =
+        ResolveSessionTempTable(database.CatalogInstanceId(), table);
+    const std::string& physical = temp_phys.has_value() ? *temp_phys : table;
+    if (!temp_phys.has_value() &&
+        database.AutoCompactTableForAnalyze(ctx, physical)) {
       any_compacted = true;
     }
-    const Status refreshed = database.RefreshStatistics(ctx, table);
+    const Status refreshed = database.RefreshStatistics(ctx, physical);
     if (refreshed != Status::kSuccess) {
       return refreshed;
     }
     ctx.EraseCachedRelation(table);
+    if (temp_phys.has_value()) {
+      ctx.EraseCachedRelation(physical);
+    }
     StatusOr<std::shared_ptr<TableStatistics>> stats = ctx.GetStats(table);
     if (!stats.HasValue()) {
       return stats.GetStatus();
@@ -1284,8 +1341,9 @@ StatusOr<Executor> ExecuteNestedArrayUpdate(TransactionContext& ctx,
                                       : ConstantValueExp(Value(true));
   query.select_.reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    query.select_.emplace_back(schema.GetColumn(i).Name().name,
-                               ColumnValueExp(schema.GetColumn(i).Name()));
+    const std::string& col_name = schema.GetColumn(i).Name().name;
+    query.select_.emplace_back(
+        col_name, ColumnValueExp(ColumnName(update.TableName(), col_name)));
   }
   query.require_row_position_ = true;
   RETURN_IF_FAIL(query.Rewrite(ctx));
@@ -3109,14 +3167,175 @@ StatusOr<Expression> SqlEngine::DecorateDmlWhere(TransactionContext& ctx,
   return WithExpressionChildren(expression, std::move(children));
 }
 
+namespace {
+
+void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
+                              const std::string& lowered_logical_name,
+                              std::optional<std::string> prev_physical) {
+  using TxnKey = std::pair<const Transaction*, txn_id_t>;
+  struct TxnKeyHash {
+    size_t operator()(const TxnKey& k) const noexcept {
+      return std::hash<const Transaction*>{}(k.first) ^
+             (std::hash<txn_id_t>{}(k.second) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+  struct EntryKey {
+    uint64_t db_id;
+    uint64_t session_scope;
+    std::string logical_name;
+    bool operator==(const EntryKey& o) const = default;
+  };
+  struct EntryKeyHash {
+    size_t operator()(const EntryKey& k) const noexcept {
+      return std::hash<uint64_t>{}(k.db_id) ^
+             (std::hash<uint64_t>{}(k.session_scope) * 0x9e3779b97f4a7c15ULL) ^
+             (std::hash<std::string>{}(k.logical_name) << 1);
+    }
+  };
+  static thread_local std::unordered_map<
+      TxnKey,
+      std::unordered_map<EntryKey, std::weak_ptr<TransactionFinishHook>,
+                         EntryKeyHash>,
+      TxnKeyHash>
+      hooks;
+  const TxnKey txn_key{&txn, txn.ID()};
+  const uint64_t session_scope = TempTableSessionScope();
+  const EntryKey entry_key{db_id, session_scope, lowered_logical_name};
+  auto& per_txn = hooks[txn_key];
+  if (auto it = per_txn.find(entry_key); it != per_txn.end()) {
+    if (!it->second.expired()) {
+      return;
+    }
+    per_txn.erase(it);
+  }
+  class TempTableTxnUndoHook final : public TransactionFinishHook {
+   public:
+    TempTableTxnUndoHook(Database* db_in, uint64_t db_id_in,
+                         uint64_t session_scope_in, std::string key,
+                         std::optional<std::string> orig)
+        : db_(db_in),
+          db_id_(db_id_in),
+          session_scope_(session_scope_in),
+          key_(std::move(key)),
+          orig_(std::move(orig)) {}
+    void OnTransactionFinished(TransactionStatus status) noexcept override {
+      try {
+        if (status == TransactionStatus::kAborted) {
+          struct ScopeGuard {
+            uint64_t saved;
+            explicit ScopeGuard(uint64_t target)
+                : saved(TempTableSessionScope()) {
+              SetTempTableSessionScope(target);
+            }
+            ~ScopeGuard() { SetTempTableSessionScope(saved); }
+          } scope_guard(session_scope_);
+          auto& reg = TempTableRegistry(db_id_);
+          if (orig_.has_value()) {
+            reg[key_] = *orig_;
+          } else {
+            reg.erase(key_);
+          }
+          if (db_ != nullptr) {
+            db_->BumpSchemaEpoch();
+          }
+        }
+      } catch (...) {
+      }
+    }
+
+   private:
+    Database* db_;
+    uint64_t db_id_;
+    uint64_t session_scope_;
+    std::string key_;
+    std::optional<std::string> orig_;
+  };
+  auto hook = std::make_shared<TempTableTxnUndoHook>(
+      db, db_id, session_scope, lowered_logical_name, std::move(prev_physical));
+  std::weak_ptr<TransactionFinishHook> weak_hook(hook);
+  txn.AddFinishHook(std::move(hook));
+  if (hooks.size() >= 64) {
+    for (auto it = hooks.begin(); it != hooks.end();) {
+      for (auto kit = it->second.begin(); kit != it->second.end();) {
+        if (kit->second.expired()) {
+          kit = it->second.erase(kit);
+        } else {
+          ++kit;
+        }
+      }
+      if (it->second.empty()) {
+        it = hooks.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  hooks[txn_key][entry_key] = std::move(weak_hook);
+}
+
+}  // namespace
+
 StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     TransactionContext& ctx, const CreateTableStatement& create) {
   last_dml_table_ = create.TableName();
+  const std::string logical_lower = AsciiToLower(create.TableName());
+  if (IsTempTablePhysicalName(logical_lower)) {
+    last_error_ = "table name prefix " + std::string(kTempTablePhysicalPrefix) +
+                  " is reserved for internal temporary tables";
+    return StatusError(StatusCode::kInvalidArgument, last_error_);
+  }
+  const uint64_t db_id = database_->CatalogInstanceId();
+  const bool is_temp = create.IsTemp();
+  const std::string target_name =
+      is_temp ? MakeTempTablePhysicalName(TempTableSessionScope(),
+                                          create.TableName())
+              : create.TableName();
+  std::optional<std::string> existing_temp_physical;
+  if (is_temp) {
+    existing_temp_physical = ResolveSessionTempTable(db_id, create.TableName());
+  }
   // GoogleSQL: IF NOT EXISTS turns "name already taken" into a no-op
   // success and OR REPLACE drops the existing table first. The visitor
   // rejects the two flags together, so the checks below never interleave.
   bool drop_existing_before_create = false;
-  if (create.IfNotExists() || create.OrReplace()) {
+  if (is_temp) {
+    const bool temp_view_exists = [&]() {
+      const auto* views = FindViewRegistry();
+      if (views == nullptr) {
+        return false;
+      }
+      const auto it = views->find(logical_lower);
+      return it != views->end() && it->second.is_temp;
+    }();
+    if (temp_view_exists) {
+      if (create.IfNotExists()) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("CREATE TABLE"), Value(0)})));
+      }
+      last_error_ = "view " + create.TableName() + " already exists";
+      return StatusError(StatusCode::kAlreadyExists, last_error_);
+    }
+    if (existing_temp_physical.has_value()) {
+      if (create.IfNotExists()) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("CREATE TABLE"), Value(0)})));
+      }
+      if (!create.OrReplace()) {
+        last_error_ = "table " + create.TableName() + " already exists";
+        return StatusError(StatusCode::kAlreadyExists, last_error_);
+      }
+      if (create.IsAsSelect()) {
+        drop_existing_before_create = true;
+      } else {
+        RETURN_IF_FAIL(database_->DropTable(ctx, *existing_temp_physical));
+        RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
+                                 existing_temp_physical);
+        TempTableRegistry(db_id).erase(logical_lower);
+        ctx.EraseCachedRelation(create.TableName());
+        ctx.EraseCachedRelation(*existing_temp_physical);
+      }
+    }
+  } else if (create.IfNotExists() || create.OrReplace()) {
     const bool table_exists =
         database_->GetTable(ctx, create.TableName()).HasValue();
     const bool view_exists =
@@ -3145,6 +3364,46 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       }
     }
   }
+  const auto validate_and_rewrite_fks =
+      [&](std::vector<Column>* cols) -> Status {
+    for (Column& col : *cols) {
+      const Constraint& constraint = col.GetConstraint();
+      if (constraint.ctype != Constraint::kForeign) {
+        continue;
+      }
+      std::string parent_table;
+      std::vector<std::string> parent_columns;
+      if (!ParseForeignKeyReference(constraint, &parent_table,
+                                    &parent_columns) ||
+          parent_columns.size() != 1) {
+        continue;
+      }
+      if (!is_temp) {
+        if (ResolveSessionTempTable(db_id, parent_table).has_value()) {
+          last_error_ = "persistent table cannot have FOREIGN KEY "
+                        "referencing temporary table " +
+                        parent_table;
+          return StatusError(StatusCode::kInvalidArgument, last_error_);
+        }
+      } else {
+        std::string resolved_parent;
+        if (AsciiToLower(parent_table) == logical_lower) {
+          resolved_parent = target_name;
+        } else if (auto parent_phys =
+                       ResolveSessionTempTable(db_id, parent_table);
+                   parent_phys.has_value()) {
+          resolved_parent = std::move(*parent_phys);
+        }
+        if (!resolved_parent.empty()) {
+          col = col.WithConstraint(Constraint(
+              Constraint::kForeign,
+              Value(FormatForeignKeyReference(resolved_parent,
+                                              parent_columns))));
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
   const auto maybe_create_composite_pk = [&](const Table& table) -> Status {
     if (create.PrimaryKeyColumns().size() <= 1) {
       return Status::kSuccess;
@@ -3160,9 +3419,19 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       pk_slots.push_back(static_cast<slot_t>(offset));
     }
     return database_->CreateIndex(
-        ctx, create.TableName(),
-        IndexSchema("__pk_" + create.TableName(), std::move(pk_slots), {},
+        ctx, target_name,
+        IndexSchema("__pk_" + target_name, std::move(pk_slots), {},
                     IndexMode::kUnique));
+  };
+  const auto register_temp_table = [&]() {
+    if (!is_temp) {
+      return;
+    }
+    RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
+                             existing_temp_physical);
+    TempTableRegistry(db_id)[logical_lower] = target_name;
+    ctx.EraseCachedRelation(create.TableName());
+    ctx.EraseCachedRelation(target_name);
   };
   if (create.IsAsSelect()) {
     // Materialize through the relational engine so the star-expanded
@@ -3231,15 +3500,24 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
         }
       }
     }
+    RETURN_IF_FAIL(validate_and_rewrite_fks(&columns));
     if (drop_existing_before_create) {
-      RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
-      RETURN_IF_FAIL(
-          database_->DeleteMaterializedViewDefinition(ctx, create.TableName()));
-      ctx.EraseCachedRelation(create.TableName());
+      if (is_temp) {
+        RETURN_IF_FAIL(database_->DropTable(ctx, *existing_temp_physical));
+        RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
+                                 existing_temp_physical);
+        TempTableRegistry(db_id).erase(logical_lower);
+        ctx.EraseCachedRelation(create.TableName());
+        ctx.EraseCachedRelation(*existing_temp_physical);
+      } else {
+        RETURN_IF_FAIL(database_->DropTable(ctx, create.TableName()));
+        RETURN_IF_FAIL(database_->DeleteMaterializedViewDefinition(
+            ctx, create.TableName()));
+        ctx.EraseCachedRelation(create.TableName());
+      }
     }
-    ASSIGN_OR_RETURN(
-        Table, table,
-        database_->CreateTable(ctx, Schema(create.TableName(), columns)));
+    ASSIGN_OR_RETURN(Table, table,
+                     database_->CreateTable(ctx, Schema(target_name, columns)));
     RETURN_IF_FAIL(maybe_create_composite_pk(table));
     for (auto& row : rows) {
       // Coerce materialized values to the declared column types: the
@@ -3264,13 +3542,16 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
     if (!rows.empty()) {
       table.RebuildLSTableStore(ctx.txn_);
     }
+    register_temp_table();
     return Executor(std::make_shared<ConstantExecutor>(Row(
         {Value("CREATE TABLE"), Value(static_cast<int64_t>(rows.size()))})));
   }
+  std::vector<Column> columns = create.Columns();
+  RETURN_IF_FAIL(validate_and_rewrite_fks(&columns));
   ASSIGN_OR_RETURN(Table, table,
-                   database_->CreateTable(
-                       ctx, Schema(create.TableName(), create.Columns())));
+                   database_->CreateTable(ctx, Schema(target_name, columns)));
   RETURN_IF_FAIL(maybe_create_composite_pk(table));
+  register_temp_table();
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value("CREATE TABLE"), Value(0)})));
 }
@@ -4041,7 +4322,8 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
   proto_sets.reserve(applied.size());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     const Column& column = schema.GetColumn(i);
-    Expression expression = ColumnValueExp(column.Name());
+    Expression expression =
+        ColumnValueExp(ColumnName(update.TableName(), column.Name().name));
     for (size_t j = 0; j < set_clause.size(); ++j) {
       const ColumnName& target = set_clause[j].first;
       if ((target.name == column.Name().name ||
@@ -4330,7 +4612,8 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
     }
   }
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    output.emplace_back(schema.GetColumn(i).Name());
+    output.emplace_back(
+        ColumnName(remove.TableName(), schema.GetColumn(i).Name().name));
   }
   QueryData query;
   query.from_ = {remove.TableName()};
@@ -4396,6 +4679,20 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
 
 StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
                                                const DropTableStatement& drop) {
+  const uint64_t db_id = database_->CatalogInstanceId();
+  const std::optional<std::string> temp_phys =
+      ResolveSessionTempTable(db_id, drop.TableName());
+  if (temp_phys.has_value()) {
+    RETURN_IF_FAIL(database_->DropTable(ctx, *temp_phys));
+    const std::string logical_lower = AsciiToLower(drop.TableName());
+    RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
+                             temp_phys);
+    TempTableRegistry(db_id).erase(logical_lower);
+    ctx.EraseCachedRelation(drop.TableName());
+    ctx.EraseCachedRelation(*temp_phys);
+    return Executor(std::make_shared<ConstantExecutor>(
+        Row({Value("DROP TABLE"), Value(0)})));
+  }
   Status drop_status = database_->DropTable(ctx, drop.TableName());
   if (drop.IfExists() && drop_status == Status::kNotExists) {
     drop_status = Status::kSuccess;
@@ -4677,6 +4974,16 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
               " is a session-local TEMP view; a persistent view cannot "
               "reference it");
     }
+    if (std::optional<std::string> temp_table =
+            ast_visitor_detail::FirstSessionTempTableReference(
+                *query_node, database_->CatalogInstanceId());
+        temp_table.has_value()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "CREATE VIEW: table " + *temp_table +
+              " is a session-local TEMP table; a persistent view cannot "
+              "reference it");
+    }
   }
   if (!create.IsTemp()) {
     // Check and persist under the catalog lock before publishing the session
@@ -4706,6 +5013,15 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
   } else {
     // CREATE TEMP VIEW is session-scoped only; never persist it into the
     // durable catalog so other sessions and restarts do not see it.
+    if (ResolveSessionTempTable(database_->CatalogInstanceId(), create.ViewName())
+            .has_value()) {
+      if (create.IfNotExists()) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("CREATE VIEW"), Value(0)})));
+      }
+      last_error_ = "table " + create.ViewName() + " already exists";
+      return StatusError(StatusCode::kAlreadyExists, last_error_);
+    }
     std::string lowered_name = create.ViewName();
     for (char& c : lowered_name) {
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -4843,11 +5159,13 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   };
   RETURN_IF_FAIL(resolve(create.Keys(), &keys, used_keys));
   RETURN_IF_FAIL(resolve(create.Storing(), &storing, used_storing));
+  const std::string physical_table(table->GetSchema().Name());
   RETURN_IF_FAIL(database_->CreateIndex(
-      ctx, create.TableName(),
+      ctx, physical_table,
       IndexSchema(
           create.Name(), std::move(keys), std::move(storing),
           create.Unique() ? IndexMode::kUnique : IndexMode::kNonUnique)));
+  ctx.EraseCachedRelation(create.TableName());
   return Executor(std::make_shared<ConstantExecutor>(
       Row({Value("CREATE INDEX"), Value(0)})));
 }
@@ -4855,15 +5173,26 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
 StatusOr<Executor> SqlEngine::ExecuteAlterTable(
     TransactionContext& ctx, const AlterTableStatement& alter) {
   const AlterTableAction& action = alter.Action();
+  const uint64_t db_id = database_->CatalogInstanceId();
+  const std::optional<std::string> temp_phys =
+      ResolveSessionTempTable(db_id, alter.TableName());
   switch (action.kind) {
     case AlterTableAction::Kind::kRenameTo: {
+      const std::string lowered_old = AsciiToLower(alter.TableName());
+      const std::string lowered_target = AsciiToLower(action.new_name);
+      if (IsTempTablePhysicalName(lowered_target)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "table name prefix " +
+                               std::string(kTempTablePhysicalPrefix) +
+                               " is reserved for internal temporary tables");
+      }
       // Session-local TEMP views live in ViewRegistry(), invisible to
       // Database::RenameTable. Verify the source table exists first so
       // non-existent tables keep returning kNotExists, then reject target
       // collisions and base-table dependencies against session TEMP views.
-      RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
-      const std::string lowered_old = AsciiToLower(alter.TableName());
-      const std::string lowered_target = AsciiToLower(action.new_name);
+      const std::string& source_physical =
+          temp_phys.has_value() ? *temp_phys : alter.TableName();
+      RETURN_IF_FAIL(database_->GetTable(ctx, source_physical).GetStatus());
       if (const auto* views = FindViewRegistry(); views != nullptr) {
         if (auto it = views->find(lowered_target);
             it != views->end() && it->second.is_temp) {
@@ -4880,6 +5209,32 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
           }
         }
       }
+      if (temp_phys.has_value()) {
+        if (lowered_target == lowered_old) {
+          return Executor(std::make_shared<ConstantExecutor>(
+              Row({Value("ALTER TABLE"), Value(0)})));
+        }
+        if (ResolveSessionTempTable(db_id, action.new_name).has_value()) {
+          return StatusError(StatusCode::kAlreadyExists,
+                             "table " + action.new_name + " already exists");
+        }
+        const std::string new_physical = MakeTempTablePhysicalName(
+            TempTableSessionScope(), action.new_name);
+        RETURN_IF_FAIL(database_->RenameTable(ctx, *temp_phys, new_physical));
+        RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, lowered_old,
+                                 temp_phys);
+        RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, lowered_target,
+                                 std::nullopt);
+        auto& reg = TempTableRegistry(db_id);
+        reg.erase(lowered_old);
+        reg[lowered_target] = new_physical;
+        ctx.EraseCachedRelation(alter.TableName());
+        ctx.EraseCachedRelation(action.new_name);
+        ctx.EraseCachedRelation(*temp_phys);
+        ctx.EraseCachedRelation(new_physical);
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("ALTER TABLE"), Value(0)})));
+      }
       RETURN_IF_FAIL(
           database_->RenameTable(ctx, alter.TableName(), action.new_name));
       ctx.EraseCachedRelation(alter.TableName());
@@ -4891,7 +5246,9 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       // Database::RenameColumn. Reject non-case-only renames on tables
       // referenced by a session TEMP view so the view's stored AST is not
       // silently broken.
-      RETURN_IF_FAIL(database_->GetTable(ctx, alter.TableName()).GetStatus());
+      const std::string& target_physical =
+          temp_phys.has_value() ? *temp_phys : alter.TableName();
+      RETURN_IF_FAIL(database_->GetTable(ctx, target_physical).GetStatus());
       if (AsciiToLower(action.old_column) != AsciiToLower(action.new_name)) {
         const std::string lowered_table = AsciiToLower(alter.TableName());
         if (const auto* views = FindViewRegistry(); views != nullptr) {
@@ -4908,8 +5265,11 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
         }
       }
       RETURN_IF_FAIL(database_->RenameColumn(
-          ctx, alter.TableName(), action.old_column, action.new_name));
+          ctx, target_physical, action.old_column, action.new_name));
       ctx.EraseCachedRelation(alter.TableName());
+      if (temp_phys.has_value()) {
+        ctx.EraseCachedRelation(*temp_phys);
+      }
       return Executor(std::make_shared<ConstantExecutor>(
           Row({Value("ALTER TABLE"), Value(0)})));
     }

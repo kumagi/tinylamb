@@ -91,6 +91,10 @@ std::optional<std::string> FirstSessionLocalUdfReference(
 // to a session-local TEMP view in the current ViewRegistry(), or nullopt.
 std::optional<std::string> FirstSessionTempViewReference(
     const GoogleSqlAstNode& node);
+// Lowered name of the first unshadowed table reference in `node` that resolves
+// to a session-local TEMP table in the current TempTableRegistry(), or nullopt.
+std::optional<std::string> FirstSessionTempTableReference(
+    const GoogleSqlAstNode& node, uint64_t db_instance_id);
 // True when `node` contains an unshadowed table reference matching
 // `lowered_table` (used by ALTER TABLE RENAME to check session TEMP views).
 bool AstReferencesTable(const GoogleSqlAstNode& node,

@@ -1450,12 +1450,13 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
   if (path == nullptr) {
     return AstError<std::unique_ptr<Statement>>("GoogleSQL AST: bad CREATE");
   }
-  // The pinned parser emits "is_if_not_exists" / "is_or_replace" in the
-  // CreateStatement detail (same convention as CREATE VIEW); drop neither.
+  // The pinned parser emits "is_if_not_exists" / "is_or_replace" / "is_temp"
+  // in the CreateStatement detail (same convention as CREATE VIEW).
   const bool if_not_exists =
       root.detail.find("is_if_not_exists") != std::string::npos;
   const bool or_replace =
       root.detail.find("is_or_replace") != std::string::npos;
+  const bool is_temp = root.detail.find("is_temp") != std::string::npos;
   if (if_not_exists && or_replace) {
     return AstError<std::unique_ptr<Statement>>(
         "CREATE TABLE cannot combine IF NOT EXISTS with OR REPLACE");
@@ -1794,7 +1795,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
     ASSIGN_OR_RETURN(std::string, h_tbl, (Path(*path)));
     auto statement = std::make_unique<CreateTableStatement>(
         std::move(h_tbl), std::move(columns), std::move(foreign_keys),
-        std::move(as_query), if_not_exists, or_replace);
+        std::move(as_query), if_not_exists, or_replace, is_temp);
     statement->SetEngine(std::move(create_engine));
     if (!composite_primary_key.empty()) {
       statement->SetPrimaryKeyColumns(std::move(composite_primary_key));
@@ -1807,7 +1808,8 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
     auto statement = std::move(hv214435_0);
     ASSIGN_OR_RETURN(std::string, h_tbl, (Path(*path)));
     auto create = std::make_unique<CreateTableStatement>(
-        std::move(h_tbl), std::move(statement), if_not_exists, or_replace);
+        std::move(h_tbl), std::move(statement), if_not_exists, or_replace,
+        is_temp);
     create->SetEngine(std::move(create_engine));
     return create;
   }

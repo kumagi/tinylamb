@@ -18,9 +18,13 @@
 #define TINYLAMB_TRANSACTION_CONTEXT_HPP
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "common/string_util.hpp"
 #include "database/catalog_reader.hpp"
@@ -28,6 +32,53 @@
 // #include "transaction/transaction_manager.hpp"
 
 namespace tinylamb {
+
+// Physical catalog prefix for session-scoped TEMP TABLEs (#38288).
+// User-supplied table names with this prefix are rejected by DDL, and
+// Database::Create() sweeps any leftover entries on startup/recovery.
+inline constexpr std::string_view kTempTablePhysicalPrefix =
+    "__tinylamb_temp_";
+
+inline bool IsTempTablePhysicalName(std::string_view name) noexcept {
+  return name.starts_with(kTempTablePhysicalPrefix);
+}
+
+using TempTableRegistryMap = std::unordered_map<std::string, std::string>;
+
+uint64_t TempTableSessionScope() noexcept;
+void SetTempTableSessionScope(uint64_t session_id) noexcept;
+
+uint64_t ActiveTempTableDatabaseId() noexcept;
+void SetActiveTempTableDatabaseId(uint64_t db_instance_id) noexcept;
+
+class ScopedActiveTempTableDb {
+ public:
+  explicit ScopedActiveTempTableDb(uint64_t db_instance_id) noexcept
+      : previous_(ActiveTempTableDatabaseId()) {
+    SetActiveTempTableDatabaseId(db_instance_id);
+  }
+  ~ScopedActiveTempTableDb() noexcept {
+    SetActiveTempTableDatabaseId(previous_);
+  }
+  ScopedActiveTempTableDb(const ScopedActiveTempTableDb&) = delete;
+  ScopedActiveTempTableDb& operator=(const ScopedActiveTempTableDb&) = delete;
+  ScopedActiveTempTableDb(ScopedActiveTempTableDb&&) = delete;
+  ScopedActiveTempTableDb& operator=(ScopedActiveTempTableDb&&) = delete;
+
+ private:
+  uint64_t previous_;
+};
+
+std::string MakeTempTablePhysicalName(uint64_t session_id,
+                                      std::string_view logical_name);
+TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id);
+const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id);
+std::optional<std::string> ResolveSessionTempTable(
+    uint64_t db_instance_id, std::string_view logical_name);
+bool HasAnySessionTempTables() noexcept;
+std::vector<std::string> CollectAndClearSessionTempTables(
+    uint64_t db_instance_id);
+void ClearSessionTempTables();
 
 class PageManager;
 class CatalogReader;

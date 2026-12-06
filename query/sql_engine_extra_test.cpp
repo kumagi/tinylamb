@@ -40,7 +40,11 @@ std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
       prepared = engine->Prepare(*ctx, sql);
     }
     if (!prepared.HasValue()) {
-      throw std::runtime_error(engine->LastError());
+      std::string msg = engine->LastError();
+      if (msg.empty()) {
+        msg = prepared.GetStatus().GetMessage();
+      }
+      throw std::runtime_error(sql + " => " + msg);
     }
   }
   std::vector<Row> rows;
@@ -51,7 +55,7 @@ std::vector<Row> RunSql(SqlEngine* engine, TransactionContext* ctx,
   }
   const Status st = prepared.Value()->GetStatus();
   if (st != Status::kSuccess) {
-    throw std::runtime_error(st.GetMessage());
+    throw std::runtime_error(sql + " => " + st.GetMessage());
   }
   return rows;
 }
@@ -886,6 +890,236 @@ TEST_F(SqlEngineExtraTest,
 
   ASSERT_SUCCESS(writer.Abort());
   context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+}
+
+TEST_F(SqlEngineExtraTest, TempTableCrudCtasShadowingAlterAndAnalyze) {
+  struct TempScopeReset {
+    ~TempScopeReset() { ClearSessionTempTables(); }
+  } reset_guard;
+
+  // Reserved internal prefix is rejected for CREATE TABLE and ALTER TABLE.
+  ExpectError("CREATE TABLE __tinylamb_temp_foo(a INT64)");
+  ExpectError("CREATE TEMP TABLE __tinylamb_temp_bar(a INT64)");
+
+  // Basic CREATE TEMP TABLE & CREATE TEMPORARY TABLE + CRUD + qualified names.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE scratch(id INT64 PRIMARY KEY, val INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMPORARY TABLE scratch2(id INT64, label STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO scratch VALUES (1, 10), (2, 20)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO scratch2 VALUES (1, 'one'), (2, 'two')");
+  ExpectQuery(
+      "SELECT scratch.id, scratch.val, scratch2.label "
+      "FROM scratch JOIN scratch2 ON scratch.id = scratch2.id "
+      "ORDER BY scratch.id",
+      {Row({Value(1), Value(10), Value("one")}),
+       Row({Value(2), Value(20), Value("two")})});
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE scratch SET val = val + 5 WHERE id = 1");
+  RunSql(engine_.get(), context_.get(), "DELETE FROM scratch WHERE id = 2");
+  ExpectQuery("SELECT id, val FROM scratch ORDER BY id",
+              {Row({Value(1), Value(15)})});
+
+  // MERGE targeting a TEMP TABLE.
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO scratch USING scratch2 ON scratch.id = scratch2.id "
+         "WHEN MATCHED THEN UPDATE SET val = 99 "
+         "WHEN NOT MATCHED THEN INSERT (id, val) VALUES (scratch2.id, 42)");
+  ExpectQuery("SELECT id, val FROM scratch ORDER BY id",
+              {Row({Value(1), Value(99)}), Row({Value(2), Value(42)})});
+
+  // CREATE INDEX, ANALYZE, and EXPLAIN on a TEMP TABLE.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE INDEX idx_scratch_val ON scratch(val)");
+  ExpectQuery("ANALYZE scratch",
+              {Row({Value("ANALYZE"), Value("scratch"), Value(2)})});
+  const auto plan = RunSql(engine_.get(), context_.get(),
+                           "EXPLAIN SELECT id FROM scratch WHERE val = 99");
+  EXPECT_FALSE(plan.empty());
+
+  // IF NOT EXISTS, CTAS, and self-referencing OR REPLACE.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE IF NOT EXISTS scratch(x INT64)");
+  ExpectScalar("SELECT COUNT(*) FROM scratch", Value(2));
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE ctas_tmp AS SELECT id, val * 2 AS v2 FROM scratch");
+  ExpectQuery("SELECT id, v2 FROM ctas_tmp ORDER BY id",
+              {Row({Value(1), Value(198)}), Row({Value(2), Value(84)})});
+  RunSql(engine_.get(), context_.get(),
+         "CREATE OR REPLACE TEMP TABLE ctas_tmp AS "
+         "SELECT id, v2 + 1 AS v2 FROM ctas_tmp");
+  ExpectQuery("SELECT id, v2 FROM ctas_tmp ORDER BY id",
+              {Row({Value(1), Value(199)}), Row({Value(2), Value(85)})});
+
+  // ALTER TABLE RENAME TO and RENAME COLUMN on a TEMP TABLE.
+  ExpectError("ALTER TABLE scratch2 RENAME TO __tinylamb_temp_illegal");
+  RunSql(engine_.get(), context_.get(),
+         "ALTER TABLE scratch2 RENAME TO scratch2_renamed");
+  ExpectError("SELECT * FROM scratch2");
+  RunSql(engine_.get(), context_.get(),
+         "ALTER TABLE scratch2_renamed RENAME COLUMN label TO tag");
+  ExpectQuery("SELECT id, tag FROM scratch2_renamed ORDER BY id",
+              {Row({Value(1), Value("one")}), Row({Value(2), Value("two")})});
+
+  // Shadowing a persistent table `t`: writes hit TEMP TABLE, DROP reveals `t`.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE t(k INT64, note STRING)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t VALUES (99, 'temp')");
+  ExpectQuery("SELECT t.k, t.note FROM t", {Row({Value(99), Value("temp")})});
+  RunSql(engine_.get(), context_.get(), "DROP TABLE t");
+  ExpectScalar("SELECT COUNT(*) FROM t", Value(3));
+
+  // Shadowing a persistent view: TEMP TABLE takes precedence until dropped.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VIEW pv_shadow AS SELECT 100 AS n");
+  ExpectScalar("SELECT n FROM pv_shadow", Value(100));
+  RunSql(engine_.get(), context_.get(), "CREATE TEMP TABLE pv_shadow(n INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO pv_shadow VALUES (200)");
+  ExpectScalar("SELECT n FROM pv_shadow", Value(200));
+  RunSql(engine_.get(), context_.get(), "DROP TABLE pv_shadow");
+  ExpectScalar("SELECT n FROM pv_shadow", Value(100));
+
+  // Database::TryListTables hides internal physical temp tables.
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, listed,
+                        database_->TryListTables(*context_));
+  for (const std::string& name : listed) {
+    EXPECT_FALSE(IsTempTablePhysicalName(name)) << name;
+  }
+}
+
+TEST_F(SqlEngineExtraTest, TempTableRollbackAndReopenCleanup) {
+  struct TempScopeReset {
+    ~TempScopeReset() { ClearSessionTempTables(); }
+  } reset_guard;
+
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  // 1) Aborting CREATE TEMP TABLE removes registry entry and physical table.
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE rolled_back(a INT64)");
+    RunSql(engine_.get(), &txn, "INSERT INTO rolled_back VALUES (1)");
+    ASSERT_SUCCESS(txn.Abort());
+  }
+  {
+    auto txn = database_->BeginContext();
+    EXPECT_FALSE(engine_->Execute(txn, "SELECT * FROM rolled_back").HasValue());
+    ASSERT_SUCCESS(txn.Abort());
+  }
+
+  // 2) Commit a TEMP TABLE, then abort DROP TABLE and abort ALTER RENAME TO.
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "CREATE TEMP TABLE kept(a INT64 PRIMARY KEY)");
+    RunSql(engine_.get(), &txn, "INSERT INTO kept VALUES (7)");
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  {
+    auto txn = database_->BeginContext();
+    RunSql(engine_.get(), &txn, "DROP TABLE kept");
+    EXPECT_FALSE(engine_->Execute(txn, "SELECT * FROM kept").HasValue());
+    ASSERT_SUCCESS(txn.Abort());
+  }
+  {
+    auto txn = database_->BeginContext();
+    EXPECT_EQ(RunSql(engine_.get(), &txn, "SELECT a FROM kept"),
+              (std::vector<Row>{Row({Value(7)})}));
+    RunSql(engine_.get(), &txn, "ALTER TABLE kept RENAME TO kept_moved");
+    ASSERT_SUCCESS(txn.Abort());
+  }
+  {
+    auto txn = database_->BeginContext();
+    EXPECT_EQ(RunSql(engine_.get(), &txn, "SELECT a FROM kept"),
+              (std::vector<Row>{Row({Value(7)})}));
+    EXPECT_FALSE(engine_->Execute(txn, "SELECT * FROM kept_moved").HasValue());
+    // Also add a child TEMP TABLE referencing `kept` to verify multi-pass
+    // orphan sweep on Database::Create reopen.
+    RunSql(engine_.get(), &txn,
+           "CREATE TEMP TABLE kept_child(id INT64, pid INT64 REFERENCES "
+           "kept(a))");
+    RunSql(engine_.get(), &txn, "INSERT INTO kept_child VALUES (1, 7)");
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  // 3) Reopen the Database without explicit session cleanup: leftover physical
+  // temp tables (including FK chains) must be swept on open.
+  context_.reset();
+  engine_.reset();
+  database_.reset();
+  database_ = Database::Create(path_).MoveValue();
+  ASSERT_NE(database_, nullptr);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+  EXPECT_FALSE(engine_->Execute(*context_, "SELECT * FROM kept").HasValue());
+  EXPECT_FALSE(
+      engine_->Execute(*context_, "SELECT * FROM kept_child").HasValue());
+  // Persistent table `t` survived intact.
+  ExpectScalar("SELECT COUNT(*) FROM t", Value(3));
+}
+
+TEST_F(SqlEngineExtraTest, TempTablePersistentViewAndForeignKeyRules) {
+  struct TempScopeReset {
+    ~TempScopeReset() { ClearSessionTempTables(); }
+  } reset_guard;
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE p_parent(id INT64 PRIMARY KEY)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO p_parent VALUES (1), (2)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE t_parent(id INT64 PRIMARY KEY)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_parent VALUES (10)");
+
+  // Persistent VIEW referencing TEMP TABLE is forbidden; TEMP VIEW is allowed.
+  ExpectError("CREATE VIEW bad_pview AS SELECT id FROM t_parent");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP VIEW good_tview AS SELECT id FROM t_parent");
+  ExpectScalar("SELECT id FROM good_tview", Value(10));
+
+  // Persistent TABLE FK referencing TEMP TABLE is forbidden.
+  ExpectError(
+      "CREATE TABLE bad_pchild(id INT64, tid INT64 REFERENCES t_parent(id))");
+
+  // TEMP TABLE FK referencing persistent TABLE works (both forward & reverse).
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE t_child_p(id INT64, pid INT64 REFERENCES "
+         "p_parent(id))");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_child_p VALUES (1, 1)");
+  {
+    auto bad_ins =
+        engine_->Execute(*context_, "INSERT INTO t_child_p VALUES (2, 999)");
+    ASSERT_TRUE(bad_ins.HasValue());
+    bad_ins.Value().Drain();
+    EXPECT_NE(bad_ins.Value().GetStatus(), Status::kSuccess);
+  }
+  {
+    auto bad_del =
+        engine_->Execute(*context_, "DELETE FROM p_parent WHERE id = 1");
+    ASSERT_TRUE(bad_del.HasValue());
+    bad_del.Value().Drain();
+    EXPECT_NE(bad_del.Value().GetStatus(), Status::kSuccess);
+  }
+
+  // TEMP TABLE FK referencing another TEMP TABLE works (forward & reverse).
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP TABLE t_child_t(id INT64, tid INT64 REFERENCES "
+         "t_parent(id))");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_child_t VALUES (1, 10)");
+  {
+    auto bad_ins =
+        engine_->Execute(*context_, "INSERT INTO t_child_t VALUES (2, 999)");
+    ASSERT_TRUE(bad_ins.HasValue());
+    bad_ins.Value().Drain();
+    EXPECT_NE(bad_ins.Value().GetStatus(), Status::kSuccess);
+  }
+  {
+    auto bad_del =
+        engine_->Execute(*context_, "DELETE FROM t_parent WHERE id = 10");
+    ASSERT_TRUE(bad_del.HasValue());
+    bad_del.Value().Drain();
+    EXPECT_NE(bad_del.Value().GetStatus(), Status::kSuccess);
+  }
 }
 
 }  // namespace tinylamb

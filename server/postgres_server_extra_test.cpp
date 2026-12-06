@@ -57,6 +57,14 @@ TEST(PostgresServerExtraTest, TempObjectClassifierKeepsSevenWordSpelling) {
       "CREATE OR REPLACE TEMPORARY AGGREGATE FUNCTION f()"));
   EXPECT_TRUE(
       PostgresServer::RegistersTempObject("CREATE TEMP VIEW v AS SELECT 1"));
+  EXPECT_TRUE(
+      PostgresServer::RegistersTempObject("CREATE TEMP TABLE t(x INT64)"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE TEMPORARY TABLE t(x INT64)"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE OR REPLACE TEMP TABLE t AS SELECT 1 AS x"));
+  EXPECT_TRUE(PostgresServer::RegistersTempObject(
+      "CREATE TEMP TABLE IF NOT EXISTS t(x INT64)"));
   EXPECT_TRUE(PostgresServer::RegistersTempObject(
       "CREATE OR REPLACE TEMP CONSTANT c AS 1"));
   EXPECT_TRUE(PostgresServer::RegistersTempObject(
@@ -4860,6 +4868,125 @@ TEST(PostgresServerExtraTest, WorkerLiteralRefreshZeroRowStreamAndDisconnect) {
                                  "INSERT INTO tail_d VALUES (9999, 'x');")));
     EXPECT_NE(ReadUntilReady(ci).find("XX000"), std::string::npos);
   }
+}
+
+TEST(PostgresServerExtraTest,
+     TempTableSessionIsolationDisconnectCleanupAndRestartSweep) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string path = "postgres_temp_table_iso-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread server_thread(
+        [&] { EXPECT_EQ(server.Run(&error), 0) << error; });
+    StopGuard guard(&server);
+
+    const int c1 = ConnectClient(server.BoundPort());
+    const int c2 = ConnectClient(server.BoundPort());
+    const int c3 = ConnectClient(server.BoundPort());
+    ASSERT_GE(c1, 0);
+    ASSERT_GE(c2, 0);
+    ASSERT_GE(c3, 0);
+    FdGuard g2(c2);
+    FdGuard g3(c3);
+
+    const auto run = [](int fd, const std::string& sql) {
+      EXPECT_TRUE(SendAll(fd, QueryMessage(sql)));
+      return ReadUntilReady(fd);
+    };
+
+    // Create a persistent table shared across all sessions.
+    ASSERT_EQ(
+        ReadyForQueryStatus(run(c1, "CREATE TABLE shared_t(id INT64, v INT64);"
+                                    "INSERT INTO shared_t VALUES (1, 100);")),
+        'I');
+
+    // Session 1 creates a shadowing TEMP TABLE and a private TEMP TABLE.
+    const std::string c1_setup =
+        run(c1, "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
+                "INSERT INTO shared_t VALUES (1, 111);"
+                "CREATE TEMP TABLE only_c1(x INT64);"
+                "INSERT INTO only_c1 VALUES (10);");
+    ASSERT_EQ(c1_setup.find("ERROR"), std::string::npos) << c1_setup;
+    ASSERT_EQ(ReadyForQueryStatus(c1_setup), 'I');
+
+    // Session 2 creates its own shadowing TEMP TABLE with different data.
+    const std::string c2_setup =
+        run(c2, "CREATE TEMP TABLE shared_t(id INT64, v INT64);"
+                "INSERT INTO shared_t VALUES (1, 222);");
+    ASSERT_EQ(c2_setup.find("ERROR"), std::string::npos) << c2_setup;
+    ASSERT_EQ(ReadyForQueryStatus(c2_setup), 'I');
+
+    // Each session sees its own view of `shared_t`, and `only_c1` is isolated.
+    EXPECT_NE(run(c1, "SELECT v FROM shared_t;")
+                  .find(pgwire::DataRow(Row({Value(111)}))),
+              std::string::npos);
+    EXPECT_NE(run(c1, "SELECT x FROM only_c1;")
+                  .find(pgwire::DataRow(Row({Value(10)}))),
+              std::string::npos);
+    EXPECT_NE(run(c2, "SELECT v FROM shared_t;")
+                  .find(pgwire::DataRow(Row({Value(222)}))),
+              std::string::npos);
+    EXPECT_NE(run(c2, "SELECT x FROM only_c1;").find("ERROR"),
+              std::string::npos);
+    EXPECT_NE(run(c3, "SELECT v FROM shared_t;")
+                  .find(pgwire::DataRow(Row({Value(100)}))),
+              std::string::npos);
+    EXPECT_NE(run(c3, "SELECT x FROM only_c1;").find("ERROR"),
+              std::string::npos);
+
+    // Persistent VIEW referencing TEMP TABLE is rejected on the wire.
+    EXPECT_NE(
+        run(c1, "CREATE VIEW bad_pv AS SELECT x FROM only_c1;").find("ERROR"),
+        std::string::npos);
+
+    // Disconnect Session 1: its TEMP TABLEs are cleaned up without affecting
+    // Session 2 or the persistent table.
+    close(c1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    EXPECT_NE(run(c2, "SELECT v FROM shared_t;")
+                  .find(pgwire::DataRow(Row({Value(222)}))),
+              std::string::npos);
+    EXPECT_NE(run(c3, "SELECT v FROM shared_t;")
+                  .find(pgwire::DataRow(Row({Value(100)}))),
+              std::string::npos);
+
+    // Leave Session 2 with an open transaction creating another TEMP TABLE
+    // when disconnecting and shutting down.
+    ASSERT_EQ(
+        ReadyForQueryStatus(
+            run(c2, "BEGIN; CREATE TEMP TABLE uncommitted_c2(x INT64);")),
+        'T');
+
+    server.RequestStop();
+    server_thread.join();
+  }
+
+  // Reopen the database directly and verify persistent data survived and zero
+  // internal temp tables remain.
+  auto database = Database::Create(path).MoveValue();
+  ASSERT_NE(database, nullptr);
+  {
+    auto ctx = database->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, tables,
+                          database->TryListTables(ctx));
+    for (const std::string& name : tables) {
+      EXPECT_FALSE(IsTempTablePhysicalName(name)) << name;
+    }
+    SqlEngine engine(*database);
+    auto res = engine.Execute(ctx, "SELECT v FROM shared_t");
+    ASSERT_TRUE(res.HasValue()) << engine.LastError();
+    EXPECT_EQ(res.Value().Collect(), std::vector<Row>({Row({Value(100)})}));
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  database->DeleteAll();
 }
 
 }  // namespace tinylamb

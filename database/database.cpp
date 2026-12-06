@@ -977,7 +977,42 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
   ASSIGN_OR_RETURN(BPlusTree, functions,
                    BPlusTree::Open(ctx.txn_, kDefaultFunctionRoot));
   database->functions_ = functions;
+  std::vector<std::string> orphaned_temp_tables;
+  {
+    BPlusTreeIterator iter = database->catalog_.Begin(ctx.txn_);
+    for (; iter.IsValid(); ++iter) {
+      if (IsTempTablePhysicalName(iter.Key())) {
+        orphaned_temp_tables.push_back(iter.Key());
+      }
+    }
+    RETURN_IF_FAIL(iter.GetStatus());
+  }
   RETURN_IF_FAIL(ctx.txn_.PreCommit());
+  if (!orphaned_temp_tables.empty()) {
+    auto cleanup_ctx = database->BeginContext();
+    std::vector<std::string> remaining = std::move(orphaned_temp_tables);
+    bool progress = true;
+    while (!remaining.empty() && progress) {
+      progress = false;
+      std::vector<std::string> next_remaining;
+      for (const std::string& temp_name : remaining) {
+        const Status drop_st = database->DropTable(cleanup_ctx, temp_name);
+        if (drop_st == Status::kSuccess || drop_st == Status::kNotExists) {
+          progress = true;
+        } else if (drop_st == Status::kConflicts) {
+          next_remaining.push_back(temp_name);
+        } else {
+          return drop_st;
+        }
+      }
+      remaining = std::move(next_remaining);
+    }
+    if (!remaining.empty()) {
+      return StatusError(StatusCode::kConflicts,
+                         "failed to drop orphaned temporary tables on open");
+    }
+    RETURN_IF_FAIL(cleanup_ctx.PreCommit());
+  }
   // Register only a successfully initialized database. If Create() fails
   // after opening a path, a later process may create a database with the same
   // name before this process exits; the exit-time sweep must not unlink that
@@ -2610,6 +2645,9 @@ StatusOr<std::vector<std::string>> Database::TryListTables(
   std::vector<std::string> names;
   BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
   for (; iter.IsValid(); ++iter) {
+    if (IsTempTablePhysicalName(iter.Key())) {
+      continue;
+    }
     names.push_back(iter.Key());
   }
   RETURN_IF_FAIL(iter.GetStatus());
