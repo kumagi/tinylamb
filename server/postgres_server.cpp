@@ -1275,6 +1275,8 @@ class PostgresServer::
     size_t chunk_row_count{0};
     std::vector<std::string> column_names;
     std::vector<ValueType> column_types;
+    std::vector<Column> columns;
+    std::vector<pgwire::ColumnDescription> column_descriptions;
     std::vector<uint16_t> result_formats;
     size_t row_count{0};
     bool header_sent{false};
@@ -3186,7 +3188,8 @@ class PostgresServer::
             probed_types = result.ColumnTypes();
             if (col_count <= std::numeric_limits<uint16_t>::max()) {
               row_desc_wire = pgwire::RowDescription(BuildColumnDescriptions(
-                  result.ColumnNames(), Row(), col_count, probed_types));
+                  result.ColumnNames(), Row(), col_count, probed_types,
+                  result.Columns()));
             }
           }
         }
@@ -3303,7 +3306,7 @@ class PostgresServer::
           if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
             row_desc_wire = pgwire::RowDescription(
                 BuildColumnDescriptions(result.ColumnNames(), Row(), col_count,
-                                        probed_types),
+                                        probed_types, result.Columns()),
                 portal.result_formats);
           }
         }
@@ -3440,10 +3443,12 @@ class PostgresServer::
                 return;
               }
               if (!stream->header_sent) {
+                stream->column_descriptions = BuildColumnDescriptions(
+                    stream->column_names, Row(), stream->column_names.size(),
+                    stream->column_types, stream->columns);
                 if (stream->emit_row_description) {
-                  auto row_desc = BuildRowDescriptionWire(
-                      stream->column_names, Row(), stream->column_names.size(),
-                      stream->column_types, stream->result_formats);
+                  auto row_desc = pgwire::TryRowDescription(
+                      stream->column_descriptions, stream->result_formats);
                   if (!row_desc.HasValue()) {
                     fail_stream(row_desc.GetStatus().GetMessage(), "54001");
                     return;
@@ -3497,11 +3502,13 @@ class PostgresServer::
               return;
             }
             if (!stream->header_sent) {
+              stream->column_descriptions = BuildColumnDescriptions(
+                  stream->column_names, stream->chunk.RowAt(0),
+                  stream->column_names.size(), stream->column_types,
+                  stream->columns);
               if (stream->emit_row_description) {
-                auto row_desc = BuildRowDescriptionWire(
-                    stream->column_names, stream->chunk.RowAt(0),
-                    stream->column_names.size(), stream->column_types,
-                    stream->result_formats);
+                auto row_desc = pgwire::TryRowDescription(
+                    stream->column_descriptions, stream->result_formats);
                 if (!row_desc.HasValue()) {
                   fail_stream(row_desc.GetStatus().GetMessage(), "54001");
                   return;
@@ -3525,7 +3532,7 @@ class PostgresServer::
           const Status row_st = pgwire::AppendDataRowsFromChunk(
               &wire, stream->chunk, stream->chunk_row_offset,
               stream->chunk_row_offset + want, byte_budget,
-              stream->result_formats, &written);
+              stream->result_formats, &written, stream->column_descriptions);
           if (row_st != Status::kSuccess) {
             fail_stream(row_st.GetMessage(),
                         SqlStateForStatus(row_st, "XX000"));
@@ -3996,6 +4003,7 @@ class PostgresServer::
         auto stream = std::make_unique<ActiveSelectStream>();
         stream->column_names = result->ColumnNames();
         stream->column_types = result->ColumnTypes();
+        stream->columns = result->Columns();
         stream->result_formats = portal.result_formats;
         stream->emit_row_description = !(portal.described && portal.is_select);
         stream->emit_ready_for_query_on_finish = false;
@@ -4476,6 +4484,7 @@ class PostgresServer::
         auto stream = std::make_unique<ActiveSelectStream>();
         stream->column_names = result->ColumnNames();
         stream->column_types = result->ColumnTypes();
+        stream->columns = result->Columns();
         stream->result = std::make_unique<QueryResult>(std::move(*result));
         result.reset();
         std::string wire;
@@ -4616,7 +4625,8 @@ class PostgresServer::
 
   static std::vector<pgwire::ColumnDescription> BuildColumnDescriptions(
       const std::vector<std::string>& names, const Row& sample,
-      size_t fallback_count, const std::vector<ValueType>& declared_types) {
+      size_t fallback_count, const std::vector<ValueType>& declared_types,
+      const std::vector<Column>& declared_columns = {}) {
     size_t column_count = names.empty() ? fallback_count : names.size();
     if (!sample.values_.empty()) {
       column_count = sample.values_.size();
@@ -4625,6 +4635,7 @@ class PostgresServer::
         declared_types.size() == column_count &&
         std::ranges::any_of(declared_types,
                             [](ValueType t) { return t != ValueType::kNull; });
+    const bool have_columns = declared_columns.size() == column_count;
     std::vector<pgwire::ColumnDescription> columns(column_count);
     for (size_t i = 0; i < column_count; ++i) {
       columns[i].name =
@@ -4638,6 +4649,44 @@ class PostgresServer::
       } else if (i < sample.values_.size() && !sample[i].IsNull()) {
         columns[i].type = sample[i].type;
       }
+      if (have_columns) {
+        const Column& col = declared_columns[i];
+        if (col.IsFloat32()) {
+          columns[i].pg_type_oid = 700;  // float4
+          columns[i].pg_type_length = 4;
+          columns[i].pg_type_modifier = -1;
+        } else if (col.GetDeclaredNumericKind() ==
+                       DeclaredNumericKind::kNumeric ||
+                   col.GetDeclaredNumericKind() ==
+                       DeclaredNumericKind::kBigNumeric) {
+          columns[i].pg_type_oid = 1700;  // numeric
+          columns[i].pg_type_length = -1;
+          if (col.NumericPrecision() > 0) {
+            const int32_t scale =
+                col.HasNumericScale() ? static_cast<int32_t>(col.NumericScale())
+                                      : 0;
+            columns[i].pg_type_modifier =
+                ((static_cast<int32_t>(col.NumericPrecision()) << 16) | scale) +
+                4;
+          } else {
+            columns[i].pg_type_modifier = -1;
+          }
+        } else if (col.Type() == ValueType::kVarChar && col.MaxLength() > 0) {
+          columns[i].pg_type_oid = 1043;  // varchar
+          columns[i].pg_type_length = -1;
+          if (col.MaxLength() <=
+              static_cast<uint64_t>(std::numeric_limits<int32_t>::max() - 4)) {
+            columns[i].pg_type_modifier =
+                static_cast<int32_t>(col.MaxLength() + 4);
+          } else {
+            columns[i].pg_type_modifier = -1;
+          }
+        } else if (col.Type() == ValueType::kBytes) {
+          columns[i].pg_type_oid = 17;  // bytea
+          columns[i].pg_type_length = -1;
+          columns[i].pg_type_modifier = -1;
+        }
+      }
     }
     return columns;
   }
@@ -4645,9 +4694,11 @@ class PostgresServer::
   static StatusOr<std::string> BuildRowDescriptionWire(
       const std::vector<std::string>& names, const Row& sample,
       size_t fallback_count, const std::vector<ValueType>& declared_types,
-      const std::vector<uint16_t>& result_formats = {}) {
+      const std::vector<uint16_t>& result_formats = {},
+      const std::vector<Column>& declared_columns = {}) {
     return pgwire::TryRowDescription(
-        BuildColumnDescriptions(names, sample, fallback_count, declared_types),
+        BuildColumnDescriptions(names, sample, fallback_count, declared_types,
+                                declared_columns),
         result_formats);
   }
 
@@ -4683,13 +4734,14 @@ class PostgresServer::
               return st;
             }
             if (!stream->header_sent) {
+              stream->column_descriptions = BuildColumnDescriptions(
+                  stream->column_names, Row(), stream->column_names.size(),
+                  stream->column_types, stream->columns);
               if (stream->emit_row_description) {
                 ASSIGN_OR_RETURN(
                     std::string, row_desc,
-                    BuildRowDescriptionWire(stream->column_names, Row(),
-                                            stream->column_names.size(),
-                                            stream->column_types,
-                                            stream->result_formats));
+                    pgwire::TryRowDescription(stream->column_descriptions,
+                                              stream->result_formats));
                 *wire_out += row_desc;
               }
               stream->header_sent = true;
@@ -4705,13 +4757,15 @@ class PostgresServer::
                                "too many columns for PostgreSQL protocol");
           }
           if (!stream->header_sent) {
+            stream->column_descriptions = BuildColumnDescriptions(
+                stream->column_names, stream->chunk.RowAt(0),
+                stream->column_names.size(), stream->column_types,
+                stream->columns);
             if (stream->emit_row_description) {
               ASSIGN_OR_RETURN(
                   std::string, row_desc,
-                  BuildRowDescriptionWire(
-                      stream->column_names, stream->chunk.RowAt(0),
-                      stream->column_names.size(), stream->column_types,
-                      stream->result_formats));
+                  pgwire::TryRowDescription(stream->column_descriptions,
+                                            stream->result_formats));
               *wire_out += row_desc;
             }
             stream->header_sent = true;
@@ -4726,7 +4780,7 @@ class PostgresServer::
         RETURN_IF_FAIL(pgwire::AppendDataRowsFromChunk(
             wire_out, stream->chunk, stream->chunk_row_offset,
             stream->chunk_row_count, max_bytes, stream->result_formats,
-            &rows_written));
+            &rows_written, stream->column_descriptions));
         stream->chunk_row_offset += rows_written;
         stream->row_count += rows_written;
       }
@@ -4740,12 +4794,14 @@ class PostgresServer::
           return st;
         }
         if (!stream->header_sent) {
+          stream->column_descriptions = BuildColumnDescriptions(
+              stream->column_names, Row(), stream->column_names.size(),
+              stream->column_types, stream->columns);
           if (stream->emit_row_description) {
             ASSIGN_OR_RETURN(
                 std::string, row_desc,
-                BuildRowDescriptionWire(
-                    stream->column_names, Row(), stream->column_names.size(),
-                    stream->column_types, stream->result_formats));
+                pgwire::TryRowDescription(stream->column_descriptions,
+                                          stream->result_formats));
             *wire_out += row_desc;
           }
           stream->header_sent = true;
@@ -4764,12 +4820,14 @@ class PostgresServer::
                            "too many columns for PostgreSQL protocol");
       }
       if (!stream->header_sent) {
+        stream->column_descriptions = BuildColumnDescriptions(
+            stream->column_names, row, stream->column_names.size(),
+            stream->column_types, stream->columns);
         if (stream->emit_row_description) {
-          ASSIGN_OR_RETURN(std::string, row_desc,
-                           BuildRowDescriptionWire(stream->column_names, row,
-                                                   stream->column_names.size(),
-                                                   stream->column_types,
-                                                   stream->result_formats));
+          ASSIGN_OR_RETURN(
+              std::string, row_desc,
+              pgwire::TryRowDescription(stream->column_descriptions,
+                                        stream->result_formats));
           *wire_out += row_desc;
         }
         stream->header_sent = true;
@@ -4779,7 +4837,8 @@ class PostgresServer::
                            "SELECT row width disagrees with RowDescription");
       }
       ASSIGN_OR_RETURN(std::string, encoded,
-                       pgwire::TryDataRow(row, stream->result_formats));
+                       pgwire::TryDataRow(row, stream->result_formats,
+                                          stream->column_descriptions));
       *wire_out += encoded;
     }
     return Status::kSuccess;
@@ -5160,6 +5219,7 @@ class PostgresServer::
         auto next_stream = std::make_unique<ActiveSelectStream>();
         next_stream->column_names = next_res.ColumnNames();
         next_stream->column_types = next_res.ColumnTypes();
+        next_stream->columns = next_res.Columns();
         next_stream->result =
             std::make_unique<QueryResult>(std::move(next_res));
         std::string next_wire;
@@ -6666,6 +6726,7 @@ class PostgresServer::
         auto stream = std::make_unique<ActiveSelectStream>();
         stream->column_names = result.ColumnNames();
         stream->column_types = result.ColumnTypes();
+        stream->columns = result.Columns();
         stream->result = std::make_unique<QueryResult>(std::move(result));
         std::string chunk_wire;
         bool eof = false;

@@ -3344,4 +3344,80 @@ TEST(ExpressionTest, LogicalNotRejectsNonBoolOperands) {
   EXPECT_FALSE(not_dbl.HasValue());
 }
 
+TEST(ExpressionTest, CastEnforcesTypeParametersAndFloat32) {
+  const Row empty_row;
+  const Schema empty_schema;
+
+  // FLOAT32 / REAL rounds to single precision and rejects > FLT_MAX.
+  {
+    CastExpression c_round(ConstantValueExp(Value(1.234567890123456)),
+                           "FLOAT32", false);
+    auto r = c_round.TryEvaluate(empty_row, empty_schema);
+    ASSERT_TRUE(r.HasValue());
+    EXPECT_DOUBLE_EQ(
+        r.Value().value.double_value,
+        static_cast<double>(static_cast<float>(1.234567890123456)));
+
+    CastExpression c_ovf(ConstantValueExp(Value(1e40)), "REAL", false);
+    EXPECT_FALSE(c_ovf.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_safe_ovf(ConstantValueExp(Value(1e40)), "FLOAT32", true);
+    auto rs = c_safe_ovf.TryEvaluate(empty_row, empty_schema);
+    ASSERT_TRUE(rs.HasValue());
+    EXPECT_TRUE(rs.Value().IsNull());
+  }
+
+  // NUMERIC(5, 2) and BIGNUMERIC(MAX, 3).
+  {
+    CastExpression c_num(ConstantValueExp(Value(12.346)), "NUMERIC(5, 2)",
+                         false);
+    auto r = c_num.TryEvaluate(empty_row, empty_schema);
+    ASSERT_TRUE(r.HasValue());
+    EXPECT_DOUBLE_EQ(r.Value().value.double_value, 12.35);
+
+    CastExpression c_ovf(ConstantValueExp(Value(1000.0)), "NUMERIC(5, 2)",
+                         false);
+    EXPECT_FALSE(c_ovf.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_nan(
+        ConstantValueExp(Value(std::numeric_limits<double>::quiet_NaN())),
+        "NUMERIC(5, 2)", false);
+    EXPECT_FALSE(c_nan.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_bn(ConstantValueExp(Value(3.14159)), "BIGNUMERIC(MAX, 3)",
+                        false);
+    auto rb = c_bn.TryEvaluate(empty_row, empty_schema);
+    ASSERT_TRUE(rb.HasValue());
+    EXPECT_DOUBLE_EQ(rb.Value().value.double_value, 3.142);
+  }
+
+  // STRING(3) UTF-8 code points and BYTES(4) byte length.
+  {
+    CastExpression c_ok(ConstantValueExp(Value("あいう")), "STRING(3)", false);
+    ASSERT_TRUE(c_ok.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_too_long(ConstantValueExp(Value("あいうえ")), "STRING(3)",
+                              false);
+    EXPECT_FALSE(c_too_long.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_bytes_ok(ConstantValueExp(Value::Bytes("abcd")),
+                              "BYTES(4)", false);
+    ASSERT_TRUE(c_bytes_ok.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression c_bytes_bad(ConstantValueExp(Value::Bytes("abcde")),
+                               "BYTES(4)", false);
+    EXPECT_FALSE(c_bytes_bad.TryEvaluate(empty_row, empty_schema).HasValue());
+  }
+
+  // Invalid type parameter declarations are rejected even on SAFE_CAST.
+  {
+    CastExpression bad_len(ConstantValueExp(Value("a")), "STRING(0)", false);
+    EXPECT_FALSE(bad_len.TryEvaluate(empty_row, empty_schema).HasValue());
+
+    CastExpression bad_scale(ConstantValueExp(Value(1.0)), "NUMERIC(5, 6)",
+                             false);
+    EXPECT_FALSE(bad_scale.TryEvaluate(empty_row, empty_schema).HasValue());
+  }
+}
+
 }  // namespace tinylamb

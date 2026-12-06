@@ -1215,7 +1215,113 @@ struct ColumnTypeInfo {
   uint8_t integer_bits{64};
   bool is_interval{false};
   TextDomain text_domain{TextDomain::kUnspecified};
+  DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
+  uint64_t max_length{0};
+  uint8_t numeric_precision{0};
+  uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
 };
+
+Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
+                                 const std::string& type,
+                                 ColumnTypeInfo* info) {
+  std::vector<const GoogleSqlAstNode*> params;
+  params.reserve(type_params.children.size());
+  for (const auto& child : type_params.children) {
+    if (child->kind != "Location") {
+      params.push_back(child.get());
+    }
+  }
+  if (type == "string" || type == "varchar" || type == "char" ||
+      type == "bytes") {
+    if (params.size() != 1) {
+      return AstStatus("GoogleSQL AST: " + type +
+                       " accepts exactly 1 length parameter");
+    }
+    const GoogleSqlAstNode& p = *params[0];
+    if (p.kind == "MaxLiteral") {
+      info->max_length = 0;
+      return Status::kSuccess;
+    }
+    if (p.kind == "Identifier") {
+      ASSIGN_OR_RETURN(std::string, ident, (Identifier(p)));
+      if (Lower(ident) == "max") {
+        info->max_length = 0;
+        return Status::kSuccess;
+      }
+      return AstStatus("GoogleSQL AST: invalid length parameter for " + type +
+                       ": " + ident);
+    }
+    if (p.kind == "IntLiteral") {
+      ASSIGN_OR_RETURN(int64_t, len, (ParseIntLiteral(p)));
+      if (len <= 0) {
+        return AstStatus("GoogleSQL AST: " + type +
+                         " length parameter must be positive");
+      }
+      info->max_length = static_cast<uint64_t>(len);
+      return Status::kSuccess;
+    }
+    return AstStatus("GoogleSQL AST: invalid length parameter for " + type);
+  }
+  if (type == "numeric" || type == "decimal" || type == "bignumeric") {
+    const bool is_big = (type == "bignumeric");
+    if (params.empty() || params.size() > 2) {
+      return AstStatus("GoogleSQL AST: " + type +
+                       " accepts 1 or 2 type parameters");
+    }
+    const int64_t max_p = is_big ? 76 : 38;
+    const int64_t max_s = is_big ? 38 : 9;
+    bool p_is_max = false;
+    int64_t p_val = 0;
+    if (params[0]->kind == "MaxLiteral") {
+      if (is_big) {
+        p_is_max = true;
+      } else {
+        return AstStatus("GoogleSQL AST: invalid precision parameter for " +
+                         type + ": MAX");
+      }
+    } else if (params[0]->kind == "Identifier") {
+      ASSIGN_OR_RETURN(std::string, ident, (Identifier(*params[0])));
+      if (is_big && Lower(ident) == "max") {
+        p_is_max = true;
+      } else {
+        return AstStatus("GoogleSQL AST: invalid precision parameter for " +
+                         type + ": " + ident);
+      }
+    } else if (params[0]->kind == "IntLiteral") {
+      ASSIGN_OR_RETURN(int64_t, parsed_p, (ParseIntLiteral(*params[0])));
+      if (parsed_p < 1 || parsed_p > max_p) {
+        return AstStatus("GoogleSQL AST: " + type +
+                         " precision out of range (1.." +
+                         std::to_string(max_p) + ")");
+      }
+      p_val = parsed_p;
+    } else {
+      return AstStatus("GoogleSQL AST: invalid precision parameter for " + type);
+    }
+    int64_t s_val = 0;
+    if (params.size() == 2) {
+      if (params[1]->kind != "IntLiteral") {
+        return AstStatus("GoogleSQL AST: invalid scale parameter for " + type);
+      }
+      ASSIGN_OR_RETURN(int64_t, parsed_s, (ParseIntLiteral(*params[1])));
+      if (parsed_s < 0 || parsed_s > max_s) {
+        return AstStatus("GoogleSQL AST: " + type +
+                         " scale out of range (0.." + std::to_string(max_s) +
+                         ")");
+      }
+      s_val = parsed_s;
+    }
+    if (!p_is_max && s_val > p_val) {
+      return AstStatus("GoogleSQL AST: " + type +
+                       " scale cannot exceed precision");
+    }
+    info->numeric_precision = p_is_max ? 0 : static_cast<uint8_t>(p_val);
+    info->numeric_scale = static_cast<uint8_t>(s_val);
+    return Status::kSuccess;
+  }
+  return AstStatus("GoogleSQL AST: type " + type +
+                   " does not accept type parameters");
+}
 
 StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
   const GoogleSqlAstNode* schema = definition.Child("SimpleColumnSchema");
@@ -1245,60 +1351,65 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
     return ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
   }
   const std::string& type = lower;
+  ColumnTypeInfo info;
   // Narrow integer spellings share the INT64 storage but keep their declared
   // width: assignments outside the range are rejected (never truncated),
   // matching CAST(x AS INT8) and friends.
   if (type == "int" || type == "int64" || type == "integer" ||
       type == "bigint" || type == "bool" || type == "boolean" ||
       type == "int32" || type == "int16" || type == "int8") {
-    return ColumnTypeInfo{
+    info = ColumnTypeInfo{
         .type = ValueType::kInt64,
         .is_unsigned = false,
         .integer_bits = static_cast<uint8_t>(type == "int8"    ? 8
                                              : type == "int16" ? 16
                                              : type == "int32" ? 32
                                                                : 64)};
-  }
-  if (type == "uint" || type == "uint64" || type == "uint32" ||
-      type == "uint16" || type == "uint8") {
-    return ColumnTypeInfo{
+  } else if (type == "uint" || type == "uint64" || type == "uint32" ||
+             type == "uint16" || type == "uint8") {
+    info = ColumnTypeInfo{
         .type = ValueType::kInt64,
         .is_unsigned = true,
         .integer_bits = static_cast<uint8_t>(type == "uint8"    ? 8
                                              : type == "uint16" ? 16
                                              : type == "uint32" ? 32
                                                                 : 64)};
-  }
-  if (type == "numeric" || type == "decimal" || type == "double" ||
-      type == "float" || type == "float64" || type == "float32" ||
-      type == "bignumeric") {
-    return ColumnTypeInfo{.type = ValueType::kDouble, .is_unsigned = false};
-  }
-  if (type == "date") {
-    return ColumnTypeInfo{.type = ValueType::kDate, .is_unsigned = false};
-  }
-  if (type == "interval") {
-    return ColumnTypeInfo{.type = ValueType::kVarChar, .is_interval = true};
-  }
-  if (type == "string" || type == "varchar" || type == "char") {
-    return ColumnTypeInfo{.type = ValueType::kVarChar,
+  } else if (type == "float" || type == "float32" || type == "real") {
+    info = ColumnTypeInfo{.type = ValueType::kDouble,
+                          .numeric_kind = DeclaredNumericKind::kFloat32};
+  } else if (type == "numeric" || type == "decimal") {
+    info = ColumnTypeInfo{.type = ValueType::kDouble,
+                          .numeric_kind = DeclaredNumericKind::kNumeric};
+  } else if (type == "bignumeric") {
+    info = ColumnTypeInfo{.type = ValueType::kDouble,
+                          .numeric_kind = DeclaredNumericKind::kBigNumeric};
+  } else if (type == "double" || type == "float64") {
+    info = ColumnTypeInfo{.type = ValueType::kDouble, .is_unsigned = false};
+  } else if (type == "date") {
+    info = ColumnTypeInfo{.type = ValueType::kDate, .is_unsigned = false};
+  } else if (type == "interval") {
+    info = ColumnTypeInfo{.type = ValueType::kVarChar, .is_interval = true};
+  } else if (type == "string" || type == "varchar" || type == "char") {
+    info = ColumnTypeInfo{.type = ValueType::kVarChar,
                           .text_domain = TextDomain::kString};
-  }
-  if (type == "timestamp") {
-    return ColumnTypeInfo{.type = ValueType::kVarChar,
+  } else if (type == "timestamp") {
+    info = ColumnTypeInfo{.type = ValueType::kVarChar,
                           .text_domain = TextDomain::kTimestamp};
+  } else if (type == "bytes") {
+    info = ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
+  } else if (type == "datetime" || type == "time" || type == "json") {
+    info = ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
+  } else if (type == "array" || type.starts_with("array<")) {
+    info = ColumnTypeInfo{.type = ValueType::kArray, .is_unsigned = false};
+  } else {
+    return AstError<ColumnTypeInfo>("GoogleSQL AST: unsupported column type " +
+                                    type);
   }
-  if (type == "bytes") {
-    return ColumnTypeInfo{.type = ValueType::kBytes, .is_unsigned = false};
+  if (const GoogleSqlAstNode* type_params = schema->Child("TypeParameterList");
+      type_params != nullptr) {
+    RETURN_IF_FAIL(ParseColumnTypeParameters(*type_params, type, &info));
   }
-  if (type == "datetime" || type == "time" || type == "json") {
-    return ColumnTypeInfo{.type = ValueType::kVarChar, .is_unsigned = false};
-  }
-  if (type == "array" || type.starts_with("array<")) {
-    return ColumnTypeInfo{.type = ValueType::kArray, .is_unsigned = false};
-  }
-  return AstError<ColumnTypeInfo>("GoogleSQL AST: unsupported column type " +
-                                  type);
+  return info;
 }
 
 // Parses a referential action ("NO ACTION" only) out of a ForeignKeyActions
@@ -1572,12 +1683,19 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
         col.SetUnsigned(true);
       }
       col.SetTextDomain(col_info.text_domain);
+      col.SetDeclaredNumericKind(col_info.numeric_kind);
+      col.SetMaxLength(col_info.max_length);
+      col.SetNumericParameters(col_info.numeric_precision,
+                               col_info.numeric_scale);
       if (column_collation.has_value()) {
         if (col.Type() != ValueType::kVarChar || col.IsInterval()) {
           return AstError<std::unique_ptr<Statement>>(
               "GoogleSQL AST: COLLATE is only supported on STRING columns");
         }
         col.SetCollation(static_cast<uint8_t>(*column_collation));
+      }
+      if (column_default.has_value()) {
+        RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*column_default));
       }
       columns.push_back(std::move(col));
       const GoogleSqlAstNode* schema = definition->Child("SimpleColumnSchema");
@@ -1757,18 +1875,10 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
               "column " + col.Name().name +
               " cannot combine FOREIGN KEY with its existing constraint");
         }
-        const bool was_unsigned = col.IsUnsigned();
-        const bool was_interval = col.IsInterval();
-        const TextDomain text_domain = col.GetTextDomain();
-        const uint8_t integer_bits = col.IntegerBits();
-        col = Column(col.Name().name, col.Type(),
-                     Constraint(Constraint::kForeign,
-                                Value(FormatForeignKeyReference(
-                                    fk.parent_table, fk.parent_columns))));
-        col.SetUnsigned(was_unsigned);
-        col.SetIntegerBits(integer_bits);
-        col.SetInterval(was_interval);
-        col.SetTextDomain(text_domain);
+        col = col.WithConstraint(Constraint(
+            Constraint::kForeign,
+            Value(FormatForeignKeyReference(fk.parent_table,
+                                            fk.parent_columns))));
         found = true;
         break;
       }

@@ -1122,4 +1122,143 @@ TEST_F(SqlEngineExtraTest, TempTablePersistentViewAndForeignKeyRules) {
   }
 }
 
+TEST_F(SqlEngineExtraTest, TypeParametersAndFloat32EndToEndAndReopen) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE tp_e2e("
+         "id INT64, "
+         "f FLOAT32, "
+         "s STRING(3), "
+         "b BYTES(4), "
+         "n NUMERIC(5, 2), "
+         "bn BIGNUMERIC(MAX, 3))");
+
+  // Valid INSERT (also warms the compiled INSERT plan cache).
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO tp_e2e VALUES "
+         "(1, 1.234567890123456, 'あいう', b'abcd', 12.346, 9.8765)");
+  // Second INSERT with the same shape exercises ServeCompiledInsert.
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO tp_e2e VALUES "
+         "(2, 2.5, 'xy', b'12', 999.99, 1.0004)");
+
+  // Out-of-bounds / invalid inserts (both slow and compiled-plan shapes).
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(3, 1.0, 'あいうえ', b'ab', 1.0, 1.0)")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(4, 1.0, 'a', b'12345', 1.0, 1.0)")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(5, 1.0, 'a', b'12', 1000.0, 1.0)")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(6, 1e40, 'a', b'12', 1.0, 1.0)")
+          .HasValue());
+
+  // Verify rounded values on SELECT.
+  {
+    auto res = engine_->Execute(
+        *context_, "SELECT f, s, n, bn FROM tp_e2e WHERE id = 1");
+    ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+    auto rows = res.Value().Collect();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_DOUBLE_EQ(rows[0][0].value.double_value,
+                     static_cast<double>(static_cast<float>(1.234567890123456)));
+    EXPECT_EQ(rows[0][1].value.varchar_value, "あいう");
+    EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 12.35);
+    EXPECT_DOUBLE_EQ(rows[0][3].value.double_value, 9.877);
+  }
+
+  // UPDATE enforces type parameters and rounding.
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE tp_e2e SET n = 45.678, f = 3.1415926535 WHERE id = 2");
+  {
+    auto bad_upd = engine_->Execute(
+        *context_, "UPDATE tp_e2e SET s = 'toolong' WHERE id = 2");
+    if (bad_upd.HasValue()) {
+      bad_upd.Value().Drain();
+      EXPECT_NE(bad_upd.Value().GetStatus(), Status::kSuccess);
+    }
+  }
+  {
+    auto res =
+        engine_->Execute(*context_, "SELECT f, n FROM tp_e2e WHERE id = 2");
+    ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+    auto rows = res.Value().Collect();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_DOUBLE_EQ(rows[0][0].value.double_value,
+                     static_cast<double>(static_cast<float>(3.1415926535)));
+    EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, 45.68);
+  }
+
+  // MERGE enforces type parameters on both UPDATE and INSERT actions.
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO tp_e2e T USING (SELECT 2 AS id, 7.896 AS nv) S "
+         "ON T.id = S.id "
+         "WHEN MATCHED THEN UPDATE SET n = S.nv");
+  {
+    auto bad_merge = engine_->Execute(
+        *context_,
+        "MERGE INTO tp_e2e T USING (SELECT 99 AS id, 'abcd' AS sv) S "
+        "ON T.id = S.id "
+        "WHEN NOT MATCHED THEN INSERT (id, s) VALUES (S.id, S.sv)");
+    if (bad_merge.HasValue()) {
+      bad_merge.Value().Drain();
+      EXPECT_NE(bad_merge.Value().GetStatus(), Status::kSuccess);
+    }
+  }
+
+  // CTAS propagates declared column metadata.
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE tp_ctas AS SELECT id, f, s, b, n, bn FROM tp_e2e");
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_ctas VALUES "
+                    "(10, 1.0, 'abcd', b'ab', 1.0, 1.0)")
+          .HasValue());
+
+  // Commit, reopen database, and verify catalog metadata persisted.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+  engine_.reset();
+  database_.reset();
+
+  database_ = Database::Create(path_).MoveValue();
+  ASSERT_NE(database_, nullptr);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(20, 1.0, 'abcd', b'ab', 1.0, 1.0)")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "INSERT INTO tp_e2e VALUES "
+                    "(21, 1e40, 'ab', b'ab', 1.0, 1.0)")
+          .HasValue());
+  auto after =
+      engine_->Execute(*context_, "SELECT id, n FROM tp_e2e WHERE id = 2");
+  ASSERT_TRUE(after.HasValue()) << engine_->LastError();
+  auto rows = after.Value().Collect();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, 7.9);
+}
+
 }  // namespace tinylamb
