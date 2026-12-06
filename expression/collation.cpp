@@ -6,8 +6,10 @@
 #include <string_view>
 #include <vector>
 
+#include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "type/schema.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -54,6 +56,25 @@ Collation CollationOfExpression(const Expression& expression) {
   // still rejects it with an error when COLLATE() is actually invoked.
   const auto resolved = CollationOfSpec(*spec);
   return resolved ? *resolved : Collation::kNone;
+}
+
+Collation CollationOfExpression(const Expression& expression,
+                                const Schema& schema) {
+  if (expression == nullptr) {
+    return Collation::kNone;
+  }
+  const Collation explicit_collation = CollationOfExpression(expression);
+  if (explicit_collation != Collation::kNone) {
+    return explicit_collation;
+  }
+  if (expression->Type() == TypeTag::kColumnValue) {
+    const int offset = schema.Offset(expression->AsColumnValue().GetColumnName());
+    if (offset >= 0) {
+      return static_cast<Collation>(
+          schema.GetColumn(static_cast<size_t>(offset)).GetCollation());
+    }
+  }
+  return Collation::kNone;
 }
 
 std::optional<CollatedOrdinal> AsCollatedOrdinal(const Expression& key) {
@@ -104,6 +125,15 @@ Collation CollationOfOrdering(const std::vector<Expression>& keys) {
   Collation resolved = Collation::kNone;
   for (const Expression& key : keys) {
     resolved = ResolveCollation(resolved, CollationOfExpression(key));
+  }
+  return resolved;
+}
+
+Collation CollationOfOrdering(const std::vector<Expression>& keys,
+                              const Schema& schema) {
+  Collation resolved = Collation::kNone;
+  for (const Expression& key : keys) {
+    resolved = ResolveCollation(resolved, CollationOfExpression(key, schema));
   }
   return resolved;
 }

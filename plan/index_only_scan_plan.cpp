@@ -22,6 +22,7 @@
 #include "index/index.hpp"
 #include "index/index_schema.hpp"
 #include "table/table.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -330,6 +331,18 @@ bool IndexOnlyScanPlan::IsOrderedBy(
     }
   }
   return true;
+}
+
+Collation IndexOnlyScanPlan::OrderCollation() const {
+  for (const ColumnName& col_name : provided_order_) {
+    const int off = table_.GetSchema().Offset(col_name);
+    if (off >= 0 &&
+        table_.GetSchema().GetColumn(static_cast<size_t>(off)).GetCollation() ==
+            static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+      return Collation::kCaseInsensitive;
+    }
+  }
+  return Collation::kNone;
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {
