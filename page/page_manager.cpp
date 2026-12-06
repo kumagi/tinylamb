@@ -3754,6 +3754,7 @@ class
                            size_t cache_limit, CommittedSnap committed,
                            CommittedSnap immutable, MemSnap memtable,
                            std::vector<std::unique_ptr<LsmSortedRun>> runs,
+                           std::vector<uint32_t> run_first_blocks,
                            std::string begin, std::string end, Status status)
       : fd_(fd),
         file_mu_(file_mu),
@@ -3763,18 +3764,21 @@ class
         immutable_(std::move(immutable)),
         memtable_(std::move(memtable)),
         runs_(std::move(runs)),
+        run_first_blocks_(std::move(run_first_blocks)),
         begin_(std::move(begin)),
         end_(std::move(end)),
         status_(std::move(status)) {
     run_cursors_.reserve(runs_.size());
-    for (const auto& run : runs_) {
+    for (size_t i = 0; i < runs_.size(); ++i) {
+      const auto& run = runs_[i];
       // runs_ elements are heap-allocated, so the blocks span and run->file
       // stay valid for the cursor's lifetime regardless of vector moves.
       const int run_fd = run->file ? run->file->fd : fd_.fd;
-      run_cursors_.emplace_back(run_fd, file_mu_, cache_, run->run_id,
-                                std::span<const LsmRunBlockMeta>(run->blocks),
-                                cache_limit_,
-                                /*populate_cache=*/true);
+      run_cursors_.emplace_back(
+          run_fd, file_mu_, cache_, run->run_id,
+          std::span<const LsmRunBlockMeta>(run->blocks), cache_limit_,
+          /*populate_cache=*/true,
+          i < run_first_blocks_.size() ? run_first_blocks_[i] : 0);
     }
     SeedHeap();
   }
@@ -3977,6 +3981,8 @@ class
   // Heap-allocated so LsmRunCursor block spans stay valid for the cursor's
   // whole lifetime.
   std::vector<std::unique_ptr<LsmSortedRun>> runs_;
+  // Index of runs_[i]->blocks.front() in the run's own block list.
+  std::vector<uint32_t> run_first_blocks_;
   std::vector<LsmRunCursor> run_cursors_;
   std::string begin_;
   std::string end_;
@@ -3989,6 +3995,57 @@ class
 
 }  // namespace
 
+size_t PageManager::LsmEstimateRangeCount(page_id_t tree_id,
+                                          std::string_view begin,
+                                          std::string_view end,
+                                          size_t cap) const {
+  if (!begin.empty() && !end.empty() && end < begin) {
+    return 0;
+  }
+  LsmTreeState* tree = nullptr;
+  {
+    std::scoped_lock lk(trees_mu_);
+    tree = FindTreeLocked(tree_id);
+  }
+  if (tree == nullptr) {
+    return 0;
+  }
+  std::shared_lock tree_lk(tree->mutex);
+  size_t total = 0;
+  const auto count_map = [&](const auto& map) {
+    for (auto it = map.lower_bound(begin);
+         it != map.end() && (end.empty() || it->first <= end) && total < cap;
+         ++it) {
+      ++total;
+    }
+  };
+  count_map(tree->committed_mem);
+  count_map(tree->immutable_mem);
+  count_map(tree->memtable);
+  for (const LsmSortedRun& run : tree->runs) {
+    if (total >= cap) {
+      break;
+    }
+    const std::vector<LsmRunBlockMeta>& blocks = run.blocks;
+    // Blocks are ordered by last key; the first one whose last key reaches
+    // `begin` is the first that can hold an entry of the range.
+    const auto first = std::ranges::lower_bound(
+        blocks, begin, std::less<>{},
+        [](const LsmRunBlockMeta& meta) -> std::string_view {
+          return meta.last_key;
+        });
+    for (auto it = first; it != blocks.end(); ++it) {
+      const bool last = !end.empty() && std::string_view(it->last_key) >= end;
+      const bool partial = it == first || last;
+      total += partial ? (it->entry_count + 1) / 2 : it->entry_count;
+      if (last || total >= cap) {
+        break;
+      }
+    }
+  }
+  return std::min(total, cap);
+}
+
 std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
     page_id_t tree_id, std::string_view begin, std::string_view end,
     const Transaction* reader) const {
@@ -4000,6 +4057,7 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
   Cursor::CommittedSnap immutable_snap;
   Cursor::MemSnap memtable_snap;
   std::vector<std::unique_ptr<LsmSortedRun>> runs_snap;
+  std::vector<uint32_t> run_first_blocks;
   int fd_copy = -1;
   Status status = Status::kSuccess;
 
@@ -4020,8 +4078,40 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
       CopyLsmSnapshotRange(tree->immutable_mem, begin, end, &immutable_snap);
       CopyLsmSnapshotRange(tree->memtable, begin, end, &memtable_snap);
       runs_snap.reserve(tree->runs.size());
+      run_first_blocks.reserve(tree->runs.size());
       for (const LsmSortedRun& run : tree->runs) {
-        runs_snap.push_back(std::make_unique<LsmSortedRun>(run));
+        // Copy only the blocks that can hold a key of [begin, end]: a run
+        // of a large tree has thousands of fence keys, and copying them all
+        // dominated short scans (search-index postings, 2026-12-06).
+        auto first = run.blocks.begin();
+        if (!begin.empty()) {
+          first = std::ranges::lower_bound(
+              run.blocks, begin, std::less<>{},
+              [](const LsmRunBlockMeta& meta) -> std::string_view {
+                return meta.last_key;
+              });
+        }
+        auto last = run.blocks.end();
+        if (!end.empty()) {
+          last = std::ranges::lower_bound(
+              first, run.blocks.end(), end, std::less<>{},
+              [](const LsmRunBlockMeta& meta) -> std::string_view {
+                return meta.last_key;
+              });
+          if (last != run.blocks.end()) {
+            ++last;  // the block whose last key reaches `end` may hold it
+          }
+        }
+        auto slice = std::make_unique<LsmSortedRun>();
+        slice->generation = run.generation;
+        slice->run_id = run.run_id;
+        slice->entry_count = run.entry_count;
+        slice->has_tombstones = run.has_tombstones;
+        slice->file = run.file;
+        slice->blocks.assign(first, last);
+        run_first_blocks.push_back(
+            static_cast<uint32_t>(first - run.blocks.begin()));
+        runs_snap.push_back(std::move(slice));
       }
       const bool needs_shared_fd = std::ranges::any_of(
           runs_snap, [](const auto& r) { return r->file == nullptr; });
@@ -4114,11 +4204,12 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
 
   std::string begin_str(begin);
   std::string end_str(end);
-  return std::unique_ptr<LsmScanCursor>(new Cursor(
-      scoped_fd.Release(), lsm_file_mu_, lsm_cache_,
-      EffectiveLsmBlockCacheLimit(), std::move(committed_snap),
-      std::move(immutable_snap), std::move(memtable_snap), std::move(runs_snap),
-      std::move(begin_str), std::move(end_str), status));
+  return std::unique_ptr<LsmScanCursor>(
+      new Cursor(scoped_fd.Release(), lsm_file_mu_, lsm_cache_,
+                 EffectiveLsmBlockCacheLimit(), std::move(committed_snap),
+                 std::move(immutable_snap), std::move(memtable_snap),
+                 std::move(runs_snap), std::move(run_first_blocks),
+                 std::move(begin_str), std::move(end_str), status));
 }
 
 std::vector<std::pair<std::string, std::string>> PageManager::LsmScanRange(

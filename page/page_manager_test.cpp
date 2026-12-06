@@ -374,6 +374,35 @@ TEST_F(PageManagerTest, LsmInsertBatchSkipsLiveKeysAndCommitsTheRest) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST_F(PageManagerTest, LsmEstimateRangeCountRanksRangesBySize) {
+  constexpr page_id_t tree = 772004;
+  auto writer = tm_->Begin();
+  for (int chunk = 0; chunk < 100; ++chunk) {
+    std::vector<std::string> keys;
+    for (int i = 0; i < 200; ++i) {
+      keys.push_back("b" + std::to_string(100000 + chunk * 200 + i));
+    }
+    ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", keys));
+  }
+  ASSERT_SUCCESS(pm_->LsmInsertBatch(writer, tree, "", {"a1", "a2", "c1"}));
+  ASSERT_SUCCESS(writer.PreCommit());
+  // Whether the keys sit in memory (exact) or in a run (two half blocks of
+  // slack per run), the long range stays far apart from the short one.
+  for (int pass = 0; pass < 2; ++pass) {
+    const size_t big = pm_->LsmEstimateRangeCount(tree, "b", "c", 1U << 30);
+    const size_t small =
+        pm_->LsmEstimateRangeCount(tree, "a", "a\xFF", 1U << 30);
+    EXPECT_GE(big, 18000U);
+    EXPECT_LE(big, 22100U);
+    EXPECT_GE(small, 1U);
+    EXPECT_LE(small, 2100U);
+    EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "b", "c", 100), 100U);
+    EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "d", "", 1U << 30), 0U);
+    pm_->FlushLsmBuffersForTest(tree);
+  }
+  EXPECT_EQ(pm_->LsmEstimateRangeCount(tree, "c", "b", 1U << 30), 0U);
+}
+
 TEST_F(PageManagerTest, LsmInsertBatchRewritesKeysOnlyASortedRunHolds) {
   constexpr page_id_t tree = 772003;
   auto first = tm_->Begin();

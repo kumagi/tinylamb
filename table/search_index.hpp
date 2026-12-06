@@ -46,6 +46,10 @@ struct SearchCandidates {
   // Reading the postings would exceed the budget: evaluate by full scan.
   bool over_budget{false};
   size_t postings_read{0};
+  // Posting lists the query has (distinct grams, plus one per one-unit
+  // term) and how many of them were read, rarest first.
+  size_t lists_total{0};
+  size_t lists_read{0};
 };
 
 // Candidate rows for SEARCH_SUBSTRING(column, query). A query without terms

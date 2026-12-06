@@ -383,6 +383,18 @@ class PageManager {
   std::unique_ptr<LsmScanCursor> OpenLsmScanCursor(
       page_id_t tree_id, std::string_view begin, std::string_view end,
       const Transaction* reader = nullptr) const;
+  // Approximate entry count of [begin, end] (inclusive; empty `end` means
+  // unbounded above) without decoding a run block. Memory overlays are
+  // counted entry by entry; each disk run adds the entry counts of the blocks
+  // the range overlaps, counting a block the range may only partly cover
+  // (the first and the last one) as half. Tombstones, versions shadowed by a
+  // newer source and other transactions' uncommitted keys are counted too,
+  // so this ranks ranges by size; it is not a visible-row count. Counting
+  // stops once the total reaches `cap`.
+  [[nodiscard]] size_t LsmEstimateRangeCount(page_id_t tree_id,
+                                             std::string_view begin,
+                                             std::string_view end,
+                                             size_t cap) const;
   Status LsmDestroy(Transaction& txn, page_id_t tree_id);
 
   // Transaction lifecycle hooks (commit baseline promotion & in-memory undo).
