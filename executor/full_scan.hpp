@@ -25,10 +25,13 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/expression.hpp"
 #include "table/fragment/fragment.hpp"
 #include "table/iterator.hpp"
 #include "type/column_name.hpp"
+#include "type/row.hpp"
 
 namespace tinylamb {
 class Table;
@@ -83,6 +86,8 @@ class FullScan : public ExecutorBase {
   [[nodiscard]] const std::optional<ColumnName>& ClusteredOrder() const {
     return clustered_order_;
   }
+  void SetVectorRangeFilter(slot_t table_col, std::vector<float> query,
+                            double threshold, bool strict_less);
 
  private:
   Transaction* txn_;
@@ -119,6 +124,16 @@ class FullScan : public ExecutorBase {
   std::optional<std::vector<slot_t>> projection_;
   // Diagnostic only: the plan decided the chain walk is in this key's order.
   std::optional<ColumnName> clustered_order_;
+  struct VectorRangeFilter {
+    slot_t table_col{0};
+    std::vector<float> query;
+    double threshold{0.0};
+    bool strict_less{false};
+  };
+  std::optional<VectorRangeFilter> vector_range_filter_;
+  bool using_split_vector_rows_{false};
+  std::vector<Row> split_matched_rows_;
+  size_t split_matched_cursor_{0};
 };
 
 }  // namespace tinylamb

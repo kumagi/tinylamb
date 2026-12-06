@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "expression/expression.hpp"
+#include "table/vector_statistics.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
@@ -91,6 +92,13 @@ class ColumnStats {
   [[nodiscard]] const std::vector<ValueFrequency>& MostCommonValues() const {
     return most_common_values_;
   }
+  [[nodiscard]] const std::optional<VectorColumnStatistics>& VectorStats()
+      const {
+    return vector_stats_;
+  }
+  void SetVectorStats(std::optional<VectorColumnStatistics> vector_stats) {
+    vector_stats_ = std::move(vector_stats);
+  }
   // Physical-order correlation in [0,1]: the fraction of adjacent non-NULL
   // pairs observed in scan order that are non-decreasing. 1.0 means the
   // column is stored in sorted order (range scans over an index on this
@@ -133,11 +141,14 @@ class ColumnStats {
                                      bool upper_inclusive) const;
 
   ColumnStats& operator*=(double multiplier);
-  bool operator==(const ColumnStats&) const = default;
+  bool operator==(const ColumnStats& other) const;
 
   friend Encoder& operator<<(Encoder& encoder, const ColumnStats& stats);
   friend Decoder& operator>>(Decoder& decoder, ColumnStats& stats);
+  friend Encoder& operator<<(Encoder& encoder, const TableStatistics& stats);
   friend Decoder& operator>>(Decoder& decoder, TableStatistics& stats);
+  friend std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
+      std::string_view encoded, size_t column_count);
   friend std::ostream& operator<<(std::ostream& out, const ColumnStats& stats);
 
  private:
@@ -145,6 +156,7 @@ class ColumnStats {
 
   [[nodiscard]] double EstimateLessThan(const Value& value) const;
   void Duplicate(size_t multiplier);
+  void EncodeFixedFieldsAndCorrelation(Encoder& encoder) const;
   // Reads everything through most_common_values_.  The correlation tail is
   // the caller's job: a standalone payload probes Decoder::AtEnd(), while
   // the TableStatistics vector decode knows the record version.
@@ -159,6 +171,7 @@ class ColumnStats {
   std::vector<ValueFrequency> highest_values_;
   std::vector<ValueFrequency> most_common_values_;
   double correlation_{1.0};
+  std::optional<VectorColumnStatistics> vector_stats_;
 };
 
 class TableStatistics {

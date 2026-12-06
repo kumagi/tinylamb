@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_TABLE_HPP
 #define TINYLAMB_TABLE_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +42,7 @@
 #include "table/scan_options.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -139,6 +142,12 @@ class Table {
       std::string_view query_payload, size_t k, size_t ef_search = 0,
       const std::function<bool(const Row&)>& predicate = nullptr,
       HnswSearchStats* stats = nullptr) const;
+  [[nodiscard]] StatusOr<bool> TrySplitVectorRangeScan(
+      Transaction& txn, slot_t col_idx, std::span<const float> query,
+      double threshold, bool strict_less, std::vector<Row>* matched_rows,
+      SplitVectorScanStats* stats = nullptr) const;
+  static SplitVectorScanStats LastSplitVectorScanStats();
+  static void ResetLastSplitVectorScanStats();
 
   StatusOr<RowPosition> Insert(Transaction& txn, const Row& row);
 
@@ -423,6 +432,8 @@ class Table {
   // `rewrites_in_place` additionally latches the UPDATE/DELETE marker.
   void NoteRowMutationStart(Transaction& txn, bool rewrites_in_place) const;
   void NoteRowMutationEnd(Transaction& txn) const;
+  void RecordVectorDeltas(const Transaction& txn, const RowPosition* positions,
+                          size_t count) const;
 
   // RAII bracket for one row mutation, so every early return (including the
   // failure paths) still closes the generation window.
@@ -437,11 +448,24 @@ class Table {
     RowMutationScope& operator=(const RowMutationScope&) = delete;
     RowMutationScope(RowMutationScope&&) = delete;
     RowMutationScope& operator=(RowMutationScope&&) = delete;
-    ~RowMutationScope() { table_->NoteRowMutationEnd(*txn_); }
+    void RecordVectorDelta(RowPosition pos) {
+      if (delta_count_ < delta_positions_.size()) {
+        delta_positions_[delta_count_++] = pos;
+      }
+    }
+    ~RowMutationScope() {
+      table_->NoteRowMutationEnd(*txn_);
+      if (delta_count_ > 0) {
+        table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
+                                   delta_count_);
+      }
+    }
 
    private:
     const Table* table_;
     Transaction* txn_;
+    std::array<RowPosition, 2> delta_positions_{};
+    size_t delta_count_{0};
   };
 
   Schema schema_;

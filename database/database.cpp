@@ -72,6 +72,7 @@
 #include "type/column.hpp"
 #include "type/function.hpp"
 #include "type/schema.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -1603,6 +1604,12 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
       if (existing_it != table_incarnations_.end()) {
         previous_incarnation = existing_it->second;
       }
+      if (storage_ != nullptr && new_table.incarnation_state_ != nullptr) {
+        new_table.incarnation_state_->SetSplitVectorPrefix(
+            storage_->DBName() + ".vsplit." + std::string(schema.Name()) + ".");
+        new_table.incarnation_state_->SetSplitVectorBuiltGen(
+            std::numeric_limits<uint64_t>::max());
+      }
       table_incarnations_[std::string(schema.Name())] =
           new_table.incarnation_state_;
     }
@@ -2733,6 +2740,12 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
       auto& state = it->second;
       if (state == nullptr) {
         state = std::make_shared<TableIncarnation>();
+        state->SetSplitVectorBuiltGen(state->LayoutGeneration());
+      }
+      if (storage_ != nullptr && state->SplitVectorPrefix().empty()) {
+        state->SetSplitVectorPrefix(storage_->DBName() + ".vsplit." +
+                                    std::string(table.GetSchema().Name()) +
+                                    ".");
       }
       table.SetIncarnationState(state);
     }
@@ -3073,6 +3086,91 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
       }
     }
     RETURN_IF_FAIL(ctx.PreCommit());
+  }
+  if (storage_->pm_ != nullptr) {
+    TransactionContext vsplit_ctx = BeginReadOnlyContext();
+    if (StatusOr<std::vector<std::string>> tables_or =
+            TryListTables(vsplit_ctx);
+        tables_or.HasValue()) {
+      for (const std::string& name : tables_or.Value()) {
+        StatusOr<Table> tbl_or = GetTable(vsplit_ctx, name);
+        if (!tbl_or.HasValue()) {
+          continue;
+        }
+        const Table& tbl = tbl_or.Value();
+        const Schema& schema = tbl.GetSchema();
+        std::vector<slot_t> vec_cols;
+        for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+          if (schema.GetColumn(c).IsVector()) {
+            vec_cols.push_back(c);
+          }
+        }
+        if (vec_cols.empty()) {
+          continue;
+        }
+        const auto& incarnation = tbl.IncarnationState();
+        if (incarnation == nullptr) {
+          continue;
+        }
+        const std::string prefix = incarnation->SplitVectorPrefix();
+        if (prefix.empty()) {
+          continue;
+        }
+        const uint64_t scan_gen = incarnation->LayoutGeneration();
+        std::vector<std::pair<uint64_t, uint32_t>> row_keys;
+        std::vector<Row> rows;
+        Iterator it = tbl.BeginFullScan(vsplit_ctx.txn_);
+        while (it.IsValid()) {
+          const RowPosition pos = it.Position();
+          row_keys.emplace_back(static_cast<uint64_t>(pos.page_id),
+                                static_cast<uint32_t>(pos.slot));
+          rows.push_back(*it);
+          ++it;
+        }
+        if (!it.GetStatus().ok()) {
+          LOG(WARN) << "WriteCheckpoint: split-vector scan failed for table "
+                    << name << ": " << it.GetStatus().GetMessage();
+          continue;
+        }
+        bool all_written = true;
+        for (const slot_t col_idx : vec_cols) {
+          const Column& col = schema.GetColumn(col_idx);
+          std::vector<std::optional<std::string_view>> payloads;
+          payloads.reserve(rows.size());
+          for (const Row& row : rows) {
+            if (col_idx < row.values_.size() && !row[col_idx].IsNull() &&
+                row[col_idx].IsVector()) {
+              payloads.emplace_back(row[col_idx].value.varchar_value);
+            } else {
+              payloads.emplace_back(std::nullopt);
+            }
+          }
+          StatusOr<SplitVectorBlock> blk_or =
+              SplitVectorBlock::Build(col.VectorDimension(), payloads);
+          if (!blk_or.HasValue()) {
+            LOG(WARN) << "WriteCheckpoint: SplitVectorBlock::Build failed for "
+                      << name << " col " << col_idx << ": "
+                      << blk_or.GetStatus().GetMessage();
+            all_written = false;
+            continue;
+          }
+          const std::string path = prefix + std::to_string(col_idx);
+          if (const Status st = blk_or.Value().WriteToFile(path, row_keys);
+              !st.ok()) {
+            LOG(WARN)
+                << "WriteCheckpoint: SplitVectorBlock::WriteToFile failed for "
+                << path << ": " << st.GetMessage();
+            all_written = false;
+            continue;
+          }
+          incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                               nullptr);
+        }
+        if (all_written && incarnation->LayoutGeneration() == scan_gen) {
+          incarnation->SetSplitVectorBuiltGen(scan_gen);
+        }
+      }
+    }
   }
   return storage_->cm_->WriteCheckpoint();
 }

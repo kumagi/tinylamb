@@ -58,6 +58,7 @@
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/detail/work_table_index.hpp"
+#include "executor/full_scan.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/set_operation.hpp"
 #include "executor/spill_file.hpp"
@@ -3798,41 +3799,88 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       }
       RETURN_IF_FAIL(scan_accumulate_error);
     } else if (!dictionary_rows_folded) {
-      // Stashed key filters are intentionally not applied here: they belong to
-      // the statement that derived them, not to this aggregation.
-      Iterator iterator = [&] {
-        if (peek_ptr != nullptr) {
-          if (projection.empty()) {
-            return table.Value()->BeginFullScan(context.txn_, peek_ptr);
+      bool handled_by_split_vector = false;
+      if (statement.WhereClause() != nullptr &&
+          ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ==
+              nullptr) {
+        CosineRangeFilter vrf;
+        if (TryExtractCosineRangeFilter(statement.WhereClause(), table_schema,
+                                        &vrf)) {
+          std::vector<Row> split_rows;
+          ASSIGN_OR_RETURN(bool, used_split,
+                           table.Value()->TrySplitVectorRangeScan(
+                               context.txn_, vrf.schema_col, vrf.query,
+                               vrf.threshold, vrf.strict_less, &split_rows));
+          if (used_split) {
+            handled_by_split_vector = true;
+            Status scan_filter_error{Status::kSuccess};
+            for (const Row& full_row : split_rows) {
+              Row projected_row;
+              const Row* row_ptr = &full_row;
+              if (!projection.empty()) {
+                std::vector<Value> vals;
+                vals.reserve(projection.size());
+                for (const slot_t s : projection) {
+                  vals.push_back(full_row[s]);
+                }
+                projected_row = Row(std::move(vals));
+                row_ptr = &projected_row;
+              }
+              if (!MatchScanFilter(*row_ptr, qualified_schema, scan_filter,
+                                   outer, context, ctes, &scan_filter_error)) {
+                RETURN_IF_FAIL(scan_filter_error);
+                continue;
+              }
+              if (context.execution_runtime() != nullptr) {
+                ++context.execution_runtime()->scan_rows;
+                context.execution_runtime()->scan_values_available +=
+                    table_schema.ColumnCount();
+                context.execution_runtime()->scan_values_decoded +=
+                    scan_schema.ColumnCount();
+              }
+              RETURN_IF_FAIL(accumulate_row(*row_ptr));
+            }
+            RETURN_IF_FAIL(scan_filter_error);
           }
-          return table.Value()->BeginFullScan(context.txn_, projection,
-                                              peek_ptr);
         }
-        if (projection.empty()) {
-          return table.Value()->BeginFullScan(context.txn_);
-        }
-        return table.Value()->BeginFullScan(context.txn_, projection);
-      }();
-      Status scan_filter_error{Status::kSuccess};
-      while (iterator.IsValid()) {
-        if (!MatchScanFilter(*iterator, qualified_schema, scan_filter, outer,
-                             context, ctes, &scan_filter_error)) {
-          RETURN_IF_FAIL(scan_filter_error);
-          ++iterator;
-          continue;
-        }
-        if (context.execution_runtime() != nullptr) {
-          ++context.execution_runtime()->scan_rows;
-          context.execution_runtime()->scan_values_available +=
-              table_schema.ColumnCount();
-          context.execution_runtime()->scan_values_decoded +=
-              scan_schema.ColumnCount();
-        }
-        RETURN_IF_FAIL(accumulate_row(*iterator));
-        ++iterator;
       }
-      RETURN_IF_FAIL(scan_filter_error);
-      RETURN_IF_FAIL(iterator.GetStatus());
+      if (!handled_by_split_vector) {
+        // Stashed key filters are intentionally not applied here: they belong
+        // to the statement that derived them, not to this aggregation.
+        Iterator iterator = [&] {
+          if (peek_ptr != nullptr) {
+            if (projection.empty()) {
+              return table.Value()->BeginFullScan(context.txn_, peek_ptr);
+            }
+            return table.Value()->BeginFullScan(context.txn_, projection,
+                                                peek_ptr);
+          }
+          if (projection.empty()) {
+            return table.Value()->BeginFullScan(context.txn_);
+          }
+          return table.Value()->BeginFullScan(context.txn_, projection);
+        }();
+        Status scan_filter_error{Status::kSuccess};
+        while (iterator.IsValid()) {
+          if (!MatchScanFilter(*iterator, qualified_schema, scan_filter, outer,
+                               context, ctes, &scan_filter_error)) {
+            RETURN_IF_FAIL(scan_filter_error);
+            ++iterator;
+            continue;
+          }
+          if (context.execution_runtime() != nullptr) {
+            ++context.execution_runtime()->scan_rows;
+            context.execution_runtime()->scan_values_available +=
+                table_schema.ColumnCount();
+            context.execution_runtime()->scan_values_decoded +=
+                scan_schema.ColumnCount();
+          }
+          RETURN_IF_FAIL(accumulate_row(*iterator));
+          ++iterator;
+        }
+        RETURN_IF_FAIL(scan_filter_error);
+        RETURN_IF_FAIL(iterator.GetStatus());
+      }
     }
     if (context.execution_runtime() != nullptr) {
       context.execution_runtime()->scan_ms += ElapsedMs(scan_begin);

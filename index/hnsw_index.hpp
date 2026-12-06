@@ -51,6 +51,8 @@ struct HnswSearchStats {
   uint64_t nodes_visited{0};
   uint64_t distance_computations{0};
   uint64_t invisible_skipped{0};
+  uint64_t delta_rows_scanned{0};
+  bool used_full_scan_fallback{false};
 };
 
 // Immutable in-memory HNSW graph generation over exact FP32 cosine distance

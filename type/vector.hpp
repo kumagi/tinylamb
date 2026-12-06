@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -30,7 +31,8 @@
 namespace tinylamb {
 
 // Compatibility target from docs/vector.md: 1..16,000 IEEE-754 binary32 dims
-// (up to 64,002 bytes payload, routed via OutOfLineStore when over page budget).
+// (up to 64,002 bytes payload, routed via OutOfLineStore when over page
+// budget).
 inline constexpr uint16_t kMaxVectorDimension = 16000;
 inline constexpr uint8_t kVectorCollationTag = 5;
 
@@ -113,10 +115,11 @@ struct SplitVectorBlock {
   std::vector<uint8_t> nulls;
   std::vector<uint8_t> is_zero;
   std::vector<uint16_t> hi_stream;  // row_count * dim
-  std::vector<uint16_t> lo_stream;  // empty if lo_all_zero, else row_count * dim
-  std::vector<double> norm_lo;      // lower bound on ||v||
-  std::vector<double> norm_hi;      // upper bound on ||v||
-  std::vector<double> err_bound;    // upper bound E >= ||v - h||
+  std::vector<uint16_t>
+      lo_stream;                  // empty if lo_all_zero, else row_count * dim
+  std::vector<double> norm_lo;    // lower bound on ||v||
+  std::vector<double> norm_hi;    // upper bound on ||v||
+  std::vector<double> err_bound;  // upper bound E >= ||v - h||
 
   [[nodiscard]] static StatusOr<SplitVectorBlock> Build(
       uint16_t dim,
@@ -135,14 +138,73 @@ struct SplitVectorBlock {
                                             double q_norm, double* out_lo,
                                             double* out_hi) const;
 
-  // Exact range filter `COSINE_DISTANCE(v, q) <= threshold`:
-  //   - Accepts rows with U <= threshold without reading `lo_stream`.
-  //   - Rejects rows with L > threshold without reading `lo_stream`.
+  // Exact range filter `COSINE_DISTANCE(v, q) <= threshold` (or `< threshold`
+  // when `strict_less == true`):
+  //   - Accepts rows strictly inside threshold without reading `lo_stream`.
+  //   - Rejects rows strictly outside threshold without reading `lo_stream`.
   //   - Reconstructs and evaluates exact reference kernel ONLY for boundary
-  //     rows (`L <= threshold < U`) or unsafe intervals.
+  //     rows or unsafe intervals.
   [[nodiscard]] Status FilterRange(std::span<const float> q, double threshold,
                                    std::vector<uint32_t>* matched_rows,
-                                   SplitVectorScanStats* stats = nullptr) const;
+                                   SplitVectorScanStats* stats = nullptr,
+                                   bool strict_less = false) const;
+
+  // Persists this split block and its per-row opaque `(page_id, slot)` keys to
+  // `path`, laying out `hi_stream` and metadata before `lo_stream` so readers
+  // can scan `hi_stream` without loading `lo_stream` and `pread` only boundary
+  // rows from `lo_stream`.
+  [[nodiscard]] Status WriteToFile(
+      const std::string& path,
+      const std::vector<std::pair<uint64_t, uint32_t>>& row_keys) const;
+};
+
+// On-disk reader for a persisted SplitVectorBlock file (`WriteToFile`).
+// Loads metadata and `hi_stream` into memory, keeping `lo_stream` on disk and
+// reading individual boundary rows via `pread` only when needed.
+class SplitVectorFileReader {
+ public:
+  static constexpr uint32_t kFormatMagic = 0x4C505356U;  // "VSPL"
+  static constexpr uint32_t kFormatVersion = 1;
+
+  SplitVectorFileReader() = default;
+  ~SplitVectorFileReader();
+  SplitVectorFileReader(const SplitVectorFileReader&) = delete;
+  SplitVectorFileReader& operator=(const SplitVectorFileReader&) = delete;
+  SplitVectorFileReader(SplitVectorFileReader&& other) noexcept;
+  SplitVectorFileReader& operator=(SplitVectorFileReader&& other) noexcept;
+
+  [[nodiscard]] static StatusOr<SplitVectorFileReader> Open(
+      const std::string& path);
+
+  [[nodiscard]] uint16_t Dimension() const noexcept { return block_.dim; }
+  [[nodiscard]] uint32_t RowCount() const noexcept { return block_.row_count; }
+  [[nodiscard]] uint64_t LoStreamTotalBytes() const noexcept {
+    return block_.lo_all_zero ? 0ULL
+                              : static_cast<uint64_t>(block_.row_count) *
+                                    block_.dim * sizeof(uint16_t);
+  }
+  [[nodiscard]] const std::vector<std::pair<uint64_t, uint32_t>>& RowKeys()
+      const noexcept {
+    return row_keys_;
+  }
+
+  // Evaluates `COSINE_DISTANCE(v, q) <= threshold` (or `< threshold` if
+  // `strict_less`), reading `lo_stream` from disk ONLY for boundary/unsafe
+  // rows and reporting exact disk bytes read in `stats->lo_bytes_read`.
+  [[nodiscard]] Status FilterRange(
+      std::span<const float> q, double threshold, bool strict_less,
+      std::vector<std::pair<uint64_t, uint32_t>>* matched_keys,
+      SplitVectorScanStats* stats = nullptr) const;
+
+ private:
+  [[nodiscard]] Status ReconstructRowFromDisk(uint32_t row_idx,
+                                              std::string* out_payload,
+                                              uint64_t* bytes_read) const;
+
+  int fd_{-1};
+  uint64_t lo_offset_{0};
+  SplitVectorBlock block_;
+  std::vector<std::pair<uint64_t, uint32_t>> row_keys_;
 };
 
 }  // namespace tinylamb

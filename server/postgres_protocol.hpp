@@ -28,6 +28,11 @@ constexpr uint32_t kSSLRequestCode = 80877103;
 constexpr uint32_t kCancelRequestCode = 80877102;
 constexpr uint32_t kGSSEncRequestCode = 80877104;
 
+// Dedicated PostgreSQL type OID for VECTOR (in PostgreSQL's user-defined OID
+// range, matching pgvector's convention so drivers can select a vector codec
+// via RowDescription or pg_catalog.pg_type lookup).
+inline constexpr uint32_t kPgVectorTypeOid = 16385;
+
 struct StartupPacket {
   uint32_t protocol_version{0};
   std::unordered_map<std::string, std::string> parameters;

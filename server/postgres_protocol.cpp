@@ -346,6 +346,16 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid binary boolean parameter value");
     }
+    if (param_oid == kPgVectorTypeOid) {  // vector
+      std::string payload;
+      RETURN_IF_FAIL(DecodeVectorPgBinary(bytes, std::nullopt, &payload));
+      const Value vec = Value::VectorFromPayload(payload);
+      uint16_t dim = 0;
+      RETURN_IF_FAIL(PeekVectorDimension(vec.value.varchar_value, &dim));
+      ASSIGN_OR_RETURN(std::string, formatted,
+                       FormatVectorText(vec.value.varchar_value));
+      return "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
+    }
     if (param_oid != 0 && param_oid != 25 && param_oid != 1042 &&
         param_oid != 1043) {
       return StatusError(
@@ -472,6 +482,16 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
           "invalid input syntax for type date: \"" + bytes + "\"");
     }
     return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
+  }
+  if (format_code == 0 && param_oid == kPgVectorTypeOid) {  // vector
+    std::string payload;
+    RETURN_IF_FAIL(ParseVectorText(bytes, std::nullopt, &payload));
+    const Value vec = Value::VectorFromPayload(payload);
+    uint16_t dim = 0;
+    RETURN_IF_FAIL(PeekVectorDimension(vec.value.varchar_value, &dim));
+    ASSIGN_OR_RETURN(std::string, formatted,
+                     FormatVectorText(vec.value.varchar_value));
+    return "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
   }
   // Default: single-quoted SQL string literal (escaping quotes and backslashes
   // because GoogleSQL interprets backslash escapes). PostgreSQL text cannot
@@ -1356,8 +1376,16 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             wire_out->append(cell.data(), cell.size());
             continue;
           }
-          case ValueType::kVarChar:
+          case ValueType::kVarChar: {
+            const std::string& s = col.StringData()[row_idx];
+            AppendUint32(wire_out, static_cast<uint32_t>(s.size()));
+            wire_out->append(s);
+            continue;
+          }
           case ValueType::kBytes: {
+            if (col_oid == kPgVectorTypeOid) {
+              break;  // Route vector payloads through TryAppendBinaryValue.
+            }
             const std::string& s = col.StringData()[row_idx];
             AppendUint32(wire_out, static_cast<uint32_t>(s.size()));
             wire_out->append(s);
