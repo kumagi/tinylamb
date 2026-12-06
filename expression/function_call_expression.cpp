@@ -2392,7 +2392,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     for (const auto& part : parts) {
       result.append(part);
     }
-    return any_bytes ? Value::Bytes(std::move(result)) : Value(std::move(result));
+    return any_bytes ? Value::Bytes(std::move(result))
+                     : Value(std::move(result));
   }
   if (name_view == "upper") {
     if (values.size() != 1) {
@@ -3702,7 +3703,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     for (const auto& value : values) {
-      if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
+      if (value.type != ValueType::kVarChar &&
+          value.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
                            "STARTS_WITH requires STRING or BYTES arguments");
       }
@@ -3722,7 +3724,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     for (const auto& value : values) {
-      if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
+      if (value.type != ValueType::kVarChar &&
+          value.type != ValueType::kBytes) {
         return StatusError(StatusCode::kInvalidArgument,
                            "ENDS_WITH requires STRING or BYTES arguments");
       }
@@ -3976,9 +3979,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (name_view == "ascii" && values[0].type == ValueType::kBytes) {
       const std::string_view sv = values[0].value.varchar_value;
-      return Value(sv.empty() ? int64_t{0}
-                              : static_cast<int64_t>(
-                                    static_cast<unsigned char>(sv[0])));
+      return Value(
+          sv.empty() ? int64_t{0}
+                     : static_cast<int64_t>(static_cast<unsigned char>(sv[0])));
     }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4605,12 +4608,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                    : Value(std::move(matched)));
         ++it;
       }
-      return Value::Array(
-          std::move(results),
-          (name_view == "byte_regexp_extract_all" ||
-           values[0].type == ValueType::kBytes)
-              ? "BYTES"
-              : "STRING");
+      return Value::Array(std::move(results),
+                          (name_view == "byte_regexp_extract_all" ||
+                           values[0].type == ValueType::kBytes)
+                              ? "BYTES"
+                              : "STRING");
     } catch (...) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid regular expression: " + pat);
@@ -7400,6 +7402,10 @@ StatusOr<std::string> TryEncodeStructMemberJson(const Value& value) {
       }
       return "\"" + EscapeJsonText(text) + "\"";
     }
+    case ValueType::kBytes:
+      // Struct text has no BYTES literal: store the raw bytes as a JSON
+      // string, the way STRING members are stored (b"..." is not JSON).
+      return "\"" + EscapeJsonText(value.value.varchar_value) + "\"";
     case ValueType::kArray:
       // A struct member that is an ARRAY must render as a JSON array;
       // Value::AsString()'s "ARRAY<INT64>[1, 2]" display text is not JSON

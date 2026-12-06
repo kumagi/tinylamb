@@ -221,6 +221,12 @@ std::string EncodeStructJson(
         text = value.AsString();
         is_string = true;
         break;
+      case ValueType::kBytes:
+        // Struct text has no BYTES literal: store the raw bytes as a JSON
+        // string, like STRING members (b"..." is not JSON).
+        text = std::string(value.value.varchar_value);
+        is_string = true;
+        break;
       default:
         text = value.AsString();
         break;
