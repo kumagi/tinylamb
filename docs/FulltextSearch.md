@@ -257,6 +257,16 @@ SQL は頻出 2 文字、希少 2 文字、1 文字（頻出・希少）、全�
 - **テスト**: 自分の未確定の拡張、commit、rollback によるページ破棄の後でも、索引あり・なしの表で結果と並び順が一致すること。他のトランザクションの未確定の拡張が見えず、待たされもしないこと。
 
 
+## BYTES との関係（2026-12-06）
+
+- 全文検索は STRING だけが対象で、BYTES は当面対象にしない。
+  - BYTES 列には検索索引を作れない（`a search index requires a STRING column`）。
+  - `SEARCH_SUBSTRING` の引数に BYTES が来たら、索引の有無にかかわらずエラー（`SEARCH_SUBSTRING requires STRING arguments`）。索引経路が黙って空の結果を返すことはない。
+  - BYTES の定数パターンの LIKE は索引経路に乗らない（`MatchSearchIndexPredicate` は STRING の定数だけを認識する）。BYTES の LIKE そのものは現在エラーになる。
+  - 列の型変更（`ALTER COLUMN ... SET DATA TYPE`）は未対応なので、索引のある STRING 列が BYTES に変わることはない。
+- BYTES 型の導入で STRING 列は正しい UTF-8 しか受け付けなくなった。解析器の「不正なバイトは 1 バイト 1 文字」の扱いは、この前提が崩れたときの保険として残す。
+- テスト: `FulltextSearchTest.BytesIsNotSearchable`。
+
 ## 未決事項（2026-12-06 時点）
 
 ### 設計時点から決まっていないこと
