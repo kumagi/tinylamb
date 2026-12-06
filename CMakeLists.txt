@@ -1724,6 +1724,10 @@ if(BUILD_TESTING)
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/join_test.py"
                      "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
     set_tests_properties(tinylamb_flock_join PROPERTIES TIMEOUT 60)
+    add_test(NAME tinylamb_flock_transfer
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/transfer_test.py"
+                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
+    set_tests_properties(tinylamb_flock_transfer PROPERTIES TIMEOUT 60)
     add_test(NAME tinylamb_flock_catalog
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/catalog_test.py"
                      "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
