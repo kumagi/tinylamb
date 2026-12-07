@@ -4735,7 +4735,7 @@ FastEvalStatus ExecuteFastProgram(
               }
               if (overflow) {
                 return push_error(
-                    StatusCode::kInvalidArgument,
+                    StatusCode::kIsInfinity,
                     instruction.binary == BinaryOperation::kAdd
                         ? "integer overflow on '+'"
                     : instruction.binary == BinaryOperation::kSubtract
@@ -4765,7 +4765,7 @@ FastEvalStatus ExecuteFastProgram(
               }
               if (left.bits == std::numeric_limits<int64_t>::min() &&
                   right.bits == -1) {
-                return push_error(StatusCode::kInvalidArgument,
+                return push_error(StatusCode::kIsInfinity,
                                   "integer overflow on '%'");
               }
               push_int(stack, left.bits % right.bits);
@@ -5640,7 +5640,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
         if (overflow != 0) [[unlikely]] {
           rollback();
           if (error != nullptr) {
-            *error = StatusError(StatusCode::kInvalidArgument, message);
+            *error = StatusError(StatusCode::kIsInfinity, message);
           }
           return FastEval::kError;
         }

@@ -954,8 +954,6 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
                        "trailing bytes in out-of-line directory");
   }
 
-  std::unordered_set<uint64_t> referenced_segs;
-  std::unordered_set<uint64_t> pinned_segs;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
     next_segment_id_ = next_seg;
@@ -965,12 +963,6 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     committed_mem_.clear();
     pending_by_txn_.clear();
     recovery_staging_.clear();
-    referenced_segs.reserve(segments_.size());
-    for (const auto& [sid, meta] : segments_) {
-      (void)meta;
-      referenced_segs.insert(sid);
-    }
-    pinned_segs = CollectPinnedSegmentsLocked();
   }
 
   // Startup cleanup: truncate crash-leftover unsealed tail bytes on referenced
@@ -984,52 +976,69 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     }
   }
 
+  SweepOrphanSegments();
+  return Status::kSuccess;
+}
+
+void OutOfLineStore::SweepOrphanSegments() {
+  std::unordered_set<uint64_t> referenced_segs;
+  std::unordered_set<uint64_t> pinned_segs;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    referenced_segs.reserve(segments_.size());
+    for (const auto& [sid, meta] : segments_) {
+      (void)meta;
+      referenced_segs.insert(sid);
+    }
+    pinned_segs = CollectPinnedSegmentsLocked();
+  }
+
   // Startup cleanup: unlink orphan `<db_filename>.blob.<seg_id>` files left
-  // behind by a crashed pre-manifest write that are neither referenced by the
-  // loaded manifest nor pinned by any active reader.
+  // behind by a crashed pre-manifest write or interrupted GC unlink that are
+  // neither referenced by the loaded manifest nor pinned by any active reader.
   const std::filesystem::path db_path(db_name_);
   const std::string db_filename = db_path.filename().string();
-  if (!db_filename.empty()) {
-    const std::filesystem::path parent_dir = db_path.has_parent_path()
-                                                 ? db_path.parent_path()
-                                                 : std::filesystem::path(".");
-    const std::string prefix = db_filename + ".blob.";
-    std::error_code dir_ec;
-    for (std::filesystem::directory_iterator it(parent_dir, dir_ec), end;
-         !dir_ec && it != end; it.increment(dir_ec)) {
-      std::error_code file_ec;
-      if (!it->is_regular_file(file_ec) || file_ec) {
-        continue;
-      }
-      const std::string fname = it->path().filename().string();
-      if (!fname.starts_with(prefix) || fname.size() <= prefix.size()) {
-        continue;
-      }
-      const std::string_view suffix(fname.data() + prefix.size(),
-                                    fname.size() - prefix.size());
-      uint64_t seg_id = 0;
-      const auto [ptr, parse_ec] = std::from_chars(
-          suffix.data(), suffix.data() + suffix.size(), seg_id, 10);
-      if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
-        continue;
-      }
-      if (referenced_segs.contains(seg_id) || pinned_segs.contains(seg_id)) {
-        continue;
-      }
-      std::error_code rm_ec;
-      std::filesystem::remove(it->path(), rm_ec);
-      if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
-        LOG(WARN) << "LoadDirectory: failed to remove orphan blob segment "
-                  << it->path().string() << ": " << rm_ec.message();
-      }
+  if (db_filename.empty()) {
+    return;
+  }
+  const std::filesystem::path parent_dir = db_path.has_parent_path()
+                                               ? db_path.parent_path()
+                                               : std::filesystem::path(".");
+  const std::string prefix = db_filename + ".blob.";
+  std::error_code dir_ec;
+  for (std::filesystem::directory_iterator it(parent_dir, dir_ec), end;
+       !dir_ec && it != end; it.increment(dir_ec)) {
+    std::error_code file_ec;
+    if (!it->is_regular_file(file_ec) || file_ec) {
+      continue;
     }
-    if (dir_ec) {
-      LOG(WARN) << "LoadDirectory: failed to scan directory "
-                << parent_dir.string()
-                << " for orphan blob segments: " << dir_ec.message();
+    const std::string fname = it->path().filename().string();
+    if (!fname.starts_with(prefix) || fname.size() <= prefix.size()) {
+      continue;
+    }
+    const std::string_view suffix(fname.data() + prefix.size(),
+                                  fname.size() - prefix.size());
+    uint64_t seg_id = 0;
+    const auto [ptr, parse_ec] = std::from_chars(
+        suffix.data(), suffix.data() + suffix.size(), seg_id, 10);
+    if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+      continue;
+    }
+    if (referenced_segs.contains(seg_id) || pinned_segs.contains(seg_id)) {
+      continue;
+    }
+    std::error_code rm_ec;
+    std::filesystem::remove(it->path(), rm_ec);
+    if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
+      LOG(WARN) << "SweepOrphanSegments: failed to remove orphan blob segment "
+                << it->path().string() << ": " << rm_ec.message();
     }
   }
-  return Status::kSuccess;
+  if (dir_ec) {
+    LOG(WARN) << "SweepOrphanSegments: failed to scan directory "
+              << parent_dir.string()
+              << " for orphan blob segments: " << dir_ec.message();
+  }
 }
 
 void OutOfLineStore::ResetInMemory() {

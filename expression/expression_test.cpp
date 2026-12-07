@@ -3599,4 +3599,60 @@ TEST(ExpressionTest, CastToStructWithDateFieldPreservesDateMarker) {
   EXPECT_EQ(recasted.Value(), casted.Value());
 }
 
+TEST(ExpressionTest, CastVectorToStringUsesFormatVectorText) {
+  Row row;
+  Schema schema;
+  const Expression vec_expr =
+      FunctionCallExp("__cast_vector", {ConstantValueExp(Value("[1.5,-2]")),
+                                        ConstantValueExp(Value(int64_t{2}))});
+  ASSIGN_OR_ASSERT_FAIL(Value, vec, vec_expr->TryEvaluate(row, schema));
+
+  auto as_str = CastExpression(ConstantValueExp(vec), "STRING", false)
+                    .TryEvaluate(row, schema);
+  auto as_safe_str = CastExpression(ConstantValueExp(vec), "STRING", true)
+                         .TryEvaluate(row, schema);
+  auto as_json_str = FunctionCallExp("to_json_string", {ConstantValueExp(vec)})
+                         ->TryEvaluate(row, schema);
+
+  ASSERT_TRUE(as_str.HasValue());
+  EXPECT_EQ(as_str.Value(), Value("[1.5,-2]"));
+  ASSERT_TRUE(as_safe_str.HasValue());
+  EXPECT_EQ(as_safe_str.Value(), Value("[1.5,-2]"));
+  ASSERT_TRUE(as_json_str.HasValue());
+  EXPECT_EQ(as_json_str.Value(), Value("\"[1.5,-2]\""));
+}
+
+TEST(ExpressionTest, IntegerArithmeticOverflowReturnsIsInfinity) {
+  const Value max_i64(std::numeric_limits<int64_t>::max());
+  const Value min_i64(std::numeric_limits<int64_t>::min());
+  const Value max_u64 = Value(int64_t{-1}).WithUnsigned();
+
+  const auto add_ovf =
+      TryEvaluateBinary(BinaryOperation::kAdd, max_i64, Value(int64_t{1}));
+  const auto sub_ovf =
+      TryEvaluateBinary(BinaryOperation::kSubtract, min_i64, Value(int64_t{1}));
+  const auto mul_ovf =
+      TryEvaluateBinary(BinaryOperation::kMultiply, max_i64, Value(int64_t{2}));
+  const auto mod_ovf =
+      TryEvaluateBinary(BinaryOperation::kModulo, min_i64, Value(int64_t{-1}));
+  const auto uadd_ovf = TryEvaluateBinary(BinaryOperation::kAdd, max_u64,
+                                          Value(int64_t{1}).WithUnsigned());
+
+  ASSERT_FALSE(add_ovf.HasValue());
+  EXPECT_EQ(add_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(SqlStateForStatus(add_ovf.GetStatus()), "22003");
+  ASSERT_FALSE(sub_ovf.HasValue());
+  EXPECT_EQ(sub_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(SqlStateForStatus(sub_ovf.GetStatus()), "22003");
+  ASSERT_FALSE(mul_ovf.HasValue());
+  EXPECT_EQ(mul_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(SqlStateForStatus(mul_ovf.GetStatus()), "22003");
+  ASSERT_FALSE(mod_ovf.HasValue());
+  EXPECT_EQ(mod_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(SqlStateForStatus(mod_ovf.GetStatus()), "22003");
+  ASSERT_FALSE(uadd_ovf.HasValue());
+  EXPECT_EQ(uadd_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(SqlStateForStatus(uadd_ovf.GetStatus()), "22003");
+}
+
 }  // namespace tinylamb

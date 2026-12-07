@@ -104,6 +104,60 @@ std::string_view ParserErrorLine(std::string_view output) {
   return {};
 }
 
+// Strip execute_query CLI usage banners ("Usage: ...", "Pass --help ...") from
+// parser error output so user-facing diagnostics never leak tool flags.
+std::string SanitizeParserError(std::string_view output) {
+  auto is_cli_banner = [](std::string_view trimmed) {
+    return trimmed.starts_with("Usage:") || trimmed.starts_with("Pass --help");
+  };
+  if (!ParserErrorLine(output).empty()) {
+    std::string cleaned;
+    size_t line_start = 0;
+    while (line_start < output.size()) {
+      const size_t newline = output.find('\n', line_start);
+      const size_t line_end =
+          newline == std::string_view::npos ? output.size() : newline;
+      std::string_view line = output.substr(line_start, line_end - line_start);
+      std::string_view trimmed = line;
+      const size_t first = trimmed.find_first_not_of(" \t\r");
+      trimmed.remove_prefix(first == std::string_view::npos ? trimmed.size()
+                                                            : first);
+      if (!is_cli_banner(trimmed)) {
+        if (!cleaned.empty()) {
+          cleaned.push_back('\n');
+        }
+        cleaned.append(line);
+      }
+      if (newline == std::string_view::npos) {
+        break;
+      }
+      line_start = newline + 1;
+    }
+    return cleaned;
+  }
+  size_t line_start = 0;
+  while (line_start < output.size()) {
+    const size_t newline = output.find('\n', line_start);
+    const size_t line_end =
+        newline == std::string_view::npos ? output.size() : newline;
+    std::string_view line = output.substr(line_start, line_end - line_start);
+    const size_t first = line.find_first_not_of(" \t\r");
+    line.remove_prefix(first == std::string_view::npos ? line.size() : first);
+    while (!line.empty() &&
+           (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+      line.remove_suffix(1);
+    }
+    if (!line.empty() && !is_cli_banner(line)) {
+      return std::string(line);
+    }
+    if (newline == std::string_view::npos) {
+      break;
+    }
+    line_start = newline + 1;
+  }
+  return "GoogleSQL parser failed";
+}
+
 constexpr size_t kParseCacheShards = 16;
 constexpr size_t kMaxCachedStatements = 1024;
 constexpr size_t kMaxCachedStatementsPerShard =
@@ -405,7 +459,7 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
             .error = "GoogleSQL parser output exceeds the size limit"};
   }
   if (exit_code != 0 || !ParserErrorLine(output).empty()) {
-    return {.ok = false, .ast = {}, .error = std::move(output)};
+    return {.ok = false, .ast = {}, .error = SanitizeParserError(output)};
   }
   // T1811: exit 0 with zero bytes of output was accepted unconditionally,
   // so a bogus TINYLAMB_GOOGLESQL_BIN (any silent exit-0 binary, a stub, a
@@ -1068,8 +1122,10 @@ GoogleSqlParseResult ParseRawSubprocess(
       return truncated;
     }
     if (exit_code != 0 || !ParserErrorLine(output).empty()) {
-      return {
-          .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
+      return {.ok = false,
+              .ast = {},
+              .source_sql = {},
+              .error = SanitizeParserError(output)};
     }
     if (output.empty() &&
         std::any_of(sql.begin(), sql.end(),
@@ -1109,8 +1165,10 @@ GoogleSqlParseResult ParseRawSubprocess(
   }
   if (!WIFEXITED(status) ||        // NOLINT(misc-include-cleaner) glibc macro
       WEXITSTATUS(status) != 0) {  // NOLINT(misc-include-cleaner) glibc macro
-    return {
-        .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = SanitizeParserError(output)};
   }
   if (output_truncated) {
     GoogleSqlParseResult truncated;
@@ -1119,8 +1177,10 @@ GoogleSqlParseResult ParseRawSubprocess(
     return truncated;
   }
   if (!ParserErrorLine(output).empty()) {
-    return {
-        .ok = false, .ast = {}, .source_sql = {}, .error = std::move(output)};
+    return {.ok = false,
+            .ast = {},
+            .source_sql = {},
+            .error = SanitizeParserError(output)};
   }
   // T1811: same guard as the Windows implementation above -- exit 0 with no
   // output is only a valid "empty SQL" result for whitespace input; a broken

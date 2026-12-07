@@ -511,6 +511,19 @@ TEST(AnalyticsFactorizedJoinTest, Wave8UrlGroupingAndSparseOuterCorrection) {
   EXPECT_EQ(id, 262144U);
   EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("page-01", &id));
   EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("page-262145", &id));
+  EXPECT_TRUE(relational_detail::TryParseCanonicalPageUrl("page-1000000", &id,
+                                                          4194304U));
+  EXPECT_EQ(id, 1000000U);
+  EXPECT_TRUE(relational_detail::TryParseCanonicalPageUrl("page-4194304", &id,
+                                                          4194304U));
+  EXPECT_EQ(id, 4194304U);
+  EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("page-4194305", &id,
+                                                           4194304U));
+  EXPECT_TRUE(relational_detail::TryParseCanonicalPageUrl(
+      "page-4294967295", &id, std::numeric_limits<uint32_t>::max()));
+  EXPECT_EQ(id, std::numeric_limits<uint32_t>::max());
+  EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl(
+      "page-4294967296", &id, std::numeric_limits<uint32_t>::max()));
   EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("page-", &id));
   EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("page-1a", &id));
   EXPECT_FALSE(relational_detail::TryParseCanonicalPageUrl("http://x", &id));

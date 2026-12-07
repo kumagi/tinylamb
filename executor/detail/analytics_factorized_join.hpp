@@ -52,7 +52,8 @@ inline std::optional<uint64_t> PackShortString7(std::string_view s) noexcept {
 // disjoint literal map so decode(encode(s)) == s holds identically.
 inline bool TryParseCanonicalPageUrl(std::string_view sv, uint32_t* out_id,
                                      uint32_t max_id = 262144) noexcept {
-  if (sv.size() < 6 || sv.size() > 11 || sv[0] != 'p' || sv[1] != 'a' ||
+  // "page-" (5 bytes) + 1..10 decimal digits (uint32_t max is 4294967295).
+  if (sv.size() < 6 || sv.size() > 15 || sv[0] != 'p' || sv[1] != 'a' ||
       sv[2] != 'g' || sv[3] != 'e' || sv[4] != '-') {
     return false;
   }
@@ -60,18 +61,18 @@ inline bool TryParseCanonicalPageUrl(std::string_view sv, uint32_t* out_id,
   if (digits > 1 && sv[5] == '0') {
     return false;
   }
-  auto val = static_cast<uint32_t>(0);
+  uint64_t val = 0;
   for (size_t i = 5; i < sv.size(); ++i) {
     const auto c = static_cast<unsigned char>(sv[i]);
     if (c < '0' || c > '9') {
       return false;
     }
-    val = (val * 10U) + static_cast<uint32_t>(c - '0');
+    val = (val * 10ULL) + static_cast<uint64_t>(c - '0');
     if (val > max_id) {
       return false;
     }
   }
-  *out_id = val;
+  *out_id = static_cast<uint32_t>(val);
   return true;
 }
 

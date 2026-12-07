@@ -2716,5 +2716,132 @@ TEST_F(PageManagerTest, LoadFuzzyCheckpointReportsMissingCompanionFilePath) {
   }
 }
 
+TEST_F(PageManagerTest, OutOfLineStoreSweepsOrphanBlobSegmentsOnOpen) {
+  OutOfLineStore& store = pm_->GetOutOfLineStore();
+  const std::string payload(128, 'b');
+  uint32_t chunk_count = 0;
+  uint32_t whole_crc = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      OutOfLineValueId, val_id,
+      store.StagePendingValue(1, payload, 128, &chunk_count, &whole_crc));
+  (void)val_id;
+  store.CommitTxn(1);
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  const auto active_ids = store.ActiveSegmentIds();
+  ASSERT_EQ(active_ids.size(), 1U);
+  const std::string live_path = store.SegmentPath(active_ids[0]);
+  const std::string orphan_path = store.SegmentPath(9999);
+  {
+    std::ofstream orphan(orphan_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(orphan.good());
+    orphan << "orphan-blob-data";
+  }
+  ASSERT_TRUE(std::filesystem::exists(orphan_path));
+
+  std::string encoded;
+  ASSERT_SUCCESS(store.SerializeDirectory(&encoded));
+  ASSERT_SUCCESS(store.LoadDirectory(encoded));
+
+  EXPECT_TRUE(std::filesystem::exists(live_path));
+  EXPECT_FALSE(std::filesystem::exists(orphan_path));
+
+  // No-checkpoint open (missing/empty .db) also sweeps orphan blob files.
+  const std::string fresh_db = prefix_ + ".fresh.db";
+  auto fresh_pm = PageManager::Create(fresh_db, 64, false).MoveValue();
+  const std::string fresh_orphan =
+      fresh_pm->GetOutOfLineStore().SegmentPath(7777);
+  {
+    std::ofstream orphan(fresh_orphan, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(orphan.good());
+    orphan << "pre-checkpoint-orphan";
+  }
+  ASSERT_TRUE(std::filesystem::exists(fresh_orphan));
+
+  bool loaded = true;
+  ASSERT_SUCCESS(fresh_pm->LoadFuzzyCheckpoint(nullptr, &loaded));
+
+  EXPECT_FALSE(loaded);
+  EXPECT_FALSE(std::filesystem::exists(fresh_orphan));
+  fresh_pm.reset();
+  std::ignore = std::remove(fresh_db.c_str());
+}
+
+TEST_F(PageManagerTest, CacheHitsMissesAndEvictedFaultInsAreDistinct) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  const std::string payload(8000, 'C');
+  page_id_t target_pid = 0;
+  for (int i = 0; i < 40; ++i) {
+    Transaction txn = tm_->Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                          pm_->AllocateNewPage(txn, PageType::kRowPage));
+    if (i == 0) {
+      target_pid = page->PageID();
+    }
+    ASSERT_TRUE(page->Insert(txn, payload).HasValue());
+    page.PageUnlock();
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  const lsn_t ckpt_lsn = logger_->BufferedLSN();
+  ASSERT_SUCCESS(logger_->WaitForDurable(ckpt_lsn));
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(ckpt_lsn));
+  pm_->DropAllPages();
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr, nullptr));
+  ASSERT_GT(pm_->EvictedPageCount(), 0U);
+
+  const uint64_t hits_before = pm_->CacheHits();
+  const uint64_t misses_before = pm_->CacheMisses();
+  const uint64_t faultins_before = pm_->EvictedFaultIns();
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, faulted,
+                          pm_->GetPage(target_pid, /*shared=*/true));
+    EXPECT_EQ(pm_->CacheHits(), hits_before);
+    EXPECT_EQ(pm_->CacheMisses(), misses_before + 1);
+    EXPECT_EQ(pm_->EvictedFaultIns(), faultins_before + 1);
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, resident,
+                          pm_->GetPage(target_pid, /*shared=*/true));
+    EXPECT_EQ(pm_->CacheHits(), hits_before + 1);
+    EXPECT_EQ(pm_->CacheMisses(), misses_before + 1);
+    EXPECT_EQ(pm_->EvictedFaultIns(), faultins_before + 1);
+  }
+
+  // Non-existent LSM tree lookups and scans must count as misses, not hits.
+  EXPECT_EQ(pm_->LsmRead(999999, "missing", nullptr).GetStatus(),
+            Status::kNotExists);
+  auto cursor = pm_->OpenLsmScanCursor(999999, "", "", nullptr);
+  ASSERT_NE(cursor, nullptr);
+  EXPECT_EQ(pm_->CacheHits(), hits_before + 1);
+  EXPECT_EQ(pm_->CacheMisses(), misses_before + 3);
+}
+
+TEST_F(PageManagerTest, LsmCompactionUnderConcurrentDestroyStaysClean) {
+  pm_->SetBufferPoolLimitBytesForTest(256ULL * 1024ULL);
+  constexpr page_id_t kTreeId = 77001;
+  const std::string value(256, 'v');
+
+  for (int round = 0; round < 4; ++round) {
+    for (int batch = 0; batch < 4; ++batch) {
+      Transaction txn = tm_->Begin();
+      for (int i = 0; i < 64; ++i) {
+        ASSERT_SUCCESS(pm_->LsmInsert(txn, kTreeId,
+                                      "r" + std::to_string(round) + "_b" +
+                                          std::to_string(batch) + "_k" +
+                                          std::to_string(i),
+                                      value));
+      }
+      ASSERT_SUCCESS(txn.PreCommit());
+    }
+    Transaction destroy_txn = tm_->Begin();
+    ASSERT_SUCCESS(pm_->LsmDestroy(destroy_txn, kTreeId));
+    ASSERT_SUCCESS(destroy_txn.PreCommit());
+  }
+
+  auto scan = pm_->LsmScanRange(kTreeId, "", "", true, nullptr);
+  EXPECT_TRUE(scan.empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

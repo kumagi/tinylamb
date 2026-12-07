@@ -23,6 +23,6 @@ q ord=0 heavy=1 take=-1 nv=2 vs=492885296 ex=1 snap=0 :: SELECT g AS c1, MOD(v, 
 index t1 ix1 tk
 abort
 upd t0 range 1212 1243 1 0 gmod 25 0 none 0 0
-sweep mem 259 :: upd t0 grp 0 0 1 0 vadd -13 0 none 0 0
+sweep mem 3 :: upd t0 grp 0 0 1 0 vadd -13 0 none 0 0
 commit
 crash

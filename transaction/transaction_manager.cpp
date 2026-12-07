@@ -1097,7 +1097,8 @@ Status TransactionManager::Abort(Transaction& txn) {
     if (page_manager_ != nullptr) {
       page_manager_->AbortOutOfLineValues(txn.ID());
     }
-    if (txn.HasLogRecord() && logger_ != nullptr) {
+    if (undo_status == Status::kSuccess && txn.HasLogRecord() &&
+        logger_ != nullptr) {
       LogRecord abort_log =
           LogRecord::AbortLogRecord(txn.prev_lsn_, txn.txn_id_);
       std::scoped_lock chain_guard(txn.chain_mu_);
@@ -3916,11 +3917,20 @@ Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
       }
     }
     // LSN 0 is a valid first record. The transaction's explicit first LSN,
-    // not a zero predecessor, identifies the end of its chain. A corrupt
-    // prev_lsn that points below first (including 0 when first != 0) is
-    // likewise treated as end-of-chain instead of being dereferenced, so a
-    // damaged WAL cannot escalate a safe abort into a fail-stop here.
-    if (cur == first || record.prev_lsn >= cur || record.prev_lsn < first) {
+    // not a zero predecessor, identifies the end of its chain.
+    if (cur == first) {
+      break;
+    }
+    if (record.prev_lsn >= cur || record.prev_lsn < first) {
+      LOG(ERROR) << "WAL re-read abort encountered corrupt prev_lsn "
+                 << record.prev_lsn << " at LSN " << cur << " (first=" << first
+                 << ") for txn " << txn.ID();
+      fail_stop_.store(true, std::memory_order_release);
+      if (first_err == Status::kSuccess) {
+        first_err =
+            StatusError(StatusCode::kCorrupt,
+                        "WAL re-read abort encountered corrupt prev_lsn");
+      }
       break;
     }
     cur = record.prev_lsn;
@@ -4083,11 +4093,14 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
       return true;
     }
     // LSN 0 is a valid first record. The transaction's explicit first LSN,
-    // not a zero predecessor, identifies the end of its chain. A corrupt
-    // prev_lsn that points below first (including 0 when first != 0) is
-    // likewise treated as end-of-chain instead of being dereferenced, so a
-    // damaged WAL cannot escalate a safe abort into a fail-stop here.
-    if (cur == first || record.prev_lsn >= cur || record.prev_lsn < first) {
+    // not a zero predecessor, identifies the end of its chain.
+    if (cur == first) {
+      break;
+    }
+    if (record.prev_lsn >= cur || record.prev_lsn < first) {
+      LOG(WARN) << "WAL re-read pending-LSM scan stopped on corrupt prev_lsn "
+                << record.prev_lsn << " at LSN " << cur << " (first=" << first
+                << ") for txn " << txn.ID();
       break;
     }
     cur = record.prev_lsn;
@@ -4327,6 +4340,13 @@ Status TransactionManager::WaitForAllIndexReservationsDrain(
   // immediately. Undo-byte admission itself remains unchanged.
   if (GetDeadlockPolicy() == DeadlockPolicy::kNoWait) {
     limit = std::chrono::milliseconds(0);
+  }
+  if (ReservationBisectMode() == 5) {
+    return HasForeignIndexReservations(self)
+               ? StatusError(StatusCode::kConflicts,
+                             "index-undo reservation drain disabled by bisect "
+                             "mode 5")
+               : Status::kSuccess;
   }
   if (!HasForeignIndexReservations(self)) {
     return Status::kSuccess;

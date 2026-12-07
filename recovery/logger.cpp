@@ -786,6 +786,32 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
   if (!metadata_exists && !any_segment && preallocate_new_series) {
     fixed_size = true;
   }
+  bool legacy_base_exists = false;
+  uint64_t legacy_base_size = 0;
+  {
+    std::error_code size_error;
+    legacy_base_exists = std::filesystem::exists(logfile, size_error);
+    if (size_error) {
+      return StatusError(StatusCode::kIOError, "Failed to stat legacy WAL " +
+                                                   logfile.string() + ": " +
+                                                   size_error.message());
+    }
+    if (legacy_base_exists) {
+      legacy_base_size = std::filesystem::file_size(logfile, size_error);
+      if (size_error) {
+        return StatusError(StatusCode::kIOError, "Failed to stat legacy WAL " +
+                                                     logfile.string() + ": " +
+                                                     size_error.message());
+      }
+    }
+  }
+  const bool legacy_base_oversized =
+      legacy_base_exists && legacy_base_size > segment_size;
+  const bool defer_legacy_mutation = !fixed_size && !has_numbered_segments &&
+                                     legacy_base_exists && legacy_base_size > 0;
+  bool pending_meta_write = false;
+  bool pending_legacy_migration = false;
+
   if (metadata_exists && (has_numbered_segments || fixed_size)) {
     if (persisted_segment_size != segment_size) {
       LOG(WARN) << "Ignoring WAL segment size override " << segment_size
@@ -805,29 +831,21 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
       LOG(WARN) << "Applying WAL segment size override " << segment_size
                 << " over legacy persisted geometry " << persisted_segment_size;
     }
-    RETURN_IF_FAIL(WriteSegmentMetadata(logfile, segment_size, fixed_size));
-  }
-  bool legacy_base_oversized = false;
-  {
-    std::error_code size_error;
-    const bool base_exists = std::filesystem::exists(logfile, size_error);
-    if (size_error) {
-      return StatusError(StatusCode::kIOError, "Failed to stat legacy WAL " +
-                                                   logfile.string() + ": " +
-                                                   size_error.message());
-    }
-    if (base_exists) {
-      const auto base_size = std::filesystem::file_size(logfile, size_error);
-      if (size_error) {
-        return StatusError(StatusCode::kIOError, "Failed to stat legacy WAL " +
-                                                     logfile.string() + ": " +
-                                                     size_error.message());
-      }
-      legacy_base_oversized = base_size > segment_size;
+    if (defer_legacy_mutation) {
+      // Keep failed opens fail-closed: defer writing `.meta` (and folding any
+      // oversized single-file WAL) until recovery validates the log or the
+      // first write/truncation arrives.
+      pending_meta_write = true;
+    } else {
+      RETURN_IF_FAIL(WriteSegmentMetadata(logfile, segment_size, fixed_size));
     }
   }
-  if (!fixed_size && (!has_numbered_segments || legacy_base_oversized)) {
-    RETURN_IF_FAIL(MigrateLegacyLog(logfile, segment_size));
+  if (!fixed_size && legacy_base_oversized) {
+    if (defer_legacy_mutation) {
+      pending_legacy_migration = true;
+    } else {
+      RETURN_IF_FAIL(MigrateLegacyLog(logfile, segment_size));
+    }
   }
   ASSIGN_OR_RETURN(uint64_t, start_segment,
                    FindHighestSegment(logfile, &any_segment));
@@ -996,6 +1014,10 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
                                         : file_size;
   logger->pending_truncation_.store(repaired_torn_footer,
                                     std::memory_order_release);
+  logger->pending_meta_write_.store(pending_meta_write,
+                                    std::memory_order_release);
+  logger->pending_legacy_migration_.store(pending_legacy_migration,
+                                          std::memory_order_release);
   logger->flushed_lsn_.store(file_size, std::memory_order_relaxed);
   logger->durable_lsn_.store(initial_durable_lsn, std::memory_order_release);
   logger->buffered_lsn_.store(file_size, std::memory_order_release);
@@ -1139,6 +1161,67 @@ bool Logger::ConfirmRecoveryEnd(lsn_t verified_end) {
     NotifyWorker();
   }
   return cleared;
+}
+
+Status Logger::EnsureLegacyMigrated() {
+  if (!pending_meta_write_.load(std::memory_order_acquire) &&
+      !pending_legacy_migration_.load(std::memory_order_acquire)) {
+    return Status::kSuccess;
+  }
+  if (finish_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kRuntimeError, "logger is finished");
+  }
+  std::unique_lock enq_lk{enqueue_latch_};
+  if (finish_.load(std::memory_order_acquire)) {
+    return StatusError(StatusCode::kRuntimeError, "logger is finished");
+  }
+  std::scoped_lock segment_guard(segment_mu_);
+  return EnsureLegacyMigratedLocked();
+}
+
+Status Logger::EnsureLegacyMigratedLocked() {
+  if (pending_meta_write_.load(std::memory_order_acquire)) {
+    RETURN_IF_FAIL(
+        WriteSegmentMetadata(base_path_, segment_size_, fixed_size_segments_));
+    pending_meta_write_.store(false, std::memory_order_release);
+  }
+  if (pending_legacy_migration_.load(std::memory_order_acquire)) {
+    if (dst_ >= 0) {
+      platform::CloseFile(dst_);
+      dst_ = -1;
+    }
+    Status migrated = MigrateLegacyLog(base_path_, segment_size_);
+    if (migrated != Status::kSuccess) {
+      SetFailed(errno == 0 ? EIO : errno);
+      return migrated;
+    }
+    bool any_segment = false;
+    auto highest_or = FindHighestSegment(base_path_, &any_segment);
+    if (!highest_or.HasValue()) {
+      SetFailed(errno == 0 ? EIO : errno);
+      return highest_or.GetStatus();
+    }
+    const uint64_t tail_seg = any_segment ? highest_or.Value() : 0;
+    auto fd_or = CreateFile(SegmentPath(base_path_, tail_seg));
+    if (!fd_or.HasValue()) {
+      SetFailed(errno == 0 ? EIO : errno);
+      return fd_or.GetStatus();
+    }
+    const int new_fd = fd_or.Value();
+    if (FdataSync(new_fd) != 0) {
+      const int saved = errno;
+      platform::CloseFile(new_fd);
+      SetFailed(saved == 0 ? EIO : saved);
+      return StatusError(
+          StatusCode::kIOError,
+          "Failed to fsync migrated WAL segment: " +
+              std::string(::tinylamb::platform::StrError(saved)));
+    }
+    dst_ = new_fd;
+    current_segment_ = tail_seg;
+    pending_legacy_migration_.store(false, std::memory_order_release);
+  }
+  return Status::kSuccess;
 }
 
 void Logger::SetBeforeSyncHookForTest(std::function<int(int)> hook) {
@@ -1395,6 +1478,7 @@ Status Logger::TruncateTo(lsn_t valid_end) {
   }
 
   std::scoped_lock segment_guard(segment_mu_);
+  RETURN_IF_FAIL(EnsureLegacyMigratedLocked());
   const lsn_t flushed = flushed_lsn_.load(std::memory_order_acquire);
   if (valid_end > flushed) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -1796,6 +1880,11 @@ StatusOr<lsn_t> Logger::AddLog(std::string_view payload) {
   std::unique_lock enq_lk{enqueue_latch_};
   if (finish_.load(std::memory_order_acquire)) {
     return StatusError(StatusCode::kRuntimeError, "logger is finished");
+  }
+  if (pending_meta_write_.load(std::memory_order_acquire) ||
+      pending_legacy_migration_.load(std::memory_order_acquire)) {
+    std::scoped_lock segment_guard(segment_mu_);
+    RETURN_IF_FAIL(EnsureLegacyMigratedLocked());
   }
   lsn_t lsn = buffered_lsn_.load(std::memory_order_relaxed);
   const lsn_t remaining = std::numeric_limits<lsn_t>::max() - lsn;

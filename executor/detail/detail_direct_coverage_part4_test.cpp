@@ -631,21 +631,35 @@ TEST(ExecutorDetailDirectPart4Test,
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p4_pk_" + RandomString()));
 
-  auto parse_select = [](std::string_view sql) {
+  auto parse_select =
+      [](std::string_view sql) -> std::shared_ptr<SelectStatement> {
     GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-    EXPECT_TRUE(parsed.ok) << parsed.error;
+    if (!parsed.ok) {
+      ADD_FAILURE() << sql << ": " << parsed.error;
+      return nullptr;
+    }
     auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-    EXPECT_TRUE(ast.HasValue());
+    if (!ast.HasValue()) {
+      ADD_FAILURE() << sql << ": " << ast.GetStatus();
+      return nullptr;
+    }
     auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
-    EXPECT_TRUE(stmt.HasValue());
+    if (!stmt.HasValue()) {
+      ADD_FAILURE() << sql << ": " << stmt.GetStatus();
+      return nullptr;
+    }
     auto u = stmt.MoveValue();
     auto s = std::dynamic_pointer_cast<SelectStatement>(
         std::shared_ptr(std::move(u)));
-    EXPECT_NE(s, nullptr);
+    EXPECT_NE(s, nullptr) << sql;
     return s;
   };
   auto run_rel = [&](TransactionContext& c, std::string_view sql) {
-    RelationalExecutor re(c, parse_select(sql));
+    auto sel = parse_select(sql);
+    if (!sel) {
+      return std::vector<Row>{};
+    }
+    RelationalExecutor re(c, std::move(sel));
     std::vector<Row> out;
     DataChunk ch;
     while (re.NextBatch(&ch) != 0) {

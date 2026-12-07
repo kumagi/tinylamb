@@ -1235,5 +1235,81 @@ TEST_F(RecoveryManagerTest,
   RemoveLogAndSegments(prefix + ".log");
 }
 
+TEST_F(RecoveryManagerTest, FailedOpenLeavesLegacyWalAndSidecarUntouched) {
+  const std::string prefix = "rm_legacy_fail_closed-" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 120;
+  const std::string corrupt_payload(122, '\x5a');
+  {
+    std::ofstream out(log_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(corrupt_payload.data(),
+              static_cast<std::streamsize>(corrupt_payload.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(log_path, 4096, 1, kSeg, false));
+    RecoveryManager rm(log_path, pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    const Status recovered = rm.RecoverFrom(0, &tm);
+
+    EXPECT_EQ(recovered.GetCode(), StatusCode::kCorrupt);
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::error_code ec;
+  EXPECT_EQ(std::filesystem::file_size(log_path, ec), corrupt_payload.size());
+  EXPECT_FALSE(std::filesystem::exists(Logger::SegmentPath(log_path, 1), ec));
+  EXPECT_FALSE(
+      std::filesystem::exists(Logger::SegmentMetadataPath(log_path), ec));
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
+TEST_F(RecoveryManagerTest, ValidOversizedLegacyWalMigratesAfterRecoverFrom) {
+  const std::string prefix = "rm_legacy_valid_mig-" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 120;
+  std::string valid_stream;
+  for (txn_id_t tid = 1; tid <= 6; ++tid) {
+    valid_stream.append(LogRecord::CommitLogRecord(0, tid).Serialize());
+  }
+  ASSERT_GT(valid_stream.size(), kSeg);
+  {
+    std::ofstream out(log_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(valid_stream.data(),
+              static_cast<std::streamsize>(valid_stream.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(log_path, 4096, 1, kSeg, false));
+    RecoveryManager rm(log_path, pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    ASSERT_SUCCESS(rm.RecoverFrom(0, &tm));
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  std::error_code ec;
+  EXPECT_EQ(std::filesystem::file_size(log_path, ec), kSeg);
+  EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_path, 1), ec));
+  EXPECT_TRUE(
+      std::filesystem::exists(Logger::SegmentMetadataPath(log_path), ec));
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
 }  // namespace
 }  // namespace tinylamb

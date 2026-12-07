@@ -938,6 +938,10 @@ TEST_F(LoggerTest, MigratesOversizedLegacyLogAndRejectsSegmentLsnOverflow) {
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, migrated,
                           Logger::Create(log_name_, 512, 1, 256, false));
     std::error_code ec;
+    EXPECT_EQ(std::filesystem::file_size(log_name_, ec), 600U);
+    EXPECT_FALSE(
+        std::filesystem::exists(Logger::SegmentPath(log_name_, 1), ec));
+    ASSERT_SUCCESS(migrated->EnsureLegacyMigrated());
     EXPECT_EQ(std::filesystem::file_size(log_name_, ec), 256U);
     EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_name_, 1), ec));
     EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_name_, 2), ec));

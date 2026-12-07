@@ -529,6 +529,9 @@ class PageManager {
   [[nodiscard]] uint64_t CacheMisses() const noexcept {
     return cache_misses_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint64_t EvictedFaultIns() const noexcept {
+    return evicted_faultins_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] static size_t PinnedPageCount() noexcept { return 0; }
   [[nodiscard]] uint64_t TailWaitCount() const noexcept {
     return tail_wait_count_.load(std::memory_order_relaxed);
@@ -608,7 +611,8 @@ class PageManager {
   StatusOr<bool> LsmLookupLiveLocked(const LsmTreeState& tree,
                                      std::string_view key,
                                      std::string* value_out,
-                                     bool ignore_pending_destroy = false) const;
+                                     bool ignore_pending_destroy = false,
+                                     bool* touched_disk_out = nullptr) const;
   StatusOr<bool> LsmLookupCommittedLocked(const LsmTreeState& tree,
                                           std::string_view key,
                                           std::string* value_out,
@@ -805,6 +809,7 @@ class PageManager {
 
   mutable std::atomic<uint64_t> cache_hits_{0};
   mutable std::atomic<uint64_t> cache_misses_{0};
+  mutable std::atomic<uint64_t> evicted_faultins_{0};
 
   struct TailReservation {
     txn_id_t owner{0};

@@ -157,6 +157,7 @@ StatusOr<std::string> DecodeSingleComponent(std::string_view value_view);
 
 StatusOr<std::string> SqlTypeFromAst(const GoogleSqlAstNode& node);
 StatusOr<std::string> Identifier(const GoogleSqlAstNode& node);
+StatusOr<std::vector<std::string>> PathParts(const GoogleSqlAstNode& path);
 StatusOr<std::string> Path(const GoogleSqlAstNode& path);
 StatusOr<std::string> Alias(const GoogleSqlAstNode& node);
 StatusOr<Expression> BuildNewConstructor(const GoogleSqlAstNode& node);

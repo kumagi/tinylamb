@@ -5615,8 +5615,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       return StatusError(StatusCode::kInvalidArgument, last_error_);
     }
     if (k_val.IsNull() || k_val.type != ValueType::kInt64 ||
-        k_val.value.int_value < 0) {
-      last_error_ = "VECTOR_SEARCH top_k must be a non-negative integer";
+        k_val.value.int_value < 1) {
+      last_error_ = "VECTOR_SEARCH top_k must be a positive integer";
       return StatusError(StatusCode::kInvalidArgument, last_error_);
     }
     Value ef_val;
@@ -5839,8 +5839,46 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             }
           }
         } else {
-          out_type = ValueType::kNull;
-          out_col = Column(out_name, out_type);
+          if (const std::optional<uint16_t> dim =
+                  ExtractCastVectorDimension(item.expression);
+              dim.has_value()) {
+            out_type = ValueType::kBytes;
+            out_col = Column(out_name, ValueType::kBytes);
+            out_col.SetVectorDimension(*dim);
+          } else {
+            try {
+              switch (item.expression->ResultType(source_schema).GetType()) {
+                case TypeTag::kInteger:
+                case TypeTag::kBigInt:
+                  out_type = ValueType::kInt64;
+                  break;
+                case TypeTag::kDouble:
+                  out_type = ValueType::kDouble;
+                  break;
+                case TypeTag::kNumeric:
+                  out_type = ValueType::kNumeric;
+                  break;
+                case TypeTag::kVarChar:
+                  out_type = ValueType::kVarChar;
+                  break;
+                case TypeTag::kBytes:
+                  out_type = ValueType::kBytes;
+                  break;
+                case TypeTag::kDate:
+                  out_type = ValueType::kDate;
+                  break;
+                case TypeTag::kArray:
+                  out_type = ValueType::kArray;
+                  break;
+                default:
+                  out_type = ValueType::kNull;
+                  break;
+              }
+            } catch (const std::exception&) {
+              out_type = ValueType::kNull;
+            }
+            out_col = Column(out_name, out_type);
+          }
         }
         result_column_names_.push_back(out_name);
         result_column_types_.push_back(out_type);
@@ -6216,7 +6254,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       const std::string qualifier = star_qualifier(item.expression);
       if (!qualifier.empty() && !matches_source(qualifier)) {
         last_error_ = "unknown relation in select list: " + qualifier + ".*";
-        return Status::kNotExists;
+        return StatusError(StatusCode::kNotExists, last_error_);
       }
     }
   }
@@ -7559,7 +7597,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     if (!unknown_star_qualifier.empty()) {
       last_error_ =
           "unknown relation in select list: " + unknown_star_qualifier;
-      return Status::kNotExists;
+      return StatusError(StatusCode::kNotExists, last_error_);
     }
     if (has_star && !expanded.empty()) {
       query.select_ = std::move(expanded);

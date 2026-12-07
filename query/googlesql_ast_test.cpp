@@ -1897,4 +1897,113 @@ TEST(GoogleSqlAstTest, ParseCacheSizeRejectsLeadingWhitespaceSignsAndOverflow) {
   EXPECT_EQ(GoogleSqlFrontend::ParseCachePerShardLimitForTest("64"), 4U);
 }
 
+TEST(GoogleSqlAstTest, VectorSearchArgumentValidation) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+
+  auto visit_sql =
+      [](const std::string& sql) -> StatusOr<std::unique_ptr<Statement>> {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                     GoogleSqlAstParser::Parse(parsed.ast));
+    return GoogleSqlAstVisitor::Visit(*ast, sql);
+  };
+
+  auto dup_named = visit_sql(
+      "SELECT id FROM VECTOR_SEARCH(TABLE t, 'v', CAST('[1,0]' AS VECTOR(2)), "
+      "top_k => 5, top_k => 10)");
+  auto dup_alias = visit_sql(
+      "SELECT id FROM VECTOR_SEARCH(TABLE t, 'v', query => CAST('[1,0]' AS "
+      "VECTOR(2)), query_value => CAST('[0,1]' AS VECTOR(2)))");
+  auto dup_pos_named = visit_sql(
+      "SELECT id FROM VECTOR_SEARCH(TABLE t, 'v', CAST('[1,0]' AS VECTOR(2)), "
+      "5, top_k => 10)");
+  auto pos_after_named = visit_sql(
+      "SELECT id FROM VECTOR_SEARCH(TABLE t, 'v', query => CAST('[1,0]' AS "
+      "VECTOR(2)), 5)");
+  auto extra_pos = visit_sql(
+      "SELECT id FROM VECTOR_SEARCH(TABLE t, 'v', CAST('[1,0]' AS VECTOR(2)), "
+      "5, 32, 99)");
+
+  ASSERT_FALSE(dup_named.HasValue());
+  EXPECT_NE(dup_named.GetStatus().GetMessage().find("duplicate"),
+            std::string::npos)
+      << dup_named.GetStatus().GetMessage();
+  ASSERT_FALSE(dup_alias.HasValue());
+  EXPECT_NE(dup_alias.GetStatus().GetMessage().find("duplicate"),
+            std::string::npos)
+      << dup_alias.GetStatus().GetMessage();
+  ASSERT_FALSE(dup_pos_named.HasValue());
+  EXPECT_NE(dup_pos_named.GetStatus().GetMessage().find("duplicate"),
+            std::string::npos)
+      << dup_pos_named.GetStatus().GetMessage();
+  ASSERT_FALSE(pos_after_named.HasValue());
+  EXPECT_NE(pos_after_named.GetStatus().GetMessage().find("positional"),
+            std::string::npos)
+      << pos_after_named.GetStatus().GetMessage();
+  ASSERT_FALSE(extra_pos.HasValue());
+  EXPECT_NE(extra_pos.GetStatus().GetMessage().find("position 6"),
+            std::string::npos)
+      << extra_pos.GetStatus().GetMessage();
+}
+
+TEST(GoogleSqlAstTest, LimitAllAcceptedInSelectSetOpAndPipe) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+
+  auto parse_select =
+      [](const std::string& sql) -> StatusOr<std::unique_ptr<Statement>> {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                     GoogleSqlAstParser::Parse(parsed.ast));
+    return GoogleSqlAstVisitor::Visit(*ast, sql);
+  };
+
+  auto plain = parse_select("SELECT a FROM t LIMIT ALL");
+  auto with_offset = parse_select("SELECT a FROM t LIMIT ALL OFFSET 2");
+  auto set_op = parse_select("(SELECT 1 UNION ALL SELECT 2) LIMIT ALL");
+  auto pipe = parse_select("FROM t |> LIMIT ALL");
+
+  ASSERT_TRUE(plain.HasValue()) << plain.GetStatus().GetMessage();
+  const auto& plain_sel = dynamic_cast<const SelectStatement&>(*plain.Value());
+  EXPECT_FALSE(plain_sel.HasLimit());
+
+  ASSERT_TRUE(with_offset.HasValue()) << with_offset.GetStatus().GetMessage();
+  const auto& offset_sel =
+      dynamic_cast<const SelectStatement&>(*with_offset.Value());
+  EXPECT_FALSE(offset_sel.HasLimit());
+  EXPECT_EQ(offset_sel.Offset(), 2U);
+
+  ASSERT_TRUE(set_op.HasValue()) << set_op.GetStatus().GetMessage();
+  const auto& set_sel = dynamic_cast<const SelectStatement&>(*set_op.Value());
+  EXPECT_FALSE(set_sel.HasLimit());
+
+  ASSERT_TRUE(pipe.HasValue()) << pipe.GetStatus().GetMessage();
+  const auto& pipe_sel = dynamic_cast<const SelectStatement&>(*pipe.Value());
+  EXPECT_FALSE(pipe_sel.HasLimit());
+}
+
+TEST(GoogleSqlAstTest, OverflowLimitErrorStripsCliBanner) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+
+  GoogleSqlParseResult parsed =
+      GoogleSqlFrontend::Parse("SELECT 1 LIMIT 18446744073709551616");
+
+  EXPECT_FALSE(parsed.ok);
+  EXPECT_FALSE(parsed.error.empty());
+  EXPECT_EQ(parsed.error.find("Pass --help"), std::string::npos)
+      << parsed.error;
+  EXPECT_EQ(parsed.error.find("Usage:"), std::string::npos) << parsed.error;
+}
+
 }  // namespace tinylamb

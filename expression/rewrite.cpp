@@ -1856,8 +1856,20 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             return arg && (arg->Type() == TypeTag::kConstantValue ||
                            arg->Type() == TypeTag::kIntervalExp);
           };
+          const bool is_vector_cast = fn.FuncName() == "__cast_vector" ||
+                                      fn.FuncName() == "__safe_cast_vector";
+          const auto is_foldable_arg = [&](const Expression& arg) {
+            if (is_literal(arg)) {
+              return true;
+            }
+            if (is_vector_cast && arg && arg->Type() == TypeTag::kArrayExp) {
+              return std::ranges::all_of(arg->AsArrayExpression().Elements(),
+                                         IsConstant);
+            }
+            return false;
+          };
           if (!std::ranges::all_of(ExpressionChildren(expression),
-                                   is_literal)) {
+                                   is_foldable_arg)) {
             return Expression{};
           }
           if (ContainsParameterSlot(expression)) {

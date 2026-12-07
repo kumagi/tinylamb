@@ -1164,6 +1164,10 @@ StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
     }
     const Status refreshed = database.RefreshStatistics(ctx, physical);
     if (refreshed != Status::kSuccess) {
+      if (refreshed == Status::kNotExists && refreshed.GetMessage().empty()) {
+        return StatusError(StatusCode::kNotExists,
+                           "table " + table + " not found");
+      }
       return refreshed;
     }
     ctx.EraseCachedRelation(table);
@@ -5219,6 +5223,7 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
     }
     if (existing_table.GetStatus() == Status::kNotExists) {
       last_error_ = "table " + drop.TableName() + " not found";
+      return StatusError(StatusCode::kNotExists, last_error_);
     }
     return existing_table.GetStatus();
   }

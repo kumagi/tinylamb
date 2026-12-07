@@ -1074,6 +1074,28 @@ TEST(CascadesTest, ExpressionCapDegradesGracefully) {
   EXPECT_TRUE(search.GetMemo().Degraded());
 }
 
+TEST(CascadesTest, ExpressionCapLogsWarningOnce) {
+  Memo memo(64);
+  std::vector<std::string> relations;
+  relations.reserve(8);
+  for (char name = 'a'; name < 'i'; ++name) {
+    relations.emplace_back(1, name);
+  }
+  const GroupId root = memo.Build(relations);
+  SearchEngine search(std::move(memo), RuleSet::Default());
+
+  testing::internal::CaptureStderr();
+  search.Explore(root);
+  const std::string stderr_output = testing::internal::GetCapturedStderr();
+
+  EXPECT_TRUE(search.GetMemo().Degraded());
+  const size_t first = stderr_output.find("reached expression cap (64)");
+  ASSERT_NE(first, std::string::npos) << stderr_output;
+  EXPECT_EQ(stderr_output.find("reached expression cap (64)", first + 1),
+            std::string::npos)
+      << stderr_output;
+}
+
 TEST(CascadesTest, RequiredChildPropertiesDropJoinAndAggregationRequirements) {
   // Arrange: a demanding parent requirement.
   PhysicalProperties required;

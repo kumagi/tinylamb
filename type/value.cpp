@@ -2904,7 +2904,9 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         divide ? left_negative != right_negative : left_negative;
     if (negative && magnitude != 0) {
       if (magnitude > (uint64_t{1} << 63)) {
-        return invalid("integer overflow on mixed signed/unsigned division");
+        return StatusError(
+            StatusCode::kIsInfinity,
+            "integer overflow on mixed signed/unsigned division");
       }
       return Value(std::bit_cast<int64_t>(uint64_t{0} - magnitude));
     }
@@ -2942,18 +2944,21 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
       r = a * b;
 #else
       if (__builtin_mul_overflow(a, b, &r)) {
-        return invalid(std::string("integer overflow on '") + symbol + "'");
+        return StatusError(StatusCode::kIsInfinity,
+                           std::string("integer overflow on '") + symbol + "'");
       }
 #endif
     }
     if (r < 0) {
       if (r < static_cast<Int128>(std::numeric_limits<int64_t>::min())) {
-        return invalid(std::string("integer overflow on '") + symbol + "'");
+        return StatusError(StatusCode::kIsInfinity,
+                           std::string("integer overflow on '") + symbol + "'");
       }
       return Value(static_cast<int64_t>(r));
     }
     if (static_cast<uint64_t>(static_cast<UInt128>(r) >> 64) != 0U) {
-      return invalid(std::string("integer overflow on '") + symbol + "'");
+      return StatusError(StatusCode::kIsInfinity,
+                         std::string("integer overflow on '") + symbol + "'");
     }
     return Value(std::bit_cast<int64_t>(static_cast<uint64_t>(r)))
         .WithUnsigned();
@@ -2969,14 +2974,16 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
           if (__builtin_add_overflow(static_cast<uint64_t>(value.int_value),
                                      static_cast<uint64_t>(rhs.value.int_value),
                                      &result)) {
-            return invalid("integer overflow on '+'");
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow on '+'");
           }
           return Value(static_cast<int64_t>(result)).WithUnsigned();
         }
         int64_t result = 0;
         if (__builtin_add_overflow(value.int_value, rhs.value.int_value,
                                    &result)) {
-          return invalid("integer overflow on '+'");
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '+'");
         }
         return Value(result);
       }
@@ -3005,14 +3012,16 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
           if (__builtin_sub_overflow(static_cast<uint64_t>(value.int_value),
                                      static_cast<uint64_t>(rhs.value.int_value),
                                      &result)) {
-            return invalid("integer overflow on '-'");
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow on '-'");
           }
           return Value(static_cast<int64_t>(result)).WithUnsigned();
         }
         int64_t result = 0;
         if (__builtin_sub_overflow(value.int_value, rhs.value.int_value,
                                    &result)) {
-          return invalid("integer overflow on '-'");
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '-'");
         }
         return Value(result);
       }
@@ -3036,14 +3045,16 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
           if (__builtin_mul_overflow(static_cast<uint64_t>(value.int_value),
                                      static_cast<uint64_t>(rhs.value.int_value),
                                      &result)) {
-            return invalid("integer overflow on '*'");
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow on '*'");
           }
           return Value(static_cast<int64_t>(result)).WithUnsigned();
         }
         int64_t result = 0;
         if (__builtin_mul_overflow(value.int_value, rhs.value.int_value,
                                    &result)) {
-          return invalid("integer overflow on '*'");
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '*'");
         }
         return Value(result);
       }
@@ -3076,7 +3087,8 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         // INT64_MIN / -1 overflows int64 and would raise SIGFPE.
         if (value.int_value == std::numeric_limits<int64_t>::min() &&
             rhs.value.int_value == -1) {
-          return invalid("integer overflow on '/'");
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '/'");
         }
         return Value(value.int_value / rhs.value.int_value);
       }
@@ -3110,7 +3122,8 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         // result (0) being representable.
         if (value.int_value == std::numeric_limits<int64_t>::min() &&
             rhs.value.int_value == -1) {
-          return invalid("integer overflow on '%'");
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '%'");
         }
         return Value(value.int_value % rhs.value.int_value);
       }

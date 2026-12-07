@@ -80,21 +80,34 @@ struct BudgetResetGuard {
 
 std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
   GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-  EXPECT_TRUE(parsed.ok) << parsed.error;
+  if (!parsed.ok) {
+    ADD_FAILURE() << sql << ": " << parsed.error;
+    return nullptr;
+  }
   auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  EXPECT_TRUE(ast.HasValue());
+  if (!ast.HasValue()) {
+    ADD_FAILURE() << sql << ": " << ast.GetStatus();
+    return nullptr;
+  }
   auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
-  EXPECT_TRUE(stmt.HasValue());
+  if (!stmt.HasValue()) {
+    ADD_FAILURE() << sql << ": " << stmt.GetStatus();
+    return nullptr;
+  }
   auto owned = stmt.MoveValue();
   auto sel = std::dynamic_pointer_cast<SelectStatement>(
       std::shared_ptr(std::move(owned)));
-  EXPECT_NE(sel, nullptr);
+  EXPECT_NE(sel, nullptr) << sql;
   return sel;
 }
 
 std::vector<Row> RunRelationalSql(TransactionContext& ctx,
                                   std::string_view sql) {
-  RelationalExecutor re(ctx, ParseSelectStmt(sql));
+  auto sel = ParseSelectStmt(sql);
+  if (!sel) {
+    return {};
+  }
+  RelationalExecutor re(ctx, std::move(sel));
   std::vector<Row> rows;
   DataChunk chunk;
   while (re.NextBatch(&chunk) != 0) {

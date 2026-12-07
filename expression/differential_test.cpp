@@ -38,6 +38,7 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/rewrite.hpp"
+#include "type/vector.hpp"
 // Pulls the production EvaluationContext adapter, which transitively provides
 // the concrete TransactionContext needed by the relational_detail driver
 // below while keeping this expression-directory TU free of database/
@@ -1815,6 +1816,192 @@ TEST(DifferentialTest, StructComparisonOrderingAndHashParity) {
     }
   }
   tally.Summarize("struct comparison/ordering/in/case/coalesce parity");
+}
+
+TEST(DifferentialTest, VectorCosineDistanceAndCastParity) {
+  auto make_vec = [](std::initializer_list<float> elems) {
+    std::string payload;
+    EXPECT_EQ(EncodeVectorPayload(elems, &payload), Status::kSuccess);
+    return Value::VectorFromPayload(payload);
+  };
+
+  const Schema schema("vectors", {Column("v1", ValueType::kBytes),
+                                  Column("v2", ValueType::kBytes),
+                                  Column("s", ValueType::kVarChar)});
+
+  const Value v_x = make_vec({1.0f, 0.0f, 0.0f, 0.0f});
+  const Value v_y = make_vec({0.0f, 1.0f, 0.0f, 0.0f});
+  const Value v_neg_x = make_vec({-1.0f, 0.0f, 0.0f, 0.0f});
+  const Value v_diag = make_vec({1.0f, 2.0f, 3.0f, 4.0f});
+  const Value v_zero = make_vec({0.0f, 0.0f, 0.0f, 0.0f});
+  const Value v_dim2 = make_vec({1.0f, 2.0f});
+
+  const std::vector<Row> rows{
+      Row({v_x, v_x, TextValue("[1,0,0,0]")}),
+      Row({v_x, v_y, TextValue("[0.5,-0.5,1.25,0]")}),
+      Row({v_x, v_neg_x, TextValue("[0,0,0,0]")}),
+      Row({v_diag, v_diag, TextValue("[1,2]")}),
+      Row({v_zero, v_x, TextValue("not-a-vector")}),
+      Row({v_x, v_zero, TextValue("[NaN,0,0,0]")}),
+      Row({v_x, v_dim2, Value()}),
+      Row({Value(), v_x, TextValue("[1,2,3,4]")}),
+      Row({v_x, Value(), TextValue("[1,2,3,4]")}),
+      Row({Value(), Value(), Value()}),
+  };
+
+  const std::vector<std::pair<std::string, Expression>> cases = {
+      {"vector/cosine_distance",
+       FunctionCallExp("cosine_distance",
+                       {ColumnValueExp("v1"), ColumnValueExp("v2")})},
+      {"vector/cosine_distance_with_cast",
+       FunctionCallExp(
+           "cosine_distance",
+           {ColumnValueExp("v1"),
+            FunctionCallExp("__cast_vector",
+                            {ConstantValueExp(TextValue("[1,0,0,0]")),
+                             ConstantValueExp(Value(int64_t{4}))})})},
+      {"vector/cast_vector_col",
+       FunctionCallExp("__cast_vector", {ColumnValueExp("s"),
+                                         ConstantValueExp(Value(int64_t{4}))})},
+      {"vector/safe_cast_vector_col",
+       FunctionCallExp(
+           "__safe_cast_vector",
+           {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{4}))})},
+      {"vector/cast_vector_to_string",
+       CastExpressionExp(ColumnValueExp("v1"), "STRING")},
+      {"vector/safe_cast_vector_to_string",
+       CastExpressionExp(ColumnValueExp("v1"), "STRING", /*safe=*/true)},
+      {"vector/to_json_string",
+       FunctionCallExp("to_json_string", {ColumnValueExp("v1")})},
+      {"vector/eq",
+       BinaryExpressionExp(ColumnValueExp("v1"), BinaryOperation::kEquals,
+                           ColumnValueExp("v2"))},
+  };
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      const Attempt ast = EvaluateAst(expr, row, schema);
+      const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
+      const Attempt detail = EvaluateDetailPath(expr, row, schema);
+      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+
+      tally.Compare(name, input,
+                    {{"ast", ast},
+                     {"rewritten_ast", rewritten_ast},
+                     {"bytecode", vm},
+                     {"relational", detail}});
+    }
+  }
+  tally.Summarize("vector cosine_distance/cast/json parity");
+}
+
+TEST(DifferentialTest, SubstrAsciiUtf8AndEdgeCaseParity) {
+  const Schema schema("substr_t", {Column("s", ValueType::kVarChar),
+                                   Column("pos", ValueType::kInt64),
+                                   Column("len", ValueType::kInt64)});
+
+  const std::vector<Value> strings{
+      TextValue(""),
+      TextValue("a"),
+      TextValue("abcdef"),
+      TextValue("日本語テスト"),
+      TextValue("caf\xC3\xA9\xF0\x9F\x9A\x80"
+                "end"),
+      Value(std::string("a\0b\0c", 5)),
+      Value(std::string("\x80\x81"
+                        "ab",
+                        4)),
+      Value(),
+  };
+  const std::vector<Value> positions{
+      Value(int64_t{0}),
+      Value(int64_t{1}),
+      Value(int64_t{2}),
+      Value(int64_t{-1}),
+      Value(int64_t{-3}),
+      Value(int64_t{-100}),
+      Value(int64_t{100}),
+      Value(std::numeric_limits<int64_t>::min()),
+      Value(std::numeric_limits<int64_t>::max()),
+      Value(),
+  };
+  const std::vector<Value> lengths{
+      Value(int64_t{0}),
+      Value(int64_t{2}),
+      Value(int64_t{10}),
+      Value(int64_t{-1}),
+      Value(std::numeric_limits<int64_t>::min()),
+      Value(std::numeric_limits<int64_t>::max()),
+      Value(),
+  };
+
+  std::vector<Row> rows;
+  for (size_t i = 0; i < strings.size(); ++i) {
+    for (size_t j = 0; j < positions.size(); ++j) {
+      const Value& len = lengths[(i + j) % lengths.size()];
+      rows.emplace_back(std::vector<Value>{strings[i], positions[j], len});
+    }
+  }
+
+  const std::vector<std::pair<std::string, Expression>> cases = {
+      {"substr/2arg_col",
+       FunctionCallExp("substr", {ColumnValueExp("s"), ColumnValueExp("pos")})},
+      {"substr/3arg_col",
+       FunctionCallExp("substr", {ColumnValueExp("s"), ColumnValueExp("pos"),
+                                  ColumnValueExp("len")})},
+      {"substring/3arg_col",
+       FunctionCallExp("substring", {ColumnValueExp("s"), ColumnValueExp("pos"),
+                                     ColumnValueExp("len")})},
+      {"substr/const_pos2_len3",
+       FunctionCallExp(
+           "substr", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{2})),
+                      ConstantValueExp(Value(int64_t{3}))})},
+      {"substr/const_neg_pos",
+       FunctionCallExp(
+           "substr", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{-2})),
+                      ConstantValueExp(Value(int64_t{3}))})},
+      {"substr/const_zero_pos",
+       FunctionCallExp(
+           "substr", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{0})),
+                      ConstantValueExp(Value(int64_t{2}))})},
+      {"substr/const_int64_min_pos",
+       FunctionCallExp("substr", {ColumnValueExp("s"),
+                                  ConstantValueExp(Value(
+                                      std::numeric_limits<int64_t>::min())),
+                                  ConstantValueExp(Value(int64_t{2}))})},
+      {"substr/const_neg_len",
+       FunctionCallExp(
+           "substr", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{1})),
+                      ConstantValueExp(Value(int64_t{-1}))})},
+  };
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      const Attempt ast = EvaluateAst(expr, row, schema);
+      const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
+      const Attempt detail = EvaluateDetailPath(expr, row, schema);
+      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+
+      tally.Compare(name, input,
+                    {{"ast", ast},
+                     {"rewritten_ast", rewritten_ast},
+                     {"bytecode", vm},
+                     {"relational", detail}});
+    }
+  }
+  tally.Summarize("substr ascii/utf8/nul/orphan/edge-case parity");
 }
 
 }  // namespace tinylamb

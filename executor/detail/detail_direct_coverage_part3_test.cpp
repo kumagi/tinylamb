@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "executor/detail/columnar_table.hpp"
 #include "executor/detail/columnar_tlcs_fast_path.hpp"
 #include "executor/detail/columnar_tlcs_internal.hpp"
+#include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
@@ -966,6 +968,147 @@ TEST(ExecutorDetailDirectPart3Test, RowJoinStreamIsRightAndResidualsCoverage) {
       EXPECT_GT(res.Value().TotalRows(), 0U);
     }
   }
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart3Test,
+     TryLookupDottedBareReferencePrefersLongestBaseSplit) {
+  using relational_detail::Scope;
+  using relational_detail::TryLookup;
+
+  const Schema multi_schema("",
+                            {Column(ColumnName("s2", "a"), ValueType::kInt64),
+                             Column(ColumnName("s", "a"), ValueType::kInt64)});
+  const Row multi_row({Value(int64_t{20}), Value(int64_t{10})});
+  const Scope multi_scope{.row = &multi_row, .schema = &multi_schema};
+
+  const auto multi_res = TryLookup(ColumnName("", "s.a"), multi_scope);
+
+  ASSERT_TRUE(multi_res.HasValue()) << multi_res.GetStatus();
+  EXPECT_EQ(multi_res.Value(), Value(int64_t{10}));
+
+  const Schema single_schema("",
+                             {Column(ColumnName("s", "a"), ValueType::kInt64)});
+  const Row single_row({Value(int64_t{10})});
+  const Scope single_scope{.row = &single_row, .schema = &single_schema};
+
+  const auto single_res = TryLookup(ColumnName("", "s.a"), single_scope);
+
+  ASSERT_TRUE(single_res.HasValue()) << single_res.GetStatus();
+  EXPECT_EQ(single_res.Value(), Value(int64_t{10}));
+
+  const Schema struct_schema(
+      "", {Column(ColumnName("s", "info"), ValueType::kStruct)});
+  const Row struct_row({Value::Struct({{"a", Value(int64_t{42})}})});
+  const Scope struct_scope{.row = &struct_row, .schema = &struct_schema};
+
+  const auto struct_res = TryLookup(ColumnName("", "s.info.a"), struct_scope);
+
+  ASSERT_TRUE(struct_res.HasValue()) << struct_res.GetStatus();
+  EXPECT_EQ(struct_res.Value(), Value(int64_t{42}));
+}
+
+TEST(ExecutorDetailDirectPart3Test,
+     ExplainDerivedPushdownRetainsResidualWhereConjuncts) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3_exp_der_" + RandomString()));
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecSql(engine, ctx, "CREATE TABLE v (a INT64, b INT64)");
+  auto partial_stmt = ParseSelectStmt(
+      "SELECT a FROM (SELECT a, b FROM v WHERE b > 0 ORDER BY a LIMIT 10) d "
+      "WHERE d.a > 1 AND RAND() > 0.5");
+  ASSERT_NE(partial_stmt, nullptr);
+  auto full_stmt = ParseSelectStmt(
+      "SELECT a FROM (SELECT a, b FROM v WHERE b > 0 ORDER BY a LIMIT 10) d "
+      "WHERE d.a > 1");
+  ASSERT_NE(full_stmt, nullptr);
+
+  std::ostringstream partial_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *partial_stmt,
+                                                partial_plan, 0);
+  std::ostringstream full_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *full_stmt, full_plan, 0);
+
+  const std::string partial_text = partial_plan.str();
+  EXPECT_NE(partial_text.find("below SubqueryScan"), std::string::npos)
+      << partial_text;
+  EXPECT_NE(partial_text.find("Filter "), std::string::npos) << partial_text;
+  EXPECT_NE(partial_text.find("rand"), std::string::npos) << partial_text;
+  const std::string full_text = full_plan.str();
+  EXPECT_NE(full_text.find("below SubqueryScan"), std::string::npos)
+      << full_text;
+  EXPECT_EQ(full_text.find("Filter d.a > 1\n"), std::string::npos) << full_text;
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart3Test,
+     ExplainHavingAndOrderByOnlyAggregatesEmitAggregateNode) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3_exp_hav_" + RandomString()));
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecSql(engine, ctx, "CREATE TABLE v (a INT64, b INT64)");
+  auto having_stmt = ParseSelectStmt("SELECT 1 FROM v HAVING COUNT(*) > 0");
+  ASSERT_NE(having_stmt, nullptr);
+  auto order_stmt = ParseSelectStmt("SELECT 1 FROM v ORDER BY MAX(b)");
+  ASSERT_NE(order_stmt, nullptr);
+
+  std::ostringstream having_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *having_stmt, having_plan,
+                                                0);
+  std::ostringstream order_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *order_stmt, order_plan,
+                                                0);
+
+  const std::string having_text = having_plan.str();
+  EXPECT_NE(having_text.find("Aggregate "), std::string::npos) << having_text;
+  EXPECT_NE(having_text.find("strategy=scalar"), std::string::npos)
+      << having_text;
+  EXPECT_NE(having_text.find("having=true"), std::string::npos) << having_text;
+  EXPECT_NE(having_text.find("Project columns=1"), std::string::npos)
+      << having_text;
+  const std::string order_text = order_plan.str();
+  EXPECT_NE(order_text.find("Aggregate "), std::string::npos) << order_text;
+  EXPECT_NE(order_text.find("strategy=scalar"), std::string::npos)
+      << order_text;
+  EXPECT_NE(order_text.find("Project columns=1"), std::string::npos)
+      << order_text;
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST(ExecutorDetailDirectPart3Test,
+     ExplainPkGroupAggregateEliminationKeepsProjectLine) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3_exp_pk_" + RandomString()));
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecSql(engine, ctx, "CREATE TABLE pk1 (a INT64 PRIMARY KEY, v INT64)");
+  auto pk_stmt = ParseSelectStmt("SELECT a, MAX(v) FROM pk1 GROUP BY a");
+  ASSERT_NE(pk_stmt, nullptr);
+  auto pk_distinct_stmt =
+      ParseSelectStmt("SELECT DISTINCT a, MAX(v) FROM pk1 GROUP BY a");
+  ASSERT_NE(pk_distinct_stmt, nullptr);
+
+  std::ostringstream pk_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *pk_stmt, pk_plan, 0);
+  std::ostringstream pk_distinct_plan;
+  relational_detail::WriteEstimatedPhysicalPlan(ctx, *pk_distinct_stmt,
+                                                pk_distinct_plan, 0);
+
+  const std::string pk_text = pk_plan.str();
+  EXPECT_EQ(pk_text.find("HashAggregate"), std::string::npos) << pk_text;
+  EXPECT_EQ(pk_text.find("StreamAggregate"), std::string::npos) << pk_text;
+  EXPECT_NE(pk_text.find("Project columns=2 distinct=false"), std::string::npos)
+      << pk_text;
+  const std::string pk_distinct_text = pk_distinct_plan.str();
+  EXPECT_EQ(pk_distinct_text.find("HashAggregate"), std::string::npos)
+      << pk_distinct_text;
+  EXPECT_NE(pk_distinct_text.find("HashDistinct"), std::string::npos)
+      << pk_distinct_text;
+  EXPECT_NE(pk_distinct_text.find("Project columns=2 distinct=false"),
+            std::string::npos)
+      << pk_distinct_text;
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 

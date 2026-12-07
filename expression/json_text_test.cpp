@@ -10,9 +10,12 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
+
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -244,6 +247,19 @@ TEST(JsonTextRenderer, RendersBoolArraysAndRejectsNonFiniteDoublesWhenStrict) {
   EXPECT_FALSE(strict_arr_inf.HasValue());
   ASSERT_TRUE(neg_zero.HasValue());
   EXPECT_EQ(neg_zero.Value(), "0");
+}
+
+TEST(JsonTextRenderer, FormatsVectorUsingFormatVectorText) {
+  std::string payload;
+  ASSERT_EQ(EncodeVectorPayload(std::array<float, 2>{1.5f, -2.0f}, &payload),
+            Status::kSuccess);
+  const Value vec = Value::VectorFromPayload(payload);
+
+  auto rendered =
+      json_text::TryToJsonText(vec, /*stringify_wide_numbers=*/true);
+
+  ASSERT_TRUE(rendered.HasValue());
+  EXPECT_EQ(rendered.Value(), "\"[1.5,-2]\"");
 }
 
 }  // namespace tinylamb

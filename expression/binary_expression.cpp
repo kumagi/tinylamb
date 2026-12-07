@@ -1250,19 +1250,19 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       switch (op) {
         case BinaryOperation::kAdd:
           if (__builtin_add_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kInvalidArgument,
+            return StatusError(StatusCode::kIsInfinity,
                                "integer overflow on '+'");
           }
           break;
         case BinaryOperation::kSubtract:
           if (__builtin_sub_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kInvalidArgument,
+            return StatusError(StatusCode::kIsInfinity,
                                "integer overflow on '-'");
           }
           break;
         case BinaryOperation::kMultiply:
           if (__builtin_mul_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kInvalidArgument,
+            return StatusError(StatusCode::kIsInfinity,
                                "integer overflow on '*'");
           }
           break;

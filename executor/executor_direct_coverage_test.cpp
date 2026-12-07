@@ -992,7 +992,7 @@ TEST(ExecutorDirectCoverageTest, LegacyTopNPipelineAndSetOpsCoverage) {
   // binary columns + DISTINCT statistical aggregates.
   {
     ScopedEnvVar legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
-    ScopedEnvVar tlcs_guard("TINYLAMB_DISABLE_COLUMNAR_TLCS_FAST_PATH", "1");
+    ScopedEnvVar tlcs_guard("TINYLAMB_DISABLE_COLUMNAR_TLCS_AGG", "1");
     SqlEngine engine(*db);
     TransactionContext ro = db->BeginReadOnlyContext();
     for (std::string_view q : {

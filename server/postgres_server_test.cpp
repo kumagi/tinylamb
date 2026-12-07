@@ -6826,5 +6826,129 @@ TEST(PostgresServerTest, UnknownFunction42883AndSanitizedParserError) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, PreAuthSlowDripHitsAuthenticationTimeout) {
+  const std::string path = "postgres_server_auth_timeout-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 0;
+    options.max_connections = 1;
+    options.idle_timeout = std::chrono::seconds(0);
+    options.authentication_timeout = std::chrono::milliseconds(250);
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int slow_fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+    ASSERT_GE(slow_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(server.BoundPort());
+    ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1);
+    ASSERT_EQ(
+        connect(slow_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+
+    // Trickle 1 byte of a StartupMessage length prefix every 40ms to keep
+    // refreshing last_activity; the absolute authentication_timeout must still
+    // disconnect the pre-auth peer and release the sole connection slot.
+    const std::string partial_startup = StartupMessage();
+    std::string fatal_reply;
+    bool closed = false;
+    for (size_t i = 0; i < 20 && !closed; ++i) {
+      if (i < partial_startup.size() - 1) {
+        const ssize_t sent =
+            send(slow_fd, &partial_startup[i], 1, MSG_NOSIGNAL);
+        if (sent <= 0) {
+          closed = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      char buf[512];
+      const ssize_t n = recv(slow_fd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (n > 0) {
+        fatal_reply.append(buf, static_cast<size_t>(n));
+      } else if (n == 0) {
+        closed = true;
+      }
+    }
+    if (!closed) {
+      char buf[512];
+      while (true) {
+        const ssize_t n = recv(slow_fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+          fatal_reply.append(buf, static_cast<size_t>(n));
+        } else {
+          closed = true;
+          break;
+        }
+      }
+    }
+    close(slow_fd);
+
+    EXPECT_TRUE(closed);
+    EXPECT_NE(fatal_reply.find("57014"), std::string::npos) << fatal_reply;
+
+    // Verify the connection slot was freed for a legitimate client.
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT 1;")));
+    EXPECT_NE(ReadUntilReady(client).find("SELECT 1"), std::string::npos);
+    close(client);
+
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, PgTypeRewriteHandlesCommaJoinAndVectorNamespace) {
+  const std::string path = "postgres_server_pg_type_comma-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE my_oids (id INT64);")));
+    ASSERT_NE(ReadUntilReady(client).find("CREATE TABLE"), std::string::npos);
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("INSERT INTO my_oids VALUES (" +
+                             std::to_string(pgwire::kPgVectorTypeOid) + ");")));
+    ASSERT_NE(ReadUntilReady(client).find("INSERT 0 1"), std::string::npos);
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("SELECT pg_type.typname, pg_type.typnamespace "
+                             "FROM my_oids, pg_type "
+                             "WHERE my_oids.id = pg_type.oid AND "
+                             "pg_type.typnamespace = 11;")));
+    const std::string comma_reply = ReadUntilReady(client);
+
+    EXPECT_EQ(ErrorPayloads(comma_reply), "");
+    EXPECT_NE(comma_reply.find("vector"), std::string::npos) << comma_reply;
+    EXPECT_NE(comma_reply.find("SELECT 1"), std::string::npos) << comma_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
