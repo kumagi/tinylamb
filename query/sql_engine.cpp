@@ -3067,9 +3067,23 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           statement, Schema("", output_columns), ctx);
       Plan explain_target =
           opt_rel.HasValue() && opt_rel.Value() ? opt_rel.Value() : core_plan;
+      std::function<std::string()> explain_producer;
+      if (opt_rel.HasValue() && opt_rel.Value()) {
+        Plan rel_plan = opt_rel.Value();
+        explain_producer = [rel_plan = std::move(rel_plan), &ctx]() {
+          Executor rel_exec = rel_plan->EmitExecutor(ctx);
+          if (!rel_exec) {
+            return std::string();
+          }
+          std::ostringstream oss;
+          rel_exec->Explain(oss, 0);
+          return oss.str();
+        };
+      }
       ASSIGN_OR_RETURN(std::optional<PipelineGraph>, grouped_graph,
                        TryLowerGroupedStatementToPipeline(
-                           *statement, core_plan, ctx, {}, substitute_aliases));
+                           *statement, core_plan, ctx,
+                           std::move(explain_producer), substitute_aliases));
       if (grouped_graph.has_value()) {
         Executor exec =
             std::make_shared<PipelineExecutor>(&ctx, std::move(*grouped_graph));

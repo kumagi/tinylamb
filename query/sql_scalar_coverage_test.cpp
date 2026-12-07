@@ -337,7 +337,7 @@ TEST_F(SqlScalarCoverageTest, StructFieldAccessAndMutation) {
       Value(true));
   ExpectValue("SELECT __struct_set(NULL, 'a', 1) IS NULL", Value(true));
   ExpectValue("SELECT __struct_json__('a', 1, 'b', 'x')",
-              Value(std::string(R"({"a":1,"b":"x"})")));
+              Value::Struct({{"a", Value(int64_t{1})}, {"b", Value("x")}}));
 }
 
 // ---------------------------------------------------------------------------

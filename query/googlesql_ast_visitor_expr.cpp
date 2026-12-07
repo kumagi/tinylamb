@@ -4776,10 +4776,11 @@ StatusOr<Expression> VisitExpression(
       StructFieldSpec field;
       field.name = std::move(fname);
       if (arg_node->kind == "BooleanLiteral") {
-        field.folded = Value(
-            arg_node->detail == "TRUE" || arg_node->detail == "true"
-                ? int64_t{1}
-                : int64_t{0});
+        field.folded =
+            Value(arg_node->detail == "TRUE" || arg_node->detail == "true"
+                      ? int64_t{1}
+                      : int64_t{0});
+        field.folded.SetCollation(4);
       } else if (arg_node->kind == "NullLiteral") {
         field.folded = Value();
       } else {
@@ -4826,7 +4827,8 @@ StatusOr<Expression> VisitExpression(
     std::vector<std::pair<std::string, Value>> struct_fields;
     struct_fields.reserve(fields.size());
     for (auto& field : fields) {
-      struct_fields.emplace_back(std::move(field.name), std::move(field.folded));
+      struct_fields.emplace_back(std::move(field.name),
+                                 std::move(field.folded));
     }
     return ConstantValueExp(Value::Struct(std::move(struct_fields)));
   }

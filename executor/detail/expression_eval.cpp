@@ -425,6 +425,10 @@ bool LooksLikeStructJson(const Value& value) {
          value.value.varchar_value.back() == '}';
 }
 
+bool IsStructValue(const Value& value) {
+  return value.type == ValueType::kStruct || LooksLikeStructJson(value);
+}
+
 // Splits a top-level JSON object into ordered raw field-value texts (names
 // discarded: structural equality is positional).
 bool JsonObjectFieldTexts(std::string_view json,
@@ -676,6 +680,9 @@ StatusOr<int> ThreeValuedEqualsImpl(const Value& left, const Value& right) {
     StatusOr<Value> eq = TryBinary(BinaryOperation::kEquals, left, right);
     if (!eq.HasValue()) {
       return eq.GetStatus();
+    }
+    if (eq.Value().IsNull()) {
+      return -1;
     }
     return Truthy(eq.Value()) ? 1 : 0;
   }
@@ -1687,7 +1694,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
         ASSIGN_OR_RETURN(
             Value, probe,
             TryEvaluate(value.Test(), scope, aggregates, context, ctes));
-        if (LooksLikeStructJson(probe)) {
+        if (IsStructValue(probe)) {
           // Positional fN keys line both sides up under the field-count
           // check in ThreeValuedEqualsImpl; declared names would hide a
           // width mismatch behind string inequality.
@@ -1737,7 +1744,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
         // miss with the build-time NULL flag); blocks the per-miss rescan.
         bool hash_decided = false;
         const bool structural_members =
-            LooksLikeStructJson(test) || test.type == ValueType::kArray;
+            IsStructValue(test) || test.type == ValueType::kArray;
         // Hash membership is exact only when the probe sits in the build's
         // comparison domain (same type tag, same unsigned tag); a mixed
         // domain must take the rescan path where `=` promotion decides.
@@ -1746,10 +1753,101 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
                  probe.IsUnsigned() == stored.IsUnsigned() &&
                  probe.Collation() == stored.Collation();
         };
+        auto struct_domain_compatible = [](const Value& a, const Value& b) {
+          if (a.type != b.type) {
+            return false;
+          }
+          if (a.type != ValueType::kStruct) {
+            return true;
+          }
+          const auto& af = a.StructFields();
+          const auto& bf = b.StructFields();
+          if (af.size() != bf.size()) {
+            return false;
+          }
+          for (size_t i = 0; i < af.size(); ++i) {
+            if (!af[i].second.IsNull() && !bf[i].second.IsNull() &&
+                af[i].second.type != bf[i].second.type) {
+              return false;
+            }
+          }
+          return true;
+        };
         auto try_extract_struct_key = [](const Value& v, std::string* key_out,
                                          bool* has_null_field) -> bool {
-          if (v.IsNull() || !LooksLikeStructJson(v) || v.IsCaseInsensitive() ||
-              v.Collation() != 0) {
+          if (v.IsNull() || v.IsCaseInsensitive() || v.Collation() != 0) {
+            return false;
+          }
+          if (v.type == ValueType::kStruct) {
+            const auto& fields = v.StructFields();
+            if (fields.empty()) {
+              return false;
+            }
+            *has_null_field = false;
+            if (key_out != nullptr) {
+              key_out->clear();
+              key_out->push_back('S');
+              key_out->append(std::to_string(fields.size()));
+              key_out->push_back(':');
+            }
+            for (const auto& [_, field] : fields) {
+              if (field.IsCaseInsensitive() || field.Collation() != 0) {
+                return false;
+              }
+              switch (field.type) {
+                case ValueType::kNull:
+                  *has_null_field = true;
+                  if (key_out != nullptr) {
+                    key_out->append("N;");
+                  }
+                  break;
+                case ValueType::kInt64:
+                  if (field.IsUnsigned()) {
+                    return false;
+                  }
+                  if (key_out != nullptr) {
+                    key_out->push_back('I');
+                    key_out->append(std::to_string(field.value.int_value));
+                    key_out->push_back(';');
+                  }
+                  break;
+                case ValueType::kDate:
+                  if (key_out != nullptr) {
+                    key_out->push_back('D');
+                    key_out->append(std::to_string(field.value.int_value));
+                    key_out->push_back(';');
+                  }
+                  break;
+                case ValueType::kVarChar:
+                  if (field.IsInterval() || LooksLikeStructJson(field)) {
+                    return false;
+                  }
+                  if (key_out != nullptr) {
+                    key_out->push_back('V');
+                    key_out->append(
+                        std::to_string(field.value.varchar_value.size()));
+                    key_out->push_back('#');
+                    key_out->append(field.value.varchar_value);
+                    key_out->push_back(';');
+                  }
+                  break;
+                case ValueType::kBytes:
+                  if (key_out != nullptr) {
+                    key_out->push_back('B');
+                    key_out->append(
+                        std::to_string(field.value.varchar_value.size()));
+                    key_out->push_back('#');
+                    key_out->append(field.value.varchar_value);
+                    key_out->push_back(';');
+                  }
+                  break;
+                default:
+                  return false;
+              }
+            }
+            return true;
+          }
+          if (!LooksLikeStructJson(v)) {
             return false;
           }
           std::vector<std::string_view> fields;
@@ -1821,7 +1919,7 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           saw_null = false;
           found = false;
         } else if (uncorrelated && context.execution_runtime() != nullptr &&
-                   structural_members && LooksLikeStructJson(test)) {
+                   structural_members && IsStructValue(test)) {
           const void* membership_node = expression.get();
           auto [cached, inserted] =
               context.execution_runtime()
@@ -1846,6 +1944,17 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
                   ProjectSubqueryRow(row, as_struct, &subquery_schema);
               bool row_has_null = false;
               if (!try_extract_struct_key(projected, &row_key, &row_has_null)) {
+                cached->second.struct_hash_eligible = false;
+                return;
+              }
+              const Value* sample =
+                  !cached->second.struct_exact_rows.empty()
+                      ? &cached->second.struct_exact_rows.front()
+                      : (!cached->second.struct_null_rows.empty()
+                             ? &cached->second.struct_null_rows.front()
+                             : nullptr);
+              if (sample != nullptr &&
+                  !struct_domain_compatible(projected, *sample)) {
                 cached->second.struct_hash_eligible = false;
                 return;
               }
@@ -1874,7 +1983,14 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           }
           std::string probe_key;
           bool probe_has_null = false;
-          if (cached->second.struct_hash_eligible &&
+          const bool probe_domain_ok =
+              (cached->second.struct_exact_rows.empty() ||
+               struct_domain_compatible(
+                   test, cached->second.struct_exact_rows.front())) &&
+              (cached->second.struct_null_rows.empty() ||
+               struct_domain_compatible(
+                   test, cached->second.struct_null_rows.front()));
+          if (cached->second.struct_hash_eligible && probe_domain_ok &&
               try_extract_struct_key(test, &probe_key, &probe_has_null)) {
             ++context.execution_runtime()->uncorrelated_hash_probes;
             if (!probe_has_null) {

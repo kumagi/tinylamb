@@ -143,6 +143,29 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
   const bool left_outer = want_left_nulls;
   bool any_prefix_row = false;
   bool schema_initialized = false;
+  bool schema_from_nonempty = false;
+  std::optional<Schema> fallback_elements_schema;
+  // Prefix rows whose lateral expansion was empty while we had not yet seen a
+  // non-empty element relation (whose flattened STRUCT schema may be wider
+  // than an empty array's placeholder schema). Kept in a spillable Relation so
+  // large left-outer inputs remain OOC-safe, and flushed in arrival order once
+  // the real element schema is discovered (or at the end using the fallback).
+  Relation pending_left_nulls(context.execution_runtime());
+  auto flush_pending_left_nulls = [&]() -> Status {
+    if (pending_left_nulls.TotalRows() == 0) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(pending_left_nulls.FinishSpill());
+    const size_t pad =
+        output.schema.ColumnCount() - prefix.schema.ColumnCount();
+    const Status flush_status =
+        pending_left_nulls.ForEachRow([&](const Row& pending_row) {
+          std::vector<Value> nulls(pad, Value());
+          output.AddRow(ConcatRows(pending_row, Row(std::move(nulls))));
+        });
+    pending_left_nulls.ResetContents();
+    return flush_status;
+  };
   // A LATERAL query that never references the prefix row yields the same
   // element set for every prefix row. For RIGHT/FULL joins the unmatched
   // element rows must then be emitted once globally: replaying them inside
@@ -214,10 +237,6 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
       elements_view = &elements;
       elements_schema = &elements.schema;
     }
-    if (!schema_initialized) {
-      output.schema = prefix.schema + *elements_schema;
-      schema_initialized = true;
-    }
     // The element relation's shape is derived from the array value at hand,
     // so a later prefix row can in principle expand to fewer columns than
     // the row that initialized output.schema.  NULL-fill (or trim) back to
@@ -226,6 +245,24 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
     elements_status = const_cast<Relation*>(elements_view)->FinishSpill();
     if (elements_status != Status::kSuccess) {
       return;
+    }
+    if (!schema_from_nonempty) {
+      if (elements_view->TotalRows() == 0) {
+        if (!fallback_elements_schema.has_value()) {
+          fallback_elements_schema = *elements_schema;
+        }
+        if (left_outer) {
+          pending_left_nulls.AddRow(row);
+        }
+        return;
+      }
+      output.schema = prefix.schema + *elements_schema;
+      schema_initialized = true;
+      schema_from_nonempty = true;
+      elements_status = flush_pending_left_nulls();
+      if (elements_status != Status::kSuccess) {
+        return;
+      }
     }
     std::vector<size_t> element_columns;
     if (elements_view->TotalRows() != 0) {
@@ -353,6 +390,13 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
   });
   RETURN_IF_FAIL(prefix_status);
   RETURN_IF_FAIL(elements_status);
+  if (!schema_initialized && fallback_elements_schema.has_value()) {
+    output.schema = prefix.schema + *fallback_elements_schema;
+    schema_initialized = true;
+  }
+  if (schema_initialized) {
+    RETURN_IF_FAIL(flush_pending_left_nulls());
+  }
   if (shared_elements != nullptr) {
     if (!schema_initialized) {
       output.schema = prefix.schema + shared_elements_schema;

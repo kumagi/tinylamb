@@ -177,20 +177,26 @@ TEST(FunctionCallAstEdges, SafeArithmeticRejectsBadArity) {
 
 TEST(FunctionCallAstEdges, StructJsonRoundTrip) {
   // (name, value) pairs: string keys are the supported shape.
-  auto json = Eval("__struct_json__",
-                   {Str("a"), Value(int64_t{1}), Str("b"), Str("x")});
-  ASSERT_TRUE(json.HasValue());
-  EXPECT_EQ(json.Value().AsStringView(), R"({"a":1,"b":"x"})");
+  auto st = Eval("__struct_json__",
+                 {Str("a"), Value(int64_t{1}), Str("b"), Str("x")});
+  ASSERT_TRUE(st.HasValue());
+  EXPECT_EQ(st.Value().type, ValueType::kStruct);
+  EXPECT_EQ(st.Value(),
+            Value::Struct({{"a", Value(int64_t{1})}, {"b", Str("x")}}));
+  const std::string json_text = st.Value().AsString();
+  EXPECT_EQ(json_text, R"({"a":1,"b":"x"})");
 
   // Round-trip the emitted struct text through the JSON reader.
   Value decoded;
-  ASSERT_TRUE(JsonTextToValue(json.Value().AsStringView(), &decoded));
-  EXPECT_EQ(decoded, json.Value());
+  ASSERT_TRUE(JsonTextToValue(json_text, &decoded));
+  EXPECT_EQ(decoded, Value(std::string(json_text)));
 
   // NULL field values flow through as an explicit JSON null.
   auto null_field = Eval("__struct_json__", {Str("a"), Value()});
   ASSERT_TRUE(null_field.HasValue());
-  EXPECT_EQ(null_field.Value().AsStringView(), R"({"a":null})");
+  EXPECT_EQ(null_field.Value().type, ValueType::kStruct);
+  EXPECT_EQ(null_field.Value(), Value::Struct({{"a", Value()}}));
+  EXPECT_EQ(null_field.Value().AsString(), R"({"a":null})");
 }
 
 TEST(FunctionCallSqlEdges, ScalarBatteryOverTable) {

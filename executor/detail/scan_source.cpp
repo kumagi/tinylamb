@@ -153,8 +153,7 @@ Relation UnnestValueToRelation(const SelectSource& source,
   // fewer members NULL-fill to the initialized width.
   const bool declared_struct = elem_sql_type.starts_with("STRUCT");
   bool object_shaped = false;
-  if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64" ||
-                           elem_sql_type == "STRUCT")) {
+  if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64")) {
     for (const Value& element : elements) {
       if (element.IsNull()) {
         continue;
@@ -409,7 +408,9 @@ Relation UnnestValueToRelation(const SelectSource& source,
       unnest_cols.emplace_back(field_name, field_type);
     }
     if (keep_element_column) {
-      unnest_cols.emplace_back(col_name, ValueType::kVarChar);
+      unnest_cols.emplace_back(col_name, elem_type == ValueType::kStruct
+                                             ? ValueType::kStruct
+                                             : ValueType::kVarChar);
     }
     if (!source.offset_alias.empty()) {
       unnest_cols.emplace_back(source.offset_alias, ValueType::kInt64);
