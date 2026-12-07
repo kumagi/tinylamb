@@ -454,6 +454,7 @@ tinylamb_add_layer(tinylamb_type
         type/schema.cpp
         type/date.cpp
         type/interval.cpp
+        type/numeric.cpp
         type/column.cpp
         type/value.cpp
         type/collation.cpp
@@ -1286,6 +1287,7 @@ add_simple_test(recovery/log_record_batch_test.cpp)
 add_simple_test(common/runtime_filter_test.cpp)
 add_simple_test(common/parallel_work_test.cpp)
 add_simple_test(type/value_test.cpp)
+add_simple_test(type/numeric_test.cpp)
 add_simple_test(type/collation_test.cpp)
 add_simple_test(type/row_test.cpp)
 add_simple_test(type/constraint_test.cpp)
