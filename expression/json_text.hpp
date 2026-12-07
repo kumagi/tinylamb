@@ -322,10 +322,10 @@ inline std::string EncodeBase64(std::string_view input) {
   out.reserve((input.size() + 2) / 3 * 4);
   size_t i = 0;
   while (i + 3 <= input.size()) {
-    const auto triple = static_cast<uint32_t>(
-        (static_cast<unsigned char>(input[i]) << 16) |
-        (static_cast<unsigned char>(input[i + 1]) << 8) |
-        static_cast<unsigned char>(input[i + 2]));
+    const auto triple =
+        static_cast<uint32_t>((static_cast<unsigned char>(input[i]) << 16) |
+                              (static_cast<unsigned char>(input[i + 1]) << 8) |
+                              static_cast<unsigned char>(input[i + 2]));
     out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
     out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
     out.push_back(kAlphabet[(triple >> 6) & 0x3F]);
@@ -375,6 +375,13 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
     case ValueType::kBytes:
       return EncodeJsonString(EncodeBase64(value.value.varchar_value));
     case ValueType::kInt64:
+      // BOOL literals inside STRUCTs carry collation tag 4 on their kInt64
+      // payload so TO_JSON / TO_JSON_STRING render true/false instead of 1/0
+      // without altering INT64 comparison or arithmetic semantics.
+      if (value.Collation() == 4) {
+        return value.value.int_value != 0 ? std::string("true")
+                                          : std::string("false");
+      }
       if (value.IsUnsigned() && value.value.int_value < 0) {
         const auto magnitude = static_cast<uint64_t>(value.value.int_value);
         return std::to_string(magnitude);
@@ -471,9 +478,8 @@ inline std::string PrettyPrintJson(std::string_view compact) {
       out.push_back(c);
       const char close = (c == '{') ? '}' : ']';
       size_t j = i + 1;
-      while (j < compact.size() &&
-             (compact[j] == ' ' || compact[j] == '\t' || compact[j] == '\n' ||
-              compact[j] == '\r')) {
+      while (j < compact.size() && (compact[j] == ' ' || compact[j] == '\t' ||
+                                    compact[j] == '\n' || compact[j] == '\r')) {
         ++j;
       }
       if (j < compact.size() && compact[j] == close) {

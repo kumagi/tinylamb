@@ -311,9 +311,8 @@ TEST_F(SqlUdfTest, StructConstructorInsideFunctionBindsParameter) {
   const auto rows =
       RunSql(engine_.get(), context_.get(), "SELECT UdfPair(\"A\")");
   ASSERT_EQ(rows.size(), 1U);
-  // Struct values are encoded as JSON objects with positional field names.
-  // AsString() renders a JSON-escaped literal; read the raw payload.
-  const std::string text(rows[0][0].AsStringView());
+  ASSERT_EQ(rows[0][0].type, ValueType::kStruct);
+  const std::string text = rows[0][0].AsString();
   EXPECT_NE(text.find("\"f1\":\"A\""), std::string::npos);
   EXPECT_NE(text.find("\"f2\":\"A\""), std::string::npos);
 }
@@ -1307,7 +1306,8 @@ TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
   EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
 
   RunSql(engine_.get(), context_.get(), "CREATE TABLE expl_nonpipe (x INT64)");
-  const char* prev_exec_engine = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
+  const char* prev_exec_engine =
+      ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
   const std::optional<std::string> saved_exec_engine =
       prev_exec_engine != nullptr ? std::optional<std::string>(prev_exec_engine)
                                   : std::nullopt;

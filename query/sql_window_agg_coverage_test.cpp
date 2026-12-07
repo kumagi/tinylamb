@@ -183,11 +183,11 @@ TEST_F(SqlWindowAggCoverageTest, FactLeftJoinWeightedSumAndMembershipGuards) {
       "SELECT SUM(f.v * d.w) FROM f_ov f LEFT JOIN d_ov d ON f.k = d.k");
 
   ASSERT_EQ(struct_wsum.size(), 1U);
-  EXPECT_EQ(struct_wsum[0][0].type, ValueType::kVarChar);
-  EXPECT_TRUE(struct_wsum[0][0].value.varchar_value.starts_with('{'));
+  EXPECT_EQ(struct_wsum[0][0].type, ValueType::kStruct);
+  EXPECT_TRUE(struct_wsum[0][0].AsString().starts_with('{'));
   ASSERT_EQ(struct_mem.size(), 1U);
-  EXPECT_EQ(struct_mem[0][0].type, ValueType::kVarChar);
-  EXPECT_TRUE(struct_mem[0][0].value.varchar_value.starts_with('{'));
+  EXPECT_EQ(struct_mem[0][0].type, ValueType::kStruct);
+  EXPECT_TRUE(struct_mem[0][0].AsString().starts_with('{'));
   EXPECT_FALSE(ambig.HasValue());
   ASSERT_EQ(subq.size(), 1U);
   EXPECT_EQ(subq[0][0], Value(int64_t{10240}));

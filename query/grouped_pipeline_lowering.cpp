@@ -8,7 +8,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -311,6 +313,65 @@ struct GroupedRewriter {
         return {};
     }
   }
+};
+
+class GroupedAggregateReportingSink final : public PipelineSink {
+ public:
+  explicit GroupedAggregateReportingSink(std::shared_ptr<OocGroupAggSink> inner)
+      : inner_(std::move(inner)) {}
+
+  Status Init(PipelineContext* ctx, size_t worker_count = 1) override {
+    return inner_->Init(ctx, worker_count);
+  }
+  Status Consume(PipelineContext* ctx, size_t worker_id,
+                 const DataChunk& input) override {
+    return inner_->Consume(ctx, worker_id, input);
+  }
+  Status Combine(PipelineContext* ctx) override { return inner_->Combine(ctx); }
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override {
+    return inner_->Finalize(ctx);
+  }
+  StatusOr<std::shared_ptr<PipelineSource>> TryConsumeExactRowCount(
+      PipelineContext* ctx, uint64_t row_count) override {
+    return inner_->TryConsumeExactRowCount(ctx, row_count);
+  }
+  std::string Describe() const override { return inner_->Describe(); }
+  void Explain(std::ostream& out, int indent) const override {
+    inner_->Explain(out, indent);
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    std::ostringstream oss;
+    inner_->DumpExplain(oss, indent);
+    const std::string text = oss.str();
+    out << text;
+    constexpr std::string_view kGroupsPrefix = "(groups=";
+    constexpr std::string_view kInputPrefix = ", input_rows=";
+    const size_t g_pos = text.rfind(kGroupsPrefix);
+    if (g_pos == std::string::npos) {
+      return;
+    }
+    const size_t g_val_start = g_pos + kGroupsPrefix.size();
+    const size_t in_pos = text.find(kInputPrefix, g_val_start);
+    if (in_pos == std::string::npos) {
+      return;
+    }
+    const size_t in_val_start = in_pos + kInputPrefix.size();
+    const size_t close_pos = text.find(')', in_val_start);
+    if (close_pos == std::string::npos) {
+      return;
+    }
+    const std::string_view groups_sv(text.data() + g_val_start,
+                                     in_pos - g_val_start);
+    const std::string_view input_sv(text.data() + in_val_start,
+                                    close_pos - in_val_start);
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "Aggregate input_rows=" << input_sv << " groups=" << groups_sv
+        << "\n";
+  }
+
+ private:
+  std::shared_ptr<OocGroupAggSink> inner_;
 };
 
 }  // namespace
@@ -618,9 +679,10 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   RETURN_IF_FAIL(
       PipelineLowering::LowerNode(core_plan, ctx, {}, &graph, &stream));
 
-  auto agg_sink = std::make_shared<OocGroupAggSink>(
-      core_schema, std::move(rewriter.group_keys),
-      std::move(rewriter.agg_exprs), agg_schema, "GroupAgg");
+  auto agg_sink = std::make_shared<GroupedAggregateReportingSink>(
+      std::make_shared<OocGroupAggSink>(
+          core_schema, std::move(rewriter.group_keys),
+          std::move(rewriter.agg_exprs), agg_schema, "GroupAgg"));
   RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
       &graph, &stream, std::move(agg_sink), "GroupAgg", agg_schema));
 

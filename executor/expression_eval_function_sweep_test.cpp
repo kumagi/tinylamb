@@ -1020,7 +1020,10 @@ TEST_F(RelationalFunctionSweepTest, AuditStructEncodingMatchesAst) {
         ADD_FAILURE() << "STRUCT evaluation failed";
         continue;
       }
-      EXPECT_EQ(actual->AsStringView(), expected.Value().AsStringView());
+      EXPECT_EQ(actual->type, ValueType::kStruct);
+      EXPECT_EQ(expected.Value().type, ValueType::kStruct);
+      EXPECT_EQ(*actual, expected.Value());
+      EXPECT_EQ(actual->AsString(), expected.Value().AsString());
     }
   }
 }

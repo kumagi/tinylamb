@@ -422,7 +422,7 @@ TEST_F(SqlFunctionEdgeTest, PinnedScalarTable) {
        R"(ARRAY<STRING>["a", "b"])"},
       {"SELECT JSON_EXTRACT_SCALAR(STRUCT(1 AS a, 'x' AS b), '$.a')",
        R"sql("1")sql"},
-      {"SELECT __struct_json__(1, 'x')", R"("{\"1\":\"x\"}")"},
+      {"SELECT __struct_json__(1, 'x')", R"({"1":"x"})"},
       {"SELECT ARRAY_LENGTH([1,2,3])", "3"},
       {"SELECT ARRAY_REVERSE([1,2,3])", "ARRAY<INT64>[3, 2, 1]"},
       {"SELECT FORMAT_DATE('%Y-%m-%d', DATE '2026-01-02')",

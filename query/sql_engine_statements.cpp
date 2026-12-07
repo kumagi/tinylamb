@@ -3350,14 +3350,16 @@ StatusOr<Expression> SqlEngine::DecorateDmlWhere(TransactionContext& ctx,
                  probe->AsFunctionCallExpression().FuncName() ==
                      "__struct_json__") ||
                 (probe->Type() == TypeTag::kConstantValue &&
-                 probe->AsConstantValue().GetValue().type ==
-                     ValueType::kVarChar &&
-                 probe->AsConstantValue()
-                         .GetValue()
-                         .value.varchar_value.size() >= 2 &&
-                 probe->AsConstantValue()
-                         .GetValue()
-                         .value.varchar_value.front() == '{');
+                 (probe->AsConstantValue().GetValue().type ==
+                      ValueType::kStruct ||
+                  (probe->AsConstantValue().GetValue().type ==
+                       ValueType::kVarChar &&
+                   probe->AsConstantValue()
+                           .GetValue()
+                           .value.varchar_value.size() >= 2 &&
+                   probe->AsConstantValue()
+                           .GetValue()
+                           .value.varchar_value.front() == '{')));
             if (!row_value_probe) {
               return StatusError(
                   StatusCode::kInvalidArgument,

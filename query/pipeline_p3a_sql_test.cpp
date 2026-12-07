@@ -511,12 +511,21 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
         << explain_pipe;
     EXPECT_NE(analyze.find("GroupAgg"), std::string::npos) << q << "\n"
                                                            << analyze;
+    EXPECT_NE(analyze.find("input_rows=1200 groups="), std::string::npos)
+        << q << "\n"
+        << analyze;
     EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos)
         << q << "\n"
         << analyze;
     EXPECT_EQ(default_rows, legacy_rows) << q;
     EXPECT_EQ(default_rows, disabled_rows) << q;
   }
+
+  const std::string explain_topn = ExplainText("EXPLAIN " + queries[0]);
+  EXPECT_NE(explain_topn.find("HashAggregate"), std::string::npos)
+      << explain_topn;
+  EXPECT_NE(explain_topn.find("TopN limit=15"), std::string::npos)
+      << explain_topn;
 }
 
 }  // namespace

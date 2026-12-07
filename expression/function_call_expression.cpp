@@ -6274,7 +6274,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values.size() == 2 && values[1].IsNull()) {
       return Value();
     }
-    ASSIGN_OR_RETURN(std::string, json_out, json_text::TryToJsonText(values[0]));
+    ASSIGN_OR_RETURN(std::string, json_out,
+                     json_text::TryToJsonText(values[0]));
     if (values.size() == 2 && values[1].Truthy()) {
       json_out = json_text::PrettyPrintJson(json_out);
     }
@@ -7573,6 +7574,10 @@ StatusOr<std::string> TryEncodeStructMemberJson(const Value& value) {
   }
   switch (value.type) {
     case ValueType::kInt64:
+      if (value.Collation() == 4) {
+        return value.value.int_value != 0 ? std::string("true")
+                                          : std::string("false");
+      }
       if (value.IsUnsigned()) {
         return std::to_string(static_cast<uint64_t>(value.value.int_value));
       }
@@ -7658,8 +7663,9 @@ StatusOr<Value> TryStructSetFieldDepth(const Value& json,
         if (rest.empty()) {
           val = new_value;
         } else {
-          ASSIGN_OR_RETURN(Value, sub,
-                           TryStructSetFieldDepth(val, rest, new_value, depth + 1));
+          ASSIGN_OR_RETURN(
+              Value, sub,
+              TryStructSetFieldDepth(val, rest, new_value, depth + 1));
           val = std::move(sub);
         }
         break;
@@ -7669,9 +7675,9 @@ StatusOr<Value> TryStructSetFieldDepth(const Value& json,
       if (rest.empty()) {
         fields.emplace_back(head, new_value);
       } else {
-        ASSIGN_OR_RETURN(
-            Value, sub,
-            TryStructSetFieldDepth(Value::Struct({}), rest, new_value, depth + 1));
+        ASSIGN_OR_RETURN(Value, sub,
+                         TryStructSetFieldDepth(Value::Struct({}), rest,
+                                                new_value, depth + 1));
         fields.emplace_back(head, std::move(sub));
       }
     }
