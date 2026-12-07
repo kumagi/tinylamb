@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -82,13 +83,26 @@ struct KeyedRow {
 size_t EstimateKeyedRowBytes(const KeyedRow& keyed);
 bool KeyedRowPrecedes(const std::vector<SortKeyOrder>& order_specs,
                       const KeyedRow& left, const KeyedRow& right);
+inline bool KeyedRowKeysEqual(const std::vector<SortKeyOrder>& order_specs,
+                              const std::vector<Value>& left,
+                              const std::vector<Value>& right) {
+  if (left.size() != order_specs.size() || right.size() != order_specs.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < order_specs.size(); ++i) {
+    if (order_specs[i].Compare(left[i], right[i]) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
 Row EncodeKeyedRunRow(KeyedRow&& keyed);
 StatusOr<KeyedRow> DecodeKeyedRunRow(Row&& encoded, size_t key_count);
 
-template <typename EmitFn>
-Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
-                           std::vector<SpillFile>* runs,
-                           std::optional<size_t> max_emit, EmitFn&& emit_row) {
+template <typename EmitEntryFn>
+Status MergeKeyedSpillRunsWithEntries(
+    const std::vector<SortKeyOrder>& order_specs, std::vector<SpillFile>* runs,
+    std::optional<size_t> max_emit, EmitEntryFn&& emit_entry) {
   constexpr size_t kMergeFanIn = 32;
   const size_t key_count = order_specs.size();
   struct HeapItem {
@@ -183,7 +197,10 @@ Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
     HeapItem top = std::move(heap.back());
     heap.pop_back();
     const size_t ridx = top.reader_idx;
-    RETURN_IF_FAIL(emit_row(std::move(top.entry.row)));
+    ASSIGN_OR_RETURN(bool, keep_going, (emit_entry(std::move(top.entry))));
+    if (!keep_going) {
+      break;
+    }
     ++emitted;
     if (max_emit.has_value() && emitted >= *max_emit) {
       break;
@@ -201,6 +218,17 @@ Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
   readers.clear();
   runs->clear();
   return Status::kSuccess;
+}
+
+template <typename EmitFn>
+Status MergeKeyedSpillRuns(const std::vector<SortKeyOrder>& order_specs,
+                           std::vector<SpillFile>* runs,
+                           std::optional<size_t> max_emit, EmitFn&& emit_row) {
+  return MergeKeyedSpillRunsWithEntries(
+      order_specs, runs, max_emit, [&](KeyedRow&& entry) -> StatusOr<bool> {
+        RETURN_IF_FAIL(emit_row(std::move(entry.row)));
+        return true;
+      });
 }
 
 class ExternalKeyedSorter {
@@ -372,6 +400,70 @@ class ExternalKeyedSorter {
     }
     return MergeKeyedSpillRuns(order_specs_, &sorted_runs_, limit,
                                std::forward<EmitFn>(emit_row));
+  }
+
+  template <typename EmitFn>
+  Status EmitSortedWithTies(size_t offset, size_t limit, bool has_limit,
+                            EmitFn&& emit_row) {
+    if (has_limit && limit == 0) {
+      std::vector<KeyedRow>().swap(sortable_);
+      sorted_runs_.clear();
+      buffered_bytes_ = 0;
+      charge_.ReleaseAll();
+      return Status::kSuccess;
+    }
+    const size_t end =
+        has_limit ? (offset <= std::numeric_limits<size_t>::max() - limit
+                         ? offset + limit
+                         : std::numeric_limits<size_t>::max())
+                  : std::numeric_limits<size_t>::max();
+    size_t seen = 0;
+    std::vector<Value> boundary_keys;
+    bool has_boundary = false;
+    auto accept = [&](KeyedRow&& entry) -> StatusOr<bool> {
+      const size_t idx = seen++;
+      if (idx < offset) {
+        return true;
+      }
+      if (has_limit && idx >= end) {
+        if (!has_boundary ||
+            !KeyedRowKeysEqual(order_specs_, boundary_keys, entry.keys)) {
+          return false;
+        }
+      } else if (has_limit && idx == end - 1) {
+        boundary_keys = std::move(entry.keys);
+        has_boundary = true;
+      }
+      RETURN_IF_FAIL(emit_row(std::move(entry.row)));
+      return true;
+    };
+    const auto precedes = [&](const KeyedRow& a, const KeyedRow& b) {
+      return KeyedRowPrecedes(order_specs_, a, b);
+    };
+    if (sorted_runs_.empty()) {
+      if (!top1_with_ties_) {
+        if (use_bounded_heap_) {
+          std::ranges::sort(sortable_, precedes);
+        } else {
+          std::ranges::stable_sort(sortable_, precedes);
+        }
+      }
+      for (KeyedRow& entry : sortable_) {
+        ASSIGN_OR_RETURN(bool, keep_going, (accept(std::move(entry))));
+        if (!keep_going) {
+          break;
+        }
+      }
+      std::vector<KeyedRow>().swap(sortable_);
+      buffered_bytes_ = 0;
+      charge_.ReleaseAll();
+      return Status::kSuccess;
+    }
+    if (!sortable_.empty()) {
+      RETURN_IF_FAIL(FlushRun());
+    }
+    return MergeKeyedSpillRunsWithEntries(order_specs_, &sorted_runs_,
+                                          std::nullopt, accept);
   }
 
  private:

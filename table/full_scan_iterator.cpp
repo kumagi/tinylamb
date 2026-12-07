@@ -2145,6 +2145,14 @@ void FullScanIterator::EnsureLSTableRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value(std::string(sv));
+        if (col_idx < table_->schema_.ColumnCount()) {
+          const Column& sc = table_->schema_.GetColumn(col_idx);
+          if (sc.GetCollation() != 0) {
+            current_row_.values_[k].SetCollation(sc.GetCollation());
+          } else if (sc.IsInterval()) {
+            current_row_.values_[k].SetInterval();
+          }
+        }
         break;
       }
       case ValueType::kBytes: {
@@ -3207,6 +3215,14 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
         g_materialized_varchar_bytes.fetch_add(sv.size(),
                                                std::memory_order_relaxed);
         current_row_.values_[k] = Value(std::string(sv));
+        if (col_idx < table_->schema_.ColumnCount()) {
+          const Column& sc = table_->schema_.GetColumn(col_idx);
+          if (sc.GetCollation() != 0) {
+            current_row_.values_[k].SetCollation(sc.GetCollation());
+          } else if (sc.IsInterval()) {
+            current_row_.values_[k].SetInterval();
+          }
+        }
         break;
       }
       case ValueType::kBytes: {

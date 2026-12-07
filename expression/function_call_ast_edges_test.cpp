@@ -19,6 +19,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
@@ -322,6 +323,105 @@ TEST(FunctionCallAstEdges, RowStructMatchesAcrossAllTryEvaluateOverloads) {
   const auto with_context = expr->TryEvaluate(left_row, left_schema, ctx);
   ASSERT_TRUE(with_context.HasValue()) << ToString(with_context.GetStatus());
   EXPECT_EQ(with_context.Value(), one_row.Value());
+}
+
+TEST(FunctionCallAstEdges, ToJsonStringQuotesWideInt64AndPreservesBoundary) {
+  const auto safe =
+      ExecuteFunction("to_json_string", {Value(int64_t{9007199254740992LL})});
+  const auto wide =
+      ExecuteFunction("to_json_string", {Value(int64_t{9007199254740993LL})});
+  const auto neg_wide =
+      ExecuteFunction("to_json_string", {Value(int64_t{-9007199254740993LL})});
+  const auto to_json_wide =
+      ExecuteFunction("to_json", {Value(int64_t{9007199254740993LL})});
+
+  ASSERT_TRUE(safe.HasValue());
+  ASSERT_TRUE(wide.HasValue());
+  ASSERT_TRUE(neg_wide.HasValue());
+  ASSERT_TRUE(to_json_wide.HasValue());
+  EXPECT_EQ(safe.Value(), Value(std::string("9007199254740992")));
+  EXPECT_EQ(wide.Value(), Value(std::string("\"9007199254740993\"")));
+  EXPECT_EQ(neg_wide.Value(), Value(std::string("\"-9007199254740993\"")));
+  EXPECT_EQ(to_json_wide.Value().value.varchar_value, "9007199254740993");
+}
+
+TEST(FunctionCallAstEdges, SplitOnBytesProducesBytesArrayAndValidatesDelim) {
+  const auto split_comma =
+      ExecuteFunction("split", {Value::Bytes("a,b"), Value::Bytes(",")});
+  const auto split_empty_delim = ExecuteFunction(
+      "split", {Value::Bytes(std::string("\x80\xff", 2)), Value::Bytes("")});
+  const auto split_missing_delim =
+      ExecuteFunction("split", {Value::Bytes("a,b")});
+  const auto split_str_delim =
+      ExecuteFunction("split", {Value::Bytes("a,b"), Value(std::string(","))});
+  const auto split_null_delim =
+      ExecuteFunction("split", {Value::Bytes("a,b"), Value()});
+
+  ASSERT_TRUE(split_comma.HasValue());
+  EXPECT_EQ(split_comma.Value().ArrayElementSqlType(), "BYTES");
+  ASSERT_EQ(split_comma.Value().ArrayElements().size(), 2U);
+  EXPECT_EQ(split_comma.Value().ArrayElements()[0], Value::Bytes("a"));
+  EXPECT_EQ(split_comma.Value().ArrayElements()[1], Value::Bytes("b"));
+
+  ASSERT_TRUE(split_empty_delim.HasValue());
+  EXPECT_EQ(split_empty_delim.Value().ArrayElementSqlType(), "BYTES");
+  ASSERT_EQ(split_empty_delim.Value().ArrayElements().size(), 2U);
+  EXPECT_EQ(split_empty_delim.Value().ArrayElements()[0],
+            Value::Bytes(std::string("\x80", 1)));
+  EXPECT_EQ(split_empty_delim.Value().ArrayElements()[1],
+            Value::Bytes(std::string("\xff", 1)));
+
+  EXPECT_FALSE(split_missing_delim.HasValue());
+  EXPECT_FALSE(split_str_delim.HasValue());
+  ASSERT_TRUE(split_null_delim.HasValue());
+  EXPECT_TRUE(split_null_delim.Value().IsNull());
+}
+
+TEST(FunctionCallAstEdges, ExtractWithTimeZoneDoesNotShiftCivilValues) {
+  const auto dt_hour = ExecuteFunction(
+      "extract_hour", {Value(std::string("2026-01-02 03:04:05")),
+                       Value(std::string("Asia/Tokyo"))});
+  const auto date_hour = ExecuteFunction(
+      "extract_hour",
+      {Value::Date("2026-01-02"), Value(std::string("Asia/Tokyo"))});
+  const auto ts_hour = ExecuteFunction(
+      "extract_hour", {Value(std::string("2026-01-02 03:04:05+00")),
+                       Value(std::string("Asia/Tokyo"))});
+  const auto bad_tz = ExecuteFunction(
+      "extract_hour", {Value(std::string("2026-01-02 03:04:05")),
+                       Value(std::string("No/Such_Zone"))});
+
+  ASSERT_TRUE(dt_hour.HasValue());
+  ASSERT_TRUE(date_hour.HasValue());
+  ASSERT_TRUE(ts_hour.HasValue());
+  EXPECT_EQ(dt_hour.Value(), Value(int64_t{3}));
+  EXPECT_EQ(date_hour.Value(), Value(int64_t{0}));
+  EXPECT_EQ(ts_hour.Value(), Value(int64_t{12}));
+  EXPECT_FALSE(bad_tz.HasValue());
+}
+
+TEST(FunctionCallAstEdges, DateStringMinusDateDeclaresBigIntSymmetrically) {
+  const Schema schema;
+  const Row row;
+  const Expression lhs_str_sub =
+      BinaryExpressionExp(ConstantValueExp(Value(std::string("2019-12-25"))),
+                          BinaryOperation::kSubtract,
+                          ConstantValueExp(Value::Date("2020-01-01")));
+  const Expression rhs_str_sub = BinaryExpressionExp(
+      ConstantValueExp(Value::Date("2020-01-01")), BinaryOperation::kSubtract,
+      ConstantValueExp(Value(std::string("2019-12-25"))));
+
+  const Type lhs_type = lhs_str_sub->ResultType(schema);
+  const Type rhs_type = rhs_str_sub->ResultType(schema);
+  const auto lhs_val = lhs_str_sub->TryEvaluate(row, schema);
+  const auto rhs_val = rhs_str_sub->TryEvaluate(row, schema);
+
+  EXPECT_EQ(lhs_type.GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(rhs_type.GetType(), TypeTag::kBigInt);
+  ASSERT_TRUE(lhs_val.HasValue());
+  ASSERT_TRUE(rhs_val.HasValue());
+  EXPECT_EQ(lhs_val.Value(), Value(int64_t{-7}));
+  EXPECT_EQ(rhs_val.Value(), Value(int64_t{7}));
 }
 
 }  // namespace tinylamb

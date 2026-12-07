@@ -4902,5 +4902,81 @@ TEST(PostgresServerTest, MapsUnknownColumnNotNullAndUnknownFunctionSqlStates) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, ExtendedQueryParseAndExecuteWithVectorNParam) {
+  const std::string path = "pg_vec_param_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage(
+            "CREATE TABLE ext_vec3 (id INT64, v VECTOR(3)); "
+            "INSERT INTO ext_vec3 VALUES (1, CAST('[1,0,0]' AS VECTOR(3))), "
+            "(2, CAST('[0,1,0]' AS VECTOR(3)));")));
+    ASSERT_TRUE(ErrorPayloads(ReadUntilReady(client)).empty());
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+
+    std::string parse_body;
+    parse_body.append("vq1", 4);
+    const std::string sql =
+        "SELECT id FROM ext_vec3 WHERE cosine_distance(v, $1) < 0.5 ORDER BY "
+        "id";
+    parse_body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&parse_body, 1);
+    pgwire::AppendUint32(&parse_body, pgwire::kPgVectorTypeOid);
+
+    std::string desc_stmt_body;
+    desc_stmt_body.push_back('S');
+    desc_stmt_body.append("vq1", 4);
+
+    std::string bind_body;
+    bind_body.append("vp1", 4);
+    bind_body.append("vq1", 4);
+    pgwire::AppendUint16(&bind_body, 1);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 1);
+    const std::string vec_text = "[1,0,0]";
+    pgwire::AppendUint32(&bind_body, static_cast<uint32_t>(vec_text.size()));
+    bind_body.append(vec_text);
+    pgwire::AppendUint16(&bind_body, 0);
+
+    std::string exec_body;
+    exec_body.append("vp1", 4);
+    pgwire::AppendUint32(&exec_body, 0);
+
+    const std::string pipeline =
+        frame('P', parse_body) + frame('D', desc_stmt_body) +
+        frame('B', bind_body) + frame('E', exec_body) + frame('S', {});
+    ASSERT_TRUE(SendAll(client, pipeline));
+    const std::string reply = ReadUntilReady(client);
+
+    EXPECT_TRUE(ErrorPayloads(reply).empty()) << ErrorPayloads(reply);
+    EXPECT_NE(reply.find("SELECT 1"), std::string::npos);
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

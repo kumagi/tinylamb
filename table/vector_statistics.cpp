@@ -428,7 +428,9 @@ double VectorColumnStatistics::EstimateCosineRangeSelectivity(
   if (!NormalizeUnit(query, &q_unit)) {
     return 0.0;  // Zero query vector produces NaN cosine distance.
   }
-  const uint64_t valid_rows = total_rows - null_count - zero_count;
+  const uint64_t invalid_rows = null_count + zero_count;
+  const uint64_t valid_rows =
+      invalid_rows >= total_rows ? 0 : total_rows - invalid_rows;
   if (valid_rows == 0) {
     return 0.0;
   }

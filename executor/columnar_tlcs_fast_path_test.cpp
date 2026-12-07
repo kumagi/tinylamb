@@ -6673,10 +6673,10 @@ TEST(ColumnarTlcsFastPathTest, PkPayloadAbsorptionCompactsNonFlatColumns) {
   std::vector<Row> expected_rows;
   expected_rows.reserve(expected.size());
   for (const auto& [key, val] : expected) {
-    expected_rows.push_back(Row({Value(std::string(std::get<0>(key))),
-                                 Value(std::string(std::get<1>(key))),
-                                 Value(std::get<2>(key)), Value(val.first),
-                                 Value(val.second)}));
+    expected_rows.push_back(
+        Row({Value(std::string(std::get<0>(key))),
+             Value(std::string(std::get<1>(key))), Value(std::get<2>(key)),
+             Value(val.first), Value(val.second)}));
   }
   EXPECT_EQ(got, expected_rows);
   db->DeleteAll();
@@ -6736,6 +6736,149 @@ TEST(ColumnarTlcsFastPathTest,
              Value(val.first), Value(val.second)}));
   }
   EXPECT_EQ(got, expected_rows);
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     StarTlcsSingleIntervalGroupKeyMergesEquivalentSpellings) {
+  const std::string prefix = "tlcs_star_iv_" + RandomString();
+  Column iv_col("iv", ValueType::kVarChar);
+  iv_col.SetInterval(true);
+  Schema dim_schema("dim_iv", {Column("id", ValueType::kInt64), iv_col});
+  Schema fact_schema("fact_iv", {Column("fk", ValueType::kInt64),
+                                 Column("val", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, dim_schema).GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(db->CreateTable(context, fact_schema).GetStatus(),
+              Status::kSuccess);
+    auto dim = db->GetTable(context, "dim_iv").MoveValue();
+    auto fact = db->GetTable(context, "fact_iv").MoveValue();
+    ASSERT_TRUE(
+        dim.Insert(context.txn_, Row({Value(int64_t{1}),
+                                      Value("1-0 0 0:0:0").WithInterval()}))
+            .HasValue());
+    ASSERT_TRUE(
+        dim.Insert(context.txn_, Row({Value(int64_t{2}),
+                                      Value("0-12 0 0:0:0").WithInterval()}))
+            .HasValue());
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_TRUE(fact.Insert(context.txn_,
+                              Row({Value((i % 2) + 1), Value(int64_t{3})}))
+                      .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "fact_iv"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto got = RunSql(&engine, &context,
+                          "SELECT d.iv, SUM(f.val), COUNT(*) "
+                          "FROM fact_iv f JOIN dim_iv d ON f.fk = d.id "
+                          "GROUP BY d.iv");
+
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_EQ(got[0][1], Value(int64_t{1200}));
+  EXPECT_EQ(got[0][2], Value(int64_t{400}));
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     TlcsDictGroupedCountDistinctFoldsSchemaCiGroupKey) {
+  const std::string prefix = "tlcs_ci_cd_" + RandomString();
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Schema schema("t_ci_cd", {ci_col, Column("x", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "t_ci_cd").MoveValue();
+    for (int64_t i = 0; i < 200; ++i) {
+      const std::string key = (i % 2 == 0) ? "a" : "A";
+      ASSERT_TRUE(table
+                      .Insert(context.txn_, Row({Value(std::string(key)),
+                                                 Value(int64_t{i % 10})}))
+                      .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "t_ci_cd"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto got = RunSql(&engine, &context,
+                          "SELECT ci, COUNT(DISTINCT x) "
+                          "FROM t_ci_cd GROUP BY ci");
+  const auto got_filtered = RunSql(&engine, &context,
+                                   "SELECT ci, COUNT(DISTINCT x) "
+                                   "FROM t_ci_cd WHERE ci <> 'z' GROUP BY ci");
+
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_EQ(got[0][1], Value(int64_t{10}));
+  ASSERT_EQ(got_filtered.size(), 1U);
+  EXPECT_EQ(got_filtered[0][1], Value(int64_t{10}));
+  {
+    const ScopedEnvVar legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
+    const auto got_legacy =
+        RunSql(&engine, &context,
+               "SELECT ci, COUNT(DISTINCT x) "
+               "FROM t_ci_cd WHERE ci <> 'z' GROUP BY ci ORDER BY ci");
+    ASSERT_EQ(got_legacy.size(), 1U);
+    EXPECT_EQ(got_legacy[0][1], Value(int64_t{10}));
+  }
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     DirectTlcsScanTopNRespectsSchemaCiCollationOnBareSortKey) {
+  const std::string prefix = "tlcs_ci_topn_" + RandomString();
+  Column s_col("s", ValueType::kVarChar);
+  s_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Schema schema("t_ci_topn", {s_col, Column("v", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "t_ci_topn").MoveValue();
+    ASSERT_TRUE(table.Insert(context.txn_, Row({Value("B"), Value(int64_t{1})}))
+                    .HasValue());
+    ASSERT_TRUE(table.Insert(context.txn_, Row({Value("a"), Value(int64_t{2})}))
+                    .HasValue());
+    ASSERT_TRUE(table.Insert(context.txn_, Row({Value("C"), Value(int64_t{3})}))
+                    .HasValue());
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "t_ci_topn"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto top1 =
+      RunSql(&engine, &context, "SELECT s FROM t_ci_topn ORDER BY s LIMIT 1");
+  const auto all_ordered =
+      RunSql(&engine, &context, "SELECT s FROM t_ci_topn ORDER BY s");
+
+  ASSERT_EQ(top1.size(), 1U);
+  EXPECT_EQ(top1[0][0].AsStringView(), "a");
+  ASSERT_EQ(all_ordered.size(), 3U);
+  EXPECT_EQ(all_ordered[0][0].AsStringView(), "a");
+  EXPECT_EQ(all_ordered[1][0].AsStringView(), "B");
+  EXPECT_EQ(all_ordered[2][0].AsStringView(), "C");
   db->DeleteAll();
 }
 

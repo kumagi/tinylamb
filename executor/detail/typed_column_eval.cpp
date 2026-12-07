@@ -1186,6 +1186,11 @@ TypedAggregationPlan PlanTypedAggregation(
     if (!offset) {
       return plan;
     }
+    const Column& key_col = scan_schema.GetColumn(*offset);
+    if (CollationOf(key_col.GetCollation()) == Collation::kCaseInsensitive ||
+        key_col.IsInterval()) {
+      return plan;
+    }
     plan.key_offsets.push_back(static_cast<slot_t>(*offset));
   }
   std::vector<std::string> dependent_identities;

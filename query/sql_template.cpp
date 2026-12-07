@@ -816,6 +816,7 @@ BindSelect(  // NOLINT(misc-no-recursion) // Recursive statement-tree binding by
       source_tree != nullptr) {
     auto tree = std::make_shared<SetOperationTree>();
     tree->kinds = source_tree->kinds;
+    tree->matches = source_tree->matches;
     tree->grouped = source_tree->grouped;
     tree->disjoint_ordered_by_head = source_tree->disjoint_ordered_by_head;
     // The visitor keeps two views of one set operation: the flat branch

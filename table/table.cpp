@@ -778,10 +778,6 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
     matched_rows->clear();
     return false;
   }
-  last_split_vector_scan_stats_ = local_stats;
-  if (stats != nullptr) {
-    *stats = local_stats;
-  }
   matched_rows->reserve(matched_keys.size());
   for (const auto& [page_id, slot] : matched_keys) {
     const RowPosition pos(static_cast<page_id_t>(page_id),
@@ -789,11 +785,26 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
     StatusOr<Row> row_or = Read(txn, pos);
     if (!row_or.HasValue()) {
       if (row_or.GetStatus() == Status::kNotExists) {
+        if (incarnation_state_->LayoutGeneration() != built_gen ||
+            incarnation_state_->RowsRewrittenInPlace()) {
+          matched_rows->clear();
+          return false;
+        }
         continue;
       }
+      matched_rows->clear();
       return row_or.GetStatus();
     }
     matched_rows->push_back(row_or.MoveValue());
+  }
+  if (incarnation_state_->LayoutGeneration() != built_gen ||
+      incarnation_state_->RowsRewrittenInPlace()) {
+    matched_rows->clear();
+    return false;
+  }
+  last_split_vector_scan_stats_ = local_stats;
+  if (stats != nullptr) {
+    *stats = local_stats;
   }
   return true;
 }

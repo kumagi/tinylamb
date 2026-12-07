@@ -7727,7 +7727,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
               }
               de.row_to_code.push_back(str_null_code);
             } else {
-              if (tuple[0].IsCaseInsensitive()) {
+              if (tuple[0].IsCaseInsensitive() || tuple[0].IsInterval()) {
                 bad = true;
                 return false;
               }

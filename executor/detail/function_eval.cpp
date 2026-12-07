@@ -685,6 +685,158 @@ const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
   return rp;
 }
 
+// Strict civil-time parser matching expression/cast_expression.cpp's
+// ParseCivilTime so TIMESTAMP(string) and CAST(string AS TIMESTAMP) accept
+// and reject the exact same spellings (including trailing IANA zones and
+// invalid trailing tokens).
+bool ParseStrictCivilTimeWithZone(std::string_view s, CivilTime* ct,
+                                  std::string_view* zone,
+                                  bool allow_time_only) {
+  const auto trim_ws = [](std::string_view text) {
+    while (!text.empty() &&
+           (std::isspace(static_cast<unsigned char>(text.front())) != 0)) {
+      text.remove_prefix(1);
+    }
+    while (!text.empty() &&
+           (std::isspace(static_cast<unsigned char>(text.back())) != 0)) {
+      text.remove_suffix(1);
+    }
+    return text;
+  };
+  s = trim_ws(s);
+  *ct = CivilTime{};
+  *zone = {};
+  const auto number = [&s](int* out, size_t max_digits) {
+    size_t digits = 0;
+    int result = 0;
+    while (digits < s.size() && digits < max_digits && s[digits] >= '0' &&
+           s[digits] <= '9') {
+      result = (result * 10) + (s[digits++] - '0');
+    }
+    s.remove_prefix(digits);
+    *out = result;
+    return digits != 0;
+  };
+  const auto take = [&s](char ch) {
+    if (s.empty() || s.front() != ch) {
+      return false;
+    }
+    s.remove_prefix(1);
+    return true;
+  };
+
+  int first = 0;
+  const size_t before_year = s.size();
+  if (!number(&first, 5)) {
+    return false;
+  }
+  const size_t year_digits = before_year - s.size();
+  bool has_clock = false;
+  if (take('-')) {
+    if ((year_digits < 4 || year_digits > 5) || s.size() < 5 || s[2] != '-' ||
+        (std::isdigit(static_cast<unsigned char>(s[0])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[1])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[3])) == 0) ||
+        (std::isdigit(static_cast<unsigned char>(s[4])) == 0)) {
+      return false;
+    }
+    int month = 0;
+    int day = 0;
+    if (first < 1 || first > static_cast<int>(std::chrono::year::max()) ||
+        !number(&month, 2) || !take('-') || !number(&day, 2) || month < 1 ||
+        month > 12 || day < 1 || day > 31) {
+      return false;
+    }
+    ct->year = first;
+    ct->month = month;
+    ct->day = day;
+    if (!s.empty()) {
+      if (!take('T') && !take('t') && !take(' ')) {
+        return false;
+      }
+      s = trim_ws(s);
+      if (!number(&ct->hour, 2) || !take(':')) {
+        return false;
+      }
+      has_clock = true;
+    }
+  } else {
+    if (!allow_time_only || !take(':')) {
+      return false;
+    }
+    ct->hour = first;
+    has_clock = true;
+  }
+
+  if (has_clock) {
+    if (!number(&ct->minute, 2) || !take(':') || !number(&ct->second, 2)) {
+      return false;
+    }
+    if (take('.')) {
+      size_t digits = 0;
+      while (!s.empty() && s.front() >= '0' && s.front() <= '9') {
+        if (digits < 9) {
+          ct->subsecond_nanos = (ct->subsecond_nanos * 10) + (s.front() - '0');
+        }
+        ++digits;
+        s.remove_prefix(1);
+      }
+      if (digits == 0) {
+        return false;
+      }
+      while (digits++ < 9) {
+        ct->subsecond_nanos *= 10;
+      }
+    }
+    if (!s.empty()) {
+      const bool zulu = (s == "Z" || s == "z");
+      const bool numeric_offset = s.front() == '+' || s.front() == '-';
+      if (!zulu && !numeric_offset &&
+          (std::isspace(static_cast<unsigned char>(s.front())) == 0)) {
+        return false;
+      }
+      if (numeric_offset) {
+        for (size_t i = 1; i < s.size(); ++i) {
+          const char ch = s[i];
+          if ((std::isdigit(static_cast<unsigned char>(ch)) == 0) &&
+              ch != ':' &&
+              (std::isspace(static_cast<unsigned char>(ch)) == 0)) {
+            return false;
+          }
+        }
+        if (s.find_first_of("0123456789") == std::string_view::npos) {
+          return false;
+        }
+      }
+    }
+    *zone = trim_ws(s);
+  }
+
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{ct->year},
+      std::chrono::month{static_cast<unsigned>(ct->month)},
+      std::chrono::day{static_cast<unsigned>(ct->day)}};
+  if (!ymd.ok() || ct->hour > 23 || ct->minute > 59 || ct->second > 60) {
+    return false;
+  }
+  if (ct->second == 60) {
+    ct->second = 0;
+    if (++ct->minute == 60) {
+      ct->minute = 0;
+      if (++ct->hour == 24) {
+        ct->hour = 0;
+        const std::chrono::year_month_day next{std::chrono::sys_days{ymd} +
+                                               std::chrono::days{1}};
+        ct->year = int(next.year());
+        ct->month = static_cast<int>(unsigned(next.month()));
+        ct->day = static_cast<int>(unsigned(next.day()));
+      }
+    }
+  }
+  return ct->year >= 1 &&
+         ct->year <= static_cast<int>(std::chrono::year::max());
+}
+
 // Skip the two date separators before looking for a numeric UTC offset.
 std::string_view ExplicitZoneSuffix(std::string_view text) {
   while (!text.empty() &&
@@ -1698,15 +1850,27 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return Value();
       }
       std::string tz_str = raw_str(arguments[1]);
-      // T4097: mirror of the AST arm -- the two-argument form renders a
-      // TIMESTAMP instant, so resolve the zone's offset AT that instant
-      // (FORMAT_TIMESTAMP semantics), not as local wall-clock fields.
-      ASSIGN_OR_RETURN(int, tz_offset_sec,
-                       (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/true)));
-      // Apply the whole offset (minute *and* second residues) in one go so
-      // historic LMT zones do not lose their sub-minute component; this is
-      // the same rule the AST evaluator uses.
-      ct = ShiftCivilTimeSeconds(ct, tz_offset_sec);
+      const bool has_explicit_zone =
+          arguments[0].type == ValueType::kVarChar &&
+          !ExplicitZoneSuffix(arguments[0].value.varchar_value).empty();
+      if (has_explicit_zone) {
+        // T4097: mirror of the AST arm -- the two-argument form renders a
+        // TIMESTAMP instant, so resolve the zone's offset AT that instant
+        // (FORMAT_TIMESTAMP semantics), not as local wall-clock fields.
+        ASSIGN_OR_RETURN(int, tz_offset_sec,
+                         (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/true)));
+        // Apply the whole offset (minute *and* second residues) in one go so
+        // historic LMT zones do not lose their sub-minute component; this is
+        // the same rule the AST evaluator uses.
+        ct = ShiftCivilTimeSeconds(ct, tz_offset_sec);
+      } else {
+        // DATE / DATETIME values are civil wall-clock times with no UTC instant
+        // attached: validate the timezone argument and extract the wall-clock
+        // fields without shifting.
+        ASSIGN_OR_RETURN(int, unused_offset,
+                         (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/false)));
+        (void)unused_offset;
+      }
     }
     if (name_view == "extract_date") {
       std::chrono::year_month_day ymd{
@@ -2367,18 +2531,41 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 2 && arguments[1].IsNull())) {
       return Value();
     }
-    ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(arguments[0])));
-    const bool has_explicit_zone =
-        arguments[0].type == ValueType::kVarChar &&
-        !ExplicitZoneSuffix(arguments[0].value.varchar_value).empty();
-    CivilTime utc_ct = ct;
-    if (!has_explicit_zone || arguments.size() == 2) {
+    CivilTime ct;
+    CivilTime utc_ct;
+    if (arguments[0].type == ValueType::kDate) {
+      ASSIGN_OR_RETURN(CivilTime, date_ct, (TryValueToCivilTime(arguments[0])));
+      ct = date_ct;
       const std::string tz_str = (arguments.size() == 2) ? raw_str(arguments[1])
                                                          : GetDefaultTimeZone();
       ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(tz_str, &ct)));
-      if (!has_explicit_zone) {
+      utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{offset});
+    } else if (arguments[0].type == ValueType::kVarChar) {
+      std::string_view zone;
+      if (!ParseStrictCivilTimeWithZone(arguments[0].value.varchar_value, &ct,
+                                        &zone, /*allow_time_only=*/true)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid TIMESTAMP string: " +
+                               std::string(arguments[0].value.varchar_value));
+      }
+      if (!zone.empty()) {
+        ASSIGN_OR_RETURN(int, input_offset, (ParseTimeZoneOffset(zone, &ct)));
+        utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{input_offset});
+        if (arguments.size() == 2) {
+          ASSIGN_OR_RETURN(int, unused_offset,
+                           (ParseTimeZoneOffset(raw_str(arguments[1]), &ct)));
+          (void)unused_offset;
+        }
+      } else {
+        const std::string tz_str = (arguments.size() == 2)
+                                       ? raw_str(arguments[1])
+                                       : GetDefaultTimeZone();
+        ASSIGN_OR_RETURN(int, offset, (ParseTimeZoneOffset(tz_str, &ct)));
         utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{offset});
       }
+    } else {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "requires DATE, DATETIME or TIMESTAMP");
     }
     if (utc_ct.year < 1 || utc_ct.year > 9999) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5907,9 +6094,57 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "SPLIT requires 1 or 2 arguments");
     }
-    if (arguments[0].IsNull() ||
-        (arguments.size() == 2 && arguments[1].IsNull())) {
+    if (arguments[0].IsNull()) {
       return Value();
+    }
+    if (arguments[0].type == ValueType::kBytes) {
+      if (arguments.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "SPLIT on BYTES requires a BYTES delimiter");
+      }
+      if (arguments[1].IsNull()) {
+        return Value();
+      }
+      if (arguments[1].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "SPLIT on BYTES requires a BYTES delimiter");
+      }
+      const std::string_view bytes = arguments[0].value.varchar_value;
+      const std::string_view delim = arguments[1].value.varchar_value;
+      std::vector<Value> elems;
+      if (delim.empty()) {
+        if (bytes.empty()) {
+          elems.push_back(Value::Bytes(""));
+          return Value::Array(std::move(elems), "BYTES");
+        }
+        elems.reserve(bytes.size());
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          elems.push_back(Value::Bytes(bytes.substr(i, 1)));
+        }
+        return Value::Array(std::move(elems), "BYTES");
+      }
+      if (bytes.empty()) {
+        elems.push_back(Value::Bytes(""));
+        return Value::Array(std::move(elems), "BYTES");
+      }
+      size_t start = 0;
+      while (true) {
+        size_t pos = bytes.find(delim, start);
+        if (pos == std::string::npos) {
+          elems.push_back(Value::Bytes(bytes.substr(start)));
+          break;
+        }
+        elems.push_back(Value::Bytes(bytes.substr(start, pos - start)));
+        start = pos + delim.size();
+      }
+      return Value::Array(std::move(elems), "BYTES");
+    }
+    if (arguments.size() == 2 && arguments[1].IsNull()) {
+      return Value();
+    }
+    if (arguments.size() == 2 && arguments[1].type == ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "SPLIT delimiter must be STRING when input is STRING");
     }
     const std::string s = raw_str(arguments[0]);
     const std::string delim =
@@ -6154,7 +6389,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     ASSIGN_OR_RETURN(std::string, json_out,
-                     json_text::TryToJsonText(arguments[0]));
+                     json_text::TryToJsonText(arguments[0],
+                                              /*stringify_wide_numbers=*/true));
     if (arguments.size() == 2 && arguments[1].Truthy()) {
       json_out = json_text::PrettyPrintJson(json_out);
     }

@@ -1,7 +1,8 @@
 # WAL format
 
-Current implementation, verified against `recovery/log_record.cpp`,
-`logger.cpp`, and `recovery_manager.cpp` on 2026-11-11.
+Current implementation, verified against `recovery/log_record.hpp`,
+`recovery/log_record.cpp`, `logger.cpp`, and `recovery_manager.cpp` on
+2026-12-07.
 
 ## Segments and checkpoints
 
@@ -39,16 +40,15 @@ See [recovery invariants](recovery_invariants.md) and
 ## Record version 9
 
 Only `LogRecord::kCurrentVersion = 9` is accepted (v9 adds `kValueChunk` and
-`kValueSeal` for out-of-line BYTES/VARCHAR values). Versions 1–8 from earlier
-storage implementation are rejected, not transparently upgraded. Version 8
-added `kLsmPutBatch` (below); a version-7 WAL is not read, and a version-7
-binary fails its version check on a version-8 record instead of decoding it
-(ADR 0011: reload the database).
+`kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added `kLsmPutBatch`).
+Versions 1–8 from earlier storage implementations are rejected, not
+transparently upgraded; an older binary fails its version check on a version-9
+record instead of decoding it (ADR 0011: reload the database).
 
 | Offset | Field | Bytes | Encoding |
 |---:|---|---:|---|
 | 0 | magic | 2 | native-endian integer `0x4C53` |
-| 2 | version | 2 | native-endian integer 8 |
+| 2 | version | 2 | native-endian integer 9 |
 | 4 | total length, including CRC | 4 | native-endian unsigned |
 | 8 | previous transaction-record LSN | 8 | big-endian |
 | 16 | owner transaction ID | 8 | big-endian |
@@ -59,10 +59,11 @@ binary fails its version check on a version-8 record instead of decoding it
 
 The minimum record length is 30 bytes. Page IDs and slots use the big-endian
 serdes helpers. Strings use a native-endian uint32 length followed by bytes.
-Thus version 8 is **not an architecture-independent interchange format**: its
-header, string lengths and CRC retain host byte order. Do not copy WAL between
-hosts of different endianness. A portable encoding needs a new version and an
-explicit migration; changing readers alone would reinterpret existing records.
+Thus version 9 is **not an architecture-independent interchange format**: its
+header, string lengths, `kValueSeal` body, and CRC retain host byte order. Do
+not copy WAL between hosts of different endianness. A portable encoding needs a
+new version and an explicit migration; changing readers alone would reinterpret
+existing records.
 
 `Deserialize` validates magic/version and total bounds, checks CRC over all
 preceding bytes, then decodes type and payload with bounds checks. Failure
@@ -81,6 +82,8 @@ returns zero consumed bytes and is handled by recovery's tail policy.
 | `kLsmPut` | tree ID, key, new value, old value |
 | `kLsmDelete` | tree ID, key, old value |
 | `kLsmPutBatch` | tree ID, common key suffix, packed key prefixes |
+| `kValueChunk` | chunk number (stored in `page_id` field), 16-byte value ID, chunk payload |
+| `kValueSeal` | 16-byte value ID, 20-byte seal metadata |
 
 `kLsmPutBatch` (type 17) stands for one `kLsmPut` with an empty new value and
 no old value (`lsm_had_prev` must be clear) per key, all carrying the record's
@@ -100,6 +103,19 @@ writer (`PageManager::LsmInsertBatch`, used for search-index postings, docs/Full
 again, an idempotent overwrite for an empty value), skips the record entirely
 when there are none, and reports a conflict when a key is held only by other
 running transactions.
+
+`kValueChunk` (type 18) and `kValueSeal` (type 19) log out-of-line
+BYTES/VARCHAR payloads:
+
+- `kValueChunk` overloads the 8-byte big-endian `page_id` field (`pid`) to
+  carry the zero-extended `uint32_t chunk_no`, followed by `key` (length-prefixed
+  16-byte `value_id`; decoding rejects any length other than 16) and `redo_data`
+  (length-prefixed raw chunk payload).
+- `kValueSeal` omits `pid` and carries `key` (length-prefixed 16-byte
+  `value_id`) followed by `redo_data` (length-prefixed 20-byte native-endian
+  packed `{uint64_t total_length, uint32_t chunk_size, uint32_t chunk_count,
+  uint32_t whole_crc32c}`; decoding rejects any key length other than 16 or
+  body length other than 20).
 
 `kUnknown` is not a valid decoded type. Checkpoint enumerators remain but the
 current checkpoint writer does not emit them. `kCompensateUpdate` is the only

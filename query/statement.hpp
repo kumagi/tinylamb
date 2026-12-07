@@ -1334,6 +1334,7 @@ struct SetOperationTree {
   std::shared_ptr<SelectStatement> first;
   std::vector<std::shared_ptr<SelectStatement>> branches;
   std::vector<SetOperationKind> kinds;
+  std::vector<SetOperationMatch> matches;
   bool grouped{false};
   bool disjoint_ordered_by_head{false};
 };
@@ -1360,6 +1361,14 @@ inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
                    ? static_cast<int>(tree->kinds[i])
                    : static_cast<int>(SetOperationKind::kUnionAll))
            << ':';
+    if (i < tree->matches.size()) {
+      const SetOperationMatch& m = tree->matches[i];
+      stream << m.by_name << ',' << m.corresponding << ',';
+      for (const std::string& col : m.columns) {
+        stream << col << ',';
+      }
+      stream << ':';
+    }
     if (tree->branches[i] == nullptr) {
       stream << "<null>";
     } else if (tree->branches[i].get() == self) {

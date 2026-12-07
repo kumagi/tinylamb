@@ -1372,5 +1372,302 @@ TEST_F(VectorSqlTest, CorruptOrMismatchedSplitVectorFileFallsBackToExactScan) {
   EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
 }
 
+TEST_F(VectorSqlTest, CosineDistanceLowerBoundExcludesNullAndZeroVectors) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE lb_null_zero (id INT64, v VECTOR(2))").HasValue());
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO lb_null_zero VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+  for (int i = 10; i < 15; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO lb_null_zero VALUES (" + std::to_string(i) +
+                     ", NULL)")
+                    .HasValue());
+  }
+  for (int i = 15; i < 20; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO lb_null_zero VALUES (" + std::to_string(i) +
+                     ", CAST('[0, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+  auto ctx = db_->BeginContext();
+  ASSERT_EQ(db_->RefreshStatistics(ctx, "lb_null_zero"), Status::kSuccess);
+  auto tbl_or = db_->GetTable(ctx, "lb_null_zero");
+  ASSERT_TRUE(tbl_or.HasValue()) << tbl_or.GetStatus();
+  auto stats_or = db_->GetStatistics(ctx, "lb_null_zero");
+  ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  const auto make_cosine = [](std::string_view q) {
+    return FunctionCallExp(
+        "cosine_distance",
+        {ColumnValueExp("v"),
+         FunctionCallExp("__cast_vector",
+                         {ConstantValueExp(Value(std::string(q))),
+                          ConstantValueExp(Value(int64_t{2}))})});
+  };
+  const Schema& schema = tbl_or.Value().GetSchema();
+  const TableStatistics& stats = stats_or.Value();
+
+  const double sel_high_lb = stats.EstimateSelectivity(
+      schema, BinaryExpressionExp(make_cosine("[1, 0]"),
+                                  BinaryOperation::kGreaterThanEquals,
+                                  ConstantValueExp(Value(1.5))));
+  const double sel_all_lb = stats.EstimateSelectivity(
+      schema, BinaryExpressionExp(make_cosine("[1, 0]"),
+                                  BinaryOperation::kGreaterThanEquals,
+                                  ConstantValueExp(Value(-0.1))));
+  const double sel_upper = stats.EstimateSelectivity(
+      schema, BinaryExpressionExp(make_cosine("[1, 0]"),
+                                  BinaryOperation::kLessThanEquals,
+                                  ConstantValueExp(Value(0.5))));
+  const double sel_lower = stats.EstimateSelectivity(
+      schema, BinaryExpressionExp(make_cosine("[1, 0]"),
+                                  BinaryOperation::kGreaterThanEquals,
+                                  ConstantValueExp(Value(0.5))));
+  const double sel_zero_query_lb = stats.EstimateSelectivity(
+      schema, BinaryExpressionExp(make_cosine("[0, 0]"),
+                                  BinaryOperation::kGreaterThanEquals,
+                                  ConstantValueExp(Value(0.0))));
+
+  EXPECT_NEAR(sel_high_lb, 0.0, 1e-9);
+  EXPECT_NEAR(sel_all_lb, 0.5, 1e-9);
+  EXPECT_NEAR(sel_upper + sel_lower, 0.5, 1e-9);
+  EXPECT_NEAR(sel_zero_query_lb, 0.0, 1e-9);
+}
+
+TEST_F(VectorSqlTest,
+       CosineDistanceBetweenAndCorrelatedBoundsUseCdfDifference) {
+  ASSERT_TRUE(Exec("CREATE TABLE cos_band (id INT64, v VECTOR(2))").HasValue());
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO cos_band VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+    ASSERT_TRUE(Exec("INSERT INTO cos_band VALUES (" + std::to_string(10 + i) +
+                     ", CAST('[0, 1]' AS VECTOR(2)))")
+                    .HasValue());
+    ASSERT_TRUE(Exec("INSERT INTO cos_band VALUES (" + std::to_string(20 + i) +
+                     ", CAST('[-1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+  auto ctx = db_->BeginContext();
+  ASSERT_EQ(db_->RefreshStatistics(ctx, "cos_band"), Status::kSuccess);
+  auto tbl_or = db_->GetTable(ctx, "cos_band");
+  ASSERT_TRUE(tbl_or.HasValue()) << tbl_or.GetStatus();
+  auto stats_or = db_->GetStatistics(ctx, "cos_band");
+  ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  const auto make_cosine = []() {
+    return FunctionCallExp(
+        "cosine_distance",
+        {ColumnValueExp("v"),
+         FunctionCallExp("__cast_vector",
+                         {ConstantValueExp(Value("[1, 0]")),
+                          ConstantValueExp(Value(int64_t{2}))})});
+  };
+  const Schema& schema = tbl_or.Value().GetSchema();
+  const TableStatistics& stats = stats_or.Value();
+
+  const Expression empty_band = BinaryExpressionExp(
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(0.2))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(0.8))));
+  const Expression inverted_band = BinaryExpressionExp(
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(1.5))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(0.5))));
+  const Expression strict_point = BinaryExpressionExp(
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0.5))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(0.5))));
+  const Expression middle_band = BinaryExpressionExp(
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(0.5))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(1.5))));
+  const Expression double_upper = BinaryExpressionExp(
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(0.2))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(1.5))));
+  const double single_upper = stats.EstimateSelectivity(
+      schema,
+      BinaryExpressionExp(make_cosine(), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(0.2))));
+
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, empty_band), 0.0, 1e-6);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, inverted_band), 0.0, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, strict_point), 0.0, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, middle_band), 1.0 / 3.0, 1e-6);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, double_upper), single_upper,
+              1e-9);
+}
+
+TEST_F(VectorSqlTest,
+       ConcurrentWriteCheckpointSerializesSplitVectorPublication) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE conc_ckpt (id INT64, v VECTOR(4))").HasValue());
+  for (int i = 0; i < 60; ++i) {
+    const std::string vec = (i % 2 == 0) ? "'[1, 0, 0, 0]'" : "'[0, 1, 0, 0]'";
+    ASSERT_TRUE(Exec("INSERT INTO conc_ckpt VALUES (" + std::to_string(i) +
+                     ", CAST(" + vec + " AS VECTOR(4)))")
+                    .HasValue());
+  }
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  threads.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&]() {
+      for (int i = 0; i < 5; ++i) {
+        if (!db_->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue()) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+
+  EXPECT_EQ(failures.load(), 0);
+  const std::string sidecar = db_name_ + ".db.vsplit.conc_ckpt.1";
+  ASSERT_TRUE(std::filesystem::exists(sidecar));
+  auto reader_or = SplitVectorFileReader::Open(sidecar);
+  ASSERT_TRUE(reader_or.HasValue()) << reader_or.GetStatus();
+  EXPECT_EQ(reader_or.Value().RowCount(), 60U);
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res = Exec(
+      "SELECT id FROM conc_ckpt "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0, 0, 0]' AS VECTOR(4))) <= 0.1");
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_EQ(res.Value().size(), 30U);
+  EXPECT_GT(Table::LastSplitVectorScanStats().rows_scanned, 0U);
+}
+
+TEST_F(VectorSqlTest,
+       ConcurrentInsertDuringWriteCheckpointNeverStampsIncompleteSplitFile) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE ckpt_race (id INT64, v VECTOR(2))").HasValue());
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO ckpt_race VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+
+  const std::string payload = MakePayload({1.0f, 0.0f});
+  std::atomic<bool> writer_done{false};
+  std::atomic<int> failures{0};
+  std::thread writer([&]() {
+    for (int64_t i = 20; i < 60; ++i) {
+      auto ctx = db_->BeginContext();
+      auto tbl_or = db_->GetTable(ctx, "ckpt_race");
+      if (!tbl_or.HasValue()) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      Row row({Value(i), Value::VectorFromPayload(payload)});
+      if (!tbl_or.Value().Insert(ctx.txn_, row).HasValue() ||
+          ctx.PreCommit() != Status::kSuccess) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    writer_done.store(true, std::memory_order_release);
+  });
+  std::thread checkpointer([&]() {
+    while (!writer_done.load(std::memory_order_acquire)) {
+      if (!db_->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue()) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  writer.join();
+  checkpointer.join();
+
+  ASSERT_EQ(failures.load(), 0);
+  auto res = Exec(
+      "SELECT id FROM ckpt_race "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1 "
+      "ORDER BY id");
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  ASSERT_EQ(res.Value().size(), 60U);
+  for (int i = 0; i < 60; ++i) {
+    EXPECT_EQ(res.Value()[i][0].value.int_value, i);
+  }
+}
+
+TEST_F(VectorSqlTest,
+       ConcurrentMutationDuringSplitVectorRangeScanNeverDropsRows) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE scan_race (id INT64, v VECTOR(2))").HasValue());
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO scan_race VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+  ASSERT_TRUE(db_->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+
+  const std::vector<float> query = {1.0f, 0.0f};
+  std::atomic<bool> done{false};
+  std::atomic<int> bad_results{0};
+  std::atomic<int> errors{0};
+  std::thread updater([&]() {
+    for (int round = 0; round < 15; ++round) {
+      const int target = round % 40;
+      auto st =
+          Exec("UPDATE scan_race SET id = " + std::to_string(1000 + round) +
+               " WHERE id = " + std::to_string(target));
+      if (!st.HasValue()) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    done.store(true, std::memory_order_release);
+  });
+  std::thread reader([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      auto ctx = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(ctx, "scan_race");
+      if (!tbl_or.HasValue()) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      std::vector<Row> matched;
+      auto used_or = tbl_or.Value().TrySplitVectorRangeScan(
+          ctx.txn_, 1, query, 0.1, /*strict_less=*/false, &matched);
+      if (!used_or.HasValue()) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      if (used_or.Value()) {
+        if (matched.size() != 40U) {
+          bad_results.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else if (!matched.empty()) {
+        bad_results.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  updater.join();
+  reader.join();
+
+  EXPECT_EQ(errors.load(), 0);
+  EXPECT_EQ(bad_results.load(), 0);
+  auto final_res = Exec(
+      "SELECT id FROM scan_race "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+  ASSERT_TRUE(final_res.HasValue()) << final_res.GetStatus();
+  EXPECT_EQ(final_res.Value().size(), 40U);
+}
+
 }  // namespace
 }  // namespace tinylamb

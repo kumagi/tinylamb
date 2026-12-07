@@ -3924,4 +3924,113 @@ TEST_F(QueryTest, LazyInsertPartialWriteFailureMarksTransactionFailed) {
   EXPECT_EQ(verify.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, UsingJoinCoalescedColumnInWhereAndGroupBy) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_,
+         "CREATE TABLE using_emp (id INT64, dept STRING, sal INT64);");
+  RunSql(ctx, *db_, "CREATE TABLE using_dept (dept STRING, budget INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO using_emp VALUES "
+         "(1, 'eng', 100), (2, 'eng', 120), (3, 'ops', 90), (4, NULL, 50);");
+  RunSql(ctx, *db_,
+         "INSERT INTO using_dept VALUES ('eng', 500), ('ops', 300);");
+
+  const auto where_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT dept FROM using_emp JOIN using_dept USING (dept) "
+                  "WHERE dept IS NOT NULL ORDER BY dept;");
+  const auto group_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT dept, COUNT(*) FROM using_emp JOIN using_dept USING (dept) "
+      "WHERE dept IS NOT NULL GROUP BY dept ORDER BY dept;");
+  const auto left_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT id, dept FROM using_emp LEFT JOIN using_dept USING (dept) "
+      "WHERE dept = 'eng' ORDER BY id;");
+
+  EXPECT_EQ(where_rows,
+            (std::vector<Row>{Row({Value("eng")}), Row({Value("eng")}),
+                              Row({Value("ops")})}));
+  EXPECT_EQ(group_rows,
+            (std::vector<Row>{Row({Value("eng"), Value(int64_t{2})}),
+                              Row({Value("ops"), Value(int64_t{1})})}));
+  EXPECT_EQ(left_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value("eng")}),
+                              Row({Value(int64_t{2}), Value("eng")})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, WithTiesExpressionOrderByDoesNotRebindShadowedAlias) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE ties_expr_n (v INT64, m INT64);");
+  RunSql(ctx, *db_, "INSERT INTO ties_expr_n VALUES (1, 0), (3, 0), (2, 2);");
+
+  auto rows = RunPrepared(&engine, &ctx,
+                          "SELECT m + 1 AS k, v * 100 AS m FROM ties_expr_n "
+                          "ORDER BY 1 + m LIMIT 1 WITH TIES;");
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    return a[1].AsInt64() < b[1].AsInt64();
+  });
+  auto hidden_key_rows = RunPrepared(
+      &engine, &ctx, "SELECT v FROM ties_expr_n ORDER BY m LIMIT 1 WITH TIES;");
+  std::sort(hidden_key_rows.begin(), hidden_key_rows.end(),
+            [](const Row& a, const Row& b) {
+              return a[0].AsInt64() < b[0].AsInt64();
+            });
+
+  EXPECT_EQ(rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{100})}),
+                              Row({Value(int64_t{1}), Value(int64_t{300})})}));
+  EXPECT_EQ(hidden_key_rows, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                               Row({Value(int64_t{3})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, ScalarAggregateUnionPushdownRespectsCollation) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE union_ci_t (v STRING COLLATE 'und:ci');");
+  RunSql(ctx, *db_, "CREATE TABLE union_bin_t (v STRING);");
+  RunSql(ctx, *db_, "INSERT INTO union_ci_t VALUES ('aA');");
+  RunSql(ctx, *db_, "INSERT INTO union_bin_t VALUES ('B'), ('a');");
+
+  const auto rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT MIN(s.v) FROM ("
+      "  SELECT v FROM union_ci_t UNION ALL SELECT v FROM union_bin_t"
+      ") s;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsStringView(), "a");
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, GroupedSetOperationHonorsByNameAndRejectsCorresponding) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  const auto by_name_rows =
+      RunPrepared(&engine, &ctx,
+                  "(SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b) "
+                  "UNION ALL BY NAME SELECT 5 AS b, 6 AS a;");
+  StatusOr<Executor> corresponding_exec =
+      engine.Prepare(ctx,
+                     "(SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b) "
+                     "UNION ALL CORRESPONDING SELECT 5 AS b, 6 AS a;");
+
+  EXPECT_EQ(by_name_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})}),
+                              Row({Value(int64_t{3}), Value(int64_t{4})}),
+                              Row({Value(int64_t{6}), Value(int64_t{5})})}));
+  if (corresponding_exec.HasValue()) {
+    Row r;
+    RowPosition rp;
+    EXPECT_FALSE(corresponding_exec.Value()->Next(&r, &rp));
+    EXPECT_NE(corresponding_exec.Value()->GetStatus(), Status::kSuccess);
+  }
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

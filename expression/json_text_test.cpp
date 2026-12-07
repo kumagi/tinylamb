@@ -154,6 +154,41 @@ TEST(JsonTextRenderer, RendersUnsignedMagnitudeWithoutWrapping) {
   EXPECT_EQ(json_text::ToJsonText(unsigned_value), "9223372036854775808");
 }
 
+TEST(JsonTextRenderer, StringifiesWideIntegersWhenRequested) {
+  constexpr int64_t kMaxSafe = int64_t{1} << 53;
+  constexpr int64_t kMinSafe = -kMaxSafe;
+  Value unsigned_wide = Value(static_cast<int64_t>(uint64_t{1} << 63U));
+  unsigned_wide.SetUnsigned();
+  const Value wide_struct =
+      Value::Struct({{"wide", Value(kMaxSafe + 1)}, {"safe", Value(kMaxSafe)}});
+  const Value wide_array =
+      Value::Array({Value(kMinSafe - 1), Value(kMinSafe)}, "INT64");
+
+  const auto max_safe = json_text::TryToJsonText(Value(kMaxSafe), true);
+  const auto min_safe = json_text::TryToJsonText(Value(kMinSafe), true);
+  const auto above_safe = json_text::TryToJsonText(Value(kMaxSafe + 1), true);
+  const auto below_safe = json_text::TryToJsonText(Value(kMinSafe - 1), true);
+  const auto u_wide = json_text::TryToJsonText(unsigned_wide, true);
+  const auto s_wide = json_text::TryToJsonText(wide_struct, true);
+  const auto a_wide = json_text::TryToJsonText(wide_array, true);
+
+  ASSERT_TRUE(max_safe.HasValue());
+  ASSERT_TRUE(min_safe.HasValue());
+  ASSERT_TRUE(above_safe.HasValue());
+  ASSERT_TRUE(below_safe.HasValue());
+  ASSERT_TRUE(u_wide.HasValue());
+  ASSERT_TRUE(s_wide.HasValue());
+  ASSERT_TRUE(a_wide.HasValue());
+  EXPECT_EQ(max_safe.Value(), "9007199254740992");
+  EXPECT_EQ(min_safe.Value(), "-9007199254740992");
+  EXPECT_EQ(above_safe.Value(), "\"9007199254740993\"");
+  EXPECT_EQ(below_safe.Value(), "\"-9007199254740993\"");
+  EXPECT_EQ(u_wide.Value(), "\"9223372036854775808\"");
+  EXPECT_EQ(s_wide.Value(),
+            "{\"wide\":\"9007199254740993\",\"safe\":9007199254740992}");
+  EXPECT_EQ(a_wide.Value(), "[\"-9007199254740993\",-9007199254740992]");
+}
+
 TEST(JsonTextRenderer, BytesRendersAsBase64AndInvalidUtf8StringErrors) {
   // GoogleSQL TO_JSON(BYTES) uses RFC 4648 Base64.
   auto google_res = json_text::TryToJsonText(Value::Bytes("Google"));
@@ -170,8 +205,10 @@ TEST(JsonTextRenderer, BytesRendersAsBase64AndInvalidUtf8StringErrors) {
   const std::string bad_slow("a\"b\n\x00\xff", 6);
   EXPECT_FALSE(json_text::TryEncodeJsonString(bad_fast).has_value());
   EXPECT_FALSE(json_text::TryEncodeJsonString(bad_slow).has_value());
-  EXPECT_FALSE(json_text::TryToJsonText(Value(std::string(bad_fast))).HasValue());
-  EXPECT_FALSE(json_text::TryToJsonText(Value(std::string(bad_slow))).HasValue());
+  EXPECT_FALSE(
+      json_text::TryToJsonText(Value(std::string(bad_fast))).HasValue());
+  EXPECT_FALSE(
+      json_text::TryToJsonText(Value(std::string(bad_slow))).HasValue());
   EXPECT_FALSE(json_text::IsValid("\"\xff\""));
   EXPECT_FALSE(json_text::DecodeJsonString("\"\xff\"").has_value());
 }

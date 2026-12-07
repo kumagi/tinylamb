@@ -1917,6 +1917,45 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     std::vector<SetOperationKind> low_ops;
     for (size_t i = 0; i < tree.branches.size(); ++i) {
       ASSIGN_OR_RETURN(Relation, branch, take_term(i + 1));
+      const SetOperationMatch match =
+          i < tree.matches.size() ? tree.matches[i] : statement.MatchFor(i);
+      if (match.corresponding || !match.columns.empty()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "CORRESPONDING/ON set operation match is not "
+                           "supported in relational execution");
+      }
+      if (match.by_name) {
+        std::vector<std::string> target_names;
+        target_names.reserve(terms.front().schema.ColumnCount());
+        for (size_t c = 0; c < terms.front().schema.ColumnCount(); ++c) {
+          target_names.push_back(terms.front().schema.GetColumn(c).Name().name);
+        }
+        ASSIGN_OR_RETURN(
+            std::vector<size_t>, alignment,
+            ResolveNameAlignment(target_names, branch.schema,
+                                 /*strict=*/true, "BY NAME set operation"));
+        RETURN_IF_FAIL(branch.FinishSpill());
+        RETURN_IF_FAIL(branch.EnsureRowsMaterialized());
+        std::vector<Column> aligned_cols;
+        aligned_cols.reserve(alignment.size());
+        for (const size_t idx : alignment) {
+          aligned_cols.push_back(
+              branch.schema.GetColumn(static_cast<slot_t>(idx)));
+        }
+        Relation aligned(context.execution_runtime());
+        aligned.schema = Schema(branch.schema.Name(), std::move(aligned_cols));
+        RETURN_IF_FAIL(branch.ForEachRow([&](const Row& r) {
+          std::vector<Value> reordered;
+          reordered.reserve(alignment.size());
+          for (const size_t idx : alignment) {
+            reordered.push_back(r[idx]);
+          }
+          aligned.AddRow(Row(std::move(reordered)));
+        }));
+        RETURN_IF_FAIL(aligned.FinishSpill());
+        RETURN_IF_FAIL(aligned.GetStatus());
+        branch = std::move(aligned);
+      }
       const SetOperationKind operation =
           i < tree.kinds.size() ? tree.kinds[i] : SetOperationKind::kUnionAll;
       const bool intersects = operation == SetOperationKind::kIntersect ||
@@ -3374,7 +3413,10 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       if (context.execution_runtime() != nullptr) {
         context.execution_runtime()->scan_output_rows += repetitions;
       }
-      Scope scope{.row = &row, .schema = &input.schema, .outer = outer};
+      Scope scope{.row = &row,
+                  .schema = &input.schema,
+                  .outer = outer,
+                  .using_columns = input.using_columns.get()};
       size_t group_index = groups.size();
       bool inserted = false;
       if (single_int_key) {
@@ -3954,7 +3996,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       }
       Scope scope{.row = &group.representative,
                   .schema = &input.schema,
-                  .outer = outer};
+                  .outer = outer,
+                  .using_columns = input.using_columns.get()};
       // Correlated subqueries in HAVING / SELECT resolve aggregate aliases
       // against this group's values through the scope chain.
       scope.aggregates = &aggregate_results;
@@ -3983,19 +4026,20 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         // aggregates and group-key base columns -- never a relation alias
         // denoting a whole row (the query is grouped by parts of that row),
         // so the row-alias fallback is suppressed on both scopes.
-        Scope base_scope{.row = &group.representative,
-                         .schema = &input.schema,
-                         .outer = outer,
-                         .no_row_alias = true};
-        Scope proj_scope{.row = &output_row,
-                         .schema = &initial_output_schema,
-                         .outer = &base_scope,
-                         .no_row_alias = true};
+        Scope proj_fallback{.row = &output_row,
+                            .schema = &initial_output_schema,
+                            .outer = outer,
+                            .no_row_alias = true};
+        Scope order_scope{.row = &group.representative,
+                          .schema = &input.schema,
+                          .outer = &proj_fallback,
+                          .using_columns = input.using_columns.get(),
+                          .no_row_alias = true};
         std::vector<Value> keys;
         keys.reserve(stmt.OrderBy().size());
         for (const Expression& key : resolved_order_keys) {
           ASSIGN_OR_RETURN(Value, hv91721_0,
-                           (TryEvaluate(key, proj_scope, &aggregate_results,
+                           (TryEvaluate(key, order_scope, &aggregate_results,
                                         context, ctes)));
           keys.push_back(std::move(hv91721_0));
         }
@@ -4011,7 +4055,22 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       context.execution_runtime()->topn_finish_input_rows =
           sorter.TotalInputRows();
     }
-    if (!sorter.Empty()) {
+    bool limit_applied = false;
+    if (!stmt.OrderBy().empty() && statement.WithTies() && !stmt.Distinct()) {
+      if (!sorter.Empty()) {
+        const auto sort_begin = std::chrono::steady_clock::now();
+        RETURN_IF_FAIL(sorter.EmitSortedWithTies(
+            statement.Offset(), statement.Limit(), statement.HasLimit(),
+            [&](Row&& sorted_row) {
+              output.AddRow(std::move(sorted_row));
+              return Status::kSuccess;
+            }));
+        if (context.execution_runtime() != nullptr) {
+          context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
+        }
+      }
+      limit_applied = true;
+    } else if (!sorter.Empty()) {
       const auto sort_begin = std::chrono::steady_clock::now();
       RETURN_IF_FAIL(sorter.EmitSorted([&](Row&& sorted_row) {
         output.AddRow(std::move(sorted_row));
@@ -4039,6 +4098,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                          (DistinctOf(std::move(output))));
         output = std::move(distinct_of);
       }
+    }
+    if (limit_applied) {
+      return output;
     }
     return LimitedRows(statement, std::move(output), &context, outer, &ctes);
   }
