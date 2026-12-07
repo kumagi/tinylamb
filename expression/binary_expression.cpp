@@ -1303,11 +1303,12 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       // out of TryDateArithmetic, so nothing else rephrases it.
       return date_arith;
     }
-    if (IsComparisonOp(op) &&
-        ((left.type == ValueType::kStruct && right.type == ValueType::kVarChar &&
-          IsStructJson(right.value.varchar_value)) ||
-         (right.type == ValueType::kStruct && left.type == ValueType::kVarChar &&
-          IsStructJson(left.value.varchar_value)))) {
+    if (IsComparisonOp(op) && ((left.type == ValueType::kStruct &&
+                                right.type == ValueType::kVarChar &&
+                                IsStructJson(right.value.varchar_value)) ||
+                               (right.type == ValueType::kStruct &&
+                                left.type == ValueType::kVarChar &&
+                                IsStructJson(left.value.varchar_value)))) {
       const Value lhs_json =
           left.type == ValueType::kStruct ? Value(left.AsString()) : left;
       const Value rhs_json =
@@ -1717,8 +1718,7 @@ Value BinaryExpression::Evaluate(const Row& row, const Schema& schema,
 }
 
 namespace {
-Type BinaryResultType(BinaryOperation operation,
-                      const Expression& /*left_expr*/,
+Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
                       const Expression& right_expr, const Type& left,
                       const Type& right) {
   if (IsComparison(operation) || operation == BinaryOperation::kAnd ||
@@ -1739,14 +1739,21 @@ Type BinaryResultType(BinaryOperation operation,
     if (left_date && right_date && operation == BinaryOperation::kSubtract) {
       return {TypeTag::kBigInt};
     }
-    if (operation == BinaryOperation::kSubtract && left_date &&
-        right.GetType() == TypeTag::kVarChar && right_expr &&
-        right_expr->Type() == TypeTag::kConstantValue) {
-      const Value& rv = right_expr->AsConstantValue().GetValue();
-      if (!rv.IsNull() && rv.type == ValueType::kVarChar && !rv.IsInterval() &&
-          TryParseDateDays(rv.value.varchar_value).HasValue()) {
-        return {TypeTag::kBigInt};
+    const auto is_const_date_varchar = [](const Type& type,
+                                          const Expression& expr) {
+      if (type.GetType() != TypeTag::kVarChar || !expr ||
+          expr->Type() != TypeTag::kConstantValue) {
+        return false;
       }
+      const Value& val = expr->AsConstantValue().GetValue();
+      return !val.IsNull() && val.type == ValueType::kVarChar &&
+             !val.IsInterval() &&
+             TryParseDateDays(val.value.varchar_value).HasValue();
+    };
+    if (operation == BinaryOperation::kSubtract &&
+        ((left_date && is_const_date_varchar(right, right_expr)) ||
+         (right_date && is_const_date_varchar(left, left_expr)))) {
+      return {TypeTag::kBigInt};
     }
     // DATE ± INT64 (days), DATE ± INTERVAL (VARCHAR cell), INT64 + DATE.
     if (left_date != right_date) {

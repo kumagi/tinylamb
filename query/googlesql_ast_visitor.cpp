@@ -2759,6 +2759,7 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
         tree->first = first_operand;
         tree->branches = std::move(branches);
         tree->kinds = per_pair;
+        tree->matches = std::move(per_pair_match);
         tree->grouped = has_grouped_operand;
         first_stmt->SetSetOperationTree(std::move(tree));
         // A set operation is represented by the first operand in the

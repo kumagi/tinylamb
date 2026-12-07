@@ -192,7 +192,7 @@ bool TopKWinnerComesFirst(
 
 void AppendDecodedColumnRows(const TlcsFile::DecodedColumnChunk& chunk,
                              std::span<const uint32_t> row_indices,
-                             ColumnVector* dst,
+                             uint8_t collation, ColumnVector* dst,
                              std::vector<int64_t>* int_scratch,
                              std::vector<double>* dbl_scratch,
                              std::vector<std::string_view>* sv_scratch,
@@ -226,6 +226,18 @@ void AppendDecodedColumnRows(const TlcsFile::DecodedColumnChunk& chunk,
       break;
     }
     case ValueType::kVarChar: {
+      if (collation != 0) {
+        for (size_t i = 0; i < count; ++i) {
+          if ((*null_scratch)[i] != 0) {
+            dst->Append(Value());
+          } else {
+            Value v(std::string(chunk.VarcharAt(row_indices[i])));
+            v.SetCollation(collation);
+            dst->Append(std::move(v));
+          }
+        }
+        break;
+      }
       sv_scratch->resize(count);
       for (size_t i = 0; i < count; ++i) {
         (*sv_scratch)[i] = (*null_scratch)[i] != 0
@@ -777,10 +789,13 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
             const std::span<const uint32_t> slice(matching_rows.data() + off,
                                                   take);
             for (size_t oc = 0; oc < spec_.visible_to_full.size(); ++oc) {
-              const int32_t ci = (*emit_col_map)[spec_.visible_to_full[oc]];
+              const slot_t full_col = spec_.visible_to_full[oc];
+              const int32_t ci = (*emit_col_map)[full_col];
+              const uint8_t collation =
+                  spec_.table_schema.GetColumn(full_col).GetCollation();
               AppendDecodedColumnRows(blk.columns[static_cast<size_t>(ci)],
-                                      slice, &dst.ColumnAt(oc), &int_buf,
-                                      &dbl_buf, &sv_buf, &null_buf);
+                                      slice, collation, &dst.ColumnAt(oc),
+                                      &int_buf, &dbl_buf, &sv_buf, &null_buf);
             }
             dst.CommitBatchAppend(take);
             off += take;
@@ -1588,8 +1603,15 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         std::vector<Value> vals;
         vals.reserve(n_vis);
         for (size_t c = 0; c < n_vis; ++c) {
-          vals.push_back(
-              relational_detail::ValueFromChunkRow(blk.columns[c], w.row_idx));
+          Value v =
+              relational_detail::ValueFromChunkRow(blk.columns[c], w.row_idx);
+          const uint8_t collation =
+              spec_.table_schema.GetColumn(spec_.visible_to_full[c])
+                  .GetCollation();
+          if (!v.IsNull() && v.type == ValueType::kVarChar && collation != 0) {
+            v.SetCollation(collation);
+          }
+          vals.push_back(std::move(v));
         }
         ordered_rows[pos - spec_.offset] = Row(std::move(vals));
       }
@@ -2038,6 +2060,9 @@ bool TryBuildDirectColumnarScanSpec(
             i < order_nulls_first.size() ? order_nulls_first[i] : std::nullopt;
         ks.collation =
             i < sort_keys.size() ? sort_keys[i].collation : Collation::kNone;
+      }
+      if (ks.collation == Collation::kNone) {
+        ks.collation = CollationOf(col.GetCollation());
       }
       sort_specs.push_back({.full_col = full_col,
                             .type = col.Type(),

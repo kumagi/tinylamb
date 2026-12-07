@@ -6163,6 +6163,14 @@ class PostgresServer::
       case 1043:  // varchar
         return std::string();
       case pgwire::kPgVectorTypeOid:  // vector
+        // The wire OID does not carry vector dimensionality, so the dummy
+        // `[0]` binds as VECTOR(1) and may fail runtime dimension checks
+        // against VECTOR(n!=1) columns during Parse/Describe probes. Mark it
+        // as unresolved so non-schema, non-syntax probe errors do not reject a
+        // valid prepared statement before Bind supplies the real vector.
+        if (has_untyped != nullptr) {
+          *has_untyped = true;
+        }
         return std::string("[0]");
       default:
         if (has_untyped != nullptr) {

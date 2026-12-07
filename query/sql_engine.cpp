@@ -5396,6 +5396,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         has_non_positional_match = true;
       }
     }
+    if (!has_non_positional_match && select->GetSetOperationTree() != nullptr) {
+      for (const SetOperationMatch& match :
+           select->GetSetOperationTree()->matches) {
+        if (match.by_name || match.corresponding || !match.columns.empty()) {
+          has_non_positional_match = true;
+          break;
+        }
+      }
+    }
     if (has_non_positional_match ||
         relational_detail::CanUseExactIntegerGroupingSets(ctx, *select)) {
       return emit_relational();

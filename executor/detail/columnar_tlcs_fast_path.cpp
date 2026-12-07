@@ -859,6 +859,12 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
         }
         return std::optional<Relation>{};
       }
+      if (ks.kind == ColKeyKind::kColVarChar &&
+          ks.full_col < table_schema.ColumnCount() &&
+          CollationOf(table_schema.GetColumn(ks.full_col).GetCollation()) ==
+              Collation::kCaseInsensitive) {
+        return dbg_bail("schema case-insensitive group key");
+      }
       if (ks.kind != ColKeyKind::kColInt64 && ks.kind != ColKeyKind::kColDate &&
           ks.kind != ColKeyKind::kColDouble &&
           ks.kind != ColKeyKind::kColVarChar) {
@@ -1354,6 +1360,9 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       CollationOfExpression(stmt.GroupBy()[0]) != Collation::kCaseInsensitive &&
       key_specs[0].full_col < table_schema.ColumnCount() &&
       !table_schema.GetColumn(key_specs[0].full_col).IsInterval() &&
+      CollationOf(
+          table_schema.GetColumn(key_specs[0].full_col).GetCollation()) !=
+          Collation::kCaseInsensitive &&
       tlcs->DictionaryKind(key_specs[0].full_col) ==
           TlcsDictKind::kCompleteNarrow) {
     const slot_t key_col = key_specs[0].full_col;

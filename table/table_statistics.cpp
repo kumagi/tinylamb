@@ -877,7 +877,16 @@ bool ParseQueryVectorArg(std::string_view arg, uint16_t expected_dim,
   return false;
 }
 
-std::optional<double> TryEstimateCosineDistancePredicate(
+struct CosineDistanceBound {
+  const VectorColumnStatistics* stats{nullptr};
+  int column{-1};
+  std::vector<float> query;
+  bool is_upper_bound{false};
+  bool is_strict{false};
+  double threshold{0.0};
+};
+
+std::optional<CosineDistanceBound> ExtractCosineDistanceBoundImpl(
     const TableStatistics& table, const Schema& schema,
     const Expression& fn_expr, BinaryOperation op,
     const Expression& threshold_expr) {
@@ -935,14 +944,65 @@ std::optional<double> TryEstimateCosineDistancePredicate(
   if (!ParseQueryVectorArg(vec_arg, vs.dim, &q_vec)) {
     return std::nullopt;
   }
-  const double est = vs.EstimateCosineRangeSelectivity(q_vec, *threshold);
-  if (!std::isfinite(est)) {
+  const bool is_strict =
+      op == BinaryOperation::kLessThan || op == BinaryOperation::kGreaterThan;
+  return CosineDistanceBound{
+      .stats = &vs,
+      .column = offset,
+      .query = std::move(q_vec),
+      .is_upper_bound = is_upper_bound,
+      .is_strict = is_strict,
+      .threshold = *threshold,
+  };
+}
+
+std::optional<CosineDistanceBound> ExtractCosineDistanceBound(
+    const TableStatistics& table, const Schema& schema,
+    const Expression& expr) {
+  if (!expr || expr->Type() != TypeTag::kBinaryExp) {
     return std::nullopt;
   }
-  if (is_upper_bound) {
+  const auto& binary = expr->AsBinaryExpression();
+  if (auto bound = ExtractCosineDistanceBoundImpl(table, schema, binary.Left(),
+                                                  binary.Op(), binary.Right());
+      bound.has_value()) {
+    return bound;
+  }
+  return ExtractCosineDistanceBoundImpl(table, schema, binary.Right(),
+                                        ReverseComparison(binary.Op()),
+                                        binary.Left());
+}
+
+std::optional<double> EstimateCosineDistanceBound(
+    const CosineDistanceBound& bound) {
+  if (std::isnan(bound.threshold)) {
+    return 0.0;
+  }
+  if (bound.is_upper_bound) {
+    if (bound.is_strict && bound.threshold <= 0.0) {
+      return 0.0;
+    }
+    const double est = bound.stats->EstimateCosineRangeSelectivity(
+        bound.query, bound.threshold);
+    if (!std::isfinite(est)) {
+      return std::nullopt;
+    }
     return std::clamp(est, 0.0, 1.0);
   }
-  return std::clamp(1.0 - est, 0.0, 1.0);
+  if (bound.is_strict && bound.threshold >= 2.0) {
+    return 0.0;
+  }
+  // Exclude NULL and zero-vector rows symmetrically with upper-bound estimates.
+  // EstimateCosineRangeSelectivity(query, 2.0) yields the valid non-null,
+  // non-zero row fraction (and 0.0 for zero/invalid query vectors).
+  const double valid_frac =
+      bound.stats->EstimateCosineRangeSelectivity(bound.query, 2.0);
+  const double est =
+      bound.stats->EstimateCosineRangeSelectivity(bound.query, bound.threshold);
+  if (!std::isfinite(valid_frac) || !std::isfinite(est)) {
+    return std::nullopt;
+  }
+  return std::clamp(valid_frac - est, 0.0, 1.0);
 }
 
 // Recursion mirrors the expression tree structure by design: each node type
@@ -1043,6 +1103,37 @@ double EstimatePredicate(const TableStatistics& table,
       // is safer than pretending they are independent.
       return std::min(left, right);
     }
+    const auto left_cos =
+        ExtractCosineDistanceBound(table, schema, binary.Left());
+    const auto right_cos =
+        ExtractCosineDistanceBound(table, schema, binary.Right());
+    if (left_cos && right_cos && left_cos->column == right_cos->column &&
+        left_cos->query == right_cos->query) {
+      if (std::isnan(left_cos->threshold) || std::isnan(right_cos->threshold)) {
+        return 0.0;
+      }
+      if (left_cos->is_upper_bound != right_cos->is_upper_bound) {
+        const CosineDistanceBound& hi =
+            left_cos->is_upper_bound ? *left_cos : *right_cos;
+        const CosineDistanceBound& lo =
+            left_cos->is_upper_bound ? *right_cos : *left_cos;
+        if (hi.threshold < lo.threshold ||
+            (hi.threshold == lo.threshold && (hi.is_strict || lo.is_strict)) ||
+            (hi.is_strict && hi.threshold <= 0.0) ||
+            (lo.is_strict && lo.threshold >= 2.0)) {
+          return 0.0;
+        }
+        const double f_hi =
+            hi.stats->EstimateCosineRangeSelectivity(hi.query, hi.threshold);
+        const double f_lo =
+            lo.stats->EstimateCosineRangeSelectivity(lo.query, lo.threshold);
+        if (std::isfinite(f_hi) && std::isfinite(f_lo)) {
+          return std::clamp(f_hi - f_lo, 0.0, 1.0);
+        }
+      } else {
+        return std::min(left, right);
+      }
+    }
     return ClampProbability(left * right);
   }
   if (binary.Op() == BinaryOperation::kOr) {
@@ -1128,18 +1219,14 @@ double EstimatePredicate(const TableStatistics& table,
                                   static_cast<double>(table.Rows()));
     return ClampProbability(both_non_null / static_cast<double>(max_distinct));
   }
-  if (const std::optional<double> cosine_sel =
-          TryEstimateCosineDistancePredicate(table, schema, binary.Left(),
-                                             binary.Op(), binary.Right());
-      cosine_sel.has_value()) {
-    return *cosine_sel;
-  }
-  if (const std::optional<double> cosine_sel =
-          TryEstimateCosineDistancePredicate(table, schema, binary.Right(),
-                                             ReverseComparison(binary.Op()),
-                                             binary.Left());
-      cosine_sel.has_value()) {
-    return *cosine_sel;
+  if (const auto cosine_bound =
+          ExtractCosineDistanceBound(table, schema, predicate);
+      cosine_bound.has_value()) {
+    if (const std::optional<double> cosine_sel =
+            EstimateCosineDistanceBound(*cosine_bound);
+        cosine_sel.has_value()) {
+      return *cosine_sel;
+    }
   }
   return 0.25;
 }

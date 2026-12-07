@@ -470,4 +470,110 @@ TEST_F(SqlScalarCoverageTest, StringAggregationWithOrderAndDelimiter) {
   ExpectValue("SELECT STRING_AGG(s, ',') FROM agg_t WHERE k = 9", Value());
 }
 
+TEST_F(SqlScalarCoverageTest, ToJsonStringQuotesWideInt64) {
+  ExpectValue("SELECT TO_JSON_STRING(9007199254740992)",
+              Value(std::string("9007199254740992")));
+  ExpectValue("SELECT TO_JSON_STRING(-9007199254740992)",
+              Value(std::string("-9007199254740992")));
+  ExpectValue("SELECT TO_JSON_STRING(9007199254740993)",
+              Value(std::string("\"9007199254740993\"")));
+  ExpectValue("SELECT TO_JSON_STRING(-9007199254740993)",
+              Value(std::string("\"-9007199254740993\"")));
+  ExpectValue("SELECT TO_JSON_STRING(STRUCT(9007199254740993 AS wide))",
+              Value(std::string("{\"wide\":\"9007199254740993\"}")));
+}
+
+TEST_F(SqlScalarCoverageTest,
+       SplitBytesReturnsBytesArrayAndValidatesDelimiter) {
+  const Value split_res =
+      Scalar("SELECT SPLIT(CAST('a,b' AS BYTES), CAST(',' AS BYTES))");
+  const Value bytewise_res = Scalar("SELECT SPLIT(b'\\x80\\xff', b'')");
+  const Value empty_res = Scalar("SELECT SPLIT(b'', b'')");
+
+  EXPECT_EQ(split_res.type, ValueType::kArray);
+  EXPECT_EQ(split_res.ArrayElementSqlType(), "BYTES");
+  ASSERT_EQ(split_res.ArrayElements().size(), 2U);
+  EXPECT_EQ(split_res.ArrayElements()[0], Value::Bytes("a"));
+  EXPECT_EQ(split_res.ArrayElements()[1], Value::Bytes("b"));
+
+  EXPECT_EQ(bytewise_res.type, ValueType::kArray);
+  EXPECT_EQ(bytewise_res.ArrayElementSqlType(), "BYTES");
+  ASSERT_EQ(bytewise_res.ArrayElements().size(), 2U);
+  EXPECT_EQ(bytewise_res.ArrayElements()[0],
+            Value::Bytes(std::string("\x80", 1)));
+  EXPECT_EQ(bytewise_res.ArrayElements()[1],
+            Value::Bytes(std::string("\xff", 1)));
+
+  EXPECT_EQ(empty_res.type, ValueType::kArray);
+  EXPECT_EQ(empty_res.ArrayElementSqlType(), "BYTES");
+  ASSERT_EQ(empty_res.ArrayElements().size(), 1U);
+  EXPECT_EQ(empty_res.ArrayElements()[0], Value::Bytes(""));
+
+  auto expect_error = [&](const std::string& sql) {
+    StatusOr<Executor> bad = engine_->Prepare(*context_, sql);
+    if (!bad.HasValue()) {
+      return;
+    }
+    Row sink;
+    while (bad.Value()->Next(&sink, nullptr)) {
+    }
+    EXPECT_NE(bad.Value()->GetStatus(), Status::kSuccess) << sql;
+  };
+  expect_error("SELECT SPLIT(b'a,b')");
+  expect_error("SELECT SPLIT(b'a,b', ',')");
+}
+
+TEST_F(SqlScalarCoverageTest, TimestampFunctionHonorsTrailingTimeZone) {
+  const Value fn_ny =
+      Scalar("SELECT TIMESTAMP('2026-01-01 00:00:00 America/New_York')");
+  const Value cast_ny = Scalar(
+      "SELECT CAST('2026-01-01 00:00:00 America/New_York' AS TIMESTAMP)");
+  const Value fn_tokyo =
+      Scalar("SELECT TIMESTAMP('2026-01-01 09:00:00 Asia/Tokyo')");
+
+  EXPECT_EQ(fn_ny, Value(std::string("2026-01-01 05:00:00+00")));
+  EXPECT_EQ(fn_ny, cast_ny);
+  EXPECT_EQ(fn_tokyo, Value(std::string("2026-01-01 00:00:00+00")));
+
+  StatusOr<Executor> bad = engine_->Prepare(
+      *context_, "SELECT TIMESTAMP('2026-01-01 00:00:00 zzz')");
+  if (bad.HasValue()) {
+    Row sink;
+    while (bad.Value()->Next(&sink, nullptr)) {
+    }
+    EXPECT_NE(bad.Value()->GetStatus(), Status::kSuccess);
+  }
+}
+
+TEST_F(SqlScalarCoverageTest, ExtractAtTimeZoneDoesNotDoubleShiftCivilTypes) {
+  ExpectValue(
+      "SELECT EXTRACT(HOUR FROM DATETIME '2026-01-02 03:04:05' AT TIME ZONE "
+      "'Asia/Tokyo')",
+      Value(int64_t{3}));
+  ExpectValue(
+      "SELECT EXTRACT(HOUR FROM DATE '2026-01-02' AT TIME ZONE 'Asia/Tokyo')",
+      Value(int64_t{0}));
+  ExpectValue(
+      "SELECT EXTRACT(HOUR FROM TIMESTAMP '2026-01-02 03:04:05' AT TIME ZONE "
+      "'Asia/Tokyo')",
+      Value(int64_t{12}));
+
+  StatusOr<Executor> bad = engine_->Prepare(
+      *context_,
+      "SELECT EXTRACT(HOUR FROM DATETIME '2026-01-02 03:04:05' AT TIME ZONE "
+      "'No/Such_Zone')");
+  if (bad.HasValue()) {
+    Row sink;
+    while (bad.Value()->Next(&sink, nullptr)) {
+    }
+    EXPECT_NE(bad.Value()->GetStatus(), Status::kSuccess);
+  }
+}
+
+TEST_F(SqlScalarCoverageTest, DateStringMinusDateDeclaresAndEvaluatesInt64) {
+  ExpectValue("SELECT '2019-12-25' - DATE '2020-01-01'", Value(int64_t{-7}));
+  ExpectValue("SELECT ('2019-12-25' - DATE '2020-01-01') = -7", Value(true));
+  ExpectValue("SELECT ('2019-12-25' - DATE '2020-01-01') < 0", Value(true));
+}
+
 }  // namespace tinylamb

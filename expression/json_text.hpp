@@ -359,7 +359,8 @@ inline std::string EncodeBase64(std::string_view input) {
 // - BYTES (kBytes): RFC 4648 Base64-encoded JSON string.
 // - Numerics render bare (non-finite doubles quoted); arrays & structs recurse;
 //   NULL -> null.
-inline StatusOr<std::string> TryToJsonText(const Value& value) {
+inline StatusOr<std::string> TryToJsonText(
+    const Value& value, bool stringify_wide_numbers = false) {
   switch (value.type) {
     case ValueType::kVarChar: {
       const std::string_view text = value.value.varchar_value;
@@ -374,7 +375,7 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
     }
     case ValueType::kBytes:
       return EncodeJsonString(EncodeBase64(value.value.varchar_value));
-    case ValueType::kInt64:
+    case ValueType::kInt64: {
       // BOOL literals inside STRUCTs carry collation tag 4 on their kInt64
       // payload so TO_JSON / TO_JSON_STRING render true/false instead of 1/0
       // without altering INT64 comparison or arithmetic semantics.
@@ -382,11 +383,25 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
         return value.value.int_value != 0 ? std::string("true")
                                           : std::string("false");
       }
-      if (value.IsUnsigned() && value.value.int_value < 0) {
+      constexpr int64_t kMaxSafeJsonInt = int64_t{1} << 53;
+      constexpr int64_t kMinSafeJsonInt = -kMaxSafeJsonInt;
+      constexpr uint64_t kMaxSafeJsonUint = uint64_t{1} << 53;
+      if (value.IsUnsigned()) {
         const auto magnitude = static_cast<uint64_t>(value.value.int_value);
-        return std::to_string(magnitude);
+        std::string digits = std::to_string(magnitude);
+        if (stringify_wide_numbers && magnitude > kMaxSafeJsonUint) {
+          return "\"" + digits + "\"";
+        }
+        return digits;
       }
-      return value.AsString();
+      const int64_t v = value.value.int_value;
+      std::string digits = value.AsString();
+      if (stringify_wide_numbers &&
+          (v > kMaxSafeJsonInt || v < kMinSafeJsonInt)) {
+        return "\"" + digits + "\"";
+      }
+      return digits;
+    }
     case ValueType::kDouble:
       if (std::isnan(value.value.double_value)) {
         return std::string("\"NaN\"");
@@ -404,7 +419,8 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
       rendered.reserve(elements.size());
       size_t estimated = 2;
       for (const Value& element : elements) {
-        ASSIGN_OR_RETURN(std::string, elem_json, TryToJsonText(element));
+        ASSIGN_OR_RETURN(std::string, elem_json,
+                         TryToJsonText(element, stringify_wide_numbers));
         estimated += elem_json.size();
         rendered.push_back(std::move(elem_json));
       }
@@ -438,8 +454,9 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
         }
         out += EncodeJsonString(fields[i].first);
         out += ':';
-        ASSIGN_OR_RETURN(std::string, field_json,
-                         TryToJsonText(fields[i].second));
+        ASSIGN_OR_RETURN(
+            std::string, field_json,
+            TryToJsonText(fields[i].second, stringify_wide_numbers));
         out += field_json;
       }
       out += '}';
@@ -508,8 +525,9 @@ inline std::string PrettyPrintJson(std::string_view compact) {
   return out;
 }
 
-inline std::string ToJsonText(const Value& value) {
-  auto res = TryToJsonText(value);
+inline std::string ToJsonText(const Value& value,
+                              bool stringify_wide_numbers = false) {
+  auto res = TryToJsonText(value, stringify_wide_numbers);
   if (res.HasValue()) {
     return res.MoveValue();
   }

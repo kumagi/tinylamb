@@ -42,6 +42,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/plan.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -761,6 +762,7 @@ struct StaticExprType {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
   bool is_interval{false};
+  Collation collation{Collation::kNone};
   bool operator==(const StaticExprType&) const = default;
 };
 
@@ -797,7 +799,10 @@ std::optional<StaticExprType> InferStaticExprType(const Expression& node,
       }
       return StaticExprType{.type = val.type,
                             .is_unsigned = val.IsUnsigned(),
-                            .is_interval = val.IsInterval()};
+                            .is_interval = val.IsInterval(),
+                            .collation = val.IsCaseInsensitive()
+                                             ? Collation::kCaseInsensitive
+                                             : Collation::kNone};
     }
     case TypeTag::kColumnValue: {
       const auto slot =
@@ -811,7 +816,8 @@ std::optional<StaticExprType> InferStaticExprType(const Expression& node,
       }
       return StaticExprType{.type = col.Type(),
                             .is_unsigned = col.IsUnsigned(),
-                            .is_interval = col.IsInterval()};
+                            .is_interval = col.IsInterval(),
+                            .collation = CollationOf(col.GetCollation())};
     }
     case TypeTag::kCastExp: {
       const auto& cast = node->AsCastExpression();
@@ -963,6 +969,7 @@ std::optional<Schema> ResolveStaticBranchSchema(const SelectStatement& branch,
         Column col(ColumnName{qualifier, std::move(col_name)}, t->type);
         col.SetUnsigned(t->is_unsigned);
         col.SetInterval(t->is_interval);
+        col.SetCollation(static_cast<uint8_t>(t->collation));
         columns.push_back(std::move(col));
       }
       continue;
@@ -1000,7 +1007,8 @@ std::optional<Schema> ResolveStaticBranchSchema(const SelectStatement& branch,
 
 bool AreCompatibleUnreferencedSetTypes(const StaticExprType& a,
                                        const StaticExprType& b) {
-  if (a == b) {
+  if (a.type == b.type && a.is_unsigned == b.is_unsigned &&
+      a.is_interval == b.is_interval) {
     return true;
   }
   if (a.is_interval != b.is_interval) {

@@ -485,7 +485,8 @@ namespace {
 StatusOr<Relation> Project(TransactionContext& context,
                            const SelectStatement& statement, Relation input,
                            const Scope* outer, const CteMap& ctes,
-                           size_t hidden_columns) {
+                           size_t hidden_columns,
+                           bool* limit_applied = nullptr) {
   const auto project_begin = std::chrono::steady_clock::now();
   if (hidden_columns > 0 &&
       (!statement.GroupBy().empty() ||
@@ -1488,7 +1489,10 @@ StatusOr<Relation> Project(TransactionContext& context,
       [&](const Row& row, GroupKeyMap* offsets,
           std::vector<GroupState>* local_groups,
           std::deque<AggregateAccumulator>* local_states) -> Status {
-    Scope scope{.row = &row, .schema = &input.schema, .outer = outer};
+    Scope scope{.row = &row,
+                .schema = &input.schema,
+                .outer = outer,
+                .using_columns = input.using_columns.get()};
     group_key_scratch.clear();
     for (size_t i = 0; i < statement.GroupBy().size(); ++i) {
       if (group_key_columns[i]) {
@@ -1630,7 +1634,10 @@ StatusOr<Relation> Project(TransactionContext& context,
 
   const auto partition_bucket = [&](const Row& row, size_t bucket_count,
                                     uint64_t salt, Status* err) -> size_t {
-    Scope scope{.row = &row, .schema = &input.schema, .outer = outer};
+    Scope scope{.row = &row,
+                .schema = &input.schema,
+                .outer = outer,
+                .using_columns = input.using_columns.get()};
     std::string encoded_key;
     for (const Expression& key : statement.GroupBy()) {
       StatusOr<Value> val_or = TryEvaluate(key, scope, nullptr, context, ctes);
@@ -2609,6 +2616,9 @@ StatusOr<Relation> Project(TransactionContext& context,
   const bool top1_with_ties = !statement.Distinct() && statement.HasLimit() &&
                               statement.WithTies() && statement.Limit() == 1 &&
                               statement.Offset() == 0;
+  const bool apply_with_ties_in_project =
+      limit_applied != nullptr && has_order_by && statement.WithTies() &&
+      !statement.Distinct();
   ExternalKeyedSorter sorter(order_specs, bounded_sort, topn_capacity,
                              top1_with_ties);
   Schema initial_output_schema("", output_columns);
@@ -2954,6 +2964,10 @@ StatusOr<Relation> Project(TransactionContext& context,
     }
   }
 
+  if (apply_with_ties_in_project) {
+    stage_a_eligible = false;
+  }
+
   if (stage_a_eligible && !top1_with_ties && input.HasColumnarOnly()) {
     RETURN_IF_FAIL(input.GetStatus());
     const auto sort_begin = std::chrono::steady_clock::now();
@@ -3059,7 +3073,8 @@ StatusOr<Relation> Project(TransactionContext& context,
         stage_b_topn_ok = false;
       }
     }
-    bool columnar_eligible = order_uses_only_projected;
+    bool columnar_eligible =
+        order_uses_only_projected && !apply_with_ties_in_project;
     const size_t visible_width = output_columns.size() - hidden_columns;
     std::vector<Expression> proj_exprs;
     if (columnar_eligible) {
@@ -3790,15 +3805,15 @@ StatusOr<Relation> Project(TransactionContext& context,
       // so the row-alias fallback is suppressed on both scopes.  The base
       // wrapper keeps select-item evaluation (`COUNT(t)`) on the lenient
       // scope above.
-      Scope order_base{.row = scope.row,
-                       .schema = scope.schema,
-                       .outer = scope.outer,
-                       .using_columns = scope.using_columns,
-                       .no_row_alias = true};
-      Scope proj_scope{.row = &output_row,
-                       .schema = &initial_output_schema,
-                       .outer = &order_base,
-                       .no_row_alias = true};
+      Scope proj_fallback{.row = &output_row,
+                          .schema = &initial_output_schema,
+                          .outer = scope.outer,
+                          .no_row_alias = true};
+      Scope order_scope{.row = scope.row,
+                        .schema = scope.schema,
+                        .outer = &proj_fallback,
+                        .using_columns = scope.using_columns,
+                        .no_row_alias = true};
       std::vector<Value> keys;
       keys.reserve(order_by.size());
       for (size_t k = 0; k < resolved_order_expressions.size(); ++k) {
@@ -3809,7 +3824,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         const Expression& key = resolved_order_expressions[k];
         ASSIGN_OR_RETURN(
             Value, hv26761_0,
-            (TryEvaluate(key, proj_scope, aggregates, context, ctes)));
+            (TryEvaluate(key, order_scope, aggregates, context, ctes)));
         keys.push_back(std::move(hv26761_0));
       }
       RETURN_IF_FAIL(sorter.Add(
@@ -3974,7 +3989,9 @@ StatusOr<Relation> Project(TransactionContext& context,
             }
             Scope scope{.row = &group.representative,
                         .schema = &input.schema,
-                        .outer = outer};
+                        .outer = outer,
+                        .using_columns =
+                            lowered_using.empty() ? nullptr : &lowered_using};
             scope.aggregates = &aggregate_results_hoisted;
             ASSIGN_OR_RETURN(
                 Value, having_value,
@@ -4170,7 +4187,17 @@ StatusOr<Relation> Project(TransactionContext& context,
       context.execution_runtime()->topn_finish_input_rows =
           sorter.TotalInputRows();
     }
-    if (!sorter.Empty()) {
+    if (apply_with_ties_in_project) {
+      if (!sorter.Empty()) {
+        RETURN_IF_FAIL(sorter.EmitSortedWithTies(
+            statement.Offset(), statement.Limit(), statement.HasLimit(),
+            [&](Row&& sorted_row) {
+              output.AddRow(std::move(sorted_row));
+              return Status::kSuccess;
+            }));
+      }
+      *limit_applied = true;
+    } else if (!sorter.Empty()) {
       RETURN_IF_FAIL(sorter.EmitSorted([&](Row&& sorted_row) {
         output.AddRow(std::move(sorted_row));
         return Status::kSuccess;
@@ -5103,30 +5130,39 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
     } else {
       where_predicates = {statement.WhereClause()};
     }
-    ASSIGN_OR_RETURN(
-        bool, skyline_applied,
-        (TryApplySkylineAntiJoin(statement, where_predicates, outer, &input)));
+    bool skyline_applied = false;
+    if (input.using_columns == nullptr) {
+      ASSIGN_OR_RETURN(bool, applied,
+                       (TryApplySkylineAntiJoin(statement, where_predicates,
+                                                outer, &input)));
+      skyline_applied = applied;
+    }
     if (!skyline_applied) {
-      const relational_detail::FilterCompileEnv compile_env{
-          .context = &context,
-          .outer = outer,
-          .ctes = &ctes,
-          .input_rows = input.TotalRows(),
-          .prebuild_only_exists = false,
-          .input_relation = &input};
-      const relational_detail::CompiledScanFilter compiled =
-          relational_detail::CompileScanFilter(where_predicates, input.schema,
-                                               &compile_env);
+      bool use_compiled_filter = false;
+      relational_detail::CompiledScanFilter compiled;
+      if (input.using_columns == nullptr) {
+        const relational_detail::FilterCompileEnv compile_env{
+            .context = &context,
+            .outer = outer,
+            .ctes = &ctes,
+            .input_rows = input.TotalRows(),
+            .prebuild_only_exists = false,
+            .input_relation = &input};
+        compiled = relational_detail::CompileScanFilter(
+            where_predicates, input.schema, &compile_env);
+        use_compiled_filter = !compiled.simple.empty() ||
+                              !compiled.prebuilt_membership.empty() ||
+                              !compiled.prebuilt_scalar_compare.empty() ||
+                              !compiled.disjunctive_branches.empty() ||
+                              compiled.residual_bytecode.has_value() ||
+                              !compiled.residual.empty();
+      }
       // Use compiled filter path when any fast-path is available:
       // SimpleCompare, disjunctive branches, or bytecode-compiled residuals.
       // The bytecode path avoids recursive expression tree traversal for
       // residual predicates, which is the dominant cost for complex WHERE
       // clauses like TPC-H Q20.
-      if (!compiled.simple.empty() || !compiled.prebuilt_membership.empty() ||
-          !compiled.prebuilt_scalar_compare.empty() ||
-          !compiled.disjunctive_branches.empty() ||
-          compiled.residual_bytecode.has_value() ||
-          !compiled.residual.empty()) {
+      if (use_compiled_filter) {
         RETURN_IF_FAIL(input.FinishSpill());
         static const bool finish_parallel_disabled =
             ::tinylamb::platform::GetEnv(
@@ -5220,6 +5256,7 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
       } else {
         Relation filtered(context.execution_runtime());
         filtered.schema = input.schema;
+        filtered.using_columns = input.using_columns;
         CopyExecutionStats(&filtered, input);
         RETURN_IF_FAIL(input.FinishSpill());
         // Use the non-throwing evaluation path: the per-row evaluation must not
@@ -5234,7 +5271,10 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
           if (filter_error != Status::kSuccess) {
             return;
           }
-          Scope scope{.row = &row, .schema = &input.schema, .outer = outer};
+          Scope scope{.row = &row,
+                      .schema = &input.schema,
+                      .outer = outer,
+                      .using_columns = input.using_columns.get()};
           StatusOr<Value> keep = TryEvaluate(statement.WhereClause(), scope,
                                              nullptr, context, ctes);
           if (!keep.HasValue()) {
@@ -5381,9 +5421,10 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
     }
   }
 
+  bool limit_applied = false;
   ASSIGN_OR_RETURN(Relation, output,
                    (Project(context, statement, std::move(input), outer, ctes,
-                            hidden_columns)));
+                            hidden_columns, &limit_applied)));
   if (statement.Distinct()) {
     if (statement.HasDistinctOn()) {
       ASSIGN_OR_RETURN(bool, folded_distinct_on,
@@ -5424,6 +5465,9 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
         RETURN_IF_FAIL(ApplyOrderBy(context, statement, &output, outer, ctes));
       }
     }
+  }
+  if (limit_applied) {
+    return output;
   }
   return LimitedRows(statement, std::move(output), &context, outer, &ctes);
 }

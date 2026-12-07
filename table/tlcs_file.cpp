@@ -2956,9 +2956,14 @@ Status FillRowFromDecodedBlock(const TlcsFile::DecodedBlock& blk, uint32_t row,
         out->values_[c] = Value(d);
         break;
       }
-      case ValueType::kVarChar:
+      case ValueType::kVarChar: {
         out->values_[c] = Value(std::string(col.VarcharAt(row)));
+        const uint8_t collation = schema.GetColumn(c).GetCollation();
+        if (collation != 0) {
+          out->values_[c].SetCollation(collation);
+        }
         break;
+      }
       case ValueType::kBytes:
         out->values_[c] = Value::Bytes(col.VarcharAt(row));
         break;
