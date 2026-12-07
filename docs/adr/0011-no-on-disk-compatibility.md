@@ -34,10 +34,12 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
   v1 を出力できる（A/B 性能測定用）。詳細は [`docs/page_format.md`](../page_format.md) を参照。
 - **チェックポイント末尾 CRC（`docs/page_checksum.md`）**: 新規チェックポイントは標準 CRC-32C を
   書くが、読取検証 (`VerifyFileCrc`) は旧式の zero-seeded raw-register CRC も受理する。
-- **テーブル統計レコード（`table/table_statistics.cpp`）**: ライタは v3（`kStatisticsVersion = 3`、
-  `layout_generation_` 付き）のみを書き出すが、デコーダは v2（`kStatisticsVersionWithoutProof = 2`）
-  およびマジック導入前の legacy レイアウトも受理する（いずれも `layout_generation_ = 0` すなわち
-  クラスタ順証明なしとして読み込む）。
+- **テーブル統計レコード（`table/table_statistics.cpp`）**: ライタは v4（`kStatisticsVersion = 4`、
+  `layout_generation_` および列ごとの任意 `VectorColumnStatistics` 付き）のみを書き出すが、
+  デコーダは v3（`kStatisticsVersionV3 = 3`、`VectorColumnStatistics` なし）、v2
+  （`kStatisticsVersionWithoutProof = 2`）、およびマジック導入前の legacy レイアウトも受理する
+  （v2 および legacy は `layout_generation_ = 0` すなわちクラスタ順証明なし、かつ
+  `VectorColumnStatistics` なしとして読み込む）。
 
 ## 影響
 

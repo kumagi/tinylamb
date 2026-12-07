@@ -237,6 +237,33 @@ TEST(MemTableValidationTest, PutRejectsNestedInvalidArrayElementTag) {
   EXPECT_EQ(key_run.size(), 1U);
 }
 
+TEST(MemTableValidationTest, PutAcceptsBytesCellsAndRejectsOversizedBytes) {
+  Schema sc("bytes_tbl",
+            {Column("k", ValueType::kInt64), Column("b", ValueType::kBytes)});
+  MemTable mt(sc);
+  const std::string raw_payload(
+      "\x00\x01\xff"
+      "abc",
+      6);
+  const std::string oversized(
+      static_cast<size_t>(std::numeric_limits<bin_size_t>::max()) + 1, 'x');
+
+  ASSERT_SUCCESS(mt.Put(Row{Value(int64_t{1}), Value::Bytes(raw_payload)},
+                        /*sync=*/false));
+  ASSERT_SUCCESS(mt.Put(Row{Value(int64_t{2}), Value()}, /*sync=*/false));
+  EXPECT_EQ(mt.Put(Row{Value(int64_t{3}), Value::Bytes(oversized)},
+                   /*sync=*/false),
+            Status::kTooBigData);
+  std::vector<char> blob;
+  std::vector<uint32_t> key_run;
+  std::vector<uint32_t> row_run;
+  size_t generation = 0;
+
+  ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &generation));
+  EXPECT_EQ(key_run.size(), 2U);
+  EXPECT_EQ(row_run.size(), 2U);
+}
+
 TEST_F(MemTableSyncTest, SkipListClearIsNoexceptAndReusesLazily) {
   static_assert(
       noexcept(std::declval<SkipList&>().Clear()),

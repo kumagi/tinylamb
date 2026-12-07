@@ -541,6 +541,117 @@ void ExpandNumericTimeZone(std::string& format, int offset_seconds) {
   }
 }
 
+// Expands GoogleSQL "%E" extended format specifiers (%E4Y, %E*S, %E<n>S,
+// %E*f, %E<n>f) after %Ez/%Es have already been expanded, passes standard
+// POSIX %E specifiers through, and rejects unknown %E tokens instead of
+// letting strftime emit them literally.
+Status ExpandExtendedFormatTokens(std::string& format, const CivilTime& ct) {
+  std::string expanded;
+  expanded.reserve(format.size());
+  auto format_frac = [&](int width, bool trim_trailing) -> std::string {
+    int64_t ns = ct.subsecond_nanos;
+    if (ns < 0) {
+      ns = 0;
+    } else if (ns > 999999999) {
+      ns = 999999999;
+    }
+    std::array<char, 16> ns_buf{};
+    (void)snprintf(ns_buf.data(), ns_buf.size(), "%09lld",
+                   static_cast<long long>(ns));
+    std::string frac(ns_buf.data(), 9);
+    if (trim_trailing) {
+      while (!frac.empty() && frac.back() == '0') {
+        frac.pop_back();
+      }
+      return frac;
+    }
+    if (width <= 0) {
+      return {};
+    }
+    if (width <= 9) {
+      return frac.substr(0, static_cast<size_t>(width));
+    }
+    frac.append(static_cast<size_t>(width - 9), '0');
+    return frac;
+  };
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%' || i + 1 >= format.size()) {
+      expanded.push_back(format[i]);
+      continue;
+    }
+    if (format[i + 1] == '%') {
+      expanded.append("%%");
+      ++i;
+      continue;
+    }
+    if (format[i + 1] != 'E') {
+      expanded.push_back(format[i]);
+      continue;
+    }
+    if (i + 2 >= format.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported format specifier: %E");
+    }
+    const char next = format[i + 2];
+    if (next == 'C' || next == 'c' || next == 'x' || next == 'X' ||
+        next == 'y' || next == 'Y') {
+      expanded.append(format, i, 3);
+      i += 2;
+      continue;
+    }
+    if (next == '4' && i + 3 < format.size() && format[i + 3] == 'Y') {
+      std::array<char, 16> year_buf{};
+      if (ct.year < 0) {
+        (void)snprintf(year_buf.data(), year_buf.size(), "-%04d", -ct.year);
+      } else {
+        (void)snprintf(year_buf.data(), year_buf.size(), "%04d", ct.year);
+      }
+      expanded.append(year_buf.data());
+      i += 3;
+      continue;
+    }
+    size_t pos = i + 2;
+    bool star = false;
+    int width = -1;
+    if (format[pos] == '*') {
+      star = true;
+      ++pos;
+    } else if (std::isdigit(static_cast<unsigned char>(format[pos])) != 0) {
+      width = 0;
+      while (pos < format.size() &&
+             std::isdigit(static_cast<unsigned char>(format[pos])) != 0) {
+        if (width < 100) {
+          width = (width * 10) + (format[pos] - '0');
+        }
+        ++pos;
+      }
+    }
+    if (pos < format.size() && (star || (width >= 0 && width <= 12)) &&
+        (format[pos] == 'S' || format[pos] == 'f')) {
+      const std::string frac = format_frac(width, star);
+      if (format[pos] == 'S') {
+        std::array<char, 8> sec_buf{};
+        (void)snprintf(sec_buf.data(), sec_buf.size(), "%02d", ct.second);
+        expanded.append(sec_buf.data());
+        if (!frac.empty()) {
+          expanded.push_back('.');
+          expanded.append(frac);
+        }
+      } else {
+        expanded.append(frac);
+      }
+      i = pos;
+      continue;
+    }
+    const size_t end_pos = pos < format.size() ? pos + 1 : format.size();
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "unsupported format specifier: " + format.substr(i, end_pos - i));
+  }
+  format = std::move(expanded);
+  return Status::kSuccess;
+}
+
 // Expands "%s", "%Es", and "%Os" in `format` into decimal UTC epoch seconds so
 // strftime(3) never reinterprets the UTC-normalized `struct tm` using the
 // process's host TZ (mktime-style).
@@ -2071,8 +2182,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       int isoweek = (static_cast<int>((sd - first_mon).count()) / 7) + 1;
       return Value(static_cast<int64_t>(isoweek));
     }
+    std::string field(name_view.substr(sizeof("extract_") - 1));
+    for (char& ch : field) {
+      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
     return StatusError(StatusCode::kInvalidArgument,
-                       "unsupported extract field: " + name);
+                       "unsupported EXTRACT field: " + field);
   }
   if (name_view == "__struct_set") {
     if (arguments.size() != 3) {
@@ -3665,6 +3780,135 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       trunc_tz = tz_str;
     }
 
+    auto apply_trunc = [&](CivilTime& target) -> Status {
+      if (unit == "year" || unit == "years") {
+        target.month = 1;
+        target.day = 1;
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "isoyear") {
+        std::chrono::year_month_day ymd{
+            std::chrono::year{target.year},
+            std::chrono::month{static_cast<unsigned>(target.month)},
+            std::chrono::day{static_cast<unsigned>(target.day)}};
+        std::chrono::sys_days sd{ymd};
+        const int wd =
+            static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+        const std::chrono::sys_days thu = sd + std::chrono::days{4 - wd};
+        const std::chrono::year_month_day thu_ymd{thu};
+        const std::chrono::year_month_day jan4{
+            thu_ymd.year(), std::chrono::month{1}, std::chrono::day{4}};
+        const std::chrono::sys_days jan4_sd{jan4};
+        const int jan4_wd =
+            static_cast<int>(std::chrono::weekday{jan4_sd}.iso_encoding());
+        const std::chrono::sys_days iso_year_start =
+            jan4_sd - std::chrono::days{jan4_wd - 1};
+        const std::chrono::year_month_day res_ymd{iso_year_start};
+        target.year = int(res_ymd.year());
+        target.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+        target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "quarter" || unit == "quarters") {
+        target.month = (((target.month - 1) / 3) * 3) + 1;
+        target.day = 1;
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "month" || unit == "months") {
+        target.day = 1;
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      int week_start_iso = 0;
+      if (unit == "week" || unit == "weeks" || unit == "week(sunday)") {
+        week_start_iso = 7;
+      } else if (unit == "isoweek" || unit == "week(monday)") {
+        week_start_iso = 1;
+      } else if (unit == "week(tuesday)") {
+        week_start_iso = 2;
+      } else if (unit == "week(wednesday)") {
+        week_start_iso = 3;
+      } else if (unit == "week(thursday)") {
+        week_start_iso = 4;
+      } else if (unit == "week(friday)") {
+        week_start_iso = 5;
+      } else if (unit == "week(saturday)") {
+        week_start_iso = 6;
+      }
+      if (week_start_iso > 0) {
+        std::chrono::year_month_day ymd{
+            std::chrono::year{target.year},
+            std::chrono::month{static_cast<unsigned>(target.month)},
+            std::chrono::day{static_cast<unsigned>(target.day)}};
+        std::chrono::sys_days sd{ymd};
+        const int wd =
+            static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+        const int days_back = (wd - week_start_iso + 7) % 7;
+        const std::chrono::sys_days week_start =
+            sd - std::chrono::days{days_back};
+        const std::chrono::year_month_day res_ymd{week_start};
+        target.year = int(res_ymd.year());
+        target.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
+        target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "day" || unit == "days") {
+        target.hour = 0;
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "hour" || unit == "hours") {
+        target.minute = 0;
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "minute" || unit == "minutes") {
+        target.second = 0;
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "second" || unit == "seconds") {
+        target.subsecond_nanos = 0;
+        return Status::kSuccess;
+      }
+      if (unit == "millisecond" || unit == "milliseconds") {
+        target.subsecond_nanos =
+            (target.subsecond_nanos / 1000000LL) * 1000000LL;
+        return Status::kSuccess;
+      }
+      if (unit == "microsecond" || unit == "microseconds") {
+        target.subsecond_nanos = (target.subsecond_nanos / 1000LL) * 1000LL;
+        return Status::kSuccess;
+      }
+      if (unit == "nanosecond" || unit == "nanoseconds") {
+        return Status::kSuccess;
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported unit in " + name + ": " + unit);
+    };
+
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(d)));
     if (is_timestamp) {
       CivilTime utc_ct = ct;
@@ -3686,71 +3930,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             CivilTimeToNanos(utc_ct) +
             (static_cast<platform::Int128>(trunc_tz_sec) * 1000000000));
       }
-      if (unit == "year" || unit == "years") {
-        trunc_local_ct.month = 1;
-        trunc_local_ct.day = 1;
-        trunc_local_ct.hour = 0;
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "quarter" || unit == "quarters") {
-        trunc_local_ct.month = (((trunc_local_ct.month - 1) / 3) * 3) + 1;
-        trunc_local_ct.day = 1;
-        trunc_local_ct.hour = 0;
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "month" || unit == "months") {
-        trunc_local_ct.day = 1;
-        trunc_local_ct.hour = 0;
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "week" || unit == "weeks") {
-        std::chrono::year_month_day ymd{
-            std::chrono::year{trunc_local_ct.year},
-            std::chrono::month{static_cast<unsigned>(trunc_local_ct.month)},
-            std::chrono::day{static_cast<unsigned>(trunc_local_ct.day)}};
-        std::chrono::sys_days sd{ymd};
-        int wd = static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-        int days_back = (wd == 7) ? 0 : wd;
-        std::chrono::sys_days week_start = sd - std::chrono::days{days_back};
-        std::chrono::year_month_day res_ymd{week_start};
-        trunc_local_ct.year = int(res_ymd.year());
-        trunc_local_ct.month =
-            static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-        trunc_local_ct.day =
-            static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-        trunc_local_ct.hour = 0;
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "day" || unit == "days") {
-        trunc_local_ct.hour = 0;
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "hour" || unit == "hours") {
-        trunc_local_ct.minute = 0;
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "minute" || unit == "minutes") {
-        trunc_local_ct.second = 0;
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "second" || unit == "seconds") {
-        trunc_local_ct.subsecond_nanos = 0;
-      } else if (unit == "millisecond" || unit == "milliseconds") {
-        trunc_local_ct.subsecond_nanos =
-            (trunc_local_ct.subsecond_nanos / 1000000LL) * 1000000LL;
-      } else if (unit == "microsecond" || unit == "microseconds") {
-        trunc_local_ct.subsecond_nanos =
-            (trunc_local_ct.subsecond_nanos / 1000LL) * 1000LL;
-      } else if (unit == "nanosecond" || unit == "nanoseconds") {
-        // no change
-      } else {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "unsupported unit in " + name + ": " + unit);
-      }
+      RETURN_IF_FAIL(apply_trunc(trunc_local_ct));
       ASSIGN_OR_RETURN(int, new_trunc_tz_sec,
                        (ParseTimeZoneOffset(trunc_tz, &trunc_local_ct)));
       CivilTime res_utc_ct = trunc_local_ct;
@@ -3762,67 +3942,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return Value(FormatCivilTime(res_utc_ct) + "+00");
     }
-    if (unit == "year" || unit == "years") {
-      ct.month = 1;
-      ct.day = 1;
-      ct.hour = 0;
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "quarter" || unit == "quarters") {
-      ct.month = (((ct.month - 1) / 3) * 3) + 1;
-      ct.day = 1;
-      ct.hour = 0;
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "month" || unit == "months") {
-      ct.day = 1;
-      ct.hour = 0;
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "week" || unit == "weeks") {
-      std::chrono::year_month_day ymd{
-          std::chrono::year{ct.year},
-          std::chrono::month{static_cast<unsigned>(ct.month)},
-          std::chrono::day{static_cast<unsigned>(ct.day)}};
-      std::chrono::sys_days sd{ymd};
-      int wd = static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-      int days_back = (wd == 7) ? 0 : wd;
-      std::chrono::sys_days week_start = sd - std::chrono::days{days_back};
-      std::chrono::year_month_day res_ymd{week_start};
-      ct.year = int(res_ymd.year());
-      ct.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-      ct.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-      ct.hour = 0;
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "day" || unit == "days") {
-      ct.hour = 0;
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "hour" || unit == "hours") {
-      ct.minute = 0;
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "minute" || unit == "minutes") {
-      ct.second = 0;
-      ct.subsecond_nanos = 0;
-    } else if (unit == "second" || unit == "seconds") {
-      ct.subsecond_nanos = 0;
-    } else if (unit == "millisecond" || unit == "milliseconds") {
-      ct.subsecond_nanos = (ct.subsecond_nanos / 1000000LL) * 1000000LL;
-    } else if (unit == "microsecond" || unit == "microseconds") {
-      ct.subsecond_nanos = (ct.subsecond_nanos / 1000LL) * 1000LL;
-    } else if (unit == "nanosecond" || unit == "nanoseconds") {
-      // no change
-    } else {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "unsupported unit in " + name + ": " + unit);
-    }
+    RETURN_IF_FAIL(apply_trunc(ct));
     if (d.type == ValueType::kDate && name_view == "date_trunc") {
       std::chrono::year_month_day ymd{
           std::chrono::year{ct.year},
@@ -3893,6 +4013,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                   ? (tm_epoch_sec - tz_offset_sec)
                                   : tm_epoch_sec;
     ExpandEpochSeconds(fmt, epoch_sec);
+    RETURN_IF_FAIL(ExpandExtendedFormatTokens(fmt, ct));
     // strftime's 0 means both "buffer too small" and "legitimately empty
     // output" (e.g. FORMAT_TIMESTAMP('', ts)); short-circuit empty formats,
     // then grow the buffer up to the cap so long format strings succeed.
@@ -4401,11 +4522,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           year_month_day_last{year{y}, month_day_last{month{q_last_month}}}};
       return Value::DateFromDays(sys_days{last_ymd}.time_since_epoch().count());
     }
-    if (part == "week" || part == "weeks" || part.starts_with("week(")) {
+    if (part == "week" || part == "weeks" || part == "isoweek" ||
+        part.starts_with("week(")) {
       int last_day_iso = -1;
       if (part == "week" || part == "weeks" || part == "week(sunday)") {
         last_day_iso = 6;
-      } else if (part == "week(monday)") {
+      } else if (part == "week(monday)" || part == "isoweek") {
         last_day_iso = 7;
       } else if (part == "week(tuesday)") {
         last_day_iso = 1;
@@ -4701,14 +4823,29 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value::Array(std::move(combined), std::move(element_type));
     }
     bool any_bytes = false;
-    std::string result;
-    result.reserve(arguments.size());
+    bool any_non_bytes = false;
     for (const Value& value : arguments) {
       if (value.IsNull()) {
-        return Value();
+        continue;
       }
       if (value.type == ValueType::kBytes) {
         any_bytes = true;
+      } else {
+        any_non_bytes = true;
+      }
+    }
+    if (any_bytes && any_non_bytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "No matching signature for CONCAT/|| with BYTES and "
+                         "non-BYTES arguments");
+    }
+    if (any_null) {
+      return Value();
+    }
+    std::string result;
+    result.reserve(arguments.size());
+    for (const Value& value : arguments) {
+      if (value.type == ValueType::kBytes) {
         result.append(value.value.varchar_value);
       } else if (value.type == ValueType::kVarChar) {
         result.append(value.value.varchar_value);
@@ -4878,6 +5015,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 2 && arguments[1].IsNull())) {
       return Value();
     }
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[1].type != ValueType::kVarChar &&
+        arguments[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[0].type != arguments[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires matching STRING or BYTES arguments");
+    }
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
         arguments.size() == 2 ? raw_str(arguments[1]) : kDefaultTrimCutset;
@@ -4906,6 +5057,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 2 && arguments[1].IsNull())) {
       return Value();
     }
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[1].type != ValueType::kVarChar &&
+        arguments[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[0].type != arguments[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires matching STRING or BYTES arguments");
+    }
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
         arguments.size() == 2 ? raw_str(arguments[1]) : kDefaultTrimCutset;
@@ -4929,6 +5094,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() ||
         (arguments.size() == 2 && arguments[1].IsNull())) {
       return Value();
+    }
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[1].type != ValueType::kVarChar &&
+        arguments[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires STRING or BYTES arguments");
+    }
+    if (arguments.size() == 2 && arguments[0].type != arguments[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires matching STRING or BYTES arguments");
     }
     const std::string s = raw_str(arguments[0]);
     const std::string cutset =
@@ -5352,9 +5531,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   }
 
   if (name_view == "left" || name_view == "byte_left") {
+    const char* fn_label = name_view == "byte_left" ? "BYTE_LEFT" : "LEFT";
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "LEFT requires 2 arguments");
+                         std::string(fn_label) + " requires 2 arguments");
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
@@ -5365,9 +5545,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     };
     const int64_t len = to_i64(arguments[1], 0);
     if (len < 0) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "Second argument (length) for LEFT cannot be negative");
+      return StatusError(StatusCode::kIsInfinity, "Second argument in " +
+                                                      std::string(fn_label) +
+                                                      "() cannot be negative");
     }
     const bool is_bytes =
         (name_view == "byte_left" || arguments[0].type == ValueType::kBytes);
@@ -5381,9 +5561,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   }
 
   if (name_view == "right" || name_view == "byte_right") {
+    const char* fn_label = name_view == "byte_right" ? "BYTE_RIGHT" : "RIGHT";
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "RIGHT requires 2 arguments");
+                         std::string(fn_label) + " requires 2 arguments");
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
@@ -5394,9 +5575,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     };
     const int64_t len = to_i64(arguments[1], 0);
     if (len < 0) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "Second argument (length) for RIGHT cannot be negative");
+      return StatusError(StatusCode::kIsInfinity, "Second argument in " +
+                                                      std::string(fn_label) +
+                                                      "() cannot be negative");
     }
     const bool is_bytes =
         (name_view == "byte_right" || arguments[0].type == ValueType::kBytes);
@@ -5516,34 +5697,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (s.empty()) {
       return Value(int64_t{0});
     }
-    // ASCII is the first Unicode code point (same as UNICODE), not the first
-    // UTF-8 byte. Mirror the UNICODE arm's decoding below.
-    const auto offsets = utf8_offsets(s);
-    if (offsets.size() < 2) {
-      return Value(int64_t{0});
+    const auto first_byte = static_cast<unsigned char>(s[0]);
+    if (first_byte > 0x7F) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "Argument to ASCII is not a structurally valid ASCII string");
     }
-    const size_t char_start = offsets[0];
-    const size_t first_len = offsets[1] - char_start;
-    uint32_t code = 0;
-    if (first_len == 1) {
-      code = static_cast<unsigned char>(s[char_start]);
-    } else if (first_len == 2) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x1F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 1]) & 0x3F));
-    } else if (first_len == 3) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x0F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 2]) & 0x3F));
-    } else if (first_len == 4) {
-      code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x07) << 18) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 2]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 3]) & 0x3F));
-    }
-    return Value(static_cast<int64_t>(code));
+    return Value(static_cast<int64_t>(first_byte));
   }
 
   if (name_view == "unicode") {
@@ -8112,7 +8272,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
     }
     if (step_days == 0 && step_months == 0) {
-      return StatusError(StatusCode::kIsInfinity, "Sequence step cannot be 0.");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Sequence step cannot be 0.");
     }
     if ((step_days >= 0 && step_months >= 0 && start_days > end_days) ||
         (step_days <= 0 && step_months <= 0 && start_days < end_days)) {
@@ -8559,12 +8720,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return -1;
     };
+    auto invalid_hex_error = [&](size_t bad_offset) {
+      constexpr size_t kMaxPreview = 64;
+      const std::string preview = text.size() > kMaxPreview
+                                      ? (text.substr(0, kMaxPreview) + "...")
+                                      : text;
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FROM_HEX: invalid hex character at offset " +
+                             std::to_string(bad_offset) + " in '" + preview +
+                             "'");
+    };
     size_t i = 0;
     if (text.size() % 2 != 0) {
       const int high = nibble(text[0]);
       if (high < 0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "FROM_HEX: invalid hex string");
+        return invalid_hex_error(0);
       }
       out.push_back(static_cast<char>(high));
       i = 1;
@@ -8572,9 +8742,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     for (; i + 1 < text.size(); i += 2) {
       const int hi = nibble(text[i]);
       const int lo = nibble(text[i + 1]);
-      if (hi < 0 || lo < 0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "FROM_HEX: invalid hex string");
+      if (hi < 0) {
+        return invalid_hex_error(i);
+      }
+      if (lo < 0) {
+        return invalid_hex_error(i + 1);
       }
       out.push_back(static_cast<char>((hi * 16) + lo));
     }

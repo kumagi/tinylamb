@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -35,6 +36,7 @@
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/platform/time_format.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -105,6 +107,7 @@
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -1987,6 +1990,608 @@ std::optional<int64_t> ConstantIntegerOrdinal(  // NOLINT(misc-no-recursion)
   return std::nullopt;
 }
 
+// Pins statement-level clock functions (CURRENT_TIMESTAMP, CURRENT_DATETIME,
+// CURRENT_DATE, CURRENT_TIME) to a single UTC instant captured once per
+// statement execution (GoogleSQL / BigQuery 1-statement-1-value contract).
+// Non-constant timezone arguments (e.g. `CURRENT_DATE(tz_col)`) are lowered to
+// `extract_{date,datetime,time}(<pinned_utc_ts>, tz_col)` so they still share
+// the exact same statement instant across all rows.
+class StatementClockFolder {
+ public:
+  bool Fold(std::unique_ptr<Statement>& statement) {
+    if (!statement) {
+      return false;
+    }
+    switch (statement->Type()) {
+      case StatementType::kSelect:
+        FoldSelect(dynamic_cast<SelectStatement&>(*statement));
+        break;
+      case StatementType::kInsert:
+        FoldInsert(dynamic_cast<InsertStatement&>(*statement));
+        break;
+      case StatementType::kUpdate:
+        FoldUpdate(statement);
+        break;
+      case StatementType::kDelete:
+        FoldDelete(statement);
+        break;
+      case StatementType::kMerge:
+        FoldMerge(statement);
+        break;
+      case StatementType::kCreateMaterializedView: {
+        auto& cmv = dynamic_cast<CreateMaterializedViewStatement&>(*statement);
+        if (cmv.Query()) {
+          FoldSelect(*cmv.Query());
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return folded_any_;
+  }
+
+ private:
+  void EnsurePinned() {
+    if (!pinned_utc_ts_.empty()) {
+      return;
+    }
+    const std::time_t now =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm utc{};
+    platform::GmTime(static_cast<int64_t>(now), &utc);
+    std::array<char, 32> buf{};
+    if (std::strftime(buf.data(), buf.size(), "%Y-%m-%d %H:%M:%S", &utc) > 0) {
+      pinned_utc_ts_ = std::string(buf.data()) + "+00";
+    }
+  }
+
+  Expression RewriteExpr(const Expression& expr, bool* changed) {
+    if (!expr) {
+      return expr;
+    }
+    switch (expr->Type()) {
+      case TypeTag::kBinaryExp: {
+        const auto& bin = expr->AsBinaryExpression();
+        bool lc = false;
+        bool rc = false;
+        Expression l = RewriteExpr(bin.Left(), &lc);
+        Expression r = RewriteExpr(bin.Right(), &rc);
+        if (!lc && !rc) {
+          return expr;
+        }
+        *changed = true;
+        return BinaryExpressionExp(std::move(l), bin.Op(), std::move(r));
+      }
+      case TypeTag::kUnaryExp: {
+        const auto& un = expr->AsUnaryExpression();
+        bool cc = false;
+        Expression c = RewriteExpr(un.Child(), &cc);
+        if (!cc) {
+          return expr;
+        }
+        *changed = true;
+        return UnaryExpressionExp(std::move(c), un.Op());
+      }
+      case TypeTag::kAggregateExp: {
+        const auto& agg = expr->AsAggregateExpression();
+        bool any = false;
+        Expression child = RewriteExpr(agg.Child(), &any);
+        Expression sec = RewriteExpr(agg.SecondaryArg(), &any);
+        std::vector<Expression> trailing;
+        trailing.reserve(agg.TrailingArgs().size());
+        for (const Expression& extra : agg.TrailingArgs()) {
+          trailing.push_back(RewriteExpr(extra, &any));
+        }
+        Expression wf = agg.HasWhereFilter()
+                            ? RewriteExpr(agg.WhereFilter(), &any)
+                            : nullptr;
+        Expression hc = agg.Having() != AggregateHavingModifier::kNone
+                            ? RewriteExpr(agg.HavingCondition(), &any)
+                            : nullptr;
+        std::vector<WindowOrderTerm> order;
+        order.reserve(agg.InnerOrderBy().size());
+        for (const WindowOrderTerm& term : agg.InnerOrderBy()) {
+          WindowOrderTerm copy = term;
+          copy.expression = RewriteExpr(term.expression, &any);
+          order.push_back(std::move(copy));
+        }
+        std::vector<Expression> inner_gb;
+        inner_gb.reserve(agg.InnerGroupBy().size());
+        for (const Expression& key : agg.InnerGroupBy()) {
+          inner_gb.push_back(RewriteExpr(key, &any));
+        }
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        auto rebuilt = std::make_shared<AggregateExpression>(
+            agg.GetType(), std::move(child), agg.Distinct());
+        rebuilt->SetNullHandling(agg.GetNullHandling());
+        if (sec) {
+          rebuilt->SetSecondaryArg(std::move(sec));
+        }
+        if (!trailing.empty()) {
+          rebuilt->SetTrailingArgs(std::move(trailing));
+        }
+        if (wf) {
+          rebuilt->SetWhereFilter(std::move(wf));
+        }
+        if (agg.Having() != AggregateHavingModifier::kNone) {
+          rebuilt->SetHaving(agg.Having(), std::move(hc));
+        }
+        if (!order.empty()) {
+          rebuilt->SetInnerOrderBy(std::move(order));
+        }
+        if (agg.InnerLimit().has_value()) {
+          rebuilt->SetInnerLimit(agg.InnerLimit());
+        }
+        if (!inner_gb.empty()) {
+          rebuilt->SetInnerGroupBy(std::move(inner_gb));
+        }
+        rebuilt->SetArrayElementSqlType(agg.ArrayElementSqlType());
+        return Expression{std::move(rebuilt)};
+      }
+      case TypeTag::kCaseExp: {
+        const auto& ce = expr->AsCaseExpression();
+        bool any = false;
+        std::vector<std::pair<Expression, Expression>> clauses;
+        clauses.reserve(ce.when_clauses_.size());
+        for (const auto& [w, t] : ce.when_clauses_) {
+          Expression nw = RewriteExpr(w, &any);
+          Expression nt = RewriteExpr(t, &any);
+          clauses.emplace_back(std::move(nw), std::move(nt));
+        }
+        Expression ne = RewriteExpr(ce.else_clause_, &any);
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        return CaseExpressionExp(std::move(clauses), std::move(ne));
+      }
+      case TypeTag::kInExp: {
+        const auto& in = expr->AsInExpression();
+        bool any = false;
+        Expression child = RewriteExpr(in.child_, &any);
+        std::vector<Expression> list;
+        list.reserve(in.list_.size());
+        for (const Expression& item : in.list_) {
+          list.push_back(RewriteExpr(item, &any));
+        }
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        return InExpressionExp(std::move(child), std::move(list));
+      }
+      case TypeTag::kFunctionCallExp: {
+        const auto& call = expr->AsFunctionCallExpression();
+        bool any = false;
+        std::vector<Expression> args;
+        args.reserve(call.Args().size());
+        for (const Expression& arg : call.Args()) {
+          args.push_back(RewriteExpr(arg, &any));
+        }
+        const std::string& fn_name = call.FuncName();
+        const bool is_safe = fn_name.starts_with("safe.");
+        const std::string_view base = is_safe
+                                          ? std::string_view(fn_name).substr(5)
+                                          : std::string_view(fn_name);
+        if (base == "current_timestamp" && args.empty()) {
+          EnsurePinned();
+          if (!pinned_utc_ts_.empty()) {
+            *changed = true;
+            folded_any_ = true;
+            return ConstantValueExp(Value(std::string(pinned_utc_ts_)));
+          }
+        } else if ((base == "current_datetime" || base == "current_date" ||
+                    base == "current_time") &&
+                   args.size() <= 1) {
+          EnsurePinned();
+          if (!pinned_utc_ts_.empty()) {
+            const std::string extract_fn =
+                base == "current_datetime"
+                    ? "extract_datetime"
+                    : (base == "current_date" ? "extract_date"
+                                              : "extract_time");
+            if (args.empty()) {
+              StatusOr<Value> val = ExecuteFunction(
+                  extract_fn, {Value(std::string(pinned_utc_ts_)),
+                               Value(GetDefaultTimeZone())});
+              if (val.HasValue()) {
+                *changed = true;
+                folded_any_ = true;
+                return ConstantValueExp(val.MoveValue());
+              }
+            } else if (args[0] && args[0]->Type() == TypeTag::kConstantValue) {
+              StatusOr<Value> val = ExecuteFunction(
+                  extract_fn, {Value(std::string(pinned_utc_ts_)),
+                               args[0]->AsConstantValue().GetValue()});
+              if (val.HasValue()) {
+                *changed = true;
+                folded_any_ = true;
+                return ConstantValueExp(val.MoveValue());
+              }
+              if (is_safe) {
+                *changed = true;
+                folded_any_ = true;
+                return ConstantValueExp(Value());
+              }
+            } else if (args[0]) {
+              *changed = true;
+              folded_any_ = true;
+              return FunctionCallExp(
+                  is_safe ? ("safe." + extract_fn) : extract_fn,
+                  {ConstantValueExp(Value(std::string(pinned_utc_ts_))),
+                   std::move(args[0])});
+            }
+          }
+        }
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        return FunctionCallExp(call.FuncName(), std::move(args));
+      }
+      case TypeTag::kArrayExp: {
+        const auto& arr = expr->AsArrayExpression();
+        bool any = false;
+        std::vector<Expression> elems;
+        elems.reserve(arr.Elements().size());
+        for (const Expression& el : arr.Elements()) {
+          elems.push_back(RewriteExpr(el, &any));
+        }
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        return ArrayExpressionExp(std::move(elems), arr.ElementSqlType());
+      }
+      case TypeTag::kQueryExp: {
+        const auto& qe = expr->AsQueryExpression();
+        if (qe.Query()) {
+          FoldSelect(*qe.Query());
+        }
+        bool tc = false;
+        Expression test = RewriteExpr(qe.Test(), &tc);
+        if (!tc) {
+          return expr;
+        }
+        *changed = true;
+        auto rebuilt = std::make_shared<QueryExpression>(
+            qe.Query(), std::move(test), qe.Exists(), qe.Negated(), qe.Op(),
+            qe.Mode());
+        rebuilt->SetArrayResult(qe.ArrayResult());
+        rebuilt->SetArrayElementSqlType(qe.ArrayElementSqlType());
+        return Expression{std::move(rebuilt)};
+      }
+      case TypeTag::kCastExp: {
+        const auto& ce = expr->AsCastExpression();
+        bool cc = false;
+        Expression child = RewriteExpr(ce.Child(), &cc);
+        if (!cc) {
+          return expr;
+        }
+        *changed = true;
+        return std::make_shared<CastExpression>(
+            std::move(child), ce.TargetTypeName(), ce.ReturnNullOnError());
+      }
+      case TypeTag::kWindowFunctionExp: {
+        const auto& win = expr->AsWindowFunctionCallExpression();
+        bool any = false;
+        std::vector<Expression> args;
+        args.reserve(win.args.size());
+        for (const Expression& arg : win.args) {
+          args.push_back(RewriteExpr(arg, &any));
+        }
+        Expression wf = RewriteExpr(win.where_filter, &any);
+        std::vector<WindowOrderTerm> inner_ob;
+        inner_ob.reserve(win.inner_order_by.size());
+        for (const WindowOrderTerm& term : win.inner_order_by) {
+          WindowOrderTerm copy = term;
+          copy.expression = RewriteExpr(term.expression, &any);
+          inner_ob.push_back(std::move(copy));
+        }
+        std::vector<Expression> part_by;
+        part_by.reserve(win.partition_by.size());
+        for (const Expression& k : win.partition_by) {
+          part_by.push_back(RewriteExpr(k, &any));
+        }
+        std::vector<WindowOrderTerm> order_by;
+        order_by.reserve(win.order_by.size());
+        for (const WindowOrderTerm& term : win.order_by) {
+          WindowOrderTerm copy = term;
+          copy.expression = RewriteExpr(term.expression, &any);
+          order_by.push_back(std::move(copy));
+        }
+        WindowFrameBound fstart = win.frame_start;
+        if (fstart.offset) {
+          fstart.offset = RewriteExpr(fstart.offset, &any);
+        }
+        WindowFrameBound fend = win.frame_end;
+        if (fend.offset) {
+          fend.offset = RewriteExpr(fend.offset, &any);
+        }
+        if (!any) {
+          return expr;
+        }
+        *changed = true;
+        auto rebuilt = std::make_shared<WindowFunctionCallExpression>();
+        rebuilt->function = win.function;
+        rebuilt->args = std::move(args);
+        rebuilt->where_filter = std::move(wf);
+        rebuilt->distinct = win.distinct;
+        rebuilt->inner_order_by = std::move(inner_ob);
+        rebuilt->inner_limit = win.inner_limit;
+        rebuilt->partition_by = std::move(part_by);
+        rebuilt->order_by = std::move(order_by);
+        rebuilt->frame_unit = win.frame_unit;
+        rebuilt->frame_start = std::move(fstart);
+        rebuilt->frame_end = std::move(fend);
+        rebuilt->has_frame = win.has_frame;
+        rebuilt->exclusion = win.exclusion;
+        rebuilt->respect_nulls = win.respect_nulls;
+        rebuilt->ignore_nulls = win.ignore_nulls;
+        return Expression{std::move(rebuilt)};
+      }
+      case TypeTag::kLambdaExp: {
+        const auto& lam = expr->AsLambdaExpression();
+        bool bc = false;
+        Expression body = RewriteExpr(lam.Body(), &bc);
+        if (!bc) {
+          return expr;
+        }
+        *changed = true;
+        return std::make_shared<LambdaExpression>(lam.Parameters(),
+                                                  std::move(body));
+      }
+      default:
+        return expr;
+    }
+  }
+
+  void FoldSelect(SelectStatement& select) {
+    if (!visited_.insert(&select).second) {
+      return;
+    }
+    {
+      bool any = false;
+      std::vector<NamedExpression> items = select.SelectList();
+      for (NamedExpression& item : items) {
+        bool c = false;
+        Expression orig = item.expression;
+        Expression next = RewriteExpr(item.expression, &c);
+        if (c) {
+          if (item.name.empty() && orig) {
+            item.name = orig->ToString();
+          }
+          item.expression = std::move(next);
+          any = true;
+        }
+      }
+      if (any) {
+        select.SetSelectList(std::move(items));
+      }
+    }
+    if (select.WhereClause()) {
+      bool c = false;
+      Expression next = RewriteExpr(select.WhereClause(), &c);
+      if (c) {
+        select.SetWhereClause(std::move(next));
+      }
+    }
+    if (!select.GroupBy().empty()) {
+      bool any = false;
+      std::vector<Expression> gb = select.GroupBy();
+      for (Expression& e : gb) {
+        e = RewriteExpr(e, &any);
+      }
+      if (any) {
+        select.SetGroupBy(std::move(gb));
+      }
+    }
+    if (select.Having()) {
+      bool c = false;
+      Expression next = RewriteExpr(select.Having(), &c);
+      if (c) {
+        select.SetHaving(std::move(next));
+      }
+    }
+    if (select.Qualify()) {
+      bool c = false;
+      Expression next = RewriteExpr(select.Qualify(), &c);
+      if (c) {
+        select.SetQualify(std::move(next));
+      }
+    }
+    if (!select.OrderBy().empty()) {
+      bool any = false;
+      std::vector<SelectStatement::OrderByTerm> ob = select.OrderBy();
+      for (auto& term : ob) {
+        term.expression = RewriteExpr(term.expression, &any);
+      }
+      if (any) {
+        select.SetOrderBy(std::move(ob));
+      }
+    }
+    if (!select.DistinctOn().empty()) {
+      bool any = false;
+      std::vector<Expression> don = select.DistinctOn();
+      for (Expression& e : don) {
+        e = RewriteExpr(e, &any);
+      }
+      if (any) {
+        select.SetDistinctOn(std::move(don));
+      }
+    }
+    if (!select.Sources().empty()) {
+      bool any = false;
+      std::vector<SelectSource> sources = select.Sources();
+      for (SelectSource& src : sources) {
+        if (src.query) {
+          FoldSelect(*src.query);
+        }
+        if (src.join_condition) {
+          src.join_condition = RewriteExpr(src.join_condition, &any);
+        }
+        if (src.unnest) {
+          src.unnest = RewriteExpr(src.unnest, &any);
+        }
+      }
+      if (any) {
+        select.SetSources(std::move(sources));
+      }
+    }
+    for (const auto& [cte_name, cte_query] : select.WithQueries()) {
+      if (cte_query) {
+        FoldSelect(*cte_query);
+      }
+    }
+    for (const auto& branch : select.UnionAll()) {
+      if (branch) {
+        FoldSelect(*branch);
+      }
+    }
+    if (const auto& tree = select.GetSetOperationTree(); tree != nullptr) {
+      if (tree->first) {
+        FoldSelect(*tree->first);
+      }
+      for (const auto& branch : tree->branches) {
+        if (branch) {
+          FoldSelect(*branch);
+        }
+      }
+    }
+  }
+
+  void FoldInsert(InsertStatement& insert) {
+    for (auto& row : insert.MutableValues()) {
+      bool unused = false;
+      for (Expression& val : row) {
+        val = RewriteExpr(val, &unused);
+      }
+    }
+    if (insert.Query()) {
+      FoldSelect(*insert.Query());
+    }
+    {
+      bool unused = false;
+      auto& conflict = insert.MutableOnConflict();
+      for (auto& [col, expr] : conflict.conflict_updates) {
+        expr = RewriteExpr(expr, &unused);
+      }
+      if (conflict.conflict_where) {
+        conflict.conflict_where = RewriteExpr(conflict.conflict_where, &unused);
+      }
+    }
+    for (NamedExpression& ret : insert.MutableReturning()) {
+      bool c = false;
+      Expression orig = ret.expression;
+      Expression next = RewriteExpr(ret.expression, &c);
+      if (c) {
+        if (ret.name.empty() && orig) {
+          ret.name = orig->ToString();
+        }
+        ret.expression = std::move(next);
+      }
+    }
+  }
+
+  void FoldUpdate(std::unique_ptr<Statement>& statement) {
+    auto& upd = dynamic_cast<UpdateStatement&>(*statement);
+    for (auto& [col, expr] : upd.MutableSetClause()) {
+      bool unused = false;
+      expr = RewriteExpr(expr, &unused);
+    }
+    if (upd.HasNestedDml()) {
+      bool any = false;
+      std::vector<NestedDmlItem> items = upd.NestedItems();
+      for (auto& item : items) {
+        item.predicate = RewriteExpr(item.predicate, &any);
+        item.set_value = RewriteExpr(item.set_value, &any);
+        for (auto& row : item.insert_values) {
+          for (Expression& val : row) {
+            val = RewriteExpr(val, &any);
+          }
+        }
+        if (item.insert_query) {
+          FoldSelect(*item.insert_query);
+        }
+      }
+      if (any) {
+        upd.SetNestedItems(std::move(items));
+      }
+    }
+    if (upd.WhereClause()) {
+      bool wc = false;
+      Expression new_where = RewriteExpr(upd.WhereClause(), &wc);
+      if (wc) {
+        auto rebuilt = std::make_unique<UpdateStatement>(
+            upd.TableName(), upd.SetClause(), std::move(new_where));
+        rebuilt->SetAlias(upd.Alias());
+        rebuilt->SetNestedItems(upd.NestedItems());
+        rebuilt->SetAssertRowsModified(upd.AssertRowsModified());
+        statement = std::move(rebuilt);
+      }
+    }
+  }
+
+  void FoldDelete(std::unique_ptr<Statement>& statement) {
+    auto& del = dynamic_cast<DeleteStatement&>(*statement);
+    if (del.WhereClause()) {
+      bool wc = false;
+      Expression new_where = RewriteExpr(del.WhereClause(), &wc);
+      if (wc) {
+        auto rebuilt = std::make_unique<DeleteStatement>(del.TableName(),
+                                                         std::move(new_where));
+        rebuilt->SetAlias(del.Alias());
+        rebuilt->SetAssertRowsModified(del.AssertRowsModified());
+        statement = std::move(rebuilt);
+      }
+    }
+  }
+
+  void FoldMerge(std::unique_ptr<Statement>& statement) {
+    auto& merge = dynamic_cast<MergeStatement&>(*statement);
+    if (merge.Source()) {
+      FoldSelect(*merge.Source());
+    }
+    {
+      bool any = false;
+      std::vector<MergeWhenClause> clauses = merge.Clauses();
+      for (MergeWhenClause& clause : clauses) {
+        clause.condition = RewriteExpr(clause.condition, &any);
+        for (auto& [col, expr] : clause.action.set_clause) {
+          expr = RewriteExpr(expr, &any);
+        }
+        for (Expression& val : clause.action.insert_values) {
+          val = RewriteExpr(val, &any);
+        }
+      }
+      if (any) {
+        merge.SetClauses(std::move(clauses));
+      }
+    }
+    if (merge.OnCondition()) {
+      bool oc = false;
+      Expression new_on = RewriteExpr(merge.OnCondition(), &oc);
+      if (oc) {
+        auto rebuilt = std::make_unique<MergeStatement>(
+            merge.TargetTable(), merge.Source(), merge.SourceAlias(),
+            std::move(new_on));
+        rebuilt->SetTargetAlias(merge.TargetAlias());
+        rebuilt->SetDesugaredFromUpdate(merge.DesugaredFromUpdate());
+        rebuilt->SetClauses(merge.Clauses());
+        statement = std::move(rebuilt);
+      }
+    }
+  }
+
+  std::string pinned_utc_ts_;
+  bool folded_any_{false};
+  std::unordered_set<const SelectStatement*> visited_;
+};
+
 }  // namespace
 
 StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
@@ -2296,6 +2901,14 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     set_plan_cache_candidate(templated.fingerprint, templated.parameters);
   }
   PlanCacheCandidateGuard candidate_guard{this};
+  // Pin CURRENT_TIMESTAMP / CURRENT_DATETIME / CURRENT_DATE / CURRENT_TIME to
+  // a single UTC instant for the whole statement (1-statement-1-value), and
+  // keep the folded constant out of the compiled-plan cache so subsequent
+  // executions observe a fresh clock.
+  if (StatementClockFolder clock_folder; clock_folder.Fold(statement)) {
+    dml_fold_applied_ = true;
+    plan_cache_fingerprint_.clear();
+  }
   static const bool plan_profile2 =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto prepare_stmt_begin = std::chrono::steady_clock::now();
@@ -2345,6 +2958,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     head->SetOrderBy({});
     head->SetLimit(std::nullopt);
     head->SetOffset(0);
+    head->SetWithTies(false);
     terms.push_back(std::move(head));
     for (size_t i = 0; i < select.UnionAll().size(); ++i) {
       terms.push_back(select.UnionAll()[i]);
@@ -2643,6 +3257,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
         }
         opts.post_offset = select.Offset();
       }
+    } else if (select.WithTies()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "FETCH/LIMIT WITH TIES requires an ORDER BY clause");
     } else if (select.HasLimit() || select.Offset() > 0) {
       if (select.HasLimit()) {
         opts.post_limit = select.Limit();
@@ -4771,6 +5388,10 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
 StatusOr<Executor> SqlEngine::ExecuteSelect(
     TransactionContext& ctx,
     std::unique_ptr<SelectStatement> select_statement) {
+  if (select_statement->WithTies() && select_statement->OrderBy().empty()) {
+    last_error_ = "FETCH/LIMIT WITH TIES requires an ORDER BY clause";
+    return StatusError(StatusCode::kInvalidArgument, last_error_);
+  }
   if (std::ranges::any_of(select_statement->OrderBy(), [](const auto& order) {
         return !order.expression;
       })) {

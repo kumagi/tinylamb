@@ -1377,6 +1377,17 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
   if (!schema.HasSupportedColumnCount()) {
     return StatusError(StatusCode::kTooBigData, "too many columns in table");
   }
+  // Reject caller-supplied names under the reserved internal temp-table prefix
+  // unless minted by MakeTempTablePhysicalName() for a session TEMP TABLE
+  // (#38569). Otherwise Database::Create()'s orphan sweep would silently drop
+  // the table on reopen.
+  if (IsTempTablePhysicalName(AsciiToLower(schema.Name())) &&
+      !ConsumeMintedTempTablePhysicalName(schema.Name())) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "table name prefix " +
+                           std::string(kTempTablePhysicalPrefix) +
+                           " is reserved for internal temporary tables");
+  }
   // Serializes the existence check with the catalog insert within this
   // process. unique LSM index lookups reject duplicates; by the time Insert
   // fails the table page is already allocated, so close the race before the
@@ -2163,6 +2174,14 @@ Status Database::RenameTable(TransactionContext& ctx,
   if (target.empty()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "RENAME TO requires a non-empty name");
+  }
+  if (IsTempTablePhysicalName(AsciiToLower(target)) &&
+      !(IsTempTablePhysicalName(AsciiToLower(canonical)) &&
+        ConsumeMintedTempTablePhysicalName(target))) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "table name prefix " +
+                           std::string(kTempTablePhysicalPrefix) +
+                           " is reserved for internal temporary tables");
   }
   if (EqualsIgnoreCase(target, canonical)) {
     // Renaming to the same (case-variant) name keeps the canonical spelling

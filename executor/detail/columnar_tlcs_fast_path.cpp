@@ -2472,7 +2472,7 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       // candidate blocks (`OFFSET 1000` over only 14 blocks), parallel multi-
       // worker scanning finishes faster.
       const bool cutoff_worthwhile =
-          cap <= 64 || cap <= candidate_blocks.size() * 16;
+          cap > 0 && (cap <= 64 || cap <= candidate_blocks.size() * 16);
       const slot_t ts_col = key_specs[0].full_col;
       std::shared_ptr<const std::vector<TlcsFile::VarcharBlockBound>> vbounds =
           cutoff_worthwhile ? tlcs->GetCachedVarcharBlockBounds(ts_col)

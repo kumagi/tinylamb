@@ -1593,4 +1593,64 @@ TEST_F(DatabaseExtraTest, DropIndexRemovesCatalogEntryAndRejectsMissing) {
   }
 }
 
+TEST_F(DatabaseExtraTest, DropTempTableByPhysicalNameClearsLogicalCache) {
+  const uint64_t db_id = db_->CatalogInstanceId();
+  const std::string physical =
+      MakeTempTablePhysicalName(TempTableSessionScope(), "temp_cached");
+  TransactionContext ctx = db_->BeginContext();
+  ASSERT_TRUE(
+      db_->CreateTable(ctx, Schema(physical, {Column("id", ValueType::kInt64)}))
+          .HasValue());
+  TempTableRegistry(db_id)["temp_cached"] = physical;
+  const auto cleanup = [&]() { TempTableRegistry(db_id).erase("temp_cached"); };
+
+  auto cached_tbl = ctx.GetTable("temp_cached");
+  auto cached_stats = ctx.GetStats("temp_cached");
+  ASSERT_TRUE(cached_tbl.HasValue());
+  ASSERT_TRUE(cached_stats.HasValue());
+  ASSERT_SUCCESS(db_->DropTable(ctx, physical));
+
+  auto after_tbl = ctx.GetTable("temp_cached");
+  auto after_exists = ctx.TableExists("temp_cached");
+  auto after_stats = ctx.GetStats("temp_cached");
+  cleanup();
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_EQ(after_tbl.GetStatus(), Status::kNotExists);
+  ASSERT_TRUE(after_exists.HasValue());
+  EXPECT_FALSE(after_exists.Value());
+  EXPECT_EQ(after_stats.GetStatus(), Status::kNotExists);
+}
+
+TEST_F(DatabaseExtraTest,
+       RejectsReservedTempPrefixInDirectCreateAndRenameTable) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSERT_TRUE(db_->CreateTable(ctx, Schema("regular_tbl",
+                                           {Column("id", ValueType::kInt64)}))
+                  .HasValue());
+
+  const auto create_lower = db_->CreateTable(
+      ctx, Schema("__tinylamb_temp_mine", {Column("id", ValueType::kInt64)}));
+  const auto create_upper = db_->CreateTable(
+      ctx, Schema("__TINYLAMB_TEMP_mine", {Column("id", ValueType::kInt64)}));
+  const Status rename_regular_to_temp =
+      db_->RenameTable(ctx, "regular_tbl", "__tinylamb_temp_mine");
+  const std::string minted_create =
+      MakeTempTablePhysicalName(TempTableSessionScope(), "ok_temp");
+  const auto create_minted = db_->CreateTable(
+      ctx, Schema(minted_create, {Column("id", ValueType::kInt64)}));
+  const std::string minted_rename =
+      MakeTempTablePhysicalName(TempTableSessionScope(), "ok_temp_renamed");
+  const Status rename_minted =
+      db_->RenameTable(ctx, minted_create, minted_rename);
+  ASSERT_SUCCESS(db_->DropTable(ctx, minted_rename));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_EQ(create_lower.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(create_upper.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(rename_regular_to_temp.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_TRUE(create_minted.HasValue());
+  EXPECT_EQ(rename_minted, Status::kSuccess);
+}
+
 }  // namespace tinylamb

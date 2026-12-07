@@ -599,6 +599,144 @@ std::string FormatTimeZoneOffset(int tz_offset_sec) {
   return std::string{buf.data()};
 }
 
+// Expands "%z", "%Ez", and "%Oz" in `format` into numeric offsets.
+void ExpandNumericTimeZone(std::string& format, int offset_seconds) {
+  const int64_t wide_seconds = offset_seconds;
+  const int64_t magnitude = wide_seconds < 0 ? -wide_seconds : wide_seconds;
+  const char sign = offset_seconds < 0 ? '-' : '+';
+  for (size_t i = format.find('%');
+       i != std::string::npos && i + 1 < format.size();
+       i = format.find('%', i + 1)) {
+    const char spec = format[i + 1];
+    if (spec == '%') {
+      ++i;
+      continue;
+    }
+    const bool modified = (spec == 'E' || spec == 'O') &&
+                          i + 2 < format.size() && format[i + 2] == 'z';
+    if (spec != 'z' && !modified) {
+      continue;
+    }
+    std::array<char, 16> offset{};
+    (void)snprintf(offset.data(), offset.size(), "%c%02lld%s%02lld", sign,
+                   static_cast<long long>(magnitude / 3600),
+                   spec == 'E' ? ":" : "",
+                   static_cast<long long>((magnitude / 60) % 60));
+    format.replace(i, modified ? 3 : 2, offset.data());
+  }
+}
+
+// Expands GoogleSQL "%E" extended format specifiers (%E4Y, %E*S, %E<n>S,
+// %E*f, %E<n>f) after %Ez/%Es have already been expanded, passes standard
+// POSIX %E specifiers through, and rejects unknown %E tokens instead of
+// letting strftime emit them literally.
+Status ExpandExtendedFormatTokens(std::string& format, const CivilTime& ct) {
+  std::string expanded;
+  expanded.reserve(format.size());
+  auto format_frac = [&](int width, bool trim_trailing) -> std::string {
+    int64_t ns = ct.subsecond_nanos;
+    if (ns < 0) {
+      ns = 0;
+    } else if (ns > 999999999) {
+      ns = 999999999;
+    }
+    std::array<char, 16> ns_buf{};
+    (void)snprintf(ns_buf.data(), ns_buf.size(), "%09lld",
+                   static_cast<long long>(ns));
+    std::string frac(ns_buf.data(), 9);
+    if (trim_trailing) {
+      while (!frac.empty() && frac.back() == '0') {
+        frac.pop_back();
+      }
+      return frac;
+    }
+    if (width <= 0) {
+      return {};
+    }
+    if (width <= 9) {
+      return frac.substr(0, static_cast<size_t>(width));
+    }
+    frac.append(static_cast<size_t>(width - 9), '0');
+    return frac;
+  };
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%' || i + 1 >= format.size()) {
+      expanded.push_back(format[i]);
+      continue;
+    }
+    if (format[i + 1] == '%') {
+      expanded.append("%%");
+      ++i;
+      continue;
+    }
+    if (format[i + 1] != 'E') {
+      expanded.push_back(format[i]);
+      continue;
+    }
+    if (i + 2 >= format.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported format specifier: %E");
+    }
+    const char next = format[i + 2];
+    if (next == 'C' || next == 'c' || next == 'x' || next == 'X' ||
+        next == 'y' || next == 'Y') {
+      expanded.append(format, i, 3);
+      i += 2;
+      continue;
+    }
+    if (next == '4' && i + 3 < format.size() && format[i + 3] == 'Y') {
+      std::array<char, 16> year_buf{};
+      if (ct.year < 0) {
+        (void)snprintf(year_buf.data(), year_buf.size(), "-%04d", -ct.year);
+      } else {
+        (void)snprintf(year_buf.data(), year_buf.size(), "%04d", ct.year);
+      }
+      expanded.append(year_buf.data());
+      i += 3;
+      continue;
+    }
+    size_t pos = i + 2;
+    bool star = false;
+    int width = -1;
+    if (format[pos] == '*') {
+      star = true;
+      ++pos;
+    } else if (std::isdigit(static_cast<unsigned char>(format[pos])) != 0) {
+      width = 0;
+      while (pos < format.size() &&
+             std::isdigit(static_cast<unsigned char>(format[pos])) != 0) {
+        if (width < 100) {
+          width = (width * 10) + (format[pos] - '0');
+        }
+        ++pos;
+      }
+    }
+    if (pos < format.size() && (star || (width >= 0 && width <= 12)) &&
+        (format[pos] == 'S' || format[pos] == 'f')) {
+      const std::string frac = format_frac(width, star);
+      if (format[pos] == 'S') {
+        std::array<char, 8> sec_buf{};
+        (void)snprintf(sec_buf.data(), sec_buf.size(), "%02d", ct.second);
+        expanded.append(sec_buf.data());
+        if (!frac.empty()) {
+          expanded.push_back('.');
+          expanded.append(frac);
+        }
+      } else {
+        expanded.append(frac);
+      }
+      i = pos;
+      continue;
+    }
+    const size_t end_pos = pos < format.size() ? pos + 1 : format.size();
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "unsupported format specifier: " + format.substr(i, end_pos - i));
+  }
+  format = std::move(expanded);
+  return Status::kSuccess;
+}
+
 // Expands "%s", "%Es", and "%Os" in `format` into decimal UTC epoch seconds so
 // strftime(3) never reinterprets the UTC-normalized `struct tm` using the
 // process's host TZ (mktime-style).
@@ -1466,11 +1604,18 @@ StatusOr<Value> FormatFunction(const std::string& name,
             formatted_item = IntegerToString(arg.value.int_value);
           }
         } else if (arg.type == ValueType::kDouble) {
-          // NOLINTNEXTLINE(modernize-avoid-c-arrays) runtime-sized buffer
-          char buf[64];
-          const auto res =
-              std::to_chars(buf, buf + sizeof(buf), arg.value.double_value);
-          formatted_item.assign(buf, res.ptr);
+          if (std::isnan(arg.value.double_value)) {
+            formatted_item = "nan";
+          } else if (std::isinf(arg.value.double_value)) {
+            formatted_item = arg.value.double_value > 0 ? "inf" : "-inf";
+          } else {
+            const double d =
+                arg.value.double_value == 0.0 ? 0.0 : arg.value.double_value;
+            // NOLINTNEXTLINE(modernize-avoid-c-arrays) runtime-sized buffer
+            char buf[64];
+            const auto res = std::to_chars(buf, buf + sizeof(buf), d);
+            formatted_item.assign(buf, res.ptr);
+          }
         } else {
           formatted_item = arg.AsString();
         }
@@ -2621,23 +2766,38 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value::Array(std::move(combined), std::move(element_type));
     }
+    bool any_bytes = false;
+    bool any_non_bytes = false;
+    for (const auto& value : values) {
+      if (value.IsNull()) {
+        continue;
+      }
+      if (value.type == ValueType::kBytes) {
+        any_bytes = true;
+      } else {
+        any_non_bytes = true;
+      }
+    }
+    if (any_bytes && any_non_bytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "No matching signature for CONCAT/|| with BYTES and "
+                         "non-BYTES arguments");
+    }
+    if (any_null) {
+      return Value();
+    }
     // Materialize non-VARCHAR arguments once: the earlier size pass used to
     // call AsString() a second time for every scalar argument. Own the
     // converted strings up front (reserve keeps the views valid even for
     // short/small-string-optimized payloads), then do a checked size sum and
     // a single append pass.
-    bool any_bytes = false;
     std::vector<std::string> owned;
     std::vector<std::string_view> parts;
     owned.reserve(values.size());
     parts.reserve(values.size());
     size_t total_bytes = 0;
     for (const auto& value : values) {
-      if (value.IsNull()) {
-        return Value();
-      }
       if (value.type == ValueType::kBytes) {
-        any_bytes = true;
         parts.push_back(value.value.varchar_value);
       } else if (value.type == ValueType::kVarChar) {
         parts.push_back(value.value.varchar_value);
@@ -3883,6 +4043,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
       return Value();
     }
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
+        values[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[0].type != values[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TRIM requires matching STRING or BYTES arguments");
+    }
     const std::string s = raw_str(values[0]);
     const std::string cutset =
         values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
@@ -3910,6 +4084,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
       return Value();
     }
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
+        values[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[0].type != values[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LTRIM requires matching STRING or BYTES arguments");
+    }
     const std::string s = raw_str(values[0]);
     const std::string cutset =
         values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
@@ -3932,6 +4120,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
       return Value();
+    }
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
+        values[1].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires STRING or BYTES arguments");
+    }
+    if (values.size() == 2 && values[0].type != values[1].type) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RTRIM requires matching STRING or BYTES arguments");
     }
     const std::string s = raw_str(values[0]);
     const std::string cutset =
@@ -4269,9 +4471,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
     if (len < 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Second argument (length) for " +
-                             std::string(fn_label) + " cannot be negative");
+      return StatusError(StatusCode::kIsInfinity, "Second argument in " +
+                                                      std::string(fn_label) +
+                                                      "() cannot be negative");
     }
     const bool is_bytes =
         (name_view == "byte_left" || values[0].type == ValueType::kBytes);
@@ -4296,9 +4498,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
     if (len < 0) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Second argument (length) for " +
-                             std::string(fn_label) + " cannot be negative");
+      return StatusError(StatusCode::kIsInfinity, "Second argument in " +
+                                                      std::string(fn_label) +
+                                                      "() cannot be negative");
     }
     const bool is_bytes =
         (name_view == "byte_right" || values[0].type == ValueType::kBytes);
@@ -4343,6 +4545,18 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     std::string tmp_storage;
     const std::string_view sv = raw_view(values[0], tmp_storage);
+    if (name_view == "ascii") {
+      if (sv.empty()) {
+        return Value(int64_t{0});
+      }
+      const auto first_byte = static_cast<unsigned char>(sv[0]);
+      if (first_byte > 0x7F) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "Argument to ASCII is not a structurally valid ASCII string");
+      }
+      return Value(static_cast<int64_t>(first_byte));
+    }
     size_t i = 0;
     while (i < sv.size() &&
            (static_cast<unsigned char>(sv[i]) & 0xC0) == 0x80) {
@@ -5780,8 +5994,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       const int isoweek = (static_cast<int>((sd - first_mon).count()) / 7) + 1;
       return Value(static_cast<int64_t>(isoweek));
     }
+    std::string field(name_view.substr(sizeof("extract_") - 1));
+    for (char& ch : field) {
+      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
     return StatusError(StatusCode::kInvalidArgument,
-                       "unsupported extract field: " + std::string(name_view));
+                       "unsupported EXTRACT field: " + field);
   }
   if (name_view == "current_timestamp") {
     if (!values.empty()) {
@@ -5998,6 +6216,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     tm.tm_min = ct.minute;
     tm.tm_sec = ct.second;
     const int64_t tm_epoch_sec = platform::TimeGm(&tm);
+    ExpandNumericTimeZone(fmt, tz_offset_sec);
     // Expand %s/%Es/%Os arithmetically from UTC epoch seconds so strftime(3)
     // does not reinterpret `tm` using the process's host TZ. For
     // FORMAT_TIMESTAMP, undo the display-zone shift so %s renders the true UTC
@@ -6006,6 +6225,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                   ? (tm_epoch_sec - tz_offset_sec)
                                   : tm_epoch_sec;
     ExpandEpochSeconds(fmt, epoch_sec);
+    RETURN_IF_FAIL(ExpandExtendedFormatTokens(fmt, ct));
     // strftime's 0 means both "buffer too small" and "legitimately empty
     // output" (e.g. FORMAT_TIMESTAMP('', ts)); short-circuit empty formats,
     // then grow the buffer up to the cap so long format strings succeed.
@@ -6642,7 +6862,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "GENERATE_ARRAY arguments must not be NaN");
     }
     if (step == 0.0) {
-      return StatusError(StatusCode::kIsInfinity, "Sequence step cannot be 0.");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Sequence step cannot be 0.");
     }
     const bool saw_double =
         values[0].type == ValueType::kDouble ||
@@ -7008,7 +7229,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         if (step.IsUnsigned()) {
           const auto ustep = static_cast<uint64_t>(step.value.int_value);
           if (ustep == 0) {
-            return StatusError(StatusCode::kIsInfinity,
+            return StatusError(StatusCode::kInvalidArgument,
                                "Sequence step cannot be 0.");
           }
           if (start_days > end_days) {
@@ -7048,7 +7269,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value::Array({Value::DateFromDays(start_days)}, "DATE");
     }
     if (step_days == 0 && step_months == 0) {
-      return StatusError(StatusCode::kIsInfinity, "Sequence step cannot be 0.");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Sequence step cannot be 0.");
     }
     if ((step_days >= 0 && step_months >= 0 && start_days > end_days) ||
         (step_days <= 0 && step_months <= 0 && start_days < end_days)) {
@@ -7191,7 +7413,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     if (step_us == 0) {
-      return StatusError(StatusCode::kIsInfinity, "Sequence step cannot be 0.");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Sequence step cannot be 0.");
     }
     std::vector<Value> elements;
     constexpr size_t kMaxGeneratedTimestamps = 1'000'000;

@@ -16,6 +16,7 @@
 #include <regex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -517,6 +518,45 @@ TEST(RegexGuardNestedRepetitionTest, RejectsHexEscapeAndPosixAliasAmbiguity) {
     SCOPED_TRACE(pattern);
     EXPECT_TRUE(RegexPatternHasNestedRepetition(pattern)) << pattern;
   }
+}
+
+TEST(RegexGuardTest, ConcurrentRegexCompilationIsThreadSafe) {
+  constexpr int kThreads = 8;
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < 16; ++i) {
+        const std::string tag =
+            "thr_" + std::to_string(t) + "_" + std::to_string(i);
+        const std::string pat = "^" + tag + "([0-9]+)$";
+        auto raw = CompileCheckedRegex(pat);
+        auto utf8 = CompileCheckedUtf8Regex(tag + ".([a-z]+)");
+        auto rep = ReplaceCheckedRegex(tag + "99", pat, R"(\1)");
+        if (!raw.HasValue() || !utf8.HasValue() || !rep.HasValue() ||
+            rep.Value() != "99") {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kThreads) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (std::thread& w : workers) {
+    w.join();
+  }
+
+  EXPECT_EQ(failures.load(), 0);
 }
 
 }  // namespace tinylamb

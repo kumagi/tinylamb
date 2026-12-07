@@ -1197,7 +1197,7 @@ TEST(FunctionCallTest, GenerateArray_AstEvaluation) {
                                          ConstantValueExp(Value(int64_t{0}))})
           ->TryEvaluate(dummy_row, dummy_schema);
   EXPECT_FALSE(res_zero.HasValue());
-  EXPECT_EQ(res_zero.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(res_zero.GetStatus(), Status::kInvalidArgument);
 
   auto res_non_num =
       FunctionCallExp("generate_array", {ConstantValueExp(Value("a")),
@@ -1251,7 +1251,7 @@ TEST(FunctionCallTest, GenerateDateArray_SafetyAndLimits) {
                                    ConstantValueExp(Value(int64_t{0}))})
                       ->TryEvaluate(dummy_row, dummy_schema);
   EXPECT_FALSE(res_zero.HasValue());
-  EXPECT_EQ(res_zero.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(res_zero.GetStatus(), Status::kInvalidArgument);
 
   auto res_empty = FunctionCallExp("generate_date_array",
                                    {ConstantValueExp(Value("2024-01-03")),
@@ -2375,6 +2375,163 @@ TEST(FunctionCallTest, ModNumericAndFloat64Semantics) {
   ASSERT_TRUE(mod_int_num.HasValue());
   EXPECT_EQ(mod_int_num.Value(), Value::Numeric(Numeric128::FromInt64(1, 0)));
   EXPECT_EQ(mod_dbl_dbl.GetStatus(), Status::kInvalidArgument);
+}
+
+TEST(FunctionCallTest, ConcatAndTrimRejectMixedStringBytesFlavors) {
+  auto concat_str_bytes =
+      ExecuteFunction("concat", {Value("a"), Value::Bytes("b")});
+  auto concat_bytes_int =
+      ExecuteFunction("concat", {Value::Bytes("a"), Value(int64_t{1})});
+  auto concat_bytes_null_str =
+      ExecuteFunction("concat", {Value::Bytes("a"), Value(), Value("b")});
+  auto concat_bytes_bytes =
+      ExecuteFunction("concat", {Value::Bytes("a"), Value::Bytes("b")});
+  auto concat_bytes_null =
+      ExecuteFunction("concat", {Value::Bytes("a"), Value()});
+  auto trim_bytes_str =
+      ExecuteFunction("trim", {Value::Bytes("xxaxx"), Value("x")});
+  auto trim_str_bytes =
+      ExecuteFunction("trim", {Value("xxaxx"), Value::Bytes("x")});
+  auto ltrim_bytes_str =
+      ExecuteFunction("ltrim", {Value::Bytes("xxa"), Value("x")});
+  auto rtrim_str_bytes =
+      ExecuteFunction("rtrim", {Value("axx"), Value::Bytes("x")});
+  auto trim_bytes_bytes =
+      ExecuteFunction("trim", {Value::Bytes("xxaxx"), Value::Bytes("x")});
+
+  EXPECT_EQ(concat_str_bytes.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(concat_bytes_int.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(concat_bytes_null_str.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(concat_bytes_bytes.HasValue());
+  EXPECT_EQ(concat_bytes_bytes.Value(), Value::Bytes("ab"));
+  ASSERT_TRUE(concat_bytes_null.HasValue());
+  EXPECT_TRUE(concat_bytes_null.Value().IsNull());
+  EXPECT_EQ(trim_bytes_str.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(trim_str_bytes.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(ltrim_bytes_str.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(rtrim_str_bytes.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(trim_bytes_bytes.HasValue());
+  EXPECT_EQ(trim_bytes_bytes.Value(), Value::Bytes("a"));
+}
+
+TEST(FunctionCallTest, FormatExtendedTokensAndExtractErrorAndAsciiAndErrors) {
+  auto fmt_e4y = ExecuteFunction(
+      "format_timestamp", {Value("%E4Y"), Value("2026-05-06 07:08:09+00")});
+  auto fmt_es_star = ExecuteFunction(
+      "format_timestamp",
+      {Value("%E4Y-%m-%d %H:%M:%E*S"), Value("2026-05-06 07:08:09.123000+00")});
+  auto fmt_es_6 = ExecuteFunction(
+      "format_timestamp", {Value("%E6S"), Value("2026-05-06 07:08:09.12+00")});
+  auto fmt_bad_em = ExecuteFunction(
+      "format_timestamp", {Value("%E*m"), Value("2026-05-06 07:08:09+00")});
+  auto fmt_bad_ed = ExecuteFunction(
+      "format_timestamp", {Value("%E*d"), Value("2026-05-06 07:08:09+00")});
+  auto extract_epoch =
+      ExecuteFunction("extract_epoch", {Value("2026-05-06 07:08:09+00")});
+  auto fmt_neg_zero = ExecuteFunction("format", {Value("%t"), Value(-0.0)});
+  auto ascii_ok = ExecuteFunction("ascii", {Value("A")});
+  auto ascii_empty = ExecuteFunction("ascii", {Value("")});
+  auto ascii_non_ascii = ExecuteFunction("ascii", {Value("\xC3\xA9x")});
+  auto ascii_bytes = ExecuteFunction("ascii", {Value::Bytes("\xC3\xA9")});
+  auto unicode_non_ascii = ExecuteFunction("unicode", {Value("\xC4\x80")});
+  auto left_neg = ExecuteFunction("left", {Value("abc"), Value(int64_t{-1})});
+  auto right_neg = ExecuteFunction("right", {Value("abc"), Value(int64_t{-1})});
+  auto cast_neg_zero =
+      CastExpressionExp(ConstantValueExp(Value(-0.0)), "STRING")
+          ->TryEvaluate(Row{}, Schema{});
+
+  ASSERT_TRUE(fmt_e4y.HasValue());
+  EXPECT_EQ(fmt_e4y.Value(), Value("2026"));
+  ASSERT_TRUE(fmt_es_star.HasValue());
+  EXPECT_EQ(fmt_es_star.Value(), Value("2026-05-06 07:08:09.123"));
+  ASSERT_TRUE(fmt_es_6.HasValue());
+  EXPECT_EQ(fmt_es_6.Value(), Value("09.120000"));
+  EXPECT_EQ(fmt_bad_em.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(fmt_bad_ed.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(extract_epoch.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(extract_epoch.GetStatus().GetMessage().find("extract_epoch"),
+            std::string::npos);
+  EXPECT_NE(extract_epoch.GetStatus().GetMessage().find("EPOCH"),
+            std::string::npos);
+  ASSERT_TRUE(fmt_neg_zero.HasValue());
+  EXPECT_EQ(fmt_neg_zero.Value(), Value("0"));
+  ASSERT_TRUE(cast_neg_zero.HasValue());
+  EXPECT_EQ(cast_neg_zero.Value(), Value("0"));
+  ASSERT_TRUE(ascii_ok.HasValue());
+  EXPECT_EQ(ascii_ok.Value(), Value(int64_t{65}));
+  ASSERT_TRUE(ascii_empty.HasValue());
+  EXPECT_EQ(ascii_empty.Value(), Value(int64_t{0}));
+  EXPECT_EQ(ascii_non_ascii.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(ascii_bytes.HasValue());
+  EXPECT_EQ(ascii_bytes.Value(), Value(int64_t{0xC3}));
+  ASSERT_TRUE(unicode_non_ascii.HasValue());
+  EXPECT_EQ(unicode_non_ascii.Value(), Value(int64_t{256}));
+  EXPECT_EQ(left_neg.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(left_neg.GetStatus().GetMessage(),
+            "Second argument in LEFT() cannot be negative");
+  EXPECT_EQ(right_neg.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(right_neg.GetStatus().GetMessage(),
+            "Second argument in RIGHT() cannot be negative");
+}
+
+TEST_F(ScalarFunctionSqlTest, ComplianceBatchRegressions) {
+  EXPECT_TRUE(SqlFails("SELECT CONCAT('a', CAST('b' AS BYTES))"));
+  EXPECT_TRUE(SqlFails("SELECT CONCAT(CAST('a' AS BYTES), 1)"));
+  EXPECT_TRUE(SqlFails("SELECT TRIM(CAST('xxaxx' AS BYTES), 'x')"));
+  EXPECT_TRUE(SqlFails("SELECT TRIM('xxaxx', CAST('x' AS BYTES))"));
+  EXPECT_TRUE(SqlFails("SELECT LTRIM(CAST('xxa' AS BYTES), 'x')"));
+  EXPECT_TRUE(SqlFails("SELECT RTRIM('axx', CAST('x' AS BYTES))"));
+
+  EXPECT_EQ(Scalar("SELECT DATE_TRUNC(DATE '2026-01-07', ISOWEEK)"),
+            Value::TryDate("2026-01-05").MoveValue());
+  EXPECT_EQ(Scalar("SELECT DATE_TRUNC(DATE '2026-01-07', WEEK(MONDAY))"),
+            Value::TryDate("2026-01-05").MoveValue());
+  EXPECT_EQ(Scalar("SELECT DATE_TRUNC(DATE '2026-01-07', WEEK(WEDNESDAY))"),
+            Value::TryDate("2026-01-07").MoveValue());
+  EXPECT_EQ(Scalar("SELECT DATE_TRUNC(DATE '2026-01-07', WEEK(THURSDAY))"),
+            Value::TryDate("2026-01-01").MoveValue());
+  EXPECT_EQ(Scalar("SELECT DATETIME_TRUNC(DATETIME '2026-01-07 10:20:30', "
+                   "WEEK(MONDAY))"),
+            Value("2026-01-05 00:00:00"));
+  EXPECT_EQ(Scalar("SELECT TIMESTAMP_TRUNC(TIMESTAMP '2026-01-07 10:20:30+00', "
+                   "ISOWEEK)"),
+            Value("2026-01-05 00:00:00+00"));
+  EXPECT_EQ(Scalar("SELECT LAST_DAY(DATE '2026-01-07', ISOWEEK)"),
+            Value::TryDate("2026-01-11").MoveValue());
+
+  EXPECT_EQ(Scalar("SELECT FORMAT_TIMESTAMP('%E4Y-%m-%d %H:%M:%E*S', TIMESTAMP "
+                   "'2026-05-06 07:08:09.250000+00')"),
+            Value("2026-05-06 07:08:09.25"));
+  EXPECT_EQ(Scalar("SELECT FORMAT_DATE('%E4Y', DATE '2026-05-06')"),
+            Value("2026"));
+  EXPECT_TRUE(SqlFails(
+      "SELECT FORMAT_TIMESTAMP('%E*m', TIMESTAMP '2026-05-06 07:08:09+00')"));
+  EXPECT_TRUE(SqlFails(
+      "SELECT FORMAT_TIMESTAMP('%E*d', TIMESTAMP '2026-05-06 07:08:09+00')"));
+
+  EXPECT_EQ(Scalar("SELECT CAST(-0.0 AS STRING)"), Value("0"));
+  EXPECT_EQ(Scalar("SELECT FORMAT('%t', -0.0)"), Value("0"));
+
+  EXPECT_TRUE(SqlFails("SELECT ASCII(CHR(256))"));
+  EXPECT_TRUE(SqlFails("SELECT ASCII(CONCAT(CHR(233), 'x'))"));
+  EXPECT_EQ(Scalar("SELECT UNICODE(CHR(256))"), Value(int64_t{256}));
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    SqlEngine engine(*db_);
+    auto prepared = engine.Prepare(ctx, "SELECT FROM_HEX('0a1z')");
+    std::string err;
+    if (!prepared.HasValue()) {
+      err = engine.LastError();
+    } else {
+      Row row;
+      EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+      err = prepared.Value()->GetStatus().GetMessage();
+    }
+    EXPECT_NE(err.find("offset 3"), std::string::npos);
+    EXPECT_NE(err.find("0a1z"), std::string::npos);
+    EXPECT_SUCCESS(ctx.txn_.Abort());
+  }
 }
 
 }  // namespace

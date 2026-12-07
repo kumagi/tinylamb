@@ -2206,4 +2206,61 @@ TEST(FullScanIteratorTypedBatchTest, DecodesBytesColumnAndClearsRejectedPlan) {
   db->DeleteAll();
 }
 
+TEST(FullScanIteratorTypedBatchTest,
+     ReleasesPageLatchBeforeReturningForIndexReadGuardOrder) {
+  const std::string prefix = "scan_index_lock_order-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("LockOrderTbl", {Column("id", ValueType::kInt64),
+                                       Column("val", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "LockOrderTbl",
+        IndexSchema("idx_val", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "LockOrderTbl"));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "LockOrderTbl"));
+  ASSERT_EQ(tbl.IndexCount(), 1U);
+  const page_id_t index_root = tbl.GetIndex(0).Root();
+  Iterator scan = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  ASSERT_TRUE(scan.IsValid());
+
+  auto guard = ro.txn_.AcquireIndexReadGuard(index_root);
+  ASSERT_TRUE(guard.HoldsLock());
+  size_t rows = 1;
+  while (true) {
+    ++scan;
+    if (!scan.IsValid()) {
+      break;
+    }
+    ++rows;
+  }
+  guard = TransactionManager::IndexReadGuard{};
+
+  Iterator typed = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+  TypedCellBatch batch;
+  ASSERT_EQ(typed.DecodeNextTypedBatch(&batch, 4), 4U);
+  auto typed_guard = ro.txn_.AcquireIndexReadGuard(index_root);
+  ASSERT_TRUE(typed_guard.HoldsLock());
+  size_t typed_rows = 4;
+  while (size_t n = typed.DecodeNextTypedBatch(&batch, 4)) {
+    typed_rows += n;
+  }
+  typed_guard = TransactionManager::IndexReadGuard{};
+  ASSERT_SUCCESS(ro.Abort());
+
+  EXPECT_EQ(rows, 16U);
+  EXPECT_EQ(typed_rows, 16U);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

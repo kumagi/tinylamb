@@ -10,7 +10,9 @@ Persistent unbounded `{string => string}` LSM-Tree index structures over
   `BPlusTreeIterator` aliases). Backed by `PageManager`'s LSM-Tree store
   (`MemTable` + immutable `LsmSortedRun`s + k-way merge compaction), supporting
   arbitrary key and value sizes without page-size or key-size limits.
-- `index_schema.{hpp,cpp}` (`IndexMode{kNonUnique/kUnique/kVersionedUnique}`),
+- `index_schema.{hpp,cpp}` (`IndexMode{kNonUnique/kUnique/kVersionedUnique/kSearchBigram}`;
+  `kSearchBigram` backs `CREATE SEARCH INDEX` bigram postings and lives in
+  `Table::search_indexes_` separately from ordinary indexes),
   `index.{hpp,cpp}` (`Index{schema, root pid}`).
 - `index_scan_iterator.{hpp,cpp}` — unified scan bound to `Table+Index+Txn`:
   fwd/rev, composite `vector<Value>` keys, non-unique offsets, `IndexOnly`

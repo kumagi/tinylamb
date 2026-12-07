@@ -3004,6 +3004,8 @@ Value ValueFromChunkRow(const TlcsFile::DecodedColumnChunk& chunk,
       return Value(std::bit_cast<double>(chunk.int_cells[row]));
     case ValueType::kVarChar:
       return Value(std::string(chunk.VarcharAt(row)));
+    case ValueType::kBytes:
+      return Value::Bytes(chunk.VarcharAt(row));
     default:
       return {};
   }

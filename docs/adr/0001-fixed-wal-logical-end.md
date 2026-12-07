@@ -11,7 +11,7 @@ fdatasyncが約0.1–3msと大きく変動し、更新のp95/p99とスループ�
 ## 方式
 
 新規のサーバ用WALに限り、セグメントの物理サイズをS+64に固定する。
-[0,S)はLSNデータ領域である。レコード形式はその後 v8（`kLsmPutBatch` 追加、v7 以前は拒否）へ更新済み（wal_format.md 参照）。
+[0,S)はLSNデータ領域である。レコード形式はその後 v9（`kValueChunk` / `kValueSeal` 追加、v8 以前は拒否）へ更新済み（wal_format.md 参照）。
 末尾64バイトに32バイトの論理終端スロットを2個置く。
 各スロットはbig-endianのmagic(u32)、segment index(u64)、generation(u64)、
 logical end(u64)、CRC32C(u32、先頭28バイト対象)を持つ。
@@ -59,7 +59,7 @@ WAL-before-data、own/observed commitの同期バリア、recycle floorは維持
 利用者DBを移行したという記録ではない。
 
 C34で全4,178テスト・失敗0（既存skip 3）、SQL oracle 602秒771入力・不一致0、
-同じ同期commit条件のPG比較を保存した（2026-10-30 記録；当時の旧詳細レポート `../postgresql_twofold_results_2026-10-30.md` はアーカイブ整理で削除済み、WAL レコード本体はその後 [wal_format.md](../wal_format.md) のとおり v8 へ更新済み）。
+同じ同期commit条件のPG比較を保存した（2026-10-30 記録；当時の旧詳細レポート `../postgresql_twofold_results_2026-10-30.md` はアーカイブ整理で削除済み、WAL レコード本体はその後 [wal_format.md](../wal_format.md) のとおり v9 へ更新済み）。
 固定長化単独の寄与は他の変更・I/O変動と分離していないため、比較全体の改善率を
 この形式だけの効果とは主張しない。WAL-before-dataとD4 barrierを省略しないこと、
 既存形式の維持、破損時の既定fail-stopを採用条件として継続する。
