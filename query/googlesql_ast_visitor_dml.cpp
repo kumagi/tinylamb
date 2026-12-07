@@ -1213,6 +1213,7 @@ namespace {
 struct ColumnTypeInfo {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
+  bool is_bool{false};
   uint8_t integer_bits{64};
   bool is_interval{false};
   TextDomain text_domain{TextDomain::kUnspecified};
@@ -1371,9 +1372,14 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
   // Narrow integer spellings share the INT64 storage but keep their declared
   // width: assignments outside the range are rejected (never truncated),
   // matching CAST(x AS INT8) and friends.
-  if (type == "int" || type == "int64" || type == "integer" ||
-      type == "bigint" || type == "bool" || type == "boolean" ||
-      type == "int32" || type == "int16" || type == "int8") {
+  if (type == "bool" || type == "boolean") {
+    info = ColumnTypeInfo{.type = ValueType::kInt64,
+                          .is_unsigned = false,
+                          .is_bool = true,
+                          .integer_bits = 64};
+  } else if (type == "int" || type == "int64" || type == "integer" ||
+             type == "bigint" || type == "int32" || type == "int16" ||
+             type == "int8") {
     info = ColumnTypeInfo{
         .type = ValueType::kInt64,
         .is_unsigned = false,
@@ -1705,6 +1711,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (col_info.is_unsigned) {
         col.SetUnsigned(true);
       }
+      if (col_info.is_bool) {
+        col.SetBool(true);
+      }
       col.SetTextDomain(col_info.text_domain);
       col.SetDeclaredNumericKind(col_info.numeric_kind);
       col.SetMaxLength(col_info.max_length);
@@ -1972,6 +1981,154 @@ StatusOr<int64_t> AssertRowsModifiedValue(const GoogleSqlAstNode& node) {
   return count;
 }
 
+OnConflictAction OnConflictActionFromDetail(const std::string& detail) {
+  constexpr std::string_view kKey = "conflict_action=";
+  const size_t pos = detail.find(kKey);
+  if (pos == std::string::npos) {
+    return OnConflictAction::kNone;
+  }
+  if (pos > 0 &&
+      (std::isalnum(static_cast<unsigned char>(detail[pos - 1])) != 0 ||
+       detail[pos - 1] == '_')) {
+    return OnConflictAction::kNone;
+  }
+  size_t end = pos + kKey.size();
+  while (end < detail.size() &&
+         std::isalpha(static_cast<unsigned char>(detail[end])) != 0) {
+    ++end;
+  }
+  const std::string_view value(detail.data() + pos + kKey.size(),
+                               end - (pos + kKey.size()));
+  if (value == "NOTHING") {
+    return OnConflictAction::kDoNothing;
+  }
+  if (value == "UPDATE") {
+    return OnConflictAction::kDoUpdate;
+  }
+  return OnConflictAction::kNone;
+}
+
+StatusOr<OnConflictClause> ParseOnConflictClause(const GoogleSqlAstNode& node) {
+  OnConflictClause clause;
+  clause.action = OnConflictActionFromDetail(node.detail);
+  if (clause.action == OnConflictAction::kNone) {
+    return AstError<OnConflictClause>(
+        "GoogleSQL AST: unsupported ON CONFLICT action: " + node.detail);
+  }
+  std::vector<const GoogleSqlAstNode*> extra_children;
+  for (const auto& child : node.children) {
+    if (child->kind == "Location" || child->kind == "Hint") {
+      continue;
+    }
+    if (child->kind == "ColumnList") {
+      for (const GoogleSqlAstNode* name : child->Children("Identifier")) {
+        ASSIGN_OR_RETURN(std::string, col_name, (Identifier(*name)));
+        clause.conflict_columns.push_back(std::move(col_name));
+      }
+      continue;
+    }
+    if (child->kind == "UpdateItemList") {
+      if (clause.action != OnConflictAction::kDoUpdate) {
+        return AstError<OnConflictClause>(
+            "GoogleSQL AST: ON CONFLICT DO NOTHING cannot have SET items");
+      }
+      for (const GoogleSqlAstNode* item : child->Children("UpdateItem")) {
+        const GoogleSqlAstNode* set = item->Child("UpdateSetValue");
+        if (set == nullptr || set->children.size() != 2) {
+          return AstError<OnConflictClause>(
+              "GoogleSQL AST: unsupported ON CONFLICT DO UPDATE SET item");
+        }
+        ASSIGN_OR_RETURN(std::string, target_col, (Path(*set->children[0])));
+        ASSIGN_OR_RETURN(Expression, value_expr,
+                         (VisitExpression(*set->children[1])));
+        clause.conflict_updates.emplace_back(std::move(target_col),
+                                             std::move(value_expr));
+      }
+      continue;
+    }
+    extra_children.push_back(child.get());
+  }
+  if (clause.action == OnConflictAction::kDoUpdate) {
+    if (clause.conflict_updates.empty()) {
+      return AstError<OnConflictClause>(
+          "GoogleSQL AST: ON CONFLICT DO UPDATE requires at least one SET "
+          "assignment");
+    }
+    if (extra_children.size() > 1) {
+      return AstError<OnConflictClause>(
+          "GoogleSQL AST: multiple WHERE expressions in ON CONFLICT DO UPDATE");
+    }
+    if (!extra_children.empty()) {
+      ASSIGN_OR_RETURN(Expression, where_expr,
+                       (VisitExpression(*extra_children.front())));
+      clause.conflict_where = std::move(where_expr);
+    }
+  } else if (!extra_children.empty()) {
+    return AstError<OnConflictClause>(
+        "GoogleSQL AST: unexpected clause in ON CONFLICT DO NOTHING");
+  }
+  return clause;
+}
+
+StatusOr<std::vector<NamedExpression>> ParseReturningClause(
+    const GoogleSqlAstNode& node) {
+  if (node.Child("Alias") != nullptr) {
+    return AstError<std::vector<NamedExpression>>(
+        "GoogleSQL AST: INSERT ... THEN RETURN WITH ACTION is not supported");
+  }
+  const GoogleSqlAstNode* select_list = node.Child("SelectList");
+  if (select_list == nullptr) {
+    return AstError<std::vector<NamedExpression>>(
+        "GoogleSQL AST: empty THEN RETURN clause");
+  }
+  std::vector<NamedExpression> items;
+  for (const GoogleSqlAstNode* col : select_list->Children("SelectColumn")) {
+    std::string alias;
+    if (const GoogleSqlAstNode* alias_node = col->Child("Alias")) {
+      ASSIGN_OR_RETURN(std::string, parsed_alias, (Alias(*alias_node)));
+      alias = std::move(parsed_alias);
+    }
+    const GoogleSqlAstNode* expr_node = nullptr;
+    for (const auto& child : col->children) {
+      if (child->kind == "Alias" || child->kind == "Location" ||
+          child->kind == "Hint") {
+        continue;
+      }
+      expr_node = child.get();
+      break;
+    }
+    if (expr_node == nullptr) {
+      return AstError<std::vector<NamedExpression>>(
+          "GoogleSQL AST: empty expression in THEN RETURN");
+    }
+    if (expr_node->kind == "Star") {
+      items.emplace_back("*", ColumnValueExp(ColumnName("*")));
+      continue;
+    }
+    if (expr_node->kind == "DotStar") {
+      const GoogleSqlAstNode* prefix_path = expr_node->Child("PathExpression");
+      if (prefix_path == nullptr) {
+        return AstError<std::vector<NamedExpression>>(
+            "GoogleSQL AST: malformed table.* in THEN RETURN");
+      }
+      ASSIGN_OR_RETURN(std::string, prefix, (Path(*prefix_path)));
+      items.emplace_back("*",
+                         ColumnValueExp(ColumnName(std::move(prefix), "*")));
+      continue;
+    }
+    ASSIGN_OR_RETURN(Expression, expr, (VisitExpression(*expr_node)));
+    if (alias.empty() && expr && expr->Type() == TypeTag::kColumnValue) {
+      alias = expr->AsColumnValue().GetColumnName().name;
+    }
+    items.emplace_back(std::move(alias), std::move(expr));
+  }
+  if (items.empty()) {
+    return AstError<std::vector<NamedExpression>>(
+        "GoogleSQL AST: empty THEN RETURN clause");
+  }
+  return items;
+}
+
 }  // namespace
 
 StatusOr<std::unique_ptr<Statement>> VisitInsert(const GoogleSqlAstNode& root) {
@@ -1979,10 +2136,6 @@ StatusOr<std::unique_ptr<Statement>> VisitInsert(const GoogleSqlAstNode& root) {
   if (path == nullptr) {
     return AstError<std::unique_ptr<Statement>>(
         "GoogleSQL AST: INSERT table missing");
-  }
-  if (root.Child("ReturningClause") != nullptr) {
-    return AstError<std::unique_ptr<Statement>>(
-        "GoogleSQL AST: INSERT ... RETURNING is not supported");
   }
   std::vector<std::string> columns;
   if (const GoogleSqlAstNode* list = root.Child("InsertColumnList")) {
@@ -2027,6 +2180,21 @@ StatusOr<std::unique_ptr<Statement>> VisitInsert(const GoogleSqlAstNode& root) {
   auto statement = std::make_unique<InsertStatement>(
       std::move(hv219518_0), std::move(rows), std::move(columns));
   statement->SetMode(InsertModeFromDetail(root.detail));
+  if (const GoogleSqlAstNode* on_conflict = root.Child("OnConflictClause")) {
+    if (statement->Mode() != InsertMode::kDefault) {
+      return AstError<std::unique_ptr<Statement>>(
+          "GoogleSQL AST: cannot combine INSERT OR IGNORE/UPDATE/REPLACE with "
+          "ON CONFLICT");
+    }
+    ASSIGN_OR_RETURN(OnConflictClause, parsed_conflict,
+                     (ParseOnConflictClause(*on_conflict)));
+    statement->SetOnConflict(std::move(parsed_conflict));
+  }
+  if (const GoogleSqlAstNode* returning = root.Child("ReturningClause")) {
+    ASSIGN_OR_RETURN(std::vector<NamedExpression>, parsed_returning,
+                     (ParseReturningClause(*returning)));
+    statement->SetReturning(std::move(parsed_returning));
+  }
   if (const GoogleSqlAstNode* query = root.Child("Query")) {
     ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, hv219747_0,
                      (VisitQuery(*query)));

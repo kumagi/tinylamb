@@ -3206,7 +3206,7 @@ LIMIT 100)sql";
 inline constexpr std::string_view kQ78Sql = R"sql(WITH ws AS
 (SELECT d_year AS ws_sold_year,
         ws_item_sk,
-        ws_bill_customer_sk ws_customer_sk,
+        ANY_VALUE(ws_bill_customer_sk) ws_customer_sk,
         SUM(ws_quantity) ws_qty,
         SUM(ws_wholesale_cost) ws_wc,
         SUM(ws_sales_price) ws_sp
@@ -3219,7 +3219,7 @@ inline constexpr std::string_view kQ78Sql = R"sql(WITH ws AS
 cs AS
 (SELECT d_year AS cs_sold_year,
         cs_item_sk,
-        cs_bill_customer_sk cs_customer_sk,
+        ANY_VALUE(cs_bill_customer_sk) cs_customer_sk,
         SUM(cs_quantity) cs_qty,
         SUM(cs_wholesale_cost) cs_wc,
         SUM(cs_sales_price) cs_sp
@@ -3232,7 +3232,7 @@ cs AS
 ss AS
 (SELECT d_year AS ss_sold_year,
         ss_item_sk,
-        ss_customer_sk,
+        ANY_VALUE(ss_customer_sk) ss_customer_sk,
         SUM(ss_quantity) ss_qty,
         SUM(ss_wholesale_cost) ss_wc,
         SUM(ss_sales_price) ss_sp

@@ -2530,4 +2530,181 @@ TEST_F(QueryTest, SqlEngineCyclicCteReferenceRejected) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, SqlEngineInsertOnConflictDoNothing) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE oc_nothing (id INT64 PRIMARY KEY, val STRING);");
+  RunSql(ctx, *db_, "INSERT INTO oc_nothing VALUES (1, 'a'), (2, 'b');");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> res1 = engine.Execute(
+      ctx,
+      "INSERT INTO oc_nothing VALUES (1, 'x'), (3, 'c'), (3, 'dup') "
+      "ON CONFLICT DO NOTHING;");
+  ASSERT_TRUE(res1.HasValue()) << engine.LastError();
+  EXPECT_EQ(res1.Value().AffectedRows(), 1);
+
+  StatusOr<QueryResult> res2 =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_nothing VALUES (2, 'y'), (4, 'd') "
+                     "ON CONFLICT (id) DO NOTHING;");
+  ASSERT_TRUE(res2.HasValue()) << engine.LastError();
+  EXPECT_EQ(res2.Value().AffectedRows(), 1);
+
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT id, val FROM oc_nothing ORDER BY id;"),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value("a")}),
+                              Row({Value(int64_t{2}), Value("b")}),
+                              Row({Value(int64_t{3}), Value("c")}),
+                              Row({Value(int64_t{4}), Value("d")})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, SqlEngineInsertOnConflictDoUpdate) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE oc_upd (id INT64 PRIMARY KEY, val STRING, cnt INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO oc_upd VALUES (1, 'old', 10), (2, 'keep', 20);");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> res =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_upd VALUES (1, 'new', 5), (3, 'fresh', 1) "
+                     "ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, "
+                     "cnt = oc_upd.cnt + EXCLUDED.cnt;");
+  ASSERT_TRUE(res.HasValue()) << engine.LastError();
+  EXPECT_EQ(res.Value().AffectedRows(), 2);
+
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT id, val, cnt FROM oc_upd ORDER BY id;"),
+            (std::vector<Row>{
+                Row({Value(int64_t{1}), Value("new"), Value(int64_t{15})}),
+                Row({Value(int64_t{2}), Value("keep"), Value(int64_t{20})}),
+                Row({Value(int64_t{3}), Value("fresh"), Value(int64_t{1})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, SqlEngineInsertOnConflictDoUpdateWhere) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE oc_where (id INT64 PRIMARY KEY, val STRING, "
+         "ver INT64);");
+  RunSql(ctx, *db_, "INSERT INTO oc_where VALUES (1, 'a', 1), (2, 'b', 1);");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> res = engine.Execute(
+      ctx,
+      "INSERT INTO oc_where VALUES (1, 'a', 99), (2, 'b2', 99), (3, 'c', 1) "
+      "ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, ver = ver + 1 "
+      "WHERE oc_where.val <> EXCLUDED.val;");
+  ASSERT_TRUE(res.HasValue()) << engine.LastError();
+  EXPECT_EQ(res.Value().AffectedRows(), 2);
+
+  EXPECT_EQ(RunSql(ctx, *db_, "SELECT id, val, ver FROM oc_where ORDER BY id;"),
+            (std::vector<Row>{
+                Row({Value(int64_t{1}), Value("a"), Value(int64_t{1})}),
+                Row({Value(int64_t{2}), Value("b2"), Value(int64_t{2})}),
+                Row({Value(int64_t{3}), Value("c"), Value(int64_t{1})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, SqlEngineInsertOnConflictSecondaryUniqueIndex) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_,
+         "CREATE TABLE oc_uniq (id INT64 PRIMARY KEY, email STRING, "
+         "score INT64);");
+  RunSql(ctx, *db_, "CREATE UNIQUE INDEX idx_oc_email ON oc_uniq(email);");
+  RunSql(ctx, *db_,
+         "INSERT INTO oc_uniq VALUES (1, 'a@x.com', 10), (2, 'b@x.com', 20);");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> res1 = engine.Execute(
+      ctx,
+      "INSERT INTO oc_uniq VALUES (10, 'a@x.com', 50), (3, 'c@x.com', 30) "
+      "ON CONFLICT (email) DO NOTHING;");
+  ASSERT_TRUE(res1.HasValue()) << engine.LastError();
+  EXPECT_EQ(res1.Value().AffectedRows(), 1);
+
+  StatusOr<QueryResult> res2 = engine.Execute(
+      ctx,
+      "INSERT INTO oc_uniq VALUES (99, 'b@x.com', 7) "
+      "ON CONFLICT (email) DO UPDATE SET score = oc_uniq.score + "
+      "EXCLUDED.score;");
+  ASSERT_TRUE(res2.HasValue()) << engine.LastError();
+  EXPECT_EQ(res2.Value().AffectedRows(), 1);
+
+  StatusOr<QueryResult> res3 = engine.Execute(
+      ctx,
+      "INSERT INTO oc_uniq VALUES (1, 'z@x.com', 1), (4, 'c@x.com', 2), "
+      "(5, 'e@x.com', 5) ON CONFLICT DO NOTHING;");
+  ASSERT_TRUE(res3.HasValue()) << engine.LastError();
+  EXPECT_EQ(res3.Value().AffectedRows(), 1);
+
+  EXPECT_EQ(
+      RunSql(ctx, *db_, "SELECT id, email, score FROM oc_uniq ORDER BY id;"),
+      (std::vector<Row>{
+          Row({Value(int64_t{1}), Value("a@x.com"), Value(int64_t{10})}),
+          Row({Value(int64_t{2}), Value("b@x.com"), Value(int64_t{27})}),
+          Row({Value(int64_t{3}), Value("c@x.com"), Value(int64_t{30})}),
+          Row({Value(int64_t{5}), Value("e@x.com"), Value(int64_t{5})})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, SqlEngineInsertOnConflictRejectsInvalidTarget) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE oc_bad (id INT64 PRIMARY KEY, val STRING);");
+  RunSql(ctx, *db_, "CREATE TABLE oc_nopk (id INT64, val STRING);");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> non_unique =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_bad VALUES (1, 'a') "
+                     "ON CONFLICT (val) DO NOTHING;");
+  EXPECT_EQ(non_unique.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  StatusOr<QueryResult> unknown_col =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_bad VALUES (1, 'a') "
+                     "ON CONFLICT (no_such_col) DO NOTHING;");
+  EXPECT_EQ(unknown_col.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  StatusOr<QueryResult> no_pk_update =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_nopk VALUES (1, 'a') "
+                     "ON CONFLICT DO UPDATE SET val = EXCLUDED.val;");
+  EXPECT_EQ(no_pk_update.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, SqlEngineInsertOnConflictReturning) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE oc_ret (id INT64 PRIMARY KEY, val STRING);");
+  RunSql(ctx, *db_, "INSERT INTO oc_ret VALUES (1, 'a'), (2, 'b');");
+
+  SqlEngine engine(*db_);
+  StatusOr<QueryResult> res1 =
+      engine.Execute(ctx,
+                     "INSERT INTO oc_ret VALUES (1, 'skip'), (3, 'c') "
+                     "ON CONFLICT (id) DO NOTHING THEN RETURN id, val;");
+  ASSERT_TRUE(res1.HasValue()) << engine.LastError();
+  EXPECT_EQ(res1.Value().ColumnNames(),
+            (std::vector<std::string>{"id", "val"}));
+  EXPECT_EQ(res1.Value().Collect(),
+            (std::vector<Row>{Row({Value(int64_t{3}), Value("c")})}));
+
+  StatusOr<QueryResult> res2 = engine.Execute(
+      ctx,
+      "INSERT INTO oc_ret VALUES (1, 'a'), (2, 'b_new'), (4, 'd') "
+      "ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val "
+      "WHERE oc_ret.val <> EXCLUDED.val THEN RETURN *;");
+  ASSERT_TRUE(res2.HasValue()) << engine.LastError();
+  EXPECT_EQ(res2.Value().ColumnNames(),
+            (std::vector<std::string>{"id", "val"}));
+  EXPECT_EQ(res2.Value().Collect(),
+            (std::vector<Row>{Row({Value(int64_t{2}), Value("b_new")}),
+                              Row({Value(int64_t{4}), Value("d")})}));
+
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

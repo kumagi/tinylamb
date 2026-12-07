@@ -2709,11 +2709,334 @@ bool GroupingCoreCovers(const Schema& schema,
   });
 }
 
+bool IsUniqueNotNullKey(const Column& col) {
+  const Constraint::ConstraintType ctype = col.GetConstraint().ctype;
+  return ctype == Constraint::kPrimaryKey ||
+         (ctype == Constraint::kUnique && col.IsNotNull());
+}
+
+Status ValidateGroupedSelectColumns(const SelectStatement& select,
+                                    TransactionContext& ctx,
+                                    const LiftedCtes* lifted) {
+  const bool grouped =
+      !select.GroupBy().empty() || select.IsGroupAll() ||
+      select.IsGroupByAll() ||
+      std::ranges::any_of(
+          select.SelectList(),
+          [](const NamedExpression& item) {
+            return relational_detail::ContainsAggregate(item.expression);
+          }) ||
+      relational_detail::ContainsAggregate(select.Having()) ||
+      std::ranges::any_of(
+          select.OrderBy(), [](const SelectStatement::OrderByTerm& term) {
+            return relational_detail::ContainsAggregate(term.expression);
+          });
+  if (!grouped || select.Sources().empty()) {
+    return Status::kSuccess;
+  }
+
+  std::vector<Column> combined_columns;
+  for (const SelectSource& source : select.Sources()) {
+    if (source.table.empty() || source.query != nullptr || source.unnest ||
+        source.is_lateral || source.from_nested_join) {
+      return Status::kSuccess;
+    }
+    const std::string qualifier =
+        source.alias.empty() ? source.table : source.alias;
+    const Schema* source_schema = nullptr;
+    std::shared_ptr<Table> table_holder;
+    if (lifted != nullptr) {
+      if (const auto cell = lifted->cells.find(source.table);
+          cell != lifted->cells.end() && cell->second != nullptr) {
+        source_schema = &cell->second->schema;
+      } else if (const auto rec = lifted->recursive.find(source.table);
+                 rec != lifted->recursive.end()) {
+        source_schema = &rec->second.output_schema;
+      }
+    }
+    if (source_schema == nullptr) {
+      StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+      if (!table.HasValue() || table.Value() == nullptr) {
+        return Status::kSuccess;
+      }
+      table_holder = table.MoveValue();
+      source_schema = &table_holder->GetSchema();
+    }
+    const Schema qualified =
+        qualifier.empty()
+            ? *source_schema
+            : relational_detail::QualifySchema(*source_schema, qualifier);
+    for (size_t i = 0; i < qualified.ColumnCount(); ++i) {
+      combined_columns.push_back(qualified.GetColumn(i));
+    }
+  }
+  const Schema input_schema("", std::move(combined_columns));
+
+  const auto resolve_select_alias = [&](std::string_view name) -> Expression {
+    for (const NamedExpression& proj : select.SelectList()) {
+      if (!proj.name.empty() && IdentifierEquals(proj.name, name) &&
+          proj.expression) {
+        return proj.expression;
+      }
+    }
+    return nullptr;
+  };
+  const std::function<Expression(const Expression&)> normalize_expr =
+      [&](const Expression& node) -> Expression {
+    if (!node) {
+      return node;
+    }
+    if (node->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = node->AsColumnValue().GetColumnName();
+      if (col.name.empty() || col.name == "*") {
+        return node;
+      }
+      if (std::optional<slot_t> slot =
+              relational_detail::LocalColumnOffset(input_schema, col);
+          slot.has_value()) {
+        return ColumnValueExp(ColumnName("", "$slot_" + std::to_string(*slot)));
+      }
+      return ColumnValueExp(
+          ColumnName(AsciiToLower(col.schema), AsciiToLower(col.name)));
+    }
+    std::vector<Expression> children = ExpressionChildren(node);
+    if (children.empty()) {
+      return node;
+    }
+    bool changed = false;
+    for (Expression& child : children) {
+      Expression next = normalize_expr(child);
+      if (next.get() != child.get()) {
+        changed = true;
+        child = std::move(next);
+      }
+    }
+    return changed ? WithExpressionChildren(node, std::move(children)) : node;
+  };
+  const auto canonicalize_expr = [&](const Expression& expr) -> std::string {
+    if (!expr) {
+      return {};
+    }
+    Expression normalized = normalize_expr(expr);
+    return normalized ? normalized->ToString() : expr->ToString();
+  };
+  const std::function<Expression(const Expression&,
+                                 std::unordered_set<std::string>&, bool)>
+      substitute_aliases = [&](const Expression& expr,
+                               std::unordered_set<std::string>& visited,
+                               bool prefer_schema) -> Expression {
+    if (!expr || expr->Type() == TypeTag::kAggregateExp ||
+        expr->Type() == TypeTag::kQueryExp) {
+      return expr;
+    }
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (col.schema.empty()) {
+        if (prefer_schema &&
+            relational_detail::LocalColumnOffset(input_schema, col)
+                .has_value()) {
+          return expr;
+        }
+        const std::string lower = AsciiToLower(col.name);
+        if (!visited.contains(lower)) {
+          if (Expression alias_expr = resolve_select_alias(col.name)) {
+            visited.insert(lower);
+            Expression replaced =
+                substitute_aliases(alias_expr, visited, prefer_schema);
+            visited.erase(lower);
+            return replaced;
+          }
+        }
+      }
+      return expr;
+    }
+    std::vector<Expression> children = ExpressionChildren(expr);
+    if (children.empty()) {
+      return expr;
+    }
+    bool changed = false;
+    for (Expression& child : children) {
+      Expression next = substitute_aliases(child, visited, prefer_schema);
+      if (next.get() != child.get()) {
+        changed = true;
+        child = std::move(next);
+      }
+    }
+    return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+  };
+
+  std::unordered_set<slot_t> grouped_slots;
+  std::unordered_set<std::string> grouped_expr_strings;
+  std::unordered_set<std::string> pk_grouped_relations;
+
+  const auto register_group_expr = [&](const Expression& g) {
+    if (!g) {
+      return;
+    }
+    grouped_expr_strings.insert(g->ToString());
+    grouped_expr_strings.insert(canonicalize_expr(g));
+    if (g->Type() == TypeTag::kColumnValue) {
+      const ColumnName& gcol = g->AsColumnValue().GetColumnName();
+      if (std::optional<slot_t> slot =
+              relational_detail::LocalColumnOffset(input_schema, gcol);
+          slot.has_value()) {
+        grouped_slots.insert(*slot);
+        const Column& col_meta = input_schema.GetColumn(*slot);
+        if (IsUniqueNotNullKey(col_meta)) {
+          pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
+        }
+      } else if (gcol.schema.empty()) {
+        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+          if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
+                               gcol.name)) {
+            pk_grouped_relations.insert(AsciiToLower(gcol.name));
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  if (!select.IsGroupAll()) {
+    for (const Expression& g : select.GroupBy()) {
+      if (!g) {
+        continue;
+      }
+      register_group_expr(g);
+      if (g->Type() == TypeTag::kColumnValue) {
+        const ColumnName& gcol = g->AsColumnValue().GetColumnName();
+        if (gcol.schema.empty() &&
+            !relational_detail::LocalColumnOffset(input_schema, gcol)
+                 .has_value()) {
+          if (Expression alias_expr = resolve_select_alias(gcol.name)) {
+            register_group_expr(alias_expr);
+          }
+        }
+      }
+    }
+    if (select.IsGroupByAll()) {
+      for (const NamedExpression& proj : select.SelectList()) {
+        if (!proj.expression ||
+            relational_detail::ContainsAggregate(proj.expression) ||
+            proj.expression->Type() == TypeTag::kWindowFunctionExp) {
+          continue;
+        }
+        if (proj.expression->Type() == TypeTag::kColumnValue &&
+            proj.expression->AsColumnValue().GetColumnName().name == "*") {
+          const std::string& qual =
+              proj.expression->AsColumnValue().GetColumnName().schema;
+          for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+            if (qual.empty() ||
+                IdentifierEquals(input_schema.GetColumn(i).Name().schema,
+                                 qual)) {
+              grouped_slots.insert(i);
+            }
+          }
+        } else {
+          register_group_expr(proj.expression);
+        }
+      }
+    }
+  }
+
+  const std::function<Status(const Expression&, std::string_view,
+                             const StarModifiers*)>
+      validate_expr = [&](const Expression& expr, std::string_view clause_name,
+                          const StarModifiers* star_mods) -> Status {
+    if (!expr || expr->Type() == TypeTag::kAggregateExp) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kQueryExp) {
+      return validate_expr(expr->AsQueryExpression().Test(), clause_name,
+                           nullptr);
+    }
+    if (grouped_expr_strings.contains(expr->ToString()) ||
+        grouped_expr_strings.contains(canonicalize_expr(expr))) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (col.name.empty()) {
+        return Status::kSuccess;
+      }
+      if (col.name == "*") {
+        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+          const Column& c = input_schema.GetColumn(i);
+          if (!col.schema.empty() &&
+              !IdentifierEquals(c.Name().schema, col.schema)) {
+            continue;
+          }
+          if (star_mods != nullptr) {
+            const bool excluded = std::ranges::any_of(
+                star_mods->except_columns, [&](const std::string& ex) {
+                  return IdentifierEquals(ex, c.Name().name);
+                });
+            if (excluded) {
+              continue;
+            }
+          }
+          if (!grouped_slots.contains(i) &&
+              !pk_grouped_relations.contains(AsciiToLower(c.Name().schema))) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                std::string(clause_name) + " expression references column " +
+                    c.Name().name + " which is neither grouped nor aggregated");
+          }
+        }
+        return Status::kSuccess;
+      }
+      const std::optional<slot_t> slot =
+          relational_detail::LocalColumnOffset(input_schema, col);
+      if (!slot.has_value()) {
+        return Status::kSuccess;
+      }
+      if (grouped_slots.contains(*slot) ||
+          pk_grouped_relations.contains(
+              AsciiToLower(input_schema.GetColumn(*slot).Name().schema))) {
+        return Status::kSuccess;
+      }
+      const std::string col_display =
+          col.schema.empty() ? col.name : (col.schema + "." + col.name);
+      return StatusError(StatusCode::kInvalidArgument,
+                         std::string(clause_name) +
+                             " expression references column " + col_display +
+                             " which is neither grouped nor aggregated");
+    }
+    for (const Expression& child : ExpressionChildren(expr)) {
+      RETURN_IF_FAIL(validate_expr(child, clause_name, nullptr));
+    }
+    return Status::kSuccess;
+  };
+
+  for (const NamedExpression& proj : select.SelectList()) {
+    RETURN_IF_FAIL(validate_expr(proj.expression, "SELECT list",
+                                 proj.star_modifiers.get()));
+  }
+  if (select.Having()) {
+    std::unordered_set<std::string> visited;
+    Expression having_resolved =
+        substitute_aliases(select.Having(), visited, /*prefer_schema=*/true);
+    RETURN_IF_FAIL(validate_expr(having_resolved, "HAVING", nullptr));
+  }
+  for (const auto& term : select.OrderBy()) {
+    std::unordered_set<std::string> visited;
+    Expression order_resolved =
+        substitute_aliases(term.expression, visited, /*prefer_schema=*/false);
+    RETURN_IF_FAIL(validate_expr(order_resolved, "ORDER BY", nullptr));
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     const SelectStatement& select, TransactionContext& ctx,
     const LiftedCtes* lifted) {
+  if (Status group_check = ValidateGroupedSelectColumns(select, ctx, lifted);
+      !group_check.ok()) {
+    last_error_ = group_check.GetMessage();
+    return group_check;
+  }
   // Core: FROM + WHERE (+ join conditions) optimized by Cascades.  The
   // projection carries every base column the grouping pipeline needs
   // (select list, GROUP BY, HAVING, ORDER BY); Project re-resolves the real
@@ -5438,6 +5761,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if (!force_relational_fallback_ && !for_update && !has_table_sample &&
       !select->AsStruct() && WhereUsesSearchIndex(*select, ctx)) {
     return emit_relational();
+  }
+  if (select->WithQueries().empty() && sources_plain) {
+    if (Status group_check =
+            ValidateGroupedSelectColumns(*select, ctx, &lifted);
+        !group_check.ok()) {
+      last_error_ = group_check.GetMessage();
+      return group_check;
+    }
   }
   // Self-joins expose the same base relation under two aliases.
   // GROUP BY / HAVING / aggregate statements: the Cascades-optimized

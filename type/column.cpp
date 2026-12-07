@@ -16,8 +16,6 @@
 
 #include "type/column.hpp"
 
-#include "type/vector.hpp"
-
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -33,6 +31,7 @@
 #include "common/log_message.hpp"
 #include "common/string_util.hpp"
 #include "constraint.hpp"
+#include "type/vector.hpp"
 #include "value_type.hpp"
 
 namespace tinylamb {
@@ -180,9 +179,9 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
       *value = Value::VectorFromPayload(payload);
       return Status::kSuccess;
     }
-    return StatusError(StatusCode::kInvalidArgument,
-                       "VECTOR column requires a VECTOR value for column " +
-                           col_name_.name);
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "VECTOR column requires a VECTOR value for column " + col_name_.name);
   }
   if (type_ == ValueType::kInt64) {
     if (value->type == ValueType::kInt64) {
@@ -315,10 +314,9 @@ Encoder& operator<<(Encoder& a, const Column& c) {
   flags |= static_cast<uint8_t>((c.collation_ & 0x03U) << 4U);
   flags |= static_cast<uint8_t>((static_cast<uint8_t>(c.numeric_kind_) & 0x03U)
                                 << 6U);
-  const uint8_t attr_flags =
-      static_cast<uint8_t>((c.not_null_ ? 0x01U : 0U) |
-                           (c.default_value_.has_value() ? 0x02U : 0U) |
-                           (c.is_vector_ ? 0x04U : 0U));
+  const uint8_t attr_flags = static_cast<uint8_t>(
+      (c.not_null_ ? 0x01U : 0U) | (c.default_value_.has_value() ? 0x02U : 0U) |
+      (c.is_vector_ ? 0x04U : 0U) | (c.is_bool_ ? 0x08U : 0U));
   a << c.col_name_ << raw_type << flags << c.integer_bits_ << c.max_length_
     << c.numeric_precision_ << c.numeric_scale_ << c.constraint_ << attr_flags;
   if (c.default_value_.has_value()) {
@@ -340,6 +338,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
   const bool attr_not_null = (attr_flags & 0x01U) != 0U;
   const bool attr_has_default = (attr_flags & 0x02U) != 0U;
   const bool attr_is_vector = (attr_flags & 0x04U) != 0U;
+  const bool attr_is_bool = (attr_flags & 0x08U) != 0U;
   std::optional<Value> decoded_default;
   if (attr_has_default) {
     Value v;
@@ -423,11 +422,14 @@ Decoder& operator>>(Decoder& e, Column& c) {
     }
   }
 
-  if ((attr_flags & ~0x07U) != 0U) {
+  if ((attr_flags & ~0x0FU) != 0U) {
     valid = false;
   }
   if (attr_is_vector &&
       (!is_bytes || max_length == 0 || max_length > kMaxVectorDimension)) {
+    valid = false;
+  }
+  if (attr_is_bool && (!is_int64 || is_unsigned || integer_bits != 64)) {
     valid = false;
   }
   if (!valid) {
@@ -446,6 +448,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
     c.numeric_scale_ = Column::kUnspecifiedNumericScale;
     c.not_null_ = false;
     c.is_vector_ = false;
+    c.is_bool_ = false;
     c.default_value_.reset();
     return e;
   }
@@ -462,6 +465,7 @@ Decoder& operator>>(Decoder& e, Column& c) {
   c.numeric_scale_ = numeric_scale;
   c.not_null_ = attr_not_null;
   c.is_vector_ = attr_is_vector;
+  c.is_bool_ = attr_is_bool;
   c.default_value_ = std::move(decoded_default);
   return e;
 }
@@ -490,6 +494,7 @@ Decoder& DecodeLegacyColumn(Decoder& e, Column& c) {
   c.max_length_ = 0;
   c.numeric_precision_ = 0;
   c.numeric_scale_ = Column::kUnspecifiedNumericScale;
+  c.is_bool_ = false;
   if (raw_type > static_cast<uint8_t>(ValueType::kBytes) ||
       (has_bit7 && !is_int64 && (!is_varchar || c.interval_)) ||
       (decoded_collation > 2) ||
@@ -521,7 +526,8 @@ uint64_t std::hash<tinylamb::Column>::operator()(
   };
   combine(std::hash<tinylamb::ValueType>()(c.Type()));
   combine((c.IsUnsigned() ? 1U : 0U) | (c.IsInterval() ? 2U : 0U) |
-          (c.IsNotNull() ? 4U : 0U) | (c.HasDefault() ? 8U : 0U));
+          (c.IsNotNull() ? 4U : 0U) | (c.HasDefault() ? 8U : 0U) |
+          (c.IsBool() ? 16U : 0U));
   combine(std::hash<uint8_t>()(c.IntegerBits()));
   combine(static_cast<uint64_t>(c.GetTextDomain()));
   combine(std::hash<uint8_t>()(c.GetCollation()));

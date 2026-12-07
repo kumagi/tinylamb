@@ -1384,6 +1384,39 @@ StatusOr<std::unique_ptr<Statement>> BindStatementLiterals(
       } else {
         bound_insert->SetQuery(insert.Query());
       }
+      if (insert.HasOnConflict()) {
+        OnConflictClause bound_conflict;
+        bound_conflict.action = insert.OnConflict().action;
+        bound_conflict.conflict_columns = insert.OnConflict().conflict_columns;
+        bound_conflict.conflict_updates.reserve(
+            insert.OnConflict().conflict_updates.size());
+        for (const auto& [col, expr] : insert.OnConflict().conflict_updates) {
+          ASSIGN_OR_RETURN(Expression, bound_expr,
+                           (BindExpression(expr, parameters, &index)));
+          bound_conflict.conflict_updates.emplace_back(col,
+                                                       std::move(bound_expr));
+        }
+        if (insert.OnConflict().conflict_where != nullptr) {
+          ASSIGN_OR_RETURN(Expression, bound_where,
+                           (BindExpression(insert.OnConflict().conflict_where,
+                                           parameters, &index)));
+          bound_conflict.conflict_where = std::move(bound_where);
+        }
+        bound_insert->SetOnConflict(std::move(bound_conflict));
+      }
+      if (insert.HasReturning()) {
+        std::vector<NamedExpression> bound_returning;
+        bound_returning.reserve(insert.Returning().size());
+        for (const NamedExpression& item : insert.Returning()) {
+          ASSIGN_OR_RETURN(
+              Expression, bound_expr,
+              (BindExpression(item.expression, parameters, &index)));
+          NamedExpression bound_item = item;
+          bound_item.expression = std::move(bound_expr);
+          bound_returning.push_back(std::move(bound_item));
+        }
+        bound_insert->SetReturning(std::move(bound_returning));
+      }
       bound = std::move(bound_insert);
       break;
     }
