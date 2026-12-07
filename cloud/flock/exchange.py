@@ -152,7 +152,6 @@ class Exchange(ExitStack):
         tag = dict(query=query, attempt=attempt)
         buckets = [[] for _ in range(self.size)]
         pending = {dest: [] for dest in self.outputs}
-        pending_sizes = [0] * self.size
         counts = [0] * self.size
         budget = MAX_EXCHANGE
         lock = Lock()
@@ -242,12 +241,9 @@ class Exchange(ExitStack):
                         else:
                             batch = pending[dest]
                             batch.append(row)
-                            if sink is not None:
-                                pending_sizes[dest] += size
-                            if len(batch) == 128 or pending_sizes[dest] >= 256 << 10:
+                            if len(batch) == 128:
                                 sent_bytes += write(self.outputs[dest], tag, batch)
                                 batch.clear()
-                                pending_sizes[dest] = 0
                 if local_batch:
                     sink(local_batch)
                 for dest, stream in self.outputs.items():

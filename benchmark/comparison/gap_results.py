@@ -8,10 +8,51 @@ from pathlib import Path
 from gaps import collect, loss_factor
 
 
+def _norm_number(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
+def protocol_key(row):
+    samples = row.get('samples_tinylamb')
+    sample_count = len(samples) if isinstance(samples, list) else None
+    if row['domain'] == 'olap':
+        repeats = row.get('repeats')
+        if repeats is None:
+            repeats = sample_count
+        return (None, None, None, repeats, None)
+    trials = row.get('trials')
+    if trials is None:
+        trials = sample_count
+    return (_norm_number(row.get('seconds')), trials,
+            _norm_number(row.get('warmup')), None, row.get('history'))
+
+
 def key(row):
     return (row['profile'], row['domain'], row.get('suite'), row.get('rows'),
             row.get('clients'), row['workload'], row['metric'],
-            row.get('reference_engine', 'postgresql'))
+            row.get('reference_engine', 'postgresql'), *protocol_key(row))
+
+
+def load_run(profile, source, reference_engine='postgresql'):
+    source = Path(source)
+    records = [json.loads(s) for s in (source / 'results.jsonl').read_text().splitlines()]
+    protocol_by_case = {}
+    protocol_path = source / 'protocol.json'
+    if protocol_path.is_file():
+        for entry in json.loads(protocol_path.read_text()):
+            protocol_by_case[(entry['workload'], entry['clients'])] = entry
+    rows = []
+    for row in collect(records, profile, reference_engine=reference_engine):
+        row['source'] = str(source)
+        proto = protocol_by_case.get((row['workload'], row.get('clients')))
+        if proto is not None:
+            for field in ('seconds', 'warmup', 'trials', 'history'):
+                if field in proto and proto[field] is not None:
+                    row.setdefault(field, proto[field])
+        rows.append(row)
+    return rows
 
 
 def compare(baseline, following, max_loss=10, inclusive=False):
@@ -64,10 +105,7 @@ def main():
         if '=' not in spec:
             p.error(f'--run expects PROFILE=DIR, got: {spec}')
         profile, directory = spec.split('=', 1)
-        source = Path(directory)
-        records = [json.loads(s) for s in (source / 'results.jsonl').read_text().splitlines()]
-        for row in collect(records, profile, reference_engine=a.reference_engine):
-            row['source'] = str(source)
+        for row in load_run(profile, directory, reference_engine=a.reference_engine):
             subsequent[key(row)] = row
     baseline = json.loads(a.baseline.read_text())['qualified']
     if any(r.get('reference_engine', 'postgresql') != a.reference_engine for r in baseline):

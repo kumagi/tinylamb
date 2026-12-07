@@ -63,7 +63,10 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
             raise ValueError('stored tinylamb median differs from samples')
         if not math.isclose(statistics.median(p['samples_ms']),p['median_ms'],rel_tol=1e-12):
             raise ValueError(f'stored {reference_engine} median differs from samples')
+        repeats = (len(t['samples_ms'])
+                   if len(t['samples_ms']) == len(p['samples_ms']) else None)
         emit('olap',name,'median_ms',t['samples_ms'],p['samples_ms'],suite=suite,rows=rows,
+             repeats=repeats,
              detail_tinylamb=t['detail'],**{'detail_'+reference_engine:p['detail']})
     for (name,clients),engines in oltp.items():
         if set(engines)!= {'tinylamb',reference_engine}:
@@ -73,6 +76,11 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
         if trial_ids[0]!=trial_ids[1] or any(len(ids)!=len(trials) for ids,trials in zip(trial_ids,(t,p))):
             raise ValueError('OLTP trial IDs must match and must not repeat')
         by_trial=({r['trial']:r for r in t},{r['trial']:r for r in p})
+        protocol_extra = {'trials': len(by_trial[0])}
+        for field, coerce in (('seconds', float), ('warmup', float), ('history', str)):
+            vals = {coerce(r[field]) for r in t + p if r.get(field) is not None}
+            if len(vals) == 1:
+                protocol_extra[field] = next(iter(vals))
         for metric in ('tps','p50_ms','p95_ms','p99_ms'):
             # Pair by trial id so both medians are over the SAME trials; filtering
             # None independently on each side could compare different sets.
@@ -86,7 +94,8 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
             emit('tail' if metric in ('p95_ms','p99_ms') else 'oltp',name,metric,
                  trial_values[0],trial_values[1],clients=clients,
                  measured_errors_tinylamb=sum(r['errors'] for r in t),
-                 **{"measured_errors_"+reference_engine:sum(r['errors'] for r in p)})
+                 **{"measured_errors_"+reference_engine:sum(r['errors'] for r in p)},
+                 **protocol_extra)
         if name=='htap':
             for role in ('reader','transaction'):
                 if clients == 1 and role == 'transaction':
@@ -94,7 +103,8 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
                 if all(all(role in r.get('role_tps', {}) for r in trials)
                        for trials in (t, p)):
                     emit('htap',name,role+'_tps',[r['role_tps'][role] for r in t],
-                         [r['role_tps'][role] for r in p],clients=clients)
+                         [r['role_tps'][role] for r in p],clients=clients,
+                         **protocol_extra)
                 # Mixed-request latency can hide a slow reader behind many
                 # short writer requests. Older saved runs may lack this field;
                 # only compare a metric when BOTH sides actually recorded it,
@@ -112,7 +122,8 @@ def collect(records, profile, threshold=10, reference_engine="postgresql"):
                         if not left_vals:
                             continue
                         emit('tail' if metric != 'p50_ms' else 'htap',name,
-                             role+'_'+metric,left_vals,right_vals,clients=clients)
+                             role+'_'+metric,left_vals,right_vals,clients=clients,
+                             **protocol_extra)
     return comparisons
 
 

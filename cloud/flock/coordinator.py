@@ -60,7 +60,7 @@ def _load_json_file(path, label):
 def _validate_cluster(commands):
     if (not isinstance(commands, list) or not commands or
             any(not isinstance(cmd, list) or not cmd or
-                any(not isinstance(arg, str) for arg in cmd)
+                any(not isinstance(arg, (str, Path)) for arg in cmd)
                 for cmd in commands)):
         raise ValueError("expected non-empty JSON array of worker argv arrays")
 
@@ -200,10 +200,16 @@ def run(commands, cap, header, sqls, timeout, transfer_mode=None):
                 if "count_fallback" in gathered[0][0]:
                     details["strategy"] = ("count-threshold-gather-fallback" if gathered[0][0]["count_fallback"]
                                            else "count-threshold-top-k")
+                elif gathered[0][0].get("count_threshold_inert"):
+                    details["strategy"] = f"{plan['strategy']}-single-worker"
+                    details["count_threshold_inert"] = gathered[0][0]["count_threshold_inert"]
                 if "owned_rows" in gathered[0][0]:
                     if sum(s["shuffle_rows"] for s, _ in gathered) != sum(s["owned_rows"] for s, _ in gathered):
                         raise ValueError("incomplete group shuffle")
                     details["strategy"] = "hash-shuffle-final-top-k"
+                elif gathered[0][0].get("group_shuffle_inert"):
+                    details["strategy"] = f"{plan['strategy']}-single-worker"
+                    details["group_shuffle_inert"] = gathered[0][0]["group_shuffle_inert"]
                 if plan["strategy"] == "sharded-transfer":
                     details["transfer_mode"] = transfer_mode or plan["mode"]
             elif joins:
