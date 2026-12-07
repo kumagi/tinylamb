@@ -1960,6 +1960,11 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             ++counts[i];
             break;
           case AggregationType::kMin:
+            if (val.IsArray()) {
+              return FailWith(
+                  StatusError(StatusCode::kInvalidArgument,
+                              "MIN does not support ARRAY arguments"));
+            }
             if (val.type == ValueType::kDouble &&
                 std::isnan(val.value.double_value)) {
               // Any NaN makes the group MIN/MAX NaN (see ground truth).
@@ -1975,6 +1980,11 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             }
             break;
           case AggregationType::kMax:
+            if (val.IsArray()) {
+              return FailWith(
+                  StatusError(StatusCode::kInvalidArgument,
+                              "MAX does not support ARRAY arguments"));
+            }
             if (val.type == ValueType::kDouble &&
                 std::isnan(val.value.double_value)) {
               results[i] = Value(std::numeric_limits<double>::quiet_NaN());

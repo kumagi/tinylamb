@@ -1121,8 +1121,10 @@ TEST_F(RelationalRegressionTest,
   const auto v = ColumnValueExp("v");
   const auto day = ColumnValueExp("day");
   for (const bool ordered : {false, true}) {
-    add("RANK", {}, ordered);
-    add("DENSE_RANK", {}, ordered);
+    if (ordered) {
+      add("RANK", {}, true);
+      add("DENSE_RANK", {}, true);
+    }
     add("COUNT", {}, ordered);
     add("COUNT", {n}, ordered);
     add("SUM", {v}, ordered);

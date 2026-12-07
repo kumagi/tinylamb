@@ -143,7 +143,7 @@ Expression ReplaceSubExpressions(  // NOLINT(misc-no-recursion)
     if (agg_changed) {
       auto fresh = std::make_shared<AggregateExpression>(
           agg.GetType(), agg.Child(), agg.Distinct());
-      fresh->SetIgnoreNulls(agg.IgnoreNulls());
+      fresh->SetNullHandling(agg.GetNullHandling());
       if (agg.Having() != AggregateHavingModifier::kNone || next_having) {
         fresh->SetHaving(agg.Having(), std::move(next_having));
       }
@@ -741,7 +741,7 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
               : qualify_core_expr(a.Child());
       auto fresh = std::make_shared<AggregateExpression>(
           a.GetType(), std::move(qual_child), false);
-      fresh->SetIgnoreNulls(a.IgnoreNulls());
+      fresh->SetNullHandling(a.GetNullHandling());
       if (!a.ArrayElementSqlType().empty()) {
         fresh->SetArrayElementSqlType(a.ArrayElementSqlType());
       }

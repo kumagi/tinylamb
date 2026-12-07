@@ -304,7 +304,7 @@ Expression SubstituteProjectionColumns(  // NOLINT(misc-no-recursion)
     }
     auto rewritten_agg = std::make_shared<AggregateExpression>(
         agg.GetType(), std::move(new_child), agg.Distinct());
-    rewritten_agg->SetIgnoreNulls(agg.IgnoreNulls());
+    rewritten_agg->SetNullHandling(agg.GetNullHandling());
     if (agg.Having() != AggregateHavingModifier::kNone) {
       Expression having_cond = SubstituteProjectionColumns(
           agg.HavingCondition(), projection, projection_alias, valid);

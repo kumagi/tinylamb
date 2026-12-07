@@ -32,6 +32,12 @@ namespace tinylamb {
 // rows whose `cond` value reaches the group-wide MAX (or MIN) of `cond`.
 enum class AggregateHavingModifier : uint8_t { kNone, kMax, kMin };
 
+// GoogleSQL NULL handling modifier (`RESPECT NULLS` / `IGNORE NULLS`).
+// `kDefault` lets each aggregate apply its own GoogleSQL default (e.g.
+// ARRAY_AGG defaults to RESPECT NULLS, while PERCENTILE_CONT/DISC default to
+// IGNORE NULLS).
+enum class NullHandling : uint8_t { kDefault, kRespect, kIgnore };
+
 class AggregateExpression : public ExpressionBase {
  public:
   AggregateExpression(AggregationType type, Expression child,
@@ -50,8 +56,25 @@ class AggregateExpression : public ExpressionBase {
   [[nodiscard]] AggregationType GetType() const { return type_; }
   [[nodiscard]] const Expression& Child() const { return child_; }
   [[nodiscard]] bool Distinct() const { return distinct_; }
-  [[nodiscard]] bool IgnoreNulls() const { return ignore_nulls_; }
-  void SetIgnoreNulls(bool ignore_nulls) { ignore_nulls_ = ignore_nulls; }
+  [[nodiscard]] NullHandling GetNullHandling() const { return null_handling_; }
+  void SetNullHandling(NullHandling handling) {
+    null_handling_ = handling;
+    ignore_nulls_ = (handling == NullHandling::kIgnore);
+  }
+  [[nodiscard]] bool IgnoreNulls() const {
+    return null_handling_ == NullHandling::kIgnore;
+  }
+  [[nodiscard]] bool RespectNulls() const {
+    return null_handling_ == NullHandling::kRespect;
+  }
+  void SetIgnoreNulls(bool ignore_nulls) {
+    SetNullHandling(ignore_nulls ? NullHandling::kIgnore
+                                 : NullHandling::kDefault);
+  }
+  void SetRespectNulls(bool respect_nulls) {
+    SetNullHandling(respect_nulls ? NullHandling::kRespect
+                                  : NullHandling::kDefault);
+  }
   [[nodiscard]] AggregateHavingModifier Having() const { return having_; }
   [[nodiscard]] const Expression& HavingCondition() const {
     return having_cond_;
@@ -139,6 +162,7 @@ class AggregateExpression : public ExpressionBase {
   Expression child_;
   bool distinct_{false};
   bool ignore_nulls_{false};
+  NullHandling null_handling_{NullHandling::kDefault};
   AggregateHavingModifier having_{AggregateHavingModifier::kNone};
   Expression having_cond_;
   std::vector<WindowOrderTerm> inner_order_by_;

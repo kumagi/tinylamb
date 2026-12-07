@@ -671,10 +671,11 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           return group_first(current_group + offset);
         }
         case WindowFrameBoundType::kUnboundedFollowing:
-          // Same as the ROWS branch (start = last row): the frame starts at
-          // the last peer group.  (The SQL frontend rejects this spelling;
-          // the evaluator stays total for direct callers.)
-          return group_first(group_count - 1);
+          // GoogleSQL forbids UNBOUNDED FOLLOWING as a frame start bound.
+          frame_error =
+              StatusError(StatusCode::kInvalidArgument,
+                          "Window frame start cannot be UNBOUNDED FOLLOWING");
+          return std::nullopt;
       }
       return std::nullopt;
     };
@@ -682,7 +683,11 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         [&](const WindowFrameBound& bound) -> std::optional<size_t> {
       switch (bound.type) {
         case WindowFrameBoundType::kUnboundedPreceding:
-          return size_t{0};
+          // GoogleSQL forbids UNBOUNDED PRECEDING as a frame end bound.
+          frame_error =
+              StatusError(StatusCode::kInvalidArgument,
+                          "Window frame end cannot be UNBOUNDED PRECEDING");
+          return std::nullopt;
         case WindowFrameBoundType::kOffsetPreceding: {
           const size_t offset = offset_of(bound);
           // An end bound before the partition start leaves an empty frame.
@@ -1481,7 +1486,9 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
   std::vector<Value> non_null;
   non_null.reserve(values.size());
   for (Value& value : values) {
-    if ((fn != "ARRAY_AGG" || window.ignore_nulls) && !value.IsNull()) {
+    if (fn == "APPROX_QUANTILES" && window.respect_nulls) {
+      non_null.push_back(std::move(value));
+    } else if ((fn != "ARRAY_AGG" || window.ignore_nulls) && !value.IsNull()) {
       non_null.push_back(std::move(value));
     }
   }
@@ -1510,13 +1517,21 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
   }
   if (fn == "ARRAY_CONCAT_AGG") {
     // Concatenates ARRAY elements across the frame rows.
+    // GoogleSQL: LIMIT counts non-NULL input arrays (an empty array counts as
+    // 1), not flattened output elements.
     std::vector<Value> merged;
     std::string element_type;
     std::string canonical_type;
     bool has_non_empty_type = false;
+    size_t consumed_arrays = 0;
+    const bool limited = window.inner_limit.has_value();
+    const size_t limit = limited ? *window.inner_limit : 0;
     for (const Value& array : non_null) {
       if (array.IsNull()) {
         continue;
+      }
+      if (limited && consumed_arrays >= limit) {
+        break;
       }
       if (!array.IsArray()) {
         return StatusError(StatusCode::kInvalidArgument,
@@ -1552,6 +1567,10 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       for (const Value& element : elements) {
         merged.push_back(element);
       }
+      ++consumed_arrays;
+    }
+    if (consumed_arrays == 0) {
+      return Value();
     }
     if (element_type.empty()) {
       element_type = "INT64";
@@ -1612,7 +1631,14 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
           static_cast<int64_t>(idx128);  // NOLINT(modernize-use-auto)
       quantiles.push_back(sorted[static_cast<size_t>(idx)]);
     }
-    return Value::Array(std::move(quantiles), ElementSqlTypeOf(sorted[0]));
+    std::string elem_type = "INT64";
+    for (const Value& v : sorted) {
+      if (!v.IsNull()) {
+        elem_type = ElementSqlTypeOf(v);
+        break;
+      }
+    }
+    return Value::Array(std::move(quantiles), std::move(elem_type));
   }
   if (fn == "COUNTIF") {
     int64_t trues = 0;
@@ -1697,6 +1723,12 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
                                      : static_cast<double>(int_total)));
   }
   if (fn == "MIN" || fn == "MAX") {
+    for (const Value& value : non_null) {
+      if (value.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           fn + " does not support ARRAY arguments");
+      }
+    }
     for (const Value& value : non_null) {
       if (value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
@@ -2083,6 +2115,8 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     double p = 0.0;
     if (p_value.type == ValueType::kDouble) {
       p = p_value.value.double_value;
+    } else if (p_value.type == ValueType::kNumeric) {
+      p = p_value.value.numeric_value.ToDouble();
     } else if (p_value.type == ValueType::kInt64) {
       p = static_cast<double>(p_value.value.int_value);
     } else if (p_value.type == ValueType::kVarChar) {
@@ -2130,6 +2164,12 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         }
         // NOLINTEND(bugprone-empty-catch)
       }
+      if (fn == "PERCENTILE_CONT" && !value.IsNull() &&
+          value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
+          value.type != ValueType::kNumeric && !parsed.has_value()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "numeric value required");
+      }
       sorted.push_back({std::move(value), parsed});
     }
     // Give every value one fixed sort key. Pairwise parsing with a text
@@ -2171,14 +2211,27 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       // always yields FLOAT64 even when the rank lands exactly on an
       // element.  Non-numeric elements (e.g. numeric strings) keep their
       // own type.
-      if (hit.type == ValueType::kInt64 || hit.type == ValueType::kDouble) {
+      if (hit.type == ValueType::kInt64 || hit.type == ValueType::kDouble ||
+          hit.type == ValueType::kNumeric) {
         return Value(NumericOf(hit));
       }
       return hit;
     }
-    // Interpolation across a NULL endpoint yields NULL.
-    if (sorted[lo_idx].value.IsNull() || sorted[hi_idx].value.IsNull()) {
+    // GoogleSQL PERCENTILE_CONT with RESPECT NULLS: interpolating between two
+    // NULLs yields NULL, while interpolating between NULL and a non-NULL value
+    // yields the non-NULL value.
+    const bool lo_null = sorted[lo_idx].value.IsNull();
+    const bool hi_null = sorted[hi_idx].value.IsNull();
+    if (lo_null && hi_null) {
       return Value();
+    }
+    if (lo_null) {
+      return Value(
+          sorted[hi_idx].parsed.value_or(NumericOf(sorted[hi_idx].value)));
+    }
+    if (hi_null) {
+      return Value(
+          sorted[lo_idx].parsed.value_or(NumericOf(sorted[lo_idx].value)));
     }
     const double a =
         sorted[lo_idx].parsed.value_or(NumericOf(sorted[lo_idx].value));
@@ -5004,6 +5057,51 @@ StatusOr<Value> EvalFrameNavigationAt(
 
 }  // namespace
 
+Status ValidateWindowFunctionCall(const WindowFunctionCallExpression& window) {
+  if (window.has_frame) {
+    if (window.frame_start.type == WindowFrameBoundType::kUnboundedFollowing) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Window frame start cannot be UNBOUNDED FOLLOWING");
+    }
+    if (window.frame_end.type == WindowFrameBoundType::kUnboundedPreceding) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Window frame end cannot be UNBOUNDED PRECEDING");
+    }
+    if (window.frame_start.type == WindowFrameBoundType::kCurrentRow &&
+        window.frame_end.type == WindowFrameBoundType::kOffsetPreceding) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "Window frame start CURRENT ROW cannot precede PRECEDING end bound");
+    }
+    if (window.frame_start.type == WindowFrameBoundType::kOffsetFollowing &&
+        (window.frame_end.type == WindowFrameBoundType::kOffsetPreceding ||
+         window.frame_end.type == WindowFrameBoundType::kCurrentRow)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Window frame start FOLLOWING cannot precede "
+                         "PRECEDING or CURRENT ROW end bound");
+    }
+  }
+  const std::string& fn = window.function;
+  if ((fn == "RANK" || fn == "DENSE_RANK" || fn == "PERCENT_RANK" ||
+       fn == "CUME_DIST" || fn == "NTILE" || fn == "LAG" || fn == "LEAD") &&
+      window.order_by.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       fn + " requires an ORDER BY clause");
+  }
+  if (fn == "NTILE") {
+    if (window.args.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "NTILE requires an argument");
+    }
+    if (!window.args[0] || !window.args[0]->TouchedColumns().empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "The N value (number of buckets) for the NTILE "
+                         "function must be a constant expression");
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status ComputeOneWindowImpl(TransactionContext& context,
                             const WindowFunctionCallExpression& window,
                             std::vector<Row>& rows, const Schema& schema,
@@ -5011,6 +5109,7 @@ Status ComputeOneWindowImpl(TransactionContext& context,
                             std::vector<Value>* out,
                             const WindowOrderLayout* cached_layout,
                             bool uniform_cell_types) {
+  RETURN_IF_FAIL(ValidateWindowFunctionCall(window));
   const size_t n = rows.size();
   out->assign(n, Value());
   if (n == 0) {
@@ -5661,6 +5760,10 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
     }
     result.input = std::move(input);
     return result;
+  }
+  for (const auto& [window_node, index] : windows) {
+    (void)index;
+    RETURN_IF_FAIL(ValidateWindowFunctionCall(*window_node));
   }
 
   std::optional<size_t> rank_bound;

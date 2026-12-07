@@ -369,6 +369,10 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
       ++state->counts[index];
       break;
     case AggregationType::kMin:
+      if (value.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "MIN does not support ARRAY arguments");
+      }
       // A NaN poisons the whole group (serial ground truth, aggregation.cpp):
       // `value < best` is false for NaN, so without the explicit adoption a
       // NaN arriving after the first value was silently dropped and the
@@ -383,6 +387,10 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
       }
       break;
     case AggregationType::kMax:
+      if (value.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "MAX does not support ARRAY arguments");
+      }
       if (value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
         state->values[index] = value;

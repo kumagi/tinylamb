@@ -50,23 +50,14 @@ StatusOr<ValueType> CommonSetValueType(ValueType left, ValueType right) {
       (left == ValueType::kDouble && right == ValueType::kInt64)) {
     return ValueType::kDouble;
   }
-  // Textual types (STRING / NUMERIC / BIGNUMERIC literals) unify with
-  // numerics by coercing the numeric side to text.
-  const bool left_text = left == ValueType::kVarChar;
-  const bool right_text = right == ValueType::kVarChar;
   // A typed DATE column followed by an untyped string literal keeps the
   // typed side's domain. Converting DATE back to STRING loses date
   // comparison semantics after CREATE TABLE AS SELECT.
+  const bool left_text = left == ValueType::kVarChar;
+  const bool right_text = right == ValueType::kVarChar;
   if ((left == ValueType::kDate && right_text) ||
       (right == ValueType::kDate && left_text)) {
     return ValueType::kDate;
-  }
-  // DATE was handled above; keep only the numeric coercion cases here.
-  if ((left_text &&
-       (right == ValueType::kInt64 || right == ValueType::kDouble)) ||
-      (right_text &&
-       (left == ValueType::kInt64 || left == ValueType::kDouble))) {
-    return ValueType::kVarChar;
   }
   return StatusError(StatusCode::kInvalidArgument,
                      "set operation inputs have incompatible types");
@@ -173,10 +164,6 @@ Status SetOperationExecutor::MaterializeRows(
               value = std::move(date_value);
               continue;
             }
-            if (common_types[column] == ValueType::kVarChar) {
-              value = Value(value.AsString());
-              continue;
-            }
             return StatusError(
                 StatusCode::kInvalidArgument,
                 "set operation value cannot be coerced to common type");
@@ -278,10 +265,6 @@ Status SetOperationExecutor::MaterializeRows(
                     return;
                   }
                   value = date_value.MoveValue();
-                  continue;
-                }
-                if (common_types[column] == ValueType::kVarChar) {
-                  value = Value(value.AsString());
                   continue;
                 }
                 worker_errors[w] = StatusError(
@@ -613,10 +596,6 @@ Status SetOperationExecutor::MaterializePartitioned() {
               return;
             }
             value = date_value.MoveValue();
-            continue;
-          }
-          if (expected == ValueType::kVarChar) {
-            value = Value(value.AsString());
             continue;
           }
           row_error = StatusError(

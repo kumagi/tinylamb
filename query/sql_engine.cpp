@@ -88,6 +88,7 @@
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -2363,6 +2364,313 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
   // cache its single-branch plan under it -- a replay would then serve only
   // the last-prepared branch and silently drop every other one.
   clear_plan_cache_candidate();
+
+  if (PipelineEngineEnabled()) {
+    class PreparedSetOpBranchPlan final : public PlanBase {
+     public:
+      PreparedSetOpBranchPlan(Executor executor, Schema schema)
+          : executor_(std::move(executor)),
+            schema_(std::move(schema)),
+            stats_(TableStatistics(schema_)) {}
+
+      Executor EmitExecutor(TransactionContext& /*txn*/) const override {
+        return executor_;
+      }
+      [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+      [[nodiscard]] const TableStatistics& GetStats() const override {
+        return stats_;
+      }
+      [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
+      [[nodiscard]] size_t AccessRowCount() const override { return 1; }
+      [[nodiscard]] size_t EmitRowCount() const override { return 1; }
+      void Dump(std::ostream& o, int indent) const override {
+        if (executor_ != nullptr) {
+          executor_->Dump(o, indent);
+        } else {
+          o << Indent(static_cast<size_t>(indent)) << "SetOpBranch\n";
+        }
+      }
+      [[nodiscard]] std::string ToString() const override {
+        return "SetOpBranch";
+      }
+      [[nodiscard]] const Executor& GetExecutor() const { return executor_; }
+
+     private:
+      Executor executor_;
+      Schema schema_;
+      TableStatistics stats_;
+    };
+
+    const auto unify_setop_type = [](ValueType left,
+                                     ValueType right) -> StatusOr<ValueType> {
+      if (left == ValueType::kNull) {
+        return right;
+      }
+      if (right == ValueType::kNull || left == right) {
+        return left;
+      }
+      if ((left == ValueType::kInt64 && right == ValueType::kDouble) ||
+          (left == ValueType::kDouble && right == ValueType::kInt64)) {
+        return ValueType::kDouble;
+      }
+      if ((left == ValueType::kDate && right == ValueType::kVarChar) ||
+          (right == ValueType::kDate && left == ValueType::kVarChar)) {
+        return ValueType::kDate;
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "set operation inputs have incompatible types");
+    };
+
+    std::vector<Executor> branch_executors;
+    std::vector<std::vector<ValueType>> branch_types;
+    branch_executors.reserve(terms.size());
+    branch_types.reserve(terms.size());
+    std::vector<std::string> resolved_names = output_names;
+    size_t expected_width = 0;
+
+    for (size_t i = 0; i < terms.size(); ++i) {
+      result_column_names_.clear();
+      result_column_types_.clear();
+      result_columns_.clear();
+      StatusOr<Executor> prepared =
+          PrepareStatement(ctx, std::make_unique<SelectStatement>(*terms[i]));
+      if (!prepared.HasValue()) {
+        return prepared.GetStatus();
+      }
+      if (i == 0 && resolved_names.empty() && !result_column_names_.empty()) {
+        resolved_names = result_column_names_;
+      }
+      const size_t width =
+          std::max(result_column_names_.size(), result_column_types_.size());
+      if (width > 0) {
+        if (expected_width == 0) {
+          expected_width = width;
+        } else if (width != expected_width) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "set operation inputs must have the same column count");
+        }
+      }
+      std::vector<ValueType> btypes = result_column_types_;
+      if (btypes.size() < width) {
+        btypes.resize(width, ValueType::kNull);
+      }
+      // Constant-only / expression-only branches (e.g. `SELECT 2.5` or
+      // `SELECT '10'`) may leave `result_column_types_` as kNull; infer their
+      // literal/cast type so streaming UNION ALL promotes INT64+DOUBLE ->
+      // DOUBLE and rejects INT64+STRING before emitting rows.
+      std::function<ValueType(const Expression&)> infer_expr_type =
+          [&](const Expression& expr) -> ValueType {
+        if (!expr) {
+          return ValueType::kNull;
+        }
+        if (expr->Type() == TypeTag::kConstantValue) {
+          return expr->AsConstantValue().GetValue().type;
+        }
+        if (expr->Type() == TypeTag::kCastExp) {
+          return expr->AsCastExpression().TargetValueType();
+        }
+        if (expr->Type() == TypeTag::kUnaryExp) {
+          const auto& u = expr->AsUnaryExpression();
+          if (u.Op() == UnaryOperation::kMinus) {
+            return infer_expr_type(u.Child());
+          }
+        }
+        if (expr->Type() == TypeTag::kBinaryExp) {
+          const auto& b = expr->AsBinaryExpression();
+          const ValueType lt = infer_expr_type(b.Left());
+          const ValueType rt = infer_expr_type(b.Right());
+          if (lt == ValueType::kDouble || rt == ValueType::kDouble) {
+            return ValueType::kDouble;
+          }
+          if (lt == ValueType::kInt64 && rt == ValueType::kInt64) {
+            return ValueType::kInt64;
+          }
+        }
+        return ValueType::kNull;
+      };
+      if (terms[i] != nullptr &&
+          terms[i]->SelectList().size() == btypes.size()) {
+        for (size_t c = 0; c < btypes.size(); ++c) {
+          if (btypes[c] == ValueType::kNull) {
+            btypes[c] = infer_expr_type(terms[i]->SelectList()[c].expression);
+          }
+        }
+      }
+      branch_executors.push_back(prepared.MoveValue());
+      branch_types.push_back(std::move(btypes));
+    }
+
+    const size_t schema_width = std::max(expected_width, resolved_names.size());
+    if (resolved_names.size() < schema_width) {
+      resolved_names.resize(schema_width);
+    }
+    std::vector<ValueType> unified_types(schema_width, ValueType::kNull);
+    for (const auto& btypes : branch_types) {
+      for (size_t c = 0; c < btypes.size() && c < schema_width; ++c) {
+        ASSIGN_OR_RETURN(ValueType, common,
+                         unify_setop_type(unified_types[c], btypes[c]));
+        unified_types[c] = common;
+      }
+    }
+
+    std::vector<Plan> branch_plans;
+    branch_plans.reserve(terms.size());
+    for (size_t i = 0; i < terms.size(); ++i) {
+      std::vector<Column> cols;
+      cols.reserve(schema_width);
+      for (size_t c = 0; c < schema_width; ++c) {
+        const ValueType col_type =
+            c < branch_types[i].size() ? branch_types[i][c] : ValueType::kNull;
+        cols.emplace_back(resolved_names[c], col_type);
+      }
+      branch_plans.push_back(std::make_shared<PreparedSetOpBranchPlan>(
+          std::move(branch_executors[i]), Schema("", std::move(cols))));
+    }
+
+    // Build SetOperationPlan tree obeying SQL precedence: INTERSECT binds
+    // tighter than UNION / EXCEPT.
+    std::vector<Plan> folded_plans;
+    folded_plans.reserve(branch_plans.size());
+    std::vector<SetOperationKind> low_ops;
+    low_ops.reserve(pair_kinds.size());
+    folded_plans.push_back(std::move(branch_plans.front()));
+    for (size_t i = 0; i + 1 < branch_plans.size(); ++i) {
+      const SetOperationKind operation = pair_kinds[i];
+      if (operation == SetOperationKind::kIntersect ||
+          operation == SetOperationKind::kIntersectAll) {
+        folded_plans.back() = std::make_shared<SetOperationPlan>(
+            std::vector<Plan>{std::move(folded_plans.back()),
+                              std::move(branch_plans[i + 1])},
+            operation);
+      } else {
+        low_ops.push_back(operation);
+        folded_plans.push_back(std::move(branch_plans[i + 1]));
+      }
+    }
+    Plan root_plan = std::move(folded_plans.front());
+    size_t j = 1;
+    while (j < folded_plans.size()) {
+      const SetOperationKind operation = low_ops[j - 1];
+      if (operation == SetOperationKind::kUnionAll) {
+        std::vector<Plan> concat_children;
+        concat_children.push_back(std::move(root_plan));
+        while (j < folded_plans.size() &&
+               low_ops[j - 1] == SetOperationKind::kUnionAll) {
+          concat_children.push_back(std::move(folded_plans[j]));
+          ++j;
+        }
+        root_plan = std::make_shared<SetOperationPlan>(
+            std::move(concat_children), SetOperationKind::kUnionAll);
+      } else {
+        root_plan = std::make_shared<SetOperationPlan>(
+            std::vector<Plan>{std::move(root_plan), std::move(folded_plans[j])},
+            operation);
+        ++j;
+      }
+    }
+
+    PipelineLoweringOptions opts;
+    opts.custom_plan_lowerer = [](const Plan& plan, TransactionContext& /*txn*/,
+                                  PipelineGraph* /*graph*/,
+                                  LoweredStream* out) -> StatusOr<bool> {
+      if (const auto* branch =
+              dynamic_cast<const PreparedSetOpBranchPlan*>(plan.get())) {
+        out->source = std::make_shared<StreamingExecutorSource>(
+            branch->GetExecutor(), "SetOpBranch");
+        out->operators.clear();
+        out->schema = branch->GetSchema();
+        out->scan_origin.reset();
+        return true;
+      }
+      return false;
+    };
+
+    std::vector<TopNExecutor::Key> ties_keys;
+    if (!select.OrderBy().empty()) {
+      std::vector<OocSortSink::KeySpec> sort_keys;
+      sort_keys.reserve(select.OrderBy().size());
+      for (const auto& term : select.OrderBy()) {
+        Expression key = term.expression;
+        std::optional<slot_t> key_slot;
+        if (const std::optional<int64_t> ordinal_value =
+                ConstantIntegerOrdinal(key);
+            ordinal_value.has_value()) {
+          if (*ordinal_value < 1 ||
+              std::cmp_greater(*ordinal_value, resolved_names.size())) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "ORDER BY ordinal out of range");
+          }
+          const auto ordinal = static_cast<size_t>(*ordinal_value);
+          key = ReapplyCollation(
+              ColumnValueExp(ColumnName(resolved_names[ordinal - 1])), key);
+          if (CollationOfExpression(key) == Collation::kNone) {
+            key_slot = static_cast<slot_t>(ordinal - 1);
+          }
+        } else if (const std::optional<CollatedOrdinal> collated =
+                       AsCollatedOrdinal(key);
+                   collated.has_value()) {
+          if (collated->ordinal < 1 ||
+              std::cmp_greater(collated->ordinal, resolved_names.size())) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "ORDER BY ordinal out of range");
+          }
+          const auto ordinal = static_cast<size_t>(collated->ordinal);
+          key = ApplyCollationSpec(
+              ColumnValueExp(ColumnName(resolved_names[ordinal - 1])),
+              collated->spec);
+        }
+        const auto collation = CollationOfExpression(key);
+        if (select.WithTies()) {
+          ties_keys.push_back(TopNExecutor::Key{.expression = key,
+                                                .ascending = term.ascending,
+                                                .nulls_first = term.nulls_first,
+                                                .collation = collation});
+        } else {
+          sort_keys.push_back(OocSortSink::KeySpec{
+              .expression = std::move(key),
+              .ascending = term.ascending,
+              .nulls_first = term.nulls_first,
+              .collation = collation,
+              .column_slot = key_slot,
+          });
+        }
+      }
+      if (!select.WithTies()) {
+        opts.post_sort_keys = std::move(sort_keys);
+        if (select.HasLimit()) {
+          opts.post_limit = select.Limit();
+        }
+        opts.post_offset = select.Offset();
+      }
+    } else if (select.HasLimit() || select.Offset() > 0) {
+      if (select.HasLimit()) {
+        opts.post_limit = select.Limit();
+      }
+      opts.post_offset = select.Offset();
+    }
+
+    result_column_names_ = resolved_names;
+    result_column_types_ = unified_types;
+    result_columns_.clear();
+
+    ASSIGN_OR_RETURN(Executor, lowered,
+                     PipelineLowering::LowerToExecutor(root_plan, ctx, opts));
+    if (select.WithTies() && !ties_keys.empty()) {
+      const size_t ties_limit = select.HasLimit()
+                                    ? select.Limit()
+                                    : std::numeric_limits<size_t>::max();
+      std::vector<Column> cols;
+      cols.reserve(resolved_names.size());
+      for (size_t c = 0; c < resolved_names.size(); ++c) {
+        cols.emplace_back(resolved_names[c], unified_types[c]);
+      }
+      return std::make_shared<TopNExecutor>(
+          std::move(lowered), Schema("", std::move(cols)), std::move(ties_keys),
+          ties_limit, select.Offset(), /*with_ties=*/true);
+    }
+    return lowered;
+  }
   const bool can_short_circuit_disjoint_limit =
       tree != nullptr && tree->grouped && tree->disjoint_ordered_by_head &&
       select.HasLimit() && !select.WithTies() && !select.UnionDistinct() &&

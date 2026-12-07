@@ -184,7 +184,7 @@ std::shared_ptr<AggregateExpression> CloneAggregate(
     const AggregateExpression& source, bool distinct) {
   auto copy = std::make_shared<AggregateExpression>(source.GetType(),
                                                     source.Child(), distinct);
-  copy->SetIgnoreNulls(source.IgnoreNulls());
+  copy->SetNullHandling(source.GetNullHandling());
   if (source.Having() != AggregateHavingModifier::kNone) {
     copy->SetHaving(source.Having(), source.HavingCondition());
   }
@@ -1648,7 +1648,8 @@ void AppendIdentityExpression(IdentityBuffer& out,
     case TypeTag::kAggregateExp: {
       const auto& aggregate = expression->AsAggregateExpression();
       out << static_cast<int>(aggregate.GetType()) << ':'
-          << aggregate.Distinct() << ':' << aggregate.IgnoreNulls() << ':'
+          << aggregate.Distinct() << ':'
+          << static_cast<int>(aggregate.GetNullHandling()) << ':'
           << static_cast<int>(aggregate.Having()) << ':';
       AppendIdentityExpression(out, aggregate.Child());
       out << ':';

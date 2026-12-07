@@ -17,8 +17,6 @@ Read before designing, cite when changing behavior. Most binding first:
   proposals (`0002`).
 - `executor/` — physical execution engine manual (`00-index.md`..`90-data-modification.md`).
 - `opt/` — Cascades optimizer guide (`00-index.md` + `part1-foundations/` + `part2-rules/`).
-- `ir/` — TinylambIR (experimental, not implemented): compressed-column IR design,
-  codec primitive decomposition, scheme census, and the High-layer v0.1 spec (`ir/00-index.md`).
 - `jit_profile.md` — JIT measurements. `distributed*.md` (+
   `distributed.md` at root) — unimplemented distributed Raft/membership/migration design archive (`review/` holds its reviews).
 - `design.md` — historical baseline design notes (D1–D11; storage/txn/WAL/optimizer).

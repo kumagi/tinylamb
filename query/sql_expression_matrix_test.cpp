@@ -362,8 +362,7 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       // P458: subscripting a Materialize-heavy base call (JSON_VALUE_ARRAY)
       // in SELECT used to fall through to the AST evaluator and die with
       // "Function calls are not yet executable: array_element_offset".
-      {"SELECT JSON_VALUE_ARRAY('[null, 2]', '$')[OFFSET(0)]",
-       R"sql("null")sql"},
+      {"SELECT JSON_VALUE_ARRAY('[null, 2]', '$')[OFFSET(0)]", "NULL"},
       {"SELECT JSON_VALUE_ARRAY('[null, 2]', '$')[ORDINAL(2)]", R"sql("2")sql"},
       {"SELECT ARRAY_LENGTH([])", "0"},
       {"SELECT ARRAY_LENGTH([1, NULL, 3])", "3"},
@@ -386,7 +385,7 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       {R"(SELECT JSON_EXTRACT('{"a": [1, 2.5, null, "s"]}', '$.a[1]'))",
        R"sql("2.5")sql"},
       {R"(SELECT JSON_EXTRACT('{"a": [1, 2.5, null, "s"]}', '$.a[2]'))",
-       R"sql("null")sql"},
+       "NULL"},
       {R"(SELECT JSON_EXTRACT('{"a": [1, 2.5, null, "s"]}', '$.a[3]'))",
        R"("\"s\"")"},
       {R"(SELECT JSON_EXTRACT('{"a": {"b": {"c": 1}}}', '$.a.b.c'))",
@@ -398,7 +397,7 @@ TEST_F(SqlExpressionMatrixTest, PinnedScalarTable) {
       {R"(SELECT JSON_EXTRACT('{"a": "quote\" inside"}', '$.a'))", "NULL"},
       {R"(SELECT JSON_EXTRACT('"top"', '$'))", R"("\"top\"")"},
       {"SELECT JSON_EXTRACT('123', '$')", R"sql("123")sql"},
-      {"SELECT JSON_EXTRACT('null', '$')", R"sql("null")sql"},
+      {"SELECT JSON_EXTRACT('null', '$')", "NULL"},
       {R"sql(SELECT JSON_QUERY('{"a": [1]}', '$.a'))sql", R"sql("[1]")sql"},
       {R"sql(SELECT JSON_QUERY_ARRAY('{"a": [1, 2]}', '$.a'))sql",
        R"sql(ARRAY<STRING>["1", "2"])sql"},

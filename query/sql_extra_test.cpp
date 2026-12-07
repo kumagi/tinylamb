@@ -927,6 +927,9 @@ TEST_F(WindowEvalDirectTest, FrameErrorsAbortWithPinnedDiagnosis) {
   auto ntile = std::make_shared<WindowFunctionCallExpression>();
   ntile->function = "NTILE";
   ntile->args = {ConstantValueExp(Value(0))};
+  ntile->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                     .ascending = true,
+                                     .nulls_first = std::nullopt}};
   EXPECT_DEATH(Apply(ntile), "for the NTILE function must be positive");
 
   auto nth = std::make_shared<WindowFunctionCallExpression>();
@@ -1414,6 +1417,101 @@ TEST_F(SqlUdfTest, UnionByNameAndGroupByAllStarAndFullUnpivot) {
   EXPECT_EQ(up_rows[0][1], Value(int64_t{1}));
   EXPECT_EQ(up_rows[1][0], Value(std::string("b")));
   EXPECT_TRUE(up_rows[1][1].IsNull());
+}
+
+TEST_F(SqlUdfTest, ArrayStructEqualityAndNestedFieldNamesAndCast) {
+  const auto eq_rows = RunSql(engine_.get(), context_.get(),
+                              "SELECT ARRAY<STRUCT<x INT64>>[STRUCT(5 AS x)] = "
+                              "ARRAY<STRUCT<y INT64>>[STRUCT(5 AS y)]");
+  ASSERT_EQ(eq_rows.size(), 1U);
+  EXPECT_EQ(eq_rows[0][0], Value(int64_t{1}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE arr_struct_t (id INT64, a ARRAY<STRUCT<x INT64>>)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO arr_struct_t VALUES "
+         "(1, ARRAY<STRUCT<x INT64>>[STRUCT(5 AS x)]), "
+         "(2, ARRAY<STRUCT<y INT64>>[STRUCT(5 AS y)])");
+
+  const auto where_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*) FROM arr_struct_t WHERE a = [STRUCT(5 AS r)]");
+  ASSERT_EQ(where_rows.size(), 1U);
+  EXPECT_EQ(where_rows[0][0], Value(int64_t{2}));
+
+  const auto group_rows = RunSql(engine_.get(), context_.get(),
+                                 "SELECT COUNT(DISTINCT a) FROM arr_struct_t");
+  ASSERT_EQ(group_rows.size(), 1U);
+  EXPECT_EQ(group_rows[0][0], Value(int64_t{1}));
+
+  const auto cast_struct =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT CAST(STRUCT('x') AS STRUCT<arr STRING>).arr");
+  ASSERT_EQ(cast_struct.size(), 1U);
+  EXPECT_EQ(cast_struct[0][0], Value("x"));
+
+  const auto nested_ctor = RunSql(engine_.get(), context_.get(),
+                                  "SELECT ARRAY<STRUCT<a STRUCT<b "
+                                  "INT64>>>[STRUCT(STRUCT(2))][OFFSET(0)].a.b");
+  ASSERT_EQ(nested_ctor.size(), 1U);
+  EXPECT_EQ(nested_ctor[0][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlUdfTest, JsonStrictConvertersPathAndCastFormat) {
+  const auto json_nulls =
+      RunSql(engine_.get(), context_.get(),
+             R"(SELECT JSON_EXTRACT('{"a":null}', '$.a') IS NULL, )"
+             R"(JSON_QUERY('null', '$') IS NULL, )"
+             R"(JSON_VALUE_ARRAY('[null,2]', '$')[OFFSET(0)] IS NULL, )"
+             R"(JSON_EXTRACT('{"a":1}', '$.a.'), )"
+             R"(JSON_EXTRACT('[1,2]', '$[-1]') IS NULL)");
+  ASSERT_EQ(json_nulls.size(), 1U);
+  EXPECT_EQ(json_nulls[0][0], Value(int64_t{1}));
+  EXPECT_EQ(json_nulls[0][1], Value(int64_t{1}));
+  EXPECT_EQ(json_nulls[0][2], Value(int64_t{1}));
+  EXPECT_EQ(json_nulls[0][3], Value("1"));
+  EXPECT_EQ(json_nulls[0][4], Value(int64_t{1}));
+
+  auto expect_runtime_error = [&](const std::string& sql) {
+    EXPECT_THROW((void)RunSql(engine_.get(), context_.get(), sql),
+                 std::runtime_error)
+        << sql;
+  };
+  expect_runtime_error(R"(SELECT JSON_EXTRACT('{"a":1}', '$.a['))");
+  expect_runtime_error(R"(SELECT JSON_EXTRACT('{"a":1}', ''))");
+  expect_runtime_error(R"(SELECT JSON_EXTRACT('{"a":1}', '$[*]'))");
+  expect_runtime_error(R"(SELECT JSON_EXTRACT('{"a":1}', 'lax $.a'))");
+
+  const auto strict_conv =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT INT64(JSON '1'), FLOAT64(JSON '1.5'), BOOL(JSON 'true'), "
+             "SAFE.INT64(JSON '1.9') IS NULL");
+  ASSERT_EQ(strict_conv.size(), 1U);
+  EXPECT_EQ(strict_conv[0][0], Value(int64_t{1}));
+  EXPECT_DOUBLE_EQ(strict_conv[0][1].value.double_value, 1.5);
+  EXPECT_EQ(strict_conv[0][2], Value(int64_t{1}));
+  EXPECT_EQ(strict_conv[0][3], Value(int64_t{1}));
+
+  expect_runtime_error("SELECT INT64(JSON '1.9')");
+
+  const auto cast_fmt =
+      RunSql(engine_.get(), context_.get(),
+             R"(SELECT CAST(b'Hello' AS STRING FORMAT 'BASE64'), )"
+             R"(CAST(b'\x00\x01\xef\xff' AS STRING FORMAT 'HEX'), )"
+             R"(CAST('0001efff' AS BYTES FORMAT 'HEX'), )"
+             R"(SAFE_CAST('zzzz' AS BYTES FORMAT 'HEX') IS NULL)");
+  ASSERT_EQ(cast_fmt.size(), 1U);
+  EXPECT_EQ(cast_fmt[0][0], Value("SGVsbG8="));
+  EXPECT_EQ(cast_fmt[0][1], Value("0001efff"));
+  EXPECT_EQ(cast_fmt[0][2], Value::Bytes(std::string("\x00\x01\xef\xff", 4)));
+  EXPECT_EQ(cast_fmt[0][3], Value(int64_t{1}));
+
+  EXPECT_FALSE(
+      engine_
+          ->Execute(*context_,
+                    "SELECT CAST('06/02/2020 17:00:53' AS TIMESTAMP FORMAT "
+                    "'MM/DD/YYYY HH24:MI:SS' AT TIME ZONE 'UTC')")
+          .HasValue());
 }
 
 }  // namespace tinylamb

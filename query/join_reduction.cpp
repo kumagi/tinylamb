@@ -384,7 +384,7 @@ bool QualifyExpressionWithCatalog(  // NOLINT(misc-no-recursion)
     if (child.get() != agg.Child().get()) {
       auto copy = std::make_shared<AggregateExpression>(
           agg.GetType(), std::move(child), agg.Distinct());
-      copy->SetIgnoreNulls(agg.IgnoreNulls());
+      copy->SetNullHandling(agg.GetNullHandling());
       copy->SetArrayElementSqlType(agg.ArrayElementSqlType());
       *expr = std::move(copy);
     }

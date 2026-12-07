@@ -1473,7 +1473,7 @@ class
       }
       auto stripped = std::make_shared<AggregateExpression>(
           agg->GetType(), agg->Child(), false);
-      stripped->SetIgnoreNulls(agg->IgnoreNulls());
+      stripped->SetNullHandling(agg->GetNullHandling());
       table_aggs[i] = stripped.get();
       stripped_owners.push_back(std::move(stripped));
       distinct_skip_mask[i] = 1;
@@ -2200,7 +2200,7 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
       const AggregateExpression* strip_agg = aggregates_[strip_idx];
       auto stripped = std::make_shared<AggregateExpression>(
           strip_agg->GetType(), strip_agg->Child(), false);
-      stripped->SetIgnoreNulls(strip_agg->IgnoreNulls());
+      stripped->SetNullHandling(strip_agg->GetNullHandling());
       skew_strip_aggregates_.push_back(std::move(stripped));
     }
     const AggregateExpression* first_agg =

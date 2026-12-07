@@ -22,6 +22,10 @@ namespace tinylamb::relational_detail {
 // contains a window function call.
 bool HasWindowFunctions(const SelectStatement& statement);
 
+// Validates window function semantics (frame bound ordering, ORDER BY
+// requirement for ranking/navigation functions, constant NTILE bucket count).
+Status ValidateWindowFunctionCall(const WindowFunctionCallExpression& window);
+
 // Hash of a PARTITION BY key tuple, consistent with the partition equality in
 // the safe direction: equal tuples hash equally. All VARCHAR components are
 // unconditionally folded under kCaseInsensitive before hashing (since

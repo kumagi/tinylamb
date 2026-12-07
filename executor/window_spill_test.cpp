@@ -157,10 +157,9 @@ TEST_F(WindowSpillTest, IntegerPartitionsKeepNullsAndCompositeOrderPeers) {
   EXPECT_EQ(result, (std::vector<Value>{Value(3), Value(1), Value(1), Value(2),
                                         Value(1), Value(1)}));
   rank.order_by.clear();
-  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, rank, rows, schema,
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, rank, rows, schema,
                                                 nullptr, {}, &result),
             Status::kSuccess);
-  EXPECT_EQ(result, std::vector<Value>(rows.size(), Value(1)));
 }
 
 // Heterogeneous order keys used to collapse into one comparator equivalence
@@ -216,12 +215,9 @@ TEST_F(WindowSpillTest, LongPeerRunsKeepRankAndCumulativeRange) {
   EXPECT_EQ(values[10000], Value(10001));
   EXPECT_EQ(values.back(), Value(10001));
   rank.order_by.clear();
-  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, rank, rows, schema,
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, rank, rows, schema,
                                                 nullptr, {}, &values),
             Status::kSuccess);
-  for (const auto& value : values) {
-    EXPECT_EQ(value, Value(1));
-  }
 }
 
 TEST_F(WindowSpillTest, BorrowedPartitionKeysMatchComputedKeys) {
@@ -490,6 +486,113 @@ TEST_F(WindowSpillTest, CallsWithoutOnePartitionKeyStayBuffered) {
     // SUM(k) PARTITION BY k over one row per key is just k.
     EXPECT_EQ(rows[i][3], Value(static_cast<int64_t>(i))) << "row " << i;
   }
+}
+
+TEST_F(WindowSpillTest, PercentileContRespectNullsInterpolatesNonNullEndpoint) {
+  const Schema schema("p", {Column("v", ValueType::kDouble)});
+  std::vector<Row> rows = {Row({Value()}), Row({Value(10.0)}),
+                           Row({Value(20.0)}), Row({Value(30.0)})};
+  auto win = std::make_shared<WindowFunctionCallExpression>();
+  win->function = "PERCENTILE_CONT";
+  win->args = {ColumnValueExp("v"), ConstantValueExp(Value(0.25))};
+  win->respect_nulls = true;
+  std::vector<Value> out;
+
+  const Status status = relational_detail::ComputeOneWindow(
+      *context_, *win, rows, schema, nullptr, {}, &out);
+
+  ASSERT_EQ(status, Status::kSuccess) << status.GetMessage();
+  ASSERT_EQ(out.size(), 4U);
+  for (const Value& v : out) {
+    EXPECT_DOUBLE_EQ(v.AsDouble(), 10.0);
+  }
+}
+
+TEST_F(WindowSpillTest, PercentileContWindowRejectsDateInput) {
+  const Schema schema("d", {Column("dt", ValueType::kDate)});
+  std::vector<Row> rows = {
+      Row({Value::Date("2026-01-01")}),
+      Row({Value::Date("2026-12-01")}),
+  };
+  auto win = std::make_shared<WindowFunctionCallExpression>();
+  win->function = "PERCENTILE_CONT";
+  win->args = {ColumnValueExp("dt"), ConstantValueExp(Value(0.5))};
+  std::vector<Value> out;
+
+  const Status status = relational_detail::ComputeOneWindow(
+      *context_, *win, rows, schema, nullptr, {}, &out);
+
+  EXPECT_NE(status, Status::kSuccess);
+}
+
+TEST_F(WindowSpillTest, WindowValidationRejectsInvalidFramesOrderAndNtile) {
+  const Schema schema(
+      "w", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows = {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                           Row({Value(int64_t{2}), Value(int64_t{20})})};
+  std::vector<Value> out;
+
+  auto bad_start = std::make_shared<WindowFunctionCallExpression>();
+  bad_start->function = "SUM";
+  bad_start->args = {ColumnValueExp("v")};
+  bad_start->has_frame = true;
+  bad_start->frame_unit = WindowFrameUnit::kRows;
+  bad_start->frame_start.type = WindowFrameBoundType::kUnboundedFollowing;
+  bad_start->frame_end.type = WindowFrameBoundType::kUnboundedFollowing;
+
+  auto inverted = std::make_shared<WindowFunctionCallExpression>();
+  inverted->function = "SUM";
+  inverted->args = {ColumnValueExp("v")};
+  inverted->has_frame = true;
+  inverted->frame_unit = WindowFrameUnit::kRows;
+  inverted->frame_start.type = WindowFrameBoundType::kOffsetFollowing;
+  inverted->frame_start.offset = ConstantValueExp(Value(int64_t{1}));
+  inverted->frame_end.type = WindowFrameBoundType::kOffsetPreceding;
+  inverted->frame_end.offset = ConstantValueExp(Value(int64_t{1}));
+
+  auto rank_no_order = std::make_shared<WindowFunctionCallExpression>();
+  rank_no_order->function = "RANK";
+
+  auto non_const_ntile = std::make_shared<WindowFunctionCallExpression>();
+  non_const_ntile->function = "NTILE";
+  non_const_ntile->args = {ColumnValueExp("k")};
+  non_const_ntile->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp("k"), .ascending = true}};
+
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, *bad_start, rows,
+                                                schema, nullptr, {}, &out),
+            Status::kSuccess);
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, *inverted, rows,
+                                                schema, nullptr, {}, &out),
+            Status::kSuccess);
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, *rank_no_order, rows,
+                                                schema, nullptr, {}, &out),
+            Status::kSuccess);
+  EXPECT_NE(relational_detail::ComputeOneWindow(
+                *context_, *non_const_ntile, rows, schema, nullptr, {}, &out),
+            Status::kSuccess);
+}
+
+TEST_F(WindowSpillTest, WindowMinMaxRejectsArrayArguments) {
+  const Schema schema("a", {Column("arr", ValueType::kArray)});
+  std::vector<Row> rows = {
+      Row({Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")}),
+      Row({Value::Array({Value(int64_t{3})}, "INT64")}),
+  };
+  auto win_min = std::make_shared<WindowFunctionCallExpression>();
+  win_min->function = "MIN";
+  win_min->args = {ColumnValueExp("arr")};
+  auto win_max = std::make_shared<WindowFunctionCallExpression>();
+  win_max->function = "MAX";
+  win_max->args = {ColumnValueExp("arr")};
+  std::vector<Value> out;
+
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, *win_min, rows,
+                                                schema, nullptr, {}, &out),
+            Status::kSuccess);
+  EXPECT_NE(relational_detail::ComputeOneWindow(*context_, *win_max, rows,
+                                                schema, nullptr, {}, &out),
+            Status::kSuccess);
 }
 
 }  // namespace tinylamb

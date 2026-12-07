@@ -522,9 +522,17 @@ TEST(SetOperationExecutorTest, TextAndNumericUnifyToVarchar) {
       {Src({Row({Value(int64_t{7})})}), Src({Row({Value("7")})})},
       SetOperationKind::kUnion);
   const std::vector<Row> out = Drain(&op);
-  ASSERT_EQ(out.size(), 1U);
-  EXPECT_EQ(out[0][0].type, ValueType::kVarChar);
-  EXPECT_EQ(out[0][0], Value("7"));
+  EXPECT_EQ(op.GetStatus(), Status::kInvalidArgument);
+  EXPECT_TRUE(out.empty());
+
+  SetOperationExecutor num_op(
+      {Src({Row({Value(int64_t{7})})}), Src({Row({Value(7.0)})})},
+      SetOperationKind::kUnion);
+  const std::vector<Row> num_out = Drain(&num_op);
+  EXPECT_EQ(num_op.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(num_out.size(), 1U);
+  EXPECT_EQ(num_out[0][0].type, ValueType::kDouble);
+  EXPECT_EQ(num_out[0][0], Value(7.0));
 }
 
 TEST(SetOperationExecutorTest, SpillPathNormalizesIntDoubleAndDedups) {

@@ -132,13 +132,6 @@ StatusOr<ValueType> CommonSetValueType(ValueType left, ValueType right) {
       (right == ValueType::kDate && left_text)) {
     return ValueType::kDate;
   }
-  if ((left_text &&
-       (right == ValueType::kInt64 || right == ValueType::kDouble ||
-        right == ValueType::kDate)) ||
-      (right_text && (left == ValueType::kInt64 || left == ValueType::kDouble ||
-                      left == ValueType::kDate))) {
-    return ValueType::kVarChar;
-  }
   return StatusError(StatusCode::kInvalidArgument,
                      "set operation inputs have incompatible types");
 }
@@ -166,10 +159,6 @@ Status CoerceRowToTypes(Row* row, const std::vector<ValueType>& common_types) {
     if (target == ValueType::kDate && value.type == ValueType::kVarChar) {
       ASSIGN_OR_RETURN(Value, d, Value::TryDate(value.value.varchar_value));
       value = std::move(d);
-      continue;
-    }
-    if (target == ValueType::kVarChar) {
-      value = Value(value.AsString());
       continue;
     }
     return StatusError(StatusCode::kInvalidArgument,
@@ -706,6 +695,14 @@ Status InferCommonTypes(size_t input_count, const SchemaAt& schema_at,
     return Status::kSuccess;
   }
   const size_t cols = schema_at(0).ColumnCount();
+  for (size_t s = 1; s < input_count; ++s) {
+    const size_t sc = schema_at(s).ColumnCount();
+    if (cols > 0 && sc > 0 && sc != cols) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "set operation inputs must have the same column count");
+    }
+  }
   types->resize(cols, ValueType::kNull);
   for (size_t c = 0; c < cols; ++c) {
     ValueType cur = schema_at(0).GetColumn(c).Type();
@@ -771,6 +768,20 @@ StatusOr<bool> OocConcatSource::NextBatch(PipelineContext* ctx, DataChunk* out,
                        PullStreamChunk(ctx, cur.source.get(), cur.operators,
                                        &batch, max_rows, &cur_child_eof_));
       if (got && !batch.Empty()) {
+        if (common_types_.empty()) {
+          common_types_.resize(batch.ColumnCount(), ValueType::kNull);
+        }
+        if (batch.ColumnCount() != common_types_.size()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "set operation inputs must have the same column count");
+        }
+        for (size_t c = 0; c < common_types_.size(); ++c) {
+          const ValueType bt = batch.ColumnAt(c).Type();
+          if (bt != ValueType::kNull && common_types_[c] == ValueType::kNull) {
+            common_types_[c] = bt;
+          }
+        }
         RETURN_IF_FAIL(
             CoerceChunkToSchema(&batch, output_schema_, common_types_));
         *out = std::move(batch);

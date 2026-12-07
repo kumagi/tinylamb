@@ -4996,7 +4996,7 @@ std::shared_ptr<AggregateExpression> CloneAggregateWithDistinct(
     const AggregateExpression& source, bool distinct) {
   auto copy = std::make_shared<AggregateExpression>(source.GetType(),
                                                     source.Child(), distinct);
-  copy->SetIgnoreNulls(source.IgnoreNulls());
+  copy->SetNullHandling(source.GetNullHandling());
   if (source.Having() != AggregateHavingModifier::kNone) {
     copy->SetHaving(source.Having(), source.HavingCondition());
   }

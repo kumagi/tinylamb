@@ -1071,8 +1071,8 @@ TEST(ExecutorDetailDirectPart5Test,
              "PRECEDING AND CURRENT ROW), "
              "SUM(v) OVER (PARTITION BY p ORDER BY k) "
              "FROM w",
-             "SELECT p, RANK() OVER (PARTITION BY p), "
-             "DENSE_RANK() OVER (PARTITION BY p), "
+             "SELECT p, RANK() OVER (PARTITION BY p ORDER BY k), "
+             "DENSE_RANK() OVER (PARTITION BY p ORDER BY k), "
              "SUM(v) OVER (PARTITION BY p), "
              "COUNT(n) OVER (PARTITION BY p ORDER BY k) "
              "FROM w",
@@ -3913,8 +3913,6 @@ TEST(ExecutorDetailDirectPart5Test,
            "SELECT 1 UNION ALL SELECT 1.5",
            "SELECT CAST(1 AS UINT64) UNION ALL SELECT 1.5",
            "SELECT DATE '2024-01-01' UNION ALL SELECT '2024-01-02'",
-           "SELECT 'abc' UNION ALL SELECT 123",
-           "SELECT 'abc' UNION ALL SELECT 1.5",
            "SELECT '2024-01-01' UNION ALL SELECT DATE '2024-01-02'",
        }) {
     ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, engine.Execute(ro, sql));
@@ -3924,6 +3922,8 @@ TEST(ExecutorDetailDirectPart5Test,
   for (std::string_view bad_sql : {
            "SELECT [1, 2] UNION ALL SELECT 1",
            "SELECT 1, 2 UNION ALL SELECT 1",
+           "SELECT 'abc' UNION ALL SELECT 123",
+           "SELECT 'abc' UNION ALL SELECT 1.5",
        }) {
     auto bad_qr = engine.Execute(ro, bad_sql);
     if (bad_qr.HasValue()) {

@@ -405,7 +405,7 @@ Expression SubstituteParameters(
           aggregate.GetType(),
           SubstituteParameters(aggregate.Child(), bindings),
           aggregate.Distinct());
-      rebuilt->SetIgnoreNulls(aggregate.IgnoreNulls());
+      rebuilt->SetNullHandling(aggregate.GetNullHandling());
       if (aggregate.Having() != AggregateHavingModifier::kNone) {
         rebuilt->SetHaving(
             aggregate.Having(),

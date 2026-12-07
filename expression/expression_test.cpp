@@ -3423,4 +3423,75 @@ TEST(ExpressionTest, CastEnforcesTypeParametersAndFloat32) {
   }
 }
 
+TEST(ExpressionTest, ArrayExpressionHandlesStructElementsAndEquality) {
+  Row row;
+  Schema schema;
+  const Value sx = Value::Struct({{"x", Value(int64_t{5})}});
+  const Value sy = Value::Struct({{"y", Value(int64_t{5})}});
+
+  auto arr_typed = ArrayExpressionExp({ConstantValueExp(sx)}, "STRUCT<x INT64>")
+                       ->TryEvaluate(row, schema);
+  auto arr_bare = ArrayExpressionExp({ConstantValueExp(sy)}, "STRUCT")
+                      ->TryEvaluate(row, schema);
+  auto arr_inferred =
+      ArrayExpressionExp({ConstantValueExp(sy)}, "")->TryEvaluate(row, schema);
+  auto arr_mismatch =
+      ArrayExpressionExp({ConstantValueExp(Value(int64_t{5}))}, "STRUCT")
+          ->TryEvaluate(row, schema);
+
+  ASSERT_TRUE(arr_typed.HasValue());
+  ASSERT_TRUE(arr_bare.HasValue());
+  ASSERT_TRUE(arr_inferred.HasValue());
+  EXPECT_EQ(arr_typed.Value(), arr_bare.Value());
+  EXPECT_EQ(arr_typed.Value(), arr_inferred.Value());
+  EXPECT_FALSE(arr_mismatch.HasValue());
+}
+
+TEST(ExpressionTest, CastExpressionFormatHexAndBase64) {
+  Row row;
+  Schema schema;
+  const std::string raw_bytes("\x00\x01\xef\xff", 4);
+
+  auto b64_enc = CastExpression(ConstantValueExp(Value::Bytes("Hello")),
+                                "STRING FORMAT BASE64", false)
+                     .TryEvaluate(row, schema);
+  auto b64_dec = CastExpression(ConstantValueExp(Value("SGVsbG8=")),
+                                "BYTES FORMAT BASE64", false)
+                     .TryEvaluate(row, schema);
+  auto hex_enc = CastExpression(ConstantValueExp(Value::Bytes(raw_bytes)),
+                                "STRING FORMAT HEX", false)
+                     .TryEvaluate(row, schema);
+  auto hex_dec = CastExpression(ConstantValueExp(Value("0001efff")),
+                                "BYTES FORMAT HEX", false)
+                     .TryEvaluate(row, schema);
+  auto hex_odd =
+      CastExpression(ConstantValueExp(Value("a")), "BYTES FORMAT HEX", false)
+          .TryEvaluate(row, schema);
+  auto hex_bad =
+      CastExpression(ConstantValueExp(Value("zzzz")), "BYTES FORMAT HEX", false)
+          .TryEvaluate(row, schema);
+  auto hex_safe_bad =
+      CastExpression(ConstantValueExp(Value("zzzz")), "BYTES FORMAT HEX", true)
+          .TryEvaluate(row, schema);
+  auto b64_safe_bad = CastExpression(ConstantValueExp(Value("!!!")),
+                                     "BYTES FORMAT BASE64", true)
+                          .TryEvaluate(row, schema);
+
+  ASSERT_TRUE(b64_enc.HasValue());
+  EXPECT_EQ(b64_enc.Value(), Value("SGVsbG8="));
+  ASSERT_TRUE(b64_dec.HasValue());
+  EXPECT_EQ(b64_dec.Value(), Value::Bytes("Hello"));
+  ASSERT_TRUE(hex_enc.HasValue());
+  EXPECT_EQ(hex_enc.Value(), Value("0001efff"));
+  ASSERT_TRUE(hex_dec.HasValue());
+  EXPECT_EQ(hex_dec.Value(), Value::Bytes(raw_bytes));
+  ASSERT_TRUE(hex_odd.HasValue());
+  EXPECT_EQ(hex_odd.Value(), Value::Bytes(std::string("\x0a", 1)));
+  EXPECT_FALSE(hex_bad.HasValue());
+  ASSERT_TRUE(hex_safe_bad.HasValue());
+  EXPECT_TRUE(hex_safe_bad.Value().IsNull());
+  ASSERT_TRUE(b64_safe_bad.HasValue());
+  EXPECT_TRUE(b64_safe_bad.Value().IsNull());
+}
+
 }  // namespace tinylamb

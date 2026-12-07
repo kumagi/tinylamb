@@ -231,7 +231,7 @@ StatusOr<Expression> BindExpressionImpl(
       }
       auto bound = std::make_shared<AggregateExpression>(
           aggregate.GetType(), std::move(child), aggregate.Distinct());
-      bound->SetIgnoreNulls(aggregate.IgnoreNulls());
+      bound->SetNullHandling(aggregate.GetNullHandling());
       if (aggregate.SecondaryArg()) {
         ASSIGN_OR_RETURN(
             Expression, h_sec,

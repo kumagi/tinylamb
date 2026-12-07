@@ -146,8 +146,10 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
   } else if (bare == "STRING" || bare == "VARCHAR" || bare == "TEXT" ||
              bare == "CHAR" || bare == "JSON" || bare == "TIMESTAMP" ||
              bare == "TIME" || bare == "DATETIME" || bare == "INTERVAL" ||
-             bare == "PROTO" || bare == "STRUCT") {
+             bare == "PROTO") {
     expected = ValueType::kVarChar;
+  } else if (type == "STRUCT" || type.starts_with("STRUCT<")) {
+    expected = ValueType::kStruct;
   } else if (bare == "DATE") {
     expected = ValueType::kDate;
   } else if (bare.starts_with("ARRAY<")) {
@@ -176,6 +178,60 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
 }  // namespace
 
 namespace {
+
+std::optional<std::string> InferValueSqlType(const Value& v, size_t depth = 0) {
+  if (v.IsNull() || depth >= Value::kMaxArrayNestingDepth) {
+    return std::nullopt;
+  }
+  switch (v.type) {
+    case ValueType::kVarChar:
+      if (v.IsInterval()) {
+        return std::string("INTERVAL");
+      }
+      if (v.IsJson()) {
+        return std::string("JSON");
+      }
+      return std::string("STRING");
+    case ValueType::kBytes:
+      return std::string("BYTES");
+    case ValueType::kInt64:
+      if (v.IsUnsigned()) {
+        return std::string("UINT64");
+      }
+      if (v.Collation() == 4) {
+        return std::string("BOOL");
+      }
+      return std::string("INT64");
+    case ValueType::kNumeric:
+      return std::string("NUMERIC");
+    case ValueType::kDouble:
+      return std::string("DOUBLE");
+    case ValueType::kDate:
+      return std::string("DATE");
+    case ValueType::kArray:
+      return "ARRAY<" + v.ArrayElementSqlType() + ">";
+    case ValueType::kStruct: {
+      const auto& fields = v.StructFields();
+      std::string out = "STRUCT<";
+      for (size_t i = 0; i < fields.size(); ++i) {
+        auto ft = InferValueSqlType(fields[i].second, depth + 1);
+        if (!ft.has_value()) {
+          return std::nullopt;
+        }
+        if (i != 0U) {
+          out += ", ";
+        }
+        out += *ft;
+      }
+      out.push_back('>');
+      return out;
+    }
+    case ValueType::kNull:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 template <typename... Args>
 StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
                               const std::string& declared_type,
@@ -183,6 +239,8 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
   std::vector<Value> values;
   values.reserve(elements.size());
   std::string inferred_type = declared_type;
+  const bool refine_bare_struct =
+      declared_type.empty() || Upper(declared_type) == "STRUCT";
   for (const Expression& element : elements) {
     if (element == nullptr) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -222,6 +280,16 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
         if (inferred_type.empty()) {
           inferred_type = "ARRAY<" + v.ArrayElementSqlType() + ">";
         }
+      } else if (v.type == ValueType::kStruct) {
+        if (inferred_type.empty()) {
+          auto refined = InferValueSqlType(v);
+          inferred_type = refined.value_or("STRUCT");
+        }
+      }
+    } else if (refine_bare_struct && Upper(inferred_type) == "STRUCT" &&
+               v.type == ValueType::kStruct) {
+      if (auto refined = InferValueSqlType(v); refined.has_value()) {
+        inferred_type = std::move(*refined);
       }
     }
     values.push_back(std::move(v));

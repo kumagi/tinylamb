@@ -134,7 +134,7 @@ const std::vector<std::vector<std::string>>& SeedPool() {
           "SELECT v, COUNT(*) OVER (PARTITION BY g ORDER BY v "
           "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW "
           "EXCLUDE TIES) et FROM w;",
-          "SELECT g, ARRAY_AGG(v ORDER BY v) OVER (PARTITION "
+          "SELECT g, ARRAY_AGG(v) OVER (PARTITION "
           "BY g) aa, STRING_AGG(t, ',') OVER (ORDER BY g) sa "
           "FROM w;",
           "SELECT g, COUNT(DISTINCT v) OVER (PARTITION BY g) "

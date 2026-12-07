@@ -265,9 +265,11 @@ struct AggregateAccumulator {
   // construction: runtime values cannot recover the declared type when
   // every element is NULL (an all-NULL INT64 column produced ARRAY<>).
   std::string resolved_element_type_;
-  // ARRAY_CONCAT_AGG declared element type (captured even for empty arrays).
+  // ARRAY_CONCAT_AGG declared element type (captured even for empty arrays)
+  // and count of accepted input arrays (for LIMIT, where [] counts as 1).
   std::string concat_elem_type_;
   bool concat_has_non_empty_type_{false};
+  size_t concat_array_count_{0};
   // ELEMENTWISE_SUM/AVG positional state.
   std::vector<int64_t> ew_int_sum_;
   std::vector<double> ew_double_sum_;
@@ -317,6 +319,7 @@ struct AggregateAccumulator {
   int64_t sketch_precision_ = 0;
   // PERCENTILE_CONT inputs and the group-wide percentile parameter.
   std::vector<double> percentile_values_;
+  size_t percentile_null_count_{0};
   // T2243: PERCENTILE_DISC must return an actual input element (type
   // preserved), so keep the original Values next to the double projection.
   std::vector<Value> percentile_originals_;

@@ -449,17 +449,19 @@ struct PathSegment {
 inline std::optional<std::vector<PathSegment>> ParsePathSegments(
     std::string_view path) {
   std::vector<PathSegment> segments;
-  if (path.empty() || path == "$") {
-    return segments;
+  if (path.empty() || path.front() != '$') {
+    return std::nullopt;
   }
-  if (path.front() == '$') {
-    path.remove_prefix(1);
-  }
+  path.remove_prefix(1);
   while (!path.empty()) {
     if (path.front() == '.') {
       path.remove_prefix(1);
+      if (path.empty()) {
+        // GoogleSQL accepts a single trailing dot (e.g. '$.a.' or '$.').
+        break;
+      }
       std::string key;
-      if (!path.empty() && path.front() == '"') {
+      if (path.front() == '"') {
         bool closed = false;
         bool valid = true;
         key = ParseJsonStringToken(path, '"', &closed, &valid);
@@ -468,7 +470,12 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
         }
       } else {
         while (!path.empty() && path.front() != '.' && path.front() != '[') {
-          key += path.front();
+          const char ch = path.front();
+          if (ch == ']' || ch == '*' || ch == ' ' || ch == '\t' || ch == '\n' ||
+              ch == '\r') {
+            return std::nullopt;
+          }
+          key += ch;
           path.remove_prefix(1);
         }
         if (key.empty()) {
@@ -492,6 +499,11 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
         segments.push_back(
             PathSegment{.is_index = false, .key = std::move(key)});
       } else {
+        bool negative = false;
+        if (!path.empty() && path.front() == '-') {
+          negative = true;
+          path.remove_prefix(1);
+        }
         bool digits =
             !path.empty() &&
             (std::isdigit(static_cast<unsigned char>(path.front())) != 0);
@@ -513,20 +525,9 @@ inline std::optional<std::vector<PathSegment>> ParsePathSegments(
           return std::nullopt;
         }
         path.remove_prefix(1);
-        segments.push_back(PathSegment{.is_index = true, .index = idx});
+        segments.push_back(
+            PathSegment{.is_index = true, .index = negative ? -idx : idx});
       }
-    } else if (segments.empty()) {
-      // A leading bare name without '.' ("$.a" minus the '$' already
-      // handled; "a.b" style).  Consume the name as the first hop.
-      std::string key;
-      while (!path.empty() && path.front() != '.' && path.front() != '[') {
-        key += path.front();
-        path.remove_prefix(1);
-      }
-      if (key.empty()) {
-        return std::nullopt;
-      }
-      segments.push_back(PathSegment{.is_index = false, .key = std::move(key)});
     } else {
       return std::nullopt;
     }
@@ -1035,7 +1036,7 @@ inline bool IsJsonFamilyFunction(std::string_view func_name) {
       "json_type",   "json_keys",    "json_array_length", "json_set",
       "json_insert", "json_replace", "json_remove",       "json_array",
       "json_object", "lax_int64",    "lax_float64",       "lax_bool",
-      "lax_string"};
+      "lax_string",  "int64",        "float64",           "bool"};
   return kNames.contains(Lower(func_name));
 }
 
@@ -1077,6 +1078,11 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
     const std::optional<JVal> root = ParseDocument(text);
     if (!root) {
       return invalid_argument("invalid JSON text");
+    }
+    const std::optional<std::vector<PathSegment>> segments =
+        ParsePathSegments(path);
+    if (!segments) {
+      return invalid_argument("invalid JSON path: " + path);
     }
     const JVal* current = NavigateJsonPath(*root, path);
     if (current == nullptr) {
@@ -1270,6 +1276,60 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
       return LaxToBool(*root);
     }
     return LaxToString(*root);
+  }
+
+  // --- strict JSON converters: INT64(JSON), FLOAT64(JSON), BOOL(JSON) ---
+  if (name == "int64" || name == "float64" || name == "bool") {
+    if (arguments.size() != 1) {
+      return invalid_argument("requires 1 argument");
+    }
+    if (arguments[0].IsNull()) {
+      return Value();
+    }
+    if (arguments[0].type != ValueType::kVarChar || !arguments[0].IsJson()) {
+      return invalid_argument("argument must be a JSON value");
+    }
+    const std::string_view json_text = arguments[0].value.varchar_value;
+    if (!json_text::IsValid(json_text)) {
+      return invalid_argument("invalid JSON text");
+    }
+    const std::optional<JVal> root = ParseDocument(json_text);
+    if (!root) {
+      return invalid_argument("invalid JSON text");
+    }
+    if (name == "bool") {
+      if (root->type != JVal::kBool) {
+        return invalid_argument("JSON value is not a boolean");
+      }
+      return Value(root->b ? int64_t{1} : int64_t{0});
+    }
+    if (name == "float64") {
+      if (root->type != JVal::kNum || !std::isfinite(root->num)) {
+        return invalid_argument("JSON value is not a finite number");
+      }
+      return Value(root->num);
+    }
+    // name == "int64"
+    if (root->type != JVal::kNum) {
+      return invalid_argument("JSON value is not a number");
+    }
+    // Try exact integer parse from raw JSON text first so values above 2^53
+    // (up to INT64_MAX / INT64_MIN) do not lose precision via double.
+    int64_t exact = 0;
+    const char* begin = root->raw.data();
+    const char* end = begin + root->raw.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, exact);
+    if (ec == std::errc{} && ptr == end) {
+      return Value(exact);
+    }
+    // Fall back to finite double check for forms like 1.0 or 1e2.
+    if (!std::isfinite(root->num) || std::trunc(root->num) != root->num ||
+        root->num < -9223372036854775808.0 ||
+        root->num >= 9223372036854775808.0) {
+      return invalid_argument("JSON value cannot be converted to INT64: " +
+                              std::string(root->raw));
+    }
+    return Value(static_cast<int64_t>(root->num));
   }
 
   return StatusError(StatusCode::kInvalidArgument,
