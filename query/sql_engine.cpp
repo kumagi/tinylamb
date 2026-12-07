@@ -3990,9 +3990,139 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
   }
   auto select = std::shared_ptr<SelectStatement>(std::move(select_statement));
+  auto expr_contains_vector_search = [](const auto& self_expr,
+                                        const auto& self_stmt,
+                                        const Expression& expr) -> bool {
+    if (!expr) {
+      return false;
+    }
+    if (expr->Type() == TypeTag::kQueryExp) {
+      const auto& q = expr->AsQueryExpression();
+      if (q.Query() && self_stmt(self_stmt, *q.Query())) {
+        return true;
+      }
+      if (q.Test() && self_expr(self_expr, self_stmt, q.Test())) {
+        return true;
+      }
+      return false;
+    }
+    for (const Expression& ch : ExpressionChildren(expr)) {
+      if (self_expr(self_expr, self_stmt, ch)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto stmt_contains_vector_search = [&expr_contains_vector_search](
+                                         const auto& self_stmt,
+                                         const SelectStatement& stmt) -> bool {
+    auto check_expr = [&](const Expression& e) -> bool {
+      return expr_contains_vector_search(expr_contains_vector_search, self_stmt,
+                                         e);
+    };
+    for (const SelectSource& s : stmt.Sources()) {
+      if (s.vector_search.has_value()) {
+        return true;
+      }
+      if (s.query && self_stmt(self_stmt, *s.query)) {
+        return true;
+      }
+      if (check_expr(s.join_condition) || check_expr(s.unnest)) {
+        return true;
+      }
+    }
+    for (const auto& [cte_name, cte_query] : stmt.WithQueries()) {
+      if (cte_query && self_stmt(self_stmt, *cte_query)) {
+        return true;
+      }
+    }
+    for (const auto& branch : stmt.UnionAll()) {
+      if (branch && branch.get() != &stmt && self_stmt(self_stmt, *branch)) {
+        return true;
+      }
+    }
+    if (const auto& tree = stmt.GetSetOperationTree(); tree != nullptr) {
+      if (tree->first && tree->first.get() != &stmt &&
+          self_stmt(self_stmt, *tree->first)) {
+        return true;
+      }
+      for (const auto& branch : tree->branches) {
+        if (branch && branch.get() != &stmt && self_stmt(self_stmt, *branch)) {
+          return true;
+        }
+      }
+    }
+    if (check_expr(stmt.WhereClause()) || check_expr(stmt.Having()) ||
+        check_expr(stmt.Qualify())) {
+      return true;
+    }
+    for (const NamedExpression& item : stmt.SelectList()) {
+      if (check_expr(item.expression)) {
+        return true;
+      }
+    }
+    for (const Expression& g : stmt.GroupBy()) {
+      if (check_expr(g)) {
+        return true;
+      }
+    }
+    for (const Expression& d : stmt.DistinctOn()) {
+      if (check_expr(d)) {
+        return true;
+      }
+    }
+    for (const auto& ord : stmt.OrderBy()) {
+      if (check_expr(ord.expression)) {
+        return true;
+      }
+    }
+    return false;
+  };
   if (select->Sources().size() == 1 &&
       select->Sources().front().vector_search.has_value()) {
     const SelectSource& src = select->Sources().front();
+    const bool has_aggregate =
+        std::ranges::any_of(
+            select->SelectList(),
+            [](const NamedExpression& item) {
+              return relational_detail::ContainsAggregate(item.expression);
+            }) ||
+        relational_detail::ContainsAggregate(select->WhereClause()) ||
+        relational_detail::ContainsAggregate(select->Having()) ||
+        std::ranges::any_of(select->OrderBy(), [](const auto& ord) {
+          return relational_detail::ContainsAggregate(ord.expression);
+        });
+    if (select->Distinct() || select->HasDistinctOn() ||
+        !select->GroupBy().empty() || select->IsGroupAll() ||
+        select->IsGroupByAll() || select->Having() != nullptr ||
+        select->Qualify() != nullptr || !select->UnionAll().empty() ||
+        select->GetSetOperationTree() != nullptr || select->ForUpdate() ||
+        select->WithTies() || !select->WithQueries().empty() ||
+        select->AsStruct() || src.sample.has_value() || has_aggregate ||
+        relational_detail::HasWindowFunctions(*select)) {
+      last_error_ =
+          "VECTOR_SEARCH does not support DISTINCT, DISTINCT ON, GROUP BY, "
+          "HAVING, QUALIFY, aggregates, window functions, set operations, "
+          "FOR UPDATE, WITH TIES, WITH CTEs, AS STRUCT, or TABLESAMPLE";
+      return StatusError(StatusCode::kNotImplemented, last_error_);
+    }
+    auto check_expr = [&](const Expression& e) -> bool {
+      return expr_contains_vector_search(expr_contains_vector_search,
+                                         stmt_contains_vector_search, e);
+    };
+    if (check_expr(select->WhereClause()) ||
+        std::ranges::any_of(select->SelectList(),
+                            [&](const NamedExpression& item) {
+                              return check_expr(item.expression);
+                            }) ||
+        std::ranges::any_of(select->OrderBy(), [&](const auto& ord) {
+          return check_expr(ord.expression);
+        })) {
+      last_error_ =
+          "VECTOR_SEARCH must be the top-level FROM source (nested "
+          "VECTOR_SEARCH in subqueries is not supported)";
+      return StatusError(StatusCode::kNotImplemented, last_error_);
+    }
     const VectorSearchSpec& spec = *src.vector_search;
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, table_ptr,
                      ctx.GetTable(spec.table));
@@ -4300,6 +4430,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
 
     last_statement_type_ = StatementType::kSelect;
     return exec;
+  }
+  if (stmt_contains_vector_search(stmt_contains_vector_search, *select)) {
+    last_error_ =
+        "VECTOR_SEARCH must be the top-level FROM source (nested "
+        "VECTOR_SEARCH in subqueries, CTEs, joins, or set operations is not "
+        "supported)";
+    return StatusError(StatusCode::kNotImplemented, last_error_);
   }
   // SELECT ... FOR UPDATE locks the rows its scan visits, which is the DML
   // source contract (`require_row_position` -> scan `lock_rows`): one base

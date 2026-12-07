@@ -1296,11 +1296,16 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                         return false;
                       });
           }
-          const size_t start_off =
-              std::min<size_t>(groups.size(), stmt.Offset());
+          // Return [0, min(groups.size(), OFFSET + LIMIT)) so the caller's
+          // LimitedRows applies OFFSET once rather than dropping it twice.
           const size_t end_off =
               stmt.HasLimit()
-                  ? std::min<size_t>(groups.size(), start_off + stmt.Limit())
+                  ? std::min<size_t>(
+                        groups.size(),
+                        stmt.Offset() <= std::numeric_limits<size_t>::max() -
+                                             stmt.Limit()
+                            ? stmt.Offset() + stmt.Limit()
+                            : std::numeric_limits<size_t>::max())
                   : groups.size();
           Relation out(runtime);
           std::vector<Column> out_cols;
@@ -1314,8 +1319,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 sel_bind[i] == 0 ? key_vt : ValueType::kInt64);
           }
           out.schema = Schema("", std::move(out_cols));
-          out.rows.reserve(end_off - start_off);
-          for (size_t gi = start_off; gi < end_off; ++gi) {
+          out.rows.reserve(end_off);
+          for (size_t gi = 0; gi < end_off; ++gi) {
             std::vector<Value> rvals;
             rvals.reserve(stmt.SelectList().size());
             for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
@@ -1617,12 +1622,18 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                       return false;
                     });
               }
-              const size_t start_off =
-                  std::min<size_t>(groups.size(), stmt.Offset());
+              // Return [0, min(groups.size(), OFFSET + LIMIT)) so the caller's
+              // LimitedRows applies OFFSET once rather than dropping it twice.
               const size_t end_off =
-                  stmt.HasLimit() ? std::min<size_t>(groups.size(),
-                                                     start_off + stmt.Limit())
-                                  : groups.size();
+                  stmt.HasLimit()
+                      ? std::min<size_t>(
+                            groups.size(),
+                            stmt.Offset() <=
+                                    std::numeric_limits<size_t>::max() -
+                                        stmt.Limit()
+                                ? stmt.Offset() + stmt.Limit()
+                                : std::numeric_limits<size_t>::max())
+                      : groups.size();
               Relation out(runtime);
               std::vector<Column> out_cols;
               out_cols.reserve(stmt.SelectList().size());
@@ -1632,8 +1643,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                     sel_bind[i] == 0 ? ValueType::kVarChar : ValueType::kInt64);
               }
               out.schema = Schema("", std::move(out_cols));
-              out.rows.reserve(end_off - start_off);
-              for (size_t gi = start_off; gi < end_off; ++gi) {
+              out.rows.reserve(end_off);
+              for (size_t gi = 0; gi < end_off; ++gi) {
                 std::vector<Value> rvals;
                 rvals.reserve(stmt.SelectList().size());
                 for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
@@ -2054,10 +2065,16 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                         return false;
                       });
           }
-          const size_t start_off = std::min<size_t>(rows.size(), stmt.Offset());
+          // Return [0, min(rows.size(), OFFSET + LIMIT)) so the caller's
+          // LimitedRows applies OFFSET once rather than dropping it twice.
           const size_t end_off =
               stmt.HasLimit()
-                  ? std::min<size_t>(rows.size(), start_off + stmt.Limit())
+                  ? std::min<size_t>(
+                        rows.size(),
+                        stmt.Offset() <= std::numeric_limits<size_t>::max() -
+                                             stmt.Limit()
+                            ? stmt.Offset() + stmt.Limit()
+                            : std::numeric_limits<size_t>::max())
                   : rows.size();
           Relation out(runtime);
           std::vector<Column> out_cols;
@@ -2075,8 +2092,8 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             out_cols.emplace_back(ProjectionName(stmt.SelectList()[i], i), vt);
           }
           out.schema = Schema("", std::move(out_cols));
-          out.rows.reserve(end_off - start_off);
-          for (size_t gi = start_off; gi < end_off; ++gi) {
+          out.rows.reserve(end_off);
+          for (size_t gi = 0; gi < end_off; ++gi) {
             std::vector<Value> rvals;
             rvals.reserve(stmt.SelectList().size());
             for (size_t i = 0; i < stmt.SelectList().size(); ++i) {

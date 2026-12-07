@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,8 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "common/random_string.hpp"
@@ -939,6 +942,240 @@ TEST_F(VectorSqlTest, SafeCastVectorReturnsNullOnInvalidInput) {
   ASSERT_TRUE(bad_text.HasValue()) << bad_text.GetStatus();
   ASSERT_EQ(bad_text.Value().size(), 1);
   EXPECT_TRUE(bad_text.Value()[0][0].IsNull());
+}
+
+TEST_F(VectorSqlTest, StaleSplitVectorFileInvalidatedAfterWalReplayReopen) {
+  ASSERT_TRUE(Exec("CREATE TABLE emb_wal (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(
+      Exec("INSERT INTO emb_wal VALUES (1, CAST('[1, 0]' AS VECTOR(2))), "
+           "(2, CAST('[0, 1]' AS VECTOR(2)))")
+          .HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+
+  ASSERT_TRUE(
+      Exec("INSERT INTO emb_wal VALUES (3, CAST('[1, 0]' AS VECTOR(2)))")
+          .HasValue());
+
+  db_->EmulateCrash();
+  db_.reset();
+  auto reopened = Database::Create(db_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db_ = std::move(reopened.Value());
+
+  const std::string sql =
+      "SELECT id FROM emb_wal "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1 "
+      "ORDER BY id";
+  Table::ResetLastSplitVectorScanStats();
+  auto res1 = Exec(sql);
+
+  ASSERT_TRUE(res1.HasValue()) << res1.GetStatus();
+  ASSERT_EQ(res1.Value().size(), 2U);
+  EXPECT_EQ(res1.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(res1.Value()[1][0].value.int_value, 3);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
+
+  db_.reset();
+  auto reopened2 = Database::Create(db_name_);
+  ASSERT_TRUE(reopened2.HasValue()) << reopened2.GetStatus();
+  db_ = std::move(reopened2.Value());
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res2 = Exec(sql);
+
+  ASSERT_TRUE(res2.HasValue()) << res2.GetStatus();
+  ASSERT_EQ(res2.Value().size(), 2U);
+  EXPECT_EQ(res2.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(res2.Value()[1][0].value.int_value, 3);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
+}
+
+TEST_F(VectorSqlTest, ConcurrentInsertDuringVectorRebuildNeverHidesRows) {
+  ASSERT_TRUE(Exec("CREATE TABLE race_vec (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(
+      Exec("INSERT INTO race_vec VALUES (1, CAST('[0, 1]' AS VECTOR(2)))")
+          .HasValue());
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX race_vec_idx ON race_vec(v)").HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+
+  db_.reset();
+  auto reopened = Database::Create(db_name_);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db_ = std::move(reopened.Value());
+
+  constexpr int64_t kAddedRows = 20;
+  std::atomic<bool> start{false};
+  std::atomic<bool> writer_done{false};
+  std::string target_payload = MakePayload({1.0f, 0.0f});
+
+  std::thread writer([&]() {
+    while (!start.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int64_t id = 100; id < 100 + kAddedRows; ++id) {
+      auto ctx = db_->BeginContext();
+      auto tbl_or = db_->GetTable(ctx, "race_vec");
+      ASSERT_TRUE(tbl_or.HasValue());
+      Row row({Value(id), Value::VectorFromPayload(target_payload)});
+      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    writer_done.store(true, std::memory_order_release);
+  });
+
+  std::thread reader([&]() {
+    start.store(true, std::memory_order_release);
+    while (!writer_done.load(std::memory_order_acquire)) {
+      auto ctx = db_->BeginReadOnlyContext();
+      auto tbl_or = db_->GetTable(ctx, "race_vec");
+      if (tbl_or.HasValue()) {
+        auto hits = tbl_or.Value().VectorSearch(ctx.txn_, "race_vec_idx",
+                                                target_payload, 30, 64);
+        EXPECT_TRUE(hits.HasValue()) << hits.GetStatus();
+      }
+    }
+  });
+
+  writer.join();
+  reader.join();
+
+  auto verify_ctx = db_->BeginReadOnlyContext();
+  auto tbl_or = db_->GetTable(verify_ctx, "race_vec");
+  ASSERT_TRUE(tbl_or.HasValue());
+  auto hits = tbl_or.Value().VectorSearch(
+      verify_ctx.txn_, "race_vec_idx", target_payload,
+      static_cast<size_t>(kAddedRows + 5), 64);
+
+  ASSERT_TRUE(hits.HasValue()) << hits.GetStatus();
+  std::unordered_set<int64_t> found_ids;
+  for (const auto& [row, _] : hits.Value()) {
+    found_ids.insert(row[0].value.int_value);
+  }
+  for (int64_t id = 100; id < 100 + kAddedRows; ++id) {
+    EXPECT_TRUE(found_ids.contains(id)) << "missing committed row id=" << id;
+  }
+}
+
+TEST_F(VectorSqlTest, VectorSearchRejectsUnsupportedClauses) {
+  ASSERT_TRUE(Exec("CREATE TABLE vs_t (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO vs_t VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+                  .HasValue());
+  ASSERT_TRUE(Exec("CREATE VECTOR INDEX vs_t_idx ON vs_t(v)").HasValue());
+
+  const std::vector<std::string> unsupported = {
+      "SELECT DISTINCT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+      "SELECT id, COUNT(*) FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) GROUP BY id",
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) GROUP BY id HAVING id > 0",
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) "
+      "QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1",
+      "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM VECTOR_SEARCH("
+      "TABLE vs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+      "SELECT COUNT(*) FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) "
+      "UNION ALL SELECT id FROM vs_t",
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_t, 'v', "
+      "CAST('[1, 0]' AS VECTOR(2)), top_k => 5) FOR UPDATE",
+      "WITH c AS (SELECT 1 AS x) SELECT id FROM VECTOR_SEARCH("
+      "TABLE vs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+  };
+
+  for (const std::string& sql : unsupported) {
+    auto res = Exec(sql);
+    EXPECT_FALSE(res.HasValue()) << "expected rejection for: " << sql;
+    if (!res.HasValue()) {
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kNotImplemented) << sql;
+    }
+  }
+}
+
+TEST_F(VectorSqlTest, NestedVectorSearchIsRejectedInsteadOfFullScan) {
+  ASSERT_TRUE(Exec("CREATE TABLE nvs_t (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO nvs_t VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+                  .HasValue());
+  ASSERT_TRUE(Exec("CREATE VECTOR INDEX nvs_t_idx ON nvs_t(v)").HasValue());
+
+  const std::vector<std::string> nested = {
+      "SELECT id FROM (SELECT id FROM VECTOR_SEARCH("
+      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)) AS sub",
+      "WITH hits AS (SELECT id FROM VECTOR_SEARCH("
+      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)) "
+      "SELECT id FROM hits",
+      "SELECT a.id FROM nvs_t AS a JOIN VECTOR_SEARCH("
+      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5) AS b "
+      "ON a.id = b.id",
+      "SELECT id FROM nvs_t UNION ALL SELECT id FROM VECTOR_SEARCH("
+      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5)",
+      "SELECT id FROM nvs_t WHERE id IN (SELECT id FROM VECTOR_SEARCH("
+      "TABLE nvs_t, 'v', CAST('[1, 0]' AS VECTOR(2)), top_k => 5))",
+  };
+
+  for (const std::string& sql : nested) {
+    auto res = Exec(sql);
+    EXPECT_FALSE(res.HasValue()) << "expected rejection for: " << sql;
+    if (!res.HasValue()) {
+      EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kNotImplemented) << sql;
+    }
+  }
+}
+
+TEST_F(VectorSqlTest,
+       UpdateVectorColumnSupportsCastStringSelfNullAndRejectsBad) {
+  ASSERT_TRUE(Exec("CREATE TABLE upd_v (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO upd_v VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+                  .HasValue());
+
+  ASSERT_TRUE(
+      Exec("UPDATE upd_v SET v = CAST('[0, 1]' AS VECTOR(2)) WHERE id = 1")
+          .HasValue());
+  auto d1 = Exec(
+      "SELECT COSINE_DISTANCE(v, CAST('[0, 1]' AS VECTOR(2))) FROM upd_v "
+      "WHERE id = 1");
+  ASSERT_TRUE(d1.HasValue()) << d1.GetStatus();
+  ASSERT_EQ(d1.Value().size(), 1U);
+  EXPECT_NEAR(d1.Value()[0][0].value.double_value, 0.0, 1e-6);
+
+  ASSERT_TRUE(Exec("UPDATE upd_v SET v = '[1, 0]' WHERE id = 1").HasValue());
+  auto d2 = Exec(
+      "SELECT COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) FROM upd_v "
+      "WHERE id = 1");
+  ASSERT_TRUE(d2.HasValue()) << d2.GetStatus();
+  ASSERT_EQ(d2.Value().size(), 1U);
+  EXPECT_NEAR(d2.Value()[0][0].value.double_value, 0.0, 1e-6);
+
+  ASSERT_TRUE(Exec("UPDATE upd_v SET v = v WHERE id = 1").HasValue());
+  ASSERT_TRUE(Exec("UPDATE upd_v SET v = [0.0, 1.0] WHERE id = 1").HasValue());
+  auto d3 = Exec(
+      "SELECT COSINE_DISTANCE(v, CAST('[0, 1]' AS VECTOR(2))) FROM upd_v "
+      "WHERE id = 1");
+  ASSERT_TRUE(d3.HasValue()) << d3.GetStatus();
+  ASSERT_EQ(d3.Value().size(), 1U);
+  EXPECT_NEAR(d3.Value()[0][0].value.double_value, 0.0, 1e-6);
+
+  ASSERT_TRUE(Exec("UPDATE upd_v SET v = NULL WHERE id = 1").HasValue());
+  auto is_null = Exec("SELECT v IS NULL FROM upd_v WHERE id = 1");
+  ASSERT_TRUE(is_null.HasValue()) << is_null.GetStatus();
+  ASSERT_EQ(is_null.Value().size(), 1U);
+  EXPECT_EQ(is_null.Value()[0][0].value.int_value, 1);
+
+  auto bad_dim =
+      Exec("UPDATE upd_v SET v = CAST('[1, 0, 0]' AS VECTOR(3)) WHERE id = 1");
+  EXPECT_FALSE(bad_dim.HasValue());
+  if (!bad_dim.HasValue()) {
+    EXPECT_EQ(bad_dim.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  auto bad_text = Exec("UPDATE upd_v SET v = 'not a vector' WHERE id = 1");
+  EXPECT_FALSE(bad_text.HasValue());
+  if (!bad_text.HasValue()) {
+    EXPECT_EQ(bad_text.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
 }
 
 }  // namespace

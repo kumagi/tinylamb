@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include "expression/window_function_expression.hpp"
 #include "plan/optimizer_test.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 
@@ -1750,6 +1752,147 @@ TEST_F(OptimizerTest, ReboundFirstKeyUpperRangeKeepsCurrentEndpoint) {
         predicate, table->GetSchema(), *index, false);
     EXPECT_TRUE(keys.begin_key.empty());
     EXPECT_EQ(keys.end_key, std::vector<Value>{Value(upper)});
+  }
+}
+
+TEST_F(OptimizerTest,
+       RemoveIdentityProjectionKeepsComputedExpressionWithChildColumnName) {
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, table,
+        rs_->CreateTable(writer,
+                         Schema("WinProj", {Column("a", ValueType::kInt64)})));
+    for (int64_t v : {1, 2, 10}) {
+      ASSERT_SUCCESS(table.Insert(writer.txn_, Row({Value(v)})).GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->RefreshStatistics(writer, "WinProj"));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  QueryData query{
+      {"WinProj"},
+      ConstantValueExp(Value(true)),
+      {NamedExpression("a"),
+       NamedExpression(
+           "$win0",
+           BinaryExpressionExp(
+               WindowFunctionCallExp("MAX", {ColumnValueExp("a")}, {}, {}),
+               BinaryOperation::kAdd, ConstantValueExp(Value(1))))}};
+  query.order_expressions_ = {ColumnValueExp("a")};
+  query.order_ascending_ = {true};
+
+  auto context = rs_->BeginContext();
+  ASSERT_SUCCESS(query.Rewrite(context));
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  auto executor = plan->EmitExecutor(context);
+  std::vector<Row> rows;
+  Row row;
+  while (executor->Next(&row, nullptr)) {
+    rows.push_back(row);
+  }
+  ASSERT_SUCCESS(executor->GetStatus());
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value(11)}));
+  EXPECT_EQ(rows[1], Row({Value(2), Value(11)}));
+  EXPECT_EQ(rows[2], Row({Value(10), Value(11)}));
+}
+
+TEST_F(OptimizerTest, PropagateEqualityConstantsRespectsPerEqualityCollation) {
+  {
+    auto writer = rs_->BeginContext();
+    Column col_a("a", ValueType::kVarChar);
+    col_a.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column col_b("b", ValueType::kVarChar);
+    Column col_c("c", ValueType::kVarChar);
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, table,
+        rs_->CreateTable(writer, Schema("CollateEq", {col_a, col_b, col_c})));
+    ASSERT_SUCCESS(
+        table.Insert(writer.txn_, Row({Value("X"), Value("X"), Value("X")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        table.Insert(writer.txn_, Row({Value("X"), Value("x"), Value("x")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        table.Insert(writer.txn_, Row({Value("x"), Value("X"), Value("x")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        table.Insert(writer.txn_, Row({Value("X"), Value("Y"), Value("Y")}))
+            .GetStatus());
+    ASSERT_SUCCESS(rs_->RefreshStatistics(writer, "CollateEq"));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  // Case 1: a (CI) = b (binary) AND a = 'x' must keep CI semantics for both
+  // predicates and never synthesize a strict binary `b = 'x'`.
+  {
+    QueryData query{
+        {"CollateEq"},
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                                ColumnValueExp("b")),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                                ConstantValueExp(Value("x")))),
+        {NamedExpression("a"), NamedExpression("b")}};
+    auto context = rs_->BeginContext();
+    ASSERT_SUCCESS(query.Rewrite(context));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+    auto executor = plan->EmitExecutor(context);
+    std::vector<Row> rows;
+    Row row;
+    while (executor->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    ASSERT_SUCCESS(executor->GetStatus());
+
+    EXPECT_EQ(rows.size(), 3U);
+  }
+
+  // Case 2: a (CI) = b (binary) AND b = c (binary) AND a = 'x' must preserve
+  // the binary `b = c` predicate so ('x', 'X', 'x') is rejected while
+  // ('X', 'X', 'X') and ('X', 'x', 'x') are returned.
+  {
+    QueryData query{
+        {"CollateEq"},
+        BinaryExpressionExp(
+            BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("a"),
+                                                    BinaryOperation::kEquals,
+                                                    ColumnValueExp("b")),
+                                BinaryOperation::kAnd,
+                                BinaryExpressionExp(ColumnValueExp("b"),
+                                                    BinaryOperation::kEquals,
+                                                    ColumnValueExp("c"))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                                ConstantValueExp(Value("x")))),
+        {NamedExpression("a"), NamedExpression("b"), NamedExpression("c")}};
+    auto context = rs_->BeginContext();
+    ASSERT_SUCCESS(query.Rewrite(context));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+    auto executor = plan->EmitExecutor(context);
+    std::vector<Row> rows;
+    Row row;
+    while (executor->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    ASSERT_SUCCESS(executor->GetStatus());
+
+    ASSERT_EQ(rows.size(), 2U);
+    std::ostringstream actual_dump;
+    plan->Dump(actual_dump, 0);
+    for (const Row& r : rows) {
+      actual_dump << r << "\n";
+    }
+    EXPECT_TRUE(std::ranges::any_of(rows, [](const Row& r) {
+      return r.values_.size() == 3U && r[0].AsStringView() == "X" &&
+             r[1].AsStringView() == "X" && r[2].AsStringView() == "X";
+    })) << actual_dump.str();
+    EXPECT_TRUE(std::ranges::any_of(rows, [](const Row& r) {
+      return r.values_.size() == 3U && r[0].AsStringView() == "X" &&
+             r[1].AsStringView() == "x" && r[2].AsStringView() == "x";
+    })) << actual_dump.str();
   }
 }
 

@@ -1545,7 +1545,7 @@ bool ColumnIsCaseInsensitiveInSchema(const Expression& expr,
 std::optional<Value> NormalizeConstantForKeyCollation(const Expression& key,
                                                       const Value& constant,
                                                       const Schema& schema) {
-  if (ColumnIsCaseInsensitiveInSchema(key, schema) &&
+  if (CollationOfExpression(key, schema) == Collation::kCaseInsensitive &&
       constant.type == ValueType::kVarChar && !constant.IsInterval()) {
     if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
       return std::nullopt;
@@ -1567,7 +1567,8 @@ Expression RewritePrefixLike(const Expression& expression,
     return expression;
   }
   const Value pattern = binary.Right()->AsConstantValue().GetValue();
-  const bool col_ci = ColumnIsCaseInsensitiveInSchema(binary.Left(), input_schema);
+  const bool col_ci =
+      ColumnIsCaseInsensitiveInSchema(binary.Left(), input_schema);
   if (pattern.IsNull() || pattern.type != ValueType::kVarChar) {
     return expression;
   }
@@ -1605,9 +1606,9 @@ Expression RewritePrefixLike(const Expression& expression,
     return expression;
   }
 
-  std::string lower = col_ci
-                          ? FoldCaseForCollation(text.substr(0, text.size() - 1))
-                          : std::string(text.substr(0, text.size() - 1));
+  std::string lower =
+      col_ci ? FoldCaseForCollation(text.substr(0, text.size() - 1))
+             : std::string(text.substr(0, text.size() - 1));
   std::string upper = lower;
   size_t position = upper.size();
   while (position > 0 &&
@@ -1762,6 +1763,92 @@ bool ConstantMatchesExpressionDomain(const Expression& key,
   }
 }
 
+bool ExpressionContainsCollation(  // NOLINT(misc-no-recursion)
+    const Expression& expression) {
+  if (!expression) {
+    return false;
+  }
+  if (expression->Type() == TypeTag::kFunctionCallExp &&
+      expression->AsFunctionCallExpression().FuncName() == "collate") {
+    return true;
+  }
+  if (expression->Type() == TypeTag::kConstantValue) {
+    const Value& val = expression->AsConstantValue().GetValue();
+    if (val.type == ValueType::kVarChar && !val.IsInterval() &&
+        CollationOf(val) != Collation::kNone) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(ExpressionChildren(expression),
+                             ExpressionContainsCollation);
+}
+
+// Returns the effective comparison collation for `expr` when it can be
+// determined statically, or std::nullopt when `expr` is a string expression
+// whose runtime collation cannot be proved statically.
+std::optional<Collation> EffectiveExpressionCollation(const Expression& expr,
+                                                      const Schema& schema) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  const std::optional<TypeTag> type_tag =
+      TryResolveExpressionTypeTag(expr, schema);
+  if (type_tag.has_value() && *type_tag != TypeTag::kVarChar) {
+    return Collation::kNone;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    const Value& val = expr->AsConstantValue().GetValue();
+    if (val.type != ValueType::kVarChar || val.IsInterval()) {
+      return Collation::kNone;
+    }
+    return CollationOf(val);
+  }
+  const Collation explicit_col = CollationOfExpression(expr);
+  if (explicit_col != Collation::kNone) {
+    return explicit_col;
+  }
+  if (expr->Type() == TypeTag::kColumnValue) {
+    if (schema.ColumnCount() == 0) {
+      return Collation::kNone;
+    }
+    const int off = schema.Offset(expr->AsColumnValue().GetColumnName());
+    if (off < 0) {
+      return std::nullopt;
+    }
+    return CollationOf(
+        schema.GetColumn(static_cast<size_t>(off)).GetCollation());
+  }
+  if (schema.ColumnCount() > 0) {
+    for (const ColumnName& col : expr->TouchedColumns()) {
+      const int off = schema.Offset(col);
+      if (off < 0 ||
+          CollationOf(
+              schema.GetColumn(static_cast<size_t>(off)).GetCollation()) !=
+              Collation::kNone) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (ExpressionContainsCollation(expr)) {
+    return std::nullopt;
+  }
+  return Collation::kNone;
+}
+
+bool ExpressionsHaveCompatibleEqualityCollation(const Expression& left,
+                                                const Expression& right,
+                                                const Schema& schema) {
+  const std::optional<Collation> left_col =
+      EffectiveExpressionCollation(left, schema);
+  const std::optional<Collation> right_col =
+      EffectiveExpressionCollation(right, schema);
+  if (!left_col.has_value() || !right_col.has_value()) {
+    return false;
+  }
+  return (*left_col == Collation::kCaseInsensitive) ==
+         (*right_col == Collation::kCaseInsensitive);
+}
+
 // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
 //   (same_domain_infer_join_constants_and_inequalities_sound,
 //    cpp_cross_type_int64_double_nontransitive_bug)
@@ -1781,7 +1868,9 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
         !ExpressionCannotThrowForPlanner(binary.Left()) ||
         !ExpressionCannotThrowForPlanner(binary.Right()) ||
         ExpressionsHaveDifferentTypesInSchema(binary.Left(), binary.Right(),
-                                              input_schema)) {
+                                              input_schema) ||
+        !ExpressionsHaveCompatibleEqualityCollation(
+            binary.Left(), binary.Right(), input_schema)) {
       continue;
     }
     size_t left = FindEqualityClass(&classes, binary.Left());
@@ -1827,6 +1916,24 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
                                          input_schema)) {
       continue;
     }
+    const std::optional<Collation> key_col =
+        EffectiveExpressionCollation(comparison->key, input_schema);
+    if (!key_col.has_value()) {
+      continue;
+    }
+    const Collation const_col =
+        (comparison->constant.type == ValueType::kVarChar &&
+         !comparison->constant.IsInterval())
+            ? CollationOf(comparison->constant)
+            : Collation::kNone;
+    const bool key_is_ci = *key_col == Collation::kCaseInsensitive;
+    const bool const_is_ci = const_col == Collation::kCaseInsensitive;
+    if (!key_is_ci && const_is_ci) {
+      // A non-CI key compared against an explicitly CI constant evaluates as
+      // CI, whereas other equalities on the key's non-CI class compare as
+      // binary. Do not absorb or propagate it across the class.
+      continue;
+    }
     const std::optional<Value> norm_constant = NormalizeConstantForKeyCollation(
         comparison->key, comparison->constant, input_schema);
     if (!norm_constant) {
@@ -1867,7 +1974,9 @@ bool PropagateEqualityConstants(std::vector<Expression>* conjuncts,
       if (binary.Left()->Type() != TypeTag::kConstantValue &&
           binary.Right()->Type() != TypeTag::kConstantValue &&
           !ExpressionsHaveDifferentTypesInSchema(binary.Left(), binary.Right(),
-                                                 input_schema)) {
+                                                 input_schema) &&
+          ExpressionsHaveCompatibleEqualityCollation(
+              binary.Left(), binary.Right(), input_schema)) {
         const size_t left_group = FindEqualityClass(&classes, binary.Left());
         const size_t right_group = FindEqualityClass(&classes, binary.Right());
         replaced = (left_group == right_group) &&
@@ -2045,6 +2154,10 @@ void RemoveSubsumedBounds(std::vector<Expression>* conjuncts,
       }
       const SimpleComparison& left = *comparisons[i];
       const SimpleComparison& right = *comparisons[j];
+      if (left.constant.IsCaseInsensitive() !=
+          right.constant.IsCaseInsensitive()) {
+        continue;
+      }
       if (left.operation == BinaryOperation::kEquals ||
           right.operation == BinaryOperation::kEquals) {
         const size_t equality =

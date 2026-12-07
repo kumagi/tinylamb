@@ -6103,42 +6103,55 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
             write_status = writer.AppendU32(rec.disk_length);
           }
         } else {
-          std::shared_ptr<Page> page;
-          std::optional<EvictedPageDesc> ev_desc;
-          {
-            std::scoped_lock lk(blocks_mu_);
-            if (auto it = blocks_.find(rec.pid);
-                it != blocks_.end() && it->second != nullptr) {
-              page = it->second;
-            } else if (const EvictedPageDesc* found =
-                           evicted_pages_.Find(rec.pid)) {
-              ev_desc = *found;
+          inline_page.clear();
+          bool emitted_or_missing = false;
+          while (!emitted_or_missing) {
+            std::shared_ptr<Page> page;
+            std::optional<EvictedPageDesc> ev_desc;
+            {
+              std::scoped_lock lk(blocks_mu_);
+              if (auto it = blocks_.find(rec.pid);
+                  it != blocks_.end() && it->second != nullptr) {
+                page = it->second;
+              } else if (const EvictedPageDesc* found =
+                             evicted_pages_.Find(rec.pid)) {
+                ev_desc = *found;
+              }
             }
-          }
-          if (page == nullptr && ev_desc.has_value()) {
-            // Classification saw this page live; a concurrent EvictBatch may
-            // have evicted it before emit (blocks_.erase). Fault it back in
-            // and emit the resident committed image. blocks_mu_ must not be
-            // held here: EnsureEvictedPageResident takes it itself.
-            // Only kNotExists is benign (concurrently destroyed); any real
-            // I/O, corruption, or memory error must fail the checkpoint rather
-            // than silently persisting a zero-slot inline page image.
-            auto p_or = EnsureEvictedPageResident(rec.pid, *ev_desc);
-            if (p_or.HasValue()) {
-              page = p_or.MoveValue();
-            } else if (p_or.GetStatus() != Status::kNotExists) {
-              write_status = p_or.GetStatus();
+            if (page == nullptr && ev_desc.has_value()) {
+              // Classification saw this page live; a concurrent EvictBatch may
+              // have evicted it before emit (blocks_.erase). Fault it back in
+              // and emit the resident committed image. blocks_mu_ must not be
+              // held here: EnsureEvictedPageResident takes it itself.
+              // Only kNotExists is benign (concurrently destroyed); any real
+              // I/O, corruption, or memory error must fail the checkpoint
+              // rather than silently persisting a zero-slot inline page image.
+              auto p_or = EnsureEvictedPageResident(rec.pid, *ev_desc);
+              if (p_or.HasValue()) {
+                page = p_or.MoveValue();
+              } else if (p_or.GetStatus() != Status::kNotExists) {
+                write_status = p_or.GetStatus();
+                break;
+              }
+            }
+            if (page == nullptr) {
+              emitted_or_missing = true;
               break;
             }
-          }
-          inline_page.clear();
-          if (page != nullptr) {
             // committed_* are written under the page content latch by commit
             // and eviction; blocks_mu_ alone does not order them. Take the
             // shared latch with no other lock held — page latch -> blocks_mu_
             // would be the forbidden inner->outer order.
             std::shared_lock<std::shared_mutex> page_lk(*page->Latch());
             const RowPage& rp = page->body.row_page;
+            if (rp.evicted_) {
+              // EvictBatch evicted this page between our blocks_mu_ lookup
+              // (or EnsureEvictedPageResident) and acquiring page_lk, clearing
+              // CommittedPacked() while leaving committed_allocated_ set.
+              // Release page_lk and re-resolve via blocks_ / evicted_pages_
+              // rather than persisting a zero-slot inline image.
+              continue;
+            }
             if (rp.committed_allocated_) {
               const PackedSlots& cp = rp.CommittedPacked();
               const auto nslots = static_cast<uint32_t>(cp.size());
@@ -6159,6 +6172,10 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
                 inline_page.append(row);
               }
             }
+            emitted_or_missing = true;
+          }
+          if (write_status != Status::kSuccess) {
+            break;
           }
           if (inline_page.empty()) {
             // Unresolvable (concurrently destroyed): fall back to the

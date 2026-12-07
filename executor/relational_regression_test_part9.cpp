@@ -1674,5 +1674,21 @@ TEST_F(RelationalRegressionTest, AuditRowFillWithVarcharRemainsReusable) {
                                     Row({Value(1), Value(16500.0)})}));
 }
 
+TEST_F(RelationalRegressionTest,
+       DistinctOnUnprojectedKeySurvivesProjectionPruning) {
+  RelationalRun(*rs_, "CREATE TABLE DistinctOnPruneU (a INT64, b INT64)");
+  RelationalRun(*rs_,
+                "INSERT INTO DistinctOnPruneU VALUES (1, 1), (1, 2), (2, 3)");
+
+  auto rows =
+      RelationalRun(*rs_, "SELECT DISTINCT ON (b) a FROM DistinctOnPruneU");
+
+  std::sort(rows.begin(), rows.end(), [](const Row& lhs, const Row& rhs) {
+    return lhs[0].AsInt64() < rhs[0].AsInt64();
+  });
+  EXPECT_EQ(rows, std::vector<Row>(
+                      {Row({Value(1)}), Row({Value(1)}), Row({Value(2)})}));
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -4675,5 +4675,107 @@ TEST(PostgresServerTest, CloseStatementImplicitlyClosesDerivedPortals) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, DisconnectCancelsInFlightQueryAndReleasesWriteIntent) {
+  const std::string path =
+      "postgres_server_disconnect_cancel_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 1;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int setup = ConnectClient(server.BoundPort());
+    ASSERT_GE(setup, 0);
+    ASSERT_TRUE(SendAll(
+        setup,
+        QueryMessage(
+            "CREATE TABLE cancel_on_disconnect (id INT64, val INT64);")));
+    ASSERT_FALSE(ReadUntilReady(setup).empty());
+    for (int64_t batch = 0; batch < 4; ++batch) {
+      std::string insert = "INSERT INTO cancel_on_disconnect VALUES ";
+      for (int64_t offset = 0; offset < 500; ++offset) {
+        if (offset != 0) {
+          insert += ',';
+        }
+        const int64_t id = (batch * 500) + offset + 1;
+        insert += "(" + std::to_string(id) + ", " + std::to_string(id) + ")";
+      }
+      insert += ';';
+      ASSERT_TRUE(SendAll(setup, QueryMessage(insert)));
+      ASSERT_FALSE(ReadUntilReady(setup).empty());
+    }
+    close(setup);
+
+    const int client_a = ConnectClient(server.BoundPort());
+    ASSERT_GE(client_a, 0);
+    const int client_b = ConnectClient(server.BoundPort());
+    ASSERT_GE(client_b, 0);
+
+    ASSERT_TRUE(SendAll(client_a, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadUntilReady(client_a).back(), 'T');
+    ASSERT_TRUE(SendAll(
+        client_a,
+        QueryMessage(
+            "UPDATE cancel_on_disconnect SET val = 999 WHERE id = 1;")));
+    const std::string update_a = ReadUntilReady(client_a);
+    ASSERT_NE(update_a.find("UPDATE 1"), std::string::npos) << update_a;
+    ASSERT_EQ(update_a.back(), 'T');
+
+    std::string long_query;
+    for (int i = 0; i < 200; ++i) {
+      long_query += "SELECT SUM(val) FROM cancel_on_disconnect WHERE val > 0; ";
+    }
+
+    ASSERT_TRUE(SendAll(client_a, QueryMessage(long_query)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    linger abortive_close{};
+    abortive_close.l_onoff = 1;
+    abortive_close.l_linger = 0;
+    ASSERT_EQ(setsockopt(client_a, SOL_SOCKET, SO_LINGER, &abortive_close,
+                         sizeof(abortive_close)),
+              0);
+    close(client_a);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string update_b;
+    bool updated = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(SendAll(
+          client_b,
+          QueryMessage(
+              "UPDATE cancel_on_disconnect SET val = 42 WHERE id = 1;")));
+      update_b = ReadUntilReady(client_b);
+      if (update_b.find("UPDATE 1") != std::string::npos) {
+        updated = true;
+        break;
+      }
+      ASSERT_NE(update_b.find("40001"), std::string::npos) << update_b;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(updated) << "write-intent lock was not released promptly: "
+                         << update_b;
+    ASSERT_TRUE(SendAll(
+        client_b,
+        QueryMessage("SELECT val FROM cancel_on_disconnect WHERE id = 1;")));
+    const std::string verify = ReadUntilReady(client_b);
+    EXPECT_NE(verify.find("42"), std::string::npos) << verify;
+    EXPECT_EQ(verify.find("999"), std::string::npos) << verify;
+    close(client_b);
+
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

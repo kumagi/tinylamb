@@ -321,6 +321,8 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
   const bool snapshot_already_current =
       storage->rm_->RecoveryAnchorLSN() >= wal_end &&
       !storage->rm_->RecoveryTornTailTruncated();
+  storage->recovered_wal_end_lsn_ = wal_end;
+  storage->snapshot_was_current_at_open_ = snapshot_already_current;
   if (wal_end > 0 && !snapshot_already_current &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_EOR_CHECKPOINT") ==
           nullptr) {

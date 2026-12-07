@@ -39,6 +39,7 @@
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -901,7 +902,7 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     // CAST(x AS DECIMAL(p,s)) yields a numeric value, not text.
     return {ValueType::kDouble, TypeTag::kDouble};
   }
-  if (upper == "BYTES") {
+  if (upper == "BYTES" || upper == "VECTOR") {
     return {ValueType::kBytes, TypeTag::kBytes};
   }
   if (upper == "STRING" || upper == "VARCHAR" || upper == "CHAR" ||
@@ -1057,12 +1058,12 @@ Status ParseLengthParam(std::string_view upper_type,
   const std::string_view base = TrimCivilWhitespace(upper_type.substr(0, open));
   if (base != "STRING" && base != "VARCHAR" && base != "CHAR" &&
       base != "BYTES") {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "type " + std::string(base) +
-                           " does not accept type parameters");
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "type " + std::string(base) + " does not accept type parameters");
   }
-  const std::string_view inner =
-      TrimCivilWhitespace(upper_type.substr(open + 1, upper_type.size() - open - 2));
+  const std::string_view inner = TrimCivilWhitespace(
+      upper_type.substr(open + 1, upper_type.size() - open - 2));
   if (inner == "MAX") {
     return Status::kSuccess;
   }
@@ -1070,8 +1071,9 @@ Status ParseLengthParam(std::string_view upper_type,
   const auto [ptr, ec] =
       std::from_chars(inner.data(), inner.data() + inner.size(), len);
   if (ec != std::errc() || ptr != inner.data() + inner.size() || len <= 0) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "invalid length parameter in " + std::string(upper_type));
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "invalid length parameter in " + std::string(upper_type));
   }
   *max_length = static_cast<uint64_t>(len);
   return Status::kSuccess;
@@ -1089,16 +1091,16 @@ Status ParseNumericParams(std::string_view upper_type,
     return Status::kSuccess;
   }
   if (!out->is_numeric && !out->is_bignumeric) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "type " + std::string(base) +
-                           " does not accept type parameters");
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "type " + std::string(base) + " does not accept type parameters");
   }
   if (!upper_type.ends_with(')')) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid type parameters: " + std::string(upper_type));
   }
-  const std::string_view inner =
-      TrimCivilWhitespace(upper_type.substr(open + 1, upper_type.size() - open - 2));
+  const std::string_view inner = TrimCivilWhitespace(
+      upper_type.substr(open + 1, upper_type.size() - open - 2));
   if (inner.empty()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "empty type parameters in " + std::string(upper_type));
@@ -1111,9 +1113,9 @@ Status ParseNumericParams(std::string_view upper_type,
   if (has_s) {
     const std::string_view rest = inner.substr(comma + 1);
     if (rest.find(',') != std::string_view::npos) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "too many type parameters in " +
-                             std::string(upper_type));
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "too many type parameters in " + std::string(upper_type));
     }
     s_tok = TrimCivilWhitespace(rest);
   }
@@ -1157,6 +1159,90 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
     return Value();
   }
   const std::string upper = ToUpper(type_name);
+  if (upper == "VECTOR" || upper.starts_with("VECTOR(")) {
+    const std::string_view trimmed = TrimCivilWhitespace(upper);
+    const size_t open = trimmed.find('(');
+    if (open == std::string_view::npos || !trimmed.ends_with(')')) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "VECTOR cast requires a dimension VECTOR(n)");
+    }
+    const std::string_view inner = TrimCivilWhitespace(
+        trimmed.substr(open + 1, trimmed.size() - open - 2));
+    int64_t parsed_dim = 0;
+    const auto [ptr, ec] =
+        std::from_chars(inner.data(), inner.data() + inner.size(), parsed_dim);
+    if (ec != std::errc() || ptr != inner.data() + inner.size() ||
+        parsed_dim < 1 ||
+        parsed_dim > static_cast<int64_t>(kMaxVectorDimension)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "VECTOR dimension out of range");
+    }
+    const auto dim = static_cast<uint16_t>(parsed_dim);
+    if (val.IsVector()) {
+      uint16_t actual_dim = 0;
+      RETURN_IF_FAIL(PeekVectorDimension(val.value.varchar_value, &actual_dim));
+      if (actual_dim != dim) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension mismatch: expected " +
+                               std::to_string(dim) + ", got " +
+                               std::to_string(actual_dim));
+      }
+      return val;
+    }
+    if (val.type == ValueType::kArray) {
+      const auto& elements = val.ArrayElements();
+      if (elements.size() != dim) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "VECTOR dimension mismatch: expected " +
+                               std::to_string(dim) + ", got " +
+                               std::to_string(elements.size()));
+      }
+      std::vector<float> floats;
+      floats.reserve(dim);
+      for (const Value& elem : elements) {
+        if (elem.IsNull()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR elements cannot be NULL");
+        }
+        if (elem.type == ValueType::kInt64) {
+          const float f = elem.IsUnsigned()
+                              ? static_cast<float>(
+                                    static_cast<uint64_t>(elem.value.int_value))
+                              : static_cast<float>(elem.value.int_value);
+          if (!std::isfinite(f)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "VECTOR element overflows float32");
+          }
+          floats.push_back(f);
+        } else if (elem.type == ValueType::kDouble) {
+          const double d = elem.value.double_value;
+          if (!std::isfinite(d)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "VECTOR elements must be finite");
+          }
+          const float f = static_cast<float>(d);
+          if (!std::isfinite(f)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "VECTOR element overflows float32");
+          }
+          floats.push_back(f);
+        } else {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "VECTOR array elements must be numeric");
+        }
+      }
+      std::string payload;
+      RETURN_IF_FAIL(EncodeVectorPayload(floats, &payload));
+      return Value::VectorFromPayload(payload);
+    }
+    if (val.type == ValueType::kVarChar && !val.IsInterval()) {
+      std::string payload;
+      RETURN_IF_FAIL(ParseVectorText(val.value.varchar_value, dim, &payload));
+      return Value::VectorFromPayload(payload);
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot cast value to VECTOR");
+  }
   const bool is_bool = (upper == "BOOL" || upper == "BOOLEAN");
   if (upper == "BYTES" && val.type == ValueType::kVarChar) {
     const std::string stored_type =
@@ -1789,9 +1875,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           }
           if (num_params.is_numeric || num_params.is_bignumeric) {
             if (std::isnan(d) || std::isinf(d)) {
-              return StatusError(StatusCode::kIsInfinity,
-                                 type_name +
-                                     " does not support NaN or Infinity");
+              return StatusError(
+                  StatusCode::kIsInfinity,
+                  type_name + " does not support NaN or Infinity");
             }
             double rounded = d;
             if (num_params.scale != 0xFF) {
@@ -1814,14 +1900,14 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
               const double limit = std::pow(
                   10.0, static_cast<double>(num_params.precision - scale));
               if (std::fabs(rounded) >= limit) {
-                return StatusError(StatusCode::kIsInfinity,
-                                   type_name + " out of range: " +
-                                       std::to_string(d));
+                return StatusError(
+                    StatusCode::kIsInfinity,
+                    type_name + " out of range: " + std::to_string(d));
               }
             } else if (num_params.is_numeric && std::fabs(rounded) >= 1e29) {
-              return StatusError(StatusCode::kIsInfinity,
-                                 type_name + " out of range: " +
-                                     std::to_string(d));
+              return StatusError(
+                  StatusCode::kIsInfinity,
+                  type_name + " out of range: " + std::to_string(d));
             }
             return Value(rounded);
           }
@@ -2000,17 +2086,16 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       case ValueType::kBytes: {
         std::optional<uint64_t> max_length;
         RETURN_IF_FAIL(ParseLengthParam(upper, &max_length));
-        Value out_bytes =
-            val.type == ValueType::kBytes ? val
-            : val.type == ValueType::kVarChar
-                ? Value::Bytes(val.value.varchar_value)
-                : Value::Bytes(val.AsString());
+        Value out_bytes = val.type == ValueType::kBytes ? val
+                          : val.type == ValueType::kVarChar
+                              ? Value::Bytes(val.value.varchar_value)
+                              : Value::Bytes(val.AsString());
         if (max_length.has_value() &&
             out_bytes.value.varchar_value.size() > *max_length) {
           return StatusError(
               StatusCode::kInvalidArgument,
-              "BYTES(" + std::to_string(*max_length) +
-                  ") has maximum length " + std::to_string(*max_length) +
+              "BYTES(" + std::to_string(*max_length) + ") has maximum length " +
+                  std::to_string(*max_length) +
                   " but got a value with length " +
                   std::to_string(out_bytes.value.varchar_value.size()));
         }

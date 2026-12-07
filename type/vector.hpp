@@ -155,7 +155,8 @@ struct SplitVectorBlock {
   // rows from `lo_stream`.
   [[nodiscard]] Status WriteToFile(
       const std::string& path,
-      const std::vector<std::pair<uint64_t, uint32_t>>& row_keys) const;
+      const std::vector<std::pair<uint64_t, uint32_t>>& row_keys,
+      uint64_t checkpoint_lsn = 0) const;
 };
 
 // On-disk reader for a persisted SplitVectorBlock file (`WriteToFile`).
@@ -164,7 +165,7 @@ struct SplitVectorBlock {
 class SplitVectorFileReader {
  public:
   static constexpr uint32_t kFormatMagic = 0x4C505356U;  // "VSPL"
-  static constexpr uint32_t kFormatVersion = 1;
+  static constexpr uint32_t kFormatVersion = 2;
 
   SplitVectorFileReader() = default;
   ~SplitVectorFileReader();
@@ -175,9 +176,14 @@ class SplitVectorFileReader {
 
   [[nodiscard]] static StatusOr<SplitVectorFileReader> Open(
       const std::string& path);
+  [[nodiscard]] static StatusOr<uint64_t> ReadCheckpointLSN(
+      const std::string& path);
 
   [[nodiscard]] uint16_t Dimension() const noexcept { return block_.dim; }
   [[nodiscard]] uint32_t RowCount() const noexcept { return block_.row_count; }
+  [[nodiscard]] uint64_t CheckpointLSN() const noexcept {
+    return checkpoint_lsn_;
+  }
   [[nodiscard]] uint64_t LoStreamTotalBytes() const noexcept {
     return block_.lo_all_zero ? 0ULL
                               : static_cast<uint64_t>(block_.row_count) *
@@ -203,6 +209,7 @@ class SplitVectorFileReader {
 
   int fd_{-1};
   uint64_t lo_offset_{0};
+  uint64_t checkpoint_lsn_{0};
   SplitVectorBlock block_;
   std::vector<std::pair<uint64_t, uint32_t>> row_keys_;
 };

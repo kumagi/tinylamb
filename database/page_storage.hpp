@@ -52,6 +52,12 @@ class PageStorage {
   [[nodiscard]] std::string DBName() const;
   [[nodiscard]] std::string LogName() const;
   [[nodiscard]] std::string MasterRecordName() const;
+  [[nodiscard]] lsn_t RecoveredWalEndLSN() const noexcept {
+    return recovered_wal_end_lsn_;
+  }
+  [[nodiscard]] bool SnapshotWasCurrentAtOpen() const noexcept {
+    return snapshot_was_current_at_open_;
+  }
 
   // Terminal crash-emulation teardown: stops the background checkpoint worker
   // and drops every in-memory page without flushing. The checkpoint worker is
@@ -89,6 +95,8 @@ class PageStorage {
   std::unique_ptr<RecoveryManager> rm_;
   std::unique_ptr<TransactionManager> tm_;
   std::unique_ptr<CheckpointManager> cm_;
+  lsn_t recovered_wal_end_lsn_{0};
+  bool snapshot_was_current_at_open_{false};
 };
 
 }  // namespace tinylamb

@@ -2418,5 +2418,98 @@ TEST_F(PageManagerTest,
   std::ignore = std::remove(legacy_path.c_str());
 }
 
+TEST_F(PageManagerTest,
+       InlineCheckpointSurvivesConcurrentEvictionWithoutZeroSlotLoss) {
+  constexpr int kRounds = 6;
+  constexpr int kPagesPerRound = 32;
+
+  for (int round = 0; round < kRounds; ++round) {
+    const std::string round_prefix =
+        prefix_ + "_inline_evict_" + std::to_string(round);
+    auto pm = PageManager::Create(round_prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(round_prefix + ".log").MoveValue();
+    pm->SetDurableWaiter(
+        [l = logger.get()](lsn_t lsn) { return l->WaitForDurable(lsn); });
+    auto rm = std::make_unique<RecoveryManager>(
+        round_prefix + ".log", pm->GetPool(), logger->SegmentSize());
+    rm->SetLogger(logger.get());
+    auto tm =
+        std::make_unique<TransactionManager>(pm.get(), logger.get(), rm.get());
+
+    std::vector<std::pair<page_id_t, slot_t>> committed_slots;
+    committed_slots.reserve(kPagesPerRound);
+    for (int i = 0; i < kPagesPerRound; ++i) {
+      Transaction txn = tm->Begin();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                            pm->AllocateNewPage(txn, PageType::kRowPage));
+      const std::string payload =
+          "r" + std::to_string(round) + "_p" + std::to_string(i);
+      ASSIGN_OR_ASSERT_FAIL(slot_t, slot, p->Insert(txn, payload));
+      committed_slots.emplace_back(p->PageID(), slot);
+      p.PageUnlock();
+      ASSERT_SUCCESS(txn.PreCommit());
+    }
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+
+    std::atomic<bool> stop_evict{false};
+    std::thread evictor([&]() {
+      while (!stop_evict.load(std::memory_order_acquire)) {
+        std::ignore = pm->EvictColdPagesForTest(0);
+        std::this_thread::yield();
+      }
+    });
+    const Status ckpt_st = pm->WriteFuzzyCheckpoint(logger->BufferedLSN());
+    stop_evict.store(true, std::memory_order_release);
+    evictor.join();
+    ASSERT_SUCCESS(ckpt_st);
+
+    tm.reset();
+    rm.reset();
+    logger.reset();
+    pm.reset();
+
+    auto reopened =
+        PageManager::Create(round_prefix + ".db", 64, false).MoveValue();
+    ASSERT_SUCCESS(reopened->LoadFuzzyCheckpoint(nullptr));
+    auto check_logger = Logger::Create(round_prefix + ".log").MoveValue();
+    auto check_rm = std::make_unique<RecoveryManager>(
+        round_prefix + ".log", reopened->GetPool(),
+        check_logger->SegmentSize());
+    check_rm->SetLogger(check_logger.get());
+    auto check_tm = std::make_unique<TransactionManager>(
+        reopened.get(), check_logger.get(), check_rm.get());
+    Transaction reader = check_tm->Begin();
+    for (int i = 0; i < kPagesPerRound; ++i) {
+      const auto [pid, slot] = committed_slots[i];
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                            reopened->GetPage(pid, /*shared=*/true));
+      const std::string expected =
+          "r" + std::to_string(round) + "_p" + std::to_string(i);
+      ASSIGN_OR_ASSERT_FAIL(std::string_view, got, p->Read(reader, slot));
+      EXPECT_EQ(got, expected) << "round=" << round << " pid=" << pid;
+      p.PageUnlock();
+    }
+    EXPECT_SUCCESS(reader.Abort());
+
+    check_tm.reset();
+    check_rm.reset();
+    check_logger.reset();
+    reopened.reset();
+    std::ignore = std::remove((round_prefix + ".db").c_str());
+    std::ignore = std::remove((round_prefix + ".db.ckpt").c_str());
+    std::ignore = std::remove((round_prefix + ".db.ckpt.tmp").c_str());
+    std::ignore = std::remove((round_prefix + ".db.blocks").c_str());
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+      const std::string fname = entry.path().filename().string();
+      if (fname.starts_with(round_prefix + ".db.blocks.") ||
+          fname.starts_with(round_prefix + ".db.lsm.")) {
+        std::filesystem::remove(entry.path(), ec);
+      }
+    }
+    RemoveLogAndSegments(round_prefix + ".log");
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -6540,5 +6540,65 @@ TEST(ColumnarTlcsFastPathTest, DirectScanAndTopNPaxCompressedPrefilter) {
   db->DeleteAll();
 }
 
+TEST(ColumnarTlcsFastPathTest, DenseFastPathsDoNotDoubleApplyOffset) {
+  const std::string prefix = "tlcs_dense_offset_" + RandomString();
+  Schema schema(
+      "dense_off",
+      {Column("k", ValueType::kInt64), Column("tag", ValueType::kVarChar),
+       Column("u", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "dense_off").MoveValue();
+    for (int64_t i = 0; i < 600; ++i) {
+      const int64_t g = i % 6;
+      const int64_t u = g * 10 + ((i / 6) % (g + 1));
+      ASSERT_TRUE(
+          table
+              .Insert(context.txn_,
+                      Row({Value(g), Value("g" + std::to_string(g)), Value(u),
+                           Value(static_cast<double>(g + 1))}))
+              .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "dense_off"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto int_distinct = RunSql(
+      &engine, &context,
+      "SELECT k, COUNT(DISTINCT u) AS c FROM dense_off GROUP BY k ORDER BY k "
+      "LIMIT 2 OFFSET 2");
+  const auto dict_distinct = RunSql(
+      &engine, &context,
+      "SELECT tag, COUNT(DISTINCT u) AS c FROM dense_off GROUP BY tag ORDER BY "
+      "tag LIMIT 2 OFFSET 2");
+  const auto int_sum_count = RunSql(
+      &engine, &context,
+      "SELECT k, SUM(v) AS s, COUNT(*) AS c FROM dense_off GROUP BY k ORDER BY "
+      "k LIMIT 2 OFFSET 2");
+  const auto tail_offset = RunSql(
+      &engine, &context,
+      "SELECT k, SUM(v) AS s FROM dense_off GROUP BY k ORDER BY k LIMIT 2 "
+      "OFFSET 4");
+
+  EXPECT_EQ(int_distinct, (std::vector<Row>{Row({Value(2), Value(3)}),
+                                            Row({Value(3), Value(4)})}));
+  EXPECT_EQ(dict_distinct, (std::vector<Row>{Row({Value("g2"), Value(3)}),
+                                             Row({Value("g3"), Value(4)})}));
+  EXPECT_EQ(int_sum_count,
+            (std::vector<Row>{Row({Value(2), Value(300.0), Value(100)}),
+                              Row({Value(3), Value(400.0), Value(100)})}));
+  EXPECT_EQ(tail_offset, (std::vector<Row>{Row({Value(4), Value(500.0)}),
+                                           Row({Value(5), Value(600.0)})}));
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -531,10 +531,29 @@ bool SameColumnLayout(const Schema& left, const Schema& right) {
   return true;
 }
 
+bool IsIdentityProjection(const Schema& child_schema,
+                          const std::vector<NamedExpression>& columns) {
+  if (columns.size() != child_schema.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const Expression& expr = columns[i].expression;
+    if (!expr || expr->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const ColumnName& ref = expr->AsColumnValue().GetColumnName();
+    if (child_schema.Offset(ref) != static_cast<int>(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Plan RemoveIdentityProjection(Plan child,
                               const std::vector<NamedExpression>& columns) {
   Plan projection = std::make_shared<ProjectionPlan>(child, columns);
-  return SameColumnLayout(projection->GetSchema(), child->GetSchema())
+  return IsIdentityProjection(child->GetSchema(), columns) &&
+                 SameColumnLayout(projection->GetSchema(), child->GetSchema())
              ? std::move(child)
              : std::move(projection);
 }
