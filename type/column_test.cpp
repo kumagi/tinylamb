@@ -321,4 +321,18 @@ TEST(ColumnTest, IndependentNotNullAndDefaultSurviveSerializationAndCombine) {
   EXPECT_TRUE(cleared.IsNotNull());
   SerializeDeserializeTest(cleared);
 }
+
+TEST(ColumnTest, ValidateStringRejectsInvalidUtf8) {
+  Column str_col("s", ValueType::kVarChar);
+  Value valid_utf8("hello 世界");
+  EXPECT_EQ(str_col.ValidateAndCoerceValue(&valid_utf8), Status::kSuccess);
+
+  Value invalid_utf8(std::string("\xff\xfe", 2));
+  EXPECT_EQ(str_col.ValidateAndCoerceValue(&invalid_utf8).GetCode(),
+            StatusCode::kInvalidArgument);
+
+  Column bytes_col("b", ValueType::kBytes);
+  Value raw_bytes = Value::Bytes(std::string("\xff\xfe", 2));
+  EXPECT_EQ(bytes_col.ValidateAndCoerceValue(&raw_bytes), Status::kSuccess);
+}
 }  // namespace tinylamb

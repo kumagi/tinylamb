@@ -1966,6 +1966,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           text += "]";
           return finish_string(std::move(text));
         }
+        if (val.IsStruct()) {
+          return finish_string(val.AsString());
+        }
         std::string s =
             (val.type == ValueType::kDate) ? FormatDateDays(val.DateDays())
             : (val.type == ValueType::kInt64)

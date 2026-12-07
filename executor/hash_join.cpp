@@ -219,6 +219,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
       break;
     }
     case ValueType::kArray:
+    case ValueType::kStruct:
       out->append(v.EncodeMemcomparableFormat());
       break;
     case ValueType::kNull:

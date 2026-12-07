@@ -980,14 +980,15 @@ inline Value LaxToString(const JVal& v) {
 namespace family {
 
 // Converts a SQL argument into its JSON document form: NULL becomes JSON
-// null; everything else goes through the TO_JSON text rendering (VARCHAR
-// arguments become JSON strings, struct payloads stay objects) and is parsed
-// back.
-inline JVal JValFromSqlValue(const Value& value) {
+// null; everything else goes through TryToJsonText (rejecting invalid UTF-8
+// STRINGs, Base64-encoding BYTES, quoting plain STRINGs, passing JSON values
+// through verbatim) and is parsed back.
+inline StatusOr<JVal> TryJValFromSqlValue(const Value& value) {
   if (value.IsNull()) {
     return JVal{};
   }
-  auto text = std::make_shared<const std::string>(json_text::ToJsonText(value));
+  ASSIGN_OR_RETURN(std::string, json_str, json_text::TryToJsonText(value));
+  auto text = std::make_shared<const std::string>(std::move(json_str));
   std::string_view rest = *text;
   JVal document = ParseJsonSimple(rest);
   std::vector<JVal*> pending{&document};
@@ -1126,8 +1127,8 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
       if (!segments) {
         return invalid_argument("invalid JSON path " + TextOf(arguments[i]));
       }
-      auto replacement =
-          std::make_shared<JVal>(JValFromSqlValue(arguments[i + 1]));
+      ASSIGN_OR_RETURN(JVal, repl_val, TryJValFromSqlValue(arguments[i + 1]));
+      auto replacement = std::make_shared<JVal>(std::move(repl_val));
       OpStatus status = OpStatus::kOk;
       if (name == "json_set") {
         status = SetAtPath(*root, *segments, std::move(replacement));
@@ -1151,7 +1152,7 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
           break;
       }
     }
-    return Value(root->canonical());
+    return Value(root->canonical()).WithJson();
   }
 
   if (name == "json_remove") {
@@ -1186,7 +1187,7 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
         return invalid_argument("invalid JSON path " + TextOf(arguments[i]));
       }
     }
-    return Value(root->canonical());
+    return Value(root->canonical()).WithJson();
   }
 
   // --- constructors ---
@@ -1194,9 +1195,10 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
     JVal array{.type = JVal::kArr};
     array.arr.reserve(arguments.size());
     for (const Value& argument : arguments) {
-      array.arr.push_back(std::make_shared<JVal>(JValFromSqlValue(argument)));
+      ASSIGN_OR_RETURN(JVal, elem_val, TryJValFromSqlValue(argument));
+      array.arr.push_back(std::make_shared<JVal>(std::move(elem_val)));
     }
-    return Value(array.canonical());
+    return Value(array.canonical()).WithJson();
   }
 
   if (name == "json_object") {
@@ -1212,15 +1214,18 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
         return invalid_argument("keys must be STRING values");
       }
       const std::string key = TextOf(arguments[i]);
+      if (!IsValidUtf8Text(key)) {
+        return invalid_argument("invalid UTF-8 key");
+      }
       for (const auto& [existing, child] : object.obj) {
         if (existing == key) {
           return invalid_argument("duplicate key " + key);
         }
       }
-      object.obj.emplace_back(
-          key, std::make_shared<JVal>(JValFromSqlValue(arguments[i + 1])));
+      ASSIGN_OR_RETURN(JVal, val_doc, TryJValFromSqlValue(arguments[i + 1]));
+      object.obj.emplace_back(key, std::make_shared<JVal>(std::move(val_doc)));
     }
-    return Value(object.canonical());
+    return Value(object.canonical()).WithJson();
   }
 
   // --- LAX_* coercions ---
@@ -1246,7 +1251,11 @@ inline StatusOr<Value> Evaluate(std::string_view func_name,
       // the LAX conversion, including LAX_STRING's copy of the raw text.
       root = ParseDocument(arguments[0].value.varchar_value);
     } else {
-      root = JValFromSqlValue(arguments[0]);
+      auto parsed = TryJValFromSqlValue(arguments[0]);
+      if (!parsed.HasValue()) {
+        return Value();  // the LAX family never errors on malformed input
+      }
+      root = parsed.MoveValue();
     }
     if (!root) {
       return Value();  // the LAX family never errors on malformed input

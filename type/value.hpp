@@ -535,7 +535,7 @@ class Value {
   bool operator<=(const Value& rhs) const {
     if (type == ValueType::kVarChar && rhs.type == ValueType::kVarChar &&
         (Collation() != 0 || rhs.Collation() != 0) && !IsInterval() &&
-        !rhs.IsInterval()) {
+        !rhs.IsInterval() && !IsJson() && !rhs.IsJson()) {
       return CompareCollatedString(rhs) <= 0;
     }
     return operator<(rhs) || operator==(rhs);
@@ -741,6 +741,20 @@ class Value {
   [[nodiscard]] Value WithInterval() const {
     Value copy = *this;
     copy.SetInterval();
+    return copy;
+  }
+  [[nodiscard]] bool IsJson() const {
+    return type == ValueType::kVarChar && collation_ == 5;
+  }
+  void SetJson() {
+    if (type != ValueType::kVarChar) {
+      return;
+    }
+    collation_ = 5;
+  }
+  [[nodiscard]] Value WithJson() const {
+    Value copy = *this;
+    copy.SetJson();
     return copy;
   }
   [[nodiscard]] Value WithCollation(uint8_t collation) const {

@@ -6259,10 +6259,25 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return StatusError(StatusCode::kInvalidArgument,
                            "Parsed JSON is invalid");
       }
-      return Value(std::string(text));
+      return Value(std::string(text)).WithJson();
     }
     ASSIGN_OR_RETURN(std::string, json_out,
                      json_text::TryToJsonText(values[0]));
+    return Value(std::move(json_out)).WithJson();
+  }
+
+  if (name_view == "to_json_string") {
+    if (values.empty() || values.size() > 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TO_JSON_STRING requires 1 or 2 arguments");
+    }
+    if (values.size() == 2 && values[1].IsNull()) {
+      return Value();
+    }
+    ASSIGN_OR_RETURN(std::string, json_out, json_text::TryToJsonText(values[0]));
+    if (values.size() == 2 && values[1].Truthy()) {
+      json_out = json_text::PrettyPrintJson(json_out);
+    }
     return Value(std::move(json_out));
   }
 

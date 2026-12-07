@@ -352,11 +352,13 @@ inline std::string EncodeBase64(std::string_view input) {
 }
 
 // Renders a Value in JSON text form (GoogleSQL TO_JSON semantics):
-// - STRING (kVarChar): validated UTF-8; struct payloads starting with '{' and
-//   ending with '}' that are valid JSON round-trip verbatim, others quote.
-//   Invalid UTF-8 STRINGs are rejected with kInvalidArgument.
+// - JSON (kVarChar with IsJson()): validated UTF-8, passes through verbatim.
+// - STRING (plain kVarChar): validated UTF-8, always JSON-quoted (even if the
+//   text happens to look like "{...}"). Invalid UTF-8 is rejected with
+//   kInvalidArgument.
 // - BYTES (kBytes): RFC 4648 Base64-encoded JSON string.
-// - Numerics render bare (non-finite doubles quoted); arrays recurse; NULL -> null.
+// - Numerics render bare (non-finite doubles quoted); arrays & structs recurse;
+//   NULL -> null.
 inline StatusOr<std::string> TryToJsonText(const Value& value) {
   switch (value.type) {
     case ValueType::kVarChar: {
@@ -365,8 +367,7 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
         return StatusError(StatusCode::kInvalidArgument,
                            "TO_JSON: invalid UTF-8 string");
       }
-      if (text.size() >= 2 && text.front() == '{' && text.back() == '}' &&
-          IsValid(text)) {
+      if (value.IsJson()) {
         return std::string(text);
       }
       return EncodeJsonString(text);
@@ -424,6 +425,10 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
         if (i != 0U) {
           out += ',';
         }
+        if (!IsValidUtf8Text(fields[i].first)) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "TO_JSON: invalid UTF-8 struct field name");
+        }
         out += EncodeJsonString(fields[i].first);
         out += ':';
         ASSIGN_OR_RETURN(std::string, field_json,
@@ -436,6 +441,65 @@ inline StatusOr<std::string> TryToJsonText(const Value& value) {
   }
   return StatusError(StatusCode::kInvalidArgument,
                      "TO_JSON: unsupported value type");
+}
+
+// Formats a valid compact JSON document with 2-space indentation for
+// TO_JSON_STRING(value, true).
+inline std::string PrettyPrintJson(std::string_view compact) {
+  std::string out;
+  out.reserve(compact.size() + 32);
+  int indent = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (size_t i = 0; i < compact.size(); ++i) {
+    const char c = compact[i];
+    if (in_string) {
+      out.push_back(c);
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      out.push_back(c);
+    } else if (c == '{' || c == '[') {
+      out.push_back(c);
+      const char close = (c == '{') ? '}' : ']';
+      size_t j = i + 1;
+      while (j < compact.size() &&
+             (compact[j] == ' ' || compact[j] == '\t' || compact[j] == '\n' ||
+              compact[j] == '\r')) {
+        ++j;
+      }
+      if (j < compact.size() && compact[j] == close) {
+        out.push_back(close);
+        i = j;
+      } else {
+        indent += 2;
+        out.push_back('\n');
+        out.append(static_cast<size_t>(indent), ' ');
+      }
+    } else if (c == '}' || c == ']') {
+      indent = std::max(0, indent - 2);
+      out.push_back('\n');
+      out.append(static_cast<size_t>(indent), ' ');
+      out.push_back(c);
+    } else if (c == ',') {
+      out.push_back(c);
+      out.push_back('\n');
+      out.append(static_cast<size_t>(indent), ' ');
+    } else if (c == ':') {
+      out.append(": ");
+    } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+      out.push_back(c);
+    }
+  }
+  return out;
 }
 
 inline std::string ToJsonText(const Value& value) {
