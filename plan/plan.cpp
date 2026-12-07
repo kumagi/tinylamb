@@ -28,7 +28,7 @@ void PlanBase::Explain(std::ostream& o, int indent) const {
   const PlanExplainInfo& info = ExplainInfo();
   if (info.rule_name.empty() && info.physical_operator.empty() &&
       info.required_properties.empty() && info.provided_properties.empty() &&
-      info.applied_rules.empty()) {
+      info.applied_rules.empty() && info.fallback_reason.empty()) {
     Dump(o, indent);
     return;
   }
@@ -47,6 +47,12 @@ void PlanBase::Explain(std::ostream& o, int indent) const {
     << pad << "Provided properties: " << info.provided_properties;
   if (!info.applied_rules.empty()) {
     o << "\n" << pad << "Applied rules: " << info.applied_rules;
+  }
+  if (info.rule_name != "relational_ir") {
+    o << "\n" << pad << "Estimated rows: rows~" << EmitRowCount();
+  }
+  if (!info.fallback_reason.empty()) {
+    o << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
   }
 }
 

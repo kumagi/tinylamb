@@ -1,7 +1,7 @@
 name = "TinylambOpt"
 version = "0.1.0"
 keywords = ["database", "optimizer", "sql"]
-defaultTargets = ["TinylambOpt", "demo", "CheckProofs", "CheckAllGoals"]
+defaultTargets = ["TinylambOpt", "demo", "CheckProofs", "CheckAllGoals", "flock"]
 
 [leanOptions]
 pp.unicode.fun = true # pretty-prints `fun a ↦ b`

@@ -50,11 +50,91 @@ class BuildTrackerCoverageTest(unittest.TestCase):
         self.assertEqual(pair_index.get("TinylambOpt/Atlas/A.lean|rsum_add"), [0])
         self.assertEqual(pair_index.get("TinylambOpt/Atlas/B.lean|rsum_add"), [0])
         self.assertEqual(pair_index.get("TinylambOpt/Atlas/B.lean|rsum"), [0])
+        self.assertNotIn("TinylambOpt/Atlas/B.lean|lemmas", pair_index)
         self.assertEqual(pair_index.get("TinylambOpt/Foo.lean|foo_helper"), [2])
         self.assertTrue(
             any(0 in idxs for idxs in canon_payload["canon_issue"].values()),
             "expected canonical signature from untagged Lean dup issue #18024",
         )
+
+    def test_fullwidth_parens_and_japanese_lemma_slash_pairs(self):
+        # Pattern from #27284: full-width parens in LOC_NAME + `補題` with slash pair.
+        issues = [
+            {
+                "id": 27284,
+                "title": "[lean] 補題 foo_eq / bar_eq? が重複",
+                "body": (
+                    "- `TinylambOpt/A.lean:12`（`foo_eq`）\n"
+                    "- `TinylambOpt/B.lean:34`（bar_eq?）\n"
+                    "- `TinylambOpt/C.lean:56`\n"
+                ),
+            }
+        ]
+
+        self.assertEqual(btc.title_names(issues[0]["title"]), ["foo_eq", "bar_eq?"])
+        pair_index, _, n_issues = btc.build_coverage(issues)
+
+        self.assertEqual(n_issues, 1)
+        self.assertEqual(pair_index.get("TinylambOpt/A.lean|foo_eq"), [0])
+        self.assertEqual(pair_index.get("TinylambOpt/B.lean|bar_eq?"), [0])
+        self.assertEqual(pair_index.get("TinylambOpt/C.lean|foo_eq"), [0])
+        self.assertEqual(pair_index.get("TinylambOpt/C.lean|bar_eq?"), [0])
+
+    def test_parenthesized_slash_joined_title_names(self):
+        # Pattern from #17905: slash-joined names inside ASCII/full-width parens.
+        self.assertEqual(
+            btc.title_names("[lean] 重複ヘルパー (eval_add / eval_mul)"),
+            ["eval_add", "eval_mul"],
+        )
+        self.assertEqual(
+            btc.title_names("[lean] 重複補題（eval_add/eval_mul）"),
+            ["eval_add", "eval_mul"],
+        )
+
+    def test_helper_lemmas_does_not_extract_lemmas_stopword(self):
+        # Pattern from #17825: `helper lemmas` must not capture `lemmas`.
+        self.assertEqual(
+            btc.title_names("Lean proofs duplicate private helper lemmas"),
+            [],
+        )
+        self.assertEqual(
+            btc.title_names("Lean proofs duplicate private helper lemma my_aux"),
+            ["my_aux"],
+        )
+
+    def test_fallback_uses_body_names_when_title_has_no_names(self):
+        # Pattern from #17824: title has no backtick/parens/decl name, body has bare file:line.
+        issues = [
+            {
+                "id": 17824,
+                "title": "[lean] 重複証明の整理",
+                "body": (
+                    "Duplicate across:\n"
+                    "- TinylambOpt/X.lean:10\n"
+                    "- TinylambOpt/Y.lean:20\n\n"
+                    "```lean\n"
+                    "private theorem shared_bound (n : Nat) : n <= n := by omega\n"
+                    "```\n"
+                ),
+            },
+            {
+                "id": 17825,
+                "title": "[lean] duplicate helper lemmas",
+                "body": (
+                    "Seen in TinylambOpt/P.lean:5 and TinylambOpt/Q.lean:9.\n"
+                    "Both define `range_clip_idem`.\n"
+                ),
+            },
+        ]
+
+        pair_index, _, n_issues = btc.build_coverage(issues)
+
+        self.assertEqual(n_issues, 2)
+        self.assertEqual(pair_index.get("TinylambOpt/X.lean|shared_bound"), [0])
+        self.assertEqual(pair_index.get("TinylambOpt/Y.lean|shared_bound"), [0])
+        self.assertEqual(pair_index.get("TinylambOpt/P.lean|range_clip_idem"), [1])
+        self.assertEqual(pair_index.get("TinylambOpt/Q.lean|range_clip_idem"), [1])
+        self.assertNotIn("TinylambOpt/P.lean|lemmas", pair_index)
 
 
 if __name__ == "__main__":

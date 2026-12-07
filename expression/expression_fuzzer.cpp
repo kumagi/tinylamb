@@ -496,15 +496,67 @@ bool TypesComparable(const Expression& left, const Expression& right,
   return false;
 }
 
-bool ContainsStaticallyMismatchedComparison(const Expression& exp,
-                                            const Schema& schema) {
+const ExpressionRuleSet& BytecodeMirrorValueRules() {
+  static const ExpressionRuleSet rules = [] {
+    ExpressionRuleSet r = ExpressionRuleSet::Default();
+    r.Remove("inner_join_not_null_inference");
+    for (const char* name :
+         {"boolean_identity", "double_negation", "de_morgan",
+          "xor_boolean_identity", "xor_to_or_and_not", "and_idempotent",
+          "or_idempotent", "absorption_and", "absorption_or",
+          "absorption_and_reversed", "absorption_or_reversed",
+          "factor_or_common_and", "boolean_filter_pullup", "identity_add_zero",
+          "identity_subtract_zero", "identity_multiply_one",
+          "identity_divide_one"}) {
+      r.Remove(name);
+    }
+    return r;
+  }();
+  return rules;
+}
+
+Expression RewriteForBytecodeOracle(const Expression& exp,
+                                    const Schema& schema) {
+  ExpressionRewriter rewriter(BytecodeMirrorValueRules());
+  rewriter.set_schema(&schema);
+  StatusOr<Expression> folded_or = rewriter.TryRewrite(exp);
+  if (!folded_or.HasValue() || !folded_or.Value()) {
+    return exp;
+  }
+  return folded_or.MoveValue();
+}
+
+std::optional<bool> EvalTruthiness(const Expression& exp, const Row& row,
+                                   const Schema& schema, bool* threw) {
+  *threw = false;
+  try {
+    const Value v = exp->Evaluate(row, schema);
+    if (v.IsNull()) {
+      return std::nullopt;
+    }
+    if (v.type == ValueType::kInt64) {
+      return v.value.int_value != 0;
+    }
+    if (v.type == ValueType::kDouble) {
+      return v.value.double_value != 0.0;
+    }
+    return std::nullopt;
+  } catch (...) {
+    *threw = true;
+    return std::nullopt;
+  }
+}
+
+bool ContainsEvaluatedStaticallyMismatchedComparison(const Expression& exp,
+                                                     const Row& row,
+                                                     const Schema& schema) {
   if (!exp) {
     return false;
   }
   if (exp->Type() == TypeTag::kCaseExp) {
-    // A WHEN condition with a statically non-boolean, non-numeric type
-    // raises in the AST; fold rules that drop or short-circuit CASE
-    // branches treat evaluation as total by design.
+    // Only walk the WHEN conditions actually evaluated for `row` and the
+    // taken THEN/ELSE branch; an untaken dead branch cannot explain a throw
+    // mismatch on this row.
     const auto& selected = exp->AsCaseExpression();
     for (const auto& [condition, result] : selected.when_clauses_) {
       if (condition) {
@@ -520,41 +572,74 @@ bool ContainsStaticallyMismatchedComparison(const Expression& exp,
         } catch (...) {
           return true;
         }
-        if (ContainsStaticallyMismatchedComparison(condition, schema)) {
+        if (ContainsEvaluatedStaticallyMismatchedComparison(condition, row,
+                                                            schema)) {
           return true;
         }
-      }
-      if (ContainsStaticallyMismatchedComparison(result, schema)) {
-        return true;
+        bool cond_threw = false;
+        const std::optional<bool> truth =
+            EvalTruthiness(condition, row, schema, &cond_threw);
+        if (cond_threw) {
+          return false;
+        }
+        if (truth.has_value() && *truth) {
+          return ContainsEvaluatedStaticallyMismatchedComparison(result, row,
+                                                                 schema);
+        }
       }
     }
-    return ContainsStaticallyMismatchedComparison(selected.else_clause_,
-                                                  schema);
+    return ContainsEvaluatedStaticallyMismatchedComparison(
+        selected.else_clause_, row, schema);
   }
   if (exp->Type() == TypeTag::kInExp) {
     // IN membership lowers to `=` with the same static-type policy.
     const auto& in = exp->AsInExpression();
+    if (ContainsEvaluatedStaticallyMismatchedComparison(in.child_, row,
+                                                        schema)) {
+      return true;
+    }
     for (const Expression& item : in.list_) {
-      if (item && TypesComparable(in.child_, item, schema)) {
+      if (!item) {
         continue;
       }
-      if (item && item->Type() == TypeTag::kConstantValue &&
+      if (item->Type() == TypeTag::kConstantValue &&
           item->AsConstantValue().GetValue().IsNull()) {
         continue;  // NULL items never reach the membership comparison.
       }
-      if (item) {
+      if (!TypesComparable(in.child_, item, schema)) {
+        return true;
+      }
+      if (ContainsEvaluatedStaticallyMismatchedComparison(item, row, schema)) {
         return true;
       }
     }
-    if (ContainsStaticallyMismatchedComparison(in.child_, schema)) {
-      return true;
-    }
-    return std::ranges::any_of(in.list_, [&schema](const Expression& item) {
-      return ContainsStaticallyMismatchedComparison(item, schema);
-    });
+    return false;
   }
   if (exp->Type() == TypeTag::kBinaryExp) {
     const auto& binary = exp->AsBinaryExpression();
+    if (binary.Op() == BinaryOperation::kAnd ||
+        binary.Op() == BinaryOperation::kOr) {
+      if (ContainsEvaluatedStaticallyMismatchedComparison(binary.Left(), row,
+                                                          schema)) {
+        return true;
+      }
+      bool lhs_threw = false;
+      const std::optional<bool> lhs_truth =
+          EvalTruthiness(binary.Left(), row, schema, &lhs_threw);
+      if (lhs_threw) {
+        return false;
+      }
+      if (binary.Op() == BinaryOperation::kAnd && lhs_truth.has_value() &&
+          !*lhs_truth) {
+        return false;  // Short-circuited FALSE AND rhs.
+      }
+      if (binary.Op() == BinaryOperation::kOr && lhs_truth.has_value() &&
+          *lhs_truth) {
+        return false;  // Short-circuited TRUE OR rhs.
+      }
+      return ContainsEvaluatedStaticallyMismatchedComparison(binary.Right(),
+                                                             row, schema);
+    }
     switch (binary.Op()) {
       case BinaryOperation::kEquals:
       case BinaryOperation::kNotEquals:
@@ -573,21 +658,66 @@ bool ContainsStaticallyMismatchedComparison(const Expression& exp,
       default:
         break;
     }
-    return ContainsStaticallyMismatchedComparison(binary.Left(), schema) ||
-           ContainsStaticallyMismatchedComparison(binary.Right(), schema);
+    return ContainsEvaluatedStaticallyMismatchedComparison(binary.Left(), row,
+                                                           schema) ||
+           ContainsEvaluatedStaticallyMismatchedComparison(binary.Right(), row,
+                                                           schema);
   }
   return std::ranges::any_of(
-      ExpressionChildren(exp), [&schema](const Expression& child) {
-        return ContainsStaticallyMismatchedComparison(child, schema);
+      ExpressionChildren(exp), [&row, &schema](const Expression& child) {
+        return ContainsEvaluatedStaticallyMismatchedComparison(child, row,
+                                                               schema);
       });
 }
 
-bool ContainsNeutralArithmetic(const Expression& exp) {
+size_t CountEvaluatedNeutralArithmetic(const Expression& exp, const Row& row,
+                                       const Schema& schema) {
   if (!exp) {
-    return false;
+    return 0;
+  }
+  if (exp->Type() == TypeTag::kCaseExp) {
+    const auto& selected = exp->AsCaseExpression();
+    size_t count = 0;
+    for (const auto& [condition, result] : selected.when_clauses_) {
+      if (condition) {
+        count += CountEvaluatedNeutralArithmetic(condition, row, schema);
+        bool cond_threw = false;
+        const std::optional<bool> truth =
+            EvalTruthiness(condition, row, schema, &cond_threw);
+        if (cond_threw) {
+          return count;
+        }
+        if (truth.has_value() && *truth) {
+          return count + CountEvaluatedNeutralArithmetic(result, row, schema);
+        }
+      }
+    }
+    return count +
+           CountEvaluatedNeutralArithmetic(selected.else_clause_, row, schema);
   }
   if (exp->Type() == TypeTag::kBinaryExp) {
     const auto& binary = exp->AsBinaryExpression();
+    if (binary.Op() == BinaryOperation::kAnd ||
+        binary.Op() == BinaryOperation::kOr) {
+      size_t count =
+          CountEvaluatedNeutralArithmetic(binary.Left(), row, schema);
+      bool lhs_threw = false;
+      const std::optional<bool> lhs_truth =
+          EvalTruthiness(binary.Left(), row, schema, &lhs_threw);
+      if (lhs_threw) {
+        return count;
+      }
+      if (binary.Op() == BinaryOperation::kAnd && lhs_truth.has_value() &&
+          !*lhs_truth) {
+        return count;
+      }
+      if (binary.Op() == BinaryOperation::kOr && lhs_truth.has_value() &&
+          *lhs_truth) {
+        return count;
+      }
+      return count +
+             CountEvaluatedNeutralArithmetic(binary.Right(), row, schema);
+    }
     bool arithmetic = false;
     switch (binary.Op()) {
       case BinaryOperation::kAdd:
@@ -623,19 +753,31 @@ bool ContainsNeutralArithmetic(const Expression& exp) {
       }
       return false;
     };
-    if (arithmetic && (neutral(binary.Left()) || neutral(binary.Right()))) {
-      return true;
-    }
-    return ContainsNeutralArithmetic(binary.Left()) ||
-           ContainsNeutralArithmetic(binary.Right());
+    size_t self =
+        (arithmetic && (neutral(binary.Left()) || neutral(binary.Right()))) ? 1
+                                                                            : 0;
+    return self + CountEvaluatedNeutralArithmetic(binary.Left(), row, schema) +
+           CountEvaluatedNeutralArithmetic(binary.Right(), row, schema);
   }
-  return std::ranges::any_of(
-      ExpressionChildren(exp),
-      [](const Expression& child) { return ContainsNeutralArithmetic(child); });
+  size_t total = 0;
+  for (const Expression& child : ExpressionChildren(exp)) {
+    total += CountEvaluatedNeutralArithmetic(child, row, schema);
+  }
+  return total;
 }
 
-bool PinnedIdentityPromotion(const Expression& exp, const Value& a,
-                             const Value& b) {
+bool NeutralArithmeticFolded(const Expression& exp, const Expression& folded,
+                             const Row& row, const Schema& schema) {
+  if (!folded || folded->ToString() == exp->ToString()) {
+    return false;
+  }
+  return CountEvaluatedNeutralArithmetic(exp, row, schema) >
+         CountEvaluatedNeutralArithmetic(folded, row, schema);
+}
+
+bool PinnedIdentityPromotion(const Expression& exp, const Expression& folded,
+                             const Row& row, const Schema& schema,
+                             const Value& a, const Value& b) {
   if (a.IsNull() || b.IsNull() || a.type == b.type) {
     return false;
   }
@@ -645,7 +787,7 @@ bool PinnedIdentityPromotion(const Expression& exp, const Value& a,
   if (!numeric(a) || !numeric(b)) {
     return false;
   }
-  if (!ContainsNeutralArithmetic(exp)) {
+  if (!NeutralArithmeticFolded(exp, folded, row, schema)) {
     return false;
   }
   auto toDouble = [](const Value& v) {
@@ -745,19 +887,34 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
     } catch (...) {
       bc_threw = true;
     }
-    // Identity folds of 0/1 constants also change the promotion context:
-    // `(-0.0 + ci) * ci` stays in DOUBLE (never overflows) while the folded
-    // `ci * ci` raises at the INT64 boundary -- pinned behaviour of
-    // optimizer_arithmetic_high_expectations.test, so only neutral-constant
-    // free mismatches are real bugs.
-    // The ExpressionCannotThrow-by-design assumption for column comparisons
-    // and IN miscompares cuts both ways: folds may drop a raise the AST
-    // reference produced, or move a subtree out of a short-circuited
-    // position and *add* a raise the AST never reached.
-    const bool fold_tolerated =
-        ContainsNeutralArithmetic(exp) ||
-        ((ast_threw != bc_threw) &&
-         ContainsStaticallyMismatchedComparison(exp, schema));
+    // Narrow fold tolerance: only tolerate a throw mismatch when the bytecode
+    // compiler's rewrite actually changed the expression, evaluating the
+    // rewritten AST agrees with `bc_threw` (so a bytecode VM bug is never
+    // masked), and an actually-evaluated statically mismatched comparison or
+    // folded neutral arithmetic node explains the divergence.
+    Expression bc_folded;
+    bool fold_tolerated = false;
+    if (ast_threw != bc_threw) {
+      bc_folded = RewriteForBytecodeOracle(exp, schema);
+      if (bc_folded && bc_folded->ToString() != exp->ToString()) {
+        bool folded_threw = false;
+        try {
+          (void)bc_folded->Evaluate(row, schema);
+        } catch (...) {
+          folded_threw = true;
+        }
+        if (folded_threw == bc_threw) {
+          const bool mismatched_cmp =
+              ast_threw ? ContainsEvaluatedStaticallyMismatchedComparison(
+                              exp, row, schema)
+                        : ContainsEvaluatedStaticallyMismatchedComparison(
+                              bc_folded, row, schema);
+          const bool neutral_folded =
+              NeutralArithmeticFolded(exp, bc_folded, row, schema);
+          fold_tolerated = mismatched_cmp || neutral_folded;
+        }
+      }
+    }
     if (ast_threw != bc_threw && !fold_tolerated) {
       if (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_PASSES") !=
           nullptr) {
@@ -787,11 +944,10 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
         }
       }
       std::string fold_dump = "<none>";
-      if (const Expression folded =
-              ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(exp)) {
-        fold_dump = folded->ToString();
+      if (bc_folded) {
+        fold_dump = bc_folded->ToString();
         try {
-          const Value fv = folded->Evaluate(row, schema);
+          const Value fv = bc_folded->Evaluate(row, schema);
           fold_dump +=
               " => (" + std::to_string((int)fv.type) + ")" + fv.AsString();
         } catch (...) {
@@ -804,16 +960,26 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
           "folded=%s\n",
           static_cast<int>(ast_threw), ast_throw_reason.c_str(),
           static_cast<int>(bc_threw),
-          static_cast<int>(ContainsStaticallyMismatchedComparison(exp, schema)),
-          static_cast<int>(ContainsNeutralArithmetic(exp)),
+          static_cast<int>(ContainsEvaluatedStaticallyMismatchedComparison(
+              exp, row, schema)),
+          static_cast<int>(
+              NeutralArithmeticFolded(exp, bc_folded, row, schema)),
           exp->ToString().c_str(), fold_dump.c_str());
     }
     // NOLINTBEGIN(readability-simplify-boolean-expr): retain macro's positive
     // condition.
     FUZZ_REQUIRE(ast_threw == bc_threw || fold_tolerated);
     // NOLINTEND(readability-simplify-boolean-expr)
+    bool pinned_promotion = false;
+    if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result)) {
+      if (!bc_folded) {
+        bc_folded = RewriteForBytecodeOracle(exp, schema);
+      }
+      pinned_promotion = PinnedIdentityPromotion(exp, bc_folded, row, schema,
+                                                 ast_result, bc_result);
+    }
     if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result) &&
-        !PinnedIdentityPromotion(exp, ast_result, bc_result) &&
+        !pinned_promotion &&
         (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_PASSES") !=
          nullptr)) {
       const ExpressionRewriter pr(ExpressionRuleSet::Default());
@@ -839,13 +1005,12 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
       }
     }
     if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result) &&
-        !PinnedIdentityPromotion(exp, ast_result, bc_result)) {
+        !pinned_promotion) {
       std::string folded_text = "<none>";
-      if (const Expression folded =
-              ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(exp)) {
-        folded_text = folded->ToString();
+      if (bc_folded) {
+        folded_text = bc_folded->ToString();
         try {
-          const Value fv = folded->Evaluate(row, schema);
+          const Value fv = bc_folded->Evaluate(row, schema);
           folded_text +=
               " => (" + std::to_string((int)fv.type) + ")" + fv.AsString();
         } catch (...) {
@@ -860,8 +1025,7 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
           exp->ToString().c_str(), folded_text.c_str(), row.ToString().c_str());
     }
     if (!ast_threw && !bc_threw) {
-      FUZZ_REQUIRE(ValuesMatch(ast_result, bc_result) ||
-                   PinnedIdentityPromotion(exp, ast_result, bc_result));
+      FUZZ_REQUIRE(ValuesMatch(ast_result, bc_result) || pinned_promotion);
     }
   }
 
@@ -884,16 +1048,14 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
                   exp->ToString().c_str(), row.ToString().c_str());
   }
   FUZZ_REQUIRE(ast_threw == detail_threw);
-  if (!ast_threw && !ValuesMatch(ast_result, detail_result) &&
-      !PinnedIdentityPromotion(exp, ast_result, detail_result)) {
+  if (!ast_threw && !ValuesMatch(ast_result, detail_result)) {
     (void)fprintf(stderr, "value mismatch ast=%s detail=%s exp=%s row=%s\n",
                   ast_result.AsString().c_str(),
                   detail_result.AsString().c_str(), exp->ToString().c_str(),
                   row.ToString().c_str());
   }
   if (!ast_threw) {
-    FUZZ_REQUIRE(ValuesMatch(ast_result, detail_result) ||
-                 PinnedIdentityPromotion(exp, ast_result, detail_result));
+    FUZZ_REQUIRE(ValuesMatch(ast_result, detail_result));
   }
 
   return result;

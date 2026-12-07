@@ -45,6 +45,7 @@ struct PlanExplainInfo {
   std::string required_properties{};
   std::string provided_properties{};
   std::string applied_rules{};
+  std::string fallback_reason{};
 };
 
 class PlanBase {

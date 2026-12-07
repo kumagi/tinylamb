@@ -18,6 +18,15 @@ jobs:
           python3 scripts/check_ooc_invariants.py
           python3 -m unittest -q scripts.bench_gate_test scripts.check_layering_test scripts.check_ooc_invariants_test
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: benchmark/comparison/requirements-tpcds.txt
+
+      - name: install comparison test dependencies
+        run: python3 -m pip install -r benchmark/comparison/requirements-tpcds.txt
+
       - name: build and test
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -29,7 +38,8 @@ jobs:
           # of them, so keep the default ON here.
           CC=clang CXX=clang++ cmake -S . -B build \
             -DTINYLAMB_ENABLE_SANITIZERS=ON \
-            -DCMAKE_BUILD_TYPE=Debug
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPython3_EXECUTABLE="$(which python3)"
           cmake --build build -j"$(nproc)"
           # Scale tests (label "scale", TIMEOUT 600) are opt-in via
           # `ctest -L scale`; the default run excludes them so every

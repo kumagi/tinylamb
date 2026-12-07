@@ -144,16 +144,89 @@ std::string JoinSorted(std::vector<std::string> cells) {
   return out;
 }
 
-std::string SortedDump(const std::vector<Row>& rows) {
+std::string TypedValueString(const Value& v) {
+  if (v.IsNull()) {
+    return "NULL";
+  }
+  const uint8_t tag = v.Collation();
+  std::string prefix;
+  switch (v.type) {
+    case ValueType::kInt64:
+      prefix = (tag == 3) ? "U" : "I";
+      if (tag != 0 && tag != 3) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDouble:
+      prefix = "D";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kVarChar:
+      prefix = "S";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDate:
+      prefix = "DATE";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNumeric:
+      prefix = "NUM";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kBytes:
+      prefix = "B";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kArray:
+      prefix = "ARR";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kStruct:
+      prefix = "STRUCT";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNull:
+      return "NULL";
+  }
+  return prefix + ":" + v.AsString();
+}
+
+std::string TypedRowString(const Row& row) {
+  std::string out = "T[";
+  for (size_t i = 0; i < row.Count(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += TypedValueString(row[i]);
+  }
+  out += "]";
+  return out;
+}
+
+std::string SortedDump(const std::vector<Row>& rows, bool typed = true) {
   std::vector<std::string> cells;
   cells.reserve(rows.size());
   for (const Row& row : rows) {
-    cells.push_back(row.ToString());
+    cells.push_back(typed ? TypedRowString(row) : row.ToString());
   }
   return JoinSorted(std::move(cells));
 }
 
-std::string Cell(int64_t id) { return Row({Value(id)}).ToString(); }
+std::string Cell(int64_t id) { return TypedRowString(Row({Value(id)})); }
 
 std::string Pair(int64_t left, bool right_null, int64_t right) {
   std::vector<Value> cells;
@@ -163,7 +236,7 @@ std::string Pair(int64_t left, bool right_null, int64_t right) {
   } else {
     cells.emplace_back(right);
   }
-  return Row(std::move(cells)).ToString();
+  return TypedRowString(Row(std::move(cells)));
 }
 
 // A malformed id is itself an oracle violation: dropping such rows silently
@@ -247,7 +320,9 @@ std::string CheckTqs(Database& db, TransactionContext& ctx,
     if (!rows.has_value()) {
       return "tqs query failed: " + error + "\n  " + trace.queries[i];
     }
-    const std::string got = SortedDump(*rows);
+    const bool typed_expected =
+        trace.expect[i].empty() || trace.expect[i].starts_with("T[");
+    const std::string got = SortedDump(*rows, typed_expected);
     if (got != trace.expect[i]) {
       return "[TQS MISMATCH]\n  query: " + trace.queries[i] +
              "\n  expected:\n" + trace.expect[i] + "  got:\n" + got;
