@@ -533,8 +533,10 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
   };
 
   std::vector<HnswHit> hits;
-  RETURN_IF_FAIL(
-      graph->Search(query_payload, k, ef_search, is_visible, &hits, stats));
+  const size_t graph_k = std::min(k, graph->NodeCount());
+  const size_t graph_ef = std::min(ef_search, graph->NodeCount());
+  RETURN_IF_FAIL(graph->Search(query_payload, graph_k, graph_ef, is_visible,
+                               &hits, stats));
   RETURN_IF_FAIL(read_error);
 
   struct RankedCandidate {
@@ -552,7 +554,7 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     return a.pos.slot < b.pos.slot;
   };
   std::vector<RankedCandidate> top_k;
-  top_k.reserve(k + 1);
+  top_k.reserve(std::min(k, hits.size()));
   std::unordered_set<RowPosition> seen_positions;
   seen_positions.reserve(hits.size());
   const auto push_candidate = [&](RowPosition pos, Row row, double dist) {
@@ -718,6 +720,18 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
       incarnation_state_->RowsRewrittenInPlace() || !txn.WriteSetEmpty()) {
     return false;
   }
+  const uint16_t expected_dim = schema_.GetColumn(col_idx).VectorDimension();
+  if (query.size() != expected_dim) {
+    return false;
+  }
+  const auto disable_fast_path = [&](const std::string& reason) {
+    LOG(WARN) << "TrySplitVectorRangeScan: " << reason
+              << "; falling back to exact scan";
+    incarnation_state_->SetSplitVectorBuiltGen(
+        std::numeric_limits<uint64_t>::max());
+    incarnation_state_->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                nullptr);
+  };
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   std::shared_ptr<const SplitVectorFileReader> reader =
       std::static_pointer_cast<const SplitVectorFileReader>(
@@ -727,19 +741,38 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
     const std::string path = prefix + std::to_string(col_idx);
     StatusOr<SplitVectorFileReader> opened = SplitVectorFileReader::Open(path);
     if (!opened.HasValue()) {
-      if (opened.GetStatus() == Status::kNotExists) {
-        return false;
+      if (opened.GetStatus() != Status::kNotExists) {
+        disable_fast_path("failed to open split vector file " + path + " (" +
+                          std::string(opened.GetStatus().GetMessage()) + ")");
       }
-      return opened.GetStatus();
+      return false;
+    }
+    if (opened.Value().Dimension() != expected_dim) {
+      disable_fast_path("split vector file " + path + " dimension mismatch (" +
+                        std::to_string(opened.Value().Dimension()) +
+                        " != " + std::to_string(expected_dim) + ")");
+      return false;
     }
     reader = std::make_shared<SplitVectorFileReader>(opened.MoveValue());
     incarnation_state_->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
                                                 reader);
+  } else if (reader->Dimension() != expected_dim) {
+    disable_fast_path("cached split vector reader dimension mismatch (" +
+                      std::to_string(reader->Dimension()) +
+                      " != " + std::to_string(expected_dim) + ")");
+    return false;
   }
   std::vector<std::pair<uint64_t, uint32_t>> matched_keys;
   SplitVectorScanStats local_stats{};
-  RETURN_IF_FAIL(reader->FilterRange(query, threshold, strict_less,
-                                     &matched_keys, &local_stats));
+  if (const Status filter_st = reader->FilterRange(
+          query, threshold, strict_less, &matched_keys, &local_stats);
+      !filter_st.ok()) {
+    if (filter_st == Status::kCorrupt || filter_st == Status::kIOError) {
+      disable_fast_path("split vector filter failed (" +
+                        std::string(filter_st.GetMessage()) + ")");
+    }
+    return false;
+  }
   if (incarnation_state_->LayoutGeneration() != built_gen ||
       incarnation_state_->RowsRewrittenInPlace()) {
     matched_rows->clear();

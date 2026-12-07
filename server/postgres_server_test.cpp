@@ -4777,5 +4777,130 @@ TEST(PostgresServerTest, DisconnectCancelsInFlightQueryAndReleasesWriteIntent) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, NegotiateProtocolVersionSendsFullProtocolVersion30) {
+  const std::string path = "pg_negotiate_v32_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::thread server_thread([&]() { run_result = server.Run(&run_error); });
+
+    const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+    ASSERT_GE(fd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(server.BoundPort());
+    ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1);
+    ASSERT_EQ(
+        connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+
+    std::string startup;
+    pgwire::AppendUint32(&startup, 0);
+    pgwire::AppendUint32(&startup, pgwire::kProtocolVersion30 + 2U);
+    startup.append("user\0test\0database\0test\0_pq_.foo\0bar\0\0", 38);
+    const auto startup_size = static_cast<uint32_t>(startup.size());
+    startup[0] = static_cast<char>((startup_size >> 24U) & 0xffU);
+    startup[1] = static_cast<char>((startup_size >> 16U) & 0xffU);
+    startup[2] = static_cast<char>((startup_size >> 8U) & 0xffU);
+    startup[3] = static_cast<char>(startup_size & 0xffU);
+
+    ASSERT_TRUE(SendAll(fd, startup));
+    const std::string handshake = ReadUntilReady(fd);
+    ASSERT_FALSE(handshake.empty());
+
+    bool found_negotiate = false;
+    size_t cursor = 0;
+    while (cursor + 5 <= handshake.size()) {
+      const StatusOr<uint32_t> len = pgwire::ReadUint32(handshake, cursor + 1);
+      ASSERT_TRUE(len.HasValue());
+      ASSERT_LE(cursor + 1 + len.Value(), handshake.size());
+      if (handshake[cursor] == 'v') {
+        found_negotiate = true;
+        const StatusOr<uint32_t> newest_minor =
+            pgwire::ReadUint32(handshake, cursor + 5);
+        ASSERT_TRUE(newest_minor.HasValue());
+        EXPECT_EQ(newest_minor.Value(), pgwire::kProtocolVersion30);
+        const StatusOr<uint32_t> opt_count =
+            pgwire::ReadUint32(handshake, cursor + 9);
+        ASSERT_TRUE(opt_count.HasValue());
+        EXPECT_EQ(opt_count.Value(), 1U);
+        EXPECT_NE(handshake.find("_pq_.foo", cursor), std::string::npos);
+        break;
+      }
+      cursor += 1 + len.Value();
+    }
+    EXPECT_TRUE(found_negotiate);
+
+    ASSERT_TRUE(SendAll(fd, QueryMessage("SELECT 1;")));
+    const std::string reply = ReadUntilReady(fd);
+    EXPECT_TRUE(ErrorPayloads(reply).empty()) << ErrorPayloads(reply);
+    EXPECT_NE(reply.find("SELECT 1"), std::string::npos);
+
+    close(fd);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, MapsUnknownColumnNotNullAndUnknownFunctionSqlStates) {
+  const std::string path = "pg_sqlstate_map_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::thread server_thread([&]() { run_result = server.Run(&run_error); });
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("CREATE TABLE sqlstate_t (a INT64 NOT NULL);")));
+    EXPECT_TRUE(ErrorPayloads(ReadUntilReady(client)).empty());
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("INSERT INTO sqlstate_t VALUES (1);")));
+    EXPECT_TRUE(ErrorPayloads(ReadUntilReady(client)).empty());
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("SELECT missing_col FROM sqlstate_t;")));
+    const std::string unknown_col = ErrorPayloads(ReadUntilReady(client));
+    EXPECT_NE(unknown_col.find("42703"), std::string::npos) << unknown_col;
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("SELECT a FROM missing_table_xyz;")));
+    const std::string unknown_tbl = ErrorPayloads(ReadUntilReady(client));
+    EXPECT_NE(unknown_tbl.find("42P01"), std::string::npos) << unknown_tbl;
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("INSERT INTO sqlstate_t VALUES (NULL);")));
+    const std::string not_null_ins = ErrorPayloads(ReadUntilReady(client));
+    EXPECT_NE(not_null_ins.find("23502"), std::string::npos) << not_null_ins;
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("UPDATE sqlstate_t SET a = NULL;")));
+    const std::string not_null_upd = ErrorPayloads(ReadUntilReady(client));
+    EXPECT_NE(not_null_upd.find("23502"), std::string::npos) << not_null_upd;
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT no_such_func_xyz(1);")));
+    const std::string unknown_fn = ErrorPayloads(ReadUntilReady(client));
+    EXPECT_NE(unknown_fn.find("42883"), std::string::npos) << unknown_fn;
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

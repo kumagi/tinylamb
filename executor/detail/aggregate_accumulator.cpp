@@ -600,9 +600,14 @@ Status AggregateAccumulator::TryApplyCore(
     case AggregationType::kStddevPop: {
       ASSIGN_OR_RETURN(platform::ExtendedFloat, x, (TryToLongDouble(value)));
 
-      stat_.sx += x;
-      stat_.sxx += x * x;
+      // Welford's online update: stat_.sx holds the running mean and
+      // stat_.sxx holds M2 = Σ(x_i - mean)^2, avoiding catastrophic
+      // cancellation (negative variance / NaN stddev on constant inputs).
       ++count;
+      const platform::ExtendedFloat delta = x - stat_.sx;
+      stat_.sx += delta / count;
+      const platform::ExtendedFloat delta2 = x - stat_.sx;
+      stat_.sxx += delta * delta2;
       break;
     }
     case AggregationType::kCovarSamp:
@@ -702,16 +707,15 @@ Status AggregateAccumulator::TryApplyCore(
       }
       percentile_p_ = p;
       percentile_p_valid_ = true;
-      if (val.type == ValueType::kDouble) {
+      if (core_type_ == AggregationType::kPercentileDisc) {
+        percentile_originals_.push_back(val);
+      } else if (val.type == ValueType::kDouble) {
         percentile_values_.push_back(val.value.double_value);
       } else if (val.type == ValueType::kInt64) {
         percentile_values_.push_back(static_cast<double>(val.value.int_value));
       } else {
         return StatusError(StatusCode::kInvalidArgument,
                            "numeric value required");
-      }
-      if (core_type_ == AggregationType::kPercentileDisc) {
-        percentile_originals_.push_back(val);
       }
       break;
     }
@@ -2090,32 +2094,32 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       if (count == 0) {
         return Value();
       }
-      const platform::ExtendedFloat mean = stat_.sx / count;
-      const platform::ExtendedFloat ssd = stat_.sxx - (count * mean * mean);
+      const platform::ExtendedFloat ssd =
+          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
       return Value(static_cast<double>(ssd / count));
     }
     case AggregationType::kVarSamp: {
       if (count < 2) {
         return Value();
       }
-      const platform::ExtendedFloat mean = stat_.sx / count;
-      const platform::ExtendedFloat ssd = stat_.sxx - (count * mean * mean);
+      const platform::ExtendedFloat ssd =
+          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
       return Value(static_cast<double>(ssd / (count - 1)));
     }
     case AggregationType::kStddevPop: {
       if (count == 0) {
         return Value();
       }
-      const platform::ExtendedFloat mean = stat_.sx / count;
-      const platform::ExtendedFloat ssd = stat_.sxx - (count * mean * mean);
+      const platform::ExtendedFloat ssd =
+          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
       return Value(static_cast<double>(platform::Sqrt(ssd / count)));
     }
     case AggregationType::kStddevSamp: {
       if (count < 2) {
         return Value();
       }
-      const platform::ExtendedFloat mean = stat_.sx / count;
-      const platform::ExtendedFloat ssd = stat_.sxx - (count * mean * mean);
+      const platform::ExtendedFloat ssd =
+          stat_.sxx < 0 ? platform::ExtendedFloat{0} : stat_.sxx;
       return Value(static_cast<double>(platform::Sqrt(ssd / (count - 1))));
     }
     case AggregationType::kCovarPop: {
@@ -2400,8 +2404,40 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kApproxCountDistinct:
       return Value(static_cast<int64_t>(
           approx_distinct_ ? approx_distinct_->size() : 0));
-    case AggregationType::kPercentileCont:
     case AggregationType::kPercentileDisc: {
+      // GoogleSQL semantics: NULL inputs are ignored, NaN sorts before every
+      // other value (including -inf), and PERCENTILE_DISC accepts any
+      // orderable input type and returns an actual input element (type
+      // preserved), mirroring executor/detail/window_eval.cpp.
+      if (!percentile_p_valid_ || percentile_originals_.empty()) {
+        return Value();
+      }
+      std::sort(percentile_originals_.begin(), percentile_originals_.end(),
+                [](const Value& a, const Value& b) {
+                  if (a.IsNull() || b.IsNull()) {
+                    return a.IsNull() && !b.IsNull();
+                  }
+                  const bool a_nan = a.type == ValueType::kDouble &&
+                                     std::isnan(a.value.double_value);
+                  const bool b_nan = b.type == ValueType::kDouble &&
+                                     std::isnan(b.value.double_value);
+                  if (a_nan || b_nan) {
+                    return a_nan && !b_nan;
+                  }
+                  return CompareForOrderBy(a, b) < 0;
+                });
+      const double position =
+          percentile_p_ * static_cast<double>(percentile_originals_.size() - 1);
+      if (!std::isfinite(position) || position < 0.0 ||
+          position > static_cast<double>(percentile_originals_.size() - 1)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid percentile position");
+      }
+      const size_t pick = std::min(static_cast<size_t>(std::ceil(position)),
+                                   percentile_originals_.size() - 1);
+      return percentile_originals_[pick];
+    }
+    case AggregationType::kPercentileCont: {
       // GoogleSQL semantics: NULL inputs are ignored, NaN sorts before every
       // other value (including -inf), and the result is linear interpolation
       // over the sorted group values.
@@ -2426,30 +2462,6 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
           position > static_cast<double>(percentile_values_.size() - 1)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid percentile position");
-      }
-      if (core_type_ == AggregationType::kPercentileDisc) {
-        // T2243: PERCENTILE_DISC rounds the rank UP to the next element and
-        // returns that actual input value (type preserved), mirroring the
-        // window route in executor/detail/window_eval.cpp.
-        std::sort(percentile_originals_.begin(), percentile_originals_.end(),
-                  [](const Value& x, const Value& y) {
-                    const auto as_double = [](const Value& v) {
-                      return v.type == ValueType::kDouble
-                                 ? v.value.double_value
-                                 : static_cast<double>(v.value.int_value);
-                    };
-                    const double dx = as_double(x);
-                    const double dy = as_double(y);
-                    const bool xn = std::isnan(dx);
-                    const bool yn = std::isnan(dy);
-                    if (xn || yn) {
-                      return xn && !yn;
-                    }
-                    return dx < dy;
-                  });
-        const size_t pick = std::min(static_cast<size_t>(std::ceil(position)),
-                                     percentile_originals_.size() - 1);
-        return percentile_originals_[pick];
       }
       const auto low = static_cast<size_t>(position);
       const size_t high = low + 1 < percentile_values_.size() ? low + 1 : low;

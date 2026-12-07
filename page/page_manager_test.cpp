@@ -2026,6 +2026,71 @@ TEST_F(PageManagerTest,
   EXPECT_EQ(after_second, after_first);
 }
 
+TEST_F(PageManagerTest,
+       ReplaceTableChainWithColumnarStubsAdvancesRowChainEpoch) {
+  auto setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p2,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid1 = p1->PageID();
+  const page_id_t pid2 = p2->PageID();
+  ASSERT_SUCCESS(p1->SetNextPage(setup, pid2));
+  ASSERT_SUCCESS(p2->SetPrevPage(setup, pid1));
+  ASSERT_TRUE(p1->Insert(setup, "row1").HasValue());
+  ASSERT_TRUE(p2->Insert(setup, "row2").HasValue());
+  p2.PageUnlock();
+  p1.PageUnlock();
+  ASSERT_SUCCESS(setup.PreCommit());
+  const uint64_t epoch_before_compact = pm_->RowChainEpoch();
+
+  const lsn_t compact_lsn = logger_->BufferedLSN();
+  ASSERT_TRUE(pm_->ReplaceTableChainWithColumnarStubs(pid1, {pid1, pid2}, {2},
+                                                      compact_lsn)
+                  .HasValue());
+  const uint64_t epoch_after_compact = pm_->RowChainEpoch();
+  const std::vector<page_id_t> reserved = pm_->ReserveFreshPageIds(1);
+  const uint64_t epoch_after_reserve = pm_->RowChainEpoch();
+
+  EXPECT_GT(epoch_after_compact, epoch_before_compact);
+  EXPECT_EQ(reserved.size(), 1U);
+  EXPECT_GT(epoch_after_reserve, epoch_after_compact);
+}
+
+TEST_F(PageManagerTest, AbortRowPageLinkUndoAdvancesLiveSeq) {
+  auto setup = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p1,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, p2,
+                        pm_->AllocateNewPage(setup, PageType::kRowPage));
+  const page_id_t pid1 = p1->PageID();
+  const page_id_t pid2 = p2->PageID();
+  p2.PageUnlock();
+  p1.PageUnlock();
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  auto txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, w1, pm_->GetPage(pid1));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, w2, pm_->GetPage(pid2));
+  ASSERT_SUCCESS(w1->SetNextPage(txn, pid2));
+  ASSERT_SUCCESS(w2->SetPrevPage(txn, pid1));
+  const uint64_t p1_seq_before_abort = w1->body.row_page.live_seq_;
+  const uint64_t p2_seq_before_abort = w2->body.row_page.live_seq_;
+  w2.PageUnlock();
+  w1.PageUnlock();
+
+  ASSERT_SUCCESS(txn.Abort());
+
+  ASSIGN_OR_ASSERT_FAIL(PageRef, r1, pm_->GetPage(pid1, /*shared=*/true));
+  ASSIGN_OR_ASSERT_FAIL(PageRef, r2, pm_->GetPage(pid2, /*shared=*/true));
+  EXPECT_EQ(r1->body.row_page.next_page_id_, 0U);
+  EXPECT_EQ(r2->body.row_page.prev_page_id_, 0U);
+  EXPECT_GT(r1->body.row_page.live_seq_, p1_seq_before_abort);
+  EXPECT_GT(r2->body.row_page.live_seq_, p2_seq_before_abort);
+  r2.PageUnlock();
+  r1.PageUnlock();
+}
+
 // T10856: a positive WAL LSN with no connected durability waiter must not be
 // silently reported durable. Otherwise EvictBatch / WriteFuzzyCheckpoint
 // persist committed page images before the WAL reaches the durable frontier,

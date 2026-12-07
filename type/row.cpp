@@ -1697,7 +1697,7 @@ size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
           throw std::runtime_error("truncated array element type byte");
         }
         const auto encoded_type = static_cast<uint8_t>(src[need++]);
-        if ((encoded_type >> 3) > 4) {
+        if ((encoded_type >> 3) > 5) {
           throw std::runtime_error("invalid array element tag");
         }
         const auto elem_vt = static_cast<ValueType>(encoded_type & 7);

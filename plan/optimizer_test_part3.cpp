@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <limits>
+
 #include "expression/window_function_expression.hpp"
 #include "plan/optimizer_test.hpp"
 #include "type/collation.hpp"
@@ -1894,6 +1896,72 @@ TEST_F(OptimizerTest, PropagateEqualityConstantsRespectsPerEqualityCollation) {
              r[1].AsStringView() == "x" && r[2].AsStringView() == "x";
     })) << actual_dump.str();
   }
+}
+
+TEST_F(OptimizerTest, BandJoinClampsOverflowingEstimatedRows) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(setup,
+                       Schema("BandClampL", {Column("a", ValueType::kInt64)})));
+  ASSERT_SUCCESS(left_tbl.Insert(setup.txn_, Row({Value(1)})).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(setup,
+                       Schema("BandClampR", {Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(right_tbl.Insert(setup.txn_, Row({Value(2)})).GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext context = rs_->BeginContext();
+  const auto left = context.GetTable("BandClampL");
+  const auto right = context.GetTable("BandClampR");
+  const auto left_stats = context.GetStats("BandClampL");
+  const auto right_stats = context.GetStats("BandClampR");
+  ASSERT_TRUE(left.HasValue());
+  ASSERT_TRUE(right.HasValue());
+  ASSERT_TRUE(left_stats.HasValue());
+  ASSERT_TRUE(right_stats.HasValue());
+
+  cascades::RuleContext rule_context;
+  rule_context.transaction = &context;
+  rule_context.tables = {{"BandClampL", left.Value()},
+                         {"BandClampR", right.Value()}};
+  rule_context.statistics = {{"BandClampL", left_stats.Value()},
+                             {"BandClampR", right_stats.Value()}};
+  const cascades::ImplementationRule* rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "band_join") {
+      rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(rule, nullptr);
+
+  Plan left_plan =
+      std::make_shared<FullScanPlan>(*left.Value(), *left_stats.Value());
+  Plan right_plan =
+      std::make_shared<FullScanPlan>(*right.Value(), *right_stats.Value());
+  cascades::Memo memo;
+  const cascades::GroupId root = memo.Build({"BandClampL", "BandClampR"});
+  cascades::LogicalExpression logical = memo.Get(root).expressions.front();
+  logical.predicate =
+      BinaryExpressionExp(ColumnValueExp(ColumnName("BandClampL", "a")),
+                          BinaryOperation::kLessThanEquals,
+                          ColumnValueExp(ColumnName("BandClampR", "k")));
+  std::vector<cascades::BestPlan> children;
+  children.push_back(
+      cascades::BestPlan{.plan = left_plan, .estimated_rows = 1e25});
+  children.push_back(cascades::BestPlan{
+      .plan = right_plan,
+      .estimated_rows = std::numeric_limits<double>::infinity()});
+
+  const std::vector<cascades::PlanAlternative> alternatives =
+      rule->Apply(memo, logical.children[1], logical, children,
+                  cascades::PhysicalProperties{}, rule_context);
+
+  ASSERT_EQ(alternatives.size(), 1U);
+  EXPECT_EQ(alternatives.front().estimated_rows,
+            static_cast<double>(std::numeric_limits<size_t>::max()));
 }
 
 }  // namespace tinylamb

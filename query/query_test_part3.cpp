@@ -3645,9 +3645,9 @@ TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
   ctx = db_->BeginContext();
   // 1. UDA STRUCT(ARRAY_AGG(...)).* preserves ARRAY<DATE> vs ARRAY<STRING>,
   //    and never confuses date-like or sentinel-prefixed strings with DATE.
-  auto date_rows = RunPrepared(
-      &engine, &ctx,
-      "SELECT PackArrays(d).* FROM UNNEST([DATE '2024-01-01', DATE '2024-03-15']) AS d");
+  auto date_rows = RunPrepared(&engine, &ctx,
+                               "SELECT PackArrays(d).* FROM UNNEST([DATE "
+                               "'2024-01-01', DATE '2024-03-15']) AS d");
   ASSERT_EQ(date_rows.size(), 1U);
   EXPECT_EQ(date_rows[0][0].type, ValueType::kArray);
   EXPECT_EQ(date_rows[0][0].ArrayElementSqlType(), "DATE");
@@ -3656,9 +3656,10 @@ TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
   EXPECT_EQ(date_rows[0][0].ArrayElements()[1].type, ValueType::kDate);
   EXPECT_EQ(date_rows[0][1], Value(int64_t{2}));
 
-  auto str_rows = RunPrepared(
-      &engine, &ctx,
-      "SELECT PackArrays(s).* FROM UNNEST(['2024-01-01', '__tinylamb_date__:2024-03-15']) AS s");
+  auto str_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT PackArrays(s).* FROM UNNEST(['2024-01-01', "
+                  "'__tinylamb_date__:2024-03-15']) AS s");
   ASSERT_EQ(str_rows.size(), 1U);
   EXPECT_EQ(str_rows[0][0].type, ValueType::kArray);
   EXPECT_EQ(str_rows[0][0].ArrayElementSqlType(), "STRING");
@@ -3694,14 +3695,13 @@ TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
             "__tinylamb_date__:2024-03-15");
 
   // 3. ORDER BY / DISTINCT / TO_JSON_STRING on typed Value::Struct.
-  auto ordered = RunPrepared(
-      &engine, &ctx,
-      "SELECT DISTINCT s FROM UNNEST(["
-      "  STRUCT(2 AS a, 'b' AS b),"
-      "  STRUCT(1 AS a, 'z' AS b),"
-      "  STRUCT(1 AS a, 'a' AS b),"
-      "  STRUCT(1 AS a, 'a' AS b)"
-      "]) AS s ORDER BY s");
+  auto ordered = RunPrepared(&engine, &ctx,
+                             "SELECT DISTINCT s FROM UNNEST(["
+                             "  STRUCT(2 AS a, 'b' AS b),"
+                             "  STRUCT(1 AS a, 'z' AS b),"
+                             "  STRUCT(1 AS a, 'a' AS b),"
+                             "  STRUCT(1 AS a, 'a' AS b)"
+                             "]) AS s ORDER BY s");
   ASSERT_EQ(ordered.size(), 3U);
   EXPECT_EQ(ordered[0][0].type, ValueType::kStruct);
   EXPECT_EQ(ordered[0][0].StructFields()[0].second, Value(int64_t{1}));
@@ -3709,10 +3709,10 @@ TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
   EXPECT_EQ(ordered[1][0].StructFields()[1].second, Value("z"));
   EXPECT_EQ(ordered[2][0].StructFields()[0].second, Value(int64_t{2}));
 
-  auto json_rows = RunPrepared(
-      &engine, &ctx,
-      "SELECT TO_JSON_STRING(STRUCT(DATE '2024-03-15' AS d, "
-      "'__tinylamb_date__:2024-03-15' AS s))");
+  auto json_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT TO_JSON_STRING(STRUCT(DATE '2024-03-15' AS d, "
+                  "'__tinylamb_date__:2024-03-15' AS s))");
   ASSERT_EQ(json_rows.size(), 1U);
   EXPECT_EQ(json_rows[0][0],
             Value(R"({"d":"2024-03-15","s":"__tinylamb_date__:2024-03-15"})"));
@@ -3733,10 +3733,10 @@ TEST_F(QueryTest, JsonBytesAndInvalidUtf8GoogleSqlCompliance) {
   ctx = db_->BeginContext();
   // 1. BYTES literals, FROM_HEX, and BYTES table columns all render as
   //    RFC 4648 Base64 JSON strings in TO_JSON and TO_JSON_STRING.
-  auto bytes_lit = RunPrepared(
-      &engine, &ctx,
-      "SELECT TO_JSON(b'Google'), TO_JSON_STRING(b'Google'), "
-      "TO_JSON(FROM_HEX('ff')), TO_JSON_STRING(FROM_HEX('ff'))");
+  auto bytes_lit =
+      RunPrepared(&engine, &ctx,
+                  "SELECT TO_JSON(b'Google'), TO_JSON_STRING(b'Google'), "
+                  "TO_JSON(FROM_HEX('ff')), TO_JSON_STRING(FROM_HEX('ff'))");
   ASSERT_EQ(bytes_lit.size(), 1U);
   EXPECT_TRUE(bytes_lit[0][0].IsJson());
   EXPECT_EQ(bytes_lit[0][0].value.varchar_value, R"("R29vZ2xl")");
@@ -3766,7 +3766,8 @@ TEST_F(QueryTest, JsonBytesAndInvalidUtf8GoogleSqlCompliance) {
   auto json_passthrough = RunPrepared(
       &engine, &ctx,
       "SELECT TO_JSON(JSON '{\"a\":1}'), TO_JSON_STRING(JSON '{\"a\":1}'), "
-      "TO_JSON(PARSE_JSON('{\"a\":1}')), TO_JSON_STRING(PARSE_JSON('{\"a\":1}'))");
+      "TO_JSON(PARSE_JSON('{\"a\":1}')), "
+      "TO_JSON_STRING(PARSE_JSON('{\"a\":1}'))");
   ASSERT_EQ(json_passthrough.size(), 1U);
   EXPECT_TRUE(json_passthrough[0][0].IsJson());
   EXPECT_EQ(json_passthrough[0][0].value.varchar_value, R"({"a":1})");
@@ -3777,10 +3778,10 @@ TEST_F(QueryTest, JsonBytesAndInvalidUtf8GoogleSqlCompliance) {
 
   // 3. JSON_OBJECT distinguishes BYTES (Base64), STRING (quoted), and JSON
   //    (nested object).
-  auto obj_rows = RunPrepared(
-      &engine, &ctx,
-      "SELECT JSON_OBJECT('b', FROM_HEX('ff'), 's', '{\"k\":1}', "
-      "'j', PARSE_JSON('{\"k\":1}'))");
+  auto obj_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT JSON_OBJECT('b', FROM_HEX('ff'), 's', '{\"k\":1}', "
+                  "'j', PARSE_JSON('{\"k\":1}'))");
   ASSERT_EQ(obj_rows.size(), 1U);
   EXPECT_TRUE(obj_rows[0][0].IsJson());
   EXPECT_EQ(obj_rows[0][0].value.varchar_value,
@@ -3801,6 +3802,126 @@ TEST_F(QueryTest, JsonBytesAndInvalidUtf8GoogleSqlCompliance) {
     EXPECT_NE(bad_cast.Value()->GetStatus(), Status::kSuccess);
   }
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, CtasPreservesVectorColumnDimension) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE vv (id INT64, v VECTOR(2));");
+  RunSql(ctx, *db_,
+         "INSERT INTO vv VALUES (1, CAST([1.0, 2.0] AS VECTOR(2)));");
+
+  RunSql(ctx, *db_, "CREATE TABLE ct_nonempty AS SELECT id, v FROM vv;");
+  RunSql(ctx, *db_,
+         "CREATE TABLE ct_empty AS SELECT id, v FROM vv WHERE id < 0;");
+
+  ASSIGN_OR_ASSERT_FAIL(Table, ct_nonempty, db_->GetTable(ctx, "ct_nonempty"));
+  EXPECT_TRUE(ct_nonempty.GetSchema().GetColumn(1).IsVector());
+  EXPECT_EQ(ct_nonempty.GetSchema().GetColumn(1).VectorDimension(), 2U);
+
+  ASSIGN_OR_ASSERT_FAIL(Table, ct_empty, db_->GetTable(ctx, "ct_empty"));
+  EXPECT_TRUE(ct_empty.GetSchema().GetColumn(1).IsVector());
+  EXPECT_EQ(ct_empty.GetSchema().GetColumn(1).VectorDimension(), 2U);
+
+  RunSql(ctx, *db_,
+         "INSERT INTO ct_empty VALUES (2, CAST([3.0, 4.0] AS VECTOR(2)));");
+  const auto rows =
+      RunPrepared(&engine, &ctx, "SELECT COUNT(*) FROM ct_nonempty;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].value.int_value, 1);
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, CreateMaterializedViewPreservesColumnProperties) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_,
+         "CREATE TABLE mv_base (a STRING(5), n NUMERIC(12, 4), v VECTOR(2));");
+  RunSql(ctx, *db_,
+         "INSERT INTO mv_base VALUES ('ok', 12.34, CAST([1.0, 2.0] AS "
+         "VECTOR(2)));");
+
+  RunSql(ctx, *db_,
+         "CREATE MATERIALIZED VIEW mv_props AS SELECT a, n, v FROM mv_base;");
+
+  ASSIGN_OR_ASSERT_FAIL(Table, mv, db_->GetTable(ctx, "mv_props"));
+  EXPECT_EQ(mv.GetSchema().GetColumn(0).MaxLength(), 5U);
+  EXPECT_EQ(mv.GetSchema().GetColumn(1).GetDeclaredNumericKind(),
+            DeclaredNumericKind::kNumeric);
+  EXPECT_EQ(mv.GetSchema().GetColumn(1).NumericPrecision(), 12U);
+  EXPECT_EQ(mv.GetSchema().GetColumn(1).NumericScale(), 4U);
+  EXPECT_TRUE(mv.GetSchema().GetColumn(2).IsVector());
+  EXPECT_EQ(mv.GetSchema().GetColumn(2).VectorDimension(), 2U);
+
+  StatusOr<Executor> bad_str = engine.Prepare(
+      ctx,
+      "INSERT INTO mv_props VALUES ('toolong', 1.0, CAST([1.0, 2.0] AS "
+      "VECTOR(2)));");
+  if (bad_str.HasValue()) {
+    Row r;
+    RowPosition rp;
+    EXPECT_FALSE(bad_str.Value()->Next(&r, &rp));
+    EXPECT_NE(bad_str.Value()->GetStatus(), Status::kSuccess);
+  }
+
+  StatusOr<Executor> bad_num = engine.Prepare(
+      ctx,
+      "INSERT INTO mv_props VALUES ('ok', 999999999999.5, CAST([1.0, 2.0] AS "
+      "VECTOR(2)));");
+  if (bad_num.HasValue()) {
+    Row r;
+    RowPosition rp;
+    EXPECT_FALSE(bad_num.Value()->Next(&r, &rp));
+    EXPECT_NE(bad_num.Value()->GetStatus(), Status::kSuccess);
+  }
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, DropTableBlockedWhileReferencedByView) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE drop_base (a INT64);");
+  RunSql(ctx, *db_, "CREATE VIEW drop_v AS SELECT a FROM drop_base;");
+
+  StatusOr<Executor> blocked = engine.Prepare(ctx, "DROP TABLE drop_base;");
+  EXPECT_FALSE(blocked.HasValue());
+  EXPECT_EQ(blocked.GetStatus().GetCode(), StatusCode::kConflicts);
+  EXPECT_NE(engine.LastError().find("drop_v"), std::string::npos);
+
+  RunSql(ctx, *db_, "DROP VIEW drop_v;");
+  RunSql(ctx, *db_, "DROP TABLE drop_base;");
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, LazyInsertPartialWriteFailureMarksTransactionFailed) {
+  {
+    TransactionContext setup = db_->BeginContext();
+    RunSql(setup, *db_, "CREATE TABLE fk_p (id INT64 PRIMARY KEY);");
+    RunSql(setup, *db_,
+           "CREATE TABLE fk_c (id INT64 PRIMARY KEY, pid INT64 REFERENCES "
+           "fk_p(id));");
+    RunSql(setup, *db_, "INSERT INTO fk_p VALUES (1);");
+    ASSERT_EQ(setup.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  StatusOr<Executor> ins =
+      engine.Prepare(ctx, "INSERT INTO fk_c VALUES (1, 1), (2, 99);");
+  ASSERT_TRUE(ins.HasValue()) << engine.LastError();
+  Row r;
+  RowPosition rp;
+  EXPECT_FALSE(ins.Value()->Next(&r, &rp));
+  EXPECT_NE(ins.Value()->GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(ctx.txn_.IsFailed());
+
+  EXPECT_NE(ctx.txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext verify = db_->BeginContext();
+  const auto rows = RunPrepared(&engine, &verify, "SELECT COUNT(*) FROM fk_c;");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].value.int_value, 0);
+  EXPECT_EQ(verify.txn_.Abort(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

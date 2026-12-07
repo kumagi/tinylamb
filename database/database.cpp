@@ -1099,13 +1099,17 @@ class TableDropFinishHook final : public TransactionFinishHook {
   TableDropFinishHook(std::shared_ptr<TableIncarnation> incarnation,
                       TableDropHookState state, std::string tlcs_path,
                       FileIdentity tlcs_id, Logger* logger,
-                      std::function<void()> on_commit_erase = nullptr)
+                      std::function<void()> on_commit_erase = nullptr,
+                      std::string vsplit_prefix = {},
+                      std::vector<slot_t> vsplit_cols = {})
       : incarnation_(std::move(incarnation)),
         state_(std::move(state)),
         tlcs_path_(std::move(tlcs_path)),
         tlcs_id_(tlcs_id),
         logger_(logger),
-        on_commit_erase_(std::move(on_commit_erase)) {}
+        on_commit_erase_(std::move(on_commit_erase)),
+        vsplit_prefix_(std::move(vsplit_prefix)),
+        vsplit_cols_(std::move(vsplit_cols)) {}
 
   void OnTransactionFinished(TransactionStatus status) noexcept override {
     if (incarnation_ == nullptr ||
@@ -1117,6 +1121,24 @@ class TableDropFinishHook final : public TransactionFinishHook {
       incarnation_->SetBackingTLCSStoreRaw(nullptr);
       incarnation_->SetLSTableStoreRaw(nullptr);
       incarnation_->SetProjectedLSTableStoreRaw(nullptr);
+      incarnation_->SetSplitVectorBuiltGen(
+          std::numeric_limits<uint64_t>::max());
+      for (const slot_t col_idx : vsplit_cols_) {
+        try {
+          incarnation_->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                nullptr);
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
+        }
+        if (!vsplit_prefix_.empty()) {
+          try {
+            const std::string path = vsplit_prefix_ + std::to_string(col_idx);
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            std::filesystem::remove(path + ".tmp", ec);
+          } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
+          }
+        }
+      }
       if (on_commit_erase_) {
         try {
           on_commit_erase_();
@@ -1169,6 +1191,8 @@ class TableDropFinishHook final : public TransactionFinishHook {
   FileIdentity tlcs_id_;
   Logger* logger_;
   std::function<void()> on_commit_erase_;
+  std::string vsplit_prefix_;
+  std::vector<slot_t> vsplit_cols_;
 };
 
 class CreateTableFinishHook final : public TransactionFinishHook {
@@ -1690,6 +1714,17 @@ Status Database::DropTable(TransactionContext& ctx,
     auto hook_state = std::make_shared<std::atomic<bool>>(true);
     rollback =
         std::make_unique<TableDropRollback>(&ctx.txn_, incarnation, hook_state);
+    std::vector<slot_t> vsplit_cols;
+    const Schema& drop_schema = tbl.GetSchema();
+    for (slot_t c = 0; c < drop_schema.ColumnCount(); ++c) {
+      if (drop_schema.GetColumn(c).IsVector()) {
+        vsplit_cols.push_back(c);
+      }
+    }
+    const std::string vsplit_prefix =
+        storage_ != nullptr
+            ? (storage_->DBName() + ".vsplit." + canonical + ".")
+            : std::string();
     ctx.txn_.AddFinishHook(std::make_shared<TableDropFinishHook>(
         incarnation, hook_state, tlcs_path, tlcs_id, storage_->logger_.get(),
         [this, canonical, incarnation]() noexcept {
@@ -1698,7 +1733,8 @@ Status Database::DropTable(TransactionContext& ctx,
           if (it != table_incarnations_.end() && it->second == incarnation) {
             table_incarnations_.erase(it);
           }
-        }));
+        },
+        vsplit_prefix, std::move(vsplit_cols)));
     // T485: defer the SchemaEpoch() advance until commit (and invalidate on
     // abort) so clean concurrent readers cannot cache pre-DROP state under the
     // new epoch.
@@ -2384,19 +2420,28 @@ Status Database::RenameTable(TransactionContext& ctx,
     }
   }
   if (renamed_incarnation != nullptr && target != canonical) {
+    std::vector<slot_t> vsplit_cols;
+    const Schema& rename_schema = tbl.GetSchema();
+    for (slot_t c = 0; c < rename_schema.ColumnCount(); ++c) {
+      if (rename_schema.GetColumn(c).IsVector()) {
+        vsplit_cols.push_back(c);
+      }
+    }
     class TableRenameFinishHook final : public TransactionFinishHook {
      public:
       TableRenameFinishHook(Database* db, std::string old_name,
                             std::string new_name,
                             std::shared_ptr<TableIncarnation> incarnation,
                             std::optional<std::shared_ptr<TableIncarnation>>
-                                previous_target_incarnation)
+                                previous_target_incarnation,
+                            std::vector<slot_t> vsplit_cols)
           : db_(db),
             old_name_(std::move(old_name)),
             new_name_(std::move(new_name)),
             incarnation_(std::move(incarnation)),
             previous_target_incarnation_(
-                std::move(previous_target_incarnation)) {}
+                std::move(previous_target_incarnation)),
+            vsplit_cols_(std::move(vsplit_cols)) {}
 
       void OnTransactionFinished(TransactionStatus status) noexcept override {
         if (db_ == nullptr || incarnation_ == nullptr ||
@@ -2404,14 +2449,38 @@ Status Database::RenameTable(TransactionContext& ctx,
           return;
         }
         try {
-          std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
           if (status == TransactionStatus::kCommitted) {
-            auto old_it = db_->table_incarnations_.find(old_name_);
-            if (old_it != db_->table_incarnations_.end() &&
-                old_it->second == incarnation_) {
-              db_->table_incarnations_.erase(old_it);
+            {
+              std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
+              auto old_it = db_->table_incarnations_.find(old_name_);
+              if (old_it != db_->table_incarnations_.end() &&
+                  old_it->second == incarnation_) {
+                db_->table_incarnations_.erase(old_it);
+              }
+              incarnation_->SetSplitVectorBuiltGen(
+                  std::numeric_limits<uint64_t>::max());
+              for (const slot_t col_idx : vsplit_cols_) {
+                incarnation_->SetSplitVectorReaderRaw(
+                    static_cast<uint32_t>(col_idx), nullptr);
+              }
+              if (db_->storage_ != nullptr) {
+                incarnation_->SetSplitVectorPrefix(
+                    db_->storage_->DBName() + ".vsplit." + new_name_ + ".");
+              }
+            }
+            if (db_->storage_ != nullptr && !vsplit_cols_.empty()) {
+              const std::string old_prefix =
+                  db_->storage_->DBName() + ".vsplit." + old_name_ + ".";
+              for (const slot_t col_idx : vsplit_cols_) {
+                const std::string old_path =
+                    old_prefix + std::to_string(col_idx);
+                std::error_code ec;
+                std::filesystem::remove(old_path, ec);
+                std::filesystem::remove(old_path + ".tmp", ec);
+              }
             }
           } else {
+            std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
             auto new_it = db_->table_incarnations_.find(new_name_);
             if (new_it != db_->table_incarnations_.end() &&
                 new_it->second == incarnation_) {
@@ -2433,10 +2502,11 @@ Status Database::RenameTable(TransactionContext& ctx,
       std::shared_ptr<TableIncarnation> incarnation_;
       std::optional<std::shared_ptr<TableIncarnation>>
           previous_target_incarnation_;
+      std::vector<slot_t> vsplit_cols_;
     };
     ctx.txn_.AddFinishHook(std::make_shared<TableRenameFinishHook>(
         this, canonical, target, std::move(renamed_incarnation),
-        std::move(previous_target_incarnation)));
+        std::move(previous_target_incarnation), std::move(vsplit_cols)));
   }
   ctx.EraseCachedRelation(canonical);
   ctx.EraseCachedRelation(target);

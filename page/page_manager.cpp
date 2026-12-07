@@ -3079,6 +3079,9 @@ std::vector<page_id_t> PageManager::ReserveFreshPageIds(size_t count) {
   // these IDs may fail before installing stubs.
   // ReplaceTableChainWithColumnarStubs advances committed_max_page_id_ once the
   // stubs are actually committed.
+  if (!out.empty()) {
+    NoteRowChainChange();
+  }
   return out;
 }
 
@@ -3284,6 +3287,12 @@ PageManager::ReplaceTableChainWithColumnarStubs(
         uncommitted_spills_.erase(it);
       }
     }
+    // Stub replacement rewrites next_page_id_ links, installs newly allocated
+    // stub pages, and recycles truncated page IDs into free_ids_. Advance
+    // RowChainEpoch before releasing page latches and blocks_mu_ so cached
+    // Table::ChainOrdinals maps built before or concurrently with compaction
+    // are invalidated.
+    NoteRowChainChange();
     held_locks.clear();
   }
   for (uint64_t segment : retired_overlays) {
@@ -4831,6 +4840,7 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     case LogType::kSetRowPageNext: {
       const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetNextPageImpl(r.undo_pid);
+        ++page.body.row_page.live_seq_;
       });
       if (s == Status::kSuccess) {
         NoteRowChainChange();
@@ -4840,6 +4850,7 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     case LogType::kSetRowPagePrev: {
       const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
         page.body.row_page.SetPrevPageImpl(r.undo_pid);
+        ++page.body.row_page.live_seq_;
       });
       if (s == Status::kSuccess) {
         NoteRowChainChange();

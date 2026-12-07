@@ -259,9 +259,15 @@ bool DeleteExecutor::Execute(Row* dst, RowPosition* rp) {
         return Status::kSuccess;
       });
   if (delete_status != Status::kSuccess) {
+    if (count > 0) {
+      txn_->MarkFailed();
+    }
     return FailWith(delete_status);
   }
   if (assert_rows_modified_ >= 0 && count != assert_rows_modified_) {
+    if (count > 0) {
+      txn_->MarkFailed();
+    }
     return FailWith(StatusError(StatusCode::kInvalidArgument,
                                 "ASSERT_ROWS_MODIFIED was specified with " +
                                     std::to_string(assert_rows_modified_) +

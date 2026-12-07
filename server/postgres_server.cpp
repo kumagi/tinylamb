@@ -128,6 +128,60 @@ bool IsSqlIdentChar(char ch) {
   return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
 }
 
+bool IsUndefinedColumnMessage(std::string_view msg) noexcept {
+  if (msg.find("unknown INSERT column:") != std::string_view::npos ||
+      msg.find("UPDATE SET target not found:") != std::string_view::npos ||
+      msg.find("MERGE UPDATE SET target not found:") !=
+          std::string_view::npos ||
+      msg.find("MERGE INSERT target column not found:") !=
+          std::string_view::npos ||
+      msg.find("PRIMARY KEY column not found:") != std::string_view::npos ||
+      msg.find("column not found") != std::string_view::npos ||
+      msg.find("unknown column") != std::string_view::npos) {
+    return true;
+  }
+  return msg.find("column ") != std::string_view::npos &&
+         (msg.find(" not found") != std::string_view::npos ||
+          msg.find(" does not exist") != std::string_view::npos);
+}
+
+std::string_view ServerSqlStateForStatus(
+    const Status& s, std::string_view message = {},
+    std::string_view fallback = "XX000",
+    std::optional<StatementType> stmt_type = std::nullopt) noexcept {
+  const std::string_view msg = message.empty() ? s.GetMessage() : message;
+  switch (s.GetCode()) {
+    case StatusCode::kNotExists:
+      if (IsUndefinedColumnMessage(msg)) {
+        return "42703";  // undefined_column
+      }
+      if (stmt_type.has_value() && *stmt_type == StatementType::kSelect &&
+          (msg.empty() || msg == "NotExists")) {
+        // Select-path table existence is checked up front with a
+        // "table <name> not found" diagnostic; a bare kNotExists from
+        // QueryData::Rewrite is an unresolved column reference.
+        return "42703";  // undefined_column
+      }
+      break;
+    case StatusCode::kInvalidArgument:
+      if (msg.find("NULL value in non-nullable column") !=
+          std::string_view::npos) {
+        return "23502";  // not_null_violation
+      }
+      if (msg.find("unsupported function ") != std::string_view::npos ||
+          msg.find("unknown function") != std::string_view::npos) {
+        return "42883";  // undefined_function
+      }
+      if (IsUndefinedColumnMessage(msg)) {
+        return "42703";  // undefined_column
+      }
+      break;
+    default:
+      break;
+  }
+  return SqlStateForStatus(s, fallback);
+}
+
 bool IsPgTypeAliasFollowup(std::string_view sql, size_t pos) {
   while (pos < sql.size() &&
          std::isspace(static_cast<unsigned char>(sql[pos])) != 0) {
@@ -2719,8 +2773,8 @@ class PostgresServer::
           unsupported.push_back(name);
         }
       }
-      Queue(client, pgwire::NegotiateProtocolVersion(
-                        pgwire::kProtocolVersion30 & 0xffffU, unsupported));
+      Queue(client, pgwire::NegotiateProtocolVersion(pgwire::kProtocolVersion30,
+                                                     unsupported));
     }
     client.user = user->second;
     const auto database = startup->parameters.find("database");
@@ -3204,9 +3258,10 @@ class PostgresServer::
                       : engine.LastError();
               if (!has_untyped_param ||
                   IsSchemaOrSyntaxError(executed.GetStatus(), error)) {
-                FailExtendedProtocol(
-                    client, error,
-                    SqlStateForStatus(executed.GetStatus(), "42601"));
+                FailExtendedProtocol(client, error,
+                                     ServerSqlStateForStatus(
+                                         executed.GetStatus(), error, "42601",
+                                         engine.LastStatementType()));
                 return;
               }
             } else if (const auto stmt_type = executed.Value().Statement();
@@ -3504,7 +3559,9 @@ class PostgresServer::
             return;
           }
           FailExtendedProtocol(
-              client, error, SqlStateForStatus(executed.GetStatus(), "42601"));
+              client, error,
+              ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                      engine.LastStatementType()));
           return;
         }
         bool is_select = false;
@@ -3619,8 +3676,10 @@ class PostgresServer::
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
                                       : engine.LastError();
-        FailExtendedProtocol(client, error,
-                             SqlStateForStatus(executed.GetStatus(), "42601"));
+        FailExtendedProtocol(
+            client, error,
+            ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                    engine.LastStatementType()));
         return;
       }
       bool is_select = false;
@@ -3772,7 +3831,8 @@ class PostgresServer::
             if (stream->chunk_row_count == 0) {
               const Status st = stream->result->GetStatus();
               if (st != Status::kSuccess) {
-                fail_stream(st.GetMessage(), SqlStateForStatus(st, "XX000"));
+                fail_stream(st.GetMessage(),
+                            ServerSqlStateForStatus(st, {}, "XX000"));
                 return;
               }
               if (!stream->header_sent) {
@@ -3893,7 +3953,8 @@ class PostgresServer::
           if (stream->chunk_row_count == 0) {
             const Status st = stream->result->GetStatus();
             if (st != Status::kSuccess) {
-              fail_stream(st.GetMessage(), SqlStateForStatus(st, "XX000"));
+              fail_stream(st.GetMessage(),
+                          ServerSqlStateForStatus(st, {}, "XX000"));
               return;
             }
             exhausted = true;
@@ -3984,7 +4045,7 @@ class PostgresServer::
           stream.get(), kClientStreamChunkBytes, &wire, &eof);
       if (chunk_st != Status::kSuccess) {
         fail_stream(chunk_st.GetMessage(),
-                    SqlStateForStatus(chunk_st, "XX000"));
+                    ServerSqlStateForStatus(chunk_st, {}, "XX000"));
         return;
       }
       if (!eof) {
@@ -4307,7 +4368,9 @@ class PostgresServer::
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
                                       : engine.LastError();
-        fail_exec(error, SqlStateForStatus(executed.GetStatus(), "42601"));
+        fail_exec(error,
+                  ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                          engine.LastStatementType()));
         return;
       }
       result.emplace(std::move(executed.Value()));
@@ -4367,7 +4430,7 @@ class PostgresServer::
       result.reset();
       if (drain_status != Status::kSuccess) {
         fail_exec("statement execution failed: " + StatusMessage(drain_status),
-                  SqlStateForStatus(drain_status, "XX000"));
+                  ServerSqlStateForStatus(drain_status, {}, "XX000"));
         return;
       }
       portal.completed = true;
@@ -4812,9 +4875,11 @@ class PostgresServer::
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
                                       : engine.LastError();
-        FailStatement(client, automatic, implicit, error,
-                      SqlStateForStatus(executed.GetStatus(), "42601"),
-                      StatementErrorPosition(engine, statement, error));
+        FailStatement(
+            client, automatic, implicit, error,
+            ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                    engine.LastStatementType()),
+            StatementErrorPosition(engine, statement, error));
         return false;
       }
       // `result` keeps the statement executor alive, and that executor
@@ -4853,7 +4918,7 @@ class PostgresServer::
           stream->result.reset();
           stream.reset();
           FailStatement(client, automatic, implicit, chunk_st.GetMessage(),
-                        SqlStateForStatus(chunk_st, "XX000"));
+                        ServerSqlStateForStatus(chunk_st, {}, "XX000"));
           return false;
         }
         // A WITH statement is not certified as a snapshot read: its leading
@@ -4945,7 +5010,7 @@ class PostgresServer::
           FailStatement(
               client, automatic, implicit,
               "statement execution failed: " + StatusMessage(drain_status),
-              SqlStateForStatus(drain_status, "XX000"));
+              ServerSqlStateForStatus(drain_status, {}, "XX000"));
           return false;
         }
         Queue(client, pgwire::CommandComplete(CommandTag(type, affected_rows)));
@@ -5466,9 +5531,9 @@ class PostgresServer::
           AbortOpenTransaction(client);
           client.transaction_status = 'E';
         }
-        Queue(client,
-              pgwire::ErrorResponse(chunk_st.GetMessage(),
-                                    SqlStateForStatus(chunk_st, "XX000")));
+        Queue(client, pgwire::ErrorResponse(
+                          chunk_st.GetMessage(),
+                          ServerSqlStateForStatus(chunk_st, {}, "XX000")));
         if (failed->emit_ready_for_query_on_finish) {
           Queue(client, pgwire::ReadyForQuery(client.transaction_status));
         } else {
@@ -5612,10 +5677,13 @@ class PostgresServer::
           const std::string error = engine.LastError().empty()
                                         ? StatusMessage(executed.GetStatus())
                                         : engine.LastError();
-          Queue(client,
-                pgwire::ErrorResponse(
-                    error, SqlStateForStatus(executed.GetStatus(), "42601"),
-                    "ERROR", StatementErrorPosition(engine, statement, error)));
+          Queue(
+              client,
+              pgwire::ErrorResponse(
+                  error,
+                  ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                          engine.LastStatementType()),
+                  "ERROR", StatementErrorPosition(engine, statement, error)));
           ok = false;
           break;
         }
@@ -5640,9 +5708,9 @@ class PostgresServer::
             next_stream.get(), kClientStreamChunkBytes, &next_wire, &next_eof);
         if (next_st != Status::kSuccess) {
           next_stream->result.reset();
-          Queue(client,
-                pgwire::ErrorResponse(next_st.GetMessage(),
-                                      SqlStateForStatus(next_st, "XX000")));
+          Queue(client, pgwire::ErrorResponse(
+                            next_st.GetMessage(),
+                            ServerSqlStateForStatus(next_st, {}, "XX000")));
           ok = false;
           break;
         }
@@ -7207,8 +7275,10 @@ class PostgresServer::
                                         ? StatusMessage(executed.GetStatus())
                                         : engine.LastError();
           response += pgwire::ErrorResponse(
-              error, SqlStateForStatus(executed.GetStatus(), "42601"), "ERROR",
-              StatementErrorPosition(engine, statement, error));
+              error,
+              ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
+                                      engine.LastStatementType()),
+              "ERROR", StatementErrorPosition(engine, statement, error));
           ok = false;
           break;
         }
@@ -7234,7 +7304,8 @@ class PostgresServer::
         if (chunk_st != Status::kSuccess) {
           stream->result.reset();
           response += pgwire::ErrorResponse(
-              chunk_st.GetMessage(), SqlStateForStatus(chunk_st, "XX000"));
+              chunk_st.GetMessage(),
+              ServerSqlStateForStatus(chunk_st, {}, "XX000"));
           ok = false;
           break;
         }

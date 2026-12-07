@@ -741,7 +741,6 @@ struct RegexReplaceCache {
 
   struct DictCache {
     const LSTableColumnDictionary* dict{nullptr};
-    const ColGroupKeySpec* spec{nullptr};
     size_t entry_count{0};
     std::array<uint32_t, 256> offsets{};
     std::array<uint32_t, 256> lengths{};
@@ -757,73 +756,87 @@ struct RegexReplaceCache {
     uint32_t out_len{0};
   };
 
-  DictCache dict_cache;
-  const ColGroupKeySpec* memo_spec{nullptr};
-  uint32_t memo_gen{1};
-  size_t ring_pos{0};
-  std::vector<MemoSlot> slots;
-  std::vector<char> ring;
+  // Isolate cache and scratch storage per ColGroupKeySpec so evaluating a
+  // later REGEXP_REPLACE group key for the same row never invalidates a
+  // string_view returned for an earlier key.
+  struct PerSpecCache {
+    const ColGroupKeySpec* spec{nullptr};
+    DictCache dict_cache;
+    uint32_t memo_gen{1};
+    size_t ring_pos{0};
+    std::vector<MemoSlot> slots;
+    std::vector<char> ring;
+    std::string fallback_scratch;
+  };
+
+  std::vector<std::unique_ptr<PerSpecCache>> entries;
+
+  PerSpecCache& EntryFor(const ColGroupKeySpec& ks) {
+    for (const auto& entry : entries) {
+      if (entry->spec == &ks) {
+        return *entry;
+      }
+    }
+    auto created = std::make_unique<PerSpecCache>();
+    created->spec = &ks;
+    PerSpecCache& ref = *created;
+    entries.push_back(std::move(created));
+    return ref;
+  }
 
   bool Eval(const ColGroupKeySpec& ks, const TlcsFile::DecodedColumnChunk& ch,
-            uint32_t row, std::string* fallback_scratch,
+            uint32_t row, std::string* /*fallback_scratch*/,
             std::string_view* out_sv, Status* status_out) {
+    PerSpecCache& entry = EntryFor(ks);
+    std::string* scratch = &entry.fallback_scratch;
     if (ch.dict_encoded && ch.dict != nullptr) {
       const size_t nd = ch.dict->StringEntryCount();
       if (nd <= 256 && row < ch.dict_codes.size() && ch.dict_codes[row] < nd) {
-        if (dict_cache.dict != ch.dict || dict_cache.spec != &ks) {
-          dict_cache.arena.clear();
-          dict_cache.arena.reserve(nd * 24);
+        if (entry.dict_cache.dict != ch.dict) {
+          entry.dict_cache.arena.clear();
+          entry.dict_cache.arena.reserve(nd * 24);
           for (size_t d = 0; d < nd; ++d) {
-            auto rep = ReplaceCheckedRegexView(
-                ch.dict->StringEntryAt(d), ks.regex_pattern,
-                ks.regex_replacement, fallback_scratch);
+            auto rep = ReplaceCheckedRegexView(ch.dict->StringEntryAt(d),
+                                               ks.regex_pattern,
+                                               ks.regex_replacement, scratch);
             if (!rep.HasValue()) {
               *status_out = rep.GetStatus();
               return false;
             }
             const std::string_view rsv = rep.Value();
-            dict_cache.offsets[d] =
-                static_cast<uint32_t>(dict_cache.arena.size());
-            dict_cache.lengths[d] = static_cast<uint32_t>(rsv.size());
-            dict_cache.arena.append(rsv.data(), rsv.size());
+            entry.dict_cache.offsets[d] =
+                static_cast<uint32_t>(entry.dict_cache.arena.size());
+            entry.dict_cache.lengths[d] = static_cast<uint32_t>(rsv.size());
+            entry.dict_cache.arena.append(rsv.data(), rsv.size());
           }
-          dict_cache.dict = ch.dict;
-          dict_cache.spec = &ks;
-          dict_cache.entry_count = nd;
+          entry.dict_cache.dict = ch.dict;
+          entry.dict_cache.entry_count = nd;
         }
         const uint8_t code = ch.dict_codes[row];
-        *out_sv =
-            std::string_view(dict_cache.arena.data() + dict_cache.offsets[code],
-                             dict_cache.lengths[code]);
+        *out_sv = std::string_view(
+            entry.dict_cache.arena.data() + entry.dict_cache.offsets[code],
+            entry.dict_cache.lengths[code]);
         return true;
       }
     }
 
     const std::string_view in_sv = ch.VarcharAt(row);
     if (in_sv.size() <= 4096) {
-      if (slots.empty()) {
-        slots.resize(kMemoSlots);
-        ring.resize(kMemoRingBytes);
-      }
-      if (memo_spec != &ks) {
-        memo_spec = &ks;
-        ++memo_gen;
-        if (memo_gen == 0) {
-          std::fill(slots.begin(), slots.end(), MemoSlot{});
-          memo_gen = 1;
-        }
-        ring_pos = 0;
+      if (entry.slots.empty()) {
+        entry.slots.resize(kMemoSlots);
+        entry.ring.resize(kMemoRingBytes);
       }
       const uint64_t h = HashView64(in_sv);
-      MemoSlot& sl = slots[static_cast<size_t>(h) & (kMemoSlots - 1)];
-      if (sl.gen == memo_gen && sl.hash == h && sl.in_len == in_sv.size() &&
-          (sl.in_len == 0 || std::memcmp(ring.data() + sl.in_off, in_sv.data(),
-                                         sl.in_len) == 0)) {
-        *out_sv = std::string_view(ring.data() + sl.out_off, sl.out_len);
+      MemoSlot& sl = entry.slots[static_cast<size_t>(h) & (kMemoSlots - 1)];
+      if (sl.gen == entry.memo_gen && sl.hash == h &&
+          sl.in_len == in_sv.size() &&
+          (sl.in_len == 0 || std::memcmp(entry.ring.data() + sl.in_off,
+                                         in_sv.data(), sl.in_len) == 0)) {
+        *out_sv = std::string_view(entry.ring.data() + sl.out_off, sl.out_len);
         return true;
       }
-      auto rep = ReplaceCheckedRegexView(
-          in_sv, ks.regex_pattern, ks.regex_replacement, fallback_scratch);
+      auto rep = ReplaceCheckedRegexView(in_sv, ks.regex_pattern,
+                                         ks.regex_replacement, scratch);
       if (!rep.HasValue()) {
         *status_out = rep.GetStatus();
         return false;
@@ -831,31 +844,33 @@ struct RegexReplaceCache {
       const std::string_view rsv = rep.Value();
       const size_t need = in_sv.size() + rsv.size();
       if (need <= kMemoRingBytes) {
-        if (ring_pos + need > kMemoRingBytes) {
-          ++memo_gen;
-          if (memo_gen == 0) {
-            std::fill(slots.begin(), slots.end(), MemoSlot{});
-            memo_gen = 1;
+        if (entry.ring_pos + need > kMemoRingBytes) {
+          ++entry.memo_gen;
+          if (entry.memo_gen == 0) {
+            std::fill(entry.slots.begin(), entry.slots.end(), MemoSlot{});
+            entry.memo_gen = 1;
           }
-          ring_pos = 0;
+          entry.ring_pos = 0;
         }
-        const auto ioff = static_cast<uint32_t>(ring_pos);
+        const auto ioff = static_cast<uint32_t>(entry.ring_pos);
         if (!in_sv.empty()) {
-          std::memcpy(ring.data() + ring_pos, in_sv.data(), in_sv.size());
-          ring_pos += in_sv.size();
+          std::memcpy(entry.ring.data() + entry.ring_pos, in_sv.data(),
+                      in_sv.size());
+          entry.ring_pos += in_sv.size();
         }
-        const auto ooff = static_cast<uint32_t>(ring_pos);
+        const auto ooff = static_cast<uint32_t>(entry.ring_pos);
         if (!rsv.empty()) {
-          std::memcpy(ring.data() + ring_pos, rsv.data(), rsv.size());
-          ring_pos += rsv.size();
+          std::memcpy(entry.ring.data() + entry.ring_pos, rsv.data(),
+                      rsv.size());
+          entry.ring_pos += rsv.size();
         }
-        sl = {.gen = memo_gen,
+        sl = {.gen = entry.memo_gen,
               .hash = h,
               .in_off = ioff,
               .in_len = static_cast<uint32_t>(in_sv.size()),
               .out_off = ooff,
               .out_len = static_cast<uint32_t>(rsv.size())};
-        *out_sv = std::string_view(ring.data() + ooff, sl.out_len);
+        *out_sv = std::string_view(entry.ring.data() + ooff, sl.out_len);
         return true;
       }
       *out_sv = rsv;
@@ -863,7 +878,7 @@ struct RegexReplaceCache {
     }
 
     auto rep = ReplaceCheckedRegexView(in_sv, ks.regex_pattern,
-                                       ks.regex_replacement, fallback_scratch);
+                                       ks.regex_replacement, scratch);
     if (!rep.HasValue()) {
       *status_out = rep.GetStatus();
       return false;
