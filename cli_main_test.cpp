@@ -455,4 +455,26 @@ TEST_F(CliMainTest, SupportsBeginCommitRollbackAndStripsUtf8Bom) {
   EXPECT_EQ(out.find("[2]"), std::string::npos) << out;
 }
 
+TEST_F(CliMainTest, UnclosedBeginAtEofRollsBackAndExitsNonZero) {
+  std::string out;
+  std::string err;
+  ASSERT_EQ(
+      RunCli("CREATE TABLE t (k INT64); INSERT INTO t VALUES (1);", &out, &err),
+      0)
+      << err;
+
+  const int code =
+      RunCli("BEGIN; INSERT INTO t VALUES (2); SELECT k FROM t;", &out, &err);
+
+  EXPECT_EQ(code, 1) << err;
+  EXPECT_TRUE(out.empty()) << out;
+  EXPECT_NE(err.find("unclosed transaction"), std::string::npos) << err;
+
+  const int verify_code = RunCli("SELECT k FROM t ORDER BY k;", &out, &err);
+
+  EXPECT_EQ(verify_code, 0) << err;
+  EXPECT_NE(out.find("[1]"), std::string::npos) << out;
+  EXPECT_EQ(out.find("[2]"), std::string::npos) << out;
+}
+
 }  // namespace

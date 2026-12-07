@@ -127,7 +127,7 @@ const RowEntry& SkipList::ConstIterator::Entry() const {
 
 SkipList::ConstIterator SkipList::Begin() const {
   ConstIterator it;
-  it.node = head_->next(0);
+  it.node = head_ != nullptr ? head_->next(0) : nullptr;
   return it;
 }
 
@@ -204,32 +204,34 @@ SkipList::Node* SkipList::NewNode(std::string_view key, RowEntry&& entry,
   return n;
 }
 
-SkipList::SkipList() { InitHead(); }
+SkipList::SkipList() = default;
 
-void SkipList::Clear() {
-  // Run node destructors before releasing arena memory.
-  ConstIterator it = Begin();
-  while (it.Valid()) {
-    auto* n = static_cast<Node*>(const_cast<void*>(it.node));
-    it.Next();
-    n->~Node();
-  }
-  // The sentinel was placement-new'd in InitHead like any other node:
-  // destroy it too before FreeAll releases its chunk.
+void SkipList::Clear() noexcept {
   if (head_ != nullptr) {
+    // Run node destructors before releasing arena memory.
+    ConstIterator it = Begin();
+    while (it.Valid()) {
+      auto* n = static_cast<Node*>(const_cast<void*>(it.node));
+      it.Next();
+      n->~Node();
+    }
+    // The sentinel was placement-new'd in InitHead like any other node:
+    // destroy it too before FreeAll releases its chunk.
     head_->~Node();
+    head_ = nullptr;
   }
-  arena_.FreeAll();
-  // A fresh InitHead builds a brand-new sentinel (no destruction needed
-  // for it here -- its object never existed yet).
-  InitHead();
+  tail_.fill(nullptr);
   size_ = 0;
   max_height_ = 1;
+  arena_.FreeAll();
 }
 
 // ---- Core operations -------------------------------------------------------
 
 bool SkipList::Upsert(std::string_view key, RowEntry&& entry) {
+  if (head_ == nullptr) {
+    InitHead();
+  }
   const PreparedKey prepared = PrepareKey(key);
   Node* const tail = tail_[0];
   if (size_ != 0) {
@@ -318,6 +320,9 @@ bool SkipList::Upsert(std::string_view key, RowEntry&& entry) {
 }
 
 const RowEntry* SkipList::Find(std::string_view key) const {
+  if (head_ == nullptr || size_ == 0) {
+    return nullptr;
+  }
   const PreparedKey prepared = PrepareKey(key);
   const Node* x = head_;
   for (int lvl = max_height_ - 1; lvl >= 0; --lvl) {

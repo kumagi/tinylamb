@@ -67,7 +67,7 @@ class SkipArena final {
     return p;
   }
 
-  void FreeAll() {
+  void FreeAll() noexcept {
     chunks_.clear();
     cursor_ = nullptr;
     remaining_ = 0;
@@ -139,8 +139,10 @@ class SkipList final {
   [[nodiscard]] size_t Size() const { return size_; }
   [[nodiscard]] bool Empty() const { return size_ == 0; }
 
-  // Destroys all entries and releases arena memory.
-  void Clear();
+  // Destroys all entries and releases arena memory. Never allocates so
+  // ~SkipList() and MemTable::Sync cleanup cannot fail or leave dangling
+  // pointers; the sentinel is lazily re-created on the next Upsert.
+  void Clear() noexcept;
 
   // O(1) exchange of contents (used by MemTable::Sync to seal the active
   // list without moving any node).

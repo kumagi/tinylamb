@@ -1636,6 +1636,10 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
       {"safe_divide/num-num",
        FunctionCallExp("safe_divide",
                        {ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"mod/num-num",
+       FunctionCallExp("mod", {ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"mod/num-int",
+       FunctionCallExp("mod", {ColumnValueExp("a"), ColumnValueExp("i")})},
       {"abs/num", FunctionCallExp("abs", {ColumnValueExp("a")})},
       {"round/num", FunctionCallExp("round", {ColumnValueExp("a"),
                                               ConstantValueExp(Value(2))})},
@@ -1670,6 +1674,113 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
     }
   }
   tally.Summarize("numeric arithmetic/comparison/cast/boundaries");
+}
+
+TEST(DifferentialTest, StructComparisonOrderingAndHashParity) {
+  const Schema schema("structs", {Column("s1", ValueType::kStruct),
+                                  Column("s2", ValueType::kStruct),
+                                  Column("flag", ValueType::kInt64)});
+
+  const Value s_1a_2b =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(int64_t{2})}});
+  const Value s_1x_2y =
+      Value::Struct({{"x", Value(int64_t{1})}, {"y", Value(int64_t{2})}});
+  const Value s_1a_3b =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(int64_t{3})}});
+  const Value s_1a_null =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value()}});
+  const Value s_2a_null =
+      Value::Struct({{"a", Value(int64_t{2})}, {"b", Value()}});
+  const Value s_null_2b =
+      Value::Struct({{"a", Value()}, {"b", Value(int64_t{2})}});
+  const Value s_nested_1 = Value::Struct(
+      {{"outer", Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")},
+       {"tag", TextValue("ok")}});
+  const Value s_nested_1_renamed = Value::Struct(
+      {{"arr", Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")},
+       {"label", TextValue("ok")}});
+  const Value s_nested_2 = Value::Struct(
+      {{"outer", Value::Array({Value(int64_t{1}), Value(int64_t{3})}, "INT64")},
+       {"tag", TextValue("ok")}});
+
+  // Name-blind Value equality and std::hash<Value> parity.
+  EXPECT_EQ(s_1a_2b, s_1x_2y);
+  EXPECT_EQ(std::hash<Value>{}(s_1a_2b), std::hash<Value>{}(s_1x_2y));
+  EXPECT_EQ(s_nested_1, s_nested_1_renamed);
+  EXPECT_EQ(std::hash<Value>{}(s_nested_1),
+            std::hash<Value>{}(s_nested_1_renamed));
+  EXPECT_NE(s_1a_2b, s_1a_3b);
+  EXPECT_NE(s_nested_1, s_nested_2);
+
+  const std::vector<Row> rows{
+      Row({s_1a_2b, s_1x_2y, Value(int64_t{1})}),
+      Row({s_1a_2b, s_1a_3b, Value(int64_t{0})}),
+      Row({s_1a_3b, s_1a_2b, Value(int64_t{1})}),
+      Row({s_1a_null, s_1a_null, Value(int64_t{1})}),
+      Row({s_1a_null, s_1a_2b, Value(int64_t{0})}),
+      Row({s_1a_null, s_2a_null, Value(int64_t{1})}),
+      Row({s_null_2b, s_1a_2b, Value(int64_t{0})}),
+      Row({s_nested_1, s_nested_1_renamed, Value(int64_t{1})}),
+      Row({s_nested_1, s_nested_2, Value(int64_t{0})}),
+      Row({Value(), s_1a_2b, Value(int64_t{1})}),
+      Row({s_1a_2b, Value(), Value(int64_t{0})}),
+      Row({Value(), Value(), Value(int64_t{1})}),
+  };
+
+  const std::vector<std::pair<std::string, Expression>> cases{
+      {"struct/eq",
+       BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kEquals,
+                           ColumnValueExp("s2"))},
+      {"struct/ne",
+       BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kNotEquals,
+                           ColumnValueExp("s2"))},
+      {"struct/lt",
+       BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kLessThan,
+                           ColumnValueExp("s2"))},
+      {"struct/le", BinaryExpressionExp(ColumnValueExp("s1"),
+                                        BinaryOperation::kLessThanEquals,
+                                        ColumnValueExp("s2"))},
+      {"struct/gt",
+       BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kGreaterThan,
+                           ColumnValueExp("s2"))},
+      {"struct/ge", BinaryExpressionExp(ColumnValueExp("s1"),
+                                        BinaryOperation::kGreaterThanEquals,
+                                        ColumnValueExp("s2"))},
+      {"struct/in",
+       InExpressionExp(ColumnValueExp("s1"),
+                       {ConstantValueExp(s_1x_2y), ConstantValueExp(s_1a_null),
+                        ConstantValueExp(s_nested_1_renamed)})},
+      {"struct/case",
+       CaseExpressionExp({{BinaryExpressionExp(
+                               ColumnValueExp("flag"), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(int64_t{1}))),
+                           ColumnValueExp("s1")}},
+                         ColumnValueExp("s2"))},
+      {"struct/coalesce", FunctionCallExp("coalesce", {ColumnValueExp("s1"),
+                                                       ColumnValueExp("s2")})},
+  };
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      const Attempt ast = EvaluateAst(expr, row, schema);
+      const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
+      const Attempt detail = EvaluateDetailPath(expr, row, schema);
+      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+
+      tally.Compare(name, input,
+                    {{"ast", ast},
+                     {"rewritten_ast", rewritten_ast},
+                     {"bytecode", vm},
+                     {"relational", detail}});
+    }
+  }
+  tally.Summarize("struct comparison/ordering/in/case/coalesce parity");
 }
 
 }  // namespace tinylamb

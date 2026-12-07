@@ -116,6 +116,10 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
   return Schema(std::string(schema.Name()), std::move(cols));
 }
 
+constexpr bool IsByteStringType(ValueType type) noexcept {
+  return type == ValueType::kVarChar || type == ValueType::kBytes;
+}
+
 bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
                              const Schema& schema,
                              std::vector<std::vector<int64_t>>& integer_columns,
@@ -154,7 +158,7 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
     if (!loaded_columns.empty() && loaded_columns[i] == 0) {
       if (!is_null) {
         size_t bytes = sizeof(uint64_t);
-        if (schema.GetColumn(i).Type() == ValueType::kVarChar) {
+        if (IsByteStringType(schema.GetColumn(i).Type())) {
           if (static_cast<size_t>(end - cursor) < sizeof(bin_size_t)) {
             return false;
           }
@@ -177,7 +181,7 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
       }
       col.nulls.push_back(1);
       block->has_any_null = true;
-      if (col.type == ValueType::kVarChar) {
+      if (IsByteStringType(col.type)) {
         col.varchar_ends.push_back(
             static_cast<uint32_t>(col.varchar_bytes.size()));
       } else {
@@ -1081,12 +1085,13 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
     return false;
   }
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (schema.GetColumn(i).IsInterval()) {
+    if (schema.GetColumn(i).IsInterval() || schema.GetColumn(i).IsVector()) {
       return false;
     }
     const ValueType t = schema.GetColumn(i).Type();
     if (t != ValueType::kInt64 && t != ValueType::kDate &&
-        t != ValueType::kDouble && t != ValueType::kVarChar) {
+        t != ValueType::kDouble && t != ValueType::kVarChar &&
+        t != ValueType::kBytes) {
       return false;
     }
   }
@@ -1530,8 +1535,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   };
   std::vector<StreamVarCharDict> stream_varchar_dicts(schema.ColumnCount());
   for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
-    if (store->HasColumn(c) &&
-        schema.GetColumn(c).Type() == ValueType::kVarChar) {
+    if (store->HasColumn(c) && IsByteStringType(schema.GetColumn(c).Type())) {
       stream_varchar_dicts[c].active = true;
       stream_varchar_dicts[c].viable = true;
       stream_varchar_dicts[c].entries.reserve(
@@ -1579,7 +1583,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       }
       block.columns[c].type = schema.GetColumn(c).Type();
       block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
-      if (store->HasColumn(c) && block.columns[c].type == ValueType::kVarChar) {
+      if (store->HasColumn(c) && IsByteStringType(block.columns[c].type)) {
         block.columns[c].varchar_ends.reserve(row_max);
       }
     }
@@ -1636,8 +1640,8 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
 
     for (LSTableColumnBlock& col : block.columns.Stored()) {
-      if (col.type == ValueType::kVarChar && !col.has_null &&
-          block.row_count > 0 && col.varchar_bytes.size() == block.row_count &&
+      if (IsByteStringType(col.type) && !col.has_null && block.row_count > 0 &&
+          col.varchar_bytes.size() == block.row_count &&
           col.varchar_ends.size() == block.row_count) {
         bool all_one = true;
         for (uint32_t r = 0; r < block.row_count; ++r) {
@@ -1789,7 +1793,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         continue;
       }
       const LSTableColumnBlock& col = block.columns[c];
-      block_bytes += ((col.type == ValueType::kVarChar ? 0 : block.row_count) *
+      block_bytes += ((IsByteStringType(col.type) ? 0 : block.row_count) *
                       sizeof(int64_t)) +
                      col.varchar_bytes.size() +
                      (col.varchar_ends.size() * sizeof(uint32_t)) +
@@ -1827,7 +1831,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   size_t row_base = 0;
   for (auto& block : store->blocks) {
     for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
-      if (store->HasColumn(c) && block.columns[c].type != ValueType::kVarChar) {
+      if (store->HasColumn(c) && !IsByteStringType(block.columns[c].type)) {
         const auto& cells = store->integer_columns[c];
         if (cells.size() != store->total_rows) {
           return nullptr;
@@ -2188,7 +2192,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       continue;
     }
 
-    if (vt == ValueType::kVarChar && store->total_rows > 0) {
+    if (IsByteStringType(vt) && store->total_rows > 0) {
       StreamVarCharDict& sd = stream_varchar_dicts[c];
       bool all_blocks_single_byte =
           !any_null && (!sd.active || !sd.viable || sd.all_blocks_single_byte);
@@ -2417,7 +2421,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       // dictionaries replace varchar_bytes/varchar_ends and must NEVER be
       // dropped without restoring those buffers.
       for (slot_t c = 0; c < col_count; ++c) {
-        if (schema.GetColumn(c).Type() == ValueType::kVarChar) {
+        if (IsByteStringType(schema.GetColumn(c).Type())) {
           continue;
         }
         LSTableColumnDictionary& dict = store->dictionaries[c];
@@ -2481,7 +2485,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
           const LSTableColumnBlock& col = blk.columns[c];
           const auto nulls = col.Nulls();
           PaxNativeBlock pax_blk;
-          if (col.type == ValueType::kVarChar) {
+          if (IsByteStringType(col.type)) {
             const auto vb = col.VarcharBytes();
             const auto ve = col.VarcharEnds();
             if (ve.size() == n) {
@@ -3341,7 +3345,7 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
       for (const slot_t mc : missing_cols) {
         const ValueType vt = schema.GetColumn(mc).Type();
         est_missing +=
-            layout->total_rows * (vt == ValueType::kVarChar ? 16ULL : 12ULL);
+            layout->total_rows * (IsByteStringType(vt) ? 16ULL : 12ULL);
       }
       const auto& budget = ProcessMemoryBudget::Global();
       const size_t col_limit =

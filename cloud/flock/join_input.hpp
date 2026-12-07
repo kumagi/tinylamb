@@ -96,9 +96,7 @@ class JoinInput final : public PipelineSource {
     received_ += count;
     return true;
   }
-  [[nodiscard]] std::string Describe() const override {
-    return "ExchangeSource";
-  }
+  [[nodiscard]] std::string Describe() const override { return "JoinInput"; }
   [[nodiscard]] bool Ended() const { return ended_; }
 
  private:

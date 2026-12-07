@@ -6152,5 +6152,201 @@ TEST(PostgresServerTest, WriteIntentWaitDefaultMatchesLockTimeoutDoc) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, ParseAndDescribeSetOperationDoesNotEagerlyExecute) {
+  const std::string path =
+      "postgres_server_setop_describe_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("CREATE TABLE t (k INT64); INSERT INTO t VALUES (1);")));
+    const std::string setup_reply = ReadUntilReady(client);
+    ASSERT_EQ(setup_reply.find("ERROR"), std::string::npos) << setup_reply;
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    const std::string sql = "SELECT k FROM t UNION ALL SELECT 1/0";
+    std::string parse_body;
+    parse_body.push_back('\0');
+    parse_body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&parse_body, 0);
+
+    std::string bind_body;
+    bind_body.push_back('\0');
+    bind_body.push_back('\0');
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+
+    std::string desc_body;
+    desc_body.push_back('P');
+    desc_body.push_back('\0');
+
+    ASSERT_TRUE(SendAll(client, frame('P', parse_body) + frame('B', bind_body) +
+                                    frame('D', desc_body) + frame('S', {})));
+    const std::string describe_reply = ReadUntilReady(client);
+
+    EXPECT_EQ(describe_reply.find("ERROR"), std::string::npos)
+        << describe_reply;
+    EXPECT_NE(describe_reply.find('T'), std::string::npos) << describe_reply;
+    EXPECT_NE(describe_reply.find('k'), std::string::npos) << describe_reply;
+
+    std::string exec_body;
+    exec_body.push_back('\0');
+    pgwire::AppendUint32(&exec_body, 0);
+    ASSERT_TRUE(SendAll(client, frame('E', exec_body) + frame('S', {})));
+    const std::string exec_reply = ReadUntilReady(client);
+
+    EXPECT_NE(exec_reply.find("ERROR"), std::string::npos) << exec_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, CancelRaceWithCommittedWriteMatchesDatabaseState) {
+  const std::string path =
+      "postgres_server_cancel_commit_race_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const uint16_t port = server.BoundPort();
+    auto connect_raw = [port]() -> int {
+      const int fd = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+      if (fd < 0) {
+        return -1;
+      }
+      sockaddr_in address{};
+      address.sin_family = AF_INET;
+      address.sin_port = htons(port);
+      if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1 ||
+          connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+              0) {
+        close(fd);
+        return -1;
+      }
+      return fd;
+    };
+
+    const int client = connect_raw();
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(client, StartupMessage()));
+    const std::string startup = ReadUntilReady(client);
+    uint32_t backend_pid = 0;
+    uint32_t backend_secret = 0;
+    bool found_key_data = false;
+    size_t pos = 0;
+    while (pos + 5 <= startup.size()) {
+      const char tag = startup[pos];
+      uint32_t len = 0;
+      for (int i = 0; i < 4; ++i) {
+        len = (len << 8) | static_cast<uint8_t>(startup[pos + 1 + i]);
+      }
+      if (len < 4 || pos + 1 + len > startup.size()) {
+        break;
+      }
+      if (tag == 'K' && len == 12) {
+        const size_t body = pos + 5;
+        for (int i = 0; i < 4; ++i) {
+          backend_pid =
+              (backend_pid << 8) | static_cast<uint8_t>(startup[body + i]);
+          backend_secret = (backend_secret << 8) |
+                           static_cast<uint8_t>(startup[body + 4 + i]);
+        }
+        found_key_data = true;
+      }
+      pos += 1 + len;
+    }
+    ASSERT_TRUE(found_key_data);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("CREATE TABLE t (id INT64);")));
+    ASSERT_EQ(ReadUntilReady(client).find("ERROR"), std::string::npos);
+
+    std::vector<int> reported_committed;
+    std::vector<int> reported_cancelled;
+    for (int i = 1; i <= 20; ++i) {
+      std::jthread canceller([&connect_raw, backend_pid, backend_secret, i] {
+        if ((i % 3) != 0) {
+          std::this_thread::sleep_for(std::chrono::microseconds(200 * (i % 5)));
+        }
+        const int cancel_fd = connect_raw();
+        if (cancel_fd < 0) {
+          return;
+        }
+        std::string cancel_request;
+        pgwire::AppendUint32(&cancel_request, 16);
+        pgwire::AppendUint32(&cancel_request, pgwire::kCancelRequestCode);
+        pgwire::AppendUint32(&cancel_request, backend_pid);
+        pgwire::AppendUint32(&cancel_request, backend_secret);
+        static_cast<void>(SendAll(cancel_fd, cancel_request));
+        std::array<char, 64> drain{};
+        while (recv(cancel_fd, drain.data(), drain.size(), 0) > 0) {
+        }
+        close(cancel_fd);
+      });
+
+      ASSERT_TRUE(SendAll(client, QueryMessage("INSERT INTO t VALUES (" +
+                                               std::to_string(i) + ");")));
+      const std::string reply = ReadUntilReady(client);
+      canceller.join();
+
+      const bool is_committed = reply.find("INSERT 0 1") != std::string::npos;
+      const bool is_cancelled = reply.find("57014") != std::string::npos;
+      ASSERT_NE(is_committed, is_cancelled)
+          << "iteration " << i << " reply: " << reply;
+      if (is_committed) {
+        reported_committed.push_back(i);
+      } else {
+        reported_cancelled.push_back(i);
+      }
+    }
+
+    for (const int id : reported_committed) {
+      ASSERT_TRUE(
+          SendAll(client, QueryMessage("SELECT COUNT(*) FROM t WHERE id = " +
+                                       std::to_string(id) + ";")));
+      const std::string check = ReadUntilReady(client);
+      EXPECT_NE(check.find('1'), std::string::npos)
+          << "committed row " << id << " missing: " << check;
+    }
+    for (const int id : reported_cancelled) {
+      ASSERT_TRUE(
+          SendAll(client, QueryMessage("SELECT COUNT(*) FROM t WHERE id = " +
+                                       std::to_string(id) + ";")));
+      const std::string check = ReadUntilReady(client);
+      EXPECT_NE(check.find('0'), std::string::npos)
+          << "cancelled row " << id << " was actually committed: " << check;
+    }
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

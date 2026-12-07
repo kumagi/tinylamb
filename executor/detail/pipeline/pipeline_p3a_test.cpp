@@ -742,5 +742,67 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsGroupedMultiDistinctAllNullGroup) {
   EXPECT_TRUE(rows[1][2].IsNull());
 }
 
+TEST(PipelineP3aTest,
+     OocGroupAggSinkSpilledDumpExplainReportsDeferredBeforeDrainAndCountAfter) {
+  const Schema in_schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema("out", {Column("g", ValueType::kInt64),
+                                  Column("cnt", ValueType::kInt64)});
+  std::vector<Expression> group_keys = {ColumnValueExp("g")};
+  std::vector<Expression> aggs = {
+      AggregateExpressionExp(AggregationType::kCount, Expression()),
+  };
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  struct ResetSpill {
+    ~ResetSpill() { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); }
+  } reset_spill;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(1 << 20, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  OocGroupAggSink sink(in_schema, std::move(group_keys), std::move(aggs),
+                       out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  for (int rep = 0; rep < 3; ++rep) {
+    DataChunk chunk;
+    chunk.Initialize(in_schema, 500);
+    for (int64_t i = 0; i < 500; ++i) {
+      chunk.Append(Row({Value(i % 7), Value(i)}));
+    }
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink.Finalize(&ctx));
+  std::ostringstream pre_drain;
+  sink.DumpExplain(pre_drain, 0);
+
+  EXPECT_NE(pre_drain.str().find("(groups=deferred, input_rows=1500)"),
+            std::string::npos)
+      << pre_drain.str();
+  EXPECT_EQ(pre_drain.str().find("(groups=0,"), std::string::npos)
+      << pre_drain.str();
+
+  ASSERT_SUCCESS(out_src->Open(&ctx));
+  size_t total_rows = 0;
+  DataChunk out_chunk;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has, out_src->NextBatch(&ctx, &out_chunk, 64));
+    if (!has) {
+      break;
+    }
+    total_rows += out_chunk.Size();
+  }
+  EXPECT_EQ(total_rows, 7U);
+
+  std::ostringstream post_drain;
+  sink.DumpExplain(post_drain, 0);
+
+  EXPECT_NE(post_drain.str().find("(groups=7, input_rows=1500)"),
+            std::string::npos)
+      << post_drain.str();
+}
+
 }  // namespace
 }  // namespace tinylamb

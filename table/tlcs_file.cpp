@@ -82,6 +82,10 @@ constexpr size_t kTlcsHeaderBytes = 72;
 constexpr size_t kWriteBufferCap = size_t{1} << 20;  // 1 MiB
 constexpr page_id_t kMaxFlatPageId = 16'777'216ULL;
 
+constexpr bool IsByteStringType(ValueType type) noexcept {
+  return type == ValueType::kVarChar || type == ValueType::kBytes;
+}
+
 std::optional<uint64_t> ReadResidentMmapLimitBytes() noexcept {
   const char* env =
       ::tinylamb::platform::GetEnv("TINYLAMB_TLCS_MMAP_LIMIT_BYTES");
@@ -633,7 +637,7 @@ class OnlineColumnDict {
         dict_out->one_plus_double_entries[i] = 1.0 + double_entries_[i];
       }
       dict_out->bytewise_equality = !double_entries_.empty();
-    } else if (type_ == ValueType::kVarChar) {
+    } else if (IsByteStringType(type_)) {
       dict_out->entries = str_entries_;
       dict_out->codes_follow_string_order =
           std::adjacent_find(dict_out->entries.begin(), dict_out->entries.end(),
@@ -885,7 +889,7 @@ struct BlockStaging {
           col.nulls.assign(row_count, 0);
         }
         col.nulls.push_back(1);
-        if (col.type == ValueType::kVarChar) {
+        if (IsByteStringType(col.type)) {
           col.all_single_byte_varchar = false;
           col.varchar_ends.push_back(
               static_cast<uint32_t>(col.varchar_bytes.size()));
@@ -1002,7 +1006,7 @@ struct BlockStaging {
           col.nulls.assign(row_count, 0);
         }
         col.nulls.push_back(1);
-        if (col.type == ValueType::kVarChar) {
+        if (IsByteStringType(col.type)) {
           col.all_single_byte_varchar = false;
           col.varchar_ends.push_back(
               static_cast<uint32_t>(col.varchar_bytes.size()));
@@ -1134,7 +1138,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
     meta.has_double_min_max = sc.has_double_min_max;
     meta.has_nan = sc.has_nan;
     meta.all_single_byte_varchar =
-        sc.type == ValueType::kVarChar && sc.all_single_byte_varchar;
+        IsByteStringType(sc.type) && sc.all_single_byte_varchar;
     meta.min_int = sc.min_int;
     meta.max_int = sc.max_int;
     meta.min_double = sc.min_double;
@@ -1182,7 +1186,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
       } else if (sc.type == ValueType::kDouble) {
         encoded_dict = online_dicts[c].TryEncodeBlockDoubles(
             sc.ints.data(), nulls_ptr, n, sc.has_null, &scratch_codes);
-      } else if (sc.type == ValueType::kVarChar) {
+      } else if (IsByteStringType(sc.type)) {
         encoded_dict = online_dicts[c].TryEncodeBlockVarChar(
             sc.varchar_bytes.data(), sc.varchar_ends.data(), nulls_ptr, n,
             sc.has_null, &scratch_codes);
@@ -1427,7 +1431,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
       meta.data_offset = writer.Offset();
       meta.data_size = static_cast<uint64_t>(n) * 8ULL;
       RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
-    } else if (sc.type == ValueType::kVarChar) {
+    } else if (IsByteStringType(sc.type)) {
       if (enable_compression && use_pax_native && n > 0) {
         const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
             sc.varchar_bytes, sc.varchar_ends,
@@ -1979,7 +1983,7 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
           }
           break;
         case TlcsColumnEncoding::kVarChar:
-          if (m.type != ValueType::kVarChar ||
+          if (!IsByteStringType(m.type) ||
               !in_file(m.data_offset, m.data_size) ||
               m.aux_size != n * sizeof(uint32_t) ||
               !in_file(m.aux_offset, m.aux_size)) {
@@ -1987,7 +1991,7 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
           }
           break;
         case TlcsColumnEncoding::kTemporalText:
-          if (m.type != ValueType::kVarChar ||
+          if (!IsByteStringType(m.type) ||
               m.data_size != n * tlcs_compression::kTemporalTextPackedBytes ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
@@ -1997,14 +2001,14 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
         case TlcsColumnEncoding::kVarCharPhraseTable:
         case TlcsColumnEncoding::kZstdVarChar:
         case TlcsColumnEncoding::kPaxNativeVarChar:
-          if (m.type != ValueType::kVarChar || (n > 0 && m.data_size == 0) ||
+          if (!IsByteStringType(m.type) || (n > 0 && m.data_size == 0) ||
               !in_file(m.data_offset, m.data_size)) {
             return false;
           }
           break;
         case TlcsColumnEncoding::kConstNull:
           if (!is_int_like && m.type != ValueType::kDouble &&
-              m.type != ValueType::kVarChar) {
+              !IsByteStringType(m.type)) {
             return false;
           }
           break;
@@ -2567,7 +2571,7 @@ bool DecodeColumnBlockFromFile(
     dc.dict_codes = std::span<const uint8_t>(dst_codes, src_b.row_count);
     dc.wide_code_begin = row_base;
     dc.wide_code_count = src_b.row_count;
-    if (sm.type != ValueType::kVarChar) {
+    if (!IsByteStringType(sm.type)) {
       int64_t* dst_ints =
           dst_ints_base != nullptr ? dst_ints_base + row_base : nullptr;
       MaterializeDictInts(sm, *active_dict_mut, dc.dict_codes, src_b.row_count,
@@ -2593,7 +2597,7 @@ bool DecodeColumnBlockFromFile(
         return false;
       }
     }
-    if (sm.type == ValueType::kVarChar) {
+    if (IsByteStringType(sm.type)) {
       dc.varchar_ends.resize(src_b.row_count);
       for (uint32_t r = 0; r < src_b.row_count; ++r) {
         const uint8_t code = (*raw_tmp)[r];
@@ -2616,7 +2620,7 @@ bool DecodeColumnBlockFromFile(
     return true;
   }
 
-  if (sm.type == ValueType::kVarChar) {
+  if (IsByteStringType(sm.type)) {
     if (IsCompressedVarCharEncoding(sm.encoding)) {
       std::span<const uint8_t> enc;
       if (using_mmap) {
@@ -2873,7 +2877,7 @@ bool ReuseLazyDecodedBlock(
     dc.dict_codes = std::span<const uint8_t>(dst_codes, src_b.row_count);
     dc.wide_code_begin = row_base;
     dc.wide_code_count = src_b.row_count;
-    if (sm.type != ValueType::kVarChar) {
+    if (!IsByteStringType(sm.type)) {
       int64_t* dst_ints =
           dst_ints_base != nullptr ? dst_ints_base + row_base : nullptr;
       if (src_b.row_count > 0) {
@@ -2887,7 +2891,7 @@ bool ReuseLazyDecodedBlock(
     }
     return true;
   }
-  if (sm.type == ValueType::kVarChar) {
+  if (IsByteStringType(sm.type)) {
     if (sm.encoding == TlcsColumnEncoding::kConstNull) {
       return true;
     }
@@ -4845,7 +4849,7 @@ bool TlcsFile::TryGatherMmapFixedColumns(
         if (!is_const && meta.data_size != static_cast<uint64_t>(n)) {
           return false;
         }
-        if (meta.type == ValueType::kVarChar) {
+        if (IsByteStringType(meta.type)) {
           chunk.int_cells.clear();
           chunk.dict = &dicts_[cid];
           chunk.dict_encoded = true;
@@ -4990,7 +4994,7 @@ bool TlcsFile::TryGetMmapPaxNativeColumn(uint32_t block_idx, slot_t col_id,
     if (col_id >= dicts_.size() || meta.type == ValueType::kDouble) {
       return false;
     }
-    if (meta.type == ValueType::kVarChar) {
+    if (IsByteStringType(meta.type)) {
       if (dicts_[col_id].StringEntryCount() == 0) {
         return false;
       }
@@ -5359,7 +5363,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
           RETURN_IF_FAIL(read_slice(meta.data_offset, meta.data_size,
                                     chunk.dict_codes.data()));
         }
-        if (materialize_dict_ints && meta.type != ValueType::kVarChar) {
+        if (materialize_dict_ints && !IsByteStringType(meta.type)) {
           chunk.int_cells.resize(n);
           MaterializeDictInts(meta, dicts_[cid], chunk.dict_codes, n,
                               chunk.int_cells.data());
@@ -6055,7 +6059,7 @@ Status TlcsFile::DecodeSingleRowByBlockIndex(uint32_t block_idx,
           RETURN_IF_FAIL(read_slice(meta.data_offset + row_idx, 1,
                                     chunk.dict_codes.data()));
         }
-        if (meta.type != ValueType::kVarChar) {
+        if (!IsByteStringType(meta.type)) {
           chunk.int_cells.resize(1);
           MaterializeDictInts(meta, dicts_[c], chunk.dict_codes, 1,
                               chunk.int_cells.data());
@@ -6406,7 +6410,7 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
       sizeof(LSTableColumnCacheEntry) +
       (static_cast<uint64_t>(block_count_) * sizeof(LSTableColumnBlock));
   const ValueType vt = col_types_[c];
-  if (vt != ValueType::kVarChar) {
+  if (!IsByteStringType(vt)) {
     // Always materialize a contiguous integer_column for per-column cache
     // entries so numeric fast paths (IntegerRuns/IntegerRunBounds and direct
     // scans) see one dense vector instead of strided mmap slices.
@@ -6429,7 +6433,7 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
           plan.heap_bytes += b.row_count;
         }
       }
-      if (vt == ValueType::kVarChar) {
+      if (IsByteStringType(vt)) {
         if (IsCompressedVarCharEncoding(m.encoding) ||
             (m.encoding == TlcsColumnEncoding::kNarrowDict &&
              dict_kinds_[c] == TlcsDictKind::kPartialFrozen)) {
@@ -6726,7 +6730,7 @@ TlcsFile::BuildColumnCacheEntries(
       }
       if (total_rows_ <= static_cast<uint64_t>(INT64_MAX)) {
         auto& dict = entry->dictionary;
-        const size_t entry_count = dict.value_type == ValueType::kVarChar
+        const size_t entry_count = IsByteStringType(dict.value_type)
                                        ? dict.StringEntryCount()
                                        : (dict.value_type == ValueType::kDouble
                                               ? dict.DoubleEntryCount()
@@ -7224,7 +7228,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     dc.dict = &entry.dictionary;
     dc.wide_code_begin = 0;
     dc.wide_code_count = n;
-    if (sm.type != ValueType::kVarChar && n > 0) {
+    if (!IsByteStringType(sm.type) && n > 0) {
       // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized decoded column.
       decoded->owned_ints = std::make_unique_for_overwrite<int64_t[]>(n);
       MaterializeDictInts(sm, entry.dictionary, dc.dict_codes, n,
@@ -7242,7 +7246,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     } else if (!read_data_span(&raw_codes)) {
       return false;
     }
-    if (sm.type == ValueType::kVarChar) {
+    if (IsByteStringType(sm.type)) {
       decoded->owned_varchar_ends.resize(n);
       const auto& ro_dict = dicts_[col];
       for (uint32_t r = 0; r < n; ++r) {
@@ -7287,8 +7291,9 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
     bytes += decoded->owned_varchar_bytes.size() +
              (decoded->owned_varchar_ends.size() * sizeof(uint32_t));
   } else if (sm.encoding == TlcsColumnEncoding::kConstNull &&
-             sm.type == ValueType::kVarChar) {
-    // Const-null VARCHAR blocks carry nulls_view only and zero variable bytes.
+             IsByteStringType(sm.type)) {
+    // Const-null VARCHAR/BYTES blocks carry nulls_view only and zero variable
+    // bytes.
   } else if (sm.encoding == TlcsColumnEncoding::kVarChar) {
     if (sm.aux_size != row_bytes * sizeof(uint32_t)) {
       return false;
@@ -7349,7 +7354,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
       bytes += decoded->owned_varchar_bytes.size() +
                (decoded->owned_varchar_ends.size() * sizeof(uint32_t));
     }
-  } else if (n > 0 && sm.type != ValueType::kVarChar) {
+  } else if (n > 0 && !IsByteStringType(sm.type)) {
     const uint8_t* mmap_src = using_mmap ? (base + sm.data_offset) : nullptr;
     const bool mmap_aligned64 =
         mmap_src != nullptr &&
@@ -7431,7 +7436,7 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
       dc.int_cells = {dst_ints, n};
       bytes += static_cast<size_t>(n) * sizeof(int64_t);
     }
-  } else if (sm.type == ValueType::kVarChar ||
+  } else if (IsByteStringType(sm.type) ||
              (!IsCompressedNumericEncoding(sm.encoding) &&
               sm.encoding != TlcsColumnEncoding::kFor &&
               sm.encoding != TlcsColumnEncoding::kRawDouble &&
@@ -7501,7 +7506,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
       continue;
     }
     const ValueType vt = col_types_[c];
-    if (vt != ValueType::kVarChar) {
+    if (!IsByteStringType(vt)) {
       // Materialize a contiguous integer_column for numeric columns even on
       // small resident tables so IntegerRuns/IntegerRunBounds and direct
       // scans see one dense vector instead of strided mmap slices.
@@ -7519,7 +7524,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
         if (!using_mmap) {
           alloc_bytes += (compact_nulls ? b.row_count : m.nulls_size) +
                          m.data_size + m.aux_size;
-          if (vt == ValueType::kVarChar &&
+          if (IsByteStringType(vt) &&
               (IsCompressedVarCharEncoding(m.encoding) ||
                (m.encoding == TlcsColumnEncoding::kNarrowDict &&
                 dict_kinds_[c] == TlcsDictKind::kPartialFrozen))) {
@@ -7532,7 +7537,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
           if (compact_nulls) {
             alloc_bytes += b.row_count;
           }
-          if (vt == ValueType::kVarChar &&
+          if (IsByteStringType(vt) &&
               (IsCompressedVarCharEncoding(m.encoding) ||
                (m.encoding == TlcsColumnEncoding::kNarrowDict &&
                 dict_kinds_[c] == TlcsDictKind::kPartialFrozen))) {
@@ -7541,7 +7546,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
                 (static_cast<uint64_t>(b.row_count) * sizeof(uint32_t));
             alloc_bytes += vc_est;
             precharged_vc_heap += vc_est;
-          } else if (vt == ValueType::kVarChar &&
+          } else if (IsByteStringType(vt) &&
                      m.encoding == TlcsColumnEncoding::kVarChar &&
                      m.aux_offset % alignof(uint32_t) != 0) {
             const uint64_t ends_est =
@@ -7604,7 +7609,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
       store->dictionaries[c].narrow_codes.resize(total_rows_);
       if (total_rows_ <= static_cast<uint64_t>(INT64_MAX)) {
         auto& dict = store->dictionaries[c];
-        const size_t entry_count = dict.value_type == ValueType::kVarChar
+        const size_t entry_count = IsByteStringType(dict.value_type)
                                        ? dict.StringEntryCount()
                                        : (dict.value_type == ValueType::kDouble
                                               ? dict.DoubleEntryCount()
@@ -7680,7 +7685,7 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
                 &dc, &raw_tmp, d_counts, d_first)) {
           return nullptr;
         }
-        if (sm.type == ValueType::kVarChar &&
+        if (IsByteStringType(sm.type) &&
             (IsCompressedVarCharEncoding(sm.encoding) ||
              (sm.encoding == TlcsColumnEncoding::kNarrowDict &&
               dict_kinds_[c] == TlcsDictKind::kPartialFrozen) ||

@@ -3584,6 +3584,21 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           continue;
         }
       }
+      const auto exception_bitmap_canonical =
+          [](const uint8_t* bmp, uint32_t row_count,
+             uint32_t nexc) noexcept -> bool {
+        const size_t bmp_bytes = (static_cast<size_t>(row_count) + 7) / 8;
+        uint64_t ones = 0;
+        for (size_t i = 0; i < bmp_bytes; ++i) {
+          uint64_t byte = bmp[i];
+          if (i + 1 == bmp_bytes && (row_count & 7) != 0) {
+            byte &=
+                static_cast<uint64_t>(0xFFU << (8 - (row_count & 7))) & 0xFF;
+          }
+          ones += static_cast<uint64_t>(__builtin_popcountll(byte));
+        }
+        return ones == static_cast<uint64_t>(row_count) - nexc;
+      };
       if (ts == Scheme::kArith && plan.op == AggOp::kSum && sel.count == rc &&
           tr != nullptr && treg_end != nullptr && tr + 23 <= treg_end) {
         // Closed-form SUM: S = sum of the model values a + i*d over all rc
@@ -3617,7 +3632,9 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           if (nexc == f.params[toff] && nexc <= rc &&
               tr + 23 + bmp_bytes <= treg_end &&
               (nexc == 0 || InnerSchemeOk(ischeme)) &&
-              arith_model_fits_int64(a, d, rc)) {
+              arith_model_fits_int64(a, d, rc) &&
+              exception_bitmap_canonical(
+                  reinterpret_cast<const uint8_t*>(tr + 23), rc, nexc)) {
             __int128 s = (static_cast<__int128>(static_cast<int64_t>(a)) * rc) +
                          (static_cast<__int128>(static_cast<int64_t>(d)) *
                           (static_cast<__int128>(rc) * (rc - 1) / 2));
@@ -3667,79 +3684,85 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           PlaRegion pl;
           if (ParsePlaRegion(tr, rc, f.params[toff], treg_end, &pl)) {
             const uint32_t nexc = ReadBE16(pl.hdr + 5);
-            std::vector<int64_t> exc(static_cast<size_t>(nexc), 0);
-            bool inner_ok = true;
-            if (nexc > 0 &&
-                !DecodeInnerI64All(pl.bmp + ((static_cast<size_t>(rc) + 7) / 8),
-                                   static_cast<uint8_t>(pl.hdr[0]),
-                                   ReadBE32(pl.hdr + 1), nexc, treg_end,
-                                   exc.data())) {
-              inner_ok = false;
-            }
-            if (!inner_ok) {
-              // Inner exception decode failed; fall through to generic decode.
-            } else {
-              __int128 s = 0;
-              bool all_segments_fit = true;
-              for (uint32_t j = 0; j < pl.nseg; ++j) {
-                const uint32_t seg_start =
-                    j == 0 ? 0
-                           : ReadBE32(pl.segs +
-                                      (static_cast<size_t>(j - 1) * 20) + 16);
-                const uint32_t seg_end =
-                    ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) + 16);
-                const uint64_t len = seg_end - seg_start;
-                const uint64_t first =
-                    ReadBE64(pl.segs + (static_cast<size_t>(j) * 20));
-                const uint64_t d =
-                    ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8);
-                if (len > 1) {
-                  const __int128 last =
-                      static_cast<__int128>(static_cast<int64_t>(first)) +
-                      (static_cast<__int128>(static_cast<int64_t>(d)) *
-                       static_cast<__int128>(len - 1));
-                  if (last < std::numeric_limits<int64_t>::min() ||
-                      last > std::numeric_limits<int64_t>::max()) {
-                    all_segments_fit = false;
-                    break;
-                  }
-                }
-                s +=
-                    (static_cast<__int128>(static_cast<int64_t>(first)) * len) +
-                    (static_cast<__int128>(static_cast<int64_t>(d)) *
-                     (static_cast<__int128>(len) * (len - 1) / 2));
+            if (exception_bitmap_canonical(
+                    reinterpret_cast<const uint8_t*>(pl.bmp), rc, nexc)) {
+              std::vector<int64_t> exc(static_cast<size_t>(nexc), 0);
+              bool inner_ok = true;
+              if (nexc > 0 &&
+                  !DecodeInnerI64All(
+                      pl.bmp + ((static_cast<size_t>(rc) + 7) / 8),
+                      static_cast<uint8_t>(pl.hdr[0]), ReadBE32(pl.hdr + 1),
+                      nexc, treg_end, exc.data())) {
+                inner_ok = false;
               }
-              if (!all_segments_fit) {
-                // Model wraps int64; fall through to the generic decode.
+              if (!inner_ok) {
+                // Inner exception decode failed; fall through to generic
+                // decode.
               } else {
-                // Patch every exception: replace the model value M_i by v_i.
-                if (nexc > 0) {
-                  uint32_t j = 0;
-                  uint32_t start = 0;
-                  uint32_t eidx = 0;
-                  for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
-                    while (i >= ReadBE32(pl.segs +
-                                         (static_cast<size_t>(j) * 20) + 16)) {
-                      start = ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) +
-                                       16);
-                      ++j;
+                __int128 s = 0;
+                bool all_segments_fit = true;
+                for (uint32_t j = 0; j < pl.nseg; ++j) {
+                  const uint32_t seg_start =
+                      j == 0 ? 0
+                             : ReadBE32(pl.segs +
+                                        (static_cast<size_t>(j - 1) * 20) + 16);
+                  const uint32_t seg_end =
+                      ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) + 16);
+                  const uint64_t len = seg_end - seg_start;
+                  const uint64_t first =
+                      ReadBE64(pl.segs + (static_cast<size_t>(j) * 20));
+                  const uint64_t d =
+                      ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8);
+                  if (len > 1) {
+                    const __int128 last =
+                        static_cast<__int128>(static_cast<int64_t>(first)) +
+                        (static_cast<__int128>(static_cast<int64_t>(d)) *
+                         static_cast<__int128>(len - 1));
+                    if (last < std::numeric_limits<int64_t>::min() ||
+                        last > std::numeric_limits<int64_t>::max()) {
+                      all_segments_fit = false;
+                      break;
                     }
-                    if (((pl.bmp[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
-                      continue;
-                    }
-                    const uint64_t model =
-                        ReadBE64(pl.segs + (static_cast<size_t>(j) * 20)) +
-                        (static_cast<uint64_t>(i - start) *
-                         ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) + 8));
-                    s += static_cast<__int128>(exc[eidx]) -
-                         static_cast<__int128>(static_cast<int64_t>(model));
-                    ++eidx;
                   }
+                  s += (static_cast<__int128>(static_cast<int64_t>(first)) *
+                        len) +
+                       (static_cast<__int128>(static_cast<int64_t>(d)) *
+                        (static_cast<__int128>(len) * (len - 1) / 2));
                 }
-                if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
-                  return ReduceResult{};
+                if (!all_segments_fit) {
+                  // Model wraps int64; fall through to the generic decode.
+                } else {
+                  // Patch every exception: replace the model value M_i by v_i.
+                  if (nexc > 0) {
+                    uint32_t j = 0;
+                    uint32_t start = 0;
+                    uint32_t eidx = 0;
+                    for (uint32_t i = 0; i < rc && eidx < nexc; ++i) {
+                      while (i >=
+                             ReadBE32(pl.segs + (static_cast<size_t>(j) * 20) +
+                                      16)) {
+                        start = ReadBE32(pl.segs +
+                                         (static_cast<size_t>(j) * 20) + 16);
+                        ++j;
+                      }
+                      if (((pl.bmp[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+                        continue;
+                      }
+                      const uint64_t model =
+                          ReadBE64(pl.segs + (static_cast<size_t>(j) * 20)) +
+                          (static_cast<uint64_t>(i - start) *
+                           ReadBE64(pl.segs + (static_cast<size_t>(j) * 20) +
+                                    8));
+                      s += static_cast<__int128>(exc[eidx]) -
+                           static_cast<__int128>(static_cast<int64_t>(model));
+                      ++eidx;
+                    }
+                  }
+                  if (!TryAccumulateScaledSum(plan.coeff, s, &res.sum)) {
+                    return ReduceResult{};
+                  }
+                  continue;
                 }
-                continue;
               }
             }
           }
@@ -3768,7 +3791,9 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           if (m >= 2 && m <= (UINT64_C(1) << 63) && a < m && b < m && b != 0 &&
               nexc == f.params[toff] && nexc <= rc &&
               tr + 31 + bmp_bytes <= treg_end &&
-              (nexc == 0 || InnerSchemeOk(ischeme))) {
+              (nexc == 0 || InnerSchemeOk(ischeme)) &&
+              exception_bitmap_canonical(
+                  reinterpret_cast<const uint8_t*>(tr + 31), rc, nexc)) {
             __int128 s = (static_cast<__int128>(a) * rc) +
                          (static_cast<__int128>(b) * rc * (rc - 1) / 2) -
                          (static_cast<__int128>(m) *
@@ -3832,7 +3857,9 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
             const uint32_t iparam = ReadBE32(tr + hdr - 6);
             const uint32_t nexc = ReadBE16(tr + hdr - 2);
             if (nexc == f.params[toff] && nexc <= rc &&
-                (nexc == 0 || InnerSchemeOk(ischeme))) {
+                (nexc == 0 || InnerSchemeOk(ischeme)) &&
+                exception_bitmap_canonical(
+                    reinterpret_cast<const uint8_t*>(tr + hdr), rc, nexc)) {
               __int128 s = 0;
               bool all_lanes_fit = true;
               for (uint32_t l = 0; l < nd; ++l) {
@@ -4551,130 +4578,138 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
         }
         // DICT: histogram the selected codes once, aggregate over the
         // dictionary (LowCardinality-style). Codes past ncodes decode to 0.
-        const uint16_t ncodes = ReadBE16(tr);
-        const size_t dict_base =
-            2 + ((static_cast<size_t>(rc) * static_cast<size_t>(BitsNeeded(
-                                                ncodes > 0 ? ncodes - 1 : 0)) +
-                  7) /
-                 8);
-        const char* dict = tr + dict_base;
-        // The validator floors the region at 4B/entry but an int64 dict
-        // consumes 8B/entry: a region built at the floor (or a hand-built
-        // footer) would read ncodes*8 bytes past the region into the
-        // footer. Fall through to the generic decode path, which clamps
-        // every cell of this region to raw 0.
-        const bool dict_ok =
-            ncodes > 0 && treg_end != nullptr &&
-            dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) <= treg_end;
-        if (dict_ok) {
-          const int cw = BitsNeeded(ncodes - 1);
-          // The histogram is a handful of counters for the low-cardinality
-          // columns this kernel exists for, and it was a heap allocation per
-          // row group per query; keep it on the stack whenever the dictionary
-          // is small enough (the DICT validator's own kHuffDict-family ceiling
-          // is far above this, so the heap path still covers wide regions).
-          std::array<uint64_t, 257> freq_stack{};
-          std::vector<uint64_t> freq_heap;
-          const size_t nfreq = static_cast<size_t>(ncodes) + 1;
-          uint64_t* freq = freq_stack.data();
-          if (nfreq > sizeof(freq_stack) / sizeof(freq_stack[0])) {
-            freq_heap.assign(nfreq, 0);
-            freq = freq_heap.data();
-          } else {
-            std::memset(freq_stack.data(), 0, nfreq * sizeof(freq_stack[0]));
-          }
-          // SUM takes the specialized histogram (no lambda, so the strength
-          // reduction is uncontested); MIN/MAX keep the generic fold.
-          if (plan.op == AggOp::kSum &&
-              DictPassByteExpandable(static_cast<uint32_t>(cw))) {
-            const uint8_t* codes = reinterpret_cast<const uint8_t*>(tr) + 2;
-            switch (8U / static_cast<uint32_t>(cw)) {
-              case 8:
-                DictSelectedCodeHistogramRun<8>(codes, rc, ncodes,
-                                                sel.bits.data(), freq);
-                break;
-              case 4:
-                DictSelectedCodeHistogramRun<4>(codes, rc, ncodes,
-                                                sel.bits.data(), freq);
-                break;
-              default:
-                DictSelectedCodeHistogramRun<2>(codes, rc, ncodes,
-                                                sel.bits.data(), freq);
-                break;
+        // Gate explicitly on kDict/kOpDict so parse failures in earlier
+        // compressed-domain arms (e.g. kRleBp, kHuffDict) fall through to the
+        // generic decode path instead of interpreting foreign bytes as a dict.
+        if (ts == Scheme::kDict || ts == Scheme::kOpDict) {
+          const uint16_t ncodes = ReadBE16(tr);
+          const size_t dict_base =
+              2 +
+              ((static_cast<size_t>(rc) * static_cast<size_t>(BitsNeeded(
+                                              ncodes > 0 ? ncodes - 1 : 0)) +
+                7) /
+               8);
+          const char* dict = tr + dict_base;
+          // The validator floors the region at 4B/entry but an int64 dict
+          // consumes 8B/entry: a region built at the floor (or a hand-built
+          // footer) would read ncodes*8 bytes past the region into the
+          // footer. Fall through to the generic decode path, which clamps
+          // every cell of this region to raw 0.
+          const bool dict_ok =
+              ncodes > 0 && treg_end != nullptr &&
+              dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) <=
+                  treg_end;
+          if (dict_ok) {
+            const int cw = BitsNeeded(ncodes - 1);
+            // The histogram is a handful of counters for the low-cardinality
+            // columns this kernel exists for, and it was a heap allocation per
+            // row group per query; keep it on the stack whenever the dictionary
+            // is small enough (the DICT validator's own kHuffDict-family
+            // ceiling is far above this, so the heap path still covers wide
+            // regions).
+            std::array<uint64_t, 257> freq_stack{};
+            std::vector<uint64_t> freq_heap;
+            const size_t nfreq = static_cast<size_t>(ncodes) + 1;
+            uint64_t* freq = freq_stack.data();
+            if (nfreq > sizeof(freq_stack) / sizeof(freq_stack[0])) {
+              freq_heap.assign(nfreq, 0);
+              freq = freq_heap.data();
+            } else {
+              std::memset(freq_stack.data(), 0, nfreq * sizeof(freq_stack[0]));
             }
-            for (uint16_t d = 0; d < ncodes; ++d) {
-              if (freq[d] == 0) {
-                continue;
+            // SUM takes the specialized histogram (no lambda, so the strength
+            // reduction is uncontested); MIN/MAX keep the generic fold.
+            if (plan.op == AggOp::kSum &&
+                DictPassByteExpandable(static_cast<uint32_t>(cw))) {
+              const uint8_t* codes = reinterpret_cast<const uint8_t*>(tr) + 2;
+              switch (8U / static_cast<uint32_t>(cw)) {
+                case 8:
+                  DictSelectedCodeHistogramRun<8>(codes, rc, ncodes,
+                                                  sel.bits.data(), freq);
+                  break;
+                case 4:
+                  DictSelectedCodeHistogramRun<4>(codes, rc, ncodes,
+                                                  sel.bits.data(), freq);
+                  break;
+                default:
+                  DictSelectedCodeHistogramRun<2>(codes, rc, ncodes,
+                                                  sel.bits.data(), freq);
+                  break;
               }
-              const auto v =
-                  static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-              if (!TryAccumulateScaledSum(
-                      plan.coeff, v * static_cast<platform::Int128>(freq[d]),
-                      &res.sum)) {
-                return ReduceResult{};
+              for (uint16_t d = 0; d < ncodes; ++d) {
+                if (freq[d] == 0) {
+                  continue;
+                }
+                const auto v =
+                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
+                if (!TryAccumulateScaledSum(
+                        plan.coeff, v * static_cast<platform::Int128>(freq[d]),
+                        &res.sum)) {
+                  return ReduceResult{};
+                }
+              }
+              // Codes past the dictionary decode to raw 0 and contribute 0 to a
+              // SUM, so the clamp bucket needs no term. COUNT comes from `sel`
+              // above, which counted it correctly.
+              continue;
+            }
+            bool zero_nonnull = false;
+            // Histogram the selected rows' codes, then reduce that histogram
+            // against the dictionary: kMin/kMax see one value per distinct code
+            // instead of one per selected row.
+            DictSelectedCodeFold(
+                tr, rc, static_cast<uint32_t>(cw), ncodes, sel.bits.data(),
+                [&](uint32_t row, uint32_t code) {
+                  ++freq[code];
+                  if (plan.op == AggOp::kSum || zero_nonnull) {
+                    return;
+                  }
+                  const int64_t v =
+                      code == ncodes
+                          ? 0
+                          : static_cast<int64_t>(ReadBE64(
+                                dict + (static_cast<size_t>(code) * 8)));
+                  // A selected row only counts as "a real 0 seen" when it is
+                  // not a NULL cell: the generic path skips nulls, so the
+                  // compressed fold must too.
+                  if (v == 0 && (tnulls == nullptr ||
+                                 ((static_cast<unsigned>(tnulls[row >> 3]) >>
+                                   (7U - (row & 7U))) &
+                                  1U) == 0)) {
+                    zero_nonnull = true;
+                  }
+                });
+            if (plan.op == AggOp::kSum) {
+              for (uint16_t d = 0; d < ncodes; ++d) {
+                if (freq[d] == 0) {
+                  continue;
+                }
+                const auto v =
+                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
+                if (!TryAccumulateScaledSum(
+                        plan.coeff, v * static_cast<platform::Int128>(freq[d]),
+                        &res.sum)) {
+                  return ReduceResult{};
+                }
+              }
+            } else {
+              for (uint16_t d = 0; d < ncodes; ++d) {
+                if (freq[d] == 0) {
+                  continue;
+                }
+                const auto v =
+                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
+                if (v != 0) {
+                  consider(v);
+                }
+              }
+              if (zero_nonnull) {
+                consider(0);
               }
             }
-            // Codes past the dictionary decode to raw 0 and contribute 0 to a
-            // SUM, so the clamp bucket needs no term. COUNT comes from `sel`
-            // above, which counted it correctly.
             continue;
-          }
-          bool zero_nonnull = false;
-          // Histogram the selected rows' codes, then reduce that histogram
-          // against the dictionary: kMin/kMax see one value per distinct code
-          // instead of one per selected row.
-          DictSelectedCodeFold(
-              tr, rc, static_cast<uint32_t>(cw), ncodes, sel.bits.data(),
-              [&](uint32_t row, uint32_t code) {
-                ++freq[code];
-                if (plan.op == AggOp::kSum || zero_nonnull) {
-                  return;
-                }
-                const int64_t v =
-                    code == ncodes
-                        ? 0
-                        : static_cast<int64_t>(
-                              ReadBE64(dict + (static_cast<size_t>(code) * 8)));
-                // A selected row only counts as "a real 0 seen" when it is not
-                // a NULL cell: the generic path skips nulls, so the compressed
-                // fold must too.
-                if (v == 0 && (tnulls == nullptr ||
-                               ((static_cast<unsigned>(tnulls[row >> 3]) >>
-                                 (7U - (row & 7U))) &
-                                1U) == 0)) {
-                  zero_nonnull = true;
-                }
-              });
-          if (plan.op == AggOp::kSum) {
-            for (uint16_t d = 0; d < ncodes; ++d) {
-              if (freq[d] == 0) {
-                continue;
-              }
-              const auto v =
-                  static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-              if (!TryAccumulateScaledSum(
-                      plan.coeff, v * static_cast<platform::Int128>(freq[d]),
-                      &res.sum)) {
-                return ReduceResult{};
-              }
-            }
-          } else {
-            for (uint16_t d = 0; d < ncodes; ++d) {
-              if (freq[d] == 0) {
-                continue;
-              }
-              const auto v =
-                  static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-              if (v != 0) {
-                consider(v);
-              }
-            }
-            if (zero_nonnull) {
-              consider(0);
-            }
-          }
-          continue;
-        }  // dict_ok: else fall through to the generic decode below
+          }  // dict_ok: else fall through to the generic decode below
+        }
       }
       // Scratch for the generic fold. This is the LAST resort, reached only
       // for a (scheme, op) pair with no compressed-domain fold, so its cost is

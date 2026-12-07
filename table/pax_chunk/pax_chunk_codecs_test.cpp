@@ -2523,5 +2523,168 @@ TEST(PaxChunkCodecsTest, WaveletRReduceSumDoesNotWrapInt64) {
                          static_cast<platform::Int128>(big + 1));
 }
 
+TEST(PaxChunkCodecsTest, UncompressedRegionSizeDoesNotWrapOnLargeFooterSize) {
+  PaxChunk::Footer footer;
+  footer.footer_size = std::numeric_limits<uint32_t>::max();
+  const PaxChunk max_chunk(std::vector<char>(16, '\0'), footer);
+
+  EXPECT_EQ(max_chunk.UncompressedRegionSize(), 0U);
+
+  footer.footer_size = std::numeric_limits<uint32_t>::max() - 3U;
+  const PaxChunk wrap_chunk(std::vector<char>(16, '\0'), footer);
+
+  EXPECT_EQ(wrap_chunk.UncompressedRegionSize(), 0U);
+}
+
+TEST(PaxChunkCodecsTest, UnparsableRleBpAndHuffDictDoNotFallThroughToDict) {
+  const Schema schema("bad_scheme", {Column("k", ValueType::kInt64)});
+  auto make_be64 = [](uint64_t v, std::vector<char>* out) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
+    }
+  };
+
+  for (const PaxChunk::Scheme scheme :
+       {PaxChunk::Scheme::kRleBp, PaxChunk::Scheme::kHuffDict}) {
+    // Bytes start with BE16(1) so a stray DICT arm sees ncodes=1, followed by
+    // 1 byte of zero codes (for rc=4, cw=0) and BE64(777) as dict[0]. Both
+    // ParseRleBpRegion (param=99 != runs) and ParseHuffDictRegion (d=1 with
+    // invalid/truncated stream) reject these bytes, so canonical Int64RegionAt
+    // decodes every row as 0.
+    std::vector<char> region;
+    region.push_back(0x00);
+    region.push_back(0x01);  // BE16(1)
+    make_be64(777ULL, &region);
+    region.resize(32, '\0');
+
+    PaxChunk::Footer f;
+    f.row_group_count = 1;
+    f.column_count = 1;
+    f.row_counts = {4};
+    f.column_offsets = {0};
+    f.encodings = {static_cast<uint8_t>(scheme)};
+    f.params = {99};
+    f.footer_size = 0;
+
+    std::vector<char> data = region;
+    data.resize(data.size() + 4, '\0');
+    const PaxChunk chunk(std::move(data), f);
+
+    const ReducePlan sum_plan{.op = AggOp::kSum, .col = 0, .preds = {}};
+    const ReducePlan max_plan{.op = AggOp::kMax, .col = 0, .preds = {}};
+    const ReduceResult sum_res =
+        ReduceColumn(chunk, sum_plan, false, 0, 1, &schema);
+    const ReduceResult max_res =
+        ReduceColumn(chunk, max_plan, false, 0, 1, &schema);
+
+    ASSERT_TRUE(sum_res.valid);
+    EXPECT_EQ(sum_res.sum, 0);
+    ASSERT_TRUE(max_res.valid);
+    EXPECT_EQ(max_res.max_val, 0);
+  }
+}
+
+TEST(PaxChunkCodecsTest, ClosedFormSumValidatesExceptionBitmapPopcount) {
+  const Schema schema("over_bmp", {Column("k", ValueType::kInt64)});
+  auto push_be16 = [](uint16_t v, std::vector<char>* out) {
+    out->push_back(static_cast<char>((v >> 8) & 0xFFU));
+    out->push_back(static_cast<char>(v & 0xFFU));
+  };
+  auto push_be32 = [](uint32_t v, std::vector<char>* out) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
+    }
+  };
+  auto push_be64 = [](uint64_t v, std::vector<char>* out) {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
+    }
+  };
+  auto check_sum_matches_row_decoder = [&](PaxChunk::Scheme scheme, uint16_t rc,
+                                           uint32_t param,
+                                           std::vector<char> region) {
+    PaxChunk::Footer f;
+    f.row_group_count = 1;
+    f.column_count = 1;
+    f.row_counts = {rc};
+    f.column_offsets = {0};
+    f.encodings = {static_cast<uint8_t>(scheme)};
+    f.params = {param};
+    f.footer_size = 0;
+
+    std::vector<char> data = std::move(region);
+    data.resize(data.size() + 4, '\0');
+    const PaxChunk chunk(std::move(data), f);
+
+    platform::Int128 expected = 0;
+    for (uint32_t r = 0; r < rc; ++r) {
+      expected += chunk.ReadColumnValue(r, 0, schema).Value().AsInt64();
+    }
+    const ReducePlan sum_plan{.op = AggOp::kSum, .col = 0, .preds = {}};
+    const ReduceResult got =
+        ReduceColumn(chunk, sum_plan, false, 0, 1, &schema);
+    ASSERT_TRUE(got.valid);
+    EXPECT_EQ(got.sum, expected);
+  };
+
+  // kArith: rc=4, a=10, d=1, nexc=0, but bitmap has 2 cleared bits
+  // (0b11000000).
+  {
+    std::vector<char> reg;
+    push_be64(10, &reg);
+    push_be64(1, &reg);
+    reg.push_back(0);  // ischeme
+    push_be32(0, &reg);
+    push_be16(0, &reg);  // nexc = 0
+    reg.push_back(
+        static_cast<char>(0xC0));  // rows 0,1 on-model; rows 2,3 clear
+    check_sum_matches_row_decoder(PaxChunk::Scheme::kArith, 4, 0,
+                                  std::move(reg));
+  }
+
+  // kPla: rc=4, 1 segment [0,4) first=10, d=1, nexc=0, bitmap 0b11000000.
+  {
+    std::vector<char> reg;
+    push_be16(1, &reg);  // nseg = 1
+    push_be64(10, &reg);
+    push_be64(1, &reg);
+    push_be32(4, &reg);  // seg_end = 4
+    reg.push_back(0);    // ischeme
+    push_be32(0, &reg);
+    push_be16(0, &reg);  // nexc = 0
+    reg.push_back(static_cast<char>(0xC0));
+    check_sum_matches_row_decoder(PaxChunk::Scheme::kPla, 4, 1, std::move(reg));
+  }
+
+  // kMod: rc=4, a=1, b=2, m=10, nexc=0, bitmap 0b11000000.
+  {
+    std::vector<char> reg;
+    push_be64(1, &reg);
+    push_be64(2, &reg);
+    push_be64(10, &reg);
+    reg.push_back(0);  // ischeme
+    push_be32(0, &reg);
+    push_be16(0, &reg);  // nexc = 0
+    reg.push_back(static_cast<char>(0xC0));
+    check_sum_matches_row_decoder(PaxChunk::Scheme::kMod, 4, 0, std::move(reg));
+  }
+
+  // kLane: rc=4, nd=2, lane0=(10,1), lane1=(20,1), nexc=0, bitmap 0b11000000.
+  {
+    std::vector<char> reg;
+    reg.push_back(2);  // nd = 2
+    push_be64(10, &reg);
+    push_be64(1, &reg);
+    push_be64(20, &reg);
+    push_be64(1, &reg);
+    reg.push_back(0);  // ischeme
+    push_be32(0, &reg);
+    push_be16(0, &reg);  // nexc = 0
+    reg.push_back(static_cast<char>(0xC0));
+    check_sum_matches_row_decoder(PaxChunk::Scheme::kLane, 4, 0,
+                                  std::move(reg));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

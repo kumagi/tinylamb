@@ -894,6 +894,79 @@ struct QueryProfile {
   std::string plan;
 };
 
+bool ValidateReusedDatabase(tinylamb::Database& database,
+                            const Options& options,
+                            const std::vector<uint64_t>& expected_row_counts,
+                            std::string* error) {
+  if (expected_row_counts.size() != Tables().size()) {
+    *error = "expected row counts do not match TPC-H table list";
+    return false;
+  }
+  tinylamb::TransactionContext context = database.BeginReadOnlyContext();
+  tinylamb::SqlEngine engine(database);
+  for (size_t i = 0; i < Tables().size(); ++i) {
+    const TableSpec& spec = Tables()[i];
+    const std::string table_name(spec.name);
+    const std::string sql = "SELECT COUNT(*) FROM " + table_name + ";";
+    tinylamb::StatusOr<tinylamb::QueryResult> result =
+        engine.Execute(context, sql);
+    if (!result.HasValue()) {
+      *error = "reused database validation failed for table '" + table_name +
+               "': " +
+               (engine.LastError().empty() ? result.GetStatus().GetMessage()
+                                           : engine.LastError());
+      static_cast<void>(
+          context
+              .Abort());  // NOLINT(bugprone-unused-return-value):
+                          // best-effort rollback preserves the primary error.
+      return false;
+    }
+    std::optional<int64_t> actual_rows;
+    result.Value().ForEach([&](const tinylamb::Row& row) {
+      if (row.Count() >= 1 && row[0].type == tinylamb::ValueType::kInt64) {
+        actual_rows = row[0].value.int_value;
+      }
+    });
+    if (const tinylamb::Status status = result.Value().GetStatus();
+        status != tinylamb::Status::kSuccess) {
+      *error = "reused database validation failed for table '" + table_name +
+               "': " + status.GetMessage();
+      static_cast<void>(
+          context
+              .Abort());  // NOLINT(bugprone-unused-return-value):
+                          // best-effort rollback preserves the primary error.
+      return false;
+    }
+    if (!actual_rows.has_value() || *actual_rows < 0) {
+      *error = "reused database validation failed for table '" + table_name +
+               "': unexpected COUNT(*) result";
+      static_cast<void>(
+          context
+              .Abort());  // NOLINT(bugprone-unused-return-value):
+                          // best-effort rollback preserves the primary error.
+      return false;
+    }
+    if (static_cast<uint64_t>(*actual_rows) != expected_row_counts[i]) {
+      std::ostringstream message;
+      message << "reused database does not match scale_factor="
+              << ScaleText(options.scale_factor) << ": table '" << table_name
+              << "' has " << *actual_rows << " rows, expected "
+              << expected_row_counts[i];
+      *error = message.str();
+      static_cast<void>(
+          context
+              .Abort());  // NOLINT(bugprone-unused-return-value):
+                          // best-effort rollback preserves the primary error.
+      return false;
+    }
+  }
+  if (context.PreCommit() != tinylamb::Status::kSuccess) {
+    *error = "reused database validation read transaction failed";
+    return false;
+  }
+  return true;
+}
+
 bool AnalyzeAllTables(tinylamb::Database& database, std::string* error) {
   tinylamb::TransactionContext context = database.BeginContext();
   tinylamb::SqlEngine engine(database);
@@ -1092,6 +1165,9 @@ int main(int argc, char** argv) {
       std::cerr << "load failed: " << error << '\n';
       return 1;
     }
+  } else if (!ValidateReusedDatabase(database, options, row_counts, &error)) {
+    std::cerr << "reuse validation failed: " << error << '\n';
+    return 1;
   }
   std::cout << (options.reuse_database ? "database_open_seconds="
                                        : "load_seconds.total=")

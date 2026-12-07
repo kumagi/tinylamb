@@ -51,8 +51,20 @@ def run(commands, cap, header, sqls, timeout, transfer_mode=None):
     if generic:
         catalog = {i: p["sql"] for i,p in enumerate(manifest["catalog"],1)}
         # Exact installed text, preserving literal values, comments and tokens.
-        index = {s.strip():q for q,s in catalog.items()}
-        work = list(catalog) if sqls is None else [index[sql.strip()] for sql in sqls]
+        if sqls is None:
+            work = list(catalog)
+        else:
+            index = {}
+            for q, s in catalog.items():
+                index.setdefault(s.strip(), []).append(q)
+            work = []
+            for sql in sqls:
+                matches = index.get(sql.strip())
+                if not matches:
+                    raise ValueError("SQL outside the installed catalog")
+                if len(matches) > 1:
+                    raise ValueError(f"ambiguous SQL in installed catalog (matches queries {matches})")
+                work.append(matches[0])
         installed = digest
     elif manifest.get("layout") == "shards":
         joins, _ = join.install(sqls, manifest)

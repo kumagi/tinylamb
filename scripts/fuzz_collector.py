@@ -779,11 +779,16 @@ def read_records(findings_dir: pathlib.Path) -> list[dict[str, Any]]:
     if not line:
       continue
     try:
-      records.append(json.loads(line))
+      record = json.loads(line)
     except ValueError as exc:
       raise ValueError(
           f"{path}:{line_number}: invalid JSONL finding record"
       ) from exc
+    if not isinstance(record, dict):
+      raise ValueError(
+          f"{path}:{line_number}: finding record must be a JSON object"
+      )
+    records.append(record)
   return records
 
 
@@ -859,12 +864,38 @@ def merge_into(incoming_dir: pathlib.Path,
 
 def _merge_into_locked(incoming_dir: pathlib.Path,
                        findings_dir: pathlib.Path) -> dict[str, Any]:
-  findings_dir.mkdir(parents=True, exist_ok=True)
+  # Phase 1: validate and resolve all records and files before mutating
+  # findings_dir, so a corrupt findings.jsonl line or symlink in incoming_dir
+  # never leaves orphan artifacts copied into the add-only store without
+  # corresponding index entries.
   retired_records = read_records_file(findings_dir / "retired.jsonl")
   retired = {r.get("id") for r in retired_records if r.get("id") is not None}
   retired_files = retired_file_paths(retired_records)
   retired_ooc = retired_ooc_buckets(retired_records)
-  added = kept = 0
+
+  def _record_dedup_key(record: dict[str, Any]) -> tuple[str, Any]:
+    rec_id = record.get("id")
+    if rec_id is not None:
+      return ("id", rec_id)
+    return ("raw", json.dumps(record, sort_keys=True, separators=(",", ":")))
+
+  local_records = read_records(findings_dir)
+  incoming_records = read_records(incoming_dir)
+  seen = {_record_dedup_key(r) for r in local_records}
+  new_records = []
+  for r in incoming_records:
+    rec_id = r.get("id")
+    if rec_id is not None and rec_id in retired:
+      continue
+    key = _record_dedup_key(r)
+    if key in seen:
+      continue
+    seen.add(key)
+    new_records.append(r)
+  records = local_records + new_records
+
+  to_copy: list[tuple[pathlib.Path, pathlib.Path]] = []
+  kept = 0
   for src in sorted(incoming_dir.rglob("*")):
     if src.is_symlink():
       raise SystemExit(f"merge source contains a symlink: {src}")
@@ -881,29 +912,15 @@ def _merge_into_locked(incoming_dir: pathlib.Path,
     if dest.exists():
       kept += 1
       continue
+    to_copy.append((src, dest))
+
+  # Phase 2: apply copies and atomic index updates.
+  findings_dir.mkdir(parents=True, exist_ok=True)
+  added = 0
+  for src, dest in to_copy:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
     added += 1
-
-  def _record_dedup_key(record: dict[str, Any]) -> tuple[str, Any]:
-    rec_id = record.get("id")
-    if rec_id is not None:
-      return ("id", rec_id)
-    return ("raw", json.dumps(record, sort_keys=True, separators=(",", ":")))
-
-  local_records = read_records(findings_dir)
-  seen = {_record_dedup_key(r) for r in local_records}
-  new_records = []
-  for r in read_records(incoming_dir):
-    rec_id = r.get("id")
-    if rec_id is not None and rec_id in retired:
-      continue
-    key = _record_dedup_key(r)
-    if key in seen:
-      continue
-    seen.add(key)
-    new_records.append(r)
-  records = local_records + new_records
 
   incoming_ooc = incoming_dir / "ooc" / "summary.json"
   if incoming_ooc.exists():

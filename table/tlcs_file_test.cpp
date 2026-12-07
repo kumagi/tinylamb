@@ -4474,5 +4474,110 @@ TEST(TlcsFileTest, DecodeBlockRejectsCorruptRawVarcharEnds) {
   cleanup->DeleteAll();
 }
 
+TEST(TlcsFileTest,
+     BytesColumnCompactsToTlcsAndBuildsLSTableWithNullsAndProjection) {
+  const std::string prefix = "tlcs_bytes_col_" + RandomString();
+  Schema schema("bytes_tbl", {Column("id", ValueType::kInt64),
+                              Column("b", ValueType::kBytes),
+                              Column("tail", ValueType::kInt64)});
+  EXPECT_TRUE(LSTableStore::SupportsSchema(schema));
+
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 120;
+  std::vector<Row> expected;
+  expected.reserve(static_cast<size_t>(kRows));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Value b_val;
+      if (i % 5 != 0) {
+        std::string raw = "bin_";
+        raw.push_back('\0');
+        raw += std::to_string(i);
+        b_val = Value::Bytes(std::move(raw));
+      }
+      Row r({Value(i), std::move(b_val), Value((i * 17) + 3)});
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, r).HasValue());
+      expected.push_back(std::move(r));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Verify LSTableStore full build (NULL BYTES alignment) and projected build
+  // skipping the BYTES column (row-image cursor advance).
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "bytes_tbl"));
+    std::shared_ptr<const LSTableStore> full =
+        GetOrBuildLSTableStore(ctx.txn_, tbl, /*allow_lazy_build=*/true,
+                               /*projection=*/nullptr,
+                               /*allow_block_lazy=*/false);
+    ASSERT_NE(full, nullptr);
+    ASSERT_EQ(full->total_rows, static_cast<size_t>(kRows));
+    size_t row_idx = 0;
+    for (const auto& blk : full->blocks) {
+      for (uint32_t r = 0; r < blk.row_count; ++r, ++row_idx) {
+        EXPECT_EQ(blk.columns[0].IntAt(r), expected[row_idx][0].AsInt64());
+        if (expected[row_idx][1].IsNull()) {
+          EXPECT_TRUE(blk.columns[1].IsNull(r));
+        } else {
+          EXPECT_FALSE(blk.columns[1].IsNull(r));
+          EXPECT_EQ(blk.columns[1].VarcharAt(r),
+                    expected[row_idx][1].value.varchar_value);
+        }
+        EXPECT_EQ(blk.columns[2].IntAt(r), expected[row_idx][2].AsInt64());
+      }
+    }
+
+    const std::vector<slot_t> skip_bytes{0, 2};
+    std::shared_ptr<const LSTableStore> proj =
+        GetOrBuildLSTableStore(ctx.txn_, tbl, /*allow_lazy_build=*/true,
+                               &skip_bytes, /*allow_block_lazy=*/false);
+    ASSERT_NE(proj, nullptr);
+    row_idx = 0;
+    for (const auto& blk : proj->blocks) {
+      for (uint32_t r = 0; r < blk.row_count; ++r, ++row_idx) {
+        EXPECT_EQ(blk.columns[0].IntAt(r), expected[row_idx][0].AsInt64());
+        EXPECT_EQ(blk.columns[2].IntAt(r), expected[row_idx][2].AsInt64());
+      }
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "bytes_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db.reset();
+  db = Database::Create(prefix).MoveValue();
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "bytes_tbl"));
+    ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    Iterator it = tbl.BeginFullScan(ctx.txn_);
+    size_t seen = 0;
+    for (; it.IsValid(); ++it, ++seen) {
+      ASSERT_LT(seen, expected.size());
+      const Row r = *it;
+      EXPECT_EQ(r[0], expected[seen][0]);
+      if (expected[seen][1].IsNull()) {
+        EXPECT_TRUE(r[1].IsNull());
+      } else {
+        EXPECT_EQ(r[1].type, ValueType::kBytes);
+        EXPECT_EQ(r[1].value.varchar_value,
+                  expected[seen][1].value.varchar_value);
+      }
+      EXPECT_EQ(r[2], expected[seen][2]);
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    EXPECT_EQ(seen, expected.size());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

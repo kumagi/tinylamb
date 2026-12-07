@@ -436,8 +436,10 @@ def partial_aggregate(tree, scope, src, schemas, shard, group_shuffle):
 
 
 def build(prefix, sqls, output, worker, peers, *, group_shuffle=False, count_threshold=False):
-    if not 1 <= peers <= 64 or not sqls:
-        raise ValueError("expected a SELECT catalog and 1..64 workers")
+    if not 1 <= peers <= 64:
+        raise ValueError("expected 1..64 workers")
+    if not sqls:
+        raise ValueError("empty SQL list")
     if output.exists():
         raise FileExistsError(output)
     # Only inspect and extend private copies. The source prefix is quiescent.

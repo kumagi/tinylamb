@@ -6414,7 +6414,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     const std::string path =
         arguments.size() == 2 ? raw_str(arguments[1]) : "$";
-    return EvaluateJsonFunctionCall(name, raw_str(arguments[0]), path);
+    return EvaluateJsonFunctionCall(name, raw_str(arguments[0]), path,
+                                    arguments[0].IsJson());
   }
 
   if (name_view == "to_json_string") {
@@ -6660,10 +6661,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       if (rhs.IsZero()) {
         return StatusError(StatusCode::kIsInfinity, "division by zero in MOD");
       }
-      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(lhs, rhs));
-      ASSIGN_OR_RETURN(Numeric128, q_trunc, q.Trunc(0));
-      ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(q_trunc, rhs));
-      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(lhs, prod));
+      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(lhs, rhs));
       return Value::Numeric(rem);
     }
     if (arguments[0].type == ValueType::kInt64 &&

@@ -23,30 +23,41 @@ from protocol import MAX_EXCHANGE, PROTOCOL, catalog_id, read_native_rows, recei
 from tpch import PLANS, combine, fragments, queries
 
 
+DATA_FILE = re.compile(r"data\.(?:db|log|last_checkpoint)(?:\.[A-Za-z0-9_]+)*")
+
+
 def restore(root, url, ca, desc):
     if urlsplit(url).scheme != "https":
         raise ValueError("worker image requires HTTPS")
-    archive = root/"download.tar"
-    h = hashlib.sha256()
-    size = 0
-    with urlopen(url, context=ssl.create_default_context(cafile=ca), timeout=120) as src, archive.open("xb") as out:
-        while data := src.read(1 << 20):
-            size += len(data)
-            if size > desc["bytes"]:
-                raise ValueError("oversized image")
-            h.update(data)
-            out.write(data)
-    if size != desc["bytes"] or h.hexdigest() != desc["sha256"]:
-        raise ValueError("image integrity check failed")
-    with tarfile.open(archive, "r:") as tar:
-        for member in tar:
-            if not member.isfile() or not re.fullmatch(r"data\.(?:db|log|last_checkpoint)(?:\.[A-Za-z0-9_]+)*", member.name):
-                raise ValueError("unexpected database archive member")
-            with (root/member.name).open("xb") as file:
-                shutil.copyfileobj(tar.extractfile(member), file)
-    archive.unlink()
-    if not (root/"data.db").is_file():
-        raise ValueError("image has no checkpoint")
+    with tempfile.TemporaryDirectory(dir=root, prefix=".restore-") as stage_dir:
+        stage = Path(stage_dir)
+        archive = stage/"download.tar"
+        h = hashlib.sha256()
+        size = 0
+        with urlopen(url, context=ssl.create_default_context(cafile=ca), timeout=120) as src, archive.open("xb") as out:
+            while data := src.read(1 << 20):
+                size += len(data)
+                if size > desc["bytes"]:
+                    raise ValueError("oversized image")
+                h.update(data)
+                out.write(data)
+        if size != desc["bytes"] or h.hexdigest() != desc["sha256"]:
+            raise ValueError("image integrity check failed")
+        extracted = []
+        with tarfile.open(archive, "r:") as tar:
+            for member in tar:
+                if not member.isfile() or not DATA_FILE.fullmatch(member.name):
+                    raise ValueError("unexpected database archive member")
+                with (stage/member.name).open("xb") as file:
+                    shutil.copyfileobj(tar.extractfile(member), file)
+                extracted.append(member.name)
+        if "data.db" not in extracted:
+            raise ValueError("image has no checkpoint")
+        for existing in list(root.iterdir()):
+            if existing.is_file() and (existing.name == "download.tar" or DATA_FILE.fullmatch(existing.name)):
+                existing.unlink()
+        for name in extracted:
+            os.replace(stage/name, root/name)
 
 
 def native_rows(proc, query, *, unlimited=False):
@@ -85,6 +96,8 @@ def run(stdin, stdout, header, binary, ca, root, peer_host=None):
     else:
         installed = fragments(queries(header, manifest["scale"]))
     plans = root/"plans"
+    if plans.exists():
+        shutil.rmtree(plans)
     plans.mkdir()
     for q, sql in ([] if generic else installed.items()):
         (plans/f"{q}.sql").write_text(sql)

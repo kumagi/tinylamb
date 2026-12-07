@@ -433,6 +433,30 @@ void ExchangeExists(const char* image, const char* config,
   ExecuteExchange(image, final_sql, std::move(input), source.Received());
 }
 
+unsigned DetectPlanCount(const std::filesystem::path& directory) {
+  if (!std::filesystem::is_directory(directory)) {
+    throw std::runtime_error("missing installed fragment");
+  }
+  unsigned max_id = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".sql") {
+      continue;
+    }
+    const std::string stem = entry.path().stem().string();
+    unsigned id{};
+    auto [end, ec] =
+        std::from_chars(stem.data(), stem.data() + stem.size(), id);
+    if (ec == std::errc{} && end == stem.data() + stem.size() && id >= 1 &&
+        id <= 4096) {
+      max_id = std::max(max_id, id);
+    }
+  }
+  if (max_id == 0) {
+    throw std::runtime_error("missing installed fragment");
+  }
+  return max_id;
+}
+
 int Serve(const char* image, const std::filesystem::path& directory, bool batch,
           unsigned plan_count) {
   std::vector<std::string> plans;
@@ -561,23 +585,36 @@ int main(int argc, char** argv) {
     if (argc == 6 && std::string_view(argv[1]) == "--join") {
       return tinylamb::Join(argv[2], argv[3], argv[4], argv[5]);
     }
-    const bool batch =
-        (argc == 4 || argc == 5) && std::string_view(argv[3]) == "--batch";
-    unsigned plan_count = 22;
-    if (batch && argc == 5) {
-      std::string_view arg(argv[4]);
+    bool batch = false;
+    unsigned plan_count = 0;
+    bool valid_serve = false;
+    auto parse_count = [&](std::string_view arg) -> bool {
       auto [end, ec] =
           std::from_chars(arg.data(), arg.data() + arg.size(), plan_count);
-      if (ec != std::errc{} || end != arg.data() + arg.size() ||
-          plan_count == 0 || plan_count > 4096) {
-        return 2;
+      return ec == std::errc{} && end == arg.data() + arg.size() &&
+             plan_count > 0 && plan_count <= 4096;
+    };
+    if (argc == 3) {
+      valid_serve = true;
+    } else if (argc == 4) {
+      if (std::string_view(argv[3]) == "--batch") {
+        batch = true;
+        valid_serve = true;
+      } else {
+        valid_serve = parse_count(argv[3]);
       }
+    } else if (argc == 5 && std::string_view(argv[3]) == "--batch") {
+      batch = true;
+      valid_serve = parse_count(argv[4]);
     }
-    if (argc != 3 && !batch) {
+    if (!valid_serve) {
       std::cerr
           << "usage: tinylamb_worker PRIVATE_DB_PREFIX FRAGMENT_DIRECTORY "
-             "[--batch [FRAGMENT_COUNT]]\n";
+             "[--batch] [FRAGMENT_COUNT]\n";
       return 2;
+    }
+    if (plan_count == 0) {
+      plan_count = tinylamb::DetectPlanCount(argv[2]);
     }
     return tinylamb::Serve(argv[1], argv[2], batch, plan_count);
   } catch (const std::exception& error) {
