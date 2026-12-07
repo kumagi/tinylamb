@@ -14,7 +14,10 @@ def send_blocks(stream, tag, blocks):
         raise ValueError("invalid native block count")
     size = sum(LENGTH.size + len(block) for block in blocks)
     if size > MAX_FRAME:
-        raise ValueError("oversized native block batch")
+        if len(blocks) < 2:
+            raise ValueError("oversized native block batch")
+        mid = len(blocks) // 2
+        return send_blocks(stream, tag, blocks[:mid]) + send_blocks(stream, tag, blocks[mid:])
     payload = bytearray()
     for block in blocks:
         if not 8 <= len(block) <= MAX_BLOCK:

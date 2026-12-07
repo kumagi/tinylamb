@@ -35,38 +35,37 @@
   - `recovery/recovery_manager.hpp` — `RecoverFrom(checkpoint_lsn, tm)` /
     `SinglePageRecovery`
     (CRC 不良ページのログ再構築)。page_lsn ガードで REDO 冪等
-    (2026-08 当時は recovery_manager.cpp:74、現行は
-    recovery/recovery_manager.cpp:787 の `RecoverFrom` と
-    page/page_manager.cpp:6585 の `ReplayCommittedRecord`)。
+    (`recovery/recovery_manager.cpp` の `RecoveryManager::RecoverFrom` と
+    `page/page_manager.cpp` の `PageManager::ReplayCommittedRecord`)。
   - `recovery/checkpoint_manager.hpp` — fuzzy checkpoint。
     `RecoveryManager::RecoverFrom` は `PageManager::LoadFuzzyCheckpoint` 経由で
     checkpoint の replay LSN を読み込み、WAL 再生の起点として使う。
     checkpoint 起点の WAL セグメント回収は既存機能(§8)。任意バイト位置での
     切り詰めや分散 epoch 境界での回収は未実装。
-  - `transaction/transaction_manager.cpp:582` — `PreCommit` は
-    ①kCommit 記録(`logger_->AddLog`、:687)→ ②`CommitVersions`(MVCC 可視化、:768)
-    → ③同期 WAL 待ち(`WaitForWalDurable`、:859) の順(D4、docs/commit_durability.md 参照)。
+  - `transaction/transaction_manager.cpp` の `TransactionManager::PreCommit` —
+    ①kCommit 記録(`logger_->AddLog`)→ ②`CommitVersions`(MVCC 可視化)
+    → ③同期 WAL 待ち(`WaitForWalDurable`) の順(D4、docs/commit_durability.md 参照)。
     **可視化はログ追記の後**である点は §5.4 でも維持する。
-    また `Abort`(transaction/transaction_manager.cpp:933) は、recovery/logger があり、txn にログレコードがある場合に終端 `kAbort` **型**のレコードを追記する(:1032、wal_format.md:68)。
+    また `TransactionManager::Abort` は、recovery/logger があり、txn にログレコードがある場合に終端 `kAbort` **型**のレコードを追記する(`docs/wal_format.md` 参照)。
     undo は online CLR 完了済みのため物理的には無害だが、
     複製・回復の意味論で明示的に扱う(§5.4)。
-  - `transaction/transaction_manager.cpp:544` の `TransactionManager::Begin` —
-    snapshot 取得(`Begin`)は `stable_timestamp_.load(acquire)`(:568) を読み取り、
-    `commit_timestamp` の割当・公開(`CommitVersions`、:2963)は
-    `pending_commits_mutex_` と `stable_timestamp_`(:2903-2961) で順序付ける。
+  - `transaction/transaction_manager.cpp` の `TransactionManager::Begin` —
+    snapshot 取得(`Begin`)は `stable_timestamp_.load(acquire)` を読み取り、
+    `commit_timestamp` の割当・公開(`CommitVersions`)は
+    `pending_commits_mutex_` と `stable_timestamp_` で順序付ける。
     この規律は §5.6 で保持する。
-  - `database/page_storage.hpp:85-91` — PageStorage が Logger/Recovery/Transaction/
+  - `database/page_storage.hpp` の `PageStorage` — PageStorage が Logger/Recovery/Transaction/
     Checkpoint 各 manager を所有。障害注入の `EmulateCrash()` は PageStorage ではなく
-    `database/database.hpp:232` の `Database` のメソッド。
+    `database/database.hpp` の `Database::EmulateCrash` メソッド。
   - `server/postgres_server.cpp` — 単一 epoll スレッド + 共有 worker pool。SELECT だけでなく
     INSERT/UPDATE/DELETE/MERGE と BEGIN/COMMIT/ROLLBACK/SET も `ScheduleSessionQuery` で
     worker へ渡り、ワーカ側の `ExecuteReadTask` が `SqlEngine::Execute` とコミットを実行する。
     コミットの durability 待ちも epoll スレッドではなくワーカ上で起きる。
     seal 待ち化には callback 完了への改修が要る(§9)。
 - コンパイル規約・スタイルはリポジトリ従来通り(Apache 2.0 ヘッダ、clang-format、
-  コメント最小限)。CMake は `add_simple_test`(CMakeLists.txt:1081)と
+  コメント最小限)。CMake は `CMakeLists.txt` の `add_simple_test` 関数と
   `tinylamb::*` エイリアスの慣例に従う。fuzzer ターゲットは
-  `TINYLAMB_ENABLE_FUZZ=ON`(CMakeLists.txt:20)でビルドできる(§12)。
+  `CMakeLists.txt` の `TINYLAMB_ENABLE_FUZZ=ON` オプションでビルドできる(§12)。
 
 ## 1. 設計の核心(要約)
 
@@ -276,8 +275,8 @@ class EpochManager {
 
 ### 5.4 コミットプロトコル(最重要)
 
-現行 `PreCommit`(transaction/transaction_manager.cpp:582)は ①kCommit 記録(`logger_->AddLog`、:687)
-→ ②CommitVersions(MVCC 可視化、:768)→ ③同期 WAL 待ち(`WaitForWalDurable`、:859) の順である
+現行 `TransactionManager::PreCommit`(`transaction/transaction_manager.cpp`)は ①kCommit 記録(`logger_->AddLog`)
+→ ②`CommitVersions`(MVCC 可視化)→ ③同期 WAL 待ち(`WaitForWalDurable`) の順である
 (D4、docs/commit_durability.md 参照)。**分散版はこの順序を変えず、
 ログ追記と可視化を 3 段階に分割する**:
 
@@ -298,7 +297,7 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
   ack 前なのでクライアントには不定(rollback 相当)と見なせる。
 - 読み取り専用 txn は seal 待ち不要。
 - **Abort の扱い**: Abort は online CLR で物理 undo した後、終端として
-  `kAbort` **型**のレコードを書く(transaction/transaction_manager.cpp:1032、recovery/logger があり txn に既存ログがある場合)。
+  `kAbort` **型**のレコードを書く(`transaction/transaction_manager.cpp` の `TransactionManager::Abort`、recovery/logger があり txn に既存ログがある場合)。
   分散版でもこの形式を維持する(フォーマット変更を避ける)。abort のレコード群は
   seal を待たず複製される(best effort)。あるエポック境界で未 seal 末尾が破棄
   されても、「その位置でクラッシュした」状態と等しいため、現行の commit-filtered 回復が
@@ -331,10 +330,9 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
 - ロック解放は LogCommit 直後(現行の Strict 2PL から変えない)。
 - MVCC 可視化(`CommitVersions`)のみ FinalizeCommit、すなわち seal 後とする。
   未 seal txn の更新は `VersionChain::pending` のまま残り、他 txn からは見えない。
-- snapshot 値の取得は `Begin` が `stable_timestamp_.load(acquire)` で行う
-  (transaction_manager.cpp:568)。一方、
-  commit timestamp の割当・公開は `pending_commits_mutex_` と
-  `stable_timestamp_` で順序付ける(:2903-2961)。分散版でもこの二つの規律を混同せず、
+- snapshot 値の取得は `TransactionManager::Begin`(`transaction/transaction_manager.cpp`)が `stable_timestamp_.load(acquire)` で行う。一方、
+  commit timestamp の割当・公開(`CommitVersions`)は `pending_commits_mutex_` と
+  `stable_timestamp_` で順序付ける。分散版でもこの二つの規律を混同せず、
   seal 完了順=エポック順に公開して commit_ts の単調性を保つ。
 - I-6/I-8 により、未 seal でもロック早期解放による矛盾は生じない
   (crash すればページ状態は REDO で巻き戻る)。
@@ -490,7 +488,7 @@ CMake: add_library(tinylamb_distributed ...) + tinylamb::distributed ALIAS、
 - WP-0d PreCommit 3 分割 + (stream,lsn) prev_lsn + ホームストリーム
   (最大の改修。単一ストリームでは挙動同一)
 - WP-0e postgres_server の commit callback 完了化
-- fuzzer harness の復活(CMakeLists.txt:1568 の `add_fuzzer_test` と
+- fuzzer harness の復活(`CMakeLists.txt` の `add_fuzzer_test` と
   以降のターゲット登録を参照)
 - **受け入れ**: 既存全テスト green。compat で TPC-C 単一ノード比 ±10%。
   epoch モードで kill -9 リカバリ成功(§7 拡張)。

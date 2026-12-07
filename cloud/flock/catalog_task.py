@@ -353,6 +353,11 @@ def execute_plan(exchange, attempt, q, plan, binary, root):
                 for key in ("peer_bytes_sent", "peer_bytes_received"):
                     stats[key] += scalar_stats[key]
             stats["gather_seconds"] = gather_end - gather_start
+            if exchange.size == 1:
+                if plan.get("count_threshold_limit") and not exchange.count_threshold:
+                    stats["count_threshold_inert"] = "single-worker"
+                if plan.get("group_shuffle_limit") and not exchange.group_shuffle:
+                    stats["group_shuffle_inert"] = "single-worker"
             result = []
             if reduces:
                 spool.write(LENGTH.pack(0))

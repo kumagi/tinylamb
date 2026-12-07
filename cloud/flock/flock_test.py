@@ -58,6 +58,28 @@ class FlockTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 block_frames.receive_blocks(io.BytesIO(damaged))
 
+    def test_binary_exchange_splits_oversized_multi_block_batch(self):
+        stream = io.BytesIO()
+        tag = dict(query=7, attempt=1)
+        blocks = [b"a" * 32, b"b" * 32, b"c" * 32]
+        with patch.object(block_frames, "MAX_FRAME", 40):
+            total = block_frames.send_blocks(stream, tag, blocks)
+        self.assertGreater(total, 0)
+        stream.seek(0)
+        received = []
+        while stream.tell() < len(stream.getvalue()):
+            frame, _ = block_frames.receive_blocks(stream)
+            received.extend(frame["rows"])
+        self.assertEqual(received, blocks)
+
+    def test_single_worker_exchange_marks_threshold_and_shuffle_inert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with Exchange(0, 1, "127.0.0.1", Path(tmp), 4) as ex:
+                ex.connect([None])
+                self.assertTrue(ex.binary_gather)
+                self.assertFalse(ex.count_threshold)
+                self.assertFalse(ex.group_shuffle)
+
     def test_shuffle_key_encoding_matches_original_bytes_and_rank(self):
         strings = ["", 'a"b', "a\\b", "a,b]", "雪🚀", "é", "e\u0301",
                    "".join(chr(n) for n in range(32))]
