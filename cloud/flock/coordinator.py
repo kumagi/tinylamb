@@ -1,0 +1,201 @@
+"""Run the repository's TPC-H SQL catalog on a pinned Flock snapshot."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from threading import Timer
+import time
+
+import join
+from protocol import MAX_EXCHANGE, PROTOCOL, catalog_id, receive, send
+from tpch import finalize, fragments, queries
+
+
+def tokens(sql):
+    words = re.findall(r"'(?:''|[^'])*'|[A-Za-z_][A-Za-z_0-9]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|<=|>=|<>|!=|\S", sql)
+    if words[-1:] == [";"]:
+        words.pop()
+    return tuple(w if w.startswith("'") else w.lower() for w in words)
+
+
+def collect(stream, attempt, budget):
+    rows = []
+    used = 0
+    while True:
+        frame, size = receive(stream)
+        if frame.get("attempt") != attempt:
+            raise ValueError("unexpected worker attempt")
+        if set(frame) == {"attempt", "end"} and frame["end"] == len(rows):
+            return rows
+        if set(frame) != {"attempt", "rows"} or not isinstance(frame["rows"], list):
+            raise ValueError("incomplete worker result")
+        used += size
+        if used > budget:
+            raise ValueError("exchange exceeds coordinator budget")
+        rows.extend(frame["rows"])
+
+
+def run(commands, cap, header, sqls, timeout, transfer_mode=None):
+    manifest = json.loads(cap["manifest"])
+    digest = hashlib.sha256(cap["manifest"].encode()).hexdigest()
+    n = len(commands)
+    if (digest != cap["snapshot"] or not 1 <= n <= 64 or
+            len(manifest["images"]) != n or len(cap["urls"]) != n):
+        raise ValueError("snapshot and cluster disagree")
+    joins = {}
+    generic = manifest.get("layout") == "catalog"
+    if generic:
+        catalog = {i: p["sql"] for i,p in enumerate(manifest["catalog"],1)}
+        # Exact installed text, preserving literal values, comments and tokens.
+        index = {s.strip():q for q,s in catalog.items()}
+        work = list(catalog) if sqls is None else [index[sql.strip()] for sql in sqls]
+        installed = digest
+    elif manifest.get("layout") == "shards":
+        joins, _ = join.install(sqls, manifest)
+        installed = join.catalog_id(joins)
+        work = list(joins)
+    else:
+        catalog = queries(header, manifest["scale"])
+        installed = catalog_id(fragments(catalog))
+        index = {tokens(s): q for q, s in catalog.items()}
+        work = []
+        for sql in (catalog.values() if sqls is None else sqls):
+            q = index.get(tokens(sql))
+            if q is None:
+                raise ValueError("SQL outside the installed TPC-H catalog")
+            work.append(q)
+    if transfer_mode is not None and (transfer_mode not in ("off", "forward", "both") or not generic
+            or any(manifest["catalog"][q-1]["strategy"] != "sharded-transfer" for q in work)):
+        raise ValueError("transfer override requires an installed sharded join tree")
+    peers = []
+
+    def stop():
+        for proc in peers:
+            if proc.poll() is None:
+                proc.kill()
+
+    def stage(function):
+        timer = Timer(timeout, stop)
+        timer.start()
+        try:
+            with ThreadPoolExecutor(n) as pool:
+                return list(pool.map(function, range(n)))
+        finally:
+            timer.cancel()
+            timer.join()
+
+    def prepare(rank):
+        proc = peers[rank]
+        send(proc.stdin, dict(version=PROTOCOL, timeout=timeout, rank=rank, snapshot=digest,
+                              manifest=cap["manifest"], url=cap["urls"][rank],
+                                 **({"sqls": sqls} if joins else {})))
+        msg, _ = receive(proc.stdout)
+        if (msg.get("ready") != rank or msg.get("snapshot") != digest or
+                msg.get("catalog") != installed):
+            raise ValueError("unexpected worker readiness")
+        return msg
+
+    try:
+        for command in commands:
+            peers.append(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        ready = stage(prepare)
+        if generic and len({worker["worker_sha256"] for worker in ready}) != 1:
+            raise ValueError("catalog exchange requires identical worker binaries")
+        endpoints = [worker["endpoint"] for worker in ready]
+
+        def connect(rank):
+            proc = peers[rank]
+            send(proc.stdin, dict(endpoints=endpoints))
+            reply, _ = receive(proc.stdout)
+            if reply != {"connected": rank}:
+                raise ValueError("incomplete shuffle topology")
+
+        stage(connect)
+        for attempt, q in enumerate(work, 1):
+            begin = time.monotonic()
+
+            def execute(rank):
+                proc = peers[rank]
+                send(proc.stdin, dict(query=q, attempt=attempt, **({"transfer": transfer_mode} if transfer_mode else {})))
+                report, _ = receive(proc.stdout)
+                if report.get("attempt") != attempt:
+                    raise ValueError("unexpected reducer report")
+                stats = report["stats"]
+                if stats["mapped"] != stats["cross"] + stats["local"]:
+                    raise ValueError("inconsistent shuffle counters")
+                return stats, collect(proc.stdout, attempt, MAX_EXCHANGE if generic and rank == 0 else MAX_EXCHANGE // n)
+
+            gathered = stage(execute)
+            if sum(s["mapped"] - s["received"] for s, _ in gathered) != 0:
+                raise ValueError("incomplete shuffle")
+            if sum(s["peer_bytes_sent"] - s["peer_bytes_received"] for s, _ in gathered) != 0:
+                raise ValueError("inconsistent shuffle byte counts")
+            rows = [row for _, batch in gathered for row in batch]
+            details = {}
+            if generic:
+                if (sum(s["map_rows"] for s, _ in gathered) != gathered[0][0]["gather_rows"]
+                        or any(s["gather_rows"] or batch for s, batch in gathered[1:])):
+                    raise ValueError("incomplete distributed map result")
+                plan = manifest["catalog"][q-1]
+                details = dict(strategy=plan["strategy"])
+                if "count_fallback" in gathered[0][0]:
+                    details["strategy"] = ("count-threshold-gather-fallback" if gathered[0][0]["count_fallback"]
+                                           else "count-threshold-top-k")
+                if "owned_rows" in gathered[0][0]:
+                    if sum(s["shuffle_rows"] for s, _ in gathered) != sum(s["owned_rows"] for s, _ in gathered):
+                        raise ValueError("incomplete group shuffle")
+                    details["strategy"] = "hash-shuffle-final-top-k"
+                if plan["strategy"] == "sharded-transfer":
+                    details["transfer_mode"] = transfer_mode or plan["mode"]
+            elif joins:
+                for table in joins[q]["cols"]:
+                    copies = n if (joins[q]["strategy"] == "broadcast" and
+                                   table == joins[q]["build"]) else 1
+                    expected = manifest["tables"][table]["rows"] * copies
+                    receipts = sum(stats["inputs"][table]["received"] for stats, _ in gathered)
+                    if expected != receipts:
+                        raise ValueError("incomplete join input")
+                details = dict(strategy=joins[q]["strategy"], build=joins[q]["build"])
+                if joins[q]["count"]:
+                    if any(len(batch) != 1 or len(batch[0]) != 1 or type(batch[0][0]) != int
+                           for _, batch in gathered):
+                        raise ValueError("missing local JOIN count")
+                    rows = [[sum(row[0] for row in rows)]]
+            else:
+                rows = finalize(q, rows, manifest["scale"])
+            yield dict(query=q, **details, snapshot=digest, rows=rows, seconds=time.monotonic()-begin,
+                       workers=[dict(host=ready[i]["host"], rank=i, image_bytes=ready[i]["image_bytes"],
+                                     reduced=len(batch), **stats)
+                                for i, (stats, batch) in enumerate(gathered)])
+        for proc in peers:
+            send(proc.stdin, {"close": True})
+        for proc in peers:
+            if proc.wait(timeout=10):
+                raise RuntimeError("worker shutdown failed")
+    finally:
+        stop()
+        for proc in peers:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--cluster", required=True, type=Path, help="JSON array of worker argv arrays")
+    p.add_argument("--snapshot", required=True, type=Path, help="publish.py capability file")
+    p.add_argument("--header", type=Path, default=Path(__file__).resolve().parents[2]/"benchmark/tpch_queries.hpp")
+    p.add_argument("--timeout", type=int, default=180, help="seconds per exchange stage")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--sql", action="append", help="one SQL file per request, or - for stdin")
+    g.add_argument("--all", action="store_true")
+    p.add_argument("--transfer", choices=("off","forward","both"), help="override predicate transfer for a sharded join tree")
+    args = p.parse_args()
+    sqls = None if args.all else [sys.stdin.read() if f == "-" else Path(f).read_text() for f in args.sql]
+    for result in run(json.loads(args.cluster.read_text()), json.loads(args.snapshot.read_text()),
+                      args.header, sqls, args.timeout, args.transfer):
+        print(json.dumps(result, allow_nan=False), flush=True)
