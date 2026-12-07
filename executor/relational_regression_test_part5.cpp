@@ -566,8 +566,9 @@ TEST_F(RelationalRegressionTest,
     for (const std::string suffix :
          {"", " ORDER BY s NULLS LAST",
           " ORDER BY a DESC NULLS FIRST LIMIT 7 OFFSET 3"}) {
-      EXPECT_EQ(RelationalRun(*rs_, inner + suffix),
-                RelationalRun(*rs_, reference + suffix));
+      EXPECT_EQ(RelationalRun(*rs_, inner + suffix, /*force_relational=*/true),
+                RelationalRun(*rs_, reference + suffix,
+                              /*force_relational=*/true));
     }
     const std::string nested =
         "SELECT c,COUNT(*) group_count,SUM(n) nonnull,SUM(s) "
@@ -579,9 +580,10 @@ TEST_F(RelationalRegressionTest,
         "total,MIN(lo),MAX(hi) "
         "FROM (" +
         reference + ") GROUP BY c HAVING SUM(n)>0 ORDER BY c LIMIT 5";
-    EXPECT_EQ(RelationalRun(*rs_, nested),
-              RelationalRun(*rs_, nested_reference));
-    const auto explain = ExplainAnalyze(*rs_, nested);
+    EXPECT_EQ(RelationalRun(*rs_, nested, /*force_relational=*/true),
+              RelationalRun(*rs_, nested_reference, /*force_relational=*/true));
+    const auto explain =
+        ExplainAnalyze(*rs_, nested, /*force_relational=*/true);
     EXPECT_NE(explain.find("dictionary_aggregations=1"), std::string::npos)
         << explain;
     EXPECT_NE(explain.find("dictionary_summary_aggregations=1"),
@@ -599,8 +601,10 @@ TEST_F(RelationalRegressionTest,
           "SELECT c,COUNT(*) FROM (SELECT MIN(k),s||'',COUNT(*) c FROM "
           "InnerCodes" +
           where + " GROUP BY CAST(k AS STRING),s||'') GROUP BY c ORDER BY c";
-      EXPECT_EQ(RelationalRun(*rs_, actual), RelationalRun(*rs_, expected));
-      EXPECT_NE(ExplainAnalyze(*rs_, actual).find("dictionary_aggregations=1"),
+      EXPECT_EQ(RelationalRun(*rs_, actual, /*force_relational=*/true),
+                RelationalRun(*rs_, expected, /*force_relational=*/true));
+      EXPECT_NE(ExplainAnalyze(*rs_, actual, /*force_relational=*/true)
+                    .find("dictionary_aggregations=1"),
                 std::string::npos);
     }
     const std::string scalar =
@@ -608,14 +612,15 @@ TEST_F(RelationalRegressionTest,
         "InnerCodes "
         "GROUP BY LENGTH(s)) GROUP BY n ORDER BY n";
     EXPECT_EQ(
-        RelationalRun(*rs_, scalar),
+        RelationalRun(*rs_, scalar, /*force_relational=*/true),
         RelationalRun(
             *rs_,
             "SELECT n,COUNT(*) FROM (SELECT LENGTH(s||'') len,COUNT(*) n "
-            "FROM InnerCodes GROUP BY LENGTH(s||'')) GROUP BY n ORDER BY n"));
-    EXPECT_NE(
-        ExplainAnalyze(*rs_, scalar).find("dictionary_summary_aggregations=1"),
-        std::string::npos);
+            "FROM InnerCodes GROUP BY LENGTH(s||'')) GROUP BY n ORDER BY n",
+            /*force_relational=*/true));
+    EXPECT_NE(ExplainAnalyze(*rs_, scalar, /*force_relational=*/true)
+                  .find("dictionary_summary_aggregations=1"),
+              std::string::npos);
   }
   // A new snapshot may no longer have a safe SUM bound. It must not reuse
   // stale summaries, or let the outer LIMIT hide an overflowing inner group.
@@ -625,6 +630,7 @@ TEST_F(RelationalRegressionTest,
                 "(9223372036854775807,'overflow',0)");
   auto context = rs_->BeginReadOnlyContext();
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   auto result =
       engine.Execute(context, "SELECT SUM(s) FROM (" + inner + ") LIMIT 1");
   if (result.HasValue()) {
@@ -778,7 +784,7 @@ TEST_F(RelationalRegressionTest,
       "SELECT k,tag,COUNT(*) c,SUM(v),AVG(CAST(v AS DOUBLE)),"
       "MIN(d),MAX(d),COUNT(DISTINCT v) FROM UniqueGroups "
       "GROUP BY k,tag ORDER BY c DESC LIMIT 6 OFFSET 3";
-  const auto rows = RelationalRun(*rs_, sql);
+  const auto rows = RelationalRun(*rs_, sql, /*force_relational=*/true);
   ASSERT_EQ(rows.size(), 6U);
   for (int64_t i = 3; i < 9; ++i) {
     EXPECT_EQ(rows[static_cast<size_t>(i - 3)],
@@ -787,16 +793,20 @@ TEST_F(RelationalRegressionTest,
                    Value(static_cast<double>(i) / 2),
                    Value(static_cast<double>(i) / 2), Value(1)}));
   }
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("scan_rows=9,"), std::string::npos);
+  EXPECT_NE(
+      ExplainAnalyze(*rs_, sql, /*force_relational=*/true).find("scan_rows=9,"),
+      std::string::npos);
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
-                          "ORDER BY c DESC LIMIT 2 WITH TIES")
+                          "ORDER BY c DESC LIMIT 2 WITH TIES",
+                          /*force_relational=*/true)
                 .size(),
             8192U);
   const auto null_first =
       RelationalRun(*rs_,
                     "SELECT k,COUNT(*) c,SUM(v),AVG(v),COUNT(v) "
-                    "FROM UniqueGroups GROUP BY k ORDER BY c DESC LIMIT 2");
+                    "FROM UniqueGroups GROUP BY k ORDER BY c DESC LIMIT 2",
+                    /*force_relational=*/true);
   ASSERT_EQ(null_first.size(), 2U);
   EXPECT_EQ(null_first[0],
             Row({Value(0), Value(1), Value(), Value(), Value(0)}));
@@ -805,16 +815,19 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(
       RelationalRun(*rs_,
                     "SELECT k,COUNT(*) c FROM UniqueGroups WHERE tag='odd' "
-                    "GROUP BY k ORDER BY c DESC LIMIT 2"),
+                    "GROUP BY k ORDER BY c DESC LIMIT 2",
+                    /*force_relational=*/true),
       (std::vector<Row>{Row({Value(4093), Value(1)}),
                         Row({Value(4087), Value(1)})}));
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
-                          "ORDER BY c DESC,k DESC LIMIT 1"),
+                          "ORDER BY c DESC,k DESC LIMIT 1",
+                          /*force_relational=*/true),
             (std::vector<Row>{Row({Value(8191), Value(1)})}));
   EXPECT_TRUE(RelationalRun(*rs_,
                             "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
-                            "HAVING c>1 ORDER BY c DESC LIMIT 1")
+                            "HAVING c>1 ORDER BY c DESC LIMIT 1",
+                            /*force_relational=*/true)
                   .empty());
   for (const std::string bad :
        {"SELECT k,k+9223372036854775807,COUNT(*) c FROM UniqueGroups "
@@ -825,6 +838,7 @@ TEST_F(RelationalRegressionTest,
         "GROUP BY k ORDER BY c DESC LIMIT 1"}) {
     auto context = rs_->BeginReadOnlyContext();
     SqlEngine engine(*rs_);
+    engine.SetForceRelationalFallback(true);
     auto result = engine.Execute(context, bad);
     if (result.HasValue()) {
       const auto discarded = result.Value().Collect();
@@ -834,6 +848,7 @@ TEST_F(RelationalRegressionTest,
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_, "INSERT INTO UniqueGroups VALUES (0,'even',NULL,0.0)");
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result,
                         engine.Execute(old,
                                        "SELECT k,COUNT(*) c FROM UniqueGroups "
@@ -844,7 +859,8 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(old_rows[0][1], Value(1));
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
-                          "ORDER BY c DESC LIMIT 1"),
+                          "ORDER BY c DESC LIMIT 1",
+                          /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0), Value(2)})}));
   ASSERT_SUCCESS(old.PreCommit());
   auto before_update = rs_->BeginReadOnlyContext();
@@ -859,7 +875,8 @@ TEST_F(RelationalRegressionTest,
   ASSERT_SUCCESS(before_update_result.GetStatus());
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
-                          "ORDER BY c DESC LIMIT 1"),
+                          "ORDER BY c DESC LIMIT 1",
+                          /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0), Value(3)})}));
   ASSERT_SUCCESS(before_update.PreCommit());
 }

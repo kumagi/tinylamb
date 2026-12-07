@@ -835,47 +835,57 @@ TEST_F(RelationalRegressionTest,
       const std::string prefix = "SELECT k,COUNT(DISTINCT " +
                                  std::string(argument) +
                                  ") d,COUNT(*) c FROM DistinctCodes";
-      EXPECT_EQ(
-          result.rows,
-          RelationalRun(*rs_, prefix + " GROUP BY k,CAST(k AS STRING) ORDER BY "
-                                       "d DESC,c DESC LIMIT 13"));
+      EXPECT_EQ(result.rows,
+                RelationalRun(*rs_,
+                              prefix + " GROUP BY k,CAST(k AS STRING) ORDER BY "
+                                       "d DESC,c DESC LIMIT 13",
+                              /*force_relational=*/true));
       ASSERT_SUCCESS(context.PreCommit());
       for (const std::string_view filter : {"", " WHERE k>0 AND n<3"}) {
         for (const std::string_view tail :
              {" LIMIT 11 OFFSET 3", " ORDER BY d DESC LIMIT 7 OFFSET 2",
               " ORDER BY k DESC NULLS FIRST LIMIT 19",
               " ORDER BY d DESC LIMIT 3 WITH TIES", " LIMIT 0"}) {
-          EXPECT_EQ(RelationalRun(*rs_, prefix + std::string(filter) +
-                                            " GROUP BY k" + std::string(tail)),
-                    RelationalRun(*rs_, prefix + std::string(filter) +
-                                            " GROUP BY k,CAST(k AS STRING)" +
-                                            std::string(tail)));
+          EXPECT_EQ(RelationalRun(*rs_,
+                                  prefix + std::string(filter) + " GROUP BY k" +
+                                      std::string(tail),
+                                  /*force_relational=*/true),
+                    RelationalRun(*rs_,
+                                  prefix + std::string(filter) +
+                                      " GROUP BY k,CAST(k AS STRING)" +
+                                      std::string(tail),
+                                  /*force_relational=*/true));
         }
       }
     }
   }
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(DISTINCT v) FROM DistinctCodes "
-                          "WHERE k=0 GROUP BY k LIMIT 3"),
+                          "WHERE k=0 GROUP BY k LIMIT 3",
+                          /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0), Value(0)})}));
   EXPECT_TRUE(RelationalRun(*rs_,
                             "SELECT k,COUNT(DISTINCT v) FROM DistinctCodes "
-                            "WHERE k<0 GROUP BY k LIMIT 3")
+                            "WHERE k<0 GROUP BY k LIMIT 3",
+                            /*force_relational=*/true)
                   .empty());
   const std::string snapshot_query =
       "SELECT k,COUNT(DISTINCT v) d FROM DistinctCodes "
       "GROUP BY k ORDER BY d DESC,k NULLS FIRST LIMIT 7";
-  const auto expected = RelationalRun(*rs_, snapshot_query);
+  const auto expected =
+      RelationalRun(*rs_, snapshot_query, /*force_relational=*/true);
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_, "INSERT INTO DistinctCodes VALUES (999999999999999,0,0)");
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result,
                         engine.Execute(old, snapshot_query));
   EXPECT_EQ(old_result.Collect(), expected);
   ASSERT_SUCCESS(old_result.GetStatus());
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(DISTINCT v) FROM DistinctCodes "
-                          "WHERE k=0 GROUP BY k LIMIT 3"),
+                          "WHERE k=0 GROUP BY k LIMIT 3",
+                          /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0), Value(1)})}));
   ASSERT_SUCCESS(old.PreCommit());
 }
@@ -1158,10 +1168,11 @@ TEST_F(RelationalRegressionTest,
         relational_detail::ExecuteQuery(context, statement, nullptr, {}));
     EXPECT_EQ(runtime.typed_parallel_aggregations, 1U);
     EXPECT_EQ(runtime.scan_values_decoded, 0U);
-    EXPECT_EQ(result.rows,
-              RelationalRun(*rs_, query(true, "",
-                                        " ORDER BY c DESC LIMIT 13 "
-                                        "OFFSET 3")));
+    EXPECT_EQ(result.rows, RelationalRun(*rs_,
+                                         query(true, "",
+                                               " ORDER BY c DESC LIMIT 13 "
+                                               "OFFSET 3"),
+                                         /*force_relational=*/true));
     ASSERT_SUCCESS(context.PreCommit());
     for (const std::string_view filter :
          {"", " WHERE f<>'' AND k>=0", " WHERE f='absent'"}) {
@@ -1169,37 +1180,45 @@ TEST_F(RelationalRegressionTest,
            {" ORDER BY total DESC,k,s LIMIT 17 OFFSET 5",
             " ORDER BY mean,c DESC,k NULLS FIRST,s NULLS LAST LIMIT 11",
             " ORDER BY c DESC LIMIT 13 OFFSET 3", " LIMIT 0"}) {
-        EXPECT_EQ(RelationalRun(*rs_, query(false, filter, tail)),
-                  RelationalRun(*rs_, query(true, filter, tail)));
+        EXPECT_EQ(RelationalRun(*rs_, query(false, filter, tail),
+                                /*force_relational=*/true),
+                  RelationalRun(*rs_, query(true, filter, tail),
+                                /*force_relational=*/true));
       }
     }
     EXPECT_EQ(RelationalRun(*rs_,
                             "SELECT k,s,AVG(CAST(w AS DOUBLE)),SUM(v),AVG(v) "
                             "FROM CompositeNumbers WHERE f<>'' GROUP BY k,s "
-                            "ORDER BY SUM(w) DESC,k,s LIMIT 17"),
+                            "ORDER BY SUM(w) DESC,k,s LIMIT 17",
+                            /*force_relational=*/true),
               RelationalRun(*rs_,
                             "SELECT k,s,AVG(CAST(w AS DOUBLE)),SUM(v),AVG(v) "
                             "FROM CompositeNumbers WHERE f<>'' GROUP BY "
                             "k,s,CAST(k AS STRING) "
-                            "ORDER BY SUM(w) DESC,k,s LIMIT 17"));
+                            "ORDER BY SUM(w) DESC,k,s LIMIT 17",
+                            /*force_relational=*/true));
   }
   const std::string tail = " ORDER BY c DESC,k,s LIMIT 11";
-  const auto expected = RelationalRun(*rs_, query(true, "", tail));
+  const auto expected =
+      RelationalRun(*rs_, query(true, "", tail), /*force_relational=*/true);
   const size_t old_limit = QueryMemoryBudget::Global().Limit();
   QueryMemoryBudget::Global().ResetForTest(size_t{1024} * 1024);
-  const auto constrained = RelationalRun(*rs_, query(false, "", tail));
+  const auto constrained =
+      RelationalRun(*rs_, query(false, "", tail), /*force_relational=*/true);
   QueryMemoryBudget::Global().ResetForTest(old_limit);
   EXPECT_EQ(constrained, expected);
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_,
                 "INSERT INTO CompositeNumbers VALUES (NULL,0,0,NULL,'keep')");
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result,
                         engine.Execute(old, query(false, "", tail)));
   EXPECT_EQ(old_result.Collect(), expected);
   ASSERT_SUCCESS(old_result.GetStatus());
-  EXPECT_EQ(RelationalRun(*rs_, query(false, "", tail)),
-            RelationalRun(*rs_, query(true, "", tail)));
+  EXPECT_EQ(
+      RelationalRun(*rs_, query(false, "", tail), /*force_relational=*/true),
+      RelationalRun(*rs_, query(true, "", tail), /*force_relational=*/true));
   ASSERT_SUCCESS(old.PreCommit());
 }
 
@@ -1271,8 +1290,8 @@ TEST_F(RelationalRegressionTest,
         result.rows,
         RelationalRun(
             *rs_,
-            prefix +
-                " GROUP BY k,CAST(k AS STRING) ORDER BY a DESC,s LIMIT 11"));
+            prefix + " GROUP BY k,CAST(k AS STRING) ORDER BY a DESC,s LIMIT 11",
+            /*force_relational=*/true));
     ASSERT_SUCCESS(context.PreCommit());
     for (const std::string_view filter : {"", " WHERE v<0 AND n<3000000003"}) {
       for (const std::string_view order :
@@ -1285,30 +1304,36 @@ TEST_F(RelationalRegressionTest,
         reference += ",CAST(k AS STRING)";
         direct += tail;
         reference += tail;
-        EXPECT_EQ(RelationalRun(*rs_, direct), RelationalRun(*rs_, reference));
+        EXPECT_EQ(RelationalRun(*rs_, direct, /*force_relational=*/true),
+                  RelationalRun(*rs_, reference, /*force_relational=*/true));
       }
     }
     EXPECT_EQ(RelationalRun(*rs_,
                             "SELECT k,AVG(CAST(v AS FLOAT64)),SUM(v),AVG(v) "
                             "FROM NumericCodes GROUP BY k ORDER BY "
-                            "COUNT(DISTINCT n) DESC LIMIT 17"),
+                            "COUNT(DISTINCT n) DESC LIMIT 17",
+                            /*force_relational=*/true),
               RelationalRun(*rs_,
                             "SELECT k,AVG(CAST(v AS FLOAT64)),SUM(v),AVG(v) "
                             "FROM NumericCodes GROUP BY k,CAST(k AS STRING) "
-                            "ORDER BY COUNT(DISTINCT n) DESC LIMIT 17"));
+                            "ORDER BY COUNT(DISTINCT n) DESC LIMIT 17",
+                            /*force_relational=*/true));
   }
   const std::string query =
       prefix + " GROUP BY k ORDER BY c DESC,k NULLS FIRST LIMIT 7";
-  const auto expected = RelationalRun(*rs_, query);
+  const auto expected = RelationalRun(*rs_, query, /*force_relational=*/true);
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_, "INSERT INTO NumericCodes VALUES (NULL,0,0)");
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result, engine.Execute(old, query));
   EXPECT_EQ(old_result.Collect(), expected);
   ASSERT_SUCCESS(old_result.GetStatus());
-  EXPECT_EQ(RelationalRun(*rs_, query),
-            RelationalRun(*rs_, prefix + " GROUP BY k,CAST(k AS STRING) ORDER "
-                                         "BY c DESC,k NULLS FIRST LIMIT 7"));
+  EXPECT_EQ(RelationalRun(*rs_, query, /*force_relational=*/true),
+            RelationalRun(*rs_,
+                          prefix + " GROUP BY k,CAST(k AS STRING) ORDER "
+                                   "BY c DESC,k NULLS FIRST LIMIT 7",
+                          /*force_relational=*/true));
   ASSERT_SUCCESS(old.PreCommit());
   // A fresh append-only table keeps the bounds checks independent of the
   // fallback for NULLs and in-place row rewrites exercised above.
@@ -1354,12 +1379,14 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(
                 *rs_,
                 "SELECT AVG(v),AVG(CAST(v AS FLOAT64)) "
-                "FROM NumericBounds WHERE k=999999999999 GROUP BY k LIMIT 1"),
+                "FROM NumericBounds WHERE k=999999999999 GROUP BY k LIMIT 1",
+                /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0.0), Value(0.0)})}));
   EXPECT_EQ(RelationalRun(
                 *rs_,
                 "SELECT AVG(v),AVG(CAST(v AS FLOAT64)) "
-                "FROM NumericBounds WHERE k=999999999999 GROUP BY k,n LIMIT 1"),
+                "FROM NumericBounds WHERE k=999999999999 GROUP BY k,n LIMIT 1",
+                /*force_relational=*/true),
             (std::vector<Row>{Row({Value(0.0), Value(0.0)})}));
   // The overflowing group loses COUNT-based TopN, but must still fail.
   auto current = rs_->BeginReadOnlyContext();

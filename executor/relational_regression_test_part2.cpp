@@ -342,17 +342,20 @@ TEST_F(RelationalRegressionTest,
                   *rs_,
                   "SELECT k,k-1 d,k*2 e,COUNT(*) c FROM DictionaryDependent "
                   "GROUP BY k*2,k,k-1,CAST(k AS STRING) "
-                  "ORDER BY d DESC NULLS FIRST,c DESC LIMIT 11 OFFSET 3"));
+                  "ORDER BY d DESC NULLS FIRST,c DESC LIMIT 11 OFFSET 3",
+                  /*force_relational=*/true));
     ASSERT_SUCCESS(context.PreCommit());
     EXPECT_EQ(RelationalRun(*rs_,
                             "SELECT k,((k+3)*7)-k d,COUNT(*) c FROM "
                             "DictionaryDependent GROUP BY k,((k+3)*7)-k "
-                            "ORDER BY d DESC NULLS FIRST LIMIT 11 OFFSET 2"),
+                            "ORDER BY d DESC NULLS FIRST LIMIT 11 OFFSET 2",
+                            /*force_relational=*/true),
               RelationalRun(*rs_,
                             "SELECT k,((k+3)*7)-k d,COUNT(*) c FROM "
                             "DictionaryDependent GROUP BY k,((k+3)*7)-k,"
                             "CAST(k AS STRING) "
-                            "ORDER BY d DESC NULLS FIRST LIMIT 11 OFFSET 2"));
+                            "ORDER BY d DESC NULLS FIRST LIMIT 11 OFFSET 2",
+                            /*force_relational=*/true));
     for (const std::string_view tail :
          {" ORDER BY k-1 NULLS FIRST LIMIT 13 OFFSET 2",
           " ORDER BY c DESC LIMIT 17", " ORDER BY c DESC LIMIT 3 WITH TIES",
@@ -361,21 +364,25 @@ TEST_F(RelationalRegressionTest,
            {"k,k-1,COUNT(*) c", "COUNT(*) c"}) {
         const std::string query = "SELECT " + std::string(selected) +
                                   " FROM DictionaryDependent GROUP BY k,k-1";
-        EXPECT_EQ(RelationalRun(*rs_, query + std::string(tail)),
+        EXPECT_EQ(RelationalRun(*rs_, query + std::string(tail),
+                                /*force_relational=*/true),
                   RelationalRun(
-                      *rs_, query + ",CAST(k AS STRING)" + std::string(tail)));
+                      *rs_, query + ",CAST(k AS STRING)" + std::string(tail),
+                      /*force_relational=*/true));
       }
     }
   }
   const std::string snapshot_query =
       "SELECT k,k-1,COUNT(*) c FROM DictionaryDependent "
       "GROUP BY k,k-1 ORDER BY c DESC,k NULLS FIRST LIMIT 7";
-  const auto expected = RelationalRun(*rs_, snapshot_query);
+  const auto expected =
+      RelationalRun(*rs_, snapshot_query, /*force_relational=*/true);
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_,
                 "INSERT INTO DictionaryDependent VALUES "
                 "(0,-9223372036854775808)");
   SqlEngine engine(*rs_);
+  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result,
                         engine.Execute(old, snapshot_query));
   EXPECT_EQ(old_result.Collect(), expected);
@@ -412,9 +419,12 @@ TEST_F(RelationalRegressionTest,
     const std::string query =
         "SELECT k,k-1,COUNT(*) c FROM DictionaryDependent WHERE " +
         std::string(predicate) + " GROUP BY k,k-1";
-    EXPECT_EQ(RelationalRun(*rs_, query + " ORDER BY c DESC,k LIMIT 7"),
-              RelationalRun(*rs_, query + ",CAST(k AS STRING) "
-                                          "ORDER BY c DESC,k LIMIT 7"));
+    EXPECT_EQ(RelationalRun(*rs_, query + " ORDER BY c DESC,k LIMIT 7",
+                            /*force_relational=*/true),
+              RelationalRun(*rs_,
+                            query + ",CAST(k AS STRING) "
+                                    "ORDER BY c DESC,k LIMIT 7",
+                            /*force_relational=*/true));
   }
 }
 

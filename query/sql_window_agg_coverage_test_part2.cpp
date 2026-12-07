@@ -557,6 +557,13 @@ TEST_F(AggBigCov, GroupedDistinctStatisticsEvaluatePerGroup) {
 }
 
 TEST_F(AggBigCov, GroupedFilteredAggregatesApplyRowFilters) {
+  struct ScopedRelationalFallback {
+    SqlEngine* engine;
+    explicit ScopedRelationalFallback(SqlEngine* e) : engine(e) {
+      engine->SetForceRelationalFallback(true);
+    }
+    ~ScopedRelationalFallback() { engine->SetForceRelationalFallback(false); }
+  } force_relational(engine_.get());
   int64_t big_count = 0;
   int64_t big_sum = 0;
   for (int64_t v = 1; v <= kRows; v += 3) {

@@ -468,6 +468,57 @@ TEST_F(PipelineP3aSqlTest, SpilledDistinctKeepsTheOrderTheOptimizerRelies) {
   EXPECT_EQ(spilled, normal);
 }
 
+TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
+  OocKnobsResetGuard reset_knobs;
+  EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
+  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
+  EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
+  PopulateJoinAggDataset(this, /*fact_rows=*/1200, /*dim_rows=*/100);
+  const std::vector<std::string> queries = {
+      "SELECT f_key, COUNT(*) AS c, SUM(amount) AS sm "
+      "FROM fact GROUP BY f_key HAVING SUM(amount) > 20 "
+      "ORDER BY sm DESC, f_key ASC LIMIT 15;",
+      "SELECT f_key, MIN(amount) AS mn, MAX(amount) AS mx, SUM(amount) AS sm "
+      "FROM fact GROUP BY f_key ORDER BY f_key ASC;",
+  };
+  const auto capture_lines = [&](const std::string& q) {
+    std::vector<std::string> lines;
+    for (const Row& r : MustRun(q)) {
+      lines.push_back(SerializeRow(r));
+    }
+    return lines;
+  };
+
+  for (const std::string& q : queries) {
+    const std::string explain_pipe = ExplainText("EXPLAIN PIPELINE " + q);
+    const std::string analyze = ExplainText("EXPLAIN ANALYZE " + q);
+    const std::vector<std::string> default_rows = capture_lines(q);
+    std::vector<std::string> legacy_rows;
+    {
+      EnvVarGuard legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
+      legacy_rows = capture_lines(q);
+    }
+    std::vector<std::string> disabled_rows;
+    {
+      EnvVarGuard disabled_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", "1");
+      disabled_rows = capture_lines(q);
+    }
+
+    EXPECT_NE(explain_pipe.find("GroupAgg"), std::string::npos) << q << "\n"
+                                                                << explain_pipe;
+    EXPECT_EQ(explain_pipe.find("LegacySource"), std::string::npos)
+        << q << "\n"
+        << explain_pipe;
+    EXPECT_NE(analyze.find("GroupAgg"), std::string::npos) << q << "\n"
+                                                           << analyze;
+    EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos)
+        << q << "\n"
+        << analyze;
+    EXPECT_EQ(default_rows, legacy_rows) << q;
+    EXPECT_EQ(default_rows, disabled_rows) << q;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
 

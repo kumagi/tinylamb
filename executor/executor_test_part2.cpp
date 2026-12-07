@@ -1604,21 +1604,45 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
                        .GetStatus());
     ASSERT_SUCCESS(writer.txn_.PreCommit());
   }
+  const auto run_relational = [&](std::string_view sql) {
+    TransactionContext context = rs_->BeginContext();
+    SqlEngine engine(*rs_);
+    engine.SetForceRelationalFallback(true);
+    StatusOr<Executor> prepared = engine.Prepare(context, sql);
+    std::vector<Row> rows;
+    if (!prepared.HasValue()) {
+      ADD_FAILURE() << sql << "\n" << engine.LastError();
+      EXPECT_EQ(Status::kSuccess, context.Abort());
+      return rows;
+    }
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      rows.push_back(row);
+    }
+    EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+    return rows;
+  };
+  const auto explain_relational = [&](std::string_view sql) {
+    std::ostringstream out;
+    for (const Row& row :
+         run_relational("EXPLAIN ANALYZE " + std::string(sql))) {
+      out << row[0].AsString() << '\n';
+    }
+    return out.str();
+  };
   // Rows are identical with or without the transpose (semantics guard).
-  const auto strictly = RelationalRun(
-      *rs_,
+  const auto strictly = run_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1 ORDER "
       "BY k;");
   ASSERT_EQ(strictly.size(), 1U);
   EXPECT_EQ(strictly[0], Row({Value(2), Value(30)}));
-  const auto mixed = RelationalRun(
-      *rs_,
+  const auto mixed = run_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1 AND "
       "SUM(v) > 25 ORDER BY k;");
   ASSERT_EQ(mixed.size(), 1U);
   EXPECT_EQ(mixed[0], Row({Value(2), Value(30)}));
-  const auto null_group = RelationalRun(
-      *rs_,
+  const auto null_group = run_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k IS NULL "
       "ORDER BY k;");
   ASSERT_EQ(null_group.size(), 1U);
@@ -1626,9 +1650,8 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
   // The transpose is observable in the runtime counters: with the key-only
   // conjuncts evaluated in the scan filter, the surviving group's rows are
   // all that reach the aggregator.
-  const std::string plan = RelationalExplain(
-      *rs_, "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1;",
-      /*analyze=*/true);
+  const std::string plan = explain_relational(
+      "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1;");
   EXPECT_EQ(StatsValue(plan, "aggregate_groups="), 1);
   EXPECT_EQ(StatsValue(plan, "aggregate_input_rows="), 1);
 }
