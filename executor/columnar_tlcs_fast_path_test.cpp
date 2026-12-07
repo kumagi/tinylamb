@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -6597,6 +6599,143 @@ TEST(ColumnarTlcsFastPathTest, DenseFastPathsDoNotDoubleApplyOffset) {
                               Row({Value(3), Value(400.0), Value(100)})}));
   EXPECT_EQ(tail_offset, (std::vector<Row>{Row({Value(4), Value(500.0)}),
                                            Row({Value(5), Value(600.0)})}));
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest, PkPayloadAbsorptionCompactsNonFlatColumns) {
+  const std::string prefix = "tlcs_pk_absorb_nonflat_" + RandomString();
+  Schema dim_schema("dim_nf", {Column("id", ValueType::kInt64,
+                                      Constraint(Constraint::kPrimaryKey)),
+                               Column("label", ValueType::kVarChar)});
+  Schema fact_schema(
+      "fact_nf",
+      {Column("fk", ValueType::kInt64), Column("cat", ValueType::kVarChar),
+       Column("grp", ValueType::kInt64), Column("val", ValueType::kDouble)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, dim_schema).GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(db->CreateTable(context, fact_schema).GetStatus(),
+              Status::kSuccess);
+    auto dim = db->GetTable(context, "dim_nf").MoveValue();
+    auto fact = db->GetTable(context, "fact_nf").MoveValue();
+    for (int64_t id = 1; id <= 20; ++id) {
+      ASSERT_TRUE(
+          dim.Insert(context.txn_,
+                     Row({Value(id), Value(id % 2 == 0 ? "even" : "odd")}))
+              .HasValue());
+    }
+    static constexpr std::array<const char*, 3> kCats = {"alpha", "beta",
+                                                         "gamma"};
+    for (int64_t i = 0; i < 600; ++i) {
+      // Every 5th row is a dangling FK (not present in dim_nf) so PK payload
+      // absorption must compact surviving rows across dict/FOR columns.
+      const int64_t fk = (i % 5 == 0) ? 999 : ((i % 20) + 1);
+      const char* cat = kCats[static_cast<size_t>(i % 3)];
+      const int64_t grp = 100 + (i % 4);
+      ASSERT_TRUE(fact.Insert(context.txn_, Row({Value(fk), Value(cat),
+                                                 Value(grp), Value(1.5)}))
+                      .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "dim_nf"), Status::kSuccess);
+    ASSERT_EQ(db->CompactTableToTlcs(context, "fact_nf"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto got =
+      RunSql(&engine, &context,
+             "SELECT d.label, f.cat, f.grp, SUM(f.val), COUNT(*) "
+             "FROM fact_nf f JOIN dim_nf d ON f.fk = d.id "
+             "GROUP BY d.label, f.cat, f.grp ORDER BY d.label, f.cat, f.grp");
+
+  std::map<std::tuple<std::string, std::string, int64_t>,
+           std::pair<double, int64_t>>
+      expected;
+  static constexpr std::array<const char*, 3> kCats = {"alpha", "beta",
+                                                       "gamma"};
+  for (int64_t i = 0; i < 600; ++i) {
+    if (i % 5 == 0) {
+      continue;
+    }
+    const int64_t fk = (i % 20) + 1;
+    auto& acc = expected[{fk % 2 == 0 ? "even" : "odd",
+                          kCats[static_cast<size_t>(i % 3)], 100 + (i % 4)}];
+    acc.first += 1.5;
+    acc.second += 1;
+  }
+  std::vector<Row> expected_rows;
+  expected_rows.reserve(expected.size());
+  for (const auto& [key, val] : expected) {
+    expected_rows.push_back(Row({Value(std::string(std::get<0>(key))),
+                                 Value(std::string(std::get<1>(key))),
+                                 Value(std::get<2>(key)), Value(val.first),
+                                 Value(val.second)}));
+  }
+  EXPECT_EQ(got, expected_rows);
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     MultiGroupByRegexReplaceKeysPreserveIndependentValues) {
+  const std::string prefix = "tlcs_multi_rx_" + RandomString();
+  Schema schema("rx_multi", {Column("a", ValueType::kVarChar),
+                             Column("b", ValueType::kVarChar),
+                             Column("v", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "rx_multi").MoveValue();
+    static constexpr std::array<const char*, 3> kA = {"ax1", "ax2", "ax3"};
+    static constexpr std::array<const char*, 3> kB = {"bp1", "bp2", "bp3"};
+    for (int64_t i = 0; i < 450; ++i) {
+      ASSERT_TRUE(table
+                      .Insert(context.txn_,
+                              Row({Value(kA[static_cast<size_t>(i % 3)]),
+                                   Value(kB[static_cast<size_t>((i / 3) % 3)]),
+                                   Value((i % 7) + 1)}))
+                      .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "rx_multi"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto got = RunSql(&engine, &context,
+                          "SELECT REGEXP_REPLACE(a, 'x', 'y') AS ka, "
+                          "REGEXP_REPLACE(b, 'p', 'q') AS kb, SUM(v), COUNT(*) "
+                          "FROM rx_multi GROUP BY 1, 2 ORDER BY 1, 2");
+
+  std::map<std::pair<std::string, std::string>, std::pair<int64_t, int64_t>>
+      expected;
+  static constexpr std::array<const char*, 3> kAy = {"ay1", "ay2", "ay3"};
+  static constexpr std::array<const char*, 3> kBq = {"bq1", "bq2", "bq3"};
+  for (int64_t i = 0; i < 450; ++i) {
+    auto& acc = expected[{kAy[static_cast<size_t>(i % 3)],
+                          kBq[static_cast<size_t>((i / 3) % 3)]}];
+    acc.first += (i % 7) + 1;
+    acc.second += 1;
+  }
+  std::vector<Row> expected_rows;
+  expected_rows.reserve(expected.size());
+  for (const auto& [key, val] : expected) {
+    expected_rows.push_back(
+        Row({Value(std::string(key.first)), Value(std::string(key.second)),
+             Value(val.first), Value(val.second)}));
+  }
+  EXPECT_EQ(got, expected_rows);
   db->DeleteAll();
 }
 

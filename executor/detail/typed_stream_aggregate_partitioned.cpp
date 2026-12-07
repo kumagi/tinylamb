@@ -1006,6 +1006,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
       std::vector<RuntimeKeyCell> probe_keys(n_phys);
       std::string regex_scratch;
       TimestampPrefixCache ts_cache;
+      RegexReplaceCache regex_cache;
       uint64_t local_scanned = 0;
       uint64_t local_matching = 0;
 
@@ -1142,7 +1143,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
             for (size_t k = 0; k < n_phys; ++k) {
               if (!ExtractSingleKeyCell(km.phys_specs[k], col_ptrs, r,
                                         &probe_keys[k], &regex_scratch,
-                                        &ts_cache, &kst)) {
+                                        &ts_cache, &kst, &regex_cache)) {
                 worker_status[tid] = std::move(kst);
                 return;
               }
@@ -1548,6 +1549,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
     std::vector<RuntimeKeyCell> probe_keys(n_phys);
     std::string regex_scratch;
     TimestampPrefixCache ts_cache;
+    RegexReplaceCache regex_cache;
     uint64_t local_scanned = 0;
     uint64_t local_matching = 0;
 
@@ -1581,7 +1583,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
         for (size_t k = 0; k < n_phys; ++k) {
           if (!ExtractSingleKeyCell(km.phys_specs[k], col_ptrs, r,
                                     &probe_keys[k], &regex_scratch, &ts_cache,
-                                    &kst)) {
+                                    &kst, &regex_cache)) {
             p1_status[tid] = std::move(kst);
             return;
           }
@@ -2393,6 +2395,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
     std::vector<RuntimeKeyCell> probe_keys(n_phys);
     std::string regex_scratch;
     TimestampPrefixCache ts_cache;
+    RegexReplaceCache regex_cache;
     uint64_t local_scanned = 0;
     uint64_t local_matching = 0;
 
@@ -2561,7 +2564,7 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
           for (size_t k = 0; k < n_phys; ++k) {
             if (!ExtractSingleKeyCell(km.phys_specs[k], col_ptrs, r,
                                       &probe_keys[k], &regex_scratch, &ts_cache,
-                                      &kst)) {
+                                      &kst, &regex_cache)) {
               p1_status[tid] = std::move(kst);
               return;
             }

@@ -824,9 +824,16 @@ bool ParseQueryVectorArg(std::string_view arg, uint16_t expected_dim,
     return parse_bracket_text(arg);
   }
   constexpr std::string_view kCastPrefix = "__cast_vector(";
-  if (arg.starts_with(kCastPrefix) && arg.ends_with(")")) {
+  constexpr std::string_view kSafeCastPrefix = "__safe_cast_vector(";
+  std::string_view matched_prefix;
+  if (arg.starts_with(kCastPrefix)) {
+    matched_prefix = kCastPrefix;
+  } else if (arg.starts_with(kSafeCastPrefix)) {
+    matched_prefix = kSafeCastPrefix;
+  }
+  if (!matched_prefix.empty() && arg.ends_with(")")) {
     std::string_view inner = arg;
-    inner.remove_prefix(kCastPrefix.size());
+    inner.remove_prefix(matched_prefix.size());
     inner.remove_suffix(1);
     const std::vector<std::string_view> cast_args = SplitTopLevelArgs(inner);
     if (cast_args.size() != 2) {

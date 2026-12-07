@@ -3728,9 +3728,9 @@ std::vector<PlanAlternative> BandJoinAlternative(
   const double match_estimate =
       left.estimated_rows * right.estimated_rows * 0.5;
   const size_t match_rows = RowEstimate(match_estimate);
-  const size_t output_rows = EstimatedJoinRowCount(
-      kind, static_cast<size_t>(left.estimated_rows),
-      static_cast<size_t>(right.estimated_rows), match_rows);
+  const size_t output_rows =
+      EstimatedJoinRowCount(kind, RowEstimate(left.estimated_rows),
+                            RowEstimate(right.estimated_rows), match_rows);
   local_cost += static_cast<double>(output_rows);
   if (left_ordered && right_ordered) {
     local_cost *= 0.8;

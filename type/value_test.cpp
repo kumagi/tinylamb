@@ -40,8 +40,11 @@
 #include "type/date.hpp"
 #include "type/function.hpp"
 #include "type/interval.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -2330,6 +2333,35 @@ TEST(ValueTest, TypedStructRoundTripAndOrdering) {
   mem_decoded.DecodeMemcomparableFormat(s1.EncodeMemcomparableFormat());
   EXPECT_EQ(mem_decoded.type, ValueType::kStruct);
   EXPECT_EQ(mem_decoded, s1);
+}
+
+TEST(ValueTest, PeekSerializedSizeAcceptsArrayOfVectorElements) {
+  std::string payload;
+  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0f, 2.0f}, &payload),
+            Status::kSuccess);
+  const Value vec = Value::VectorFromPayload(payload);
+  ASSERT_TRUE(vec.IsVector());
+  ASSERT_EQ(vec.Collation(), 5U);
+  const Value arr = Value::Array({vec, Value()}, "VECTOR(2)");
+  const Schema sc("t", {Column("vecs", ValueType::kArray)});
+  const Row row({arr});
+  std::string buf(row.Size(), '\0');
+  const size_t written = row.Serialize(buf.data());
+  ASSERT_EQ(written, buf.size());
+
+  const size_t peeked = Row::PeekSerializedSize(buf.data(), buf.size(), sc);
+  Row decoded;
+  const size_t consumed =
+      decoded.DeserializeBounded(buf.data(), buf.size(), sc);
+
+  EXPECT_EQ(peeked, written);
+  EXPECT_EQ(consumed, written);
+  ASSERT_EQ(decoded.Size(), row.Size());
+  ASSERT_EQ(decoded[0].type, ValueType::kArray);
+  ASSERT_EQ(decoded[0].ArrayElements().size(), 2U);
+  EXPECT_TRUE(decoded[0].ArrayElements()[0].IsVector());
+  EXPECT_EQ(decoded[0].ArrayElements()[0], vec);
+  EXPECT_TRUE(decoded[0].ArrayElements()[1].IsNull());
 }
 
 }  // namespace tinylamb

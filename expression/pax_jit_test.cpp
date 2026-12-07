@@ -3319,5 +3319,86 @@ TEST(PaxCompressedJitTest, EliasFanoMalformedHighMaxOverflowFallsBackSafely) {
   EXPECT_LE(res.count, 1024U);
 }
 
+TEST(PaxCompressedJitTest,
+     FusedTpchQ1DoubleFallsBackWhenMantissaSumOverflowsInt64) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  cols.emplace_back(ColumnName("l_quantity"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("l_extendedprice"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("l_discount"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("l_tax"), ValueType::kDouble);
+  cols.emplace_back(ColumnName("l_shipdate"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_returnflag"), ValueType::kVarChar);
+  cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
+  const Schema sc("lineitem_q1_overflow_test", std::move(cols), 0, 1);
+
+  std::vector<Row> rows;
+  constexpr size_t kN = 1024;
+  rows.reserve(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    // 1e16 is exact in IEEE-754 double and encodes as ALP mantissa 10^16;
+    // summing 1024 rows exceeds INT64_MAX (~9.22e18) and must not wrap.
+    const double ext = 10000000000000000.0 + static_cast<double>(i * 2U);
+    rows.emplace_back(std::vector<Value>{
+        Value(static_cast<int64_t>(i)), Value(1.0), Value(ext), Value(0.05),
+        Value(0.02), Value(static_cast<int64_t>(9000)), Value("A"),
+        Value("F")});
+  }
+  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+
+  const auto got = PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 10200, 6, 7, 1,
+                                                       2, 3, 4, /*threads=*/1);
+
+  EXPECT_EQ(got.stats.rgs_jit_executed, 0U);
+  EXPECT_EQ(got.stats.rgs_fallback, got.stats.rgs_total);
+}
+
+TEST(PaxCompressedJitTest, FusedTpchQ1FallsBackOnNullableRowGroups) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
+                    Constraint(Constraint::kPrimaryKey));
+  cols.emplace_back(ColumnName("l_quantity"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_extendedprice"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_discount"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_tax"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_shipdate"), ValueType::kInt64);
+  cols.emplace_back(ColumnName("l_returnflag"), ValueType::kVarChar);
+  cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
+  const Schema sc("lineitem_q1_null_test", std::move(cols), 0, 1);
+
+  std::vector<Row> rows;
+  constexpr size_t kN = 2048;
+  rows.reserve(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    // Row group 0 contains NULLs in returnflag and discount; row group 1 has
+    // none. The NULL-bearing RG must fall back instead of aggregating as 0.
+    const bool in_rg0_null = (i == 10);
+    rows.emplace_back(std::vector<Value>{
+        Value(static_cast<int64_t>(i)),
+        Value(static_cast<int64_t>((i % 50) + 1)),
+        Value(static_cast<int64_t>(100000 + (i % 10000))),
+        in_rg0_null ? Value() : Value(static_cast<int64_t>(i % 11)),
+        Value(static_cast<int64_t>(i % 9)), Value(static_cast<int64_t>(9000)),
+        in_rg0_null ? Value() : Value(i % 2 == 0 ? "A" : "N"),
+        Value(i % 3 == 0 ? "F" : "O")});
+  }
+  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
+  ASSERT_TRUE(chunk_or.HasValue());
+  const PaxChunk chunk = chunk_or.MoveValue();
+
+  const auto got =
+      PaxCompressedJit::FusedTpchQ1(chunk, 5, 10200, 6, 7, 1, 2, 3, 4);
+
+  EXPECT_GE(got.stats.rgs_fallback, 1U);
+  uint64_t total_count = 0;
+  for (const auto& g : got.groups) {
+    total_count += g.count_order;
+  }
+  EXPECT_LE(total_count, kN - 1024U);
+}
+
 }  // namespace
 }  // namespace tinylamb

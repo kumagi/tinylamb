@@ -3930,56 +3930,73 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                           }
                           for (ColumnarColumn& col : ch.columns) {
                             if (!col.is_uniform) {
+                              if (col.fallback.size() == ch.rows) {
+                                size_t out_i = 0;
+                                for (size_t r = 0; r < ch.rows; ++r) {
+                                  if (matched_mask[r] != 0) {
+                                    if (out_i != r) {
+                                      col.fallback[out_i] =
+                                          std::move(col.fallback[r]);
+                                    }
+                                    ++out_i;
+                                  }
+                                }
+                                col.fallback.resize(out_i);
+                              }
+                              continue;
+                            }
+                            if (col.encoding ==
+                                ColumnarColumn::Encoding::kConstant) {
+                              col.const_rows = kept;
+                              continue;
+                            }
+                            if (col.type == ValueType::kNull &&
+                                col.encoding ==
+                                    ColumnarColumn::Encoding::kFlat &&
+                                col.nulls.empty()) {
+                              continue;
+                            }
+                            if (col.encoding !=
+                                ColumnarColumn::Encoding::kFlat) {
+                              col.MaterializeToFlat(ch.rows);
+                            }
+                            if (col.has_null && col.nulls.size() == ch.rows) {
                               size_t out_i = 0;
                               for (size_t r = 0; r < ch.rows; ++r) {
                                 if (matched_mask[r] != 0) {
-                                  if (out_i != r) {
-                                    col.fallback[out_i] =
-                                        std::move(col.fallback[r]);
-                                  }
-                                  ++out_i;
+                                  col.nulls[out_i++] = col.nulls[r];
                                 }
                               }
-                              col.fallback.resize(out_i);
-                            } else if (col.encoding ==
-                                       ColumnarColumn::Encoding::kConstant) {
-                              col.const_rows = kept;
-                            } else {
-                              if (col.has_null) {
-                                size_t out_i = 0;
-                                for (size_t r = 0; r < ch.rows; ++r) {
-                                  if (matched_mask[r] != 0) {
-                                    col.nulls[out_i++] = col.nulls[r];
-                                  }
+                              col.nulls.resize(out_i);
+                            }
+                            if ((col.type == ValueType::kInt64 ||
+                                 col.type == ValueType::kDate) &&
+                                col.ints.size() == ch.rows) {
+                              size_t out_i = 0;
+                              for (size_t r = 0; r < ch.rows; ++r) {
+                                if (matched_mask[r] != 0) {
+                                  col.ints[out_i++] = col.ints[r];
                                 }
-                                col.nulls.resize(out_i);
                               }
-                              if (col.type == ValueType::kInt64 ||
-                                  col.type == ValueType::kDate) {
-                                size_t out_i = 0;
-                                for (size_t r = 0; r < ch.rows; ++r) {
-                                  if (matched_mask[r] != 0) {
-                                    col.ints[out_i++] = col.ints[r];
-                                  }
+                              col.ints.resize(out_i);
+                            } else if (col.type == ValueType::kDouble &&
+                                       col.doubles.size() == ch.rows) {
+                              size_t out_i = 0;
+                              for (size_t r = 0; r < ch.rows; ++r) {
+                                if (matched_mask[r] != 0) {
+                                  col.doubles[out_i++] = col.doubles[r];
                                 }
-                                col.ints.resize(out_i);
-                              } else if (col.type == ValueType::kDouble) {
-                                size_t out_i = 0;
-                                for (size_t r = 0; r < ch.rows; ++r) {
-                                  if (matched_mask[r] != 0) {
-                                    col.doubles[out_i++] = col.doubles[r];
-                                  }
-                                }
-                                col.doubles.resize(out_i);
-                              } else if (col.type == ValueType::kVarChar) {
-                                size_t out_i = 0;
-                                for (size_t r = 0; r < ch.rows; ++r) {
-                                  if (matched_mask[r] != 0) {
-                                    col.strings[out_i++] = col.strings[r];
-                                  }
-                                }
-                                col.strings.resize(out_i);
                               }
+                              col.doubles.resize(out_i);
+                            } else if (col.type == ValueType::kVarChar &&
+                                       col.strings.size() == ch.rows) {
+                              size_t out_i = 0;
+                              for (size_t r = 0; r < ch.rows; ++r) {
+                                if (matched_mask[r] != 0) {
+                                  col.strings[out_i++] = col.strings[r];
+                                }
+                              }
+                              col.strings.resize(out_i);
                             }
                           }
                           ch.rows = kept;

@@ -4797,7 +4797,28 @@ bool FastColumnSum(const PaxChunk& chunk, slot_t col, int64_t* sum_out,
   for (uint32_t g = 0; g < f.row_group_count; ++g) {
     const size_t zi = (static_cast<size_t>(g) * f.column_count) + col;
     s += static_cast<platform::Int128>(f.rg_sums[zi]);
-    c += f.row_counts[g];
+    const uint32_t rc = f.row_counts[g];
+    uint32_t non_null = rc;
+    if (chunk.CellHasNull(g, col)) {
+      bool truncated = false;
+      const uint8_t* nbits = chunk.CellNullBits(g, col, &truncated);
+      if (truncated || nbits == nullptr) {
+        return false;
+      }
+      uint32_t null_count = 0;
+      const size_t full_bytes = rc >> 3;
+      for (size_t bi = 0; bi < full_bytes; ++bi) {
+        null_count += static_cast<uint32_t>(std::popcount(nbits[bi]));
+      }
+      const uint32_t rem = rc & 7U;
+      if (rem != 0U) {
+        const auto tail_mask = static_cast<uint8_t>(0xFFU << (8U - rem));
+        null_count += static_cast<uint32_t>(
+            std::popcount(static_cast<uint8_t>(nbits[full_bytes] & tail_mask)));
+      }
+      non_null = rc - null_count;
+    }
+    c += non_null;
   }
   if (s < static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
       s > static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {

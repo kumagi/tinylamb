@@ -4154,9 +4154,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         return StatusError(StatusCode::kNotExists, last_error_);
       }
       index_name = found->sc.name_;
-    } else if (table.FindVectorIndex(index_name) == nullptr) {
-      last_error_ = "VECTOR_SEARCH: vector index not found: " + index_name;
-      return StatusError(StatusCode::kNotExists, last_error_);
+    } else {
+      const auto* found = table.FindVectorIndex(index_name);
+      if (found == nullptr) {
+        last_error_ = "VECTOR_SEARCH: vector index not found: " + index_name;
+        return StatusError(StatusCode::kNotExists, last_error_);
+      }
+      if (found->sc.key_.size() != 1 ||
+          found->sc.key_[0] != static_cast<slot_t>(col_idx)) {
+        last_error_ = "VECTOR_SEARCH: vector index " + index_name +
+                      " does not index column " + spec.column;
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
+      }
     }
 
     Value q_val;

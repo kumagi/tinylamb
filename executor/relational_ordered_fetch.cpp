@@ -172,6 +172,9 @@ StatusOr<std::optional<Relation>> TryExecuteOrderedFetchTopN(
       out_col.SetDeclaredNumericKind(col.GetDeclaredNumericKind());
       out_col.SetNumericParameters(col.NumericPrecision(), col.NumericScale());
       out_col.SetMaxLength(col.MaxLength());
+      if (col.IsVector()) {
+        out_col.SetVectorDimension(col.VectorDimension());
+      }
       out_cols_schema.push_back(std::move(out_col));
     }
   }

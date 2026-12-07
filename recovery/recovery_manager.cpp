@@ -1094,6 +1094,7 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
         ~FloorResetGuard() {
           if (pm != nullptr) {
             pm->ClearRecoveryDestroyFloorLsns();
+            pm->GetOutOfLineStore().DiscardRecoveryStaging();
           }
         }
       } floor_guard{pm_};
@@ -1129,9 +1130,6 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       }
     }
 
-    if (pm_ != nullptr) {
-      pm_->GetOutOfLineStore().DiscardRecoveryStaging();
-    }
     return Status::kSuccess;
   } catch (...) {
     return StatusFromCurrentException("recovery");

@@ -136,9 +136,9 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
       }
       Row updated_row = batch.RowAt(i);
       const Schema& target_schema = target_->GetSchema();
-      const size_t n = std::min(
-          updated_row.values_.size(),
-          static_cast<size_t>(target_schema.ColumnCount()));
+      const size_t n =
+          std::min(updated_row.values_.size(),
+                   static_cast<size_t>(target_schema.ColumnCount()));
       for (size_t c = 0; c < n; ++c) {
         if (updated_row.values_[c].type == ValueType::kStruct &&
             target_schema.GetColumn(c).Type() == ValueType::kVarChar) {
@@ -577,9 +577,15 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
         return Status::kSuccess;
       });
   if (apply_st != Status::kSuccess) {
+    if (update_count > 0) {
+      txn_->MarkFailed();
+    }
     return FailWith(apply_st);
   }
   if (assert_rows_modified_ >= 0 && update_count != assert_rows_modified_) {
+    if (update_count > 0) {
+      txn_->MarkFailed();
+    }
     return FailWith(
         StatusError(StatusCode::kInvalidArgument,
                     "ASSERT_ROWS_MODIFIED was specified with " +

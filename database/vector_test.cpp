@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1176,6 +1178,198 @@ TEST_F(VectorSqlTest,
   if (!bad_text.HasValue()) {
     EXPECT_EQ(bad_text.GetStatus().GetCode(), StatusCode::kInvalidArgument);
   }
+}
+
+TEST_F(VectorSqlTest, VectorSearchRejectsIndexOnDifferentColumn) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vs_col_mismatch (id INT64, v VECTOR(2), w VECTOR(2))")
+          .HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO vs_col_mismatch VALUES "
+                   "(1, CAST('[1, 0]' AS VECTOR(2)), "
+                   "CAST('[0, 1]' AS VECTOR(2))), "
+                   "(2, CAST('[0, 1]' AS VECTOR(2)), "
+                   "CAST('[1, 0]' AS VECTOR(2)))")
+                  .HasValue());
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX idx_v ON vs_col_mismatch(v)").HasValue());
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX idx_w ON vs_col_mismatch(w)").HasValue());
+
+  auto mismatched = Exec(
+      "SELECT id FROM VECTOR_SEARCH("
+      "TABLE vs_col_mismatch, 'v', CAST('[1, 0]' AS VECTOR(2)), "
+      "top_k => 1, index_name => 'idx_w')");
+  auto matched = Exec(
+      "SELECT id FROM VECTOR_SEARCH("
+      "TABLE vs_col_mismatch, 'v', CAST('[1, 0]' AS VECTOR(2)), "
+      "top_k => 1, index_name => 'idx_v')");
+
+  ASSERT_FALSE(mismatched.HasValue());
+  EXPECT_EQ(mismatched.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(matched.HasValue()) << matched.GetStatus();
+  ASSERT_EQ(matched.Value().size(), 1U);
+  EXPECT_EQ(matched.Value()[0][0].value.int_value, 1);
+}
+
+TEST_F(VectorSqlTest, CosineDistanceSelectivityMatchesSafeCastVector) {
+  ASSERT_TRUE(Exec("CREATE TABLE sc_stats (id INT64, v VECTOR(2))").HasValue());
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO sc_stats VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+    ASSERT_TRUE(Exec("INSERT INTO sc_stats VALUES (" + std::to_string(100 + i) +
+                     ", CAST('[0, 1]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+  auto ctx = db_->BeginContext();
+  ASSERT_EQ(db_->RefreshStatistics(ctx, "sc_stats"), Status::kSuccess);
+  auto tbl_or = db_->GetTable(ctx, "sc_stats");
+  ASSERT_TRUE(tbl_or.HasValue()) << tbl_or.GetStatus();
+  auto stats_or = db_->GetStatistics(ctx, "sc_stats");
+  ASSERT_TRUE(stats_or.HasValue()) << stats_or.GetStatus();
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  Expression pred_cast = BinaryExpressionExp(
+      FunctionCallExp("cosine_distance",
+                      {ColumnValueExp("v"),
+                       FunctionCallExp("__cast_vector",
+                                       {ConstantValueExp(Value("[1, 0]")),
+                                        ConstantValueExp(Value(int64_t{2}))})}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(0.1)));
+  Expression pred_safe_cast = BinaryExpressionExp(
+      FunctionCallExp("cosine_distance",
+                      {ColumnValueExp("v"),
+                       FunctionCallExp("__safe_cast_vector",
+                                       {ConstantValueExp(Value("[1, 0]")),
+                                        ConstantValueExp(Value(int64_t{2}))})}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(0.1)));
+  const double sel_cast = stats_or.Value().EstimateSelectivity(
+      tbl_or.Value().GetSchema(), pred_cast);
+  const double sel_safe_cast = stats_or.Value().EstimateSelectivity(
+      tbl_or.Value().GetSchema(), pred_safe_cast);
+
+  EXPECT_NEAR(sel_safe_cast, sel_cast, 1e-12);
+  EXPECT_GT(sel_safe_cast, 0.25);
+  EXPECT_LT(sel_safe_cast, 0.75);
+}
+
+TEST_F(VectorSqlTest, VectorSearchHugeTopKDoesNotThrowOrOOM) {
+  ASSERT_TRUE(Exec("CREATE TABLE vs_bigk (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(
+      Exec("INSERT INTO vs_bigk VALUES (1, CAST('[1, 0]' AS VECTOR(2))), "
+           "(2, CAST('[0, 1]' AS VECTOR(2)))")
+          .HasValue());
+  ASSERT_TRUE(Exec("CREATE VECTOR INDEX idx_bigk ON vs_bigk(v)").HasValue());
+
+  auto res = Exec(
+      "SELECT id FROM VECTOR_SEARCH("
+      "TABLE vs_bigk, 'v', CAST('[1, 0]' AS VECTOR(2)), "
+      "top_k => 9223372036854775807) ORDER BY id");
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  ASSERT_EQ(res.Value().size(), 2U);
+  EXPECT_EQ(res.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(res.Value()[1][0].value.int_value, 2);
+}
+
+TEST_F(VectorSqlTest, DropTableUnlinksSplitVectorSidecarFiles) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE drop_vsplit (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(
+      Exec("INSERT INTO drop_vsplit VALUES (1, CAST('[1, 0]' AS VECTOR(2)))")
+          .HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  const std::string sidecar = db_name_ + ".db.vsplit.drop_vsplit.1";
+  ASSERT_TRUE(std::filesystem::exists(sidecar));
+
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->DropTable(ctx, "drop_vsplit"), Status::kSuccess);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  EXPECT_TRUE(std::filesystem::exists(sidecar));
+
+  ASSERT_TRUE(Exec("DROP TABLE drop_vsplit").HasValue());
+
+  EXPECT_FALSE(std::filesystem::exists(sidecar));
+}
+
+TEST_F(VectorSqlTest,
+       RenameTableRebindsSplitVectorPrefixAndRemovesOldSidecars) {
+  ASSERT_TRUE(Exec("CREATE TABLE ren_old (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(
+      Exec("INSERT INTO ren_old VALUES (1, CAST('[1, 0]' AS VECTOR(2))), "
+           "(2, CAST('[0, 1]' AS VECTOR(2)))")
+          .HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  const std::string old_sidecar = db_name_ + ".db.vsplit.ren_old.1";
+  const std::string new_sidecar = db_name_ + ".db.vsplit.ren_new.1";
+  ASSERT_TRUE(std::filesystem::exists(old_sidecar));
+
+  ASSERT_TRUE(Exec("ALTER TABLE ren_old RENAME TO ren_new").HasValue());
+
+  EXPECT_FALSE(std::filesystem::exists(old_sidecar));
+
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+
+  EXPECT_FALSE(std::filesystem::exists(old_sidecar));
+  EXPECT_TRUE(std::filesystem::exists(new_sidecar));
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res = Exec(
+      "SELECT id FROM ren_new "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  ASSERT_EQ(res.Value().size(), 1U);
+  EXPECT_EQ(res.Value()[0][0].value.int_value, 1);
+  EXPECT_GT(Table::LastSplitVectorScanStats().rows_scanned, 0U);
+}
+
+TEST_F(VectorSqlTest, CorruptOrMismatchedSplitVectorFileFallsBackToExactScan) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE corrupt_vsplit (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("INSERT INTO corrupt_vsplit VALUES "
+                   "(1, CAST('[1, 0]' AS VECTOR(2))), "
+                   "(2, CAST('[0, 1]' AS VECTOR(2)))")
+                  .HasValue());
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  const std::string sidecar = db_name_ + ".db.vsplit.corrupt_vsplit.1";
+  ASSERT_TRUE(std::filesystem::exists(sidecar));
+
+  {
+    std::ofstream out(sidecar, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out << "corrupted-vsplit-header";
+  }
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res_corrupt = Exec(
+      "SELECT id FROM corrupt_vsplit "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+
+  ASSERT_TRUE(res_corrupt.HasValue()) << res_corrupt.GetStatus();
+  ASSERT_EQ(res_corrupt.Value().size(), 1U);
+  EXPECT_EQ(res_corrupt.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
+
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+  const std::string payload_3d = MakePayload({1.0f, 0.0f, 0.0f});
+  auto blk_or = SplitVectorBlock::Build(
+      3, std::vector<std::optional<std::string_view>>{payload_3d});
+  ASSERT_TRUE(blk_or.HasValue()) << blk_or.GetStatus();
+  ASSERT_EQ(blk_or.Value().WriteToFile(sidecar, {{1ULL, 0U}}, 0ULL),
+            Status::kSuccess);
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res_dim = Exec(
+      "SELECT id FROM corrupt_vsplit "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+
+  ASSERT_TRUE(res_dim.HasValue()) << res_dim.GetStatus();
+  ASSERT_EQ(res_dim.Value().size(), 1U);
+  EXPECT_EQ(res_dim.Value()[0][0].value.int_value, 1);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 0U);
 }
 
 }  // namespace

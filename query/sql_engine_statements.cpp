@@ -1383,7 +1383,13 @@ StatusOr<Executor> ExecuteNestedArrayUpdate(TransactionContext& ctx,
         col_name, ColumnValueExp(ColumnName(update.TableName(), col_name)));
   }
   query.require_row_position_ = true;
-  RETURN_IF_FAIL(query.Rewrite(ctx));
+  if (const Status rewrite_st = query.Rewrite(ctx);
+      rewrite_st != Status::kSuccess) {
+    if (rewrite_st == Status::kNotExists && rewrite_st.GetMessage().empty()) {
+      return StatusError(StatusCode::kNotExists, "column not found");
+    }
+    return rewrite_st;
+  }
   ASSIGN_OR_RETURN(Plan, plan, Optimizer::Optimize(query, ctx));
   Executor source = plan->EmitExecutor(ctx);
 
@@ -3521,6 +3527,32 @@ void RegisterTempTableTxnUndo(Database* db, Transaction& txn, uint64_t db_id,
   hooks[txn_key][entry_key] = std::move(weak_hook);
 }
 
+void CopyDerivedColumnAttributes(const Column& source,
+                                 const std::vector<Row>& rows, size_t col_idx,
+                                 Column* target) {
+  target->SetIntegerBits(source.IntegerBits());
+  target->SetUnsigned(source.IsUnsigned());
+  target->SetDeclaredNumericKind(source.GetDeclaredNumericKind());
+  target->SetNumericParameters(source.NumericPrecision(),
+                               source.NumericScale());
+  target->SetTextDomain(source.GetTextDomain());
+  target->SetCollation(source.GetCollation());
+  target->SetMaxLength(source.MaxLength());
+  if (source.IsVector()) {
+    target->SetVectorDimension(source.VectorDimension());
+  }
+  target->SetInterval(source.IsInterval() ||
+                      std::ranges::any_of(rows, [col_idx](const Row& row) {
+                        return col_idx < row.Count() &&
+                               row[col_idx].IsInterval();
+                      }));
+  if (std::ranges::any_of(rows, [col_idx](const Row& row) {
+        return col_idx < row.Count() && row[col_idx].IsUnsigned();
+      })) {
+    target->SetUnsigned(true);
+  }
+}
+
 }  // namespace
 
 StatusOr<Executor> SqlEngine::ExecuteCreateTable(
@@ -3735,25 +3767,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
                                           ? Constraint(Constraint::kPrimaryKey)
                                           : Constraint();
         columns.emplace_back(col_name, vtype, constraint);
-        columns.back().SetIntegerBits(schema_column.IntegerBits());
-        columns.back().SetUnsigned(schema_column.IsUnsigned());
-        columns.back().SetDeclaredNumericKind(
-            schema_column.GetDeclaredNumericKind());
-        columns.back().SetMaxLength(schema_column.MaxLength());
-        columns.back().SetNumericParameters(schema_column.NumericPrecision(),
-                                            schema_column.NumericScale());
-        columns.back().SetTextDomain(schema_column.GetTextDomain());
-        columns.back().SetCollation(schema_column.GetCollation());
-        columns.back().SetInterval(
-            schema_column.IsInterval() ||
-            std::ranges::any_of(rows, [i](const Row& row) {
-              return i < row.Count() && row[i].IsInterval();
-            }));
-        if (std::ranges::any_of(rows, [i](const Row& row) {
-              return i < row.Count() && row[i].IsUnsigned();
-            })) {
-          columns.back().SetUnsigned(true);
-        }
+        CopyDerivedColumnAttributes(schema_column, rows, i, &columns.back());
       }
     }
     RETURN_IF_FAIL(validate_and_rewrite_fks(&columns));
@@ -3812,8 +3826,14 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
 
 StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
                                             InsertStatement& insert) {
-  ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
-                   ctx.GetTable(insert.TableName()));
+  StatusOr<std::shared_ptr<Table>> table_or = ctx.GetTable(insert.TableName());
+  if (!table_or.HasValue()) {
+    if (table_or.GetStatus() == Status::kNotExists) {
+      last_error_ = "table " + insert.TableName() + " not found";
+    }
+    return table_or.GetStatus();
+  }
+  std::shared_ptr<Table> table = table_or.MoveValue();
   last_dml_table_ = insert.TableName();
   std::vector<Row> rows;
   // Column mapping, computed before value evaluation so the DEFAULT
@@ -4268,8 +4288,14 @@ class RelationalDmlSourceExecutor : public ExecutorBase {
 StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
                                             UpdateStatement& update) {
   const uint64_t fill_epoch = database_->SchemaEpoch();
-  ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
-                   ctx.GetTable(update.TableName()));
+  StatusOr<std::shared_ptr<Table>> table_or = ctx.GetTable(update.TableName());
+  if (!table_or.HasValue()) {
+    if (table_or.GetStatus() == Status::kNotExists) {
+      last_error_ = "table " + update.TableName() + " not found";
+    }
+    return table_or.GetStatus();
+  }
+  std::shared_ptr<Table> table = table_or.MoveValue();
   last_dml_table_ = update.TableName();
   if (!update.HasNestedDml()) {
     // SET values share the WHERE clause's prepare-time subquery fold;
@@ -4675,7 +4701,13 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
       decorated_where ? decorated_where : ConstantValueExp(Value(true));
   query.select_ = std::move(output);
   query.require_row_position_ = true;
-  RETURN_IF_FAIL(query.Rewrite(ctx));
+  if (const Status rewrite_st = query.Rewrite(ctx);
+      rewrite_st != Status::kSuccess) {
+    if (rewrite_st == Status::kNotExists && rewrite_st.GetMessage().empty()) {
+      last_error_ = "column not found";
+    }
+    return rewrite_st;
+  }
   ASSIGN_OR_RETURN(Plan, plan, Optimizer::Optimize(query, ctx));
   std::vector<Expression> parameter_slots;
   if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
@@ -4706,8 +4738,14 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
 StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
                                             const DeleteStatement& remove) {
   const uint64_t fill_epoch = database_->SchemaEpoch();
-  ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
-                   ctx.GetTable(remove.TableName()));
+  StatusOr<std::shared_ptr<Table>> table_or = ctx.GetTable(remove.TableName());
+  if (!table_or.HasValue()) {
+    if (table_or.GetStatus() == Status::kNotExists) {
+      last_error_ = "table " + remove.TableName() + " not found";
+    }
+    return table_or.GetStatus();
+  }
+  std::shared_ptr<Table> table = table_or.MoveValue();
   last_dml_table_ = remove.TableName();
   std::vector<NamedExpression> output;
   const Schema& schema = table->GetSchema();
@@ -4867,7 +4905,13 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
   }
   query.where_ =
       decorated_where ? decorated_where : ConstantValueExp(Value(true));
-  RETURN_IF_FAIL(query.Rewrite(ctx));
+  if (const Status rewrite_st = query.Rewrite(ctx);
+      rewrite_st != Status::kSuccess) {
+    if (rewrite_st == Status::kNotExists && rewrite_st.GetMessage().empty()) {
+      last_error_ = "column not found";
+    }
+    return rewrite_st;
+  }
   ASSIGN_OR_RETURN(Plan, plan, Optimizer::Optimize(query, ctx));
   std::vector<Expression> parameter_slots;
   if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
@@ -4895,11 +4939,21 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
                                                const DropTableStatement& drop) {
   last_dml_table_ = drop.TableName();
   const uint64_t db_id = database_->CatalogInstanceId();
+  const std::string logical_lower = AsciiToLower(drop.TableName());
   const std::optional<std::string> temp_phys =
       ResolveSessionTempTable(db_id, drop.TableName());
   if (temp_phys.has_value()) {
+    if (const auto* views = FindViewRegistry(); views != nullptr) {
+      for (const auto& [view_name, def] : *views) {
+        if (def.is_temp && def.query != nullptr &&
+            ast_visitor_detail::AstReferencesTable(*def.query, logical_lower)) {
+          last_error_ = "cannot drop table " + drop.TableName() +
+                        " because view " + view_name + " references it";
+          return StatusError(StatusCode::kConflicts, last_error_);
+        }
+      }
+    }
     RETURN_IF_FAIL(database_->DropTable(ctx, *temp_phys));
-    const std::string logical_lower = AsciiToLower(drop.TableName());
     RegisterTempTableTxnUndo(database_, ctx.txn_, db_id, logical_lower,
                              temp_phys);
     TempTableRegistry(db_id).erase(logical_lower);
@@ -4907,6 +4961,60 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
     ctx.EraseCachedRelation(*temp_phys);
     return Executor(std::make_shared<ConstantExecutor>(
         Row({Value("DROP TABLE"), Value(0)})));
+  }
+  const StatusOr<Table> existing_table =
+      database_->GetTable(ctx, drop.TableName());
+  if (!existing_table.HasValue()) {
+    if (drop.IfExists() && existing_table.GetStatus() == Status::kNotExists) {
+      return Executor(std::make_shared<ConstantExecutor>(
+          Row({Value("DROP TABLE"), Value(0)})));
+    }
+    if (existing_table.GetStatus() == Status::kNotExists) {
+      last_error_ = "table " + drop.TableName() + " not found";
+    }
+    return existing_table.GetStatus();
+  }
+  const std::string canonical_lower =
+      AsciiToLower(existing_table.Value().GetSchema().Name());
+  if (const auto* views = FindViewRegistry(); views != nullptr) {
+    for (const auto& [view_name, def] : *views) {
+      if (def.is_temp && def.query != nullptr &&
+          ast_visitor_detail::AstReferencesTable(*def.query, canonical_lower)) {
+        last_error_ = "cannot drop table " + drop.TableName() +
+                      " because view " + view_name + " references it";
+        return StatusError(StatusCode::kConflicts, last_error_);
+      }
+    }
+  }
+  {
+    ASSIGN_OR_RETURN(std::vector<std::string>, view_names,
+                     database_->ListViewDefinitions(ctx));
+    for (const std::string& view_name : view_names) {
+      const StatusOr<std::string> def =
+          database_->GetViewDefinition(ctx, view_name);
+      if (def.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      if (!def.HasValue()) {
+        return def.GetStatus();
+      }
+      const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(def.Value());
+      if (!parsed.ok) {
+        continue;
+      }
+      const StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
+          GoogleSqlAstParser::Parse(parsed.ast);
+      if (!ast.HasValue() || ast.Value() == nullptr) {
+        continue;
+      }
+      const GoogleSqlAstNode* query_node = ast.Value()->Child("Query");
+      if (query_node != nullptr && ast_visitor_detail::AstReferencesTable(
+                                       *query_node, canonical_lower)) {
+        last_error_ = "cannot drop table " + drop.TableName() +
+                      " because view " + view_name + " references it";
+        return StatusError(StatusCode::kConflicts, last_error_);
+      }
+    }
   }
   Status drop_status = database_->DropTable(ctx, drop.TableName());
   if (drop.IfExists() && drop_status == Status::kNotExists) {
@@ -4976,11 +5084,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
       vtype = ValueType::kVarChar;
     }
     columns.emplace_back(col_name, vtype, Constraint());
-    if (std::ranges::any_of(rows, [i](const Row& row) {
-          return i < row.Count() && row[i].IsUnsigned();
-        })) {
-      columns.back().SetUnsigned(true);
-    }
+    CopyDerivedColumnAttributes(schema_column, rows, i, &columns.back());
   }
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(

@@ -1438,4 +1438,61 @@ TEST(LeanPhase3ParityTest, WindowHaloAndDistinctOnAndOuterOrBranchesParity) {
   db->DeleteAll();
 }
 
+TEST_F(AggSmallCov, VarianceAndStddevConstantInputsReturnZeroNotNaN) {
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "CREATE TABLE const_stat (x FLOAT64);")
+                  .HasValue());
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "INSERT INTO const_stat SELECT 0.1 FROM "
+                        "UNNEST(GENERATE_ARRAY(1, 34)) AS n;")
+                  .HasValue());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, res,
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT STDDEV_POP(x), STDDEV_SAMP(x), VAR_POP(x), VAR_SAMP(x) "
+                "FROM const_stat;"));
+
+  ASSERT_EQ(res.size(), 1U);
+  for (size_t i = 0; i < 4U; ++i) {
+    ASSERT_EQ(res[0][i].type, ValueType::kDouble);
+    EXPECT_FALSE(std::isnan(res[0][i].value.double_value)) << "col=" << i;
+    EXPECT_DOUBLE_EQ(res[0][i].value.double_value, 0.0) << "col=" << i;
+  }
+}
+
+TEST_F(AggSmallCov, PercentileDiscSupportsDateStringAndBoolInputs) {
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "CREATE TABLE disc_types (d DATE, s STRING, b BOOL);")
+                  .HasValue());
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "INSERT INTO disc_types VALUES "
+                        "(DATE '2024-03-01', 'cherry', TRUE), "
+                        "(DATE '2024-01-01', 'apple', FALSE), "
+                        "(DATE '2024-05-01', 'banana', TRUE), "
+                        "(NULL, NULL, NULL);")
+                  .HasValue());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, agg_res,
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT PERCENTILE_DISC(d, 0.5), PERCENTILE_DISC(s, 0.5), "
+                "PERCENTILE_DISC(b, 0.5) FROM disc_types;"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, win_res,
+                        TryRunSql(engine_.get(), context_.get(),
+                                  "SELECT PERCENTILE_DISC(d, 0.5) OVER (), "
+                                  "PERCENTILE_DISC(s, 0.5) OVER (), "
+                                  "PERCENTILE_DISC(b, 0.5) OVER () "
+                                  "FROM disc_types LIMIT 1;"));
+
+  ASSERT_EQ(agg_res.size(), 1U);
+  ASSERT_EQ(win_res.size(), 1U);
+  EXPECT_EQ(agg_res[0][0].type, ValueType::kDate);
+  EXPECT_EQ(agg_res[0][0], win_res[0][0]);
+  EXPECT_EQ(agg_res[0][1].type, ValueType::kVarChar);
+  EXPECT_EQ(agg_res[0][1].AsStringView(), "banana");
+  EXPECT_EQ(agg_res[0][1], win_res[0][1]);
+  EXPECT_EQ(agg_res[0][2], win_res[0][2]);
+}
+
 }  // namespace tinylamb

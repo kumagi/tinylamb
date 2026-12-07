@@ -39,6 +39,7 @@
 #include "recovery/logger.hpp"
 #include "transaction/transaction.hpp"
 #include "transaction/transaction_manager.hpp"
+#include "type/out_of_line_ref.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1119,6 +1120,65 @@ TEST_F(RecoveryManagerTest,
     EXPECT_EQ(rm.RecoverFrom(0, nullptr).GetCode(), StatusCode::kCorrupt);
   }
   RemoveLogAndSegments(max_prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest, RecoverFromDiscardsOutOfLineStagingOnFailure) {
+  const std::string prefix = "rm_ool_staging-" + RandomString();
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  OutOfLineValueId val_id;
+  val_id.bytes.fill(0x42);
+  const std::string raw_id = val_id.ToRawBytes();
+
+  {
+    std::ofstream wal(prefix + ".log", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(wal.good());
+    const std::string r1 = LogRecord::BeginLogRecord(0, 1).Serialize();
+    const std::string r2 =
+        LogRecord::ValueChunkLogRecord(0, 1, raw_id, 1, "stale").Serialize();
+    const std::string r3 =
+        LogRecord::ValueSealLogRecord(0, 1, raw_id, 5, 5, 1, 0xdeadbeefU)
+            .Serialize();
+    const std::string r4 = LogRecord::CommitLogRecord(0, 1).Serialize();
+    wal.write(r1.data(), static_cast<std::streamsize>(r1.size()));
+    wal.write(r2.data(), static_cast<std::streamsize>(r2.size()));
+    wal.write(r3.data(), static_cast<std::streamsize>(r3.size()));
+    wal.write(r4.data(), static_cast<std::streamsize>(r4.size()));
+  }
+
+  RecoveryManager rm_fail(prefix + ".log", pm->GetPool(), 4096);
+  const Status first_st = rm_fail.RecoverFrom(0, nullptr);
+
+  EXPECT_EQ(first_st.GetCode(), StatusCode::kCorrupt);
+
+  const std::string payload = "hello";
+  {
+    std::ofstream wal(prefix + ".log", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(wal.good());
+    const std::string r1 = LogRecord::BeginLogRecord(0, 1).Serialize();
+    const std::string r2 =
+        LogRecord::ValueChunkLogRecord(0, 1, raw_id, 0, payload).Serialize();
+    const std::string r3 =
+        LogRecord::ValueSealLogRecord(0, 1, raw_id, payload.size(),
+                                      static_cast<uint32_t>(payload.size()), 1,
+                                      Crc32cOf(payload.data(), payload.size()))
+            .Serialize();
+    const std::string r4 = LogRecord::CommitLogRecord(0, 1).Serialize();
+    wal.write(r1.data(), static_cast<std::streamsize>(r1.size()));
+    wal.write(r2.data(), static_cast<std::streamsize>(r2.size()));
+    wal.write(r3.data(), static_cast<std::streamsize>(r3.size()));
+    wal.write(r4.data(), static_cast<std::streamsize>(r4.size()));
+  }
+
+  RecoveryManager rm_retry(prefix + ".log", pm->GetPool(), 4096);
+  const Status retry_st = rm_retry.RecoverFrom(0, nullptr);
+
+  EXPECT_EQ(retry_st, Status::kSuccess);
+  EXPECT_TRUE(
+      pm->GetOutOfLineStore().HasCommittedValue(val_id, payload.size()));
+
+  pm.reset();
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
 }
 
 }  // namespace

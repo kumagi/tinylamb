@@ -58,6 +58,9 @@ Column ProjectionDomainColumn(std::string_view name, const Column& source) {
   result.SetDeclaredNumericKind(source.GetDeclaredNumericKind());
   result.SetNumericParameters(source.NumericPrecision(), source.NumericScale());
   result.SetMaxLength(source.MaxLength());
+  if (source.IsVector()) {
+    result.SetVectorDimension(source.VectorDimension());
+  }
   result.SetScale(source.Scale());
   return result;
 }

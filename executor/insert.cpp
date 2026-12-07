@@ -601,6 +601,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
   }
   uint64_t step_count = 0;
+  bool wrote_any = false;
   const auto process_row = [&](Row&& row_input) -> bool {
     if ((++step_count & 255U) == 0 && txn_->HasStatementTimeout()) {
       const Status ts = txn_->CheckStatementTimeout();
@@ -679,6 +680,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
                                 std::string(target_->GetSchema().Name()) +
                                 ": " + ToString(failure)));
           }
+          wrote_any = true;
           if (has_self_ref_fk) {
             if (const Status count_st = update_self_counts(old_row, updated);
                 count_st != Status::kSuccess) {
@@ -724,6 +726,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
                                 std::string(target_->GetSchema().Name()) +
                                 ": " + ToString(failure)));
           }
+          wrote_any = true;
           if (has_self_ref_fk) {
             if (const Status count_st = update_self_counts(old_row, new_row);
                 count_st != Status::kSuccess) {
@@ -762,6 +765,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       }
       return FailWith(StatusError(failure.GetCode(), std::move(message)));
     }
+    wrote_any = true;
     if (has_key) {
       batch_keys.insert(key);
       if (const Status rec_st = record_existing_key(key, inserted.Value());
@@ -780,6 +784,9 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
   if (use_materialized_rows) {
     for (Row& row_input : materialized_rows) {
       if (!process_row(std::move(row_input))) {
+        if (wrote_any) {
+          txn_->MarkFailed();
+        }
         return false;
       }
     }
@@ -788,15 +795,24 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     while (src_->NextBatch(&src_batch) != 0) {
       for (size_t row_idx = 0; row_idx < src_batch.Size(); ++row_idx) {
         if (!process_row(src_batch.RowAt(row_idx))) {
+          if (wrote_any) {
+            txn_->MarkFailed();
+          }
           return false;
         }
       }
     }
     if (src_->GetStatus() != Status::kSuccess) {
+      if (wrote_any) {
+        txn_->MarkFailed();
+      }
       return FailWith(src_->GetStatus());
     }
   }
   if (assert_rows_modified_ >= 0 && insertion_count != assert_rows_modified_) {
+    if (wrote_any) {
+      txn_->MarkFailed();
+    }
     return FailWith(StatusError(
         StatusCode::kInvalidArgument,
 

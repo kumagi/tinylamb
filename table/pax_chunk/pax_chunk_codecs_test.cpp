@@ -697,6 +697,66 @@ TEST(PaxChunkCodecsTest, AuditFooterSumsRefuseWrappedColumnStats) {
   }
 }
 
+TEST(PaxChunkCodecsTest, FastColumnSumExcludesNullsFromCount) {
+  const Schema sc(
+      "fast_sum_nulls",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("v", ValueType::kInt64)},
+      0, 1);
+
+  std::vector<Row> mixed;
+  int64_t expected_sum = 0;
+  uint64_t expected_count = 0;
+  // 1037 rows: one full 1024-row group plus a 13-row tail (non-multiple of 8)
+  // to exercise both full-byte popcount and MSB-first tail masking.
+  for (int64_t i = 0; i < 1037; ++i) {
+    if (i % 3 == 0) {
+      mixed.push_back(Row({Value(i), Value()}));
+    } else {
+      const int64_t v = (i % 17) - 5;
+      mixed.push_back(Row({Value(i), Value(v)}));
+      expected_sum += v;
+      ++expected_count;
+    }
+  }
+  std::vector<Row> all_null;
+  for (int64_t i = 0; i < 11; ++i) {
+    all_null.push_back(Row({Value(i), Value()}));
+  }
+
+  for (bool compressed : {false, true}) {
+    const auto mixed_chunk =
+        PaxChunk::BuildFromSortedRun(fuzz::MakeRun(mixed, sc), sc, compressed);
+    ASSERT_TRUE(mixed_chunk.HasValue()) << compressed;
+    int64_t sum = 0;
+    uint64_t count = 0;
+    ASSERT_TRUE(FastColumnSum(mixed_chunk.Value(), 1, &sum, &count))
+        << compressed;
+    EXPECT_EQ(sum, expected_sum) << compressed;
+    EXPECT_EQ(count, expected_count) << compressed;
+
+    AggPlan no_pred;
+    no_pred.terms.push_back(AggTerm{.coeff = 1, .cols = {1}});
+    const auto fast_res = PaxChunk::ScanAggregate(mixed_chunk.Value(), no_pred);
+    ASSERT_TRUE(fast_res.HasValue()) << compressed;
+    AggPlan tautology = no_pred;
+    tautology.preds.push_back(Predicate{.col = 0, .op = ScanOp::kGe, .lit = 0});
+    const auto gen_res =
+        PaxChunk::ScanAggregate(mixed_chunk.Value(), tautology);
+    ASSERT_TRUE(gen_res.HasValue()) << compressed;
+    EXPECT_EQ(fast_res.Value().sum, gen_res.Value().sum) << compressed;
+    EXPECT_EQ(fast_res.Value().count, gen_res.Value().count) << compressed;
+
+    const auto null_chunk = PaxChunk::BuildFromSortedRun(
+        fuzz::MakeRun(all_null, sc), sc, compressed);
+    ASSERT_TRUE(null_chunk.HasValue()) << compressed;
+    ASSERT_TRUE(FastColumnSum(null_chunk.Value(), 1, &sum, &count))
+        << compressed;
+    EXPECT_EQ(sum, 0) << compressed;
+    EXPECT_EQ(count, 0U) << compressed;
+  }
+}
+
 TEST(PaxChunkCodecsTest, GroupBySumSkipsNullSummandsButKeepsTheirGroups) {
   // Storage schema: id(pk, int64), qty(int64, nullable), name(varchar,
   // not null), score(double), flag(int64). Group on flag, sum on qty.

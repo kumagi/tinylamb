@@ -6390,7 +6390,12 @@ PaxJitQ1Result PaxCompressedJit::FusedTpchQ1(
          ls_reg.scheme == PaxChunk::Scheme::kDict) &&
         ext_reg.scheme == PaxChunk::Scheme::kForBp &&
         disc_reg.scheme == PaxChunk::Scheme::kBitWeave &&
-        tax_reg.scheme == PaxChunk::Scheme::kBitWeave) {
+        tax_reg.scheme == PaxChunk::Scheme::kBitWeave &&
+        !chunk.CellHasNull(g, col_returnflag) &&
+        !chunk.CellHasNull(g, col_linestatus) &&
+        !chunk.CellHasNull(g, col_quantity) &&
+        !chunk.CellHasNull(g, col_extendedprice) &&
+        !chunk.CellHasNull(g, col_discount) && !chunk.CellHasNull(g, col_tax)) {
       const auto rf_pd = ParseVarcharDict(rf_reg);
       const auto ls_pd = ParseVarcharDict(ls_reg);
       CompressedColDesc qty_d{}, ext_d{}, disc_d{}, tax_d{};
@@ -7340,6 +7345,130 @@ struct alignas(16) Q1IntSlot {
 };
 static_assert(sizeof(Q1IntSlot) == 64);
 
+#ifdef TINYLAMB_HAS_LLVM
+constexpr unsigned __int128 AbsI64ToU128(int64_t v) noexcept {
+  const auto wide = static_cast<__int128>(v);
+  return wide < 0 ? static_cast<unsigned __int128>(-wide)
+                  : static_cast<unsigned __int128>(wide);
+}
+
+bool CompressedColMaxAbsMantissa(const CompressedColDesc& d,
+                                 unsigned __int128* max_abs_out) noexcept {
+  switch (d.kind) {
+    case ColReadKind::kConst:
+      *max_abs_out = AbsI64ToU128(d.base);
+      return true;
+    case ColReadKind::kBitWeave: {
+      if (d.width == 0 || d.width > 56) {
+        return false;
+      }
+      const auto lo = static_cast<__int128>(d.base);
+      const __int128 hi =
+          lo + static_cast<__int128>((uint64_t{1} << d.width) - 1ULL);
+      if (hi > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      const unsigned __int128 abs_lo = lo < 0
+                                           ? static_cast<unsigned __int128>(-lo)
+                                           : static_cast<unsigned __int128>(lo);
+      const unsigned __int128 abs_hi = hi < 0
+                                           ? static_cast<unsigned __int128>(-hi)
+                                           : static_cast<unsigned __int128>(hi);
+      *max_abs_out = abs_lo > abs_hi ? abs_lo : abs_hi;
+      return true;
+    }
+    case ColReadKind::kForBp: {
+      if (d.width == 0 || d.width >= 8) {
+        return false;
+      }
+      const auto lo = static_cast<__int128>(d.base);
+      const uint64_t max_delta =
+          (uint64_t{1} << (static_cast<uint32_t>(d.width) * 8U)) - 1ULL;
+      const __int128 hi = lo + static_cast<__int128>(max_delta);
+      if (hi > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      const unsigned __int128 abs_lo = lo < 0
+                                           ? static_cast<unsigned __int128>(-lo)
+                                           : static_cast<unsigned __int128>(lo);
+      const unsigned __int128 abs_hi = hi < 0
+                                           ? static_cast<unsigned __int128>(-hi)
+                                           : static_cast<unsigned __int128>(hi);
+      *max_abs_out = abs_lo > abs_hi ? abs_lo : abs_hi;
+      return true;
+    }
+    case ColReadKind::kDict64: {
+      if (d.dict_vals == nullptr) {
+        return false;
+      }
+      unsigned __int128 max_abs = 0;
+      for (size_t i = 0; i < 64; ++i) {
+        const unsigned __int128 a = AbsI64ToU128(d.dict_vals[i]);
+        if (a > max_abs) {
+          max_abs = a;
+        }
+      }
+      *max_abs_out = max_abs;
+      return true;
+    }
+    case ColReadKind::kPlain:
+      return false;
+  }
+  return false;
+}
+
+bool Q1DoubleMantissasFit(const CompressedColDesc& qty,
+                          const CompressedColDesc& ext,
+                          const CompressedColDesc& disc, int64_t disc_scale,
+                          const CompressedColDesc& tax, int64_t tax_scale,
+                          uint32_t row_count) noexcept {
+  if (row_count == 0) {
+    return true;
+  }
+  if (disc_scale < 0 || tax_scale < 0) {
+    return false;
+  }
+  unsigned __int128 max_qty = 0;
+  unsigned __int128 max_ext = 0;
+  unsigned __int128 max_disc = 0;
+  unsigned __int128 max_tax = 0;
+  if (!CompressedColMaxAbsMantissa(qty, &max_qty) ||
+      !CompressedColMaxAbsMantissa(ext, &max_ext) ||
+      !CompressedColMaxAbsMantissa(disc, &max_disc) ||
+      !CompressedColMaxAbsMantissa(tax, &max_tax)) {
+    return false;
+  }
+  constexpr unsigned __int128 kI64Max =
+      static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max());
+  constexpr unsigned __int128 kI128Max =
+      (~static_cast<unsigned __int128>(0)) >> 1;
+  const unsigned __int128 count = row_count;
+  if (max_qty > kI64Max / count || max_ext > kI64Max / count ||
+      max_disc > kI64Max / count) {
+    return false;
+  }
+  const unsigned __int128 max_disc_term =
+      static_cast<unsigned __int128>(disc_scale) + max_disc;
+  const unsigned __int128 max_tax_term =
+      static_cast<unsigned __int128>(tax_scale) + max_tax;
+  if (max_disc_term > kI64Max || max_tax_term > kI64Max) {
+    return false;
+  }
+  const unsigned __int128 max_dp = max_ext * max_disc_term;
+  if (max_dp > kI128Max / count) {
+    return false;
+  }
+  if (max_tax_term > 0 && max_dp > kI128Max / max_tax_term) {
+    return false;
+  }
+  const unsigned __int128 max_chg = max_dp * max_tax_term;
+  if (max_chg > kI128Max / count) {
+    return false;
+  }
+  return true;
+}
+#endif
+
 using Q1DoubleFusedFn = void (*)(
     const uint64_t* mask_words, uint32_t n, const uint8_t* rf_codes,
     uint32_t rf_sn, const uint8_t* ls_codes, uint32_t ls_sn,
@@ -8056,6 +8185,7 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
         continue;
       }
       bool all_inside = (zm == 1);
+      uint32_t alive_rows = n;
       if (!all_inside) {
         const uint32_t alive =
             EvalIntPredToMask(chunk, g, sd_pred, sd_range, false,
@@ -8064,6 +8194,7 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
           ++w.stats.rgs_pruned_empty;
           continue;
         }
+        alive_rows = alive;
         if (alive == n) {
           all_inside = true;
         }
@@ -8096,59 +8227,64 @@ PaxJitQ1DoubleResult PaxCompressedJit::FusedTpchQ1Double(
                                        &disc_d, &ddict) &&
             PrepareCompressedDoubleCol(GetRegionSlice(chunk, g, col_tax),
                                        &tax_d, &tdict)) {
-          if (auto fn = GetQ1DoubleFusedKernel(
-                  rf_pd.cw, ls_pd.cw, qty_d.mantissa.kind, qty_d.mantissa.width,
-                  ext_d.mantissa.kind, ext_d.mantissa.width,
-                  disc_d.mantissa.kind, disc_d.mantissa.width,
-                  tax_d.mantissa.kind, tax_d.mantissa.width, all_inside,
-                  &w.stats.compile_ms)) {
-            std::array<Q1IntSlot, 16> slots{};
-            const uint32_t rf_sn =
-                SafeBitUnpackCount(rf_pd.codes_bytes, n, rf_pd.cw);
-            const uint32_t ls_sn =
-                SafeBitUnpackCount(ls_pd.codes_bytes, n, ls_pd.cw);
-            const auto disc_scale =
-                static_cast<int64_t>(std::llround(disc_d.factor));
-            const auto tax_scale =
-                static_cast<int64_t>(std::llround(tax_d.factor));
-            fn(mask_words.data(), n, rf_pd.codes, rf_sn, ls_pd.codes, ls_sn,
-               qty_d.mantissa.payload, qty_d.mantissa.base,
-               qty_d.mantissa.safe_n, qty_d.mantissa.dict_vals,
-               ext_d.mantissa.payload, ext_d.mantissa.base,
-               ext_d.mantissa.safe_n, ext_d.mantissa.dict_vals,
-               disc_d.mantissa.payload, disc_d.mantissa.base,
-               disc_d.mantissa.safe_n, disc_d.mantissa.dict_vals, disc_scale,
-               tax_d.mantissa.payload, tax_d.mantissa.base,
-               tax_d.mantissa.safe_n, tax_d.mantissa.dict_vals, tax_scale,
-               slots.data());
-            const double inv_qty = 1.0 / qty_d.factor;
-            const double inv_ext = 1.0 / ext_d.factor;
-            const double inv_disc = 1.0 / disc_d.factor;
-            const double inv_dp = 1.0 / (ext_d.factor * disc_d.factor);
-            const double inv_chg =
-                1.0 / (ext_d.factor * disc_d.factor * tax_d.factor);
-            for (uint16_t rfc = 0; rfc < rf_pd.ncodes; ++rfc) {
-              for (uint16_t lsc = 0; lsc < ls_pd.ncodes; ++lsc) {
-                const auto& s = slots[(rfc << 2U) | lsc];
-                if (s.count == 0) {
-                  continue;
+          const auto disc_scale =
+              static_cast<int64_t>(std::llround(disc_d.factor));
+          const auto tax_scale =
+              static_cast<int64_t>(std::llround(tax_d.factor));
+          if (Q1DoubleMantissasFit(qty_d.mantissa, ext_d.mantissa,
+                                   disc_d.mantissa, disc_scale, tax_d.mantissa,
+                                   tax_scale, alive_rows)) {
+            if (auto fn = GetQ1DoubleFusedKernel(
+                    rf_pd.cw, ls_pd.cw, qty_d.mantissa.kind,
+                    qty_d.mantissa.width, ext_d.mantissa.kind,
+                    ext_d.mantissa.width, disc_d.mantissa.kind,
+                    disc_d.mantissa.width, tax_d.mantissa.kind,
+                    tax_d.mantissa.width, all_inside, &w.stats.compile_ms)) {
+              std::array<Q1IntSlot, 16> slots{};
+              const uint32_t rf_sn =
+                  SafeBitUnpackCount(rf_pd.codes_bytes, n, rf_pd.cw);
+              const uint32_t ls_sn =
+                  SafeBitUnpackCount(ls_pd.codes_bytes, n, ls_pd.cw);
+              fn(mask_words.data(), n, rf_pd.codes, rf_sn, ls_pd.codes, ls_sn,
+                 qty_d.mantissa.payload, qty_d.mantissa.base,
+                 qty_d.mantissa.safe_n, qty_d.mantissa.dict_vals,
+                 ext_d.mantissa.payload, ext_d.mantissa.base,
+                 ext_d.mantissa.safe_n, ext_d.mantissa.dict_vals,
+                 disc_d.mantissa.payload, disc_d.mantissa.base,
+                 disc_d.mantissa.safe_n, disc_d.mantissa.dict_vals, disc_scale,
+                 tax_d.mantissa.payload, tax_d.mantissa.base,
+                 tax_d.mantissa.safe_n, tax_d.mantissa.dict_vals, tax_scale,
+                 slots.data());
+              const double inv_qty = 1.0 / qty_d.factor;
+              const double inv_ext = 1.0 / ext_d.factor;
+              const double inv_disc = 1.0 / disc_d.factor;
+              const double inv_dp = 1.0 / (ext_d.factor * disc_d.factor);
+              const double inv_chg =
+                  1.0 / (ext_d.factor * disc_d.factor * tax_d.factor);
+              for (uint16_t rfc = 0; rfc < rf_pd.ncodes; ++rfc) {
+                for (uint16_t lsc = 0; lsc < ls_pd.ncodes; ++lsc) {
+                  const auto& s = slots[(rfc << 2U) | lsc];
+                  if (s.count == 0) {
+                    continue;
+                  }
+                  auto& dst = w.groups[{std::string(rf_pd.entries[rfc]),
+                                        std::string(ls_pd.entries[lsc])}];
+                  if (dst.count_order == 0) {
+                    dst.returnflag = std::string(rf_pd.entries[rfc]);
+                    dst.linestatus = std::string(ls_pd.entries[lsc]);
+                  }
+                  dst.sum_qty += static_cast<double>(s.sum_qty) * inv_qty;
+                  dst.sum_base_price +=
+                      static_cast<double>(s.sum_ext) * inv_ext;
+                  dst.sum_disc_price += static_cast<double>(s.sum_dp) * inv_dp;
+                  dst.sum_charge += static_cast<double>(s.sum_chg) * inv_chg;
+                  dst.sum_disc += static_cast<double>(s.sum_disc) * inv_disc;
+                  dst.count_order += static_cast<uint64_t>(s.count);
                 }
-                auto& dst = w.groups[{std::string(rf_pd.entries[rfc]),
-                                      std::string(ls_pd.entries[lsc])}];
-                if (dst.count_order == 0) {
-                  dst.returnflag = std::string(rf_pd.entries[rfc]);
-                  dst.linestatus = std::string(ls_pd.entries[lsc]);
-                }
-                dst.sum_qty += static_cast<double>(s.sum_qty) * inv_qty;
-                dst.sum_base_price += static_cast<double>(s.sum_ext) * inv_ext;
-                dst.sum_disc_price += static_cast<double>(s.sum_dp) * inv_dp;
-                dst.sum_charge += static_cast<double>(s.sum_chg) * inv_chg;
-                dst.sum_disc += static_cast<double>(s.sum_disc) * inv_disc;
-                dst.count_order += static_cast<uint64_t>(s.count);
               }
+              ++w.stats.rgs_jit_executed;
+              continue;
             }
-            ++w.stats.rgs_jit_executed;
-            continue;
           }
         }
       }
