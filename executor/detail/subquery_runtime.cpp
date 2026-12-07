@@ -5359,69 +5359,105 @@ StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
   std::string key = UncorrelatedCacheKey(statement, ctes, exists_only);
   key += "|outer=";
   std::unordered_set<ColumnName> referenced_columns;
-  std::function<void(const SelectStatement&)> collect_statement;
-  std::function<void(const Expression&)> collect_expression;
-  collect_expression = [&](const Expression& expression) {
+  std::function<void(const SelectStatement&, bool)> collect_statement;
+  std::function<void(const Expression&, bool,
+                     const std::unordered_set<std::string>&)>
+      collect_expression;
+  collect_expression = [&](const Expression& expression,
+                           bool include_unqualified,
+                           const std::unordered_set<std::string>& local_quals) {
     if (!expression) {
       return;
     }
     if (expression->Type() == TypeTag::kQueryExp) {
       const QueryExpression& query = expression->AsQueryExpression();
-      collect_expression(query.Test());
+      collect_expression(query.Test(), include_unqualified, local_quals);
       if (query.Query()) {
-        collect_statement(*query.Query());
+        collect_statement(*query.Query(), /*in_derived_source=*/false);
       }
       return;
     }
     for (const ColumnName& column : expression->TouchedColumns()) {
-      referenced_columns.insert(column);
+      if (column.schema.empty()) {
+        if (include_unqualified) {
+          referenced_columns.insert(column);
+        }
+      } else if (!local_quals.contains(AsciiToLower(column.schema))) {
+        referenced_columns.insert(column);
+      }
     }
     for (const Expression& child : ExpressionChildren(expression)) {
-      collect_expression(child);
+      collect_expression(child, include_unqualified, local_quals);
     }
   };
-  collect_statement = [&](const SelectStatement& current) {
+  collect_statement = [&](const SelectStatement& current,
+                          bool in_derived_source) {
+    std::unordered_set<std::string> local_quals;
+    bool has_non_unnest_source = false;
+    for (const SelectSource& source : current.Sources()) {
+      if (source.unnest == nullptr) {
+        has_non_unnest_source = true;
+      }
+      if (!source.alias.empty()) {
+        local_quals.insert(AsciiToLower(source.alias));
+      } else if (!source.table.empty()) {
+        local_quals.insert(AsciiToLower(source.table));
+      }
+    }
+    // Inside a non-lateral derived table or CTE that has its own table/query
+    // sources, unqualified column names bind locally rather than to outer
+    // tables; including them would pull unrelated outer columns with the same
+    // name into the cache key and defeat correlated apply caching. Always
+    // collect unqualified references from UNNEST expressions (which may
+    // reference outer arrays) and from derived queries without non-UNNEST
+    // sources.
+    const bool include_unqualified =
+        !in_derived_source || !has_non_unnest_source;
     for (const NamedExpression& item : current.SelectList()) {
-      collect_expression(item.expression);
+      collect_expression(item.expression, include_unqualified, local_quals);
     }
     for (const Expression& item : current.GroupBy()) {
-      collect_expression(item);
+      collect_expression(item, include_unqualified, local_quals);
     }
-    collect_expression(current.WhereClause());
-    collect_expression(current.Having());
-    collect_expression(current.Qualify());
+    collect_expression(current.WhereClause(), include_unqualified, local_quals);
+    collect_expression(current.Having(), include_unqualified, local_quals);
+    collect_expression(current.Qualify(), include_unqualified, local_quals);
     for (const SelectStatement::OrderByTerm& item : current.OrderBy()) {
-      collect_expression(item.expression);
+      collect_expression(item.expression, include_unqualified, local_quals);
     }
+    const std::unordered_set<std::string> empty_quals;
     for (const SelectSource& source : current.Sources()) {
-      collect_expression(source.join_condition);
-      collect_expression(source.unnest);
+      collect_expression(source.join_condition, include_unqualified,
+                         local_quals);
+      collect_expression(source.unnest, /*include_unqualified=*/true,
+                         empty_quals);
       if (source.query != nullptr) {
-        collect_statement(*source.query);
+        collect_statement(*source.query,
+                          /*in_derived_source=*/!source.is_lateral);
       }
     }
     for (const auto& [_, with_query] : current.WithQueries()) {
       if (with_query != nullptr) {
-        collect_statement(*with_query);
+        collect_statement(*with_query, /*in_derived_source=*/true);
       }
     }
     for (const auto& branch : current.UnionAll()) {
       if (branch != nullptr) {
-        collect_statement(*branch);
+        collect_statement(*branch, in_derived_source);
       }
     }
     if (const auto& tree = current.GetSetOperationTree(); tree != nullptr) {
       if (tree->first != nullptr && tree->first.get() != &current) {
-        collect_statement(*tree->first);
+        collect_statement(*tree->first, in_derived_source);
       }
       for (const auto& branch : tree->branches) {
         if (branch != nullptr && branch.get() != &current) {
-          collect_statement(*branch);
+          collect_statement(*branch, in_derived_source);
         }
       }
     }
   };
-  collect_statement(statement);
+  collect_statement(statement, /*in_derived_source=*/false);
   size_t depth = 0;
   for (const Scope* current = outer; current != nullptr;
        current = current->outer, ++depth) {

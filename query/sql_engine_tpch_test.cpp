@@ -378,7 +378,10 @@ TEST_F(SqlEngineTpchTest, ExecutesAllTwentyTwoQueries) {
     EXPECT_EQ(rows.size(), kExpectedRowCounts[i]);
     if (i == 5) {
       ASSERT_EQ(rows.size(), 1);
-      EXPECT_EQ(rows[0][0], Value(8.0));
+      const double actual = rows[0][0].IsNumeric()
+                                ? rows[0][0].AsNumeric().ToDouble()
+                                : rows[0][0].value.double_value;
+      EXPECT_NEAR(actual, 8.0, 1e-9);
     }
   }
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
@@ -518,13 +521,16 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
   Row row;
   ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
   ASSERT_EQ(row.values_.size(), 8);
+  const auto as_double = [](const Value& v) {
+    return v.IsNumeric() ? v.AsNumeric().ToDouble() : v.value.double_value;
+  };
   EXPECT_EQ(row[0], Value("A"));
   EXPECT_EQ(row[1], Value(4));
   EXPECT_EQ(row[2], Value(3));
-  EXPECT_EQ(row[3], Value(5.0));
-  EXPECT_NEAR(row[4].value.double_value, 5.0 / 3.0, 1e-9);
-  EXPECT_EQ(row[5], Value(1.0));
-  EXPECT_EQ(row[6], Value(2.0));
+  EXPECT_NEAR(as_double(row[3]), 5.0, 1e-9);
+  EXPECT_NEAR(as_double(row[4]), 5.0 / 3.0, 1e-9);
+  EXPECT_NEAR(as_double(row[5]), 1.0, 1e-9);
+  EXPECT_NEAR(as_double(row[6]), 2.0, 1e-9);
   EXPECT_EQ(row[7], Value(2));
   ASSERT_TRUE(prepared.Value()->Next(&row, nullptr));
   EXPECT_EQ(row[0], Value("B"));
@@ -868,16 +874,19 @@ TEST_F(SqlEngineTpchTest, TpchQ8Q9HeuristicPlanGolden) {
   EXPECT_NE(q9_analyzed.find("Buffer Pool:"), std::string::npos) << q9_analyzed;
 
   // 4. Execution output correctness verification.
+  const auto as_double = [](const Value& v) {
+    return v.IsNumeric() ? v.AsNumeric().ToDouble() : v.value.double_value;
+  };
   std::vector<Row> q8_rows = Run(*database_, context, kTpchQueries[7]);
   ASSERT_EQ(q8_rows.size(), 1U);
   EXPECT_EQ(q8_rows[0][0], Value(1994));
-  EXPECT_NEAR(q8_rows[0][1].value.double_value, 1.0, 1e-6);
+  EXPECT_NEAR(as_double(q8_rows[0][1]), 1.0, 1e-6);
 
   std::vector<Row> q9_rows = Run(*database_, context, kTpchQueries[8]);
   ASSERT_EQ(q9_rows.size(), 1U);
   EXPECT_EQ(q9_rows[0][0], Value("PERU"));
   EXPECT_EQ(q9_rows[0][1], Value(1994));
-  EXPECT_NEAR(q9_rows[0][2].value.double_value, 72.0, 1e-6);
+  EXPECT_NEAR(as_double(q9_rows[0][2]), 72.0, 1e-6);
 
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
@@ -1028,11 +1037,14 @@ TEST_F(SqlEngineTpchTest,
   }
   TransactionContext ro_ctx = database_->BeginReadOnlyContext();
   std::vector<Row> rows = Run(*database_, ro_ctx, kTpchQueries[4]);
+  const auto as_double = [](const Value& v) {
+    return v.IsNumeric() ? v.AsNumeric().ToDouble() : v.value.double_value;
+  };
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0][0], Value("MOROCCO"));
-  EXPECT_NEAR(rows[0][1].value.double_value, 90.0, 1e-6);
+  EXPECT_NEAR(as_double(rows[0][1]), 90.0, 1e-6);
   EXPECT_EQ(rows[1][0], Value("ETHIOPIA"));
-  EXPECT_NEAR(rows[1][1].value.double_value, 50.0, 1e-6);
+  EXPECT_NEAR(as_double(rows[1][1]), 50.0, 1e-6);
   EXPECT_EQ(ro_ctx.PreCommit(), Status::kSuccess);
 }
 
@@ -1110,7 +1122,10 @@ TEST_F(SqlEngineTpchTest, Q22NotExistsIgnoresNullOrderCustkey) {
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0], Value("13"));
   EXPECT_EQ(rows[0][1], Value(static_cast<int64_t>(1)));
-  EXPECT_NEAR(rows[0][2].value.double_value, 100.0, 1e-6);
+  const double total_acctbal = rows[0][2].IsNumeric()
+                                   ? rows[0][2].AsNumeric().ToDouble()
+                                   : rows[0][2].value.double_value;
+  EXPECT_NEAR(total_acctbal, 100.0, 1e-6);
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
 

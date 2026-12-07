@@ -100,11 +100,10 @@ size_t OwnedValuePayload::RetainedHeapBytes() const noexcept {
     case ValuePayload::Kind::kArray: {
       // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
       const auto* arr = static_cast<const ArrayPayload*>(payload_);
-      size_t total =
-          kHeapPayloadOverhead +
-          std::max(arr->element_sql_type.size(),
-                   arr->element_sql_type.capacity()) +
-          (arr->elements.capacity() * sizeof(Value));
+      size_t total = kHeapPayloadOverhead +
+                     std::max(arr->element_sql_type.size(),
+                              arr->element_sql_type.capacity()) +
+                     (arr->elements.capacity() * sizeof(Value));
       for (const Value& elem : arr->elements) {
         total += elem.owned_data.RetainedHeapBytes();
       }
@@ -186,8 +185,7 @@ void OwnedValuePayload::Release() noexcept {
 }
 
 bool OwnedValuePayload::empty() const {
-  return payload_ == nullptr ||
-         payload_->kind != ValuePayload::Kind::kString ||
+  return payload_ == nullptr || payload_->kind != ValuePayload::Kind::kString ||
          static_cast<const StringPayload*>(payload_)
              ->text
              .empty();  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
@@ -296,6 +294,31 @@ StructPayload* OwnedValuePayload::Struct() const noexcept {
 namespace {
 const std::vector<Value> kEmptyArrayElements{};
 const std::vector<std::pair<std::string, Value>> kEmptyStructFields{};
+
+// Packs a ValueType (0..15) and collation tag (0..5) into one byte while
+// staying byte-identical for legacy ValueTypes 0..7: bit 3 of ValueType rides
+// in bit 6 (0x40), leaving bit 7 (0x80) reserved as a corrupt-stream guard.
+inline uint8_t EncodeValueTag(ValueType type, uint8_t collation) noexcept {
+  const auto raw = static_cast<uint8_t>(type);
+  return static_cast<uint8_t>((raw & 0x07U) | ((collation & 0x07U) << 3U) |
+                              ((raw & 0x08U) << 3U));
+}
+
+inline bool DecodeValueTag(uint8_t encoded, ValueType* out_type,
+                           uint8_t* out_collation) noexcept {
+  if ((encoded & 0x80U) != 0U) {
+    return false;
+  }
+  const auto raw_type =
+      static_cast<uint8_t>((encoded & 0x07U) | ((encoded & 0x40U) >> 3U));
+  const auto collation = static_cast<uint8_t>((encoded >> 3U) & 0x07U);
+  if (raw_type > static_cast<uint8_t>(ValueType::kNumeric) || collation > 5) {
+    return false;
+  }
+  *out_type = static_cast<ValueType>(raw_type);
+  *out_collation = collation;
+  return true;
+}
 }  // namespace
 
 std::string ToString(UnaryOperation type) {
@@ -641,6 +664,12 @@ Value Value::Struct(std::vector<std::pair<std::string, Value>> fields) {
   return result;
 }
 
+Value Value::Numeric(Numeric128 v) {
+  Value result;
+  result.SetNumeric(v);
+  return result;
+}
+
 const std::vector<std::pair<std::string, Value>>& Value::StructFields() const {
   if (owned_data.Struct() == nullptr) {
     return kEmptyStructFields;
@@ -768,6 +797,9 @@ bool Value::Truthy() const {
     // same expression on INT64 operands was FALSE (fuzz-found divergence).
     return value.double_value != 0.0;
   }
+  if (type == ValueType::kNumeric) {
+    return !value.numeric_value.IsZero();
+  }
   return true;
 }
 
@@ -783,6 +815,8 @@ bool Value::Truthy() const {
       return SerializeSize(value.varchar_value);
     case ValueType::kDouble:
       return sizeof(double);
+    case ValueType::kNumeric:
+      return Numeric128::kSerializedSize;
     case ValueType::kArray: {
       size_t bytes = sizeof(uint32_t) + SerializeSize(ArrayElementSqlType());
       for (const Value& element : ArrayElements()) {
@@ -837,6 +871,7 @@ Status Value::CheckSerializableWithDepth(size_t depth) const {
     case ValueType::kInt64:
     case ValueType::kDate:
     case ValueType::kDouble:
+    case ValueType::kNumeric:
       return Status::kSuccess;
     case ValueType::kVarChar:
     case ValueType::kBytes:
@@ -895,6 +930,9 @@ size_t Value::Serialize(char* dst) const {
       return SerializeStringView(dst, value.varchar_value);
     case ValueType::kDouble:
       return SerializeDouble(dst, value.double_value);
+    case ValueType::kNumeric:
+      value.numeric_value.SerializeTo(dst);
+      return Numeric128::kSerializedSize;
     case ValueType::kArray: {
       char* cursor = dst;
       const auto& elements = ArrayElements();
@@ -906,8 +944,8 @@ size_t Value::Serialize(char* dst) const {
           continue;
         }
         *cursor++ = 1;
-        *cursor++ = static_cast<char>(static_cast<uint8_t>(element.type) |
-                                      (element.Collation() << 3));
+        *cursor++ = static_cast<char>(
+            EncodeValueTag(element.type, element.Collation()));
         cursor += element.Serialize(cursor);
       }
       return static_cast<size_t>(cursor - dst);
@@ -923,8 +961,8 @@ size_t Value::Serialize(char* dst) const {
           continue;
         }
         *cursor++ = 1;
-        *cursor++ = static_cast<char>(static_cast<uint8_t>(field.type) |
-                                      (field.Collation() << 3));
+        *cursor++ =
+            static_cast<char>(EncodeValueTag(field.type, field.Collation()));
         cursor += field.Serialize(cursor);
       }
       return static_cast<size_t>(cursor - dst);
@@ -941,7 +979,8 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
                               Status* out_status) {
   // Reject a corrupt type tag before touching `this`: leaving an invalid
   // ValueType installed makes a later Size()/CheckSerializable() CHECK-fail.
-  if (static_cast<uint8_t>(as_type) > static_cast<uint8_t>(ValueType::kStruct)) {
+  if (static_cast<uint8_t>(as_type) >
+      static_cast<uint8_t>(ValueType::kNumeric)) {
     *out_status = StatusError(StatusCode::kCorrupt, "corrupt value type tag");
     // Drop any payload from a previous decode into this slot.  Leaving a
     // large VARCHAR/ARRAY buffer alive behind a kNull tag keeps it pinned
@@ -972,6 +1011,18 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
     }
     case ValueType::kDouble:
       return DeserializeDouble(src, &value.double_value);
+    case ValueType::kNumeric: {
+      auto decoded = Numeric128::TryDeserialize(
+          std::string_view(src, Numeric128::kSerializedSize));
+      if (!decoded.HasValue()) {
+        owned_data.clear();
+        type = ValueType::kNull;
+        *out_status = decoded.GetStatus();
+        return 0;
+      }
+      value.numeric_value = decoded.Value();
+      return Numeric128::kSerializedSize;
+    }
     case ValueType::kArray: {
       static thread_local size_t deserialize_depth = 0;
       if (deserialize_depth >= kMaxArrayNestingDepth) {
@@ -1015,15 +1066,16 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 5) {
+        ValueType elem_type = ValueType::kNull;
+        uint8_t elem_collation = 0;
+        if (!DecodeValueTag(encoded_type, &elem_type, &elem_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
-        const auto elem_type = static_cast<ValueType>(encoded_type & 7);
         Value& element = elements.emplace_back();
         const size_t consumed =
             element.DeserializeInto(cursor, elem_type, out_status);
-        if (!element.SetCollation(encoded_type >> 3)) {
+        if (!element.SetCollation(elem_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
@@ -1075,15 +1127,16 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 4) {
+        ValueType field_type = ValueType::kNull;
+        uint8_t field_collation = 0;
+        if (!DecodeValueTag(encoded_type, &field_type, &field_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
-        const auto field_type = static_cast<ValueType>(encoded_type & 7);
         auto& [_, field_val] = fields.emplace_back(std::string(name), Value{});
         const size_t consumed =
             field_val.DeserializeInto(cursor, field_type, out_status);
-        if (!field_val.SetCollation(encoded_type >> 3)) {
+        if (!field_val.SetCollation(field_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
@@ -1122,6 +1175,8 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
       return sizeof(int64_t);
     case ValueType::kDouble:
       return sizeof(double);
+    case ValueType::kNumeric:
+      return Numeric128::kSerializedSize;
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       bin_size_t len = 0;
@@ -1160,11 +1215,12 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 5) {
+        ValueType elem_type = ValueType::kNull;
+        uint8_t elem_collation = 0;
+        if (!DecodeValueTag(encoded_type, &elem_type, &elem_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
-        const auto elem_type = static_cast<ValueType>(encoded_type & 7);
         const size_t consumed =
             SkipSerializedInto(cursor, elem_type, out_status);
         if (*out_status != Status::kSuccess) {
@@ -1206,11 +1262,12 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
           continue;
         }
         const auto encoded_type = static_cast<uint8_t>(*cursor++);
-        if ((encoded_type >> 3) > 4) {
+        ValueType field_type = ValueType::kNull;
+        uint8_t field_collation = 0;
+        if (!DecodeValueTag(encoded_type, &field_type, &field_collation)) {
           *out_status = Status::kCorrupt;
           return 0;
         }
-        const auto field_type = static_cast<ValueType>(encoded_type & 7);
         const size_t consumed =
             SkipSerializedInto(cursor, field_type, out_status);
         if (*out_status != Status::kSuccess) {
@@ -1309,6 +1366,8 @@ std::string FormatDoubleShortest(double value) {
       }
       return {buffer.data(), static_cast<size_t>(ptr - buffer.data())};
     }
+    case ValueType::kNumeric:
+      return value.numeric_value.ToString();
 
     case ValueType::kArray: {
       std::string out = "ARRAY<" + ArrayElementSqlType() + ">[";
@@ -1468,6 +1527,32 @@ uint64_t OwnedValuePayload::StringHash(std::string_view text) const {
 
 bool Value::EqualsSlow(const Value& rhs) const {
   if (type != rhs.type) {
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kInt64) {
+      return rhs.IsUnsigned()
+                 ? value.numeric_value.CompareWithUint64(
+                       static_cast<uint64_t>(rhs.value.int_value)) == 0
+                 : value.numeric_value.CompareWithInt64(rhs.value.int_value) ==
+                       0;
+    }
+    if (type == ValueType::kInt64 && rhs.type == ValueType::kNumeric) {
+      return IsUnsigned()
+                 ? rhs.value.numeric_value.CompareWithUint64(
+                       static_cast<uint64_t>(value.int_value)) == 0
+                 : rhs.value.numeric_value.CompareWithInt64(value.int_value) ==
+                       0;
+    }
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kDouble) {
+      if (std::isnan(rhs.value.double_value)) {
+        return false;
+      }
+      return value.numeric_value.CompareWithDouble(rhs.value.double_value) == 0;
+    }
+    if (type == ValueType::kDouble && rhs.type == ValueType::kNumeric) {
+      if (std::isnan(value.double_value)) {
+        return false;
+      }
+      return rhs.value.numeric_value.CompareWithDouble(value.double_value) == 0;
+    }
     return false;
   }
   switch (type) {
@@ -1524,6 +1609,9 @@ bool Value::EqualsSlow(const Value& rhs) const {
       }
       return lhs == rhs_double;
     }
+    case ValueType::kNumeric:
+      return Numeric128::Compare(value.numeric_value,
+                                 rhs.value.numeric_value) == 0;
     case ValueType::kArray:
       return CanonicalArrayElementType(ArrayElementSqlType()) ==
                  CanonicalArrayElementType(rhs.ArrayElementSqlType()) &&
@@ -1561,6 +1649,7 @@ constexpr uint8_t kMemcomparableInterval = 7;
 constexpr uint8_t kMemcomparableBytes = 8;
 constexpr uint8_t kMemcomparableVector = 9;
 constexpr uint8_t kMemcomparableStruct = 10;
+constexpr uint8_t kMemcomparableNumeric = 11;
 
 std::string EncodeMemcomparableFormatUint64(int64_t in) {
   std::string ret(1 + 8, '\0');
@@ -1691,6 +1780,84 @@ StatusOr<size_t> DecodeMemcomparableFormatDouble(const char* src,
   std::memcpy(dst, &code, sizeof(*dst));
   return sizeof(double);
 }
+
+StatusOr<size_t> DecodeMemcomparableFormatNumeric(const char* src,
+                                                  const char* end,
+                                                  Numeric128* dst) {
+  if (src == end) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: truncated");
+  }
+  const char* cursor = src;
+  const auto sign = static_cast<uint8_t>(*cursor++);
+  if (sign == 0x80U) {
+    *dst = Numeric128::Zero(0);
+    return 1;
+  }
+  if (sign != 0xFFU && sign != 0x00U) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: invalid sign byte");
+  }
+  const bool neg = (sign == 0x00U);
+  if (cursor == end) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: missing exponent");
+  }
+  const auto raw_exp = static_cast<uint8_t>(*cursor++);
+  const uint8_t exp_byte = neg ? static_cast<uint8_t>(~raw_exp) : raw_exp;
+  const int exponent = static_cast<int>(exp_byte) - 64;
+  if (exponent < -37 || exponent > 38) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: exponent out of range");
+  }
+  const uint8_t term = neg ? uint8_t{0xFF} : uint8_t{0x00};
+  std::string digits;
+  digits.reserve(Numeric128::kMaxPrecision);
+  bool found_term = false;
+  while (cursor < end) {
+    const auto raw = static_cast<uint8_t>(*cursor++);
+    if (raw == term) {
+      found_term = true;
+      break;
+    }
+    const uint8_t d = neg ? static_cast<uint8_t>(~raw) : raw;
+    if (d < 1 || d > 10 || digits.size() >= Numeric128::kMaxPrecision) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt memcomparable numeric: invalid digit");
+    }
+    digits.push_back(static_cast<char>('0' + (d - 1)));
+  }
+  if (!found_term || digits.empty() || digits.front() == '0') {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: malformed mantissa");
+  }
+  int scale = static_cast<int>(digits.size()) - exponent;
+  if (scale < 0) {
+    scale = 0;
+  }
+  if (scale > static_cast<int>(Numeric128::kMaxScale)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "corrupt memcomparable numeric: scale out of range");
+  }
+  std::string decimal;
+  decimal.reserve(digits.size() + 12);
+  if (neg) {
+    decimal.push_back('-');
+  }
+  decimal.append("0.");
+  decimal.append(digits);
+  decimal.push_back('e');
+  decimal.append(std::to_string(exponent));
+  auto parsed = Numeric128::Parse(decimal, Numeric128::kMaxPrecision,
+                                  static_cast<uint8_t>(scale));
+  if (!parsed.HasValue()) {
+    return StatusError(
+        StatusCode::kCorrupt,
+        "corrupt memcomparable numeric: " + parsed.GetStatus().GetMessage());
+  }
+  *dst = parsed.Value();
+  return static_cast<size_t>(cursor - src);
+}
 }  // anonymous namespace
 
 StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
@@ -1732,6 +1899,11 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
     }
     case ValueType::kDouble:
       return EncodeMemcomparableFormatDouble(value.double_value);
+    case ValueType::kNumeric: {
+      std::string encoded(1, static_cast<char>(kMemcomparableNumeric));
+      value.numeric_value.AppendMemcomparable(&encoded);
+      return encoded;
+    }
     case ValueType::kArray: {
       std::string encoded(1, static_cast<char>(ValueType::kArray));
       const auto& elements = ArrayElements();
@@ -1772,7 +1944,8 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
                            "struct has too many fields to encode");
       }
       const uint32_t be_count = htobe32(static_cast<uint32_t>(fields.size()));
-      encoded.append(reinterpret_cast<const char*>(&be_count), sizeof(be_count));
+      encoded.append(reinterpret_cast<const char*>(&be_count),
+                     sizeof(be_count));
       for (const auto& [name, field] : fields) {
         if (name.size() > std::numeric_limits<bin_size_t>::max()) {
           return StatusError(StatusCode::kTooBigData,
@@ -1803,6 +1976,10 @@ void Value::ThrowAsInt64() {
 
 void Value::ThrowAsDouble() {
   throw std::runtime_error("AsDouble called on non-double value");
+}
+
+void Value::ThrowAsNumeric() {
+  throw std::runtime_error("AsNumeric called on non-numeric value");
 }
 
 void Value::ThrowAsStringView() {
@@ -1869,6 +2046,12 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
     }
     case ValueType::kDouble:
       return EncodeMemcomparableFormatDoubleTo(dst, value.double_value);
+    case ValueType::kNumeric: {
+      std::string encoded(1, static_cast<char>(kMemcomparableNumeric));
+      value.numeric_value.AppendMemcomparable(&encoded);
+      std::memcpy(dst, encoded.data(), encoded.size());
+      return encoded.size();
+    }
     case ValueType::kArray: {
       const auto& elements = ArrayElements();
       constexpr size_t kMaxEncodedArrayElements = 1U << 20;
@@ -2029,6 +2212,13 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
                            cursor, end, &decoded.value.double_value));
       return publish(len + 1);
     }
+    case kMemcomparableNumeric: {
+      decoded.type = ValueType::kNumeric;
+      ASSIGN_OR_RETURN(size_t, len,
+                       DecodeMemcomparableFormatNumeric(
+                           cursor, end, &decoded.value.numeric_value));
+      return publish(len + 1);
+    }
     case static_cast<uint8_t>(ValueType::kArray): {
       static thread_local size_t memcmp_decode_depth = 0;
       if (memcmp_decode_depth >= kMaxArrayNestingDepth) {
@@ -2145,8 +2335,7 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       p += sizeof(be_count);
       const uint32_t count = be32toh(be_count);
       constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
-      if (count > kMaxEncodedStructFields ||
-          std::cmp_greater(count, end - p)) {
+      if (count > kMaxEncodedStructFields || std::cmp_greater(count, end - p)) {
         return StatusError(StatusCode::kCorrupt,
                            "corrupt memcomparable struct field count");
       }
@@ -2211,6 +2400,34 @@ int Value::CompareCollatedString(const Value& rhs) const {
 
 StatusOr<bool> Value::TryLess(const Value& rhs) const {
   if (type != rhs.type) {
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kInt64) {
+      const int cmp =
+          rhs.IsUnsigned()
+              ? value.numeric_value.CompareWithUint64(
+                    static_cast<uint64_t>(rhs.value.int_value))
+              : value.numeric_value.CompareWithInt64(rhs.value.int_value);
+      return cmp < 0;
+    }
+    if (type == ValueType::kInt64 && rhs.type == ValueType::kNumeric) {
+      const int cmp =
+          IsUnsigned()
+              ? rhs.value.numeric_value.CompareWithUint64(
+                    static_cast<uint64_t>(value.int_value))
+              : rhs.value.numeric_value.CompareWithInt64(value.int_value);
+      return cmp > 0;
+    }
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kDouble) {
+      if (std::isnan(rhs.value.double_value)) {
+        return false;  // GoogleSQL: NaN < numbers
+      }
+      return value.numeric_value.CompareWithDouble(rhs.value.double_value) < 0;
+    }
+    if (type == ValueType::kDouble && rhs.type == ValueType::kNumeric) {
+      if (std::isnan(value.double_value)) {
+        return true;  // GoogleSQL: NaN < numbers
+      }
+      return rhs.value.numeric_value.CompareWithDouble(value.double_value) > 0;
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        "Different type cannot be compared.");
   }
@@ -2272,6 +2489,9 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
       }
       return value.double_value < rhs.value.double_value;
     }
+    case ValueType::kNumeric:
+      return Numeric128::Compare(value.numeric_value, rhs.value.numeric_value) <
+             0;
     case ValueType::kArray: {
       // Equality requires matching element_sql_type; ordering must agree or
       // the same pair yields all five comparisons FALSE (breaking HAVING /
@@ -2321,18 +2541,20 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
         }
         if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
             (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
-          const double ld = lf.type == ValueType::kDouble
-                                ? lf.value.double_value
-                                : (lf.IsUnsigned()
-                                       ? static_cast<double>(static_cast<uint64_t>(
-                                             lf.value.int_value))
-                                       : static_cast<double>(lf.value.int_value));
-          const double rd = rf.type == ValueType::kDouble
-                                ? rf.value.double_value
-                                : (rf.IsUnsigned()
-                                       ? static_cast<double>(static_cast<uint64_t>(
-                                             rf.value.int_value))
-                                       : static_cast<double>(rf.value.int_value));
+          const double ld =
+              lf.type == ValueType::kDouble
+                  ? lf.value.double_value
+                  : (lf.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(lf.value.int_value))
+                         : static_cast<double>(lf.value.int_value));
+          const double rd =
+              rf.type == ValueType::kDouble
+                  ? rf.value.double_value
+                  : (rf.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(rf.value.int_value))
+                         : static_cast<double>(rf.value.int_value));
           if (ld != rd) {
             return ld < rd;
           }
@@ -2348,6 +2570,34 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
 
 StatusOr<bool> Value::TryGreater(const Value& rhs) const {
   if (type != rhs.type) {
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kInt64) {
+      const int cmp =
+          rhs.IsUnsigned()
+              ? value.numeric_value.CompareWithUint64(
+                    static_cast<uint64_t>(rhs.value.int_value))
+              : value.numeric_value.CompareWithInt64(rhs.value.int_value);
+      return cmp > 0;
+    }
+    if (type == ValueType::kInt64 && rhs.type == ValueType::kNumeric) {
+      const int cmp =
+          IsUnsigned()
+              ? rhs.value.numeric_value.CompareWithUint64(
+                    static_cast<uint64_t>(value.int_value))
+              : rhs.value.numeric_value.CompareWithInt64(value.int_value);
+      return cmp < 0;
+    }
+    if (type == ValueType::kNumeric && rhs.type == ValueType::kDouble) {
+      if (std::isnan(rhs.value.double_value)) {
+        return true;  // GoogleSQL: numbers > NaN
+      }
+      return value.numeric_value.CompareWithDouble(rhs.value.double_value) > 0;
+    }
+    if (type == ValueType::kDouble && rhs.type == ValueType::kNumeric) {
+      if (std::isnan(value.double_value)) {
+        return false;  // GoogleSQL: NaN < numbers
+      }
+      return rhs.value.numeric_value.CompareWithDouble(value.double_value) < 0;
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        "Different type cannot be compared.");
   }
@@ -2407,6 +2657,9 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
       }
       return value.double_value > rhs.value.double_value;
     }
+    case ValueType::kNumeric:
+      return Numeric128::Compare(value.numeric_value, rhs.value.numeric_value) >
+             0;
     case ValueType::kArray: {
       const auto lhs_type = CanonicalArrayElementType(ArrayElementSqlType());
       const auto rhs_type =
@@ -2443,18 +2696,20 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
         }
         if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
             (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
-          const double ld = lf.type == ValueType::kDouble
-                                ? lf.value.double_value
-                                : (lf.IsUnsigned()
-                                       ? static_cast<double>(static_cast<uint64_t>(
-                                             lf.value.int_value))
-                                       : static_cast<double>(lf.value.int_value));
-          const double rd = rf.type == ValueType::kDouble
-                                ? rf.value.double_value
-                                : (rf.IsUnsigned()
-                                       ? static_cast<double>(static_cast<uint64_t>(
-                                             rf.value.int_value))
-                                       : static_cast<double>(rf.value.int_value));
+          const double ld =
+              lf.type == ValueType::kDouble
+                  ? lf.value.double_value
+                  : (lf.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(lf.value.int_value))
+                         : static_cast<double>(lf.value.int_value));
+          const double rd =
+              rf.type == ValueType::kDouble
+                  ? rf.value.double_value
+                  : (rf.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(rf.value.int_value))
+                         : static_cast<double>(rf.value.int_value));
           if (ld != rd) {
             return ld > rd;
           }
@@ -2582,6 +2837,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
       if (type == ValueType::kDouble) {
         return Value(value.double_value + rhs.value.double_value);
       }
+      if (type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, sum,
+            Numeric128::Add(value.numeric_value, rhs.value.numeric_value));
+        return Value::Numeric(sum);
+      }
       if (type == ValueType::kVarChar) {
         std::string new_string(value.varchar_value);
         new_string += rhs.value.varchar_value;
@@ -2612,6 +2873,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
       if (type == ValueType::kDouble) {
         return Value(value.double_value - rhs.value.double_value);
       }
+      if (type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, diff,
+            Numeric128::Subtract(value.numeric_value, rhs.value.numeric_value));
+        return Value::Numeric(diff);
+      }
       return invalid("Cannot do '-' against this type");
     case BinaryOperation::kMultiply:
       if (type != rhs.type) {
@@ -2636,6 +2903,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
       }
       if (type == ValueType::kDouble) {
         return Value(value.double_value * rhs.value.double_value);
+      }
+      if (type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, prod,
+            Numeric128::Multiply(value.numeric_value, rhs.value.numeric_value));
+        return Value::Numeric(prod);
       }
       return invalid("Cannot do '*' against this type");
     case BinaryOperation::kDivide:
@@ -2663,6 +2936,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
       }
       if (type == ValueType::kDouble) {
         return Value(value.double_value / rhs.value.double_value);
+      }
+      if (type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, quot,
+            Numeric128::Divide(value.numeric_value, rhs.value.numeric_value));
+        return Value::Numeric(quot);
       }
       return invalid("Cannot do '/' against this type");
     case BinaryOperation::kModulo:
@@ -2734,14 +3013,15 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
 int CompareForOrderBy(const Value& a, const Value& b) {
   // Type rank keeps cross-type keys in a deterministic total order; matching
   // types compare by value.
-  static constexpr std::array<int, 8> kRank = {
-      0, 1, 4, 3, 5, 6, 7, 8};  // null,int,string,double,date,array,bytes,struct
+  static constexpr std::array<int, 9> kRank = {
+      0, 1, 4, 3, 5,
+      6, 7, 8, 2};  // null,int,string,double,date,array,bytes,struct,numeric
   auto rank_of = [](const Value& v) {
     return v.type == ValueType::kNull
                ? 0
-               : (static_cast<int>(v.type) < 8
+               : (static_cast<int>(v.type) < 9
                       ? kRank[static_cast<size_t>(v.type)]
-                      : 9);
+                      : 10);
   };
   if (a.IsNull() || b.IsNull()) {
     // NULLs compare equal here; NULLS FIRST/LAST is the caller's decision.
@@ -2794,6 +3074,8 @@ int CompareForOrderBy(const Value& a, const Value& b) {
       }
       return x < y ? -1 : (y < x ? 1 : 0);
     }
+    case ValueType::kNumeric:
+      return Numeric128::Compare(a.value.numeric_value, b.value.numeric_value);
     case ValueType::kVarChar:
       if (a.IsInterval() != b.IsInterval()) {
         return a.IsInterval() ? 1 : -1;
@@ -2878,8 +3160,7 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       DepthGuard() { ++encoder_depth; }
       ~DepthGuard() { --encoder_depth; }
     } guard;
-    a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
-                              (v.Collation() << 3));
+    a << EncodeValueTag(v.type, v.Collation());
     if (v.type == tinylamb::ValueType::kArray) {
       a << v.ArrayElementSqlType() << v.ArrayElements();
     } else {
@@ -2891,8 +3172,7 @@ Encoder& operator<<(Encoder& a, const Value& v) {
     }
     return a;
   }
-  a << static_cast<uint8_t>(static_cast<uint8_t>(v.type) |
-                            (v.Collation() << 3));
+  a << EncodeValueTag(v.type, v.Collation());
   switch (v.type) {
     case tinylamb::ValueType::kNull:
       break;
@@ -2906,6 +3186,10 @@ Encoder& operator<<(Encoder& a, const Value& v) {
       break;
     case tinylamb::ValueType::kDouble:
       a << v.value.double_value;
+      break;
+    case tinylamb::ValueType::kNumeric:
+      a << v.value.numeric_value.RawHi() << v.value.numeric_value.RawLo()
+        << v.value.numeric_value.Scale();
       break;
     case tinylamb::ValueType::kArray:
     case tinylamb::ValueType::kStruct:
@@ -2921,16 +3205,16 @@ Decoder& operator>>(Decoder& e, Value& v) {
     v = Value{};
     return e;
   }
-  const uint8_t raw_type = encoded_type & 7;
-  const uint8_t collation = encoded_type >> 3;
+  ValueType decoded_type = ValueType::kNull;
+  uint8_t collation = 0;
   // Reject a corrupt type/collation tag before touching `v`: leaving an
   // invalid ValueType installed makes a later Size()/hash CHECK-fail.
-  if (raw_type > static_cast<uint8_t>(ValueType::kStruct) || collation > 5) {
+  if (!DecodeValueTag(encoded_type, &decoded_type, &collation)) {
     v = Value{};
     e.Fail();
     return e;
   }
-  v.type = static_cast<ValueType>(raw_type);
+  v.type = decoded_type;
   v.collation_ = collation;
   switch (v.type) {
     case tinylamb::ValueType::kNull:
@@ -2960,6 +3244,28 @@ Decoder& operator>>(Decoder& e, Value& v) {
     case tinylamb::ValueType::kDouble:
       e >> v.value.double_value;
       break;
+    case tinylamb::ValueType::kNumeric: {
+      int64_t hi = 0;
+      uint64_t lo = 0;
+      uint8_t scale = 0;
+      e >> hi >> lo >> scale;
+      if (e.Failed() || scale > Numeric128::kMaxScale) {
+        v = Value{};
+        e.Fail();
+        return e;
+      }
+      std::array<char, Numeric128::kSerializedSize> buf{};
+      Numeric128::FromRaw(hi, lo, scale).SerializeTo(buf.data());
+      auto validated =
+          Numeric128::TryDeserialize(std::string_view(buf.data(), buf.size()));
+      if (!validated.HasValue()) {
+        v = Value{};
+        e.Fail();
+        return e;
+      }
+      v.value.numeric_value = validated.Value();
+      break;
+    }
     case tinylamb::ValueType::kArray: {
       static thread_local size_t decoder_depth = 0;
       if (decoder_depth >= Value::kMaxArrayNestingDepth) {
@@ -3084,6 +3390,8 @@ uint64_t std::hash<tinylamb::Value>::operator()(
       }
       return std::hash<double>()(d == 0.0 ? 0.0 : d);
     }
+    case tinylamb::ValueType::kNumeric:
+      return v.value.numeric_value.Hash();
     case tinylamb::ValueType::kArray: {
       // Hash the canonical element-type spelling so group-key buckets agree
       // with operator== across synonym spellings (DOUBLE vs FLOAT64, ...).

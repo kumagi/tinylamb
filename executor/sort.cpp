@@ -74,7 +74,7 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
           v.type == ValueType::kInt64 && v.IsUnsigned() &&
           static_cast<uint64_t>(v.value.int_value) >= (uint64_t{1} << 63);
       if (unsigned_high) {
-        out->push_back(static_cast<char>(ValueType::kStruct) + 1);
+        out->push_back(static_cast<char>(12));
         const uint64_t be = BSwap64(static_cast<uint64_t>(v.value.int_value));
         out->append(reinterpret_cast<const char*>(&be), 8);
         break;
@@ -184,6 +184,10 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
         AppendMemComparableValue(field, out);
       }
       out->push_back('\x00');
+      break;
+    case ValueType::kNumeric:
+      out->push_back(static_cast<char>(11));  // kMemcomparableNumeric
+      v.value.numeric_value.AppendMemcomparable(out);
       break;
     case ValueType::kNull:
       CHECK_MSG(false, "Cannot encode unknown type.");

@@ -1570,6 +1570,11 @@ void AppendIdentityValue(IdentityBuffer& out, const Value& value) {
     case ValueType::kDouble:
       out << std::bit_cast<uint64_t>(value.value.double_value);
       break;
+    case ValueType::kNumeric:
+      out << value.value.numeric_value.RawHi() << ':'
+          << value.value.numeric_value.RawLo() << ':'
+          << static_cast<unsigned>(value.value.numeric_value.Scale());
+      break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
       AppendIdentityString(out, value.value.varchar_value);

@@ -104,6 +104,10 @@ StatusOr<Value> TryEvaluateUnary(UnaryOperation operation, const Value& child) {
       if (child.type == ValueType::kDouble) {
         return Value(-child.value.double_value);
       }
+      if (child.type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(Numeric128, negated, child.AsNumeric().Negate());
+        return Value::Numeric(negated);
+      }
       if (child.type == ValueType::kInt64) {
         if (child.IsUnsigned()) {
           const auto u = static_cast<uint64_t>(child.value.int_value);

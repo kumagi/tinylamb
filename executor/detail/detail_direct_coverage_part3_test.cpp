@@ -393,10 +393,10 @@ TEST(ExecutorDetailDirectPart3Test,
   ASSERT_NE(dim_2k_tbl.RebuildLSTableStore(ro.txn_), nullptr);
   ASSERT_NE(fact_col_tbl.RebuildLSTableStore(ro.txn_), nullptr);
   for (std::string_view sql : {
-           "SELECT d2.p_tag, EXTRACT(YEAR FROM f.dt) AS yr, "
+           "SELECT d2.p_tag, EXTRACT(YEAR FROM f.dt) AS dt_yr, "
            "SUM(f.qty * (1.0 - f.disc) - f.scost * f.tax) "
            "FROM fact f JOIN dim_2k d2 "
-           "ON f.fk1 = d2.rk1 AND f.fk2 = d2.rk2 GROUP BY d2.p_tag, yr",
+           "ON f.fk1 = d2.rk1 AND f.fk2 = d2.rk2 GROUP BY d2.p_tag, dt_yr",
            "SELECT f.yr, SUM(f.qty * (1.0 - f.disc)) "
            "FROM fact f JOIN dim_r r ON f.fk1 = r.rk WHERE r.r_int >= 0 "
            "GROUP BY f.yr",

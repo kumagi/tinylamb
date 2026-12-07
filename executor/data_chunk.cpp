@@ -77,12 +77,14 @@ void UpdateZoneMapFrom(const ColumnVector& column, size_t index,
       }
       break;
     case ValueType::kBytes:
+    case ValueType::kNumeric:
       zone_map->Add(column.ValueAt(index));
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
       // Arrays and structs are non-NULL values with no scalar envelope; record
-      // them so the zone stays eligible (matching ZoneMap::Add on the row path).
+      // them so the zone stays eligible (matching ZoneMap::Add on the row
+      // path).
       zone_map->AddOpaque();
       break;
     case ValueType::kNull:
@@ -101,7 +103,8 @@ void UpdateZoneMapRange(const ColumnVector& column, size_t offset, size_t count,
        column.ColumnCollation() != Collation::kNone) ||
       column.Type() == ValueType::kBytes ||
       column.Type() == ValueType::kArray ||
-      column.Type() == ValueType::kStruct) {
+      column.Type() == ValueType::kStruct ||
+      column.Type() == ValueType::kNumeric) {
     for (size_t i = 0; i < count; ++i) {
       UpdateZoneMapFrom(column, offset + i, zone_map);
     }
@@ -235,7 +238,8 @@ void UpdateZoneMapGather(const ColumnVector& column, const uint32_t* selection,
        column.ColumnCollation() != Collation::kNone) ||
       column.Type() == ValueType::kBytes ||
       column.Type() == ValueType::kArray ||
-      column.Type() == ValueType::kStruct) {
+      column.Type() == ValueType::kStruct ||
+      column.Type() == ValueType::kNumeric) {
     for (size_t i = 0; i < count; ++i) {
       UpdateZoneMapFrom(column, selection[i], zone_map);
     }
@@ -542,6 +546,7 @@ void ColumnVector::Append(const Value& value) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         nested_.push_back(value);
         break;
       case ValueType::kNull:
@@ -610,6 +615,7 @@ void ColumnVector::Append(Value&& value) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         nested_.push_back(std::move(value));
         break;
       case ValueType::kNull:
@@ -702,6 +708,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         nested_.push_back(source.nested_[index]);
         break;
       case ValueType::kNull:
@@ -781,6 +788,7 @@ void ColumnVector::AppendRange(const ColumnVector& source) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       nested_.insert(nested_.end(), source.nested_.begin(),
                      source.nested_.begin() + static_cast<ptrdiff_t>(n));
       break;
@@ -884,6 +892,7 @@ void ColumnVector::AppendSlice(const ColumnVector& source, size_t offset,
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       nested_.insert(nested_.end(), source.nested_.begin() + begin_off,
                      source.nested_.begin() + end_off);
       break;
@@ -974,7 +983,8 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
       break;
     }
     case ValueType::kArray:
-    case ValueType::kStruct: {
+    case ValueType::kStruct:
+    case ValueType::kNumeric: {
       nested_.reserve(old_size + count);
       for (size_t i = 0; i < count; ++i) {
         nested_.push_back(source.nested_[selection[i]]);
@@ -1043,6 +1053,7 @@ void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         nested_.resize(size_);
         break;
       case ValueType::kNull:
@@ -1348,6 +1359,7 @@ void ColumnVector::Reserve(size_t capacity) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       nested_.reserve(capacity);
       break;
     case ValueType::kNull:
@@ -1391,6 +1403,7 @@ void ColumnVector::AppendDefault() {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       nested_.emplace_back();
       break;
     case ValueType::kNull:
@@ -1413,6 +1426,7 @@ void ColumnVector::MaterializeInferredStorage() {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       nested_.resize(size_);
       break;
     case ValueType::kNull:
@@ -1447,6 +1461,7 @@ Value ColumnVector::ValueAt(size_t index) const {
       return Value::Bytes(strings_[index]);
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       return nested_[index];
     case ValueType::kNull:
       return {};

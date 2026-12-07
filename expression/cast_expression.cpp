@@ -895,12 +895,12 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
     return {ValueType::kInt64, TypeTag::kBigInt};
   }
   if (upper == "FLOAT64" || upper == "DOUBLE" || upper == "FLOAT" ||
-      upper == "FLOAT32" || upper == "REAL" || upper == "NUMERIC" ||
-      upper == "BIGNUMERIC" || upper == "DECIMAL") {
-    // NUMERIC/DECIMAL/BIGNUMERIC map onto the engine's DOUBLE numeric
-    // surface (the same mapping CREATE TABLE uses for numeric columns), so
-    // CAST(x AS DECIMAL(p,s)) yields a numeric value, not text.
+      upper == "FLOAT32" || upper == "REAL") {
     return {ValueType::kDouble, TypeTag::kDouble};
+  }
+  if (upper == "NUMERIC" || upper == "BIGNUMERIC" || upper == "DECIMAL" ||
+      upper == "BIGDECIMAL") {
+    return {ValueType::kNumeric, TypeTag::kDouble};
   }
   if (upper == "BYTES" || upper == "VECTOR") {
     return {ValueType::kBytes, TypeTag::kBytes};
@@ -1086,7 +1086,7 @@ Status ParseNumericParams(std::string_view upper_type,
   const std::string_view base = TrimCivilWhitespace(
       open == std::string_view::npos ? upper_type : upper_type.substr(0, open));
   out->is_numeric = (base == "NUMERIC" || base == "DECIMAL");
-  out->is_bignumeric = (base == "BIGNUMERIC");
+  out->is_bignumeric = (base == "BIGNUMERIC" || base == "BIGDECIMAL");
   if (open == std::string_view::npos) {
     return Status::kSuccess;
   }
@@ -1677,6 +1677,9 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       if (val.type == ValueType::kDouble) {
         return Value(val.value.double_value != 0.0 ? int64_t{1} : int64_t{0});
       }
+      if (val.type == ValueType::kNumeric) {
+        return Value(val.AsNumeric().IsZero() ? int64_t{0} : int64_t{1});
+      }
       if (val.type == ValueType::kVarChar) {
         const std::string s =
             ToLower(TrimCastWhitespace(val.value.varchar_value));
@@ -1710,6 +1713,23 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             return Value(val.value.int_value);
           }
           return val;
+        }
+        if (val.type == ValueType::kNumeric) {
+          const Numeric128 num = val.AsNumeric();
+          if (upper == "UINT64") {
+            ASSIGN_OR_RETURN(Numeric128, rounded, num.Round(0));
+            if (rounded.IsNegative() ||
+                rounded.CompareWithUint64(
+                    std::numeric_limits<uint64_t>::max()) > 0) {
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "uint64 out of range: " + num.ToString());
+            }
+            ASSIGN_OR_RETURN(Numeric128, scaled, rounded.Rescale(38, 0));
+            return Value(static_cast<int64_t>(scaled.RawLo())).WithUnsigned();
+          }
+          ASSIGN_OR_RETURN(int64_t, i64, num.TryToInt64());
+          RETURN_IF_FAIL(ValidateIntWidth(upper, i64, false));
+          return Value(i64);
         }
         if (val.type == ValueType::kDouble) {
           if (std::isnan(val.value.double_value) ||
@@ -1856,9 +1876,51 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         }
         break;
       }
-      case ValueType::kDouble: {
+      case ValueType::kNumeric: {
         ParsedNumericParams num_params;
         RETURN_IF_FAIL(ParseNumericParams(upper, &num_params));
+        uint8_t p = Numeric128::kDefaultPrecision;
+        uint8_t s = Numeric128::kDefaultScale;
+        if (num_params.scale != 0xFF) {
+          p = (num_params.precision == 0 ||
+               num_params.precision > Numeric128::kMaxPrecision)
+                  ? Numeric128::kDefaultPrecision
+                  : num_params.precision;
+          s = num_params.scale;
+          if (s > p) {
+            s = p;
+          }
+        }
+        if (val.type == ValueType::kNumeric) {
+          ASSIGN_OR_RETURN(Numeric128, res, val.AsNumeric().Rescale(p, s));
+          return Value::Numeric(res);
+        }
+        if (val.type == ValueType::kInt64) {
+          if (val.IsUnsigned()) {
+            ASSIGN_OR_RETURN(
+                Numeric128, res,
+                Numeric128::TryFromUint64(
+                    static_cast<uint64_t>(val.value.int_value), p, s));
+            return Value::Numeric(res);
+          }
+          ASSIGN_OR_RETURN(Numeric128, res,
+                           Numeric128::TryFromInt64(val.value.int_value, p, s));
+          return Value::Numeric(res);
+        }
+        if (val.type == ValueType::kDouble) {
+          ASSIGN_OR_RETURN(
+              Numeric128, res,
+              Numeric128::FromDouble(val.value.double_value, p, s));
+          return Value::Numeric(res);
+        }
+        if (val.type == ValueType::kVarChar && !val.IsInterval()) {
+          ASSIGN_OR_RETURN(Numeric128, res,
+                           Numeric128::Parse(val.value.varchar_value, p, s));
+          return Value::Numeric(res);
+        }
+        break;
+      }
+      case ValueType::kDouble: {
         // FLOAT/FLOAT32/REAL targets narrow to IEEE-754 single precision:
         // subnormal doubles (e.g. -1e-46) round to signed zero like the
         // reference engine instead of surviving at double precision.
@@ -1873,48 +1935,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
             }
             return Value(static_cast<double>(static_cast<float>(d)));
           }
-          if (num_params.is_numeric || num_params.is_bignumeric) {
-            if (std::isnan(d) || std::isinf(d)) {
-              return StatusError(
-                  StatusCode::kIsInfinity,
-                  type_name + " does not support NaN or Infinity");
-            }
-            double rounded = d;
-            if (num_params.scale != 0xFF) {
-              if (num_params.scale == 0) {
-                rounded = std::round(d);
-              } else {
-                const double factor =
-                    std::pow(10.0, static_cast<double>(num_params.scale));
-                if (std::isfinite(d * factor)) {
-                  rounded = std::round(d * factor) / factor;
-                }
-              }
-            }
-            if (rounded == 0.0) {
-              rounded = 0.0;
-            }
-            if (num_params.precision > 0) {
-              const uint8_t scale =
-                  num_params.scale == 0xFF ? 0 : num_params.scale;
-              const double limit = std::pow(
-                  10.0, static_cast<double>(num_params.precision - scale));
-              if (std::fabs(rounded) >= limit) {
-                return StatusError(
-                    StatusCode::kIsInfinity,
-                    type_name + " out of range: " + std::to_string(d));
-              }
-            } else if (num_params.is_numeric && std::fabs(rounded) >= 1e29) {
-              return StatusError(
-                  StatusCode::kIsInfinity,
-                  type_name + " out of range: " + std::to_string(d));
-            }
-            return Value(rounded);
-          }
           return Value(d);
         };
         if (val.type == ValueType::kDouble) {
           return finish_double(val.value.double_value);
+        }
+        if (val.type == ValueType::kNumeric) {
+          return finish_double(val.AsNumeric().ToDouble());
         }
         if (val.type == ValueType::kInt64) {
           return finish_double(val.IsUnsigned()
@@ -2061,6 +2088,7 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                 ? (val.IsUnsigned() ? IntegerToString(static_cast<uint64_t>(
                                           val.value.int_value))
                                     : IntegerToString(val.value.int_value))
+            : (val.type == ValueType::kNumeric) ? val.AsNumeric().ToString()
             : (val.type == ValueType::kDouble)
                 ? ([&]() {
                     if (std::isnan(val.value.double_value)) {

@@ -100,7 +100,10 @@ std::string ValueText(const Value& value, uint32_t pg_type_oid = 0) {
         return "-Infinity";
       }
       return FormatDoubleShortest(value.value.double_value);
+    case ValueType::kNumeric:
+      return value.value.numeric_value.ToString();
     case ValueType::kArray:
+    case ValueType::kStruct:
       return value.AsString();
   }
   return {};
@@ -121,9 +124,12 @@ PgType ToPgType(ValueType type) {
       return {.oid = 1082, .length = 4};  // date
     case ValueType::kBytes:
       return {.oid = 17, .length = -1};  // bytea
+    case ValueType::kNumeric:
+      return {.oid = kPgNumericTypeOid, .length = -1};  // numeric
     case ValueType::kNull:  // untyped NULL / unknown column type -> text
     case ValueType::kVarChar:
     case ValueType::kArray:
+    case ValueType::kStruct:
       return {.oid = 25, .length = -1};  // text
   }
   return {.oid = 25, .length = -1};
@@ -349,6 +355,10 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid binary boolean parameter value");
     }
+    if (param_oid == kPgNumericTypeOid) {  // numeric
+      ASSIGN_OR_RETURN(Numeric128, num, Numeric128::FromPgBinary(bytes));
+      return "NUMERIC '" + num.ToString() + "'";
+    }
     if (param_oid == kPgVectorTypeOid) {  // vector
       std::string payload;
       RETURN_IF_FAIL(DecodeVectorPgBinary(bytes, std::nullopt, &payload));
@@ -486,6 +496,11 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
     return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
   }
+  if (format_code == 0 && param_oid == kPgNumericTypeOid) {  // numeric
+    ASSIGN_OR_RETURN(Numeric128, num,
+                     Numeric128::Parse(TrimAsciiWhitespace(bytes)));
+    return "NUMERIC '" + num.ToString() + "'";
+  }
   if (format_code == 0 && param_oid == kPgVectorTypeOid) {  // vector
     std::string payload;
     RETURN_IF_FAIL(ParseVectorText(bytes, std::nullopt, &payload));
@@ -529,6 +544,17 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
         wire_out->push_back(value.value.int_value != 0 ? '\x01' : '\x00');
         return Status::kSuccess;
       }
+      if (pg_type_oid == kPgNumericTypeOid) {
+        const Numeric128 num =
+            value.IsUnsigned()
+                ? Numeric128::FromUint64(
+                      static_cast<uint64_t>(value.value.int_value), 0)
+                : Numeric128::FromInt64(value.value.int_value, 0);
+        const std::string encoded = num.ToPgBinary();
+        AppendUint32(wire_out, static_cast<uint32_t>(encoded.size()));
+        wire_out->append(encoded);
+        return Status::kSuccess;
+      }
       if (value.IsUnsigned() && value.value.int_value < 0) {
         return StatusError(
             StatusCode::kIsInfinity,
@@ -538,6 +564,32 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.int_value));
       return Status::kSuccess;
     case ValueType::kDouble:
+      if (pg_type_oid == kPgNumericTypeOid) {
+        const double d = value.value.double_value;
+        if (std::isnan(d)) {
+          // PostgreSQL NUMERIC NaN: ndigits=0, weight=0, sign=0xC000, dscale=0.
+          AppendUint32(wire_out, 8);
+          AppendUint16(wire_out, 0);
+          AppendUint16(wire_out, 0);
+          AppendUint16(wire_out, 0xC000);
+          AppendUint16(wire_out, 0);
+          return Status::kSuccess;
+        }
+        if (std::isinf(d)) {
+          // PostgreSQL NUMERIC +/-Infinity: sign=0xD000 (+Inf) / 0xF000 (-Inf).
+          AppendUint32(wire_out, 8);
+          AppendUint16(wire_out, 0);
+          AppendUint16(wire_out, 0);
+          AppendUint16(wire_out, d > 0 ? 0xD000 : 0xF000);
+          AppendUint16(wire_out, 0);
+          return Status::kSuccess;
+        }
+        ASSIGN_OR_RETURN(Numeric128, num, Numeric128::FromDouble(d));
+        const std::string encoded = num.ToPgBinary();
+        AppendUint32(wire_out, static_cast<uint32_t>(encoded.size()));
+        wire_out->append(encoded);
+        return Status::kSuccess;
+      }
       if (pg_type_oid == 700) {
         const auto f = static_cast<float>(value.value.double_value);
         AppendUint32(wire_out, 4);
@@ -547,6 +599,12 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
       AppendUint32(wire_out, 8);
       AppendUint64(wire_out, std::bit_cast<uint64_t>(value.value.double_value));
       return Status::kSuccess;
+    case ValueType::kNumeric: {
+      const std::string encoded = value.value.numeric_value.ToPgBinary();
+      AppendUint32(wire_out, static_cast<uint32_t>(encoded.size()));
+      wire_out->append(encoded);
+      return Status::kSuccess;
+    }
     case ValueType::kDate: {
       const auto pg_days =
           static_cast<int32_t>(value.DateDays() - kPgDateEpochOffsetDays);
@@ -590,7 +648,8 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
       return Status::kSuccess;
     }
     case ValueType::kNull:
-    case ValueType::kArray: {
+    case ValueType::kArray:
+    case ValueType::kStruct: {
       const std::string text = value.AsString();
       if (text.size() > std::numeric_limits<uint32_t>::max()) {
         return StatusError(
@@ -1352,6 +1411,10 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
       if (!col.IsHeterogeneous()) {
         switch (col.Type()) {
           case ValueType::kInt64: {
+            if (col_oid == kPgNumericTypeOid) {
+              break;  // Route NUMERIC OID payloads through
+                      // TryAppendBinaryValue.
+            }
             if (col_oid == kPgBoolTypeOid) {
               std::array<char, 5> cell{};
               WriteBe32(cell.data(), 1);
@@ -1367,6 +1430,10 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
             continue;
           }
           case ValueType::kDouble: {
+            if (col_oid == kPgNumericTypeOid) {
+              break;  // Route NUMERIC OID payloads through
+                      // TryAppendBinaryValue.
+            }
             if (col_oid == 700) {
               const auto f = static_cast<float>(col.DoubleData()[row_idx]);
               std::array<char, 8> cell{};
@@ -1609,14 +1676,18 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
         // go through AppendDataRowFromChunk's per-row range validation.
         // BOOL columns encode as 1-byte values rather than 8-byte int8.
         if (col.IsUnsigned() ||
-            (c < columns.size() && columns[c].pg_type_oid == kPgBoolTypeOid)) {
+            (c < columns.size() &&
+             (columns[c].pg_type_oid == kPgBoolTypeOid ||
+              columns[c].pg_type_oid == kPgNumericTypeOid))) {
           all_fixed_binary = false;
           break;
         }
         fixed_row_bytes += 12;  // uint32(8) + 8 bytes.
         break;
       case ValueType::kDouble:
-        if (c < columns.size() && columns[c].pg_type_oid == 700) {
+        if (c < columns.size() &&
+            (columns[c].pg_type_oid == 700 ||
+             columns[c].pg_type_oid == kPgNumericTypeOid)) {
           all_fixed_binary = false;
           break;
         }

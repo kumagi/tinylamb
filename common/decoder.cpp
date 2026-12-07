@@ -124,7 +124,7 @@ Decoder& Decoder::operator>>(ValueType& v) {
   uint8_t raw = 0;
   is_->read(reinterpret_cast<char*>(&raw), sizeof(raw));
   if (is_->gcount() != static_cast<std::streamsize>(sizeof(raw)) ||
-      raw > static_cast<uint8_t>(ValueType::kBytes)) {
+      raw > static_cast<uint8_t>(ValueType::kNumeric)) {
     v = ValueType::kNull;
     is_->setstate(std::ios::failbit);
     return *this;

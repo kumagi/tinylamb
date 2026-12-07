@@ -52,6 +52,9 @@ double DoubleSumInput(const Value& value) {
   if (value.type == ValueType::kDouble) {
     return value.value.double_value;
   }
+  if (value.type == ValueType::kNumeric) {
+    return value.value.numeric_value.ToDouble();
+  }
   return value.IsUnsigned()
              ? static_cast<double>(static_cast<uint64_t>(value.value.int_value))
              : static_cast<double>(value.value.int_value);
@@ -70,6 +73,10 @@ StatusOr<double> CheckedDoubleSumOperand(double lhs, double rhs, double value) {
 StatusOr<platform::ExtendedFloat> StatInputToLongDouble(const Value& value) {
   if (value.type == ValueType::kDouble) {
     return static_cast<platform::ExtendedFloat>(value.value.double_value);
+  }
+  if (value.type == ValueType::kNumeric) {
+    return static_cast<platform::ExtendedFloat>(
+        value.value.numeric_value.ToDouble());
   }
   if (value.type == ValueType::kInt64 || value.type == ValueType::kDate) {
     if (value.IsUnsigned()) {
@@ -269,7 +276,8 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
       aggregate.GetType() == AggregationType::kAvg) {
     // SUM/AVG are numeric aggregates; reading the union of a non-numeric
     // value would be garbage.
-    if (value.type != ValueType::kInt64 && value.type != ValueType::kDouble) {
+    if (value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
+        value.type != ValueType::kNumeric) {
       return StatusError(StatusCode::kInvalidArgument,
                          "numeric value required");
     }
@@ -289,6 +297,27 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
             CheckedDoubleSumAdd(DoubleSumInput(state->values[index]),
                                 DoubleSumInput(value)));
         state->values[index] = Value(next);
+      } else if (state->values[index].type == ValueType::kNumeric ||
+                 value.type == ValueType::kNumeric) {
+        const Numeric128 lhs =
+            state->values[index].type == ValueType::kNumeric
+                ? state->values[index].value.numeric_value
+                : (state->values[index].IsUnsigned()
+                       ? Numeric128::FromUint64(
+                             static_cast<uint64_t>(
+                                 state->values[index].value.int_value),
+                             0)
+                       : Numeric128::FromInt64(
+                             state->values[index].value.int_value, 0));
+        const Numeric128 rhs =
+            value.type == ValueType::kNumeric
+                ? value.value.numeric_value
+                : (value.IsUnsigned()
+                       ? Numeric128::FromUint64(
+                             static_cast<uint64_t>(value.value.int_value), 0)
+                       : Numeric128::FromInt64(value.value.int_value, 0));
+        ASSIGN_OR_RETURN(Numeric128, next, Numeric128::Add(lhs, rhs));
+        state->values[index] = Value::Numeric(next);
       } else {
         // Same Status (kIsInfinity) as the serial executor, and no exception
         // on the main-thread Merge replay, which runs outside any try/catch.
@@ -299,13 +328,44 @@ Status ParallelAggregationExecutor::AccumulateValue(PartialState* state,
       }
       break;
     case AggregationType::kAvg:
-      state->values[index].value.double_value +=
-          value.type == ValueType::kDouble
-              ? value.value.double_value
-              : (value.IsUnsigned()
-                     ? static_cast<double>(
-                           static_cast<uint64_t>(value.value.int_value))
-                     : static_cast<double>(value.value.int_value));
+      if (value.type == ValueType::kNumeric) {
+        if (state->counts[index] == 0) {
+          state->values[index] = value;
+        } else if (state->values[index].type == ValueType::kNumeric) {
+          ASSIGN_OR_RETURN(
+              Numeric128, next,
+              Numeric128::Add(state->values[index].value.numeric_value,
+                              value.value.numeric_value));
+          state->values[index] = Value::Numeric(next);
+        } else {
+          state->values[index].value.double_value +=
+              value.value.numeric_value.ToDouble();
+        }
+      } else if (state->values[index].type == ValueType::kNumeric) {
+        if (value.type == ValueType::kDouble) {
+          state->values[index] =
+              Value(state->values[index].value.numeric_value.ToDouble() +
+                    value.value.double_value);
+        } else {
+          const Numeric128 rhs =
+              value.IsUnsigned()
+                  ? Numeric128::FromUint64(
+                        static_cast<uint64_t>(value.value.int_value), 0)
+                  : Numeric128::FromInt64(value.value.int_value, 0);
+          ASSIGN_OR_RETURN(
+              Numeric128, next,
+              Numeric128::Add(state->values[index].value.numeric_value, rhs));
+          state->values[index] = Value::Numeric(next);
+        }
+      } else {
+        state->values[index].value.double_value +=
+            value.type == ValueType::kDouble
+                ? value.value.double_value
+                : (value.IsUnsigned()
+                       ? static_cast<double>(
+                             static_cast<uint64_t>(value.value.int_value))
+                       : static_cast<double>(value.value.int_value));
+      }
       ++state->counts[index];
       break;
     case AggregationType::kMin:
@@ -1449,9 +1509,37 @@ Status ParallelAggregationExecutor::Merge(PartialState* destination,
         }
         break;
       case AggregationType::kAvg:
-        destination->values[index].value.double_value +=
-            source.values[index].value.double_value;
-        destination->counts[index] += source.counts[index];
+        if (source.counts[index] == 0) {
+          break;
+        }
+        if (destination->counts[index] == 0) {
+          destination->values[index] = source.values[index];
+          destination->counts[index] = source.counts[index];
+        } else if (destination->values[index].type == ValueType::kNumeric &&
+                   source.values[index].type == ValueType::kNumeric) {
+          ASSIGN_OR_RETURN(
+              Numeric128, next,
+              Numeric128::Add(destination->values[index].value.numeric_value,
+                              source.values[index].value.numeric_value));
+          destination->values[index] = Value::Numeric(next);
+          destination->counts[index] += source.counts[index];
+        } else if (destination->values[index].type == ValueType::kNumeric ||
+                   source.values[index].type == ValueType::kNumeric) {
+          const double lhs =
+              destination->values[index].type == ValueType::kNumeric
+                  ? destination->values[index].value.numeric_value.ToDouble()
+                  : destination->values[index].value.double_value;
+          const double rhs =
+              source.values[index].type == ValueType::kNumeric
+                  ? source.values[index].value.numeric_value.ToDouble()
+                  : source.values[index].value.double_value;
+          destination->values[index] = Value(lhs + rhs);
+          destination->counts[index] += source.counts[index];
+        } else {
+          destination->values[index].value.double_value +=
+              source.values[index].value.double_value;
+          destination->counts[index] += source.counts[index];
+        }
         break;
       case AggregationType::kMin:
         // NaN-aware merge: a NaN partial must win (and a NaN destination
@@ -1674,6 +1762,15 @@ Row ParallelAggregationExecutor::Finalize(PartialState&& state) const {
     }
     if (state.counts[index] == 0) {
       state.values[index] = Value();
+    } else if (state.values[index].type == ValueType::kNumeric) {
+      StatusOr<Numeric128> avg =
+          Numeric128::Divide(state.values[index].value.numeric_value,
+                             Numeric128::FromInt64(state.counts[index], 0));
+      state.values[index] =
+          avg.HasValue()
+              ? Value::Numeric(avg.Value())
+              : Value(state.values[index].value.numeric_value.ToDouble() /
+                      static_cast<double>(state.counts[index]));
     } else {
       state.values[index].value.double_value /=
           static_cast<double>(state.counts[index]);

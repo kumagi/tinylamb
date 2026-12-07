@@ -2364,4 +2364,115 @@ TEST(ValueTest, PeekSerializedSizeAcceptsArrayOfVectorElements) {
   EXPECT_TRUE(decoded[0].ArrayElements()[1].IsNull());
 }
 
+TEST(ValueTest, NumericRoundTripOrderingHashAndMemcomparable) {
+  const auto n_neg = Numeric128::Parse("-12345678901234567890.5", 38, 9);
+  const auto n_zero = Numeric128::Zero(4);
+  const auto n_one_s1 = Numeric128::Parse("1.0", 38, 1);
+  const auto n_one_s2 = Numeric128::Parse("1.00", 38, 2);
+  const auto n_big_int = Numeric128::Parse("9007199254740993", 38, 0);
+  const auto n_big_int_plus1 = Numeric128::Parse("9007199254740994", 38, 0);
+  ASSERT_TRUE(n_neg.HasValue());
+  ASSERT_TRUE(n_one_s1.HasValue());
+  ASSERT_TRUE(n_one_s2.HasValue());
+  ASSERT_TRUE(n_big_int.HasValue());
+  ASSERT_TRUE(n_big_int_plus1.HasValue());
+
+  const Value v_neg = Value::Numeric(n_neg.Value());
+  const Value v_zero = Value::Numeric(n_zero);
+  const Value v_one_s1 = Value::Numeric(n_one_s1.Value());
+  const Value v_one_s2 = Value::Numeric(n_one_s2.Value());
+  const Value v_big = Value::Numeric(n_big_int.Value());
+  const Value v_big_p1 = Value::Numeric(n_big_int_plus1.Value());
+
+  EXPECT_EQ(ValueTypeToString(ValueType::kNumeric), "Numeric");
+  EXPECT_EQ(ElementSqlTypeName(ValueType::kNumeric), "NUMERIC");
+  EXPECT_TRUE(v_neg.IsNumeric());
+  EXPECT_EQ(v_neg.AsNumeric(), n_neg.Value());
+  EXPECT_EQ(v_neg.AsString(), "-12345678901234567890.5");
+  EXPECT_FALSE(v_zero.Truthy());
+  EXPECT_TRUE(v_one_s1.Truthy());
+
+  EXPECT_EQ(v_one_s1, v_one_s2);
+  EXPECT_EQ(std::hash<Value>{}(v_one_s1), std::hash<Value>{}(v_one_s2));
+  EXPECT_EQ(CompareForOrderBy(v_one_s1, v_one_s2), 0);
+  EXPECT_LT(v_neg, v_zero);
+  EXPECT_LT(v_zero, v_one_s1);
+  EXPECT_LT(v_big, v_big_p1);
+
+  const Value int_exact(int64_t{9007199254740993LL});
+  const Value int_smaller(int64_t{9007199254740992LL});
+  const Value dbl_9007199254740992(9007199254740992.0);
+  EXPECT_EQ(v_big, int_exact);
+  EXPECT_EQ(int_exact, v_big);
+  EXPECT_GT(v_big, int_smaller);
+  EXPECT_LT(int_smaller, v_big);
+  EXPECT_NE(v_big, dbl_9007199254740992);
+  EXPECT_GT(v_big, dbl_9007199254740992);
+  EXPECT_LT(dbl_9007199254740992, v_big);
+  EXPECT_EQ(v_one_s1, Value(1.0));
+  EXPECT_EQ(Value(1.0), v_one_s2);
+
+  std::string raw_buf(v_neg.Size(), '\0');
+  const size_t raw_written = v_neg.Serialize(raw_buf.data());
+  Value raw_decoded;
+  Status raw_st = Status::kSuccess;
+  const size_t raw_consumed =
+      raw_decoded.DeserializeInto(raw_buf.data(), ValueType::kNumeric, &raw_st);
+  const auto skipped =
+      Value::TrySkipSerialized(raw_buf.data(), ValueType::kNumeric);
+
+  EXPECT_EQ(raw_written, Numeric128::kSerializedSize);
+  EXPECT_EQ(raw_st, Status::kSuccess);
+  EXPECT_EQ(raw_consumed, raw_written);
+  ASSERT_TRUE(skipped.HasValue());
+  EXPECT_EQ(skipped.Value(), raw_written);
+  EXPECT_EQ(raw_decoded, v_neg);
+
+  const Value arr = Value::Array({v_neg, Value(), v_one_s1}, "NUMERIC");
+  const Schema sc(
+      "t", {Column("n", ValueType::kNumeric), Column("a", ValueType::kArray)});
+  const Row row({v_big, arr});
+  std::string row_buf(row.Size(), '\0');
+  const size_t row_written = row.Serialize(row_buf.data());
+  const size_t peeked =
+      Row::PeekSerializedSize(row_buf.data(), row_buf.size(), sc);
+  Row row_decoded;
+  const size_t row_consumed =
+      row_decoded.DeserializeBounded(row_buf.data(), row_buf.size(), sc);
+
+  EXPECT_EQ(peeked, row_written);
+  EXPECT_EQ(row_consumed, row_written);
+  EXPECT_EQ(row_decoded[0], v_big);
+  EXPECT_EQ(row_decoded[1], arr);
+
+  std::stringstream ss;
+  Encoder enc(ss);
+  enc << v_neg;
+  Decoder dec(ss);
+  Value stream_decoded;
+  dec >> stream_decoded;
+
+  EXPECT_FALSE(dec.Failed());
+  EXPECT_EQ(stream_decoded, v_neg);
+
+  const std::string m_neg = v_neg.EncodeMemcomparableFormat();
+  const std::string m_zero = v_zero.EncodeMemcomparableFormat();
+  const std::string m_one_s1 = v_one_s1.EncodeMemcomparableFormat();
+  const std::string m_one_s2 = v_one_s2.EncodeMemcomparableFormat();
+  const std::string m_big = v_big.EncodeMemcomparableFormat();
+  const std::string m_big_p1 = v_big_p1.EncodeMemcomparableFormat();
+
+  EXPECT_EQ(m_one_s1, m_one_s2);
+  EXPECT_LT(m_neg, m_zero);
+  EXPECT_LT(m_zero, m_one_s1);
+  EXPECT_LT(m_one_s1, m_big);
+  EXPECT_LT(m_big, m_big_p1);
+
+  Value mem_decoded;
+  const auto mem_consumed = mem_decoded.TryDecodeMemcomparableFormat(m_neg);
+  ASSERT_TRUE(mem_consumed.HasValue());
+  EXPECT_EQ(mem_consumed.Value(), m_neg.size());
+  EXPECT_EQ(mem_decoded, v_neg);
+}
+
 }  // namespace tinylamb

@@ -1651,6 +1651,11 @@ size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
         throw std::runtime_error("row exceeds available bytes");
       }
       return need + sizeof(int64_t);
+    case ValueType::kNumeric:
+      if (max_len - need < Numeric128::kSerializedSize) {
+        throw std::runtime_error("row exceeds available bytes");
+      }
+      return need + Numeric128::kSerializedSize;
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       if (max_len - need < sizeof(bin_size_t)) {
@@ -1697,10 +1702,18 @@ size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
           throw std::runtime_error("truncated array element type byte");
         }
         const auto encoded_type = static_cast<uint8_t>(src[need++]);
-        if ((encoded_type >> 3) > 5) {
+        if ((encoded_type & 0x80U) != 0U) {
           throw std::runtime_error("invalid array element tag");
         }
-        const auto elem_vt = static_cast<ValueType>(encoded_type & 7);
+        const auto elem_coll =
+            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
+        const auto raw_elem_vt = static_cast<uint8_t>(
+            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
+        if (elem_coll > 5 ||
+            raw_elem_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
+          throw std::runtime_error("invalid array element tag");
+        }
+        const auto elem_vt = static_cast<ValueType>(raw_elem_vt);
         need = PeekValueSerializedSize(src, max_len, need, elem_vt, depth + 1);
       }
       return need;

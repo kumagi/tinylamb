@@ -1856,7 +1856,8 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             // non-numeric value would be garbage (SUM(varchar) must not
             // degrade to string concatenation).
             if (val.type != ValueType::kInt64 &&
-                val.type != ValueType::kDouble) {
+                val.type != ValueType::kDouble &&
+                val.type != ValueType::kNumeric) {
               return FailWith(StatusError(StatusCode::kInvalidArgument,
 
                                           "numeric value required"));
@@ -1877,6 +1878,33 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
                 return FailWith(next.GetStatus());
               }
               results[i] = Value(next.Value());
+            } else if ((val.type == ValueType::kNumeric ||
+                        results[i].type == ValueType::kNumeric) &&
+                       val.type != ValueType::kDouble &&
+                       results[i].type != ValueType::kDouble) {
+              const Numeric128 lhs =
+                  results[i].type == ValueType::kNumeric
+                      ? results[i].value.numeric_value
+                      : (results[i].IsUnsigned()
+                             ? Numeric128::FromUint64(
+                                   static_cast<uint64_t>(
+                                       results[i].value.int_value),
+                                   0)
+                             : Numeric128::FromInt64(results[i].value.int_value,
+                                                     0));
+              const Numeric128 rhs =
+                  val.type == ValueType::kNumeric
+                      ? val.value.numeric_value
+                      : (val.IsUnsigned()
+                             ? Numeric128::FromUint64(
+                                   static_cast<uint64_t>(val.value.int_value),
+                                   0)
+                             : Numeric128::FromInt64(val.value.int_value, 0));
+              StatusOr<Numeric128> next = Numeric128::Add(lhs, rhs);
+              if (!next.HasValue()) {
+                return FailWith(next.GetStatus());
+              }
+              results[i] = Value::Numeric(next.Value());
             } else {
               // TryArithmetic reports INT64 overflow as a Status (the
               // throwing operator+ would escape NextBatch as an exception).
@@ -1889,13 +1917,46 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
             }
             break;
           case AggregationType::kAvg:
-            results[i].value.double_value +=
-                val.type == ValueType::kDouble
-                    ? val.value.double_value
-                    : (val.IsUnsigned()
-                           ? static_cast<double>(
-                                 static_cast<uint64_t>(val.value.int_value))
-                           : static_cast<double>(val.value.int_value));
+            if (val.type == ValueType::kNumeric) {
+              if (counts[i] == 0) {
+                results[i] = val;
+              } else if (results[i].type == ValueType::kNumeric) {
+                StatusOr<Numeric128> next = Numeric128::Add(
+                    results[i].value.numeric_value, val.value.numeric_value);
+                if (!next.HasValue()) {
+                  return FailWith(next.GetStatus());
+                }
+                results[i] = Value::Numeric(next.Value());
+              } else {
+                results[i].value.double_value +=
+                    val.value.numeric_value.ToDouble();
+              }
+            } else if (results[i].type == ValueType::kNumeric) {
+              if (val.type == ValueType::kDouble) {
+                results[i] = Value(results[i].value.numeric_value.ToDouble() +
+                                   val.value.double_value);
+              } else {
+                const Numeric128 rhs =
+                    val.IsUnsigned()
+                        ? Numeric128::FromUint64(
+                              static_cast<uint64_t>(val.value.int_value), 0)
+                        : Numeric128::FromInt64(val.value.int_value, 0);
+                StatusOr<Numeric128> next =
+                    Numeric128::Add(results[i].value.numeric_value, rhs);
+                if (!next.HasValue()) {
+                  return FailWith(next.GetStatus());
+                }
+                results[i] = Value::Numeric(next.Value());
+              }
+            } else {
+              results[i].value.double_value +=
+                  val.type == ValueType::kDouble
+                      ? val.value.double_value
+                      : (val.IsUnsigned()
+                             ? static_cast<double>(
+                                   static_cast<uint64_t>(val.value.int_value))
+                             : static_cast<double>(val.value.int_value));
+            }
             ++counts[i];
             break;
           case AggregationType::kMin:
@@ -2000,6 +2061,14 @@ bool AggregationExecutor::NextGeneric(Row* dst) {
       case AggregationType::kAvg:
         if (counts[i] == 0) {
           results[i] = Value();
+        } else if (results[i].type == ValueType::kNumeric) {
+          StatusOr<Numeric128> avg =
+              Numeric128::Divide(results[i].value.numeric_value,
+                                 Numeric128::FromInt64(counts[i], 0));
+          if (!avg.HasValue()) {
+            return FailWith(avg.GetStatus());
+          }
+          results[i] = Value::Numeric(avg.Value());
         } else {
           results[i].value.double_value /= static_cast<double>(counts[i]);
         }

@@ -1754,6 +1754,8 @@ class SlidingMinMax {
       return value.IsUnsigned() ? "UINT64" : "INT64";
     case ValueType::kDouble:
       return "FLOAT64";
+    case ValueType::kNumeric:
+      return "NUMERIC";
     case ValueType::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
     case ValueType::kDate:

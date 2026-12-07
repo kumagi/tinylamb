@@ -1189,8 +1189,10 @@ TEST_F(SqlEngineExtraTest, TypeParametersAndFloat32EndToEndAndReopen) {
         rows[0][0].value.double_value,
         static_cast<double>(static_cast<float>(1.234567890123456)));
     EXPECT_EQ(rows[0][1].value.varchar_value, "あいう");
-    EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 12.35);
-    EXPECT_DOUBLE_EQ(rows[0][3].value.double_value, 9.877);
+    EXPECT_EQ(rows[0][2].type, ValueType::kNumeric);
+    EXPECT_EQ(rows[0][2].AsNumeric().ToString(), "12.35");
+    EXPECT_EQ(rows[0][3].type, ValueType::kNumeric);
+    EXPECT_EQ(rows[0][3].AsNumeric().ToString(), "9.877");
   }
 
   // UPDATE enforces type parameters and rounding.
@@ -1212,7 +1214,8 @@ TEST_F(SqlEngineExtraTest, TypeParametersAndFloat32EndToEndAndReopen) {
     ASSERT_EQ(rows.size(), 1U);
     EXPECT_DOUBLE_EQ(rows[0][0].value.double_value,
                      static_cast<double>(static_cast<float>(3.1415926535)));
-    EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, 45.68);
+    EXPECT_EQ(rows[0][1].type, ValueType::kNumeric);
+    EXPECT_EQ(rows[0][1].AsNumeric().ToString(), "45.68");
   }
 
   // MERGE enforces type parameters on both UPDATE and INSERT actions.
@@ -1267,7 +1270,8 @@ TEST_F(SqlEngineExtraTest, TypeParametersAndFloat32EndToEndAndReopen) {
   ASSERT_TRUE(after.HasValue()) << engine_->LastError();
   auto rows = after.Value().Collect();
   ASSERT_EQ(rows.size(), 1U);
-  EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, 7.9);
+  EXPECT_EQ(rows[0][1].type, ValueType::kNumeric);
+  EXPECT_EQ(rows[0][1].AsNumeric().ToString(), "7.9");
 }
 
 }  // namespace tinylamb

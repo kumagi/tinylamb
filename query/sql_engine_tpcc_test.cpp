@@ -117,7 +117,8 @@ TEST_F(SqlEngineTpccTest, ExecutesAllTransactionQueryShapes) {
   const auto w_tax =
       Run(*database_, context, "SELECT w_tax FROM warehouse WHERE w_id = 1;");
   ASSERT_EQ(w_tax.size(), 1U);
-  EXPECT_EQ(w_tax[0][0], Value(0.1));
+  ASSERT_TRUE(w_tax[0][0].IsNumeric());
+  EXPECT_EQ(w_tax[0][0].AsNumeric(), Numeric128::Parse("0.1").Value());
   Run(*database_, context,
       "UPDATE district SET d_next_o_id = d_next_o_id + 1 "
       "WHERE d_w_id = 1 AND d_id = 1;");
@@ -190,7 +191,8 @@ TEST_F(SqlEngineTpccTest, ExecutesAllTransactionQueryShapes) {
   auto amount = Run(*database_, context,
                     "SELECT SUM(ol_amount) AS total FROM order_line "
                     "WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id = 100;");
-  EXPECT_EQ(amount[0][0], Value(42.5));
+  ASSERT_TRUE(amount[0][0].IsNumeric());
+  EXPECT_EQ(amount[0][0].AsNumeric(), Numeric128::Parse("42.5").Value());
   Run(*database_, context,
       "UPDATE customer SET c_balance = c_balance + 42.5, "
       "c_delivery_cnt = c_delivery_cnt + 1 "

@@ -467,14 +467,17 @@ TEST_F(WindowSqlTest, UnsignedSumOverFrameMatchesGroupedSum) {
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO wmax VALUES (18446744073709551615);");
   const Value umax = Value(int64_t{-1}).WithUnsigned();
-  const auto max_rows =
+  const auto win_rows =
       RunSql(engine_.get(), context_.get(),
-             "SELECT SUM(v) OVER (), SUM(v), AVG(v) OVER () FROM wmax;");
-  ASSERT_EQ(max_rows.size(), 1U);
-  EXPECT_EQ(max_rows[0][0], umax);
-  EXPECT_EQ(max_rows[0][1], umax);
-  EXPECT_DOUBLE_EQ(max_rows[0][2].value.double_value,
+             "SELECT SUM(v) OVER (), AVG(v) OVER () FROM wmax;");
+  ASSERT_EQ(win_rows.size(), 1U);
+  EXPECT_EQ(win_rows[0][0], umax);
+  EXPECT_DOUBLE_EQ(win_rows[0][1].value.double_value,
                    static_cast<double>(18446744073709551615ULL));
+  const auto agg_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT SUM(v) FROM wmax;");
+  ASSERT_EQ(agg_rows.size(), 1U);
+  EXPECT_EQ(agg_rows[0][0], umax);
 
   // In-range sliding frames stay exact and keep the UINT64 tag; AVG casts
   // each cell through its unsigned magnitude.

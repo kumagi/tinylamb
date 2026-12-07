@@ -137,6 +137,7 @@ std::optional<BytecodeOp> BinaryOpcode(ValueType type) {
     case ValueType::kBytes:
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
     case ValueType::kNull:
       return std::nullopt;
   }
@@ -408,6 +409,7 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           const ValueType rt = ValueTypeFor(bin.Right()->ResultType(schema));
           if (lt == ValueType::kArray || rt == ValueType::kArray ||
               lt == ValueType::kStruct || rt == ValueType::kStruct ||
+              lt == ValueType::kNumeric || rt == ValueType::kNumeric ||
               lt == ValueType::kNull || rt == ValueType::kNull) {
             return false;
           }
@@ -505,6 +507,7 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
       }
       const ValueType ct = ValueTypeFor(in.child_->ResultType(schema));
       if (ct == ValueType::kArray || ct == ValueType::kStruct ||
+          ct == ValueType::kNumeric ||
           (ct == ValueType::kNull && !is_null_literal(in.child_))) {
         return false;
       }
@@ -1045,11 +1048,19 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
           std::cmp_greater(offset, std::numeric_limits<uint16_t>::max())) {
         return false;
       }
+      if (schema.GetColumn(static_cast<size_t>(offset)).Type() ==
+          ValueType::kNumeric) {
+        return false;
+      }
       program->AddInstruction({.opcode = BytecodeOp::kLoadColumn,
                                .operand = static_cast<uint16_t>(offset)});
       return true;
     }
     case TypeTag::kConstantValue: {
+      if (expression->AsConstantValue().GetValue().type ==
+          ValueType::kNumeric) {
+        return false;
+      }
       uint16_t offset = 0;
       if (!program->AddConstant(expression->AsConstantValue().GetValue(),
                                 &offset)) {
@@ -1818,6 +1829,9 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kCastExp: {
       const CastExpression& cast = expression->AsCastExpression();
+      if (cast.TargetValueType() == ValueType::kNumeric) {
+        return false;
+      }
       auto to_upper = [](std::string_view text) {
         std::string out;
         out.reserve(text.size());
@@ -2326,6 +2340,7 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
     case TypeTag::kConstantValue: {
       const Value& value = expression->AsConstantValue().GetValue();
       if (value.type == ValueType::kArray || value.type == ValueType::kStruct ||
+          value.type == ValueType::kNumeric ||
           (value.type == ValueType::kVarChar &&
            value.value.varchar_value.size() > 16384)) {
         return false;
@@ -6093,7 +6108,8 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       return true;
     }
     if (sink->type == ValueType::kNull) {
-      if (slot.type == ValueType::kArray || slot.type == ValueType::kStruct) {
+      if (slot.type == ValueType::kArray || slot.type == ValueType::kStruct ||
+          slot.type == ValueType::kNumeric) {
         return false;
       }
       sink->type = slot.type;

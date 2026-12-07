@@ -188,9 +188,10 @@ Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
     return StatusError(StatusCode::kTooBigData,
                        "value nesting depth exceeds spill codec limit");
   }
-  const auto tag =
-      static_cast<uint8_t>((static_cast<uint8_t>(val.type) & 0x07U) |
-                           ((val.Collation() & 0x07U) << 3));
+  const auto raw_type = static_cast<uint8_t>(val.type);
+  const auto tag = static_cast<uint8_t>((raw_type & 0x07U) |
+                                        ((val.Collation() & 0x07U) << 3U) |
+                                        ((raw_type & 0x08U) << 3U));
   AppendPod(tag, dst);
   switch (val.type) {
     case ValueType::kNull:
@@ -202,6 +203,12 @@ Status EncodeValueImpl(const Value& val, std::string* dst, int depth) {
     case ValueType::kDouble:
       AppendPod(val.value.double_value, dst);
       return Status::kSuccess;
+    case ValueType::kNumeric: {
+      std::array<char, Numeric128::kSerializedSize> buf{};
+      val.value.numeric_value.SerializeTo(buf.data());
+      dst->append(buf.data(), buf.size());
+      return Status::kSuccess;
+    }
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       if (val.value.varchar_value.size() >
@@ -273,8 +280,14 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
   // EncodeValueImpl and Value::CheckSerializableWithDepth).
   uint8_t tag = 0;
   RETURN_IF_FAIL(src->ReadPod(&tag));
-  const auto vt = static_cast<ValueType>(tag & 0x07U);
-  const uint8_t collation = (tag >> 3) & 0x07U;
+  if ((tag & 0x80U) != 0U) {
+    return StatusError(StatusCode::kCorrupt,
+                       "invalid tag byte in row spill stream");
+  }
+  const auto raw_vt =
+      static_cast<uint8_t>((tag & 0x07U) | ((tag & 0x40U) >> 3U));
+  const auto vt = static_cast<ValueType>(raw_vt);
+  const uint8_t collation = (tag >> 3U) & 0x07U;
   if (collation > 5) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt collation tag in row spill stream");
@@ -284,6 +297,7 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
     case ValueType::kInt64:
     case ValueType::kDate:
     case ValueType::kDouble:
+    case ValueType::kNumeric:
     case ValueType::kVarChar:
     case ValueType::kBytes:
       break;
@@ -332,6 +346,16 @@ StatusOr<Value> DecodeValueImpl(ByteSource* src, int max_depth,
       double d = 0.0;
       RETURN_IF_FAIL(src->ReadPod(&d));
       Value out(d);
+      out.SetCollation(collation);
+      return out;
+    }
+    case ValueType::kNumeric: {
+      std::array<char, Numeric128::kSerializedSize> buf{};
+      RETURN_IF_FAIL(src->ReadPod(&buf));
+      ASSIGN_OR_RETURN(
+          Numeric128, num,
+          Numeric128::TryDeserialize(std::string_view(buf.data(), buf.size())));
+      Value out = Value::Numeric(num);
       out.SetCollation(collation);
       return out;
     }
@@ -521,6 +545,7 @@ size_t EstimateValueMemoryBytes(const Value& val) noexcept {
     case ValueType::kInt64:
     case ValueType::kDate:
     case ValueType::kDouble:
+    case ValueType::kNumeric:
       // Scalar overwrites intentionally retain any prior OwnedValuePayload
       // behind the type tag; include its heap footprint so OOC memory
       // accounting never undercounts reused Value slots.

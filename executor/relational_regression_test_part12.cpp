@@ -1482,10 +1482,10 @@ TEST_F(RelationalRegressionTest,
     ASSERT_SUCCESS(setup.PreCommit());
   }
 
-  const auto rows =
-      RelationalRun(*rs_,
-                    "SELECT c FROM (SELECT k, COUNT(*) AS c FROM ImpAggBase) s "
-                    "WHERE s.k = 1;");
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT c FROM (SELECT MIN(k) AS k, COUNT(*) AS c FROM ImpAggBase) s "
+      "WHERE s.k = 1;");
 
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0], Value(int64_t{3}));

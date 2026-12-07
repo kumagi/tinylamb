@@ -29,6 +29,7 @@
 #include "common/platform/endian.hpp"
 #include "common/serdes.hpp"
 #include "common/status_or.hpp"
+#include "type/numeric.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
@@ -263,6 +264,7 @@ class Value {
                                    std::string element_sql_type);
   [[nodiscard]] static Value Struct(
       std::vector<std::pair<std::string, Value>> fields);
+  [[nodiscard]] static Value Numeric(Numeric128 v);
   [[nodiscard]] static Value Bytes(std::string bytes);
   [[nodiscard]] static Value Bytes(std::string_view bytes);
   [[nodiscard]] static Value Bytes(const char* bytes) {
@@ -271,6 +273,7 @@ class Value {
   [[nodiscard]] int64_t DateDays() const;
   [[nodiscard]] bool IsArray() const { return type == ValueType::kArray; }
   [[nodiscard]] bool IsStruct() const { return type == ValueType::kStruct; }
+  [[nodiscard]] bool IsNumeric() const { return type == ValueType::kNumeric; }
   [[nodiscard]] bool IsBytes() const {
     return type == ValueType::kBytes && collation_ != 5;
   }
@@ -289,8 +292,8 @@ class Value {
   }
   [[nodiscard]] const std::vector<Value>& ArrayElements() const;
   [[nodiscard]] const std::string& ArrayElementSqlType() const;
-  [[nodiscard]] const std::vector<std::pair<std::string, Value>>&
-  StructFields() const;
+  [[nodiscard]] const std::vector<std::pair<std::string, Value>>& StructFields()
+      const;
   // The copy/move quartet below keeps scalars (kNull/kInt64/kDouble/kDate) on
   // a straight-line fast path: scalar payloads carry no heap state, so only
   // value/type/collation move.  The heap paths (VarChar/Bytes/Array/Struct)
@@ -301,8 +304,8 @@ class Value {
   // owned_data payload in place: it stays unreachable behind the type tag
   // (bounded to one old payload per slot) and the implicit destructor releases
   // it.
-#define TINYLAMB_VALUE_SCALAR(t)                                         \
-  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes &&             \
+#define TINYLAMB_VALUE_SCALAR(t)                             \
+  ((t) != ValueType::kVarChar && (t) != ValueType::kBytes && \
    (t) != ValueType::kArray && (t) != ValueType::kStruct)
   [[gnu::always_inline]] Value(const Value& o) : value(o.value), type(o.type) {
     if (TINYLAMB_VALUE_SCALAR(type)) [[likely]] {
@@ -442,6 +445,9 @@ class Value {
   // EqualsSlow.
   bool operator==(const Value& rhs) const {
     if (type != rhs.type) [[unlikely]] {
+      if (type == ValueType::kNumeric || rhs.type == ValueType::kNumeric) {
+        return EqualsSlow(rhs);
+      }
       return false;
     }
     switch (type) {
@@ -462,6 +468,9 @@ class Value {
         // compares equal to every other NaN; -0.0 equals +0.0 via ==.
         return std::isnan(l) && std::isnan(r);
       }
+      case ValueType::kNumeric:
+        return Numeric128::Compare(value.numeric_value,
+                                   rhs.value.numeric_value) == 0;
       case ValueType::kVarChar: {
         if (IsInterval() || rhs.IsInterval()) {
           break;
@@ -504,6 +513,9 @@ class Value {
           return value.int_value < rhs.value.int_value;
         case ValueType::kDouble:
           return value.double_value < rhs.value.double_value;
+        case ValueType::kNumeric:
+          return Numeric128::Compare(value.numeric_value,
+                                     rhs.value.numeric_value) < 0;
         case ValueType::kVarChar: {
           // Canonical VARCHAR order (collation tag, ENUM rank, interval
           // parsing) is defined by TryLess/CompareWithCollation. A raw
@@ -606,6 +618,12 @@ class Value {
     }
     return value.double_value;
   }
+  [[nodiscard]] Numeric128 AsNumeric() const {
+    if (type != ValueType::kNumeric) {
+      ThrowAsNumeric();
+    }
+    return value.numeric_value;
+  }
   [[nodiscard]] std::string_view AsStringView() const {
     if (type != ValueType::kVarChar) {
       ThrowAsStringView();
@@ -626,6 +644,7 @@ class Value {
   }
   [[noreturn]] static void ThrowAsInt64();
   [[noreturn]] static void ThrowAsDouble();
+  [[noreturn]] static void ThrowAsNumeric();
   [[noreturn]] static void ThrowAsStringView();
   friend std::ostream& operator<<(std::ostream& o, const Value& v);
 
@@ -655,6 +674,11 @@ class Value {
   void SetDouble(double d) {
     type = ValueType::kDouble;
     value.double_value = d;
+    collation_ = 0;
+  }
+  void SetNumeric(Numeric128 v) {
+    type = ValueType::kNumeric;
+    value.numeric_value = v;
     collation_ = 0;
   }
   void SetString(std::string&& s) {
@@ -776,7 +800,8 @@ class Value {
     int64_t int_value;
     std::string_view varchar_value;
     double double_value;
-  } value{.varchar_value = std::string_view{}};
+    Numeric128 numeric_value;
+  } value{.numeric_value = Numeric128{}};
   ValueType type{ValueType::kNull};
 
  private:

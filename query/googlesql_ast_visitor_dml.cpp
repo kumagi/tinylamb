@@ -1279,8 +1279,9 @@ Status ParseColumnTypeParameters(const GoogleSqlAstNode& type_params,
     info->vector_dimension = static_cast<uint16_t>(dim);
     return Status::kSuccess;
   }
-  if (type == "numeric" || type == "decimal" || type == "bignumeric") {
-    const bool is_big = (type == "bignumeric");
+  if (type == "numeric" || type == "decimal" || type == "bignumeric" ||
+      type == "bigdecimal") {
+    const bool is_big = (type == "bignumeric" || type == "bigdecimal");
     if (params.empty() || params.size() > 2) {
       return AstStatus("GoogleSQL AST: " + type +
                        " accepts 1 or 2 type parameters");
@@ -1400,10 +1401,10 @@ StatusOr<ColumnTypeInfo> ColumnType(const GoogleSqlAstNode& definition) {
     info = ColumnTypeInfo{.type = ValueType::kDouble,
                           .numeric_kind = DeclaredNumericKind::kFloat32};
   } else if (type == "numeric" || type == "decimal") {
-    info = ColumnTypeInfo{.type = ValueType::kDouble,
+    info = ColumnTypeInfo{.type = ValueType::kNumeric,
                           .numeric_kind = DeclaredNumericKind::kNumeric};
-  } else if (type == "bignumeric") {
-    info = ColumnTypeInfo{.type = ValueType::kDouble,
+  } else if (type == "bignumeric" || type == "bigdecimal") {
+    info = ColumnTypeInfo{.type = ValueType::kNumeric,
                           .numeric_kind = DeclaredNumericKind::kBigNumeric};
   } else if (type == "double" || type == "float64") {
     info = ColumnTypeInfo{.type = ValueType::kDouble, .is_unsigned = false};

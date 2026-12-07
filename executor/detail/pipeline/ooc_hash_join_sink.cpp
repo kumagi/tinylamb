@@ -186,6 +186,7 @@ void AppendJoinComparableValue(const Value& v, std::string* out,
     }
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       out->append(v.EncodeMemcomparableFormat());
       break;
     case ValueType::kNull:

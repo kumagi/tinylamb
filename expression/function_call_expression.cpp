@@ -1485,12 +1485,16 @@ StatusOr<Value> FormatFunction(const std::string& name,
         if (arg.IsNull()) {
           saw_null = true;
         } else if (arg.type == ValueType::kInt64 ||
-                   arg.type == ValueType::kDouble) {
+                   arg.type == ValueType::kDouble ||
+                   arg.type == ValueType::kNumeric) {
           int64_t int_val = 0;
           bool is_unsigned = false;
           if (arg.type == ValueType::kInt64) {
             int_val = arg.value.int_value;
             is_unsigned = arg.IsUnsigned();
+          } else if (arg.type == ValueType::kNumeric) {
+            ASSIGN_OR_RETURN(int64_t, iv, arg.AsNumeric().TryToInt64());
+            int_val = iv;
           } else {
             const double d = arg.value.double_value;
             if (!std::isfinite(d) ||
@@ -1546,6 +1550,9 @@ StatusOr<Value> FormatFunction(const std::string& name,
         } else if (arg.type == ValueType::kDouble) {
           formatted_item = FormatFloatingForPrintf(arg.value.double_value, spec,
                                                    static_cast<int>(precision));
+        } else if (arg.type == ValueType::kNumeric) {
+          formatted_item = FormatFloatingForPrintf(
+              arg.AsNumeric().ToDouble(), spec, static_cast<int>(precision));
         } else if (arg.type == ValueType::kInt64) {
           const double d = arg.IsUnsigned()
                                ? static_cast<double>(
@@ -1791,6 +1798,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(result);
     }
+    if (values[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, rounded,
+                       values[0].AsNumeric().Round(digits));
+      return Value::Numeric(rounded);
+    }
     if (values[0].type == ValueType::kDouble) {
       const double val = values[0].value.double_value;
       if (std::isnan(val)) {
@@ -1834,6 +1846,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (v.type == ValueType::kDouble) {
       return SaturatingDoubleToInt64(v.value.double_value);
+    }
+    if (v.type == ValueType::kNumeric) {
+      auto iv = v.AsNumeric().TryToInt64();
+      if (iv.HasValue()) {
+        return iv.Value();
+      }
+      return SaturatingDoubleToInt64(v.AsNumeric().ToDouble());
     }
     if (v.type == ValueType::kVarChar) {
       // from_chars parses directly from the string_view: no per-row heap
@@ -2125,6 +2144,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             return v.IsUnsigned() ? "UINT64" : "INT64";
           case ValueType::kDouble:
             return "DOUBLE";
+          case ValueType::kNumeric:
+            return "NUMERIC";
           case ValueType::kVarChar:
             return "STRING";
           case ValueType::kBytes:
@@ -2454,11 +2475,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     // ARRAY), so copying it on every new maximum/minimum is wasteful.
     const Value* best = values.data();
     const auto numeric = [](const Value& val) {
-      return val.type == ValueType::kInt64 || val.type == ValueType::kDouble;
+      return val.type == ValueType::kInt64 || val.type == ValueType::kDouble ||
+             val.type == ValueType::kNumeric;
     };
     const auto as_double = [](const Value& val) {
       if (val.type == ValueType::kDouble) {
         return val.value.double_value;
+      }
+      if (val.type == ValueType::kNumeric) {
+        return val.AsNumeric().ToDouble();
       }
       if (val.IsUnsigned()) {
         return static_cast<double>(static_cast<uint64_t>(val.value.int_value));
@@ -2466,8 +2491,18 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return static_cast<double>(val.value.int_value);
     };
     for (size_t i = 1; i < values.size(); ++i) {
-      if (best->type == ValueType::kInt64 &&
-          values[i].type == ValueType::kInt64) {
+      if (best->type == ValueType::kNumeric ||
+          values[i].type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(Value, cmp_val,
+                         TryEvaluateBinary(name_view == "greatest"
+                                               ? BinaryOperation::kGreaterThan
+                                               : BinaryOperation::kLessThan,
+                                           values[i], *best));
+        if (!cmp_val.IsNull() && cmp_val.Truthy()) {
+          best = &values[i];
+        }
+      } else if (best->type == ValueType::kInt64 &&
+                 values[i].type == ValueType::kInt64) {
         const bool takes =
             name_view == "greatest" ? values[i] > *best : values[i] < *best;
         if (takes) {
@@ -2493,14 +2528,24 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     bool has_double = false;
+    bool has_numeric = false;
     for (const auto& val : values) {
       if (val.type == ValueType::kDouble) {
         has_double = true;
-        break;
+      } else if (val.type == ValueType::kNumeric) {
+        has_numeric = true;
       }
     }
-    if (has_double && best->type == ValueType::kInt64) {
+    if (has_double && (best->type == ValueType::kInt64 ||
+                       best->type == ValueType::kNumeric)) {
       return Value(as_double(*best));
+    }
+    if (has_numeric && best->type == ValueType::kInt64) {
+      return Value::Numeric(
+          best->IsUnsigned()
+              ? Numeric128::FromUint64(
+                    static_cast<uint64_t>(best->value.int_value), 0)
+              : Numeric128::FromInt64(best->value.int_value, 0));
     }
     return *best;
   }
@@ -2736,6 +2781,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (val.type == ValueType::kDouble) {
       return val.value.double_value;
     }
+    if (val.type == ValueType::kNumeric) {
+      return val.AsNumeric().ToDouble();
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        fname + " requires numeric argument");
   };
@@ -2760,6 +2808,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].type == ValueType::kDouble) {
       return Value(std::abs(values[0].value.double_value));
+    }
+    if (values[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, abs_val, values[0].AsNumeric().Abs());
+      return Value::Numeric(abs_val);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "ABS requires numeric argument");
@@ -2786,6 +2838,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return Value(v);
       }
       return Value(v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+    }
+    if (values[0].type == ValueType::kNumeric) {
+      return Value::Numeric(
+          Numeric128::FromInt64(values[0].AsNumeric().Sign(), 0));
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "SIGN requires numeric argument");
@@ -2847,6 +2903,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(v / scale * scale);
     }
+    if (values[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, truncated,
+                       values[0].AsNumeric().Trunc(digits));
+      return Value::Numeric(truncated);
+    }
     if (values[0].type == ValueType::kDouble) {
       const double val = values[0].value.double_value;
       if (std::isnan(val)) {
@@ -2877,6 +2938,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].type == ValueType::kDouble) {
       return Value(std::ceil(values[0].value.double_value));
     }
+    if (values[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, c, values[0].AsNumeric().Ceil());
+      return Value::Numeric(c);
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        name + " requires numeric argument");
   }
@@ -2894,6 +2959,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].type == ValueType::kDouble) {
       return Value(std::floor(values[0].value.double_value));
     }
+    if (values[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, f, values[0].AsNumeric().Floor());
+      return Value::Numeric(f);
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        "FLOOR requires numeric argument");
   }
@@ -2904,6 +2973,31 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
+    }
+    if ((values[0].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kNumeric) &&
+        (values[0].type == ValueType::kNumeric ||
+         values[0].type == ValueType::kInt64) &&
+        (values[1].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kInt64)) {
+      const auto to_num = [](const Value& v) {
+        if (v.type == ValueType::kNumeric) {
+          return v.AsNumeric();
+        }
+        return v.IsUnsigned() ? Numeric128::FromUint64(
+                                    static_cast<uint64_t>(v.value.int_value), 0)
+                              : Numeric128::FromInt64(v.value.int_value, 0);
+      };
+      const Numeric128 l = to_num(values[0]);
+      const Numeric128 r = to_num(values[1]);
+      if (r.IsZero()) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero in MOD");
+      }
+      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
+      ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
+      ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(qt, r));
+      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(l, prod));
+      return Value::Numeric(rem);
     }
     if (values[0].type == ValueType::kInt64 &&
         values[1].type == ValueType::kInt64) {
@@ -2969,25 +3063,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     for (const Value& val : values) {
-      if (val.type != ValueType::kInt64 && val.type != ValueType::kDouble) {
+      if (val.type != ValueType::kInt64 && val.type != ValueType::kDouble &&
+          val.type != ValueType::kNumeric) {
         return StatusError(StatusCode::kInvalidArgument,
                            "unsupported argument type for " + name);
       }
     }
-    const double l =
-        values[0].type == ValueType::kInt64
-            ? (values[0].IsUnsigned()
-                   ? static_cast<double>(
-                         static_cast<uint64_t>(values[0].value.int_value))
-                   : static_cast<double>(values[0].value.int_value))
-            : values[0].value.double_value;
-    const double r =
-        values[1].type == ValueType::kInt64
-            ? (values[1].IsUnsigned()
-                   ? static_cast<double>(
-                         static_cast<uint64_t>(values[1].value.int_value))
-                   : static_cast<double>(values[1].value.int_value))
-            : values[1].value.double_value;
+    ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], name));
+    ASSIGN_OR_RETURN(double, r, to_numeric_double(values[1], name));
     if (l < 0.0 && !std::isinf(l) && !std::isnan(r) && std::floor(r) != r) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Floating point error in function: POW");
@@ -3362,6 +3445,29 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(values[0].value.int_value / values[1].value.int_value);
     }
+    if ((values[0].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kNumeric) &&
+        (values[0].type == ValueType::kNumeric ||
+         values[0].type == ValueType::kInt64) &&
+        (values[1].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kInt64)) {
+      const auto to_num = [](const Value& v) {
+        if (v.type == ValueType::kNumeric) {
+          return v.AsNumeric();
+        }
+        return v.IsUnsigned() ? Numeric128::FromUint64(
+                                    static_cast<uint64_t>(v.value.int_value), 0)
+                              : Numeric128::FromInt64(v.value.int_value, 0);
+      };
+      const Numeric128 l = to_num(values[0]);
+      const Numeric128 r = to_num(values[1]);
+      if (r.IsZero()) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero in DIV");
+      }
+      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
+      ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
+      return Value::Numeric(qt);
+    }
     ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], "DIV"));
     ASSIGN_OR_RETURN(double, r, to_numeric_double(values[1], "DIV"));
     if (r == 0.0) {
@@ -3383,6 +3489,29 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "safe_divide" &&
+        (values[0].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kNumeric) &&
+        (values[0].type == ValueType::kNumeric ||
+         values[0].type == ValueType::kInt64) &&
+        (values[1].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kInt64)) {
+      const auto to_num = [](const Value& v) {
+        if (v.type == ValueType::kNumeric) {
+          return v.AsNumeric();
+        }
+        return v.IsUnsigned() ? Numeric128::FromUint64(
+                                    static_cast<uint64_t>(v.value.int_value), 0)
+                              : Numeric128::FromInt64(v.value.int_value, 0);
+      };
+      const Numeric128 l = to_num(values[0]);
+      const Numeric128 r = to_num(values[1]);
+      if (r.IsZero()) {
+        return Value();
+      }
+      auto q = Numeric128::Divide(l, r);
+      return q.HasValue() ? Value::Numeric(q.MoveValue()) : Value();
     }
     ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], name));
     ASSIGN_OR_RETURN(double, r, to_numeric_double(values[1], name));
@@ -5167,11 +5296,34 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     if ((values[0].type != ValueType::kInt64 &&
-         values[0].type != ValueType::kDouble) ||
+         values[0].type != ValueType::kDouble &&
+         values[0].type != ValueType::kNumeric) ||
         (values[1].type != ValueType::kInt64 &&
-         values[1].type != ValueType::kDouble)) {
+         values[1].type != ValueType::kDouble &&
+         values[1].type != ValueType::kNumeric)) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires numeric arguments");
+    }
+    if ((values[0].type == ValueType::kNumeric ||
+         values[1].type == ValueType::kNumeric) &&
+        values[0].type != ValueType::kDouble &&
+        values[1].type != ValueType::kDouble) {
+      const auto to_num = [](const Value& v) {
+        if (v.type == ValueType::kNumeric) {
+          return v.AsNumeric();
+        }
+        return v.IsUnsigned() ? Numeric128::FromUint64(
+                                    static_cast<uint64_t>(v.value.int_value), 0)
+                              : Numeric128::FromInt64(v.value.int_value, 0);
+      };
+      const Numeric128 l = to_num(values[0]);
+      const Numeric128 r = to_num(values[1]);
+      StatusOr<Numeric128> res =
+          name_view == "safe_add"
+              ? Numeric128::Add(l, r)
+              : (name_view == "safe_subtract" ? Numeric128::Subtract(l, r)
+                                              : Numeric128::Multiply(l, r));
+      return res.HasValue() ? Value::Numeric(res.MoveValue()) : Value();
     }
     if (values[0].type == ValueType::kInt64 &&
         values[1].type == ValueType::kInt64) {
@@ -5238,19 +5390,23 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
     }
     const double l =
-        values[0].type == ValueType::kInt64
-            ? (values[0].IsUnsigned()
-                   ? static_cast<double>(
-                         static_cast<uint64_t>(values[0].value.int_value))
-                   : static_cast<double>(values[0].value.int_value))
-            : values[0].value.double_value;
+        values[0].type == ValueType::kNumeric
+            ? values[0].AsNumeric().ToDouble()
+            : (values[0].type == ValueType::kInt64
+                   ? (values[0].IsUnsigned()
+                          ? static_cast<double>(static_cast<uint64_t>(
+                                values[0].value.int_value))
+                          : static_cast<double>(values[0].value.int_value))
+                   : values[0].value.double_value);
     const double r =
-        values[1].type == ValueType::kInt64
-            ? (values[1].IsUnsigned()
-                   ? static_cast<double>(
-                         static_cast<uint64_t>(values[1].value.int_value))
-                   : static_cast<double>(values[1].value.int_value))
-            : values[1].value.double_value;
+        values[1].type == ValueType::kNumeric
+            ? values[1].AsNumeric().ToDouble()
+            : (values[1].type == ValueType::kInt64
+                   ? (values[1].IsUnsigned()
+                          ? static_cast<double>(static_cast<uint64_t>(
+                                values[1].value.int_value))
+                          : static_cast<double>(values[1].value.int_value))
+                   : values[1].value.double_value);
     const double checked = name_view == "safe_add"
                                ? l + r
                                : (name_view == "safe_subtract" ? l - r : l * r);
@@ -5272,9 +5428,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value();
     }
     if (values[0].type != ValueType::kInt64 &&
-        values[0].type != ValueType::kDouble) {
+        values[0].type != ValueType::kDouble &&
+        values[0].type != ValueType::kNumeric) {
       return StatusError(StatusCode::kInvalidArgument,
                          "SAFE_NEGATE requires numeric argument");
+    }
+    if (values[0].type == ValueType::kNumeric) {
+      auto neg = values[0].AsNumeric().Negate();
+      return neg.HasValue() ? Value::Numeric(neg.MoveValue()) : Value();
     }
     if (values[0].type == ValueType::kInt64) {
       if (values[0].IsUnsigned()) {
@@ -6262,9 +6423,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (arg.IsNull()) {
       return Value();
     }
-    if (arg.type == ValueType::kInt64) {
-      // INT64 coerces to FLOAT64 (GoogleSQL: IS_INF(1) is FALSE), and an
-      // integer is never infinite or NaN; matches the relational evaluator.
+    if (arg.type == ValueType::kInt64 || arg.type == ValueType::kNumeric) {
+      // INT64 and NUMERIC coerce to FLOAT64 (GoogleSQL: IS_INF(1) is FALSE),
+      // and neither is ever infinite or NaN; matches the relational evaluator.
       return Value(int64_t{0});
     }
     if (arg.type != ValueType::kDouble) {
@@ -7685,6 +7846,8 @@ StatusOr<std::string> TryEncodeStructMemberJson(const Value& value) {
       return std::string{buffer.data(),
                          static_cast<size_t>(ptr - buffer.data())};
     }
+    case ValueType::kNumeric:
+      return value.AsNumeric().ToString();
     case ValueType::kDate:
       return "\"" + EscapeJsonText(FormatDateDays(value.DateDays())) + "\"";
     case ValueType::kVarChar: {

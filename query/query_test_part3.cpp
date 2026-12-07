@@ -4220,4 +4220,95 @@ TEST_F(QueryTest, GroupByAllowsAnyValueGroupedExpressionsAndPkDependency) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, Numeric128ExactPrecisionRoundingRangeAndAggregates) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  RunSql(ctx, *db_, "CREATE TABLE num_t (x NUMERIC);");
+  RunSql(ctx, *db_, "INSERT INTO num_t VALUES (9007199254740993);");
+  RunSql(ctx, *db_, "CREATE TABLE num_agg (x NUMERIC(10, 2));");
+  RunSql(ctx, *db_, "INSERT INTO num_agg VALUES (0.1), (0.2);");
+
+  const auto exact_21 = RunPrepared(
+      &engine, &ctx, "SELECT CAST(123456789012345678901.0 AS NUMERIC(38, 0));");
+  ASSERT_EQ(exact_21.size(), 1U);
+  EXPECT_EQ(exact_21[0][0].type, ValueType::kNumeric);
+  EXPECT_EQ(exact_21[0][0].AsNumeric().ToString(), "123456789012345678901");
+
+  const auto cmp_gt_2p53 = RunPrepared(
+      &engine, &ctx,
+      "SELECT 9007199254740993 = CAST(9007199254740992.0 AS NUMERIC(38, 1));");
+  ASSERT_EQ(cmp_gt_2p53.size(), 1U);
+  EXPECT_EQ(cmp_gt_2p53[0][0], Value(int64_t{0}));
+
+  const auto read_back = RunPrepared(&engine, &ctx, "SELECT x FROM num_t;");
+  ASSERT_EQ(read_back.size(), 1U);
+  EXPECT_EQ(read_back[0][0].type, ValueType::kNumeric);
+  EXPECT_EQ(read_back[0][0].AsNumeric().ToString(), "9007199254740993");
+
+  Status overflow_status = Status::kSuccess;
+  if (auto res = engine.Execute(
+          ctx,
+          "SELECT CAST(50000000000000000000000000000.0 AS NUMERIC) * "
+          "CAST(3 AS NUMERIC);");
+      !res.HasValue()) {
+    overflow_status = res.GetStatus();
+  } else {
+    res.Value().Drain();
+    overflow_status = res.Value().GetStatus();
+  }
+  EXPECT_EQ(overflow_status.GetCode(), StatusCode::kInvalidArgument);
+
+  const auto agg_rows =
+      RunPrepared(&engine, &ctx, "SELECT SUM(x), AVG(x) FROM num_agg;");
+  ASSERT_EQ(agg_rows.size(), 1U);
+  EXPECT_EQ(agg_rows[0][0].type, ValueType::kNumeric);
+  EXPECT_EQ(agg_rows[0][0].AsNumeric().ToString(), "0.3");
+  EXPECT_EQ(agg_rows[0][1].type, ValueType::kNumeric);
+  EXPECT_EQ(agg_rows[0][1].AsNumeric().ToString(), "0.15");
+
+  const auto rounding_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT CAST(1.005 AS NUMERIC(10, 2)), "
+                  "CAST(-1.005 AS NUMERIC(10, 2)), "
+                  "CAST(2.675 AS NUMERIC(10, 2));");
+  ASSERT_EQ(rounding_rows.size(), 1U);
+  EXPECT_EQ(rounding_rows[0][0].AsNumeric().ToString(), "1.01");
+  EXPECT_EQ(rounding_rows[0][1].AsNumeric().ToString(), "-1.01");
+  EXPECT_EQ(rounding_rows[0][2].AsNumeric().ToString(), "2.68");
+
+  const auto max_38 =
+      RunPrepared(&engine, &ctx,
+                  "SELECT CAST('99999999999999999999999999999999999999.0' AS "
+                  "NUMERIC(38, 0));");
+  ASSERT_EQ(max_38.size(), 1U);
+  EXPECT_EQ(max_38[0][0].type, ValueType::kNumeric);
+  EXPECT_EQ(max_38[0][0].AsNumeric().ToString(),
+            "99999999999999999999999999999999999999");
+
+  Status range_status = Status::kSuccess;
+  if (auto res = engine.Execute(
+          ctx,
+          "SELECT CAST('100000000000000000000000000000000000000' AS "
+          "NUMERIC(38, 0));");
+      !res.HasValue()) {
+    range_status = res.GetStatus();
+  } else {
+    res.Value().Drain();
+    range_status = res.Value().GetStatus();
+  }
+  EXPECT_EQ(range_status.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(
+      range_status.GetMessage().find("100000000000000000000000000000000000000"),
+      std::string::npos);
+
+  const auto bare_scale = RunPrepared(
+      &engine, &ctx, "SELECT CAST('1.123456789012345678' AS NUMERIC);");
+  ASSERT_EQ(bare_scale.size(), 1U);
+  EXPECT_EQ(bare_scale[0][0].type, ValueType::kNumeric);
+  EXPECT_EQ(bare_scale[0][0].AsNumeric().ToString(), "1.123456789");
+
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

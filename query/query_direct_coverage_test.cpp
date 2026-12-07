@@ -342,7 +342,7 @@ TEST(QueryDirectCoverageTest,
            "(SELECT id, fk FROM fact_u1 UNION ALL SELECT id, fk FROM fact_u2) "
            "u "
            "JOIN dim_u d ON u.id = d.id WHERE d.tag = 'A' GROUP BY d.k",
-           "SELECT x, COUNT(*) AS cnt, MAX(v) OVER (PARTITION BY x) "
+           "SELECT x, COUNT(*) AS cnt, MAX(MAX(v)) OVER (PARTITION BY x) "
            "FROM base_u GROUP BY x HAVING cnt > 1 ORDER BY x",
        }) {
     auto res = engine.Execute(ro, std::string(sql));

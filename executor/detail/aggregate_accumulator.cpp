@@ -395,14 +395,51 @@ Status AggregateAccumulator::TryApplyCore(
       ++count;
       break;
     case AggregationType::kSum:
-      if (value.type == ValueType::kDouble) {
+      if (value.type == ValueType::kNumeric) {
+        if (total_is_double) {
+          total += value.value.numeric_value.ToDouble();
+        } else {
+          if (!total_is_numeric) {
+            if (count > 0) {
+              numeric_total = sum_is_uint64
+                                  ? Numeric128::FromUint64(uint_total, 0)
+                                  : Numeric128::FromInt64(int_total, 0);
+              int_total = 0;
+              uint_total = 0;
+              sum_is_uint64 = false;
+            }
+            total_is_numeric = true;
+          }
+          ASSIGN_OR_RETURN(
+              Numeric128, updated,
+              Numeric128::Add(numeric_total, value.value.numeric_value));
+          numeric_total = updated;
+        }
+      } else if (value.type == ValueType::kDouble) {
         if (std::isinf(value.value.double_value)) {
           sum_saw_infinite_input_ = true;
+        }
+        if (total_is_numeric) {
+          total += numeric_total.ToDouble();
+          numeric_total = Numeric128::Zero(0);
+          total_is_numeric = false;
         }
         total += value.value.double_value;
         total_is_double = true;
       } else if (value.type == ValueType::kInt64 ||
                  value.type == ValueType::kDate) {
+        if (total_is_numeric) {
+          const Numeric128 input_num =
+              value.IsUnsigned()
+                  ? Numeric128::FromUint64(
+                        static_cast<uint64_t>(value.value.int_value), 0)
+                  : Numeric128::FromInt64(value.value.int_value, 0);
+          ASSIGN_OR_RETURN(Numeric128, updated,
+                           Numeric128::Add(numeric_total, input_num));
+          numeric_total = updated;
+          ++count;
+          break;
+        }
         if (sum_is_uint64 || value.IsUnsigned()) {
           const platform::Int128 prior =
               sum_is_uint64 ? static_cast<platform::Int128>(uint_total)
@@ -442,15 +479,46 @@ Status AggregateAccumulator::TryApplyCore(
       break;
     case AggregationType::kAvg:
       // AVG(INT64) returns FLOAT64 and sums through a double intermediate,
-      // so INT64 overflow never applies here.
-      if (value.type == ValueType::kDouble) {
+      // so INT64 overflow never applies here. AVG(NUMERIC) accumulates
+      // exactly via Numeric128.
+      if (value.type == ValueType::kNumeric) {
+        if (total_is_double || (count > 0 && !total_is_numeric)) {
+          total += value.value.numeric_value.ToDouble();
+          total_is_double = true;
+        } else if (!total_is_numeric) {
+          numeric_total = value.value.numeric_value;
+          total_is_numeric = true;
+        } else {
+          ASSIGN_OR_RETURN(
+              Numeric128, updated,
+              Numeric128::Add(numeric_total, value.value.numeric_value));
+          numeric_total = updated;
+        }
+      } else if (value.type == ValueType::kDouble) {
+        if (total_is_numeric) {
+          total += numeric_total.ToDouble();
+          numeric_total = Numeric128::Zero(0);
+          total_is_numeric = false;
+        }
         total += value.value.double_value;
+        total_is_double = true;
       } else if (value.type == ValueType::kInt64 ||
                  value.type == ValueType::kDate) {
-        total += value.IsUnsigned()
-                     ? static_cast<double>(
-                           static_cast<uint64_t>(value.value.int_value))
-                     : static_cast<double>(value.value.int_value);
+        if (total_is_numeric) {
+          const Numeric128 input_num =
+              value.IsUnsigned()
+                  ? Numeric128::FromUint64(
+                        static_cast<uint64_t>(value.value.int_value), 0)
+                  : Numeric128::FromInt64(value.value.int_value, 0);
+          ASSIGN_OR_RETURN(Numeric128, updated,
+                           Numeric128::Add(numeric_total, input_num));
+          numeric_total = updated;
+        } else {
+          total += value.IsUnsigned()
+                       ? static_cast<double>(
+                             static_cast<uint64_t>(value.value.int_value))
+                       : static_cast<double>(value.value.int_value);
+        }
       } else {
         return StatusError(StatusCode::kInvalidArgument,
                            "numeric value required");
@@ -692,14 +760,17 @@ Status AggregateAccumulator::TryApplyCore(
         break;
       }
       if (percentile.IsNull() || (percentile.type != ValueType::kInt64 &&
-                                  percentile.type != ValueType::kDouble)) {
+                                  percentile.type != ValueType::kDouble &&
+                                  percentile.type != ValueType::kNumeric)) {
         return StatusError(
             StatusCode::kInvalidArgument,
             "The second argument to " + fname + " must be numeric");
       }
       const double p = percentile.type == ValueType::kInt64
                            ? static_cast<double>(percentile.value.int_value)
-                           : percentile.value.double_value;
+                           : (percentile.type == ValueType::kNumeric
+                                  ? percentile.value.numeric_value.ToDouble()
+                                  : percentile.value.double_value);
       if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
         return StatusError(
             StatusCode::kInvalidArgument,
@@ -711,6 +782,8 @@ Status AggregateAccumulator::TryApplyCore(
         percentile_originals_.push_back(val);
       } else if (val.type == ValueType::kDouble) {
         percentile_values_.push_back(val.value.double_value);
+      } else if (val.type == ValueType::kNumeric) {
+        percentile_values_.push_back(val.value.numeric_value.ToDouble());
       } else if (val.type == ValueType::kInt64) {
         percentile_values_.push_back(static_cast<double>(val.value.int_value));
       } else {
@@ -921,6 +994,10 @@ namespace {
 StatusOr<platform::ExtendedFloat> TryToLongDouble(const Value& value) {
   if (value.type == ValueType::kDouble) {
     return static_cast<platform::ExtendedFloat>(value.value.double_value);
+  }
+  if (value.type == ValueType::kNumeric) {
+    return static_cast<platform::ExtendedFloat>(
+        value.value.numeric_value.ToDouble());
   }
   if (value.type == ValueType::kInt64 || value.type == ValueType::kDate) {
     if (value.IsUnsigned()) {
@@ -1330,6 +1407,8 @@ StatusOr<std::string> TryQuantilesElementTypeName(
         return std::string("INT64");
       case ValueType::kDouble:
         return std::string("DOUBLE");
+      case ValueType::kNumeric:
+        return std::string("NUMERIC");
       case ValueType::kVarChar:
         return std::string("STRING");
       case ValueType::kDate:
@@ -1580,6 +1659,47 @@ Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
     return Status::kSuccess;
   }
   if (type == AggregationType::kSum) {
+    if (total_is_numeric || other.total_is_numeric) {
+      if (total_is_double || other.total_is_double) {
+        if (total_is_numeric) {
+          total += numeric_total.ToDouble();
+          numeric_total = Numeric128::Zero(0);
+          total_is_numeric = false;
+        }
+        if (other.total_is_numeric) {
+          total += other.numeric_total.ToDouble();
+        } else {
+          total += other.total;
+          total += other.sum_is_uint64 ? static_cast<double>(other.uint_total)
+                                       : static_cast<double>(other.int_total);
+        }
+        count += other.count;
+        total_is_double = true;
+        sum_saw_infinite_input_ =
+            sum_saw_infinite_input_ || other.sum_saw_infinite_input_;
+        return Status::kSuccess;
+      }
+      const Numeric128 lhs_num =
+          total_is_numeric
+              ? numeric_total
+              : (sum_is_uint64 ? Numeric128::FromUint64(uint_total, 0)
+                               : Numeric128::FromInt64(int_total, 0));
+      const Numeric128 rhs_num =
+          other.total_is_numeric
+              ? other.numeric_total
+              : (other.sum_is_uint64
+                     ? Numeric128::FromUint64(other.uint_total, 0)
+                     : Numeric128::FromInt64(other.int_total, 0));
+      ASSIGN_OR_RETURN(Numeric128, merged_num,
+                       Numeric128::Add(lhs_num, rhs_num));
+      numeric_total = merged_num;
+      total_is_numeric = true;
+      int_total = 0;
+      uint_total = 0;
+      sum_is_uint64 = false;
+      count += other.count;
+      return Status::kSuccess;
+    }
     count += other.count;
     if (sum_is_uint64 || other.sum_is_uint64) {
       const platform::Int128 left =
@@ -1610,6 +1730,29 @@ Status AggregateAccumulator::Merge(const AggregateAccumulator& other) {
     return Status::kSuccess;
   }
   if (type == AggregationType::kAvg) {
+    if (total_is_numeric || other.total_is_numeric) {
+      if (total_is_numeric && other.total_is_numeric) {
+        ASSIGN_OR_RETURN(Numeric128, merged_num,
+                         Numeric128::Add(numeric_total, other.numeric_total));
+        numeric_total = merged_num;
+      } else if (other.total_is_numeric && count == 0) {
+        numeric_total = other.numeric_total;
+        total_is_numeric = true;
+      } else if (total_is_numeric && other.count == 0) {
+        // Keep numeric_total intact.
+      } else {
+        if (total_is_numeric) {
+          total += numeric_total.ToDouble();
+          numeric_total = Numeric128::Zero(0);
+          total_is_numeric = false;
+        }
+        total += other.total_is_numeric ? other.numeric_total.ToDouble()
+                                        : other.total;
+        total_is_double = true;
+      }
+      count += other.count;
+      return Status::kSuccess;
+    }
     count += other.count;
     total += other.total;
     return Status::kSuccess;
@@ -1694,13 +1837,24 @@ Status AggregateAccumulator::SerializePartialState(std::string* dst) const {
       AppendAggPod(total, dst);
       const auto flags = static_cast<uint8_t>(
           (sum_is_uint64 ? 1U : 0U) | (total_is_double ? 2U : 0U) |
-          (sum_saw_infinite_input_ ? 4U : 0U));
+          (sum_saw_infinite_input_ ? 4U : 0U) | (total_is_numeric ? 8U : 0U));
       AppendAggPod(flags, dst);
+      if (total_is_numeric) {
+        AppendAggPod(numeric_total.RawHi(), dst);
+        AppendAggPod(numeric_total.RawLo(), dst);
+        AppendAggPod(numeric_total.Scale(), dst);
+      }
       return Status::kSuccess;
     }
     case AggregationType::kAvg:
       AppendAggPod(count, dst);
       AppendAggPod(total, dst);
+      AppendAggPod(static_cast<uint8_t>(total_is_numeric ? 1U : 0U), dst);
+      if (total_is_numeric) {
+        AppendAggPod(numeric_total.RawHi(), dst);
+        AppendAggPod(numeric_total.RawLo(), dst);
+        AppendAggPod(numeric_total.Scale(), dst);
+      }
       return Status::kSuccess;
     case AggregationType::kMin:
     case AggregationType::kMax:
@@ -1756,12 +1910,34 @@ Status AggregateAccumulator::MergeSerializedPartialState(std::string_view* src,
       tmp.sum_is_uint64 = (flags & 1U) != 0U;
       tmp.total_is_double = (flags & 2U) != 0U;
       tmp.sum_saw_infinite_input_ = (flags & 4U) != 0U;
+      tmp.total_is_numeric = (flags & 8U) != 0U;
+      if (tmp.total_is_numeric) {
+        int64_t hi = 0;
+        uint64_t lo = 0;
+        uint8_t scale = 0;
+        RETURN_IF_FAIL(ReadAggPod(src, &hi));
+        RETURN_IF_FAIL(ReadAggPod(src, &lo));
+        RETURN_IF_FAIL(ReadAggPod(src, &scale));
+        tmp.numeric_total = Numeric128::FromRaw(hi, lo, scale);
+      }
       return Merge(tmp);
     }
     case AggregationType::kAvg: {
       AggregateAccumulator tmp(expression, shape);
+      uint8_t is_numeric = 0;
       RETURN_IF_FAIL(ReadAggPod(src, &tmp.count));
       RETURN_IF_FAIL(ReadAggPod(src, &tmp.total));
+      RETURN_IF_FAIL(ReadAggPod(src, &is_numeric));
+      tmp.total_is_numeric = (is_numeric != 0U);
+      if (tmp.total_is_numeric) {
+        int64_t hi = 0;
+        uint64_t lo = 0;
+        uint8_t scale = 0;
+        RETURN_IF_FAIL(ReadAggPod(src, &hi));
+        RETURN_IF_FAIL(ReadAggPod(src, &lo));
+        RETURN_IF_FAIL(ReadAggPod(src, &scale));
+        tmp.numeric_total = Numeric128::FromRaw(hi, lo, scale);
+      }
       return Merge(tmp);
     }
     case AggregationType::kMin:
@@ -1841,8 +2017,8 @@ Status AggregateAccumulator::Add(const Value& value) {
     return Status::kSuccess;
   }
   if (core_type_ == AggregationType::kSum && !distinct_mode_ &&
-      !sum_is_uint64 && value.type == ValueType::kInt64 && !value.IsNull() &&
-      !value.IsUnsigned()) {
+      !sum_is_uint64 && !total_is_numeric && value.type == ValueType::kInt64 &&
+      !value.IsNull() && !value.IsUnsigned()) {
     // Signed accumulation keeps negative inputs exact (GoogleSQL SUM raises
     // on INT64 overflow rather than wrapping).
     int64_t updated = 0;
@@ -1980,12 +2156,23 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
     case AggregationType::kCount:
       return Value(count);
     case AggregationType::kAvg:
-      return count == 0 ? Value()
-                        : Value((total + static_cast<double>(int_total)) /
-                                static_cast<double>(count));
+      if (count == 0) {
+        return Value();
+      }
+      if (total_is_numeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, avg,
+            Numeric128::Divide(numeric_total, Numeric128::FromInt64(count, 0)));
+        return Value::Numeric(avg);
+      }
+      return Value((total + static_cast<double>(int_total)) /
+                   static_cast<double>(count));
     case AggregationType::kSum:
       if (count == 0) {
         return Value();
+      }
+      if (total_is_numeric) {
+        return Value::Numeric(numeric_total);
       }
       if (sum_is_uint64 && !total_is_double) {
         return Value(static_cast<int64_t>(uint_total)).WithUnsigned();

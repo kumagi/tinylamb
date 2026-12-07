@@ -73,6 +73,8 @@ class QueryMemoryBudget {
     case ValueType::kDouble:
     case ValueType::kDate:
       return kBase + 8;
+    case ValueType::kNumeric:
+      return kBase + 24;
     case ValueType::kVarChar:
       return kBase + value.value.varchar_value.size();
     default:
@@ -83,9 +85,10 @@ class QueryMemoryBudget {
 [[nodiscard]] inline size_t EstimateRowBytesFast(const Row& row) {
   size_t total = 64;  // vector / Row overhead
   for (const Value& value : row.values_) {
-    total += (value.type == ValueType::kArray || value.type == ValueType::kStruct)
-                 ? EstimateValueBytes(value)
-                 : EstimateScalarValueBytes(value);
+    total +=
+        (value.type == ValueType::kArray || value.type == ValueType::kStruct)
+            ? EstimateValueBytes(value)
+            : EstimateScalarValueBytes(value);
   }
   return total;
 }

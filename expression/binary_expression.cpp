@@ -678,6 +678,27 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         }
         break;
       }
+      case ValueType::kNumeric: {
+        const int cmp = Numeric128::Compare(left.value.numeric_value,
+                                            right.value.numeric_value);
+        switch (op) {
+          case BinaryOperation::kEquals:
+            return Value(cmp == 0);
+          case BinaryOperation::kNotEquals:
+            return Value(cmp != 0);
+          case BinaryOperation::kLessThan:
+            return Value(cmp < 0);
+          case BinaryOperation::kLessThanEquals:
+            return Value(cmp <= 0);
+          case BinaryOperation::kGreaterThan:
+            return Value(cmp > 0);
+          case BinaryOperation::kGreaterThanEquals:
+            return Value(cmp >= 0);
+          default:
+            break;
+        }
+        break;
+      }
       case ValueType::kVarChar: {
         if (left.IsCaseInsensitive() || right.IsCaseInsensitive())
             [[unlikely]] {
@@ -980,6 +1001,132 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     }
     const bool matched = Like(folded_left->value.varchar_value, pattern);
     return Value(op == BinaryOperation::kLike ? matched : !matched);
+  }
+  if ((left.type == ValueType::kNumeric || right.type == ValueType::kNumeric) &&
+      (left.type == ValueType::kNumeric || left.type == ValueType::kInt64 ||
+       left.type == ValueType::kDouble) &&
+      (right.type == ValueType::kNumeric || right.type == ValueType::kInt64 ||
+       right.type == ValueType::kDouble)) {
+    const auto eval_cmp = [&](int cmp) -> StatusOr<Value> {
+      switch (op) {
+        case BinaryOperation::kEquals:
+          return Value(cmp == 0);
+        case BinaryOperation::kNotEquals:
+          return Value(cmp != 0);
+        case BinaryOperation::kLessThan:
+          return Value(cmp < 0);
+        case BinaryOperation::kLessThanEquals:
+          return Value(cmp <= 0);
+        case BinaryOperation::kGreaterThan:
+          return Value(cmp > 0);
+        case BinaryOperation::kGreaterThanEquals:
+          return Value(cmp >= 0);
+        default:
+          return StatusError(StatusCode::kInvalidArgument,
+                             "unsupported binary operation");
+      }
+    };
+    const auto eval_numeric_arith =
+        [&](const Numeric128& l, const Numeric128& r) -> StatusOr<Value> {
+      switch (op) {
+        case BinaryOperation::kAdd: {
+          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Add(l, r));
+          return Value::Numeric(res);
+        }
+        case BinaryOperation::kSubtract: {
+          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Subtract(l, r));
+          return Value::Numeric(res);
+        }
+        case BinaryOperation::kMultiply: {
+          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Multiply(l, r));
+          return Value::Numeric(res);
+        }
+        case BinaryOperation::kDivide: {
+          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Divide(l, r));
+          return Value::Numeric(res);
+        }
+        case BinaryOperation::kModulo: {
+          if (r.IsZero()) {
+            return StatusError(StatusCode::kIsInfinity, "division by zero");
+          }
+          ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
+          ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
+          ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(qt, r));
+          ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(l, prod));
+          return Value::Numeric(rem);
+        }
+        default:
+          return StatusError(StatusCode::kInvalidArgument,
+                             "unsupported binary operation");
+      }
+    };
+    if (left.type == ValueType::kDouble || right.type == ValueType::kDouble) {
+      const bool left_is_double = left.type == ValueType::kDouble;
+      const double d =
+          left_is_double ? left.value.double_value : right.value.double_value;
+      const Numeric128 num =
+          left_is_double ? right.value.numeric_value : left.value.numeric_value;
+      if (IsComparisonOp(op)) {
+        if (std::isnan(d)) {
+          return Value(op == BinaryOperation::kNotEquals);
+        }
+        const int num_vs_d = num.CompareWithDouble(d);
+        return eval_cmp(left_is_double ? -num_vs_d : num_vs_d);
+      }
+      const double lhs = left_is_double ? d : num.ToDouble();
+      const double rhs = left_is_double ? num.ToDouble() : d;
+      switch (op) {
+        case BinaryOperation::kAdd:
+          return Value(lhs + rhs);
+        case BinaryOperation::kSubtract:
+          return Value(lhs - rhs);
+        case BinaryOperation::kMultiply:
+          return Value(lhs * rhs);
+        case BinaryOperation::kDivide: {
+          if (rhs == 0.0) {
+            return StatusError(StatusCode::kIsInfinity, "division by zero");
+          }
+          const double res = lhs / rhs;
+          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+            return StatusError(StatusCode::kIsInfinity, "double overflow");
+          }
+          return Value(res);
+        }
+        case BinaryOperation::kModulo:
+          if (rhs == 0.0) {
+            return StatusError(StatusCode::kIsInfinity, "division by zero");
+          }
+          return Value(std::fmod(lhs, rhs));
+        default:
+          return StatusError(StatusCode::kInvalidArgument,
+                             "unsupported binary operation");
+      }
+    }
+    if (left.type == ValueType::kInt64 || right.type == ValueType::kInt64) {
+      const bool left_is_int = left.type == ValueType::kInt64;
+      const Value& iv = left_is_int ? left : right;
+      const Numeric128 num =
+          left_is_int ? right.value.numeric_value : left.value.numeric_value;
+      if (IsComparisonOp(op)) {
+        const int num_vs_i =
+            iv.IsUnsigned() ? num.CompareWithUint64(
+                                  static_cast<uint64_t>(iv.value.int_value))
+                            : num.CompareWithInt64(iv.value.int_value);
+        return eval_cmp(left_is_int ? -num_vs_i : num_vs_i);
+      }
+      const Numeric128 promoted =
+          iv.IsUnsigned() ? Numeric128::FromUint64(
+                                static_cast<uint64_t>(iv.value.int_value), 0)
+                          : Numeric128::FromInt64(iv.value.int_value, 0);
+      return left_is_int ? eval_numeric_arith(promoted, num)
+                         : eval_numeric_arith(num, promoted);
+    }
+    if (IsComparisonOp(op)) {
+      return eval_cmp(Numeric128::Compare(left.value.numeric_value,
+                                          right.value.numeric_value));
+    }
+    return eval_numeric_arith(left.value.numeric_value,
+                              right.value.numeric_value);
   }
   const bool numeric =
       (left.type == ValueType::kInt64 || left.type == ValueType::kDouble) &&

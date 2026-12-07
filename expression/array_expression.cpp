@@ -67,6 +67,19 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
                              static_cast<uint64_t>(value.value.int_value))
                        : static_cast<double>(value.value.int_value));
     }
+    if (value.type == ValueType::kNumeric) {
+      return Value(value.AsNumeric().ToDouble());
+    }
+  }
+  if (type == "NUMERIC" || type == "DECIMAL" || type == "BIGNUMERIC" ||
+      type == "BIGDECIMAL") {
+    if (value.type == ValueType::kInt64) {
+      return Value::Numeric(
+          value.IsUnsigned()
+              ? Numeric128::FromUint64(
+                    static_cast<uint64_t>(value.value.int_value), 0)
+              : Numeric128::FromInt64(value.value.int_value, 0));
+    }
   }
   if (type == "DATE" && value.type == ValueType::kVarChar) {
     return Value::TryDate(value.value.varchar_value);
@@ -123,15 +136,17 @@ StatusOr<Value> TryCoerceArrayElement(Value value, std::string_view sql_type) {
       bare == "UINT32" || bare == "UINT16" || bare == "UINT8") {
     expected = ValueType::kInt64;
   } else if (bare == "FLOAT64" || bare == "FLOAT" || bare == "FLOAT32" ||
-             bare == "DOUBLE" || bare == "REAL" || bare == "NUMERIC" ||
-             bare == "BIGNUMERIC") {
+             bare == "DOUBLE" || bare == "REAL") {
     expected = ValueType::kDouble;
+  } else if (bare == "NUMERIC" || bare == "DECIMAL" || bare == "BIGNUMERIC" ||
+             bare == "BIGDECIMAL") {
+    expected = ValueType::kNumeric;
   } else if (bare == "BYTES") {
     expected = ValueType::kBytes;
   } else if (bare == "STRING" || bare == "VARCHAR" || bare == "TEXT" ||
-             bare == "CHAR" || bare == "JSON" ||
-             bare == "TIMESTAMP" || bare == "TIME" || bare == "DATETIME" ||
-             bare == "INTERVAL" || bare == "PROTO" || bare == "STRUCT") {
+             bare == "CHAR" || bare == "JSON" || bare == "TIMESTAMP" ||
+             bare == "TIME" || bare == "DATETIME" || bare == "INTERVAL" ||
+             bare == "PROTO" || bare == "STRUCT") {
     expected = ValueType::kVarChar;
   } else if (bare == "DATE") {
     expected = ValueType::kDate;
@@ -189,9 +204,14 @@ StatusOr<Value> TryBuildArray(const std::vector<Expression>& elements,
         } else if (inferred_type == "INT64" && v.IsUnsigned()) {
           inferred_type = "UINT64";
         }
-      } else if (v.type == ValueType::kDouble) {
+      } else if (v.type == ValueType::kNumeric) {
         if (inferred_type.empty() || inferred_type == "INT64" ||
             inferred_type == "UINT64") {
+          inferred_type = "NUMERIC";
+        }
+      } else if (v.type == ValueType::kDouble) {
+        if (inferred_type.empty() || inferred_type == "INT64" ||
+            inferred_type == "UINT64" || inferred_type == "NUMERIC") {
           inferred_type = "DOUBLE";
         }
       } else if (v.type == ValueType::kDate) {

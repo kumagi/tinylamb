@@ -3651,18 +3651,10 @@ StatusOr<Expression> VisitExpression(
     if (node.kind == "JSONLiteral") {
       return ConstantValueExp(Value(std::move(text)).WithJson());
     }
-    errno = 0;
-    char* parse_end = nullptr;
-    const double parsed = std::strtod(text.c_str(), &parse_end);
-    if (parse_end == text.c_str() || *parse_end != '\0') {
-      return AstError<Expression>("GoogleSQL AST: malformed numeric literal " +
-                                  text);
-    }
-    if (!std::isfinite(parsed)) {
-      return AstError<Expression>(
-          "GoogleSQL AST: numeric literal out of range " + text);
-    }
-    return ConstantValueExp(Value(parsed));
+    ASSIGN_OR_RETURN(Numeric128, parsed,
+                     Numeric128::Parse(text, Numeric128::kDefaultPrecision,
+                                       Numeric128::kDefaultScale));
+    return ConstantValueExp(Value::Numeric(parsed));
   }
   if (node.kind == "BytesLiteral") {
     ASSIGN_OR_RETURN(std::string, h_tmp_2991, (DecodeBytes(node)));
@@ -4617,8 +4609,12 @@ StatusOr<Expression> VisitExpression(
         // Widening targets accept the full UINT64 range. Let the general cast
         // path fold the UINT64-typed literal (see the IntLiteral visitor)
         // into STRING/FLOAT64/DOUBLE instead of rejecting it here.
+        const std::string upper_base =
+            upper_target.substr(0, upper_target.find('('));
         if (upper_target == "STRING" || upper_target == "FLOAT64" ||
-            upper_target == "DOUBLE" || upper_target == "JSON") {
+            upper_target == "DOUBLE" || upper_target == "JSON" ||
+            upper_base == "NUMERIC" || upper_base == "DECIMAL" ||
+            upper_base == "BIGNUMERIC" || upper_base == "BIGDECIMAL") {
           // fall through to the normal CAST construction below
         } else if (safe_cast_target) {
           return ConstantValueExp(Value());
@@ -4654,9 +4650,6 @@ StatusOr<Expression> VisitExpression(
       }
       return status;
     }
-    ASSIGN_OR_RETURN(Expression, hv135524_0,
-                     (VisitExpression(*node.children[0])));
-    Expression child = std::move(hv135524_0);
     ASSIGN_OR_RETURN(std::string, type_name,
                      (SqlTypeFromAst(*node.children[1])));
     if (type_name.empty()) {
@@ -4677,6 +4670,36 @@ StatusOr<Expression> VisitExpression(
       type_name = "STRING";
     }
     const std::string upper_type = UpperCopy(type_name);
+    const std::string upper_base = upper_type.substr(0, upper_type.find('('));
+    const bool safe =
+        node.detail.find("return_null_on_error=true") != std::string::npos;
+    if (upper_base == "NUMERIC" || upper_base == "DECIMAL" ||
+        upper_base == "BIGNUMERIC" || upper_base == "BIGDECIMAL") {
+      // Preserve exact decimal text for numeric/float/int literals (and
+      // unary +/- wrapping them) before strtod loses precision or double-rounds
+      // ties (#39082, #39083).
+      std::optional<std::string> raw_decimal_literal;
+      if (node.children[0]->kind == "FloatLiteral" ||
+          node.children[0]->kind == "IntLiteral") {
+        raw_decimal_literal = node.children[0]->detail;
+      } else if (node.children[0]->kind == "UnaryExpression" &&
+                 (node.children[0]->detail == "-" ||
+                  node.children[0]->detail == "+") &&
+                 node.children[0]->children.size() == 1 &&
+                 (node.children[0]->children[0]->kind == "FloatLiteral" ||
+                  node.children[0]->children[0]->kind == "IntLiteral")) {
+        raw_decimal_literal =
+            node.children[0]->detail + node.children[0]->children[0]->detail;
+      }
+      if (raw_decimal_literal.has_value()) {
+        return CastExpressionExp(
+            ConstantValueExp(Value(std::move(*raw_decimal_literal))),
+            std::move(type_name), safe);
+      }
+    }
+    ASSIGN_OR_RETURN(Expression, hv135524_0,
+                     (VisitExpression(*node.children[0])));
+    Expression child = std::move(hv135524_0);
     // A unary-minus integer literal is still a signed value.  UINT64 uses
     // the signed bit-pattern only after a valid non-negative value has been
     // cast, so do not let CAST(-1 AS UINT64) enter that representation.
@@ -4706,8 +4729,6 @@ StatusOr<Expression> VisitExpression(
     // Reading an integer back out of an enum-valued string is handled at
     // runtime: CastValue resolves registry member names to their ordinals
     // and applies the target width validation.
-    const bool safe =
-        node.detail.find("return_null_on_error=true") != std::string::npos;
     return CastExpressionExp(std::move(child), std::move(type_name), safe);
   }
 

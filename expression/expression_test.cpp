@@ -3374,7 +3374,8 @@ TEST(ExpressionTest, CastEnforcesTypeParametersAndFloat32) {
                          false);
     auto r = c_num.TryEvaluate(empty_row, empty_schema);
     ASSERT_TRUE(r.HasValue());
-    EXPECT_DOUBLE_EQ(r.Value().value.double_value, 12.35);
+    EXPECT_EQ(r.Value().type, ValueType::kNumeric);
+    EXPECT_EQ(r.Value().AsNumeric().ToString(), "12.35");
 
     CastExpression c_ovf(ConstantValueExp(Value(1000.0)), "NUMERIC(5, 2)",
                          false);
@@ -3389,7 +3390,8 @@ TEST(ExpressionTest, CastEnforcesTypeParametersAndFloat32) {
                         "BIGNUMERIC(MAX, 3)", false);
     auto rb = c_bn.TryEvaluate(empty_row, empty_schema);
     ASSERT_TRUE(rb.HasValue());
-    EXPECT_DOUBLE_EQ(rb.Value().value.double_value, 3.142);
+    EXPECT_EQ(rb.Value().type, ValueType::kNumeric);
+    EXPECT_EQ(rb.Value().AsNumeric().ToString(), "3.142");
   }
 
   // STRING(3) UTF-8 code points and BYTES(4) byte length.

@@ -1173,8 +1173,11 @@ TEST_F(TpccWorkloadTest, PaymentAdjustsCustomerBalances) {
   // (2-decimal rounded) amount out of the customer balance pool.
   const std::vector<Row> after = Run("SELECT SUM(c_balance) FROM customer;");
   ASSERT_EQ(after.size(), 1);
-  EXPECT_NEAR(after[0][0].value.double_value,
-              before[0][0].value.double_value - payment.amount, 0.01);
+  const auto as_double = [](const Value& v) {
+    return v.IsNumeric() ? v.AsNumeric().ToDouble() : v.value.double_value;
+  };
+  EXPECT_NEAR(as_double(after[0][0]), as_double(before[0][0]) - payment.amount,
+              0.01);
 }
 
 TEST_F(TpccWorkloadTest, TerminalBindsWarehouseAndOnlyStockLevelDistrict) {

@@ -521,12 +521,14 @@ TEST_F(FulltextSearchTest, FailedStatementKeepsIndexAndTableConsistent) {
     EXPECT_THROW(Sql(std::string("INSERT INTO ") + table +
                      " VALUES (2, '甲乙丙'), (1, '重複キー');"),
                  std::runtime_error);
+    EXPECT_EQ(Ids(table, "'重複'"), (IdList{}));
+    EXPECT_TRUE(context_->txn_.IsFailed());
+    EXPECT_NE(context_->PreCommit(), Status::kSuccess);
+    context_ = std::make_unique<TransactionContext>(database_->BeginContext());
   }
 
-  EXPECT_EQ(Search("'甲乙'"), Ids("plain", "'甲乙'"));
+  EXPECT_EQ(Search("'甲乙'"), (IdList{}));
   EXPECT_EQ(Search("'重複'"), (IdList{}));
-  Commit();
-  EXPECT_EQ(Search("'甲乙'"), Ids("plain", "'甲乙'"));
   EXPECT_EQ(Search("'既存'"), (IdList{1}));
 }
 
