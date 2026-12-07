@@ -38,15 +38,15 @@ size_t ReadGrantEnvU64(const char* name, size_t fallback) noexcept {
   return static_cast<size_t>(parsed);
 }
 
-std::shared_ptr<const bool> MakeFreshAliveToken() noexcept {
+}  // namespace
+
+std::shared_ptr<const bool> QueryMemoryGrant::MakeFreshAliveToken() noexcept {
   try {
     return std::make_shared<const bool>(true);
   } catch (...) {
     return {};
   }
 }
-
-}  // namespace
 
 QueryMemoryGrant::ActiveConsumerGuard::ActiveConsumerGuard(
     QueryMemoryGrant* grant)
@@ -162,7 +162,7 @@ void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
 
 QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
                                    size_t granted_bytes, bool limited,
-                                   uint64_t wait_ns)
+                                   uint64_t wait_ns) noexcept
     : budget_(budget),
       granted_bytes_(granted_bytes),
       limited_(limited),

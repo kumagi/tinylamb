@@ -894,7 +894,10 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     if (file_size > static_cast<int64_t>(m.committed_end)) {
       segments_to_truncate.emplace_back(path, m.committed_end);
     }
-    loaded_segs.emplace(m.segment_id, m);
+    if (!loaded_segs.emplace(m.segment_id, m).second) {
+      return StatusError(StatusCode::kCorrupt,
+                         "duplicate out-of-line segment id");
+    }
   }
 
   uint32_t val_count = 0;
@@ -941,7 +944,10 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
       }
       e.chunks.push_back(loc);
     }
-    loaded_vals.emplace(id, std::move(e));
+    if (!loaded_vals.emplace(id, std::move(e)).second) {
+      return StatusError(StatusCode::kCorrupt,
+                         "duplicate out-of-line value id");
+    }
   }
   if (!data.empty()) {
     return StatusError(StatusCode::kCorrupt,

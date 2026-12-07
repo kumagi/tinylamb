@@ -82,6 +82,28 @@ def is_artifact(name: str, fuzz_artifacts: bool) -> bool:
         fnmatch.fnmatch(name, pattern) for pattern in FUZZ_PATTERNS)
 
 
+def resolve_temp_dirs(repo_root: Path) -> list[Path]:
+    """Return deduplicated temp directories to sweep under --include-temp."""
+    candidates: list[Path] = [Path(tempfile.gettempdir())]
+    for env_var in ("TINYLAMB_TEMP", "TINYLAMB_TEMP_DIR"):
+        raw = os.environ.get(env_var)
+        if raw:
+            candidates.append(Path(raw))
+    repo_resolved = repo_root.resolve()
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved == repo_resolved or resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        result.append(candidate)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
@@ -91,7 +113,8 @@ def main() -> int:
                              "*-repro-*.test files")
     parser.add_argument("--include-temp", action="store_true",
                         help="also remove stale tinylamb-spill-*.bin files "
-                             "owned by the current user in the system temp dir")
+                             "owned by the current user in the system temp dir "
+                             "and TINYLAMB_TEMP / TINYLAMB_TEMP_DIR")
     parser.add_argument("--temp-min-age", type=float, default=3600.0,
                         help="minimum age in seconds before --include-temp "
                              "removes a spill file (default: 3600)")
@@ -211,8 +234,7 @@ def main() -> int:
     else:
         sweep_directory(repo_root)
     if args.include_temp:
-        temp_dir = Path(tempfile.gettempdir())
-        if temp_dir.resolve() != repo_root.resolve():
+        for temp_dir in resolve_temp_dirs(repo_root):
             sweep_directory(temp_dir, temp_only=True)
     return 0
 

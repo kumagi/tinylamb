@@ -372,11 +372,11 @@ TEST(ExprExtraTest, FunctionCastAndJsonEdgeBugfixes) {
   EXPECT_EQ(FunctionCallExp("format", {ConstantValueExp(Value("%#x")),
                                        ConstantValueExp(Value(int64_t{0}))})
                 ->Evaluate(Row({}), Schema()),
-            Value("0"));
+            Value("0x0"));
   EXPECT_EQ(FunctionCallExp("format", {ConstantValueExp(Value("%#o")),
                                        ConstantValueExp(Value(int64_t{0}))})
                 ->Evaluate(Row({}), Schema()),
-            Value("0"));
+            Value("00"));
   EXPECT_FALSE(FunctionCallExp("format", {ConstantValueExp(Value("abc%")),
                                           ConstantValueExp(Value(int64_t{1}))})
                    ->TryEvaluate(Row({}), Schema())
@@ -525,8 +525,9 @@ TEST(ExprExtraTest, Utf8AsciiUnicodeChrNormalizeAbsAndSignEdges) {
                    .HasValue());
   EXPECT_EQ(FunctionCallExp("ascii",
                             {ConstantValueExp(Value(std::string("\x80\x81")))})
-                ->Evaluate(Row({}), Schema()),
-            Value(int64_t{0}));
+                ->TryEvaluate(Row({}), Schema())
+                .GetStatus(),
+            Status::kInvalidArgument);
   EXPECT_EQ(
       FunctionCallExp("unicode", {ConstantValueExp(Value(std::string("A")))})
           ->Evaluate(Row({}), Schema()),

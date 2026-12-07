@@ -429,6 +429,7 @@ class Table {
   friend class Database;
   friend class FullScanIterator;
   friend class IndexScanIterator;
+  friend struct TableTestPeer;
 
   void SetIncarnationState(std::shared_ptr<TableIncarnation> state) {
     incarnation_state_ = std::move(state);
@@ -462,21 +463,34 @@ class Table {
     void RecordVectorDelta(RowPosition pos) {
       if (delta_count_ < delta_positions_.size()) {
         delta_positions_[delta_count_++] = pos;
+      } else {
+        overflow_positions_.push_back(pos);
       }
     }
     ~RowMutationScope() {
+      const bool has_deltas = delta_count_ > 0 || !overflow_positions_.empty();
+      auto flush_deltas = [&](bool pre_end_bump) {
+        bool recorded = false;
+        if (delta_count_ > 0) {
+          recorded = table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
+                                                delta_count_, pre_end_bump);
+        }
+        if (!overflow_positions_.empty()) {
+          recorded = table_->RecordVectorDeltas(
+                         *txn_, overflow_positions_.data(),
+                         overflow_positions_.size(), pre_end_bump) ||
+                     recorded;
+        }
+        return recorded;
+      };
       bool recorded = false;
-      if (delta_count_ > 0) {
-        recorded = table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
-                                              delta_count_,
-                                              /*pre_end_bump=*/true);
+      if (has_deltas) {
+        recorded = flush_deltas(/*pre_end_bump=*/true);
       }
       table_->NoteRowMutationEnd(*txn_);
-      if (delta_count_ > 0 && !recorded) {
+      if (has_deltas && !recorded) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        (void)table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
-                                         delta_count_,
-                                         /*pre_end_bump=*/false);
+        (void)flush_deltas(/*pre_end_bump=*/false);
       }
     }
 
@@ -485,6 +499,7 @@ class Table {
     Transaction* txn_;
     std::array<RowPosition, 2> delta_positions_{};
     size_t delta_count_{0};
+    std::vector<RowPosition> overflow_positions_{};
   };
 
   Schema schema_;

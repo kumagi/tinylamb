@@ -2224,7 +2224,8 @@ uint32_t QppFirstLe(const QppPage& page, const QppSegment& segment,
     }
     return low;
   }
-  return QppFirstGt(page, segment, target);
+  return QppModelValue(page, segment.begin) <= target ? segment.begin
+                                                      : segment.end;
 }
 
 uint32_t QppFirstLt(const QppPage& page, const QppSegment& segment,

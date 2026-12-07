@@ -2602,5 +2602,67 @@ TEST_F(ScalarFunctionSqlTest, JsonBoolDateStructCastRegressions) {
   EXPECT_EQ(struct_date, Value::TryDate("2020-01-01").MoveValue());
 }
 
+TEST(FunctionCallTest, FormatIntegerPrecisionAndAlternateFormMatchGoogleSql) {
+  auto zero_flag_with_precision =
+      ExecuteFunction("format", {Value("%05.3d"), Value(int64_t{5})});
+  auto prec_zero_val_zero_d =
+      ExecuteFunction("format", {Value("%.0d"), Value(int64_t{0})});
+  auto prec_zero_val_zero_width =
+      ExecuteFunction("format", {Value("%5.0d"), Value(int64_t{0})});
+  auto prec_zero_val_zero_plus =
+      ExecuteFunction("format", {Value("%+5.0d"), Value(int64_t{0})});
+  auto prec_zero_val_zero_x =
+      ExecuteFunction("format", {Value("%5.0x"), Value(int64_t{0})});
+  auto prec_zero_val_zero_u = ExecuteFunction(
+      "format", {Value("%-05.0u"), Value(int64_t{0}).WithUnsigned()});
+  auto alt_float_f = ExecuteFunction("format", {Value("%#.0f"), Value(1.5)});
+  auto alt_float_g = ExecuteFunction("format", {Value("%#g"), Value(1.5)});
+  auto alt_float_e = ExecuteFunction("format", {Value("%#.0e"), Value(1.5)});
+  auto alt_hex_zero =
+      ExecuteFunction("format", {Value("%#x"), Value(int64_t{0})});
+  auto alt_upper_hex_zero =
+      ExecuteFunction("format", {Value("%#X"), Value(int64_t{0})});
+  auto alt_oct_zero =
+      ExecuteFunction("format", {Value("%#o"), Value(int64_t{0})});
+
+  ASSERT_TRUE(zero_flag_with_precision.HasValue());
+  EXPECT_EQ(zero_flag_with_precision.Value(), Value("  005"));
+  ASSERT_TRUE(prec_zero_val_zero_d.HasValue());
+  EXPECT_EQ(prec_zero_val_zero_d.Value(), Value(""));
+  ASSERT_TRUE(prec_zero_val_zero_width.HasValue());
+  EXPECT_EQ(prec_zero_val_zero_width.Value(), Value("     "));
+  ASSERT_TRUE(prec_zero_val_zero_plus.HasValue());
+  EXPECT_EQ(prec_zero_val_zero_plus.Value(), Value("    +"));
+  ASSERT_TRUE(prec_zero_val_zero_x.HasValue());
+  EXPECT_EQ(prec_zero_val_zero_x.Value(), Value("     "));
+  ASSERT_TRUE(prec_zero_val_zero_u.HasValue());
+  EXPECT_EQ(prec_zero_val_zero_u.Value(), Value("     "));
+  ASSERT_TRUE(alt_float_f.HasValue());
+  EXPECT_EQ(alt_float_f.Value(), Value("2."));
+  ASSERT_TRUE(alt_float_g.HasValue());
+  EXPECT_EQ(alt_float_g.Value(), Value("1.50000"));
+  ASSERT_TRUE(alt_float_e.HasValue());
+  EXPECT_EQ(alt_float_e.Value(), Value("2.e+00"));
+  ASSERT_TRUE(alt_hex_zero.HasValue());
+  EXPECT_EQ(alt_hex_zero.Value(), Value("0x0"));
+  ASSERT_TRUE(alt_upper_hex_zero.HasValue());
+  EXPECT_EQ(alt_upper_hex_zero.Value(), Value("0X0"));
+  ASSERT_TRUE(alt_oct_zero.HasValue());
+  EXPECT_EQ(alt_oct_zero.Value(), Value("00"));
+}
+
+TEST(FunctionCallTest, SafeCastVectorErrorsNameSafeCastVector) {
+  auto bad_arity = ExecuteFunction("__safe_cast_vector", {Value(int64_t{1})});
+  auto bad_dim =
+      ExecuteFunction("__safe_cast_vector", {Value("[1]"), Value("not_int")});
+
+  ASSERT_FALSE(bad_arity.HasValue());
+  EXPECT_NE(bad_arity.GetStatus().GetMessage().find("__safe_cast_vector"),
+            std::string::npos);
+  ASSERT_FALSE(bad_dim.HasValue());
+  EXPECT_NE(bad_dim.GetStatus().GetMessage().find("__safe_cast_vector"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace tinylamb

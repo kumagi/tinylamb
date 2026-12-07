@@ -77,7 +77,7 @@ namespace tinylamb {
 
 namespace {
 // The trailing '1' is a historical label; the authoritative format version
-// is PageManager::kFuzzyCheckpointVersion (currently 5).
+// is PageManager::kFuzzyCheckpointVersion (see docs/page_format.md).
 constexpr std::array<char, 8> kFuzzyCheckpointMagic = {'T', 'L', 'S', 'M',
                                                        'C', 'K', 'P', '1'};
 constexpr uint32_t kFuzzyCheckpointVersion =

@@ -44,7 +44,11 @@ def check(root, importer, worker):
             counts.append(len(msg["rows"]))
         else:
             if "row" in msg:
-                assert len(line) > 65536
+                # Matches worker.cpp RowBatch::Append singleton threshold:
+                # envelope (23) + row_size (len(line) - 9) + digits(len(line)) > 65536.
+                charge = len(line)
+                row_size = charge - 9
+                assert 23 + row_size + len(str(charge)) > 65536
             decoded.append((msg, len(line)))
 
     assert decoded == [(json.loads(line), len(line)) for line in legacy]
@@ -85,6 +89,33 @@ def check(root, importer, worker):
     failed = subprocess.run([worker, image / "data", gapped],
                             input=b"1\n", env=env, capture_output=True)
     assert failed.returncode != 0
+
+    # Exact batch/standalone crossover: row_size = 65508 fits in a 65536-byte
+    # batch frame, while row_size = 65509 emits standalone with len(line) <= 65536.
+    boundary = root / "boundary_plans"
+    boundary.mkdir()
+    (boundary / "1.sql").write_text("SELECT REPEAT('a', 65504)")
+    (boundary / "2.sql").write_text("SELECT REPEAT('b', 65505)")
+    (boundary / "3.sql").write_text("SELECT CAST('NaN' AS FLOAT64)")
+    out_boundary = subprocess.check_output(
+        [worker, image / "data", boundary, "--batch"],
+        input=b"1\n2\n", env=env).splitlines(keepends=True)
+    assert json.loads(out_boundary[0]) == {"ready": 1}
+    batched_line, end1, standalone_line, end2 = out_boundary[1:]
+    assert "rows" in json.loads(batched_line)
+    assert len(batched_line) == 65536
+    assert json.loads(end1) == {"end": 1}
+    assert "row" in json.loads(standalone_line)
+    assert len(standalone_line) <= 65536
+    assert 23 + (len(standalone_line) - 9) + len(str(len(standalone_line))) > 65536
+    assert json.loads(end2) == {"end": 1}
+
+    # Nonfinite doubles report a generic message with fragment context (not TPC-H).
+    nonfinite = subprocess.run([worker, image / "data", boundary, "--batch"],
+                               input="3\n", env=env, capture_output=True, text=True)
+    assert nonfinite.returncode != 0
+    assert "nonfinite double in result (fragment 3)" in nonfinite.stderr, nonfinite.stderr
+    assert "TPC-H" not in nonfinite.stderr, nonfinite.stderr
 
 
 if __name__ == "__main__":

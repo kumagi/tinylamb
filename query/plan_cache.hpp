@@ -624,6 +624,14 @@ class
       v != nullptr && v[0] == '1') {
     bits |= uint64_t{1} << 24U;
   }
+  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
+      v != nullptr && std::string_view(v) == "legacy") {
+    bits |= uint64_t{1} << 25U;
+  }
+  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+      v != nullptr && std::string_view(v) == "0") {
+    bits |= uint64_t{1} << 26U;
+  }
   return bits;
 }
 

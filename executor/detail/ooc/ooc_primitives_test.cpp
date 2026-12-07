@@ -1758,5 +1758,41 @@ TEST(OocPrimitivesSorterTest,
   }
 }
 
+TEST(SpillableStoreTest, SpillChunkIoFailureAbortsLatchesAndReleasesGrant) {
+  TempDirGuard dir("ooc_spillable_spill_chunk_fail");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto& budget = ProcessMemoryBudget::Global();
+  QueryMemoryCoordinator coord(&budget);
+  auto grant_or = coord.AcquireGrant(256ULL << 10, 256ULL << 10);
+  ASSERT_TRUE(grant_or.HasValue());
+  auto grant = grant_or.MoveValue();
+  SpillableStore sstore(SpillableStore::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 4096,
+      .grant = &grant,
+      .io_buffer_bytes = 4096,
+      .force_spill = true,
+  });
+  DataChunk first;
+  first.Append(Row({Value(std::string(2048, 'a'))}), RowPosition());
+  ASSERT_EQ(sstore.AppendChunk(std::move(first)), Status::kSuccess);
+  ASSERT_TRUE(sstore.Spilled());
+
+  DataChunk second;
+  second.Append(Row({Value(std::string(8192, 'b'))}), RowPosition());
+  budget.SetTestSpillIoFailCountdown(1);
+  const Status failed = sstore.AppendChunk(std::move(second));
+  budget.SetTestSpillIoFailCountdown(0);
+
+  EXPECT_EQ(failed.GetCode(), StatusCode::kIOError);
+  EXPECT_EQ(store.Stats().live_segments, 0U);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+  DataChunk retry;
+  retry.Append(Row({Value(std::string(128, 'c'))}), RowPosition());
+  EXPECT_EQ(sstore.AppendChunk(std::move(retry)).GetCode(),
+            StatusCode::kIOError);
+  EXPECT_EQ(sstore.Seal().GetCode(), StatusCode::kIOError);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -1746,6 +1746,14 @@ void AppendIdentityExpression(IdentityBuffer& out,
       if (window.inner_limit.has_value()) {
         out << *window.inner_limit;
       }
+      out << ':';
+      for (const WindowOrderTerm& term : window.inner_order_by) {
+        AppendIdentityExpression(out, term.expression);
+        out << ':' << term.ascending << ':'
+            << (!term.nulls_first.has_value() ? 'd'
+                                              : (*term.nulls_first ? 'f' : 'l'))
+            << ';';
+      }
       break;
     }
     case TypeTag::kCastExp: {

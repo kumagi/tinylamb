@@ -38,7 +38,9 @@ struct IntervalValue {
 
   // Field-wise comparison (months, then days, then time).  Deliberately NOT
   // via TryTotalNanos(): that errors for perfectly representable intervals
-  // beyond ~3558 years and conflates calendar months with 30-day months.
+  // beyond ~292 years (the int64 nanos envelope; the months field caps at
+  // ~296 calendar-year equivalents) and conflates calendar months with
+  // 30-day months.
   [[nodiscard]] bool operator==(const IntervalValue& o) const {
     return nanos == o.nanos && days == o.days && months == o.months;
   }

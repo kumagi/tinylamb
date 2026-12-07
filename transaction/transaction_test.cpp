@@ -1856,6 +1856,85 @@ TEST_F(TransactionTest, CatalogCommitCallbackDoesNotCopyCallableOnNotify) {
   tm_->SetCatalogCommitCallback({});
 }
 
+TEST_F(TransactionTest, CatalogOnlyCommitAdvancesCatalogCommitTimestamp) {
+  std::atomic<uint64_t> notified_ts{0};
+  tm_->SetCatalogCommitCallback([&](uint64_t commit_ts) {
+    notified_ts.store(commit_ts, std::memory_order_release);
+  });
+
+  Transaction before = tm_->Begin(/*read_only=*/true);
+  const uint64_t before_snapshot = before.SnapshotTimestamp();
+  ASSERT_SUCCESS(before.PreCommit());
+
+  Transaction ddl_txn = tm_->Begin();
+  ddl_txn.MarkCatalogDirty();
+  ASSERT_SUCCESS(ddl_txn.PreCommit());
+
+  const uint64_t catalog_ts = notified_ts.load(std::memory_order_acquire);
+  EXPECT_GT(catalog_ts, before_snapshot);
+
+  Transaction after = tm_->Begin(/*read_only=*/true);
+  EXPECT_GE(after.SnapshotTimestamp(), catalog_ts);
+  ASSERT_SUCCESS(after.PreCommit());
+
+  tm_->SetCatalogCommitCallback({});
+}
+
+TEST_F(TransactionTest,
+       NoCommitRecordPreCommitReleasesLayoutGuardBeforeDurableWait) {
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool sync_entered = false;
+  bool allow_sync = false;
+  struct SyncHookGuard {
+    ~SyncHookGuard() { Logger::SetBeforeSyncHookForTest({}); }
+  } hook_guard;
+  Logger::SetBeforeSyncHookForTest([&](int /*fd*/) {
+    std::unique_lock lk(hook_mu);
+    sync_entered = true;
+    hook_cv.notify_all();
+    hook_cv.wait(lk, [&]() { return allow_sync; });
+    return 0;
+  });
+
+  auto inc = std::make_shared<TableIncarnation>();
+  ASSIGN_OR_ASSERT_FAIL(
+      lsn_t, dep_lsn,
+      l_->AddLog(LogRecord::BeginCheckpointLogRecord().Serialize()));
+  const lsn_t target_lsn = l_->BufferedLSN();
+  ASSERT_GT(target_lsn, dep_lsn);
+
+  Status ddl_status = Status::kRuntimeError;
+  std::thread ddl_thread([&]() {
+    Transaction ddl_txn = tm_->Begin();
+    ddl_txn.AddLiveIncarnationCheck(inc);
+    ddl_txn.RecordDurabilityDependence(target_lsn);
+    ddl_status = ddl_txn.PreCommit();
+  });
+
+  {
+    std::unique_lock lk(hook_mu);
+    ASSERT_TRUE(hook_cv.wait_for(lk, std::chrono::seconds(5),
+                                 [&]() { return sync_entered; }));
+  }
+
+  // While ddl_thread is parked inside WaitForWalDurable(target_lsn), a
+  // concurrent DML PreCommit needing the shared layout_commit_mu_ guard must
+  // not block behind it.
+  Transaction dml_txn = tm_->Begin();
+  dml_txn.NoteMutatedTableIncarnation(inc);
+  EXPECT_EQ(dml_txn.PreCommit(), Status::kSuccess);
+
+  {
+    std::lock_guard lk(hook_mu);
+    allow_sync = true;
+  }
+  hook_cv.notify_all();
+  ddl_thread.join();
+
+  EXPECT_EQ(ddl_status, Status::kSuccess);
+}
+
 }  // namespace
 
 }  // namespace tinylamb

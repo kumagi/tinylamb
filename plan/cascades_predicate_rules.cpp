@@ -624,20 +624,27 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 }
               }
               std::vector<NamedExpression> proj_targets;
+              bool can_emit_projection = true;
               if (child_cols_known) {
                 proj_targets = std::move(child_cols);
                 proj_targets.insert(proj_targets.end(),
                                     expression.target_list.begin(),
                                     expression.target_list.end());
-              } else {
+              } else if (expression.output_schema.ColumnCount() == 0 ||
+                         expression.output_schema.ColumnCount() ==
+                             expression.target_list.size()) {
                 proj_targets = expression.target_list;
+              } else {
+                can_emit_projection = false;
               }
-              memo.AddExpression(
-                  group,
-                  LogicalExpression{.operation = LogicalOperator::kProjection,
-                                    .children = {child},
-                                    .target_list = std::move(proj_targets),
-                                    .output_schema = expression.output_schema});
+              if (can_emit_projection) {
+                memo.AddExpression(
+                    group, LogicalExpression{
+                               .operation = LogicalOperator::kProjection,
+                               .children = {child},
+                               .target_list = std::move(proj_targets),
+                               .output_schema = expression.output_schema});
+              }
             }
           }
         } else if (expression.operation == LogicalOperator::kProjection &&

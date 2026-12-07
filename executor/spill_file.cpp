@@ -160,7 +160,9 @@ Status SpillFile::OpenForWrite() {
   }
   stream_.open(path_, std::ios::binary | std::ios::out | std::ios::trunc);
   if (!stream_) {
-    return SpillWriteStatus("failed to create spill file", path_);
+    const Status err = SpillWriteStatus("failed to create spill file", path_);
+    stream_.clear();
+    return err;
   }
   // Placeholder for count; rewritten in FinishWriting.
   // Copy into a char buffer rather than reinterpret_casting the integer:
@@ -171,7 +173,10 @@ Status SpillFile::OpenForWrite() {
   stream_.write(zero_bytes.data(),
                 static_cast<std::streamsize>(zero_bytes.size()));
   if (!stream_) {
-    return SpillWriteStatus("spill write failed", path_);
+    const Status err = SpillWriteStatus("spill write failed", path_);
+    stream_.close();
+    stream_.clear();
+    return err;
   }
   writing_ = true;
   return Status::kSuccess;

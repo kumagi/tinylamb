@@ -419,6 +419,33 @@ class FlockTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "JSON object"):
             list(run_coordinator([["true"]], [], None, None, 5))
 
+    def test_node_shutdown_worker_escalates_to_sigkill(self):
+        import signal
+        import subprocess
+        import node as flock_node
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print('ready', flush=True); time.sleep(30)",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout.readline().strip() == "ready"
+            flock_node._shutdown_worker(proc, timeout=0.1)
+            self.assertEqual(proc.poll(), -signal.SIGKILL)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

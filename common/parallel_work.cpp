@@ -80,12 +80,14 @@ class ParallelPool {
   ParallelPool(ParallelPool&&) = delete;
   ParallelPool& operator=(ParallelPool&&) = delete;
   ~ParallelPool() {
+    std::vector<std::jthread> threads;
     {
       std::scoped_lock lock(mutex_);
       stopping_ = true;
+      threads.swap(threads_);
     }
     ready_.notify_all();
-    threads_.clear();
+    threads.clear();
   }
 
   bool Submit(TaskBatch* batch) {
@@ -96,6 +98,9 @@ class ParallelPool {
     bool wake_all = false;
     {
       std::scoped_lock lock(mutex_);
+      if (stopping_) {
+        return false;
+      }
       // Cap the shared pool so many concurrent queries cannot each spawn an
       // unbounded number of threads, while still scaling across 16C/32T+ CPUs.
       constexpr size_t kMaxPoolWorkers = 64;

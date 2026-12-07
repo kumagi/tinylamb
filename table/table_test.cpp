@@ -2198,4 +2198,46 @@ TEST_F(TableTest, OversizedIncludePayloadReturnsTooBigDataInsteadOfAborting) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+struct TableTestPeer {
+  static void RecordMultipleVectorDeltas(const Table& table, Transaction& txn,
+                                         const std::vector<RowPosition>& pos) {
+    Table::RowMutationScope scope(table, txn, /*rewrites_in_place=*/true);
+    for (const RowPosition& p : pos) {
+      scope.RecordVectorDelta(p);
+    }
+  }
+  static std::shared_ptr<TableIncarnation> Incarnation(const Table& table) {
+    return table.incarnation_state_;
+  }
+};
+
+TEST_F(TableTest, RowMutationScopePreservesMoreThanTwoVectorDeltas) {
+  Schema schema("vec_delta_overflow", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "vec_delta_overflow"));
+  std::shared_ptr<TableIncarnation> inc = TableTestPeer::Incarnation(tbl);
+  ASSERT_NE(inc, nullptr);
+  inc->EnableVectorDeltaTracking();
+  const uint64_t since_gen = inc->LayoutGeneration() + 1;
+  const std::vector<RowPosition> expected = {
+      RowPosition(10, 1), RowPosition(10, 2), RowPosition(11, 3),
+      RowPosition(12, 4)};
+
+  TableTestPeer::RecordMultipleVectorDeltas(tbl, ctx.txn_, expected);
+
+  std::vector<std::pair<page_id_t, slot_t>> deltas;
+  ASSERT_TRUE(inc->CollectVectorDeltas(since_gen, &deltas, ctx.txn_.ID()));
+  ASSERT_EQ(deltas.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(deltas[i].first, expected[i].page_id);
+    EXPECT_EQ(deltas[i].second, expected[i].slot);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

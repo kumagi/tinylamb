@@ -2686,5 +2686,55 @@ TEST(PaxChunkCodecsTest, ClosedFormSumValidatesExceptionBitmapPopcount) {
   }
 }
 
+TEST(PaxChunkCodecsTest, BitWeaveZeroWidthIsRejectedWithoutShiftUb) {
+  std::vector<char> reg(24, '\0');
+  reg[7] = 42;
+  reg[8] = 0;  // hostile w == 0
+
+  const int64_t fast_val =
+      Int64AtBitWeave(reg.data(), 0, 4, 0, reg.data() + reg.size(), nullptr);
+  const int64_t region_val =
+      Int64RegionAt(reg.data(), PaxChunk::Scheme::kBitWeave, 0, 4, 0,
+                    reg.data() + reg.size());
+
+  EXPECT_EQ(fast_val, 0);
+  EXPECT_EQ(region_val, 0);
+}
+
+TEST(PaxChunkCodecsTest, PBitSPicksFullFrameWhenBestBytesWithinStrideOfFixed) {
+  std::vector<int64_t> values(128, 0);
+  values.back() = 2;
+
+  const EncodedCol encoded = EncPBitSI64(values, kNoEncodeBudget, true);
+
+  ASSERT_EQ(encoded.scheme, PaxChunk::Scheme::kPBitS);
+  EXPECT_EQ(encoded.param, 2U);
+  EXPECT_EQ(encoded.buf.size(), 11U + (2U * 16U));
+  for (uint32_t i = 0; i < values.size(); ++i) {
+    EXPECT_EQ(Int64RegionAt(encoded.buf.data(), encoded.scheme, encoded.param,
+                            static_cast<uint32_t>(values.size()), i,
+                            encoded.buf.data() + encoded.buf.size()),
+              values[i])
+        << "row " << i;
+  }
+}
+
+TEST(PaxChunkCodecsTest, QppFirstLeHandlesIncreasingSegment) {
+  const QppPage inc_page{.a = 1, .d1 = 1, .d2 = 0, .rows = 4};
+  const QppSegment inc_seg{.begin = 0, .end = 4, .increasing = true};
+  const QppPage dec_page{.a = 4, .d1 = -1, .d2 = 0, .rows = 4};
+  const QppSegment dec_seg{.begin = 0, .end = 4, .increasing = false};
+
+  const uint32_t inc_le_3 = QppFirstLe(inc_page, inc_seg, 3);
+  const uint32_t inc_le_1 = QppFirstLe(inc_page, inc_seg, 1);
+  const uint32_t inc_le_0 = QppFirstLe(inc_page, inc_seg, 0);
+  const uint32_t dec_le_2 = QppFirstLe(dec_page, dec_seg, 2);
+
+  EXPECT_EQ(inc_le_3, 0U);
+  EXPECT_EQ(inc_le_1, 0U);
+  EXPECT_EQ(inc_le_0, 4U);
+  EXPECT_EQ(dec_le_2, 2U);
+}
+
 }  // namespace
 }  // namespace tinylamb

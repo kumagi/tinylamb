@@ -370,7 +370,22 @@ int main(int argc, char** argv) {
       std::cerr << "output directory already exists\n";
       return 1;
     }
+    struct RemoveEmptyDir {
+      fs::path path;
+      explicit RemoveEmptyDir(fs::path p) : path(std::move(p)) {}
+      RemoveEmptyDir(const RemoveEmptyDir&) = delete;
+      RemoveEmptyDir& operator=(const RemoveEmptyDir&) = delete;
+      RemoveEmptyDir(RemoveEmptyDir&&) = delete;
+      RemoveEmptyDir& operator=(RemoveEmptyDir&&) = delete;
+      ~RemoveEmptyDir() {
+        std::error_code ec;
+        if (!path.empty()) {
+          fs::remove(path, ec);
+        }
+      }
+    } reserved_output{output};
     fs::rename(staging, output);
+    reserved_output.path.clear();
     cleanup.path.clear();
     return 0;
   } catch (const std::exception& e) {

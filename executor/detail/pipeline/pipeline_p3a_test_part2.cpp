@@ -680,5 +680,40 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
   EXPECT_EQ(renders.load(), 1);
 }
 
+TEST(PipelineP3aTest, NonCombinableGroupAggFinalizeChargesFinishedOutput) {
+  auto& mb = ProcessMemoryBudget::Global();
+  struct ResetGuard {
+    ProcessMemoryBudget* budget;
+    ~ResetGuard() { budget->ResetForTest(0); }
+  } guard{&mb};
+  mb.ResetForTest(64ULL << 20, 64ULL << 20, 64ULL << 20, false);
+  QueryMemoryCoordinator coord(&mb);
+  auto grant_or = coord.AcquireGrant(2ULL << 20, 2ULL << 20);
+  ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+  PipelineContext pctx(nullptr, grant_or.MoveValue(), 1);
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  const Schema out_schema("out", {Column("k", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+  auto str_agg = std::make_shared<AggregateExpression>(
+      AggregationType::kStringAgg, ColumnValueExp("v"));
+  OocGroupAggSink sink(in_schema, {ColumnValueExp("k")},
+                       std::vector<const AggregateExpression*>{str_agg.get()},
+                       out_schema);
+  ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+  DataChunk chunk;
+  for (int64_t i = 0; i < 40; ++i) {
+    chunk.Append(Row({Value(i % 10), Value(std::string(2048, 'z'))}));
+  }
+  ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+
+  auto src_or = sink.Finalize(&pctx);
+
+  ASSERT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+  EXPECT_GT(pctx.grant.UsedBytes(), 0U);
+  src_or.Value().reset();
+  EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

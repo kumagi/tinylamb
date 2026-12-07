@@ -409,9 +409,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       bool materialize_dict_ints = true,
       std::vector<uint8_t>* io_scratch = nullptr,
       bool allow_zero_copy_cache = false) const;
-  // When varchar_rows is nonempty, only those row ordinals need VARCHAR
-  // bytes. It must be strictly increasing. Numeric columns and null bitmaps
-  // are still decoded for the full block.
+  // When varchar_rows is nonempty, it must be strictly increasing and only
+  // those row ordinals are guaranteed to be decoded: VARCHAR columns decode
+  // bytes only for varchar_rows, and fixed-width / PAX-native numeric columns
+  // may also point-decode only varchar_rows (leaving other slots zeroed).
+  // Null bitmaps are still decoded for the full block.
   [[nodiscard]] Status DecodeBlockColumnsWithOptions(
       uint32_t block_idx, std::span<const slot_t> column_ids,
       const Schema& schema, DecodedBlock* out, bool materialize_dict_ints,

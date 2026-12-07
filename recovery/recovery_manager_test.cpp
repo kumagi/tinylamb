@@ -574,7 +574,7 @@ TEST_F(RecoveryManagerTest, ZeroSegmentSizeAndCorruptMetaRejectOperations) {
   EXPECT_FALSE(zero_rm.LogEndStatus().HasValue());
   LogRecord unused_rec;
   EXPECT_FALSE(zero_rm.ReadLog(0, &unused_rec));
-  EXPECT_EQ(zero_rm.ValidLogEnd(0), 0U);
+  EXPECT_FALSE(zero_rm.ValidLogEnd(0).HasValue());
   std::ostringstream rm_oss;
   rm_oss << zero_rm;
   EXPECT_NE(rm_oss.str().find("RecoveryManager("), std::string::npos);
@@ -646,7 +646,9 @@ TEST_F(RecoveryManagerTest, SegmentFdCacheEvictsOldestAcrossManySegments) {
   ASSERT_TRUE(log_end.HasValue());
   EXPECT_EQ(rm.ReadWalRecordForward(log_end.Value() + 1024, &fwd, &next_lsn),
             RecoveryManager::WalScanStep::kUnavailable);
-  EXPECT_EQ(rm.ValidLogEnd(0), log_end.Value());
+  const auto valid_end = rm.ValidLogEnd(0);
+  ASSERT_TRUE(valid_end.HasValue());
+  EXPECT_EQ(valid_end.Value(), log_end.Value());
 
   // Overwrite middle bytes in segment 0 with junk and confirm kCorrupt step.
   {
@@ -1175,6 +1177,58 @@ TEST_F(RecoveryManagerTest, RecoverFromDiscardsOutOfLineStagingOnFailure) {
   EXPECT_EQ(retry_st, Status::kSuccess);
   EXPECT_TRUE(
       pm->GetOutOfLineStore().HasCommittedValue(val_id, payload.size()));
+
+  pm.reset();
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(prefix + ".log");
+}
+
+TEST_F(RecoveryManagerTest,
+       OutOfLineStoreLoadDirectoryRejectsDuplicateSegmentAndValueIds) {
+  const std::string prefix = "ool_dup_dir-" + RandomString();
+  auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+  OutOfLineStore& store = pm->GetOutOfLineStore();
+  const std::string payload(128, 'z');
+  uint32_t chunk_count = 0;
+  uint32_t whole_crc = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      OutOfLineValueId, val_id,
+      store.StagePendingValue(1, payload, 128, &chunk_count, &whole_crc));
+  (void)val_id;
+  store.CommitTxn(1);
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  std::string encoded;
+  ASSERT_SUCCESS(store.SerializeDirectory(&encoded));
+  // Header is 28 bytes (magic:4, version:4, next_seg:8, active_seg:8,
+  // seg_count:4); 1 SegmentMeta is 25 bytes (id:8, committed_end:8,
+  // stored_frame_bytes:8, sealed:1); val_count is 4 bytes at offset 53.
+  ASSERT_GT(encoded.size(), 57U);
+
+  auto set_u32_le = [](std::string* buf, size_t off, uint32_t v) {
+    (*buf)[off + 0] = static_cast<char>(v & 0xFFU);
+    (*buf)[off + 1] = static_cast<char>((v >> 8U) & 0xFFU);
+    (*buf)[off + 2] = static_cast<char>((v >> 16U) & 0xFFU);
+    (*buf)[off + 3] = static_cast<char>((v >> 24U) & 0xFFU);
+  };
+
+  std::string dup_seg = encoded;
+  set_u32_le(&dup_seg, 24, 2);
+  dup_seg.insert(53, encoded.substr(28, 25));
+
+  const Status dup_seg_status = store.LoadDirectory(dup_seg);
+
+  EXPECT_EQ(dup_seg_status.GetCode(), StatusCode::kCorrupt);
+
+  std::string dup_val = encoded;
+  set_u32_le(&dup_val, 53, 2);
+  dup_val.append(encoded.substr(57));
+
+  const Status dup_val_status = store.LoadDirectory(dup_val);
+
+  EXPECT_EQ(dup_val_status.GetCode(), StatusCode::kCorrupt);
+
+  EXPECT_EQ(store.LoadDirectory(encoded), Status::kSuccess);
 
   pm.reset();
   std::ignore = std::remove((prefix + ".db").c_str());

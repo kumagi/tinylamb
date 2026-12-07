@@ -26,13 +26,14 @@
 namespace tinylamb {
 
 // Issue 1314: TypeTag carries TWO domains in one enum.  The first entries
-// (kInvalid .. kArray) are SQL TYPE tags -- what tinylamb::Type::GetType()
-// reports.  The k*Exp entries (kBinaryExp .. kLambdaExp) are EXPRESSION NODE
-// KINDS -- what ExpressionBase::NodeKind() (legacy alias Type()) reports.
-// The value domain of an expression is a ValueType (type/value.hpp), and
-// ExpressionBase::ResultType() returns a tinylamb::Type.  When dispatching,
-// pick the accessor by intent: NodeKind() for tree shape, ResultType() /
-// ValueType for data types.
+// (kInvalid .. kArray) plus kBytes and kNumeric (appended after kLambdaExp to
+// preserve persisted enum values) are SQL TYPE tags -- what
+// tinylamb::Type::GetType() reports.  The k*Exp entries (kBinaryExp ..
+// kLambdaExp) are EXPRESSION NODE KINDS -- what ExpressionBase::NodeKind()
+// (legacy alias Type()) reports.  The value domain of an expression is a
+// ValueType (type/value.hpp), and ExpressionBase::ResultType() returns a
+// tinylamb::Type.  When dispatching, pick the accessor by intent: NodeKind()
+// for tree shape, ResultType() / ValueType for data types.
 enum class TypeTag : uint8_t {
   kInvalid,
   kInteger,
@@ -66,7 +67,8 @@ class Type {
   [[nodiscard]] TypeTag GetType() const { return type_; }
   [[nodiscard]] bool IsValid() const { return type_ != TypeTag::kInvalid; }
   [[nodiscard]] bool IsVariableLength() const {
-    return type_ == TypeTag::kVarChar || type_ == TypeTag::kArray;
+    return type_ == TypeTag::kVarChar || type_ == TypeTag::kArray ||
+           type_ == TypeTag::kBytes;
   }
   [[nodiscard]] size_t Size() const;
   [[nodiscard]] std::string ToString() const;

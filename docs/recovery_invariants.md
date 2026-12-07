@@ -28,8 +28,7 @@ Current implementation, verified against the source on 2026-11-11.
    row-page modifications are never written to `<db>.db` or `<db>.blocks.*`: if
    spilled under memory pressure (`ADR 0007`), their live overlay lives only in
    an unlinked temporary `SpillStore` file and is discarded automatically on crash.
-5. `<db>.db` starts with `TLSMCKP1`, snapshot version 4 (older versions
-   rejected with `Status::kCorrupt`), and ends with CRC32C.
+5. `<db>.db` starts with `TLSMCKP1`, snapshot version 5 (`PageManager::kFuzzyCheckpointVersion`; older or mismatched versions are rejected unconditionally with `Status::kCorrupt` without falling back to full WAL replay; WAL format uses `LogRecord::kCurrentVersion = 9`, see [wal_format.md](wal_format.md)), and ends with CRC32C.
    Loading checks the checksum, field bounds and complete consumption. Corrupt
    input must fail with a status rather than exposing partially decoded data to
    queries. Snapshot writes use a temporary file, data sync and atomic rename.

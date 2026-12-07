@@ -103,7 +103,7 @@ class QueryMemoryGrant {
     size_t held_bytes_{0};
   };
 
-  QueryMemoryGrant() = default;
+  QueryMemoryGrant() noexcept = default;
   QueryMemoryGrant(const QueryMemoryGrant&) = delete;
   QueryMemoryGrant& operator=(const QueryMemoryGrant&) = delete;
   QueryMemoryGrant(QueryMemoryGrant&& other) noexcept;
@@ -152,14 +152,16 @@ class QueryMemoryGrant {
  private:
   friend class QueryMemoryCoordinator;
   QueryMemoryGrant(ProcessMemoryBudget* budget, size_t granted_bytes,
-                   bool limited, uint64_t wait_ns);
+                   bool limited, uint64_t wait_ns) noexcept;
+
+  static std::shared_ptr<const bool> MakeFreshAliveToken() noexcept;
 
   // Forward only new high-water marks to the process-wide telemetry. Doing a
   // global atomic-max CAS on every tiny TryConsume made parallel operators
   // contend on one cache line per batch refill.
   void RecordPeak(size_t used) noexcept;
 
-  std::shared_ptr<const bool> alive_token_{std::make_shared<const bool>(true)};
+  std::shared_ptr<const bool> alive_token_{MakeFreshAliveToken()};
   mutable std::atomic<bool> token_issued_{false};
   ProcessMemoryBudget* budget_{nullptr};
   std::atomic<size_t> granted_bytes_{0};

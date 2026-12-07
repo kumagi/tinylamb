@@ -93,11 +93,11 @@ int64_t Int64AtBitWeave(const char* r, uint32_t /*unused*/, uint32_t /*unused*/,
   }
   const auto base_v = static_cast<int64_t>(ReadBE64(r));
   const int w = static_cast<int>(static_cast<uint8_t>(r[8]));
-  // A hostile region can carry w > 64: UnpackBitAt would walk idx*w + w
-  // bits deep past the region (reads ~32 bytes per value OOB). The
-  // footer gate caps prm at 64 for validated chunks; clamp the header
-  // byte too so unvalidated decoders stay memory-safe.
-  if (w > 64) {
+  // A hostile region can carry w == 0 (word >> 64 UB in the fast path) or
+  // w > 64 (UnpackBitAt would walk idx*w + w bits deep past the region). The
+  // footer gate caps prm at 64 for validated chunks; clamp the header byte
+  // too so unvalidated decoders stay memory-safe and UB-free.
+  if (w == 0 || w > 64) {
     return 0;
   }
   // Bound the packed-offset extent before UnpackBitAt: a hostile region
@@ -1221,11 +1221,11 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       }
       const auto base_v = static_cast<int64_t>(ReadBE64(r));
       const int w = static_cast<int>(static_cast<uint8_t>(r[8]));
-      // A hostile region can carry w > 64: UnpackBitAt would walk idx*w + w
-      // bits deep past the region (reads ~32 bytes per value OOB). The
-      // footer gate caps prm at 64 for validated chunks; clamp the header
-      // byte too so unvalidated decoders stay memory-safe.
-      if (w > 64) {
+      // A hostile region can carry w == 0 (word >> 64 UB in the fast path) or
+      // w > 64 (UnpackBitAt would walk idx*w + w bits deep past the region).
+      // The footer gate caps prm at 64 for validated chunks; clamp the header
+      // byte too so unvalidated decoders stay memory-safe and UB-free.
+      if (w == 0 || w > 64) {
         return 0;
       }
       // Bound the packed-offset extent before UnpackBitAt: a hostile region
@@ -2155,8 +2155,8 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       }
       uint64_t acc = 0;
       for (uint32_t i = 0; i < runs; ++i) {
-        const int64_t raw_len = Int64RegionAt(
-            creg, static_cast<Scheme>(cs), cparam, runs, i, region_end);
+        const int64_t raw_len = Int64RegionAt(creg, static_cast<Scheme>(cs),
+                                              cparam, runs, i, region_end);
         if (raw_len < 0) {
           return 0;
         }
@@ -2231,8 +2231,7 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
         return 0;
       }
       // Header/footer agreement and the nexc == 0 layout (no inner bytes).
-      if (nexc != param || nexc > n ||
-          (nexc > 0 && !InnerSchemeOk(ischeme))) {
+      if (nexc != param || nexc > n || (nexc > 0 && !InnerSchemeOk(ischeme))) {
         return 0;
       }
       const auto bit = static_cast<uint8_t>(
@@ -3972,8 +3971,7 @@ uint64_t SelPopcountRange(const PaxSelectionVector& sel, uint32_t start,
     i += 64;
   }
   if (i < end) {
-    const uint64_t w =
-        sel.bits[i >> 6] & ((uint64_t{1} << (end - i)) - 1ULL);
+    const uint64_t w = sel.bits[i >> 6] & ((uint64_t{1} << (end - i)) - 1ULL);
     cnt += static_cast<uint64_t>(__builtin_popcountll(w));
   }
   return cnt;
@@ -5649,8 +5647,8 @@ bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
     case Scheme::kGorillaC:
     case Scheme::kChimpC: {
       // [ncp u16][ckpts ncp x u64][bitoffs ncp x u32][first u64][stream].
-      // Sequential scan from row 0 (lower bound cannot skip unsorted
-      // blocks); block boundaries re-load prev from the checkpoint table.
+      // Linear scan from row 0 (lower bound cannot skip unsorted blocks);
+      // the checkpoint and bit-offset tables serve random access only.
       if (n == 0) {
         *pos = 0;
         return false;

@@ -1625,4 +1625,84 @@ TEST_F(SqlEngineExtraTest, LimitWithTiesWithoutOrderByIsRejected) {
             (std::vector<Row>{Row({Value(1)}), Row({Value(1)})}));
 }
 
+TEST_F(SqlEngineExtraTest, UpdateFromMultiMatchReportsUpdateNotMerge) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE uf_t (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE uf_s (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO uf_t VALUES (1, 10)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO uf_s VALUES (1, 20), (1, 30)");
+
+  auto res = engine_->Execute(
+      *context_,
+      "UPDATE uf_t SET v = uf_s.v FROM uf_s WHERE uf_t.id = uf_s.id");
+
+  ASSERT_FALSE(res.HasValue());
+  const std::string err = engine_->LastError().empty()
+                              ? res.GetStatus().GetMessage()
+                              : engine_->LastError();
+  EXPECT_NE(err.find("UPDATE ... FROM"), std::string::npos) << err;
+  EXPECT_EQ(err.find("MERGE"), std::string::npos) << err;
+}
+
+TEST_F(SqlEngineExtraTest, PlanOptToggleBitsTrackExecEngineAndSiblingFusion) {
+  struct EnvRestore {
+    const char* name;
+    std::optional<std::string> prev;
+    explicit EnvRestore(const char* n) : name(n) {
+      if (const char* v = ::tinylamb::platform::GetEnv(n); v != nullptr) {
+        prev = v;
+      }
+    }
+    ~EnvRestore() {
+      if (prev.has_value()) {
+        ::tinylamb::platform::SetEnv(name, prev->c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name);
+      }
+    }
+  };
+  EnvRestore restore_engine("TINYLAMB_EXEC_ENGINE");
+  EnvRestore restore_fuse("TINYLAMB_FUSE_SIBLING_AGG");
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+  const uint64_t baseline = CurrentPlanOptToggleBits();
+
+  ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
+  const uint64_t with_legacy = CurrentPlanOptToggleBits();
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
+  ::tinylamb::platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", "0", 1);
+  const uint64_t with_no_fuse = CurrentPlanOptToggleBits();
+
+  EXPECT_NE(with_legacy, baseline);
+  EXPECT_NE(with_no_fuse, baseline);
+  EXPECT_NE(with_legacy, with_no_fuse);
+}
+
+TEST_F(SqlEngineExtraTest, SessionLocalDefinitionsBypassPlanAndTemplateCaches) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE sl_base (id INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO sl_base VALUES (1), (2)");
+  ASSERT_EQ(context_->txn_.PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  RunSql(engine_.get(), context_.get(), "CREATE TEMP TABLE sl_tmp (id INT64)");
+  const uint64_t hits_before =
+      PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+  const uint64_t fills_before =
+      PlanCacheStats().template_fills.load(std::memory_order_relaxed);
+
+  const auto r1 = RunSql(engine_.get(), context_.get(),
+                         "SELECT id FROM sl_base WHERE id = 1");
+  const auto r2 = RunSql(engine_.get(), context_.get(),
+                         "SELECT id FROM sl_base WHERE id = 2");
+
+  EXPECT_EQ(r1, (std::vector<Row>{Row({Value(1)})}));
+  EXPECT_EQ(r2, (std::vector<Row>{Row({Value(2)})}));
+  EXPECT_EQ(PlanCacheStats().template_hits.load(std::memory_order_relaxed),
+            hits_before);
+  EXPECT_EQ(PlanCacheStats().template_fills.load(std::memory_order_relaxed),
+            fills_before);
+  RunSql(engine_.get(), context_.get(), "DROP TABLE sl_tmp");
+}
+
 }  // namespace tinylamb

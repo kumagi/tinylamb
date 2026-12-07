@@ -373,7 +373,9 @@ TEST_F(LoggerSegmentTest, RecoverySkipsPreRollPaddingAcrossSegments) {
   logger.reset();
 
   RecoveryManager recovery(base_, nullptr, kSegmentSize);
-  EXPECT_EQ(recovery.ValidLogEnd(0), expected_end);
+  const auto valid_end = recovery.ValidLogEnd(0);
+  ASSERT_TRUE(valid_end.HasValue());
+  EXPECT_EQ(valid_end.Value(), expected_end);
   size_t decoded = 0;
   for (const lsn_t start : starts) {
     LogRecord record;
@@ -414,7 +416,9 @@ TEST_F(LoggerSegmentTest, RecoveryFailsClosedWhenPreRollSuccessorMissing) {
   ASSERT_TRUE(std::filesystem::remove(Logger::SegmentPath(base_, 1)));
 
   RecoveryManager recovery(base_, nullptr, kSegmentSize);
-  EXPECT_EQ(recovery.ValidLogEnd(0), 0U);
+  const auto valid_end = recovery.ValidLogEnd(0);
+  EXPECT_FALSE(valid_end.HasValue());
+  EXPECT_EQ(valid_end.GetStatus(), Status::kIOError);
   EXPECT_EQ(recovery.RecoverFrom(0, nullptr), Status::kIOError);
 }
 
@@ -427,7 +431,9 @@ TEST_F(LoggerSegmentTest, AuditLegacyRollCrashBeforeSuccessorIsZeroTail) {
   WriteFile(base_, padded);
   {
     RecoveryManager recovery(base_, nullptr, kSegmentSize);
-    EXPECT_EQ(recovery.ValidLogEnd(0), record.size());
+    const auto valid_end = recovery.ValidLogEnd(0);
+    ASSERT_TRUE(valid_end.HasValue());
+    EXPECT_EQ(valid_end.Value(), record.size());
     EXPECT_EQ(recovery.RecoverFrom(0, nullptr), Status::kCorrupt);
     auto logger = Logger::Create(base_, 4096, 1, kSegmentSize);
     ASSERT_TRUE(logger.HasValue()) << logger.GetStatus();
