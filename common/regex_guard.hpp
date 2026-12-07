@@ -23,6 +23,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <locale>
+#include <mutex>
 #include <new>
 #include <optional>
 #if defined(__GNUC__) && !defined(__clang__)
@@ -638,6 +640,11 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
 // Compile `pattern` after the nested-repetition check above; callers get a
 // uniform StatusError for both rejected and malformed patterns.
 namespace regex_guard_detail {
+inline std::mutex& RegexCompileMutex() {
+  static std::mutex mu;
+  return mu;
+}
+
 template <auto Transform>
 StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
   struct Entry {
@@ -668,7 +675,24 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
           StatusCode::kInvalidArgument,
           "regular expression has nested repetition: " + pattern);
     }
-    std::regex compiled(Transform(pattern));
+    // Serialize std::regex construction across threads and pre-warm the shared
+    // classic ctype<char> narrow table before the first compilation: libstdc++
+    // lazily populates std::ctype<char>::_M_narrow[256] without locks, which
+    // races when multiple threads compile regexes concurrently (#39156).
+    const std::string& transformed = Transform(pattern);
+    std::regex compiled = [&] {
+      std::scoped_lock lock(RegexCompileMutex());
+      static bool ctype_narrow_warmed = false;
+      if (!ctype_narrow_warmed) {
+        const auto& ctype =
+            std::use_facet<std::ctype<char>>(std::locale::classic());
+        for (int i = 0; i < 256; ++i) {
+          (void)ctype.narrow(static_cast<char>(i), '\0');
+        }
+        ctype_narrow_warmed = true;
+      }
+      return std::regex(transformed);
+    }();
     // std::regex exposes no introspection; charge 16x the pattern text as a
     // conservative estimate of its NFA/submatch programs plus fixed overhead.
     const size_t bytes = (pattern.size() * 16) + (size_t{1} << 10);

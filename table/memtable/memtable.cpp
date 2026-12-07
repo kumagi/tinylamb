@@ -313,8 +313,8 @@ Status MemTable::Put(const Row& r, bool sync) try {
   const slot_t kci = schema_.KeyColumnIndex();
   for (size_t vi = 0; vi < r.values_.size(); ++vi) {
     const Value& v = r.values_[vi];
-    if (v.type == ValueType::kVarChar &&
-        v.AsStringView().size() > std::numeric_limits<bin_size_t>::max()) {
+    if ((v.type == ValueType::kVarChar || v.type == ValueType::kBytes) &&
+        v.RawBytesView().size() > std::numeric_limits<bin_size_t>::max()) {
       return Status::kTooBigData;
     }
     // A NULL cell on the KEY column cannot be memcomparable-encoded
@@ -338,7 +338,8 @@ Status MemTable::Put(const Row& r, bool sync) try {
     // persisting a corrupt run.
     if (v.type != ValueType::kNull && v.type != ValueType::kInt64 &&
         v.type != ValueType::kVarChar && v.type != ValueType::kDouble &&
-        v.type != ValueType::kDate && v.type != ValueType::kArray) {
+        v.type != ValueType::kDate && v.type != ValueType::kArray &&
+        v.type != ValueType::kBytes) {
       return Status::kUnknownType;
     }
   }

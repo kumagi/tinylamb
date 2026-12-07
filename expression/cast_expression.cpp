@@ -2260,7 +2260,10 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
                       return std::string(val.value.double_value > 0 ? "inf"
                                                                     : "-inf");
                     }
-                    return FormatDoubleShortest(val.value.double_value);
+                    const double d = val.value.double_value == 0.0
+                                         ? 0.0
+                                         : val.value.double_value;
+                    return FormatDoubleShortest(d);
                   })()
                 : std::string(val.value.varchar_value);
         if (upper == "DATETIME" || upper == "TIMESTAMP" || upper == "TIME") {

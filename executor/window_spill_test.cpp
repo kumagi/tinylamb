@@ -644,4 +644,51 @@ TEST_F(WindowSpillTest, WindowSumAndAvgSupportNumeric) {
   EXPECT_EQ(avg_out[3], num("10.50"));
 }
 
+TEST_F(WindowSpillTest, WindowArrayAggOnBytesLabelsElementTypeAsBytes) {
+  const Schema schema("b", {Column("p", ValueType::kInt64),
+                            Column("payload", ValueType::kBytes)});
+  std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value::Bytes("ab")}),
+      Row({Value(int64_t{1}), Value::Bytes("cd")}),
+      Row({Value(int64_t{2}), Value::Bytes("ef")}),
+  };
+
+  auto win_array_agg = std::make_shared<WindowFunctionCallExpression>();
+  win_array_agg->function = "ARRAY_AGG";
+  win_array_agg->args = {ColumnValueExp("payload")};
+  win_array_agg->partition_by = {ColumnValueExp("p")};
+
+  auto win_quantiles = std::make_shared<WindowFunctionCallExpression>();
+  win_quantiles->function = "APPROX_QUANTILES";
+  win_quantiles->args = {ColumnValueExp("payload"),
+                         ConstantValueExp(Value(int64_t{2}))};
+  win_quantiles->partition_by = {ColumnValueExp("p")};
+
+  std::vector<Value> agg_out;
+  std::vector<Value> quant_out;
+
+  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, *win_array_agg, rows,
+                                                schema, nullptr, {}, &agg_out),
+            Status::kSuccess);
+  ASSERT_EQ(
+      relational_detail::ComputeOneWindow(*context_, *win_quantiles, rows,
+                                          schema, nullptr, {}, &quant_out),
+      Status::kSuccess);
+
+  ASSERT_EQ(agg_out.size(), 3U);
+  for (const Value& v : agg_out) {
+    ASSERT_TRUE(v.IsArray());
+    EXPECT_EQ(v.ArrayElementSqlType(), "BYTES");
+  }
+  EXPECT_EQ(agg_out[0],
+            Value::Array({Value::Bytes("ab"), Value::Bytes("cd")}, "BYTES"));
+  EXPECT_EQ(agg_out[2], Value::Array({Value::Bytes("ef")}, "BYTES"));
+
+  ASSERT_EQ(quant_out.size(), 3U);
+  for (const Value& v : quant_out) {
+    ASSERT_TRUE(v.IsArray());
+    EXPECT_EQ(v.ArrayElementSqlType(), "BYTES");
+  }
+}
+
 }  // namespace tinylamb

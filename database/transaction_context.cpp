@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "common/constants.hpp"
@@ -48,16 +49,9 @@ std::unordered_map<uint64_t, DbTempTableMap>& AllTempTableRegistries() {
   return registries;
 }
 
-std::string ResolveCatalogName(const CatalogReader* catalog,
-                               std::string_view table_name) {
-  if (catalog != nullptr) {
-    if (auto physical =
-            ResolveSessionTempTable(catalog->CatalogInstanceId(), table_name);
-        physical.has_value()) {
-      return std::move(*physical);
-    }
-  }
-  return std::string(table_name);
+std::unordered_set<std::string>& MintedTempTablePhysicalNames() {
+  static thread_local std::unordered_set<std::string> minted;
+  return minted;
 }
 }  // namespace
 
@@ -83,7 +77,22 @@ std::string MakeTempTablePhysicalName(uint64_t session_id,
   out += std::to_string(session_id);
   out.push_back('_');
   out += AsciiToLower(logical_name);
+  auto& minted = MintedTempTablePhysicalNames();
+  if (minted.size() >= 64) {
+    minted.clear();
+  }
+  minted.insert(out);
   return out;
+}
+
+bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name) {
+  auto& minted = MintedTempTablePhysicalNames();
+  const auto it = minted.find(std::string(physical_name));
+  if (it == minted.end()) {
+    return false;
+  }
+  minted.erase(it);
+  return true;
 }
 
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id) {
@@ -181,23 +190,55 @@ bool TransactionContext::LookupThreadRuntimeOverride(
   return false;
 }
 
+void TransactionContext::EraseCachedRelation(std::string_view name) {
+  std::optional<std::string> resolved_temp;
+  if (catalog_ != nullptr) {
+    resolved_temp =
+        ResolveSessionTempTable(catalog_->CatalogInstanceId(), name);
+  }
+  std::scoped_lock lock(cache_mutex_);
+  const std::string key = AsciiToLower(name);
+  tables_.erase(key);
+  stats_.erase(key);
+  if (resolved_temp.has_value()) {
+    const std::string physical_key = AsciiToLower(*resolved_temp);
+    if (physical_key != key) {
+      tables_.erase(physical_key);
+      stats_.erase(physical_key);
+    }
+  }
+}
+
 StatusOr<bool> TransactionContext::TableExists(std::string_view name) {
+  std::optional<std::string> resolved_temp;
+  if (catalog_ != nullptr) {
+    resolved_temp =
+        ResolveSessionTempTable(catalog_->CatalogInstanceId(), name);
+  }
+  const std::string_view physical =
+      resolved_temp.has_value() ? std::string_view(*resolved_temp) : name;
   {
     std::scoped_lock lock(cache_mutex_);
-    if (tables_.contains(AsciiToLower(name))) {
+    if (tables_.contains(AsciiToLower(physical))) {
       return true;
     }
   }
   if (catalog_ == nullptr) {
     return false;
   }
-  const std::string physical = ResolveCatalogName(catalog_, name);
   return catalog_->TableExists(*this, physical);
 }
 
 StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
     std::string_view table_name) {
-  const std::string cache_key = AsciiToLower(table_name);
+  std::optional<std::string> resolved_temp;
+  if (catalog_ != nullptr) {
+    resolved_temp =
+        ResolveSessionTempTable(catalog_->CatalogInstanceId(), table_name);
+  }
+  const std::string_view physical =
+      resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;
+  const std::string cache_key = AsciiToLower(physical);
   {
     std::scoped_lock lock(cache_mutex_);
     auto it = tables_.find(cache_key);
@@ -208,7 +249,6 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
   if (catalog_ == nullptr) {
     return Status::kNotExists;
   }
-  const std::string physical = ResolveCatalogName(catalog_, table_name);
   ASSIGN_OR_RETURN(Table, tbl, catalog_->GetTable(*this, physical));
   auto shared = std::make_shared<Table>(std::move(tbl));
   std::scoped_lock lock(cache_mutex_);
@@ -218,11 +258,19 @@ StatusOr<std::shared_ptr<Table>> TransactionContext::GetTable(
 
 StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     std::string_view table_name) {
-  // Use the same key as GetTable so callers can join the two caches.
-  const std::string name = AsciiToLower(table_name);
+  // Use the same resolved physical key as GetTable so callers can join the two
+  // caches and physical-name DDL invalidations drop temp-table entries too.
+  std::optional<std::string> resolved_temp;
+  if (catalog_ != nullptr) {
+    resolved_temp =
+        ResolveSessionTempTable(catalog_->CatalogInstanceId(), table_name);
+  }
+  const std::string_view physical =
+      resolved_temp.has_value() ? std::string_view(*resolved_temp) : table_name;
+  const std::string cache_key = AsciiToLower(physical);
   {
     std::scoped_lock lock(cache_mutex_);
-    auto it = stats_.find(name);
+    auto it = stats_.find(cache_key);
     if (it != stats_.end()) {
       return it->second;
     }
@@ -230,8 +278,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   if (catalog_ == nullptr) {
     return Status::kNotExists;
   }
-  const std::string physical = ResolveCatalogName(catalog_, table_name);
-  const std::string thread_cache_key = AsciiToLower(physical);
+  const std::string& thread_cache_key = cache_key;
   struct ThreadStatsCache {
     CatalogReader* owner{nullptr};
     uint64_t owner_id{0};
@@ -260,7 +307,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     if (const auto cached = cache.entries.find(thread_cache_key);
         cached != cache.entries.end()) {
       std::scoped_lock lock(cache_mutex_);
-      auto result = stats_.emplace(name, cached->second);
+      auto result = stats_.emplace(cache_key, cached->second);
       return result.first->second;
     }
   }
@@ -271,7 +318,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     cache.entries.emplace(thread_cache_key, shared);
   }
   std::scoped_lock lock(cache_mutex_);
-  auto result = stats_.emplace(name, std::move(shared));
+  auto result = stats_.emplace(cache_key, std::move(shared));
   return result.first->second;
 }
 

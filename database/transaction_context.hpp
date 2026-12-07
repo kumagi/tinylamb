@@ -36,8 +36,7 @@ namespace tinylamb {
 // Physical catalog prefix for session-scoped TEMP TABLEs (#38288).
 // User-supplied table names with this prefix are rejected by DDL, and
 // Database::Create() sweeps any leftover entries on startup/recovery.
-inline constexpr std::string_view kTempTablePhysicalPrefix =
-    "__tinylamb_temp_";
+inline constexpr std::string_view kTempTablePhysicalPrefix = "__tinylamb_temp_";
 
 inline bool IsTempTablePhysicalName(std::string_view name) noexcept {
   return name.starts_with(kTempTablePhysicalPrefix);
@@ -71,6 +70,7 @@ class ScopedActiveTempTableDb {
 
 std::string MakeTempTablePhysicalName(uint64_t session_id,
                                       std::string_view logical_name);
+bool ConsumeMintedTempTablePhysicalName(std::string_view physical_name);
 TempTableRegistryMap& TempTableRegistry(uint64_t db_instance_id);
 const TempTableRegistryMap* FindTempTableRegistry(uint64_t db_instance_id);
 std::optional<std::string> ResolveSessionTempTable(
@@ -154,14 +154,10 @@ class TransactionContext {
   // context.
   std::mutex& CacheMutex() const { return cache_mutex_; }
   // Drops both cached images for `name` under cache_mutex_. Cache keys are
-  // always AsciiToLower'd by GetTable/GetStats, so a lowercased erase covers
-  // every variant a reader could have inserted.
-  void EraseCachedRelation(std::string_view name) {
-    std::scoped_lock lock(cache_mutex_);
-    const std::string key = AsciiToLower(name);
-    tables_.erase(key);
-    stats_.erase(key);
-  }
+  // always the lowercased resolved catalog (physical) name inserted by
+  // GetTable/GetStats, so erasing both AsciiToLower(name) and any active
+  // session temp physical name covers both logical and physical callers.
+  void EraseCachedRelation(std::string_view name);
   StatusOr<bool> TableExists(std::string_view name);
   StatusOr<std::shared_ptr<Table>> GetTable(std::string_view table_name);
   StatusOr<std::shared_ptr<TableStatistics>> GetStats(

@@ -733,6 +733,13 @@ std::optional<std::string_view> FullScanIterator::NextVisibleImage() {
 }
 
 void FullScanIterator::SeekVisibleRow() {
+  // Release any pinned PageRef latch before returning control to the caller so
+  // an idle scan cursor never holds a page content latch while an upper layer
+  // acquires an index read guard or triggers memory reclaim (#39157).
+  struct LatchGuard {
+    FullScanIterator* self;
+    ~LatchGuard() { self->DropPageLatch(); }
+  } release_latch{this};
   while (pos_.IsValid()) {
     if (!lock_rows_ && stub_block_idx_ == LSTableStore::kInvalidBlockIndex &&
         page_ != nullptr && (*page_)->body.row_page.IsColumnarStub()) {
@@ -811,9 +818,6 @@ void FullScanIterator::SeekVisibleRow() {
     return;
   }
   DeserializeCurrent(*row);
-  if (!txn_->IsReadOnly() && !pages_) {
-    page_.reset();
-  }
 }
 
 bool FullScanIterator::AdvancePage() {
@@ -1152,6 +1156,13 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     return DecodeNextTypedBatchFromLSTable(batch, max_rows);
   }
   const Schema& schema = table_->schema_;
+  // Keep page_ pinned across rows within a single batch for throughput, but
+  // always release it before returning so callers never acquire an
+  // IndexReadGuard or trigger reclaim while holding a PageRef latch (#39157).
+  struct LatchGuard {
+    FullScanIterator* self;
+    ~LatchGuard() { self->DropPageLatch(); }
+  } release_latch{this};
   size_t count = 0;
   while (count < max_rows) {
     if (!pos_.IsValid()) {
@@ -1633,6 +1644,7 @@ IteratorBase& FullScanIterator::operator--() {
                         "FullScanIterator does not support operator--");
   pos_.page_id = ~0ULL;
   current_row_.Clear();
+  DropPageLatch();
   return *this;
 }
 

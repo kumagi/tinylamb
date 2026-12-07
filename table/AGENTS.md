@@ -48,7 +48,9 @@ ops to accelerate consecutive ops inside one UPDATE.
   (`plan/full_scan_plan.hpp::ClusteredOrderColumn`), it persists in the
   per-table statistics meta record, and every derived estimate
   (Filter/TransformBy/ScaleToRows/ScaleCardinality/Concat/`operator*`) clears
-  it. Payload format is TLSTATS v3; v2 still decodes as "no proof".
+  it. Payload format is TLSTATS v4 (adds per-column optional
+  `VectorColumnStatistics`); v3 decodes without vector stats and v2 still
+  decodes as "no proof" (and without vector stats).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `memtable/`, `sorted_run/`,
   `pax_chunk/`, `fragment/`, `workload/`, `fuzz/` — native `tinylamb`
   LSM/PAX columnar storage components (`LSTableStore` reserved under

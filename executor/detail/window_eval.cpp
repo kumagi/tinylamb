@@ -369,18 +369,12 @@ std::string ElementSqlTypeOf(const Value& value) {
   switch (value.type) {
     case ValueType::kInt64:
       return value.IsUnsigned() ? "UINT64" : "INT64";
-    case ValueType::kDouble:
-      return "FLOAT64";
-    case ValueType::kNumeric:
-      return "NUMERIC";
     case ValueType::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
-    case ValueType::kDate:
-      return "DATE";
     case ValueType::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
-      return {};
+      return std::string(ElementSqlTypeName(value.type));
   }
 }
 

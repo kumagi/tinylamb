@@ -2868,6 +2868,13 @@ TEST(ColumnarTlcsFastPathTest, ClickBenchSixOptimizationsAndSemanticTraps) {
       << "CB-6 monotone cutoff should visit only the leading block(s)";
   EXPECT_EQ(fast_q43, run_ref(q43));
 
+  const std::string q43_limit_zero =
+      "SELECT TIMESTAMP_TRUNC(event_time, MINUTE) AS m, COUNT(*) AS pv "
+      "FROM hits_cb GROUP BY m ORDER BY m ASC LIMIT 0";
+  const auto fast_q43_limit_zero = run_fast(q43_limit_zero);
+  EXPECT_TRUE(fast_q43_limit_zero.empty());
+  EXPECT_EQ(fast_q43_limit_zero, run_ref(q43_limit_zero));
+
   const std::string q19_extract =
       "SELECT EXTRACT(MINUTE FROM TIMESTAMP(event_time)) AS m, COUNT(*) AS pv "
       "FROM hits_cb GROUP BY m ORDER BY m ASC LIMIT 5";

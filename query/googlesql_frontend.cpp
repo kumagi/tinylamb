@@ -1715,16 +1715,40 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
   size_t atom_begin = 0;
   bool literal_atom = false;
   if (sql[j - 1] == '\'' || sql[j - 1] == '"' || sql[j - 1] == '`') {
-    // Literal: the opening quote is the first char going backward whose
-    // mask copy is not blanked-while-original-isn't.
+    // Scan backward over the quoted literal itself rather than comparing
+    // against `mask`: MaskLiteralsAndComments blanks interior spaces too, so
+    // `mask[k] != sql[k]` would stop at the first space inside `'a b'`.
     literal_atom = true;
-    atom_begin = j - 1;
-    while (atom_begin > 0 && mask[atom_begin] != sql[atom_begin]) {
-      --atom_begin;
+    const char quote = sql[j - 1];
+    const bool triple =
+        quote != '`' && j >= 3 && sql[j - 2] == quote && sql[j - 3] == quote;
+    size_t k = triple ? j - 3 : j - 1;
+    bool found_open = false;
+    while (k > 0) {
+      --k;
+      if (triple) {
+        if (k >= 2 && sql[k] == quote && sql[k - 1] == quote &&
+            sql[k - 2] == quote) {
+          atom_begin = k - 2;
+          found_open = true;
+          break;
+        }
+      } else if (sql[k] == quote) {
+        size_t backslashes = 0;
+        size_t b = k;
+        while (b > 0 && sql[b - 1] == '\\') {
+          ++backslashes;
+          --b;
+        }
+        if (quote == '`' || (backslashes % 2) == 0) {
+          atom_begin = k;
+          found_open = true;
+          break;
+        }
+      }
     }
-    if (atom_begin > 0 || mask[atom_begin] == sql[atom_begin]) {
-      // `atom_begin` sits on the boundary char before the opening quote.
-      ++atom_begin;
+    if (!found_open) {
+      return std::string::npos;
     }
     if (sql[j - 1] != '`') {
       auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
@@ -2065,6 +2089,206 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
     // sits right after `LOWER(<left>`, preserving any ILIKE inside `left`
     // while excluding the newly emitted LIKE.
     search_limit = operand_end + kLowerPrefix.size();
+    rebuild_masks();
+  }
+  return result;
+}
+
+// Rewrites standalone `<expr> AT TIME ZONE <zone>` expressions (outside
+// `EXTRACT(... FROM ... AT TIME ZONE ...)` and `CAST(... FORMAT ... AT TIME
+// ZONE ...)`, which GoogleSQL parses natively) into
+// `EXTRACT(DATETIME FROM (<expr>) AT TIME ZONE (<zone>))`.
+std::string NormalizeAtTimeZone(std::string_view sql) {
+  std::string result(sql);
+  std::string mask;
+  std::string comment_mask;
+  std::string lower_mask;
+  auto rebuild_masks = [&]() {
+    mask = MaskLiteralsAndComments(result);
+    comment_mask = MaskLiteralsAndComments(result, /*mask_literals=*/false);
+    lower_mask = mask;
+    for (char& c : lower_mask) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+  };
+  rebuild_masks();
+
+  auto is_word_at = [&](size_t pos, std::string_view word) -> bool {
+    if (pos + word.size() > lower_mask.size()) {
+      return false;
+    }
+    if (lower_mask.compare(pos, word.size(), word) != 0) {
+      return false;
+    }
+    if (pos > 0 && (IsIdentChar(mask[pos - 1]) || mask[pos - 1] == '"')) {
+      return false;
+    }
+    if (pos + word.size() < mask.size() &&
+        IsIdentChar(mask[pos + word.size()])) {
+      return false;
+    }
+    return true;
+  };
+
+  auto find_next_at_time_zone = [&](size_t from, size_t* out_at_pos,
+                                    size_t* out_zone_end) -> bool {
+    for (size_t pos = lower_mask.find("at", from); pos != std::string::npos;
+         pos = lower_mask.find("at", pos + 1)) {
+      if (!is_word_at(pos, "at")) {
+        continue;
+      }
+      size_t p = pos + 2;
+      if (p >= lower_mask.size() || !IsSqlSpace(comment_mask[p])) {
+        continue;
+      }
+      while (p < lower_mask.size() && IsSqlSpace(comment_mask[p])) {
+        ++p;
+      }
+      if (!is_word_at(p, "time")) {
+        continue;
+      }
+      p += 4;
+      if (p >= lower_mask.size() || !IsSqlSpace(comment_mask[p])) {
+        continue;
+      }
+      while (p < lower_mask.size() && IsSqlSpace(comment_mask[p])) {
+        ++p;
+      }
+      if (!is_word_at(p, "zone")) {
+        continue;
+      }
+      *out_at_pos = pos;
+      *out_zone_end = p + 4;
+      return true;
+    }
+    return false;
+  };
+
+  auto inside_native_at_time_zone = [&](size_t at_pos) -> bool {
+    size_t depth = 0;
+    size_t k = at_pos;
+    while (k > 0) {
+      --k;
+      if (mask[k] != result[k]) {
+        continue;
+      }
+      if (result[k] == ')') {
+        ++depth;
+      } else if (result[k] == '(') {
+        if (depth > 0) {
+          --depth;
+        } else {
+          size_t end = k;
+          while (end > 0 && IsSqlSpace(comment_mask[end - 1])) {
+            --end;
+          }
+          size_t begin = end;
+          while (begin > 0 && IsIdentChar(result[begin - 1])) {
+            --begin;
+          }
+          std::string callee(result.substr(begin, end - begin));
+          for (char& c : callee) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+          }
+          return callee == "EXTRACT" || callee == "CAST" ||
+                 callee == "SAFE_CAST";
+        }
+      }
+    }
+    return false;
+  };
+
+  size_t search_from = 0;
+  for (int iter = 0; iter < 64; ++iter) {
+    size_t at_pos = 0;
+    size_t zone_end = 0;
+    if (!find_next_at_time_zone(search_from, &at_pos, &zone_end)) {
+      break;
+    }
+    if (inside_native_at_time_zone(at_pos)) {
+      search_from = zone_end;
+      continue;
+    }
+    size_t left_begin = LikeOperandBegin(result, mask, comment_mask, at_pos);
+    if (left_begin == std::string::npos) {
+      search_from = zone_end;
+      continue;
+    }
+    // Absorb a typed temporal literal keyword (`TIMESTAMP '...'`,
+    // `DATETIME '...'`, `DATE '...'`, `TIME '...'`) immediately before a
+    // quoted literal operand.
+    if (result[left_begin] == '\'' || result[left_begin] == '"' ||
+        ((result[left_begin] == 'r' || result[left_begin] == 'R' ||
+          result[left_begin] == 'b' || result[left_begin] == 'B') &&
+         left_begin + 1 < result.size() &&
+         (result[left_begin + 1] == '\'' || result[left_begin + 1] == '"'))) {
+      size_t kw_end = left_begin;
+      while (kw_end > 0 && IsSqlSpace(comment_mask[kw_end - 1])) {
+        --kw_end;
+      }
+      size_t kw_begin = kw_end;
+      while (kw_begin > 0 && IsIdentChar(result[kw_begin - 1])) {
+        --kw_begin;
+      }
+      if (kw_begin < kw_end) {
+        std::string kw(result.substr(kw_begin, kw_end - kw_begin));
+        for (char& c : kw) {
+          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        if (kw == "TIMESTAMP" || kw == "DATETIME" || kw == "DATE" ||
+            kw == "TIME") {
+          left_begin = kw_begin;
+        }
+      }
+    }
+    size_t before = left_begin;
+    while (before > 0 && IsSqlSpace(comment_mask[before - 1])) {
+      --before;
+    }
+    if (before > 0) {
+      const char b = result[before - 1];
+      const bool operator_boundary = b == '(' || b == ',' || b == '=' ||
+                                     b == '<' || b == '>' || b == '!' ||
+                                     b == '+' || b == '-' || b == '*' ||
+                                     b == '/' || b == '[' || b == '|';
+      bool keyword_boundary = false;
+      if (IsIdentChar(b)) {
+        size_t word_end = before;
+        size_t word_begin = before;
+        while (word_begin > 0 && IsIdentChar(result[word_begin - 1])) {
+          --word_begin;
+        }
+        std::string word(result.substr(word_begin, word_end - word_begin));
+        for (char& c : word) {
+          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        keyword_boundary = BoundaryKeywordBeforeOperand(word) ||
+                           word == "SET" || word == "VALUES" ||
+                           word == "RETURN";
+      }
+      if (!operator_boundary && !keyword_boundary) {
+        search_from = zone_end;
+        continue;
+      }
+    }
+    const size_t right_end =
+        LikeOperandEnd(result, mask, comment_mask, zone_end);
+    if (right_end == std::string::npos) {
+      search_from = zone_end;
+      continue;
+    }
+    const std::string left = result.substr(left_begin, at_pos - left_begin);
+    const std::string right = result.substr(zone_end, right_end - zone_end);
+    std::string replacement = "EXTRACT(DATETIME FROM (";
+    replacement += left;
+    replacement += ") AT TIME ZONE (";
+    replacement += right;
+    replacement += "))";
+    std::string rewritten = result.substr(0, left_begin);
+    rewritten += replacement;
+    rewritten += result.substr(right_end);
+    result = std::move(rewritten);
+    search_from = left_begin + replacement.size();
     rebuild_masks();
   }
   return result;
@@ -2531,8 +2755,8 @@ GoogleSqlParseResult ParseRawSubprocessWithWindowExclude(std::string_view sql) {
 }
 
 GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
-  std::string current_sql = NormalizeCreateTableEngine(
-      NormalizeCaseInsensitiveLike(NormalizeGroupByDistinct(sql)));
+  std::string current_sql = NormalizeAtTimeZone(NormalizeCreateTableEngine(
+      NormalizeCaseInsensitiveLike(NormalizeGroupByDistinct(sql))));
 
   size_t dist_start = 0;
   size_t dist_end = 0;

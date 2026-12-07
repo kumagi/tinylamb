@@ -1530,4 +1530,99 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(res.Value().Collect().size(), 3U);
 }
 
+TEST_F(SqlEngineExtraTest, StatementClockFunctionsAreConstantPerStatement) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE clock_scan (id INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO clock_scan "
+         "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 512)) AS x");
+
+  auto res = engine_->Execute(
+      *context_,
+      "SELECT COUNT(*), COUNT(DISTINCT CURRENT_TIMESTAMP()), "
+      "COUNT(DISTINCT CURRENT_DATETIME()), COUNT(DISTINCT CURRENT_DATE()), "
+      "COUNT(DISTINCT CURRENT_DATETIME('Asia/Tokyo')) FROM clock_scan");
+  auto consistent = engine_->Execute(
+      *context_,
+      "SELECT CURRENT_DATETIME('UTC') = "
+      "EXTRACT(DATETIME FROM CURRENT_TIMESTAMP() AT TIME ZONE 'UTC')");
+
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  EXPECT_EQ(res.Value().Collect(),
+            (std::vector<Row>{
+                Row({Value(512), Value(1), Value(1), Value(1), Value(1)})}));
+  ASSERT_TRUE(consistent.HasValue()) << engine_->LastError();
+  EXPECT_EQ(consistent.Value().Collect(),
+            (std::vector<Row>{Row({Value(true)})}));
+  auto invalid_tz =
+      engine_->Execute(*context_, "SELECT CURRENT_DATE('No/SuchZone')");
+  if (invalid_tz.HasValue()) {
+    (void)invalid_tz.Value().Drain();
+    EXPECT_FALSE(invalid_tz.Value().GetStatus().ok());
+  }
+}
+
+TEST_F(SqlEngineExtraTest,
+       TopLevelAtTimeZoneOperatorEvaluatesAndPreservesExtract) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE tz_ops (id INT64, ts VARCHAR, tz VARCHAR)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO tz_ops VALUES "
+         "(1, '2026-01-02 03:04:05+00', 'Asia/Tokyo'), "
+         "(2, '2026-01-02 03:04:05+00', 'America/New_York')");
+
+  auto jst = engine_->Execute(
+      *context_,
+      "SELECT TIMESTAMP '2026-01-02 03:04:05' AT TIME ZONE 'Asia/Tokyo'");
+  auto from_col = engine_->Execute(
+      *context_,
+      "SELECT ts AT TIME ZONE tz AS local_dt FROM tz_ops ORDER BY id");
+  auto native_extract = engine_->Execute(
+      *context_,
+      "SELECT EXTRACT(HOUR FROM TIMESTAMP '2026-01-02 03:04:05' "
+      "AT TIME ZONE 'Asia/Tokyo')");
+
+  ASSERT_TRUE(jst.HasValue()) << engine_->LastError();
+  EXPECT_EQ(jst.Value().Collect(),
+            (std::vector<Row>{Row({Value("2026-01-02 12:04:05")})}));
+  ASSERT_TRUE(from_col.HasValue()) << engine_->LastError();
+  EXPECT_EQ(from_col.Value().Collect(),
+            (std::vector<Row>{Row({Value("2026-01-02 12:04:05")}),
+                              Row({Value("2026-01-01 22:04:05")})}));
+  ASSERT_TRUE(native_extract.HasValue()) << engine_->LastError();
+  EXPECT_EQ(native_extract.Value().Collect(),
+            (std::vector<Row>{Row({Value(12)})}));
+  auto bad_zone = engine_->Execute(
+      *context_,
+      "SELECT TIMESTAMP '2026-01-02 03:04:05' AT TIME ZONE 'No/SuchZone'");
+  if (bad_zone.HasValue()) {
+    (void)bad_zone.Value().Drain();
+    EXPECT_FALSE(bad_zone.Value().GetStatus().ok());
+  }
+}
+
+TEST_F(SqlEngineExtraTest, LimitWithTiesWithoutOrderByIsRejected) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE wt_a (k INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE wt_b (k INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO wt_a VALUES (1), (1)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO wt_b VALUES (2)");
+
+  auto setop_literal = engine_->Execute(
+      *context_, "SELECT 1 UNION ALL SELECT 2 LIMIT 1 WITH TIES");
+  auto setop_table = engine_->Execute(
+      *context_,
+      "SELECT k FROM wt_a UNION ALL SELECT k FROM wt_b LIMIT 1 WITH TIES");
+  auto plain_select = engine_->Execute(*context_, "SELECT 1 LIMIT 1 WITH TIES");
+  auto ordered_setop =
+      engine_->Execute(*context_,
+                       "SELECT k FROM wt_a UNION ALL SELECT k FROM wt_b "
+                       "ORDER BY k LIMIT 1 WITH TIES");
+
+  EXPECT_EQ(setop_literal.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(setop_table.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(plain_select.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(ordered_setop.HasValue()) << engine_->LastError();
+  EXPECT_EQ(ordered_setop.Value().Collect(),
+            (std::vector<Row>{Row({Value(1)}), Row({Value(1)})}));
+}
+
 }  // namespace tinylamb

@@ -1244,7 +1244,6 @@ if(BUILD_TESTING)
         if(CMAKE_CROSSCOMPILING)
             set(_discovery_mode DISCOVERY_MODE PRE_TEST)
         endif()
-        string(REPLACE ";" "\\;" _scale_test_env_escaped "${_scale_test_env}")
         if(SCALE_TEST_LIGHTWEIGHT_FILTER)
             gtest_discover_tests(${target_name}
                                  ${_discovery_mode}
@@ -1252,7 +1251,7 @@ if(BUILD_TESTING)
                                  TEST_FILTER "${SCALE_TEST_LIGHTWEIGHT_FILTER}"
                                  PROPERTIES
                                  TIMEOUT 60
-                                 ENVIRONMENT "${_scale_test_env_escaped}")
+                                 ENVIRONMENT "${_scale_test_env}")
             gtest_discover_tests(${target_name}
                                  ${_discovery_mode}
                                  DISCOVERY_TIMEOUT ${TINYLAMB_GTEST_DISCOVERY_TIMEOUT}
@@ -1260,7 +1259,7 @@ if(BUILD_TESTING)
                                  PROPERTIES
                                  LABELS "scale"
                                  TIMEOUT 600
-                                 ENVIRONMENT "${_scale_test_env_escaped}")
+                                 ENVIRONMENT "${_scale_test_env}")
         else()
             gtest_discover_tests(${target_name}
                                  ${_discovery_mode}
@@ -1268,7 +1267,7 @@ if(BUILD_TESTING)
                                  PROPERTIES
                                  LABELS "scale"
                                  TIMEOUT 600
-                                 ENVIRONMENT "${_scale_test_env_escaped}")
+                                 ENVIRONMENT "${_scale_test_env}")
         endif()
     endfunction()
 

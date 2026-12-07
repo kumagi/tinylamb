@@ -1825,6 +1825,9 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                 case ValueType::kVarChar:
                   cell = Value(std::string(col.VarcharAt(r)));
                   break;
+                case ValueType::kBytes:
+                  cell = Value::Bytes(col.VarcharAt(r));
+                  break;
                 default:
                   cell = Value();
                   break;

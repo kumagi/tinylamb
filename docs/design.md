@@ -33,7 +33,7 @@
 | D6 | 実装完了 | 2026-09-02 | ルート適用、重複集合、最終結果fallbackを併用する |
 | D7 | 実装完了 | 2026-09-02 | Bytecode VM に短絡制御フローを実装する |
 | D8 | 実装完了 | 2026-09-02 | null-safe / RIGHT / FULL を含む spill 対応 hybrid join を実装する |
-| D9 | 実装完了（旧形式互換は撤退） | 2026-11-19 更新 | WAL レコード末尾に CRC32C を追加し、現行 version 8 のみ受理する（2026-12 に kLsmPutBatch で 7→8） |
+| D9 | 実装完了（旧形式互換は撤退） | 2026-11-19 更新 | WAL レコード末尾に CRC32C を追加し、現行 version 9 のみ受理する（2026-12 に kLsmPutBatch で 7→8、`kValueChunk`/`kValueSeal` で 8→9） |
 | D10 | 旧方式を廃止・snapshot/WAL 復元へ置換 | 2026-11-11 更新 | PageManager が committed 状態を永続化する |
 | D11 | 旧 B+Tree 実装の記録（退役済み） | 2026-11-11 更新 | 旧 B+Tree の root lift-up 記録（現行 LSM 索引 `index/lsm_index.*` にはルート縮退・foster 機構なし） |
 
@@ -363,9 +363,10 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - 決定: WALレコード末尾にCRC32Cを追加し、形式versionを更新する。リーダーは旧形式を
   CRCなし形式として読み取る計画だったが、旧ストレージ実装の撤去に伴い現行
   version のみを受理する fail-closed に変更した（当初 v7、2026-12 に
-  `kLsmPutBatch` 追加で現行 version 8 へ更新、`docs/wal_format.md`）。
+  `kLsmPutBatch` 追加で v8、out-of-line BYTES/VARCHAR 用の
+  `kValueChunk` / `kValueSeal` 追加で現行 version 9 へ更新、`docs/wal_format.md`）。
 - 理由: レコード内部のビット劣化をtail以外でも検出し、破損したレコード以降を
-  検出した時点で再生を停止する。旧形式（CRC のない v1〜v6 および v7）は拒否する。
+  検出した時点で再生を停止する。旧形式（CRC のない v1〜v6 および v7〜v8）は拒否する。
 - 実装範囲: `recovery/log_record.cpp/.hpp`、`recovery/logger.cpp`、
   `recovery/recovery_manager.cpp`、`docs/wal_format.md`、形式互換テスト。
 
@@ -374,7 +375,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
 - CRCの対象範囲は、CRCフィールド自身を除く完全なレコードバイト列で固定する。
 - magic、version、length、payload、CRCを検証してからレコードを適用する。
 - 中間レコードのCRC不一致は、その位置を有効なログ末尾として扱い、後続を再生しない。
-- 現行 version (8) だけを受理し、旧 version（v1〜v7）と CRC 欠損はともに拒否する。
+- 現行 version (9) だけを受理し、旧 version（v1〜v8）と CRC 欠損はともに拒否する。
 - CRC計算結果は既存の`common/crc32c.hpp`と一致する。
 
 ### 受け入れ条件

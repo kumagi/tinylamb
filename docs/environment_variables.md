@@ -132,6 +132,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | Variable | Meaning |
 | --- | --- |
 | `TINYLAMB_EXEC_ENGINE` | Select execution engine: default (unset or `!= legacy`) lowers SELECT queries through `PipelineLowering` (`executor/pipeline_lowering.hpp`) with OOC spillable sinks; `=legacy` selects the historical `EmitExecutor` tree. |
+| `TINYLAMB_DISABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineDisabled`): when set to a nonempty value other than `"0"`, disables the default grouped pipeline route (`TryLowerGroupedStatementToPipeline`); unset, empty, or `"0"` keeps it enabled. |
 | `TINYLAMB_LEGACY_PLANNER` | Pre-Cascades planning heuristics. |
 | `TINYLAMB_LEGACY_ESTIMATE` | Pre-blend cardinality estimation. |
 | `TINYLAMB_GROUPED_ROUTE` | Unset/default prefers the relational/grouped pipeline route for grouped statements; `=cascades` selects Cascades first. |

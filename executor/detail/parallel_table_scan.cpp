@@ -264,6 +264,8 @@ Value ReadLSTableCellValue(const LSTableColumnBlock& col, uint32_t r) {
     case ValueType::kVarChar:
       v.CopyFromStringView(col.VarcharAt(r));
       return v;
+    case ValueType::kBytes:
+      return Value::Bytes(col.VarcharAt(r));
     default:
       return {};
   }
@@ -624,14 +626,15 @@ void AppendLSTableColumnSlice(const LSTableColumnBlock& blk_col,
   if (dst->encoding != ColumnarColumn::Encoding::kFlat) {
     dst->MaterializeToFlat(prev_rows);
   }
-  if (dst->is_uniform && dst->type == ValueType::kNull) {
+  const bool non_flat_type = blk_col.type == ValueType::kBytes;
+  if (dst->is_uniform && dst->type == ValueType::kNull && !non_flat_type) {
     dst->UpgradeNullTo(blk_col.type, blk_col.is_unsigned, false, prev_rows);
   }
   const bool double_missing_cells =
       blk_col.type == ValueType::kDouble && blk_col.int_cells.empty();
   if (!dst->is_uniform || dst->type != blk_col.type ||
       dst->is_unsigned != blk_col.is_unsigned || dst->is_interval ||
-      double_missing_cells) {
+      double_missing_cells || non_flat_type) {
     dst->DemoteToFallback(prev_rows);
     dst->fallback.reserve(dst->fallback.size() + count);
     if (sel == nullptr) {
@@ -750,7 +753,8 @@ void AppendLSTableColumnSlice(const LSTableColumnBlock& blk_col,
       }
       break;
     }
-    case ValueType::kVarChar: {
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
       const size_t base = dst->strings.size();
       dst->strings.resize(base + count);
       std::string_view* ds = dst->strings.data() + base;
