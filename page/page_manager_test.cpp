@@ -2576,5 +2576,95 @@ TEST_F(PageManagerTest,
   }
 }
 
+TEST_F(PageManagerTest, LsmChurnWriteAmplificationBounded) {
+  constexpr page_id_t tree = 9139023;
+  constexpr int kBaseKeys = 1500;
+  constexpr int kChurnRounds = 40;
+  constexpr int kChurnOpsPerRound = 50;
+  constexpr int kHotKeyUpdates = 150;
+  std::map<std::string, std::string> expected;
+  const std::string value_pad(100, 'v');
+  const std::string hot_pad(70U << 10, 'h');
+
+  auto make_base_key = [](int i) {
+    std::string num = std::to_string(i);
+    if (num.size() < 6) {
+      num.insert(0, 6 - num.size(), '0');
+    }
+    return "base-" + num;
+  };
+
+  {
+    Transaction txn = tm_->Begin();
+    for (int i = 0; i < kBaseKeys; ++i) {
+      const std::string key = make_base_key(i);
+      const std::string val = "init-" + std::to_string(i) + "-" + value_pad;
+      ASSERT_SUCCESS(pm_->LsmInsert(txn, tree, key, val));
+      expected[key] = val;
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  for (int round = 0; round < kChurnRounds; ++round) {
+    Transaction txn = tm_->Begin();
+    for (int j = 0; j < kChurnOpsPerRound; ++j) {
+      const int idx = ((round * kChurnOpsPerRound) + j) % kBaseKeys;
+      const std::string key = make_base_key(idx);
+      if (round == 10 && j < 25) {
+        ASSERT_SUCCESS(pm_->LsmDelete(txn, tree, key));
+        expected.erase(key);
+      } else if (expected.contains(key)) {
+        const std::string val = "upd-" + std::to_string(round) + "-" +
+                                std::to_string(j) + "-" + value_pad;
+        ASSERT_SUCCESS(pm_->LsmUpdate(txn, tree, key, val));
+        expected[key] = val;
+      } else {
+        const std::string val = "reins-" + std::to_string(round) + "-" +
+                                std::to_string(j) + "-" + value_pad;
+        ASSERT_SUCCESS(pm_->LsmInsert(txn, tree, key, val));
+        expected[key] = val;
+      }
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  {
+    Transaction txn = tm_->Begin();
+    const std::string val = "hot-0-" + hot_pad;
+    ASSERT_SUCCESS(pm_->LsmInsert(txn, tree, "hot-key", val));
+    expected["hot-key"] = val;
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+  for (int u = 1; u <= kHotKeyUpdates; ++u) {
+    Transaction txn = tm_->Begin();
+    const std::string val = "hot-" + std::to_string(u) + "-" + hot_pad;
+    ASSERT_SUCCESS(pm_->LsmUpdate(txn, tree, "hot-key", val));
+    expected["hot-key"] = val;
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  uint64_t total_lsm_bytes = 0;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(".", ec)) {
+    const std::string fname = entry.path().filename().string();
+    if (fname.starts_with(prefix_ + ".db.lsm.")) {
+      total_lsm_bytes += entry.file_size(ec);
+    }
+  }
+  EXPECT_LT(total_lsm_bytes, size_t{6} << 20);
+  auto check_all = [&]() {
+    const auto live = pm_->LsmScanRange(tree, "", "", /*ascending=*/true);
+    ASSERT_EQ(live.size(), expected.size());
+    size_t idx = 0;
+    for (const auto& [k, v] : expected) {
+      EXPECT_EQ(live[idx].first, k) << idx;
+      EXPECT_EQ(live[idx].second, v) << k;
+      ++idx;
+    }
+  };
+  check_all();
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+  check_all();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -88,6 +88,14 @@ struct LsmSortedRun {
   bool has_tombstones{false};
   std::vector<LsmRunBlockMeta> blocks;
   std::shared_ptr<const ManagedLsmFile> file;
+
+  [[nodiscard]] uint64_t DiskBytes() const noexcept {
+    uint64_t total = 0;
+    for (const LsmRunBlockMeta& bm : blocks) {
+      total += bm.length;
+    }
+    return total;
+  }
 };
 
 // Per-tree state for an LSM-Tree index or catalog.
@@ -132,11 +140,14 @@ struct LsmTreeState {
   bool flushing_immutable{false};
   bool compacting{false};
   size_t accounted_bytes{0};
+  size_t accounted_committed_bytes{0};
   size_t accounted_emergency_bytes{0};
   size_t accounted_untracked_bytes{0};
   size_t committed_mem_bytes{0};
+  size_t committed_mutations_since_flush{0};
   size_t memtable_bytes{0};
   size_t immutable_mem_bytes{0};
+  size_t immutable_mutations_since_flush{0};
   size_t runs_bytes{0};
 
   // Live MemTable (only active uncommitted mutations).
@@ -170,6 +181,7 @@ struct LsmTreeState {
 
   void SetCommittedEntryLocked(std::string key, CommittedEntry entry) {
     ++next_generation;  // lookup-visible (P3834/386)
+    ++committed_mutations_since_flush;
     auto [it, inserted] =
         committed_mem.try_emplace(std::move(key), std::move(entry));
     if (inserted) {
@@ -213,14 +225,17 @@ struct LsmTreeState {
     ++next_generation;  // flush move + run-gen allocation (P3834/386)
     immutable_mem = std::move(committed_mem);
     immutable_mem_bytes = committed_mem_bytes;
+    immutable_mutations_since_flush = committed_mutations_since_flush;
     committed_mem.clear();
     committed_mem_bytes = 0;
+    committed_mutations_since_flush = 0;
   }
 
   void ClearImmutableLocked() noexcept {
     ++next_generation;  // entries leave the queried maps (P3834/386)
     immutable_mem.clear();
     immutable_mem_bytes = 0;
+    immutable_mutations_since_flush = 0;
   }
 
   void RestoreImmutableToCommittedLocked() {
@@ -232,6 +247,7 @@ struct LsmTreeState {
         committed_mem_bytes += CommittedEntryBytes(it->first, it->second);
       }
     }
+    committed_mutations_since_flush += immutable_mutations_since_flush;
     ClearImmutableLocked();
   }
 
@@ -241,20 +257,27 @@ struct LsmTreeState {
     runs_bytes += bytes;
   }
 
-  void ReplaceRunPrefixLocked(size_t prefix_count,
-                              std::optional<LsmSortedRun> replacement) {
-    CHECK_MSG(prefix_count <= runs.size(),
-              "LSM replacement exceeds run prefix");
-    for (size_t i = 0; i < prefix_count; ++i) {
+  void ReplaceRunRangeLocked(size_t start_idx, size_t count,
+                             std::optional<LsmSortedRun> replacement) {
+    CHECK_MSG(start_idx <= runs.size() && count <= runs.size() - start_idx,
+              "LSM replacement exceeds run range");
+    for (size_t i = start_idx; i < start_idx + count; ++i) {
       runs_bytes -= RunBytes(runs[i]);
     }
-    runs.erase(runs.begin(),
-               runs.begin() + static_cast<ptrdiff_t>(prefix_count));
+    const auto erase_begin = runs.begin() + static_cast<ptrdiff_t>(start_idx);
+    const auto erase_end = erase_begin + static_cast<ptrdiff_t>(count);
+    runs.erase(erase_begin, erase_end);
     if (replacement.has_value() && !replacement->blocks.empty()) {
       const size_t bytes = RunBytes(*replacement);
-      runs.insert(runs.begin(), std::move(*replacement));
+      runs.insert(runs.begin() + static_cast<ptrdiff_t>(start_idx),
+                  std::move(*replacement));
       runs_bytes += bytes;
     }
+  }
+
+  void ReplaceRunPrefixLocked(size_t prefix_count,
+                              std::optional<LsmSortedRun> replacement) {
+    ReplaceRunRangeLocked(0, prefix_count, std::move(replacement));
   }
 
   void ClearAllEntriesLocked() noexcept {
@@ -263,8 +286,10 @@ struct LsmTreeState {
     memtable_bytes = 0;
     committed_mem.clear();
     committed_mem_bytes = 0;
+    committed_mutations_since_flush = 0;
     immutable_mem.clear();
     immutable_mem_bytes = 0;
+    immutable_mutations_since_flush = 0;
     runs.clear();
     runs_bytes = 0;
   }
@@ -749,6 +774,7 @@ class PageManager {
   mutable std::atomic<uint64_t> next_lsm_run_id_{1};
   mutable LsmBlockCache lsm_cache_;
   mutable std::atomic<size_t> total_lsm_mem_bytes_{0};
+  mutable std::atomic<size_t> total_committed_lsm_mem_bytes_{0};
   mutable std::atomic<size_t> total_lsm_mem_emergency_bytes_{0};
   mutable std::atomic<size_t> total_lsm_mem_untracked_bytes_{0};
 

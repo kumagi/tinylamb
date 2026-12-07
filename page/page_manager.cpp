@@ -857,6 +857,66 @@ void RemoveOneOwnerFromFront(std::vector<txn_id_t>* owners, txn_id_t txn_id) {
   }
 }
 
+struct CompactionRange {
+  size_t start{0};
+  size_t count{0};
+};
+
+// Size-tiered compaction range selection over `runs` (ordered oldest ->
+// newest). Extends leftward from the newest run while the next older run is at
+// most 2x the cumulative size of the newer runs being merged, so large base
+// runs are not rewritten on every small L0 flush. Falls back to full compaction
+// only once run count reaches a hard cap to bound read amplification.
+CompactionRange SelectCompactionRange(const std::vector<LsmSortedRun>& runs) {
+  const size_t n = runs.size();
+  if (n < LsmTreeState::kCompactionThreshold) {
+    return {};
+  }
+  constexpr size_t kMaxRunsBeforeFullCompaction = 12;
+  if (n >= kMaxRunsBeforeFullCompaction) {
+    return CompactionRange{.start = 0, .count = n};
+  }
+  auto run_size = [](const LsmSortedRun& r) -> uint64_t {
+    return std::max<uint64_t>(1, r.DiskBytes());
+  };
+  size_t start = n - 1;
+  uint64_t merged_bytes = run_size(runs[start]);
+  while (start > 0) {
+    const uint64_t older_bytes = run_size(runs[start - 1]);
+    if (older_bytes > merged_bytes * 2) {
+      break;
+    }
+    merged_bytes += older_bytes;
+    --start;
+  }
+  const size_t count = n - start;
+  if (count < 2) {
+    return {};
+  }
+  return CompactionRange{.start = start, .count = count};
+}
+
+bool TreeEligibleForFlushLocked(const LsmTreeState& tree, size_t threshold,
+                                size_t limit) noexcept {
+  const size_t cbytes = tree.EstimateCommittedMemBytesLocked();
+  if (cbytes < threshold) {
+    return false;
+  }
+  const size_t min_muts = std::max<size_t>(1, cbytes / 256);
+  if (tree.committed_mutations_since_flush >= min_muts) {
+    return true;
+  }
+  // A small number of large hot keys (e.g. a non-unique secondary index
+  // posting list) can exceed `per_tree_flush` on a single mutation right after
+  // a flush. Keep them in `committed_mem` to absorb in-place updates until
+  // enough mutations accumulate or memory genuinely approaches the hard cap.
+  const size_t hard_cap = std::max<size_t>(limit * 4, size_t{4} << 20);
+  if (cbytes >= hard_cap) {
+    return true;
+  }
+  return tree.committed_mem.size() >= 4 && cbytes >= limit;
+}
+
 }  // namespace
 
 size_t PageManager::EffectiveLsmWriteBufferLimit() const noexcept {
@@ -938,6 +998,18 @@ Status PageManager::OpenOrCreateLsmFileLocked(uint64_t generation,
 }
 
 void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
+  const size_t committed_target = tree.EstimateCommittedMemBytesLocked();
+  const size_t committed_prev = tree.accounted_committed_bytes;
+  if (committed_target != committed_prev) {
+    tree.accounted_committed_bytes = committed_target;
+    if (committed_target > committed_prev) {
+      total_committed_lsm_mem_bytes_.fetch_add(
+          committed_target - committed_prev, std::memory_order_relaxed);
+    } else {
+      total_committed_lsm_mem_bytes_.fetch_sub(
+          committed_prev - committed_target, std::memory_order_relaxed);
+    }
+  }
   const size_t target = tree.EstimateTotalMemoryBytesLocked();
   const size_t prev = tree.accounted_bytes;
   if (target == prev) {
@@ -990,6 +1062,7 @@ void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
 }
 
 void PageManager::ReleaseAllTreeMemoryLocked() noexcept {
+  total_committed_lsm_mem_bytes_.store(0, std::memory_order_release);
   const size_t bytes =
       total_lsm_mem_bytes_.exchange(0, std::memory_order_acq_rel);
   const size_t em_bytes = std::min(
@@ -1366,6 +1439,7 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
                                           bool drop_tombstones) {
   LsmStreamGuard stream_guard(this);
   std::vector<LsmSortedRun> runs_snap;
+  size_t start_idx = 0;
   uint64_t epoch_snap = 0;
   uint64_t compact_gen = 0;
   {
@@ -1373,11 +1447,22 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
     if (tree->compacting || tree->runs.size() < 2) {
       return Status::kSuccess;
     }
+    const CompactionRange range = SelectCompactionRange(tree->runs);
+    if (range.count < 2) {
+      return Status::kSuccess;
+    }
     tree->compacting = true;
-    runs_snap = tree->runs;
+    start_idx = range.start;
+    runs_snap.assign(
+        tree->runs.begin() + static_cast<ptrdiff_t>(range.start),
+        tree->runs.begin() + static_cast<ptrdiff_t>(range.start + range.count));
     epoch_snap = tree->destroy_epoch;
     compact_gen = tree->next_generation++;
   }
+  // Tombstones may only be dropped when the oldest run (index 0) is part of
+  // this compaction; otherwise keys in older runs below `start_idx` would be
+  // resurrected.
+  const bool effective_drop_tombstones = drop_tombstones && (start_idx == 0);
 
   bool lsm_closed = false;
   {
@@ -1412,10 +1497,10 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
       run_file = active_lsm_file_;
     }
     const int compact_fd = run_file ? run_file->fd : -1;
-    merge_st = MergeLsmSourcesToFd(compact_fd, lsm_file_mu_, compact_fd,
-                                   lsm_file_mu_, &lsm_append_offset_,
-                                   lsm_cache_, specs, nullptr, drop_tombstones,
-                                   &out_blocks, &entry_count, &has_tombstones);
+    merge_st = MergeLsmSourcesToFd(
+        compact_fd, lsm_file_mu_, compact_fd, lsm_file_mu_, &lsm_append_offset_,
+        lsm_cache_, specs, nullptr, effective_drop_tombstones, &out_blocks,
+        &entry_count, &has_tombstones);
     if (merge_st != Status::kSuccess) {
       std::scoped_lock file_lk(lsm_file_mu_);
       const int fd = lsm_fd_.load(std::memory_order_acquire);
@@ -1451,16 +1536,17 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
   {
     std::unique_lock tree_lk(tree->mutex);
     if (tree->destroy_epoch == epoch_snap && !tree->committed_destroyed &&
-        tree->runs.size() >= runs_snap.size()) {
-      bool prefix_matches = true;
+        tree->runs.size() >= start_idx + runs_snap.size()) {
+      bool range_matches = true;
       for (size_t i = 0; i < runs_snap.size(); ++i) {
-        if (tree->runs[i].run_id != runs_snap[i].run_id) {
-          prefix_matches = false;
+        if (tree->runs[start_idx + i].run_id != runs_snap[i].run_id) {
+          range_matches = false;
           break;
         }
       }
-      if (prefix_matches) {
-        tree->ReplaceRunPrefixLocked(runs_snap.size(), std::move(compacted));
+      if (range_matches) {
+        tree->ReplaceRunRangeLocked(start_idx, runs_snap.size(),
+                                    std::move(compacted));
         for (const LsmSortedRun& old_r : runs_snap) {
           lsm_cache_.InvalidateRun(old_r.run_id);
         }
@@ -1482,17 +1568,17 @@ void PageManager::MaybeFlushLsmWriteBuffers(page_id_t hint_tree_id) {
       hint = FindTreeLocked(hint_tree_id);
     }
     if (hint != nullptr) {
-      size_t hint_bytes = 0;
+      bool eligible = false;
       {
         std::shared_lock tree_lk(hint->mutex);
-        hint_bytes = hint->EstimateCommittedMemBytesLocked();
+        eligible = TreeEligibleForFlushLocked(*hint, per_tree_flush, limit);
       }
-      if (hint_bytes >= per_tree_flush) {
+      if (eligible) {
         std::ignore = FlushTreeCommittedMemToDisk(hint_tree_id, hint);
       }
     }
   }
-  if (total_lsm_mem_bytes_.load(std::memory_order_relaxed) <= limit) {
+  if (total_committed_lsm_mem_bytes_.load(std::memory_order_relaxed) <= limit) {
     return;
   }
   std::vector<std::tuple<size_t, page_id_t, LsmTreeState*>> candidates;
@@ -1503,9 +1589,9 @@ void PageManager::MaybeFlushLsmWriteBuffers(page_id_t hint_tree_id) {
         continue;
       }
       std::shared_lock tree_lk(ptr->mutex);
-      const size_t cbytes = ptr->EstimateCommittedMemBytesLocked();
-      if (cbytes > 0) {
-        candidates.emplace_back(cbytes, tid, ptr.get());
+      if (TreeEligibleForFlushLocked(*ptr, /*threshold=*/1, limit)) {
+        candidates.emplace_back(ptr->EstimateCommittedMemBytesLocked(), tid,
+                                ptr.get());
       }
     }
   }
@@ -1514,7 +1600,8 @@ void PageManager::MaybeFlushLsmWriteBuffers(page_id_t hint_tree_id) {
   const size_t target = (limit * 3) / 4;
   for (const auto& [bytes, tid, tptr] : candidates) {
     (void)bytes;
-    if (total_lsm_mem_bytes_.load(std::memory_order_relaxed) <= target) {
+    if (total_committed_lsm_mem_bytes_.load(std::memory_order_relaxed) <=
+        target) {
       break;
     }
     std::ignore = FlushTreeCommittedMemToDisk(tid, tptr);
@@ -7365,6 +7452,7 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
         std::scoped_lock lk(trees_mu_);
         tree = GetOrCreateTreeLocked(r.pid);
       }
+      bool should_maybe_flush = false;
       {
         std::unique_lock tlk(tree->mutex);
         if (lsn >= tree->committed_destroy_lsn) {
@@ -7412,9 +7500,18 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
                        });
           }
           AccountTreeMemoryLocked(*tree);
+          const size_t lsm_limit = EffectiveLsmWriteBufferLimit();
+          const size_t per_tree_flush =
+              std::max<size_t>(size_t{64} << 10, lsm_limit / 4);
+          should_maybe_flush =
+              TreeEligibleForFlushLocked(*tree, per_tree_flush, lsm_limit) ||
+              total_committed_lsm_mem_bytes_.load(std::memory_order_relaxed) >
+                  lsm_limit;
         }
       }
-      MaybeFlushLsmWriteBuffers(r.pid);
+      if (should_maybe_flush) {
+        MaybeFlushLsmWriteBuffers(r.pid);
+      }
       break;
     }
     case LogType::kLsmDestroy: {
