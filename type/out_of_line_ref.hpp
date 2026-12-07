@@ -108,18 +108,29 @@ struct OutOfLineRef {
 };
 
 // Row format extension constants.
-// Inline row header (2B BE slot_t):
-//   bit 15 (0x8000): null bitmap present (always has column_count >= 1).
-//   bits 0..14 (0x7FFF): column count (0..32767).
-// Because a 0-column row can never have a NULL column, 0x8000 is unused by
-// inline rows and serves as the versioned extended-row header sentinel:
-//   [0x8000: u16][ext_version: u8 = 1][encoded_count: u16][optional nullmap]
-//   [ref_count: u16][ref_count * OutOfLineRef][inline payloads...]
+//
+// Normative invariant for kRowExtHeaderSentinel (0x8000):
+//   Inline v1 row header (2B BE slot_t):
+//     bit 15 (0x8000): kRowNullBitmapFlag (null bitmap present).
+//     bits 0..14 (0x7FFF): column_count in [0, 32767].
+//   Valid table schemas require 1 <= column_count < 0x8000 (32,767 max
+//   columns, i.e., column_count <= kRowColumnCountMask). Because a 0-column
+//   row can never contain a NULL column, the header word
+//   (kRowNullBitmapFlag | 0) == 0x8000 never occurs in any v1 inline row
+//   image (an empty 0-column inline row encodes as 0x0000).
+//   Therefore 0x8000 is unambiguously reserved as the versioned extended-row
+//   header sentinel:
+//     [0x8000: u16][ext_version: u8 = 1][encoded_count: u16][optional nullmap]
+//     [ref_count: u16][ref_count * OutOfLineRef][inline payloads...]
 inline constexpr slot_t kRowNullBitmapFlag = slot_t{1} << 15;
 inline constexpr slot_t kRowColumnCountMask =
     static_cast<slot_t>(~kRowNullBitmapFlag);
 inline constexpr slot_t kRowExtHeaderSentinel = kRowNullBitmapFlag;
 inline constexpr uint8_t kRowOutOfLineFormatVersion = 1;
+static_assert(kRowNullBitmapFlag == 0x8000);
+static_assert(kRowColumnCountMask == 0x7FFF);
+static_assert(kRowExtHeaderSentinel == 0x8000);
+static_assert((kRowExtHeaderSentinel & kRowColumnCountMask) == 0);
 
 // Inline 16-bit length prefix ceiling (65,535 bytes).
 inline constexpr size_t kOutOfLineInlineMaxBytes =

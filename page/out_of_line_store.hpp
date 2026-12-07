@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -194,17 +195,25 @@ class OutOfLineStore {
 
   // --- Quiescent Mark & Selective Segment Compaction GC ---
 
-  // Marks `live_ids`, drops dead entries from the directory, drops empty
-  // sealed unpinned segments (L == 0), selectively compacts low-liveness
-  // sealed unpinned segments (0 < L <= S/4, ascending L/(S-L)) up to
-  // `move_budget_bytes`, and inherits high-liveness segments (L > S/4).
+  // Returns the monotonic commit epoch counter. Callers running a mark scan
+  // capture this watermark BEFORE scanning so values committed during the scan
+  // (commit_epoch > gc_cutoff_epoch) are never erased by CompactForGc.
+  [[nodiscard]] uint64_t CurrentCommitEpoch() const;
+
+  // Marks `live_ids`, drops dead entries from the directory (preserving entries
+  // with `commit_epoch > gc_cutoff_epoch` or chunks residing in pinned
+  // segments), drops empty sealed unpinned segments (L == 0), selectively
+  // compacts low-liveness sealed unpinned segments (0 < L <= S/4, ascending
+  // L/(S-L)) up to `move_budget_bytes`, and inherits high-liveness segments
+  // (L > S/4).
   // Caller MUST publish a full checkpoint before calling
   // `UnlinkReclaimableSegments(result.reclaimable_segment_ids)`.
   [[nodiscard]] StatusOr<OutOfLineGcResult> CompactForGc(
       const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>&
           live_ids,
       size_t move_budget_bytes = kDefaultGcMoveBudget,
-      const std::unordered_set<uint64_t>& extra_pinned_segments = {});
+      const std::unordered_set<uint64_t>& extra_pinned_segments = {},
+      uint64_t gc_cutoff_epoch = std::numeric_limits<uint64_t>::max());
 
   // Unlinks segments that are no longer referenced by the current directory
   // or any live generation pin.
@@ -232,6 +241,7 @@ class OutOfLineStore {
     uint32_t chunk_size{0};
     uint32_t chunk_count{0};
     uint32_t whole_crc32c{0};
+    uint64_t commit_epoch{0};
     std::vector<ChunkLoc> chunks;
   };
 
@@ -245,6 +255,7 @@ class OutOfLineStore {
     uint32_t chunk_size{0};
     uint32_t chunk_count{0};
     uint32_t whole_crc32c{0};
+    uint64_t commit_epoch{0};
     std::vector<MemChunk> chunks;
   };
 
@@ -282,6 +293,7 @@ class OutOfLineStore {
 
   uint64_t next_segment_id_{1};
   uint64_t active_segment_id_{0};
+  uint64_t commit_epoch_{0};
   std::unordered_map<uint64_t, SegmentMeta> segments_;
   std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
       committed_disk_;

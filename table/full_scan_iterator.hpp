@@ -26,6 +26,7 @@
 #include "common/constants.hpp"
 #include "common/incarnation.hpp"
 #include "common/runtime_filter.hpp"
+#include "page/out_of_line_store.hpp"
 #include "page/page_ref.hpp"
 #include "page/row_position.hpp"
 #include "table/iterator_base.hpp"
@@ -391,6 +392,7 @@ class FullScanIterator : public IteratorBase {
   mutable RowPosition pos_;
   mutable Row current_row_;
   TableLease table_lease_;
+  std::shared_ptr<const OutOfLineGenerationPin> ool_pin_;
   std::unique_ptr<PageRef> page_;
   std::shared_ptr<const LSTableStore> lstable_store_;
   size_t lstable_page_cursor_{0};

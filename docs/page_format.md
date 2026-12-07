@@ -26,13 +26,18 @@ temporary file + `fsync` + `rename` with the following layout:
 
 | Section | Fields | Purpose |
 |---------|--------|---------|
-| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 5), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appends the out-of-line blob store directory string before the trailing CRC32C; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with magic `TLBF` v1 and per-frame CRC32C) |
+| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 5), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appends the out-of-line blob store directory string before the trailing CRC32C; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
 | Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
-versions are rejected with `Status::kCorrupt`. The transaction-ID high-water
+versions are rejected with `Status::kCorrupt`. In v5 blob segments
+(`<db>.blob.<segment_id>`), all frame header fields (`magic` `0x46424C54` /
+`"TLBF"`, `chunk_no`, `payload_length`), the trailing frame `crc32c`, and the
+embedded blob directory integers likewise use host/native endianness
+(little-endian on x86-64/ARM64), matching `wal_format.md`'s explicit
+endianness contract. The transaction-ID high-water
 mark can include aborted transactions and seeds the next ID. Each sidecar flag
 is 0 or 1; when set, generation `0` maps to the unsuffixed path
 (`<dbname>.blocks` or `<dbname>.lsm`), and `gen > 0` maps to

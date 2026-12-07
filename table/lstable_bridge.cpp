@@ -1331,6 +1331,16 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         }
         Row row(vals);
         const std::string key = row.EncodeKeyMemcomparableFormat(lst_schema);
+        const size_t row_size = row.Size();
+        constexpr size_t kMaxBlobBytes = std::numeric_limits<uint32_t>::max();
+        if (key.size() > kMaxBlobBytes ||
+            sizeof(uint32_t) > kMaxBlobBytes - key.size() ||
+            row_size > kMaxBlobBytes - (sizeof(uint32_t) + key.size()) ||
+            blob.size() >
+                kMaxBlobBytes - (sizeof(uint32_t) + key.size() + row_size)) {
+          full_pax_ready_.store(true, std::memory_order_release);
+          return nullptr;
+        }
         const auto key_off = static_cast<uint32_t>(blob.size());
         const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
         const size_t old_sz = blob.size();
@@ -1339,7 +1349,7 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         std::memcpy(blob.data() + old_sz + sizeof(be_len), key.data(),
                     key.size());
         const auto row_off = static_cast<uint32_t>(blob.size());
-        row_buf.resize(row.Size());
+        row_buf.resize(row_size);
         row.Serialize(row_buf.data());
         blob.insert(blob.end(), row_buf.begin(), row_buf.end());
         index.emplace_back(key_off, row_off, false);

@@ -42,7 +42,12 @@ struct RowDecodePlan {
   slot_t stored_count{0};
   size_t kept_count{0};
   std::vector<ValueType> stored_types;  // per stored column
-  std::vector<size_t> stored_slot;     // per stored column: kept slot / kNoSlot
+  std::vector<size_t> stored_slot;  // per stored column: kept slot / kNoSlot
+  // Per stored column (sized to schema.ColumnCount()): 1 if the stored column
+  // is an INTERVAL (VARCHAR + interval tag), 0 otherwise. Kept for all columns
+  // (including unprojected ones) so extended-row header validation can reject
+  // out-of-line references on unprojected INTERVAL columns.
+  std::vector<uint8_t> column_is_interval;
   std::vector<uint8_t> slot_unsigned;  // per kept slot
   std::vector<uint8_t> slot_interval;  // per kept slot (VARCHAR + interval tag)
   std::vector<uint8_t> slot_collation;  // per kept slot (VARCHAR collation tag)
@@ -56,6 +61,12 @@ struct RowDecodePlan {
   bool has_interval{false};
   bool has_collation{false};
   bool has_vector{false};
+
+  // Builds a RowDecodePlan for `schema` and strictly-ascending in-range `kept`
+  // storage column slots, populating per-column metadata including
+  // `column_is_interval`.
+  [[nodiscard]] static StatusOr<RowDecodePlan> Build(
+      const Schema& schema, const std::vector<slot_t>& kept);
 };
 
 struct Row {
@@ -83,7 +94,11 @@ struct Row {
   // Logical persistence check allowing out-of-line BYTES / non-interval VARCHAR
   // columns above the 16-bit inline limit.
   [[nodiscard]] Status CheckLogicalSerializable(const Schema& sc) const;
-  // True when a serialized row image carries the out-of-line extension flag.
+  // True when a serialized row image carries the extended-row header sentinel
+  // (kRowExtHeaderSentinel == 0x8000). Normative invariant: valid schemas have
+  // 1 <= column_count < 0x8000 (max 32,767 columns), and a 0-column row can
+  // never carry a NULL column, so (kRowNullBitmapFlag | 0) == 0x8000 never
+  // occurs in any v1 inline row image.
   [[nodiscard]] static bool HasOutOfLineRefs(std::string_view image) noexcept;
   // Parses and validates the out-of-line reference table from a bounded row
   // image (returns an empty vector for inline-only rows).

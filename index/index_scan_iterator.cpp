@@ -208,6 +208,9 @@ IndexScanIterator::IndexScanIterator(
     status_ = Status::kConflicts;
     return;
   }
+  if (OutOfLineStore* store = txn_.OutOfLineStorePtr(); store != nullptr) {
+    ool_pin_ = store->AcquirePin();
+  }
   iter_ = BPlusTreeIterator(&bpt_, &txn, EncodeParts(index, begin_key),
                             EncodeEndParts(index, end_key), ascending);
   if (!iter_.IsValid()) {

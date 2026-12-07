@@ -547,24 +547,25 @@ TEST(OutOfLineStorageTest, SharedSegmentsSelectiveCompactionGcAndPinSafety) {
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  // While pin is held, GC must NOT unlink any pinned segments.
+  // While pin is held, GC must NOT erase directory entries or unlink any
+  // pinned segments (#38860).
   {
     auto gc1 = db->CollectOutOfLineGarbage();
     ASSERT_TRUE(gc1.HasValue()) << gc1.GetStatus();
-    EXPECT_EQ(gc1.Value().live_values, 3U);
-    EXPECT_EQ(gc1.Value().dead_values_removed, 9U);
+    EXPECT_EQ(gc1.Value().dead_values_removed, 0U);
     for (const uint64_t sid : pinned_seg_ids) {
       EXPECT_TRUE(std::filesystem::exists(store->SegmentPath(sid)));
     }
   }
 
-  // Release pin and run GC again: dead segments (L == 0) are dropped and
-  // unlinked, surviving rows remain bit-exact across reopen.
+  // Release pin and run GC again: dead entries & segments (L == 0) are dropped
+  // and unlinked, surviving rows remain bit-exact across reopen.
   pin.reset();
   {
     auto gc2 = db->CollectOutOfLineGarbage();
     ASSERT_TRUE(gc2.HasValue()) << gc2.GetStatus();
     EXPECT_EQ(gc2.Value().live_values, 3U);
+    EXPECT_EQ(gc2.Value().dead_values_removed, 9U);
     EXPECT_GT(
         gc2.Value().segments_dropped_empty + gc2.Value().segments_compacted,
         0U);
@@ -586,6 +587,118 @@ TEST(OutOfLineStorageTest, SharedSegmentsSelectiveCompactionGcAndPinSafety) {
       EXPECT_EQ(rows.Value()[k][0], Value(int64_t{9 + k}));
       EXPECT_EQ(rows.Value()[k][1], StrVal(payloads[9 + k]));
     }
+    reopened->DeleteAll();
+  }
+}
+
+TEST(OutOfLineStorageTest, MvccVersionChainPreservedAcrossGc) {
+  const std::string db_name = "ool_mvcc_gc_" + RandomString();
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = std::move(db_or.Value());
+
+  const std::string old_val(80000, 'X');
+  const std::string new_val(80000, 'Y');
+  RowPosition row_pos{};
+
+  {
+    auto ctx = db->BeginContext();
+    Schema sc("m", {Column("id", ValueType::kInt64),
+                    Column("body", ValueType::kVarChar)});
+    ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+    auto tbl = ctx.GetTable("m").MoveValue();
+    auto pos_or =
+        tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), StrVal(old_val)}));
+    ASSERT_TRUE(pos_or.HasValue());
+    row_pos = pos_or.Value();
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(db->WriteCheckpoint().HasValue());
+
+  auto old_snap = db->BeginReadOnlyContext();
+
+  {
+    auto ctx = db->BeginContext();
+    auto tbl = ctx.GetTable("m").MoveValue();
+    ASSERT_TRUE(tbl->Update(ctx.txn_, row_pos,
+                            Row({Value(int64_t{1}), StrVal(new_val)}))
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto gc = db->CollectOutOfLineGarbage();
+  ASSERT_TRUE(gc.HasValue()) << gc.GetStatus();
+
+  {
+    auto rows = ExecCollect(*db, old_snap, "SELECT body FROM m WHERE id = 1");
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], StrVal(old_val));
+  }
+
+  {
+    auto fresh = db->BeginReadOnlyContext();
+    auto rows = ExecCollect(*db, fresh, "SELECT body FROM m WHERE id = 1");
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], StrVal(new_val));
+  }
+
+  db->DeleteAll();
+}
+
+TEST(OutOfLineStorageTest, StartupTruncatesUnsealedTailAndUnlinksOrphanBlob) {
+  const std::string db_name = "ool_orphan_" + RandomString();
+  const std::string payload(80000, 'Z');
+  std::string seg1_path;
+  std::string orphan_path;
+  uint64_t committed_size = 0;
+
+  {
+    auto db = Database::Create(db_name).MoveValue();
+    {
+      auto ctx = db->BeginContext();
+      Schema sc("o", {Column("id", ValueType::kInt64),
+                      Column("body", ValueType::kVarChar)});
+      ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+      auto tbl = ctx.GetTable("o").MoveValue();
+      ASSERT_TRUE(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), StrVal(payload)}))
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_TRUE(db->WriteCheckpoint(/*allow_auto_compaction=*/true).HasValue());
+    OutOfLineStore* store = db->GetOutOfLineStore();
+    ASSERT_NE(store, nullptr);
+    seg1_path = store->SegmentPath(1);
+    orphan_path = store->SegmentPath(999);
+    ASSERT_TRUE(std::filesystem::exists(seg1_path));
+    committed_size = std::filesystem::file_size(seg1_path);
+    db->EmulateCrash();
+  }
+
+  {
+    std::ofstream append_tail(seg1_path, std::ios::binary | std::ios::app);
+    append_tail << "UNSEALED_CRASH_TAIL_GARBAGE";
+  }
+  EXPECT_GT(std::filesystem::file_size(seg1_path), committed_size);
+
+  {
+    std::ofstream orphan(orphan_path, std::ios::binary | std::ios::trunc);
+    orphan << "ORPHAN_SEGMENT";
+  }
+  ASSERT_TRUE(std::filesystem::exists(orphan_path));
+
+  {
+    auto reopened = Database::Create(db_name).MoveValue();
+    EXPECT_EQ(std::filesystem::file_size(seg1_path), committed_size);
+    EXPECT_FALSE(std::filesystem::exists(orphan_path));
+    EXPECT_EQ(reopened->GetOutOfLineStore()->VerifyAll(), Status::kSuccess);
+    auto ctx = reopened->BeginReadOnlyContext();
+    auto rows = ExecCollect(*reopened, ctx, "SELECT body FROM o WHERE id = 1");
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], StrVal(payload));
     reopened->DeleteAll();
   }
 }
