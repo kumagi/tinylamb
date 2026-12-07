@@ -2315,5 +2315,67 @@ TEST(FunctionCallTest, StrictJsonConvertersAndChrCompliance) {
   EXPECT_NE(ToString(chr_neg.GetStatus()).find("-1"), std::string::npos);
 }
 
+TEST(FunctionCallTest, JsonAccessorDepthLimitErrorsAndMalformedReturnsNull) {
+  const std::string deep_unclosed(300, '[');
+  const std::string deep_balanced =
+      std::string(300, '[') + "1" + std::string(300, ']');
+  const std::string string_with_brackets =
+      R"({"a":")" + std::string(300, '[') + R"("})";
+
+  auto ext_malformed =
+      ExecuteFunction("json_extract", {Value(R"({"a":)"), Value("$.a")});
+  auto val_malformed =
+      ExecuteFunction("json_value", {Value(R"({"a":)"), Value("$.a")});
+  auto qry_malformed =
+      ExecuteFunction("json_query", {Value(R"({"a":)"), Value("$.a")});
+  auto parse_malformed = ExecuteFunction("parse_json", {Value(R"({"a":)")});
+  auto ext_deep_unclosed = ExecuteFunction(
+      "json_extract", {Value(std::string(deep_unclosed)), Value("$")});
+  auto qry_deep_balanced = ExecuteFunction(
+      "json_query", {Value(std::string(deep_balanced)), Value("$")});
+  auto val_deep_balanced = ExecuteFunction(
+      "json_value", {Value(std::string(deep_balanced)), Value("$")});
+  auto val_string_brackets = ExecuteFunction(
+      "json_value", {Value(std::string(string_with_brackets)), Value("$.a")});
+
+  ASSERT_TRUE(ext_malformed.HasValue());
+  EXPECT_TRUE(ext_malformed.Value().IsNull());
+  ASSERT_TRUE(val_malformed.HasValue());
+  EXPECT_TRUE(val_malformed.Value().IsNull());
+  ASSERT_TRUE(qry_malformed.HasValue());
+  EXPECT_TRUE(qry_malformed.Value().IsNull());
+  EXPECT_EQ(parse_malformed.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(ext_deep_unclosed.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(qry_deep_balanced.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(val_deep_balanced.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(val_string_brackets.HasValue());
+  EXPECT_EQ(val_string_brackets.Value(), Value(std::string(300, '[')));
+}
+
+TEST(FunctionCallTest, ModNumericAndFloat64Semantics) {
+  const auto n55 = Numeric128::Parse("5.5");
+  const auto n2 = Numeric128::Parse("2");
+  const auto n15 = Numeric128::Parse("1.5");
+  ASSERT_TRUE(n55.HasValue());
+  ASSERT_TRUE(n2.HasValue());
+  ASSERT_TRUE(n15.HasValue());
+
+  auto mod_num_num = ExecuteFunction(
+      "mod", {Value::Numeric(n55.Value()), Value::Numeric(n2.Value())});
+  auto mod_num_int =
+      ExecuteFunction("mod", {Value::Numeric(n55.Value()), Value(int64_t{2})});
+  auto mod_int_num =
+      ExecuteFunction("mod", {Value(int64_t{5}), Value::Numeric(n2.Value())});
+  auto mod_dbl_dbl = ExecuteFunction("mod", {Value(5.5), Value(2.0)});
+
+  ASSERT_TRUE(mod_num_num.HasValue());
+  EXPECT_EQ(mod_num_num.Value(), Value::Numeric(n15.Value()));
+  ASSERT_TRUE(mod_num_int.HasValue());
+  EXPECT_EQ(mod_num_int.Value(), Value::Numeric(n15.Value()));
+  ASSERT_TRUE(mod_int_num.HasValue());
+  EXPECT_EQ(mod_int_num.Value(), Value::Numeric(Numeric128::FromInt64(1, 0)));
+  EXPECT_EQ(mod_dbl_dbl.GetStatus(), Status::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace tinylamb

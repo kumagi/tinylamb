@@ -1663,11 +1663,13 @@ class PaxChunk final {
   [[nodiscard]] size_t UncompressedRegionSize() const {
     // Saturate: a default-constructed / footer-less chunk would wrap
     // `0 - 0 - 4` into a ~2^64 "region size" for any caller that trusts
-    // it as an allocation bound.
-    if (data_.size() <= footer_.footer_size + 4) {
+    // it as an allocation bound. Widen footer_size before arithmetic so
+    // uint32_t footer_size >= 0xFFFFFFFC cannot wrap in 32-bit addition.
+    const size_t footer = footer_.footer_size;
+    if (data_.size() <= 4 || data_.size() - 4 <= footer) {
       return 0;
     }
-    return data_.size() - footer_.footer_size - 4;
+    return data_.size() - footer - 4;
   }
   [[nodiscard]] const Footer& GetFooter() const { return footer_; }
   [[nodiscard]] bool HasValidatedBp128Metadata() const {

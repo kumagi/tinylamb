@@ -932,6 +932,8 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
 // time so working memory stays <= B_op throughout Finalize -> NextBatch.
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type is
 // non-copyable by design
+constexpr size_t kDeferredGroupCount = std::numeric_limits<size_t>::max();
+
 class
     GroupAggLeafSource final  // NOLINT(cppcoreguidelines-special-member-functions):
                               // scope-owned cleanup.
@@ -1190,7 +1192,7 @@ class
     out->Append(std::move(row));
     ++emitted_groups_;
     if (output_groups_ != nullptr) {
-      output_groups_->fetch_add(1, std::memory_order_relaxed);
+      output_groups_->store(emitted_groups_, std::memory_order_relaxed);
     }
     return true;
   }
@@ -1262,6 +1264,10 @@ class
   }
 
   void ReleaseResources() noexcept {
+    if (output_groups_ != nullptr &&
+        (leaf_idx_ >= leaves_.leaves.size() || LimitReached())) {
+      output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+    }
     active_table_.reset();
     active_table_cursor_ = 0;
     multi_distinct_ready_row_.reset();
@@ -2872,7 +2878,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   }
   auto leaf_guard = std::move(consumer_guard_);
   consumer_guard_.reset();
-  output_groups_ = std::make_shared<std::atomic<size_t>>(0);
+  output_groups_ = std::make_shared<std::atomic<size_t>>(
+      leaves.leaves.empty() ? size_t{0} : kDeferredGroupCount);
   finalized_ = true;
 
   return std::make_shared<GroupAggLeafSource>(
@@ -2964,8 +2971,13 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
                               ? output_groups_->load(std::memory_order_relaxed)
                               : 0;
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
-        << " (groups=" << groups << ", input_rows=" << total_input_rows_
-        << ")\n";
+        << " (groups=";
+    if (groups == kDeferredGroupCount) {
+      out << "deferred";
+    } else {
+      out << groups;
+    }
+    out << ", input_rows=" << total_input_rows_ << ")\n";
   }
 }
 

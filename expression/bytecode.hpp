@@ -510,10 +510,13 @@ class BytecodeProgram {
 
 class BytecodeCompiler {
  public:
-  // kValue: select items / sort keys — a rewrite that turns a NULL result
-  // into FALSE (inner_join_not_null_inference) must not apply there.
-  // kFilter: WHERE/ON and other truthiness-only contexts, where the same
-  // rewrite is sound and kept enabled.
+  // Caller-context tag for Compile / CompileRowCached.
+  // Compile always uses value-preserving rewrite rules for both kValue and
+  // kFilter: subexpressions inside a filter (e.g. `NOT(col_i AND col_i)` or
+  // `(col_i OR col_i) = 1`) are still evaluated as values, so truthiness-only
+  // rewrites (including `inner_join_not_null_inference`) are kept disabled in
+  // both contexts. Context documents caller intent and partitions
+  // CompileRowCached cache entries.
   enum class Context { kValue, kFilter };
   [[nodiscard]] static std::optional<BytecodeProgram> Compile(
       const Expression& expression, const Schema& schema,

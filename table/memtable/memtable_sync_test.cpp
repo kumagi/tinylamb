@@ -237,5 +237,36 @@ TEST(MemTableValidationTest, PutRejectsNestedInvalidArrayElementTag) {
   EXPECT_EQ(key_run.size(), 1U);
 }
 
+TEST_F(MemTableSyncTest, SkipListClearIsNoexceptAndReusesLazily) {
+  static_assert(
+      noexcept(std::declval<SkipList&>().Clear()),
+      "SkipList::Clear must be noexcept so ~SkipList cannot terminate");
+
+  SkipList list;
+  EXPECT_TRUE(list.Empty());
+  EXPECT_FALSE(list.Begin().Valid());
+  EXPECT_EQ(list.Find("k1"), nullptr);
+
+  list.Clear();
+  EXPECT_TRUE(list.Empty());
+  EXPECT_EQ(list.Find("k1"), nullptr);
+
+  ASSERT_TRUE(list.Upsert("k1", RowEntry{Row{Value(int64_t{1})}, false, 0}));
+  ASSERT_TRUE(list.Upsert("k2", RowEntry{Row{Value(int64_t{2})}, false, 0}));
+  EXPECT_EQ(list.Size(), 2U);
+  ASSERT_NE(list.Find("k2"), nullptr);
+
+  list.Clear();
+  EXPECT_TRUE(list.Empty());
+  EXPECT_EQ(list.Size(), 0U);
+  EXPECT_FALSE(list.Begin().Valid());
+  EXPECT_EQ(list.Find("k1"), nullptr);
+
+  ASSERT_TRUE(list.Upsert("k3", RowEntry{Row{Value(int64_t{3})}, false, 0}));
+  EXPECT_EQ(list.Size(), 1U);
+  ASSERT_NE(list.Find("k3"), nullptr);
+  EXPECT_EQ(list.Find("k3")->row[0], Value(int64_t{3}));
+}
+
 }  // namespace
 }  // namespace tinylamb

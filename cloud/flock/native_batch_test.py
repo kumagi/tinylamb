@@ -52,6 +52,40 @@ def check(root, importer, worker):
     assert counts[:3] == [128, 128, 1] and 1 < counts[3] < 128
     assert max(size for _, size in decoded) > 65536
 
+    # Non-22 fragment directories work in both non---batch and --batch forms.
+    small = root / "small_plans"
+    small.mkdir()
+    (small / "1.sql").write_text("SELECT id FROM t WHERE id = 0")
+    (small / "2.sql").write_text("SELECT id FROM t WHERE id = 1")
+    out_auto = subprocess.check_output([worker, image / "data", small],
+                                       input=b"1\n2\n", env=env).splitlines()
+    assert [json.loads(line) for line in out_auto] == [
+        {"ready": 1}, {"row": [0]}, {"end": 1}, {"row": [1]}, {"end": 1},
+    ]
+    out_batch_auto = subprocess.check_output([worker, image / "data", small, "--batch"],
+                                             input=b"1\n2\n", env=env).splitlines()
+    assert json.loads(out_batch_auto[0]) == {"ready": 1}
+    assert [json.loads(line)["end"] for line in out_batch_auto[1:] if "end" in json.loads(line)] == [1, 1]
+
+    # Non---batch form also accepts an explicit FRAGMENT_COUNT.
+    out_explicit = subprocess.check_output([worker, image / "data", small, "1"],
+                                           input=b"1\n", env=env).splitlines()
+    assert [json.loads(line) for line in out_explicit] == [
+        {"ready": 1}, {"row": [0]}, {"end": 1},
+    ]
+    rejected = subprocess.run([worker, image / "data", small, "1"],
+                              input=b"2\n", env=env, capture_output=True)
+    assert rejected.returncode != 0
+
+    # A gap in fragment numbering is still rejected.
+    gapped = root / "gapped_plans"
+    gapped.mkdir()
+    (gapped / "1.sql").write_text("SELECT id FROM t WHERE id = 0")
+    (gapped / "3.sql").write_text("SELECT id FROM t WHERE id = 1")
+    failed = subprocess.run([worker, image / "data", gapped],
+                            input=b"1\n", env=env, capture_output=True)
+    assert failed.returncode != 0
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:

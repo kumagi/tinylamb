@@ -1,20 +1,26 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+import importlib
 import io
 import json
+import re
+import socket
+import sys
+import tarfile
 import tempfile
 from pathlib import Path
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import block_frames
 from exchange import Exchange
-from coordinator import collect, tokens
+from coordinator import collect, run as run_coordinator, tokens
 import join
+import node
 import protocol
-from node import native_rows
+from node import native_rows, restore
 from protocol import send
 from tpch import combine, encode_shuffle_key, finalize, fragments, owner, queries
 
@@ -208,6 +214,156 @@ class FlockTest(unittest.TestCase):
     def test_empty_nullable_sum(self):
         self.assertEqual(finalize(17, combine(17, [[None], [None]]), 1), [[None]])
         self.assertEqual(finalize(17, combine(17, [[None], [21]]), 1), [[3]])
+
+    def test_restore_recovers_after_partial_failure_on_reused_root(self):
+        def make_tar(entries):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:") as tar:
+                for name, payload in entries.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+            return buf.getvalue()
+
+        valid_tar = make_tar({"data.db": b"checkpoint-ok", "data.log": b"wal-ok"})
+        valid_desc = dict(bytes=len(valid_tar), sha256=hashlib.sha256(valid_tar).hexdigest())
+        bad_member_tar = make_tar({"data.db": b"partial", "evil.txt": b"nope"})
+        bad_member_desc = dict(bytes=len(bad_member_tar), sha256=hashlib.sha256(bad_member_tar).hexdigest())
+        no_ckpt_tar = make_tar({"data.log": b"wal-only"})
+        no_ckpt_desc = dict(bytes=len(no_ckpt_tar), sha256=hashlib.sha256(no_ckpt_tar).hexdigest())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Pre-existing stale remnants from an abrupt crash should not poison retries.
+            (root / "download.tar").write_bytes(b"stale-archive")
+            (root / "data.db").write_bytes(b"stale-db")
+
+            with patch.object(node.ssl, "create_default_context", return_value=None):
+                with patch.object(node, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(valid_tar)):
+                    with self.assertRaisesRegex(ValueError, "oversized image"):
+                        restore(root, "https://example.invalid/img.tar", None,
+                                dict(bytes=10, sha256="0" * 64))
+
+                with patch.object(node, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(bad_member_tar)):
+                    with self.assertRaisesRegex(ValueError, "unexpected database archive member"):
+                        restore(root, "https://example.invalid/img.tar", None, bad_member_desc)
+
+                with patch.object(node, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(no_ckpt_tar)):
+                    with self.assertRaisesRegex(ValueError, "image has no checkpoint"):
+                        restore(root, "https://example.invalid/img.tar", None, no_ckpt_desc)
+
+                with patch.object(node, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(valid_tar)):
+                    restore(root, "https://example.invalid/img.tar", None, valid_desc)
+
+            self.assertEqual((root / "data.db").read_bytes(), b"checkpoint-ok")
+            self.assertEqual((root / "data.log").read_bytes(), b"wal-ok")
+            self.assertFalse((root / "download.tar").exists())
+            self.assertEqual(list(root.glob(".restore-*")), [])
+
+    def test_catalog_coordinator_rejects_unknown_and_ambiguous_sql(self):
+        def make_cap(entries):
+            manifest = json.dumps(dict(
+                version=1,
+                layout="catalog",
+                images=[dict(rank=0, bytes=1, sha256="0" * 64)],
+                catalog=[dict(sql=s, strategy="partitioned-scan") for s in entries],
+            ))
+            return dict(
+                manifest=manifest,
+                snapshot=hashlib.sha256(manifest.encode()).hexdigest(),
+                urls=["https://example.invalid/0.tar"],
+            )
+
+        cap_unique = make_cap(["SELECT 1", "SELECT 2"])
+        with self.assertRaisesRegex(ValueError, "outside the installed catalog"):
+            list(run_coordinator([["true"]], cap_unique, None, ["SELECT 999"], 5))
+
+        cap_dup = make_cap(["SELECT 1", "SELECT 1", "SELECT 2"])
+        with self.assertRaisesRegex(ValueError, "ambiguous SQL"):
+            list(run_coordinator([["true"]], cap_dup, None, ["SELECT 1"], 5))
+
+    def test_join_input_describe_is_distinct_from_exchange_source(self):
+        here = Path(__file__).resolve().parent
+        join_hdr = (here / "join_input.hpp").read_text()
+        exchange_hdr = (here / "exchange_source.hpp").read_text()
+        join_match = re.search(r'Describe\(\) const override\s*\{\s*return "([^"]+)";\s*\}', join_hdr)
+        exchange_match = re.search(r'Describe\(\) const override\s*\{\s*return "([^"]+)";\s*\}', exchange_hdr)
+        self.assertIsNotNone(join_match)
+        self.assertIsNotNone(exchange_match)
+        self.assertEqual(join_match.group(1), "JoinInput")
+        self.assertEqual(exchange_match.group(1), "ExchangeSource")
+
+    def test_exchange_connect_closes_sockets_on_dial_failure(self):
+        with ExitStack() as stack:
+            roots = [Path(stack.enter_context(tempfile.TemporaryDirectory())) for _ in range(3)]
+            w0 = stack.enter_context(Exchange(0, 3, "127.0.0.1", roots[0], 4))
+            w1 = stack.enter_context(Exchange(1, 3, "127.0.0.1", roots[1], 4))
+            w2 = stack.enter_context(Exchange(2, 3, "127.0.0.1", roots[2], 4))
+            endpoints = [w0.endpoint, w1.endpoint, w2.endpoint]
+            # Shut down peer 2's listener so peer 0 dials peer 1 successfully,
+            # then fails dialing peer 2.
+            w2.listener.close()
+
+            opened_sockets = []
+            real_create_connection = socket.create_connection
+
+            def tracking_create_connection(*args, **kwargs):
+                sock = real_create_connection(*args, **kwargs)
+                opened_sockets.append(sock)
+                return sock
+
+            with patch("exchange.socket.create_connection", side_effect=tracking_create_connection):
+                with ThreadPoolExecutor(2) as pool:
+                    f0 = pool.submit(w0.connect, endpoints)
+                    f1 = pool.submit(w1.connect, endpoints)
+                    e0 = f0.exception()
+                    e1 = f1.exception()
+
+            self.assertIsInstance(e0, (OSError, ValueError))
+            self.assertIsInstance(e1, (OSError, ValueError))
+            self.assertEqual(w0.inputs, {})
+            self.assertEqual(w0.outputs, {})
+            self.assertEqual(w0.sockets, [])
+            self.assertEqual(w1.inputs, {})
+            self.assertEqual(w1.outputs, {})
+            self.assertEqual(w1.sockets, [])
+            self.assertEqual(w0.listener.fileno(), -1)
+            self.assertEqual(w1.listener.fileno(), -1)
+            self.assertTrue(all(s.fileno() == -1 for s in opened_sockets))
+
+    def test_catalog_snapshot_build_splits_worker_and_sql_errors(self):
+        stubs = {}
+        try:
+            import sqlglot  # noqa: F401
+        except ModuleNotFoundError:
+            class _Exp:
+                def __getattr__(self, name):
+                    return type(name, (), {})
+
+            sqlglot_mod = ModuleType("sqlglot")
+            sqlglot_mod.exp = _Exp()
+            sqlglot_mod.parse = lambda *a, **kw: []
+            sqlglot_mod.parse_one = lambda *a, **kw: None
+            opt_mod = ModuleType("sqlglot.optimizer")
+            scope_mod = ModuleType("sqlglot.optimizer.scope")
+            scope_mod.traverse_scope = lambda *a, **kw: []
+            stubs = {
+                "sqlglot": sqlglot_mod,
+                "sqlglot.optimizer": opt_mod,
+                "sqlglot.optimizer.scope": scope_mod,
+            }
+
+        with patch.dict(sys.modules, stubs):
+            catalog_snapshot = importlib.import_module("catalog_snapshot")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with self.assertRaisesRegex(ValueError, "empty SQL list") as ctx:
+                    catalog_snapshot.build(root / "db", [], root / "out", Path("worker"), 4)
+                self.assertNotIn("1..64 workers", str(ctx.exception))
+
+                for bad_peers in (0, 65):
+                    with self.assertRaisesRegex(ValueError, "1..64 workers"):
+                        catalog_snapshot.build(root / "db", ["SELECT 1"], root / "out", Path("worker"), bad_peers)
 
 
 if __name__ == "__main__":

@@ -643,10 +643,13 @@ int main(int argc, char** argv) {
     return interrupted("before commit");
   }
   if (in_explicit_txn) {
-    // Uncommitted explicit BEGIN block at EOF rolls back rather than silently
-    // committing.
+    // Uncommitted explicit BEGIN block at EOF rolls back and exits non-zero
+    // rather than silently committing or silently discarding writes with
+    // exit 0.
+    std::cerr << "unclosed transaction at end of input; rolling back\n";
     abort_with_diagnostic(context, "unclosed transaction");
     pending_output.clear();
+    return 1;
   } else if (has_statements_in_txn) {
     if (!commit_current()) {
       return 1;

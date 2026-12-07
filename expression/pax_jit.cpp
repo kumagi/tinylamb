@@ -11423,7 +11423,8 @@ uint32_t FilterDenseBitsetSlice(const RegionSlice& reg, uint32_t n,
           st)) {
     return structured_alive;
   }
-  // Universal fallback: decode single sub-region (<= 2048 rows) on stack.
+  // Universal fallback: decode single sub-region (<= PaxChunk::kRowGroupSize
+  // rows) on stack.
   std::array<int64_t, PaxChunk::kRowGroupSize> vals{};
   if (!DecodePaxSubRegionNumeric(reg.begin, reg.Size(), reg.scheme, reg.param,
                                  n, vals.data())) {
@@ -12127,8 +12128,8 @@ struct ColSubCursor {
           }
         }
       }
-      // Other 68-scheme sub-region: decode single <=2048-row sub-region on
-      // stack.
+      // Other 68-scheme sub-region: decode single <=
+      // PaxChunk::kRowGroupSize-row sub-region on stack.
       if (DecodePaxSubRegionNumeric(reg->begin, reg->Size(), reg->scheme,
                                     reg->param, sub_n, tmp_vals->data())) {
         uint32_t alive = 0;
@@ -12450,7 +12451,8 @@ struct ColSubCursor {
 
   // Fast direct-to-row-indices bitset filter when fk0 already matched 100% of
   // rows in the sub-region (`bits0 != nullptr && alive0 == sub_n`). Avoids
-  // filling and scanning a 2048-element `sub_g1` array when selectivity is low
+  // filling and scanning a PaxChunk::kRowGroupSize-element (1024) `sub_g1`
+  // array when selectivity is low
   // (e.g. DS_Q07 `ss_cdemo_sk` 1.4% selectivity -> ~29 hits/sub-region).
   // Returns -1 if not handled (caller falls back to EvalDimSlice).
   int32_t TryEvalBitsetDirectToRows(uint32_t row_base, uint32_t sub_n,
@@ -12659,7 +12661,8 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
     }
   }
 
-  // General compressed-domain 2048-row sub-region lockstep path:
+  // General compressed-domain PaxChunk::kRowGroupSize-row (1024) sub-region
+  // lockstep path:
   // Supports ALL 68 schemes + kFor + kNarrowDict + ALP compressed-mantissa
   // DOUBLE aggregation with zero full-table materialization.
   std::vector<uint8_t> nb_fk0, nb_fk1, nb_loc;
@@ -12900,8 +12903,8 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
                                    (static_cast<size_t>(k) * 16U) + 8U);
                 }
                 const uint32_t nd = lr_reg.nd;
-                // Division-free exact quotient/remainder for r < 2048, nd
-                // <= 64.
+                // Division-free exact quotient/remainder for
+                // r < PaxChunk::kRowGroupSize (1024), nd <= 64.
                 const uint64_t recip =
                     ((uint64_t{1} << 32) + static_cast<uint64_t>(nd) - 1ULL) /
                     static_cast<uint64_t>(nd);

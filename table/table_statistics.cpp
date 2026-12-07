@@ -185,7 +185,8 @@ class ColumnCollector {
   }
 
   void AddVarChar(std::string_view val) {
-    CHECK_MSG(type_ == ValueType::kVarChar, "column statistics type mismatch");
+    CHECK_MSG(type_ == ValueType::kVarChar || type_ == ValueType::kBytes,
+              "column statistics type mismatch");
     ++non_null_count_;
     TrackOrderVarChar(val);
     const std::string_view prefix =
@@ -193,7 +194,11 @@ class ColumnCollector {
             ? val.substr(0, kStoredStringPrefixLength)
             : val;
     Value tracked;
-    tracked.CopyFromStringView(prefix);
+    if (type_ == ValueType::kBytes) {
+      tracked = Value::Bytes(std::string(prefix));
+    } else {
+      tracked.CopyFromStringView(prefix);
+    }
     TrackLowest(tracked);
     TrackHighest(tracked);
     Sample(tracked);

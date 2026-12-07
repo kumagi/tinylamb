@@ -37,9 +37,13 @@ class Exchange(ExitStack):
                         "-keyout", self.key, "-out", self.cert],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.listener = self.enter_context(socket.create_server((host, 0), backlog=size))
-        self.listener.settimeout(timeout)
-        self.endpoint = dict(block_frames=1, group_blocks=1, count_threshold=1, host=host, port=self.listener.getsockname()[1],
-                             cert=self.cert.read_text())
+        try:
+            self.listener.settimeout(timeout)
+            self.endpoint = dict(block_frames=1, group_blocks=1, count_threshold=1, host=host, port=self.listener.getsockname()[1],
+                                 cert=self.cert.read_text())
+        except BaseException:
+            self.close()
+            raise
 
     def connect(self, endpoints):
         if len(endpoints) != self.size or endpoints[self.rank] != self.endpoint:
@@ -95,22 +99,44 @@ class Exchange(ExitStack):
                     self.inputs[src] = pending.enter_context(channel.makefile("rb"))
                 return pending.pop_all()
 
-        with ThreadPoolExecutor(1) as pool:
-            accepted = pool.submit(accept_inputs)
-            try:
-                for dest, endpoint in enumerate(endpoints):
-                    if dest == self.rank:
-                        continue
-                    raw = socket.create_connection((endpoint["host"], endpoint["port"]), self.timeout)
-                    channel = self.enter_context(wrap(client, raw, False))
-                    if channel.getpeercert(binary_form=True) != certs[dest]:
-                        raise ValueError("incorrect shuffle receiver")
-                    self.sockets.append(channel)
-                    self.outputs[dest] = channel.makefile("wb")
-                    self.callback(close_output, self.outputs[dest])
-                self.enter_context(accepted.result())
-            finally:
-                self.listener.close()
+        with ExitStack() as outbound:
+            with ThreadPoolExecutor(1) as pool:
+                accepted = pool.submit(accept_inputs)
+                inbound = None
+                try:
+                    for dest, endpoint in enumerate(endpoints):
+                        if dest == self.rank:
+                            continue
+                        raw = socket.create_connection((endpoint["host"], endpoint["port"]), self.timeout)
+                        channel = outbound.enter_context(wrap(client, raw, False))
+                        if channel.getpeercert(binary_form=True) != certs[dest]:
+                            raise ValueError("incorrect shuffle receiver")
+                        self.sockets.append(channel)
+                        self.outputs[dest] = channel.makefile("wb")
+                        outbound.callback(close_output, self.outputs[dest])
+                    inbound = accepted.result()
+                except BaseException:
+                    self.aborted = True
+                    try:
+                        self.listener.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    self.listener.close()
+                    if inbound is not None:
+                        inbound.close()
+                    else:
+                        try:
+                            accepted.result().close()
+                        except Exception:
+                            pass
+                    self.inputs.clear()
+                    self.outputs.clear()
+                    self.sockets.clear()
+                    raise
+                finally:
+                    self.listener.close()
+            self.enter_context(outbound.pop_all())
+            self.enter_context(inbound)
 
     def partition(self, query, attempt, rows, *, route=None, sink=None, one_per_source=False, binary=False):
         """Route (row, encoded size) pairs; drain peers while producing batches."""

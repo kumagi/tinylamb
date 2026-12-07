@@ -204,6 +204,40 @@ std::string ToUpper(std::string_view s) {
 // navigator) lives in expression/json_doc.hpp so both function
 // evaluators and the constant-fold rewrite share one implementation.
 
+// Checks whether raw JSON text exceeds the maximum container nesting depth
+// (matching json_text::Validator::kMaxDepth = 256), ignoring braces/brackets
+// inside JSON string literals.
+bool JsonNestingExceedsDepth(std::string_view text, int max_depth) {
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char c : text) {
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+    } else if (c == '[' || c == '{') {
+      ++depth;
+      if (depth >= max_depth) {
+        return true;
+      }
+    } else if (c == ']' || c == '}') {
+      if (depth > 0) {
+        --depth;
+      }
+    }
+  }
+  return false;
+}
+
 StatusOr<Value> EvaluateJsonFunction(std::string_view func_name,
                                      std::string_view json_str,
                                      std::string_view path_str,
@@ -217,10 +251,16 @@ StatusOr<Value> EvaluateJsonFunction(std::string_view func_name,
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid JSONPath: " + std::string(path_str));
   }
-  // Malformed JSON text ('{"a" 1}') yields NULL, exactly like the relational
-  // accessor's parser; the tolerant document parser alone would have
-  // repaired it and answered from the guess.
+  // Per GoogleSQL semantics, JSON accessors on STRING input return NULL on
+  // malformed JSON syntax, but surface an error when container nesting exceeds
+  // the maximum depth (matching json_text::Validator::kMaxDepth = 256).
   if (!json_text::IsValid(json_str)) {
+    constexpr int kMaxJsonDepth = 256;
+    if (JsonNestingExceedsDepth(json_str, kMaxJsonDepth)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "JSON parsing failed due to deeply nested array/object");
+    }
     return Value{};
   }
   std::string_view s = json_str;

@@ -2000,6 +2000,7 @@ class PostgresServer::
     bool output_overflow = false;
     bool fatal_error_queued = false;
     bool permit_deferred_commit{false};
+    bool committed_in_flight{false};
     bool extended_implicit_has_ddl{false};
     // Set after an error in an Extended Query message; subsequent P/B/D/E/C
     // messages are ignored until Sync ('S') clears it.
@@ -2048,6 +2049,7 @@ class PostgresServer::
     bool stream_durability_prior_failed{false};
     bool stream_durability_suspend_portal{false};
     std::string stream_durability_portal_name{};
+    bool committed{false};
   };
 
   bool AddPollFd(platform::SocketFd fd, uint32_t interest,
@@ -5305,11 +5307,16 @@ class PostgresServer::
   static Status CommitForReply(Client& client, TransactionContext& context) {
     try {
       if (!client.permit_deferred_commit) {
-        return context.PreCommit();
+        const Status status = context.PreCommit();
+        if (status == Status::kSuccess) {
+          client.committed_in_flight = true;
+        }
+        return status;
       }
       ASSIGN_OR_RETURN(lsn_t, target, context.PrepareCommitForDurableReply());
       client.reply_durability_target =
           std::max(client.reply_durability_target, target);
+      client.committed_in_flight = true;
       return Status::kSuccess;
     } catch (const std::exception&) {
       return StatusFromCurrentException("transaction commit failed");
@@ -5332,6 +5339,7 @@ class PostgresServer::
     ScopedUdfSessionScope udf_scope(client.id);
     client.permit_deferred_commit =
         permit_deferred_commit && statements.size() == 1 && start_idx == 0;
+    client.committed_in_flight = false;
     client.reply_durability_target = initial_durability_target;
     // Count pending bytes so Queue may compact the sent prefix. On a stream
     // continuation, all chunks already buffered belong to the earlier reply
@@ -5416,7 +5424,14 @@ class PostgresServer::
       }
     }
     if (implicit != nullptr) {
-      if (ok) {
+      if (ok && cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+        AbortContext(client, *implicit);
+        pgwire::DiscardQueuedReply(client.output, client.output_offset,
+                                   earlier_pending);
+        client.reply_durability_target = 0;
+        Queue(client, pgwire::ErrorResponse(
+                          "canceling statement due to user request", "57014"));
+      } else if (ok) {
         const Status commit = CommitForReply(client, *implicit);
         if (commit != Status::kSuccess) {
           AbortContext(client, *implicit);
@@ -5851,6 +5866,13 @@ class PostgresServer::
               ServerSqlStateForStatus(drain_status, {}, "XX000"));
           return false;
         }
+        if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+          active_txn_guard.Reset();
+          result.reset();
+          FailStatement(client, automatic, implicit,
+                        "canceling statement due to user request", "57014");
+          return false;
+        }
         Queue(client, pgwire::CommandComplete(CommandTag(type, affected_rows)));
       }
       // Tear the executor (and its pins/read-set) down before committing so
@@ -6263,6 +6285,7 @@ class PostgresServer::
       if (in_client_txn && client.transaction) {
         client_txn = std::move(client.transaction);
       }
+      const bool committed = std::exchange(client.committed_in_flight, false);
       ReadCompletion completion{
           .client_fd = client.fd,
           .client_id = client.id,
@@ -6282,6 +6305,7 @@ class PostgresServer::
           .stream_durability_prior_failed = prior_failed,
           .stream_durability_suspend_portal = suspend_portal,
           .stream_durability_portal_name = std::move(portal_name),
+          .committed = committed,
       };
       pending_worker_tasks_.fetch_add(1);
       client.read_query_in_flight = true;
@@ -6418,11 +6442,15 @@ class PostgresServer::
             auto prepared = finished->owned_txn->PrepareCommitForDurableReply();
             if (prepared.HasValue()) {
               dep = std::max(dep, prepared.Value());
+              client.committed_in_flight = true;
             } else {
               commit = prepared.GetStatus();
             }
           } else {
             commit = finished->owned_txn->PreCommit();
+            if (commit == Status::kSuccess) {
+              client.committed_in_flight = true;
+            }
           }
           if (commit != Status::kSuccess) {
             ok = false;
@@ -6454,11 +6482,15 @@ class PostgresServer::
                 finished->implicit_txn->PrepareCommitForDurableReply();
             if (prepared.HasValue()) {
               dep = std::max(dep, prepared.Value());
+              client.committed_in_flight = true;
             } else {
               commit = prepared.GetStatus();
             }
           } else {
             commit = finished->implicit_txn->PreCommit();
+            if (commit == Status::kSuccess) {
+              client.committed_in_flight = true;
+            }
           }
           if (commit != Status::kSuccess) {
             ok = false;
@@ -7900,13 +7932,17 @@ class PostgresServer::
       } commit_guard(task.potential_commit, durability_mutex_,
                      potential_commit_tasks_, durability_ready_);
       try {
+        const bool committed =
+            task.session != nullptr &&
+            std::exchange(task.session->committed_in_flight, false);
         ReadCompletion completion{.client_fd = task.client_fd,
                                   .client_id = task.client_id,
                                   .response = std::move(response),
                                   .session = std::move(task.session),
                                   .literal_constant_sql = {},
                                   .reply_durability_target = read_target,
-                                  .active_stream = std::move(active_stream)};
+                                  .active_stream = std::move(active_stream),
+                                  .committed = committed};
         completion.plan_cache = std::move(task.plan_cache);
         completion.reply_socket = std::move(task.reply_socket);
         if (literal_constant && read_target == 0 && !completion.active_stream &&
@@ -8499,6 +8535,7 @@ class PostgresServer::
         client.transaction = std::move(completion.stream_durability_client_txn);
       }
       client.read_query_in_flight = false;
+      client.committed_in_flight = false;
       if (client.reply_socket) {
         client.reply_socket->cancel_in_flight.store(false,
                                                     std::memory_order_release);
@@ -8578,7 +8615,7 @@ class PostgresServer::
             Queue(client, completion.response);
             client.active_stream = std::move(completion.active_stream);
           }
-        } else if (cancelled) {
+        } else if (cancelled && !completion.committed) {
           client.reply_durability_target = 0;
           if (completion.stream_durability_in_client_txn ||
               client.transaction) {
@@ -8621,7 +8658,8 @@ class PostgresServer::
           Queue(client, completion.response);
           client.active_stream = std::move(completion.active_stream);
         }
-      } else if (cancelled && !completion.response.empty()) {
+      } else if (cancelled && !completion.committed &&
+                 !completion.response.empty()) {
         if (client.transaction) {
           AbortOpenTransaction(client);
           client.transaction_status = 'E';
