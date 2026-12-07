@@ -228,8 +228,16 @@ TEST_F(LoggerSegmentTest, MigrateLegacyLogFoldsOversizedTail) {
   WriteFile(base_, legacy);
 
   auto logger = Logger::Create(base_, 4096, 1, kSegmentSize).MoveValue();
-  // The base file is trimmed to exactly one segment and the overflow moved
-  // into suffixed segments.
+  // Create() defers legacy migration and geometry sidecar creation so a
+  // failing recovery open remains fail-closed.
+  EXPECT_EQ(std::filesystem::file_size(base_), legacy.size());
+  EXPECT_FALSE(std::filesystem::exists(Logger::SegmentPath(base_, 1)));
+  EXPECT_FALSE(std::filesystem::exists(Logger::SegmentMetadataPath(base_)));
+
+  // EnsureLegacyMigrated() (also triggered automatically by recovery success
+  // or the first AddLog) trims the base file to one segment and folds the
+  // overflow into suffixed segments.
+  ASSERT_SUCCESS(logger->EnsureLegacyMigrated());
   EXPECT_EQ(std::filesystem::file_size(base_), kSegmentSize);
   EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(base_, 1)));
   EXPECT_TRUE(std::filesystem::exists(Logger::SegmentPath(base_, 2)));

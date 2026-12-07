@@ -936,26 +936,6 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
                 segments.begin() + static_cast<ptrdiff_t>(base_parts.size()),
                 segments.end()));
       }
-      // First segment may be an alias whose whole row is the base value.
-      if (name.schema.empty()) {
-        bool any_match = false;
-        size_t matched_index = 0;
-        for (size_t i = 0; i < current->schema->ColumnCount(); ++i) {
-          if (IdentifierEquals(current->schema->GetColumn(i).Name().schema,
-                               segments.front())) {
-            any_match = true;
-            matched_index = i;
-            break;
-          }
-        }
-        if (any_match) {
-          if (current->schema->ColumnCount() == 1) {
-            return TryResolveFieldPath((*current->row)[matched_index], fields);
-          }
-          return TryResolveFieldPath(
-              RowAsStructValue(*current->row, *current->schema), fields);
-        }
-      }
       // Value-table aliases expose the fields of their sole encoded proto
       // column as if they were columns of the relation (p.int32_val1).
       // There is no physical column named int32_val1 to find, so bind the
@@ -993,7 +973,7 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
       // (qualifier = segments[0..k-1], bare name = segments[k]) and
       // segments[k+1..] traverse encoded field values.  Longest prefix
       // first so explicit qualifiers win over bare-name matches.
-      for (size_t split = segments.size() - 1; split-- > 0;) {
+      for (size_t split = segments.size(); split-- > 0;) {
         std::string qualifier;
         qualifier.reserve(split);
         for (size_t i = 0; i < split; ++i) {
@@ -1032,6 +1012,26 @@ StatusOr<Value> TryLookup(const ColumnName& name, const Scope& scope) {
                     segments.begin() + static_cast<ptrdiff_t>(split + 1),
                     segments.end()));
           }
+        }
+      }
+      // First segment may be an alias whose whole row is the base value.
+      if (name.schema.empty()) {
+        bool any_match = false;
+        size_t matched_index = 0;
+        for (size_t i = 0; i < current->schema->ColumnCount(); ++i) {
+          if (IdentifierEquals(current->schema->GetColumn(i).Name().schema,
+                               segments.front())) {
+            any_match = true;
+            matched_index = i;
+            break;
+          }
+        }
+        if (any_match) {
+          if (current->schema->ColumnCount() == 1) {
+            return TryResolveFieldPath((*current->row)[matched_index], fields);
+          }
+          return TryResolveFieldPath(
+              RowAsStructValue(*current->row, *current->schema), fields);
         }
       }
     }

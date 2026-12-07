@@ -2437,6 +2437,8 @@ constexpr int kMaxIndexEscalations = 4;
 Status Table::IndexInsert(Transaction& txn, const Index& idx,
                           const Row& new_row, const RowPosition& pos,
                           page_id_t* hint_leaf) const {
+  const bool drain_retry_disabled =
+      (TransactionManager::ReservationBisectMode() == 5);
   for (int escalation = 0;; ++escalation) {
     // Pre-drain foreign index-undo reservations BEFORE taking this index's
     // write gate: the drain is latch/gate-free here, while inside the guarded
@@ -2448,7 +2450,7 @@ Status Table::IndexInsert(Transaction& txn, const Index& idx,
     // the gate-free drains are part of the admission equilibrium, and
     // releasing RMWs past unrelated reservations wedged waiters of waiters
     // into write-intent escape-hatch timeouts.
-    if (txn.HasForeignIndexReservations()) {
+    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
       const Status drained =
           txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
       if (!drained.ok() &&
@@ -2469,9 +2471,9 @@ Status Table::IndexInsert(Transaction& txn, const Index& idx,
       }
       return waited == Status::kDuplicates ? Status::kDuplicates : waited;
     }
-    if (status == Status::kSuccess ||
-        !txn.ConsumeIndexReservationDrainExhausted() ||
-        escalation >= kMaxIndexEscalations) {
+    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
+    if (status == Status::kSuccess || drain_retry_disabled ||
+        !drain_exhausted || escalation >= kMaxIndexEscalations) {
       return status;
     }
     // The guarded body's short in-gate drain budget expired: a foreign
@@ -2651,8 +2653,10 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
   // The escalation loop mirrors IndexInsert's: an in-gate drain-budget
   // expiry re-runs the tree op gate-free instead of surfacing a bare
   // kNoSpace for what is a contention artifact.
+  const bool drain_retry_disabled =
+      (TransactionManager::ReservationBisectMode() == 5);
   for (int escalation = 0;; ++escalation) {
-    if (txn.HasForeignIndexReservations()) {
+    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
       const Status drained =
           txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
       if (!drained.ok() &&
@@ -2663,9 +2667,9 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
     auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
     Status status = IndexDeleteGuarded(txn, idx, pos, original_row, hint_leaf);
     index_write_guard.unlock();
-    if (status == Status::kSuccess ||
-        !txn.ConsumeIndexReservationDrainExhausted() ||
-        escalation >= kMaxIndexEscalations) {
+    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
+    if (status == Status::kSuccess || drain_retry_disabled ||
+        !drain_exhausted || escalation >= kMaxIndexEscalations) {
       return status;
     }
     const Status drained =

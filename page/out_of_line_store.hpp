@@ -187,8 +187,13 @@ class OutOfLineStore {
 
   // Loads the persisted segment manifest + value directory from `<db>.db` and
   // validates that every referenced segment exists with at least its committed
-  // prefix length.
+  // prefix length. Sweeps unreferenced, unpinned `<db>.blob.<id>` files.
   [[nodiscard]] Status LoadDirectory(std::string_view data);
+
+  // Unlinks `<db>.blob.<id>` files on disk that are neither referenced by the
+  // current directory manifest nor pinned by any active reader. Safe to call
+  // during single-threaded startup/open (including when no checkpoint exists).
+  void SweepOrphanSegments();
 
   // Drops all in-memory state (used by crash emulation / DiscardAllUpdates).
   void ResetInMemory();

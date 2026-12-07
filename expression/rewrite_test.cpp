@@ -4148,4 +4148,31 @@ TEST(ExpressionRewriteTest, DoubleNegationRefusesNonBooleanCoalesce) {
   EXPECT_ANY_THROW((void)rewritten->Evaluate(row, schema));
 }
 
+TEST(ExpressionRewriteTest, FoldFunctionFoldsCastVectorFromTextAndArray) {
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+
+  const Expression from_text =
+      FunctionCallExp("__cast_vector", {ConstantValueExp(Value("[42.0,1.0]")),
+                                        ConstantValueExp(Value(int64_t{2}))});
+  const Expression from_array = FunctionCallExp(
+      "__cast_vector", {ArrayExpressionExp({ConstantValueExp(Value(42.0)),
+                                            ConstantValueExp(Value(1.0))},
+                                           "FLOAT64"),
+                        ConstantValueExp(Value(int64_t{2}))});
+  const Expression invalid_cast = FunctionCallExp(
+      "__cast_vector",
+      {ConstantValueExp(Value("[1.0]")), ConstantValueExp(Value(int64_t{2}))});
+
+  const Expression folded_text = rewriter.Rewrite(from_text);
+  const Expression folded_array = rewriter.Rewrite(from_array);
+  const Expression unfolded_invalid = rewriter.Rewrite(invalid_cast);
+
+  ASSERT_EQ(folded_text->Type(), TypeTag::kConstantValue);
+  ASSERT_EQ(folded_array->Type(), TypeTag::kConstantValue);
+  EXPECT_TRUE(folded_text->AsConstantValue().GetValue().IsVector());
+  EXPECT_EQ(folded_text->AsConstantValue().GetValue(),
+            folded_array->AsConstantValue().GetValue());
+  EXPECT_EQ(unfolded_invalid->Type(), TypeTag::kFunctionCallExp);
+}
+
 }  // namespace tinylamb

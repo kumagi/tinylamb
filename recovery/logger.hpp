@@ -190,6 +190,13 @@ class Logger final {
   // if the gate was active (i.e. a repaired torn footer was just confirmed).
   bool ConfirmRecoveryEnd(lsn_t verified_end);
 
+  // Materializes any deferred geometry sidecar write and/or legacy single-file
+  // WAL migration that Create() postponed so a failing recovery open remains
+  // fail-closed and leaves the on-disk log untouched. Idempotent; no-op once
+  // materialized. Called automatically on successful recovery, TruncateTo, and
+  // the first AddLog.
+  Status EnsureLegacyMigrated();
+
   // Copies up to |len| bytes of the virtual WAL stream starting at |lsn|
   // from the in-memory ring buffer into |dst|, and returns true when the
   // WHOLE range was served. False means at least one byte is not resident
@@ -293,6 +300,8 @@ class Logger final {
   void LoggerWork();
   // Closes dst_ and opens the append fd for `index` (O_CREAT | O_APPEND).
   Status RollToLocked(uint64_t index);
+  // Runs deferred metadata write / legacy log fold while holding segment_mu_.
+  Status EnsureLegacyMigratedLocked();
   void AdvanceDurable(lsn_t to);
   void NotifyWorker();
   // Marks the logger as failed, wakes every waiter and stops the worker.
@@ -370,6 +379,11 @@ class Logger final {
   // the damaged segment until TruncateTo() validates and truncates to the
   // CRC-valid prefix, so unverified bytes are never advertised as durable.
   std::atomic<bool> pending_truncation_{false};
+  // Set when Create() opened an existing single-file legacy WAL and deferred
+  // writing `.meta` / folding oversized bytes until recovery succeeds or the
+  // first write/truncation arrives, keeping failed opens fail-closed.
+  std::atomic<bool> pending_meta_write_{false};
+  std::atomic<bool> pending_legacy_migration_{false};
   alignas(64) std::atomic<lsn_t> buffered_lsn_{0};
   // Lowest LSN whose bytes ever passed through the ring buffer in this
   // process lifetime: seeded to the open-time WAL end (a reopened database's

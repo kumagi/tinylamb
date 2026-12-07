@@ -103,7 +103,7 @@ std::string PgTypeVirtualSubquery() {
          "UNION ALL SELECT 1700, 'numeric', -1, 'b', 'N', 1231, 0, 11 "
          "UNION ALL SELECT " +
          std::to_string(pgwire::kPgVectorTypeOid) +
-         ", 'vector', -1, 'b', 'U', 0, 0, 2200)";
+         ", 'vector', -1, 'b', 'U', 0, 0, 11)";
 }
 
 bool ContainsAsciiCaseInsensitive(std::string_view haystack,
@@ -233,6 +233,7 @@ std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
   bool in_backtick = false;
   bool in_line_comment = false;
   int block_comment_depth = 0;
+  std::vector<bool> in_from_stack{false};
   std::string prev_word;
   for (size_t i = 0; i < sql.size();) {
     const char ch = sql[i];
@@ -381,7 +382,8 @@ std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
           continue;
         }
       }
-      if (upper == "PG_TYPE" && (prev_word == "FROM" || prev_word == "JOIN") &&
+      if (upper == "PG_TYPE" &&
+          (prev_word == "FROM" || prev_word == "JOIN" || prev_word == ",") &&
           (end == sql.size() || sql[end] != '.')) {
         out.append(subquery);
         if (!IsPgTypeAliasFollowup(sql, end)) {
@@ -392,12 +394,40 @@ std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
         i = end;
         continue;
       }
+      if (upper == "FROM") {
+        in_from_stack.back() = true;
+      } else if (upper == "WHERE" || upper == "GROUP" || upper == "HAVING" ||
+                 upper == "ORDER" || upper == "LIMIT" || upper == "OFFSET" ||
+                 upper == "UNION" || upper == "INTERSECT" ||
+                 upper == "EXCEPT" || upper == "SELECT" || upper == "SET" ||
+                 upper == "VALUES" || upper == "RETURNING" ||
+                 upper == "WINDOW" || upper == "QUALIFY" || upper == "FETCH" ||
+                 upper == "FOR") {
+        in_from_stack.back() = false;
+      }
       out.append(sql.substr(i, end - i));
       prev_word = std::move(upper);
       i = end;
       continue;
     }
-    if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+    if (ch == '(') {
+      in_from_stack.push_back(false);
+      prev_word.clear();
+    } else if (ch == ')') {
+      if (in_from_stack.size() > 1) {
+        in_from_stack.pop_back();
+      }
+      prev_word.clear();
+    } else if (ch == ';') {
+      in_from_stack.assign(1, false);
+      prev_word.clear();
+    } else if (ch == ',') {
+      if (in_from_stack.back()) {
+        prev_word = ",";
+      } else {
+        prev_word.clear();
+      }
+    } else if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
       prev_word.clear();
     }
     out.push_back(ch);
@@ -1576,10 +1606,18 @@ class PostgresServer::
     io_cpu_ = affinity.Cpu();
     std::array<platform::PollResult, 64> events{};
     auto listener_retry_at = std::chrono::steady_clock::now();
+    int poll_wait_ms = kIdleSweepIntervalMs;
+    if (options_.authentication_timeout > std::chrono::milliseconds::zero()) {
+      const int64_t half_auth_ms =
+          std::max<int64_t>(10, options_.authentication_timeout.count() / 2);
+      if (half_auth_ms < poll_wait_ms) {
+        poll_wait_ms = static_cast<int>(half_auth_ms);
+      }
+    }
     while (!stopping_.load()) {
-      // Bounded wait so the idle-connection sweep below keeps running even
-      // when no events arrive.
-      const int count = poller_.Wait(events, kIdleSweepIntervalMs);
+      // Bounded wait so the idle-connection and pre-auth deadline sweeps below
+      // keep running even when no events arrive.
+      const int count = poller_.Wait(events, poll_wait_ms);
       if (count < 0) {
         if (errno == EINTR) {
           continue;
@@ -1950,6 +1988,8 @@ class PostgresServer::
     // in-flight connections are swept on the same timeout measured from
     // here. ProcessReadCompletions drops completions for an unknown client
     // id, so closing is safe.
+    std::chrono::steady_clock::time_point connected_at{
+        std::chrono::steady_clock::now()};
     std::chrono::steady_clock::time_point read_started_at{};
     std::chrono::steady_clock::time_point last_activity{
         std::chrono::steady_clock::now()};
@@ -2798,16 +2838,37 @@ class PostgresServer::
   }
 
   void SweepIdleClients() {
-    if (options_.idle_timeout <= std::chrono::seconds::zero()) {
+    const bool check_idle =
+        options_.idle_timeout > std::chrono::seconds::zero();
+    const bool check_auth =
+        options_.authentication_timeout > std::chrono::milliseconds::zero();
+    if (!check_idle && !check_auth) {
       return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now - last_idle_sweep_ < std::chrono::milliseconds(100)) {
+    const auto sweep_interval = check_auth && options_.authentication_timeout <
+                                                  std::chrono::milliseconds(200)
+                                    ? std::chrono::milliseconds(10)
+                                    : std::chrono::milliseconds(100);
+    if (now - last_idle_sweep_ < sweep_interval) {
       return;
     }
     last_idle_sweep_ = now;
     for (auto it = clients_.begin(); it != clients_.end();) {
       const Client& client = it->second;
+      if (check_auth && !client.startup_complete &&
+          now - client.connected_at > options_.authentication_timeout) {
+        const platform::SocketFd fd = it->first;
+        ++it;
+        SendBestEffortFatal(fd, "canceling authentication due to timeout",
+                            "57014");
+        CloseClient(fd);
+        continue;
+      }
+      if (!check_idle) {
+        ++it;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+        continue;
+      }
       // A hung worker must not pin the connection forever, so an in-flight
       // read is swept on the same timeout measured from the offload time
       // (read_started_at is stamped once at enqueue; P2462: there is no

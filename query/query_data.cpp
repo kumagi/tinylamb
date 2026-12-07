@@ -331,7 +331,8 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
     if (!col_name.schema.empty()) {
       const auto relation = FindRelation(relations, col_name.schema);
       if (relation == relations.end()) {
-        return Status::kNotExists;
+        return StatusError(StatusCode::kNotExists,
+                           "relation not found: " + col_name.schema);
       }
       if (!expand_proto_value_table && col_name.name != "*") {
         bool relation_has_known_columns = false;
@@ -353,7 +354,9 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
           }
         }
         if (relation_has_known_columns && !column_exists) {
-          return Status::kNotExists;
+          return StatusError(
+              StatusCode::kNotExists,
+              "column not found: " + col_name.schema + "." + col_name.name);
         }
       }
       cv.SetSchemaName(*relation);
@@ -390,7 +393,8 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
              ConstantValueExp(Value(std::string(col_name.name)))});
         return Status::kSuccess;
       }
-      return Status::kNotExists;
+      return StatusError(StatusCode::kNotExists,
+                         "column not found: " + col_name.name);
     }
     cv.SetSchemaName(it->second);
     return Status::kSuccess;
@@ -524,7 +528,8 @@ Status ResolveSelect(
             if (ambiguous_column != nullptr) {
               *ambiguous_column = col_name.schema;
             }
-            return Status::kNotExists;
+            return StatusError(StatusCode::kNotExists,
+                               "relation not found: " + col_name.schema);
           }
           it = select.erase(it);
           if (expand_proto_value_table && matched.size() == 1 &&
@@ -637,7 +642,8 @@ Status ResolveSelect(
           ++it;
           continue;
         }
-        return Status::kNotExists;
+        return StatusError(StatusCode::kNotExists,
+                           "column not found: " + col_name.name);
       }
       cv.SetSchemaName(col_it->second);
       ++it;

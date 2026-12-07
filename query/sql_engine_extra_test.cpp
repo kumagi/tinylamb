@@ -1705,4 +1705,116 @@ TEST_F(SqlEngineExtraTest, SessionLocalDefinitionsBypassPlanAndTemplateCaches) {
   RunSql(engine_.get(), context_.get(), "DROP TABLE sl_tmp");
 }
 
+TEST_F(SqlEngineExtraTest, VectorSearchComputedColumnTypesAndPositiveTopK) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE vs_types (id INT64, v VECTOR(2))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO vs_types VALUES (1, CAST('[1,0]' AS VECTOR(2))), "
+         "(2, CAST('[0,1]' AS VECTOR(2)))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VECTOR INDEX vs_types_idx ON vs_types(v)");
+
+  auto ok_res = engine_->Execute(
+      *context_,
+      "SELECT id, cosine_distance(v, CAST('[1,0]' AS VECTOR(2))) AS d, "
+      "id + 1 AS next_id, CAST('[0,1]' AS VECTOR(2)) AS q "
+      "FROM VECTOR_SEARCH(TABLE vs_types, 'v', CAST('[1,0]' AS VECTOR(2)), "
+      "top_k => 2)");
+  ASSERT_TRUE(ok_res.HasValue()) << engine_->LastError();
+  const auto types = ok_res.Value().ColumnTypes();
+  const auto cols = ok_res.Value().Columns();
+  auto zero_k =
+      engine_->Execute(*context_,
+                       "SELECT id FROM VECTOR_SEARCH(TABLE vs_types, 'v', "
+                       "CAST('[1,0]' AS VECTOR(2)), 0)");
+
+  ASSERT_EQ(types.size(), 4U);
+  EXPECT_EQ(types[0], ValueType::kInt64);
+  EXPECT_EQ(types[1], ValueType::kDouble);
+  EXPECT_EQ(types[2], ValueType::kInt64);
+  EXPECT_EQ(types[3], ValueType::kBytes);
+  ASSERT_EQ(cols.size(), 4U);
+  EXPECT_TRUE(cols[3].IsVector());
+  EXPECT_EQ(cols[3].VectorDimension(), 2U);
+  EXPECT_FALSE(zero_k.HasValue());
+  EXPECT_EQ(zero_k.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST_F(SqlEngineExtraTest, BacktickDottedTableAndColumnIdentifiers) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE `weird.name` (`a.b` INT64, c INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO `weird.name` VALUES (5, 9)");
+
+  const auto star_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT * FROM `weird.name`");
+  const auto col_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT `a.b`, `weird.name`.c FROM `weird.name` WHERE `a.b` = 5");
+
+  EXPECT_EQ(star_rows, (std::vector<Row>{Row({Value(5), Value(9)})}));
+  EXPECT_EQ(col_rows, (std::vector<Row>{Row({Value(5), Value(9)})}));
+  RunSql(engine_.get(), context_.get(), "DROP TABLE `weird.name`");
+}
+
+TEST_F(SqlEngineExtraTest, LimitAllReturnsAllRowsWithOptionalOffset) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE lim_all_t (a INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lim_all_t VALUES (1), (2), (3)");
+
+  const auto all_rows = RunSql(engine_.get(), context_.get(),
+                               "SELECT a FROM lim_all_t ORDER BY a LIMIT ALL");
+  const auto offset_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a FROM lim_all_t ORDER BY a LIMIT ALL OFFSET 1");
+
+  EXPECT_EQ(all_rows, (std::vector<Row>{Row({Value(1)}), Row({Value(2)}),
+                                        Row({Value(3)})}));
+  EXPECT_EQ(offset_rows, (std::vector<Row>{Row({Value(2)}), Row({Value(3)})}));
+}
+
+TEST_F(SqlEngineExtraTest, NotExistsErrorsIncludeObjectNames) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE err_obj_t (a INT64)");
+
+  auto drop_missing = engine_->Execute(*context_, "DROP TABLE nosuch_tbl");
+  auto col_missing =
+      engine_->Execute(*context_, "SELECT nosuch_col FROM err_obj_t");
+  auto qual_col_missing = engine_->Execute(
+      *context_, "SELECT err_obj_t.nosuch_qcol FROM err_obj_t");
+  auto rel_missing =
+      engine_->Execute(*context_, "SELECT nosuch_rel.a FROM err_obj_t");
+  auto star_rel_missing =
+      engine_->Execute(*context_, "SELECT nosuch_star.* FROM err_obj_t");
+
+  ASSERT_FALSE(drop_missing.HasValue());
+  EXPECT_EQ(drop_missing.GetStatus(), Status::kNotExists);
+  EXPECT_NE(drop_missing.GetStatus().GetMessage().find("nosuch_tbl"),
+            std::string::npos)
+      << drop_missing.GetStatus().GetMessage();
+
+  ASSERT_FALSE(col_missing.HasValue());
+  EXPECT_EQ(col_missing.GetStatus(), Status::kNotExists);
+  EXPECT_NE(col_missing.GetStatus().GetMessage().find("nosuch_col"),
+            std::string::npos)
+      << col_missing.GetStatus().GetMessage();
+
+  ASSERT_FALSE(qual_col_missing.HasValue());
+  EXPECT_EQ(qual_col_missing.GetStatus(), Status::kNotExists);
+  EXPECT_NE(qual_col_missing.GetStatus().GetMessage().find("nosuch_qcol"),
+            std::string::npos)
+      << qual_col_missing.GetStatus().GetMessage();
+
+  ASSERT_FALSE(rel_missing.HasValue());
+  EXPECT_EQ(rel_missing.GetStatus(), Status::kNotExists);
+  EXPECT_NE(rel_missing.GetStatus().GetMessage().find("nosuch_rel"),
+            std::string::npos)
+      << rel_missing.GetStatus().GetMessage();
+
+  ASSERT_FALSE(star_rel_missing.HasValue());
+  EXPECT_EQ(star_rel_missing.GetStatus(), Status::kNotExists);
+  EXPECT_NE(star_rel_missing.GetStatus().GetMessage().find("nosuch_star"),
+            std::string::npos)
+      << star_rel_missing.GetStatus().GetMessage();
+}
+
 }  // namespace tinylamb

@@ -1709,7 +1709,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
           }
         }
       }
-      Column col(std::move(col_name), col_info.type);
+      Column col(ColumnName("", col_name), col_info.type);
       col.SetIntegerBits(col_info.integer_bits);
       col.SetInterval(col_info.is_interval);
       if (col_info.is_unsigned) {

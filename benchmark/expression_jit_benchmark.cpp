@@ -609,15 +609,37 @@ int main(int argc, char** argv) try {
   fs::path data_dir = "/tmp/tpch-cold-sf01-bench/src/tpch.db.tpch-data";
   fs::path cache_dir = "/tmp/tpch-sf01-pax-cache";
   bool rebuild = false;
+  auto print_usage = [](std::ostream& os) {
+    os << "Usage: tinylamb_expression_jit_benchmark [--rebuild] "
+          "[--cache-dir <dir>] [--data-dir <dir>] [data_dir]\n";
+  };
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
+    if (arg == "-h" || arg == "--help") {
+      print_usage(std::cout);
+      return 0;
+    }
     if (arg == "--rebuild") {
       rebuild = true;
-    } else if (arg == "--cache-dir" && i + 1 < argc) {
+    } else if (arg == "--cache-dir") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --cache-dir\n";
+        print_usage(std::cerr);
+        return 2;
+      }
       cache_dir = argv[++i];
-    } else if (arg == "--data-dir" && i + 1 < argc) {
+    } else if (arg == "--data-dir") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing value for --data-dir\n";
+        print_usage(std::cerr);
+        return 2;
+      }
       data_dir = argv[++i];
-    } else if (arg[0] != '-') {
+    } else if (!arg.empty() && arg[0] == '-') {
+      std::cerr << "Unknown option: " << arg << "\n";
+      print_usage(std::cerr);
+      return 2;
+    } else if (!arg.empty()) {
       data_dir = arg;
     }
   }

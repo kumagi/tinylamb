@@ -2730,6 +2730,11 @@ bool Memo::AddExpression(GroupId group, LogicalExpression expression) {
         return existing.Fingerprint() == *fingerprint;
       });
   if (!duplicate && target.expressions.size() >= expression_cap_) {
+    if (!degraded_) {
+      LOG(WARN) << "Cascades memo group " << group
+                << " reached expression cap (" << expression_cap_
+                << "); dropping additional alternatives";
+    }
     degraded_ = true;
   }
   if (duplicate || target.expressions.size() >= expression_cap_) {

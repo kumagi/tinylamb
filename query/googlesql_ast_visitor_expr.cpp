@@ -332,8 +332,6 @@ StatusOr<std::string> Identifier(const GoogleSqlAstNode& node) {
   return value;
 }
 
-namespace {
-
 StatusOr<std::vector<std::string>> PathParts(const GoogleSqlAstNode& path) {
   std::vector<std::string> result;
   result.reserve(path.children.size());
@@ -349,8 +347,6 @@ StatusOr<std::vector<std::string>> PathParts(const GoogleSqlAstNode& path) {
   }
   return result;
 }
-
-}  // namespace
 
 StatusOr<std::string> Path(const GoogleSqlAstNode& path) {
   ASSIGN_OR_RETURN(std::vector<std::string>, hv12514_0, (PathParts(path)));
@@ -3701,8 +3697,14 @@ StatusOr<Expression> VisitExpression(
                                 std::to_string(kMaxExpressionDepth));
   }
   if (node.kind == "PathExpression") {
-    ASSIGN_OR_RETURN(std::string, hv104424_0, (Path(node)));
-    std::string path_name = std::move(hv104424_0);
+    ASSIGN_OR_RETURN(std::vector<std::string>, parts, (PathParts(node)));
+    std::string path_name;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) {
+        path_name += '.';
+      }
+      path_name += parts[i];
+    }
     if (!t_udf_frames.empty()) {
       if (Expression substituted = SubstituteUdfParameter(path_name)) {
         return substituted;
@@ -3722,7 +3724,17 @@ StatusOr<Expression> VisitExpression(
     if (HasSessionConstant(path_name)) {
       return ConstantValueExp(Value(GetSessionConstant(path_name)));
     }
-    return ColumnValueExp(path_name);
+    if (parts.size() == 1) {
+      return ColumnValueExp(ColumnName("", parts[0]));
+    }
+    std::string col_part;
+    for (size_t i = 1; i < parts.size(); ++i) {
+      if (i > 1) {
+        col_part += '.';
+      }
+      col_part += parts[i];
+    }
+    return ColumnValueExp(ColumnName(parts[0], col_part));
   }
   if (node.kind == "Star") {
     return ColumnValueExp("*");

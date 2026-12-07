@@ -1400,26 +1400,31 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
     if (!plain_conjuncts.empty()) {
       // WHERE filter: emit below window annotations so tests see
       // "Filter X" after "Window" in the plan text.
-      Expression where;
+      const bool can_push_derived =
+          statement.Sources().size() == 1 && statement.Sources()[0].query &&
+          !IsTrivialDerivedTable(*statement.Sources()[0].query);
+      const std::string derived_alias =
+          can_push_derived ? (statement.Sources()[0].alias.empty()
+                                  ? "d"
+                                  : statement.Sources()[0].alias)
+                           : std::string();
+      std::vector<Expression> residual_conjuncts;
+      residual_conjuncts.reserve(plain_conjuncts.size());
       for (const Expression& conjunct : plain_conjuncts) {
+        if (can_push_derived &&
+            CanPushPredicateIntoDerived(conjunct, *statement.Sources()[0].query,
+                                        derived_alias)) {
+          output << pad << "Filter " << CleanPredicateText(conjunct)
+                 << " below SubqueryScan" << '\n';
+        } else {
+          residual_conjuncts.push_back(conjunct);
+        }
+      }
+      Expression where;
+      for (const Expression& conjunct : residual_conjuncts) {
         where =
             where ? BinaryExpressionExp(where, BinaryOperation::kAnd, conjunct)
                   : conjunct;
-      }
-      bool emitted_derived_pushdown = false;
-      if (statement.Sources().size() == 1) {
-        const SelectSource& source = statement.Sources()[0];
-        if (source.query && !IsTrivialDerivedTable(*source.query)) {
-          for (const Expression& conjunct : plain_conjuncts) {
-            if (CanPushPredicateIntoDerived(
-                    conjunct, *source.query,
-                    source.alias.empty() ? "d" : source.alias)) {
-              output << pad << "Filter " << CleanPredicateText(conjunct)
-                     << " below SubqueryScan" << '\n';
-              emitted_derived_pushdown = true;
-            }
-          }
-        }
       }
       if (where && where->Type() == TypeTag::kBinaryExp &&
           where->AsBinaryExpression().Op() ==
@@ -1429,7 +1434,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
                  where->AsBinaryExpression().Op() ==
                      BinaryOperation::kIsNotDistinctFrom) {
         output << pad << "NullSafeEqual" << '\n';
-      } else if (!emitted_derived_pushdown) {
+      } else if (where) {
         where_filter_text = where->ToString();
       }
     }
@@ -1819,12 +1824,21 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
   // Determine if we need aggregation and what strategy to use.
   const bool has_group_by = !statement.GroupBy().empty();
   const bool has_having = statement.Having() != nullptr;
-  const bool has_aggregates = std::ranges::any_of(
-      statement.SelectList().begin(), statement.SelectList().end(),
-      [](const NamedExpression& item) {
-        return item.expression &&
-               relational_detail::ContainsAggregate(item.expression);
-      });
+  const bool has_aggregates =
+      std::ranges::any_of(
+          statement.SelectList().begin(), statement.SelectList().end(),
+          [](const NamedExpression& item) {
+            return item.expression &&
+                   relational_detail::ContainsAggregate(item.expression);
+          }) ||
+      (statement.Having() &&
+       relational_detail::ContainsAggregate(statement.Having())) ||
+      std::ranges::any_of(
+          statement.OrderBy().begin(), statement.OrderBy().end(),
+          [](const SelectStatement::OrderByTerm& term) {
+            return term.expression &&
+                   relational_detail::ContainsAggregate(term.expression);
+          });
 
   // Check if GROUP BY keys are on the primary key and all aggregates are
   // trivial (MIN/MAX/ANY_VALUE). If so, the aggregate can be eliminated
@@ -1998,7 +2012,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
     // - scalar: no GROUP BY, only aggregates (e.g., COUNT(*) FROM t)
     // - hash: GROUP BY without matching ORDER BY
     // - stream: GROUP BY with matching ORDER BY (order keys match group keys)
-    if (!has_group_by && has_aggregates) {
+    if (!has_group_by) {
       // Scalar aggregate (no GROUP BY)
       // Emit aggregate expressions list for CSE detection.
       {
@@ -2028,6 +2042,14 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
         for (const NamedExpression& item : statement.SelectList()) {
           if (item.expression) {
             collect_agg(item.expression);
+          }
+        }
+        if (statement.Having()) {
+          collect_agg(statement.Having());
+        }
+        for (const SelectStatement::OrderByTerm& term : statement.OrderBy()) {
+          if (term.expression) {
+            collect_agg(term.expression);
           }
         }
         output << pad << "Aggregate";
@@ -2197,35 +2219,20 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
         output << pad << "having=true" << '\n';
       }
     }
+  }
 
-    // Detect DISTINCT strategy
-    if (statement.Distinct()) {
-      const bool has_order_by = !statement.OrderBy().empty();
-      if (has_order_by) {
-        output << pad << "SortDistinct" << '\n';
-      } else {
-        output << pad << "HashDistinct" << '\n';
-      }
-    }
-
-    // Project after aggregation
-    output << pad << "Project columns=" << statement.SelectList().size()
-           << " distinct=false" << '\n';
-  } else if (statement.Distinct()) {
-    // DISTINCT without aggregation
+  // Detect DISTINCT strategy
+  if (statement.Distinct()) {
     const bool has_order_by = !statement.OrderBy().empty();
     if (has_order_by) {
       output << pad << "SortDistinct" << '\n';
     } else {
       output << pad << "HashDistinct" << '\n';
     }
-    output << pad << "Project columns=" << statement.SelectList().size()
-           << " distinct=false" << '\n';
-  } else {
-    // No aggregation
-    output << pad << "Project columns=" << statement.SelectList().size()
-           << " distinct=false" << '\n';
   }
+
+  output << pad << "Project columns=" << statement.SelectList().size()
+         << " distinct=false" << '\n';
 
   // Sort (if not stream aggregate or sort distinct)
   if (!statement.OrderBy().empty()) {

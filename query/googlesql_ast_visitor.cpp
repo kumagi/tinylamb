@@ -1047,14 +1047,13 @@ StatusOr<SelectSource> VisitTableSource(
     if (path == nullptr) {
       return AstError<SelectSource>("GoogleSQL AST: table without path");
     }
-    ASSIGN_OR_RETURN(std::string, hv167586_0, (Path(*path)));
+    ASSIGN_OR_RETURN(std::vector<std::string>, path_parts, (PathParts(*path)));
     // GoogleSQL FROM items may be qualified field paths (`t4.array_val`,
     // `t.Info.str_value`): an implicit UNNEST of an array-typed column or
-    // nested field reached through a scope alias.  Such paths never name a
-    // base relation, so map them to an unnest source whose expression is
-    // resolved against the enclosing scope chain at execution time.
-    const std::string dotted = std::move(hv167586_0);
-    if (dotted.find('.') != std::string::npos && dotted.back() != '.') {
+    // nested field reached through a scope alias.  Such paths have multiple
+    // path identifiers, whereas a single backtick-quoted identifier containing
+    // dots (`weird.name`) has only one identifier and names a base relation.
+    if (path_parts.size() > 1) {
       if (node.Child("SampleClause") != nullptr) {
         return AstError<SelectSource>(
             "TABLESAMPLE is not valid directly on an array path");
@@ -1062,7 +1061,7 @@ StatusOr<SelectSource> VisitTableSource(
       ASSIGN_OR_RETURN(Expression, hv168071_0, (VisitExpression(*path)));
       source.unnest = std::move(hv168071_0);
       if (source.alias.empty()) {
-        source.alias = dotted.substr(dotted.rfind('.') + 1);
+        source.alias = path_parts.back();
       }
       Status st_off = capture_offset_alias();
       if (st_off != Status::kSuccess) {
@@ -1070,6 +1069,7 @@ StatusOr<SelectSource> VisitTableSource(
       }
       return source;
     }
+    const std::string dotted = std::move(path_parts.front());
     source.table = dotted;
     if (source.alias.empty()) {
       source.alias = source.table;
@@ -1256,6 +1256,8 @@ StatusOr<SelectSource> VisitTableSource(
       }
       VectorSearchSpec spec;
       size_t positional = 0;
+      bool seen_named = false;
+      std::unordered_set<std::string> seen_params;
       for (const GoogleSqlAstNode* argument : node.Children("TVFArgument")) {
         const GoogleSqlAstNode* arg_node = nullptr;
         for (const auto& child : argument->children) {
@@ -1269,6 +1271,7 @@ StatusOr<SelectSource> VisitTableSource(
         }
         std::string param_name;
         if (arg_node->kind == "NamedArgument") {
+          seen_named = true;
           const GoogleSqlAstNode* name_node = arg_node->Child("Identifier");
           if (name_node == nullptr) {
             return AstError<SelectSource>(
@@ -1288,6 +1291,10 @@ StatusOr<SelectSource> VisitTableSource(
                                           param_name + " is empty");
           }
           arg_node = val_node;
+        } else if (seen_named) {
+          return AstError<SelectSource>(
+              "VECTOR_SEARCH positional argument cannot follow a named "
+              "argument");
         }
         auto extract_string =
             [&](const GoogleSqlAstNode& n) -> StatusOr<std::string> {
@@ -1305,8 +1312,20 @@ StatusOr<SelectSource> VisitTableSource(
               e->AsConstantValue().GetValue().value.varchar_value);
         };
 
+        auto claim_param = [&](const char* canonical) -> Status {
+          if (!seen_params.insert(canonical).second) {
+            return AstError<SelectSource>("VECTOR_SEARCH duplicate argument: " +
+                                          (param_name.empty()
+                                               ? std::string(canonical)
+                                               : param_name))
+                .GetStatus();
+          }
+          return Status::kSuccess;
+        };
+
         if (param_name == "base_table" ||
             (param_name.empty() && positional == 0)) {
+          RETURN_IF_FAIL(claim_param("base_table"));
           if (arg_node->kind != "TableClause") {
             return AstError<SelectSource>(
                 "VECTOR_SEARCH first argument must be TABLE <table_name>");
@@ -1323,6 +1342,7 @@ StatusOr<SelectSource> VisitTableSource(
           }
         } else if (param_name == "column_to_search" || param_name == "column" ||
                    (param_name.empty() && positional == 1)) {
+          RETURN_IF_FAIL(claim_param("column_to_search"));
           ASSIGN_OR_RETURN(std::string, cname, (extract_string(*arg_node)));
           spec.column = std::move(cname);
           if (param_name.empty()) {
@@ -1330,6 +1350,7 @@ StatusOr<SelectSource> VisitTableSource(
           }
         } else if (param_name == "query_value" || param_name == "query" ||
                    (param_name.empty() && positional == 2)) {
+          RETURN_IF_FAIL(claim_param("query_value"));
           ASSIGN_OR_RETURN(Expression, qexpr, (VisitExpression(*arg_node)));
           spec.query = std::move(qexpr);
           if (param_name.empty()) {
@@ -1337,6 +1358,7 @@ StatusOr<SelectSource> VisitTableSource(
           }
         } else if (param_name == "top_k" ||
                    (param_name.empty() && positional == 3)) {
+          RETURN_IF_FAIL(claim_param("top_k"));
           ASSIGN_OR_RETURN(Expression, kexpr, (VisitExpression(*arg_node)));
           spec.top_k = std::move(kexpr);
           if (param_name.empty()) {
@@ -1344,17 +1366,24 @@ StatusOr<SelectSource> VisitTableSource(
           }
         } else if (param_name == "ef_search" ||
                    (param_name.empty() && positional == 4)) {
+          RETURN_IF_FAIL(claim_param("ef_search"));
           ASSIGN_OR_RETURN(Expression, efexpr, (VisitExpression(*arg_node)));
           spec.ef_search = std::move(efexpr);
           if (param_name.empty()) {
             ++positional;
           }
         } else if (param_name == "index_name" || param_name == "index") {
+          RETURN_IF_FAIL(claim_param("index_name"));
           ASSIGN_OR_RETURN(std::string, iname, (extract_string(*arg_node)));
           spec.index_name = std::move(iname);
-        } else {
+        } else if (param_name.empty()) {
           return AstError<SelectSource>(
-              "VECTOR_SEARCH unknown or extra argument: " + param_name);
+              "VECTOR_SEARCH unexpected extra positional argument at "
+              "position " +
+              std::to_string(positional + 1));
+        } else {
+          return AstError<SelectSource>("VECTOR_SEARCH unknown argument: " +
+                                        param_name);
         }
       }
       if (spec.table.empty() || spec.column.empty() || spec.query == nullptr) {
@@ -1935,6 +1964,10 @@ StatusOr<std::shared_ptr<SelectStatement>> FoldPipeOperators(
         for (const auto& sub : limit_node->children) {
           if (sub->kind == "Location" || sub->kind == "Hint") {
             continue;
+          }
+          if (sub->kind == "LimitAll") {
+            limit.reset();
+            break;
           }
           if (sub->kind == "IntLiteral") {
             ASSIGN_OR_RETURN(uint64_t, hvpipe_limit,
@@ -2781,6 +2814,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
             for (const auto& child : limit_node->children) {
               if (child->kind == "Location" || child->kind == "Hint") {
                 continue;
+              }
+              if (child->kind == "LimitAll") {
+                break;
               }
               if (child->kind == "IntLiteral") {
                 ASSIGN_OR_RETURN(uint64_t, hv180703_0,
@@ -3631,6 +3667,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
     if (const GoogleSqlAstNode* limit_node = limit_offset->Child("Limit")) {
       for (const auto& child : limit_node->children) {
         if (child->kind == "Location" || child->kind == "Hint") {
+          continue;
+        }
+        if (child->kind == "LimitAll") {
+          limit.reset();
           continue;
         }
         if (auto h_lim = validate_limit_operand(*child, "LIMIT");

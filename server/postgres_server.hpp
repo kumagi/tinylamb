@@ -46,6 +46,10 @@ struct PostgresServerOptions {
   // Clients sending nothing for this long are disconnected. Zero disables
   // the sweep.
   std::chrono::seconds idle_timeout{3600};
+  // Absolute deadline for completing pre-auth startup and password exchange
+  // (PostgreSQL authentication_timeout). Enforced even when idle_timeout is 0
+  // or the peer trickles bytes to refresh last_activity. Zero disables it.
+  std::chrono::milliseconds authentication_timeout{std::chrono::seconds(60)};
   // Optional override for MVCC write-intent wait limit when using multiple
   // worker threads (kDeadlockDetect). When unset, the database uses
   // TransactionManager's startup setting (TINYLAMB_WRITE_INTENT_WAIT_MS,

@@ -2227,6 +2227,17 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           return Value(std::move(text));
         };
         if (val.type == ValueType::kBytes) {
+          if (val.IsVector()) {
+            StatusOr<std::string> formatted =
+                FormatVectorText(val.value.varchar_value);
+            if (!formatted.HasValue()) {
+              if (safe) {
+                return Value();
+              }
+              return formatted.GetStatus();
+            }
+            return finish_string(formatted.MoveValue());
+          }
           if (!IsValidUtf8Text(val.value.varchar_value)) {
             if (safe) {
               return Value();

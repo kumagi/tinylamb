@@ -24,6 +24,7 @@
 #include "common/string_util.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb::json_text {
 
@@ -375,6 +376,11 @@ inline StatusOr<std::string> TryToJsonText(
       return EncodeJsonString(text);
     }
     case ValueType::kBytes:
+      if (value.IsVector()) {
+        ASSIGN_OR_RETURN(std::string, formatted,
+                         FormatVectorText(value.value.varchar_value));
+        return EncodeJsonString(formatted);
+      }
       return EncodeJsonString(EncodeBase64(value.value.varchar_value));
     case ValueType::kInt64: {
       // BOOL literals inside STRUCTs carry collation tag 4 on their kInt64

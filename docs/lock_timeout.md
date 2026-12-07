@@ -20,6 +20,29 @@ Snapshot reads never acquire row locks or block behind write intents: they
 resolve the version visible at `txn.SnapshotTimestamp()` through the MVCC
 version chain.
 
+## Isolation semantics: snapshot reads vs. DML re-evaluation
+
+`BEGIN` pins the transaction's snapshot timestamp (`snapshot_ts = stable_timestamp_`,
+`transaction/transaction_manager.cpp`), so plain `SELECT` queries inside the
+transaction always read a consistent snapshot as of `BEGIN` (plus the
+transaction's own writes).
+
+DML source scans (`UPDATE`, `DELETE`, `MERGE`, and `SELECT ... FOR UPDATE`,
+i.e., `lock_rows_ = true` in `table/full_scan_iterator.cpp` and
+`index/index_scan.cpp`) acquire the row's MVCC write intent first and then
+evaluate predicates and `SET` expressions against the **latest committed head
+version** (READ COMMITTED-style re-evaluation) rather than the `BEGIN` snapshot.
+This prevents lost updates without raising serialization errors (explicit
+`SERIALIZABLE` isolation is rejected with SQLSTATE `0A000`), and means a
+`SELECT` and an `UPDATE`/`DELETE` with the same `WHERE` predicate in the same
+transaction can observe different versions of a concurrently committed row:
+
+| Operation | Row version seen | Blocks on write intent? | Concurrent commit after `BEGIN` |
+|---|---|---|---|
+| `SELECT` (plain) | `BEGIN` snapshot (+ own writes) | No | Not visible to this transaction |
+| `UPDATE` / `DELETE` / `MERGE` | Latest committed head (+ own writes) | Yes | Visible to `WHERE` and `SET` after acquiring intent |
+| `SELECT ... FOR UPDATE` | Latest committed head (+ own writes) | Yes | Visible after acquiring intent |
+
 Write-intent acquisition (`TransactionManager::AcquireWriteIntent`) supports
 five deadlock policies (`DeadlockPolicy`: `kLegacy` 5ms abort,
 `kWaitDie`/`kWoundWait` timestamp ordering, `kDeadlockDetect` background

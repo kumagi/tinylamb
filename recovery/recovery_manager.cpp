@@ -417,16 +417,34 @@ RecoveryManager::ReadAtResult RecoveryManager::ReadAtDetailed(
           .bytes = done,
           .status = done == 0 ? ReadAtStatus::kEof : ReadAtStatus::kTruncated};
     }
-    const auto fd = SegmentFdFor(absolute);
-    if (!fd) {
-      return {.bytes = done, .status = ReadAtStatus::kUnavailable};
-    }
-    const auto offset =
+    auto fd = SegmentFdFor(absolute);
+    size_t offset =
         static_cast<size_t>(absolute % static_cast<lsn_t>(segment_size_));
-    const auto want = std::min<size_t>(
+    size_t want = std::min<size_t>(
         {len - done, segment_size_ - offset,
          static_cast<size_t>(std::min<lsn_t>(
              logical_end - absolute, std::numeric_limits<size_t>::max()))});
+    if (!fd && !fixed_size_segments_ &&
+        Logger::SegmentIndex(absolute, segment_size_) > 0) {
+      // Unmigrated single-file legacy WAL: bytes past segment_size_ still
+      // reside in segment 0 until recovery succeeds and finalizes migration.
+      auto base_fd = SegmentFdFor(0);
+      int64_t base_size = 0;
+      if (base_fd && platform::FileSize(base_fd->fd, &base_size) == 0 &&
+          base_size > static_cast<int64_t>(segment_size_) &&
+          static_cast<lsn_t>(base_size) > absolute) {
+        fd = std::move(base_fd);
+        offset = static_cast<size_t>(absolute);
+        want = std::min<size_t>(
+            {len - done,
+             static_cast<size_t>(static_cast<lsn_t>(base_size) - absolute),
+             static_cast<size_t>(std::min<lsn_t>(
+                 logical_end - absolute, std::numeric_limits<size_t>::max()))});
+      }
+    }
+    if (!fd) {
+      return {.bytes = done, .status = ReadAtStatus::kUnavailable};
+    }
     int64_t file_size = 0;
     if (platform::FileSize(fd->fd, &file_size) != 0) {
       return {.bytes = done, .status = ReadAtStatus::kUnavailable};
@@ -693,8 +711,14 @@ RecoveryManager::TailDamage RecoveryManager::ClassifyTailDamage(
   }
   bool any = false;
   auto scanned = Logger::FindHighestSegment(log_name_, &any);
-  if (!scanned.HasValue() || !any ||
-      Logger::SegmentIndex(valid_end, segment_size_) != scanned.Value()) {
+  if (!scanned.HasValue() || !any) {
+    return TailDamage::kSuspect;
+  }
+  const uint64_t tail_segment =
+      (scanned.Value() == 0 && on_disk > static_cast<lsn_t>(segment_size_))
+          ? Logger::SegmentIndex(on_disk - 1, segment_size_)
+          : scanned.Value();
+  if (Logger::SegmentIndex(valid_end, segment_size_) != tail_segment) {
     return TailDamage::kSuspect;
   }
 
@@ -806,6 +830,7 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       }
       if (recovery_logger != nullptr) {
         recovery_logger->ConfirmRecoveryEnd(0);
+        RETURN_IF_FAIL(recovery_logger->EnsureLegacyMigrated());
       }
       return Status::kSuccess;
     }
@@ -1129,6 +1154,11 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       }
     }
 
+    if (recovery_logger != nullptr) {
+      RETURN_IF_FAIL(recovery_logger->EnsureLegacyMigrated());
+      std::scoped_lock lock(read_fd_mutex_);
+      segment_fds_.clear();
+    }
     return Status::kSuccess;
   } catch (...) {
     return StatusFromCurrentException("recovery");

@@ -1136,6 +1136,73 @@ TEST_F(TransactionP6aTest, WalRereadAbortUndoesFirstRecordAtZero) {
   EXPECT_FALSE(pm_->GetPage(pid).HasValue());
 }
 
+TEST_F(TransactionP6aTest, WalRereadAbortFailsStopOnCorruptPrevLsn) {
+  const std::string local_prefix = "txn_p6a_corrupt_prev-" + RandomString();
+  const std::string log_path = local_prefix + ".log";
+  {
+    auto pm = PageManager::Create(local_prefix + ".db", 64, false).MoveValue();
+    auto logger = Logger::Create(log_path, /*buffer_size=*/128, 1).MoveValue();
+    RecoveryManager rm(log_path, pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    // Seed one committed record so the target transaction's FirstLSN() > 0.
+    {
+      Transaction seed = tm.Begin();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, p,
+                            pm->AllocateNewPage(seed, PageType::kRowPage));
+      p.PageUnlock();
+      ASSERT_SUCCESS(seed.PreCommit());
+    }
+
+    tm.SetWalRereadThresholdBytesForTest(128);
+    Transaction txn = tm.Begin();
+    ASSIGN_OR_ASSERT_FAIL(PageRef, page,
+                          pm->AllocateNewPage(txn, PageType::kRowPage));
+    const lsn_t first_lsn = txn.FirstLSN();
+    ASSERT_GT(first_lsn, 0U);
+    ASSERT_SUCCESS(page->Insert(txn, std::string(1024, 'x')).GetStatus());
+    page.PageUnlock();
+    ASSERT_TRUE(txn.IsWalRereadMode());
+
+    const lsn_t cur_lsn = txn.PrevLSN();
+    ASSERT_GT(cur_lsn, first_lsn);
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+
+    // Overwrite cur_lsn on disk with a CRC-valid record whose prev_lsn points
+    // below first_lsn (0 < first_lsn), then advance the tiny ring past it so
+    // abort re-reads the damaged record from disk.
+    LogRecord rec;
+    ASSERT_TRUE(rm.ReadLog(cur_lsn, &rec));
+    ASSERT_EQ(rec.prev_lsn, first_lsn);
+    const size_t orig_size = rec.Size();
+    rec.prev_lsn = 0;
+    const std::string patched = rec.Serialize();
+    ASSERT_EQ(patched.size(), orig_size);
+    {
+      std::fstream wal(log_path,
+                       std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(wal.good());
+      wal.seekp(static_cast<std::streamoff>(cur_lsn));
+      wal.write(patched.data(), static_cast<std::streamsize>(patched.size()));
+      wal.flush();
+      ASSERT_TRUE(wal.good());
+    }
+    const std::string pad = LogRecord::BeginCheckpointLogRecord().Serialize();
+    for (int i = 0; i < 8; ++i) {
+      ASSERT_TRUE(logger->AddLog(pad).HasValue());
+    }
+    ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+
+    const Status abort_st = txn.Abort();
+
+    EXPECT_EQ(abort_st.GetCode(), StatusCode::kCorrupt);
+    EXPECT_TRUE(tm.FailStopped());
+  }
+  std::ignore = std::remove((local_prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
 TEST_F(TransactionP6aTest,
        WalRereadModeCommitsAndAbortsBeyond4MiBAndSurvivesCrash) {
   // Commit a baseline page first so abort rollback can be verified against it.
@@ -1933,6 +2000,51 @@ TEST_F(TransactionTest,
   ddl_thread.join();
 
   EXPECT_EQ(ddl_status, Status::kSuccess);
+}
+
+TEST_F(TransactionTest, BisectMode5KeepsDiscountOnAndDisablesDrainRetry) {
+  const char* prev =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION");
+  const std::optional<std::string> saved =
+      prev != nullptr ? std::optional<std::string>(prev) : std::nullopt;
+  struct EnvGuard {
+    std::optional<std::string> prev_val;
+    ~EnvGuard() {
+      if (prev_val.has_value()) {
+        ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
+                                     prev_val->c_str(), true);
+      } else {
+        ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION");
+      }
+    }
+  } guard{saved};
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
+                                         "5", true),
+            0);
+  ASSERT_EQ(TransactionManager::ReservationBisectMode(), 5);
+
+  Transaction owner = tm_->Begin();
+  Transaction waiter = tm_->Begin();
+  ASSERT_SUCCESS(owner.ReserveIndexUndoBytes(132, 64));
+
+  // Mode 5 keeps admission discount ON.
+  EXPECT_EQ(waiter.IndexUndoReservedBytes(132), 64U);
+  EXPECT_EQ(owner.IndexUndoReservedBytes(132), 0U);
+
+  // Mode 5 disables tree-level drain wait/retry: fails immediately without
+  // sleeping for the 5-second budget.
+  const auto started = std::chrono::steady_clock::now();
+  const Status drained =
+      waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(5));
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  EXPECT_EQ(drained.GetCode(), StatusCode::kConflicts);
+  EXPECT_LT(elapsed, std::chrono::seconds(1));
+
+  ASSERT_SUCCESS(owner.Abort());
+  EXPECT_EQ(waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(5)),
+            Status::kSuccess);
+  ASSERT_SUCCESS(waiter.Abort());
 }
 
 }  // namespace

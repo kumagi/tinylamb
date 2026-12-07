@@ -56,14 +56,23 @@ Expression Col(std::string_view schema, std::string_view name) {
 
 std::shared_ptr<SelectStatement> ParseSelect(std::string_view sql) {
   GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-  EXPECT_TRUE(parsed.ok) << sql << ": " << parsed.error;
+  if (!parsed.ok) {
+    ADD_FAILURE() << sql << ": " << parsed.error;
+    return nullptr;
+  }
   auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  EXPECT_TRUE(ast.HasValue());
+  if (!ast.HasValue()) {
+    ADD_FAILURE() << sql << ": " << ast.GetStatus();
+    return nullptr;
+  }
   auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value(), sql);
-  EXPECT_TRUE(stmt.HasValue()) << sql << ": " << stmt.GetStatus();
+  if (!stmt.HasValue()) {
+    ADD_FAILURE() << sql << ": " << stmt.GetStatus();
+    return nullptr;
+  }
   auto select = std::dynamic_pointer_cast<SelectStatement>(
       std::shared_ptr(stmt.MoveValue()));
-  EXPECT_NE(select, nullptr);
+  EXPECT_NE(select, nullptr) << sql;
   return select;
 }
 
