@@ -1162,7 +1162,7 @@ bool StaticallyNonNumeric(  // NOLINT(misc-no-recursion)
         expression->ResultType(schema != nullptr ? *schema : Schema())
             .GetType();
     return type != TypeTag::kBigInt && type != TypeTag::kDouble &&
-           type != TypeTag::kInvalid;
+           type != TypeTag::kNumeric && type != TypeTag::kInvalid;
   } catch (const std::exception&) {
     // Unknown type (rewrite-time probe schema is empty): assume the
     // expression may be numeric.  Identity rules firing on bare columns is
@@ -1218,7 +1218,8 @@ bool StaticallyNumeric(const Expression& expression) {
     const TypeTag type =
         expression->ResultType(schema != nullptr ? *schema : Schema())
             .GetType();
-    return type == TypeTag::kBigInt || type == TypeTag::kDouble;
+    return type == TypeTag::kBigInt || type == TypeTag::kDouble ||
+           type == TypeTag::kNumeric;
   } catch (const std::exception&) {
     return false;
   }
@@ -1282,15 +1283,29 @@ bool StaticallyProvesNonDouble(const Expression& expression) {
   }
 }
 
+bool StaticallyNumericDecimal(const Expression& expression) {
+  if (!expression) {
+    return false;
+  }
+  try {
+    const Schema* schema = ActiveRewriteSchema();
+    return expression->ResultType(schema != nullptr ? *schema : Schema())
+               .GetType() == TypeTag::kNumeric;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 // True when an expression is statically known NOT to produce a boolean result
 // (0, 1, or NULL). Boolean simplification rules (AND, OR, NOT NOT, XOR) must
-// never collapse into an expression of non-boolean type (such as VARCHAR or
-// DOUBLE) or non-boolean values (e.g. 2).
+// never collapse into an expression of non-boolean type (such as VARCHAR,
+// DOUBLE, or NUMERIC) or non-boolean values (e.g. 2).
 bool StaticallyNonBoolean(const Expression& expression) {
   if (!expression) {
     return false;
   }
-  if (StaticallyNonNumeric(expression) || StaticallyDouble(expression)) {
+  if (StaticallyNonNumeric(expression) || StaticallyDouble(expression) ||
+      StaticallyNumericDecimal(expression)) {
     return true;
   }
   if (IsConstant(expression)) {
@@ -1703,6 +1718,8 @@ Expression FoldedConstant(const Expression& expression, const Value& value) {
           return CastExpressionExp(ConstantValueExp(Value()), "INT64");
         case TypeTag::kDouble:
           return CastExpressionExp(ConstantValueExp(Value()), "FLOAT64");
+        case TypeTag::kNumeric:
+          return CastExpressionExp(ConstantValueExp(Value()), "NUMERIC");
         case TypeTag::kDate:
           return CastExpressionExp(ConstantValueExp(Value()), "DATE");
         case TypeTag::kVarChar:
@@ -1992,12 +2009,14 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           };
           const TypeTag orig_type = safe_type(expression);
           const bool orig_is_double = (orig_type == TypeTag::kDouble);
+          const bool orig_is_numeric = (orig_type == TypeTag::kNumeric);
           Expression simplified =
               clauses.empty()
                   ? (otherwise ? otherwise : ConstantValueExp(Value()))
                   : CaseExpressionExp(std::move(clauses), std::move(otherwise));
           const TypeTag simp_type = safe_type(simplified);
           const bool simp_is_double = (simp_type == TypeTag::kDouble);
+          const bool simp_is_numeric = (simp_type == TypeTag::kNumeric);
           const bool simp_is_null_const =
               IsConstant(simplified) &&
               simplified->AsConstantValue().GetValue().IsNull();
@@ -2059,20 +2078,28 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
             }
             const TypeTag t = safe_type(node);
             if (t == TypeTag::kBigInt || t == TypeTag::kInteger ||
-                t == TypeTag::kDouble) {
+                t == TypeTag::kDouble || t == TypeTag::kNumeric) {
               return true;
             }
             return t == TypeTag::kInvalid && IsConstant(node) &&
                    node->AsConstantValue().GetValue().IsNull();
           };
           if (orig_is_double && !simp_is_double) {
-            if ((!simp_is_int && !simp_is_null_const) ||
+            if ((!simp_is_int && !simp_is_numeric && !simp_is_null_const) ||
                 !all_branches_numeric_or_null(all_branches_numeric_or_null,
                                               simplified)) {
               return Expression{};
             }
             simplified = CastExpressionExp(std::move(simplified), "FLOAT64");
+          } else if (orig_is_numeric && !simp_is_numeric) {
+            if ((!simp_is_int && !simp_is_null_const) ||
+                !all_branches_numeric_or_null(all_branches_numeric_or_null,
+                                              simplified)) {
+              return Expression{};
+            }
+            simplified = CastExpressionExp(std::move(simplified), "NUMERIC");
           } else if ((!orig_is_double && simp_is_double) ||
+                     (!orig_is_numeric && simp_is_numeric) ||
                      (orig_type == TypeTag::kInvalid &&
                       simp_type != TypeTag::kInvalid) ||
                      (orig_type != TypeTag::kInvalid &&
@@ -4137,8 +4164,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                 if (case_type.GetType() == TypeTag::kInvalid) {
                   return false;
                 }
-                if (case_type.GetType() != TypeTag::kDouble) {
+                if (case_type.GetType() != TypeTag::kDouble &&
+                    case_type.GetType() != TypeTag::kNumeric) {
                   return true;
+                }
+                if (case_type.GetType() == TypeTag::kNumeric) {
+                  return false;
                 }
                 bool all_double_or_null = true;
                 auto check_branch = [&](const Expression& b) {

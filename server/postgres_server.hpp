@@ -46,6 +46,11 @@ struct PostgresServerOptions {
   // Clients sending nothing for this long are disconnected. Zero disables
   // the sweep.
   std::chrono::seconds idle_timeout{3600};
+  // Optional override for MVCC write-intent wait limit when using multiple
+  // worker threads (kDeadlockDetect). When unset, the database uses
+  // TransactionManager's startup setting (TINYLAMB_WRITE_INTENT_WAIT_MS,
+  // defaulting to 5 seconds per docs/lock_timeout.md).
+  std::optional<std::chrono::milliseconds> write_intent_wait_limit{};
   // Optional shared password enforced via PostgreSQL v3
   // AuthenticationCleartextPassword. When empty, loopback listeners accept
   // connections without a password; non-loopback listeners fail closed unless

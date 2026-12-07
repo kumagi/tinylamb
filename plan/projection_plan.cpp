@@ -53,8 +53,12 @@ ValueType StaticResultValueType(const Expression& expression,
         return ValueType::kInt64;
       case TypeTag::kDouble:
         return ValueType::kDouble;
+      case TypeTag::kNumeric:
+        return ValueType::kNumeric;
       case TypeTag::kVarChar:
         return ValueType::kVarChar;
+      case TypeTag::kBytes:
+        return ValueType::kBytes;
       case TypeTag::kDate:
         return ValueType::kDate;
       case TypeTag::kArray:

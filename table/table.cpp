@@ -2338,6 +2338,82 @@ StatusOr<Row> Table::ReadLatest(Transaction& txn, RowPosition pos) const {
   return result;
 }
 
+StatusOr<std::optional<RowPosition>> Table::FindLatestUniqueConflict(
+    Transaction& txn, const Index& idx, const Row& probe_row) const {
+  if (!idx.IsUnique()) {
+    return std::optional<RowPosition>{};
+  }
+  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  Row canonical_buf;
+  const Row& row =
+      *CanonicalizeIntSignForSchema(schema_, &probe_row, &canonical_buf);
+  const bool key_has_null = std::ranges::any_of(
+      idx.sc_.key_,
+      [&row](const slot_t key_column) { return row[key_column].IsNull(); });
+  if (key_has_null) {
+    return std::optional<RowPosition>{};
+  }
+  const std::string key = idx.GenerateKey(row);
+  if (key.size() > kMaxIndexKeyBytes) {
+    return StatusError(StatusCode::kTooBigData,
+                       "index key exceeds maximum size");
+  }
+  for (;;) {
+    if (txn.HasStatementTimeout()) {
+      RETURN_IF_FAIL(txn.CheckStatementTimeout());
+    }
+    std::vector<RowPosition> candidates;
+    {
+      auto index_read_guard = txn.AcquireIndexReadGuard(idx.Root());
+      BPlusTree bpt(idx.pid_);
+      page_id_t cursor = 0;
+      StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
+      if (!existing_value.HasValue()) {
+        if (existing_value.GetStatus() == Status::kNotExists) {
+          return std::optional<RowPosition>{};
+        }
+        return existing_value.GetStatus();
+      }
+      std::string_view existing_data = existing_value.Value();
+      if (idx.StoresSingleValue()) {
+        ASSIGN_OR_RETURN(IndexValueType, existing,
+                         Decode<IndexValueType>(existing_data));
+        candidates.push_back(existing.pos);
+      } else {
+        ASSIGN_OR_RETURN(std::vector<IndexValueType>, rps,
+                         Decode<std::vector<IndexValueType>>(existing_data));
+        candidates.reserve(rps.size());
+        for (const IndexValueType& value : rps) {
+          candidates.push_back(value.pos);
+        }
+      }
+    }
+    RowPosition wait_pos;
+    for (const RowPosition& cand : candidates) {
+      if (txn.HasForeignWriteIntent(cand)) {
+        wait_pos = cand;
+        break;
+      }
+      StatusOr<Row> conflicting = ReadLatest(txn, cand);
+      if (!conflicting.HasValue()) {
+        if (conflicting.GetStatus() != Status::kNotExists) {
+          return conflicting.GetStatus();
+        }
+      } else if (SameIndexKey(idx, conflicting.Value(), row)) {
+        return std::optional<RowPosition>(cand);
+      }
+    }
+    if (wait_pos.IsValid()) {
+      const Status waited = txn.WaitForRowWriteIntent(wait_pos);
+      if (waited != Status::kSuccess) {
+        return waited;
+      }
+      continue;
+    }
+    return std::optional<RowPosition>{};
+  }
+}
+
 // A NULL anywhere in the key columns; SQL unique semantics say NULL !=
 // NULL, so such keys never collide (they still occupy the 1-byte NULL
 // marker in the memcomparable key image so scans can reach them).

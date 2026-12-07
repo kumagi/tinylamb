@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -92,6 +93,29 @@ StatusOr<std::string> BindSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
     const std::vector<std::optional<std::string>>& params);
+
+// Returns true if `oid` is 0 (unspecified) or a PostgreSQL type OID recognized
+// by tinylamb's wire protocol.
+bool IsSupportedPgTypeOid(uint32_t oid);
+
+// Maps a tinylamb ValueType to its default PostgreSQL type OID.
+uint32_t ValueTypeToPgTypeOid(ValueType type);
+
+struct TableColumnOid {
+  std::string name;
+  uint32_t pg_type_oid{0};
+};
+
+using TableSchemaLookup =
+    std::function<std::vector<TableColumnOid>(std::string_view table_name)>;
+
+// Resizes `param_types` to `param_count` (preserving declared non-zero OIDs)
+// and infers PostgreSQL type OIDs for unspecified (0) slots from SQL context
+// (INSERT VALUES, UPDATE SET, column comparisons, arithmetic/literal operands,
+// CAST, LIMIT/OFFSET).
+void InferSqlParameterTypes(std::string_view sql, size_t param_count,
+                            const TableSchemaLookup& lookup_table,
+                            std::vector<uint32_t>* param_types);
 
 std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
                                                 std::string* error);

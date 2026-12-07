@@ -93,6 +93,7 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
   const Type first = branch_types.front();
   bool all_same = true;
   bool has_bigint = false;
+  bool has_numeric = false;
   bool has_double = false;
   for (const Type& type : branch_types) {
     const TypeTag tag = type.GetType();
@@ -101,6 +102,8 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
     }
     if (tag == TypeTag::kInteger || tag == TypeTag::kBigInt) {
       has_bigint = has_bigint || tag == TypeTag::kBigInt;
+    } else if (tag == TypeTag::kNumeric) {
+      has_numeric = true;
     } else if (tag == TypeTag::kDouble) {
       has_double = true;
     } else {
@@ -117,12 +120,14 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
       std::ranges::all_of(branch_types, [](const Type& type) {
         return type.GetType() == TypeTag::kInteger ||
                type.GetType() == TypeTag::kBigInt ||
+               type.GetType() == TypeTag::kNumeric ||
                type.GetType() == TypeTag::kDouble;
       });
   if (all_numeric) {
     return has_double ? Type(TypeTag::kDouble)
-                      : (has_bigint ? Type(TypeTag::kBigInt)
-                                    : Type(TypeTag::kInteger));
+                      : (has_numeric ? Type(TypeTag::kNumeric)
+                                     : (has_bigint ? Type(TypeTag::kBigInt)
+                                                   : Type(TypeTag::kInteger)));
   }
   return {TypeTag::kInvalid};
 }
@@ -132,15 +137,29 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
     return result.GetStatus();
   }
   Value value = result.MoveValue();
-  if (value.IsNull() || result_type.GetType() != TypeTag::kDouble ||
-      value.type != ValueType::kInt64) {
+  if (value.IsNull()) {
     return value;
   }
-  const double converted =
-      value.IsUnsigned()
-          ? static_cast<double>(static_cast<uint64_t>(value.value.int_value))
-          : static_cast<double>(value.value.int_value);
-  return Value(converted);
+  if (result_type.GetType() == TypeTag::kDouble) {
+    if (value.type == ValueType::kInt64) {
+      const double converted =
+          value.IsUnsigned() ? static_cast<double>(
+                                   static_cast<uint64_t>(value.value.int_value))
+                             : static_cast<double>(value.value.int_value);
+      return Value(converted);
+    }
+    if (value.type == ValueType::kNumeric) {
+      return Value(value.AsNumeric().ToDouble());
+    }
+  } else if (result_type.GetType() == TypeTag::kNumeric &&
+             value.type == ValueType::kInt64) {
+    return Value::Numeric(
+        value.IsUnsigned()
+            ? Numeric128::FromUint64(
+                  static_cast<uint64_t>(value.value.int_value), 0)
+            : Numeric128::FromInt64(value.value.int_value, 0));
+  }
+  return value;
 }
 
 }  // namespace
@@ -150,7 +169,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
   StatusOr<Value> picked =
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema);
   if (!picked.HasValue() || picked.Value().IsNull() ||
-      picked.Value().type != ValueType::kInt64) {
+      (picked.Value().type != ValueType::kInt64 &&
+       picked.Value().type != ValueType::kNumeric)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
@@ -170,7 +190,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
       TryPickBranch(when_clauses_, else_clause_.get(), left, left_schema, right,
                     right_schema);
   if (!picked.HasValue() || picked.Value().IsNull() ||
-      picked.Value().type != ValueType::kInt64) {
+      (picked.Value().type != ValueType::kInt64 &&
+       picked.Value().type != ValueType::kNumeric)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
@@ -190,7 +211,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
   StatusOr<Value> picked =
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context);
   if (!picked.HasValue() || picked.Value().IsNull() ||
-      picked.Value().type != ValueType::kInt64) {
+      (picked.Value().type != ValueType::kInt64 &&
+       picked.Value().type != ValueType::kNumeric)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);

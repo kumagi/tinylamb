@@ -61,6 +61,10 @@ ValueType KeyValueType(const Expression& expression, const Schema& input) {
         return ValueType::kInt64;
       case TypeTag::kDouble:
         return ValueType::kDouble;
+      case TypeTag::kNumeric:
+        return ValueType::kNumeric;
+      case TypeTag::kBytes:
+        return ValueType::kBytes;
       case TypeTag::kDate:
         return ValueType::kDate;
       case TypeTag::kArray:
@@ -281,8 +285,14 @@ Schema AggregationPlan::GenerateSchema() const {
           case TypeTag::kDouble:
             type = ValueType::kDouble;
             break;
+          case TypeTag::kNumeric:
+            type = ValueType::kNumeric;
+            break;
           case TypeTag::kVarChar:
             type = ValueType::kVarChar;
+            break;
+          case TypeTag::kBytes:
+            type = ValueType::kBytes;
             break;
           case TypeTag::kDate:
             // A non-aggregate SELECT item can return DATE just as a MIN/MAX
@@ -307,6 +317,18 @@ Schema AggregationPlan::GenerateSchema() const {
     ValueType type = ValueType::kInt64;
     // P461/501: canonical result-kind table shared with
     // AggregateExpression::ResultType and the pipeline lowering.
+    // AVG(NUMERIC) returns NUMERIC rather than DOUBLE.
+    if (expression.GetType() == AggregationType::kAvg && expression.Child()) {
+      try {
+        if (expression.Child()->ResultType(child_->GetSchema()).GetType() ==
+            TypeTag::kNumeric) {
+          columns.emplace_back(agg.name, ValueType::kNumeric);
+          continue;
+        }
+      } catch (const std::exception&) {
+        // Fall through to canonical DOUBLE default.
+      }
+    }
     if (const auto kind = CanonicalAggregateResultKind(expression.GetType());
         kind.has_value()) {
       type = *kind;
@@ -322,8 +344,14 @@ Schema AggregationPlan::GenerateSchema() const {
           case TypeTag::kDouble:
             type = ValueType::kDouble;
             break;
+          case TypeTag::kNumeric:
+            type = ValueType::kNumeric;
+            break;
           case TypeTag::kVarChar:
             type = ValueType::kVarChar;
+            break;
+          case TypeTag::kBytes:
+            type = ValueType::kBytes;
             break;
           case TypeTag::kDate:
             type = ValueType::kDate;

@@ -169,6 +169,14 @@ class Table {
 
   StatusOr<Row> Read(Transaction& txn, RowPosition pos) const;
 
+  // Probes unique index `idx` at the latest committed head (bypassing `txn`'s
+  // snapshot) for a live row whose key matches `probe_row`. When a foreign
+  // transaction holds a write intent on a candidate row, releases the index
+  // read guard, waits for that intent to resolve, and re-probes. Returns the
+  // conflicting row's position, or std::nullopt if no live row owns the key.
+  [[nodiscard]] StatusOr<std::optional<RowPosition>> FindLatestUniqueConflict(
+      Transaction& txn, const Index& idx, const Row& probe_row) const;
+
   [[nodiscard]] StatusOr<TableLease> AcquireLease(txn_id_t owner) const {
     if (incarnation_state_ == nullptr || !incarnation_state_->Acquire(owner)) {
       return Status::kConflicts;

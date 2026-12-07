@@ -1655,41 +1655,124 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
 
   if (fn == "SUM" || fn == "AVG") {
     for (const Value& value : non_null) {
-      if (value.type != ValueType::kInt64 && value.type != ValueType::kDouble) {
+      if (value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
+          value.type != ValueType::kNumeric) {
         return StatusError(StatusCode::kInvalidArgument,
                            fn + " requires a numeric argument");
       }
     }
     if (fn == "AVG") {
-      // AVG sums through a double intermediate with tag-respecting casts
-      // (AggregateAccumulator ground truth): never an overflow error.
-      // A signed cast would flip the magnitude of a UINT64 cell.
+      // AVG mirrors AggregateAccumulator: NUMERIC accumulates exactly via
+      // Numeric128 unless a DOUBLE is present; INT64/DOUBLE sums through a
+      // double intermediate with tag-respecting casts (never an overflow
+      // error).
       double total = 0.0;
+      Numeric128 numeric_total = Numeric128::Zero(0);
+      bool total_is_double = false;
+      bool total_is_numeric = false;
+      size_t seen = 0;
       for (const Value& value : non_null) {
-        total += value.type == ValueType::kDouble
-                     ? value.value.double_value
-                     : (value.IsUnsigned()
-                            ? static_cast<double>(
-                                  static_cast<uint64_t>(value.value.int_value))
-                            : static_cast<double>(value.value.int_value));
+        if (value.type == ValueType::kNumeric) {
+          if (total_is_double || (seen > 0 && !total_is_numeric)) {
+            total += value.value.numeric_value.ToDouble();
+            total_is_double = true;
+          } else if (!total_is_numeric) {
+            numeric_total = value.value.numeric_value;
+            total_is_numeric = true;
+          } else {
+            ASSIGN_OR_RETURN(
+                Numeric128, updated,
+                Numeric128::Add(numeric_total, value.value.numeric_value));
+            numeric_total = updated;
+          }
+        } else if (value.type == ValueType::kDouble) {
+          if (total_is_numeric) {
+            total += numeric_total.ToDouble();
+            numeric_total = Numeric128::Zero(0);
+            total_is_numeric = false;
+          }
+          total += value.value.double_value;
+          total_is_double = true;
+        } else if (total_is_numeric) {
+          const Numeric128 input_num =
+              value.IsUnsigned()
+                  ? Numeric128::FromUint64(
+                        static_cast<uint64_t>(value.value.int_value), 0)
+                  : Numeric128::FromInt64(value.value.int_value, 0);
+          ASSIGN_OR_RETURN(Numeric128, updated,
+                           Numeric128::Add(numeric_total, input_num));
+          numeric_total = updated;
+        } else {
+          total += value.IsUnsigned()
+                       ? static_cast<double>(
+                             static_cast<uint64_t>(value.value.int_value))
+                       : static_cast<double>(value.value.int_value);
+        }
+        ++seen;
+      }
+      if (total_is_numeric) {
+        ASSIGN_OR_RETURN(
+            Numeric128, avg,
+            Numeric128::Divide(numeric_total,
+                               Numeric128::FromInt64(
+                                   static_cast<int64_t>(non_null.size()), 0)));
+        return Value::Numeric(avg);
       }
       return Value(total / static_cast<double>(non_null.size()));
     }
     // SUM mirrors AggregateAccumulator: doubles keep a separate running
-    // total while integer inputs stay exact in the signed or uint64 domain;
+    // total, NUMERIC accumulates exactly via Numeric128 unless a DOUBLE is
+    // present, and integer inputs stay exact in the signed or uint64 domain;
     // any UINT64 input switches the integer total to an exact Int128
     // accumulation bounded to the uint64 range and the result carries the
     // UINT64 tag. A plain signed wrap would make SUM(u) OVER () disagree
     // with SUM(u) over the same rows in the same statement.
     double double_total = 0.0;
+    Numeric128 numeric_total = Numeric128::Zero(0);
     uint64_t uint_total = 0;
     int64_t int_total = 0;
     bool sum_is_uint64 = false;
     bool saw_double = false;
+    bool total_is_numeric = false;
+    size_t seen = 0;
     for (const Value& value : non_null) {
-      if (value.type == ValueType::kDouble) {
+      if (value.type == ValueType::kNumeric) {
+        if (saw_double) {
+          double_total += value.value.numeric_value.ToDouble();
+        } else {
+          if (!total_is_numeric) {
+            if (seen > 0) {
+              numeric_total = sum_is_uint64
+                                  ? Numeric128::FromUint64(uint_total, 0)
+                                  : Numeric128::FromInt64(int_total, 0);
+              int_total = 0;
+              uint_total = 0;
+              sum_is_uint64 = false;
+            }
+            total_is_numeric = true;
+          }
+          ASSIGN_OR_RETURN(
+              Numeric128, updated,
+              Numeric128::Add(numeric_total, value.value.numeric_value));
+          numeric_total = updated;
+        }
+      } else if (value.type == ValueType::kDouble) {
+        if (total_is_numeric) {
+          double_total += numeric_total.ToDouble();
+          numeric_total = Numeric128::Zero(0);
+          total_is_numeric = false;
+        }
         saw_double = true;
         double_total += value.value.double_value;
+      } else if (total_is_numeric) {
+        const Numeric128 input_num =
+            value.IsUnsigned()
+                ? Numeric128::FromUint64(
+                      static_cast<uint64_t>(value.value.int_value), 0)
+                : Numeric128::FromInt64(value.value.int_value, 0);
+        ASSIGN_OR_RETURN(Numeric128, updated,
+                         Numeric128::Add(numeric_total, input_num));
+        numeric_total = updated;
       } else if (sum_is_uint64 || value.IsUnsigned()) {
         const platform::Int128 prior =
             sum_is_uint64 ? static_cast<platform::Int128>(uint_total)
@@ -1712,6 +1795,10 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
                                         &int_total)) {
         return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
       }
+      ++seen;
+    }
+    if (total_is_numeric) {
+      return Value::Numeric(numeric_total);
     }
     if (!saw_double) {
       return sum_is_uint64

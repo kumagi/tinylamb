@@ -1668,13 +1668,27 @@ StatusOr<Value> FormatFunction(const std::string& name,
   return Value(std::move(result));
 }
 
-Value NormalizeIfBranch(Value value, const bool to_double) {
-  if (to_double && !value.IsNull() && value.type == ValueType::kInt64) {
-    if (value.IsUnsigned()) {
-      return Value(
-          static_cast<double>(static_cast<uint64_t>(value.value.int_value)));
+Value NormalizeIfBranch(Value value, const TypeTag target) {
+  if (value.IsNull()) {
+    return value;
+  }
+  if (target == TypeTag::kDouble) {
+    if (value.type == ValueType::kInt64) {
+      if (value.IsUnsigned()) {
+        return Value(
+            static_cast<double>(static_cast<uint64_t>(value.value.int_value)));
+      }
+      return Value(static_cast<double>(value.value.int_value));
     }
-    return Value(static_cast<double>(value.value.int_value));
+    if (value.type == ValueType::kNumeric) {
+      return Value(value.AsNumeric().ToDouble());
+    }
+  } else if (target == TypeTag::kNumeric && value.type == ValueType::kInt64) {
+    return Value::Numeric(
+        value.IsUnsigned()
+            ? Numeric128::FromUint64(
+                  static_cast<uint64_t>(value.value.int_value), 0)
+            : Numeric128::FromInt64(value.value.int_value, 0));
   }
   return value;
 }
@@ -1691,8 +1705,15 @@ Status MergeCoalesceType(TypeTag candidate, TypeTag* common) {
     return Status::kSuccess;
   }
   if ((*common == TypeTag::kBigInt && candidate == TypeTag::kDouble) ||
-      (*common == TypeTag::kDouble && candidate == TypeTag::kBigInt)) {
+      (*common == TypeTag::kDouble && candidate == TypeTag::kBigInt) ||
+      (*common == TypeTag::kNumeric && candidate == TypeTag::kDouble) ||
+      (*common == TypeTag::kDouble && candidate == TypeTag::kNumeric)) {
     *common = TypeTag::kDouble;
+    return Status::kSuccess;
+  }
+  if ((*common == TypeTag::kBigInt && candidate == TypeTag::kNumeric) ||
+      (*common == TypeTag::kNumeric && candidate == TypeTag::kBigInt)) {
+    *common = TypeTag::kNumeric;
     return Status::kSuccess;
   }
   return StatusError(StatusCode::kInvalidArgument,
@@ -2402,7 +2423,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     for (const auto& val : values) {
       if (!val.IsNull()) {
-        return NormalizeIfBranch(val, common == TypeTag::kDouble);
+        return NormalizeIfBranch(val, common);
       }
     }
     return Value();
@@ -2448,10 +2469,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           ConstantValue::TypeForValue(argument.type).GetType(), &common));
     }
     if (!values[0].IsNull()) {
-      return NormalizeIfBranch(values[0], common == TypeTag::kDouble);
+      return NormalizeIfBranch(values[0], common);
     }
     if (!values[1].IsNull()) {
-      return NormalizeIfBranch(values[1], common == TypeTag::kDouble);
+      return NormalizeIfBranch(values[1], common);
     }
     return Value();
   }
@@ -8044,39 +8065,49 @@ namespace {
 // downstream comparisons and sort keys stay type-consistent.  Shared by all
 // three TryEvaluate overloads so the join/context forms cannot diverge from
 // the plain one.
-bool IfBranchesPromoteToDouble(const std::vector<Expression>& args,
+TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
                                const Schema& schema, const size_t from) {
+  bool saw_numeric = false;
   for (size_t i = from; i < args.size(); ++i) {
     if (!args[i]) {
       continue;
     }
     try {
-      if (args[i]->ResultType(schema).GetType() == TypeTag::kDouble) {
-        return true;
+      const TypeTag tag = args[i]->ResultType(schema).GetType();
+      if (tag == TypeTag::kDouble) {
+        return TypeTag::kDouble;
+      }
+      if (tag == TypeTag::kNumeric) {
+        saw_numeric = true;
       }
     } catch (const std::runtime_error&) {
       continue;
     }
   }
-  return false;
+  return saw_numeric ? TypeTag::kNumeric : TypeTag::kInvalid;
 }
 
-bool IfBranchesPromoteToDouble(const std::vector<Expression>& args,
+TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
                                const Schema& left, const Schema& right,
                                const size_t from) {
+  bool saw_numeric = false;
   for (size_t i = from; i < args.size(); ++i) {
     if (!args[i]) {
       continue;
     }
     try {
-      if (args[i]->ResultType(left, right).GetType() == TypeTag::kDouble) {
-        return true;
+      const TypeTag tag = args[i]->ResultType(left, right).GetType();
+      if (tag == TypeTag::kDouble) {
+        return TypeTag::kDouble;
+      }
+      if (tag == TypeTag::kNumeric) {
+        saw_numeric = true;
       }
     } catch (const std::runtime_error&) {
       continue;
     }
   }
-  return false;
+  return saw_numeric ? TypeTag::kNumeric : TypeTag::kInvalid;
 }
 
 // Bare alias row reference ("SELECT s FROM t s"): encodes the columns
@@ -8164,11 +8195,12 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(
         Value, taken,
         args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema));
-    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
+                           taken.type != ValueType::kNumeric)) {
       return taken;
     }
     return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromoteToDouble(args_, schema, 1));
+                             IfBranchesPromotedType(args_, schema, 1));
   }
   if (func_name_ == "iferror") {
     if (args_.size() != 2) {
@@ -8179,11 +8211,12 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(Value, taken,
                      primary.HasValue() ? std::move(primary)
                                         : args_[1]->TryEvaluate(row, schema));
-    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
+                           taken.type != ValueType::kNumeric)) {
       return taken;
     }
     return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromoteToDouble(args_, schema, 0));
+                             IfBranchesPromotedType(args_, schema, 0));
   }
   if (func_name_ == "iserror") {
     if (args_.size() != 1) {
@@ -8213,7 +8246,7 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     for (const auto& arg : args_) {
       ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema));
       if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common == TypeTag::kDouble);
+        return NormalizeIfBranch(std::move(value), common);
       }
     }
     return Value();
@@ -8249,10 +8282,10 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
     ASSIGN_OR_RETURN(Value, first, args_[0]->TryEvaluate(row, schema));
     if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common == TypeTag::kDouble);
+      return NormalizeIfBranch(std::move(first), common);
     }
     ASSIGN_OR_RETURN(Value, second, args_[1]->TryEvaluate(row, schema));
-    return NormalizeIfBranch(std::move(second), common == TypeTag::kDouble);
+    return NormalizeIfBranch(std::move(second), common);
   }
   std::vector<Value> values;
   values.reserve(args_.size());
@@ -8314,23 +8347,23 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
       return StatusError(StatusCode::kInvalidArgument,
                          "IF requires 3 arguments");
     }
-    const bool as_double =
-        IfBranchesPromoteToDouble(args_, left_schema, right_schema, 1);
+    const TypeTag promoted =
+        IfBranchesPromotedType(args_, left_schema, right_schema, 1);
     ASSIGN_OR_RETURN(
         Value, condition,
         (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
     ASSIGN_OR_RETURN(Value, branch,
                      (args_[condition.Truthy() ? 1 : 2]->TryEvaluate(
                          left, left_schema, right, right_schema)));
-    return NormalizeIfBranch(std::move(branch), as_double);
+    return NormalizeIfBranch(std::move(branch), promoted);
   }
   if (func_name_ == "iferror") {
     if (args_.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "IFERROR requires 2 arguments");
     }
-    const bool as_double =
-        IfBranchesPromoteToDouble(args_, left_schema, right_schema, 0);
+    const TypeTag promoted =
+        IfBranchesPromotedType(args_, left_schema, right_schema, 0);
     auto primary =
         args_[0]->TryEvaluate(left, left_schema, right, right_schema);
     ASSIGN_OR_RETURN(
@@ -8338,7 +8371,7 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
         primary.HasValue()
             ? std::move(primary)
             : args_[1]->TryEvaluate(left, left_schema, right, right_schema));
-    return NormalizeIfBranch(std::move(taken), as_double);
+    return NormalizeIfBranch(std::move(taken), promoted);
   }
   if (func_name_ == "iserror") {
     if (args_.size() != 1) {
@@ -8371,7 +8404,7 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
           Value, value,
           arg->TryEvaluate(left, left_schema, right, right_schema));
       if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common == TypeTag::kDouble);
+        return NormalizeIfBranch(std::move(value), common);
       }
     }
     return Value();
@@ -8416,12 +8449,12 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
         Value, first,
         (args_[0]->TryEvaluate(left, left_schema, right, right_schema)));
     if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common == TypeTag::kDouble);
+      return NormalizeIfBranch(std::move(first), common);
     }
     ASSIGN_OR_RETURN(
         Value, second,
         (args_[1]->TryEvaluate(left, left_schema, right, right_schema)));
-    return NormalizeIfBranch(std::move(second), common == TypeTag::kDouble);
+    return NormalizeIfBranch(std::move(second), common);
   }
   std::vector<Value> values;
   values.reserve(args_.size());
@@ -8472,11 +8505,12 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(
         Value, branch,
         (args_[condition.Truthy() ? 1 : 2]->TryEvaluate(row, schema, context)));
-    if (branch.IsNull() || branch.type != ValueType::kInt64) {
+    if (branch.IsNull() || (branch.type != ValueType::kInt64 &&
+                            branch.type != ValueType::kNumeric)) {
       return branch;
     }
     return NormalizeIfBranch(std::move(branch),
-                             IfBranchesPromoteToDouble(args_, schema, 1));
+                             IfBranchesPromotedType(args_, schema, 1));
   }
   if (func_name_ == "iferror") {
     if (args_.size() != 2) {
@@ -8492,11 +8526,12 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
                        args_[1]->TryEvaluate(row, schema, context));
       taken = std::move(fallback);
     }
-    if (taken.IsNull() || taken.type != ValueType::kInt64) {
+    if (taken.IsNull() || (taken.type != ValueType::kInt64 &&
+                           taken.type != ValueType::kNumeric)) {
       return taken;
     }
     return NormalizeIfBranch(std::move(taken),
-                             IfBranchesPromoteToDouble(args_, schema, 0));
+                             IfBranchesPromotedType(args_, schema, 0));
   }
   if (func_name_ == "iserror") {
     if (args_.size() != 1) {
@@ -8525,7 +8560,7 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     for (const auto& arg : args_) {
       ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema, context));
       if (!value.IsNull()) {
-        return NormalizeIfBranch(std::move(value), common == TypeTag::kDouble);
+        return NormalizeIfBranch(std::move(value), common);
       }
     }
     return Value();
@@ -8561,11 +8596,11 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     ASSIGN_OR_RETURN(TypeTag, common, (CoalesceType(schema)));
     ASSIGN_OR_RETURN(Value, first, args_[0]->TryEvaluate(row, schema, context));
     if (!first.IsNull()) {
-      return NormalizeIfBranch(std::move(first), common == TypeTag::kDouble);
+      return NormalizeIfBranch(std::move(first), common);
     }
     ASSIGN_OR_RETURN(Value, second,
                      args_[1]->TryEvaluate(row, schema, context));
-    return NormalizeIfBranch(std::move(second), common == TypeTag::kDouble);
+    return NormalizeIfBranch(std::move(second), common);
   }
   std::vector<Value> values;
   values.reserve(args_.size());
@@ -8606,6 +8641,7 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       return {TypeTag::kInvalid};
     }
     tinylamb::Type first_valid{TypeTag::kInvalid};
+    bool saw_numeric = false;
     for (const auto& arg : args_) {
       if (!arg) {
         continue;
@@ -8615,6 +8651,9 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
         if (t.GetType() == TypeTag::kDouble) {
           return {TypeTag::kDouble};
         }
+        if (t.GetType() == TypeTag::kNumeric) {
+          saw_numeric = true;
+        }
         if (first_valid.GetType() == TypeTag::kInvalid &&
             t.GetType() != TypeTag::kInvalid) {
           first_valid = t;
@@ -8622,6 +8661,9 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       } catch (const std::exception&) {
         continue;
       }
+    }
+    if (saw_numeric) {
+      return {TypeTag::kNumeric};
     }
     return first_valid;
   }
@@ -8659,9 +8701,10 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       return {TypeTag::kInvalid};
     }
     // Keep the declared type in sync with NormalizeIfBranch, which promotes
-    // an int64 result to double when another branch is double.
-    if (IfBranchesPromoteToDouble(args_, schema, 1)) {
-      return {TypeTag::kDouble};
+    // an int64/numeric result to double (or int64 to numeric) across branches.
+    if (const TypeTag promoted = IfBranchesPromotedType(args_, schema, 1);
+        promoted != TypeTag::kInvalid) {
+      return {promoted};
     }
     // A NULL literal declares kInvalid; anchor the declared type on the
     // first branch that actually has one (IF(cond, NULL, int_col) is INT64).
@@ -8688,8 +8731,9 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     }
     // Like IF, both the expression and its fallback participate in the
     // promotion, so a double branch makes the declared type double.
-    if (IfBranchesPromoteToDouble(args_, schema, 0)) {
-      return {TypeTag::kDouble};
+    if (const TypeTag promoted = IfBranchesPromotedType(args_, schema, 0);
+        promoted != TypeTag::kInvalid) {
+      return {promoted};
     }
     for (const auto& arg : args_) {
       if (!arg) {
@@ -8801,17 +8845,25 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     if (args_.empty()) {
       return {TypeTag::kBigInt};
     }
+    bool saw_numeric = false;
     for (const auto& arg : args_) {
       if (!arg) {
         continue;
       }
       try {
-        if (arg->ResultType(schema).GetType() == TypeTag::kDouble) {
+        const TypeTag tag = arg->ResultType(schema).GetType();
+        if (tag == TypeTag::kDouble) {
           return {TypeTag::kDouble};
+        }
+        if (tag == TypeTag::kNumeric) {
+          saw_numeric = true;
         }
       } catch (const std::exception&) {
         continue;
       }
+    }
+    if (saw_numeric) {
+      return {TypeTag::kNumeric};
     }
     if (!args_[0]) {
       return {TypeTag::kInvalid};
@@ -8842,6 +8894,27 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
   if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
     return {TypeTag::kBytes};
   }
+  if (func_name_ == "safe_divide") {
+    bool saw_numeric = false;
+    for (const auto& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        const TypeTag tag = arg->ResultType(schema).GetType();
+        if (tag == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+        if (tag == TypeTag::kNumeric) {
+          saw_numeric = true;
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
+                       : tinylamb::Type(TypeTag::kDouble);
+  }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
       func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
@@ -8852,7 +8925,7 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
       func_name_ == "radians" || func_name_ == "degrees" ||
       func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "safe_divide" || func_name_ == "cosine_distance") {
+      func_name_ == "cosine_distance") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {
@@ -8894,6 +8967,7 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       return {TypeTag::kInvalid};
     }
     tinylamb::Type first_valid{TypeTag::kInvalid};
+    bool saw_numeric = false;
     for (const auto& arg : args_) {
       if (!arg) {
         continue;
@@ -8903,6 +8977,9 @@ Type FunctionCallExpression::ResultType(const Schema& left,
         if (t.GetType() == TypeTag::kDouble) {
           return {TypeTag::kDouble};
         }
+        if (t.GetType() == TypeTag::kNumeric) {
+          saw_numeric = true;
+        }
         if (first_valid.GetType() == TypeTag::kInvalid &&
             t.GetType() != TypeTag::kInvalid) {
           first_valid = t;
@@ -8910,6 +8987,9 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       } catch (const std::exception&) {
         continue;
       }
+    }
+    if (saw_numeric) {
+      return {TypeTag::kNumeric};
     }
     return first_valid;
   }
@@ -8946,10 +9026,10 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (args_.size() < 2) {
       return {TypeTag::kInvalid};
     }
-    // Mirror the single-schema overload and NormalizeIfBranch: an int64
-    // result is promoted to double when another branch is double.
-    if (IfBranchesPromoteToDouble(args_, left, right, 1)) {
-      return {TypeTag::kDouble};
+    // Mirror the single-schema overload and NormalizeIfBranch.
+    if (const TypeTag promoted = IfBranchesPromotedType(args_, left, right, 1);
+        promoted != TypeTag::kInvalid) {
+      return {promoted};
     }
     // Same NULL-literal anchoring as the single-schema overload.
     for (size_t i = 1; i < args_.size(); ++i) {
@@ -8971,8 +9051,9 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (args_.empty()) {
       return {TypeTag::kInvalid};
     }
-    if (IfBranchesPromoteToDouble(args_, left, right, 0)) {
-      return {TypeTag::kDouble};
+    if (const TypeTag promoted = IfBranchesPromotedType(args_, left, right, 0);
+        promoted != TypeTag::kInvalid) {
+      return {promoted};
     }
     for (const auto& arg : args_) {
       if (!arg) {
@@ -9082,17 +9163,25 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     if (args_.empty()) {
       return {TypeTag::kBigInt};
     }
+    bool saw_numeric = false;
     for (const auto& arg : args_) {
       if (!arg) {
         continue;
       }
       try {
-        if (arg->ResultType(left, right).GetType() == TypeTag::kDouble) {
+        const TypeTag tag = arg->ResultType(left, right).GetType();
+        if (tag == TypeTag::kDouble) {
           return {TypeTag::kDouble};
+        }
+        if (tag == TypeTag::kNumeric) {
+          saw_numeric = true;
         }
       } catch (const std::exception&) {
         continue;
       }
+    }
+    if (saw_numeric) {
+      return {TypeTag::kNumeric};
     }
     if (!args_[0]) {
       return {TypeTag::kInvalid};
@@ -9123,6 +9212,27 @@ Type FunctionCallExpression::ResultType(const Schema& left,
   if (func_name_ == "__cast_vector" || func_name_ == "__safe_cast_vector") {
     return {TypeTag::kBytes};
   }
+  if (func_name_ == "safe_divide") {
+    bool saw_numeric = false;
+    for (const auto& arg : args_) {
+      if (!arg) {
+        continue;
+      }
+      try {
+        const TypeTag tag = arg->ResultType(left, right).GetType();
+        if (tag == TypeTag::kDouble) {
+          return {TypeTag::kDouble};
+        }
+        if (tag == TypeTag::kNumeric) {
+          saw_numeric = true;
+        }
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+    return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
+                       : tinylamb::Type(TypeTag::kDouble);
+  }
   if (func_name_ == "pow" || func_name_ == "power" || func_name_ == "sqrt" ||
       func_name_ == "cbrt" || func_name_ == "ln" || func_name_ == "log" ||
       func_name_ == "log10" || func_name_ == "exp" || func_name_ == "cos" ||
@@ -9133,7 +9243,7 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "sech" || func_name_ == "csch" || func_name_ == "coth" ||
       func_name_ == "radians" || func_name_ == "degrees" ||
       func_name_ == "pi" || func_name_ == "ieee_divide" ||
-      func_name_ == "safe_divide" || func_name_ == "cosine_distance") {
+      func_name_ == "cosine_distance") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "date_add" || func_name_ == "date_sub") {

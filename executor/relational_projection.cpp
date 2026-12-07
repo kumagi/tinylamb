@@ -479,6 +479,7 @@ bool StatementIsAggregated(const SelectStatement& statement) {
                        return ContainsAggregate(projection.expression);
                      }) ||
          ContainsAggregate(statement.Having()) ||
+         ContainsAggregate(statement.Qualify()) ||
          std::any_of(statement.OrderBy().begin(), statement.OrderBy().end(),
                      [](const SelectStatement::OrderByTerm& term) {
                        return ContainsAggregate(term.expression);
@@ -597,6 +598,21 @@ Status ValidateGroupedColumns(
               pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
             }
           } else if (gcol.schema.empty()) {
+            const bool is_using_col = std::ranges::any_of(
+                statement.Sources(), [&](const SelectSource& src) {
+                  return std::ranges::any_of(
+                      src.using_columns, [&](const std::string& uc) {
+                        return IdentifierEquals(uc, gcol.name);
+                      });
+                });
+            if (is_using_col) {
+              for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+                if (IdentifierEquals(input_schema.GetColumn(i).Name().name,
+                                     gcol.name)) {
+                  grouped_slots.insert(i);
+                }
+              }
+            }
             for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
               if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
                                    gcol.name)) {
@@ -640,10 +656,8 @@ Status ValidateGroupedColumns(
             proj.expression->Type() == TypeTag::kWindowFunctionExp) {
           continue;
         }
-        if (proj.expression->Type() == TypeTag::kColumnValue &&
-            proj.expression->AsColumnValue().GetColumnName().name == "*") {
-          const std::string& qual =
-              proj.expression->AsColumnValue().GetColumnName().schema;
+        if (auto star = UnwrapStarProjection(proj.expression)) {
+          const std::string& qual = star->name.schema;
           for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
             if (qual.empty() ||
                 IdentifierEquals(input_schema.GetColumn(i).Name().schema,
@@ -665,12 +679,64 @@ Status ValidateGroupedColumns(
     if (!expr || expr->Type() == TypeTag::kAggregateExp) {
       return Status::kSuccess;
     }
+    if (expr->Type() == TypeTag::kWindowFunctionExp) {
+      const auto& window = expr->AsWindowFunctionCallExpression();
+      for (const Expression& arg : window.args) {
+        if (arg && arg->Type() == TypeTag::kColumnValue &&
+            arg->AsColumnValue().GetColumnName().name == "*") {
+          continue;
+        }
+        RETURN_IF_FAIL(validate_expr(arg, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(validate_expr(window.where_filter, clause_name, nullptr));
+      for (const auto& term : window.inner_order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      for (const Expression& p : window.partition_by) {
+        RETURN_IF_FAIL(validate_expr(p, clause_name, nullptr));
+      }
+      for (const auto& term : window.order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_start.offset, clause_name, nullptr));
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_end.offset, clause_name, nullptr));
+      return Status::kSuccess;
+    }
     if (expr->Type() == TypeTag::kQueryExp) {
       return validate_expr(expr->AsQueryExpression().Test(), clause_name,
                            nullptr);
     }
     if (grouped_expr_strings.contains(expr->ToString()) ||
         grouped_expr_strings.contains(canonicalize_expr(expr))) {
+      return Status::kSuccess;
+    }
+    if (auto star = UnwrapStarProjection(expr)) {
+      const ColumnName& col = star->name;
+      for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+        const Column& c = input_schema.GetColumn(i);
+        if (!col.schema.empty() &&
+            !IdentifierEquals(c.Name().schema, col.schema)) {
+          continue;
+        }
+        if (star_mods != nullptr) {
+          const bool excluded = std::ranges::any_of(
+              star_mods->except_columns, [&](const std::string& ex) {
+                return IdentifierEquals(ex, c.Name().name);
+              });
+          if (excluded) {
+            continue;
+          }
+        }
+        if (!grouped_slots.contains(i) &&
+            !pk_grouped_relations.contains(AsciiToLower(c.Name().schema))) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              std::string(clause_name) + " expression references column " +
+                  c.Name().name + " which is neither grouped nor aggregated");
+        }
+      }
       return Status::kSuccess;
     }
     if (expr->Type() == TypeTag::kColumnValue) {
@@ -731,6 +797,12 @@ Status ValidateGroupedColumns(
                                  proj.star_modifiers.get()));
   }
   RETURN_IF_FAIL(validate_expr(having_expr, "HAVING", nullptr));
+  if (statement.Qualify()) {
+    std::unordered_set<std::string> visited;
+    Expression qualify_resolved =
+        substitute_order_aliases(statement.Qualify(), visited);
+    RETURN_IF_FAIL(validate_expr(qualify_resolved, "QUALIFY", nullptr));
+  }
   for (const Expression& order_expression : resolved_order_expressions) {
     std::unordered_set<std::string> visited;
     Expression substituted =
@@ -767,6 +839,7 @@ StatusOr<Relation> Project(TransactionContext& context,
                     return ContainsAggregate(projection.expression);
                   }) ||
       ContainsAggregate(statement.Having()) ||
+      ContainsAggregate(statement.Qualify()) ||
       std::any_of(statement.OrderBy().begin(), statement.OrderBy().end(),
                   [](const SelectStatement::OrderByTerm& term) {
                     return ContainsAggregate(term.expression);
@@ -896,6 +969,21 @@ StatusOr<Relation> Project(TransactionContext& context,
           if (grouped_expr_strings.contains(expr->ToString())) {
             return;
           }
+          if (auto star = UnwrapStarProjection(expr)) {
+            for (size_t i = 0; i < input.schema.ColumnCount(); ++i) {
+              const Column& c = input.schema.GetColumn(i);
+              if (!star->name.schema.empty() &&
+                  !IdentifierEquals(c.Name().schema, star->name.schema)) {
+                continue;
+              }
+              if (!grouped_slots.contains(static_cast<slot_t>(i)) &&
+                  std::ranges::find(ungrouped_slots, static_cast<slot_t>(i)) ==
+                      ungrouped_slots.end()) {
+                ungrouped_slots.push_back(static_cast<slot_t>(i));
+              }
+            }
+            return;
+          }
           if (expr->Type() == TypeTag::kColumnValue) {
             const ColumnName& col = expr->AsColumnValue().GetColumnName();
             if (col.name.empty() || col.name == "*") {
@@ -923,8 +1011,13 @@ StatusOr<Relation> Project(TransactionContext& context,
       collect_ungrouped(order_expression);
     }
   }
+  const bool has_star_projection = std::ranges::any_of(
+      statement.SelectList(), [](const NamedExpression& proj) {
+        return UnwrapStarProjection(proj.expression).has_value();
+      });
   if (grouped && outer == nullptr && hidden_columns == 0 &&
-      ungrouped_slots.empty()) {
+      ungrouped_slots.empty() && !has_star_projection &&
+      input.using_columns == nullptr) {
     std::optional<SelectStatement> compact_stmt;
     std::optional<SelectStatement> sort_stmt;
     const bool has_order_by = !statement.OrderBy().empty();
@@ -4562,6 +4655,16 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
       return StatusError(StatusCode::kInvalidArgument, unsupported);
     }
   }
+  if (!build_grouped_input) {
+    Expression having_for_check = InlineHavingAliases(statement, input.schema);
+    std::vector<Expression> order_for_check;
+    order_for_check.reserve(statement.OrderBy().size());
+    for (const auto& term : statement.OrderBy()) {
+      order_for_check.push_back(term.expression);
+    }
+    RETURN_IF_FAIL(ValidateGroupedColumns(statement, having_for_check,
+                                          order_for_check, input.schema));
+  }
   std::vector<Expression> window_nodes;
   for (const NamedExpression& projection : statement.SelectList()) {
     CollectWindowCalls(projection.expression, &window_nodes);
@@ -4713,6 +4816,9 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
       }
       if (node->Type() == TypeTag::kColumnValue) {
         const ColumnName& col = node->AsColumnValue().GetColumnName();
+        if (col.name == "*") {
+          return std::nullopt;
+        }
         if (col.schema.empty()) {
           // An alias of a non-window select item already lives in the
           // grouped output under that name.

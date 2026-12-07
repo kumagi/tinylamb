@@ -1607,23 +1607,44 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     const Schema combined_outer("", std::move(outer_cols));
     return branch->ResultType(inner, combined_outer);
   };
-  auto promotes_to_double = [&](const std::vector<Expression>& exprs) {
-    return std::ranges::any_of(exprs, [&](const Expression& branch) {
+  auto promoted_type = [&](const std::vector<Expression>& exprs) -> TypeTag {
+    bool saw_numeric = false;
+    for (const Expression& branch : exprs) {
       try {
-        return resolve_scope_type(branch).GetType() == TypeTag::kDouble;
+        const TypeTag tag = resolve_scope_type(branch).GetType();
+        if (tag == TypeTag::kDouble) {
+          return TypeTag::kDouble;
+        }
+        if (tag == TypeTag::kNumeric) {
+          saw_numeric = true;
+        }
       } catch (const std::exception&) {
         // Static types are unavailable for subqueries/aggregates; the
         // runtime value types then stand on their own.
-        return false;
       }
-    });
+    }
+    return saw_numeric ? TypeTag::kNumeric : TypeTag::kInvalid;
   };
-  auto normalize = [](Value value, bool to_double) {
-    if (to_double && !value.IsNull() && value.type == ValueType::kInt64) {
-      return Value(value.IsUnsigned()
-                       ? static_cast<double>(
-                             static_cast<uint64_t>(value.value.int_value))
-                       : static_cast<double>(value.value.int_value));
+  auto normalize = [](Value value, TypeTag target) {
+    if (value.IsNull()) {
+      return value;
+    }
+    if (target == TypeTag::kDouble) {
+      if (value.type == ValueType::kInt64) {
+        return Value(value.IsUnsigned()
+                         ? static_cast<double>(
+                               static_cast<uint64_t>(value.value.int_value))
+                         : static_cast<double>(value.value.int_value));
+      }
+      if (value.type == ValueType::kNumeric) {
+        return Value(value.AsNumeric().ToDouble());
+      }
+    } else if (target == TypeTag::kNumeric && value.type == ValueType::kInt64) {
+      return Value::Numeric(
+          value.IsUnsigned()
+              ? Numeric128::FromUint64(
+                    static_cast<uint64_t>(value.value.int_value), 0)
+              : Numeric128::FromInt64(value.value.int_value, 0));
     }
     return value;
   };
@@ -1644,7 +1665,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           Value, value,
           (TryEvaluate(argument, scope, aggregates, context, ctes)));
       if (!value.IsNull()) {
-        return normalize(std::move(value), common == TypeTag::kDouble);
+        return normalize(std::move(value), common);
       }
     }
     return Value();
@@ -1654,7 +1675,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "IF requires 3 arguments");
     }
-    const bool as_double = promotes_to_double({call.Args()[1], call.Args()[2]});
+    const TypeTag target = promoted_type({call.Args()[1], call.Args()[2]});
     ASSIGN_OR_RETURN(
         Value, condition,
         (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
@@ -1663,23 +1684,23 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     ASSIGN_OR_RETURN(Value, taken,
                      (TryEvaluate(call.Args()[take_then ? 1 : 2], scope,
                                   aggregates, context, ctes)));
-    return normalize(std::move(taken), as_double);
+    return normalize(std::move(taken), target);
   }
   if (name_view == "iferror") {
     if (call.Args().size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          "IFERROR requires 2 arguments");
     }
-    const bool as_double = promotes_to_double(call.Args());
+    const TypeTag target = promoted_type(call.Args());
     StatusOr<Value> attempt =
         TryEvaluateProtected(call.Args()[0], scope, aggregates, context, ctes);
     if (attempt.HasValue()) {
-      return normalize(attempt.MoveValue(), as_double);
+      return normalize(attempt.MoveValue(), target);
     }
     ASSIGN_OR_RETURN(Value, fallback,
                      (TryEvaluateProtected(call.Args()[1], scope, aggregates,
                                            context, ctes)));
-    return normalize(std::move(fallback), as_double);
+    return normalize(std::move(fallback), target);
   }
   if (name_view == "iserror") {
     if (call.Args().size() != 1) {

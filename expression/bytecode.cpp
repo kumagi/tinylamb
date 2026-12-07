@@ -73,8 +73,12 @@ ValueType ValueTypeFor(const Type& type) {
       return ValueType::kInt64;
     case TypeTag::kDouble:
       return ValueType::kDouble;
+    case TypeTag::kNumeric:
+      return ValueType::kNumeric;
     case TypeTag::kVarChar:
       return ValueType::kVarChar;
+    case TypeTag::kBytes:
+      return ValueType::kBytes;
     case TypeTag::kDate:
       return ValueType::kDate;
     case TypeTag::kArray:
@@ -1574,7 +1578,12 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                                static_cast<int32_t>(program->Size()) -
                                    static_cast<int32_t>(branch_end));
       }
-      if (case_expression.ResultType(schema).GetType() == TypeTag::kDouble) {
+      const TypeTag case_result_tag =
+          case_expression.ResultType(schema).GetType();
+      if (case_result_tag == TypeTag::kNumeric) {
+        return false;
+      }
+      if (case_result_tag == TypeTag::kDouble) {
         auto is_safe_double_branch = [&](const auto& self,
                                          const Expression& branch) -> bool {
           if (!branch) {
@@ -1776,6 +1785,9 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
         {
           const auto common = call.CoalesceType(schema);
           if (!common.HasValue()) {
+            return false;
+          }
+          if (common.Value() == TypeTag::kNumeric) {
             return false;
           }
           if (common.Value() == TypeTag::kDouble) {

@@ -163,7 +163,9 @@ Type UnaryResultType(UnaryOperation operation, const Type& child) {
   }
   if (operation == UnaryOperation::kMinus &&
       child.GetType() != TypeTag::kBigInt &&
-      child.GetType() != TypeTag::kDouble) {
+      child.GetType() != TypeTag::kInteger &&
+      child.GetType() != TypeTag::kDouble &&
+      child.GetType() != TypeTag::kNumeric) {
     return {TypeTag::kInvalid};
   }
   if (operation == UnaryOperation::kBitwiseNot) {

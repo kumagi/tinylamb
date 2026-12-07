@@ -37,8 +37,14 @@ MinMaxIndexPlan::MinMaxIndexPlan(Plan child, NamedExpression aggregate,
               case TypeTag::kDouble:
                 value_type = ValueType::kDouble;
                 break;
+              case TypeTag::kNumeric:
+                value_type = ValueType::kNumeric;
+                break;
               case TypeTag::kVarChar:
                 value_type = ValueType::kVarChar;
+                break;
+              case TypeTag::kBytes:
+                value_type = ValueType::kBytes;
                 break;
               case TypeTag::kDate:
                 value_type = ValueType::kDate;
