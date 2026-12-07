@@ -966,6 +966,10 @@ struct BlockStaging {
     const char* const end = raw.data() + raw.size();
     slot_t encoded_count = 0;
     cursor += DeserializeSlot(cursor, &encoded_count);
+    if (encoded_count == kRowExtHeaderSentinel) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "tlcs does not support out-of-line rows");
+    }
     const bool row_has_null = (encoded_count & kNullBitmapFlag) != 0;
     const auto stored_count =
         static_cast<slot_t>(encoded_count & ~kNullBitmapFlag);
@@ -8674,6 +8678,10 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
           const std::string_view raw = raw_or.Value();
           if (raw.empty()) {
             continue;
+          }
+          if (Row::HasOutOfLineRefs(raw)) {
+            return StatusError(StatusCode::kNotImplemented,
+                               "tlcs does not support out-of-line rows");
           }
           ASSIGN_OR_RETURN(
               size_t, consumed,

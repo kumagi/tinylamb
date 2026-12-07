@@ -30,12 +30,18 @@
 #include "common/crc32c.hpp"
 #include "common/log_message.hpp"
 #include "common/serdes.hpp"
+#include "type/out_of_line_ref.hpp"
 
 namespace tinylamb {
 
 namespace {
 constexpr size_t kHeaderBytes = 2 + 2 + 4 + 8 + 8 + 1 + 1;  // 26 bytes
 constexpr size_t kTrailerBytes = 4;                         // CRC32C
+constexpr size_t kOutOfLineValueIdBytes = OutOfLineValueId::kByteSize;
+constexpr size_t kValueSealPayloadBytes =
+    sizeof(uint64_t) + (3 * sizeof(uint32_t));
+static_assert(kOutOfLineValueIdBytes == 16);
+static_assert(kValueSealPayloadBytes == 20);
 
 void WriteU32(char* dst, uint32_t v) { std::memcpy(dst, &v, sizeof(uint32_t)); }
 uint32_t ReadU32(const char* src) {
@@ -294,6 +300,10 @@ LogRecord LogRecord::ValueChunkLogRecord(lsn_t prev, txn_id_t txn,
                                          std::string_view value_id_bytes,
                                          uint32_t chunk_no,
                                          std::string_view payload) {
+  if (value_id_bytes.size() != kOutOfLineValueIdBytes) {
+    LOG(FATAL) << "ValueChunkLogRecord requires " << kOutOfLineValueIdBytes
+               << "-byte value_id, got " << value_id_bytes.size();
+  }
   LogRecord ret(prev, txn, LogType::kValueChunk);
   ret.pid = chunk_no;
   ret.key.assign(value_id_bytes);
@@ -307,9 +317,16 @@ LogRecord LogRecord::ValueSealLogRecord(lsn_t prev, txn_id_t txn,
                                         uint32_t chunk_size,
                                         uint32_t chunk_count,
                                         uint32_t whole_crc32c) {
+  if (value_id_bytes.size() != kOutOfLineValueIdBytes) {
+    LOG(FATAL) << "ValueSealLogRecord requires " << kOutOfLineValueIdBytes
+               << "-byte value_id, got " << value_id_bytes.size();
+  }
+  static_assert(kValueSealPayloadBytes ==
+                sizeof(total_length) + sizeof(chunk_size) +
+                    sizeof(chunk_count) + sizeof(whole_crc32c));
   LogRecord ret(prev, txn, LogType::kValueSeal);
   ret.key.assign(value_id_bytes);
-  ret.redo_data.resize(20);
+  ret.redo_data.resize(kValueSealPayloadBytes);
   char* p = ret.redo_data.data();
   std::memcpy(p, &total_length, sizeof(total_length));
   std::memcpy(p + 8, &chunk_size, sizeof(chunk_size));
@@ -321,8 +338,10 @@ LogRecord LogRecord::ValueSealLogRecord(lsn_t prev, txn_id_t txn,
 bool LogRecord::DecodeValueSeal(uint64_t* total_length, uint32_t* chunk_size,
                                 uint32_t* chunk_count,
                                 uint32_t* whole_crc32c) const {
-  if (type != LogType::kValueSeal || key.size() != 16 ||
-      redo_data.size() != 20) {
+  if (type != LogType::kValueSeal || key.size() != kOutOfLineValueIdBytes ||
+      redo_data.size() != kValueSealPayloadBytes || total_length == nullptr ||
+      chunk_size == nullptr || chunk_count == nullptr ||
+      whole_crc32c == nullptr) {
     return false;
   }
   const char* p = redo_data.data();
@@ -654,14 +673,16 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
       }
       off += DeserializePID(src + off, &pid);
       if (!ReadString32(src, body_end, &off, &key) ||
-          !ReadString32(src, body_end, &off, &redo_data) || key.size() != 16) {
+          !ReadString32(src, body_end, &off, &redo_data) ||
+          key.size() != kOutOfLineValueIdBytes) {
         return fail();
       }
       break;
     case LogType::kValueSeal:
       if (!ReadString32(src, body_end, &off, &key) ||
-          !ReadString32(src, body_end, &off, &redo_data) || key.size() != 16 ||
-          redo_data.size() != 20) {
+          !ReadString32(src, body_end, &off, &redo_data) ||
+          key.size() != kOutOfLineValueIdBytes ||
+          redo_data.size() != kValueSealPayloadBytes) {
         return fail();
       }
       break;

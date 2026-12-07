@@ -168,6 +168,11 @@ FullScanIterator::FullScanIterator(
     return;
   }
   table_lease_ = lease.MoveValue();
+  if (txn_ != nullptr) {
+    if (OutOfLineStore* store = txn_->OutOfLineStorePtr(); store != nullptr) {
+      ool_pin_ = store->AcquirePin();
+    }
+  }
   if (!pos_.IsValid()) {
     return;
   }
@@ -211,6 +216,11 @@ FullScanIterator::FullScanIterator(
     return;
   }
   table_lease_ = lease.MoveValue();
+  if (txn_ != nullptr) {
+    if (OutOfLineStore* store = txn_->OutOfLineStorePtr(); store != nullptr) {
+      ool_pin_ = store->AcquirePin();
+    }
+  }
   if (!pos_.IsValid()) {
     return;
   }

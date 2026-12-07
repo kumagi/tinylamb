@@ -852,6 +852,13 @@ Status TransactionManager::PreCommit(Transaction& txn,
       } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
                        // during fail-stop without allocating
       }
+      if (page_manager_ != nullptr) {
+        try {
+          page_manager_->AbortOutOfLineValues(txn.ID());
+        } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                         // during fail-stop without allocating
+        }
+      }
       ForgetTransaction(txn);
       // P2995: keep the causal code (bad_alloc -> kNoSpace) instead of
       // flattening to kRuntimeError.
@@ -870,6 +877,13 @@ Status TransactionManager::PreCommit(Transaction& txn,
         AbortVersions(txn);
       } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
                        // during fail-stop without allocating
+      }
+      if (page_manager_ != nullptr) {
+        try {
+          page_manager_->AbortOutOfLineValues(txn.ID());
+        } catch (...) {  // NOLINT(bugprone-empty-catch) best-effort cleanup
+                         // during fail-stop without allocating
+        }
       }
       ForgetTransaction(txn);
       return StatusError(StatusCode::kRuntimeError,
@@ -1002,6 +1016,12 @@ Status TransactionManager::Abort(Transaction& txn) {
       LOG(ERROR) << "AbortVersions threw in fail-stop for transaction "
                  << txn.ID();
     }
+    if (page_manager_ != nullptr) {
+      try {
+        page_manager_->AbortOutOfLineValues(txn.ID());
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
+    }
     txn.SetStatus(TransactionStatus::kAborted);
     ForgetTransaction(txn);
     return StatusError(StatusCode::kIOError,
@@ -1042,6 +1062,12 @@ Status TransactionManager::Abort(Transaction& txn) {
     try {
       AbortVersions(txn);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+    if (page_manager_ != nullptr) {
+      try {
+        page_manager_->AbortOutOfLineValues(txn.ID());
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
     }
     txn.SetStatus(TransactionStatus::kAborted);
     ForgetTransaction(txn);
@@ -1100,6 +1126,12 @@ Status TransactionManager::Abort(Transaction& txn) {
       AbortVersions(txn);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
     }
+    if (page_manager_ != nullptr) {
+      try {
+        page_manager_->AbortOutOfLineValues(txn.ID());
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
+    }
     txn.SetStatus(TransactionStatus::kAborted);
     undo_status = StatusError(StatusCode::kRuntimeError,
                               std::string("abort failed: ") + error.what());
@@ -1112,6 +1144,12 @@ Status TransactionManager::Abort(Transaction& txn) {
     try {
       AbortVersions(txn);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+    if (page_manager_ != nullptr) {
+      try {
+        page_manager_->AbortOutOfLineValues(txn.ID());
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
     }
     txn.SetStatus(TransactionStatus::kAborted);
     undo_status = StatusError(StatusCode::kRuntimeError, "abort failed");
@@ -2427,6 +2465,67 @@ bool TransactionManager::HasPageVersionChains(page_id_t pid) const {
   // (docs/lock_order.md 6a); no table/shard lock is nested here.
   std::scoped_lock lock(shard.mutex);
   return shard.counts.contains(pid);
+}
+
+void TransactionManager::VisitLiveVersionImages(
+    const std::function<void(std::string_view)>& visitor) const {
+  if (!visitor) {
+    return;
+  }
+  struct SpilledPayloadRef {
+    std::shared_ptr<const SpilledVersionSegment> segment;
+    uint64_t offset{0};
+    uint32_t length{0};
+    uint32_t crc32{0};
+  };
+  std::vector<std::string> inline_images;
+  std::vector<SpilledPayloadRef> spilled_refs;
+  auto collect_payload = [&](const VersionPayload& payload) {
+    if (!payload.has_value) {
+      return;
+    }
+    if (!payload.spilled) {
+      if (!payload.inline_data.empty()) {
+        inline_images.push_back(payload.inline_data);
+      }
+      return;
+    }
+    if (payload.spilled_segment != nullptr && payload.spill_length > 0) {
+      spilled_refs.push_back({payload.spilled_segment, payload.spill_offset,
+                              payload.spill_length, payload.spill_crc32});
+    }
+  };
+  for (const VersionShard& shard : version_shards_) {
+    inline_images.clear();
+    spilled_refs.clear();
+    {
+      std::scoped_lock lock(shard.mutex);
+      for (const auto& [rp, chain] : shard.versions) {
+        (void)rp;
+        for (const CommittedVersion& version : chain.committed) {
+          collect_payload(version.payload);
+        }
+        if (chain.pending && chain.pending->staged) {
+          collect_payload(chain.pending->payload);
+        }
+      }
+    }
+    for (const std::string& img : inline_images) {
+      visitor(img);
+    }
+    for (const SpilledPayloadRef& ref : spilled_refs) {
+      StatusOr<std::optional<std::string>> loaded = ReadSpilledVersionPayload(
+          ref.segment, ref.offset, ref.length, ref.crc32);
+      if (loaded.HasValue() && loaded.Value().has_value() &&
+          !loaded.Value()->empty()) {
+        visitor(*loaded.Value());
+      } else if (!loaded.HasValue()) {
+        LOG(WARN) << "VisitLiveVersionImages: failed to read spilled version "
+                     "payload: "
+                  << loaded.GetStatus().GetMessage();
+      }
+    }
+  }
 }
 
 void TransactionManager::InvalidatePageVersions(page_id_t pid,

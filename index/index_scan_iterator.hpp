@@ -24,6 +24,7 @@
 #include "common/incarnation.hpp"
 #include "index/index_schema.hpp"
 #include "index/lsm_index.hpp"
+#include "page/out_of_line_store.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator_base.hpp"
 #include "transaction/transaction_manager.hpp"
@@ -191,6 +192,7 @@ class IndexScanIterator : public IteratorBase {
   size_t value_lists_decoded_{0};
   size_t value_entries_decoded_{0};
   TableLease table_lease_;
+  std::shared_ptr<const OutOfLineGenerationPin> ool_pin_;
   TransactionManager::IndexReadGuard index_read_lock_;
   BPlusTree bpt_;
   BPlusTreeIterator iter_;

@@ -179,9 +179,15 @@ Status ParseExtendedRowHeaderBounded(
       }
     } else if (plan != nullptr) {
       const ValueType vt = plan->stored_types[ref.column];
-      const size_t kept_slot = plan->stored_slot[ref.column];
-      const bool is_interval = kept_slot != RowDecodePlan::kNoSlot &&
-                               plan->slot_interval[kept_slot] != 0;
+      bool is_interval = false;
+      if (ref.column < plan->column_is_interval.size()) {
+        is_interval = plan->column_is_interval[ref.column] != 0;
+      } else {
+        const size_t kept_slot = plan->stored_slot[ref.column];
+        is_interval = kept_slot != RowDecodePlan::kNoSlot &&
+                      kept_slot < plan->slot_interval.size() &&
+                      plan->slot_interval[kept_slot] != 0;
+      }
       if (!IsOutOfLineEligible(vt, is_interval)) {
         return StatusError(StatusCode::kCorrupt,
                            "out-of-line reference on non-eligible column type");
@@ -227,16 +233,79 @@ Status ResolveOutOfLineValue(const OutOfLineRef& ref, ValueType vt,
 
 }  // namespace
 
+StatusOr<RowDecodePlan> RowDecodePlan::Build(const Schema& schema,
+                                             const std::vector<slot_t>& kept) {
+  const slot_t stored_count = schema.ColumnCount();
+  for (size_t k = 0; k < kept.size(); ++k) {
+    if (kept[k] >= stored_count) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row decode plan column is out of range");
+    }
+    if (k > 0 && kept[k - 1] >= kept[k]) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row decode plan columns must be strictly ascending");
+    }
+  }
+  RowDecodePlan plan;
+  plan.stored_count = stored_count;
+  plan.kept_count = kept.size();
+  plan.stored_types.reserve(stored_count);
+  plan.stored_slot.assign(stored_count, kNoSlot);
+  plan.column_is_interval.resize(stored_count, uint8_t{0});
+  bool all_fixed = true;
+  for (slot_t i = 0; i < stored_count; ++i) {
+    const Column& col = schema.GetColumn(i);
+    plan.stored_types.push_back(col.Type());
+    plan.column_is_interval[i] = col.IsInterval() ? uint8_t{1} : uint8_t{0};
+    if (FixedSerializedSize(col.Type()) == 0) {
+      all_fixed = false;
+    }
+  }
+  plan.all_fixed = all_fixed;
+  plan.slot_unsigned.resize(kept.size(), uint8_t{0});
+  plan.slot_interval.resize(kept.size(), uint8_t{0});
+  plan.slot_collation.resize(kept.size(), uint8_t{0});
+  plan.slot_vector.resize(kept.size(), uint8_t{0});
+  for (size_t k = 0; k < kept.size(); ++k) {
+    const slot_t col_idx = kept[k];
+    const Column& col = schema.GetColumn(col_idx);
+    plan.stored_slot[col_idx] = k;
+    if (col.IsUnsigned() && col.Type() == ValueType::kInt64) {
+      plan.slot_unsigned[k] = 1;
+      plan.has_unsigned = true;
+    }
+    if (col.IsInterval()) {
+      plan.slot_interval[k] = 1;
+      plan.has_interval = true;
+    }
+    if (col.GetCollation() != 0 && col.Type() == ValueType::kVarChar) {
+      plan.slot_collation[k] = col.GetCollation();
+      plan.has_collation = true;
+    }
+    if (col.IsVector() && col.Type() == ValueType::kBytes) {
+      plan.slot_vector[k] = 1;
+      plan.has_vector = true;
+    }
+  }
+  return plan;
+}
+
 size_t Row::Serialize(char* dst) const {
   const char* const original_offset = dst;
   const bool has_null = std::ranges::any_of(
       values_, [](const Value& value) { return value.IsNull(); });
-  // Slot width is 16 bits; bits 15 (null bitmap) and 14 (out-of-line ext) are
-  // flags, so a row holds at most 16,383 columns.
+  // Slot width is 16 bits; bit 15 (kRowNullBitmapFlag = 0x8000) is the null
+  // bitmap flag, so a row holds at most kRowColumnCountMask (32,767) columns.
+  // A 0-column row cannot have a NULL value, so encoded != 0x8000
+  // (kRowExtHeaderSentinel) always holds for v1 inline rows.
   CHECK_MSG(values_.size() <= kRowColumnCountMask,
             "too many columns to serialize a row");
   const auto count = static_cast<slot_t>(values_.size());
-  dst += SerializeSlot(dst, has_null ? count | kRowNullBitmapFlag : count);
+  const slot_t encoded =
+      has_null ? static_cast<slot_t>(count | kRowNullBitmapFlag) : count;
+  CHECK_MSG(encoded != kRowExtHeaderSentinel,
+            "inline row header collided with extended-row sentinel");
+  dst += SerializeSlot(dst, encoded);
   if (has_null) {
     const size_t bitmap_size = (values_.size() + 7) / 8;
     memset(dst, 0, bitmap_size);
@@ -274,9 +343,13 @@ Status Row::CheckLogicalSerializable(const Schema& sc) const {
   }
   for (size_t i = 0; i < values_.size(); ++i) {
     const Value& value = values_[i];
-    if (i < sc.ColumnCount() &&
+    const bool offload_eligible =
+        i < sc.ColumnCount() &&
         IsOutOfLineEligible(sc.GetColumn(i).Type(),
-                            sc.GetColumn(i).IsInterval())) {
+                            sc.GetColumn(i).IsInterval()) &&
+        value.type == sc.GetColumn(i).Type() &&
+        IsOutOfLineEligible(value.type, value.IsInterval());
+    if (offload_eligible) {
       RETURN_IF_FAIL(value.CheckLogicalSerializable());
     } else {
       RETURN_IF_FAIL(value.CheckSerializable());
@@ -353,8 +426,8 @@ size_t Row::SerializeWithOutOfLine(const std::vector<OutOfLineRef>& refs,
   const char* const original_offset = dst;
   const bool has_null = std::ranges::any_of(
       values_, [](const Value& value) { return value.IsNull(); });
-  CHECK_MSG(values_.size() <= kRowColumnCountMask,
-            "too many columns to serialize a row");
+  CHECK_MSG(!values_.empty() && values_.size() <= kRowColumnCountMask,
+            "invalid column count to serialize an extended row");
   const auto count = static_cast<slot_t>(values_.size());
   dst += SerializeSlot(dst, kRowExtHeaderSentinel);
   *dst++ = static_cast<char>(kRowOutOfLineFormatVersion);
@@ -447,9 +520,8 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
     }
   }
   const auto total_consumed = static_cast<size_t>(src - base);
-  if (total_consumed != src_view.size()) {
-    return StatusError(StatusCode::kCorrupt,
-                       "out-of-line row image trailing or truncated bytes");
+  if (total_consumed > src_view.size()) {
+    return StatusError(StatusCode::kCorrupt, "out-of-line row image truncated");
   }
   return total_consumed;
 }
@@ -490,8 +562,8 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
   size_t ref_idx = 0;
   size_t kept_idx = 0;
   Status error = Status::kSuccess;
-  for (slot_t i = 0; i < count && kept_idx < kept_count; ++i) {
-    const bool keep = (columns[kept_idx] == i);
+  for (slot_t i = 0; i < count; ++i) {
+    const bool keep = (kept_idx < kept_count && columns[kept_idx] == i);
     const bool is_null =
         has_null && (bitmap[i / 8] & static_cast<char>(1U << (i % 8))) != 0;
     if (is_null) {
@@ -635,6 +707,25 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
   if (!HasOutOfLineRefs(src_view)) {
     return TryDeserializePlanned(src_view.data(), plan);
   }
+  if (plan.stored_types.size() < plan.stored_count ||
+      plan.stored_slot.size() < plan.stored_count) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "row decode plan stored vectors shorter than stored_count");
+  }
+  if ((plan.has_unsigned && plan.slot_unsigned.size() < plan.kept_count) ||
+      (plan.has_interval && plan.slot_interval.size() < plan.kept_count) ||
+      (plan.has_collation && plan.slot_collation.size() < plan.kept_count)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "row decode plan tag vector shorter than kept_count");
+  }
+  for (slot_t i = 0; i < plan.stored_count; ++i) {
+    const size_t slot = plan.stored_slot[i];
+    if (slot != RowDecodePlan::kNoSlot && slot >= plan.kept_count) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "row decode plan slot index out of range");
+    }
+  }
   const char* const base = src_view.data();
   slot_t count = 0;
   const char* bitmap = nullptr;
@@ -651,9 +742,8 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
   }
   const char* src = base + offset;
   size_t ref_idx = 0;
-  size_t remaining = plan.kept_count;
   Status error = Status::kSuccess;
-  for (slot_t i = 0; i < count && remaining > 0; ++i) {
+  for (slot_t i = 0; i < count; ++i) {
     const size_t dst_slot = plan.stored_slot[i];
     const bool keep = (dst_slot != RowDecodePlan::kNoSlot);
     const bool is_null =
@@ -661,7 +751,6 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
     if (is_null) {
       if (keep) {
         values_[dst_slot] = Value{};
-        --remaining;
       }
       continue;
     }
@@ -675,7 +764,6 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
         RETURN_IF_FAIL(ResolveOutOfLineValue(refs[ref_idx],
                                              plan.stored_types[i], coll, is_vec,
                                              resolver, &values_[dst_slot]));
-        --remaining;
       }
       ++ref_idx;
       continue;
@@ -704,7 +792,6 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
           plan.slot_vector[dst_slot] != 0 && dst.type == ValueType::kBytes) {
         dst.SetVector();
       }
-      --remaining;
     } else {
       const size_t skipped =
           Value::SkipSerializedInto(src, plan.stored_types[i], &error);

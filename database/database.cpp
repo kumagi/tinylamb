@@ -3027,6 +3027,65 @@ const OutOfLineStore* Database::GetOutOfLineStore() const noexcept {
              : nullptr;
 }
 
+namespace {
+
+void ScanOutOfLineRefsFromRowImage(
+    std::string_view image,
+    std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>* out_ids) {
+  if (!Row::HasOutOfLineRefs(image)) {
+    return;
+  }
+  // Minimum: 2B sentinel + 1B version + 2B encoded_count + 2B ref_count.
+  if (image.size() < sizeof(slot_t) + 1 + sizeof(slot_t) + sizeof(slot_t)) {
+    return;
+  }
+  size_t offset = sizeof(slot_t);
+  const auto ext_version = static_cast<uint8_t>(image[offset++]);
+  if (ext_version != kRowOutOfLineFormatVersion) {
+    return;
+  }
+  slot_t encoded_count = 0;
+  offset += DeserializeSlot(image.data() + offset, &encoded_count);
+  const bool has_null = (encoded_count & kRowNullBitmapFlag) != 0;
+  const auto col_count =
+      static_cast<slot_t>(encoded_count & kRowColumnCountMask);
+  if (has_null) {
+    const size_t bmp_bytes = (static_cast<size_t>(col_count) + 7) / 8;
+    if (image.size() - offset < bmp_bytes) {
+      return;
+    }
+    offset += bmp_bytes;
+  }
+  if (image.size() - offset < sizeof(slot_t)) {
+    return;
+  }
+  slot_t ref_count = 0;
+  offset += DeserializeSlot(image.data() + offset, &ref_count);
+  if (ref_count == 0 || ref_count > col_count) {
+    return;
+  }
+  const size_t table_bytes =
+      static_cast<size_t>(ref_count) * OutOfLineRef::kWireBytes;
+  if (image.size() - offset < table_bytes) {
+    return;
+  }
+  for (slot_t i = 0; i < ref_count; ++i) {
+    slot_t col = 0;
+    offset += DeserializeSlot(image.data() + offset, &col);
+    OutOfLineValueId id;
+    std::memcpy(id.bytes.data(), image.data() + offset,
+                OutOfLineValueId::kByteSize);
+    offset += OutOfLineValueId::kByteSize;
+    uint64_t logical_length = 0;
+    offset += DeserializeU64(image.data() + offset, &logical_length);
+    if (col < col_count && !id.IsZero() && logical_length > 0) {
+      out_ids->insert(id);
+    }
+  }
+}
+
+}  // namespace
+
 StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
     size_t move_budget_bytes,
     const std::unordered_set<uint64_t>& extra_pinned_segments) {
@@ -3035,9 +3094,22 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
     return StatusError(StatusCode::kInvalidArgument,
                        "database storage is closed");
   }
-  // 1. Mark all OutOfLineValueIds reachable from committed rows of every
-  //    catalog table (including evicted blocks faulted in via GetPage).
+  // Capture the commit-epoch watermark BEFORE starting the mark scan so any
+  // out-of-line values committed concurrently during the scan are treated as
+  // implicitly live by CompactForGc.
+  const uint64_t gc_cutoff_epoch =
+      storage_->pm_->GetOutOfLineStore().CurrentCommitEpoch();
+
+  // 1. Mark all OutOfLineValueIds reachable from retained MVCC version chains
+  //    and from committed rows of every catalog table (including evicted blocks
+  //    faulted in via GetPage).
   std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash> live_ids;
+  if (storage_->tm_ != nullptr) {
+    storage_->tm_->SweepCommittedVersionChains();
+    storage_->tm_->VisitLiveVersionImages([&](std::string_view raw_image) {
+      ScanOutOfLineRefsFromRowImage(raw_image, &live_ids);
+    });
+  }
   {
     TransactionContext ctx = BeginReadOnlyContext();
     ASSIGN_OR_RETURN(std::vector<std::string>, tables, TryListTables(ctx));
@@ -3083,9 +3155,10 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
 
   // 2. Drop dead entries, drop empty unpinned sealed segments, and selectively
   //    compact low-liveness segments (0 < L <= S/4) within move_budget_bytes.
-  ASSIGN_OR_RETURN(OutOfLineGcResult, gc_res,
-                   storage_->pm_->GetOutOfLineStore().CompactForGc(
-                       live_ids, move_budget_bytes, extra_pinned_segments));
+  ASSIGN_OR_RETURN(
+      OutOfLineGcResult, gc_res,
+      storage_->pm_->GetOutOfLineStore().CompactForGc(
+          live_ids, move_budget_bytes, extra_pinned_segments, gc_cutoff_epoch));
 
   // 3. Atomically publish a full checkpoint containing the updated directory
   //    and re-anchoring WAL before unlinking any unreachable segments.

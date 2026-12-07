@@ -589,6 +589,13 @@ void Transaction::FinishRunningNoexcept() noexcept {
         } catch (...) {
           failed_.store(true, std::memory_order_release);
         }
+        if (manager->page_manager_ != nullptr) {
+          try {
+            manager->page_manager_->AbortOutOfLineValues(txn_id_);
+          } catch (...) {
+            failed_.store(true, std::memory_order_release);
+          }
+        }
         status_.store(TransactionStatus::kAborted, std::memory_order_release);
         try {
           manager->ForgetTransaction(*this);
@@ -804,6 +811,12 @@ Status Transaction::Abort() {
     try {
       transaction_manager_->AbortVersions(*this);
     } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+    if (transaction_manager_->page_manager_ != nullptr) {
+      try {
+        transaction_manager_->page_manager_->AbortOutOfLineValues(txn_id_);
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
     }
     status_.store(TransactionStatus::kAborted, std::memory_order_release);
     transaction_manager_->ForgetTransaction(*this);

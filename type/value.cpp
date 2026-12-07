@@ -47,6 +47,7 @@
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
+#include "type/out_of_line_ref.hpp"
 #include "type/value_type.hpp"
 #include "type/vector.hpp"
 
@@ -816,9 +817,7 @@ Status Value::CheckSerializable() const {
 Status Value::CheckLogicalSerializable() const {
   if ((type == ValueType::kBytes ||
        (type == ValueType::kVarChar && !IsInterval()))) {
-    // 64 MiB initial single-value logical limit for out-of-line storage.
-    constexpr size_t kMaxLogicalBytes = size_t{64} << 20;
-    if (value.varchar_value.size() > kMaxLogicalBytes) {
+    if (value.varchar_value.size() > kMaxOutOfLineValueBytes) {
       return StatusError(StatusCode::kTooBigData,
                          "value exceeds maximum out-of-line byte length");
     }

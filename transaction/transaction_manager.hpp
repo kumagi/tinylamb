@@ -442,6 +442,12 @@ class TransactionManager {
     GarbageCollectVersions(/*out_fence=*/nullptr, /*out_fence_valid=*/nullptr,
                            /*force_full_scan=*/true);
   }
+  // Invokes `visitor` on every non-empty retained MVCC version payload image
+  // (committed versions and staged pending versions across all shards), loading
+  // spilled version payloads outside shard locks so callers such as
+  // out-of-line GC can mark all reachable references.
+  void VisitLiveVersionImages(
+      const std::function<void(std::string_view)>& visitor) const;
   // Counts one row served by the index-only visibility-map fast path (see
   // TransactionRuntimeStats::index_only_visible_serves).
   void RecordIndexOnlyVisibleServe() const {

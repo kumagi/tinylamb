@@ -77,7 +77,7 @@ namespace tinylamb {
 
 namespace {
 // The trailing '1' is a historical label; the authoritative format version
-// is kFuzzyCheckpointVersion (currently 4), defined in this translation
+// is kFuzzyCheckpointVersion (currently 5), defined in this translation
 // unit's anonymous namespace just below (not in page_manager.hpp).
 constexpr std::array<char, 8> kFuzzyCheckpointMagic = {'T', 'L', 'S', 'M',
                                                        'C', 'K', 'P', '1'};

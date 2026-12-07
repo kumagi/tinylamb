@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <random>
@@ -145,6 +146,15 @@ DeferredUnlinkRegistry& GetDeferredUnlinkRegistry() {
   return *registry;
 }
 
+template <typename SegmentMap>
+auto& GetOrInitSegmentMeta(SegmentMap& map, uint64_t seg_id) {
+  auto [it, inserted] = map.try_emplace(seg_id);
+  if (inserted || it->second.segment_id == 0) {
+    it->second.segment_id = seg_id;
+  }
+  return it->second;
+}
+
 }  // namespace
 
 OutOfLineStore::OutOfLineStore(std::string db_name)
@@ -253,10 +263,19 @@ void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
   if (it == pending_by_txn_.end()) {
     return;
   }
-  for (auto& [id, entry] : it->second) {
-    committed_mem_.emplace(id, std::move(entry));
+  if (!it->second.empty()) {
+    const uint64_t epoch = ++commit_epoch_;
+    for (auto& [id, entry] : it->second) {
+      entry.commit_epoch = epoch;
+      committed_mem_.emplace(id, std::move(entry));
+    }
   }
   pending_by_txn_.erase(it);
+}
+
+uint64_t OutOfLineStore::CurrentCommitEpoch() const {
+  std::lock_guard<std::mutex> lock(dir_mu_);
+  return commit_epoch_;
 }
 
 void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
@@ -631,6 +650,7 @@ Status OutOfLineStore::SealRecoveryValue(
     return StatusError(StatusCode::kCorrupt,
                        "WAL ValueSeal whole CRC32C mismatch");
   }
+  entry.commit_epoch = ++commit_epoch_;
   committed_mem_.emplace(id, std::move(entry));
   oit->second.erase(vit);
   return Status::kSuccess;
@@ -686,7 +706,12 @@ Status OutOfLineStore::PackCommittedToSegments() {
     }
     cur_seg = active_segment_id_;
     if (cur_seg != 0) {
-      cur_offset = segments_[cur_seg].committed_end;
+      if (const auto sit = segments_.find(cur_seg); sit != segments_.end()) {
+        cur_offset = sit->second.committed_end;
+      } else {
+        cur_seg = 0;
+        cur_offset = 0;
+      }
     }
     next_seg = next_segment_id_;
   }
@@ -720,6 +745,7 @@ Status OutOfLineStore::PackCommittedToSegments() {
     disk.chunk_size = mem.chunk_size;
     disk.chunk_count = mem.chunk_count;
     disk.whole_crc32c = mem.whole_crc32c;
+    disk.commit_epoch = mem.commit_epoch;
     disk.chunks.reserve(mem.chunks.size());
     for (uint32_t c = 0; c < mem.chunks.size(); ++c) {
       const std::string& payload = mem.chunks[c].data;
@@ -767,11 +793,15 @@ Status OutOfLineStore::PackCommittedToSegments() {
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
     for (const auto& [seg_id, meta] : updated_segments) {
-      segments_[seg_id] = meta;
+      segments_.insert_or_assign(seg_id, meta);
     }
     active_segment_id_ = cur_seg;
     next_segment_id_ = std::max(next_segment_id_, next_seg);
+    const uint64_t pack_epoch = ++commit_epoch_;
     for (auto& [id, disk] : packed_entries) {
+      if (disk.commit_epoch == 0) {
+        disk.commit_epoch = pack_epoch;
+      }
       committed_disk_.emplace(id, std::move(disk));
       committed_mem_.erase(id);
     }
@@ -838,6 +868,7 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
   }
   std::unordered_map<uint64_t, SegmentMeta> loaded_segs;
   loaded_segs.reserve(seg_count);
+  std::vector<std::pair<std::string, uint64_t>> segments_to_truncate;
   for (uint32_t i = 0; i < seg_count; ++i) {
     SegmentMeta m;
     if (!ReadU64(&data, &m.segment_id) || !ReadU64(&data, &m.committed_end) ||
@@ -859,6 +890,9 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
         file_size < static_cast<int64_t>(m.committed_end)) {
       return StatusError(StatusCode::kCorrupt,
                          "truncated blob segment file: " + path);
+    }
+    if (file_size > static_cast<int64_t>(m.committed_end)) {
+      segments_to_truncate.emplace_back(path, m.committed_end);
     }
     loaded_segs.emplace(m.segment_id, m);
   }
@@ -914,14 +948,81 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
                        "trailing bytes in out-of-line directory");
   }
 
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  next_segment_id_ = next_seg;
-  active_segment_id_ = active_seg;
-  segments_ = std::move(loaded_segs);
-  committed_disk_ = std::move(loaded_vals);
-  committed_mem_.clear();
-  pending_by_txn_.clear();
-  recovery_staging_.clear();
+  std::unordered_set<uint64_t> referenced_segs;
+  std::unordered_set<uint64_t> pinned_segs;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    next_segment_id_ = next_seg;
+    active_segment_id_ = active_seg;
+    segments_ = std::move(loaded_segs);
+    committed_disk_ = std::move(loaded_vals);
+    committed_mem_.clear();
+    pending_by_txn_.clear();
+    recovery_staging_.clear();
+    referenced_segs.reserve(segments_.size());
+    for (const auto& [sid, meta] : segments_) {
+      (void)meta;
+      referenced_segs.insert(sid);
+    }
+    pinned_segs = CollectPinnedSegmentsLocked();
+  }
+
+  // Startup cleanup: truncate crash-leftover unsealed tail bytes on referenced
+  // segments back to their manifest committed_end.
+  for (const auto& [path, committed_end] : segments_to_truncate) {
+    std::error_code ec;
+    std::filesystem::resize_file(path, committed_end, ec);
+    if (ec) {
+      LOG(WARN) << "LoadDirectory: failed to truncate unsealed tail of " << path
+                << " to " << committed_end << " bytes: " << ec.message();
+    }
+  }
+
+  // Startup cleanup: unlink orphan `<db_filename>.blob.<seg_id>` files left
+  // behind by a crashed pre-manifest write that are neither referenced by the
+  // loaded manifest nor pinned by any active reader.
+  const std::filesystem::path db_path(db_name_);
+  const std::string db_filename = db_path.filename().string();
+  if (!db_filename.empty()) {
+    const std::filesystem::path parent_dir = db_path.has_parent_path()
+                                                 ? db_path.parent_path()
+                                                 : std::filesystem::path(".");
+    const std::string prefix = db_filename + ".blob.";
+    std::error_code dir_ec;
+    for (std::filesystem::directory_iterator it(parent_dir, dir_ec), end;
+         !dir_ec && it != end; it.increment(dir_ec)) {
+      std::error_code file_ec;
+      if (!it->is_regular_file(file_ec) || file_ec) {
+        continue;
+      }
+      const std::string fname = it->path().filename().string();
+      if (!fname.starts_with(prefix) || fname.size() <= prefix.size()) {
+        continue;
+      }
+      const std::string_view suffix(fname.data() + prefix.size(),
+                                    fname.size() - prefix.size());
+      uint64_t seg_id = 0;
+      const auto [ptr, parse_ec] = std::from_chars(
+          suffix.data(), suffix.data() + suffix.size(), seg_id, 10);
+      if (parse_ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+        continue;
+      }
+      if (referenced_segs.contains(seg_id) || pinned_segs.contains(seg_id)) {
+        continue;
+      }
+      std::error_code rm_ec;
+      std::filesystem::remove(it->path(), rm_ec);
+      if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
+        LOG(WARN) << "LoadDirectory: failed to remove orphan blob segment "
+                  << it->path().string() << ": " << rm_ec.message();
+      }
+    }
+    if (dir_ec) {
+      LOG(WARN) << "LoadDirectory: failed to scan directory "
+                << parent_dir.string()
+                << " for orphan blob segments: " << dir_ec.message();
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -930,6 +1031,7 @@ void OutOfLineStore::ResetInMemory() {
     std::lock_guard<std::mutex> lock(dir_mu_);
     next_segment_id_ = 1;
     active_segment_id_ = 0;
+    commit_epoch_ = 0;
     segments_.clear();
     committed_disk_.clear();
     committed_mem_.clear();
@@ -961,7 +1063,8 @@ std::unordered_set<uint64_t> OutOfLineStore::CollectPinnedSegmentsLocked()
 StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
     const std::unordered_set<OutOfLineValueId, OutOfLineValueIdHash>& live_ids,
     size_t move_budget_bytes,
-    const std::unordered_set<uint64_t>& extra_pinned_segments) {
+    const std::unordered_set<uint64_t>& extra_pinned_segments,
+    uint64_t gc_cutoff_epoch) {
   // First pack any committed in-memory values so everything live is on disk.
   RETURN_IF_FAIL(PackCommittedToSegments());
 
@@ -988,9 +1091,20 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   }
 
   // Drop dead value entries and tally per-segment live frame bytes L.
+  // Entries committed after `gc_cutoff_epoch` (during the mark scan) or with
+  // chunks residing in any pinned segment are preserved so concurrent commits
+  // and pinned readers can always resolve their chunks safely.
   std::unordered_map<uint64_t, uint64_t> live_bytes_by_seg;
   for (auto it = disk_snap.begin(); it != disk_snap.end();) {
-    if (!live_ids.contains(it->first)) {
+    bool pinned_entry = false;
+    for (const ChunkLoc& loc : it->second.chunks) {
+      if (pinned.contains(loc.segment_id)) {
+        pinned_entry = true;
+        break;
+      }
+    }
+    const bool protected_by_epoch = it->second.commit_epoch > gc_cutoff_epoch;
+    if (!live_ids.contains(it->first) && !pinned_entry && !protected_by_epoch) {
       ++result.dead_values_removed;
       it = disk_snap.erase(it);
       continue;
@@ -1060,9 +1174,14 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
   const size_t seg_cap =
       std::max<size_t>(4096, segment_capacity_.load(std::memory_order_relaxed));
   uint64_t cur_seg = active_seg;
-  uint64_t cur_offset = cur_seg != 0 && segs_snap.contains(cur_seg)
-                            ? segs_snap[cur_seg].committed_end
-                            : 0;
+  uint64_t cur_offset = 0;
+  if (cur_seg != 0) {
+    if (const auto sit = segs_snap.find(cur_seg); sit != segs_snap.end()) {
+      cur_offset = sit->second.committed_end;
+    } else {
+      cur_seg = 0;
+    }
+  }
   std::unordered_set<uint64_t> dirty_segments;
 
   if (!compact_segments.empty()) {
@@ -1078,13 +1197,11 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
         if (cur_seg == 0 ||
             (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
           if (cur_seg != 0) {
-            segs_snap[cur_seg].sealed = true;
+            GetOrInitSegmentMeta(segs_snap, cur_seg).sealed = true;
           }
           cur_seg = next_seg++;
           cur_offset = 0;
-          SegmentMeta fresh;
-          fresh.segment_id = cur_seg;
-          segs_snap.emplace(cur_seg, fresh);
+          GetOrInitSegmentMeta(segs_snap, cur_seg);
         }
         uint32_t crc = 0;
         uint32_t written_len = 0;
@@ -1096,7 +1213,7 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
         loc.payload_length = static_cast<uint32_t>(chunk_buf.size());
         loc.crc32c = crc;
         cur_offset += written_len;
-        SegmentMeta& dst_meta = segs_snap[cur_seg];
+        SegmentMeta& dst_meta = GetOrInitSegmentMeta(segs_snap, cur_seg);
         dst_meta.committed_end = cur_offset;
         dst_meta.stored_frame_bytes += written_len;
         dirty_segments.insert(cur_seg);

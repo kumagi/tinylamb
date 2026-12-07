@@ -63,6 +63,13 @@
 
 namespace tinylamb {
 
+namespace {
+// Upper bound on an encoded LSM index key (well below PageLsmStore's
+// kMaxDecodedBlockBytes = 64 MiB) so oversized keys are rejected at write time
+// rather than failing lazily during flush/compaction.
+constexpr size_t kMaxIndexKeyBytes = 16ULL * 1024ULL * 1024ULL;
+}  // namespace
+
 Encoder& operator<<(Encoder& e, const Table::IndexValueType& v) {
   e << v.pos << v.include;
   return e;
@@ -188,6 +195,11 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
         include_values.push_back(row[i]);
       }
       std::string key = new_index.GenerateKey(row);
+      if (key.size() > kMaxIndexKeyBytes) {
+        undo();
+        return StatusError(StatusCode::kTooBigData,
+                           "index key exceeds maximum size");
+      }
       const size_t est_bytes = key.size() + sizeof(IndexValueType) +
                                (include_values.size() * sizeof(Value)) + 64;
       const bool within_cap =
@@ -1555,16 +1567,17 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
         ASSIGN_OR_RETURN(std::vector<OutOfLineRef>, parsed_refs,
                          Row::ExtractOutOfLineRefs(original_image, schema_));
         original_ool_refs = std::move(parsed_refs);
-        if (original_row.values_.empty() ||
-            original_row.values_.size() != schema_.ColumnCount()) {
-          const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-          Row actual;
-          ASSIGN_OR_RETURN(size_t, consumed,
-                           actual.TryDeserializeWithResolver(
-                               original_image, schema_, &resolver));
-          (void)consumed;
-          original_row = std::move(actual);
-        }
+        // Always decode the actual visible slot image for out-of-line rows
+        // instead of trusting a caller-supplied hint, so a stale or mismatched
+        // hint can never cause an unchanged-column check to reuse a wrong
+        // OutOfLineValueId.
+        const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+        Row actual;
+        ASSIGN_OR_RETURN(size_t, consumed,
+                         actual.TryDeserializeWithResolver(original_image,
+                                                           schema_, &resolver));
+        (void)consumed;
+        original_row = std::move(actual);
       } else if (original_row.values_.empty() ||
                  original_row.values_.size() != schema_.ColumnCount() ||
                  original_row.CheckSerializable() != Status::kSuccess) {
@@ -2341,6 +2354,10 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
   }
   BPlusTree bpt(idx.pid_);
   const std::string key = idx.GenerateKey(new_row);
+  if (key.size() > kMaxIndexKeyBytes) {
+    return StatusError(StatusCode::kTooBigData,
+                       "index key exceeds maximum size");
+  }
   // Most indexes have no INCLUDE columns; avoid the per-insert vector
   // allocation in that common case.
   Row include;
