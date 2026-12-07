@@ -5668,8 +5668,10 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(SelectStatement* select,
                 *lt == *rt) {
               return true;
             }
-            return (*lt == ValueType::kInt64 || *lt == ValueType::kDouble) &&
-                   (*rt == ValueType::kInt64 || *rt == ValueType::kDouble);
+            return (*lt == ValueType::kInt64 || *lt == ValueType::kDouble ||
+                    *lt == ValueType::kNumeric) &&
+                   (*rt == ValueType::kInt64 || *rt == ValueType::kDouble ||
+                    *rt == ValueType::kNumeric);
           }
           default:
             return false;

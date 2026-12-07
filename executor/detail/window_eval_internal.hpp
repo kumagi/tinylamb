@@ -163,7 +163,7 @@ struct WindowColTypeSummary {
 
   void Observe(const Value& v) {
     if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.IsCaseInsensitive()) {
+        v.type == ValueType::kNumeric || v.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
     if (v.IsNull()) {
@@ -213,12 +213,13 @@ struct WindowColTypeSummary {
       col->SetInterval(is_interval);
       col->SetUnsigned(is_unsigned);
       if (saw_unsafe || type == ValueType::kArray ||
-          type == ValueType::kStruct) {
+          type == ValueType::kStruct || type == ValueType::kNumeric) {
         *all_uniform = false;
       }
     } else if (saw_unsafe || col->Type() == ValueType::kNull ||
                col->Type() == ValueType::kArray ||
-               col->Type() == ValueType::kStruct) {
+               col->Type() == ValueType::kStruct ||
+               col->Type() == ValueType::kNumeric) {
       *all_uniform = false;
     }
   }

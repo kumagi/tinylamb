@@ -370,7 +370,7 @@ class ColumnCollector {
     if (lowest_.size() == kBoundaryValueCount &&
         CompareForOrderBy(lowest_.back().value, value) < 0 &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
-         value.type == ValueType::kDate)) {
+         value.type == ValueType::kDate || value.type == ValueType::kNumeric)) {
       return;
     }
     for (size_t i = 0; i < lowest_.size(); ++i) {
@@ -396,7 +396,7 @@ class ColumnCollector {
     if (highest_.size() == kBoundaryValueCount &&
         CompareForOrderBy(value, highest_.back().value) < 0 &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
-         value.type == ValueType::kDate)) {
+         value.type == ValueType::kDate || value.type == ValueType::kNumeric)) {
       return;
     }
     for (size_t i = 0; i < highest_.size(); ++i) {
@@ -463,6 +463,8 @@ long double Position(const Value& value) {
       return static_cast<long double>(value.value.int_value);
     case ValueType::kDouble:
       return static_cast<long double>(value.value.double_value);
+    case ValueType::kNumeric:
+      return static_cast<long double>(value.AsNumeric().ToDouble());
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       long double position = 0;
@@ -476,6 +478,7 @@ long double Position(const Value& value) {
       return position;
     }
     case ValueType::kArray:
+    case ValueType::kStruct:
     case ValueType::kNull:
       return 0;
   }
@@ -500,6 +503,18 @@ std::optional<Value> CoerceValue(const Value& value, ValueType type) {
         // was UB (typically wrapping to INT64_MIN).
         integer >= -9223372036854775808.0 && integer < 9223372036854775808.0) {
       return Value(static_cast<int64_t>(integer));
+    }
+  }
+  if (type == ValueType::kNumeric && value.type == ValueType::kInt64) {
+    return Value::Numeric(value.IsUnsigned()
+                              ? Numeric128::FromUint64(static_cast<uint64_t>(
+                                    value.value.int_value))
+                              : Numeric128::FromInt64(value.value.int_value));
+  }
+  if (type == ValueType::kNumeric && value.type == ValueType::kDouble) {
+    if (auto num = Numeric128::FromDouble(value.value.double_value);
+        num.HasValue()) {
+      return Value::Numeric(num.Value());
     }
   }
   return std::nullopt;
@@ -739,6 +754,9 @@ std::optional<double> ExtractNumericConstant(const Expression& expr) {
     return val.IsUnsigned()
                ? static_cast<double>(static_cast<uint64_t>(val.value.int_value))
                : static_cast<double>(val.value.int_value);
+  }
+  if (val.type == ValueType::kNumeric) {
+    return val.AsNumeric().ToDouble();
   }
   return std::nullopt;
 }
@@ -2509,6 +2527,8 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
       case ValueType::kVarChar:
       case ValueType::kBytes:
       case ValueType::kArray:
+      case ValueType::kStruct:
+      case ValueType::kNumeric:
         decoder >> count >> distinct;
         break;
       case ValueType::kNull:

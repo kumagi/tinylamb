@@ -1026,8 +1026,7 @@ TEST_F(SqlFunctionCoverageTest, BytesOverloadsOfStringFunctions) {
                Value::Bytes("a"));
   ExpectScalar("SELECT LEFT(CAST('abcdef' AS BYTES), 2)", Value::Bytes("ab"));
   ExpectScalar("SELECT RIGHT(CAST('abcdef' AS BYTES), 2)", Value::Bytes("ef"));
-  ExpectScalar("SELECT REPEAT(CAST('ab' AS BYTES), 3)",
-               Value::Bytes("ababab"));
+  ExpectScalar("SELECT REPEAT(CAST('ab' AS BYTES), 3)", Value::Bytes("ababab"));
   ExpectScalar("SELECT LPAD(CAST('x' AS BYTES), 3, CAST('ab' AS BYTES))",
                Value::Bytes("abx"));
   ExpectScalar("SELECT RPAD(CAST('x' AS BYTES), 3, CAST('ab' AS BYTES))",
@@ -1047,7 +1046,7 @@ TEST_F(SqlFunctionCoverageTest, BytesOverloadsOfStringFunctions) {
       "CAST('xy' AS BYTES))",
       Value("xyc"));
   ExpectScalar("SELECT SPLIT(CAST('a,b' AS BYTES), CAST(',' AS BYTES))",
-               Value::Array({Value("a"), Value("b")}, "STRING"));
+               Value::Array({Value::Bytes("a"), Value::Bytes("b")}, "BYTES"));
   ExpectScalar("SELECT CONCAT(CAST('a' AS BYTES), CAST('b' AS BYTES))",
                Value::Bytes("ab"));
   ExpectScalar(

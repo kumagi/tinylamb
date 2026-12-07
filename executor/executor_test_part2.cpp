@@ -638,7 +638,7 @@ TEST_F(ExecutorTest, RelationalAggregateInUnaryAndCase) {
   // Aggregate in the CASE else-clause (when-clauses carry no aggregate).
   const auto aggregate_else =
       RelationalRun(*rs_,
-                    "SELECT CASE WHEN key > 0 THEN 1 ELSE COUNT(*) END FROM "
+                    "SELECT CASE WHEN 1 = 0 THEN 1 ELSE COUNT(*) END FROM "
                     "SampleTable;");
   ASSERT_EQ(aggregate_else.size(), 1U);
   EXPECT_EQ(aggregate_else[0][0], Value(4));

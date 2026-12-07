@@ -357,7 +357,7 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
     total += sizeof(ColumnVector);
     total += col.NullBitmap().size() * sizeof(uint64_t);
     if (col.IsHeterogeneous() || col.Type() == ValueType::kArray ||
-        col.Type() == ValueType::kStruct) {
+        col.Type() == ValueType::kStruct || col.Type() == ValueType::kNumeric) {
       for (size_t r = 0; r < col.Size(); ++r) {
         total += EstimateValueMemoryBytes(col.ValueAt(r));
       }
@@ -381,6 +381,7 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         break;
     }
   }
@@ -442,7 +443,7 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
     const Collation coll = col.ColumnCollation();
     const bool use_fallback =
         col.IsHeterogeneous() || vt == ValueType::kArray ||
-        vt == ValueType::kStruct ||
+        vt == ValueType::kStruct || vt == ValueType::kNumeric ||
         (vt == ValueType::kVarChar && coll != Collation::kNone);
 
     bool any_null = false;
@@ -649,6 +650,7 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
       }
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         // Handled by `use_fallback`.
         break;
     }
@@ -746,7 +748,7 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
     uint8_t flags = 0;
     RETURN_IF_FAIL(ReadPod(src, &raw_type));
     RETURN_IF_FAIL(ReadPod(src, &flags));
-    if (raw_type > static_cast<uint8_t>(ValueType::kStruct)) {
+    if (raw_type > static_cast<uint8_t>(ValueType::kNumeric)) {
       return StatusError(StatusCode::kCorrupt,
                          "invalid ValueType in DataChunk frame");
     }
@@ -1085,6 +1087,7 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
       }
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         return StatusError(StatusCode::kCorrupt,
                            "unexpected non-fallback nested column");
     }
@@ -1112,7 +1115,7 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
   for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
     if (col.IsHeterogeneous() || col.Type() == ValueType::kArray ||
-        col.Type() == ValueType::kStruct) {
+        col.Type() == ValueType::kStruct || col.Type() == ValueType::kNumeric) {
       bytes += EstimateValueMemoryBytes(col.ValueAt(r)) + 16;
       continue;
     }
@@ -1130,6 +1133,7 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
       case ValueType::kNull:
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kNumeric:
         break;
     }
   }

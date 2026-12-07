@@ -380,6 +380,10 @@ void AppendMemcomparableValue(const Value& value, std::string* output) {
       }
       return;
     }
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      output->append(value.EncodeMemcomparableFormat());
+      return;
   }
 }
 

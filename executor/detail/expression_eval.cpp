@@ -1492,6 +1492,8 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
             inferred_type = "STRING";
           } else if (val.type == ValueType::kDouble) {
             inferred_type = "DOUBLE";
+          } else if (val.type == ValueType::kNumeric) {
+            inferred_type = "NUMERIC";
           } else if (val.type == ValueType::kDate) {
             inferred_type = "DATE";
           } else if (val.IsArray()) {

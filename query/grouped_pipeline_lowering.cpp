@@ -50,6 +50,27 @@ ValueType InferExprValueType(const Expression& expr, const Schema& schema) {
       return schema.GetColumn(static_cast<size_t>(off)).Type();
     }
   }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    const Value& val = expr->AsConstantValue().GetValue();
+    if (!val.IsNull()) {
+      return val.type;
+    }
+  }
+  if (expr->Type() == TypeTag::kCastExp) {
+    return expr->AsCastExpression().TargetValueType();
+  }
+  if (expr->Type() == TypeTag::kAggregateExp) {
+    const auto& agg = expr->AsAggregateExpression();
+    if ((agg.GetType() == AggregationType::kSum ||
+         agg.GetType() == AggregationType::kAvg ||
+         agg.GetType() == AggregationType::kMin ||
+         agg.GetType() == AggregationType::kMax ||
+         agg.GetType() == AggregationType::kAnyValue) &&
+        agg.Child() != nullptr &&
+        InferExprValueType(agg.Child(), schema) == ValueType::kNumeric) {
+      return ValueType::kNumeric;
+    }
+  }
   try {
     switch (expr->ResultType(schema).GetType()) {
       case TypeTag::kInteger:

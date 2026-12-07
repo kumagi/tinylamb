@@ -810,8 +810,8 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
 }
 
 namespace {
-// Canonicalize INT64 signedness tags on write so heap rows and index keys agree
-// with Column::IsUnsigned() (matching Row::TryDeserialize).
+// Canonicalize INT64 signedness tags and NUMERIC cells on write so heap rows
+// and index keys agree with the table schema (matching Row::TryDeserialize).
 const Row* CanonicalizeIntSignForSchema(const Schema& schema, const Row* row,
                                         Row* scratch) {
   bool mismatch = false;
@@ -819,6 +819,11 @@ const Row* CanonicalizeIntSignForSchema(const Schema& schema, const Row* row,
     const Column& col = schema.GetColumn(i);
     if (col.Type() == ValueType::kInt64 && !(*row)[i].IsNull() &&
         (*row)[i].IsUnsigned() != col.IsUnsigned()) {
+      mismatch = true;
+      break;
+    }
+    if (col.Type() == ValueType::kNumeric && !(*row)[i].IsNull() &&
+        (*row)[i].type != ValueType::kNumeric) {
       mismatch = true;
       break;
     }
@@ -835,6 +840,12 @@ const Row* CanonicalizeIntSignForSchema(const Schema& schema, const Row* row,
         scratch->values_[i].SetUnsigned();
       } else {
         scratch->values_[i].SetCollation(0);
+      }
+    } else if (col.Type() == ValueType::kNumeric && !(*scratch)[i].IsNull() &&
+               (*scratch)[i].type != ValueType::kNumeric) {
+      Value coerced = scratch->values_[i];
+      if (col.ValidateAndCoerceValue(&coerced) == Status::kSuccess) {
+        scratch->values_[i] = std::move(coerced);
       }
     }
   }
@@ -1448,6 +1459,9 @@ bool KeyColumnChanged(const Value& a, const Value& b) {
              a.ArrayElements() != b.ArrayElements();
     case ValueType::kStruct:
       return a.StructFields() != b.StructFields();
+    case ValueType::kNumeric:
+      return Numeric128::Compare(a.value.numeric_value,
+                                 b.value.numeric_value) != 0;
     case ValueType::kNull:
       return false;
   }

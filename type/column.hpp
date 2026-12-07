@@ -85,8 +85,14 @@ class Column {
       is_bool_ = false;
       integer_bits_ = 64;
     }
-    if (type_ != ValueType::kDouble) {
+    if (type_ != ValueType::kDouble && type_ != ValueType::kNumeric) {
       numeric_kind_ = DeclaredNumericKind::kNone;
+      numeric_precision_ = 0;
+      numeric_scale_ = kUnspecifiedNumericScale;
+    } else if (type_ == ValueType::kNumeric &&
+               numeric_kind_ != DeclaredNumericKind::kNumeric &&
+               numeric_kind_ != DeclaredNumericKind::kBigNumeric) {
+      numeric_kind_ = DeclaredNumericKind::kNumeric;
       numeric_precision_ = 0;
       numeric_scale_ = kUnspecifiedNumericScale;
     }
@@ -148,13 +154,26 @@ class Column {
   [[nodiscard]] DeclaredNumericKind GetDeclaredNumericKind() const {
     return numeric_kind_;
   }
+  [[nodiscard]] bool IsNumericColumn() const {
+    return type_ == ValueType::kNumeric ||
+           (type_ == ValueType::kDouble &&
+            (numeric_kind_ == DeclaredNumericKind::kNumeric ||
+             numeric_kind_ == DeclaredNumericKind::kBigNumeric));
+  }
   [[nodiscard]] bool IsFloat32() const {
     return type_ == ValueType::kDouble &&
            numeric_kind_ == DeclaredNumericKind::kFloat32;
   }
   void SetDeclaredNumericKind(DeclaredNumericKind kind) {
-    numeric_kind_ =
-        type_ == ValueType::kDouble ? kind : DeclaredNumericKind::kNone;
+    if (type_ == ValueType::kDouble) {
+      numeric_kind_ = kind;
+    } else if (type_ == ValueType::kNumeric) {
+      numeric_kind_ = (kind == DeclaredNumericKind::kBigNumeric)
+                          ? DeclaredNumericKind::kBigNumeric
+                          : DeclaredNumericKind::kNumeric;
+    } else {
+      numeric_kind_ = DeclaredNumericKind::kNone;
+    }
     if (numeric_kind_ != DeclaredNumericKind::kNumeric &&
         numeric_kind_ != DeclaredNumericKind::kBigNumeric) {
       numeric_precision_ = 0;
@@ -174,7 +193,7 @@ class Column {
     return numeric_scale_ != kUnspecifiedNumericScale;
   }
   void SetNumericParameters(uint8_t precision, uint8_t scale) {
-    if (type_ != ValueType::kDouble) {
+    if (type_ != ValueType::kDouble && type_ != ValueType::kNumeric) {
       numeric_precision_ = 0;
       numeric_scale_ = kUnspecifiedNumericScale;
       return;
@@ -203,6 +222,9 @@ class Column {
 
   [[nodiscard]] bool NeedsWriteValidation() const {
     if (type_ == ValueType::kInt64 && (unsigned_ || integer_bits_ != 64)) {
+      return true;
+    }
+    if (type_ == ValueType::kNumeric) {
       return true;
     }
     if (type_ == ValueType::kDouble &&

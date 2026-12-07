@@ -3265,6 +3265,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             return "ARRAY<" + v.ArrayElementSqlType() + ">";
           case ValueType::kStruct:
             return "STRUCT";
+          case ValueType::kNumeric:
+            return "NUMERIC";
           default:
             return "";
         }
@@ -6409,6 +6411,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (val.type == ValueType::kDouble) {
       return val.value.double_value;
     }
+    if (val.type == ValueType::kNumeric) {
+      return val.value.numeric_value.ToDouble();
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        fname + " requires numeric argument");
   };
@@ -6433,6 +6438,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].type == ValueType::kDouble) {
       return Value(std::fabs(arguments[0].value.double_value));
+    }
+    if (arguments[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, res, arguments[0].value.numeric_value.Abs());
+      return Value::Numeric(res);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "ABS requires numeric argument");
@@ -6459,6 +6468,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return Value(v);
       }
       return Value(v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+    }
+    if (arguments[0].type == ValueType::kNumeric) {
+      return Value::Numeric(
+          Numeric128::FromInt64(arguments[0].value.numeric_value.Sign(), 0));
     }
     return StatusError(StatusCode::kInvalidArgument,
                        "SIGN requires numeric argument");
@@ -6529,6 +6542,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return Value(*truncated);
     }
+    if (arguments[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, res,
+                       arguments[0].value.numeric_value.Trunc(digits));
+      return Value::Numeric(res);
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        name + " requires numeric argument");
   }
@@ -6545,6 +6563,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].type == ValueType::kDouble) {
       return Value(std::ceil(arguments[0].value.double_value));
+    }
+    if (arguments[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, res,
+                       arguments[0].value.numeric_value.Ceil());
+      return Value::Numeric(res);
     }
     return StatusError(StatusCode::kInvalidArgument,
                        name + " requires numeric argument");
@@ -6563,6 +6586,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].type == ValueType::kDouble) {
       return Value(std::floor(arguments[0].value.double_value));
     }
+    if (arguments[0].type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, res,
+                       arguments[0].value.numeric_value.Floor());
+      return Value::Numeric(res);
+    }
     return StatusError(StatusCode::kInvalidArgument,
                        "FLOOR requires numeric argument");
   }
@@ -6573,6 +6601,35 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
+    }
+    if ((arguments[0].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kNumeric) &&
+        (arguments[0].type == ValueType::kNumeric ||
+         arguments[0].type == ValueType::kInt64) &&
+        (arguments[1].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kInt64)) {
+      const Numeric128 lhs =
+          arguments[0].type == ValueType::kNumeric
+              ? arguments[0].value.numeric_value
+              : (arguments[0].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[0].value.int_value))
+                     : Numeric128::FromInt64(arguments[0].value.int_value));
+      const Numeric128 rhs =
+          arguments[1].type == ValueType::kNumeric
+              ? arguments[1].value.numeric_value
+              : (arguments[1].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[1].value.int_value))
+                     : Numeric128::FromInt64(arguments[1].value.int_value));
+      if (rhs.IsZero()) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero in MOD");
+      }
+      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(lhs, rhs));
+      ASSIGN_OR_RETURN(Numeric128, q_trunc, q.Trunc(0));
+      ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(q_trunc, rhs));
+      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(lhs, prod));
+      return Value::Numeric(rem);
     }
     if (arguments[0].type == ValueType::kInt64 &&
         arguments[1].type == ValueType::kInt64) {
@@ -6667,14 +6724,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                    ? static_cast<double>(
                          static_cast<uint64_t>(arguments[0].value.int_value))
                    : static_cast<double>(arguments[0].value.int_value))
-            : arguments[0].value.double_value;
+            : (arguments[0].type == ValueType::kNumeric
+                   ? arguments[0].value.numeric_value.ToDouble()
+                   : arguments[0].value.double_value);
     const double r =
         arguments[1].type == ValueType::kInt64
             ? (arguments[1].IsUnsigned()
                    ? static_cast<double>(
                          static_cast<uint64_t>(arguments[1].value.int_value))
                    : static_cast<double>(arguments[1].value.int_value))
-            : arguments[1].value.double_value;
+            : (arguments[1].type == ValueType::kNumeric
+                   ? arguments[1].value.numeric_value.ToDouble()
+                   : arguments[1].value.double_value);
     if (l < 0.0 && !std::isinf(l) && !std::isnan(r) && std::floor(r) != r) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Floating point error in function: POW");
@@ -7116,6 +7177,33 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       return Value(arguments[0].value.int_value / arguments[1].value.int_value);
     }
+    if ((arguments[0].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kNumeric) &&
+        (arguments[0].type == ValueType::kNumeric ||
+         arguments[0].type == ValueType::kInt64) &&
+        (arguments[1].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kInt64)) {
+      const Numeric128 lhs =
+          arguments[0].type == ValueType::kNumeric
+              ? arguments[0].value.numeric_value
+              : (arguments[0].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[0].value.int_value))
+                     : Numeric128::FromInt64(arguments[0].value.int_value));
+      const Numeric128 rhs =
+          arguments[1].type == ValueType::kNumeric
+              ? arguments[1].value.numeric_value
+              : (arguments[1].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[1].value.int_value))
+                     : Numeric128::FromInt64(arguments[1].value.int_value));
+      if (rhs.IsZero()) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero in DIV");
+      }
+      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(lhs, rhs));
+      ASSIGN_OR_RETURN(Numeric128, q_trunc, q.Trunc(0));
+      return Value::Numeric(q_trunc);
+    }
     ASSIGN_OR_RETURN(double, l, to_numeric_double(arguments[0], "DIV"));
     ASSIGN_OR_RETURN(double, r, to_numeric_double(arguments[1], "DIV"));
     if (r == 0.0) {
@@ -7138,6 +7226,33 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "safe_divide" &&
+        (arguments[0].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kNumeric) &&
+        (arguments[0].type == ValueType::kNumeric ||
+         arguments[0].type == ValueType::kInt64) &&
+        (arguments[1].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kInt64)) {
+      const Numeric128 lhs =
+          arguments[0].type == ValueType::kNumeric
+              ? arguments[0].value.numeric_value
+              : (arguments[0].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[0].value.int_value))
+                     : Numeric128::FromInt64(arguments[0].value.int_value));
+      const Numeric128 rhs =
+          arguments[1].type == ValueType::kNumeric
+              ? arguments[1].value.numeric_value
+              : (arguments[1].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[1].value.int_value))
+                     : Numeric128::FromInt64(arguments[1].value.int_value));
+      auto res = Numeric128::Divide(lhs, rhs);
+      if (!res.HasValue()) {
+        return Value();
+      }
+      return Value::Numeric(res.Value());
     }
     ASSIGN_OR_RETURN(double, l, to_numeric_double(arguments[0], name));
     ASSIGN_OR_RETURN(double, r, to_numeric_double(arguments[1], name));
@@ -7165,11 +7280,41 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     if ((arguments[0].type != ValueType::kInt64 &&
-         arguments[0].type != ValueType::kDouble) ||
+         arguments[0].type != ValueType::kDouble &&
+         arguments[0].type != ValueType::kNumeric) ||
         (arguments[1].type != ValueType::kInt64 &&
-         arguments[1].type != ValueType::kDouble)) {
+         arguments[1].type != ValueType::kDouble &&
+         arguments[1].type != ValueType::kNumeric)) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires numeric arguments");
+    }
+    if ((arguments[0].type == ValueType::kNumeric ||
+         arguments[1].type == ValueType::kNumeric) &&
+        arguments[0].type != ValueType::kDouble &&
+        arguments[1].type != ValueType::kDouble) {
+      const Numeric128 lhs =
+          arguments[0].type == ValueType::kNumeric
+              ? arguments[0].value.numeric_value
+              : (arguments[0].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[0].value.int_value))
+                     : Numeric128::FromInt64(arguments[0].value.int_value));
+      const Numeric128 rhs =
+          arguments[1].type == ValueType::kNumeric
+              ? arguments[1].value.numeric_value
+              : (arguments[1].IsUnsigned()
+                     ? Numeric128::FromUint64(
+                           static_cast<uint64_t>(arguments[1].value.int_value))
+                     : Numeric128::FromInt64(arguments[1].value.int_value));
+      StatusOr<Numeric128> res =
+          name_view == "safe_add"
+              ? Numeric128::Add(lhs, rhs)
+              : (name_view == "safe_subtract" ? Numeric128::Subtract(lhs, rhs)
+                                              : Numeric128::Multiply(lhs, rhs));
+      if (!res.HasValue()) {
+        return Value();
+      }
+      return Value::Numeric(res.Value());
     }
     if (arguments[0].type == ValueType::kInt64 &&
         arguments[1].type == ValueType::kInt64) {
@@ -7241,14 +7386,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                    ? static_cast<double>(
                          static_cast<uint64_t>(arguments[0].value.int_value))
                    : static_cast<double>(arguments[0].value.int_value))
-            : arguments[0].value.double_value;
+            : (arguments[0].type == ValueType::kNumeric
+                   ? arguments[0].value.numeric_value.ToDouble()
+                   : arguments[0].value.double_value);
     const double r =
         arguments[1].type == ValueType::kInt64
             ? (arguments[1].IsUnsigned()
                    ? static_cast<double>(
                          static_cast<uint64_t>(arguments[1].value.int_value))
                    : static_cast<double>(arguments[1].value.int_value))
-            : arguments[1].value.double_value;
+            : (arguments[1].type == ValueType::kNumeric
+                   ? arguments[1].value.numeric_value.ToDouble()
+                   : arguments[1].value.double_value);
     // SAFE_* suppresses the overflow error (finite inputs producing inf), but
     // must not swallow a NaN/Inf already present in an input: IEEE propagation
     // is the answer, not an error to mask. Keep the finite-inputs +
@@ -7270,9 +7419,17 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return Value();
     }
     if (arguments[0].type != ValueType::kInt64 &&
-        arguments[0].type != ValueType::kDouble) {
+        arguments[0].type != ValueType::kDouble &&
+        arguments[0].type != ValueType::kNumeric) {
       return StatusError(StatusCode::kInvalidArgument,
                          "SAFE_NEGATE requires numeric argument");
+    }
+    if (arguments[0].type == ValueType::kNumeric) {
+      auto res = arguments[0].value.numeric_value.Negate();
+      if (!res.HasValue()) {
+        return Value();
+      }
+      return Value::Numeric(res.Value());
     }
     if (arguments[0].type == ValueType::kInt64) {
       if (arguments[0].IsUnsigned()) {
@@ -7459,6 +7616,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           return std::string(element.value.varchar_value);
         case ValueType::kDate:
           return FormatDateDays(element.value.int_value);
+        case ValueType::kNumeric:
+          return element.value.numeric_value.ToString();
         case ValueType::kArray:
           return StatusError(StatusCode::kInvalidArgument,
                              "ARRAY_TO_STRING cannot format nested arrays");
@@ -7628,6 +7787,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
             return el.IsUnsigned() ? "UINT64" : "INT64";
           case ValueType::kDouble:
             return "FLOAT64";
+          case ValueType::kNumeric:
+            return "NUMERIC";
           case ValueType::kVarChar:
             return el.IsInterval() ? "INTERVAL" : "STRING";
           case ValueType::kDate:

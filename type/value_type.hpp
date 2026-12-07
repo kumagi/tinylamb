@@ -32,6 +32,7 @@ enum class ValueType : uint8_t {
   kArray,
   kBytes,
   kStruct,
+  kNumeric,
 };
 
 // Title-case display labels, pinned by value_test.cpp. Deliberately different
@@ -55,6 +56,8 @@ inline std::string_view ValueTypeToString(ValueType type) {
       return "Bytes";
     case ValueType::kStruct:
       return "Struct";
+    case ValueType::kNumeric:
+      return "Numeric";
   }
   return "unknown value type";
 }
@@ -77,6 +80,8 @@ inline std::string_view ElementSqlTypeName(ValueType type) {
       return "BYTES";
     case ValueType::kStruct:
       return "STRUCT";
+    case ValueType::kNumeric:
+      return "NUMERIC";
     default:
       return {};
   }

@@ -58,9 +58,9 @@ TEST_F(RelationalRegressionTest, ProjectedColumnStoresKeepQueriesEquivalent) {
       "SELECT SUM(n),AVG(n),MIN(n),MAX(n) FROM ProjectionCache",
       "SELECT k,COUNT(DISTINCT n) d FROM ProjectionCache WHERE k>5 GROUP BY k "
       "ORDER BY d DESC,k LIMIT 20",
-      "SELECT REGEXP_REPLACE(s,'[0-9]+','') k,COUNT(*) "
+      "SELECT REGEXP_REPLACE(s,'[0-9]+','') s_prefix,COUNT(*) "
       "c,MIN(s),AVG(BYTE_LENGTH(s)) FROM ProjectionCache WHERE s<>'' GROUP BY "
-      "k HAVING c>10 ORDER BY k",
+      "s_prefix HAVING c>10 ORDER BY s_prefix",
       "SELECT k,n FROM ProjectionCache WHERE n>90 ORDER BY n DESC,k LIMIT 20",
       "SELECT COUNT(DISTINCT n) FROM ProjectionCache WHERE k>200",
       "SELECT k,AVG(CAST(BYTE_LENGTH(plain) AS FLOAT64)) l,COUNT(*) c FROM "

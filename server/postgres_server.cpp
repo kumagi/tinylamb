@@ -5493,11 +5493,12 @@ class PostgresServer::
           columns[i].pg_type_oid = 700;  // float4
           columns[i].pg_type_length = 4;
           columns[i].pg_type_modifier = -1;
-        } else if (col.GetDeclaredNumericKind() ==
+        } else if (col.Type() == ValueType::kNumeric ||
+                   col.GetDeclaredNumericKind() ==
                        DeclaredNumericKind::kNumeric ||
                    col.GetDeclaredNumericKind() ==
                        DeclaredNumericKind::kBigNumeric) {
-          columns[i].pg_type_oid = 1700;  // numeric
+          columns[i].pg_type_oid = pgwire::kPgNumericTypeOid;  // numeric
           columns[i].pg_type_length = -1;
           if (col.NumericPrecision() > 0) {
             const int32_t scale = col.HasNumericScale()
@@ -5531,6 +5532,12 @@ class PostgresServer::
           columns[i].pg_type_length = -1;
           columns[i].pg_type_modifier = -1;
         }
+      }
+      if (columns[i].pg_type_oid == 0 &&
+          columns[i].type == ValueType::kNumeric) {
+        columns[i].pg_type_oid = pgwire::kPgNumericTypeOid;
+        columns[i].pg_type_length = -1;
+        columns[i].pg_type_modifier = -1;
       }
       if ((columns[i].pg_type_oid == 0 || columns[i].pg_type_oid == 17) &&
           i < sample.values_.size() && sample[i].IsVector()) {

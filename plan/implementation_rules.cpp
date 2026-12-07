@@ -394,6 +394,7 @@ std::optional<Value> MinNonNullValueForColumn(const Column& col) {
     case ValueType::kNull:
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       return std::nullopt;
   }
   return std::nullopt;

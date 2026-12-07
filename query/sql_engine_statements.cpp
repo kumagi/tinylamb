@@ -3759,6 +3759,21 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
               break;
             }
           }
+        } else if (vtype == ValueType::kDouble) {
+          bool saw_numeric = false;
+          bool saw_double = false;
+          for (const auto& row : rows) {
+            if (i < row.Count() && !row[i].IsNull()) {
+              if (row[i].type == ValueType::kNumeric) {
+                saw_numeric = true;
+              } else if (row[i].type == ValueType::kDouble) {
+                saw_double = true;
+              }
+            }
+          }
+          if (saw_numeric && !saw_double) {
+            vtype = ValueType::kNumeric;
+          }
         }
         if (vtype == ValueType::kStruct) {
           vtype = ValueType::kVarChar;
@@ -5257,6 +5272,21 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
           break;
         }
       }
+    } else if (vtype == ValueType::kDouble) {
+      bool saw_numeric = false;
+      bool saw_double = false;
+      for (const auto& row : rows) {
+        if (i < row.Count() && !row[i].IsNull()) {
+          if (row[i].type == ValueType::kNumeric) {
+            saw_numeric = true;
+          } else if (row[i].type == ValueType::kDouble) {
+            saw_double = true;
+          }
+        }
+      }
+      if (saw_numeric && !saw_double) {
+        vtype = ValueType::kNumeric;
+      }
     }
     if (vtype == ValueType::kStruct) {
       vtype = ValueType::kVarChar;
@@ -5273,6 +5303,9 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
       if (row[i].type == ValueType::kStruct &&
           table.GetSchema().GetColumn(i).Type() == ValueType::kVarChar) {
         row[i] = Value(row[i].AsString());
+      } else {
+        RETURN_IF_FAIL(
+            table.GetSchema().GetColumn(i).ValidateAndCoerceValue(&row[i]));
       }
     }
     RETURN_IF_FAIL(table.Insert(ctx.txn_, row).GetStatus());

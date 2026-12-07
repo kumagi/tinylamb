@@ -1408,4 +1408,86 @@ TEST(PostgresProtocolTest, BoolOidEncodesTextAndBinaryDistinctFromInt8) {
   EXPECT_EQ(chunk_bin, bin_true + bin_false);
 }
 
+TEST(PostgresProtocolTest, NumericOid1700EncodesPgBase10000Binary) {
+  const std::vector<ColumnDescription> cols = {
+      {.name = "n", .type = ValueType::kNumeric},
+  };
+
+  const std::string desc = RowDescription(cols, {1});
+
+  ASSERT_EQ(desc[0], 'T');
+  ASSERT_EQ(ReadUint16(desc, 5).Value(), 1U);
+  size_t off = desc.find('\0', 7) + 1 + 6;
+  EXPECT_EQ(ReadUint32(desc, off).Value(), kPgNumericTypeOid);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), -1);
+  EXPECT_EQ(ReadUint16(desc, off + 10).Value(), 1U);
+
+  const Numeric128 n_1_5 = Numeric128::Parse("1.5", 38, 1).Value();
+  const Numeric128 n_neg = Numeric128::Parse("-12345.6789", 38, 4).Value();
+  const Numeric128 n_zero = Numeric128::Zero(0);
+  const Numeric128 n_max38 =
+      Numeric128::Parse("99999999999999999999999999999999999999", 38, 0)
+          .Value();
+
+  const std::string bin_1_5 = DataRow(Row({Value::Numeric(n_1_5)}), {1}, cols);
+  const std::string expected_1_5_payload(
+      "\x00\x02\x00\x00\x00\x00\x00\x01\x00\x01\x13\x88", 12);
+
+  ASSERT_EQ(ReadUint16(bin_1_5, 5).Value(), 1U);
+  ASSERT_EQ(ReadUint32(bin_1_5, 7).Value(), 12U);
+  EXPECT_EQ(bin_1_5.substr(11, 12), expected_1_5_payload);
+
+  const std::string bin_neg = DataRow(Row({Value::Numeric(n_neg)}), {1}, cols);
+  const uint32_t neg_len = ReadUint32(bin_neg, 7).Value();
+  ASSERT_EQ(neg_len, 14U);
+  const auto decoded_neg =
+      Numeric128::FromPgBinary(bin_neg.substr(11, neg_len));
+  ASSERT_TRUE(decoded_neg.HasValue());
+  EXPECT_EQ(decoded_neg.Value(), n_neg);
+  EXPECT_EQ(ReadUint16(bin_neg, 11).Value(), 3U);       // ndigits
+  EXPECT_EQ(ReadUint16(bin_neg, 13).Value(), 1U);       // weight
+  EXPECT_EQ(ReadUint16(bin_neg, 15).Value(), 0x4000U);  // sign (negative)
+  EXPECT_EQ(ReadUint16(bin_neg, 17).Value(), 4U);       // dscale
+
+  const std::string bin_zero =
+      DataRow(Row({Value::Numeric(n_zero)}), {1}, cols);
+  ASSERT_EQ(ReadUint32(bin_zero, 7).Value(), 8U);
+  EXPECT_EQ(bin_zero.substr(11, 8),
+            std::string("\x00\x00\x00\x00\x00\x00\x00\x00", 8));
+
+  const std::string text_max38 =
+      DataRow(Row({Value::Numeric(n_max38)}), {0}, cols);
+  const std::string bin_max38 =
+      DataRow(Row({Value::Numeric(n_max38)}), {1}, cols);
+  ASSERT_EQ(ReadUint32(text_max38, 7).Value(), 38U);
+  EXPECT_EQ(text_max38.substr(11, 38),
+            "99999999999999999999999999999999999999");
+  const uint32_t max38_len = ReadUint32(bin_max38, 7).Value();
+  const auto decoded_max38 =
+      Numeric128::FromPgBinary(bin_max38.substr(11, max38_len));
+  ASSERT_TRUE(decoded_max38.HasValue());
+  EXPECT_EQ(decoded_max38.Value(), n_max38);
+
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kNumeric});
+  chunk.Append(Row({Value::Numeric(n_1_5)}));
+  chunk.Append(Row({Value::Numeric(n_neg)}));
+  chunk.Append(Row({Value::Numeric(n_zero)}));
+  chunk.Append(Row({Value::Numeric(n_max38)}));
+  std::string chunk_bin;
+  size_t written = 0;
+
+  ASSERT_EQ(
+      AppendDataRowsFromChunk(&chunk_bin, chunk, 0, 4, 0, {1}, &written, cols),
+      Status::kSuccess);
+
+  EXPECT_EQ(written, 4U);
+  EXPECT_EQ(chunk_bin, bin_1_5 + bin_neg + bin_zero + bin_max38);
+
+  const auto bound = BindSqlParameters("SELECT $1", {kPgNumericTypeOid}, {1},
+                                       {expected_1_5_payload});
+  ASSERT_TRUE(bound.HasValue());
+  EXPECT_EQ(bound.Value(), "SELECT NUMERIC '1.5'");
+}
+
 }  // namespace tinylamb::pgwire

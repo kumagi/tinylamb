@@ -203,7 +203,8 @@ struct ColumnarColumn {
     has_null = false;
     ResetEncodingState();
     ClearFlatVectors();
-    if (value_type == ValueType::kArray || value_type == ValueType::kStruct) {
+    if (value_type == ValueType::kArray || value_type == ValueType::kStruct ||
+        value_type == ValueType::kNumeric) {
       is_uniform = false;
       fallback.reserve(reserve_rows);
       return;
@@ -628,7 +629,8 @@ struct ColumnarColumn {
                      bool interval_flag, size_t prev_rows) {
     if (encoding == Encoding::kConstant && const_is_null &&
         type == ValueType::kNull && value_type != ValueType::kArray &&
-        value_type != ValueType::kStruct && value_type != ValueType::kNull) {
+        value_type != ValueType::kStruct && value_type != ValueType::kNumeric &&
+        value_type != ValueType::kNull) {
       type = value_type;
       is_unsigned = unsigned_flag;
       is_interval = interval_flag;
@@ -640,7 +642,7 @@ struct ColumnarColumn {
     }
     if (!is_uniform || type != ValueType::kNull ||
         value_type == ValueType::kArray || value_type == ValueType::kStruct ||
-        value_type == ValueType::kNull) {
+        value_type == ValueType::kNumeric || value_type == ValueType::kNull) {
       return false;
     }
     Init(value_type, unsigned_flag, interval_flag, prev_rows + 1);
@@ -805,14 +807,15 @@ struct ColumnarColumn {
       return;
     }
     if (type == ValueType::kNull && v.type != ValueType::kArray &&
-        v.type != ValueType::kStruct && !v.IsCaseInsensitive() &&
+        v.type != ValueType::kStruct && v.type != ValueType::kNumeric &&
+        !v.IsCaseInsensitive() &&
         (v.type == ValueType::kVarChar
              ? (v.Collation() == 0 || v.IsInterval())
              : (v.Collation() == 0 || v.IsUnsigned()))) {
       UpgradeNullTo(v.type, v.IsUnsigned(), v.IsInterval(), prev_rows);
     }
     if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.type != type ||
+        v.type == ValueType::kNumeric || v.type != type ||
         (v.type == ValueType::kInt64 &&
          ((is_unsigned && !v.IsUnsigned()) ||
           (!is_unsigned && v.Collation() != 0))) ||

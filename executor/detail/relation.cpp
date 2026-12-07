@@ -973,12 +973,14 @@ bool ColumnTypeTracker::FinalizeColumns(
       columns[i].SetUnsigned(merged.is_unsigned);
       if (merged.saw_unsafe || merged.type == ValueType::kNull ||
           merged.type == ValueType::kArray ||
-          merged.type == ValueType::kStruct) {
+          merged.type == ValueType::kStruct ||
+          merged.type == ValueType::kNumeric) {
         all_uniform = false;
       }
     } else if (merged.saw_unsafe || columns[i].Type() == ValueType::kNull ||
                columns[i].Type() == ValueType::kArray ||
-               columns[i].Type() == ValueType::kStruct) {
+               columns[i].Type() == ValueType::kStruct ||
+               columns[i].Type() == ValueType::kNumeric) {
       all_uniform = false;
     }
   }

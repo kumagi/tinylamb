@@ -411,6 +411,8 @@ inline StatusOr<std::string> TryToJsonText(
                                                         : "\"-Infinity\"");
       }
       return FormatDoubleShortest(value.value.double_value);
+    case ValueType::kNumeric:
+      return value.AsNumeric().ToString();
     case ValueType::kNull:
       return std::string("null");
     case ValueType::kArray: {

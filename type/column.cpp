@@ -31,6 +31,7 @@
 #include "common/log_message.hpp"
 #include "common/string_util.hpp"
 #include "constraint.hpp"
+#include "type/numeric.hpp"
 #include "type/vector.hpp"
 #include "value_type.hpp"
 
@@ -47,12 +48,16 @@ size_t CountUtf8CodePoints(std::string_view text) {
 Column::Column(ColumnName name, ValueType type, Constraint cst, uint8_t scale)
     : col_name_(std::move(name)),
       type_(type),
+      numeric_kind_(type == ValueType::kNumeric ? DeclaredNumericKind::kNumeric
+                                                : DeclaredNumericKind::kNone),
       constraint_(std::move(cst)),
       scale_(scale) {}
 Column::Column(std::string_view name, ValueType type, Constraint cst,
                uint8_t scale)
     : col_name_(ColumnName(name)),
       type_(type),
+      numeric_kind_(type == ValueType::kNumeric ? DeclaredNumericKind::kNumeric
+                                                : DeclaredNumericKind::kNone),
       constraint_(std::move(cst)),
       scale_(scale) {}
 
@@ -150,6 +155,23 @@ std::string Column::CastTargetTypeName() const {
     }
     case ValueType::kDate:
       return "DATE";
+    case ValueType::kNumeric: {
+      if (numeric_kind_ == DeclaredNumericKind::kBigNumeric) {
+        if (numeric_precision_ == 0 && !HasNumericScale()) {
+          return "BIGNUMERIC";
+        }
+        if (numeric_precision_ == 0) {
+          return "BIGNUMERIC(MAX," + std::to_string(numeric_scale_) + ")";
+        }
+        return "BIGNUMERIC(" + std::to_string(numeric_precision_) + "," +
+               std::to_string(numeric_scale_) + ")";
+      }
+      if (numeric_precision_ == 0) {
+        return "NUMERIC";
+      }
+      return "NUMERIC(" + std::to_string(numeric_precision_) + "," +
+             std::to_string(numeric_scale_) + ")";
+    }
     default:
       return "STRING";
   }
@@ -194,6 +216,61 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
       }
     }
     return Status::kSuccess;
+  }
+  if (type_ == ValueType::kNumeric) {
+    uint8_t p = numeric_precision_;
+    uint8_t s = numeric_scale_;
+    if (p == 0 && (!HasNumericScale() || s == 0)) {
+      p = Numeric128::kDefaultPrecision;
+      s = Numeric128::kDefaultScale;
+    } else {
+      if (p == 0 || p > Numeric128::kMaxPrecision) {
+        p = Numeric128::kDefaultPrecision;
+      }
+      if (!HasNumericScale()) {
+        s = Numeric128::kDefaultScale;
+      }
+      if (s > p) {
+        s = p;
+      }
+    }
+    if (value->type == ValueType::kNumeric) {
+      ASSIGN_OR_RETURN(Numeric128, rescaled,
+                       value->value.numeric_value.Rescale(p, s));
+      *value = Value::Numeric(rescaled);
+      return Status::kSuccess;
+    }
+    if (value->type == ValueType::kInt64) {
+      if (value->IsUnsigned()) {
+        ASSIGN_OR_RETURN(
+            Numeric128, num,
+            Numeric128::TryFromUint64(
+                static_cast<uint64_t>(value->value.int_value), p, s));
+        *value = Value::Numeric(num);
+      } else {
+        ASSIGN_OR_RETURN(
+            Numeric128, num,
+            Numeric128::TryFromInt64(value->value.int_value, p, s));
+        *value = Value::Numeric(num);
+      }
+      return Status::kSuccess;
+    }
+    if (value->type == ValueType::kDouble) {
+      ASSIGN_OR_RETURN(Numeric128, num,
+                       Numeric128::FromDouble(value->value.double_value, p, s));
+      *value = Value::Numeric(num);
+      return Status::kSuccess;
+    }
+    if (value->type == ValueType::kVarChar && !value->IsInterval()) {
+      ASSIGN_OR_RETURN(Numeric128, num,
+                       Numeric128::Parse(value->value.varchar_value, p, s));
+      *value = Value::Numeric(num);
+      return Status::kSuccess;
+    }
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "cannot coerce " + std::string(ValueTypeToString(value->type)) +
+            " to " + CastTargetTypeName() + " for column " + col_name_.name);
   }
   if (type_ == ValueType::kDouble) {
     if (value->type == ValueType::kInt64) {
@@ -356,10 +433,11 @@ Decoder& operator>>(Decoder& e, Column& c) {
 
   const bool is_int64 = raw_type == static_cast<uint8_t>(ValueType::kInt64);
   const bool is_double = raw_type == static_cast<uint8_t>(ValueType::kDouble);
+  const bool is_numeric = raw_type == static_cast<uint8_t>(ValueType::kNumeric);
   const bool is_varchar = raw_type == static_cast<uint8_t>(ValueType::kVarChar);
   const bool is_bytes = raw_type == static_cast<uint8_t>(ValueType::kBytes);
 
-  bool valid = raw_type <= static_cast<uint8_t>(ValueType::kBytes);
+  bool valid = raw_type <= static_cast<uint8_t>(ValueType::kNumeric);
   if (is_unsigned && !is_int64) {
     valid = false;
   }
@@ -374,7 +452,10 @@ Decoder& operator>>(Decoder& e, Column& c) {
       (raw_collation != 0 && (!is_varchar || is_interval))) {
     valid = false;
   }
-  if (raw_numeric_kind > 3 || (raw_numeric_kind != 0 && !is_double)) {
+  if (raw_numeric_kind > 3 ||
+      (raw_numeric_kind != 0 && !is_double && !is_numeric) ||
+      (is_numeric && raw_numeric_kind ==
+                         static_cast<uint8_t>(DeclaredNumericKind::kFloat32))) {
     valid = false;
   }
   if (is_int64) {

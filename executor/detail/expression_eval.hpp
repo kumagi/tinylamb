@@ -209,6 +209,8 @@ struct AggregateAccumulator {
   // `total` only carries double inputs.
   int64_t int_total = 0;
   bool total_is_double = false;
+  Numeric128 numeric_total = Numeric128::Zero(0);
+  bool total_is_numeric = false;
   // UINT64 values share the INT64 storage slot; retain the SQL domain for
   // declared UINT64 columns so SUM can detect unsigned overflow instead of
   // summing the signed bit pattern.

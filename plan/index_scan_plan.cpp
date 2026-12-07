@@ -433,7 +433,8 @@ bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
       !DoubleKeyOrderIsSound()) {
     return false;
   }
-  // ARRAY/STRUCT memcomparable keys are count-first whereas ORDER BY is lexicographic.
+  // ARRAY/STRUCT memcomparable keys are count-first whereas ORDER BY is
+  // lexicographic.
   for (size_t i = 0; i < expressions.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
     if (off >= 0) {
@@ -681,6 +682,7 @@ std::optional<Value> MinNonNullValueForColumn(const Column& col) {
     case ValueType::kNull:
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kNumeric:
       return std::nullopt;
   }
   return std::nullopt;
@@ -765,9 +767,8 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
       if (offset >= 0 && pattern != nullptr && !pattern->IsNull() &&
           pattern->type == ValueType::kVarChar) {
         const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        const bool col_ci =
-            col.GetCollation() ==
-            static_cast<uint8_t>(Collation::kCaseInsensitive);
+        const bool col_ci = col.GetCollation() ==
+                            static_cast<uint8_t>(Collation::kCaseInsensitive);
         const bool pattern_ok =
             col_ci ? pattern->Collation() !=
                          static_cast<uint8_t>(Collation::kBinary)

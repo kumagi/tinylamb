@@ -731,7 +731,7 @@ TEST(GoogleSqlAstTest, CreateTableColumnTypes) {
   ASSERT_EQ(create.Columns().size(), 10);
   EXPECT_EQ(create.Columns()[0].Type(), ValueType::kInt64);
   EXPECT_EQ(create.Columns()[1].Type(), ValueType::kDouble);
-  EXPECT_EQ(create.Columns()[2].Type(), ValueType::kDouble);
+  EXPECT_EQ(create.Columns()[2].Type(), ValueType::kNumeric);
   EXPECT_EQ(create.Columns()[3].Type(), ValueType::kDouble);
   EXPECT_EQ(create.Columns()[4].Type(), ValueType::kVarChar);
   EXPECT_EQ(create.Columns()[5].Type(), ValueType::kVarChar);
@@ -820,7 +820,7 @@ TEST(GoogleSqlAstTest, CreateTableExtendedColumnTypes) {
   EXPECT_EQ(create.Columns()[3].Type(), ValueType::kDouble);
   EXPECT_EQ(create.Columns()[4].Type(), ValueType::kBytes);
   EXPECT_EQ(create.Columns()[5].Type(), ValueType::kVarChar);
-  EXPECT_EQ(create.Columns()[6].Type(), ValueType::kDouble);
+  EXPECT_EQ(create.Columns()[6].Type(), ValueType::kNumeric);
 }
 
 TEST(GoogleSqlAstTest, InsertWithAndWithoutColumnList) {
@@ -1836,8 +1836,9 @@ TEST(GoogleSqlAstTest, CreateTableTypeParametersAndFloat32Validation) {
   EXPECT_EQ(create.Columns()[4].NumericPrecision(), 10U);
   EXPECT_EQ(create.Columns()[4].NumericScale(), 2U);
   ASSERT_TRUE(create.Columns()[4].DefaultValue().has_value());
-  EXPECT_DOUBLE_EQ(create.Columns()[4].DefaultValue()->value.double_value,
-                   12.35);
+  EXPECT_EQ(create.Columns()[4].DefaultValue()->type, ValueType::kNumeric);
+  EXPECT_EQ(create.Columns()[4].DefaultValue()->AsNumeric().ToString(),
+            "12.35");
 
   EXPECT_EQ(create.Columns()[5].GetDeclaredNumericKind(),
             DeclaredNumericKind::kBigNumeric);

@@ -572,32 +572,41 @@ Status ValidateGroupedColumns(
   std::unordered_set<std::string> grouped_expr_strings;
   std::unordered_set<std::string> pk_grouped_relations;
 
-  const auto register_group_expr = [&](const Expression& g) {
-    if (!g) {
-      return;
-    }
-    grouped_expr_strings.insert(g->ToString());
-    grouped_expr_strings.insert(canonicalize_expr(g));
-    if (g->Type() == TypeTag::kColumnValue) {
-      const ColumnName& gcol = g->AsColumnValue().GetColumnName();
-      if (std::optional<slot_t> slot = LocalColumnOffset(input_schema, gcol);
-          slot.has_value()) {
-        grouped_slots.insert(*slot);
-        const Column& col_meta = input_schema.GetColumn(*slot);
-        if (IsUniqueNotNullKey(col_meta)) {
-          pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
+  const std::function<void(const Expression&)> register_group_expr =
+      [&](const Expression& g) {
+        if (!g) {
+          return;
         }
-      } else if (gcol.schema.empty()) {
-        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
-          if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
-                               gcol.name)) {
-            pk_grouped_relations.insert(AsciiToLower(gcol.name));
-            break;
+        grouped_expr_strings.insert(g->ToString());
+        grouped_expr_strings.insert(canonicalize_expr(g));
+        if (g->Type() == TypeTag::kFunctionCallExp) {
+          const FunctionCallExpression& call = g->AsFunctionCallExpression();
+          if (IdentifierEquals(call.FuncName(), "collate") &&
+              call.Args().size() == 2 && call.Args()[0]) {
+            register_group_expr(call.Args()[0]);
           }
         }
-      }
-    }
-  };
+        if (g->Type() == TypeTag::kColumnValue) {
+          const ColumnName& gcol = g->AsColumnValue().GetColumnName();
+          if (std::optional<slot_t> slot =
+                  LocalColumnOffset(input_schema, gcol);
+              slot.has_value()) {
+            grouped_slots.insert(*slot);
+            const Column& col_meta = input_schema.GetColumn(*slot);
+            if (IsUniqueNotNullKey(col_meta)) {
+              pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
+            }
+          } else if (gcol.schema.empty()) {
+            for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+              if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
+                                   gcol.name)) {
+                pk_grouped_relations.insert(AsciiToLower(gcol.name));
+                break;
+              }
+            }
+          }
+        }
+      };
 
   if (!statement.IsGroupAll()) {
     for (const Expression& g : statement.GroupBy()) {
@@ -605,10 +614,20 @@ Status ValidateGroupedColumns(
         continue;
       }
       register_group_expr(g);
-      if (g->Type() == TypeTag::kColumnValue) {
-        const ColumnName& gcol = g->AsColumnValue().GetColumnName();
-        if (gcol.schema.empty() &&
-            !LocalColumnOffset(input_schema, gcol).has_value()) {
+      Expression unwrapped = g;
+      while (unwrapped && unwrapped->Type() == TypeTag::kFunctionCallExp) {
+        const FunctionCallExpression& call =
+            unwrapped->AsFunctionCallExpression();
+        if (IdentifierEquals(call.FuncName(), "collate") &&
+            call.Args().size() == 2 && call.Args()[0]) {
+          unwrapped = call.Args()[0];
+        } else {
+          break;
+        }
+      }
+      if (unwrapped && unwrapped->Type() == TypeTag::kColumnValue) {
+        const ColumnName& gcol = unwrapped->AsColumnValue().GetColumnName();
+        if (gcol.schema.empty()) {
           if (Expression alias_expr = resolve_select_alias(gcol.name)) {
             register_group_expr(alias_expr);
           }

@@ -345,6 +345,12 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     }
   }
 
+  if (value.type == ValueType::kNumeric ||
+      pred.constant.type == ValueType::kNumeric) {
+    StatusOr<Value> cmp = TryBinary(pred.op, value, pred.constant);
+    return exact(std::move(cmp));
+  }
+
   const auto as_double = [](const Value& v) -> std::optional<double> {
     if (v.type == ValueType::kDouble) {
       return v.value.double_value;
@@ -604,10 +610,12 @@ std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
   // a comparison of day counts. Leave it to the checked evaluator.
   if ((target_col.Type() == ValueType::kDate &&
        (compiled.constant.type == ValueType::kInt64 ||
-        compiled.constant.type == ValueType::kDouble)) ||
+        compiled.constant.type == ValueType::kDouble ||
+        compiled.constant.type == ValueType::kNumeric)) ||
       (compiled.constant.type == ValueType::kDate &&
        (target_col.Type() == ValueType::kInt64 ||
-        target_col.Type() == ValueType::kDouble))) {
+        target_col.Type() == ValueType::kDouble ||
+        target_col.Type() == ValueType::kNumeric))) {
     return std::nullopt;
   }
   if (is_like && compiled.constant.type == ValueType::kVarChar &&
@@ -635,10 +643,12 @@ std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
   {
     const ValueType col_type = target_col.Type();
     const ValueType const_type = compiled.constant.type;
-    const bool numeric_col =
-        col_type == ValueType::kInt64 || col_type == ValueType::kDouble;
-    const bool numeric_const =
-        const_type == ValueType::kInt64 || const_type == ValueType::kDouble;
+    const bool numeric_col = col_type == ValueType::kInt64 ||
+                             col_type == ValueType::kDouble ||
+                             col_type == ValueType::kNumeric;
+    const bool numeric_const = const_type == ValueType::kInt64 ||
+                               const_type == ValueType::kDouble ||
+                               const_type == ValueType::kNumeric;
     if ((numeric_col && const_type == ValueType::kVarChar) ||
         (col_type == ValueType::kVarChar &&
          (numeric_const || const_type == ValueType::kDate))) {

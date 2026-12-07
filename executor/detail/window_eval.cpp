@@ -339,6 +339,9 @@ double NumericOf(const Value& value) {
   if (value.type == ValueType::kDouble) {
     return value.value.double_value;
   }
+  if (value.type == ValueType::kNumeric) {
+    return value.value.numeric_value.ToDouble();
+  }
   if (value.type == ValueType::kInt64) {
     return static_cast<double>(value.value.int_value);
   }
@@ -368,6 +371,8 @@ std::string ElementSqlTypeOf(const Value& value) {
       return value.IsUnsigned() ? "UINT64" : "INT64";
     case ValueType::kDouble:
       return "FLOAT64";
+    case ValueType::kNumeric:
+      return "NUMERIC";
     case ValueType::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
     case ValueType::kDate:

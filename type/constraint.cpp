@@ -43,10 +43,13 @@ size_t EncoderValueSize(const Value& v) {
     case ValueType::kDate:
     case ValueType::kDouble:
       return sizeof(uint8_t) + sizeof(int64_t);
+    case ValueType::kNumeric:
+      return sizeof(uint8_t) + Numeric128::kSerializedSize;
     case ValueType::kVarChar:
     case ValueType::kBytes:
       // Encoder string_view layout: bin_size_t length prefix + bytes.
-      return sizeof(uint8_t) + sizeof(bin_size_t) + v.value.varchar_value.size();
+      return sizeof(uint8_t) + sizeof(bin_size_t) +
+             v.value.varchar_value.size();
     case ValueType::kArray: {
       // Encoder layout: element SQL type as string_view, then the element
       // vector as a uint64 count followed by recursively encoded Values.

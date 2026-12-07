@@ -231,6 +231,9 @@ std::string EncodeStructJson(
           }
         }
         break;
+      case ValueType::kNumeric:
+        text = value.AsNumeric().ToString();
+        break;
       case ValueType::kDate:
         text = value.AsString();
         is_string = true;

@@ -1211,6 +1211,14 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       }
       continue;
     }
+    if ((upper_c == 'N' && KeywordAt(sql, i, "NUMERIC")) ||
+        (upper_c == 'D' && KeywordAt(sql, i, "DECIMAL")) ||
+        (upper_c == 'B' && (KeywordAt(sql, i, "BIGNUMERIC") ||
+                            KeywordAt(sql, i, "BIGDECIMAL")))) {
+      // Exact decimal literals (NUMERIC '...', CAST(1.005 AS NUMERIC(10,2)))
+      // must parse verbatim rather than passing through double parameter slots.
+      result.templatable = false;
+    }
     if ((upper_c == 'C' || upper_c == 'D') &&
         (KeywordAt(sql, i, "CREATE") || KeywordAt(sql, i, "DROP"))) {
       // Only a statement-leading CREATE/DROP is DDL. A column, alias or table

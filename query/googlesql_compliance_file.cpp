@@ -1055,6 +1055,8 @@ std::string FormatComplianceValue(const Value& value) {
       return std::string{buffer.data(),
                          static_cast<size_t>(ptr - buffer.data())};
     }
+    case ValueType::kNumeric:
+      return value.AsNumeric().ToString();
     case ValueType::kVarChar:
     case ValueType::kBytes:
       return std::string(value.value.varchar_value);
@@ -1791,6 +1793,40 @@ bool ComplianceValueMatches(const Value& actual, std::string_view expected) {
     } catch (const std::exception&) {
       return false;
     }
+  }
+  if (actual.type == ValueType::kNumeric) {
+    const Numeric128 got_num = actual.AsNumeric();
+    if (got_num.ToString() == want) {
+      return true;
+    }
+    if (auto parsed = Numeric128::Parse(want, Numeric128::kDefaultPrecision,
+                                        Numeric128::kDefaultScale);
+        parsed.HasValue() &&
+        Numeric128::Compare(got_num, parsed.Value()) == 0) {
+      return true;
+    }
+    if (auto parsed_int = Numeric128::Parse(want, Numeric128::kMaxPrecision, 0);
+        parsed_int.HasValue() &&
+        Numeric128::Compare(got_num, parsed_int.Value()) == 0) {
+      return true;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const double parsed_d = std::strtod(want.c_str(), &end);
+    if (end != want.c_str() && *end == '\0' && std::isfinite(parsed_d)) {
+      if (got_num.CompareWithDouble(parsed_d) == 0) {
+        return true;
+      }
+      const double got_d = got_num.ToDouble();
+      const double scale =
+          std::max(std::max(std::fabs(got_d), std::fabs(parsed_d)),
+                   std::numeric_limits<double>::min());
+      if (std::fabs(got_d - parsed_d) <=
+          8.0 * std::numeric_limits<double>::epsilon() * scale) {
+        return true;
+      }
+    }
+    return false;
   }
   if (actual.type == ValueType::kDouble) {
     const std::string lower_want = ToLower(want);
