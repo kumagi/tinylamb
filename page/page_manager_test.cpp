@@ -2375,5 +2375,48 @@ TEST_F(PageManagerTest, LsmInsertBatchRejectsOversizedPrefix) {
   EXPECT_EQ(txn.Abort(), Status::kSuccess);
 }
 
+TEST_F(PageManagerTest,
+       LoadFuzzyCheckpointRejectsLegacyVersion4WithExplicitError) {
+  const std::string legacy_path = prefix_ + ".v4.db";
+  std::string bytes("TLSMCKP1", 8);
+  const auto append_u32 = [&](uint32_t v) {
+    bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const auto append_u64 = [&](uint64_t v) {
+    bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  append_u32(4U);
+  append_u64(1U);
+  append_u64(1U);
+  append_u32(0U);
+  append_u64(0U);
+  append_u32(0U);
+  append_u64(0U);
+  append_u64(10U);
+  append_u32(0U);
+  bytes.append("\xFF\xFE\xFD\xFC", 4);
+  const uint32_t crc = Crc32C(bytes.data(), bytes.size());
+  append_u32(crc);
+  {
+    std::ofstream out(legacy_path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, legacy_pm,
+                        PageManager::Create(legacy_path, 64, true));
+  lsn_t replay_start = 42;
+  bool loaded = true;
+
+  const Status status = legacy_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
+
+  EXPECT_EQ(status, Status::kCorrupt);
+  EXPECT_EQ(status.GetMessage(),
+            "unsupported checkpoint format version 4 (expected 5)");
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(replay_start, 0U);
+  legacy_pm.reset();
+  std::ignore = std::remove(legacy_path.c_str());
+}
+
 }  // namespace
 }  // namespace tinylamb

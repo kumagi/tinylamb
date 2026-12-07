@@ -161,7 +161,7 @@ def is_higher_better(key: str) -> bool:
     lowered = key.lower()
     if any(word in lowered for word in ("error", "fail", "drop")):
         return False
-    return any(re.search(rf"(?<![a-z0-9]){token}(?![a-z0-9])", key)
+    return any(re.search(rf"(?<![a-z0-9]){token}(?![a-z0-9])", lowered)
                for token in HIGHER_IS_BETTER_TOKENS)
 
 

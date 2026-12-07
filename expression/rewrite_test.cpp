@@ -3569,14 +3569,18 @@ TEST(ExpressionAuditTest, RewriteKeepsUnknownColumnTypeErrors) {
 }
 
 TEST(ExpressionAuditTest, SyntheticJsonNodesOwnRawText) {
-  auto scalar =
-      json_doc::family::JValFromSqlValue(Value(int64_t{1234567890123456789}));
+  auto scalar_or = json_doc::family::TryJValFromSqlValue(
+      Value(int64_t{1234567890123456789}));
+  ASSERT_TRUE(scalar_or.HasValue()) << scalar_or.GetStatus();
+  const auto& scalar = scalar_or.Value();
   EXPECT_EQ(scalar.raw, "1234567890123456789");
   EXPECT_EQ(json_doc::LaxToString(scalar), Value("1234567890123456789"));
   std::shared_ptr<json_doc::JVal> child;
   {
-    auto array = json_doc::family::JValFromSqlValue(
+    auto array_or = json_doc::family::TryJValFromSqlValue(
         Value::Array({Value(int64_t{1234567890123456789})}, "INT64"));
+    ASSERT_TRUE(array_or.HasValue()) << array_or.GetStatus();
+    const auto& array = array_or.Value();
     ASSERT_EQ(array.arr.size(), 1U);
     child = array.arr[0];
   }
