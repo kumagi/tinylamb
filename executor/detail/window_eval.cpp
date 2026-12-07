@@ -406,49 +406,56 @@ std::string CanonicalWindowArrayElementType(std::string_view type) {
   return upper;
 }
 
-// Exact first-minus-second distance comparison against `off`, used for RANGE
-// offset frame bounds. Both INT64 keys (where double conversion would lose
-// precision near 2^63) and DOUBLE keys compare in ExtendedFloat so the two
-// key types give identical frame membership for the same SQL.
-bool DistanceWithin(const Value& key, const Value& candidate, double off,
-                    bool inclusive_le) {
-  if (key.type == ValueType::kInt64 && candidate.type == ValueType::kInt64) {
-    const platform::ExtendedFloat diff =
-        FrameNumericOf(key) - FrameNumericOf(candidate);
-    const auto bound = static_cast<platform::ExtendedFloat>(off);
-    return inclusive_le ? diff <= bound : diff >= bound;
+// Returns true when `expr` contains only constant-evaluable subexpressions
+// (no column references, subqueries, aggregates, or window calls).
+bool IsConstantOffsetExpr(const Expression& expr) {
+  if (!expr) {
+    return false;
   }
-  // DOUBLE keys: promote before subtracting so the comparison uses the exact
-  // difference of the two doubles (as the INT64 branch and the
-  // INT64 comparison helpers do).  An absolute epsilon here would
-  // misclassify boundaries at magnitude ~1 -- a candidate just outside the
-  // offset would be pulled inside -- and make DOUBLE keys disagree with
-  // INT64 keys for the same RANGE frame.
-  const platform::ExtendedFloat diff =
-      static_cast<platform::ExtendedFloat>(NumericOf(key)) -
-      static_cast<platform::ExtendedFloat>(NumericOf(candidate));
-  const auto bound = static_cast<platform::ExtendedFloat>(off);
-  return inclusive_le ? diff <= bound : diff >= bound;
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+    case TypeTag::kIntervalExp:
+      return true;
+    case TypeTag::kUnaryExp:
+      return IsConstantOffsetExpr(expr->AsUnaryExpression().Child());
+    case TypeTag::kBinaryExp:
+      return IsConstantOffsetExpr(expr->AsBinaryExpression().Left()) &&
+             IsConstantOffsetExpr(expr->AsBinaryExpression().Right());
+    case TypeTag::kCastExp:
+      return IsConstantOffsetExpr(expr->AsCastExpression().Child());
+    case TypeTag::kFunctionCallExp:
+      return std::ranges::all_of(
+          expr->AsFunctionCallExpression().Args(),
+          [](const Expression& arg) { return IsConstantOffsetExpr(arg); });
+    case TypeTag::kCaseExp: {
+      const auto& ce = expr->AsCaseExpression();
+      for (const auto& [cond, res] : ce.when_clauses_) {
+        if (!IsConstantOffsetExpr(cond) || !IsConstantOffsetExpr(res)) {
+          return false;
+        }
+      }
+      return !ce.else_clause_ || IsConstantOffsetExpr(ce.else_clause_);
+    }
+    default:
+      return false;
+  }
 }
 
-// Exact candidate <= key + off / candidate >= key - off.  DESC orderings
-// mirror RANGE boundaries around the current key, which needs the flipped
-// comparisons DistanceWithin does not express; INT64 limits stay in
-// ExtendedFloat so key +/- off cannot wrap.
-bool CandidateAtMostKeyPlusOffset(const Value& candidate, const Value& key,
-                                  double off) {
-  const platform::ExtendedFloat limit =
-      FrameNumericOf(key) + static_cast<platform::ExtendedFloat>(off);
-  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-  return cand <= limit;
-}
-
-bool CandidateAtLeastKeyMinusOffset(const Value& candidate, const Value& key,
-                                    double off) {
-  const platform::ExtendedFloat limit =
-      FrameNumericOf(key) - static_cast<platform::ExtendedFloat>(off);
-  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-  return cand >= limit;
+std::optional<Value> TryEvaluateConstantOffset(const Expression& expr) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue();
+  }
+  if (!IsConstantOffsetExpr(expr)) {
+    return std::nullopt;
+  }
+  try {
+    return expr->Evaluate(Row{}, Schema{});
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 }  // namespace
@@ -740,7 +747,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
   // clamping included), so a DATE key at a month boundary keeps the same
   // window the scalar arithmetic produces.
   struct RangeBound {
-    double numeric{0};
+    platform::ExtendedFloat numeric{0};
     bool is_interval{false};
     IntervalValue interval;
   };
@@ -764,12 +771,14 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
       }
       return parsed;
     }
-    if (bound.offset->Type() != TypeTag::kConstantValue) {
+    const std::optional<Value> evaluated =
+        TryEvaluateConstantOffset(bound.offset);
+    if (!evaluated.has_value()) {
       frame_error = StatusError(StatusCode::kInvalidArgument,
                                 "RANGE offset requires one constant key");
       return std::nullopt;
     }
-    const Value& off_val = bound.offset->AsConstantValue().GetValue();
+    const Value& off_val = *evaluated;
     if (off_val.IsNull()) {
       frame_error = StatusError(
           StatusCode::kInvalidArgument,
@@ -802,14 +811,14 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                                 "RANGE offset must be numeric");
       return std::nullopt;
     }
-    const double off = NumericOf(off_val);
+    const platform::ExtendedFloat off = FrameNumericOf(off_val);
     if (std::isnan(off)) {
       frame_error = StatusError(
           StatusCode::kInvalidArgument,
           "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
       return std::nullopt;
     }
-    if (off < 0) {
+    if (off < static_cast<platform::ExtendedFloat>(0)) {
       frame_error = StatusError(StatusCode::kInvalidArgument,
                                 "Window frame offset for PRECEDING or "
                                 "FOLLOWING must be non-negative");
@@ -858,6 +867,38 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
     }
     return days;
   };
+  // Partition-order predicates against a numeric RANGE boundary `limit`.
+  // In ASC order: (NULL if nulls_first) < NaN < -inf < finite < +inf < (NULL if
+  // !nulls_first). In DESC order: (NULL if nulls_first) > +inf > finite > -inf
+  // > NaN > (NULL if !nulls_first).
+  auto at_or_after_limit = [&](const Value& candidate,
+                               platform::ExtendedFloat limit) -> bool {
+    const bool asc = window.order_by[0].ascending;
+    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
+    if (candidate.IsNull()) {
+      return !nulls_first;
+    }
+    if (candidate.type == ValueType::kDouble &&
+        std::isnan(candidate.value.double_value)) {
+      return !asc;
+    }
+    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
+    return asc ? cand >= limit : cand <= limit;
+  };
+  auto at_or_before_limit = [&](const Value& candidate,
+                                platform::ExtendedFloat limit) -> bool {
+    const bool asc = window.order_by[0].ascending;
+    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
+    if (candidate.IsNull()) {
+      return nulls_first;
+    }
+    if (candidate.type == ValueType::kDouble &&
+        std::isnan(candidate.value.double_value)) {
+      return asc;
+    }
+    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
+    return asc ? cand <= limit : cand >= limit;
+  };
   auto start_of = [&](const WindowFrameBound& bound) -> std::optional<size_t> {
     switch (bound.type) {
       case WindowFrameBoundType::kUnboundedPreceding:
@@ -903,7 +944,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           }
           return position;
         }
-        const double off = opt_bound->numeric;
+        const platform::ExtendedFloat off = opt_bound->numeric;
         // A numeric RANGE offset only makes sense over a numeric key.  A DATE
         // key falls into NumericOf's NaN path, which makes every comparison
         // silently false (empty frame / NULL SUM) instead of an error.
@@ -913,17 +954,19 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                           "RANGE numeric offset requires a numeric order key");
           return std::nullopt;
         }
-        for (size_t j = 0; j <= position; ++j) {
-          const Value& candidate = order_values[j][0];
-          if (candidate.IsNull()) {
-            continue;
-          }
-          if (asc ? DistanceWithin(key, candidate, off, true)
-                  : CandidateAtMostKeyPlusOffset(candidate, key, off)) {
+        const platform::ExtendedFloat limit =
+            asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
+        if (std::isnan(limit)) {
+          frame_error = StatusError(StatusCode::kInvalidArgument,
+                                    "RANGE offset arithmetic resulted in NaN");
+          return std::nullopt;
+        }
+        for (size_t j = 0; j < m; ++j) {
+          if (at_or_after_limit(order_values[j][0], limit)) {
             return j;
           }
         }
-        return position;
+        return std::nullopt;
       }
       case WindowFrameBoundType::kOffsetFollowing: {
         // Start bound `N FOLLOWING`: the FIRST row whose key is >=
@@ -964,7 +1007,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           // No row satisfies the bound: the frame is empty.
           return std::nullopt;
         }
-        const double off = opt_bound->numeric;
+        const platform::ExtendedFloat off = opt_bound->numeric;
         // A numeric RANGE offset only makes sense over a numeric key.  A DATE
         // key falls into NumericOf's NaN path, which makes every comparison
         // silently false (empty frame / NULL SUM) instead of an error.
@@ -974,15 +1017,15 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                           "RANGE numeric offset requires a numeric order key");
           return std::nullopt;
         }
+        const platform::ExtendedFloat limit =
+            asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
+        if (std::isnan(limit)) {
+          frame_error = StatusError(StatusCode::kInvalidArgument,
+                                    "RANGE offset arithmetic resulted in NaN");
+          return std::nullopt;
+        }
         for (size_t j = 0; j < m; ++j) {
-          const Value& candidate = order_values[j][0];
-          if (candidate.IsNull()) {
-            continue;
-          }
-          if (asc ? DistanceWithin(  // NOLINT(readability-suspicious-call-argument)
-                        candidate, key, off,
-                        false)  // (scanned, current) order is intentional.
-                  : CandidateAtMostKeyPlusOffset(candidate, key, -off)) {
+          if (at_or_after_limit(order_values[j][0], limit)) {
             return j;
           }
         }
@@ -1037,7 +1080,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           }
           return reached;
         }
-        const double off = opt_bound->numeric;
+        const platform::ExtendedFloat off = opt_bound->numeric;
         // A numeric RANGE offset only makes sense over a numeric key.  A DATE
         // key falls into NumericOf's NaN path, which makes every comparison
         // silently false (empty frame / NULL SUM) instead of an error.
@@ -1047,19 +1090,19 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                           "RANGE numeric offset requires a numeric order key");
           return std::nullopt;
         }
+        const platform::ExtendedFloat limit =
+            asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
+        if (std::isnan(limit)) {
+          frame_error = StatusError(StatusCode::kInvalidArgument,
+                                    "RANGE offset arithmetic resulted in NaN");
+          return std::nullopt;
+        }
         for (size_t j = 0; j < m; ++j) {
-          const Value& candidate = order_values[j][0];
-          if (candidate.IsNull()) {
-            continue;
-          }
-          if (asc ? DistanceWithin(  // NOLINT(readability-suspicious-call-argument)
-                        candidate, key, off,
-                        true)  // (scanned, current) order is intentional.
-                  : CandidateAtLeastKeyMinusOffset(candidate, key, off)) {
+          if (at_or_before_limit(order_values[j][0], limit)) {
             reached = j;
           }
         }
-        return reached.value_or(peer_end[position]);
+        return reached;
       }
       case WindowFrameBoundType::kUnboundedPreceding:
         // As a frame END bound this is the first row of the partition,
@@ -1113,7 +1156,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           }
           return reached;
         }
-        const double off = opt_bound->numeric;
+        const platform::ExtendedFloat off = opt_bound->numeric;
         // A numeric RANGE offset only makes sense over a numeric key.  A DATE
         // key falls into NumericOf's NaN path, which makes every comparison
         // silently false (empty frame / NULL SUM) instead of an error.
@@ -1123,30 +1166,18 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                           "RANGE numeric offset requires a numeric order key");
           return std::nullopt;
         }
-        if (off == 0.0) {
+        if (off == static_cast<platform::ExtendedFloat>(0)) {
           return peer_end[position];
         }
-        const bool key_int = key.type == ValueType::kInt64;
-        const platform::ExtendedFloat asc_limit =
-            key_int
-                ? FrameNumericOf(key) -
-                      static_cast<platform::ExtendedFloat>(off)
-                : static_cast<platform::ExtendedFloat>(NumericOf(key) - off);
-        const platform::ExtendedFloat desc_limit =
-            key_int
-                ? FrameNumericOf(key) +
-                      static_cast<platform::ExtendedFloat>(off)
-                : static_cast<platform::ExtendedFloat>(NumericOf(key) + off);
-        for (size_t j = 0; j <= position; ++j) {
-          const Value& candidate = order_values[j][0];
-          if (candidate.IsNull()) {
-            continue;
-          }
-          const platform::ExtendedFloat cand =
-              candidate.type == ValueType::kInt64
-                  ? FrameNumericOf(candidate)
-                  : static_cast<platform::ExtendedFloat>(NumericOf(candidate));
-          if (asc ? cand <= asc_limit : cand >= desc_limit) {
+        const platform::ExtendedFloat limit =
+            asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
+        if (std::isnan(limit)) {
+          frame_error = StatusError(StatusCode::kInvalidArgument,
+                                    "RANGE offset arithmetic resulted in NaN");
+          return std::nullopt;
+        }
+        for (size_t j = 0; j < m; ++j) {
+          if (at_or_before_limit(order_values[j][0], limit)) {
             reached = j;
           }
         }
@@ -2005,58 +2036,67 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     if (n == 0) {
       return stats;
     }
-    double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+    platform::ExtendedFloat sx = 0, sy = 0;
     for (const auto& [xv, yv] : pairs) {
-      sx += xv;
-      sy += yv;
-      sxx += xv * xv;
-      syy += yv * yv;
-      sxy += xv * yv;
+      sx += static_cast<platform::ExtendedFloat>(xv);
+      sy += static_cast<platform::ExtendedFloat>(yv);
     }
-    const double mx = sx / static_cast<double>(n);
-    const double my = sy / static_cast<double>(n);
-    stats.mean_arg0 = mx;
-    stats.mean_arg1 = my;
-    stats.covar_pop = (sxy / static_cast<double>(n)) - (mx * my);
-    stats.var_arg0 = (sxx / static_cast<double>(n)) - (mx * mx);
-    stats.var_arg1 = (syy / static_cast<double>(n)) - (my * my);
+    const platform::ExtendedFloat mx =
+        sx / static_cast<platform::ExtendedFloat>(n);
+    const platform::ExtendedFloat my =
+        sy / static_cast<platform::ExtendedFloat>(n);
+    platform::ExtendedFloat cxy = 0, cxx = 0, cyy = 0;
+    for (const auto& [xv, yv] : pairs) {
+      const platform::ExtendedFloat dx =
+          static_cast<platform::ExtendedFloat>(xv) - mx;
+      const platform::ExtendedFloat dy =
+          static_cast<platform::ExtendedFloat>(yv) - my;
+      cxy += dx * dy;
+      cxx += dx * dx;
+      cyy += dy * dy;
+    }
+    stats.mean_arg0 = static_cast<double>(mx);
+    stats.mean_arg1 = static_cast<double>(my);
+    stats.covar_pop =
+        static_cast<double>(cxy / static_cast<platform::ExtendedFloat>(n));
+    stats.var_arg0 =
+        static_cast<double>(cxx / static_cast<platform::ExtendedFloat>(n));
+    stats.var_arg1 =
+        static_cast<double>(cyy / static_cast<platform::ExtendedFloat>(n));
     return stats;
   };
-  auto frame_variance = [&](bool samp) -> StatusOr<Value> {
+  auto frame_variance = [&](bool samp, bool take_sqrt) -> StatusOr<Value> {
     if (non_null.empty()) {
       return Value();
     }
     const size_t n = non_null.size();
-    double mean = 0.0;
-    for (const Value& value : non_null) {
-      ASSIGN_OR_RETURN(double, number, numeric_of(value));
-      mean += number;
+    if (samp && n < 2) {
+      return Value();
     }
-    mean /= static_cast<double>(n);
-    double ss = 0.0;
+    platform::ExtendedFloat mean = 0;
     for (const Value& value : non_null) {
       ASSIGN_OR_RETURN(double, number, numeric_of(value));
-      const double d = number - mean;
+      mean += static_cast<platform::ExtendedFloat>(number);
+    }
+    mean /= static_cast<platform::ExtendedFloat>(n);
+    platform::ExtendedFloat ss = 0;
+    for (const Value& value : non_null) {
+      ASSIGN_OR_RETURN(double, number, numeric_of(value));
+      const platform::ExtendedFloat d =
+          static_cast<platform::ExtendedFloat>(number) - mean;
       ss += d * d;
     }
-    double variance = ss / static_cast<double>(n);
-    if (samp) {
-      if (n < 2) {
-        return Value();
-      }
-      variance *= static_cast<double>(n) / static_cast<double>(n - 1);
-    }
-    return Value(variance);
+    const platform::ExtendedFloat denom =
+        static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
+    const platform::ExtendedFloat variance = ss / denom;
+    return Value(
+        static_cast<double>(take_sqrt ? std::sqrt(variance) : variance));
   };
   if (fn == "VAR_POP" || fn == "VAR_SAMP" || fn == "VARIANCE") {
-    return frame_variance(fn != "VAR_POP");
+    return frame_variance(fn != "VAR_POP", /*take_sqrt=*/false);
   }
   if (fn == "STDDEV_POP" || fn == "STDDEV_SAMP" || fn == "STDDEV") {
-    ASSIGN_OR_RETURN(Value, variance, frame_variance(fn != "STDDEV_POP"));
-    if (variance.IsNull()) {
-      return variance;
-    }
-    return Value(std::sqrt(variance.value.double_value));
+    return frame_variance(fn != "STDDEV_POP", /*take_sqrt=*/true);
   }
   if (fn == "ANY_VALUE") {
     return non_null[0];
@@ -2066,7 +2106,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     if (pairs_error != Status::kSuccess) {
       return pairs_error;
     }
-    if (!stats.has_value() || stats->n < 2) {
+    if (!stats.has_value() || stats->n == 0) {
       return Value();
     }
     const auto& [covar_pop, var_x, var_y, mean_x, mean_y, n] = *stats;
@@ -2075,13 +2115,17 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     if (fn == "COVAR_POP") {
       return Value(covar_pop);
     }
+    if (n < 2) {
+      return Value();
+    }
     if (fn == "COVAR_SAMP") {
       return Value(covar_pop * static_cast<double>(n) /
                    static_cast<double>(n - 1));
     }
-    // CORR
+    // CORR: mirror AggregateAccumulator (CorrZeroOverZeroIsNaN) — zero
+    // variance in either input yields NaN (0/0), not NULL.
     if (var_x <= 0.0 || var_y <= 0.0) {
-      return Value();
+      return Value(std::numeric_limits<double>::quiet_NaN());
     }
     return Value(covar_pop / std::sqrt(var_x * var_y));
   }

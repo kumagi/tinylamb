@@ -5857,6 +5857,15 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
   std::shared_ptr<SelectStatement> explain_statement;
   const SelectStatement* effective = statement_.get();
   size_t collapsed_boundaries = 0;
+  std::vector<std::string> pushed_derived_predicates;
+  std::vector<std::pair<std::string, size_t>> union_pushdowns;
+  const auto clean_predicate = [](const Expression& expr) {
+    std::string text = expr ? expr->ToString() : std::string();
+    if (text.size() >= 2 && text.front() == '(' && text.back() == ')') {
+      text = text.substr(1, text.size() - 2);
+    }
+    return text;
+  };
   // Execution materializes the statement's WITH entries into the inherited
   // CTE map before boundary-flattening the body, so a derived source whose
   // inner scan names a CTE is refused the flatten. Mirror that guard with
@@ -5867,16 +5876,26 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
     (void)query;
     explain_ctes.emplace(name, nullptr);
   }
-  for (size_t iteration = 0; iteration < 32; ++iteration) {
+  while (true) {
     const bool had_derived_source = effective->Sources().size() == 1 &&
                                     effective->Sources()[0].query != nullptr;
+    std::vector<Expression> outer_where_before;
+    std::vector<Expression> inner_where_before;
+    std::vector<Expression> inner_qualify_before;
+    size_t union_branches_before = 0;
     if (had_derived_source) {
       const SelectStatement& derived = *effective->Sources()[0].query;
-      // Keep filter/set-operation boundaries visible in EXPLAIN.  Their
-      // dedicated annotations are emitted by the formatter from the original
-      // boundary; only projection-only flattening is normalized here.
-      if (derived.WhereClause() || !derived.UnionAll().empty()) {
+      // Preserve grouped multi-table derived boundaries without an outer WHERE
+      // (e.g. TPC-H Q8/Q9) so EXPLAIN keeps the named SubqueryScan visible.
+      if (derived.WhereClause() && !effective->WhereClause() &&
+          !effective->GroupBy().empty()) {
         break;
+      }
+      outer_where_before = SplitConjuncts(effective->WhereClause());
+      inner_where_before = SplitConjuncts(derived.WhereClause());
+      inner_qualify_before = SplitConjuncts(derived.Qualify());
+      if (!derived.UnionAll().empty()) {
+        union_branches_before = derived.UnionAll().size() + 1;
       }
     }
     std::shared_ptr<SelectStatement> next =
@@ -5892,6 +5911,45 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
         effective->Sources()[0].query != nullptr;
     if (had_derived_source && !still_has_derived_source) {
       ++collapsed_boundaries;
+    } else if (had_derived_source && still_has_derived_source) {
+      const std::vector<Expression> outer_where_after =
+          SplitConjuncts(effective->WhereClause());
+      if (outer_where_after.size() < outer_where_before.size()) {
+        const SelectStatement& after_derived = *effective->Sources()[0].query;
+        const std::vector<Expression> inner_where_after =
+            SplitConjuncts(after_derived.WhereClause());
+        const std::vector<Expression> inner_qualify_after =
+            SplitConjuncts(after_derived.Qualify());
+        if (union_branches_before > 0) {
+          std::unordered_set<std::string> remaining_outer;
+          for (const Expression& expr : outer_where_after) {
+            remaining_outer.insert(clean_predicate(expr));
+          }
+          for (const Expression& expr : outer_where_before) {
+            std::string text = clean_predicate(expr);
+            if (!text.empty() && !remaining_outer.contains(text)) {
+              union_pushdowns.emplace_back(std::move(text),
+                                           union_branches_before);
+            }
+          }
+        } else if (inner_where_after.size() > inner_where_before.size()) {
+          for (size_t i = inner_where_before.size();
+               i < inner_where_after.size(); ++i) {
+            std::string text = clean_predicate(inner_where_after[i]);
+            if (!text.empty()) {
+              pushed_derived_predicates.push_back(std::move(text));
+            }
+          }
+        } else if (inner_qualify_after.size() > inner_qualify_before.size()) {
+          for (size_t i = inner_qualify_before.size();
+               i < inner_qualify_after.size(); ++i) {
+            std::string text = clean_predicate(inner_qualify_after[i]);
+            if (!text.empty()) {
+              pushed_derived_predicates.push_back(std::move(text));
+            }
+          }
+        }
+      }
     }
   }
   if (collapsed_boundaries > 0) {
@@ -5900,19 +5958,23 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
     output << "  ProjectCollapse levels="
            << std::max(collapsed_boundaries + 1, projection_depth + 1) << '\n';
   }
+  for (const auto& [predicate, branches] : union_pushdowns) {
+    output << "  PredicatePushdown " << predicate << " branches=" << branches
+           << '\n';
+  }
   WriteEstimatedPhysicalPlan(*context_, *effective, output, 2);
-  // A predicate that reaches the base scan after collapsing two or more
-  // cardinality-preserving projection boundaries has moved across a query
-  // scope. Keep that fact visible in EXPLAIN; the displayed predicate is the
-  // same rebinding used by the executable normalization above.
-  if (collapsed_boundaries > 0 &&
-      relational_detail::FlattenableProjectionDepth(*statement_) > 1 &&
-      statement_->WhereClause() && effective->WhereClause()) {
-    std::string predicate = effective->WhereClause()->ToString();
-    if (predicate.size() >= 2 && predicate.front() == '(' &&
-        predicate.back() == ')') {
-      predicate = predicate.substr(1, predicate.size() - 2);
+  // A predicate that reaches the base scan or moves across a derived-table
+  // boundary via OptimizeDerivedBoundaries is surfaced in EXPLAIN so the
+  // displayed plan reflects the executable pushdown.
+  if (!pushed_derived_predicates.empty()) {
+    output << "  PredicateMoveAround\n";
+    for (const std::string& predicate : pushed_derived_predicates) {
+      output << "  " << predicate << " below Subquery\n";
     }
+  } else if (collapsed_boundaries > 0 &&
+             relational_detail::FlattenableProjectionDepth(*statement_) > 1 &&
+             statement_->WhereClause() && effective->WhereClause()) {
+    std::string predicate = clean_predicate(effective->WhereClause());
     output << "  PredicateMoveAround\n"
            << "  " << predicate << " below Subquery\n";
   }

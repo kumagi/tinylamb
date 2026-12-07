@@ -82,31 +82,116 @@ def extract_issue_sigs(body):
             seen.add(s); res.append(s)
     return res
 
-LOC_NAME = re.compile(r'`([^`\n]+?\.lean):(\d+)`\s*(?:—\s*`?([A-Za-z_][\w\'.?!]*)`?|\(\s*`([A-Za-z_][\w\'.?!]*)`?\s*\)|\(\s*([A-Za-z_][\w\'.?!]*)\s*\))')
+IDENT_RE = r"[A-Za-z_][\w'.?!]*"
+IDENT_FULL = re.compile(r'^' + IDENT_RE + r'$')
+NAME_CHAIN_RE = r'`?' + IDENT_RE + r'`?(?:[ \t]*[/,、・][ \t]*`?' + IDENT_RE + r'`?)*'
+
+NAME_STOPWORDS = frozenset({
+    'private', 'protected', 'noncomputable', 'scoped', 'local', 'partial',
+    'theorem', 'theorems', 'lemma', 'lemmas', 'def', 'defs', 'abbrev', 'abbrevs',
+    'instance', 'instances', 'axiom', 'axioms', 'opaque', 'example', 'examples',
+    'helper', 'helpers', 'structure', 'inductive', 'class', 'namespace', 'section',
+    'lean', 'proof', 'proofs', 'file', 'files', 'decl', 'decls',
+    'declaration', 'declarations', 'definition', 'definitions',
+    'function', 'functions', 'duplicate', 'duplicates', 'duplicated',
+    'dedup', 'deduplicate', 'same', 'identical', 'multiple', 'several',
+    'public', 'internal', 'common', 'shared', 'existing', 'new', 'old',
+    'and', 'or', 'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'by',
+    'for', 'from', 'with', 'across', 'between', 'within', 'into', 'is', 'are',
+    'name', 'NAME',
+})
+
+BODY_EXTRA_STOPWORDS = NAME_STOPWORDS | frozenset({
+    'fun', 'match', 'where', 'if', 'then', 'else', 'let', 'do', 'return',
+    'simp', 'rw', 'exact', 'apply', 'intro', 'intros', 'rcases', 'obtain',
+    'have', 'show', 'calc', 'omega', 'decide', 'native_decide', 'rfl',
+    'trivial', 'assumption', 'constructor', 'refine', 'cases', 'induction',
+    'sorry', 'admit', 'done', 'try', 'repeat', 'first', 'all_goals', 'any_goals',
+    'Prop', 'Type', 'Sort', 'Nat', 'Int', 'Bool', 'String', 'List', 'Array',
+    'Option', 'Unit', 'True', 'False', 'true', 'false', 'some', 'none',
+    'nil', 'cons', 'Fin', 'BitVec', 'UInt64', 'Int64', 'Float', 'Char',
+})
+
+LOC_NAME = re.compile(
+    r'`?([\w./-]+?\.lean):(\d+)`?[ \t]*'
+    r'(?:'
+    r'(?:[—–:]|[ \t]-[ \t])[ \t]*(' + NAME_CHAIN_RE + r')'
+    r'|[(\（][ \t]*([^)\）\n]{1,160})[ \t]*[)\）]'
+    r')'
+)
 LOC_BARE = re.compile(r'`([^`\n]+?\.lean)`')
 PATH_LINE = re.compile(r'([\w./-]+\.lean):(\d+)')
+
+KIND_PREFIX_STRIP = re.compile(
+    r'^(?:(?:private|protected|noncomputable|scoped|local|partial|helper|'
+    r'theorem|lemma|def|abbrev|instance|axiom|opaque)\s+)+'
+)
+
 
 def norm_path(p):
     p = p.strip().strip('`')
     p = re.sub(r'^\./', '', p); p = re.sub(r'^lean/', '', p)
     return p
 
+
+def _filter_names(candidates, stopwords=NAME_STOPWORDS):
+    out = []
+    for raw in candidates:
+        for part in re.split(r'[,/、・&]', raw):
+            n = part.strip().strip('`')
+            n = KIND_PREFIX_STRIP.sub('', n).strip().strip('`')
+            if IDENT_FULL.match(n) and n not in stopwords and n.lower() not in stopwords:
+                out.append(n)
+    return list(dict.fromkeys(out))
+
+
 def title_names(title):
     names = []
-    for m in re.finditer(r'(?:private\s+)?(?:theorem|lemma|def|abbrev|instance|helper|宣言|定義)\s+`?([A-Za-z_][\w\'.?!]*)`?', title):
+    for m in re.finditer(
+        r'(?:(?:private|protected|noncomputable)\s+)*'
+        r'(?:(?:helper\s+)?(?:theorem|lemma|def|abbrev|instance|axiom)|helper)\s+('
+        + NAME_CHAIN_RE + r')',
+        title,
+    ):
         names.append(m.group(1))
-    for m in re.finditer(r'`([A-Za-z_][\w\'.?!]*)`', title):
+    for m in re.finditer(r'(?:補題|定理|宣言|定義)[ \t]*(' + NAME_CHAIN_RE + r')', title):
         names.append(m.group(1))
-    hm = re.search(r'\(([^)]+)\)', title)
-    if hm: names += [x.strip().strip('`') for x in hm.group(1).split(',')]
-    m = re.search(r'([A-Za-z_][\w\'.?!]*)\s*が\s*\d+\s*ファイル', title)
-    if m: names.append(m.group(1))
-    out = []
-    for n in names:
-        n = n.strip().strip('`')
-        if re.match(r'^[A-Za-z_][\w\'.?!]*$', n) and n not in ('private','theorem','lemma','def','abbrev','instance','helper','lean','proof','proofs','file','files','and','the'):
-            out.append(n)
-    return list(dict.fromkeys(out))
+    for m in re.finditer(r'`([^`\n]+)`', title):
+        span = m.group(1).strip()
+        if '.lean' in span:
+            continue
+        if re.fullmatch(NAME_CHAIN_RE, span):
+            names.append(span)
+    for hm in re.finditer(r'(?:\(([^)]+)\)|（([^）]+)）)', title):
+        grp = hm.group(1) or hm.group(2)
+        if grp:
+            names.append(grp)
+    for m in re.finditer(r'(' + NAME_CHAIN_RE + r')[ \t]*が[ \t]*\d+[ \t]*ファイル', title):
+        names.append(m.group(1))
+    return _filter_names(names)
+
+
+def extract_body_names(body):
+    """Fallback name extraction from issue body when title yields no decl names."""
+    names = []
+    for m in re.finditer(
+        r'(?:^|[\s`])(?:' + MOD_RE + r')*' + KIND_RE + r'\s+`?(' + IDENT_RE + r')`?',
+        body,
+    ):
+        names.append(m.group(1))
+    for m in re.finditer(r'(?:補題|定理|宣言|定義)[ \t]*(' + NAME_CHAIN_RE + r')', body):
+        names.append(m.group(1))
+    filtered = _filter_names(names)
+    if filtered:
+        return filtered
+    # Last resort: backtick-quoted identifiers outside fenced code blocks.
+    prose = re.sub(r'```.*?```', ' ', body, flags=re.S)
+    backtick_cands = []
+    for m in re.finditer(r'`(' + IDENT_RE + r')`', prose):
+        tok = m.group(1)
+        if len(tok) >= 3:
+            backtick_cands.append(tok)
+    return _filter_names(backtick_cands, stopwords=BODY_EXTRA_STOPWORDS)
 
 LEAN_DUP_TITLE = re.compile(r'\[lean\].*(重複|duplicat\w*|dedup\w*)', re.I)
 DUP_TERM = re.compile(r'(重複|duplicat\w*|dedup\w*)', re.I)
@@ -152,11 +237,15 @@ def build_coverage(issues: list[dict]) -> tuple[dict, dict, int]:
         # (Bodies may mix `file:line — name` locations with bare `file.lean` ones;
         # an all-or-nothing fallback would drop the bare files.)
         pairs = set()
-        for path, line, n1, n2, n3 in LOC_NAME.findall(body):
-            name = n1 or n2 or n3
-            if name:
+        for path, line, dash_names, paren_names in LOC_NAME.findall(body):
+            raw_names = dash_names or paren_names
+            if not raw_names:
+                continue
+            for name in _filter_names([raw_names]):
                 pairs.add((norm_path(path), name))
         names = title_names(t)
+        if not names:
+            names = sorted({nm for _, nm in pairs}) or extract_body_names(body)
         mentioned = {norm_path(p) for p, l in PATH_LINE.findall(body)}
         mentioned |= {norm_path(p) for p in LOC_BARE.findall(body)}
         have = {fp for fp, _ in pairs}

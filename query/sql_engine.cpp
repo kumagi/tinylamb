@@ -165,6 +165,16 @@ inline void WarnOnUnexpectedOptimizerFailure(const Status& status,
               << "; falling back to relational route";
   }
 }
+
+inline std::string FormatOptimizerFallbackReason(std::string_view optimizer,
+                                                 const Status& status) {
+  std::ostringstream oss;
+  oss << optimizer << ": " << ToString(status.GetCode());
+  if (!status.GetMessage().empty()) {
+    oss << " (" << status.GetMessage() << ")";
+  }
+  return oss.str();
+}
 }  // namespace
 
 SqlEngine::SqlEngine(Database& database) : database_(&database) {
@@ -2641,6 +2651,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     last_error_ = "EXPLAIN requires a query";
     return finish(StatusError(StatusCode::kInvalidArgument, last_error_));
   }
+  const auto explain_planning_start = std::chrono::steady_clock::now();
   if (!explain) {
     if (const std::optional<AnalyzeRequest> analyze = ParseAnalyze(sql)) {
       last_statement_type_ = StatementType::kAnalyze;
@@ -2753,8 +2764,8 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // survive rollback and later resolve against a schema that no longer has
   // it. Neither read nor fill a template while the txn's catalog is dirty or
   // while session-local definitions are active.
-  if (templated.templatable && catalog_clean && !has_session_local_defs &&
-      !bypass_template_cache_) {
+  if (!explain && templated.templatable && catalog_clean &&
+      !has_session_local_defs && !bypass_template_cache_) {
     if (const std::shared_ptr<Statement> cached =
             FindTemplate(templated.fingerprint, template_epoch)) {
       if (auto rebound = BindStatementLiterals(*cached, templated.parameters);
@@ -2857,7 +2868,8 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     // ANALYZE into a timeout error when the planning time alone crossed the
     // deadline. Still uphold Prepare's StatusOr exception boundary.
     try {
-      return ExecuteExplain(ctx, query_sql, *explain, std::move(statement));
+      return ExecuteExplain(ctx, query_sql, *explain, std::move(statement),
+                            explain_planning_start);
     } catch (const std::exception& error) {
       last_error_ = error.what();
       return finish(Status::kUnknown);
@@ -3328,29 +3340,33 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
       }
     }
     std::vector<Row> rows;
-    DataChunk batch;
-    while (prepared.Value()->NextBatch(&batch) != 0) {
-      if (ctx.txn_.HasStatementTimeout()) {
-        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-      }
-      // T4751: batch sizes are known before the copy loop; reserving to
-      // rows.size() + batch.Size() per batch drops the geometric regrowth
-      // (and the Row-vector moves it entails) to zero.
-      rows.reserve(rows.size() + batch.Size());
-      for (size_t i = 0; i < batch.Size(); ++i) {
-        Row row = batch.RowAt(i);
-        // Capture a concrete type from the operand rows before the fold: a
-        // UNION DISTINCT / INTERSECT can drop every non-NULL row, and then the
-        // empty `combined` would otherwise publish the untyped kNull fallback.
-        const size_t columns =
-            std::min(output_types.size(), row.values_.size());
-        for (size_t column = 0; column < columns; ++column) {
-          if (output_types[column] == ValueType::kNull &&
-              !row.values_[column].IsNull()) {
-            output_types[column] = row.values_[column].type;
-          }
+    {
+      ScopedEagerExecutionTimer eager_timer(*this);
+      DataChunk batch;
+      while (prepared.Value()->NextBatch(&batch) != 0) {
+        if (ctx.txn_.HasStatementTimeout()) {
+          RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
         }
-        rows.push_back(std::move(row));
+        // T4751: batch sizes are known before the copy loop; reserving to
+        // rows.size() + batch.Size() per batch drops the geometric regrowth
+        // (and the Row-vector moves it entails) to zero.
+        rows.reserve(rows.size() + batch.Size());
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          Row row = batch.RowAt(i);
+          // Capture a concrete type from the operand rows before the fold: a
+          // UNION DISTINCT / INTERSECT can drop every non-NULL row, and then
+          // the empty `combined` would otherwise publish the untyped kNull
+          // fallback.
+          const size_t columns =
+              std::min(output_types.size(), row.values_.size());
+          for (size_t column = 0; column < columns; ++column) {
+            if (output_types[column] == ValueType::kNull &&
+                !row.values_[column].IsNull()) {
+              output_types[column] = row.values_[column].type;
+            }
+          }
+          rows.push_back(std::move(row));
+        }
       }
     }
     // A term that aborted mid-stream (e.g. an aggregate overflow) must fail
@@ -3414,31 +3430,35 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelectStatement& select,
     }
     return folded;
   };
-  std::vector<std::vector<Row>> folded_terms;
-  folded_terms.reserve(term_rows.size());
-  std::vector<SetOperationKind> low_ops;
-  low_ops.reserve(term_rows.size());
-  folded_terms.push_back(std::move(term_rows.front()));
-  for (size_t i = 0; i + 1 < term_rows.size(); ++i) {
-    const SetOperationKind operation = pair_kinds[i];
-    const bool intersects = operation == SetOperationKind::kIntersect ||
-                            operation == SetOperationKind::kIntersectAll;
-    if (intersects) {
-      ASSIGN_OR_RETURN(std::vector<Row>, intersected,
-                       apply_pair(std::move(folded_terms.back()),
-                                  std::move(term_rows[i + 1]), operation));
-      folded_terms.back() = std::move(intersected);
-    } else {
-      low_ops.push_back(operation);
-      folded_terms.push_back(std::move(term_rows[i + 1]));
+  std::vector<Row> combined;
+  {
+    ScopedEagerExecutionTimer eager_timer(*this);
+    std::vector<std::vector<Row>> folded_terms;
+    folded_terms.reserve(term_rows.size());
+    std::vector<SetOperationKind> low_ops;
+    low_ops.reserve(term_rows.size());
+    folded_terms.push_back(std::move(term_rows.front()));
+    for (size_t i = 0; i + 1 < term_rows.size(); ++i) {
+      const SetOperationKind operation = pair_kinds[i];
+      const bool intersects = operation == SetOperationKind::kIntersect ||
+                              operation == SetOperationKind::kIntersectAll;
+      if (intersects) {
+        ASSIGN_OR_RETURN(std::vector<Row>, intersected,
+                         apply_pair(std::move(folded_terms.back()),
+                                    std::move(term_rows[i + 1]), operation));
+        folded_terms.back() = std::move(intersected);
+      } else {
+        low_ops.push_back(operation);
+        folded_terms.push_back(std::move(term_rows[i + 1]));
+      }
     }
-  }
-  std::vector<Row> combined = std::move(folded_terms.front());
-  for (size_t j = 1; j < folded_terms.size(); ++j) {
-    ASSIGN_OR_RETURN(std::vector<Row>, next_combined,
-                     apply_pair(std::move(combined), std::move(folded_terms[j]),
-                                low_ops[j - 1]));
-    combined = std::move(next_combined);
+    combined = std::move(folded_terms.front());
+    for (size_t j = 1; j < folded_terms.size(); ++j) {
+      ASSIGN_OR_RETURN(std::vector<Row>, next_combined,
+                       apply_pair(std::move(combined),
+                                  std::move(folded_terms[j]), low_ops[j - 1]));
+      combined = std::move(next_combined);
+    }
   }
 
   // The operand types collected above are only the FIRST branch's
@@ -4418,7 +4438,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return has_ungrouped_column(substitute_aliases(term.expression));
     });
   }();
-  auto emit_relational = [&]() -> StatusOr<Executor> {
+  auto emit_relational =
+      [&](std::string fallback_reason = {}) -> StatusOr<Executor> {
     StatusOr<Plan> optimized = Optimizer::OptimizeRelational(
         statement, Schema("", output_columns), ctx);
     if (!optimized.HasValue()) {
@@ -4428,6 +4449,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     if (relational_plan == nullptr) {
       last_error_ = "relational optimizer produced no plan";
       return StatusError(StatusCode::kUnknown, last_error_);
+    }
+    if (!fallback_reason.empty()) {
+      PlanExplainInfo info = relational_plan->ExplainInfo();
+      info.fallback_reason = std::move(fallback_reason);
+      relational_plan->SetExplainInfo(std::move(info));
     }
     // Sequenced: emit while the plan is alive, then hand both to the
     // explain wrapper so the plan tree outlives the executor.
@@ -4496,7 +4522,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   if (!core_plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(core_plan_or.GetStatus(),
                                      "Optimizer::Optimize");
-    StatusOr<Executor> optimized = emit_relational();
+    StatusOr<Executor> optimized =
+        emit_relational(FormatOptimizerFallbackReason(
+            "Optimizer::Optimize", core_plan_or.GetStatus()));
     if (!optimized.HasValue()) {
       std::ostringstream error;
       error << "relational optimizer failed: " << optimized.GetStatus();
@@ -6147,7 +6175,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   // built.  The estimate decides whether the narrower cell is worth it.
   cte_restriction_pushdowns_ += PushSharedCteRestrictions(select.get(), ctx);
   LiftedCtes lifted;
-  MaterializeCtes(select.get(), ctx, &lifted);
+  {
+    const size_t cte_attempts_before = cte_materialization_attempts_;
+    ScopedEagerExecutionTimer cte_timer(*this, /*auto_commit=*/false);
+    MaterializeCtes(select.get(), ctx, &lifted);
+    if (cte_materialization_attempts_ > cte_attempts_before) {
+      cte_timer.Commit();
+    }
+  }
   LiftRecursiveCtes(select.get(), &lifted);
   (void)FlattenDerivedSources(select.get(), ctx, &lifted);
   // M5+: single-table equality LATERALs become decorrelated joins (the
@@ -6583,7 +6618,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   const bool has_table_sample = std::ranges::any_of(
       select->Sources(),
       [](const SelectSource& source) { return source.sample.has_value(); });
-  const auto emit_relational = [&]() -> StatusOr<Executor> {
+  const auto emit_relational =
+      [&](std::string fallback_reason = {}) -> StatusOr<Executor> {
     if (for_update) {
       last_error_ =
           "SELECT ... FOR UPDATE cannot run on the relational route: this "
@@ -6639,6 +6675,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     if (relational_plan == nullptr) {
       last_error_ = "relational optimizer produced no plan";
       return StatusError(StatusCode::kUnknown, last_error_);
+    }
+    if (!fallback_reason.empty()) {
+      PlanExplainInfo info = relational_plan->ExplainInfo();
+      info.fallback_reason = std::move(fallback_reason);
+      relational_plan->SetExplainInfo(std::move(info));
     }
     if (PipelineEngineEnabled()) {
       ASSIGN_OR_RETURN(Executor, pipe_exec,
@@ -7921,7 +7962,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),
                                      "Optimizer::Optimize");
-    return emit_relational();
+    return emit_relational(FormatOptimizerFallbackReason("Optimizer::Optimize",
+                                                         plan_or.GetStatus()));
   }
   Plan plan = std::move(plan_or.Value());
   const bool needs_distinct =

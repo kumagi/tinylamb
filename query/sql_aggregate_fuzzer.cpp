@@ -63,20 +63,77 @@ struct MRow {
 };
 
 std::string FmtInt(int64_t v) {
-  return v == kNullRepr ? "NULL" : "|" + std::to_string(v) + "|";
+  return v == kNullRepr ? "NULL" : "|I:" + std::to_string(v) + "|";
 }
 std::string FmtStr(int64_t v) {
   if (v == kNullRepr) {
     return "NULL";
   }
   // Value::AsString keeps the quotes for VARCHAR cells.
-  return v == 0 ? "|\"x\"|" : "|\"yy\"|";
+  return v == 0 ? "|S:\"x\"|" : "|S:\"yy\"|";
 }
-std::string FmtEngine(const Value& v) {
+std::string TypedValueBody(const Value& v) {
+  const uint8_t tag = v.Collation();
+  std::string prefix;
+  switch (v.type) {
+    case ValueType::kInt64:
+      prefix = (tag == 3) ? "U" : "I";
+      if (tag != 0 && tag != 3) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDouble:
+      prefix = "D";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kVarChar:
+      prefix = "S";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDate:
+      prefix = "DATE";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNumeric:
+      prefix = "NUM";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kBytes:
+      prefix = "B";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kArray:
+      prefix = "ARR";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kStruct:
+      prefix = "STRUCT";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNull:
+      return "NULL";
+  }
+  return prefix + ":" + v.AsString();
+}
+std::string FmtEngine(const Value& v, bool typed = true) {
   if (v.IsNull()) {
     return "NULL";
   }
-  return "|" + v.AsString() + "|";
+  return "|" + (typed ? TypedValueBody(v) : v.AsString()) + "|";
 }
 
 std::optional<std::vector<std::vector<Value>>> RunQuery(Database& db,
@@ -142,19 +199,55 @@ struct ScopedQueryMemory {
 constexpr const char* kDdl =
     "CREATE TABLE t (u INT64, a INT64, b INT64, s VARCHAR(8), f DOUBLE);";
 
-std::vector<std::string> FormatRows(
-    const std::vector<std::vector<Value>>& rows) {
+std::vector<std::string> FormatRows(const std::vector<std::vector<Value>>& rows,
+                                    bool typed = true) {
   std::vector<std::string> out;
   out.reserve(rows.size());
   for (const auto& cells : rows) {
     std::string row;
     for (const Value& v : cells) {
-      row += FmtEngine(v) + ",";
+      row += FmtEngine(v, typed) + ",";
     }
     out.push_back(row);
   }
   std::sort(out.begin(), out.end());
   return out;
+}
+
+bool HasTypedExpect(const std::vector<std::string>& rows) {
+  for (const std::string& row : rows) {
+    size_t i = 0;
+    while (i < row.size()) {
+      if (row[i] == '|') {
+        const size_t j = row.find('|', i + 1);
+        if (j == std::string::npos) {
+          break;
+        }
+        const std::string_view cell(row.data() + i + 1, j - i - 1);
+        if (cell.starts_with("ANY{")) {
+          return cell.find(':') != std::string_view::npos;
+        }
+        if (cell.starts_with("I:") || cell.starts_with("U:") ||
+            cell.starts_with("D:") || cell.starts_with("S:") ||
+            cell.starts_with("DATE:") || cell.starts_with("NUM:") ||
+            cell.starts_with("B:") || cell.starts_with("ARR:") ||
+            cell.starts_with("STRUCT:") || cell.starts_with("I/") ||
+            cell.starts_with("D/") || cell.starts_with("S/")) {
+          return true;
+        }
+        return false;
+      }
+      if (row.compare(i, 4, "NULL") == 0) {
+        i += 4;
+      } else {
+        break;
+      }
+      if (i < row.size() && row[i] == ',') {
+        ++i;
+      }
+    }
+  }
+  return true;
 }
 
 // DOUBLE sums differ in their last ulps depending on accumulation order
@@ -187,6 +280,39 @@ bool CellAlmostEqual(const std::string& lhs, const std::string& rhs,
       choices.remove_prefix(end + 1);
     }
     return false;
+  }
+  const auto is_typed_cell = [](const std::string& cell) {
+    return cell.size() >= 4 && cell.front() == '|' && cell.back() == '|' &&
+           cell.find(':') != std::string::npos;
+  };
+  if (is_typed_cell(lhs) || is_typed_cell(rhs)) {
+    // Typed cells only permit relative-epsilon comparison between two DOUBLEs
+    // with the exact same tag (`|D:...|`), so INT64<->DOUBLE or collation-tag
+    // swaps are always flagged as mismatches.
+    const auto parse_typed_double =
+        [](const std::string& cell) -> std::optional<double> {
+      if (!cell.starts_with("|D:") || cell.back() != '|' || cell.size() < 5) {
+        return std::nullopt;
+      }
+      const std::string body = cell.substr(3, cell.size() - 4);
+      size_t pos = 0;
+      try {
+        const double v = std::stod(body, &pos);
+        if (pos != body.size() || !std::isfinite(v)) {
+          return std::nullopt;
+        }
+        return v;
+      } catch (...) {
+        return std::nullopt;
+      }
+    };
+    const std::optional<double> a = parse_typed_double(lhs);
+    const std::optional<double> b = parse_typed_double(rhs);
+    if (!a.has_value() || !b.has_value()) {
+      return false;
+    }
+    const double scale = std::max({1.0, std::abs(*a), std::abs(*b), row_scale});
+    return std::abs(*a - *b) <= 1e-9 * scale;
   }
   const auto parse_any = [](const std::string& cell,
                             bool* float_shaped) -> std::optional<double> {
@@ -265,8 +391,13 @@ bool RowAlmostEqual(const std::string& lhs, const std::string& rhs) {
     if (cell.size() < 3 || cell.front() != '|' || cell.back() != '|') {
       return;
     }
-    const std::string body = cell.substr(1, cell.size() - 2);
-    if (body.find_first_of("eE.") == std::string::npos) {
+    std::string body = cell.substr(1, cell.size() - 2);
+    bool tagged_double = false;
+    if (body.starts_with("D:")) {
+      body = body.substr(2);
+      tagged_double = true;
+    }
+    if (!tagged_double && body.find_first_of("eE.") == std::string::npos) {
       return;
     }
     size_t pos = 0;
@@ -334,7 +465,7 @@ std::string GroupKey(int col, const MRow& r) { return FmtInt(CellOf(r, col)); }
 // Column 3 is the DOUBLE column `f` (aggregates only; never a group key or
 // a WPred target).
 bool IsDblCol(int col) { return col == 3; }
-std::string FmtDbl(double v) { return "|" + FormatDoubleShortest(v) + "|"; }
+std::string FmtDbl(double v) { return "|D:" + FormatDoubleShortest(v) + "|"; }
 
 // Simple WHERE: comparisons / IS NULL over a, b, s, AND/OR/NOT depth 2.
 struct WPred {
@@ -678,7 +809,7 @@ std::string ComputeAgg(const AggSpec& spec, const std::vector<MRow>& input) {
       const std::optional<int64_t> sum = AggNum(spec, rows);
       // INT64_MIN is a legitimate sum but collides with the kNullRepr
       // sentinel inside FmtInt; format past the sentinel here.
-      return sum.has_value() ? "|" + std::to_string(*sum) + "|"
+      return sum.has_value() ? "|I:" + std::to_string(*sum) + "|"
                              : std::string("NULL");
     }
     case AggSpec::Kind::kCountDistinct: {
@@ -786,7 +917,7 @@ std::string ComputeAgg(const AggSpec& spec, const std::vector<MRow>& input) {
       if (cnt == 0) {
         return {"NULL"};
       }
-      return {"|" + FormatDoubleShortest(sum / static_cast<double>(cnt)) + "|"};
+      return FmtDbl(sum / static_cast<double>(cnt));
     }
     case AggSpec::Kind::kBitAnd:
     case AggSpec::Kind::kBitOr:
@@ -812,7 +943,7 @@ std::string ComputeAgg(const AggSpec& spec, const std::vector<MRow>& input) {
       }
       // XOR can legitimately yield INT64_MIN (== kNullRepr); format past
       // the sentinel like SUM does.
-      return any ? "|" + std::to_string(acc) + "|" : std::string("NULL");
+      return any ? "|I:" + std::to_string(acc) + "|" : std::string("NULL");
     }
     case AggSpec::Kind::kLogicalAnd:
     case AggSpec::Kind::kLogicalOr: {
@@ -852,7 +983,7 @@ std::string ComputeAgg(const AggSpec& spec, const std::vector<MRow>& input) {
       if (emitted == 0) {
         return {"NULL"};
       }
-      return {"|\"" + out + "\"|"};
+      return {"|S:\"" + out + "\"|"};
     }
     case AggSpec::Kind::kArrayAgg: {
       int emitted = 0;
@@ -865,7 +996,7 @@ std::string ComputeAgg(const AggSpec& spec, const std::vector<MRow>& input) {
       if (emitted == 0) {
         return {"NULL"};
       }
-      return {"|ARRAY<INT64>[" + out + "]|"};
+      return {"|ARR:ARRAY<INT64>[" + out + "]|"};
     }
     case AggSpec::Kind::kVarPop:
     case AggSpec::Kind::kVarSamp:
@@ -1028,7 +1159,7 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
   const std::string pk_group_sql =
       "SELECT id, payload, COUNT(*) FROM pk_group GROUP BY id, payload;";
   const std::vector<std::string> pk_group_expected = {
-      "|1|,NULL,|1|,", "|2|,|-7|,|1|,", "|3|,|9|,|1|,"};
+      "|I:1|,NULL,|I:1|,", "|I:2|,|I:-7|,|I:1|,", "|I:3|,|I:9|,|I:1|,"};
   t.queries.push_back({pk_group_sql, pk_group_expected});
   std::string pk_group_error;
   auto pk_group_actual = RunQuery(db, ctx, pk_group_sql, &pk_group_error);
@@ -1620,18 +1751,18 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
       auto frame_agg = [&](const std::vector<int64_t>& vals) -> std::string {
         if (vals.empty()) {
           // COUNT over an empty/NULL-only frame is 0, not NULL.
-          return wagg == 1 ? "|0|" : "NULL";
+          return wagg == 1 ? "|I:0|" : "NULL";
         }
         switch (wagg) {
           case 1:
-            return "|" + std::to_string(static_cast<int64_t>(vals.size())) +
+            return "|I:" + std::to_string(static_cast<int64_t>(vals.size())) +
                    "|";
           case 2:
-            return "|" +
+            return "|I:" +
                    std::to_string(*std::min_element(vals.begin(), vals.end())) +
                    "|";
           case 3:
-            return "|" +
+            return "|I:" +
                    std::to_string(*std::max_element(vals.begin(), vals.end())) +
                    "|";
           default: {
@@ -1644,7 +1775,7 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
             if (sum > INT64_MAX || sum < INT64_MIN) {
               return "NULL";
             }
-            return "|" + std::to_string(static_cast<int64_t>(sum)) + "|";
+            return "|I:" + std::to_string(static_cast<int64_t>(sum)) + "|";
           }
         }
       };
@@ -1692,7 +1823,7 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
             }
           }
           row += (any && !overflow
-                      ? "|" + std::to_string(static_cast<int64_t>(sum)) + "|"
+                      ? "|I:" + std::to_string(static_cast<int64_t>(sum)) + "|"
                       : std::string("NULL")) +
                  ",";
         } else if (mode == 4) {
@@ -2329,7 +2460,8 @@ std::string ReplayAggregateTrace(const AggTrace& trace, bool verbose) {
       if (!got.has_value()) {
         return "query failed: " + q.sql + " :: " + error;
       }
-      std::vector<std::string> actual = FormatRows(*got);
+      const bool typed_expected = HasTypedExpect(q.expected);
+      std::vector<std::string> actual = FormatRows(*got, typed_expected);
       std::vector<std::string> expected = q.expected;
       std::sort(expected.begin(), expected.end());
       if (actual != expected && !RowsAlmostEqual(actual, expected)) {

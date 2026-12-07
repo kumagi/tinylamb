@@ -20,10 +20,13 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "executor/relational.hpp"
+#include "expression/column_value.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_template.hpp"
+#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -1815,6 +1818,174 @@ TEST_F(SqlEngineExtraTest, NotExistsErrorsIncludeObjectNames) {
   EXPECT_NE(star_rel_missing.GetStatus().GetMessage().find("nosuch_star"),
             std::string::npos)
       << star_rel_missing.GetStatus().GetMessage();
+}
+
+namespace {
+
+std::string ExplainText(SqlEngine* engine, TransactionContext* context,
+                        const std::string& sql) {
+  std::string out;
+  for (const Row& row : RunSql(engine, context, sql)) {
+    if (!out.empty()) {
+      out += '\n';
+    }
+    out += row[0].AsString();
+  }
+  return out;
+}
+
+double ExtractExplainMetricMs(const std::string& plan, std::string_view label) {
+  const size_t pos = plan.find(label);
+  if (pos == std::string::npos) {
+    return -1.0;
+  }
+  const size_t start = pos + label.size();
+  const size_t end = plan.find(" ms", start);
+  if (end == std::string::npos) {
+    return -1.0;
+  }
+  return std::stod(plan.substr(start, end - start));
+}
+
+}  // namespace
+
+TEST_F(SqlEngineExtraTest,
+       ExplainDerivedBoundaryMirrorsPredicatePushdownAndDeepNesting) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_derived_t (a INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO exp_derived_t VALUES (0), (1), (2), (3)");
+  engine_->SetForceRelationalFallback(true);
+
+  const std::string pushed_plan = ExplainText(
+      engine_.get(), context_.get(),
+      "EXPLAIN SELECT * FROM (SELECT a FROM exp_derived_t WHERE a > 0) s "
+      "WHERE s.a > 1");
+  engine_->SetForceRelationalFallback(false);
+
+  auto nested = std::make_shared<SelectStatement>();
+  nested->SetSelectList(
+      {NamedExpression("a", ColumnValueExp(ColumnName("a")))});
+  SelectSource base_src;
+  base_src.table = "exp_derived_t";
+  nested->SetSources({std::move(base_src)});
+  constexpr int kDepth = 35;
+  for (int i = 0; i < kDepth; ++i) {
+    auto outer = std::make_shared<SelectStatement>();
+    outer->SetSelectList(
+        {NamedExpression("a", ColumnValueExp(ColumnName("a")))});
+    SelectSource derived_src;
+    derived_src.alias = "d" + std::to_string(i);
+    derived_src.query = std::move(nested);
+    outer->SetSources({std::move(derived_src)});
+    nested = std::move(outer);
+  }
+  std::ostringstream deep_out;
+  RelationalExecutor(*context_, nested).Explain(deep_out, 0);
+  const std::string deep_plan = deep_out.str();
+
+  EXPECT_NE(pushed_plan.find("PredicateMoveAround"), std::string::npos)
+      << pushed_plan;
+  EXPECT_NE(pushed_plan.find("below Subquery"), std::string::npos)
+      << pushed_plan;
+  EXPECT_NE(deep_plan.find("ProjectCollapse levels=36"), std::string::npos)
+      << deep_plan;
+  EXPECT_EQ(deep_plan.find("SubqueryScan"), std::string::npos) << deep_plan;
+}
+
+TEST_F(SqlEngineExtraTest,
+       ExplainPlanningTimeIncludesSqlParseTimeAndBypassesTemplateCache) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_parse_t (a INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO exp_parse_t VALUES (1)");
+  RunSql(engine_.get(), context_.get(),
+         "SELECT a FROM exp_parse_t WHERE a = 1");
+
+  const uint64_t hits_before =
+      PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+  const std::string plan = ExplainText(
+      engine_.get(), context_.get(),
+      "EXPLAIN SELECT /* cold_parse_38619 */ a FROM exp_parse_t WHERE a = 2");
+  const uint64_t hits_after =
+      PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+  const double planning_ms = ExtractExplainMetricMs(plan, "Planning Time: ");
+
+  EXPECT_EQ(hits_after, hits_before);
+  EXPECT_GT(planning_ms, 0.0) << plan;
+}
+
+TEST_F(SqlEngineExtraTest,
+       ExplainAnalyzeAttributesEagerCteAndSetOpExecutionToExecutionTime) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE exp_eager_t (id INT64, v INT64)");
+  std::string values;
+  for (int i = 1; i <= 200; ++i) {
+    if (i > 1) {
+      values += ", ";
+    }
+    values += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+  }
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO exp_eager_t VALUES " + values);
+
+  const std::string cte_plan = ExplainText(
+      engine_.get(), context_.get(),
+      "EXPLAIN ANALYZE WITH c AS (SELECT id, v FROM exp_eager_t WHERE v > 0) "
+      "SELECT a.id, b.id FROM c a JOIN c b ON a.id = b.id");
+  const double cte_planning_ms =
+      ExtractExplainMetricMs(cte_plan, "Planning Time: ");
+  const double cte_execution_ms =
+      ExtractExplainMetricMs(cte_plan, "Execution Time: ");
+
+  const std::string setop_plan =
+      ExplainText(engine_.get(), context_.get(),
+                  "EXPLAIN ANALYZE SELECT id FROM exp_eager_t UNION ALL "
+                  "SELECT id FROM exp_eager_t");
+  const double setop_planning_ms =
+      ExtractExplainMetricMs(setop_plan, "Planning Time: ");
+  const double setop_execution_ms =
+      ExtractExplainMetricMs(setop_plan, "Execution Time: ");
+
+  EXPECT_NE(cte_plan.find("Actual Rows: 200"), std::string::npos) << cte_plan;
+  EXPECT_GE(cte_planning_ms, 0.0) << cte_plan;
+  EXPECT_GT(cte_execution_ms, 0.0) << cte_plan;
+  EXPECT_NE(setop_plan.find("Actual Rows: 400"), std::string::npos)
+      << setop_plan;
+  EXPECT_GE(setop_planning_ms, 0.0) << setop_plan;
+  EXPECT_GT(setop_execution_ms, 0.0) << setop_plan;
+}
+
+TEST_F(SqlEngineExtraTest,
+       ExplainCascadesEmitsEstimatedRowsAndSurfacesOptimizerFallbackReason) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_c1 (a INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_c2 (b INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_c3 (c INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO exp_c1 VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO exp_c2 VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO exp_c3 VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE exp_c1");
+  RunSql(engine_.get(), context_.get(), "ANALYZE exp_c2");
+  RunSql(engine_.get(), context_.get(), "ANALYZE exp_c3");
+
+  const std::string cascades_plan =
+      ExplainText(engine_.get(), context_.get(),
+                  "EXPLAIN SELECT * FROM exp_c1, exp_c2, exp_c3");
+  const std::string fallback_plan =
+      ExplainText(engine_.get(), context_.get(),
+                  "EXPLAIN SELECT exp_c1.a, exp_c2.b FROM exp_c1 LEFT JOIN "
+                  "exp_c2 ON 1 = 2");
+
+  EXPECT_NE(cascades_plan.find("Applied rules:"), std::string::npos)
+      << cascades_plan;
+  EXPECT_NE(cascades_plan.find("Estimated rows: rows~27"), std::string::npos)
+      << cascades_plan;
+  EXPECT_NE(fallback_plan.find("Rule: relational_ir"), std::string::npos)
+      << fallback_plan;
+  EXPECT_NE(fallback_plan.find(
+                "Optimizer fallback: Optimizer::Optimize: NotImplemented"),
+            std::string::npos)
+      << fallback_plan;
 }
 
 }  // namespace tinylamb

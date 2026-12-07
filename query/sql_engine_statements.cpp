@@ -664,7 +664,7 @@ class PlannedExplainExecutor final : public ExecutorBase {
     const PlanExplainInfo& info = plan_->ExplainInfo();
     if (info.rule_name.empty() && info.physical_operator.empty() &&
         info.required_properties.empty() && info.provided_properties.empty() &&
-        info.applied_rules.empty()) {
+        info.applied_rules.empty() && info.fallback_reason.empty()) {
       return;
     }
     const std::string pad(static_cast<size_t>(std::max(indent, 0)), ' ');
@@ -675,6 +675,12 @@ class PlannedExplainExecutor final : public ExecutorBase {
            << pad << "Provided properties: " << info.provided_properties;
     if (!info.applied_rules.empty()) {
       output << "\n" << pad << "Applied rules: " << info.applied_rules;
+    }
+    if (info.rule_name != "relational_ir") {
+      output << "\n" << pad << "Estimated rows: rows~" << plan_->EmitRowCount();
+    }
+    if (!info.fallback_reason.empty()) {
+      output << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
     }
   }
   Status GetStatus() const override { return inner_->GetStatus(); }
@@ -5970,7 +5976,8 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
 
 StatusOr<Executor> SqlEngine::ExecuteExplain(
     TransactionContext& ctx, std::string_view /*sql*/,
-    const ExplainRequest& explain, std::unique_ptr<Statement> statement) {
+    const ExplainRequest& explain, std::unique_ptr<Statement> statement,
+    std::chrono::steady_clock::time_point planning_start) {
   if (statement->Type() != StatementType::kSelect) {
     last_error_ = "EXPLAIN currently supports SELECT and WITH queries";
     return Status::kNotImplemented;
@@ -6022,7 +6029,8 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
   }
   OocQueryMetrics ooc_metrics;
   PaxJitStats pax_jit_stats;
-  const auto planning_start = std::chrono::steady_clock::now();
+  eager_execution_duration_ = std::chrono::steady_clock::duration::zero();
+  eager_execution_depth_ = 0;
   StatusOr<Executor> prepared = [&]() -> StatusOr<Executor> {
     OocQueryScope ooc_scope(&ooc_metrics);
     PaxJitQueryScope pax_jit_scope(&pax_jit_stats);
@@ -6152,14 +6160,17 @@ StatusOr<Executor> SqlEngine::ExecuteExplain(
     output << "\nRuntime: ";
     prepared.Value()->Dump(output, 0);
   }
+  const auto total_prepare_duration = planning_end - planning_start;
+  const auto eager_exec =
+      std::min(eager_execution_duration_, total_prepare_duration);
+  const auto planning_duration = total_prepare_duration - eager_exec;
   const double planning_ms =
-      std::chrono::duration<double, std::milli>(planning_end - planning_start)
-          .count();
+      std::chrono::duration<double, std::milli>(planning_duration).count();
   output << "\nPlanning Time: " << planning_ms << " ms";
   if (explain.analyze) {
+    const auto execution_duration = (execution_end - planning_end) + eager_exec;
     const double execution_ms =
-        std::chrono::duration<double, std::milli>(execution_end - planning_end)
-            .count();
+        std::chrono::duration<double, std::milli>(execution_duration).count();
     output << "\nActual Rows: " << rows << "\nExecution Time: " << execution_ms
            << " ms";
     if (pm != nullptr) {

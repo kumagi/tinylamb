@@ -804,11 +804,84 @@ bool HasDuplicateKey(const std::vector<Row>& rows,
   return false;
 }
 
+std::string TypedValueString(const Value& v) {
+  if (v.IsNull()) {
+    return "NULL";
+  }
+  const uint8_t tag = v.Collation();
+  std::string prefix;
+  switch (v.type) {
+    case ValueType::kInt64:
+      prefix = (tag == 3) ? "U" : "I";
+      if (tag != 0 && tag != 3) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDouble:
+      prefix = "D";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kVarChar:
+      prefix = "S";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kDate:
+      prefix = "DATE";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNumeric:
+      prefix = "NUM";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kBytes:
+      prefix = "B";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kArray:
+      prefix = "ARR";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kStruct:
+      prefix = "STRUCT";
+      if (tag != 0) {
+        prefix += "/" + std::to_string(tag);
+      }
+      break;
+    case ValueType::kNull:
+      return "NULL";
+  }
+  return prefix + ":" + v.AsString();
+}
+
+std::string TypedRowString(const Row& r) {
+  std::string out = "T[";
+  for (size_t i = 0; i < r.Count(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += TypedValueString(r[i]);
+  }
+  out += "]";
+  return out;
+}
+
 std::vector<std::string> SortedDump(const std::vector<Row>& rows) {
   std::vector<std::string> out;
   out.reserve(rows.size());
   for (const Row& r : rows) {
-    out.push_back(r.ToString());
+    out.push_back(TypedRowString(r));
   }
   std::sort(out.begin(), out.end());
   return out;
@@ -1086,12 +1159,7 @@ std::string CheckTable(Database& db, TransactionContext& ctx,
     return "engine error on check: " + sql + " :: " + *error + "\n";
   }
   const std::vector<std::string> expected = SortedDump(t.rows);
-  std::vector<std::string> actual;
-  actual.reserve(got->size());
-  for (const Row& r : *got) {
-    actual.push_back(r.ToString());
-  }
-  std::sort(actual.begin(), actual.end());
+  const std::vector<std::string> actual = SortedDump(*got);
   if (expected == actual) {
     return "";
   }
@@ -1203,12 +1271,7 @@ std::string CheckIndexProbe(Database& db, TransactionContext& ctx, Gen& g,
     }
   }
   *expected = SortedDump(want);
-  std::vector<std::string> actual;
-  actual.reserve(got->size());
-  for (const Row& r : *got) {
-    actual.push_back(r.ToString());
-  }
-  std::sort(actual.begin(), actual.end());
+  const std::vector<std::string> actual = SortedDump(*got);
   if (*expected != actual) {
     std::string report = "index probe mismatch on " + t.name + " :: " + *sql +
                          "\n  mirror says " + std::to_string(expected->size()) +
@@ -1305,12 +1368,7 @@ std::string CheckIndexProbe(Database& db, TransactionContext& ctx, Gen& g,
       return "index specialized probe engine error: " + spec_sql +
              " :: " + *error + "\n";
     }
-    std::vector<std::string> spec_actual;
-    spec_actual.reserve(spec_got->size());
-    for (const Row& r : *spec_got) {
-      spec_actual.push_back(r.ToString());
-    }
-    std::sort(spec_actual.begin(), spec_actual.end());
+    const std::vector<std::string> spec_actual = SortedDump(*spec_got);
     *sql = spec_sql;
     *expected = spec_expected;
     if (spec_expected != spec_actual) {
@@ -3052,10 +3110,13 @@ std::string ExecuteSessionTrace(
       if (!got.has_value()) {
         return "replay check failed on " + check.table + " :: " + error + "\n";
       }
+      const bool typed_expected = refreshable_failure_sql != nullptr ||
+                                  check.expected.empty() ||
+                                  check.expected[0].starts_with("T[");
       std::vector<std::string> actual;
       actual.reserve(got->size());
       for (const Row& r : *got) {
-        actual.push_back(r.ToString());
+        actual.push_back(typed_expected ? TypedRowString(r) : r.ToString());
       }
       std::sort(actual.begin(), actual.end());
       if (refreshable_failure_sql != nullptr) {

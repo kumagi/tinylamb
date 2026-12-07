@@ -428,23 +428,46 @@ bool ParseSet(const std::vector<std::string>& tok, size_t at, SetSpec* s) {
 // Value rendering
 // ---------------------------------------------------------------------------
 
+std::string TagPrefix(std::string_view base, uint8_t tag) {
+  std::string out(base);
+  if (tag != 0) {
+    out += '/';
+    out += std::to_string(tag);
+  }
+  out += ':';
+  return out;
+}
+
+std::string CellI(int64_t x) { return "I:" + I(x); }
+std::string CellS(std::string_view s) { return "S:" + std::string(s); }
+
 std::string RenderValue(const Value& v) {
+  const uint8_t tag = v.Collation();
   switch (v.type) {
     case ValueType::kNull:
       return Nul();
     case ValueType::kInt64:
-      return I(v.AsInt64());
+      return (tag == 3 ? "U:" : TagPrefix("I", tag)) + I(v.AsInt64());
     case ValueType::kVarChar:
-      return std::string(v.AsStringView());
+      return TagPrefix("S", tag) + std::string(v.AsStringView());
     case ValueType::kDouble: {
       std::ostringstream o;
       o.precision(17);
       o << v.AsDouble();
-      return o.str();
+      return TagPrefix("D", tag) + o.str();
     }
-    default:
-      return v.AsString();
+    case ValueType::kDate:
+      return TagPrefix("DATE", tag) + v.AsString();
+    case ValueType::kNumeric:
+      return TagPrefix("NUM", tag) + v.AsString();
+    case ValueType::kBytes:
+      return TagPrefix("B", tag) + v.AsString();
+    case ValueType::kArray:
+      return TagPrefix("ARR", tag) + v.AsString();
+    case ValueType::kStruct:
+      return TagPrefix("STRUCT", tag) + v.AsString();
   }
+  return v.AsString();
 }
 
 std::string RenderRow(const Row& row) {
@@ -470,9 +493,9 @@ std::string Join(const std::vector<std::string>& cells) {
 }
 
 std::string OptI(const std::optional<int64_t>& v) {
-  return v.has_value() ? I(*v) : Nul();
+  return v.has_value() ? CellI(*v) : Nul();
 }
-std::string TagS(int tag) { return tag == 0 ? Nul() : std::string(kTags[tag]); }
+std::string TagS(int tag) { return tag == 0 ? Nul() : CellS(kTags[tag]); }
 
 std::string DiffReport(const std::vector<std::string>& expected,
                        const std::vector<std::string>& actual) {
@@ -1054,7 +1077,11 @@ class OocSession {
     if (!o.rows.empty()) {
       const std::vector<std::string> cells = SplitCells(o.rows[0]);
       if (cells.size() >= 2) {
-        ParseI64(cells[1], &affected);
+        std::string_view cell = cells[1];
+        if (cell.starts_with("I:")) {
+          cell.remove_prefix(2);
+        }
+        ParseI64(cell, &affected);
       }
     }
     if (affected != expected_rows) {
@@ -1640,7 +1667,7 @@ class OocSession {
   };
 
   static std::string SumOrNull(int64_t count, int64_t sum) {
-    return count == 0 ? Nul() : I(sum);
+    return count == 0 ? Nul() : CellI(sum);
   }
 
   static CheckSpec CountSpec(const MTable& t) {
@@ -1662,8 +1689,8 @@ class OocSession {
                 "SELECT COUNT(*), SUM(k), SUM(v), COUNT(v), SUM(LENGTH(pad)) "
                 "FROM " +
                 t.name,
-            .expected = {Join({I(n), SumOrNull(n, sk), SumOrNull(cv, sv), I(cv),
-                               SumOrNull(n, sl)})}};
+            .expected = {Join({CellI(n), SumOrNull(n, sk), SumOrNull(cv, sv),
+                               CellI(cv), SumOrNull(n, sl)})}};
   }
 
   std::string QuickCheck(const MTable& t, TransactionContext& ctx,
@@ -1744,7 +1771,7 @@ class OocSession {
       s.ordered = kind == "full";
       for (const auto& [k, r] : t->rows) {
         s.expected.push_back(
-            Join({I(k), I(r.g), OptI(r.v), TagS(r.tag), r.pad}));
+            Join({CellI(k), CellI(r.g), OptI(r.v), TagS(r.tag), CellS(r.pad)}));
       }
       spec = std::move(s);
     } else if (kind == "range" && args.size() == 4) {
@@ -1764,7 +1791,7 @@ class OocSession {
               "MAX(LENGTH(pad)) "
               "AS m, COUNT(*) AS c FROM " +
               t->name + " GROUP BY k)",
-          .expected = {Join({I(n), SumOrNull(n, sl), SumOrNull(n, n)})}};
+          .expected = {Join({CellI(n), SumOrNull(n, sl), SumOrNull(n, n)})}};
     } else if (kind == "strag") {
       spec = StringAggSpec(*t);
     } else if (kind == "distinct") {
@@ -1779,8 +1806,8 @@ class OocSession {
           "SELECT k, g, v, t, pad FROM " + t->name + " WHERE k = " + I(args[0]);
       if (auto it = t->rows.find(args[0]); it != t->rows.end()) {
         const MRow& r = it->second;
-        s.expected.push_back(
-            Join({I(args[0]), I(r.g), OptI(r.v), TagS(r.tag), r.pad}));
+        s.expected.push_back(Join({CellI(args[0]), CellI(r.g), OptI(r.v),
+                                   TagS(r.tag), CellS(r.pad)}));
       }
       spec = std::move(s);
     } else if (kind == "grp" && args.size() == 1) {
@@ -1789,7 +1816,7 @@ class OocSession {
               " ORDER BY k";
       for (const auto& [k, r] : t->rows) {
         if (r.g == args[0]) {
-          s.expected.push_back(Join({I(k), OptI(r.v)}));
+          s.expected.push_back(Join({CellI(k), OptI(r.v)}));
         }
       }
       spec = std::move(s);
@@ -1802,7 +1829,7 @@ class OocSession {
       for (const auto& [k, r] : t->rows) {
         if (r.tag == args[0] && k > args[1] && s.expected.size() < 30) {
           s.expected.push_back(
-              Join({I(k), I(static_cast<int64_t>(r.pad.size()))}));
+              Join({CellI(k), CellI(static_cast<int64_t>(r.pad.size()))}));
         }
       }
       spec = std::move(s);
@@ -1871,7 +1898,8 @@ class OocSession {
     for (auto i = static_cast<size_t>(offset);
          i < order.size() && s.expected.size() < static_cast<size_t>(limit);
          ++i) {
-      s.expected.push_back(Join({I(order[i].first), OptI(order[i].second->v)}));
+      s.expected.push_back(
+          Join({CellI(order[i].first), OptI(order[i].second->v)}));
     }
     return s;
   }
@@ -1901,8 +1929,9 @@ class OocSession {
             any = true;
           }
         }
-        s.expected.push_back(Join({I(members[static_cast<size_t>(i)].first),
-                                   I(m - i), any ? I(w) : Nul(), I(m)}));
+        s.expected.push_back(
+            Join({CellI(members[static_cast<size_t>(i)].first), CellI(m - i),
+                  any ? CellI(w) : Nul(), CellI(m)}));
       }
     }
     return s;
@@ -1917,7 +1946,7 @@ class OocSession {
     s.ordered = false;
     s.sql = "SELECT DISTINCT g, t FROM " + t.name;
     for (const auto& [g, tag] : seen) {
-      s.expected.push_back(Join({I(g), TagS(tag)}));
+      s.expected.push_back(Join({CellI(g), TagS(tag)}));
     }
     return s;
   }
@@ -1930,8 +1959,8 @@ class OocSession {
     for (const auto& [k, ra] : a.rows) {
       if (auto it = b.rows.find(k); it != b.rows.end()) {
         s.expected.push_back(
-            Join({I(k), I(ra.g), OptI(it->second.v),
-                  I(static_cast<int64_t>(it->second.pad.size()))}));
+            Join({CellI(k), CellI(ra.g), OptI(it->second.v),
+                  CellI(static_cast<int64_t>(it->second.pad.size()))}));
       }
     }
     return s;
@@ -1946,14 +1975,14 @@ class OocSession {
       auto it = b.rows.find(k);
       if (it != b.rows.end()) {
         s.expected.push_back(
-            Join({I(k), I(k), TagS(ra.tag), OptI(it->second.v)}));
+            Join({CellI(k), CellI(k), TagS(ra.tag), OptI(it->second.v)}));
       } else {
-        s.expected.push_back(Join({I(k), Nul(), TagS(ra.tag), Nul()}));
+        s.expected.push_back(Join({CellI(k), Nul(), TagS(ra.tag), Nul()}));
       }
     }
     for (const auto& [k, rb] : b.rows) {
       if (!a.rows.contains(k)) {
-        s.expected.push_back(Join({Nul(), I(k), Nul(), OptI(rb.v)}));
+        s.expected.push_back(Join({Nul(), CellI(k), Nul(), OptI(rb.v)}));
       }
     }
     return s;
@@ -1972,9 +2001,9 @@ class OocSession {
       if (it->first < lo) {
         break;
       }
-      all.push_back(Join({I(it->first), OptI(it->second.v),
-                          I(static_cast<int64_t>(it->second.pad.size())),
-                          it->second.pad}));
+      all.push_back(Join({CellI(it->first), OptI(it->second.v),
+                          CellI(static_cast<int64_t>(it->second.pad.size())),
+                          CellS(it->second.pad)}));
     }
     for (auto i = static_cast<size_t>(offset);
          i < all.size() && s.expected.size() < static_cast<size_t>(limit);
@@ -2015,8 +2044,8 @@ class OocSession {
         t.name + " GROUP BY g ORDER BY g";
     for (const auto& [gk, g] : groups) {
       s.expected.push_back(
-          Join({I(gk), I(g.n), I(g.cv), SumOrNull(g.cv, g.sv), I(g.mink),
-                I(g.maxk), I(g.sl), TagS(g.maxtag)}));
+          Join({CellI(gk), CellI(g.n), CellI(g.cv), SumOrNull(g.cv, g.sv),
+                CellI(g.mink), CellI(g.maxk), CellI(g.sl), TagS(g.maxtag)}));
     }
     return s;
   }
@@ -2050,8 +2079,9 @@ class OocSession {
         ++cnt;
       }
       s.expected.push_back(
-          Join({I(gk), cnt == 0 ? Nul() : I(static_cast<int64_t>(agg.size())),
-                cnt == 0 ? Nul() : agg.substr(0, 24), I(cnt)}));
+          Join({CellI(gk),
+                cnt == 0 ? Nul() : CellI(static_cast<int64_t>(agg.size())),
+                cnt == 0 ? Nul() : CellS(agg.substr(0, 24)), CellI(cnt)}));
     }
     return s;
   }
@@ -2075,10 +2105,10 @@ class OocSession {
                 "SELECT COUNT(DISTINCT g), COUNT(DISTINCT t), COUNT(DISTINCT "
                 "LENGTH(pad)), COUNT(DISTINCT v) FROM " +
                 t.name,
-            .expected = {Join({I(static_cast<int64_t>(g.size())),
-                               I(static_cast<int64_t>(tag.size())),
-                               I(static_cast<int64_t>(len.size())),
-                               I(static_cast<int64_t>(v.size()))})}};
+            .expected = {Join({CellI(static_cast<int64_t>(g.size())),
+                               CellI(static_cast<int64_t>(tag.size())),
+                               CellI(static_cast<int64_t>(len.size())),
+                               CellI(static_cast<int64_t>(v.size()))})}};
   }
 
   static CheckSpec WindowSpec(const MTable& t) {
@@ -2137,8 +2167,8 @@ class OocSession {
             "(PARTITION BY g ORDER BY k ROWS BETWEEN 3 PRECEDING AND 1 "
             "FOLLOWING) AS w FROM " +
             t.name + ")",
-        .expected = {Join({I(n), SumOrNull(n, s_krn), SumOrNull(n, s_rk),
-                           SumOrNull(c_w, s_w), I(c_w)})}};
+        .expected = {Join({CellI(n), SumOrNull(n, s_krn), SumOrNull(n, s_rk),
+                           SumOrNull(c_w, s_w), CellI(c_w)})}};
   }
 
   static CheckSpec SortPadSpec(const MTable& t, int64_t limit) {
@@ -2157,9 +2187,10 @@ class OocSession {
     s.sql = "SELECT k, LENGTH(pad), SUBSTR(pad, 1, 16) FROM " + t.name +
             " ORDER BY pad DESC, k LIMIT " + I(limit);
     for (size_t i = 0; i < order.size() && std::cmp_less(i, limit); ++i) {
-      s.expected.push_back(Join(
-          {I(order[i].second), I(static_cast<int64_t>(order[i].first->size())),
-           order[i].first->substr(0, 16)}));
+      s.expected.push_back(
+          Join({CellI(order[i].second),
+                CellI(static_cast<int64_t>(order[i].first->size())),
+                CellS(order[i].first->substr(0, 16))}));
     }
     return s;
   }
@@ -2187,7 +2218,7 @@ class OocSession {
                 "SELECT COUNT(*), SUM(a.k), SUM(b.v), SUM(LENGTH(a.pad) + "
                 "LENGTH(b.pad)) FROM " +
                 a.name + " a JOIN " + b.name + " b ON a.k = b.k",
-            .expected = {Join({I(n), SumOrNull(n, sk), SumOrNull(cv, sv),
+            .expected = {Join({CellI(n), SumOrNull(n, sk), SumOrNull(cv, sv),
                                SumOrNull(n, sl)})}};
   }
 
@@ -2216,7 +2247,7 @@ class OocSession {
     }
     return {.sql = "SELECT COUNT(*), SUM(a.k), SUM(b.k) FROM " + a.name +
                    " a JOIN " + b.name + " b ON a.g = b.g",
-            .expected = {Join({I(n), SumOrNull(n, sa), SumOrNull(n, sb)})}};
+            .expected = {Join({CellI(n), SumOrNull(n, sa), SumOrNull(n, sb)})}};
   }
 
   static CheckSpec LeftKSpec(const MTable& a, const MTable& b) {
@@ -2234,7 +2265,7 @@ class OocSession {
     }
     return {.sql = "SELECT COUNT(*), COUNT(b.k), SUM(a.k) FROM " + a.name +
                    " a LEFT JOIN " + b.name + " b ON a.k = b.k AND b.v > 500",
-            .expected = {Join({I(n), I(matched), SumOrNull(n, sk)})}};
+            .expected = {Join({CellI(n), CellI(matched), SumOrNull(n, sk)})}};
   }
 
   static CheckSpec SetOpSpec(const MTable& a, const MTable& b, int64_t mode) {
@@ -2245,7 +2276,7 @@ class OocSession {
       }
       return {.sql = "SELECT COUNT(*) FROM (SELECT k FROM " + a.name +
                      " INTERSECT DISTINCT SELECT k FROM " + b.name + ")",
-              .expected = {I(n)}};
+              .expected = {CellI(n)}};
     }
     std::set<std::pair<int64_t, int>> pa;
     std::set<std::pair<int64_t, int>> pb;
@@ -2260,7 +2291,7 @@ class OocSession {
       u.insert(pb.begin(), pb.end());
       return {.sql = "SELECT COUNT(*) FROM (SELECT g, t FROM " + a.name +
                      " UNION DISTINCT SELECT g, t FROM " + b.name + ")",
-              .expected = {I(static_cast<int64_t>(u.size()))}};
+              .expected = {CellI(static_cast<int64_t>(u.size()))}};
     }
     int64_t n = 0;
     for (const auto& p : pa) {
@@ -2268,7 +2299,7 @@ class OocSession {
     }
     return {.sql = "SELECT COUNT(*) FROM (SELECT g, t FROM " + a.name +
                    " EXCEPT DISTINCT SELECT g, t FROM " + b.name + ")",
-            .expected = {I(n)}};
+            .expected = {CellI(n)}};
   }
 
   // ---- budget-invariance oracle (ooca-v2.md G2) --------------------------
@@ -2560,19 +2591,22 @@ class OocSession {
     bool saw_pipeline = false;
     static constexpr std::string_view kActual = "Actual Rows: ";
     static constexpr std::string_view kPipeline = "Pipeline: ";
-    for (const std::string& line : o.rows) {
+    for (const std::string& raw_line : o.rows) {
+      std::string_view line(raw_line);
+      if (line.starts_with("S:")) {
+        line.remove_prefix(2);
+      }
       if (line.starts_with(kActual)) {
         int64_t n = -1;
-        if (ParseI64(std::string_view(line).substr(kActual.size()), &n) &&
+        if (ParseI64(line.substr(kActual.size()), &n) &&
             std::cmp_not_equal(n, expected_rows)) {
-          return "EXPLAIN ANALYZE reports `" + line +
+          return "EXPLAIN ANALYZE reports `" + std::string(line) +
                  "` but the query returns " + std::to_string(expected_rows) +
                  " rows: " + Shorten(sql, 600) + "\n";
         }
       } else if (line.starts_with(kPipeline)) {
         saw_pipeline = true;
-        const std::string_view body =
-            std::string_view(line).substr(kPipeline.size());
+        const std::string_view body = line.substr(kPipeline.size());
         RecordPipeline(body);
         if (stats_ != nullptr) {
           const bool pure =

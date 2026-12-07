@@ -6,6 +6,7 @@
 #ifndef TINYLAMB_SQL_ENGINE_HPP
 #define TINYLAMB_SQL_ENGINE_HPP
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -247,10 +248,10 @@ class SqlEngine {
 
   // Utility statement execution methods (implemented in
   // query/sql_engine_statements.cpp)
-  StatusOr<Executor> ExecuteExplain(TransactionContext& ctx,
-                                    std::string_view sql,
-                                    const ExplainRequest& explain,
-                                    std::unique_ptr<Statement> statement);
+  StatusOr<Executor> ExecuteExplain(
+      TransactionContext& ctx, std::string_view sql,
+      const ExplainRequest& explain, std::unique_ptr<Statement> statement,
+      std::chrono::steady_clock::time_point planning_start);
 
   // Query planning orchestration for SELECT queries (in query/sql_engine.cpp)
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,
@@ -378,6 +379,43 @@ class SqlEngine {
   size_t cte_restriction_pushdowns_{0};
   size_t inner_prefix_pullups_{0};
   size_t cte_materialization_attempts_{0};
+  // Wall-clock time spent executing data eagerly inside PrepareStatement
+  // (MaterializeCtes and legacy ExecuteSetOperation) so EXPLAIN ANALYZE
+  // attributes it to Execution Time rather than Planning Time.
+  std::chrono::steady_clock::duration eager_execution_duration_{
+      std::chrono::steady_clock::duration::zero()};
+  int eager_execution_depth_{0};
+
+  class ScopedEagerExecutionTimer {
+   public:
+    explicit ScopedEagerExecutionTimer(SqlEngine& engine,
+                                       bool auto_commit = true)
+        : engine_(engine),
+          commit_(auto_commit),
+          is_outer_(engine.eager_execution_depth_ == 0) {
+      ++engine_.eager_execution_depth_;
+      if (is_outer_) {
+        start_ = std::chrono::steady_clock::now();
+      }
+    }
+    void Commit() noexcept { commit_ = true; }
+    ~ScopedEagerExecutionTimer() {
+      --engine_.eager_execution_depth_;
+      if (is_outer_ && commit_) {
+        engine_.eager_execution_duration_ +=
+            std::chrono::steady_clock::now() - start_;
+      }
+    }
+    ScopedEagerExecutionTimer(const ScopedEagerExecutionTimer&) = delete;
+    ScopedEagerExecutionTimer& operator=(const ScopedEagerExecutionTimer&) =
+        delete;
+
+   private:
+    SqlEngine& engine_;
+    bool commit_;
+    bool is_outer_;
+    std::chrono::steady_clock::time_point start_{};
+  };
 
   // True when this statement's WHERE/SET carried a subquery folded to
   // constants at prepare time (Bug 57): the folded values are valid only
