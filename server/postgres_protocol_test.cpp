@@ -1238,7 +1238,8 @@ TEST(PostgresProtocolTest, BytesUsesByteaOidAndStandardHexOrBinaryEncoding) {
   EXPECT_NE(desc.find(std::string("\x00\x00\x00\x11", 4)), std::string::npos);
 
   const std::string raw("\x00\x0f\xab\xff", 4);
-  const std::string text_row = DataRow(Row({Value::Bytes(raw), Value::Bytes("")}));
+  const std::string text_row =
+      DataRow(Row({Value::Bytes(raw), Value::Bytes("")}));
   ASSERT_EQ(ReadUint16(text_row, 5).Value(), 2);
   // First column: "\\x000fabff" (10 bytes).
   ASSERT_EQ(ReadUint32(text_row, 7).Value(), 10U);
@@ -1254,7 +1255,8 @@ TEST(PostgresProtocolTest, BytesUsesByteaOidAndStandardHexOrBinaryEncoding) {
   EXPECT_EQ(bin_row.substr(11, 4), raw);
 }
 
-TEST(PostgresProtocolTest, RowDescriptionTypeParametersAndFloat4BinaryEncoding) {
+TEST(PostgresProtocolTest,
+     RowDescriptionTypeParametersAndFloat4BinaryEncoding) {
   const int32_t numeric_10_2_typmod = ((10 << 16) | 2) + 4;
   const std::vector<ColumnDescription> cols = {
       {.name = "f",
@@ -1327,6 +1329,83 @@ TEST(PostgresProtocolTest, RowDescriptionTypeParametersAndFloat4BinaryEncoding) 
             Status::kSuccess);
   EXPECT_EQ(written, 1U);
   EXPECT_EQ(chunk_wire, bin_row);
+}
+
+TEST(PostgresProtocolTest, BoolOidEncodesTextAndBinaryDistinctFromInt8) {
+  const std::vector<ColumnDescription> cols = {
+      {.name = "id", .type = ValueType::kInt64},
+      {.name = "flag",
+       .type = ValueType::kInt64,
+       .pg_type_oid = kPgBoolTypeOid,
+       .pg_type_length = 1,
+       .pg_type_modifier = -1},
+  };
+
+  const std::string desc = RowDescription(cols, {0, 1});
+
+  ASSERT_EQ(desc[0], 'T');
+  ASSERT_EQ(ReadUint16(desc, 5).Value(), 2U);
+  size_t off = 7;
+  off = desc.find('\0', off) + 1 + 6;
+  EXPECT_EQ(ReadUint32(desc, off).Value(), 20U);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), 8);
+  off += 12;
+  off = desc.find('\0', off) + 1 + 6;
+  EXPECT_EQ(ReadUint32(desc, off).Value(), 16U);
+  EXPECT_EQ(std::bit_cast<int16_t>(ReadUint16(desc, off + 4).Value()), 1);
+
+  const std::string text_true = DataRow(Row({Value(1), Value(1)}), {0}, cols);
+  const std::string text_false = DataRow(Row({Value(0), Value(0)}), {0}, cols);
+  const std::string text_null = DataRow(Row({Value(2), Value()}), {0}, cols);
+
+  EXPECT_EQ(ReadUint32(text_true, 7).Value(), 1U);
+  EXPECT_EQ(text_true[11], '1');
+  EXPECT_EQ(ReadUint32(text_true, 12).Value(), 1U);
+  EXPECT_EQ(text_true[16], 't');
+
+  EXPECT_EQ(ReadUint32(text_false, 7).Value(), 1U);
+  EXPECT_EQ(text_false[11], '0');
+  EXPECT_EQ(ReadUint32(text_false, 12).Value(), 1U);
+  EXPECT_EQ(text_false[16], 'f');
+
+  EXPECT_EQ(ReadUint32(text_null, 12).Value(),
+            std::numeric_limits<uint32_t>::max());
+
+  const std::string bin_true = DataRow(Row({Value(1), Value(1)}), {1}, cols);
+  const std::string bin_false = DataRow(Row({Value(0), Value(0)}), {1}, cols);
+  const std::string bin_null = DataRow(Row({Value(2), Value()}), {1}, cols);
+
+  EXPECT_EQ(ReadUint32(bin_true, 7).Value(), 8U);
+  EXPECT_EQ(ReadUint32(bin_true, 19).Value(), 1U);
+  EXPECT_EQ(bin_true[23], '\x01');
+
+  EXPECT_EQ(ReadUint32(bin_false, 7).Value(), 8U);
+  EXPECT_EQ(ReadUint32(bin_false, 19).Value(), 1U);
+  EXPECT_EQ(bin_false[23], '\x00');
+
+  EXPECT_EQ(ReadUint32(bin_null, 19).Value(),
+            std::numeric_limits<uint32_t>::max());
+
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kInt64, ValueType::kInt64});
+  chunk.Append(Row({Value(1), Value(1)}));
+  chunk.Append(Row({Value(0), Value(0)}));
+  std::string chunk_text;
+  std::string chunk_bin;
+  size_t text_written = 0;
+  size_t bin_written = 0;
+
+  ASSERT_EQ(AppendDataRowsFromChunk(&chunk_text, chunk, 0, 2, 0, {0},
+                                    &text_written, cols),
+            Status::kSuccess);
+  ASSERT_EQ(AppendDataRowsFromChunk(&chunk_bin, chunk, 0, 2, 0, {1},
+                                    &bin_written, cols),
+            Status::kSuccess);
+
+  EXPECT_EQ(text_written, 2U);
+  EXPECT_EQ(chunk_text, text_true + text_false);
+  EXPECT_EQ(bin_written, 2U);
+  EXPECT_EQ(chunk_bin, bin_true + bin_false);
 }
 
 }  // namespace tinylamb::pgwire

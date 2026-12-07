@@ -52,11 +52,14 @@ std::string SanitizeField(std::string_view value) {
   return result;
 }
 
-std::string ValueText(const Value& value) {
+std::string ValueText(const Value& value, uint32_t pg_type_oid = 0) {
   switch (value.type) {
     case ValueType::kNull:
       return {};
     case ValueType::kInt64:
+      if (pg_type_oid == kPgBoolTypeOid) {
+        return value.value.int_value != 0 ? "t" : "f";
+      }
       return value.AsString();
     case ValueType::kVarChar:
       return std::string(value.value.varchar_value);
@@ -521,6 +524,11 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
   }
   switch (value.type) {
     case ValueType::kInt64:
+      if (pg_type_oid == kPgBoolTypeOid) {
+        AppendUint32(wire_out, 1);
+        wire_out->push_back(value.value.int_value != 0 ? '\x01' : '\x00');
+        return Status::kSuccess;
+      }
       if (value.IsUnsigned() && value.value.int_value < 0) {
         return StatusError(
             StatusCode::kIsInfinity,
@@ -1247,15 +1255,15 @@ StatusOr<std::string> TryDataRow(
       AppendUint32(&payload, std::numeric_limits<uint32_t>::max());
       continue;
     }
+    const uint32_t col_oid = i < columns.size() ? columns[i].pg_type_oid : 0;
     if (ResolveColumnFormat(result_formats, i) == 1) {
-      const uint32_t col_oid = i < columns.size() ? columns[i].pg_type_oid : 0;
       RETURN_IF_FAIL(TryAppendBinaryValue(&payload, value, col_oid));
       continue;
     }
     // PostgreSQL text values cannot contain NUL: clients read PQgetvalue as a
     // NUL-terminated C string, so an embedded NUL would silently truncate the
     // cell. Match ErrorResponse's SanitizeField policy (NUL -> space).
-    const std::string text = SanitizeField(ValueText(value));
+    const std::string text = SanitizeField(ValueText(value, col_oid));
     if (text.size() > std::numeric_limits<uint32_t>::max()) {
       return StatusError(StatusCode::kTooBigData,
                          "PostgreSQL DataRow cell exceeds uint32 length");
@@ -1339,11 +1347,18 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
       continue;
     }
     const uint16_t fmt = ResolveColumnFormat(result_formats, c);
+    const uint32_t col_oid = c < columns.size() ? columns[c].pg_type_oid : 0;
     if (fmt == 1) {
-      const uint32_t col_oid = c < columns.size() ? columns[c].pg_type_oid : 0;
       if (!col.IsHeterogeneous()) {
         switch (col.Type()) {
           case ValueType::kInt64: {
+            if (col_oid == kPgBoolTypeOid) {
+              std::array<char, 5> cell{};
+              WriteBe32(cell.data(), 1);
+              cell[4] = col.IntegerData()[row_idx] != 0 ? '\x01' : '\x00';
+              wire_out->append(cell.data(), cell.size());
+              continue;
+            }
             std::array<char, 12> cell{};
             WriteBe32(cell.data(), 8);
             WriteBe64(cell.data() + 4,
@@ -1406,6 +1421,13 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
     if (!col.IsHeterogeneous()) {
       switch (col.Type()) {
         case ValueType::kInt64: {
+          if (col_oid == kPgBoolTypeOid) {
+            std::array<char, 5> cell{};
+            WriteBe32(cell.data(), 1);
+            cell[4] = col.IntegerData()[row_idx] != 0 ? 't' : 'f';
+            wire_out->append(cell.data(), cell.size());
+            continue;
+          }
           // Lean proof:
           // lean/TinylambOpt/ResearchProofs/AnalyticsWorkloads/PhysicalChoices.lean
           // (FieldBytes_sound)
@@ -1508,7 +1530,8 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
           break;
       }
     }
-    const std::string text = SanitizeField(ValueText(col.ValueAt(row_idx)));
+    const std::string text =
+        SanitizeField(ValueText(col.ValueAt(row_idx), col_oid));
     if (text.size() >
         static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
       wire_out->resize(frame_start);
@@ -1584,7 +1607,9 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
       case ValueType::kInt64:
         // Unsigned 64-bit integers can exceed signed int8 (>= 2^63) and must
         // go through AppendDataRowFromChunk's per-row range validation.
-        if (col.IsUnsigned()) {
+        // BOOL columns encode as 1-byte values rather than 8-byte int8.
+        if (col.IsUnsigned() ||
+            (c < columns.size() && columns[c].pg_type_oid == kPgBoolTypeOid)) {
           all_fixed_binary = false;
           break;
         }

@@ -4142,4 +4142,82 @@ TEST_F(QueryTest, RecursiveCteVisibleInsideDerivedFromSubquery) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, GroupByRejectsUngroupedColumnsInSelectHavingOrderBy) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE gb_val (a INT64, b INT64, c INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO gb_val VALUES (1, 10, 100), (1, 20, 200), (2, 30, 300);");
+
+  const std::vector<std::string> invalid_queries = {
+      "SELECT a, b, SUM(c) FROM gb_val GROUP BY a;",
+      "SELECT a, SUM(c) FROM gb_val GROUP BY a HAVING b > 0;",
+      "SELECT a, SUM(c) FROM gb_val GROUP BY a ORDER BY b;",
+      "SELECT a, COUNT(*) FROM gb_val;",
+      "SELECT a, b, SUM(c) FROM (SELECT a, b, c FROM gb_val) sub GROUP BY a;",
+      "SELECT a, SUM(c) FROM (SELECT a, b, c FROM gb_val) sub GROUP BY a "
+      "HAVING b > 0;",
+      "SELECT a, SUM(c) FROM (SELECT a, b, c FROM gb_val) sub GROUP BY a "
+      "ORDER BY b;",
+  };
+
+  for (const bool force_relational : {false, true}) {
+    SqlEngine engine(*db_);
+    engine.SetForceRelationalFallback(force_relational);
+    for (const std::string& sql : invalid_queries) {
+      StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+      Status status = res.GetStatus();
+      if (res.HasValue()) {
+        res.Value().Drain();
+        status = res.Value().GetStatus();
+      }
+
+      EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument)
+          << "force_relational=" << force_relational << " sql=" << sql
+          << " status=" << status;
+    }
+  }
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, GroupByAllowsAnyValueGroupedExpressionsAndPkDependency) {
+  TransactionContext ctx = db_->BeginContext();
+  RunSql(ctx, *db_, "CREATE TABLE gb_ok (a INT64, b INT64, c INT64);");
+  RunSql(ctx, *db_,
+         "INSERT INTO gb_ok VALUES (1, 10, 100), (1, 20, 200), (2, 30, 300);");
+  RunSql(ctx, *db_,
+         "CREATE TABLE gb_pk (a INT64 PRIMARY KEY, b INT64, c INT64);");
+  RunSql(ctx, *db_, "INSERT INTO gb_pk VALUES (1, 10, 100), (2, 30, 300);");
+
+  for (const bool force_relational : {false, true}) {
+    SqlEngine engine(*db_);
+    engine.SetForceRelationalFallback(force_relational);
+
+    const auto any_val_rows = RunPrepared(
+        &engine, &ctx,
+        "SELECT a, ANY_VALUE(b), SUM(c) FROM gb_ok GROUP BY a ORDER BY a;");
+    const auto expr_rows = RunPrepared(
+        &engine, &ctx,
+        "SELECT a + 1, SUM(c) FROM gb_ok GROUP BY a + 1 ORDER BY a + 1;");
+    const auto pk_rows = RunPrepared(
+        &engine, &ctx, "SELECT a, b, SUM(c) FROM gb_pk GROUP BY a ORDER BY a;");
+
+    ASSERT_EQ(any_val_rows.size(), 2U);
+    EXPECT_EQ(any_val_rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(any_val_rows[0][2], Value(int64_t{300}));
+    EXPECT_EQ(any_val_rows[1][0], Value(int64_t{2}));
+    EXPECT_EQ(any_val_rows[1][1], Value(int64_t{30}));
+    EXPECT_EQ(any_val_rows[1][2], Value(int64_t{300}));
+
+    EXPECT_EQ(expr_rows, (std::vector<Row>{
+                             Row({Value(int64_t{2}), Value(int64_t{300})}),
+                             Row({Value(int64_t{3}), Value(int64_t{300})})}));
+    EXPECT_EQ(pk_rows,
+              (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10}),
+                                     Value(int64_t{100})}),
+                                Row({Value(int64_t{2}), Value(int64_t{30}),
+                                     Value(int64_t{300})})}));
+  }
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

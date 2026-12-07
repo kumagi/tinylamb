@@ -32,6 +32,7 @@ constexpr uint32_t kGSSEncRequestCode = 80877104;
 // range, matching pgvector's convention so drivers can select a vector codec
 // via RowDescription or pg_catalog.pg_type lookup).
 inline constexpr uint32_t kPgVectorTypeOid = 16385;
+inline constexpr uint32_t kPgBoolTypeOid = 16;
 
 struct StartupPacket {
   uint32_t protocol_version{0};

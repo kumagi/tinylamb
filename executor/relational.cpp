@@ -1486,6 +1486,240 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
   return rewritten;
 }
 
+bool IsUniqueNotNullKey(const Column& col) {
+  const Constraint::ConstraintType ctype = col.GetConstraint().ctype;
+  return ctype == Constraint::kPrimaryKey ||
+         (ctype == Constraint::kUnique && col.IsNotNull());
+}
+
+Status ValidateGroupedColumns(
+    const SelectStatement& statement, const Expression& having_expr,
+    const std::vector<Expression>& resolved_order_expressions,
+    const Schema& input_schema) {
+  const auto resolve_select_alias = [&](std::string_view name) -> Expression {
+    for (const NamedExpression& proj : statement.SelectList()) {
+      if (!proj.name.empty() && IdentifierEquals(proj.name, name) &&
+          proj.expression) {
+        return proj.expression;
+      }
+    }
+    return nullptr;
+  };
+  const auto canonicalize_expr = [&](const Expression& expr) -> std::string {
+    if (!expr) {
+      return {};
+    }
+    Expression normalized = ReplaceSubExpressions(
+        expr, [&](const Expression& node) -> std::optional<Expression> {
+          if (!node || node->Type() != TypeTag::kColumnValue) {
+            return std::nullopt;
+          }
+          const ColumnName& col = node->AsColumnValue().GetColumnName();
+          if (col.name.empty() || col.name == "*") {
+            return std::nullopt;
+          }
+          if (std::optional<slot_t> slot = LocalColumnOffset(input_schema, col);
+              slot.has_value()) {
+            return ColumnValueExp(
+                ColumnName("", "$slot_" + std::to_string(*slot)));
+          }
+          return ColumnValueExp(
+              ColumnName(AsciiToLower(col.schema), AsciiToLower(col.name)));
+        });
+    return normalized ? normalized->ToString() : expr->ToString();
+  };
+  const std::function<Expression(const Expression&,
+                                 std::unordered_set<std::string>&)>
+      substitute_order_aliases =
+          [&](const Expression& expr,
+              std::unordered_set<std::string>& visited) -> Expression {
+    if (!expr || expr->Type() == TypeTag::kAggregateExp ||
+        expr->Type() == TypeTag::kQueryExp) {
+      return expr;
+    }
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (col.schema.empty()) {
+        const std::string lower = AsciiToLower(col.name);
+        if (!visited.contains(lower)) {
+          if (Expression alias_expr = resolve_select_alias(col.name)) {
+            visited.insert(lower);
+            Expression replaced = substitute_order_aliases(alias_expr, visited);
+            visited.erase(lower);
+            return replaced;
+          }
+        }
+      }
+      return expr;
+    }
+    std::vector<Expression> children = ExpressionChildren(expr);
+    if (children.empty()) {
+      return expr;
+    }
+    bool changed = false;
+    for (Expression& child : children) {
+      Expression next = substitute_order_aliases(child, visited);
+      if (next.get() != child.get()) {
+        changed = true;
+        child = std::move(next);
+      }
+    }
+    return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+  };
+
+  std::unordered_set<slot_t> grouped_slots;
+  std::unordered_set<std::string> grouped_expr_strings;
+  std::unordered_set<std::string> pk_grouped_relations;
+
+  const auto register_group_expr = [&](const Expression& g) {
+    if (!g) {
+      return;
+    }
+    grouped_expr_strings.insert(g->ToString());
+    grouped_expr_strings.insert(canonicalize_expr(g));
+    if (g->Type() == TypeTag::kColumnValue) {
+      const ColumnName& gcol = g->AsColumnValue().GetColumnName();
+      if (std::optional<slot_t> slot = LocalColumnOffset(input_schema, gcol);
+          slot.has_value()) {
+        grouped_slots.insert(*slot);
+        const Column& col_meta = input_schema.GetColumn(*slot);
+        if (IsUniqueNotNullKey(col_meta)) {
+          pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
+        }
+      } else if (gcol.schema.empty()) {
+        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+          if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
+                               gcol.name)) {
+            pk_grouped_relations.insert(AsciiToLower(gcol.name));
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  if (!statement.IsGroupAll()) {
+    for (const Expression& g : statement.GroupBy()) {
+      if (!g) {
+        continue;
+      }
+      register_group_expr(g);
+      if (g->Type() == TypeTag::kColumnValue) {
+        const ColumnName& gcol = g->AsColumnValue().GetColumnName();
+        if (gcol.schema.empty() &&
+            !LocalColumnOffset(input_schema, gcol).has_value()) {
+          if (Expression alias_expr = resolve_select_alias(gcol.name)) {
+            register_group_expr(alias_expr);
+          }
+        }
+      }
+    }
+    if (statement.IsGroupByAll()) {
+      for (const NamedExpression& proj : statement.SelectList()) {
+        if (!proj.expression || ContainsAggregate(proj.expression) ||
+            proj.expression->Type() == TypeTag::kWindowFunctionExp) {
+          continue;
+        }
+        if (proj.expression->Type() == TypeTag::kColumnValue &&
+            proj.expression->AsColumnValue().GetColumnName().name == "*") {
+          const std::string& qual =
+              proj.expression->AsColumnValue().GetColumnName().schema;
+          for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+            if (qual.empty() ||
+                IdentifierEquals(input_schema.GetColumn(i).Name().schema,
+                                 qual)) {
+              grouped_slots.insert(i);
+            }
+          }
+        } else {
+          register_group_expr(proj.expression);
+        }
+      }
+    }
+  }
+
+  const std::function<Status(const Expression&, std::string_view,
+                             const StarModifiers*)>
+      validate_expr = [&](const Expression& expr, std::string_view clause_name,
+                          const StarModifiers* star_mods) -> Status {
+    if (!expr || expr->Type() == TypeTag::kAggregateExp) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kQueryExp) {
+      return validate_expr(expr->AsQueryExpression().Test(), clause_name,
+                           nullptr);
+    }
+    if (grouped_expr_strings.contains(expr->ToString()) ||
+        grouped_expr_strings.contains(canonicalize_expr(expr))) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (col.name.empty()) {
+        return Status::kSuccess;
+      }
+      if (col.name == "*") {
+        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+          const Column& c = input_schema.GetColumn(i);
+          if (!col.schema.empty() &&
+              !IdentifierEquals(c.Name().schema, col.schema)) {
+            continue;
+          }
+          if (star_mods != nullptr) {
+            const bool excluded = std::ranges::any_of(
+                star_mods->except_columns, [&](const std::string& ex) {
+                  return IdentifierEquals(ex, c.Name().name);
+                });
+            if (excluded) {
+              continue;
+            }
+          }
+          if (!grouped_slots.contains(i) &&
+              !pk_grouped_relations.contains(AsciiToLower(c.Name().schema))) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                std::string(clause_name) + " expression references column " +
+                    c.Name().name + " which is neither grouped nor aggregated");
+          }
+        }
+        return Status::kSuccess;
+      }
+      const std::optional<slot_t> slot = LocalColumnOffset(input_schema, col);
+      if (!slot.has_value()) {
+        return Status::kSuccess;
+      }
+      if (grouped_slots.contains(*slot) ||
+          pk_grouped_relations.contains(
+              AsciiToLower(input_schema.GetColumn(*slot).Name().schema))) {
+        return Status::kSuccess;
+      }
+      const std::string col_display =
+          col.schema.empty() ? col.name : (col.schema + "." + col.name);
+      return StatusError(StatusCode::kInvalidArgument,
+                         std::string(clause_name) +
+                             " expression references column " + col_display +
+                             " which is neither grouped nor aggregated");
+    }
+    for (const Expression& child : ExpressionChildren(expr)) {
+      RETURN_IF_FAIL(validate_expr(child, clause_name, nullptr));
+    }
+    return Status::kSuccess;
+  };
+
+  for (const NamedExpression& proj : statement.SelectList()) {
+    RETURN_IF_FAIL(validate_expr(proj.expression, "SELECT list",
+                                 proj.star_modifiers.get()));
+  }
+  RETURN_IF_FAIL(validate_expr(having_expr, "HAVING", nullptr));
+  for (const Expression& order_expression : resolved_order_expressions) {
+    std::unordered_set<std::string> visited;
+    Expression substituted =
+        substitute_order_aliases(order_expression, visited);
+    RETURN_IF_FAIL(validate_expr(substituted, "ORDER BY", nullptr));
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
@@ -3097,6 +3331,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         }
         CollectAggregates(having_expr, &aggregate_expressions,
                           &seen_aggregates);
+        std::vector<Expression> prebuilt_order_keys;
+        prebuilt_order_keys.reserve(stmt.OrderBy().size());
+        for (const auto& term : stmt.OrderBy()) {
+          prebuilt_order_keys.push_back(term.expression);
+        }
+        RETURN_IF_FAIL(ValidateGroupedColumns(
+            stmt, having_expr, prebuilt_order_keys, qualified_table_schema));
         TypedAggregationPlan typed_plan = PlanTypedAggregation(
             stmt, having_expr, qualified_schema, aggregate_expressions,
             non_query_predicates, /*allow_composite_select=*/true);
@@ -3358,6 +3599,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       CollectAggregates(order_expression, &aggregate_expressions,
                         &seen_aggregates);
     }
+    RETURN_IF_FAIL(ValidateGroupedColumns(
+        stmt, having_expr, resolved_order_keys, qualified_table_schema));
 
     struct GroupState {
       Row representative;

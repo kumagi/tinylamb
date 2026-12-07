@@ -5336,5 +5336,222 @@ TEST(PostgresServerTest,
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, BoolColumnsAndExpressionsUseBoolOidAndWireFormat) {
+  const std::string path = "postgres_server_bool_wire-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    struct WireCol {
+      std::string name;
+      uint32_t oid{0};
+      int16_t len{0};
+      uint16_t format{0};
+    };
+    auto parse_row_descs = [](std::string_view wire) {
+      std::vector<std::vector<WireCol>> descs;
+      size_t pos = 0;
+      while (pos + 5 <= wire.size()) {
+        const char tag = wire[pos];
+        const auto len = pgwire::ReadUint32(wire, pos + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            pos + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (tag == 'T') {
+          const std::string_view msg = wire.substr(pos, 1 + len.Value());
+          const uint16_t count = pgwire::ReadUint16(msg, 5).Value();
+          size_t off = 7;
+          std::vector<WireCol> cols;
+          cols.reserve(count);
+          for (uint16_t i = 0; i < count; ++i) {
+            const size_t nul = msg.find('\0', off);
+            WireCol col;
+            col.name = std::string(msg.substr(off, nul - off));
+            off = nul + 1 + 6;  // skip NUL + table_oid(4) + attr_num(2)
+            col.oid = pgwire::ReadUint32(msg, off).Value();
+            col.len = std::bit_cast<int16_t>(
+                pgwire::ReadUint16(msg, off + 4).Value());
+            col.format = pgwire::ReadUint16(msg, off + 10).Value();
+            off += 12;
+            cols.push_back(std::move(col));
+          }
+          descs.push_back(std::move(cols));
+        }
+        pos += 1 + len.Value();
+      }
+      return descs;
+    };
+    auto parse_data_rows = [](std::string_view wire) {
+      std::vector<std::vector<std::optional<std::string>>> rows;
+      size_t pos = 0;
+      while (pos + 5 <= wire.size()) {
+        const char tag = wire[pos];
+        const auto len = pgwire::ReadUint32(wire, pos + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            pos + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (tag == 'D') {
+          const std::string_view msg = wire.substr(pos, 1 + len.Value());
+          const uint16_t count = pgwire::ReadUint16(msg, 5).Value();
+          size_t off = 7;
+          std::vector<std::optional<std::string>> row;
+          row.reserve(count);
+          for (uint16_t i = 0; i < count; ++i) {
+            const auto cell_len =
+                std::bit_cast<int32_t>(pgwire::ReadUint32(msg, off).Value());
+            off += 4;
+            if (cell_len == -1) {
+              row.emplace_back(std::nullopt);
+            } else {
+              row.emplace_back(
+                  std::string(msg.substr(off, static_cast<size_t>(cell_len))));
+              off += static_cast<size_t>(cell_len);
+            }
+          }
+          rows.push_back(std::move(row));
+        }
+        pos += 1 + len.Value();
+      }
+      return rows;
+    };
+    auto frame = [](char type, const std::string& body) {
+      std::string out;
+      out.push_back(type);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE b_tbl (id INT64, flag BOOL);"
+                                     "INSERT INTO b_tbl VALUES "
+                                     "(1, TRUE), (2, FALSE), (3, NULL);")));
+    const std::string setup_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(setup_reply).empty())
+        << ErrorPayloads(setup_reply);
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("SELECT id, flag FROM b_tbl ORDER BY id;")));
+    const std::string simple_reply = ReadUntilReady(client);
+
+    ASSERT_TRUE(ErrorPayloads(simple_reply).empty())
+        << ErrorPayloads(simple_reply);
+    const auto simple_descs = parse_row_descs(simple_reply);
+    ASSERT_EQ(simple_descs.size(), 1U);
+    ASSERT_EQ(simple_descs[0].size(), 2U);
+    EXPECT_EQ(simple_descs[0][0].name, "id");
+    EXPECT_EQ(simple_descs[0][0].oid, 20U);
+    EXPECT_EQ(simple_descs[0][0].len, 8);
+    EXPECT_EQ(simple_descs[0][1].name, "flag");
+    EXPECT_EQ(simple_descs[0][1].oid, 16U);
+    EXPECT_EQ(simple_descs[0][1].len, 1);
+
+    const auto simple_rows = parse_data_rows(simple_reply);
+    ASSERT_EQ(simple_rows.size(), 3U);
+    EXPECT_EQ(simple_rows[0][0], "1");
+    EXPECT_EQ(simple_rows[0][1], "t");
+    EXPECT_EQ(simple_rows[1][0], "2");
+    EXPECT_EQ(simple_rows[1][1], "f");
+    EXPECT_EQ(simple_rows[2][0], "3");
+    EXPECT_FALSE(simple_rows[2][1].has_value());
+
+    std::string parse_body;
+    parse_body.append("s_bool", 7);
+    const std::string sel_sql = "SELECT id, flag FROM b_tbl ORDER BY id";
+    parse_body.append(sel_sql.c_str(), sel_sql.size() + 1);
+    pgwire::AppendUint16(&parse_body, 0);
+
+    std::string desc_stmt_body;
+    desc_stmt_body.push_back('S');
+    desc_stmt_body.append("s_bool", 7);
+
+    std::string bind_body;
+    bind_body.append("p_bool", 7);
+    bind_body.append("s_bool", 7);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 1);
+    pgwire::AppendUint16(&bind_body, 1);  // binary result format for all cols
+
+    std::string exec_body;
+    exec_body.append("p_bool", 7);
+    pgwire::AppendUint32(&exec_body, 0);
+
+    ASSERT_TRUE(SendAll(client, frame('P', parse_body) +
+                                    frame('D', desc_stmt_body) +
+                                    frame('B', bind_body) +
+                                    frame('E', exec_body) + frame('S', {})));
+    const std::string ext_reply = ReadUntilReady(client);
+
+    ASSERT_TRUE(ErrorPayloads(ext_reply).empty()) << ErrorPayloads(ext_reply);
+    const auto ext_descs = parse_row_descs(ext_reply);
+    ASSERT_EQ(ext_descs.size(), 2U);
+    for (const auto& cols : ext_descs) {
+      ASSERT_EQ(cols.size(), 2U);
+      EXPECT_EQ(cols[0].oid, 20U);
+      EXPECT_EQ(cols[0].len, 8);
+      EXPECT_EQ(cols[1].oid, 16U);
+      EXPECT_EQ(cols[1].len, 1);
+    }
+    EXPECT_EQ(ext_descs[1][0].format, 1U);
+    EXPECT_EQ(ext_descs[1][1].format, 1U);
+
+    const auto ext_rows = parse_data_rows(ext_reply);
+    ASSERT_EQ(ext_rows.size(), 3U);
+    ASSERT_TRUE(ext_rows[0][0].has_value());
+    EXPECT_EQ(ext_rows[0][0]->size(), 8U);
+    EXPECT_EQ(ext_rows[0][1], std::string("\x01", 1));
+    ASSERT_TRUE(ext_rows[1][0].has_value());
+    EXPECT_EQ(ext_rows[1][0]->size(), 8U);
+    EXPECT_EQ(ext_rows[1][1], std::string("\x00", 1));
+    ASSERT_TRUE(ext_rows[2][0].has_value());
+    EXPECT_EQ(ext_rows[2][0]->size(), 8U);
+    EXPECT_FALSE(ext_rows[2][1].has_value());
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("SELECT 1 = 1 AS eq, TRUE AS lit, FALSE AS fls;")));
+    const std::string expr_reply = ReadUntilReady(client);
+
+    ASSERT_TRUE(ErrorPayloads(expr_reply).empty()) << ErrorPayloads(expr_reply);
+    const auto expr_descs = parse_row_descs(expr_reply);
+    ASSERT_EQ(expr_descs.size(), 1U);
+    ASSERT_EQ(expr_descs[0].size(), 3U);
+    EXPECT_EQ(expr_descs[0][0].name, "eq");
+    EXPECT_EQ(expr_descs[0][0].oid, 16U);
+    EXPECT_EQ(expr_descs[0][0].len, 1);
+    EXPECT_EQ(expr_descs[0][1].name, "lit");
+    EXPECT_EQ(expr_descs[0][1].oid, 16U);
+    EXPECT_EQ(expr_descs[0][1].len, 1);
+    EXPECT_EQ(expr_descs[0][2].name, "fls");
+    EXPECT_EQ(expr_descs[0][2].oid, 16U);
+    EXPECT_EQ(expr_descs[0][2].len, 1);
+
+    const auto expr_rows = parse_data_rows(expr_reply);
+    ASSERT_EQ(expr_rows.size(), 1U);
+    EXPECT_EQ(expr_rows[0][0], "t");
+    EXPECT_EQ(expr_rows[0][1], "t");
+    EXPECT_EQ(expr_rows[0][2], "f");
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -29,10 +29,13 @@
 
 #include "executor/executor_base.hpp"
 #include "executor/foreign_key.hpp"
+#include "expression/expression.hpp"
+#include "expression/named_expression.hpp"
 
 namespace tinylamb {
 class Table;
 class Transaction;
+class TransactionContext;
 
 // Mirror of the SQL-level insert modes; kept local so this layer does not
 // depend on the statement layer.
@@ -41,6 +44,29 @@ enum class InsertExecutionMode : uint8_t {
   kIgnore = 1,
   kUpsert = 2,
   kReplace = 3,
+};
+
+enum class OnConflictExecAction : uint8_t {
+  kNone = 0,
+  kDoNothing = 1,
+  kDoUpdate = 2,
+};
+
+struct OnConflictConfig {
+  OnConflictExecAction action{OnConflictExecAction::kNone};
+  // Column offsets of the conflict target constraint. Empty for
+  // ON CONFLICT DO NOTHING without an explicit target (matches any PK or
+  // UNIQUE constraint/index on the target table).
+  std::vector<size_t> target_offsets;
+  // True when target_offsets is the table's PRIMARY KEY (as opposed to a
+  // secondary UNIQUE constraint or index, where SQL NULLs do not conflict).
+  bool target_is_primary_key{false};
+  // For kDoUpdate: (target column offset, value expression) pairs.
+  std::vector<std::pair<size_t, Expression>> updates;
+  // Optional WHERE predicate for kDoUpdate.
+  Expression where_clause;
+  // Evaluation context for DO UPDATE expressions and RETURNING projections.
+  TransactionContext* eval_ctx{nullptr};
 };
 
 class Insert : public ExecutorBase {
@@ -58,7 +84,9 @@ class Insert : public ExecutorBase {
          InsertExecutionMode mode, bool enforce_primary_key,
          std::vector<size_t> upsert_offsets, int64_t assert_rows_modified,
          std::vector<ForeignKeyCheck> fk_checks = {},
-         std::vector<ReferencedByCheck> ref_checks = {})
+         std::vector<ReferencedByCheck> ref_checks = {},
+         OnConflictConfig on_conflict = {},
+         std::vector<NamedExpression> returning_projections = {})
       : txn_(&txn),
         target_(target),
         src_(std::move(src)),
@@ -67,7 +95,9 @@ class Insert : public ExecutorBase {
         upsert_offsets_(std::move(upsert_offsets)),
         assert_rows_modified_(assert_rows_modified),
         fk_checks_(std::move(fk_checks)),
-        ref_checks_(std::move(ref_checks)) {}
+        ref_checks_(std::move(ref_checks)),
+        on_conflict_(std::move(on_conflict)),
+        returning_projections_(std::move(returning_projections)) {}
   ~Insert() override = default;
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
@@ -86,6 +116,10 @@ class Insert : public ExecutorBase {
   int64_t assert_rows_modified_{-1};
   std::vector<ForeignKeyCheck> fk_checks_;
   std::vector<ReferencedByCheck> ref_checks_;
+  OnConflictConfig on_conflict_;
+  std::vector<NamedExpression> returning_projections_;
+  std::vector<Row> returning_rows_;
+  size_t returning_cursor_{0};
   bool finished_{false};
 };
 

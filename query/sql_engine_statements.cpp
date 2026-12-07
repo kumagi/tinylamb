@@ -4059,6 +4059,7 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
   // lost in a replayed shape.
   if (!plan_cache_fingerprint_.empty() &&
       insert.Mode() == InsertMode::kDefault && !insert.HasAssert() &&
+      !insert.HasOnConflict() && !insert.HasReturning() &&
       !CompliancePrimaryKeyMode()) {
     auto shape = std::make_shared<CompiledPlan::InsertShape>();
     bool ok = true;
@@ -4142,6 +4143,182 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
       exec_mode = InsertExecutionMode::kReplace;
       break;
   }
+  OnConflictConfig on_conflict_config;
+  if (insert.HasOnConflict() || insert.HasReturning()) {
+    on_conflict_config.eval_ctx = &ctx;
+  }
+  if (insert.HasOnConflict()) {
+    const Schema& target_schema = table->GetSchema();
+    std::vector<size_t> pk_offsets;
+    if (CompliancePrimaryKeyMode()) {
+      pk_offsets.push_back(0);
+    } else {
+      for (size_t i = 0; i < target_schema.ColumnCount(); ++i) {
+        if (target_schema.GetColumn(i).GetConstraint().ctype ==
+            Constraint::kPrimaryKey) {
+          pk_offsets.push_back(i);
+        }
+      }
+    }
+    std::vector<std::vector<size_t>> unique_constraints;
+    for (size_t i = 0; i < target_schema.ColumnCount(); ++i) {
+      if (target_schema.GetColumn(i).GetConstraint().ctype ==
+          Constraint::kUnique) {
+        unique_constraints.push_back({i});
+      }
+    }
+    for (size_t idx_i = 0; idx_i < table->IndexCount(); ++idx_i) {
+      const Index& idx = table->GetIndex(idx_i);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<size_t> idx_offsets;
+      idx_offsets.reserve(idx.sc_.key_.size());
+      for (const slot_t slot : idx.sc_.key_) {
+        idx_offsets.push_back(static_cast<size_t>(slot));
+      }
+      unique_constraints.push_back(std::move(idx_offsets));
+    }
+    const auto sorted_copy = [](std::vector<size_t> v) {
+      std::sort(v.begin(), v.end());
+      return v;
+    };
+    const auto match_unique = [&](const std::vector<size_t>& requested,
+                                  std::vector<size_t>* matched_offsets,
+                                  bool* matched_is_pk) -> bool {
+      const std::vector<size_t> sorted_req = sorted_copy(requested);
+      if (!pk_offsets.empty() && sorted_copy(pk_offsets) == sorted_req) {
+        *matched_offsets = pk_offsets;
+        *matched_is_pk = true;
+        return true;
+      }
+      for (const auto& candidate : unique_constraints) {
+        if (sorted_copy(candidate) == sorted_req) {
+          *matched_offsets = candidate;
+          *matched_is_pk = false;
+          return true;
+        }
+      }
+      return false;
+    };
+    auto& oc = insert.MutableOnConflict();
+    if (!oc.conflict_columns.empty()) {
+      std::vector<size_t> resolved_targets;
+      resolved_targets.reserve(oc.conflict_columns.size());
+      for (const std::string& col : oc.conflict_columns) {
+        const int off = target_schema.Offset(ColumnName(col));
+        if (off < 0) {
+          last_error_ = "unknown ON CONFLICT column: " + col;
+          return StatusError(StatusCode::kInvalidArgument, last_error_);
+        }
+        const auto off_u = static_cast<size_t>(off);
+        if (std::ranges::find(resolved_targets, off_u) !=
+            resolved_targets.end()) {
+          last_error_ = "duplicate ON CONFLICT column: " + col;
+          return StatusError(StatusCode::kInvalidArgument, last_error_);
+        }
+        resolved_targets.push_back(off_u);
+      }
+      if (!match_unique(resolved_targets, &on_conflict_config.target_offsets,
+                        &on_conflict_config.target_is_primary_key)) {
+        last_error_ =
+            "there is no unique or exclusion constraint matching the ON "
+            "CONFLICT specification";
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
+      }
+    } else if (oc.action == OnConflictAction::kDoUpdate) {
+      if (pk_offsets.empty()) {
+        last_error_ =
+            "ON CONFLICT DO UPDATE requires a conflict target or a PRIMARY KEY";
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
+      }
+      on_conflict_config.target_offsets = pk_offsets;
+      on_conflict_config.target_is_primary_key = true;
+    }
+    if (oc.action == OnConflictAction::kDoNothing) {
+      on_conflict_config.action = OnConflictExecAction::kDoNothing;
+    } else if (oc.action == OnConflictAction::kDoUpdate) {
+      on_conflict_config.action = OnConflictExecAction::kDoUpdate;
+      if (oc.conflict_updates.empty()) {
+        last_error_ = "ON CONFLICT DO UPDATE requires at least one assignment";
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
+      }
+      std::vector<size_t> seen_update_cols;
+      seen_update_cols.reserve(oc.conflict_updates.size());
+      on_conflict_config.updates.reserve(oc.conflict_updates.size());
+      for (auto& [col_name, value_expr] : oc.conflict_updates) {
+        const int off = target_schema.Offset(ColumnName(col_name));
+        if (off < 0) {
+          last_error_ = "unknown ON CONFLICT DO UPDATE column: " + col_name;
+          return StatusError(StatusCode::kNotExists, last_error_);
+        }
+        const auto off_u = static_cast<size_t>(off);
+        if (std::ranges::find(seen_update_cols, off_u) !=
+            seen_update_cols.end()) {
+          last_error_ = "duplicate ON CONFLICT DO UPDATE column: " + col_name;
+          return StatusError(StatusCode::kInvalidArgument, last_error_);
+        }
+        seen_update_cols.push_back(off_u);
+        ASSIGN_OR_RETURN(Expression, folded, DecorateDmlWhere(ctx, value_expr));
+        on_conflict_config.updates.emplace_back(off_u, std::move(folded));
+      }
+      if (oc.conflict_where) {
+        ASSIGN_OR_RETURN(Expression, folded_where,
+                         DecorateDmlWhere(ctx, oc.conflict_where));
+        on_conflict_config.where_clause = std::move(folded_where);
+      }
+    }
+  }
+  std::vector<NamedExpression> returning_projections;
+  if (insert.HasReturning()) {
+    const Schema& target_schema = table->GetSchema();
+    result_column_names_.clear();
+    result_column_types_.clear();
+    result_columns_.clear();
+    for (NamedExpression& item : insert.MutableReturning()) {
+      if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
+          item.expression->AsColumnValue().GetColumnName().name == "*") {
+        const std::string& qualifier =
+            item.expression->AsColumnValue().GetColumnName().schema;
+        if (!qualifier.empty() &&
+            !IdentifierEquals(qualifier, target_schema.Name())) {
+          last_error_ = "unknown table qualifier in THEN RETURN: " + qualifier;
+          return StatusError(StatusCode::kNotExists, last_error_);
+        }
+        for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
+          const Column& col = target_schema.GetColumn(c);
+          returning_projections.emplace_back(
+              col.Name().name,
+              ColumnValueExp(ColumnName(std::string(target_schema.Name()),
+                                        col.Name().name)));
+          result_column_names_.push_back(col.Name().name);
+          result_column_types_.push_back(col.Type());
+          result_columns_.push_back(col);
+        }
+        continue;
+      }
+      ASSIGN_OR_RETURN(Expression, folded,
+                       DecorateDmlWhere(ctx, item.expression));
+      std::string out_name =
+          !item.name.empty() ? item.name : folded->ToString();
+      ValueType out_type = ValueType::kNull;
+      Column out_col(ColumnName(out_name), ValueType::kNull);
+      if (folded && folded->Type() == TypeTag::kColumnValue) {
+        const int off =
+            target_schema.Offset(folded->AsColumnValue().GetColumnName());
+        if (off >= 0) {
+          const Column& col = target_schema.GetColumn(static_cast<size_t>(off));
+          out_type = col.Type();
+          out_col = col;
+        }
+      }
+      result_column_names_.push_back(out_name);
+      result_column_types_.push_back(out_type);
+      result_columns_.push_back(std::move(out_col));
+      returning_projections.emplace_back(std::move(out_name),
+                                         std::move(folded));
+    }
+  }
   ASSIGN_OR_RETURN(std::vector<ForeignKeyCheck>, fk_checks,
                    (ResolveForeignKeyChecks(ctx, *table)));
   std::vector<ReferencedByCheck> ref_checks;
@@ -4155,7 +4332,8 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
       ctx.txn_, table.get(),
       std::make_shared<ConstantExecutor>(std::move(rows)), exec_mode,
       CompliancePrimaryKeyMode(), upsert_offsets, insert.AssertRowsModified(),
-      std::move(fk_checks), std::move(ref_checks)));
+      std::move(fk_checks), std::move(ref_checks),
+      std::move(on_conflict_config), std::move(returning_projections)));
 }
 
 namespace {

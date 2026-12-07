@@ -418,6 +418,204 @@ StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
   return engine.Execute(ctx, sql);
 }
 
+const GoogleSqlAstNode* FindTopLevelSelectNode(
+    const GoogleSqlAstNode& node) {  // NOLINT(misc-no-recursion)
+  if (node.kind == "Select") {
+    return &node;
+  }
+  if (node.kind == "Script") {
+    for (const auto& child : node.children) {
+      if (const GoogleSqlAstNode* found = FindTopLevelSelectNode(*child)) {
+        return found;
+      }
+    }
+    return nullptr;
+  }
+  if (node.kind == "QueryStatement") {
+    if (const GoogleSqlAstNode* query = node.Child("Query")) {
+      return FindTopLevelSelectNode(*query);
+    }
+    return nullptr;
+  }
+  if (node.kind == "Query") {
+    if (const GoogleSqlAstNode* select = node.Child("Select")) {
+      return select;
+    }
+    if (const GoogleSqlAstNode* set_op = node.Child("SetOperation")) {
+      return FindTopLevelSelectNode(*set_op);
+    }
+    if (const GoogleSqlAstNode* inner = node.Child("Query")) {
+      return FindTopLevelSelectNode(*inner);
+    }
+    return nullptr;
+  }
+  if (node.kind == "SetOperation") {
+    for (const auto& child : node.children) {
+      if (child->kind == "Select" || child->kind == "Query" ||
+          child->kind == "SetOperation") {
+        if (const GoogleSqlAstNode* found = FindTopLevelSelectNode(*child)) {
+          return found;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool IsBooleanAstExpression(const GoogleSqlAstNode& node) {
+  if (node.kind == "BooleanLiteral") {
+    return true;
+  }
+  if (node.kind == "BinaryExpression") {
+    if (node.detail == "=" || node.detail == "!=" || node.detail == "<>" ||
+        node.detail == "<" || node.detail == "<=" || node.detail == ">" ||
+        node.detail == ">=" || node.detail == "LIKE" ||
+        node.detail == "NOT LIKE" || node.detail == "IS" ||
+        node.detail == "IS NOT" || node.detail == "IS DISTINCT FROM" ||
+        node.detail == "IS NOT DISTINCT FROM") {
+      return true;
+    }
+  }
+  if (node.kind == "UnaryExpression" && node.detail == "NOT") {
+    return true;
+  }
+  if (node.kind == "AndExpr" || node.kind == "OrExpr" ||
+      node.kind == "InExpression" || node.kind == "LikeExpression" ||
+      node.kind == "BetweenExpression" ||
+      node.kind == "QuantifiedComparisonExpression" ||
+      node.kind == "ExistsSubquery") {
+    return true;
+  }
+  if (node.kind == "CastExpression" && node.children.size() >= 2) {
+    const GoogleSqlAstNode* type_node = node.children[1].get();
+    if (type_node != nullptr && type_node->kind == "SimpleType") {
+      const GoogleSqlAstNode* path = type_node->Child("PathExpression");
+      const GoogleSqlAstNode* ident = path != nullptr
+                                          ? path->Child("Identifier")
+                                          : type_node->Child("Identifier");
+      if (ident != nullptr) {
+        std::string upper;
+        upper.reserve(ident->detail.size());
+        for (const char ch : ident->detail) {
+          if (ch != '`') {
+            upper.push_back(AsciiToUpper(ch));
+          }
+        }
+        if (upper == "BOOL" || upper == "BOOLEAN") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool HasBooleanExpressionSqlHint(std::string_view sql) {
+  if (sql.find_first_of("=<>!") != std::string_view::npos) {
+    return true;
+  }
+  static constexpr std::string_view kKeywords[] = {
+      "true", "false", "bool", "not",     "and",   "or",
+      "is",   "in",    "like", "between", "exists"};
+  for (const std::string_view kw : kKeywords) {
+    if (ContainsAsciiCaseInsensitive(sql, kw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AnnotateBooleanColumnsFromSql(std::string_view sql,
+                                   const std::vector<std::string>& column_names,
+                                   const std::vector<ValueType>& column_types,
+                                   std::vector<Column>* columns) {
+  if (columns == nullptr || sql.empty()) {
+    return;
+  }
+  const size_t count = !columns->empty()       ? columns->size()
+                       : !column_types.empty() ? column_types.size()
+                                               : column_names.size();
+  if (count == 0) {
+    return;
+  }
+  bool has_candidate = false;
+  for (size_t i = 0; i < count; ++i) {
+    const bool already_bool = i < columns->size() && (*columns)[i].IsBool();
+    if (already_bool) {
+      continue;
+    }
+    const ValueType declared =
+        i < column_types.size() ? column_types[i] : ValueType::kNull;
+    const ValueType col_type =
+        i < columns->size() ? (*columns)[i].Type() : ValueType::kNull;
+    if ((declared == ValueType::kInt64 || declared == ValueType::kNull) &&
+        (col_type == ValueType::kInt64 || col_type == ValueType::kNull)) {
+      if (i < columns->size() &&
+          ((*columns)[i].IsUnsigned() || (*columns)[i].IntegerBits() != 64)) {
+        continue;
+      }
+      has_candidate = true;
+      break;
+    }
+  }
+  if (!has_candidate || !HasBooleanExpressionSqlHint(sql)) {
+    return;
+  }
+  const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+  if (!parsed.ok) {
+    return;
+  }
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  if (!ast.HasValue() || ast.Value() == nullptr) {
+    return;
+  }
+  const GoogleSqlAstNode* select = FindTopLevelSelectNode(*ast.Value());
+  if (select == nullptr) {
+    return;
+  }
+  const GoogleSqlAstNode* select_list = select->Child("SelectList");
+  if (select_list == nullptr) {
+    return;
+  }
+  const std::vector<const GoogleSqlAstNode*> select_cols =
+      select_list->Children("SelectColumn");
+  if (select_cols.size() != count) {
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const GoogleSqlAstNode* expr_node = nullptr;
+    for (const auto& child : select_cols[i]->children) {
+      if (child->kind != "Alias" && child->kind != "Location") {
+        expr_node = child.get();
+        break;
+      }
+    }
+    if (expr_node == nullptr || expr_node->kind == "Star" ||
+        expr_node->kind == "DotStar" || !IsBooleanAstExpression(*expr_node)) {
+      continue;
+    }
+    if (columns->size() != count) {
+      columns->clear();
+      columns->reserve(count);
+      for (size_t k = 0; k < count; ++k) {
+        const std::string name =
+            k < column_names.size() ? column_names[k] : std::string();
+        const ValueType vt =
+            k < column_types.size() ? column_types[k] : ValueType::kNull;
+        columns->emplace_back(name, vt);
+      }
+    }
+    Column& col = (*columns)[i];
+    if (col.Type() == ValueType::kNull) {
+      col.SetType(ValueType::kInt64);
+    }
+    if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+        col.IntegerBits() == 64) {
+      col.SetBool(true);
+    }
+  }
+}
+
 // Keep the socket working set on one CPU while SQL workers and background
 // storage threads retain the caller's entire allowed CPU set. Changing the
 // calling thread's affinity never enlarges that set. SQL executed on the I/O
@@ -3705,9 +3903,12 @@ class PostgresServer::
             ResolveDescribeMetadata(probe_sql, *ctx,
                                     /*source_has_params=*/param_count > 0,
                                     &col_names, &probed_types);
+            std::vector<Column> probed_columns = result.Columns();
+            AnnotateBooleanColumnsFromSql(probe_sql, col_names, probed_types,
+                                          &probed_columns);
             if (col_count <= std::numeric_limits<uint16_t>::max()) {
               row_desc_wire = pgwire::RowDescription(BuildColumnDescriptions(
-                  col_names, Row(), col_count, probed_types, result.Columns()));
+                  col_names, Row(), col_count, probed_types, probed_columns));
             }
           }
         }
@@ -3836,10 +4037,13 @@ class PostgresServer::
           }
           const bool formats_ok = portal.result_formats.size() <= 1 ||
                                   portal.result_formats.size() == col_count;
+          std::vector<Column> probed_columns = result.Columns();
+          AnnotateBooleanColumnsFromSql(probe_sql, col_names, probed_types,
+                                        &probed_columns);
           if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
             row_desc_wire = pgwire::RowDescription(
                 BuildColumnDescriptions(col_names, Row(), col_count,
-                                        probed_types, result.Columns()),
+                                        probed_types, probed_columns),
                 portal.result_formats);
           }
         }
@@ -4581,6 +4785,8 @@ class PostgresServer::
         stream->column_names = std::move(col_names);
         stream->column_types = std::move(col_types);
         stream->columns = result->Columns();
+        AnnotateBooleanColumnsFromSql(stmt.text, stream->column_names,
+                                      stream->column_types, &stream->columns);
         stream->result_formats = portal.result_formats;
         stream->emit_row_description = !(portal.described && portal.is_select);
         stream->emit_ready_for_query_on_finish = false;
@@ -5084,6 +5290,8 @@ class PostgresServer::
         stream->column_names = result->ColumnNames();
         stream->column_types = result->ColumnTypes();
         stream->columns = result->Columns();
+        AnnotateBooleanColumnsFromSql(sql, stream->column_names,
+                                      stream->column_types, &stream->columns);
         stream->result = std::make_unique<QueryResult>(std::move(*result));
         result.reset();
         std::string wire;
@@ -5277,7 +5485,11 @@ class PostgresServer::
       }
       if (have_columns) {
         const Column& col = declared_columns[i];
-        if (col.IsFloat32()) {
+        if (col.IsBool()) {
+          columns[i].pg_type_oid = pgwire::kPgBoolTypeOid;  // bool
+          columns[i].pg_type_length = 1;
+          columns[i].pg_type_modifier = -1;
+        } else if (col.IsFloat32()) {
           columns[i].pg_type_oid = 700;  // float4
           columns[i].pg_type_length = 4;
           columns[i].pg_type_modifier = -1;
@@ -5877,6 +6089,9 @@ class PostgresServer::
         next_stream->column_names = next_res.ColumnNames();
         next_stream->column_types = next_res.ColumnTypes();
         next_stream->columns = next_res.Columns();
+        AnnotateBooleanColumnsFromSql(statement.text, next_stream->column_names,
+                                      next_stream->column_types,
+                                      &next_stream->columns);
         next_stream->result =
             std::make_unique<QueryResult>(std::move(next_res));
         std::string next_wire;
@@ -7480,6 +7695,8 @@ class PostgresServer::
         stream->column_names = result.ColumnNames();
         stream->column_types = result.ColumnTypes();
         stream->columns = result.Columns();
+        AnnotateBooleanColumnsFromSql(statement.text, stream->column_names,
+                                      stream->column_types, &stream->columns);
         stream->result = std::make_unique<QueryResult>(std::move(result));
         std::string chunk_wire;
         bool eof = false;

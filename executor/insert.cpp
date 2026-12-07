@@ -20,6 +20,7 @@
 
 #include "executor/insert.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -37,8 +38,11 @@
 #include "common/status_or.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/query_memory.hpp"
+#include "expression/function_call_expression.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"
+#include "type/column.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -68,6 +72,201 @@ std::string KeyString(const Value& value) {
     text.insert(text.begin(), '\x01');
   }
   return text;
+}
+
+const Index* FindFastUniqueIndex(const Table& target, const Transaction& txn,
+                                 const std::vector<size_t>& offsets) {
+  if (offsets.empty()) {
+    return nullptr;
+  }
+  const Schema& target_schema = target.GetSchema();
+  const bool simple_types = std::ranges::all_of(offsets, [&](size_t offset) {
+    if (offset >= target_schema.ColumnCount()) {
+      return false;
+    }
+    const Column& col = target_schema.GetColumn(offset);
+    return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+           (col.Type() == ValueType::kVarChar && !col.IsInterval());
+  });
+  if (!simple_types) {
+    return nullptr;
+  }
+  for (size_t idx_i = 0; idx_i < target.IndexCount(); ++idx_i) {
+    const Index& idx = target.GetIndex(idx_i);
+    if (!idx.StoresSingleValue() || idx.RetainsDeletedEntries() ||
+        idx.sc_.key_.size() != offsets.size()) {
+      continue;
+    }
+    bool match = true;
+    for (size_t k = 0; k < offsets.size(); ++k) {
+      if (idx.sc_.key_[k] != offsets[k]) {
+        match = false;
+        break;
+      }
+    }
+    if (match && !txn.IndexKeysMayBeStale(idx.Root())) {
+      return &idx;
+    }
+  }
+  return nullptr;
+}
+
+struct UniqueKeyTracker {
+  std::vector<size_t> key_offsets;
+  bool is_primary_key{false};
+  const Index* index{nullptr};
+  std::unordered_map<std::string, RowPosition> existing_positions;
+  bool full_table_scanned{false};
+
+  [[nodiscard]] bool HasKeyColumns(const Row& row) const {
+    if (key_offsets.empty() || row.values_.empty()) {
+      return false;
+    }
+    for (const size_t offset : key_offsets) {
+      if (offset >= row.values_.size()) {
+        return false;
+      }
+      // SQL says NULL != NULL for secondary UNIQUE constraints/indexes;
+      // PRIMARY KEY preserves tinylamb's sentinel-based NULL conflict rule.
+      if (!is_primary_key && row[offset].IsNull()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::string RowKey(const Row& row) const {
+    if (key_offsets.size() == 1) {
+      return KeyString(row[key_offsets[0]]);
+    }
+    std::string key;
+    for (const size_t offset : key_offsets) {
+      const std::string part = KeyString(row[offset]);
+      key += std::to_string(part.size());
+      key.push_back(':');
+      key += part;
+    }
+    return key;
+  }
+
+  Status Record(std::string key, RowPosition pos, QueryMemoryCharge* charge) {
+    if (existing_positions.contains(key)) {
+      existing_positions[key] = pos;
+      return Status::kSuccess;
+    }
+    const size_t entry_bytes = key.size() + sizeof(RowPosition) + 48;
+    if (!charge->TryAdd(entry_bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "Insert unique-key state exceeds query memory budget");
+    }
+    existing_positions.emplace(std::move(key), pos);
+    return Status::kSuccess;
+  }
+
+  void Erase(const std::string& key) { existing_positions.erase(key); }
+
+  Status EnsureFullTableScanned(Table& target, Transaction& txn,
+                                QueryMemoryCharge* charge) {
+    if (full_table_scanned || key_offsets.empty()) {
+      return Status::kSuccess;
+    }
+    full_table_scanned = true;
+    auto it = target.BeginFullScan(txn);
+    for (; it.IsValid(); ++it) {
+      const Row& current = *it;
+      if (!HasKeyColumns(current)) {
+        continue;
+      }
+      RETURN_IF_FAIL(Record(RowKey(current), it.Position(), charge));
+    }
+    if (it.GetStatus() != Status::kSuccess) {
+      return it.GetStatus();
+    }
+    return Status::kSuccess;
+  }
+
+  Status Lookup(Table& target, Transaction& txn, const Row& row,
+                const std::string& key, QueryMemoryCharge* charge,
+                std::optional<RowPosition>* found) {
+    *found = std::nullopt;
+    if (const auto it = existing_positions.find(key);
+        it != existing_positions.end()) {
+      *found = it->second;
+      return Status::kSuccess;
+    }
+    if (full_table_scanned || key_offsets.empty()) {
+      return Status::kSuccess;
+    }
+    const bool has_null_or_unindexed =
+        index == nullptr || txn.IndexKeysMayBeStale(index->Root()) ||
+        std::ranges::any_of(key_offsets, [&](size_t offset) {
+          const Value& v = row[offset];
+          const Column& col = target.GetSchema().GetColumn(offset);
+          return v.IsNull() || v.IsCaseInsensitive() || v.IsInterval() ||
+                 v.type != col.Type() || v.IsUnsigned() != col.IsUnsigned();
+        });
+    if (has_null_or_unindexed) {
+      RETURN_IF_FAIL(EnsureFullTableScanned(target, txn, charge));
+      if (const auto it = existing_positions.find(key);
+          it != existing_positions.end()) {
+        *found = it->second;
+      }
+      return Status::kSuccess;
+    }
+    std::vector<Value> probe_vals;
+    probe_vals.reserve(key_offsets.size());
+    for (const size_t offset : key_offsets) {
+      probe_vals.push_back(row[offset]);
+    }
+    std::optional<RowPosition> found_pos;
+    {
+      auto idx_it =
+          target.BeginIndexScan(txn, *index, probe_vals, probe_vals, true);
+      for (; idx_it.IsValid(); ++idx_it) {
+        const Row& current = *idx_it;
+        if (HasKeyColumns(current) && RowKey(current) == key) {
+          found_pos = idx_it.Position();
+          break;
+        }
+      }
+      if (idx_it.GetStatus() != Status::kSuccess) {
+        return idx_it.GetStatus();
+      }
+    }
+    if (found_pos.has_value()) {
+      RETURN_IF_FAIL(Record(key, *found_pos, charge));
+      *found = *found_pos;
+    }
+    return Status::kSuccess;
+  }
+};
+
+std::vector<size_t> SortedOffsets(std::vector<size_t> offsets) {
+  std::sort(offsets.begin(), offsets.end());
+  return offsets;
+}
+
+Status CoerceColumnValue(const Column& col, Value* val) {
+  const ValueType expected = col.Type();
+  if (!val->IsNull() && expected == ValueType::kDate &&
+      val->type == ValueType::kVarChar) {
+    StatusOr<Value> parsed = Value::TryDate(val->value.varchar_value);
+    if (!parsed.HasValue()) {
+      std::string msg = "invalid DATE value for column " + col.Name().name;
+      if (!parsed.GetStatus().GetMessage().empty()) {
+        msg += ": " + parsed.GetStatus().GetMessage();
+      }
+      return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+    }
+    *val = parsed.MoveValue();
+  }
+  RETURN_IF_FAIL(col.ValidateAndCoerceValue(val));
+  if (!val->IsNull() && val->type != expected) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "ON CONFLICT DO UPDATE type mismatch for column " + col.Name().name);
+  }
+  return Status::kSuccess;
 }
 
 }  // namespace
@@ -600,6 +799,125 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       }
     }
   }
+  const bool has_on_conflict =
+      on_conflict_.action != OnConflictExecAction::kNone;
+  const Schema target_qualified_schema =
+      (on_conflict_.action == OnConflictExecAction::kDoUpdate ||
+       !returning_projections_.empty())
+          ? relational_detail::QualifySchema(target_->GetSchema(),
+                                             target_->GetSchema().Name())
+          : Schema();
+  const Schema excluded_qualified_schema =
+      (on_conflict_.action == OnConflictExecAction::kDoUpdate)
+          ? relational_detail::QualifySchema(target_->GetSchema(), "excluded")
+          : Schema();
+  std::vector<UniqueKeyTracker> conflict_trackers;
+  bool pk_covered_by_conflict_trackers = false;
+  if (has_on_conflict) {
+    const std::vector<size_t> sorted_pk = SortedOffsets(key_offsets);
+    if (!on_conflict_.target_offsets.empty()) {
+      UniqueKeyTracker tracker;
+      tracker.key_offsets = on_conflict_.target_offsets;
+      tracker.is_primary_key = on_conflict_.target_is_primary_key;
+      tracker.index = FindFastUniqueIndex(*target_, *txn_, tracker.key_offsets);
+      if (!sorted_pk.empty() &&
+          SortedOffsets(tracker.key_offsets) == sorted_pk) {
+        pk_covered_by_conflict_trackers = true;
+      }
+      if (tracker.index == nullptr) {
+        if (const Status st =
+                tracker.EnsureFullTableScanned(*target_, *txn_, &pk_charge);
+            st != Status::kSuccess) {
+          return FailWith(st);
+        }
+      }
+      conflict_trackers.push_back(std::move(tracker));
+    } else {
+      // ON CONFLICT DO NOTHING without target columns: monitor every PK and
+      // UNIQUE constraint/index on the target table.
+      std::vector<std::vector<size_t>> seen_sorted_sets;
+      const auto add_tracker = [&](std::vector<size_t> offsets,
+                                   bool is_pk) -> Status {
+        if (offsets.empty()) {
+          return Status::kSuccess;
+        }
+        const std::vector<size_t> sorted = SortedOffsets(offsets);
+        if (std::ranges::find(seen_sorted_sets, sorted) !=
+            seen_sorted_sets.end()) {
+          return Status::kSuccess;
+        }
+        seen_sorted_sets.push_back(sorted);
+        UniqueKeyTracker tracker;
+        tracker.key_offsets = std::move(offsets);
+        tracker.is_primary_key = is_pk;
+        tracker.index =
+            FindFastUniqueIndex(*target_, *txn_, tracker.key_offsets);
+        if (tracker.index == nullptr) {
+          RETURN_IF_FAIL(
+              tracker.EnsureFullTableScanned(*target_, *txn_, &pk_charge));
+        }
+        conflict_trackers.push_back(std::move(tracker));
+        return Status::kSuccess;
+      };
+      if (!key_offsets.empty()) {
+        if (const Status st = add_tracker(key_offsets, /*is_pk=*/true);
+            st != Status::kSuccess) {
+          return FailWith(st);
+        }
+        pk_covered_by_conflict_trackers = true;
+      }
+      const Schema& target_schema = target_->GetSchema();
+      for (size_t i = 0; i < target_schema.ColumnCount(); ++i) {
+        if (target_schema.GetColumn(i).GetConstraint().ctype ==
+            Constraint::kUnique) {
+          if (const Status st = add_tracker({i}, /*is_pk=*/false);
+              st != Status::kSuccess) {
+            return FailWith(st);
+          }
+        }
+      }
+      for (size_t idx_i = 0; idx_i < target_->IndexCount(); ++idx_i) {
+        const Index& idx = target_->GetIndex(idx_i);
+        if (!idx.IsUnique()) {
+          continue;
+        }
+        std::vector<size_t> idx_offsets;
+        idx_offsets.reserve(idx.sc_.key_.size());
+        for (const slot_t slot : idx.sc_.key_) {
+          idx_offsets.push_back(static_cast<size_t>(slot));
+        }
+        if (const Status st =
+                add_tracker(std::move(idx_offsets), /*is_pk=*/false);
+            st != Status::kSuccess) {
+          return FailWith(st);
+        }
+      }
+    }
+  }
+  const auto emit_returning = [&](const Row& final_row) -> Status {
+    if (returning_projections_.empty()) {
+      return Status::kSuccess;
+    }
+    if (on_conflict_.eval_ctx == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "INSERT RETURNING requires an evaluation context");
+    }
+    relational_detail::Scope ret_scope;
+    ret_scope.row = &final_row;
+    ret_scope.schema = &target_qualified_schema;
+    std::vector<Value> projected;
+    projected.reserve(returning_projections_.size());
+    for (const NamedExpression& item : returning_projections_) {
+      StatusOr<Value> val = relational_detail::TryEvaluate(
+          item.expression, ret_scope, nullptr, *on_conflict_.eval_ctx, {});
+      if (!val.HasValue()) {
+        return val.GetStatus();
+      }
+      projected.push_back(val.MoveValue());
+    }
+    returning_rows_.emplace_back(std::move(projected));
+    return Status::kSuccess;
+  };
   uint64_t step_count = 0;
   bool wrote_any = false;
   const auto process_row = [&](Row&& row_input) -> bool {
@@ -612,6 +930,308 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     new_row = std::move(row_input);
     const bool has_key = has_key_columns(new_row);
     const std::string key = has_key ? row_key(new_row) : std::string();
+    if (has_on_conflict) {
+      if (on_conflict_.action == OnConflictExecAction::kDoNothing) {
+        for (UniqueKeyTracker& tracker : conflict_trackers) {
+          if (!tracker.HasKeyColumns(new_row)) {
+            continue;
+          }
+          const std::string ckey = tracker.RowKey(new_row);
+          std::optional<RowPosition> found_pos;
+          if (const Status lk_st = tracker.Lookup(*target_, *txn_, new_row,
+                                                  ckey, &pk_charge, &found_pos);
+              lk_st != Status::kSuccess) {
+            return FailWith(lk_st);
+          }
+          if (found_pos.has_value()) {
+            return true;
+          }
+        }
+        if (!pk_covered_by_conflict_trackers && has_key) {
+          bool pk_exists = false;
+          if (const Status lk_st = lookup_existing(new_row, key, &pk_exists);
+              lk_st != Status::kSuccess) {
+            return FailWith(lk_st);
+          }
+          if (pk_exists) {
+            return FailWith(
+                StatusError(StatusCode::kDuplicates,
+                            "insert failed on table: duplicate primary key (" +
+                                key + ") due to previously existing row"));
+          }
+        }
+        if (const Status fk_status = check_child_row(new_row);
+            fk_status != Status::kSuccess) {
+          return FailWith(fk_status);
+        }
+        StatusOr<RowPosition> inserted = target_->Insert(*txn_, new_row);
+        if (inserted.GetStatus() != Status::kSuccess) {
+          const Status failure = inserted.GetStatus();
+          std::string message = "insert failed on table " +
+                                std::string(target_->GetSchema().Name());
+          if (!failure.GetMessage().empty()) {
+            message += ": " + failure.GetMessage();
+          }
+          return FailWith(StatusError(failure.GetCode(), std::move(message)));
+        }
+        wrote_any = true;
+        for (UniqueKeyTracker& tracker : conflict_trackers) {
+          if (!tracker.HasKeyColumns(new_row)) {
+            continue;
+          }
+          if (const Status rec_st = tracker.Record(
+                  tracker.RowKey(new_row), inserted.Value(), &pk_charge);
+              rec_st != Status::kSuccess) {
+            return FailWith(rec_st);
+          }
+        }
+        if (!pk_covered_by_conflict_trackers && has_key) {
+          if (const Status rec_st = record_existing_key(key, inserted.Value());
+              rec_st != Status::kSuccess) {
+            return FailWith(rec_st);
+          }
+          existing_positions[key] = inserted.Value();
+        }
+        if (const Status note_st = note_inserted_row(new_row);
+            note_st != Status::kSuccess) {
+          return FailWith(note_st);
+        }
+        ++insertion_count;
+        if (const Status ret_st = emit_returning(new_row);
+            ret_st != Status::kSuccess) {
+          return FailWith(ret_st);
+        }
+        return true;
+      }
+      // OnConflictExecAction::kDoUpdate
+      UniqueKeyTracker& target_tracker = conflict_trackers.front();
+      std::optional<RowPosition> found_pos;
+      std::string conflict_key;
+      if (target_tracker.HasKeyColumns(new_row)) {
+        conflict_key = target_tracker.RowKey(new_row);
+        if (const Status lk_st = target_tracker.Lookup(
+                *target_, *txn_, new_row, conflict_key, &pk_charge, &found_pos);
+            lk_st != Status::kSuccess) {
+          return FailWith(lk_st);
+        }
+      }
+      if (found_pos.has_value()) {
+        if (on_conflict_.eval_ctx == nullptr) {
+          return FailWith(StatusError(
+              StatusCode::kInvalidArgument,
+              "ON CONFLICT DO UPDATE requires an evaluation context"));
+        }
+        const RowPosition pos = *found_pos;
+        const bool need_intent = !txn_->HasWriteSet(pos);
+        if (need_intent && !txn_->AddWriteSet(pos)) {
+          return FailWith(txn_->LastWriteSetFailureStatus());
+        }
+        StatusOr<Row> existing = target_->Read(*txn_, pos);
+        if (!existing.HasValue()) {
+          if (need_intent) {
+            txn_->ReleaseWriteIntent(pos);
+          }
+          return FailWith(existing.GetStatus());
+        }
+        const Row old_row = existing.MoveValue();
+        relational_detail::Scope excluded_scope;
+        excluded_scope.row = &new_row;
+        excluded_scope.schema = &excluded_qualified_schema;
+        relational_detail::Scope eval_scope;
+        eval_scope.row = &old_row;
+        eval_scope.schema = &target_qualified_schema;
+        eval_scope.outer = &excluded_scope;
+        if (on_conflict_.where_clause) {
+          StatusOr<Value> where_val = relational_detail::TryEvaluate(
+              on_conflict_.where_clause, eval_scope, nullptr,
+              *on_conflict_.eval_ctx, {});
+          if (!where_val.HasValue()) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
+            return FailWith(where_val.GetStatus());
+          }
+          if (!relational_detail::Truthy(where_val.Value())) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
+            return true;
+          }
+        }
+        Row updated = old_row;
+        const Schema& target_schema = target_->GetSchema();
+        for (const auto& [col_offset, value_expr] : on_conflict_.updates) {
+          if (col_offset >= updated.values_.size() ||
+              col_offset >= target_schema.ColumnCount()) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
+            return FailWith(
+                StatusError(StatusCode::kInvalidArgument,
+                            "ON CONFLICT DO UPDATE column out of range"));
+          }
+          const Column& col = target_schema.GetColumn(col_offset);
+          Value val;
+          if (value_expr && value_expr->Type() == TypeTag::kFunctionCallExp &&
+              value_expr->AsFunctionCallExpression().FuncName() ==
+                  "__column_default") {
+            val = col.DefaultValue().value_or(Value());
+          } else {
+            StatusOr<Value> evaluated = relational_detail::TryEvaluate(
+                value_expr, eval_scope, nullptr, *on_conflict_.eval_ctx, {});
+            if (!evaluated.HasValue()) {
+              if (need_intent) {
+                txn_->ReleaseWriteIntent(pos);
+              }
+              return FailWith(evaluated.GetStatus());
+            }
+            val = evaluated.MoveValue();
+          }
+          if (const Status coerce_st = CoerceColumnValue(col, &val);
+              coerce_st != Status::kSuccess) {
+            if (need_intent) {
+              txn_->ReleaseWriteIntent(pos);
+            }
+            return FailWith(coerce_st);
+          }
+          updated[col_offset] = std::move(val);
+        }
+        if (const Status fk_status = check_child_row(updated);
+            fk_status != Status::kSuccess) {
+          if (need_intent) {
+            txn_->ReleaseWriteIntent(pos);
+          }
+          return FailWith(fk_status);
+        }
+        std::string old_pk;
+        std::string new_pk;
+        bool pk_changed = false;
+        if (!pk_covered_by_conflict_trackers && has_key_columns(old_row) &&
+            has_key_columns(updated)) {
+          old_pk = row_key(old_row);
+          new_pk = row_key(updated);
+          if (old_pk != new_pk) {
+            pk_changed = true;
+            bool pk_exists = false;
+            if (const Status lk_st =
+                    lookup_existing(updated, new_pk, &pk_exists);
+                lk_st != Status::kSuccess) {
+              if (need_intent) {
+                txn_->ReleaseWriteIntent(pos);
+              }
+              return FailWith(lk_st);
+            }
+            if (pk_exists) {
+              if (need_intent) {
+                txn_->ReleaseWriteIntent(pos);
+              }
+              return FailWith(
+                  StatusError(StatusCode::kDuplicates,
+                              "ON CONFLICT DO UPDATE duplicate primary key (" +
+                                  new_pk + ")"));
+            }
+          }
+        }
+        if (const Status failure =
+                target_->Update(*txn_, pos, updated).GetStatus();
+            failure != Status::kSuccess) {
+          if (need_intent) {
+            txn_->ReleaseWriteIntent(pos);
+          }
+          return FailWith(StatusError(
+              failure.GetCode(), "insert failed on table " +
+                                     std::string(target_->GetSchema().Name()) +
+                                     ": " + ToString(failure)));
+        }
+        if (target_tracker.HasKeyColumns(updated)) {
+          const std::string updated_ckey = target_tracker.RowKey(updated);
+          if (updated_ckey != conflict_key) {
+            target_tracker.Erase(conflict_key);
+            if (const Status rec_st =
+                    target_tracker.Record(updated_ckey, pos, &pk_charge);
+                rec_st != Status::kSuccess) {
+              return FailWith(rec_st);
+            }
+          }
+        } else {
+          target_tracker.Erase(conflict_key);
+        }
+        if (pk_changed) {
+          existing_positions.erase(old_pk);
+          if (const Status rec_st = record_existing_key(new_pk, pos);
+              rec_st != Status::kSuccess) {
+            return FailWith(rec_st);
+          }
+          existing_positions[new_pk] = pos;
+        }
+        wrote_any = true;
+        if (has_self_ref_fk) {
+          if (const Status count_st = update_self_counts(old_row, updated);
+              count_st != Status::kSuccess) {
+            return FailWith(count_st);
+          }
+        }
+        ++insertion_count;
+        if (const Status ret_st = emit_returning(updated);
+            ret_st != Status::kSuccess) {
+          return FailWith(ret_st);
+        }
+        return true;
+      }
+      // No conflict on target constraint: insert the new row.
+      if (!pk_covered_by_conflict_trackers && has_key) {
+        bool pk_exists = false;
+        if (const Status lk_st = lookup_existing(new_row, key, &pk_exists);
+            lk_st != Status::kSuccess) {
+          return FailWith(lk_st);
+        }
+        if (pk_exists) {
+          return FailWith(
+              StatusError(StatusCode::kDuplicates,
+                          "insert failed on table: duplicate primary key (" +
+                              key + ") due to previously existing row"));
+        }
+      }
+      if (const Status fk_status = check_child_row(new_row);
+          fk_status != Status::kSuccess) {
+        return FailWith(fk_status);
+      }
+      StatusOr<RowPosition> inserted = target_->Insert(*txn_, new_row);
+      if (inserted.GetStatus() != Status::kSuccess) {
+        const Status failure = inserted.GetStatus();
+        std::string message = "insert failed on table " +
+                              std::string(target_->GetSchema().Name());
+        if (!failure.GetMessage().empty()) {
+          message += ": " + failure.GetMessage();
+        }
+        return FailWith(StatusError(failure.GetCode(), std::move(message)));
+      }
+      wrote_any = true;
+      if (target_tracker.HasKeyColumns(new_row)) {
+        if (const Status rec_st = target_tracker.Record(
+                target_tracker.RowKey(new_row), inserted.Value(), &pk_charge);
+            rec_st != Status::kSuccess) {
+          return FailWith(rec_st);
+        }
+      }
+      if (!pk_covered_by_conflict_trackers && has_key) {
+        if (const Status rec_st = record_existing_key(key, inserted.Value());
+            rec_st != Status::kSuccess) {
+          return FailWith(rec_st);
+        }
+        existing_positions[key] = inserted.Value();
+      }
+      if (const Status note_st = note_inserted_row(new_row);
+          note_st != Status::kSuccess) {
+        return FailWith(note_st);
+      }
+      ++insertion_count;
+      if (const Status ret_st = emit_returning(new_row);
+          ret_st != Status::kSuccess) {
+        return FailWith(ret_st);
+      }
+      return true;
+    }
     bool exists = false;
     if (has_key) {
       if (const Status lk_st = lookup_existing(new_row, key, &exists);
@@ -691,6 +1311,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
             ++insertion_count;
             batch_keys.insert(key);
           }
+          if (const Status ret_st = emit_returning(updated);
+              ret_st != Status::kSuccess) {
+            return FailWith(ret_st);
+          }
           return true;
         }
         case InsertExecutionMode::kReplace: {
@@ -737,6 +1361,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
             ++insertion_count;
             batch_keys.insert(key);
           }
+          if (const Status ret_st = emit_returning(new_row);
+              ret_st != Status::kSuccess) {
+            return FailWith(ret_st);
+          }
           return true;
         }
         case InsertExecutionMode::kDefault:
@@ -779,6 +1407,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       return FailWith(note_st);
     }
     insertion_count++;
+    if (const Status ret_st = emit_returning(new_row);
+        ret_st != Status::kSuccess) {
+      return FailWith(ret_st);
+    }
     return true;
   };
   if (use_materialized_rows) {
@@ -832,6 +1464,26 @@ size_t Insert::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
   if (max_rows == 0) {
     return 0;
+  }
+  if (!returning_projections_.empty()) {
+    if (!finished_) {
+      Row summary;
+      RowPosition summary_rp;
+      if (!Execute(&summary, &summary_rp)) {
+        return 0;
+      }
+    }
+    if (GetStatus() != Status::kSuccess ||
+        returning_cursor_ >= returning_rows_.size()) {
+      return 0;
+    }
+    const size_t remaining = returning_rows_.size() - returning_cursor_;
+    const size_t emit_count = std::min(remaining, max_rows);
+    for (size_t i = 0; i < emit_count; ++i) {
+      destination->Append(std::move(returning_rows_[returning_cursor_++]),
+                          RowPosition());
+    }
+    return emit_count;
   }
   Row row;
   RowPosition rp;

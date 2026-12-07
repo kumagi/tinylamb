@@ -82,6 +82,7 @@ class Column {
     }
     if (type_ != ValueType::kInt64) {
       unsigned_ = false;
+      is_bool_ = false;
       integer_bits_ = 64;
     }
     if (type_ != ValueType::kDouble) {
@@ -122,10 +123,26 @@ class Column {
         type_ == ValueType::kInt64 && (bits == 8 || bits == 16 || bits == 32)
             ? bits
             : 64;
+    if (integer_bits_ != 64) {
+      is_bool_ = false;
+    }
   }
   [[nodiscard]] bool IntegerValueFits(const Value& value) const;
   void SetUnsigned(bool value) {
     unsigned_ = value && type_ == ValueType::kInt64;
+    if (unsigned_) {
+      is_bool_ = false;
+    }
+  }
+  [[nodiscard]] bool IsBool() const {
+    return type_ == ValueType::kInt64 && is_bool_;
+  }
+  void SetBool(bool value) {
+    is_bool_ = value && type_ == ValueType::kInt64;
+    if (is_bool_) {
+      unsigned_ = false;
+      integer_bits_ = 64;
+    }
   }
 
   [[nodiscard]] DeclaredNumericKind GetDeclaredNumericKind() const {
@@ -268,8 +285,8 @@ class Column {
   // excluded from equality to keep round-trips value-stable.
   bool operator==(const Column& rhs) const {
     return type_ == rhs.type_ && unsigned_ == rhs.unsigned_ &&
-           interval_ == rhs.interval_ && is_vector_ == rhs.is_vector_ &&
-           col_name_ == rhs.col_name_ &&
+           is_bool_ == rhs.is_bool_ && interval_ == rhs.interval_ &&
+           is_vector_ == rhs.is_vector_ && col_name_ == rhs.col_name_ &&
            constraint_ == rhs.constraint_ && not_null_ == rhs.not_null_ &&
            default_value_ == rhs.default_value_ &&
            integer_bits_ == rhs.integer_bits_ &&
@@ -299,6 +316,7 @@ class Column {
   Constraint constraint_{Constraint::kNothing};
   bool not_null_{false};
   bool is_vector_{false};
+  bool is_bool_{false};
   std::optional<Value> default_value_{std::nullopt};
   AccessHint hint_{AccessHint::kUnknown};
   uint8_t scale_{0};

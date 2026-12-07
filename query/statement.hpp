@@ -1383,6 +1383,19 @@ inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
 
 enum class InsertMode : uint8_t { kDefault, kIgnore, kUpdate, kReplace };
 
+enum class OnConflictAction : uint8_t {
+  kNone = 0,
+  kDoNothing = 1,
+  kDoUpdate = 2,
+};
+
+struct OnConflictClause {
+  OnConflictAction action{OnConflictAction::kNone};
+  std::vector<std::string> conflict_columns;
+  std::vector<std::pair<std::string, Expression>> conflict_updates;
+  Expression conflict_where;
+};
+
 class InsertStatement : public Statement {
  public:
   InsertStatement(std::string table_name,
@@ -1410,6 +1423,24 @@ class InsertStatement : public Statement {
   }
   [[nodiscard]] InsertMode Mode() const { return mode_; }
   void SetMode(InsertMode mode) { mode_ = mode; }
+  [[nodiscard]] const OnConflictClause& OnConflict() const {
+    return on_conflict_;
+  }
+  OnConflictClause& MutableOnConflict() { return on_conflict_; }
+  void SetOnConflict(OnConflictClause clause) {
+    on_conflict_ = std::move(clause);
+  }
+  [[nodiscard]] bool HasOnConflict() const {
+    return on_conflict_.action != OnConflictAction::kNone;
+  }
+  [[nodiscard]] const std::vector<NamedExpression>& Returning() const {
+    return returning_;
+  }
+  std::vector<NamedExpression>& MutableReturning() { return returning_; }
+  void SetReturning(std::vector<NamedExpression> returning) {
+    returning_ = std::move(returning);
+  }
+  [[nodiscard]] bool HasReturning() const { return !returning_.empty(); }
   // -1 = no ASSERT_ROWS_MODIFIED clause.
   [[nodiscard]] int64_t AssertRowsModified() const {
     return assert_rows_modified_;
@@ -1469,6 +1500,55 @@ class InsertStatement : public Statement {
       o << "query={" << *query_ << "}";
     }
     o << "]";
+    if (on_conflict_.action != OnConflictAction::kNone) {
+      o << " on_conflict=";
+      if (!on_conflict_.conflict_columns.empty()) {
+        o << "(";
+        for (size_t i = 0; i < on_conflict_.conflict_columns.size(); ++i) {
+          if (i != 0U) {
+            o << ", ";
+          }
+          o << on_conflict_.conflict_columns[i];
+        }
+        o << ") ";
+      }
+      if (on_conflict_.action == OnConflictAction::kDoNothing) {
+        o << "DO NOTHING";
+      } else {
+        o << "DO UPDATE SET ";
+        for (size_t i = 0; i < on_conflict_.conflict_updates.size(); ++i) {
+          if (i != 0U) {
+            o << ", ";
+          }
+          o << on_conflict_.conflict_updates[i].first << " = ";
+          if (on_conflict_.conflict_updates[i].second) {
+            o << *on_conflict_.conflict_updates[i].second;
+          } else {
+            o << "<null>";
+          }
+        }
+        if (on_conflict_.conflict_where) {
+          o << " WHERE " << *on_conflict_.conflict_where;
+        }
+      }
+    }
+    if (!returning_.empty()) {
+      o << " returning=[";
+      for (size_t i = 0; i < returning_.size(); ++i) {
+        if (i != 0U) {
+          o << ", ";
+        }
+        if (returning_[i].expression) {
+          o << *returning_[i].expression;
+        } else {
+          o << "<null>";
+        }
+        if (!returning_[i].name.empty()) {
+          o << " AS " << returning_[i].name;
+        }
+      }
+      o << "]";
+    }
   }
 
  private:
@@ -1477,6 +1557,8 @@ class InsertStatement : public Statement {
   std::vector<std::string> columns_;
   std::shared_ptr<SelectStatement> query_;
   InsertMode mode_{InsertMode::kDefault};
+  OnConflictClause on_conflict_;
+  std::vector<NamedExpression> returning_;
   int64_t assert_rows_modified_{-1};
 };
 
