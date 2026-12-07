@@ -2475,4 +2475,85 @@ TEST(ValueTest, NumericRoundTripOrderingHashAndMemcomparable) {
   EXPECT_EQ(mem_decoded, v_neg);
 }
 
+TEST(ValueTest, StructWithJsonAndBytesVectorRoundTripsAndFormats) {
+  const Value json_field = Value("{\"a\":1}").WithJson();
+  std::string vec_payload;
+  ASSERT_EQ(EncodeVectorPayload(std::vector<float>{1.0f, 2.5f}, &vec_payload),
+            Status::kSuccess);
+  const Value vec_field = Value::VectorFromPayload(vec_payload);
+  const Value bytes_field = Value::Bytes("raw");
+  const Value s = Value::Struct({{"j", json_field},
+                                 {"n", Value(int64_t{1})},
+                                 {"b", bytes_field},
+                                 {"v", vec_field}});
+  const Value arr =
+      Value::Array({s}, "STRUCT<j JSON, n INT64, b BYTES, v VECTOR(2)>");
+  const Schema sc("t", {Column("a", ValueType::kArray)});
+  const Row row({arr});
+
+  std::string row_buf(row.Size(), '\0');
+  const size_t written = row.Serialize(row_buf.data());
+  const size_t peeked =
+      Row::PeekSerializedSize(row_buf.data(), row_buf.size(), sc);
+  Row decoded;
+  const size_t consumed =
+      decoded.DeserializeBounded(row_buf.data(), row_buf.size(), sc);
+  std::string formatted;
+  EXPECT_NO_THROW(formatted = s.AsString());
+
+  EXPECT_EQ(peeked, written);
+  EXPECT_EQ(consumed, written);
+  ASSERT_EQ(decoded[0].type, ValueType::kArray);
+  ASSERT_EQ(decoded[0].ArrayElements().size(), 1U);
+  const Value& decoded_struct = decoded[0].ArrayElements()[0];
+  EXPECT_EQ(decoded_struct, s);
+  EXPECT_TRUE(decoded_struct.StructFields()[0].second.IsJson());
+  EXPECT_TRUE(decoded_struct.StructFields()[3].second.IsVector());
+  EXPECT_NE(formatted.find("\"b\":\"raw\""), std::string::npos);
+  EXPECT_NE(formatted.find("\"v\":" + vec_field.AsString()), std::string::npos);
+}
+
+TEST(ValueTest, ArrayOfStructEqualityOrderingHashAreNameBlind) {
+  const Value sx = Value::Struct({{"x", Value(int64_t{5})}});
+  const Value sy = Value::Struct({{"y", Value(int64_t{5})}});
+  const Value ax = Value::Array({sx}, "STRUCT<x INT64>");
+  const Value ay = Value::Array({sy}, "STRUCT<y INT64>");
+  const Value anon = Value::Array({sx}, "STRUCT<BIGINT>");
+
+  EXPECT_EQ(ax, ay);
+  EXPECT_EQ(ax, anon);
+  EXPECT_EQ(std::hash<Value>{}(ax), std::hash<Value>{}(ay));
+  EXPECT_EQ(std::hash<Value>{}(ax), std::hash<Value>{}(anon));
+  EXPECT_EQ(CompareForOrderBy(ax, ay), 0);
+  EXPECT_FALSE(ax < ay);
+  EXPECT_FALSE(ay < ax);
+
+  const Value nested_lhs = Value::Array(
+      {Value::Struct(
+          {{"s", Value::Struct({{"a", Value(int64_t{7})}})},
+           {"arr", Value::Array({Value::Struct({{"k", Value("hi")}})},
+                                "STRUCT<k TEXT>")}})},
+      "STRUCT<s STRUCT<a BIGINT>, arr ARRAY<STRUCT<k TEXT>>>");
+  const Value nested_rhs = Value::Array(
+      {Value::Struct(
+          {{"t", Value::Struct({{"b", Value(int64_t{7})}})},
+           {"items", Value::Array({Value::Struct({{"v", Value("hi")}})},
+                                  "STRUCT<v VARCHAR(10)>")}})},
+      "STRUCT<t STRUCT<b INT64>, items ARRAY<STRUCT<v VARCHAR(10)>>>");
+
+  EXPECT_EQ(nested_lhs, nested_rhs);
+  EXPECT_EQ(std::hash<Value>{}(nested_lhs), std::hash<Value>{}(nested_rhs));
+  EXPECT_EQ(CompareForOrderBy(nested_lhs, nested_rhs), 0);
+}
+
+TEST(ValueTest, NumericModuloTryArithmeticAvoidsRounding) {
+  const Value lhs = Value::Numeric(Numeric128::Parse("2.999999999").Value());
+  const Value rhs = Value::Numeric(Numeric128::Parse("3").Value());
+
+  const auto res = lhs.TryArithmetic(rhs, BinaryOperation::kModulo);
+
+  ASSERT_TRUE(res.HasValue());
+  EXPECT_EQ(res.Value(), lhs);
+}
+
 }  // namespace tinylamb

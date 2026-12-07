@@ -1404,7 +1404,16 @@ std::string FormatDoubleShortest(double value) {
           json_text::AppendJsonString(
               out, FormatDateDaysForDisplay(field.value.int_value));
         } else if (field.type == ValueType::kBytes) {
-          json_text::AppendJsonString(out, field.AsStringView());
+          if (field.IsVector()) {
+            auto formatted = FormatVectorText(field.AsBytesView());
+            if (formatted.HasValue()) {
+              out += formatted.MoveValue();
+            } else {
+              json_text::AppendJsonString(out, field.AsBytesView());
+            }
+          } else {
+            json_text::AppendJsonString(out, field.AsBytesView());
+          }
         } else if (field.type == ValueType::kDouble) {
           const double d = field.value.double_value;
           if (std::isnan(d)) {
@@ -1472,28 +1481,165 @@ uint64_t HashStringView(std::string_view text) {
   return h == 0 ? 0xD1B54A32D192ED03ULL : h;
 }
 
-// Canonical element-type spelling for array comparison. Documented SQL
-// synonyms (DOUBLE/FLOAT/REAL, BIGINT/INTEGER/INT, VARCHAR/TEXT and the
-// parameterized STRING(n)) must compare as one element type, or `=` stops
-// being transitive across spellings: ARRAY<DOUBLE>[1.5] = ARRAY<FLOAT64>[1.5]
-// came out FALSE while both sides were element-wise equal. Producers emit
-// upper-case names (SqlTypeFromAst and the ARRAY constructor), so exact
-// matching is enough here. BOOL and BYTES stay distinct on purpose.
-std::string_view CanonicalArrayElementType(std::string_view type) {
+std::string_view TrimAsciiWhitespace(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\n' || s.front() == '\r')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\n' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+std::string UpperAscii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) {
+    if (c >= 'a' && c <= 'z') {
+      c = static_cast<char>(c - ('a' - 'A'));
+    }
+  }
+  return out;
+}
+
+bool StartsWithAsciiIgnoreCase(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    char a = s[i];
+    if (a >= 'a' && a <= 'z') {
+      a = static_cast<char>(a - ('a' - 'A'));
+    }
+    if (a != prefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Canonical element-type spelling for array comparison, ordering, hashing, and
+// memcomparable keys. Documented SQL synonyms (DOUBLE/FLOAT/REAL,
+// BIGINT/INTEGER/INT, VARCHAR/TEXT and parameterized STRING(n)) collapse to one
+// spelling, and composite STRUCT<...>/ARRAY<...> types normalize recursively
+// with struct field names stripped so ARRAY<STRUCT<x INT64>> and
+// ARRAY<STRUCT<y INT64>> agree with bare STRUCT's name-blind equality.
+std::string CanonicalArrayElementTypeImpl(std::string_view raw, size_t depth) {
+  const std::string_view type = TrimAsciiWhitespace(raw);
+  if (type.empty() || depth >= Value::kMaxArrayNestingDepth) {
+    return std::string(type);
+  }
+  if (StartsWithAsciiIgnoreCase(type, "ARRAY<") && type.back() == '>') {
+    const std::string_view inner = type.substr(6, type.size() - 7);
+    return "ARRAY<" + CanonicalArrayElementTypeImpl(inner, depth + 1) + ">";
+  }
+  if (StartsWithAsciiIgnoreCase(type, "STRUCT<") && type.back() == '>') {
+    const std::string_view inner =
+        TrimAsciiWhitespace(type.substr(7, type.size() - 8));
+    if (inner.empty()) {
+      return "STRUCT<>";
+    }
+    std::string out = "STRUCT<";
+    size_t start = 0;
+    int bracket_depth = 0;
+    bool in_backtick = false;
+    bool first = true;
+    auto emit_field = [&](std::string_view field_raw) {
+      const std::string_view field = TrimAsciiWhitespace(field_raw);
+      if (field.empty()) {
+        return;
+      }
+      // Split optional leading field name from the field's SQL type.
+      std::string_view field_type = field;
+      if (field.front() == '`') {
+        size_t close = 1;
+        while (close < field.size() && field[close] != '`') {
+          ++close;
+        }
+        if (close + 1 < field.size()) {
+          const std::string_view rest =
+              TrimAsciiWhitespace(field.substr(close + 1));
+          if (!rest.empty()) {
+            field_type = rest;
+          }
+        }
+      } else {
+        int fdepth = 0;
+        size_t space = std::string_view::npos;
+        for (size_t i = 0; i < field.size(); ++i) {
+          const char ch = field[i];
+          if (ch == '<' || ch == '(') {
+            ++fdepth;
+          } else if ((ch == '>' || ch == ')') && fdepth > 0) {
+            --fdepth;
+          } else if (fdepth == 0 &&
+                     (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) {
+            space = i;
+            break;
+          }
+        }
+        if (space != std::string_view::npos) {
+          const std::string_view head = field.substr(0, space);
+          const std::string_view rest =
+              TrimAsciiWhitespace(field.substr(space + 1));
+          // Keep anonymous "DOUBLE PRECISION" as a single type name.
+          if (!(UpperAscii(head) == "DOUBLE" &&
+                UpperAscii(rest) == "PRECISION") &&
+              !rest.empty()) {
+            field_type = rest;
+          }
+        }
+      }
+      if (!first) {
+        out += ", ";
+      }
+      first = false;
+      out += CanonicalArrayElementTypeImpl(field_type, depth + 1);
+    };
+    for (size_t i = 0; i < inner.size(); ++i) {
+      const char ch = inner[i];
+      if (ch == '`') {
+        in_backtick = !in_backtick;
+      } else if (!in_backtick) {
+        if (ch == '<' || ch == '(') {
+          ++bracket_depth;
+        } else if ((ch == '>' || ch == ')') && bracket_depth > 0) {
+          --bracket_depth;
+        } else if (ch == ',' && bracket_depth == 0) {
+          emit_field(inner.substr(start, i - start));
+          start = i + 1;
+        }
+      }
+    }
+    emit_field(inner.substr(start));
+    out.push_back('>');
+    return out;
+  }
+
   const size_t paren = type.find('(');
-  const std::string_view bare =
-      paren == std::string_view::npos ? type : type.substr(0, paren);
-  if (bare == "DOUBLE" || bare == "FLOAT" || bare == "REAL") {
+  const std::string bare = UpperAscii(TrimAsciiWhitespace(
+      paren == std::string_view::npos ? type : type.substr(0, paren)));
+  if (bare == "DOUBLE" || bare == "DOUBLE PRECISION" || bare == "FLOAT" ||
+      bare == "FLOAT64" || bare == "REAL") {
     return "FLOAT64";
   }
-  if (bare == "BIGINT" || bare == "INTEGER" || bare == "INT") {
+  if (bare == "BIGINT" || bare == "INTEGER" || bare == "INT" ||
+      bare == "INT64") {
     return "INT64";
   }
   if (bare == "VARCHAR" || bare == "TEXT" ||
       (bare == "STRING" && paren != std::string_view::npos)) {
     return "STRING";
   }
-  return type;
+  if (bare == "STRING") {
+    return "STRING";
+  }
+  return UpperAscii(type);
+}
+
+std::string CanonicalArrayElementType(std::string_view type) {
+  return CanonicalArrayElementTypeImpl(type, 0);
 }
 }  // namespace
 
@@ -1915,7 +2061,7 @@ StatusOr<std::string> Value::TryEncodeMemcomparableFormat() const {
       const auto count = static_cast<uint32_t>(elements.size());
       const uint32_t be = htobe32(count);
       encoded.append(reinterpret_cast<const char*>(&be), sizeof(be));
-      const std::string_view element_type =
+      const std::string element_type =
           CanonicalArrayElementType(ArrayElementSqlType());
       if (element_type.size() > std::numeric_limits<bin_size_t>::max()) {
         return StatusError(StatusCode::kTooBigData,
@@ -2063,7 +2209,7 @@ size_t Value::EncodeMemcomparableFormatTo(char* dst) const {
       const uint32_t count = htobe32(static_cast<uint32_t>(elements.size()));
       std::memcpy(cursor, &count, sizeof(count));
       cursor += sizeof(count);
-      const std::string_view sql_type =
+      const std::string sql_type =
           CanonicalArrayElementType(ArrayElementSqlType());
       std::memcpy(cursor, sql_type.data(), sql_type.size());
       cursor += sql_type.size();
@@ -2968,6 +3114,15 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         }
         return Value(value.int_value % rhs.value.int_value);
       }
+      if (type == ValueType::kNumeric) {
+        if (rhs.value.numeric_value.IsZero()) {
+          return StatusError(StatusCode::kIsInfinity, "modulo by zero");
+        }
+        ASSIGN_OR_RETURN(
+            Numeric128, rem,
+            Numeric128::Mod(value.numeric_value, rhs.value.numeric_value));
+        return Value::Numeric(rem);
+      }
       return invalid("Cannot do '%' against this type");
     case BinaryOperation::kAnd:
       if (type != rhs.type) {
@@ -3101,9 +3256,9 @@ int CompareForOrderBy(const Value& a, const Value& b) {
                  ? -1
                  : (b.value.varchar_value < a.value.varchar_value ? 1 : 0);
     case ValueType::kArray: {
-      const std::string_view a_type =
+      const std::string a_type =
           CanonicalArrayElementType(a.ArrayElementSqlType());
-      const std::string_view b_type =
+      const std::string b_type =
           CanonicalArrayElementType(b.ArrayElementSqlType());
       if (a_type != b_type) {
         // A constant 1 in both directions makes the comparator claim A==B

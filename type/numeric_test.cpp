@@ -381,4 +381,97 @@ TEST(Numeric128Test, PgBinaryWireFormatRoundTrip) {
   EXPECT_FALSE(Numeric128::FromPgBinary("short").HasValue());
 }
 
+TEST(Numeric128Test, IntDivAndModAvoidIntermediateRounding) {
+  const auto near_three = MustParse("2.999999999");
+  const auto neg_near_three = MustParse("-2.999999999");
+  const auto three = MustParse("3");
+  const auto ten = MustParse("10");
+  const auto neg_ten = MustParse("-10");
+  const auto neg_three = MustParse("-3");
+
+  const auto pos_div = Numeric128::IntDiv(near_three, three);
+  const auto pos_mod = Numeric128::Mod(near_three, three);
+  const auto neg_div = Numeric128::IntDiv(neg_near_three, three);
+  const auto neg_mod = Numeric128::Mod(neg_near_three, three);
+  const auto pos_neg_div = Numeric128::IntDiv(ten, neg_three);
+  const auto pos_neg_mod = Numeric128::Mod(ten, neg_three);
+  const auto neg_neg_div = Numeric128::IntDiv(neg_ten, neg_three);
+  const auto neg_neg_mod = Numeric128::Mod(neg_ten, neg_three);
+
+  ASSERT_TRUE(pos_div.HasValue());
+  EXPECT_EQ(pos_div.Value(), Numeric128::Zero(0));
+  ASSERT_TRUE(pos_mod.HasValue());
+  EXPECT_EQ(pos_mod.Value(), near_three);
+
+  ASSERT_TRUE(neg_div.HasValue());
+  EXPECT_EQ(neg_div.Value(), Numeric128::Zero(0));
+  ASSERT_TRUE(neg_mod.HasValue());
+  EXPECT_EQ(neg_mod.Value(), neg_near_three);
+
+  ASSERT_TRUE(pos_neg_div.HasValue());
+  EXPECT_EQ(pos_neg_div.Value(), Numeric128::FromInt64(-3));
+  ASSERT_TRUE(pos_neg_mod.HasValue());
+  EXPECT_EQ(pos_neg_mod.Value(), Numeric128::FromInt64(1));
+
+  ASSERT_TRUE(neg_neg_div.HasValue());
+  EXPECT_EQ(neg_neg_div.Value(), Numeric128::FromInt64(3));
+  ASSERT_TRUE(neg_neg_mod.HasValue());
+  EXPECT_EQ(neg_neg_mod.Value(), Numeric128::FromInt64(-1));
+
+  EXPECT_FALSE(Numeric128::IntDiv(ten, Numeric128::Zero(9)).HasValue());
+  EXPECT_FALSE(Numeric128::Mod(ten, Numeric128::Zero(9)).HasValue());
+
+  const auto huge = MustParse("100000000000000000000000000000", 38, 0);
+  const auto tiny = MustParse("0.000000001");
+  EXPECT_FALSE(Numeric128::IntDiv(huge, tiny).HasValue());
+  const auto huge_mod = Numeric128::Mod(huge, tiny);
+  ASSERT_TRUE(huge_mod.HasValue());
+  EXPECT_TRUE(huge_mod.Value().IsZero());
+}
+
+TEST(Numeric128Test, MultiplyPreservesSumScaleUpToMaxScale) {
+  const auto tiny = MustParse("0.000000001");
+  const auto large_a = MustParse("100000000000000000000", 38, 9);
+  const auto large_b = MustParse("100000", 38, 9);
+
+  const auto tiny_sq = Numeric128::Multiply(tiny, tiny);
+  const auto large_prod = Numeric128::Multiply(large_a, large_b);
+
+  ASSERT_TRUE(tiny_sq.HasValue());
+  EXPECT_EQ(tiny_sq.Value().Scale(), 18U);
+  EXPECT_EQ(tiny_sq.Value().ToString(), "0.000000000000000001");
+
+  ASSERT_TRUE(large_prod.HasValue());
+  EXPECT_EQ(large_prod.Value().ToString(), "10000000000000000000000000");
+
+  const auto one = Numeric128::FromInt64(1);
+  const auto high_scale_divisor = MustParse("0.0000000001", 38, 10);
+  const auto div_res = Numeric128::Divide(one, high_scale_divisor);
+  ASSERT_TRUE(div_res.HasValue());
+  EXPECT_EQ(div_res.Value().Scale(), 10U);
+  EXPECT_EQ(div_res.Value().ToString(), "10000000000");
+}
+
+TEST(Numeric128Test, PgTextPreservesDeclaredScale) {
+  const auto zero_s5 = Numeric128::Zero(5);
+  const auto zero_s0 = Numeric128::Zero(0);
+  const auto rounded_ten =
+      MustParse("9.9999999999999999999999999999999999999", 38, 9);
+  const auto point_three_s2 = MustParse("0.3", 10, 2);
+  const auto neg_five_s3 = Numeric128::FromInt64(-5, 3);
+  const auto int_val = Numeric128::FromInt64(42, 0);
+
+  EXPECT_EQ(zero_s5.ToPgText(), "0.00000");
+  EXPECT_EQ(zero_s0.ToPgText(), "0");
+  EXPECT_EQ(rounded_ten.ToPgText(), "10.000000000");
+  EXPECT_EQ(point_three_s2.ToPgText(), "0.30");
+  EXPECT_EQ(neg_five_s3.ToPgText(), "-5.000");
+  EXPECT_EQ(int_val.ToPgText(), "42");
+
+  // GoogleSQL canonical ToString remains minimal without trailing zeros.
+  EXPECT_EQ(zero_s5.ToString(), "0");
+  EXPECT_EQ(rounded_ten.ToString(), "10");
+  EXPECT_EQ(point_three_s2.ToString(), "0.3");
+}
+
 }  // namespace tinylamb

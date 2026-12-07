@@ -1718,6 +1718,56 @@ size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
       }
       return need;
     }
+    case ValueType::kStruct: {
+      if (max_len - need < sizeof(uint32_t)) {
+        throw std::runtime_error("truncated struct header");
+      }
+      uint32_t field_count = 0;
+      need += DeserializeU32(src + need, &field_count);
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (field_count > kMaxEncodedStructFields) {
+        throw std::runtime_error("corrupt struct field count");
+      }
+      if (field_count > max_len - need) {
+        throw std::runtime_error("truncated struct field header");
+      }
+      for (uint32_t i = 0; i < field_count; ++i) {
+        if (max_len - need < sizeof(bin_size_t)) {
+          throw std::runtime_error("truncated struct field name length");
+        }
+        bin_size_t name_len = 0;
+        DeserializeSlot(src + need, &name_len);
+        if (max_len - need < sizeof(bin_size_t) + name_len) {
+          throw std::runtime_error("truncated struct field name");
+        }
+        need += sizeof(bin_size_t) + name_len;
+        if (max_len - need < 1) {
+          throw std::runtime_error("truncated struct field presence byte");
+        }
+        const bool present = src[need++] != 0;
+        if (!present) {
+          continue;
+        }
+        if (max_len - need < 1) {
+          throw std::runtime_error("truncated struct field type byte");
+        }
+        const auto encoded_type = static_cast<uint8_t>(src[need++]);
+        if ((encoded_type & 0x80U) != 0U) {
+          throw std::runtime_error("invalid struct field tag");
+        }
+        const auto field_coll =
+            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
+        const auto raw_field_vt = static_cast<uint8_t>(
+            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
+        if (field_coll > 5 ||
+            raw_field_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
+          throw std::runtime_error("invalid struct field tag");
+        }
+        const auto field_vt = static_cast<ValueType>(raw_field_vt);
+        need = PeekValueSerializedSize(src, max_len, need, field_vt, depth + 1);
+      }
+      return need;
+    }
     default:
       throw std::runtime_error("null column cannot be deserialized");
   }

@@ -170,7 +170,8 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
     BPlusTree bpt(root_pid);
     page_id_t cursor = 0;
     for (const auto& [key, rps] : grouped_multi) {
-      Status status = bpt.Insert(txn, key, Encode(rps), &cursor);
+      ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
+      Status status = bpt.Insert(txn, key, encoded, &cursor);
       if (status != Status::kSuccess) {
         return status;
       }
@@ -2459,21 +2460,22 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
     IndexValueType val;
     val.pos = pos;
     val.include = include;
-    const Status ins = bpt.Insert(txn, key, Encode(val), &cursor);
+    ASSIGN_OR_RETURN(std::string, encoded, TryEncode(val));
+    const Status ins = bpt.Insert(txn, key, encoded, &cursor);
     if (ins == Status::kDuplicates) {
       StatusOr<std::string> existing_value = bpt.Read(txn, key, &cursor);
       if (!existing_value.HasValue()) {
         if (existing_value.GetStatus() != Status::kNotExists) {
           return existing_value.GetStatus();
         }
-        RETURN_IF_FAIL(bpt.Insert(txn, key, Encode(val), &cursor));
+        RETURN_IF_FAIL(bpt.Insert(txn, key, encoded, &cursor));
       } else {
         std::string_view existing_data = existing_value.Value();
         ASSIGN_OR_RETURN(IndexValueType, existing,
                          Decode<IndexValueType>(existing_data));
         if (existing.pos == pos) {
           if (existing.include != include) {
-            RETURN_IF_FAIL(bpt.Update(txn, key, Encode(val), &cursor));
+            RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
           }
         } else {
           if (txn.HasForeignWriteIntent(existing.pos)) {
@@ -2490,7 +2492,7 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
           } else if (SameIndexKey(idx, conflicting.Value(), new_row)) {
             return Status::kDuplicates;
           }
-          RETURN_IF_FAIL(bpt.Update(txn, key, Encode(val), &cursor));
+          RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
         }
       }
     } else {
@@ -2511,7 +2513,8 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
             // INCLUDE columns in place if they changed.
             if (value.include != include) {
               value.include = include;
-              RETURN_IF_FAIL(bpt.Update(txn, key, Encode(rps), &cursor));
+              ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
+              RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
             }
             if (hint_leaf != nullptr) {
               *hint_leaf = cursor;
@@ -2539,10 +2542,12 @@ Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
         }
       }
       rps.push_back({pos, include});
-      RETURN_IF_FAIL(bpt.Update(txn, key, Encode(rps), &cursor));
+      ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
+      RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
     } else if (existing_value.GetStatus() == Status::kNotExists) {
       std::vector<IndexValueType> rps{{pos, include}};
-      RETURN_IF_FAIL(bpt.Insert(txn, key, Encode(rps), &cursor));
+      ASSIGN_OR_RETURN(std::string, encoded, TryEncode(rps));
+      RETURN_IF_FAIL(bpt.Insert(txn, key, encoded, &cursor));
     } else {
       // A failed read (kIOError/kCorrupt/...) is not "key absent": treating
       // it as such would insert a duplicate/orphan entry and report success.
@@ -2637,7 +2642,8 @@ Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,
     if (values.empty()) {
       RETURN_IF_FAIL(bpt.Delete(txn, key));
     } else {
-      RETURN_IF_FAIL(bpt.Update(txn, key, Encode(values), &cursor));
+      ASSIGN_OR_RETURN(std::string, encoded, TryEncode(values));
+      RETURN_IF_FAIL(bpt.Update(txn, key, encoded, &cursor));
     }
   }
   if (hint_leaf != nullptr) {

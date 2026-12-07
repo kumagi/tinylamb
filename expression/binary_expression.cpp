@@ -1049,10 +1049,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           if (r.IsZero()) {
             return StatusError(StatusCode::kIsInfinity, "division by zero");
           }
-          ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
-          ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
-          ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(qt, r));
-          ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(l, prod));
+          ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(l, r));
           return Value::Numeric(rem);
         }
         default:

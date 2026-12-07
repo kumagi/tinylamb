@@ -77,11 +77,11 @@ namespace tinylamb {
 
 namespace {
 // The trailing '1' is a historical label; the authoritative format version
-// is kFuzzyCheckpointVersion (currently 5), defined in this translation
-// unit's anonymous namespace just below (not in page_manager.hpp).
+// is PageManager::kFuzzyCheckpointVersion (currently 5).
 constexpr std::array<char, 8> kFuzzyCheckpointMagic = {'T', 'L', 'S', 'M',
                                                        'C', 'K', 'P', '1'};
-constexpr uint32_t kFuzzyCheckpointVersion = 5;
+constexpr uint32_t kFuzzyCheckpointVersion =
+    PageManager::kFuzzyCheckpointVersion;
 constexpr uint32_t kColumnarStubSlotTag = 0x80000000U;
 constexpr uint32_t kDiskBackedSlotTag = 0x40000000U;
 constexpr uint32_t kBlocksFileRecordMagic = 0x544C424BU;    // 'TLBK'
@@ -6767,7 +6767,9 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     std::error_code blk_ec;
     blocks_file_size = std::filesystem::file_size(blk_path, blk_ec);
     if (blk_ec) {
-      return Status::kCorrupt;
+      return StatusError(StatusCode::kCorrupt,
+                         "missing checkpoint companion file " + blk_path +
+                             ": " + blk_ec.message());
     }
   }
   uint64_t lsm_file_size = 0;
@@ -6776,7 +6778,9 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     std::error_code lsm_ec;
     lsm_file_size = std::filesystem::file_size(lsm_path, lsm_ec);
     if (lsm_ec) {
-      return Status::kCorrupt;
+      return StatusError(StatusCode::kCorrupt,
+                         "missing checkpoint companion file " + lsm_path +
+                             ": " + lsm_ec.message());
     }
   }
 

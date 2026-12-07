@@ -5073,6 +5073,32 @@ StatusOr<std::unique_ptr<Statement>> GoogleSqlAstVisitor::Visit(
         std::move(truncate_table), ConstantValueExp(Value(true)));
     return stmt;
   }
+  if (root.kind == "DropStatement INDEX") {
+    const GoogleSqlAstNode* path = root.Child("PathExpression");
+    if (path == nullptr) {
+      return AstError<std::unique_ptr<Statement>>(
+          "GoogleSQL AST: bad DROP INDEX");
+    }
+    ASSIGN_OR_RETURN(std::string, idx_name, (Path(*path)));
+    const bool drop_index_if_exists =
+        root.detail.find("is_if_exists") != std::string::npos;
+    return std::make_unique<DropIndexStatement>(std::move(idx_name),
+                                                drop_index_if_exists);
+  }
+  if (root.kind == "DropSearchIndexStatement" ||
+      root.kind == "DropVectorIndexStatement") {
+    const auto paths = root.Children("PathExpression");
+    if (paths.size() != 2) {
+      return AstError<std::unique_ptr<Statement>>("GoogleSQL AST: bad " +
+                                                  root.kind);
+    }
+    ASSIGN_OR_RETURN(std::string, idx_name, (Path(*paths[0])));
+    ASSIGN_OR_RETURN(std::string, tbl_name, (Path(*paths[1])));
+    const bool drop_index_if_exists =
+        root.detail.find("is_if_exists") != std::string::npos;
+    return std::make_unique<DropIndexStatement>(
+        std::move(idx_name), drop_index_if_exists, std::move(tbl_name));
+  }
   if (root.kind == "DropStatement VIEW") {
     const GoogleSqlAstNode* path = root.Child("PathExpression");
     if (path == nullptr) {

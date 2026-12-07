@@ -251,4 +251,66 @@ TEST_F(MaterializedViewTest, RenamingBackingTableMovesViewDefinition) {
   EXPECT_FALSE(Fails("DROP MATERIALIZED VIEW mv_renamed;")) << last_error_;
 }
 
+TEST_F(MaterializedViewTest, AlterTableRenameBlockedByMaterializedView) {
+  Run("CREATE TABLE mv_dep_base (k INT64, v INT64);");
+  Run("INSERT INTO mv_dep_base VALUES (1, 10);");
+  Run("CREATE MATERIALIZED VIEW mv_dep_m1 AS SELECT k, v FROM mv_dep_base;");
+
+  const StatusOr<Executor> rename_col = engine_->Prepare(
+      *context_, "ALTER TABLE mv_dep_base RENAME COLUMN v TO w;");
+  const StatusOr<Executor> rename_tbl = engine_->Prepare(
+      *context_, "ALTER TABLE mv_dep_base RENAME TO mv_dep_base2;");
+
+  EXPECT_FALSE(rename_col.HasValue());
+  EXPECT_EQ(rename_col.GetStatus(), Status::kConflicts);
+  EXPECT_FALSE(rename_tbl.HasValue());
+  EXPECT_EQ(rename_tbl.GetStatus(), Status::kConflicts);
+
+  Run("DROP MATERIALIZED VIEW mv_dep_m1;");
+  EXPECT_FALSE(Fails("ALTER TABLE mv_dep_base RENAME COLUMN v TO w;"))
+      << last_error_;
+  EXPECT_FALSE(Fails("ALTER TABLE mv_dep_base RENAME TO mv_dep_base2;"))
+      << last_error_;
+}
+
+TEST_F(MaterializedViewTest,
+       CreateMaterializedViewRejectsUnknownColumnOnEmptySource) {
+  Run("CREATE TABLE mv_empty_src (k INT64);");
+
+  const StatusOr<Executor> created = engine_->Prepare(
+      *context_,
+      "CREATE MATERIALIZED VIEW mv_bad AS SELECT k, v FROM mv_empty_src;");
+
+  EXPECT_FALSE(created.HasValue());
+  EXPECT_EQ(created.GetStatus(), Status::kNotExists);
+  EXPECT_TRUE(Fails("SELECT * FROM mv_bad;"));
+  EXPECT_EQ(
+      database_->GetMaterializedViewDefinition(*context_, "mv_bad").GetStatus(),
+      Status::kNotExists);
+}
+
+TEST_F(MaterializedViewTest, DropMaterializedViewBlockedByDependentView) {
+  Run("CREATE TABLE mv_drop_s (k INT64);");
+  Run("CREATE MATERIALIZED VIEW mv_drop_m AS SELECT k FROM mv_drop_s;");
+  Run("CREATE VIEW mv_drop_vv AS SELECT k + 100 AS k2 FROM mv_drop_m;");
+
+  const StatusOr<Executor> blocked =
+      engine_->Prepare(*context_, "DROP MATERIALIZED VIEW mv_drop_m;");
+
+  EXPECT_FALSE(blocked.HasValue());
+  EXPECT_EQ(blocked.GetStatus(), Status::kConflicts);
+  EXPECT_NE(engine_->LastError().find("mv_drop_vv"), std::string::npos);
+
+  Run("DROP VIEW mv_drop_vv;");
+  Run("CREATE TEMP VIEW mv_drop_tv AS SELECT k FROM mv_drop_m;");
+  const StatusOr<Executor> blocked_temp =
+      engine_->Prepare(*context_, "DROP MATERIALIZED VIEW mv_drop_m;");
+
+  EXPECT_FALSE(blocked_temp.HasValue());
+  EXPECT_EQ(blocked_temp.GetStatus(), Status::kConflicts);
+
+  Run("DROP VIEW mv_drop_tv;");
+  EXPECT_FALSE(Fails("DROP MATERIALIZED VIEW mv_drop_m;")) << last_error_;
+}
+
 }  // namespace tinylamb

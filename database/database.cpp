@@ -1890,6 +1890,20 @@ Status Database::DeleteMaterializedViewDefinition(TransactionContext& ctx,
   return Status::kSuccess;
 }
 
+StatusOr<std::vector<std::string>> Database::ListMaterializedViewDefinitions(
+    TransactionContext& ctx) {
+  std::vector<std::string> names;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& key = iter.Key();
+    if (key.starts_with(kMaterializedViewKeyPrefix)) {
+      names.emplace_back(key.substr(kMaterializedViewKeyPrefix.size()));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  return names;
+}
+
 namespace {
 
 std::string ViewKey(std::string_view name) {
@@ -2259,6 +2273,28 @@ Status Database::RenameTable(TransactionContext& ctx,
         return StatusError(StatusCode::kConflicts, std::move(msg));
       }
     }
+    ASSIGN_OR_RETURN(std::vector<std::string>, mv_names,
+                     ListMaterializedViewDefinitions(ctx));
+    for (const std::string& mv_name : mv_names) {
+      if (EqualsIgnoreCase(mv_name, canonical)) {
+        continue;
+      }
+      const auto def = GetMaterializedViewDefinition(ctx, mv_name);
+      if (def.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      if (!def.HasValue()) {
+        return def.GetStatus();
+      }
+      if (ViewSqlReferencesTable(def.Value(), canonical)) {
+        std::string msg = "cannot rename table ";
+        msg += canonical;
+        msg += " because materialized view ";
+        msg += mv_name;
+        msg += " references it";
+        return StatusError(StatusCode::kConflicts, std::move(msg));
+      }
+    }
   }
   Table renamed = tbl;
   renamed.schema_ = tbl.GetSchema().WithName(target);
@@ -2597,6 +2633,26 @@ Status Database::RenameColumn(TransactionContext& ctx,
                                " because view " + view_name + " references it");
       }
     }
+    ASSIGN_OR_RETURN(std::vector<std::string>, mv_names,
+                     ListMaterializedViewDefinitions(ctx));
+    for (const std::string& mv_name : mv_names) {
+      if (EqualsIgnoreCase(mv_name, canonical)) {
+        continue;
+      }
+      const auto def = GetMaterializedViewDefinition(ctx, mv_name);
+      if (def.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      if (!def.HasValue()) {
+        return def.GetStatus();
+      }
+      if (ViewSqlReferencesColumn(def.Value(), canonical, old_column)) {
+        return StatusError(StatusCode::kConflicts,
+                           "cannot rename column " + std::string(old_column) +
+                               " because materialized view " + mv_name +
+                               " references it");
+      }
+    }
   }
   Table renamed = tbl;
   renamed.schema_ = tbl.GetSchema().WithRenamedColumn(
@@ -2736,6 +2792,115 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
   return Status::kSuccess;
 }
 
+Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
+                           std::string_view table_name) {
+  if (index_name.empty()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "DROP INDEX requires a non-empty index name");
+  }
+  std::scoped_lock lock(catalog_mu_);
+
+  enum class IndexKind : uint8_t { kRegular, kSearch, kVector };
+  struct Match {
+    std::string table_canonical;
+    IndexKind kind{IndexKind::kRegular};
+    size_t offset{0};
+  };
+
+  auto inspect_table = [&](const Table& tbl, std::vector<Match>* matches) {
+    const std::string canonical(tbl.GetSchema().Name());
+    for (size_t i = 0; i < tbl.indexes_.size(); ++i) {
+      if (EqualsIgnoreCase(tbl.indexes_[i].sc_.name_, index_name)) {
+        matches->push_back(Match{canonical, IndexKind::kRegular, i});
+      }
+    }
+    for (size_t i = 0; i < tbl.search_indexes_.size(); ++i) {
+      if (EqualsIgnoreCase(tbl.search_indexes_[i].sc_.name_, index_name)) {
+        matches->push_back(Match{canonical, IndexKind::kSearch, i});
+      }
+    }
+    for (size_t i = 0; i < tbl.vector_indexes_.size(); ++i) {
+      if (EqualsIgnoreCase(tbl.vector_indexes_[i].sc.name_, index_name)) {
+        matches->push_back(Match{canonical, IndexKind::kVector, i});
+      }
+    }
+  };
+
+  std::vector<Match> matches;
+  if (!table_name.empty()) {
+    StatusOr<Table> tbl_or = GetTable(ctx, table_name);
+    if (!tbl_or.HasValue()) {
+      if (tbl_or.GetStatus() == Status::kNotExists &&
+          tbl_or.GetStatus().GetMessage().empty()) {
+        return StatusError(StatusCode::kNotExists,
+                           "table " + std::string(table_name) + " not found");
+      }
+      return tbl_or.GetStatus();
+    }
+    inspect_table(tbl_or.Value(), &matches);
+  } else {
+    BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
+    for (; iter.IsValid(); ++iter) {
+      Table candidate;
+      if (!Deserialize(iter.Value(), &candidate)) {
+        return Status::kCorrupt;
+      }
+      inspect_table(candidate, &matches);
+    }
+    RETURN_IF_FAIL(iter.GetStatus());
+  }
+
+  if (matches.empty()) {
+    return StatusError(StatusCode::kNotExists,
+                       "index " + std::string(index_name) + " does not exist");
+  }
+  if (matches.size() > 1) {
+    return StatusError(
+        StatusCode::kConflicts,
+        "index " + std::string(index_name) + " exists on multiple tables");
+  }
+
+  const Match& target = matches[0];
+  ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, target.table_canonical));
+  const std::string canonical(tbl.GetSchema().Name());
+  std::optional<page_id_t> destroy_root;
+  switch (target.kind) {
+    case IndexKind::kRegular:
+      destroy_root = tbl.indexes_[target.offset].Root();
+      tbl.indexes_.erase(tbl.indexes_.begin() +
+                         static_cast<std::ptrdiff_t>(target.offset));
+      break;
+    case IndexKind::kSearch:
+      destroy_root = tbl.search_indexes_[target.offset].Root();
+      tbl.search_indexes_.erase(tbl.search_indexes_.begin() +
+                                static_cast<std::ptrdiff_t>(target.offset));
+      break;
+    case IndexKind::kVector:
+      tbl.vector_indexes_.erase(tbl.vector_indexes_.begin() +
+                                static_cast<std::ptrdiff_t>(target.offset));
+      break;
+  }
+  tbl.incarnation_ = SchemaEpoch();
+  ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
+  if (destroy_root.has_value()) {
+    RETURN_IF_FAIL(LsmIndex(*destroy_root).Destroy(ctx.txn_));
+  }
+  if (const Status st = catalog_.Update(ctx.txn_, canonical, encoded);
+      !st.ok()) {
+    ctx.txn_.MarkFailed();
+    MarkCatalogMutated(ctx);
+    return st;
+  }
+  {
+    std::scoped_lock cache_lock(ctx.CacheMutex());
+    EraseCaseVariants(ctx.tables_, canonical);
+    ctx.tables_[AsciiToLower(canonical)] =
+        std::make_shared<Table>(std::move(tbl));
+  }
+  MarkCatalogMutated(ctx);
+  return Status::kSuccess;
+}
+
 // #1100: see declaration.  Locking is kept strictly inside the per-database
 // incarnation map; TableIncarnation::IsLive takes its own lock afterwards
 // (docs/lock_order.md: no nesting between the two).
@@ -2866,7 +3031,8 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
                                     ".");
       }
       if (newly_created_incarnation && storage_ != nullptr &&
-          storage_->SnapshotWasCurrentAtOpen() &&
+          (storage_->rm_ == nullptr ||
+           !storage_->rm_->RecoveryTornTailTruncated()) &&
           storage_->RecoveredWalEndLSN() > 0 &&
           !state->SplitVectorPrefix().empty()) {
         const Schema& schema = table.GetSchema();
@@ -2875,6 +3041,8 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
             static_cast<uint64_t>(storage_->RecoveredWalEndLSN());
         bool has_vector_col = false;
         bool all_vsplit_fresh = true;
+        bool any_vsplit_present = false;
+        uint64_t mismatch_lsn = 0;
         for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
           if (!schema.GetColumn(c).IsVector()) {
             continue;
@@ -2883,13 +3051,29 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
           const std::string path = prefix + std::to_string(c);
           StatusOr<uint64_t> file_lsn =
               SplitVectorFileReader::ReadCheckpointLSN(path);
-          if (!file_lsn.HasValue() || file_lsn.Value() != expected_lsn) {
+          if (file_lsn.HasValue()) {
+            any_vsplit_present = true;
+            if (file_lsn.Value() != expected_lsn) {
+              mismatch_lsn = file_lsn.Value();
+              all_vsplit_fresh = false;
+              break;
+            }
+          } else {
+            if (file_lsn.GetStatus() != Status::kNotExists) {
+              any_vsplit_present = true;
+            }
             all_vsplit_fresh = false;
             break;
           }
         }
         if (has_vector_col && all_vsplit_fresh) {
           state->SetSplitVectorBuiltGen(state->LayoutGeneration());
+        } else if (has_vector_col && any_vsplit_present) {
+          LOG(INFO) << "GetTable: split-vector sidecar for table "
+                    << schema.Name()
+                    << " not adopted on reopen (file_lsn=" << mismatch_lsn
+                    << ", expected_lsn=" << expected_lsn
+                    << "); vector fast path disabled until next checkpoint";
         }
       }
       table.SetIncarnationState(state);
@@ -3081,7 +3265,16 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
 
 Status Database::RefreshStatistics(TransactionContext& ctx,
                                    std::string_view schema_name) {
-  ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
+  StatusOr<Table> tbl_or = GetTable(ctx, schema_name);
+  if (!tbl_or.HasValue()) {
+    if (tbl_or.GetStatus() == Status::kNotExists &&
+        tbl_or.GetStatus().GetMessage().empty()) {
+      return StatusError(StatusCode::kNotExists,
+                         "table " + std::string(schema_name) + " not found");
+    }
+    return tbl_or.GetStatus();
+  }
+  Table tbl = tbl_or.MoveValue();
   ASSIGN_OR_RETURN(TableStatistics, stats, GetStatistics(ctx, schema_name));
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl));
   return UpdateStatistics(ctx, schema_name, stats);
@@ -3316,10 +3509,6 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
     // WriteCheckpoint calls never race on the shared `<path>.tmp` file,
     // rename/remove ordering, or SetSplitVectorBuiltGen publication.
     std::scoped_lock vsplit_lock(VsplitCheckpointMutexFor(storage_->DBName()));
-    const lsn_t wal_lsn = storage_->logger_->BufferedLSN();
-    const uint64_t vsplit_lsn = (ckpt_lsn > 0 && ckpt_lsn == wal_lsn)
-                                    ? static_cast<uint64_t>(ckpt_lsn)
-                                    : 0ULL;
     std::vector<std::pair<std::string, Table>> candidate_tables;
     {
       TransactionContext list_ctx = BeginReadOnlyContext();
@@ -3334,6 +3523,7 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
         }
       }
     }
+    constexpr int kMaxVsplitBuildAttempts = 3;
     for (const auto& [name, tbl] : candidate_tables) {
       const Schema& schema = tbl.GetSchema();
       std::vector<slot_t> vec_cols;
@@ -3353,77 +3543,100 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
       if (prefix.empty()) {
         continue;
       }
-      // Read scan_gen BEFORE freezing the scan snapshot. PreCommit publishes
-      // visibility before BumpMutatedTableLayoutGenerations(), so every commit
-      // reflected in scan_gen is visible to scan_ctx, while any commit bumping
-      // LayoutGeneration() afterward is caught by the post-scan/post-write
-      // generation checks.
-      const uint64_t scan_gen = incarnation->LayoutGeneration();
-      TransactionContext scan_ctx = BeginReadOnlyContext();
-      std::vector<std::pair<uint64_t, uint32_t>> row_keys;
-      std::vector<Row> rows;
-      Iterator it = tbl.BeginFullScan(scan_ctx.txn_);
-      while (it.IsValid()) {
-        const RowPosition pos = it.Position();
-        row_keys.emplace_back(static_cast<uint64_t>(pos.page_id),
-                              static_cast<uint32_t>(pos.slot));
-        rows.push_back(*it);
-        ++it;
-      }
-      if (!it.GetStatus().ok()) {
-        LOG(WARN) << "WriteCheckpoint: split-vector scan failed for table "
-                  << name << ": " << it.GetStatus().GetMessage();
-        continue;
-      }
-      if (incarnation->LayoutGeneration() != scan_gen) {
-        incarnation->SetSplitVectorBuiltGen(
-            std::numeric_limits<uint64_t>::max());
-        for (const slot_t col_idx : vec_cols) {
-          incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
-                                               nullptr);
-          std::error_code ec;
-          std::filesystem::remove(prefix + std::to_string(col_idx), ec);
-        }
-        continue;
-      }
-      bool all_written = true;
-      for (const slot_t col_idx : vec_cols) {
-        const Column& col = schema.GetColumn(col_idx);
-        std::vector<std::optional<std::string_view>> payloads;
-        payloads.reserve(rows.size());
-        for (const Row& row : rows) {
-          if (col_idx < row.values_.size() && !row[col_idx].IsNull() &&
-              row[col_idx].IsVector()) {
-            payloads.emplace_back(row[col_idx].value.varchar_value);
-          } else {
-            payloads.emplace_back(std::nullopt);
+      for (int attempt = 0; attempt < kMaxVsplitBuildAttempts; ++attempt) {
+        // Read scan_gen BEFORE freezing the scan snapshot. PreCommit publishes
+        // visibility before BumpMutatedTableLayoutGenerations(), so every
+        // commit reflected in scan_gen is visible to scan_ctx, while any commit
+        // bumping LayoutGeneration() afterward is caught by the post-scan and
+        // post-write generation checks.
+        const uint64_t scan_gen = incarnation->LayoutGeneration();
+        std::vector<std::pair<uint64_t, uint32_t>> row_keys;
+        std::vector<Row> rows;
+        Status scan_status = Status::kSuccess;
+        {
+          TransactionContext scan_ctx = BeginReadOnlyContext();
+          Iterator it = tbl.BeginFullScan(scan_ctx.txn_);
+          while (it.IsValid()) {
+            const RowPosition pos = it.Position();
+            row_keys.emplace_back(static_cast<uint64_t>(pos.page_id),
+                                  static_cast<uint32_t>(pos.slot));
+            rows.push_back(*it);
+            ++it;
           }
+          scan_status = it.GetStatus();
         }
-        StatusOr<SplitVectorBlock> blk_or =
-            SplitVectorBlock::Build(col.VectorDimension(), payloads);
-        if (!blk_or.HasValue()) {
-          LOG(WARN) << "WriteCheckpoint: SplitVectorBlock::Build failed for "
-                    << name << " col " << col_idx << ": "
-                    << blk_or.GetStatus().GetMessage();
-          all_written = false;
+        if (!scan_status.ok()) {
+          LOG(WARN) << "WriteCheckpoint: split-vector scan failed for table "
+                    << name << ": " << scan_status.GetMessage();
+          break;
+        }
+        // Stamp with the table's post-scan WAL LSN rather than requiring exact
+        // equality with ckpt_lsn: commits that landed during
+        // cm_->WriteCheckpoint() or on unrelated tables are already reflected
+        // (or irrelevant) to this table as long as its LayoutGeneration()
+        // stayed at scan_gen.
+        const lsn_t table_wal_lsn = storage_->logger_->BufferedLSN();
+        if (incarnation->LayoutGeneration() != scan_gen) {
+          if (attempt + 1 < kMaxVsplitBuildAttempts) {
+            continue;
+          }
+          incarnation->SetSplitVectorBuiltGen(
+              std::numeric_limits<uint64_t>::max());
+          for (const slot_t col_idx : vec_cols) {
+            incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                 nullptr);
+          }
+          LOG(INFO) << "WriteCheckpoint: skipping split-vector publication for "
+                       "table "
+                    << name << " after " << kMaxVsplitBuildAttempts
+                    << " attempts due to concurrent layout mutations; vector "
+                       "fast path disabled until next checkpoint";
+          break;
+        }
+        const uint64_t table_vsplit_lsn =
+            table_wal_lsn > 0 ? static_cast<uint64_t>(table_wal_lsn) : 0ULL;
+        bool all_written = true;
+        for (const slot_t col_idx : vec_cols) {
+          const Column& col = schema.GetColumn(col_idx);
+          std::vector<std::optional<std::string_view>> payloads;
+          payloads.reserve(rows.size());
+          for (const Row& row : rows) {
+            if (col_idx < row.values_.size() && !row[col_idx].IsNull() &&
+                row[col_idx].IsVector()) {
+              payloads.emplace_back(row[col_idx].value.varchar_value);
+            } else {
+              payloads.emplace_back(std::nullopt);
+            }
+          }
+          StatusOr<SplitVectorBlock> blk_or =
+              SplitVectorBlock::Build(col.VectorDimension(), payloads);
+          if (!blk_or.HasValue()) {
+            LOG(WARN) << "WriteCheckpoint: SplitVectorBlock::Build failed for "
+                      << name << " col " << col_idx << ": "
+                      << blk_or.GetStatus().GetMessage();
+            all_written = false;
+            continue;
+          }
+          const std::string path = prefix + std::to_string(col_idx);
+          if (const Status st =
+                  blk_or.Value().WriteToFile(path, row_keys, table_vsplit_lsn);
+              !st.ok()) {
+            LOG(WARN)
+                << "WriteCheckpoint: SplitVectorBlock::WriteToFile failed for "
+                << path << ": " << st.GetMessage();
+            all_written = false;
+            continue;
+          }
+          incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                               nullptr);
+        }
+        if (all_written && incarnation->LayoutGeneration() == scan_gen) {
+          incarnation->SetSplitVectorBuiltGen(scan_gen);
+          break;
+        }
+        if (all_written && attempt + 1 < kMaxVsplitBuildAttempts) {
           continue;
         }
-        const std::string path = prefix + std::to_string(col_idx);
-        if (const Status st =
-                blk_or.Value().WriteToFile(path, row_keys, vsplit_lsn);
-            !st.ok()) {
-          LOG(WARN)
-              << "WriteCheckpoint: SplitVectorBlock::WriteToFile failed for "
-              << path << ": " << st.GetMessage();
-          all_written = false;
-          continue;
-        }
-        incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
-                                             nullptr);
-      }
-      if (all_written && incarnation->LayoutGeneration() == scan_gen) {
-        incarnation->SetSplitVectorBuiltGen(scan_gen);
-      } else {
         incarnation->SetSplitVectorBuiltGen(
             std::numeric_limits<uint64_t>::max());
         for (const slot_t col_idx : vec_cols) {
@@ -3432,6 +3645,14 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
           std::error_code ec;
           std::filesystem::remove(prefix + std::to_string(col_idx), ec);
         }
+        LOG(INFO) << "WriteCheckpoint: invalidated split-vector sidecar for "
+                     "table "
+                  << name
+                  << (all_written
+                          ? " due to concurrent layout mutations during write"
+                          : " due to build/write failure")
+                  << "; vector fast path disabled until next checkpoint";
+        break;
       }
     }
   }

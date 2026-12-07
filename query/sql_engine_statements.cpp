@@ -5128,6 +5128,58 @@ StatusOr<Executor> SqlEngine::ExecuteDelete(TransactionContext& ctx,
   return executor;
 }
 
+namespace {
+
+Status CheckNoDependentViewsForDrop(Database& database, TransactionContext& ctx,
+                                    std::string_view object_kind,
+                                    std::string_view display_name,
+                                    std::string_view canonical_lower,
+                                    std::string* last_error) {
+  if (const auto* views = FindViewRegistry(); views != nullptr) {
+    for (const auto& [view_name, def] : *views) {
+      if (def.is_temp && def.query != nullptr &&
+          ast_visitor_detail::AstReferencesTable(*def.query, canonical_lower)) {
+        *last_error = "cannot drop " + std::string(object_kind) + " " +
+                      std::string(display_name) + " because view " + view_name +
+                      " references it";
+        return StatusError(StatusCode::kConflicts, *last_error);
+      }
+    }
+  }
+  ASSIGN_OR_RETURN(std::vector<std::string>, view_names,
+                   database.ListViewDefinitions(ctx));
+  for (const std::string& view_name : view_names) {
+    const StatusOr<std::string> def =
+        database.GetViewDefinition(ctx, view_name);
+    if (def.GetStatus() == Status::kNotExists) {
+      continue;
+    }
+    if (!def.HasValue()) {
+      return def.GetStatus();
+    }
+    const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(def.Value());
+    if (!parsed.ok) {
+      continue;
+    }
+    const StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
+        GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue() || ast.Value() == nullptr) {
+      continue;
+    }
+    const GoogleSqlAstNode* query_node = ast.Value()->Child("Query");
+    if (query_node != nullptr &&
+        ast_visitor_detail::AstReferencesTable(*query_node, canonical_lower)) {
+      *last_error = "cannot drop " + std::string(object_kind) + " " +
+                    std::string(display_name) + " because view " + view_name +
+                    " references it";
+      return StatusError(StatusCode::kConflicts, *last_error);
+    }
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
                                                const DropTableStatement& drop) {
   last_dml_table_ = drop.TableName();
@@ -5169,46 +5221,9 @@ StatusOr<Executor> SqlEngine::ExecuteDropTable(TransactionContext& ctx,
   }
   const std::string canonical_lower =
       AsciiToLower(existing_table.Value().GetSchema().Name());
-  if (const auto* views = FindViewRegistry(); views != nullptr) {
-    for (const auto& [view_name, def] : *views) {
-      if (def.is_temp && def.query != nullptr &&
-          ast_visitor_detail::AstReferencesTable(*def.query, canonical_lower)) {
-        last_error_ = "cannot drop table " + drop.TableName() +
-                      " because view " + view_name + " references it";
-        return StatusError(StatusCode::kConflicts, last_error_);
-      }
-    }
-  }
-  {
-    ASSIGN_OR_RETURN(std::vector<std::string>, view_names,
-                     database_->ListViewDefinitions(ctx));
-    for (const std::string& view_name : view_names) {
-      const StatusOr<std::string> def =
-          database_->GetViewDefinition(ctx, view_name);
-      if (def.GetStatus() == Status::kNotExists) {
-        continue;
-      }
-      if (!def.HasValue()) {
-        return def.GetStatus();
-      }
-      const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(def.Value());
-      if (!parsed.ok) {
-        continue;
-      }
-      const StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
-          GoogleSqlAstParser::Parse(parsed.ast);
-      if (!ast.HasValue() || ast.Value() == nullptr) {
-        continue;
-      }
-      const GoogleSqlAstNode* query_node = ast.Value()->Child("Query");
-      if (query_node != nullptr && ast_visitor_detail::AstReferencesTable(
-                                       *query_node, canonical_lower)) {
-        last_error_ = "cannot drop table " + drop.TableName() +
-                      " because view " + view_name + " references it";
-        return StatusError(StatusCode::kConflicts, last_error_);
-      }
-    }
-  }
+  RETURN_IF_FAIL(CheckNoDependentViewsForDrop(*database_, ctx, "table",
+                                              drop.TableName(), canonical_lower,
+                                              &last_error_));
   Status drop_status = database_->DropTable(ctx, drop.TableName());
   if (drop.IfExists() && drop_status == Status::kNotExists) {
     drop_status = Status::kSuccess;
@@ -5242,6 +5257,20 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
     }
     last_error_ = "materialized view " + create.ViewName() + " already exists";
     return Status::kAlreadyExists;
+  }
+  // Validate the defining query independently of row materialization: on an
+  // empty base table, relational_detail::ExecuteQuery does not evaluate
+  // projection expressions per row and would otherwise accept unknown columns.
+  if (!create.QueryText().empty()) {
+    SqlEngine validator(*database_);
+    StatusOr<Executor> validated = validator.Prepare(ctx, create.QueryText());
+    if (!validated.HasValue()) {
+      last_error_ = validator.LastError();
+      if (last_error_.empty()) {
+        last_error_ = std::string(validated.GetStatus().GetMessage());
+      }
+      return validated.GetStatus();
+    }
   }
   // Materialize through the relational engine so the star-expanded
   // output schema is available (same contract as CREATE TABLE AS SELECT).
@@ -5336,6 +5365,15 @@ StatusOr<Executor> SqlEngine::ExecuteDropMaterializedView(
     last_error_ = std::string(definition.GetStatus().GetMessage());
     return definition.GetStatus();
   }
+  const StatusOr<Table> backing_table =
+      database_->GetTable(ctx, drop.ViewName());
+  const std::string canonical_lower =
+      backing_table.HasValue()
+          ? AsciiToLower(backing_table.Value().GetSchema().Name())
+          : AsciiToLower(drop.ViewName());
+  RETURN_IF_FAIL(CheckNoDependentViewsForDrop(
+      *database_, ctx, "materialized view", drop.ViewName(), canonical_lower,
+      &last_error_));
   RETURN_IF_FAIL(database_->DropTable(ctx, drop.ViewName()));
   RETURN_IF_FAIL(
       database_->DeleteMaterializedViewDefinition(ctx, drop.ViewName()));
@@ -5527,6 +5565,20 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
           "CREATE VIEW: table " + *temp_table +
               " is a session-local TEMP table; a persistent view cannot "
               "reference it");
+    }
+  }
+  // Validate the defining query at creation time (GoogleSQL/PostgreSQL
+  // semantics) so missing base tables or unknown columns fail immediately
+  // instead of persisting a broken view definition.
+  {
+    SqlEngine validator(*database_);
+    StatusOr<Executor> validated = validator.Prepare(ctx, create.QueryText());
+    if (!validated.HasValue()) {
+      last_error_ = validator.LastError();
+      if (last_error_.empty()) {
+        last_error_ = std::string(validated.GetStatus().GetMessage());
+      }
+      return validated.GetStatus();
     }
   }
   if (!create.IsTemp()) {
@@ -5746,6 +5798,37 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
       Row({Value(std::string(tag)), Value(0)})));
 }
 
+StatusOr<Executor> SqlEngine::ExecuteDropIndex(TransactionContext& ctx,
+                                               const DropIndexStatement& drop) {
+  last_dml_table_ =
+      drop.TableName().empty() ? drop.IndexName() : drop.TableName();
+  plan_cache_fingerprint_.clear();
+  plan_cache_parameters_.clear();
+  std::string target_table = drop.TableName();
+  if (!target_table.empty()) {
+    if (const std::optional<std::string> temp_phys = ResolveSessionTempTable(
+            database_->CatalogInstanceId(), target_table);
+        temp_phys.has_value()) {
+      target_table = *temp_phys;
+    }
+  }
+  const Status dropped =
+      database_->DropIndex(ctx, drop.IndexName(), target_table);
+  if (dropped == Status::kNotExists && drop.IfExists()) {
+    return Executor(std::make_shared<ConstantExecutor>(
+        Row({Value("DROP INDEX"), Value(0)})));
+  }
+  if (!dropped.ok()) {
+    last_error_ = std::string(dropped.GetMessage());
+    return dropped;
+  }
+  if (!drop.TableName().empty()) {
+    ctx.EraseCachedRelation(drop.TableName());
+  }
+  return Executor(
+      std::make_shared<ConstantExecutor>(Row({Value("DROP INDEX"), Value(0)})));
+}
+
 StatusOr<Executor> SqlEngine::ExecuteAlterTable(
     TransactionContext& ctx, const AlterTableStatement& alter) {
   const AlterTableAction& action = alter.Action();
@@ -5771,7 +5854,15 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       // collisions and base-table dependencies against session TEMP views.
       const std::string& source_physical =
           temp_phys.has_value() ? *temp_phys : alter.TableName();
-      RETURN_IF_FAIL(database_->GetTable(ctx, source_physical).GetStatus());
+      if (const Status table_st =
+              database_->GetTable(ctx, source_physical).GetStatus();
+          !table_st.ok()) {
+        if (table_st == Status::kNotExists) {
+          last_error_ = "table " + alter.TableName() + " not found";
+          return StatusError(StatusCode::kNotExists, last_error_);
+        }
+        return table_st;
+      }
       if (const auto* views = FindViewRegistry(); views != nullptr) {
         if (auto it = views->find(lowered_target);
             it != views->end() && it->second.is_temp) {
@@ -5827,7 +5918,19 @@ StatusOr<Executor> SqlEngine::ExecuteAlterTable(
       // silently broken.
       const std::string& target_physical =
           temp_phys.has_value() ? *temp_phys : alter.TableName();
-      RETURN_IF_FAIL(database_->GetTable(ctx, target_physical).GetStatus());
+      StatusOr<Table> target_table = database_->GetTable(ctx, target_physical);
+      if (!target_table.HasValue()) {
+        if (target_table.GetStatus() == Status::kNotExists) {
+          last_error_ = "table " + alter.TableName() + " not found";
+          return StatusError(StatusCode::kNotExists, last_error_);
+        }
+        return target_table.GetStatus();
+      }
+      if (action.if_exists && target_table.Value().GetSchema().Offset(
+                                  ColumnName("", action.old_column)) < 0) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("ALTER TABLE"), Value(0)})));
+      }
       if (AsciiToLower(action.old_column) != AsciiToLower(action.new_name)) {
         const std::string lowered_table = AsciiToLower(alter.TableName());
         if (const auto* views = FindViewRegistry(); views != nullptr) {

@@ -77,17 +77,27 @@ constexpr size_t kStoredStringPrefixLength = 32;
 constexpr size_t kStatSampleSize = kHistogramBucketCount * 256;
 
 Value CompactValue(const Value& value) {
-  if (value.type != ValueType::kVarChar ||
-      value.value.varchar_value.size() <= kStoredStringPrefixLength) {
-    return value;
+  if (value.type == ValueType::kVarChar) {
+    if (value.value.varchar_value.size() <= kStoredStringPrefixLength) {
+      return value;
+    }
+    // Carry the collation/unsigned/INTERVAL tag across truncation: dropping
+    // it made stored boundaries and MCVs bare VARCHARs, so comparisons with
+    // tagged query values fell into the tag-mismatch arms of Value equality
+    // instead of the ordinary prefix comparison the compaction implies.
+    return Value(std::string(value.value.varchar_value.substr(
+                     0, kStoredStringPrefixLength)))
+        .WithCollation(value.Collation());
   }
-  // Carry the collation/unsigned/INTERVAL tag across truncation: dropping
-  // it made stored boundaries and MCVs bare VARCHARs, so comparisons with
-  // tagged query values fell into the tag-mismatch arms of Value equality
-  // instead of the ordinary prefix comparison the compaction implies.
-  return Value(std::string(value.value.varchar_value.substr(
-                   0, kStoredStringPrefixLength)))
-      .WithCollation(value.Collation());
+  if (value.type == ValueType::kBytes) {
+    if (value.value.varchar_value.size() <= kStoredStringPrefixLength) {
+      return value;
+    }
+    return Value::Bytes(
+               value.value.varchar_value.substr(0, kStoredStringPrefixLength))
+        .WithCollation(value.Collation());
+  }
+  return value;
 }
 
 void CompactFrequencies(std::vector<ValueFrequency>* frequencies) {
@@ -158,11 +168,12 @@ class ColumnCollector {
     // strings sharing a 32-byte prefix as equal (<= 0), falsely certifying
     // Correlation() == 1.0 so FullScanPlan elides ORDER BY.
     TrackOrder(value);
-    // Only oversized VARCHAR cells need the truncating copy for boundary and
-    // reservoir tracking; everything else is tracked by reference.
+    // Only oversized VARCHAR/BYTES cells need the truncating copy for boundary
+    // and reservoir tracking; everything else is tracked by reference.
     Value compacted;
     const bool oversized =
-        value.type == ValueType::kVarChar &&
+        (value.type == ValueType::kVarChar ||
+         value.type == ValueType::kBytes) &&
         value.value.varchar_value.size() > kStoredStringPrefixLength;
     if (oversized) {
       compacted = CompactValue(value);

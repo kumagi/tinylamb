@@ -1530,4 +1530,42 @@ TEST_F(TableStatisticsTest, FilterPreservesNullSkewForNullPredicates) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
+  auto ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, table,
+      db_->CreateTable(ctx,
+                       Schema("big_bytes", {Column("k", ValueType::kInt64),
+                                            Column("b", ValueType::kBytes)})));
+  ASSERT_SUCCESS(
+      table
+          .Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                 Value::Bytes(std::string(80000, 'x'))}))
+          .GetStatus());
+  ASSERT_SUCCESS(
+      table
+          .Insert(ctx.txn_, Row({Value(int64_t{2}),
+                                 Value::Bytes(std::string(70000, 'y'))}))
+          .GetStatus());
+
+  TableStatistics stats(table.GetSchema());
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, TryEncode(stats));
+  TableStatistics decoded(table.GetSchema());
+  std::istringstream stream(encoded);
+  Decoder decoder(stream);
+  decoder >> decoded;
+  ASSERT_FALSE(decoder.Failed());
+
+  EXPECT_EQ(decoded.Rows(), 2U);
+  EXPECT_EQ(decoded.Column(1).NonNullCount(), 2U);
+  EXPECT_EQ(decoded.Column(1).NullCount(), 0U);
+  EXPECT_FALSE(decoded.Column(1).LowestValues().empty());
+  EXPECT_LE(
+      decoded.Column(1).LowestValues()[0].value.value.varchar_value.size(),
+      32U);
+  EXPECT_EQ(decoded.Column(1).LowestValues()[0].value.type, ValueType::kBytes);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb
