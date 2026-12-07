@@ -96,12 +96,22 @@ struct Attempt {
   Kind kind = Kind::kUnsupported;
   std::string note;  // throw message or unsupported reason
   std::string exception;
+  std::optional<StatusCode> status_code;
   Value value;
 };
 
 Attempt Unsupported(std::string reason) {
   Attempt attempt;
   attempt.note = std::move(reason);
+  return attempt;
+}
+
+Attempt Failed(const Status& status) {
+  Attempt attempt;
+  attempt.kind = Attempt::Kind::kThrow;
+  attempt.exception = "runtime_error";
+  attempt.status_code = status.GetCode();
+  attempt.note = status.GetMessage();
   return attempt;
 }
 
@@ -125,7 +135,11 @@ Attempt Evaluated(Value value) {
 Attempt EvaluateAst(const Expression& expression, const Row& row,
                     const Schema& schema) {
   try {
-    return Evaluated(expression->Evaluate(row, schema));
+    StatusOr<Value> result = expression->TryEvaluate(row, schema);
+    if (!result.HasValue()) {
+      return Failed(result.GetStatus());
+    }
+    return Evaluated(result.MoveValue());
   } catch (const std::exception& error) {
     return Thrown(error);
   }
@@ -141,8 +155,13 @@ Attempt EvaluateBytecode(const std::optional<BytecodeProgram>& program,
   }
   Attempt canonical = Unsupported("unreachable");
   try {
-    canonical = Evaluated(
-        program->EvaluateBatch(MakeSingleRowChunk(schema, row)).ValueAt(0));
+    StatusOr<ColumnVector> batch =
+        program->TryEvaluateBatch(MakeSingleRowChunk(schema, row));
+    if (!batch.HasValue()) {
+      canonical = Failed(batch.GetStatus());
+    } else {
+      canonical = Evaluated(batch.Value().ValueAt(0));
+    }
   } catch (const std::exception& error) {
     canonical = Thrown(error);
   }
@@ -171,19 +190,16 @@ Attempt EvaluateBytecode(const std::optional<BytecodeProgram>& program,
       break;
     }
     case BytecodeProgram::FastEval::kError: {
-      // ExcShim maps a failed Status to runtime_error(message); mirror that
-      // so error cells compare like the canonical throw cells.
-      Attempt fast = Unsupported("placeholder");
-      fast.kind = Attempt::Kind::kThrow;
-      fast.exception = "runtime_error";
-      fast.note = fast_error.GetMessage();
+      Attempt fast = Failed(fast_error);
       const bool agree = canonical.kind == Attempt::Kind::kThrow &&
                          canonical.exception == fast.exception &&
+                         canonical.status_code == fast.status_code &&
                          canonical.note == fast.note;
       if (!agree) {
         fast.note = "fast-interpreter divergence: fast=" + Describe(fast) +
                     " canonical=" + Describe(canonical);
         fast.exception.clear();
+        fast.status_code.reset();
         return fast;
       }
       break;
@@ -199,8 +215,12 @@ Attempt EvaluateDetailPath(const Expression& expression, const Row& row,
       .row = &row, .schema = &schema, .outer = nullptr};
   const relational_detail::CteMap ctes;
   try {
-    return Evaluated(
-        relational_detail::Evaluate(expression, scope, nullptr, context, ctes));
+    StatusOr<Value> result = relational_detail::TryEvaluate(
+        expression, scope, nullptr, context, ctes);
+    if (!result.HasValue()) {
+      return Failed(result.GetStatus());
+    }
+    return Evaluated(result.MoveValue());
   } catch (const std::exception& error) {
     return Thrown(error);
   }
@@ -231,7 +251,11 @@ std::string Describe(const Attempt& attempt) {
     case Attempt::Kind::kValue:
       return "value=" + DescribeValue(attempt.value);
     case Attempt::Kind::kThrow:
-      return attempt.exception + "(" + attempt.note + ")";
+      return attempt.exception +
+             (attempt.status_code.has_value()
+                  ? "[" + std::string(ToString(*attempt.status_code)) + "]"
+                  : "") +
+             "(" + attempt.note + ")";
     case Attempt::Kind::kUnsupported:
       return "unsupported(" + attempt.note + ")";
   }
@@ -307,6 +331,10 @@ class DifferentialTally {
     if (both_throws) {
       EXPECT_EQ(baseline.exception, other.exception)
           << cell << " input[" << input << "] exception type differs";
+      EXPECT_EQ(baseline.status_code, other.status_code)
+          << cell << " input[" << input
+          << "] status code differs: baseline=" << Describe(baseline)
+          << " other=" << Describe(other);
       EXPECT_EQ(baseline.note, other.note)
           << cell << " input[" << input << "] exception message differs";
       return;
@@ -440,7 +468,8 @@ TEST(DifferentialTest, Evaluate_ArithmeticMatrix_MatchesAcrossPaths) {
   const std::vector<std::pair<std::string, BinaryOperation>> operations{
       {"add", BinaryOperation::kAdd},      {"sub", BinaryOperation::kSubtract},
       {"mul", BinaryOperation::kMultiply}, {"div", BinaryOperation::kDivide},
-      {"mod", BinaryOperation::kModulo},
+      {"mod", BinaryOperation::kModulo},   {"shl", BinaryOperation::kShiftLeft},
+      {"xor", BinaryOperation::kXor},
   };
   const std::vector<Row> int_rows{
       Row({Value(int64_t{7}), Value(int64_t{3})}),
@@ -492,6 +521,8 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
       {"le", BinaryOperation::kLessThanEquals},
       {"gt", BinaryOperation::kGreaterThan},
       {"ge", BinaryOperation::kGreaterThanEquals},
+      {"is_distinct_from", BinaryOperation::kIsDistinctFrom},
+      {"is_not_distinct_from", BinaryOperation::kIsNotDistinctFrom},
   };
   struct Family {
     const char* type{};
@@ -509,7 +540,8 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
       {"double",
        &DoubleSchema(),
        {Row({Value(2.5), Value(0.5)}), Row({Value(0.5), Value(2.5)}),
-        Row({Value(2.5), Value(2.5)}), Row({Value(), Value(2.5)}),
+        Row({Value(2.5), Value(2.5)}), Row({Value(-0.0), Value(0.0)}),
+        Row({Value(), Value(2.5)}), Row({Value(2.5), Value()}),
         Row({Value(), Value()})}},
       {"double_nan",
        &DoubleSchema(),
@@ -517,6 +549,8 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
         Row({Value(2.5), Value(std::numeric_limits<double>::quiet_NaN())}),
         Row({Value(std::numeric_limits<double>::quiet_NaN()),
              Value(std::numeric_limits<double>::quiet_NaN())}),
+        Row({Value(std::numeric_limits<double>::quiet_NaN()), Value()}),
+        Row({Value(), Value(std::numeric_limits<double>::quiet_NaN())}),
         Row({Value(std::numeric_limits<double>::infinity()),
              Value(std::numeric_limits<double>::quiet_NaN())})}},
       {"varchar",

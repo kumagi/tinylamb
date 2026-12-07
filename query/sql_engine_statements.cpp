@@ -2614,8 +2614,11 @@ StatusOr<Executor> SqlEngine::ExecuteMerge(TransactionContext& ctx,
             target_scope.outer = nullptr;
             return Status(
                 Status::kInvalidArgument,
-                "MERGE attempted to UPDATE or DELETE the same target row more "
-                "than once (matched multiple source rows)");
+                merge.DesugaredFromUpdate()
+                    ? "UPDATE ... FROM attempted to update the same target row "
+                      "more than once (matched multiple source rows)"
+                    : "MERGE attempted to UPDATE or DELETE the same target row "
+                      "more than once (matched multiple source rows)");
           }
           chosen_clause = &clause;
           chosen_source_index = row_index;

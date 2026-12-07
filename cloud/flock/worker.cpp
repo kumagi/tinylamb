@@ -30,7 +30,8 @@
 namespace tinylamb {
 namespace {
 
-void WriteCell(std::ostream& out, const Value& cell) {
+void WriteCell(std::ostream& out, const Value& cell,
+               std::string_view context = {}) {
   if (cell.IsNull()) {
     out << "null";
   } else if (cell.type == ValueType::kInt64) {
@@ -38,7 +39,11 @@ void WriteCell(std::ostream& out, const Value& cell) {
   } else if (cell.type == ValueType::kDouble) {
     const double v = cell.AsDouble();
     if (!std::isfinite(v)) {
-      throw std::runtime_error("nonfinite TPC-H state");
+      if (context.empty()) {
+        throw std::runtime_error("nonfinite double in result");
+      }
+      throw std::runtime_error("nonfinite double in result (" +
+                               std::string(context) + ")");
     }
     out << std::setprecision(17) << v;
   } else if (cell.type == ValueType::kVarChar) {
@@ -164,7 +169,7 @@ int Join(std::string_view build_types, std::string_view probe_types,
           if (i > 0) {
             row << ',';
           }
-          WriteCell(row, chunk.ColumnAt(output[i]).ValueAt(r));
+          WriteCell(row, chunk.ColumnAt(output[i]).ValueAt(r), "join");
         }
         row << ']';
         batch.Append(row.view());
@@ -204,7 +209,7 @@ int Join(std::string_view build_types, std::string_view probe_types,
 template <class Result>
 void EmitResult(Result& result, TransactionContext& ctx, bool batch,
                 std::optional<uint64_t> input_rows = std::nullopt,
-                bool input_spilled = false) {
+                bool input_spilled = false, std::string_view context = {}) {
   Row row;
   size_t count = 0;
   RowBatch buffer;
@@ -216,7 +221,7 @@ void EmitResult(Result& result, TransactionContext& ctx, bool batch,
       if (i > 0) {
         frame << ',';
       }
-      WriteCell(frame, row[i]);
+      WriteCell(frame, row[i], context);
     }
     frame << ']';
     if (batch) {
@@ -241,7 +246,8 @@ void EmitResult(Result& result, TransactionContext& ctx, bool batch,
               << ",\"input_spilled\":" << (input_spilled ? "true" : "false");
   std::cout << "}\n" << std::flush;
 }
-void ExecuteInstalled(Database& db, const std::string& sql, bool batch) {
+void ExecuteInstalled(Database& db, const std::string& sql, bool batch,
+                      std::string_view context = {}) {
   auto ctx = db.BeginReadOnlyContext();
   SqlEngine engine(db);
   auto result = engine.Execute(ctx, sql);
@@ -249,7 +255,7 @@ void ExecuteInstalled(Database& db, const std::string& sql, bool batch) {
     throw std::runtime_error(engine.LastError() + " " +
                              result.GetStatus().GetMessage());
   }
-  EmitResult(result.Value(), ctx, batch);
+  EmitResult(result.Value(), ctx, batch, std::nullopt, false, context);
 }
 
 // The frequency and customer cursors can start before the global MAX is
@@ -291,7 +297,7 @@ void DependentMap(Database& db, const char* peak, const char* frequent,
           flock::Check(groups.GetStatus());
           flock::Check(ctx.PreCommit());
         });
-    ExecuteInstalled(db, flock::ReadText(peak), true);
+    ExecuteInstalled(db, flock::ReadText(peak), true, "dependent-map peak");
     std::string start;
     if (!std::getline(std::cin, start) || start != "start")
       throw std::runtime_error("missing dependent map start");
@@ -327,7 +333,7 @@ void ExecuteExchange(const char* image, const char* final_sql,
   auto ctx = db->BeginReadOnlyContext();
   const bool spilled = input->HasSpill();
   RelationalExecutor result(ctx, select, "tlflock_exchange", std::move(input));
-  EmitResult(result, ctx, true, received, spilled);
+  EmitResult(result, ctx, true, received, spilled, "exchange");
 }
 
 void ExchangeScan(const char* image, const char* layout,
@@ -482,7 +488,8 @@ int Serve(const char* image, const std::filesystem::path& directory, bool batch,
         id > plans.size()) {
       throw std::runtime_error("invalid fragment id");
     }
-    ExecuteInstalled(*db.Value(), plans[id - 1], batch);
+    ExecuteInstalled(*db.Value(), plans[id - 1], batch,
+                     "fragment " + std::to_string(id));
   }
   return 0;
 }
@@ -575,7 +582,7 @@ int main(int argc, char** argv) {
       if (mode == "--finish") {
         tinylamb::flock::ImportMap(*db, argv[3]);
         tinylamb::ExecuteInstalled(*db, tinylamb::flock::ReadText(argv[4]),
-                                   true);
+                                   true, "finish");
         auto ctx = db->BeginContext();
         tinylamb::flock::Check(db->DropTable(ctx, "tlflock_exchange"));
         tinylamb::flock::Check(ctx.PreCommit());

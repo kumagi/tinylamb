@@ -1331,7 +1331,7 @@ std::string ConvertUnicodeCase(std::string_view value, UnicodeCaseMode mode,
 }
 
 std::string FormatFloatingForPrintfImpl(double value, char specifier,
-                                        int precision) {
+                                        int precision, bool alternate_form) {
   if (precision < 0) {
     // printf/GoogleSQL default precision is 6: fractional decimal places for
     // %f (matching the old std::to_string shortcut), significant digits for
@@ -1355,6 +1355,22 @@ std::string FormatFloatingForPrintfImpl(double value, char specifier,
     conversion = (specifier == 'G') ? 'G' : 'g';
   }
   const auto format_value = [=](char* buffer, size_t size) {
+    if (alternate_form) {
+      switch (conversion) {
+        case 'f':
+          return std::snprintf(buffer, size, "%#.*f", prec, value);
+        case 'F':
+          return std::snprintf(buffer, size, "%#.*F", prec, value);
+        case 'e':
+          return std::snprintf(buffer, size, "%#.*e", prec, value);
+        case 'E':
+          return std::snprintf(buffer, size, "%#.*E", prec, value);
+        case 'G':
+          return std::snprintf(buffer, size, "%#.*G", prec, value);
+        default:
+          return std::snprintf(buffer, size, "%#.*g", prec, value);
+      }
+    }
     switch (conversion) {
       case 'f':
         return std::snprintf(buffer, size, "%.*f", prec, value);
@@ -1570,6 +1586,7 @@ StatusOr<Value> FormatFunction(const std::string& name,
       }
       const Value& arg = arguments[arg_idx++];
       std::string formatted_item;
+      bool int_zero_val = false;
       if (spec == 'T' || spec == 't') {
         if (arg.IsNull()) {
           saw_null = true;
@@ -1657,25 +1674,23 @@ StatusOr<Value> FormatFunction(const std::string& name,
             return StatusError(StatusCode::kInvalidArgument,
                                "FORMAT: negative INT64 for unsigned specifier");
           }
+          int_zero_val = (int_val == 0);
           if (spec == 'x') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(),
-                     (hash_flag && int_val != 0) ? "0x%lx" : "%lx",
+            snprintf(buf.data(), buf.size(), hash_flag ? "0x%lx" : "%lx",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'X') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(),
-                     (hash_flag && int_val != 0) ? "0X%lX" : "%lX",
+            snprintf(buf.data(), buf.size(), hash_flag ? "0X%lX" : "%lX",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'o') {
             std::array<char, 32> buf{};
             // NOLINTNEXTLINE(cert-err33-c)
-            snprintf(buf.data(), buf.size(),
-                     (hash_flag && int_val != 0) ? "0%lo" : "%lo",
+            snprintf(buf.data(), buf.size(), hash_flag ? "0%lo" : "%lo",
                      static_cast<unsigned long>(int_val));
             formatted_item = buf.data();
           } else if (spec == 'u' || is_unsigned) {
@@ -1693,18 +1708,20 @@ StatusOr<Value> FormatFunction(const std::string& name,
         if (arg.IsNull()) {
           saw_null = true;
         } else if (arg.type == ValueType::kDouble) {
-          formatted_item = FormatFloatingForPrintf(arg.value.double_value, spec,
-                                                   static_cast<int>(precision));
+          formatted_item =
+              FormatFloatingForPrintf(arg.value.double_value, spec,
+                                      static_cast<int>(precision), hash_flag);
         } else if (arg.type == ValueType::kNumeric) {
-          formatted_item = FormatFloatingForPrintf(
-              arg.AsNumeric().ToDouble(), spec, static_cast<int>(precision));
+          formatted_item =
+              FormatFloatingForPrintf(arg.AsNumeric().ToDouble(), spec,
+                                      static_cast<int>(precision), hash_flag);
         } else if (arg.type == ValueType::kInt64) {
           const double d = arg.IsUnsigned()
                                ? static_cast<double>(
                                      static_cast<uint64_t>(arg.value.int_value))
                                : static_cast<double>(arg.value.int_value);
-          formatted_item =
-              FormatFloatingForPrintf(d, spec, static_cast<int>(precision));
+          formatted_item = FormatFloatingForPrintf(
+              d, spec, static_cast<int>(precision), hash_flag);
         } else {
           return StatusError(
               StatusCode::kInvalidArgument,
@@ -1725,13 +1742,20 @@ StatusOr<Value> FormatFunction(const std::string& name,
           (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' ||
            spec == 'X' || spec == 'o') &&
           formatted_item != "NULL") {
-        // Integer precision is the minimum number of *digits*: the sign or
-        // 0x prefix does not count (printf: %.4d of -5 is "-0005").
-        const size_t pad_begin = ZeroPadStart(formatted_item);
-        const size_t digits = formatted_item.size() - pad_begin;
-        if (std::cmp_less(digits, precision)) {
-          formatted_item.insert(pad_begin,
-                                static_cast<size_t>(precision) - digits, '0');
+        // printf/GoogleSQL: precision 0 with value 0 suppresses digits (except
+        // alternate-form %#x/%#X/%#o, which GoogleSQL renders as 0x0/0X0/00).
+        if (precision == 0 && int_zero_val &&
+            (!hash_flag || spec == 'd' || spec == 'i' || spec == 'u')) {
+          formatted_item.clear();
+        } else {
+          // Integer precision is the minimum number of *digits*: the sign or
+          // 0x prefix does not count (printf: %.4d of -5 is "-0005").
+          const size_t pad_begin = ZeroPadStart(formatted_item);
+          const size_t digits = formatted_item.size() - pad_begin;
+          if (std::cmp_less(digits, precision)) {
+            formatted_item.insert(pad_begin,
+                                  static_cast<size_t>(precision) - digits, '0');
+          }
         }
       }
       // Sign ('+' / ' ') and grouping ('\'') flags apply to numeric
@@ -1741,8 +1765,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
                             spec == 'x' || spec == 'X' || spec == 'o';
       const bool float_spec = spec == 'f' || spec == 'F' || spec == 'e' ||
                               spec == 'E' || spec == 'g' || spec == 'G';
-      if (formatted_item != "NULL" && !formatted_item.empty()) {
-        if (group_flag && int_spec) {
+      if (formatted_item != "NULL" && !saw_null) {
+        if (group_flag && int_spec && !formatted_item.empty()) {
           size_t digit_begin = formatted_item[0] == '-' ? 1 : 0;
           if (formatted_item.size() >= digit_begin + 2 &&
               formatted_item[digit_begin] == '0' &&
@@ -1765,7 +1789,8 @@ StatusOr<Value> FormatFunction(const std::string& name,
         }
         if ((plus_flag || space_flag) &&
             (spec == 'd' || spec == 'i' || spec == 'u' || float_spec) &&
-            formatted_item[0] != '-' && formatted_item[0] != '+') {
+            (formatted_item.empty() ||
+             (formatted_item[0] != '-' && formatted_item[0] != '+'))) {
           formatted_item.insert(formatted_item.begin(), plus_flag ? '+' : ' ');
         }
       }
@@ -1782,9 +1807,11 @@ StatusOr<Value> FormatFunction(const std::string& name,
           formatted_item.append(pad_len, ' ');
         } else {
           // '0' pads numbers only; for %s/%t/%T it is ignored like any
-          // irrelevant flag. For numbers it goes after any sign / radix
-          // prefix (see ZeroPadStart), matching printf.
-          const bool pad_with_zero = zero_pad && (int_spec || float_spec);
+          // irrelevant flag. For integer conversions with an explicit
+          // precision, printf ignores '0' and space-pads instead. For numbers
+          // it goes after any sign / radix prefix (see ZeroPadStart).
+          const bool pad_with_zero =
+              zero_pad && ((int_spec && precision < 0) || float_spec);
           const size_t pad_begin =
               pad_with_zero ? ZeroPadStart(formatted_item) : 0;
           formatted_item.insert(pad_begin, pad_len, pad_with_zero ? '0' : ' ');
@@ -2113,11 +2140,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     };
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "__cast_vector requires 2 arguments");
+                         std::string(name_view) + " requires 2 arguments");
     }
     if (values[1].IsNull() || values[1].type != ValueType::kInt64) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "__cast_vector requires integer dimension");
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(name_view) + " requires integer dimension");
     }
     uint16_t dim = 0;
     if (values[1].IsUnsigned()) {
@@ -7657,9 +7685,10 @@ std::string UnicodeInitcap(std::string_view value, std::string_view delimiters,
                             has_delimiters);
 }
 
-std::string FormatFloatingForPrintf(double value, char specifier,
-                                    int precision) {
-  return FormatFloatingForPrintfImpl(value, specifier, precision);
+std::string FormatFloatingForPrintf(double value, char specifier, int precision,
+                                    bool alternate_form) {
+  return FormatFloatingForPrintfImpl(value, specifier, precision,
+                                     alternate_form);
 }
 
 // ---- Struct (JSON text) helpers shared by the evaluators and the DML

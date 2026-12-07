@@ -134,4 +134,26 @@ TEST(ParallelWorkTest, ReusedHelpersFollowChangedCpuAffinity) {
               }).ok());
 }
 
+TEST(ParallelWorkTest, ConcurrentSubmissionsCompleteCleanly) {
+  constexpr size_t kThreads = 4;
+  constexpr size_t kTasksPerThread = 16;
+  std::atomic<size_t> total{0};
+  std::vector<std::thread> submitters;
+  submitters.reserve(kThreads);
+
+  for (size_t t = 0; t < kThreads; ++t) {
+    submitters.emplace_back([&]() {
+      const Status st = RunParallelTasks(kTasksPerThread, [&](size_t) {
+        total.fetch_add(1, std::memory_order_relaxed);
+      });
+      EXPECT_TRUE(st.ok());
+    });
+  }
+  for (auto& th : submitters) {
+    th.join();
+  }
+
+  EXPECT_EQ(total.load(std::memory_order_relaxed), kThreads * kTasksPerThread);
+}
+
 }  // namespace tinylamb

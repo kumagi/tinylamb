@@ -171,8 +171,9 @@ std::string_view ServerSqlStateForStatus(
           std::string_view::npos) {
         return "23502";  // not_null_violation
       }
-      if (msg.find("unsupported function ") != std::string_view::npos ||
-          msg.find("unknown function") != std::string_view::npos) {
+      if (msg.find("unsupported function") != std::string_view::npos ||
+          msg.find("unknown function") != std::string_view::npos ||
+          msg.find("unknown table function") != std::string_view::npos) {
         return "42883";  // undefined_function
       }
       if (IsUndefinedColumnMessage(msg)) {
@@ -3145,21 +3146,11 @@ class PostgresServer::
         break;
       }
       if (type == 'H') {
-        if (!payload.empty()) {
-          Queue(client, pgwire::ErrorResponse("invalid Flush message length",
-                                              "08P01", "FATAL"));
-          client.close_after_write = true;
-          break;
-        }
+        // PostgreSQL ignores any trailing bytes on fixed-length Flush frames.
         continue;  // Flush: queued output is already writable.
       }
       if (type == 'S') {
-        if (!payload.empty()) {
-          Queue(client, pgwire::ErrorResponse("invalid Sync message length",
-                                              "08P01", "FATAL"));
-          client.close_after_write = true;
-          break;
-        }
+        // PostgreSQL ignores any trailing bytes on fixed-length Sync frames.
         // PostgreSQL §54.2.4: Sync ends any implicit Extended Query
         // transaction, closing its portals and committing (or rolling back if
         // an error occurred in the pipeline) before emitting ReadyForQuery.
@@ -3245,6 +3236,10 @@ class PostgresServer::
       }
       if (type == 'C') {
         HandleCloseMessage(client, payload);
+        continue;
+      }
+      if (type == 'd' || type == 'c' || type == 'f') {
+        FailExtendedProtocol(client, "COPY is not in progress", "08P01");
         continue;
       }
       // Unsupported frontend messages get an ErrorResponse only, enter the
@@ -3914,8 +3909,11 @@ class PostgresServer::
           "25P02");
       return;
     }
-    if (!msg.statement_name.empty() &&
-        client.prepared_statements.contains(msg.statement_name)) {
+    if (msg.statement_name.empty()) {
+      // PostgreSQL Extended Query protocol: parsing a new unnamed statement
+      // destroys any existing unnamed statement and unnamed portal.
+      DestroyUnnamedPreparedAndPortal(client);
+    } else if (client.prepared_statements.contains(msg.statement_name)) {
       FailExtendedProtocol(
           client,
           "prepared statement \"" + msg.statement_name + "\" already exists",
@@ -3988,7 +3986,11 @@ class PostgresServer::
             check_sql = std::move(bound).MoveValue();
           }
         }
-        if (command != "EXPLAIN" && command != "COPY") {
+        if (command == "COPY") {
+          FailExtendedProtocol(client, "COPY is not supported", "0A000");
+          return;
+        }
+        if (command != "EXPLAIN") {
           const GoogleSqlParseResult syntax_check =
               GoogleSqlFrontend::Parse(check_sql);
           if (!syntax_check.ok && !syntax_check.retryable) {
@@ -5164,6 +5166,10 @@ class PostgresServer::
                   "25006");
       return;
     }
+    if (command == "COPY") {
+      fail_portal("COPY is not supported", "0A000");
+      return;
+    }
     if (context == client.transaction.get()) {
       client.transaction_has_snapshot = true;
     }
@@ -5711,6 +5717,11 @@ class PostgresServer::
       FailStatement(client, automatic, implicit,
                     "cannot execute " + command + " in a read-only transaction",
                     "25006");
+      return false;
+    }
+    if (command == "COPY") {
+      FailStatement(client, automatic, implicit, "COPY is not supported",
+                    "0A000");
       return false;
     }
     if (context == client.transaction.get() || context == implicit.get()) {

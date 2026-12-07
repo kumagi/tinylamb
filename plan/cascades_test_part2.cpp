@@ -2357,4 +2357,74 @@ TEST(CascadesTest, TransitiveInferencePropagatesInIsNotNullAndLike) {
   EXPECT_NE(filter_text.find("t2.name LIKE"), std::string::npos) << filter_text;
 }
 
+TEST(CascadesTest, WindowExpressionIdentityIncludesInnerOrderBy) {
+  auto make_window = [](const char* order_col, bool ascending) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = "ARRAY_AGG";
+    w->args = {ColumnValueExp(ColumnName("t1", "x"))};
+    w->inner_order_by = {WindowOrderTerm{
+        .expression = ColumnValueExp(ColumnName("t1", order_col)),
+        .ascending = ascending,
+        .nulls_first = std::nullopt}};
+    return w;
+  };
+  Memo memo;
+  (void)memo.Build({"t1"});
+  const GroupId scan = memo.EnsureGroup({"t1"});
+  const GroupId win_group = memo.EnsureDerivedGroup({"t1"}, "win_inner_ord");
+  const LogicalExpression w1{
+      .operation = LogicalOperator::kWindow,
+      .children = {scan},
+      .target_list = {NamedExpression("$win0", make_window("y", true))}};
+  const LogicalExpression w2{
+      .operation = LogicalOperator::kWindow,
+      .children = {scan},
+      .target_list = {NamedExpression("$win0", make_window("z", true))}};
+  const LogicalExpression w3{
+      .operation = LogicalOperator::kWindow,
+      .children = {scan},
+      .target_list = {NamedExpression("$win0", make_window("y", false))}};
+
+  const bool added1 = memo.AddExpression(win_group, w1);
+  const bool added2 = memo.AddExpression(win_group, w2);
+  const bool added3 = memo.AddExpression(win_group, w3);
+
+  EXPECT_TRUE(added1);
+  EXPECT_TRUE(added2);
+  EXPECT_TRUE(added3);
+  EXPECT_NE(w1.Fingerprint(), w2.Fingerprint());
+  EXPECT_NE(w1.Fingerprint(), w3.Fingerprint());
+  EXPECT_EQ(memo.Get(win_group).expressions.size(), 3U);
+}
+
+TEST(CascadesTest,
+     NoOpWindowEliminationDeclinesWhenChildSchemaUnknownDropsCols) {
+  Memo memo;
+  (void)memo.Build({"t1"});
+  const GroupId scan = memo.EnsureGroup({"t1"});
+  const GroupId win_group =
+      memo.EnsureDerivedGroup({"t1"}, "noop_window_passthrough");
+  memo.AddExpression(
+      win_group,
+      LogicalExpression{
+          .operation = LogicalOperator::kWindow,
+          .children = {scan},
+          .target_list = {NamedExpression(
+              "c1", ColumnValueExp(ColumnName("t1", "id")))},
+          .output_schema = Schema("t1", {Column("id", ValueType::kInt64),
+                                         Column("c1", ValueType::kInt64)})});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(win_group);
+
+  bool found_proj = false;
+  for (const auto& expr : search.GetMemo().Get(win_group).expressions) {
+    if (expr.operation == LogicalOperator::kProjection) {
+      found_proj = true;
+      break;
+    }
+  }
+  EXPECT_FALSE(found_proj);
+}
+
 }  // namespace tinylamb::cascades

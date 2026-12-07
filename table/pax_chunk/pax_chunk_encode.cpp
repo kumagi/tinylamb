@@ -501,7 +501,7 @@ bool RleDeltaAdaptiveApplicable(const std::vector<int64_t>& vals,
 // Each value stored as bpv whole bytes (LE), enabling direct memory loads
 // during scan with zero bit manipulation.
 //   Region layout: [base i64 BE][offset_0 bpv B LE][offset_1]...
-//   param stores bytes-per-value (1, 2, 4, or 8).
+//   param stores bytes-per-value (1..8).
 EncodedCol EncForBA(const std::vector<int64_t>& vals, size_t budget) {
   if (vals.empty()) {
     return {};
@@ -1405,11 +1405,20 @@ EncodedCol EncPBitSI64(const std::vector<int64_t>& vals, size_t budget,
       break;
     }
     // The smallest frame that still beats the incumbent: a partial-frame
-    // region costs fixed + (n - in_frame)*10, where fixed = 11 +
-    // width*stride + stride. Any partial frame >= best_bytes cannot win, and
-    // if best_bytes <= fixed even a full frame costs more than best_bytes.
-    const size_t fixed = 11 + (static_cast<size_t>(width) * stride) + stride;
+    // region costs fixed + (n - in_frame)*10, where fixed = full_bytes +
+    // stride. When best_bytes <= fixed no partial frame can win, so only a
+    // zero-exception full frame (which omits the exception bitmap and costs
+    // full_bytes < best_bytes, guaranteed by the break above) can beat it.
+    const size_t full_bytes = 11 + (static_cast<size_t>(width) * stride);
+    const size_t fixed = full_bytes + stride;
     if (best_bytes <= fixed) {
+      if (sorted.back() - sorted.front() < (1ULL << width)) {
+        best_bytes = full_bytes;
+        best_width = width;
+        best_base = sorted.front();
+        best_in_frame = n;
+        break;
+      }
       continue;
     }
     const size_t avail = best_bytes - fixed;
@@ -2108,7 +2117,7 @@ EncodedCol EncBp128I64(const std::vector<int64_t>& vals, size_t budget) {
         static_cast<uint64_t>(maximum) - static_cast<uint64_t>(minimum)));
   }
 
-  // Exact region size: per-block metadata (first, last, 128-bit sum, width)
+  // Exact region size: per-block metadata (min, max, 128-bit sum, width)
   // plus one packed stream per block. Widths are known from the block scan.
   {
     size_t exact = static_cast<size_t>(blocks) * kBp128MetadataBytes;
@@ -5902,7 +5911,7 @@ EncodedCol EncS4I64(const std::vector<int64_t>& vals, size_t budget) {
 }
 
 // kD2Pfor (scheme 52): second differences -> an inner kPfor region, wrapped
-// in kDeltaFor's 128-row seek table. n >= 3 (the inner region needs at least
+// in a 256-row seek table. n >= 3 (the inner region needs at least
 // one second difference).
 //
 // The checkpoint pair is (v[row], sdp) where sdp = sd[row-1] for row > 0 and

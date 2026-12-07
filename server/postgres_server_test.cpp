@@ -6596,5 +6596,235 @@ TEST(PostgresServerTest,
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, CopyRejectedWith0A000AndCopyMessagesReturn08P01) {
+  const std::string path = "pg_copy_reject_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto make_parse = [](const std::string& name, const std::string& sql) {
+      std::string body;
+      body.append(name.c_str(), name.size() + 1);
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("COPY t FROM STDIN;")));
+    const std::string simple_copy = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(
+        client,
+        frame('P', make_parse("", "COPY t FROM STDIN")) + frame('S', {})));
+    const std::string parse_copy = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(
+        client, frame('d', "1\t2\n") + frame('c', {}) + frame('S', {})));
+    const std::string copy_data_err = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT 1;")));
+    const std::string followup = ReadUntilReady(client);
+
+    EXPECT_NE(simple_copy.find("0A000"), std::string::npos) << simple_copy;
+    EXPECT_NE(parse_copy.find("0A000"), std::string::npos) << parse_copy;
+    EXPECT_NE(copy_data_err.find("08P01"), std::string::npos) << copy_data_err;
+    EXPECT_TRUE(ErrorPayloads(followup).empty()) << followup;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, ReParseUnnamedStatementDestroysUnnamedPortal) {
+  const std::string path = "pg_reparse_unnamed_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto make_parse = [](const std::string& sql) {
+      std::string body;
+      body.push_back('\0');
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_bind = []() {
+      std::string body;
+      body.push_back('\0');
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_exec = [](uint32_t max_rows) {
+      std::string body;
+      body.push_back('\0');
+      pgwire::AppendUint32(&body, max_rows);
+      return body;
+    };
+
+    ASSERT_TRUE(
+        SendAll(client, frame('P', make_parse("SELECT 1 UNION ALL SELECT 2")) +
+                            frame('B', make_bind()) + frame('E', make_exec(1)) +
+                            frame('S', {})));
+    const std::string first_reply = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(client, frame('P', make_parse("SELECT 99")) +
+                                    frame('E', make_exec(0)) + frame('S', {})));
+    const std::string second_reply = ReadUntilReady(client);
+
+    EXPECT_TRUE(ErrorPayloads(first_reply).empty()) << first_reply;
+    EXPECT_NE(second_reply.find("34000"), std::string::npos) << second_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, PaddedFlushAndSyncKeepSessionAlive) {
+  const std::string path = "pg_padded_flush_sync_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+
+    ASSERT_TRUE(SendAll(client, frame('H', std::string(4, '\0')) +
+                                    frame('S', std::string(4, '\0'))));
+    const std::string sync_reply = ReadUntilReady(client);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT 42;")));
+    const std::string query_reply = ReadUntilReady(client);
+
+    EXPECT_TRUE(ErrorPayloads(sync_reply).empty()) << sync_reply;
+    EXPECT_TRUE(ErrorPayloads(query_reply).empty()) << query_reply;
+    EXPECT_NE(query_reply.find("42"), std::string::npos) << query_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, UnknownFunction42883AndSanitizedParserError) {
+  const std::string path = "pg_42883_sanitize_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    auto frame = [](char tag, const std::string& body) {
+      std::string out(1, tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out.append(body);
+      return out;
+    };
+    auto make_parse = [](const std::string& sql) {
+      std::string body;
+      body.push_back('\0');
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+
+    auto make_bind = []() {
+      std::string body;
+      body.push_back('\0');
+      body.push_back('\0');
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_exec = []() {
+      std::string body;
+      body.push_back('\0');
+      pgwire::AppendUint32(&body, 0);
+      return body;
+    };
+
+    ASSERT_TRUE(SendAll(client, frame('P', make_parse("SELECT nosuchfn(1)")) +
+                                    frame('B', make_bind()) +
+                                    frame('E', make_exec()) + frame('S', {})));
+    const std::string ext_unknown_fn = ErrorPayloads(ReadUntilReady(client));
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT FROM;")));
+    const std::string syntax_err = ErrorPayloads(ReadUntilReady(client));
+
+    EXPECT_NE(ext_unknown_fn.find("42883"), std::string::npos)
+        << ext_unknown_fn;
+    EXPECT_NE(syntax_err.find("42601"), std::string::npos) << syntax_err;
+    EXPECT_EQ(syntax_err.find("ERROR: INVALID_ARGUMENT:"), std::string::npos)
+        << syntax_err;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

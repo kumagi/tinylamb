@@ -203,7 +203,7 @@ TEST(PostgresProtocolTest, ErrorResponseUsesPositionInOriginalQuery) {
   EXPECT_EQ(response.find(std::string("L2\0", 3)), std::string::npos);
 
   const auto no_position = ErrorResponse(diagnostic, "42601");
-  const size_t message_start = no_position.find(diagnostic);
+  const size_t message_start = no_position.find("syntax error [at 2:9]");
   ASSERT_NE(message_start, std::string::npos);
   const size_t message_end = no_position.find('\0', message_start);
   ASSERT_NE(message_end, std::string::npos);
@@ -1613,6 +1613,24 @@ TEST(PostgresProtocolTest, BindSqlParametersRejectsOutputExceedingMaxSize) {
   EXPECT_EQ(unlimited.Value(), allowed.Value());
   ASSERT_FALSE(oversized_raw.HasValue());
   EXPECT_EQ(oversized_raw.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST(PostgresProtocolTest, ErrorResponseStripsDoubleErrorAndInternalPrefixes) {
+  const std::string parser_err = ErrorResponse(
+      "ERROR: INVALID_ARGUMENT: Syntax error: unexpected end of input",
+      "42601");
+  const std::string double_space_err =
+      ErrorResponse("ERROR:  InvalidArgument: bad value", "42601");
+
+  EXPECT_NE(parser_err.find(std::string_view(
+                "MSyntax error: unexpected end of input\0", 39)),
+            std::string::npos)
+      << parser_err;
+  EXPECT_EQ(parser_err.find("ERROR: INVALID_ARGUMENT:"), std::string::npos)
+      << parser_err;
+  EXPECT_NE(double_space_err.find(std::string_view("Mbad value\0", 11)),
+            std::string::npos)
+      << double_space_err;
 }
 
 }  // namespace tinylamb::pgwire

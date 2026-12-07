@@ -97,6 +97,25 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
   // against the operator budget on every retry.
   TrimCodecScratch();
   if (st != Status::kSuccess) {
+    // Abort the segment so no half-built file leaks on disk. If nothing had
+    // been written to the segment yet (empty transition followed by first-chunk
+    // failure), revert spilled_ so the caller can cleanly retry (e.g. a failed
+    // staging flush that still retains its staged rows and charge). Once prior
+    // chunks were already written, retrying into the same segment would risk
+    // corrupting it, so latch failure_status_ and release all pinned grant.
+    writer_->Abort();
+    writer_.reset();
+    if (before == 0 && spilled_bytes_ == 0) {
+      spilled_ = false;
+      return st;
+    }
+    staging_chunk_.Reset();
+    staging_bytes_ = 0;
+    staging_reserved_bytes_ = 0;
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    failure_status_ = st;
     return st;
   }
   spilled_bytes_ += writer_->BytesWritten() - before;
@@ -215,8 +234,24 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   }
 
   if (need_spill) {
-    RETURN_IF_FAIL(TransitionToSpill());
-    RETURN_IF_FAIL(SpillChunk(chunk));
+    const Status transition = TransitionToSpill();
+    if (transition != Status::kSuccess) {
+      if (grant_cache_ && extra_reserved > 0) {
+        grant_cache_->Release(extra_reserved);
+      }
+      return transition;
+    }
+    const Status spilled = SpillChunk(chunk);
+    if (spilled != Status::kSuccess) {
+      if (grant_cache_) {
+        if (failure_status_ != Status::kSuccess) {
+          grant_cache_->Release(reserved + extra_reserved);
+        } else if (extra_reserved > 0) {
+          grant_cache_->Release(extra_reserved);
+        }
+      }
+      return spilled;
+    }
     if (grant_cache_) {
       grant_cache_->Release(reserved + extra_reserved);
     }

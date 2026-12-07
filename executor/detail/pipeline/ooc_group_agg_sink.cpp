@@ -2829,13 +2829,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       RETURN_IF_FAIL(agg_table_->FindOrCreate(Row{}).GetStatus());
     }
     std::vector<Row> out_rows;
+    std::unique_ptr<SpillableStore> ready_store;
+    size_t out_count = 0;
     const size_t total_groups = agg_table_->size();
     const size_t reserve_groups = output_limit_.has_value()
                                       ? std::min(total_groups, *output_limit_)
                                       : total_groups;
     out_rows.reserve(reserve_groups);
     for (size_t g = 0; g < total_groups; ++g) {
-      if (output_limit_.has_value() && out_rows.size() >= *output_limit_) {
+      if (output_limit_.has_value() && out_count >= *output_limit_) {
         break;
       }
       ASSIGN_OR_RETURN(Row, finished, agg_table_->Finish(g));
@@ -2845,13 +2847,51 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           continue;
         }
       }
+      if (!all_combinable_) {
+        if (ready_store != nullptr) {
+          RETURN_IF_FAIL(ready_store->AppendRow(finished));
+          ++out_count;
+          continue;
+        }
+        const size_t out_rb = EstimateRowMemoryBytes(finished);
+        if (grant_cache_.has_value() && !grant_cache_->Reserve(out_rb)) {
+          if (ctx != nullptr) {
+            SpillableStore::Options sopts;
+            sopts.spill_store = &ctx->spill_store;
+            sopts.memory_budget_bytes = budget_bytes_;
+            sopts.grant = &ctx->grant;
+            sopts.force_spill = true;
+            ready_store = std::make_unique<SpillableStore>(sopts);
+            for (const Row& rr : out_rows) {
+              RETURN_IF_FAIL(ready_store->AppendRow(rr));
+            }
+            std::vector<Row>().swap(out_rows);
+            grant_cache_->ReleaseAll();
+            RETURN_IF_FAIL(ready_store->AppendRow(finished));
+            ++out_count;
+            continue;
+          }
+        }
+      }
       out_rows.push_back(std::move(finished));
+      ++out_count;
     }
-    output_groups_ = std::make_shared<std::atomic<size_t>>(out_rows.size());
+    output_groups_ = std::make_shared<std::atomic<size_t>>(out_count);
     finalized_ = true;
     agg_table_.reset();
     ResetInt64KeyIndex();
     mem_bytes_ = 0;
+    if (ready_store != nullptr) {
+      RETURN_IF_FAIL(ready_store->Seal());
+      RETURN_IF_FAIL(ready_store->ResetCursor());
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
+      }
+      grant_cache_.reset();
+      consumer_guard_.reset();
+      return std::make_shared<SpillableStoreSource>(std::move(ready_store),
+                                                    label_ + "Output");
+    }
     auto out_guard = std::move(consumer_guard_);
     consumer_guard_.reset();
     auto out_cache = std::move(grant_cache_);

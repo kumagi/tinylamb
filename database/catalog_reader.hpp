@@ -69,9 +69,16 @@ class CatalogReader {
     static std::atomic<uint64_t> next_id{1};
     return next_id.fetch_add(1, std::memory_order_relaxed);
   }
+  static std::shared_ptr<const uint8_t> MakeAliveToken() noexcept {
+    try {
+      return std::make_shared<const uint8_t>(0);
+    } catch (...) {
+      return {};
+    }
+  }
 
   uint64_t instance_id_;
-  std::shared_ptr<const uint8_t> alive_token_{std::make_shared<uint8_t>(0)};
+  std::shared_ptr<const uint8_t> alive_token_{MakeAliveToken()};
 };
 
 }  // namespace tinylamb

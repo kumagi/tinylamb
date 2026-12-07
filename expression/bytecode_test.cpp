@@ -345,6 +345,30 @@ TEST(BytecodeTest, FastNullSafeComparisonKeepsTextAndDateDomains) {
         EXPECT_EQ(actual.Value(), expected.Value());
       }
     }
+    const Schema double_schema(
+        "double_domains",
+        {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble)});
+    const auto double_expr =
+        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
+    const auto double_program =
+        BytecodeCompiler::CompileRowCached(double_expr, double_schema);
+    ASSERT_TRUE(double_program);
+    if (!double_program) {
+      return;
+    }
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const Row& row :
+         {Row({Value(nan), Value(nan)}), Row({Value(nan), Value(1.5)}),
+          Row({Value(1.5), Value(nan)}), Row({Value(nan), Value()}),
+          Row({Value(), Value(nan)}), Row({Value(-0.0), Value(0.0)}),
+          Row({Value(1.5), Value(1.5)}), Row({Value(1.5), Value(2.5)}),
+          Row({Value(), Value()})}) {
+      const auto expected = double_expr->TryEvaluate(row, double_schema);
+      const auto actual = TryEvaluateRowAuto(*double_program, row);
+      ASSERT_TRUE(expected.HasValue());
+      ASSERT_TRUE(actual.HasValue());
+      EXPECT_EQ(actual.Value(), expected.Value());
+    }
     const Schema schema("mixed", {Column("a", ValueType::kDate),
                                   Column("b", ValueType::kInt64)});
     const auto expression =

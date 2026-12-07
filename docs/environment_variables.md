@@ -21,7 +21,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_ANALYZE_AUTO_TLCS` | Allow `ANALYZE` to auto-compact a table to TLCS when nonempty and not starting with `0`; `TINYLAMB_AUTO_TLCS` must also be enabled. |
 | `TINYLAMB_LOG_SEGMENT_BYTES` | WAL segment size override in bytes; values below the 32 KiB page size or invalid values use the 16 MiB default. |
 | `TINYLAMB_CHECKPOINT_SECONDS` | Periodic checkpoint timer interval in seconds passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer; `0` disables the periodic timer, leaving checkpoints driven by LSM compaction / committed-mutation thresholds). |
-| `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`, `0` disables) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). |
+| `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`; `0` disables the retention warning) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). Also sets the background watchdog's WAL-lag checkpoint threshold to half this value (`warn_bytes >= 2 ? warn_bytes / 2 : warn_bytes`, `CheckpointManager::WalLagCheckpointBytes()`); setting `0` therefore does not disable lag checkpointing — it lowers the lag threshold to `0` so the watchdog triggers a checkpoint on every periodic tick while WAL is non-empty. |
 | `TINYLAMB_DISABLE_EOR_CHECKPOINT` | Skip the end-of-recovery checkpoint. |
 | `TINYLAMB_DISABLE_CRC_LANES` | Disable the 8-lane CRC32C kernel. |
 
@@ -71,6 +71,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_INDEX_ONLY_VISIBILITY_MAP` | Index-only visibility-map fast path: a non-retained entry on a chain-free page is served from the index image (key + INCLUDE) instead of the heap. |
 | `TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH` | Index-scan look-ahead heap-page prefetcher (a second cursor warms the pages the serial `IndexScan` is about to fetch). |
 | `TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN` | ParallelIndexScan for large ascending single-range index scans (falls back to the serial `IndexScan`). |
+| `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Presence-based A/B hatch: disable the split-vector scan fast path (`executor/relational_factory.cpp`, `executor/pipeline_lowering.cpp`, `executor/full_scan.cpp`, `executor/relational.cpp`, `executor/detail/scan_source.cpp`). |
 | `TINYLAMB_DISABLE_INT_KEY_JOIN` | Fixed-width int-key fast path in the parallel hash join. |
 | `TINYLAMB_DISABLE_PACKED2X32_HJ` | Disable the `kPacked2x32` two-INT64 hash-join key mode in `executor/detail/columnar_join.cpp`; two-int joins then use the multi-INT64 composite key path. |
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |

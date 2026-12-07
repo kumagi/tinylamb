@@ -215,4 +215,15 @@ TEST(QueryGrantTest, DynamicSharingLocalBatchCacheAndEffectiveDop) {
   b.ResetForTest(0);
 }
 
+TEST(QueryGrantTest, ConstructorsAreNoexceptAndIssueValidToken) {
+  static_assert(std::is_nothrow_default_constructible_v<QueryMemoryGrant>);
+  static_assert(std::is_nothrow_move_constructible_v<QueryMemoryGrant>);
+  static_assert(std::is_nothrow_move_assignable_v<QueryMemoryGrant>);
+
+  QueryMemoryGrant empty;
+
+  EXPECT_TRUE(empty.Unlimited());
+  EXPECT_FALSE(empty.LifetimeToken().expired());
+}
+
 }  // namespace tinylamb

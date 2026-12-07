@@ -645,9 +645,8 @@ uint8_t RecoveryManager::DebugReadStatusFor(lsn_t lsn) const {
   return static_cast<uint8_t>(ReadLogDetailed(lsn, &scratch).status);
 }
 
-lsn_t RecoveryManager::ValidLogEnd(lsn_t from) const {
-  const auto status = ValidLogEndStatus(from);
-  return status.HasValue() ? status.Value() : 0;
+StatusOr<lsn_t> RecoveryManager::ValidLogEnd(lsn_t from) const {
+  return ValidLogEndStatus(from);
 }
 
 StatusOr<lsn_t> RecoveryManager::ValidLogEndStatus(lsn_t from) const {

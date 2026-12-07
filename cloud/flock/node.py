@@ -66,6 +66,25 @@ def native_rows(proc, query, *, unlimited=False):
     yield from read_native_rows(proc.stdout, None if unlimited else MAX_EXCHANGE)
 
 
+def _shutdown_worker(proc, timeout=5.0):
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    else:
+        proc.wait()
+
+
 def run(stdin, stdout, header, binary, ca, root, peer_host=None):
     prepare, _ = receive(stdin)
     manifest = json.loads(prepare["manifest"])
@@ -139,10 +158,7 @@ def run(stdin, stdout, header, binary, ca, root, peer_host=None):
                     send_rows(stdout, dict(attempt=attempt), result[first:first+128])
                 send(stdout, dict(attempt=attempt, end=len(result)))
         finally:
-            if proc is not None:
-                proc.stdin.close()
-                if proc.poll() is None:
-                    proc.terminate()
+            _shutdown_worker(proc)
 
 
 if __name__ == "__main__":

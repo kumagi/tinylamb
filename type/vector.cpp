@@ -30,6 +30,8 @@
 #include <limits>
 #include <sstream>
 
+#include "common/platform/file_io.hpp"
+
 namespace tinylamb {
 namespace {
 
@@ -825,6 +827,24 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
   if (hdr.magic != kFormatMagic || hdr.version != kFormatVersion ||
       hdr.dim == 0 || hdr.dim > kMaxVectorDimension) {
     return StatusError(StatusCode::kCorrupt, "invalid split vector header");
+  }
+  const uint64_t per_row_bytes =
+      static_cast<uint64_t>(sizeof(uint64_t) + sizeof(uint32_t)) + 2 +
+      (3 * sizeof(double)) +
+      (static_cast<uint64_t>(hdr.dim) * sizeof(uint16_t));
+  if (hdr.lo_offset < sizeof(hdr) ||
+      static_cast<uint64_t>(hdr.row_count) >
+          (hdr.lo_offset - sizeof(hdr)) / per_row_bytes ||
+      sizeof(hdr) + (static_cast<uint64_t>(hdr.row_count) * per_row_bytes) !=
+          hdr.lo_offset) {
+    return StatusError(StatusCode::kCorrupt,
+                       "split vector file lo_offset mismatch");
+  }
+  int64_t file_size = 0;
+  if (platform::FileSize(fd, &file_size) != 0 || file_size < 0 ||
+      static_cast<uint64_t>(file_size) < hdr.lo_offset) {
+    return StatusError(StatusCode::kCorrupt,
+                       "split vector file truncated before lo_offset");
   }
   reader.lo_offset_ = hdr.lo_offset;
   reader.checkpoint_lsn_ = hdr.checkpoint_lsn;

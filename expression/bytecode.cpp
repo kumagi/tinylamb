@@ -4486,6 +4486,9 @@ Value FastValueFromSlot(const FastSlot& slot) {
 
 using FastEvalStatus = BytecodeProgram::FastEval;
 
+thread_local bool g_fast_eval_in_use = false;
+thread_local std::vector<FastSlot> g_fast_eval_stack;
+
 template <typename LoadColFn>
 FastEvalStatus ExecuteFastProgram(
     const std::vector<BytecodeInstruction>& instructions,
@@ -4495,7 +4498,16 @@ FastEvalStatus ExecuteFastProgram(
     const std::vector<ReciprocalDivModSpec>& reciprocals,
     const std::vector<RowInMaskSpec>& row_in_masks, LoadColFn&& load_col,
     FastSlot* out_slot, Status* error) {
-  thread_local std::vector<FastSlot> stack;
+  if (g_fast_eval_in_use) {
+    return FastEvalStatus::kUnsupported;
+  }
+  struct FastEvalReentrancyGuard {
+    bool* flag;
+    ~FastEvalReentrancyGuard() { *flag = false; }
+  };
+  g_fast_eval_in_use = true;
+  const FastEvalReentrancyGuard reentrancy_guard{&g_fast_eval_in_use};
+  std::vector<FastSlot>& stack = g_fast_eval_stack;
   stack.clear();
   stack.reserve(instructions.size());
   const auto push_null = [](std::vector<FastSlot>& s) {

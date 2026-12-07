@@ -527,4 +527,56 @@ TEST(SpillFileTest, WriteCapacityFailureReportsErrnoOrNoSpace) {
   EXPECT_NE(text.find("tinylamb-spill-"), std::string::npos) << text;
 }
 
+TEST(SpillFileTest, OpenForWriteFailureLeavesSpillRetryableAfterRecovery) {
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path() /
+                                    ("tinylamb_spill_retry_" + RandomString());
+  std::error_code ec;
+  std::filesystem::create_directories(tmp, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const char* previous_temp = ::tinylamb::platform::GetEnv("TINYLAMB_TEMP");
+  const std::string saved_temp = previous_temp != nullptr ? previous_temp : "";
+  struct CleanupGuard {
+    std::filesystem::path dir;
+    bool had_value;
+    std::string saved;
+    ~CleanupGuard() {
+      std::error_code cleanup_ec;
+      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace,
+                                   cleanup_ec);
+      if (had_value) {
+        ::tinylamb::platform::SetEnv("TINYLAMB_TEMP", saved.c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv("TINYLAMB_TEMP");
+      }
+      std::filesystem::remove_all(dir, cleanup_ec);
+    }
+  } guard{
+      .dir = tmp, .had_value = previous_temp != nullptr, .saved = saved_temp};
+
+  ::tinylamb::platform::SetEnv("TINYLAMB_TEMP", tmp.c_str(), 1);
+  SpillFile spill;
+  std::filesystem::permissions(
+      tmp,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace, ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  const Status first_attempt = spill.Append(Row({Value(1), Value("retry")}));
+
+  std::filesystem::permissions(tmp, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  if (first_attempt == Status::kSuccess) {
+    GTEST_SKIP() << "running with privileges that bypass directory permissions";
+  }
+
+  ASSERT_SUCCESS(spill.Append(Row({Value(1), Value("retry")})));
+  ASSERT_SUCCESS(spill.FinishWriting());
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, spill.ReadAllRows());
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], Row({Value(1), Value("retry")}));
+}
+
 }  // namespace tinylamb

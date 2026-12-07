@@ -2733,9 +2733,10 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   const bool catalog_clean =
       !ctx.txn_.IsCatalogDirty() &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
+  const bool has_session_local_defs = HasSessionLocalDefinitions();
   const bool use_compiled_cache = !force_relational_fallback_ &&
                                   !force_cascades_grouped_route_ &&
-                                  catalog_clean;
+                                  catalog_clean && !has_session_local_defs;
   if (!explain && use_compiled_cache &&
       (templated.templatable || templated.parameters.empty())) {
     if (std::optional<Executor> served =
@@ -2750,8 +2751,10 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   // A staged catalog change is as dangerous for the parsed-tree cache as for
   // the compiled-plan cache: a tree bound to an uncommitted table/column can
   // survive rollback and later resolve against a schema that no longer has
-  // it. Neither read nor fill a template while the txn's catalog is dirty.
-  if (templated.templatable && catalog_clean && !bypass_template_cache_) {
+  // it. Neither read nor fill a template while the txn's catalog is dirty or
+  // while session-local definitions are active.
+  if (templated.templatable && catalog_clean && !has_session_local_defs &&
+      !bypass_template_cache_) {
     if (const std::shared_ptr<Statement> cached =
             FindTemplate(templated.fingerprint, template_epoch)) {
       if (auto rebound = BindStatementLiterals(*cached, templated.parameters);
@@ -2877,6 +2880,7 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
     templated.templatable = false;
   }
   if (templated.templatable && !cache_hit && catalog_clean &&
+      !has_session_local_defs &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
       database_->SchemaEpoch() == template_epoch &&
       !force_relational_fallback_ && !bypass_template_cache_ &&
@@ -6114,7 +6118,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   (void)StripIdempotentDistinctAggregates(select.get());
   // Sibling derived tables over one base table sharing a GROUP BY key
   // fold into a single aggregation (TPC-H Q21's `multi`/`only_late`).
-  fused_sibling_aggregates_ += FuseSiblingDerivedAggregates(select.get());
+  if (const size_t fused = FuseSiblingDerivedAggregates(select.get());
+      fused > 0) {
+    fused_sibling_aggregates_ += fused;
+    plan_cache_fingerprint_.clear();
+    plan_cache_parameters_.clear();
+  }
   // Push HAVING MAX(col) > c / MIN(col) < c bounds into WHERE before
   // outer-join reduction so newly inferred null-rejecting WHERE bounds can
   // demote outer joins too (Lean Theorems 4-2 & 4-2').
@@ -8180,7 +8189,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
 std::optional<Executor> SqlEngine::ServeFromPlanCache(
     TransactionContext& ctx, const std::string& fingerprint,
     const std::vector<Value>& parameters, bool require_immutable_exact_read) {
-  if (IsVolatileSpecializedPlan(fingerprint)) {
+  if (HasSessionLocalDefinitions() || IsVolatileSpecializedPlan(fingerprint)) {
     return std::nullopt;
   }
   const uint64_t opt_bits = CurrentPlanOptToggleBits();

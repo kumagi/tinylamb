@@ -1622,4 +1622,35 @@ TEST_F(CatalogTest, UncommittedViewDefinitionIsNotVisibleToOtherTransactions) {
   ASSERT_SUCCESS(writer.Abort());
 }
 
+TEST(CatalogReaderTest, CtorIsNoexceptAndTracksAliveToken) {
+  class StubCatalogReader final : public CatalogReader {
+   public:
+    StubCatalogReader() noexcept = default;
+    [[nodiscard]] uint64_t CatalogEpoch() const noexcept override { return 1; }
+    StatusOr<Table> GetTable(TransactionContext& /*context*/,
+                             std::string_view /*name*/) override {
+      return Status::kNotExists;
+    }
+    StatusOr<TableStatistics> GetStatistics(
+        TransactionContext& /*context*/, std::string_view /*name*/) override {
+      return Status::kNotExists;
+    }
+    StatusOr<Function> GetOrAddFunction(TransactionContext& /*context*/,
+                                        std::string_view /*name*/,
+                                        int /*argument_count*/) override {
+      return Status::kNotExists;
+    }
+  };
+  static_assert(std::is_nothrow_default_constructible_v<StubCatalogReader>);
+
+  std::weak_ptr<const uint8_t> token;
+  {
+    StubCatalogReader reader;
+    token = reader.AliveToken();
+    EXPECT_FALSE(token.expired());
+  }
+
+  EXPECT_TRUE(token.expired());
+}
+
 }  // namespace tinylamb

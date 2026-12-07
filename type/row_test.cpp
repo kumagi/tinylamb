@@ -18,19 +18,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
+#include "common/random_string.hpp"
 #include "gtest/gtest.h"
 #include "type/column.hpp"
 #include "type/schema.hpp"
+#include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -553,6 +562,87 @@ TEST(RowTest, TruncatedOutOfLineInlinePayloadReturnsCorrupt) {
   EXPECT_EQ(sparse_res.GetStatus().GetCode(), StatusCode::kCorrupt);
   EXPECT_EQ(planned_res.GetStatus().GetCode(), StatusCode::kCorrupt);
   EXPECT_EQ(planned_skip_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(RowTest, TypeTagBytesEncodeDecodeAndIsVariableLength) {
+  EXPECT_TRUE(Type(TypeTag::kBytes).IsVariableLength());
+  EXPECT_TRUE(Type(TypeTag::kVarChar).IsVariableLength());
+  EXPECT_TRUE(Type(TypeTag::kArray).IsVariableLength());
+  EXPECT_FALSE(Type(TypeTag::kBigInt).IsVariableLength());
+
+  std::ostringstream oss;
+  Encoder enc(oss);
+  enc << Type(TypeTag::kBytes) << Type(TypeTag::kNumeric);
+
+  std::istringstream iss(oss.str());
+  Decoder dec(iss);
+  Type decoded_bytes;
+  Type decoded_numeric;
+  dec >> decoded_bytes >> decoded_numeric;
+
+  EXPECT_FALSE(dec.Failed());
+  EXPECT_EQ(decoded_bytes.GetType(), TypeTag::kBytes);
+  EXPECT_EQ(decoded_numeric.GetType(), TypeTag::kNumeric);
+
+  std::string invalid_tag(1, static_cast<char>(255));
+  std::istringstream bad_iss(invalid_tag);
+  Decoder bad_dec(bad_iss);
+  Type bad_type(TypeTag::kBytes);
+  bad_dec >> bad_type;
+
+  EXPECT_TRUE(bad_dec.Failed());
+  EXPECT_EQ(bad_type.GetType(), TypeTag::kInvalid);
+}
+
+TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {
+  const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                     ("split_vec_corrupt_" + RandomString());
+  SplitVectorBlock block;
+  block.dim = 16000;
+  block.row_count = 0;
+  ASSERT_EQ(block.WriteToFile(path.string(), {}, 1), Status::kSuccess);
+
+  std::string raw;
+  {
+    std::ifstream in(path, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  ASSERT_EQ(raw.size(), 32U);
+
+  const uint32_t huge_rows = 0xFFFFFFFFU;
+  std::memcpy(raw.data() + 12, &huge_rows, sizeof(huge_rows));
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+  }
+
+  const auto mismatch_or = SplitVectorFileReader::Open(path.string());
+
+  EXPECT_FALSE(mismatch_or.HasValue());
+  EXPECT_EQ(mismatch_or.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  const uint64_t per_row_bytes =
+      static_cast<uint64_t>(sizeof(uint64_t) + sizeof(uint32_t)) + 2 +
+      (3 * sizeof(double)) + (uint64_t{16000} * sizeof(uint16_t));
+  const uint64_t forged_lo_offset =
+      32ULL + (static_cast<uint64_t>(huge_rows) * per_row_bytes);
+  std::memcpy(raw.data() + 16, &forged_lo_offset, sizeof(forged_lo_offset));
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+  }
+
+  const auto truncated_or = SplitVectorFileReader::Open(path.string());
+
+  EXPECT_FALSE(truncated_or.HasValue());
+  EXPECT_EQ(truncated_or.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
 }
 
 }  // namespace tinylamb

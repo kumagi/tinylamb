@@ -945,9 +945,12 @@ Status TransactionManager::PreCommit(Transaction& txn,
     return Status::kSuccess;
   }
   if (txn.IsCatalogDirty()) {
-    NotifyCatalogCommitted(stable_timestamp_.load(std::memory_order_acquire));
+    const uint64_t commit_ts = AllocatePendingCommit();
+    PublishCommit(commit_ts);
+    NotifyCatalogCommitted(commit_ts);
   }
   txn.SetStatus(TransactionStatus::kCommitted);
+  release_layout_guards();
   // D4 also applies to a write-capable context with no persistent work.
   // A transaction that read a
   // version published from a not-yet-durable commit must wait for that

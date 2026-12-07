@@ -2378,7 +2378,20 @@ std::string ReadyForQuery(char transaction_status) {
 }
 
 std::string SanitizeClientErrorMessage(std::string_view message) {
-  static constexpr std::array<std::string_view, 14> kInternalPrefixes = {
+  static constexpr std::array<std::string_view, 29> kInternalPrefixes = {
+      "ERROR: ",
+      "Error: ",
+      "INVALID_ARGUMENT: ",
+      "INTERNAL: ",
+      "UNIMPLEMENTED: ",
+      "OUT_OF_RANGE: ",
+      "NOT_FOUND: ",
+      "ALREADY_EXISTS: ",
+      "ABORTED: ",
+      "FAILED_PRECONDITION: ",
+      "RESOURCE_EXHAUSTED: ",
+      "CANCELLED: ",
+      "UNKNOWN: ",
       "InvalidArgument: ",
       "Internal: ",
       "Corrupt: ",
@@ -2392,6 +2405,8 @@ std::string SanitizeClientErrorMessage(std::string_view message) {
       "MemoryLimitExceeded: ",
       "QueryCanceled: ",
       "NoSpace: ",
+      "IsInfinity: ",
+      "DivisionByZero: ",
       "Unknown: ",
   };
   bool stripped = true;
@@ -2400,6 +2415,9 @@ std::string SanitizeClientErrorMessage(std::string_view message) {
     for (std::string_view prefix : kInternalPrefixes) {
       if (message.starts_with(prefix) && message.size() > prefix.size()) {
         message.remove_prefix(prefix.size());
+        while (message.size() > 1 && message.front() == ' ') {
+          message.remove_prefix(1);
+        }
         stripped = true;
         break;
       }

@@ -100,7 +100,9 @@ class RecoveryManager {
   // unwrapping first -- Value() on a failed StatusOr aborts.
   [[nodiscard]] StatusOr<lsn_t> LogEnd() const;
   [[nodiscard]] StatusOr<lsn_t> LogEndStatus() const;
-  [[nodiscard]] lsn_t ValidLogEnd(lsn_t from) const;
+  // Same contract as LogEnd(): an unreadable WAL or missing successor segment
+  // returns an error StatusOr rather than collapsing to 0.
+  [[nodiscard]] StatusOr<lsn_t> ValidLogEnd(lsn_t from) const;
   // Set by RecoverFrom: the LSN from which WAL was replayed, and whether a
   // torn tail had to be truncated. Used to skip a no-op end-of-recovery
   // checkpoint when the persisted snapshot already covers the whole WAL.
