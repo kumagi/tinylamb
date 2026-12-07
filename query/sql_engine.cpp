@@ -2052,7 +2052,14 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
           // P709: LastError() is printed verbatim by the CLI and the server
           // error path; a fixed "ANALYZE failed" string hid which table or
           // reason tripped the statement.
-          last_error_ = "ANALYZE failed: " + executed.GetStatus().GetMessage();
+          const std::string& reason = executed.GetStatus().GetMessage();
+          if (!reason.empty()) {
+            last_error_ = "ANALYZE failed: " + reason;
+          } else {
+            std::ostringstream oss;
+            oss << "ANALYZE failed: " << executed.GetStatus();
+            last_error_ = oss.str();
+          }
         }
         return finish(std::move(executed));
       } catch (const std::exception& error) {
@@ -4323,6 +4330,9 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
     case StatementType::kCreateIndex:
       return ExecuteCreateIndex(
           ctx, dynamic_cast<const CreateIndexStatement&>(*statement));
+    case StatementType::kDropIndex:
+      return ExecuteDropIndex(
+          ctx, dynamic_cast<const DropIndexStatement&>(*statement));
     case StatementType::kAlterTable:
       return ExecuteAlterTable(
           ctx, dynamic_cast<const AlterTableStatement&>(*statement));

@@ -1669,5 +1669,97 @@ TEST_F(VectorSqlTest,
   EXPECT_EQ(final_res.Value().size(), 40U);
 }
 
+TEST_F(VectorSqlTest, SplitVectorSidecarStampedWhenCheckpointLsnLagsWal) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vsplit_lag (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("CREATE TABLE other_lag (id INT64)").HasValue());
+
+  auto uncommitted_ctx = db_->BeginContext();
+  {
+    auto other_tbl = db_->GetTable(uncommitted_ctx, "other_lag");
+    ASSERT_TRUE(other_tbl.HasValue());
+    ASSERT_TRUE(other_tbl.Value()
+                    .Insert(uncommitted_ctx.txn_, Row({Value(int64_t{1})}))
+                    .HasValue());
+  }
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO vsplit_lag VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+
+  auto ckpt_or = db_->WriteCheckpoint(/*allow_auto_compaction=*/false);
+
+  ASSERT_TRUE(ckpt_or.HasValue()) << ckpt_or.GetStatus();
+  const std::string sidecar = db_name_ + ".db.vsplit.vsplit_lag.1";
+  ASSERT_TRUE(std::filesystem::exists(sidecar));
+  auto file_lsn = SplitVectorFileReader::ReadCheckpointLSN(sidecar);
+  ASSERT_TRUE(file_lsn.HasValue()) << file_lsn.GetStatus();
+  EXPECT_GT(file_lsn.Value(), 0U);
+  EXPECT_GT(file_lsn.Value(), static_cast<uint64_t>(ckpt_or.Value()));
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res = Exec(
+      "SELECT id FROM vsplit_lag "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_EQ(res.Value().size(), 20U);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 20U);
+
+  ASSERT_EQ(uncommitted_ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(VectorSqlTest, SplitVectorSidecarSurvivesConcurrentOtherTableCommits) {
+  ASSERT_TRUE(Exec("CREATE TABLE vec_keep (id INT64, v VECTOR(2))").HasValue());
+  ASSERT_TRUE(Exec("CREATE TABLE other_churn (id INT64)").HasValue());
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(Exec("INSERT INTO vec_keep VALUES (" + std::to_string(i) +
+                     ", CAST('[1, 0]' AS VECTOR(2)))")
+                    .HasValue());
+  }
+
+  std::atomic<bool> writer_done{false};
+  std::atomic<int> failures{0};
+  std::thread other_writer([&]() {
+    for (int64_t i = 0; i < 40; ++i) {
+      auto ctx = db_->BeginContext();
+      auto tbl_or = db_->GetTable(ctx, "other_churn");
+      if (!tbl_or.HasValue()) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      if (!tbl_or.Value().Insert(ctx.txn_, Row({Value(i)})).HasValue() ||
+          ctx.PreCommit() != Status::kSuccess) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    writer_done.store(true, std::memory_order_release);
+  });
+  std::thread checkpointer([&]() {
+    while (!writer_done.load(std::memory_order_acquire)) {
+      if (!db_->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue()) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  other_writer.join();
+  checkpointer.join();
+
+  ASSERT_EQ(failures.load(), 0);
+  const std::string sidecar = db_name_ + ".db.vsplit.vec_keep.1";
+  ASSERT_TRUE(std::filesystem::exists(sidecar));
+  auto file_lsn = SplitVectorFileReader::ReadCheckpointLSN(sidecar);
+  ASSERT_TRUE(file_lsn.HasValue()) << file_lsn.GetStatus();
+  EXPECT_GT(file_lsn.Value(), 0U);
+
+  Table::ResetLastSplitVectorScanStats();
+  auto res = Exec(
+      "SELECT id FROM vec_keep "
+      "WHERE COSINE_DISTANCE(v, CAST('[1, 0]' AS VECTOR(2))) <= 0.1");
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_EQ(res.Value().size(), 40U);
+  EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 40U);
+}
+
 }  // namespace
 }  // namespace tinylamb

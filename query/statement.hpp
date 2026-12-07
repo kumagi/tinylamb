@@ -139,6 +139,7 @@ enum class StatementType : uint8_t {
   kCreateView,
   kDropView,
   kCreateIndex,
+  kDropIndex,
   kCreateFunction,
   kCreateConstant,
 };
@@ -189,6 +190,8 @@ inline std::string StatementTypeName(StatementType t) {
       return "DropView";
     case StatementType::kCreateIndex:
       return "CreateIndex";
+    case StatementType::kDropIndex:
+      return "DropIndex";
     case StatementType::kCreateFunction:
       return "CreateFunction";
     case StatementType::kCreateConstant:
@@ -316,6 +319,34 @@ class CreateIndexStatement : public Statement {
   bool unique_, if_not_exists_;
   bool search_{false};
   bool vector_{false};
+};
+
+class DropIndexStatement : public Statement {
+ public:
+  DropIndexStatement(std::string index_name, bool if_exists = false,
+                     std::string table_name = {})
+      : Statement(StatementType::kDropIndex),
+        index_name_(std::move(index_name)),
+        table_name_(std::move(table_name)),
+        if_exists_(if_exists) {}
+
+  [[nodiscard]] const std::string& IndexName() const { return index_name_; }
+  [[nodiscard]] const std::string& TableName() const { return table_name_; }
+  [[nodiscard]] bool IfExists() const { return if_exists_; }
+  void Dump(std::ostream& o) const override {
+    o << "index=" << index_name_;
+    if (!table_name_.empty()) {
+      o << " table=" << table_name_;
+    }
+    if (if_exists_) {
+      o << " if_exists";
+    }
+  }
+
+ private:
+  std::string index_name_;
+  std::string table_name_;
+  bool if_exists_{false};
 };
 
 class CreateTableStatement : public Statement {

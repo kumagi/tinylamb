@@ -708,7 +708,7 @@ TEST_F(PageManagerTest, AuditCheckpointCountsAreBoundedBeforeAllocation) {
     const auto append = [&]<typename T>(T value) {
       bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
     };
-    append(uint32_t{4});   // kFuzzyCheckpointVersion
+    append(PageManager::kFuzzyCheckpointVersion);
     append(uint64_t{0});   // replay_lsn
     append(uint64_t{0});   // persisted_max_txn
     append(uint32_t{0});   // has_blocks_file
@@ -755,6 +755,9 @@ TEST_F(PageManagerTest, AuditCheckpointCountsAreBoundedBeforeAllocation) {
         EXPECT_NO_THROW(
             status = corrupt_pm.Value()->LoadFuzzyCheckpoint(nullptr, &loaded));
         EXPECT_EQ(status, Status::kCorrupt);
+        EXPECT_EQ(
+            status.GetMessage().find("unsupported checkpoint format version"),
+            std::string::npos);
         EXPECT_FALSE(loaded);
       }
     }
@@ -2235,7 +2238,7 @@ TEST_F(PageManagerTest,
     const auto append = [&]<typename T>(T value) {
       bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
     };
-    append(uint32_t{4});   // kFuzzyCheckpointVersion
+    append(PageManager::kFuzzyCheckpointVersion);
     append(uint64_t{0});   // replay_lsn
     append(uint64_t{0});   // persisted_max_txn
     append(uint32_t{0});   // has_blocks_file
@@ -2262,8 +2265,6 @@ TEST_F(PageManagerTest,
         append(uint64_t{0});  // prev_pid
         append(uint64_t{0});  // next_pid
         append(uint64_t{0});  // link_lsn
-        append(uint64_t{0});  // page_lsn
-        append(uint64_t{0});  // rec_lsn
       }
       append(uint32_t{0});  // num_trees
     } else {
@@ -2287,8 +2288,10 @@ TEST_F(PageManagerTest,
     }
     auto corrupt_pm = PageManager::Create(bad_path, 64, false).MoveValue();
     bool loaded = true;
-    EXPECT_EQ(corrupt_pm->LoadFuzzyCheckpoint(nullptr, &loaded),
-              Status::kCorrupt);
+    const Status status = corrupt_pm->LoadFuzzyCheckpoint(nullptr, &loaded);
+    EXPECT_EQ(status, Status::kCorrupt);
+    EXPECT_EQ(status.GetMessage().find("unsupported checkpoint format version"),
+              std::string::npos);
     EXPECT_FALSE(loaded);
     corrupt_pm.reset();
     std::ignore = std::remove(bad_path.c_str());
@@ -2664,6 +2667,53 @@ TEST_F(PageManagerTest, LsmChurnWriteAmplificationBounded) {
   ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(logger_->BufferedLSN()));
   ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
   check_all();
+}
+
+TEST_F(PageManagerTest, LoadFuzzyCheckpointReportsMissingCompanionFilePath) {
+  for (const bool missing_blocks : {true, false}) {
+    std::string bytes("TLSMCKP1", 8);
+    const auto append = [&]<typename T>(T value) {
+      bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    append(PageManager::kFuzzyCheckpointVersion);
+    append(uint64_t{0});                             // replay_lsn
+    append(uint64_t{0});                             // persisted_max_txn
+    append(uint32_t{missing_blocks ? 1U : 0U});      // has_blocks_file
+    append(uint64_t{missing_blocks ? 7ULL : 0ULL});  // ckpt_blocks_gen
+    append(uint32_t{missing_blocks ? 0U : 1U});      // has_lsm_file
+    append(uint64_t{missing_blocks ? 0ULL : 9ULL});  // ckpt_lsm_gen
+    append(uint64_t{20});                            // max_pid
+    append(uint32_t{0});                             // free_range_count
+    append(uint32_t{0});                             // chunk_count
+    append(uint32_t{0});                             // num_trees
+    append(uint32_t{0});                             // ool_dir size
+    append(Crc32C(bytes.data(), bytes.size()));
+
+    const std::string bad_path =
+        prefix_ + ".db.missing." + (missing_blocks ? "blocks" : "lsm");
+    {
+      std::ofstream output(bad_path, std::ios::binary | std::ios::trunc);
+      output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(output.good());
+    }
+
+    auto corrupt_pm = PageManager::Create(bad_path, 64, false).MoveValue();
+    bool loaded = true;
+    const Status status = corrupt_pm->LoadFuzzyCheckpoint(nullptr, &loaded);
+
+    EXPECT_EQ(status, Status::kCorrupt);
+    EXPECT_FALSE(loaded);
+    const std::string expected_companion =
+        bad_path + (missing_blocks ? ".blocks.7" : ".lsm.9");
+    EXPECT_NE(status.GetMessage().find("missing checkpoint companion file"),
+              std::string::npos)
+        << status.GetMessage();
+    EXPECT_NE(status.GetMessage().find(expected_companion), std::string::npos)
+        << status.GetMessage();
+
+    corrupt_pm.reset();
+    std::ignore = std::remove(bad_path.c_str());
+  }
 }
 
 }  // namespace

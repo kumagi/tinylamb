@@ -683,34 +683,49 @@ StatusOr<Numeric128> Numeric128::Subtract(const Numeric128& lhs,
 StatusOr<Numeric128> Numeric128::Multiply(const Numeric128& lhs,
                                           const Numeric128& rhs) {
   const uint8_t sum_scale = static_cast<uint8_t>(lhs.scale_ + rhs.scale_);
-  const uint8_t scale_cap =
-      std::max<uint8_t>(kMaxNumericScale, std::max(lhs.scale_, rhs.scale_));
-  const uint8_t target_scale = std::min<uint8_t>(scale_cap, sum_scale);
+  const uint8_t min_scale = std::min<uint8_t>(
+      sum_scale,
+      std::max<uint8_t>(kMaxNumericScale, std::max(lhs.scale_, rhs.scale_)));
+  const uint8_t max_scale = std::min<uint8_t>(kMaxScale, sum_scale);
 
   if (lhs.IsZero() || rhs.IsZero()) {
-    return Zero(target_scale);
+    return Zero(max_scale);
   }
 
   const bool neg = (lhs.IsNegative() != rhs.IsNegative());
   const UInt256 prod = MulU128To256(AbsU128(lhs), AbsU128(rhs));
-  const int drop = static_cast<int>(sum_scale) - static_cast<int>(target_scale);
 
-  UInt256 quot = prod;
-  if (drop > 0) {
+  // Preserve full scale up to min(38, ls + rs). If the rounded result at
+  // max_scale exceeds 10^38 - 1 (e.g. two large scale-9 operands), step
+  // target_scale down toward min_scale so values that fit in NUMERIC(38, 9)
+  // do not falsely overflow.
+  auto scale_product = [&](uint8_t target_scale) -> UInt256 {
+    const int drop =
+        static_cast<int>(sum_scale) - static_cast<int>(target_scale);
+    if (drop <= 0) {
+      return prod;
+    }
     const UInt256 divisor = Pow10U256(drop);
+    UInt256 quot = UInt256::Zero();
     UInt256 rem = UInt256::Zero();
     DivMod256(prod, divisor, &quot, &rem);
     // Half-away-from-zero: rem >= divisor - rem  <=>  2 * rem >= divisor.
     if (Compare256(rem, Sub256(divisor, rem)) >= 0) {
       quot = Add256U64(quot, 1);
     }
-  }
+    return quot;
+  };
 
-  if (!quot.FitsInU128() || quot.ToU128() >= kMaxUnscaledBound) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "NUMERIC overflow in multiplication");
+  for (int sc = static_cast<int>(max_scale); sc >= static_cast<int>(min_scale);
+       --sc) {
+    const auto target_scale = static_cast<uint8_t>(sc);
+    const UInt256 quot = scale_product(target_scale);
+    if (quot.FitsInU128() && quot.ToU128() < kMaxUnscaledBound) {
+      return FromSignedU128(neg, quot.ToU128(), target_scale);
+    }
   }
-  return FromSignedU128(neg, quot.ToU128(), target_scale);
+  return StatusError(StatusCode::kInvalidArgument,
+                     "NUMERIC overflow in multiplication");
 }
 
 StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
@@ -718,7 +733,8 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
   if (rhs.IsZero()) {
     return StatusError(StatusCode::kInvalidArgument, "division by zero");
   }
-  const uint8_t target_scale = std::max<uint8_t>(kMaxNumericScale, lhs.scale_);
+  const uint8_t target_scale =
+      std::max<uint8_t>(kMaxNumericScale, std::max(lhs.scale_, rhs.scale_));
   if (lhs.IsZero()) {
     return Zero(target_scale);
   }
@@ -728,7 +744,7 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
   const u128 b = AbsU128(rhs);
 
   // Result unscaled = (a * 10^(target_scale + rhs.scale_ - lhs.scale_)) / b.
-  // Because target_scale = max(9, lhs.scale_), shift is always in [0, 47].
+  // Because target_scale >= max(lhs.scale_, rhs.scale_), shift is in [0, 76].
   const int shift = static_cast<int>(target_scale) +
                     static_cast<int>(rhs.scale_) - static_cast<int>(lhs.scale_);
   const UInt256 den = UInt256::FromU128(b);
@@ -762,6 +778,51 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
                        "NUMERIC overflow in division");
   }
   return FromSignedU128(neg, quot.ToU128(), target_scale);
+}
+
+StatusOr<Numeric128> Numeric128::IntDiv(const Numeric128& lhs,
+                                        const Numeric128& rhs) {
+  if (rhs.IsZero()) {
+    return StatusError(StatusCode::kInvalidArgument, "division by zero");
+  }
+  if (lhs.IsZero()) {
+    return Zero(0);
+  }
+  const uint8_t common_scale = std::max(lhs.scale_, rhs.scale_);
+  const UInt256 a =
+      MulU128To256(AbsU128(lhs), kPow10U128[common_scale - lhs.scale_]);
+  const UInt256 b =
+      MulU128To256(AbsU128(rhs), kPow10U128[common_scale - rhs.scale_]);
+  UInt256 quot = UInt256::Zero();
+  UInt256 rem = UInt256::Zero();
+  DivMod256(a, b, &quot, &rem);
+  if (!quot.FitsInU128() || quot.ToU128() >= kMaxUnscaledBound) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "NUMERIC overflow in integer division");
+  }
+  const bool neg = (lhs.IsNegative() != rhs.IsNegative());
+  return FromSignedU128(neg, quot.ToU128(), /*scale=*/0);
+}
+
+StatusOr<Numeric128> Numeric128::Mod(const Numeric128& lhs,
+                                     const Numeric128& rhs) {
+  if (rhs.IsZero()) {
+    return StatusError(StatusCode::kInvalidArgument, "division by zero");
+  }
+  const uint8_t common_scale = std::max(lhs.scale_, rhs.scale_);
+  if (lhs.IsZero()) {
+    return Zero(common_scale);
+  }
+  const UInt256 a =
+      MulU128To256(AbsU128(lhs), kPow10U128[common_scale - lhs.scale_]);
+  const UInt256 b =
+      MulU128To256(AbsU128(rhs), kPow10U128[common_scale - rhs.scale_]);
+  UInt256 quot = UInt256::Zero();
+  UInt256 rem = UInt256::Zero();
+  DivMod256(a, b, &quot, &rem);
+  // Proof that rem < 10^38: if common_scale == rhs.scale_ then rem < b < 10^38;
+  // if common_scale == lhs.scale_ then rem <= a < 10^38.
+  return FromSignedU128(lhs.IsNegative(), rem.ToU128(), common_scale);
 }
 
 StatusOr<Numeric128> Numeric128::Negate() const {
@@ -1004,37 +1065,49 @@ uint64_t Numeric128::Hash() const noexcept {
   return Mix64(h);
 }
 
-std::string Numeric128::ToString() const {
-  if (IsZero()) {
-    return "0";
+namespace {
+std::string FormatNumericDecimal(const Numeric128& num,
+                                 bool preserve_trailing_zeros) {
+  const uint8_t scale = num.Scale();
+  if (num.IsZero()) {
+    if (!preserve_trailing_zeros || scale == 0) {
+      return "0";
+    }
+    std::string out;
+    out.reserve(2 + scale);
+    out.append("0.");
+    out.append(scale, '0');
+    return out;
   }
-  const bool neg = IsNegative();
-  const std::string digits = U128ToDecimalString(AbsU128(*this));
+  const bool neg = num.IsNegative();
+  const std::string digits = U128ToDecimalString(AbsU128(num));
 
   std::string out;
-  out.reserve(digits.size() + 3);
+  out.reserve(digits.size() + scale + 3);
   if (neg) {
     out.push_back('-');
   }
-  if (scale_ == 0) {
+  if (scale == 0) {
     out.append(digits);
     return out;
   }
 
   std::string int_part;
   std::string frac_part;
-  if (digits.size() <= scale_) {
+  if (digits.size() <= scale) {
     int_part = "0";
-    frac_part.assign(scale_ - digits.size(), '0');
+    frac_part.assign(scale - digits.size(), '0');
     frac_part.append(digits);
   } else {
-    const size_t split = digits.size() - scale_;
+    const size_t split = digits.size() - scale;
     int_part.assign(digits.data(), split);
-    frac_part.assign(digits.data() + split, scale_);
+    frac_part.assign(digits.data() + split, scale);
   }
 
-  while (!frac_part.empty() && frac_part.back() == '0') {
-    frac_part.pop_back();
+  if (!preserve_trailing_zeros) {
+    while (!frac_part.empty() && frac_part.back() == '0') {
+      frac_part.pop_back();
+    }
   }
 
   out.append(int_part);
@@ -1043,6 +1116,15 @@ std::string Numeric128::ToString() const {
     out.append(frac_part);
   }
   return out;
+}
+}  // namespace
+
+std::string Numeric128::ToString() const {
+  return FormatNumericDecimal(*this, /*preserve_trailing_zeros=*/false);
+}
+
+std::string Numeric128::ToPgText() const {
+  return FormatNumericDecimal(*this, /*preserve_trailing_zeros=*/true);
 }
 
 double Numeric128::ToDouble() const {

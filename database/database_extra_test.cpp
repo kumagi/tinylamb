@@ -1559,4 +1559,38 @@ TEST_F(DatabaseExtraTest, SameTxnCreateAndRenameAbortClearsGhostIncarnation) {
   EXPECT_FALSE(db_->IsCurrentIncarnation("ghost_u", created_inc));
 }
 
+TEST_F(DatabaseExtraTest, RefreshStatisticsMissingTableIncludesTableName) {
+  TransactionContext ctx = db_->BeginContext();
+
+  const Status st = db_->RefreshStatistics(ctx, "missing_stats_tbl");
+
+  EXPECT_EQ(st, Status::kNotExists);
+  EXPECT_NE(st.GetMessage().find("table missing_stats_tbl not found"),
+            std::string::npos)
+      << st.GetMessage();
+}
+
+TEST_F(DatabaseExtraTest, DropIndexRemovesCatalogEntryAndRejectsMissing) {
+  Schema schema("drop_idx_cat", {Column("k", ValueType::kInt64),
+                                 Column("v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "drop_idx_cat",
+        IndexSchema("cat_idx_v", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropIndex(ctx, "cat_idx_v"));
+    auto tbl = db_->GetTable(ctx, "drop_idx_cat");
+    ASSERT_TRUE(tbl.HasValue());
+    EXPECT_EQ(tbl.Value().IndexCount(), 0U);
+    EXPECT_EQ(db_->DropIndex(ctx, "cat_idx_v"), Status::kNotExists);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

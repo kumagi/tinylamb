@@ -1490,4 +1490,24 @@ TEST(PostgresProtocolTest, NumericOid1700EncodesPgBase10000Binary) {
   EXPECT_EQ(bound.Value(), "SELECT NUMERIC '1.5'");
 }
 
+TEST(PostgresProtocolTest,
+     ErrorResponseStripsInternalStatusPrefixesAndCacheTag) {
+  const std::string bind_err =
+      ErrorResponse("InvalidArgument: malformed result format codes", "08P01");
+  const std::string internal_err = ErrorResponse("Internal: bad plan", "XX000");
+  const std::string corrupt_err = ErrorResponse("Corrupt: bad header", "XX000");
+  const std::string cached_parse_err =
+      ErrorResponse("GoogleSQL parse failed (recently cached)", "42601");
+
+  EXPECT_NE(bind_err.find("Mmalformed result format codes"), std::string::npos);
+  EXPECT_EQ(bind_err.find("InvalidArgument:"), std::string::npos);
+  EXPECT_NE(internal_err.find("Mbad plan"), std::string::npos);
+  EXPECT_EQ(internal_err.find("Internal:"), std::string::npos);
+  EXPECT_NE(corrupt_err.find("Mbad header"), std::string::npos);
+  EXPECT_EQ(corrupt_err.find("Corrupt:"), std::string::npos);
+  EXPECT_NE(cached_parse_err.find("MGoogleSQL parse failed"),
+            std::string::npos);
+  EXPECT_EQ(cached_parse_err.find("(recently cached)"), std::string::npos);
+}
+
 }  // namespace tinylamb::pgwire

@@ -101,7 +101,7 @@ std::string ValueText(const Value& value, uint32_t pg_type_oid = 0) {
       }
       return FormatDoubleShortest(value.value.double_value);
     case ValueType::kNumeric:
-      return value.value.numeric_value.ToString();
+      return value.value.numeric_value.ToPgText();
     case ValueType::kArray:
     case ValueType::kStruct:
       return value.AsString();
@@ -1135,6 +1135,43 @@ std::string ReadyForQuery(char transaction_status) {
   return Message('Z', std::string(1, transaction_status));
 }
 
+std::string SanitizeClientErrorMessage(std::string_view message) {
+  static constexpr std::array<std::string_view, 14> kInternalPrefixes = {
+      "InvalidArgument: ",
+      "Internal: ",
+      "Corrupt: ",
+      "Corruption: ",
+      "RuntimeError: ",
+      "IOError: ",
+      "NotImplemented: ",
+      "NotExists: ",
+      "AlreadyExists: ",
+      "Conflicts: ",
+      "MemoryLimitExceeded: ",
+      "QueryCanceled: ",
+      "NoSpace: ",
+      "Unknown: ",
+  };
+  bool stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (std::string_view prefix : kInternalPrefixes) {
+      if (message.starts_with(prefix) && message.size() > prefix.size()) {
+        message.remove_prefix(prefix.size());
+        stripped = true;
+        break;
+      }
+    }
+  }
+  std::string out = SanitizeField(message);
+  static constexpr std::string_view kCachedSuffix = " (recently cached)";
+  size_t pos = 0;
+  while ((pos = out.find(kCachedSuffix, pos)) != std::string::npos) {
+    out.erase(pos, kCachedSuffix.size());
+  }
+  return out;
+}
+
 std::string ErrorResponse(std::string_view message, std::string_view sqlstate,
                           std::string_view severity,
                           std::optional<size_t> position) {
@@ -1146,7 +1183,7 @@ std::string ErrorResponse(std::string_view message, std::string_view sqlstate,
   payload.push_back('C');
   AppendCString(&payload, SanitizeField(sqlstate));
   payload.push_back('M');
-  AppendCString(&payload, SanitizeField(message));
+  AppendCString(&payload, SanitizeClientErrorMessage(message));
   if (position.has_value()) {
     payload.push_back('P');
     AppendCString(&payload, std::to_string(*position));

@@ -1274,4 +1274,118 @@ TEST_F(SqlEngineExtraTest, TypeParametersAndFloat32EndToEndAndReopen) {
   EXPECT_EQ(rows[0][1].AsNumeric().ToString(), "7.9");
 }
 
+TEST_F(SqlEngineExtraTest, AlterTableMissingTableReportsTableName) {
+  const auto rename_tbl =
+      engine_->Execute(*context_, "ALTER TABLE ghost RENAME TO g2");
+  const std::string rename_tbl_err = engine_->LastError();
+
+  EXPECT_FALSE(rename_tbl.HasValue());
+  EXPECT_EQ(rename_tbl.GetStatus(), Status::kNotExists);
+  EXPECT_NE(rename_tbl_err.find("table ghost not found"), std::string::npos)
+      << rename_tbl_err;
+
+  const auto rename_col =
+      engine_->Execute(*context_, "ALTER TABLE ghost RENAME COLUMN a TO b");
+  const std::string rename_col_err = engine_->LastError();
+
+  EXPECT_FALSE(rename_col.HasValue());
+  EXPECT_EQ(rename_col.GetStatus(), Status::kNotExists);
+  EXPECT_NE(rename_col_err.find("table ghost not found"), std::string::npos)
+      << rename_col_err;
+}
+
+TEST_F(SqlEngineExtraTest, AlterTableRenameColumnIfExists) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE alter_ie (a INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO alter_ie VALUES (42)");
+
+  const auto noop = engine_->Execute(
+      *context_, "ALTER TABLE alter_ie RENAME COLUMN IF EXISTS nope TO x");
+  const auto strict_fail = engine_->Execute(
+      *context_, "ALTER TABLE alter_ie RENAME COLUMN nope TO x");
+  const auto renamed = engine_->Execute(
+      *context_, "ALTER TABLE alter_ie RENAME COLUMN IF EXISTS a TO b");
+
+  ASSERT_TRUE(noop.HasValue()) << engine_->LastError();
+  EXPECT_FALSE(strict_fail.HasValue());
+  EXPECT_EQ(strict_fail.GetStatus(), Status::kNotExists);
+  ASSERT_TRUE(renamed.HasValue()) << engine_->LastError();
+
+  auto res = engine_->Execute(*context_, "SELECT b FROM alter_ie");
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  auto rows = res.Value().Collect();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].value.int_value, 42);
+}
+
+TEST_F(SqlEngineExtraTest, AnalyzeMissingTableReportsTableName) {
+  const auto res = engine_->Execute(*context_, "ANALYZE nope");
+  const std::string err = engine_->LastError();
+
+  EXPECT_FALSE(res.HasValue());
+  EXPECT_EQ(res.GetStatus(), Status::kNotExists);
+  EXPECT_NE(err.find("ANALYZE failed: table nope not found"), std::string::npos)
+      << err;
+}
+
+TEST_F(SqlEngineExtraTest, CreateViewRejectsMissingBaseTableAndColumn) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE view_base_empty (k INT64)");
+
+  const auto missing_tbl = engine_->Execute(
+      *context_, "CREATE VIEW v_missing_tbl AS SELECT * FROM no_such_table");
+  const auto missing_col = engine_->Execute(
+      *context_,
+      "CREATE VIEW v_missing_col AS SELECT nope FROM view_base_empty");
+
+  EXPECT_FALSE(missing_tbl.HasValue());
+  EXPECT_EQ(missing_tbl.GetStatus(), Status::kNotExists);
+  EXPECT_EQ(
+      database_->GetViewDefinition(*context_, "v_missing_tbl").GetStatus(),
+      Status::kNotExists);
+  EXPECT_FALSE(missing_col.HasValue());
+  EXPECT_EQ(missing_col.GetStatus(), Status::kNotExists);
+  EXPECT_EQ(
+      database_->GetViewDefinition(*context_, "v_missing_col").GetStatus(),
+      Status::kNotExists);
+}
+
+TEST_F(SqlEngineExtraTest, DropIndexLifecycleAndIfExists) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE drop_idx_t (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO drop_idx_t VALUES (1, 10), (2, 20)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE INDEX idx_drop_v ON drop_idx_t (v)");
+
+  auto before = database_->GetTable(*context_, "drop_idx_t");
+  ASSERT_TRUE(before.HasValue());
+  ASSERT_EQ(before.Value().IndexCount(), 1U);
+
+  const auto dropped = engine_->Execute(*context_, "DROP INDEX idx_drop_v");
+  ASSERT_TRUE(dropped.HasValue()) << engine_->LastError();
+
+  auto after = database_->GetTable(*context_, "drop_idx_t");
+  ASSERT_TRUE(after.HasValue());
+  EXPECT_EQ(after.Value().IndexCount(), 0U);
+
+  const auto second_drop = engine_->Execute(*context_, "DROP INDEX idx_drop_v");
+  EXPECT_FALSE(second_drop.HasValue());
+  EXPECT_EQ(second_drop.GetStatus(), Status::kNotExists);
+
+  const auto if_exists_drop =
+      engine_->Execute(*context_, "DROP INDEX IF EXISTS idx_drop_v");
+  EXPECT_TRUE(if_exists_drop.HasValue()) << engine_->LastError();
+
+  const auto recreated =
+      engine_->Execute(*context_, "CREATE INDEX idx_drop_v ON drop_idx_t (v)");
+  EXPECT_TRUE(recreated.HasValue()) << engine_->LastError();
+
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE drop_idx_t2 (v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE INDEX idx_drop_v ON drop_idx_t2 (v)");
+  const auto ambiguous = engine_->Execute(*context_, "DROP INDEX idx_drop_v");
+  EXPECT_FALSE(ambiguous.HasValue());
+  EXPECT_EQ(ambiguous.GetStatus(), Status::kConflicts);
+}
+
 }  // namespace tinylamb

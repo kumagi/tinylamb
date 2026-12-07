@@ -2139,4 +2139,63 @@ TEST_F(TableTest, CreateIndexRejectsOutOfRangeIncludeColumn) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(TableTest, OversizedIncludePayloadReturnsTooBigDataInsteadOfAborting) {
+  const std::string max_ok(65535, 'A');
+  const std::string too_big(65536, 'B');
+
+  for (const IndexMode mode : {IndexMode::kNonUnique, IndexMode::kUnique}) {
+    const std::string tbl_name =
+        mode == IndexMode::kNonUnique ? "inc_big_nonuniq" : "inc_big_uniq";
+    Schema schema(tbl_name, {Column("a", ValueType::kInt64),
+                             Column("s", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = rs_->BeginContext();
+      ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+      ASSERT_SUCCESS(
+          rs_->CreateIndex(ctx, tbl_name, IndexSchema("cov", {0}, {1}, mode)));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, tbl_name));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, ok_pos,
+        tbl.Insert(ctx.txn_, Row{Value(1), Value(std::string(max_ok))}));
+
+    const StatusOr<RowPosition> ins_big =
+        tbl.Insert(ctx.txn_, Row{Value(2), Value(std::string(too_big))});
+    const StatusOr<RowPosition> upd_big = tbl.Update(
+        ctx.txn_, ok_pos, Row{Value(1), Value(std::string(too_big))});
+
+    EXPECT_EQ(ins_big.GetStatus(), Status::kTooBigData);
+    EXPECT_EQ(upd_big.GetStatus(), Status::kTooBigData);
+    ASSERT_SUCCESS_AND_EQ(tbl.Read(ctx.txn_, ok_pos),
+                          Row({Value(1), Value(std::string(max_ok))}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const std::string backfill_name = "inc_big_backfill";
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    Schema schema(backfill_name, {Column("a", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)});
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, backfill_name));
+    ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(1), Value(std::string(too_big))})
+                    .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginContext();
+  const Status backfill_nonuniq =
+      rs_->CreateIndex(ctx, backfill_name,
+                       IndexSchema("cov_nu", {0}, {1}, IndexMode::kNonUnique));
+  const Status backfill_uniq = rs_->CreateIndex(
+      ctx, backfill_name, IndexSchema("cov_u", {0}, {1}, IndexMode::kUnique));
+
+  EXPECT_EQ(backfill_nonuniq, Status::kTooBigData);
+  EXPECT_EQ(backfill_uniq, Status::kTooBigData);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

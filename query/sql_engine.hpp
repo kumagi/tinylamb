@@ -37,6 +37,7 @@ class DropMaterializedViewStatement;
 class CreateViewStatement;
 class DropViewStatement;
 class CreateIndexStatement;
+class DropIndexStatement;
 class AlterTableStatement;
 class InsertStatement;
 class UpdateStatement;
@@ -230,6 +231,8 @@ class SqlEngine {
                                      const DropViewStatement& drop);
   StatusOr<Executor> ExecuteCreateIndex(TransactionContext& ctx,
                                         const CreateIndexStatement& create);
+  StatusOr<Executor> ExecuteDropIndex(TransactionContext& ctx,
+                                      const DropIndexStatement& drop);
   StatusOr<Executor> ExecuteAlterTable(TransactionContext& ctx,
                                        const AlterTableStatement& alter);
 

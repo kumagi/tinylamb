@@ -1543,6 +1543,7 @@ StatusOr<std::unique_ptr<Statement>> BindStatementLiterals(
     }
     case StatementType::kCreateTable:
     case StatementType::kCreateIndex:
+    case StatementType::kDropIndex:
     case StatementType::kCreateView:
     case StatementType::kDropView:
     case StatementType::kDropTable:

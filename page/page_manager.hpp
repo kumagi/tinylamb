@@ -308,6 +308,8 @@ struct LsmTreeState {
 // along with fuzzy checkpointing and commit-filtered fuzzy recovery.
 class PageManager {
  public:
+  static constexpr uint32_t kFuzzyCheckpointVersion = 5;
+
   static StatusOr<std::unique_ptr<PageManager>> Create(
       std::string_view db_name, size_t capacity = 0,
       bool initialize_meta = true);

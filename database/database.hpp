@@ -160,6 +160,8 @@ class Database final : public CatalogReader {
                                                       std::string_view name);
   Status DeleteMaterializedViewDefinition(TransactionContext& ctx,
                                           std::string_view name);
+  StatusOr<std::vector<std::string>> ListMaterializedViewDefinitions(
+      TransactionContext& ctx);
 
   // (Non-materialized) view definition records, persisted like the
   // materialized ones under their own reserved prefix, plus a newline-joined
@@ -182,6 +184,8 @@ class Database final : public CatalogReader {
   Status CreateVectorIndex(TransactionContext& ctx,
                            std::string_view schema_name, const IndexSchema& idx,
                            const HnswParams& params = {});
+  Status DropIndex(TransactionContext& ctx, std::string_view index_name,
+                   std::string_view table_name = {});
 
   // ALTER TABLE ... RENAME TO: a catalog-level operation (the Table value
   // is re-serialized under the new canonical name; data and index pages are

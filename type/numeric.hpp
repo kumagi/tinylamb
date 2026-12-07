@@ -104,6 +104,12 @@ class Numeric128 {
                                                      const Numeric128& rhs);
   [[nodiscard]] static StatusOr<Numeric128> Divide(const Numeric128& lhs,
                                                    const Numeric128& rhs);
+  // Exact truncated-toward-zero integer quotient (SQL DIV) and remainder
+  // (SQL MOD / %) without intermediate rounding.
+  [[nodiscard]] static StatusOr<Numeric128> IntDiv(const Numeric128& lhs,
+                                                   const Numeric128& rhs);
+  [[nodiscard]] static StatusOr<Numeric128> Mod(const Numeric128& lhs,
+                                                const Numeric128& rhs);
   [[nodiscard]] StatusOr<Numeric128> Negate() const;
   [[nodiscard]] StatusOr<Numeric128> Abs() const;
   [[nodiscard]] StatusOr<Numeric128> Floor() const;
@@ -143,6 +149,10 @@ class Numeric128 {
   // Canonical decimal formatting without trailing fractional zeros and without
   // scientific notation (e.g. "1.5", "0", "-0.01", "123456789012345678901").
   [[nodiscard]] std::string ToString() const;
+  // PostgreSQL-compatible decimal formatting preserving `scale_` fractional
+  // digits (e.g. Zero(5) -> "0.00000", 10 with scale 9 -> "10.000000000"),
+  // matching the `dscale` emitted by ToPgBinary().
+  [[nodiscard]] std::string ToPgText() const;
   [[nodiscard]] double ToDouble() const;
   // Converts to int64_t using half-away-from-zero rounding and range checking.
   [[nodiscard]] StatusOr<int64_t> TryToInt64() const;

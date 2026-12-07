@@ -813,10 +813,9 @@ bool IsLoopbackListenAddress(std::string_view address) {
 }
 
 std::string StatusMessage(const Status& status) {
-  // P1268: build the string directly. The ostringstream round-trip through
-  // operator<< produced the exact same text (Status's operator<< delegates
-  // to ToString) but allocated a second full copy plus stream bookkeeping on
-  // every error path.
+  if (!status.GetMessage().empty()) {
+    return status.GetMessage();
+  }
   return ToString(status);
 }
 
@@ -1277,6 +1276,8 @@ std::string CommandTag(StatementType type, int64_t affected_rows) {
       return "CREATE TABLE";
     case StatementType::kCreateIndex:
       return "CREATE INDEX";
+    case StatementType::kDropIndex:
+      return "DROP INDEX";
     case StatementType::kDropTable:
       return "DROP TABLE";
     case StatementType::kAlterTable:
@@ -1853,6 +1854,9 @@ class PostgresServer::
     std::unique_ptr<TransactionContext> owned_txn;
     std::unique_ptr<TransactionContext> implicit_txn;
     std::unique_ptr<QueryResult> result;
+    std::deque<DataChunk> buffered_chunks;
+    bool buffered_complete{false};
+    Status buffered_error{Status::kSuccess};
     DataChunk chunk;
     size_t chunk_row_offset{0};
     size_t chunk_row_count{0};
@@ -2296,6 +2300,420 @@ class PostgresServer::
         // Leave as kNull (text fallback) if static typing cannot resolve.
       }
     }
+  }
+
+  static size_t EstimateChunkBytes(const DataChunk& chunk) {
+    size_t bytes = chunk.Size() * sizeof(RowPosition);
+    for (size_t col = 0; col < chunk.ColumnCount(); ++col) {
+      const ColumnVector& cv = chunk.ColumnAt(col);
+      bytes += cv.NullBitmap().size() * sizeof(uint64_t);
+      bytes += cv.IntegerData().size() * sizeof(int64_t);
+      bytes += cv.DoubleData().size() * sizeof(double);
+      for (const std::string& s : cv.StringData()) {
+        bytes += sizeof(std::string) + s.size();
+      }
+      bytes += 64;
+    }
+    return bytes;
+  }
+
+  static constexpr size_t kMaxSuspendedPortalBufferBytes = 64U << 20;  // 64 MiB
+
+  static size_t PullNextStreamBatch(ActiveSelectStream* stream) {
+    if (!stream->buffered_chunks.empty()) {
+      stream->chunk = std::move(stream->buffered_chunks.front());
+      stream->buffered_chunks.pop_front();
+      return stream->chunk.Size();
+    }
+    if (stream->buffered_complete || stream->result == nullptr) {
+      return 0;
+    }
+    return stream->result->NextBatch(&stream->chunk);
+  }
+
+  static bool PullNextStreamRow(ActiveSelectStream* stream, Row* row) {
+    if (stream->chunk_row_offset < stream->chunk_row_count) {
+      *row = stream->chunk.RowAt(stream->chunk_row_offset++);
+      return true;
+    }
+    while (!stream->buffered_chunks.empty()) {
+      stream->chunk = std::move(stream->buffered_chunks.front());
+      stream->buffered_chunks.pop_front();
+      stream->chunk_row_offset = 0;
+      stream->chunk_row_count = stream->chunk.Size();
+      if (stream->chunk_row_count > 0) {
+        *row = stream->chunk.RowAt(stream->chunk_row_offset++);
+        return true;
+      }
+    }
+    if (stream->buffered_complete || stream->result == nullptr) {
+      return false;
+    }
+    return stream->result->Next(row);
+  }
+
+  static Status StreamResultStatus(const ActiveSelectStream& stream) {
+    if (stream.buffered_complete) {
+      return stream.buffered_error;
+    }
+    if (stream.result != nullptr) {
+      return stream.result->GetStatus();
+    }
+    return Status::kSuccess;
+  }
+
+  // Drains remaining result batches into memory (up to
+  // kMaxSuspendedPortalBufferBytes) and destroys `stream->result` before
+  // returning PortalSuspended. This releases executor resources (notably
+  // IndexScanIterator's shared index mutation gate) so concurrent sessions'
+  // DML on the same or hash-colliding index shards is not blocked while a
+  // client pauses between Execute calls (issue #39138).
+  static void DetachResultForSuspend(ActiveSelectStream* stream) {
+    if (stream == nullptr || stream->result == nullptr ||
+        stream->buffered_complete) {
+      return;
+    }
+    size_t buffered_bytes = EstimateChunkBytes(stream->chunk);
+    for (const DataChunk& queued : stream->buffered_chunks) {
+      buffered_bytes += EstimateChunkBytes(queued);
+    }
+    while (buffered_bytes < kMaxSuspendedPortalBufferBytes) {
+      DataChunk next;
+      const size_t rows = stream->result->NextBatch(&next);
+      if (rows == 0) {
+        stream->buffered_error = stream->result->GetStatus();
+        stream->buffered_complete = true;
+        stream->result.reset();
+        return;
+      }
+      buffered_bytes += EstimateChunkBytes(next);
+      stream->buffered_chunks.push_back(std::move(next));
+    }
+  }
+
+  static void ExpandSelectListNamesFromAst(
+      const SelectStatement& sel,
+      const std::unordered_map<std::string, std::shared_ptr<SelectStatement>>&
+          outer_ctes,
+      std::vector<std::string>* out, int depth = 0) {
+    if (depth > 16) {
+      return;
+    }
+    std::unordered_map<std::string, std::shared_ptr<SelectStatement>> ctes =
+        outer_ctes;
+    for (const auto& [name, cte_stmt] : sel.WithQueries()) {
+      ctes[AsciiToLower(name)] = cte_stmt;
+    }
+    const auto eq_ci = [](std::string_view a, std::string_view b) {
+      return AsciiToLower(a) == AsciiToLower(b);
+    };
+    for (const NamedExpression& item : sel.SelectList()) {
+      if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
+          item.expression->AsColumnValue().GetColumnName().name == "*") {
+        const std::string& qualifier =
+            item.expression->AsColumnValue().GetColumnName().schema;
+        for (const SelectSource& src : sel.Sources()) {
+          const std::string rel = !src.alias.empty() ? src.alias : src.table;
+          if (!qualifier.empty() && !eq_ci(qualifier, src.alias) &&
+              !eq_ci(qualifier, src.table)) {
+            continue;
+          }
+          std::vector<std::string> expanded;
+          if (src.query != nullptr) {
+            ExpandSelectListNamesFromAst(*src.query, ctes, &expanded,
+                                         depth + 1);
+          } else if (!src.table.empty()) {
+            const auto cte_it = ctes.find(AsciiToLower(src.table));
+            if (cte_it != ctes.end() && cte_it->second != nullptr) {
+              ExpandSelectListNamesFromAst(*cte_it->second, ctes, &expanded,
+                                           depth + 1);
+            }
+          }
+          for (std::string& col_name : expanded) {
+            if (item.star_modifiers) {
+              bool excluded = false;
+              for (const std::string& ex :
+                   item.star_modifiers->except_columns) {
+                const size_t dot = ex.find('.');
+                if (dot != std::string::npos) {
+                  if (eq_ci(std::string_view(ex).substr(0, dot), rel) &&
+                      eq_ci(std::string_view(ex).substr(dot + 1), col_name)) {
+                    excluded = true;
+                    break;
+                  }
+                } else if (eq_ci(ex, col_name)) {
+                  excluded = true;
+                  break;
+                }
+              }
+              if (excluded) {
+                continue;
+              }
+            }
+            out->push_back(std::move(col_name));
+          }
+        }
+      } else if (!item.name.empty()) {
+        out->push_back(item.name);
+      } else if (item.expression &&
+                 item.expression->Type() == TypeTag::kColumnValue) {
+        out->push_back(item.expression->AsColumnValue().GetColumnName().name);
+      } else {
+        out->emplace_back(item.expression ? item.expression->ToString()
+                                          : "?column?");
+      }
+    }
+  }
+
+  static std::vector<std::string> ResolveResultColumnNames(
+      std::string_view sql, const QueryResult& result) {
+    std::vector<std::string> names = result.ColumnNames();
+    const std::vector<Column>& cols = result.Columns();
+    const auto is_unresolved = [](const std::string& n) {
+      return n.empty() || n == "*";
+    };
+    const bool had_star = std::ranges::any_of(
+        names, [](const std::string& n) { return n == "*"; });
+    const bool has_unresolved = std::ranges::any_of(names, is_unresolved);
+    const bool width_mismatch = !cols.empty() && names.size() != cols.size();
+    if (!has_unresolved && !width_mismatch) {
+      return names;
+    }
+    if (!cols.empty()) {
+      if (names.size() != cols.size() || had_star) {
+        std::vector<std::string> resolved;
+        resolved.reserve(cols.size());
+        for (size_t i = 0; i < cols.size(); ++i) {
+          const std::string& col_name = cols[i].Name().name;
+          if (!col_name.empty() && col_name != "*") {
+            resolved.push_back(col_name);
+          } else if (i < names.size() && !is_unresolved(names[i])) {
+            resolved.push_back(names[i]);
+          } else {
+            resolved.emplace_back();
+          }
+        }
+        names = std::move(resolved);
+      } else {
+        for (size_t i = 0; i < names.size(); ++i) {
+          if (names[i].empty() && !cols[i].Name().name.empty()) {
+            names[i] = cols[i].Name().name;
+          }
+        }
+      }
+    }
+    if (!std::ranges::any_of(names, is_unresolved)) {
+      return names;
+    }
+    if (!sql.empty()) {
+      const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+      if (parsed.ok) {
+        auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+        if (ast.HasValue() && ast.Value() != nullptr) {
+          const std::string_view visit_sql =
+              parsed.source_sql.empty() ? sql
+                                        : std::string_view(parsed.source_sql);
+          auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
+          if (visited.HasValue() && visited.Value() != nullptr &&
+              visited.Value()->Type() == StatementType::kSelect) {
+            const auto& select =
+                static_cast<const SelectStatement&>(*visited.Value());
+            std::vector<std::string> ast_names;
+            ExpandSelectListNamesFromAst(select, {}, &ast_names);
+            if (!ast_names.empty()) {
+              if (had_star || cols.empty() || ast_names.size() == cols.size()) {
+                return ast_names;
+              }
+              if (ast_names.size() == names.size()) {
+                for (size_t i = 0; i < names.size(); ++i) {
+                  if (is_unresolved(names[i]) && !ast_names[i].empty()) {
+                    names[i] = ast_names[i];
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for (std::string& n : names) {
+      if (n.empty()) {
+        n = "?column?";
+      }
+    }
+    return names;
+  }
+
+  static std::optional<size_t> FindIdentifierPositionInSql(
+      std::string_view sql, std::string_view ident, size_t stmt_byte_offset) {
+    if (ident.empty()) {
+      return std::nullopt;
+    }
+    const std::string needle = AsciiToLower(ident);
+    const auto is_ident_char = [](unsigned char c) {
+      return std::isalnum(c) != 0 || c == '_';
+    };
+    bool in_single = false;
+    bool in_double = false;
+    for (size_t i = 0; i < sql.size(); ++i) {
+      const char ch = sql[i];
+      if (in_single) {
+        if (ch == '\'' && i + 1 < sql.size() && sql[i + 1] == '\'') {
+          ++i;
+        } else if (ch == '\'') {
+          in_single = false;
+        }
+        continue;
+      }
+      if (in_double) {
+        if (ch == '"') {
+          in_double = false;
+        }
+        continue;
+      }
+      if (ch == '\'') {
+        in_single = true;
+        continue;
+      }
+      if (ch == '"') {
+        in_double = true;
+        continue;
+      }
+      if (i + needle.size() <= sql.size()) {
+        const bool left_ok =
+            i == 0 || !is_ident_char(static_cast<unsigned char>(sql[i - 1]));
+        const bool right_ok =
+            i + needle.size() == sql.size() ||
+            !is_ident_char(static_cast<unsigned char>(sql[i + needle.size()]));
+        if (left_ok && right_ok &&
+            AsciiToLower(sql.substr(i, needle.size())) == needle) {
+          return stmt_byte_offset + i + 1;  // 1-based PostgreSQL position
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  void EnrichUndefinedColumnError(std::string_view sql, TransactionContext* ctx,
+                                  size_t stmt_byte_offset,
+                                  std::string_view sqlstate,
+                                  std::string* message,
+                                  std::optional<size_t>* position) const {
+    if (sqlstate != "42703" || message == nullptr) {
+      return;
+    }
+    if (!message->empty() && *message != "NotExists") {
+      return;
+    }
+    if (!sql.empty() && ctx != nullptr) {
+      const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+      if (parsed.ok) {
+        auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+        if (ast.HasValue() && ast.Value() != nullptr) {
+          const std::string_view visit_sql =
+              parsed.source_sql.empty() ? sql
+                                        : std::string_view(parsed.source_sql);
+          auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
+          if (visited.HasValue() && visited.Value() != nullptr &&
+              visited.Value()->Type() == StatementType::kSelect) {
+            const auto& select =
+                static_cast<const SelectStatement&>(*visited.Value());
+            std::unordered_set<std::string> known_unqualified;
+            std::unordered_set<std::string> known_qualified;
+            bool all_sources_known = !select.Sources().empty();
+            for (const SelectSource& src : select.Sources()) {
+              const std::string rel =
+                  AsciiToLower(src.alias.empty() ? src.table : src.alias);
+              if (src.query != nullptr) {
+                std::vector<std::string> sub_names;
+                ExpandSelectListNamesFromAst(*src.query, select.WithQueries(),
+                                             &sub_names);
+                for (const std::string& cn : sub_names) {
+                  const std::string lower = AsciiToLower(cn);
+                  known_unqualified.insert(lower);
+                  if (!rel.empty()) {
+                    known_qualified.insert(rel + "." + lower);
+                  }
+                }
+              } else if (!src.table.empty() &&
+                         src.table.find('`') == std::string::npos) {
+                SqlEngine schema_engine(*database_);
+                StatusOr<QueryResult> tbl_res = ExecuteServerSql(
+                    schema_engine, *ctx,
+                    "SELECT * FROM `" + src.table + "` LIMIT 0");
+                if (tbl_res.HasValue()) {
+                  for (const Column& col : tbl_res.Value().Columns()) {
+                    const std::string lower = AsciiToLower(col.Name().name);
+                    known_unqualified.insert(lower);
+                    if (!rel.empty()) {
+                      known_qualified.insert(rel + "." + lower);
+                    }
+                  }
+                } else {
+                  all_sources_known = false;
+                }
+              } else {
+                all_sources_known = false;
+              }
+            }
+            if (all_sources_known) {
+              std::optional<ColumnName> missing;
+              const auto check_expr = [&](const Expression& expr) {
+                if (!expr || missing.has_value()) {
+                  return;
+                }
+                for (const ColumnName& cn : expr->TouchedColumns()) {
+                  if (cn.name.empty() || cn.name == "*") {
+                    continue;
+                  }
+                  const std::string lower_name = AsciiToLower(cn.name);
+                  if (!cn.schema.empty()) {
+                    const std::string key =
+                        AsciiToLower(cn.schema) + "." + lower_name;
+                    if (!known_qualified.contains(key)) {
+                      missing = cn;
+                      return;
+                    }
+                  } else if (!known_unqualified.contains(lower_name)) {
+                    missing = cn;
+                    return;
+                  }
+                }
+              };
+              for (const NamedExpression& item : select.SelectList()) {
+                check_expr(item.expression);
+              }
+              check_expr(select.WhereClause());
+              for (const NamedExpression& item : select.SelectList()) {
+                if (!item.name.empty()) {
+                  known_unqualified.insert(AsciiToLower(item.name));
+                }
+              }
+              for (const Expression& g : select.GroupBy()) {
+                check_expr(g);
+              }
+              check_expr(select.Having());
+              for (const auto& term : select.OrderBy()) {
+                check_expr(term.expression);
+              }
+              if (missing.has_value()) {
+                const std::string display =
+                    missing->schema.empty()
+                        ? missing->name
+                        : (missing->schema + "." + missing->name);
+                *message = "column \"" + display + "\" does not exist";
+                if (position != nullptr && !position->has_value()) {
+                  *position = FindIdentifierPositionInSql(sql, missing->name,
+                                                          stmt_byte_offset);
+                }
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+    *message = "column does not exist";
   }
 
   static bool ResultTypesMatch(const std::vector<ValueType>& expected,
@@ -3437,9 +3855,10 @@ class PostgresServer::
 
   void FailExtendedProtocol(Client& client, std::string_view message,
                             std::string_view sqlstate,
-                            bool abort_tx_block = true) {
+                            bool abort_tx_block = true,
+                            std::optional<size_t> position = std::nullopt) {
     client.extended_query_failed = true;
-    Queue(client, pgwire::ErrorResponse(message, sqlstate));
+    Queue(client, pgwire::ErrorResponse(message, sqlstate, "ERROR", position));
     if (abort_tx_block) {
       AbortExtendedImplicitTransaction(client);
       AbortTransactionForProtocolViolation(client);
@@ -3571,16 +3990,19 @@ class PostgresServer::
             StatusOr<QueryResult> executed =
                 ExecuteServerSql(engine, *ctx, probe_sql);
             if (!executed.HasValue()) {
-              const std::string error =
-                  engine.LastError().empty()
-                      ? StatusMessage(executed.GetStatus())
-                      : engine.LastError();
+              std::string error = engine.LastError().empty()
+                                      ? StatusMessage(executed.GetStatus())
+                                      : engine.LastError();
               if (!has_untyped_param ||
                   IsSchemaOrSyntaxError(executed.GetStatus(), error)) {
-                FailExtendedProtocol(client, error,
-                                     ServerSqlStateForStatus(
-                                         executed.GetStatus(), error, "42601",
-                                         engine.LastStatementType()));
+                const std::string_view sqlstate = ServerSqlStateForStatus(
+                    executed.GetStatus(), error, "42601",
+                    engine.LastStatementType());
+                std::optional<size_t> position;
+                EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
+                                           &position);
+                FailExtendedProtocol(client, error, sqlstate,
+                                     /*abort_tx_block=*/true, position);
                 return;
               }
             } else if (const auto stmt_type = executed.Value().Statement();
@@ -3715,10 +4137,13 @@ class PostgresServer::
             if (executed.HasValue()) {
               const QueryResult& result = executed.Value();
               if (result.Statement() &&
-                  *result.Statement() == StatementType::kSelect &&
-                  msg.result_formats.size() != result.ColumnNames().size()) {
-                format_mismatch = true;
-                col_count = result.ColumnNames().size();
+                  *result.Statement() == StatementType::kSelect) {
+                const size_t resolved_cols =
+                    ResolveResultColumnNames(probe_sql, result).size();
+                if (msg.result_formats.size() != resolved_cols) {
+                  format_mismatch = true;
+                  col_count = resolved_cols;
+                }
               }
             }
           }
@@ -3873,19 +4298,22 @@ class PostgresServer::
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *ctx, probe_sql);
         if (!executed.HasValue()) {
-          const std::string error = engine.LastError().empty()
-                                        ? StatusMessage(executed.GetStatus())
-                                        : engine.LastError();
+          std::string error = engine.LastError().empty()
+                                  ? StatusMessage(executed.GetStatus())
+                                  : engine.LastError();
           if (param_count > 0 && has_untyped_param &&
               !IsSchemaOrSyntaxError(executed.GetStatus(), error)) {
             Queue(client, pgwire::ParameterDescription(param_oids));
             Queue(client, pgwire::NoData());
             return;
           }
-          FailExtendedProtocol(
-              client, error,
-              ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                      engine.LastStatementType()));
+          const std::string_view sqlstate = ServerSqlStateForStatus(
+              executed.GetStatus(), error, "42601", engine.LastStatementType());
+          std::optional<size_t> position;
+          EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
+                                     &position);
+          FailExtendedProtocol(client, error, sqlstate,
+                               /*abort_tx_block=*/true, position);
           return;
         }
         bool is_select = false;
@@ -3897,7 +4325,8 @@ class PostgresServer::
           if (result.Statement() &&
               *result.Statement() == StatementType::kSelect) {
             is_select = true;
-            std::vector<std::string> col_names = result.ColumnNames();
+            std::vector<std::string> col_names =
+                ResolveResultColumnNames(probe_sql, result);
             col_count = col_names.size();
             probed_types = result.ColumnTypes();
             ResolveDescribeMetadata(probe_sql, *ctx,
@@ -4003,13 +4432,16 @@ class PostgresServer::
       StatusOr<QueryResult> executed =
           ExecuteServerSql(engine, *ctx, probe_sql);
       if (!executed.HasValue()) {
-        const std::string error = engine.LastError().empty()
-                                      ? StatusMessage(executed.GetStatus())
-                                      : engine.LastError();
-        FailExtendedProtocol(
-            client, error,
-            ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                    engine.LastStatementType()));
+        std::string error = engine.LastError().empty()
+                                ? StatusMessage(executed.GetStatus())
+                                : engine.LastError();
+        const std::string_view sqlstate = ServerSqlStateForStatus(
+            executed.GetStatus(), error, "42601", engine.LastStatementType());
+        std::optional<size_t> position;
+        EnrichUndefinedColumnError(probe_sql, ctx, 0, sqlstate, &error,
+                                   &position);
+        FailExtendedProtocol(client, error, sqlstate, /*abort_tx_block=*/true,
+                             position);
         return;
       }
       bool is_select = false;
@@ -4021,7 +4453,8 @@ class PostgresServer::
         if (result.Statement() &&
             *result.Statement() == StatementType::kSelect) {
           is_select = true;
-          std::vector<std::string> col_names = result.ColumnNames();
+          std::vector<std::string> col_names =
+              ResolveResultColumnNames(probe_sql, result);
           col_count = col_names.size();
           probed_types = result.ColumnTypes();
           ResolveDescribeMetadata(probe_sql, *ctx, portal.source_has_params,
@@ -4138,11 +4571,12 @@ class PostgresServer::
     // extended_query_failed, causing a subsequent Execute to re-run
     // portal.query from scratch. Mark before FailExtendedProtocol because
     // aborting an explicit transaction block erases transaction portals.
-    auto fail_portal = [&](std::string_view message,
-                           std::string_view sqlstate) {
+    auto fail_portal = [&](std::string_view message, std::string_view sqlstate,
+                           std::optional<size_t> position = std::nullopt) {
       portal.completed = true;
       AbortStream(client, portal.stream);
-      FailExtendedProtocol(client, message, sqlstate);
+      FailExtendedProtocol(client, message, sqlstate, /*abort_tx_block=*/true,
+                           position);
     };
     if (portal.cancelled) {
       portal.cancelled = false;
@@ -4179,9 +4613,9 @@ class PostgresServer::
         while (sent_this_call < msg.max_rows) {
           if (stream->chunk_row_offset >= stream->chunk_row_count) {
             stream->chunk_row_offset = 0;
-            stream->chunk_row_count = stream->result->NextBatch(&stream->chunk);
+            stream->chunk_row_count = PullNextStreamBatch(stream.get());
             if (stream->chunk_row_count == 0) {
-              const Status st = stream->result->GetStatus();
+              const Status st = StreamResultStatus(*stream);
               if (st != Status::kSuccess) {
                 fail_stream(st.GetMessage(),
                             ServerSqlStateForStatus(st, {}, "XX000"));
@@ -4303,9 +4737,9 @@ class PostgresServer::
         bool exhausted = false;
         if (stream->chunk_row_offset >= stream->chunk_row_count) {
           stream->chunk_row_offset = 0;
-          stream->chunk_row_count = stream->result->NextBatch(&stream->chunk);
+          stream->chunk_row_count = PullNextStreamBatch(stream.get());
           if (stream->chunk_row_count == 0) {
-            const Status st = stream->result->GetStatus();
+            const Status st = StreamResultStatus(*stream);
             if (st != Status::kSuccess) {
               fail_stream(st.GetMessage(),
                           ServerSqlStateForStatus(st, {}, "XX000"));
@@ -4359,6 +4793,7 @@ class PostgresServer::
           Queue(client, wire);
           return;
         }
+        DetachResultForSuspend(stream.get());
         wire += pgwire::PortalSuspended();
         if (stream->owned_txn) {
           RecordReplyDependency(client, *stream->owned_txn);
@@ -4720,9 +5155,10 @@ class PostgresServer::
       client.session_has_temp_objects = true;
     }
     std::optional<QueryResult> result;
-    auto fail_exec = [&](std::string_view message, std::string_view sqlstate) {
+    auto fail_exec = [&](std::string_view message, std::string_view sqlstate,
+                         std::optional<size_t> position = std::nullopt) {
       result.reset();
-      fail_portal(message, sqlstate);
+      fail_portal(message, sqlstate, position);
     };
     try {
       ScopedSqlCpuAffinity sql_affinity;
@@ -4732,12 +5168,17 @@ class PostgresServer::
       StatusOr<QueryResult> executed =
           ExecuteServerSql(engine, *context, stmt.text);
       if (!executed.HasValue()) {
-        const std::string error = engine.LastError().empty()
-                                      ? StatusMessage(executed.GetStatus())
-                                      : engine.LastError();
-        fail_exec(error,
-                  ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                          engine.LastStatementType()));
+        std::string error = engine.LastError().empty()
+                                ? StatusMessage(executed.GetStatus())
+                                : engine.LastError();
+        const std::string_view sqlstate = ServerSqlStateForStatus(
+            executed.GetStatus(), error, "42601", engine.LastStatementType());
+        std::optional<size_t> position =
+            StatementErrorPosition(engine, stmt, error);
+        EnrichUndefinedColumnError(stmt.text, context,
+                                   stmt.position > 0 ? stmt.position - 1 : 0,
+                                   sqlstate, &error, &position);
+        fail_exec(error, sqlstate, position);
         return;
       }
       result.emplace(std::move(executed.Value()));
@@ -4763,7 +5204,8 @@ class PostgresServer::
             expected_types = &*stmt_types;
           }
         }
-        std::vector<std::string> col_names = result->ColumnNames();
+        std::vector<std::string> col_names =
+            ResolveResultColumnNames(stmt.text, *result);
         std::vector<ValueType> col_types = result->ColumnTypes();
         ResolveDescribeMetadata(stmt.text, *context, portal.source_has_params,
                                 &col_names, &col_types);
@@ -5255,14 +5697,17 @@ class PostgresServer::
       StatusOr<QueryResult> executed = ExecuteServerSql(engine, *context, sql);
       if (!executed.HasValue()) {
         active_txn_guard.Reset();
-        const std::string error = engine.LastError().empty()
-                                      ? StatusMessage(executed.GetStatus())
-                                      : engine.LastError();
-        FailStatement(
-            client, automatic, implicit, error,
-            ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                    engine.LastStatementType()),
-            StatementErrorPosition(engine, statement, error));
+        std::string error = engine.LastError().empty()
+                                ? StatusMessage(executed.GetStatus())
+                                : engine.LastError();
+        const std::string_view sqlstate = ServerSqlStateForStatus(
+            executed.GetStatus(), error, "42601", engine.LastStatementType());
+        std::optional<size_t> position =
+            StatementErrorPosition(engine, statement, error);
+        EnrichUndefinedColumnError(
+            sql, context, statement.position > 0 ? statement.position - 1 : 0,
+            sqlstate, &error, &position);
+        FailStatement(client, automatic, implicit, error, sqlstate, position);
         return false;
       }
       // `result` keeps the statement executor alive, and that executor
@@ -5287,7 +5732,7 @@ class PostgresServer::
       }
       if (type == StatementType::kSelect) {
         auto stream = std::make_unique<ActiveSelectStream>();
-        stream->column_names = result->ColumnNames();
+        stream->column_names = ResolveResultColumnNames(sql, *result);
         stream->column_types = result->ColumnTypes();
         stream->columns = result->Columns();
         AnnotateBooleanColumnsFromSql(sql, stream->column_names,
@@ -5596,9 +6041,9 @@ class PostgresServer::
         }
         if (stream->chunk_row_offset >= stream->chunk_row_count) {
           stream->chunk_row_offset = 0;
-          stream->chunk_row_count = stream->result->NextBatch(&stream->chunk);
+          stream->chunk_row_count = PullNextStreamBatch(stream);
           if (stream->chunk_row_count == 0) {
-            Status st = stream->result->GetStatus();
+            Status st = StreamResultStatus(*stream);
             if (st != Status::kSuccess) {
               return st;
             }
@@ -5662,8 +6107,8 @@ class PostgresServer::
         return StatusError(StatusCode::kQueryCanceled,
                            "canceling statement due to user request");
       }
-      if (!stream->result->Next(&row)) {
-        Status st = stream->result->GetStatus();
+      if (!PullNextStreamRow(stream, &row)) {
+        Status st = StreamResultStatus(*stream);
         if (st != Status::kSuccess) {
           return st;
         }
@@ -6070,16 +6515,19 @@ class PostgresServer::
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
-          const std::string error = engine.LastError().empty()
-                                        ? StatusMessage(executed.GetStatus())
-                                        : engine.LastError();
-          Queue(
-              client,
-              pgwire::ErrorResponse(
-                  error,
-                  ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                          engine.LastStatementType()),
-                  "ERROR", StatementErrorPosition(engine, statement, error)));
+          std::string error = engine.LastError().empty()
+                                  ? StatusMessage(executed.GetStatus())
+                                  : engine.LastError();
+          const std::string_view sqlstate = ServerSqlStateForStatus(
+              executed.GetStatus(), error, "42601", engine.LastStatementType());
+          std::optional<size_t> position =
+              StatementErrorPosition(engine, statement, error);
+          EnrichUndefinedColumnError(
+              statement.text, context.get(),
+              statement.position > 0 ? statement.position - 1 : 0, sqlstate,
+              &error, &position);
+          Queue(client,
+                pgwire::ErrorResponse(error, sqlstate, "ERROR", position));
           ok = false;
           break;
         }
@@ -6093,7 +6541,8 @@ class PostgresServer::
           break;
         }
         auto next_stream = std::make_unique<ActiveSelectStream>();
-        next_stream->column_names = next_res.ColumnNames();
+        next_stream->column_names =
+            ResolveResultColumnNames(statement.text, next_res);
         next_stream->column_types = next_res.ColumnTypes();
         next_stream->columns = next_res.Columns();
         AnnotateBooleanColumnsFromSql(statement.text, next_stream->column_names,
@@ -7678,14 +8127,18 @@ class PostgresServer::
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
-          const std::string error = engine.LastError().empty()
-                                        ? StatusMessage(executed.GetStatus())
-                                        : engine.LastError();
-          response += pgwire::ErrorResponse(
-              error,
-              ServerSqlStateForStatus(executed.GetStatus(), error, "42601",
-                                      engine.LastStatementType()),
-              "ERROR", StatementErrorPosition(engine, statement, error));
+          std::string error = engine.LastError().empty()
+                                  ? StatusMessage(executed.GetStatus())
+                                  : engine.LastError();
+          const std::string_view sqlstate = ServerSqlStateForStatus(
+              executed.GetStatus(), error, "42601", engine.LastStatementType());
+          std::optional<size_t> position =
+              StatementErrorPosition(engine, statement, error);
+          EnrichUndefinedColumnError(
+              statement.text, context.get(),
+              statement.position > 0 ? statement.position - 1 : 0, sqlstate,
+              &error, &position);
+          response += pgwire::ErrorResponse(error, sqlstate, "ERROR", position);
           ok = false;
           break;
         }
@@ -7699,7 +8152,7 @@ class PostgresServer::
           break;
         }
         auto stream = std::make_unique<ActiveSelectStream>();
-        stream->column_names = result.ColumnNames();
+        stream->column_names = ResolveResultColumnNames(statement.text, result);
         stream->column_types = result.ColumnTypes();
         stream->columns = result.Columns();
         AnnotateBooleanColumnsFromSql(statement.text, stream->column_names,

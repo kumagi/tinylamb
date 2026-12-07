@@ -2993,10 +2993,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (r.IsZero()) {
         return StatusError(StatusCode::kIsInfinity, "division by zero in MOD");
       }
-      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
-      ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
-      ASSIGN_OR_RETURN(Numeric128, prod, Numeric128::Multiply(qt, r));
-      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Subtract(l, prod));
+      ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(l, r));
       return Value::Numeric(rem);
     }
     if (values[0].type == ValueType::kInt64 &&
@@ -3464,8 +3461,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (r.IsZero()) {
         return StatusError(StatusCode::kIsInfinity, "division by zero in DIV");
       }
-      ASSIGN_OR_RETURN(Numeric128, q, Numeric128::Divide(l, r));
-      ASSIGN_OR_RETURN(Numeric128, qt, q.Trunc(0));
+      ASSIGN_OR_RETURN(Numeric128, qt, Numeric128::IntDiv(l, r));
       return Value::Numeric(qt);
     }
     ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], "DIV"));
