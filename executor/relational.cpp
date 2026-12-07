@@ -324,11 +324,27 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   // Evaluate the non-recursive head once, then bind the CTE name to only the
   // previous round's delta while evaluating each recursive branch.  This is
   // the work-table contract that the old merge omitted entirely.
-  SelectStatement anchor = body;
-  anchor.ClearUnionAll();
-  anchor.SetOrderBy({});
-  anchor.SetLimit(std::nullopt);
-  anchor.SetOffset(0);
+  // When the recursive CTE body has a parenthesized non-recursive set-op
+  // anchor (e.g. `(SELECT 1 UNION ALL SELECT 20) UNION ALL SELECT ... FROM
+  // q1`), evaluate `tree->first` intact as the anchor and take the top-level
+  // `tree->branches` as the remaining terms so parenthesized set-op semantics
+  // are preserved and inner anchor branches are not re-evaluated.
+  const bool use_grouped_tree =
+      body.GetSetOperationTree() != nullptr &&
+      body.GetSetOperationTree()->grouped &&
+      body.GetSetOperationTree()->first != nullptr &&
+      !StatementReferencesCte(*body.GetSetOperationTree()->first, name);
+  const std::vector<std::shared_ptr<SelectStatement>>& union_branches =
+      use_grouped_tree ? body.GetSetOperationTree()->branches : body.UnionAll();
+
+  SelectStatement anchor =
+      use_grouped_tree ? *body.GetSetOperationTree()->first : body;
+  if (!use_grouped_tree) {
+    anchor.ClearUnionAll();
+    anchor.SetOrderBy({});
+    anchor.SetLimit(std::nullopt);
+    anchor.SetOffset(0);
+  }
   ASSIGN_OR_RETURN(Relation, anchor_result,
                    (ExecuteQuery(context, anchor, outer, inherited_ctes)));
   RETURN_IF_FAIL(anchor_result.FinishSpill());
@@ -338,9 +354,23 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   // Per-term column matching: the set-operation metadata is per pair, so one
   // body may mix positional and BY NAME pairs.
   std::vector<SetOperationMatch> term_matches;
-  term_matches.reserve(body.UnionAll().size());
-  for (size_t index = 0; index < body.UnionAll().size(); ++index) {
-    term_matches.push_back(body.MatchFor(index));
+  term_matches.reserve(union_branches.size());
+  for (size_t index = 0; index < union_branches.size(); ++index) {
+    if (use_grouped_tree) {
+      const auto& tree_matches = body.GetSetOperationTree()->matches;
+      if (index < tree_matches.size() &&
+          (body.HasExplicitMatches() || tree_matches[index].by_name ||
+           tree_matches[index].corresponding ||
+           !tree_matches[index].columns.empty())) {
+        term_matches.push_back(tree_matches[index]);
+      } else {
+        SetOperationMatch fallback;
+        fallback.by_name = body.UnionByName();
+        term_matches.push_back(fallback);
+      }
+    } else {
+      term_matches.push_back(body.MatchFor(index));
+    }
   }
   const bool any_name_matching =
       std::ranges::any_of(term_matches, NameMatchedUnion);
@@ -363,8 +393,8 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
         continue;
       }
       std::optional<std::vector<std::string>> term_names;
-      if (body.UnionAll()[index] != nullptr) {
-        term_names = StaticTermNames(*body.UnionAll()[index]);
+      if (union_branches[index] != nullptr) {
+        term_names = StaticTermNames(*union_branches[index]);
       }
       for (const std::string& listed : match.columns) {
         if (!ContainsColumnName(working_names, listed)) {
@@ -487,10 +517,10 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   // anchor rather than re-emitting on every fixpoint iteration.
   std::vector<size_t> anchor_branch_indices;
   std::vector<size_t> recursive_branch_indices;
-  for (size_t term_index = 0; term_index < body.UnionAll().size();
+  for (size_t term_index = 0; term_index < union_branches.size();
        ++term_index) {
     const std::shared_ptr<SelectStatement>& branch_statement =
-        body.UnionAll()[term_index];
+        union_branches[term_index];
     if (!branch_statement) {
       continue;
     }
@@ -600,7 +630,7 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
 
   for (const size_t term_index : anchor_branch_indices) {
     const std::shared_ptr<SelectStatement>& branch_statement =
-        body.UnionAll()[term_index];
+        union_branches[term_index];
     ASSIGN_OR_RETURN(
         Relation, branch,
         (ExecuteQuery(context, *branch_statement, outer, inherited_ctes)));
@@ -649,7 +679,7 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     next.schema = result.schema;
     for (const size_t term_index : recursive_branch_indices) {
       const std::shared_ptr<SelectStatement>& branch_statement =
-          body.UnionAll()[term_index];
+          union_branches[term_index];
       ASSIGN_OR_RETURN(
           Relation, branch,
           (ExecuteQuery(context, *branch_statement, outer, loop_ctes)));
@@ -4026,20 +4056,20 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         // aggregates and group-key base columns -- never a relation alias
         // denoting a whole row (the query is grouped by parts of that row),
         // so the row-alias fallback is suppressed on both scopes.
-        Scope proj_fallback{.row = &output_row,
-                            .schema = &initial_output_schema,
-                            .outer = outer,
-                            .no_row_alias = true};
-        Scope order_scope{.row = &group.representative,
-                          .schema = &input.schema,
-                          .outer = &proj_fallback,
-                          .using_columns = input.using_columns.get(),
-                          .no_row_alias = true};
+        Scope base_scope{.row = &group.representative,
+                         .schema = &input.schema,
+                         .outer = outer,
+                         .using_columns = input.using_columns.get(),
+                         .no_row_alias = true};
+        Scope proj_scope{.row = &output_row,
+                         .schema = &initial_output_schema,
+                         .outer = &base_scope,
+                         .no_row_alias = true};
         std::vector<Value> keys;
         keys.reserve(stmt.OrderBy().size());
         for (const Expression& key : resolved_order_keys) {
           ASSIGN_OR_RETURN(Value, hv91721_0,
-                           (TryEvaluate(key, order_scope, &aggregate_results,
+                           (TryEvaluate(key, proj_scope, &aggregate_results,
                                         context, ctes)));
           keys.push_back(std::move(hv91721_0));
         }

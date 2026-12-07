@@ -2144,11 +2144,17 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       }
       return CompareForOrderBy(a_key, b_key) < 0;
     });
-    const double rank = p * static_cast<double>(sorted.size() - 1);
     if (fn == "PERCENTILE_DISC") {
-      // PERCENTILE_DISC rounds the rank UP to the next element.
-      return sorted[static_cast<size_t>(std::ceil(rank))].value;
+      // GoogleSQL PERCENTILE_DISC returns the first value with cume_dist >= p,
+      // i.e. 0-based index max(1, ceil(p * n)) - 1 (0 when p == 0).
+      const double disc_pos = std::ceil(p * static_cast<double>(sorted.size()));
+      const size_t pick =
+          disc_pos <= 1.0
+              ? 0
+              : std::min(static_cast<size_t>(disc_pos) - 1, sorted.size() - 1);
+      return sorted[pick].value;
     }
+    const double rank = p * static_cast<double>(sorted.size() - 1);
     const auto lo_idx = static_cast<size_t>(std::floor(rank));
     const auto hi_idx = static_cast<size_t>(std::ceil(rank));
     if (lo_idx == hi_idx) {

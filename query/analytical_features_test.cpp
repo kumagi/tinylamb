@@ -880,9 +880,10 @@ TEST_F(AnalyticalFeaturesTest, MedianMatchesPercentileCont) {
 }
 
 // T2243: PERCENTILE_DISC was registered on the window route only; the
-// aggregate spelling PERCENTILE_DISC(v, p) must resolve, round the rank UP
-// like the window implementation, and return an actual input element with
-// its type preserved.
+// aggregate spelling PERCENTILE_DISC(v, p) must resolve, use GoogleSQL's
+// cume_dist >= p rank (0-based index max(1, ceil(p * n)) - 1) like the
+// window implementation, and return an actual input element with its type
+// preserved.
 TEST_F(AnalyticalFeaturesTest, PercentileDiscAggregateMatchesWindowRoute) {
   RunSql(engine_.get(), context_.get(),
          "CREATE TABLE disc (g INT64, n DOUBLE);");
@@ -893,8 +894,8 @@ TEST_F(AnalyticalFeaturesTest, PercentileDiscAggregateMatchesWindowRoute) {
                              "SELECT PERCENTILE_DISC(n, 0.5) FROM disc "
                              "WHERE g = 1");
   ASSERT_EQ(single.size(), 1U);
-  EXPECT_DOUBLE_EQ(single[0][0].value.double_value, 3.0);
-  // Rank 0 / 1 land on the boundary elements; 0.25 rounds up to the 2nd.
+  EXPECT_DOUBLE_EQ(single[0][0].value.double_value, 2.0);
+  // Rank 0 / 1 land on the boundary elements; 0.25 has ceil(0.25 * 4) - 1 = 0.
   const auto bounds = RunSql(engine_.get(), context_.get(),
                              "SELECT PERCENTILE_DISC(n, 0), "
                              "PERCENTILE_DISC(n, 1), PERCENTILE_DISC(n, 0.25) "
@@ -902,7 +903,7 @@ TEST_F(AnalyticalFeaturesTest, PercentileDiscAggregateMatchesWindowRoute) {
   ASSERT_EQ(bounds.size(), 1U);
   EXPECT_DOUBLE_EQ(bounds[0][0].value.double_value, 1.0);
   EXPECT_DOUBLE_EQ(bounds[0][1].value.double_value, 10.0);
-  EXPECT_DOUBLE_EQ(bounds[0][2].value.double_value, 2.0);
+  EXPECT_DOUBLE_EQ(bounds[0][2].value.double_value, 1.0);
   // INT64 input keeps its type (an actual element, not the interpolated
   // FLOAT64 PERCENTILE_CONT would produce). g = four 1s and two 2s; the
   // top rank returns the last element 2 as INT64.
@@ -916,14 +917,14 @@ TEST_F(AnalyticalFeaturesTest, PercentileDiscAggregateMatchesWindowRoute) {
              "SELECT g, PERCENTILE_DISC(n, 0.5) FROM disc GROUP BY g "
              "ORDER BY g");
   ASSERT_EQ(grouped.size(), 2U);
-  EXPECT_DOUBLE_EQ(grouped[0][1].value.double_value, 3.0);
-  EXPECT_DOUBLE_EQ(grouped[1][1].value.double_value, 7.0);
+  EXPECT_DOUBLE_EQ(grouped[0][1].value.double_value, 2.0);
+  EXPECT_DOUBLE_EQ(grouped[1][1].value.double_value, 5.0);
   const auto window = RunSql(engine_.get(), context_.get(),
                              "SELECT DISTINCT PERCENTILE_DISC(n, 0.5) OVER "
                              "(PARTITION BY g) FROM disc ORDER BY 1");
   ASSERT_EQ(window.size(), 2U);
-  EXPECT_DOUBLE_EQ(window[0][0].value.double_value, 3.0);
-  EXPECT_DOUBLE_EQ(window[1][0].value.double_value, 7.0);
+  EXPECT_DOUBLE_EQ(window[0][0].value.double_value, 2.0);
+  EXPECT_DOUBLE_EQ(window[1][0].value.double_value, 5.0);
   // Empty input and NULL inputs are NULL (same contract as CONT).
   EXPECT_TRUE(
       RunSql(engine_.get(), context_.get(),

@@ -730,10 +730,11 @@ TEST_F(WindowSqlTest, VarianceCovarianceAndPercentilesOverFrame) {
              "PERCENTILE_DISC(v, 0.5) OVER (PARTITION BY g) "
              "FROM w WHERE g = 1 ORDER BY k, v;");
   ASSERT_EQ(percentiles.size(), 4U);
-  // Interpolated median of {10, 20, 30, 40} is 25; the discrete median
-  // rounds the p*(n-1) position up (compliance-corpus convention) -> 30.
+  // Interpolated median of {10, 20, 30, 40} is 25; GoogleSQL PERCENTILE_DISC
+  // picks the first value with cume_dist >= 0.5 (index ceil(0.5 * 4) - 1 = 1)
+  // -> 20.
   EXPECT_DOUBLE_EQ(percentiles[0][0].value.double_value, 25.0);
-  EXPECT_EQ(percentiles[0][1], Value(30));
+  EXPECT_EQ(percentiles[0][1], Value(20));
 }
 
 TEST_F(WindowSqlTest, AnyValueNthValueEmptyWindowAndQualify) {

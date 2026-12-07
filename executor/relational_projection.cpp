@@ -3805,15 +3805,28 @@ StatusOr<Relation> Project(TransactionContext& context,
       // so the row-alias fallback is suppressed on both scopes.  The base
       // wrapper keeps select-item evaluation (`COUNT(t)`) on the lenient
       // scope above.
+      Scope order_base{.row = scope.row,
+                       .schema = scope.schema,
+                       .outer = scope.outer,
+                       .using_columns = scope.using_columns,
+                       .no_row_alias = true};
+      Scope proj_scope{.row = &output_row,
+                       .schema = &initial_output_schema,
+                       .outer = &order_base,
+                       .no_row_alias = true};
       Scope proj_fallback{.row = &output_row,
                           .schema = &initial_output_schema,
                           .outer = scope.outer,
                           .no_row_alias = true};
-      Scope order_scope{.row = scope.row,
-                        .schema = scope.schema,
-                        .outer = &proj_fallback,
-                        .using_columns = scope.using_columns,
-                        .no_row_alias = true};
+      Scope ungrouped_order_scope{.row = scope.row,
+                                  .schema = scope.schema,
+                                  .outer = &proj_fallback,
+                                  .using_columns = scope.using_columns,
+                                  .no_row_alias = true};
+      const Scope& active_order_scope =
+          (statement.WithTies() && aggregates == nullptr)
+              ? ungrouped_order_scope
+              : proj_scope;
       std::vector<Value> keys;
       keys.reserve(order_by.size());
       for (size_t k = 0; k < resolved_order_expressions.size(); ++k) {
@@ -3824,7 +3837,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         const Expression& key = resolved_order_expressions[k];
         ASSIGN_OR_RETURN(
             Value, hv26761_0,
-            (TryEvaluate(key, order_scope, aggregates, context, ctes)));
+            (TryEvaluate(key, active_order_scope, aggregates, context, ctes)));
         keys.push_back(std::move(hv26761_0));
       }
       RETURN_IF_FAIL(sorter.Add(

@@ -4978,5 +4978,363 @@ TEST(PostgresServerTest, ExtendedQueryParseAndExecuteWithVectorNParam) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest,
+     DescribeAndExecuteEmitMatchingOidsForExpressionsAndTypedParams) {
+  const std::string path = "pg_desc_oids_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    struct DescribedField {
+      std::string name;
+      uint32_t oid{0};
+      uint16_t format{0};
+    };
+    auto extract_row_descriptions =
+        [](const std::string& wire) -> std::vector<DescribedField> {
+      std::vector<DescribedField> out;
+      size_t cursor = 0;
+      while (cursor + 5 <= wire.size()) {
+        const auto len = pgwire::ReadUint32(wire, cursor + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            cursor + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (wire[cursor] == 'T') {
+          size_t name_pos = cursor + 7;
+          size_t name_end = name_pos;
+          while (name_end < cursor + 1 + len.Value() &&
+                 wire[name_end] != '\0') {
+            ++name_end;
+          }
+          const auto oid = pgwire::ReadUint32(wire, name_end + 1 + 6);
+          const auto fmt = pgwire::ReadUint16(wire, name_end + 1 + 16);
+          if (oid.HasValue() && fmt.HasValue()) {
+            out.push_back(DescribedField{
+                .name =
+                    std::string(wire.data() + name_pos, name_end - name_pos),
+                .oid = oid.Value(),
+                .format = fmt.Value(),
+            });
+          }
+        }
+        cursor += 1 + len.Value();
+      }
+      return out;
+    };
+    auto extract_first_datarow_cell =
+        [](const std::string& wire) -> std::optional<std::string> {
+      size_t cursor = 0;
+      while (cursor + 5 <= wire.size()) {
+        const auto len = pgwire::ReadUint32(wire, cursor + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            cursor + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (wire[cursor] == 'D' && len.Value() >= 10) {
+          const auto cell_len = pgwire::ReadUint32(wire, cursor + 7);
+          if (cell_len.HasValue() &&
+              cursor + 11 + cell_len.Value() <= cursor + 1 + len.Value()) {
+            return std::string(wire.data() + cursor + 11, cell_len.Value());
+          }
+        }
+        cursor += 1 + len.Value();
+      }
+      return std::nullopt;
+    };
+    auto make_parse = [&](const std::string& name, const std::string& sql,
+                          const std::vector<uint32_t>& oids) {
+      std::string body;
+      body.append(name.c_str(), name.size() + 1);
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(oids.size()));
+      for (const uint32_t oid : oids) {
+        pgwire::AppendUint32(&body, oid);
+      }
+      return frame('P', body);
+    };
+    auto make_desc = [&](char target, const std::string& name) {
+      std::string body;
+      body.push_back(target);
+      body.append(name.c_str(), name.size() + 1);
+      return frame('D', body);
+    };
+    auto make_bind = [&](const std::string& portal, const std::string& stmt,
+                         const std::vector<uint16_t>& pfmts,
+                         const std::vector<std::string>& params,
+                         const std::vector<uint16_t>& rfmts) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      body.append(stmt.c_str(), stmt.size() + 1);
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(pfmts.size()));
+      for (const uint16_t f : pfmts) {
+        pgwire::AppendUint16(&body, f);
+      }
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(params.size()));
+      for (const std::string& p : params) {
+        pgwire::AppendUint32(&body, static_cast<uint32_t>(p.size()));
+        body.append(p);
+      }
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(rfmts.size()));
+      for (const uint16_t f : rfmts) {
+        pgwire::AppendUint16(&body, f);
+      }
+      return frame('B', body);
+    };
+    auto make_exec = [&](const std::string& portal) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      pgwire::AppendUint32(&body, 0);
+      return frame('E', body);
+    };
+
+    // 1) Expression column: SELECT 1+1 AS x -> Describe(S), Describe(P), and
+    // Execute all emit INT8 OID (20), both text and binary.
+    ASSERT_TRUE(
+        SendAll(client, make_parse("s_expr", "SELECT 1+1 AS x", {}) +
+                            make_desc('S', "s_expr") +
+                            make_bind("p_expr_t", "s_expr", {}, {}, {}) +
+                            make_exec("p_expr_t") + frame('S', {})));
+    const std::string expr_text_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(expr_text_reply).empty())
+        << ErrorPayloads(expr_text_reply);
+    const auto expr_text_fields = extract_row_descriptions(expr_text_reply);
+    ASSERT_EQ(expr_text_fields.size(), 2U);
+    EXPECT_EQ(expr_text_fields[0].name, "x");
+    EXPECT_EQ(expr_text_fields[0].oid, 20U);
+    EXPECT_EQ(expr_text_fields[0].format, 0U);
+    EXPECT_EQ(expr_text_fields[1].name, "x");
+    EXPECT_EQ(expr_text_fields[1].oid, 20U);
+    EXPECT_EQ(expr_text_fields[1].format, 0U);
+    EXPECT_EQ(extract_first_datarow_cell(expr_text_reply), "2");
+
+    ASSERT_TRUE(SendAll(client, make_bind("p_expr_b", "s_expr", {}, {}, {1}) +
+                                    make_desc('P', "p_expr_b") +
+                                    make_exec("p_expr_b") + frame('S', {})));
+    const std::string expr_bin_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(expr_bin_reply).empty())
+        << ErrorPayloads(expr_bin_reply);
+    const auto expr_bin_fields = extract_row_descriptions(expr_bin_reply);
+    ASSERT_EQ(expr_bin_fields.size(), 1U);
+    EXPECT_EQ(expr_bin_fields[0].name, "x");
+    EXPECT_EQ(expr_bin_fields[0].oid, 20U);
+    EXPECT_EQ(expr_bin_fields[0].format, 1U);
+    auto append_be64 = [](std::string* out, uint64_t val) {
+      pgwire::AppendUint32(out, static_cast<uint32_t>(val >> 32U));
+      pgwire::AppendUint32(out, static_cast<uint32_t>(val & 0xFFFFFFFFULL));
+    };
+    std::string expected_two_be;
+    append_be64(&expected_two_be, 2ULL);
+    EXPECT_EQ(extract_first_datarow_cell(expr_bin_reply), expected_two_be);
+
+    // 2) Typed parameter: SELECT $1 AS p (paramTypes=int8) -> Describe(S),
+    // Describe(P), and Execute all emit INT8 OID (20) in text and binary modes.
+    ASSERT_TRUE(SendAll(
+        client, make_parse("s_param", "SELECT $1 AS p", {20U}) +
+                    make_desc('S', "s_param") +
+                    make_bind("p_param_t", "s_param", {0}, {"41"}, {0}) +
+                    make_exec("p_param_t") + frame('S', {})));
+    const std::string param_text_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(param_text_reply).empty())
+        << ErrorPayloads(param_text_reply);
+    const auto param_text_fields = extract_row_descriptions(param_text_reply);
+    ASSERT_EQ(param_text_fields.size(), 2U);
+    EXPECT_EQ(param_text_fields[0].name, "p");
+    EXPECT_EQ(param_text_fields[0].oid, 20U);
+    EXPECT_EQ(param_text_fields[1].name, "p");
+    EXPECT_EQ(param_text_fields[1].oid, 20U);
+    EXPECT_EQ(extract_first_datarow_cell(param_text_reply), "41");
+
+    std::string bin_41;
+    append_be64(&bin_41, 41ULL);
+    ASSERT_TRUE(
+        SendAll(client, make_bind("p_param_b", "s_param", {1}, {bin_41}, {1}) +
+                            make_desc('P', "p_param_b") +
+                            make_exec("p_param_b") + frame('S', {})));
+    const std::string param_bin_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(param_bin_reply).empty())
+        << ErrorPayloads(param_bin_reply);
+    const auto param_bin_fields = extract_row_descriptions(param_bin_reply);
+    ASSERT_EQ(param_bin_fields.size(), 1U);
+    EXPECT_EQ(param_bin_fields[0].name, "p");
+    EXPECT_EQ(param_bin_fields[0].oid, 20U);
+    EXPECT_EQ(param_bin_fields[0].format, 1U);
+    EXPECT_EQ(extract_first_datarow_cell(param_bin_reply), bin_41);
+
+    // 3) Unaliased parameter: dummy/bound literals must not leak into column
+    // names in Describe(S) or Describe(P).
+    ASSERT_TRUE(SendAll(
+        client, make_parse("s_unaliased", "SELECT $1", {20U}) +
+                    make_desc('S', "s_unaliased") +
+                    make_bind("p_unaliased", "s_unaliased", {0}, {"77"}, {0}) +
+                    make_desc('P', "p_unaliased") + make_exec("p_unaliased") +
+                    frame('S', {})));
+    const std::string unaliased_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(unaliased_reply).empty())
+        << ErrorPayloads(unaliased_reply);
+    const auto unaliased_fields = extract_row_descriptions(unaliased_reply);
+    ASSERT_EQ(unaliased_fields.size(), 2U);
+    EXPECT_EQ(unaliased_fields[0].name, "?column?");
+    EXPECT_EQ(unaliased_fields[0].oid, 20U);
+    EXPECT_EQ(unaliased_fields[1].name, "?column?");
+    EXPECT_EQ(unaliased_fields[1].oid, 20U);
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest,
+     ReExecuteCompletedPortalInTransactionReturnsEmptyAndKeepsTxnOpen) {
+  const std::string path = "pg_reexec_portal_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("CREATE TABLE completed_portal_t (id INT64); "
+                     "INSERT INTO completed_portal_t VALUES (1), (2);")));
+    ASSERT_TRUE(ErrorPayloads(ReadUntilReady(client)).empty());
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    auto count_tag = [](const std::string& wire, char want_tag) -> size_t {
+      size_t count = 0;
+      size_t cursor = 0;
+      while (cursor + 5 <= wire.size()) {
+        const auto len = pgwire::ReadUint32(wire, cursor + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            cursor + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (wire[cursor] == want_tag) {
+          ++count;
+        }
+        cursor += 1 + len.Value();
+      }
+      return count;
+    };
+    auto ready_status = [](const std::string& wire) -> char {
+      size_t cursor = 0;
+      char status = '\0';
+      while (cursor + 5 <= wire.size()) {
+        const auto len = pgwire::ReadUint32(wire, cursor + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            cursor + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        if (wire[cursor] == 'Z' && len.Value() == 5) {
+          status = wire[cursor + 5];
+        }
+        cursor += 1 + len.Value();
+      }
+      return status;
+    };
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("BEGIN;")));
+    const std::string begin_reply = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(begin_reply).empty())
+        << ErrorPayloads(begin_reply);
+    ASSERT_EQ(ready_status(begin_reply), 'T');
+
+    std::string parse_body;
+    parse_body.append("s_pt2", 6);
+    const std::string sql = "SELECT id FROM completed_portal_t ORDER BY id";
+    parse_body.append(sql.c_str(), sql.size() + 1);
+    pgwire::AppendUint16(&parse_body, 0);
+
+    std::string bind_body;
+    bind_body.append("pt2", 4);
+    bind_body.append("s_pt2", 6);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+
+    std::string exec_body;
+    exec_body.append("pt2", 4);
+    pgwire::AppendUint32(&exec_body, 0);
+
+    ASSERT_TRUE(SendAll(client, frame('P', parse_body) + frame('B', bind_body) +
+                                    frame('E', exec_body) + frame('S', {})));
+    const std::string first_exec = ReadUntilReady(client);
+    ASSERT_TRUE(ErrorPayloads(first_exec).empty()) << ErrorPayloads(first_exec);
+    EXPECT_EQ(count_tag(first_exec, 'D'), 2U);
+    EXPECT_NE(first_exec.find("SELECT 2"), std::string::npos);
+    EXPECT_EQ(ready_status(first_exec), 'T');
+
+    ASSERT_TRUE(SendAll(client, frame('E', exec_body) + frame('S', {})));
+    const std::string reexec = ReadUntilReady(client);
+
+    EXPECT_TRUE(ErrorPayloads(reexec).empty()) << ErrorPayloads(reexec);
+    EXPECT_EQ(count_tag(reexec, 'D'), 0U);
+    EXPECT_NE(reexec.find("SELECT 0"), std::string::npos) << reexec;
+    EXPECT_EQ(ready_status(reexec), 'T');
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("INSERT INTO completed_portal_t VALUES "
+                                     "(3);")));
+    const std::string insert_reply = ReadUntilReady(client);
+    EXPECT_TRUE(ErrorPayloads(insert_reply).empty())
+        << ErrorPayloads(insert_reply);
+    EXPECT_EQ(ready_status(insert_reply), 'T');
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("COMMIT;")));
+    const std::string commit_reply = ReadUntilReady(client);
+    EXPECT_TRUE(ErrorPayloads(commit_reply).empty())
+        << ErrorPayloads(commit_reply);
+    EXPECT_NE(commit_reply.find("COMMIT"), std::string::npos) << commit_reply;
+    EXPECT_EQ(commit_reply.find("ROLLBACK"), std::string::npos) << commit_reply;
+    EXPECT_EQ(ready_status(commit_reply), 'I');
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("SELECT COUNT(*) FROM completed_portal_t;")));
+    const std::string count_reply = ReadUntilReady(client);
+    EXPECT_TRUE(ErrorPayloads(count_reply).empty())
+        << ErrorPayloads(count_reply);
+    EXPECT_NE(count_reply.find('3'), std::string::npos) << count_reply;
+
+    close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

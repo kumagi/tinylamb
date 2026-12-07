@@ -906,6 +906,7 @@ class SelectStatement : public Statement {
     union_all_.clear();
     set_operation_kinds_.clear();
     set_operation_matches_.clear();
+    set_operation_tree_.reset();
     runtime_id_.Bump();
   }
   // P388: ClearUnionAll alone left `union_distinct_`/`union_by_name_` set on

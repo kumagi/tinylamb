@@ -2426,15 +2426,19 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
                   }
                   return CompareForOrderBy(a, b) < 0;
                 });
-      const double position =
-          percentile_p_ * static_cast<double>(percentile_originals_.size() - 1);
-      if (!std::isfinite(position) || position < 0.0 ||
-          position > static_cast<double>(percentile_originals_.size() - 1)) {
+      if (!std::isfinite(percentile_p_) || percentile_p_ < 0.0 ||
+          percentile_p_ > 1.0) {
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid percentile position");
       }
-      const size_t pick = std::min(static_cast<size_t>(std::ceil(position)),
-                                   percentile_originals_.size() - 1);
+      // GoogleSQL PERCENTILE_DISC returns the first value with cume_dist >= p,
+      // i.e. 0-based index max(1, ceil(p * n)) - 1 (0 when p == 0).
+      const double disc_pos = std::ceil(
+          percentile_p_ * static_cast<double>(percentile_originals_.size()));
+      const size_t pick = disc_pos <= 1.0
+                              ? 0
+                              : std::min(static_cast<size_t>(disc_pos) - 1,
+                                         percentile_originals_.size() - 1);
       return percentile_originals_[pick];
     }
     case AggregationType::kPercentileCont: {

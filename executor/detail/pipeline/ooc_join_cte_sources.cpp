@@ -1872,10 +1872,32 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     return Status::kSuccess;
   }
 
+  const bool use_grouped_tree =
+      body_->GetSetOperationTree() != nullptr &&
+      body_->GetSetOperationTree()->grouped &&
+      body_->GetSetOperationTree()->first != nullptr &&
+      !StatementReferencesCte(*body_->GetSetOperationTree()->first, cte_name_);
+  const std::vector<std::shared_ptr<SelectStatement>>& union_branches =
+      use_grouped_tree ? body_->GetSetOperationTree()->branches
+                       : body_->UnionAll();
+
   std::vector<SetOperationMatch> term_matches;
-  term_matches.reserve(body_->UnionAll().size());
-  for (size_t i = 0; i < body_->UnionAll().size(); ++i) {
-    term_matches.push_back(body_->MatchFor(i));
+  term_matches.reserve(union_branches.size());
+  for (size_t i = 0; i < union_branches.size(); ++i) {
+    if (use_grouped_tree) {
+      const auto& tree_matches = body_->GetSetOperationTree()->matches;
+      if (i < tree_matches.size() &&
+          (body_->HasExplicitMatches() || tree_matches[i].by_name ||
+           tree_matches[i].corresponding || !tree_matches[i].columns.empty())) {
+        term_matches.push_back(tree_matches[i]);
+      } else {
+        SetOperationMatch fallback;
+        fallback.by_name = body_->UnionByName();
+        term_matches.push_back(fallback);
+      }
+    } else {
+      term_matches.push_back(body_->MatchFor(i));
+    }
   }
   const bool any_name_matching = std::ranges::any_of(
       term_matches,
@@ -1903,11 +1925,14 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
 
   // Standard positional WITH RECURSIVE: keep OOC delta & sorted OOC reached
   // set!
-  SelectStatement anchor = *body_;
-  anchor.ClearUnionAll();
-  anchor.SetOrderBy({});
-  anchor.SetLimit(std::nullopt);
-  anchor.SetOffset(0);
+  SelectStatement anchor =
+      use_grouped_tree ? *body_->GetSetOperationTree()->first : *body_;
+  if (!use_grouped_tree) {
+    anchor.ClearUnionAll();
+    anchor.SetOrderBy({});
+    anchor.SetLimit(std::nullopt);
+    anchor.SetOffset(0);
+  }
   ASSIGN_OR_RETURN(
       relational_detail::Relation, anchor_res,
       relational_detail::ExecuteQuery(*ctx->txn, anchor, nullptr, {}));
@@ -2305,7 +2330,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
 
   std::vector<std::shared_ptr<SelectStatement>> anchor_branches;
   std::vector<std::shared_ptr<SelectStatement>> recursive_branches;
-  for (const auto& branch_stmt : body_->UnionAll()) {
+  for (const auto& branch_stmt : union_branches) {
     if (!branch_stmt) {
       continue;
     }
