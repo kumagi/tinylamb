@@ -6618,6 +6618,15 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     return Status::kCorrupt;
   }
   uint32_t version = 0;
+  if (!reader.ReadU32(&version)) {
+    return Status::kCorrupt;
+  }
+  if (version != kFuzzyCheckpointVersion) {
+    return StatusError(StatusCode::kCorrupt,
+                       "unsupported checkpoint format version " +
+                           std::to_string(version) + " (expected " +
+                           std::to_string(kFuzzyCheckpointVersion) + ")");
+  }
   lsn_t replay_lsn = 0;
   txn_id_t persisted_max_txn = 0;
   uint32_t has_blocks_file = 0;
@@ -6626,8 +6635,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   uint64_t ckpt_lsm_gen = 0;
   page_id_t max_pid = 10;
   uint32_t free_range_count = 0;
-  if (!reader.ReadU32(&version) || version != kFuzzyCheckpointVersion ||
-      !reader.ReadU64(&replay_lsn) || !reader.ReadU64(&persisted_max_txn) ||
+  if (!reader.ReadU64(&replay_lsn) || !reader.ReadU64(&persisted_max_txn) ||
       !reader.ReadU32(&has_blocks_file) || !reader.ReadU64(&ckpt_blocks_gen) ||
       ckpt_blocks_gen > std::numeric_limits<uint32_t>::max() ||
       has_blocks_file > 1U || !reader.ReadU32(&has_lsm_file) ||

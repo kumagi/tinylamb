@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Benchmark Lakeserve across all 12 suites (8 scalable SF=0.1..100 + 4 fixed Cloud/BI) on evo-x2."""
 import argparse
+import datetime
+import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -178,6 +181,10 @@ class LakeserveServer:
             if resp.status != 200:
                 raise RuntimeError(f"HTTP {resp.status}: {raw[:400]}")
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Unexpected JSON response type: {type(data).__name__}")
+            if data.get("error"):
+                raise RuntimeError(f"Query error: {str(data['error'])[:400]}")
             if "session" in data and self.session is None:
                 self.session = data["session"]
             return data
@@ -221,16 +228,91 @@ def adapt_sql_for_lakeserve(sql: str, suite: str = "") -> str:
     return s
 
 
-def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int = 3, warmup: int = 1, timeout: float = 180.0):
+def _normalize_value(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"nonfinite": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
+    if isinstance(value, (datetime.date, datetime.datetime)):
+        return value.isoformat()
+    if isinstance(value, (tuple, list)):
+        return [_normalize_value(v) for v in value]
+    return value
+
+
+def _summarize_rows(rows: list) -> dict:
+    norm_rows = [_normalize_value(r) for r in rows]
+    canonical = sorted(
+        json.dumps(r, sort_keys=True, separators=(",", ":"), default=str)
+        for r in norm_rows
+    )
+    h = hashlib.sha256()
+    for line in canonical:
+        h.update(line.encode("utf-8"))
+        h.update(b"\n")
+    return {
+        "row_count": len(norm_rows),
+        "checksum": h.hexdigest(),
+        "sample": norm_rows[:3],
+    }
+
+
+def _cells_equal(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-7)
+    if isinstance(a, str) and isinstance(b, (int, float)):
+        try:
+            return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-7)
+        except ValueError:
+            return False
+    return str(a) == str(b)
+
+
+def _validate_expected_rows(rows: list, expected: list) -> str | None:
+    if len(rows) != len(expected):
+        return f"row count mismatch: got {len(rows)}, expected {len(expected)}"
+    for idx, (act_row, exp_row) in enumerate(zip(rows, expected)):
+        if not isinstance(act_row, (list, tuple)) or len(act_row) != len(exp_row):
+            return f"row {idx} width mismatch: got {act_row!r}, expected {exp_row!r}"
+        if not all(_cells_equal(a, b) for a, b in zip(act_row, exp_row)):
+            return f"row {idx} mismatch: got {act_row!r}, expected {exp_row!r}"
+    return None
+
+
+def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int = 3, warmup: int = 1, timeout: float = 180.0, expected=None):
     s = adapt_sql_for_lakeserve(sql, suite)
     samples = []
+    first_summary = None
     for rep in range(warmup + repeats):
         t0 = time.perf_counter()
-        srv.query(s, timeout=timeout)
+        res = srv.query(s, timeout=timeout)
         ms = (time.perf_counter() - t0) * 1000.0
+        if "rows" not in res or not isinstance(res["rows"], list):
+            raise RuntimeError("Missing or invalid 'rows' in Lakeserve response")
+        rows = res["rows"]
+        summary = _summarize_rows(rows)
+        if first_summary is None:
+            first_summary = summary
+            if expected is not None:
+                mismatch = _validate_expected_rows(rows, expected)
+                if mismatch is not None:
+                    raise RuntimeError(f"Validation failed: {mismatch}")
+        elif (
+            summary["row_count"] != first_summary["row_count"]
+            or summary["checksum"] != first_summary["checksum"]
+        ):
+            raise RuntimeError(
+                f"Inconsistent results across repeats: rep {rep} "
+                f"(rows={summary['row_count']}, sha={summary['checksum'][:12]}) != "
+                f"rep 0 (rows={first_summary['row_count']}, sha={first_summary['checksum'][:12]})"
+            )
         if rep >= warmup:
             samples.append(ms)
-    return statistics.median(samples)
+    return statistics.median(samples), first_summary
 
 
 def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
@@ -250,6 +332,7 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
         t_load0 = time.monotonic()
         tables = export_duckdb_to_parquet(db_path, pq_dir)
         per_q = {}
+        q_results = {}
         errors = {}
         wh_bytes = 0
         try:
@@ -265,7 +348,9 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
                 for q in range(1, n_q + 1):
                     q_sql = (q_dir / f"q{q}.sql").read_text()
                     try:
-                        per_q[str(q)] = run_sql_timed(srv, q_sql, suite=suite, repeats=3, warmup=1, timeout=timeout)
+                        ms, summary = run_sql_timed(srv, q_sql, suite=suite, repeats=3, warmup=1, timeout=timeout)
+                        per_q[str(q)] = ms
+                        q_results[str(q)] = summary
                     except Exception as e:
                         per_q[str(q)] = None
                         errors[str(q)] = str(e)[:200]
@@ -274,7 +359,7 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
             shutil.rmtree(ls_dir, ignore_errors=True)
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        rec = {"sf": sf, "threads": THREADS, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "errors": errors}
+        rec = {"sf": sf, "threads": THREADS, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
         out_path.write_text(json.dumps(rec, indent=2))
         print(f"[ls:{suite}] SF={sf_label(sf):4s}: {tot:.3f}s ({ok}/{n_q}), size={wh_bytes/1024**2:.2f}MiB", flush=True)
         if errors:
@@ -336,6 +421,7 @@ def bench_analytics(sfs: list[float]):
                 con.close()
 
                 per_q = {}
+                q_results = {}
                 errors = {}
                 wh_bytes = 0
                 try:
@@ -346,7 +432,9 @@ def bench_analytics(sfs: list[float]):
                         wh_bytes = srv.warehouse_bytes()
                         for q in spec.queries:
                             try:
-                                per_q[q.name] = run_sql_timed(srv, q.sql, suite="analytics", repeats=3, warmup=1, timeout=180.0)
+                                ms, summary = run_sql_timed(srv, q.sql, suite="analytics", repeats=3, warmup=1, timeout=180.0)
+                                per_q[q.name] = ms
+                                q_results[q.name] = summary
                             except Exception as e:
                                 per_q[q.name] = None
                                 errors[q.name] = str(e)[:200]
@@ -362,6 +450,7 @@ def bench_analytics(sfs: list[float]):
                     "total_q": len(spec.queries),
                     "bytes": wh_bytes,
                     "per_q": per_q,
+                    "results": q_results,
                     "errors": errors,
                 }
         finally:
@@ -425,6 +514,7 @@ def bench_cloud_bi():
         con.close()
 
         per_q = {}
+        q_results = {}
         errors = {}
         wh_bytes = 0
         try:
@@ -432,9 +522,11 @@ def bench_cloud_bi():
                 for t in tbl_names:
                     srv.query(f"CREATE TABLE {t} AS SELECT * FROM '{pq_dir / (t + '.parquet')}'", timeout=300.0)
                 wh_bytes = srv.warehouse_bytes()
-                for name, sql, _expected in cases:
+                for name, sql, expected in cases:
                     try:
-                        per_q[name] = run_sql_timed(srv, sql, suite="cloud_bi", repeats=3, warmup=1, timeout=120.0)
+                        ms, summary = run_sql_timed(srv, sql, suite="cloud_bi", repeats=3, warmup=1, timeout=120.0, expected=expected)
+                        per_q[name] = ms
+                        q_results[name] = summary
                     except Exception as e:
                         per_q[name] = None
                         errors[name] = str(e)[:200]
@@ -444,7 +536,7 @@ def bench_cloud_bi():
 
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        res[label] = {"threads": THREADS, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "errors": errors}
+        res[label] = {"threads": THREADS, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
         print(f"[ls:cloud_bi] {label:26s}: {tot*1000:.2f}ms ({ok}/{len(cases)}), size={wh_bytes/1024:.1f}KiB", flush=True)
         if errors:
             for k, v in errors.items():
@@ -460,7 +552,10 @@ def bench_cloud_bi():
                     srv.query(sql)
                 _request = execute
                 def query(self, sql):
-                    rows = srv.query(sql).get("rows", [])
+                    resp = srv.query(sql)
+                    if "rows" not in resp or not isinstance(resp["rows"], list):
+                        raise RuntimeError("Missing or invalid 'rows' in Lakeserve response")
+                    rows = resp["rows"]
                     out = []
                     for r in rows:
                         out.append(tuple(None if v is None else int(v) for v in r))

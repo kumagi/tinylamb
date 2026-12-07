@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Fresh 32T / 24 GiB benchmark of TinyLamb (v4) and DuckDB 2.0.0 across all 12 suites on evo-x2."""
 import argparse
+import datetime
+import hashlib
 import json
+import math
 import os
 import shutil
 import statistics
@@ -110,12 +113,40 @@ def duck_cb_db(sf: float) -> Path:
     return BASE / "sf_scaling_12/clickbench" / sf_tag(sf) / "reference.duckdb"
 
 
+def _normalize_value(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"nonfinite": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
+    if isinstance(value, (datetime.date, datetime.datetime)):
+        return value.isoformat()
+    if isinstance(value, (tuple, list)):
+        return [_normalize_value(v) for v in value]
+    return value
+
+
+def _summarize_rows(rows: list) -> dict:
+    norm_rows = [_normalize_value(r) for r in rows]
+    canonical = sorted(
+        json.dumps(r, sort_keys=True, separators=(",", ":"), default=str)
+        for r in norm_rows
+    )
+    h = hashlib.sha256()
+    for line in canonical:
+        h.update(line.encode("utf-8"))
+        h.update(b"\n")
+    return {
+        "row_count": len(norm_rows),
+        "checksum": h.hexdigest(),
+        "sample": norm_rows[:3],
+    }
+
+
 def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Path, n_q: int) -> dict:
     meta = {
         "threads": threads,
         "db": str(db_path.resolve()),
         "q_dir": str(q_dir.resolve()),
         "n_q": n_q,
+        "validation_version": 1,
     }
     if binary_path is not None and binary_path.exists():
         st = binary_path.stat()
@@ -127,46 +158,103 @@ def _cache_meta(threads: int, binary_path: Path | None, db_path: Path, q_dir: Pa
 
 def _load_valid_cache(cache_path: Path, expected_meta: dict):
     meta_path = cache_path.with_suffix(".meta.json")
-    if not cache_path.exists() or not meta_path.exists():
+    results_path = cache_path.with_suffix(".results.json")
+    if not cache_path.exists() or not meta_path.exists() or not results_path.exists():
         return None
     try:
         if json.loads(meta_path.read_text()) != expected_meta:
             return None
-        return json.loads(cache_path.read_text())
+        return json.loads(cache_path.read_text()), json.loads(results_path.read_text())
     except (OSError, ValueError):
         return None
 
 
-def _save_cache(cache_path: Path, data: dict, meta: dict):
+def _save_cache(cache_path: Path, data: dict, meta: dict, results_data: dict):
     cache_path.write_text(json.dumps(data, indent=2))
     cache_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2))
+    cache_path.with_suffix(".results.json").write_text(json.dumps(results_data, indent=2))
 
 
-def bench_tl_worker(cache_path: Path, tl_db: Path, q_dir: Path, n_q: int, timeout_s: int):
+def bench_tl_worker(
+    cache_path: Path,
+    tl_db: Path,
+    q_dir: Path,
+    n_q: int,
+    timeout_s: int,
+    ref_rows: dict | None = None,
+    ref_summaries: dict | None = None,
+):
     meta = _cache_meta(THREADS, TL_CMP, tl_db, q_dir, n_q)
     cached = _load_valid_cache(cache_path, meta)
     if cached is not None:
-        return cached
+        res, res_meta = cached
+        return res, res_meta.get("results", {}), res_meta.get("errors", {})
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = cache_path.with_suffix(".log").open("w")
     worker = tpcds.Worker([str(TL_CMP), str(tl_db), "--serve", str(q_dir), str(THREADS)], log_f, timeout_s)
     res = {}
+    q_summaries = {}
+    errors = {}
     try:
         for q in range(1, n_q + 1):
+            q_key = str(q)
             samples = []
+            first_rows = None
+            first_summary = None
+            q_err = None
             for rep in range(4):
                 r = worker.query(f"q{q}.sql")
-                if "error" in r:
+                if not isinstance(r, dict) or "error" in r:
+                    q_err = r.get("error", "invalid response") if isinstance(r, dict) else f"non-dict response: {type(r).__name__}"
+                    samples = []
+                    break
+                if "ms" not in r or "rows" not in r or not isinstance(r["rows"], list):
+                    q_err = "missing 'ms' or valid 'rows' in worker response"
+                    samples = []
+                    break
+                rows = r["rows"]
+                summary = _summarize_rows(rows)
+                if first_summary is None:
+                    first_rows = rows
+                    first_summary = summary
+                elif (
+                    summary["row_count"] != first_summary["row_count"]
+                    or summary["checksum"] != first_summary["checksum"]
+                ):
+                    q_err = (
+                        f"inconsistent repeats: rep {rep} "
+                        f"(rows={summary['row_count']}, sha={summary['checksum'][:12]}) != "
+                        f"rep 0 (rows={first_summary['row_count']}, sha={first_summary['checksum'][:12]})"
+                    )
                     samples = []
                     break
                 if rep >= 1:
                     samples.append(r["ms"])
-            res[str(q)] = statistics.median(samples) if len(samples) == 3 else None
+
+            if q_err is None and len(samples) == 3 and first_summary is not None:
+                if ref_rows is not None and q_key in ref_rows:
+                    mismatch = tpcds.compare(first_rows, ref_rows[q_key])
+                    if mismatch is not None:
+                        q_err = f"DuckDB oracle mismatch: {mismatch}"
+                elif ref_summaries is not None and q_key in ref_summaries and ref_summaries[q_key] is not None:
+                    ref_rc = ref_summaries[q_key].get("row_count")
+                    if ref_rc is not None and first_summary["row_count"] != ref_rc:
+                        q_err = f"DuckDB oracle row count mismatch: TL={first_summary['row_count']} != DD={ref_rc}"
+
+            if q_err is not None or len(samples) != 3:
+                res[q_key] = None
+                errors[q_key] = str(q_err or "incomplete samples")[:300]
+                if first_summary is not None:
+                    q_summaries[q_key] = first_summary
+                print(f"    [tl ERR] {cache_path.name} q{q}: {errors[q_key]}", flush=True)
+            else:
+                res[q_key] = statistics.median(samples)
+                q_summaries[q_key] = first_summary
     finally:
         worker.close()
         log_f.close()
-    _save_cache(cache_path, res, meta)
-    return res
+    _save_cache(cache_path, res, meta, {"results": q_summaries, "errors": errors})
+    return res, q_summaries, errors
 
 
 def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
@@ -174,14 +262,19 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
     meta["duckdb_version"] = getattr(duckdb, "__version__", None)
     cached = _load_valid_cache(cache_path, meta)
     if cached is not None:
-        return cached
+        res, res_meta = cached
+        return res, res_meta.get("results", {}), {}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(db_path), read_only=True)
     con.execute(f"SET threads={THREADS}")
     con.execute("SET memory_limit='24GB'")
     res = {}
+    q_summaries = {}
+    norm_rows_by_q = {}
+    errors = {}
     try:
         for q in range(1, n_q + 1):
+            q_key = str(q)
             sql = (q_dir / f"q{q}.sql").read_text().strip()
             if "clickbench" in str(cache_path):
                 import re as _re
@@ -189,21 +282,40 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
                 sql = _re.sub(r"\bBYTE_LENGTH\s*\(", "STRLEN(", sql, flags=_re.IGNORECASE)
                 sql = _re.sub(r"TIMESTAMP_TRUNC\s*\(\s*([^,]+?)\s*,\s*MINUTE\s*\)", r"DATE_TRUNC('minute', \1)", sql, flags=_re.IGNORECASE)
             samples = []
+            first_rows = None
+            first_summary = None
             try:
                 for rep in range(4):
                     t0 = time.perf_counter()
-                    con.execute(sql).fetchall()
+                    rows = con.execute(sql).fetchall()
                     ms = (time.perf_counter() - t0) * 1000.0
+                    norm_rows = tpcds.normalize(rows) if tpcds is not None else _normalize_value(rows)
+                    summary = _summarize_rows(norm_rows)
+                    if first_summary is None:
+                        first_rows = norm_rows
+                        first_summary = summary
+                    elif (
+                        summary["row_count"] != first_summary["row_count"]
+                        or summary["checksum"] != first_summary["checksum"]
+                    ):
+                        raise RuntimeError(
+                            f"inconsistent repeats: rep {rep} "
+                            f"(rows={summary['row_count']}, sha={summary['checksum'][:12]}) != "
+                            f"rep 0 (rows={first_summary['row_count']}, sha={first_summary['checksum'][:12]})"
+                        )
                     if rep >= 1:
                         samples.append(ms)
-                res[str(q)] = statistics.median(samples)
+                res[q_key] = statistics.median(samples)
+                q_summaries[q_key] = first_summary
+                norm_rows_by_q[q_key] = first_rows
             except Exception as e:
                 print(f"    [dd ERR] {cache_path.name} q{q}: {e}", flush=True)
-                res[str(q)] = None
+                res[q_key] = None
+                errors[q_key] = str(e)[:300]
     finally:
         con.close()
-    _save_cache(cache_path, res, meta)
-    return res
+    _save_cache(cache_path, res, meta, {"results": q_summaries, "errors": errors})
+    return res, q_summaries, norm_rows_by_q
 
 
 def main():
@@ -224,16 +336,25 @@ def main():
     for suite, n_q, tl_qdir, dd_qdir in suites:
         for sf in SFS:
             tag = sf_tag(sf)
-            tl_db = (BASE / "fixtures/clickbench/tlcs/native" if sf == 100.0 else BASE / "sf_scaling_12/clickbench" / tag / "tlcs/tinylamb") if suite == "clickbench" else tl_tpc_db(suite, sf)
-            tl_res = bench_tl_worker(TL_OUT / suite / f"{tag}.json", tl_db, tl_qdir, n_q, 300 if sf >= 30 else 120)
-            tl_tot = sum(v for v in tl_res.values() if v is not None) / 1000.0
-            tl_ok = sum(1 for v in tl_res.values() if v is not None)
-
             dd_db = duck_cb_db(sf) if suite == "clickbench" else duck_tpc_db(suite, sf)
-            dd_res = bench_dd_db(DD_OUT / suite / f"{tag}.json", dd_db, dd_qdir, n_q)
+            dd_res, dd_summaries, dd_rows = bench_dd_db(DD_OUT / suite / f"{tag}.json", dd_db, dd_qdir, n_q)
             dd_tot = sum(v for v in dd_res.values() if v is not None) / 1000.0
             dd_ok = sum(1 for v in dd_res.values() if v is not None)
-            print(f"[{THREADS}T:{suite:10s}] SF={sf_label(sf):4s} | TL={tl_tot:7.3f}s ({tl_ok}/{n_q}) | DD={dd_tot:7.3f}s ({dd_ok}/{n_q})", flush=True)
+
+            tl_db = (BASE / "fixtures/clickbench/tlcs/native" if sf == 100.0 else BASE / "sf_scaling_12/clickbench" / tag / "tlcs/tinylamb") if suite == "clickbench" else tl_tpc_db(suite, sf)
+            tl_res, _tl_summaries, tl_errors = bench_tl_worker(
+                TL_OUT / suite / f"{tag}.json",
+                tl_db,
+                tl_qdir,
+                n_q,
+                300 if sf >= 30 else 120,
+                ref_rows=dd_rows,
+                ref_summaries=dd_summaries,
+            )
+            tl_tot = sum(v for v in tl_res.values() if v is not None) / 1000.0
+            tl_ok = sum(1 for v in tl_res.values() if v is not None)
+            err_note = f" ({len(tl_errors)} errs)" if tl_errors else ""
+            print(f"[{THREADS}T:{suite:10s}] SF={sf_label(sf):4s} | TL={tl_tot:7.3f}s ({tl_ok}/{n_q}){err_note} | DD={dd_tot:7.3f}s ({dd_ok}/{n_q})", flush=True)
 
     # 2. Analytics 5 suites (SF=0.1..100) for TinyLamb + DuckDB at 32T
     for sf in SFS:
