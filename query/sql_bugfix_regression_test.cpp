@@ -1095,4 +1095,202 @@ TEST_F(RouteNameResolutionTest, DistinctAggregateOrderByMustNameArgument) {
   ExpectAcceptedOnBothRoutes("SELECT ARRAY_AGG(u ORDER BY v) FROM ix");
 }
 
+namespace {
+
+class GroupByBugfixRegressionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "execute_query unavailable";
+    }
+    db_ = Database::Create("groupby_bugfix_" + RandomString()).MoveValue();
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+    SqlEngine engine(*db_);
+    for (const char* sql : {
+             "CREATE TABLE t (k INT64 PRIMARY KEY, g STRING, x FLOAT64)",
+             "INSERT INTO t VALUES (1, 'a', 1.5), (2, 'a', 2.5), (3, 'b', 3.5)",
+             "CREATE TABLE u (g STRING, y INT64)",
+             "INSERT INTO u VALUES ('a', 10), ('b', 20)",
+         }) {
+      StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+      ASSERT_TRUE(res.HasValue()) << sql << ": " << engine.LastError();
+      (void)res.Value().Drain();
+    }
+  }
+
+  void TearDown() override {
+    ctx_.reset();
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+  }
+
+  StatusOr<std::vector<Row>> RunRows(const std::string& sql,
+                                     std::string* error_out = nullptr) {
+    SqlEngine engine(*db_);
+    StatusOr<QueryResult> res = engine.Execute(*ctx_, sql);
+    if (!res.HasValue()) {
+      if (error_out != nullptr) {
+        *error_out = engine.LastError();
+      }
+      return res.GetStatus();
+    }
+    StatusOr<std::vector<Row>> rows = res.Value().Collect();
+    if (!rows.HasValue() && error_out != nullptr) {
+      *error_out = engine.LastError();
+    }
+    return rows;
+  }
+
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<TransactionContext> ctx_;
+};
+
+}  // namespace
+
+TEST_F(GroupByBugfixRegressionTest, CountStarOverWindowUnderGroupBy_39143) {
+  auto partitioned = RunRows(
+      "SELECT g, COUNT(*) OVER (PARTITION BY g) FROM t GROUP BY g ORDER BY g");
+  auto unpartitioned = RunRows("SELECT COUNT(*) OVER () FROM t GROUP BY g");
+  auto with_qualify = RunRows(
+      "SELECT g FROM t GROUP BY g "
+      "QUALIFY COUNT(*) OVER (PARTITION BY g) > 0 ORDER BY g");
+  std::string err_arg;
+  auto bad_arg = RunRows(
+      "SELECT g, SUM(x) OVER (PARTITION BY g) FROM t GROUP BY g", &err_arg);
+  std::string err_part;
+  auto bad_part = RunRows(
+      "SELECT g, COUNT(*) OVER (PARTITION BY k) FROM t GROUP BY g", &err_part);
+
+  ASSERT_TRUE(partitioned.HasValue());
+  ASSERT_EQ(partitioned.Value().size(), 2u);
+  EXPECT_EQ(partitioned.Value()[0][0], Value("a"));
+  EXPECT_EQ(partitioned.Value()[0][1], Value(int64_t{1}));
+  EXPECT_EQ(partitioned.Value()[1][0], Value("b"));
+  EXPECT_EQ(partitioned.Value()[1][1], Value(int64_t{1}));
+
+  ASSERT_TRUE(unpartitioned.HasValue());
+  ASSERT_EQ(unpartitioned.Value().size(), 2u);
+  EXPECT_EQ(unpartitioned.Value()[0][0], Value(int64_t{2}));
+  EXPECT_EQ(unpartitioned.Value()[1][0], Value(int64_t{2}));
+
+  ASSERT_TRUE(with_qualify.HasValue());
+  ASSERT_EQ(with_qualify.Value().size(), 2u);
+  EXPECT_EQ(with_qualify.Value()[0][0], Value("a"));
+  EXPECT_EQ(with_qualify.Value()[1][0], Value("b"));
+
+  EXPECT_FALSE(bad_arg.HasValue());
+  EXPECT_NE(err_arg.find("neither grouped nor aggregated"), std::string::npos);
+  EXPECT_FALSE(bad_part.HasValue());
+  EXPECT_NE(err_part.find("neither grouped nor aggregated"), std::string::npos);
+}
+
+TEST_F(GroupByBugfixRegressionTest, SelectStarWithPrimaryKeyGroupBy_39144) {
+  auto star_pk = RunRows("SELECT * FROM t GROUP BY k ORDER BY k");
+  auto star_pk_cnt = RunRows("SELECT *, COUNT(*) FROM t GROUP BY k ORDER BY k");
+  std::string err_non_pk;
+  auto star_non_pk = RunRows("SELECT * FROM t GROUP BY g", &err_non_pk);
+
+  ASSERT_TRUE(star_pk.HasValue());
+  ASSERT_EQ(star_pk.Value().size(), 3u);
+  ASSERT_EQ(star_pk.Value()[0].values_.size(), 3u);
+  EXPECT_EQ(star_pk.Value()[0][0], Value(int64_t{1}));
+  EXPECT_EQ(star_pk.Value()[0][1], Value("a"));
+  EXPECT_DOUBLE_EQ(star_pk.Value()[0][2].value.double_value, 1.5);
+  EXPECT_EQ(star_pk.Value()[2][0], Value(int64_t{3}));
+  EXPECT_EQ(star_pk.Value()[2][1], Value("b"));
+  EXPECT_DOUBLE_EQ(star_pk.Value()[2][2].value.double_value, 3.5);
+
+  ASSERT_TRUE(star_pk_cnt.HasValue());
+  ASSERT_EQ(star_pk_cnt.Value().size(), 3u);
+  ASSERT_EQ(star_pk_cnt.Value()[0].values_.size(), 4u);
+  EXPECT_EQ(star_pk_cnt.Value()[0][3], Value(int64_t{1}));
+
+  EXPECT_FALSE(star_non_pk.HasValue());
+  EXPECT_NE(err_non_pk.find("neither grouped nor aggregated"),
+            std::string::npos);
+}
+
+TEST_F(GroupByBugfixRegressionTest, QualifiedStarUnderGroupBy_39145) {
+  auto star_all = RunRows("SELECT t.* FROM t GROUP BY ALL ORDER BY k");
+  auto star_pk = RunRows("SELECT t.* FROM t GROUP BY k ORDER BY k");
+  auto alias_star =
+      RunRows("SELECT a.*, COUNT(*) FROM t AS a GROUP BY a.k ORDER BY a.k");
+
+  ASSERT_TRUE(star_all.HasValue());
+  ASSERT_EQ(star_all.Value().size(), 3u);
+  ASSERT_EQ(star_all.Value()[0].values_.size(), 3u);
+  EXPECT_EQ(star_all.Value()[0][0], Value(int64_t{1}));
+  EXPECT_EQ(star_all.Value()[0][1], Value("a"));
+
+  ASSERT_TRUE(star_pk.HasValue());
+  ASSERT_EQ(star_pk.Value().size(), 3u);
+  ASSERT_EQ(star_pk.Value()[1].values_.size(), 3u);
+  EXPECT_EQ(star_pk.Value()[1][0], Value(int64_t{2}));
+  EXPECT_EQ(star_pk.Value()[1][1], Value("a"));
+
+  ASSERT_TRUE(alias_star.HasValue());
+  ASSERT_EQ(alias_star.Value().size(), 3u);
+  ASSERT_EQ(alias_star.Value()[2].values_.size(), 4u);
+  EXPECT_EQ(alias_star.Value()[2][0], Value(int64_t{3}));
+  EXPECT_EQ(alias_star.Value()[2][1], Value("b"));
+  EXPECT_EQ(alias_star.Value()[2][3], Value(int64_t{1}));
+}
+
+TEST_F(GroupByBugfixRegressionTest, JoinUsingWithGroupBy_39146) {
+  auto count_res = RunRows(
+      "SELECT g, COUNT(*) FROM t JOIN u USING (g) GROUP BY g ORDER BY g");
+  auto sum_res =
+      RunRows("SELECT g, SUM(y) FROM t JOIN u USING (g) GROUP BY g ORDER BY g");
+  auto qual_res = RunRows(
+      "SELECT t.g, COUNT(*) FROM t JOIN u USING (g) GROUP BY g ORDER BY t.g");
+
+  ASSERT_TRUE(count_res.HasValue());
+  ASSERT_EQ(count_res.Value().size(), 2u);
+  EXPECT_EQ(count_res.Value()[0][0], Value("a"));
+  EXPECT_EQ(count_res.Value()[0][1], Value(int64_t{2}));
+  EXPECT_EQ(count_res.Value()[1][0], Value("b"));
+  EXPECT_EQ(count_res.Value()[1][1], Value(int64_t{1}));
+
+  ASSERT_TRUE(sum_res.HasValue());
+  ASSERT_EQ(sum_res.Value().size(), 2u);
+  EXPECT_EQ(sum_res.Value()[0][0], Value("a"));
+  EXPECT_EQ(sum_res.Value()[0][1], Value(int64_t{20}));
+  EXPECT_EQ(sum_res.Value()[1][0], Value("b"));
+  EXPECT_EQ(sum_res.Value()[1][1], Value(int64_t{20}));
+
+  ASSERT_TRUE(qual_res.HasValue());
+  ASSERT_EQ(qual_res.Value().size(), 2u);
+  EXPECT_EQ(qual_res.Value()[0][0], Value("a"));
+  EXPECT_EQ(qual_res.Value()[0][1], Value(int64_t{2}));
+}
+
+TEST_F(GroupByBugfixRegressionTest, QualifyUngroupedColumnErrorLabel_39147) {
+  std::string err_plain;
+  auto bad_plain =
+      RunRows("SELECT g FROM t GROUP BY g QUALIFY x > 1.6", &err_plain);
+  std::string err_win;
+  auto bad_win = RunRows(
+      "SELECT g FROM t GROUP BY g "
+      "QUALIFY COUNT(*) OVER (PARTITION BY x) > 0",
+      &err_win);
+  auto valid_qualify = RunRows(
+      "SELECT g, SUM(x) AS sx FROM t GROUP BY g QUALIFY sx > 3.6 ORDER BY g");
+
+  EXPECT_FALSE(bad_plain.HasValue());
+  EXPECT_NE(err_plain.find("QUALIFY"), std::string::npos) << err_plain;
+  EXPECT_NE(err_plain.find("neither grouped nor aggregated"), std::string::npos)
+      << err_plain;
+
+  EXPECT_FALSE(bad_win.HasValue());
+  EXPECT_NE(err_win.find("QUALIFY"), std::string::npos) << err_win;
+  EXPECT_NE(err_win.find("neither grouped nor aggregated"), std::string::npos)
+      << err_win;
+
+  ASSERT_TRUE(valid_qualify.HasValue());
+  ASSERT_EQ(valid_qualify.Value().size(), 1u);
+  EXPECT_EQ(valid_qualify.Value()[0][0], Value("a"));
+  EXPECT_DOUBLE_EQ(valid_qualify.Value()[0][1].value.double_value, 4.0);
+}
+
 }  // namespace tinylamb

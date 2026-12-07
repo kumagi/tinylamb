@@ -595,4 +595,53 @@ TEST_F(WindowSpillTest, WindowMinMaxRejectsArrayArguments) {
             Status::kSuccess);
 }
 
+TEST_F(WindowSpillTest, WindowSumAndAvgSupportNumeric) {
+  auto num = [](std::string_view s) {
+    auto parsed = Numeric128::Parse(s);
+    EXPECT_TRUE(parsed.HasValue());
+    return Value::Numeric(parsed.MoveValue());
+  };
+
+  const Schema schema(
+      "n", {Column("p", ValueType::kInt64), Column("v", ValueType::kNumeric)});
+  std::vector<Row> rows = {
+      Row({Value(int64_t{1}), num("1.25")}),
+      Row({Value(int64_t{1}), num("2.75")}),
+      Row({Value(int64_t{1}), Value()}),
+      Row({Value(int64_t{2}), num("10.50")}),
+  };
+
+  auto win_sum = std::make_shared<WindowFunctionCallExpression>();
+  win_sum->function = "SUM";
+  win_sum->args = {ColumnValueExp("v")};
+  win_sum->partition_by = {ColumnValueExp("p")};
+
+  auto win_avg = std::make_shared<WindowFunctionCallExpression>();
+  win_avg->function = "AVG";
+  win_avg->args = {ColumnValueExp("v")};
+  win_avg->partition_by = {ColumnValueExp("p")};
+
+  std::vector<Value> sum_out;
+  std::vector<Value> avg_out;
+
+  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, *win_sum, rows,
+                                                schema, nullptr, {}, &sum_out),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, *win_avg, rows,
+                                                schema, nullptr, {}, &avg_out),
+            Status::kSuccess);
+
+  ASSERT_EQ(sum_out.size(), 4U);
+  EXPECT_EQ(sum_out[0], num("4.00"));
+  EXPECT_EQ(sum_out[1], num("4.00"));
+  EXPECT_EQ(sum_out[2], num("4.00"));
+  EXPECT_EQ(sum_out[3], num("10.50"));
+
+  ASSERT_EQ(avg_out.size(), 4U);
+  EXPECT_EQ(avg_out[0], num("2"));
+  EXPECT_EQ(avg_out[1], num("2"));
+  EXPECT_EQ(avg_out[2], num("2"));
+  EXPECT_EQ(avg_out[3], num("10.50"));
+}
+
 }  // namespace tinylamb

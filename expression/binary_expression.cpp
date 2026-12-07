@@ -1874,6 +1874,14 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
     return {TypeTag::kBigInt};
   }
   if (operation == BinaryOperation::kDivide) {
+    if (left.GetType() == TypeTag::kDouble ||
+        right.GetType() == TypeTag::kDouble) {
+      return {TypeTag::kDouble};
+    }
+    if (left.GetType() == TypeTag::kNumeric ||
+        right.GetType() == TypeTag::kNumeric) {
+      return {TypeTag::kNumeric};
+    }
     return {TypeTag::kDouble};
   }
   if (operation == BinaryOperation::kAdd ||
@@ -1907,6 +1915,10 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
   if (left.GetType() == TypeTag::kDouble ||
       right.GetType() == TypeTag::kDouble) {
     return {TypeTag::kDouble};
+  }
+  if (left.GetType() == TypeTag::kNumeric ||
+      right.GetType() == TypeTag::kNumeric) {
+    return {TypeTag::kNumeric};
   }
 
   if ((operation == BinaryOperation::kAdd ||

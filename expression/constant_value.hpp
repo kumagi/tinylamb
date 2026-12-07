@@ -103,8 +103,9 @@ class ConstantValue : public ExpressionBase {
       case ValueType::kInt64:
         return {TypeTag::kBigInt};
       case ValueType::kDouble:
-      case ValueType::kNumeric:
         return {TypeTag::kDouble};
+      case ValueType::kNumeric:
+        return {TypeTag::kNumeric};
       case ValueType::kVarChar:
         return {TypeTag::kVarChar};
       case ValueType::kBytes:

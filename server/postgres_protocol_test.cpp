@@ -1510,4 +1510,81 @@ TEST(PostgresProtocolTest,
   EXPECT_EQ(cached_parse_err.find("(recently cached)"), std::string::npos);
 }
 
+TEST(PostgresProtocolTest,
+     IsSupportedPgTypeOidRecognizesKnownAndRejectsUnknown) {
+  for (const uint32_t oid :
+       {0U, 16U, 17U, 20U, 21U, 23U, 25U, 114U, 700U, 701U, 1042U, 1043U, 1082U,
+        1114U, 1184U, 1700U, 3802U, kPgVectorTypeOid}) {
+    EXPECT_TRUE(IsSupportedPgTypeOid(oid)) << "oid=" << oid;
+  }
+  for (const uint32_t oid : {1U, 999U, 99999U}) {
+    EXPECT_FALSE(IsSupportedPgTypeOid(oid)) << "oid=" << oid;
+  }
+}
+
+TEST(PostgresProtocolTest, InferSqlParameterTypesHandlesDmlWhereAndArithmetic) {
+  const TableSchemaLookup lookup =
+      [](std::string_view tbl) -> std::vector<TableColumnOid> {
+    if (tbl == "tn") {
+      return {
+          {.name = "a", .pg_type_oid = 701U},
+          {.name = "b", .pg_type_oid = 20U},
+          {.name = "flag", .pg_type_oid = kPgBoolTypeOid},
+          {.name = "label", .pg_type_oid = 25U},
+      };
+    }
+    return {};
+  };
+
+  std::vector<uint32_t> ins_oids;
+  InferSqlParameterTypes("INSERT INTO tn VALUES ($1, $2, $3, $4)", 4, lookup,
+                         &ins_oids);
+  EXPECT_EQ(ins_oids, (std::vector<uint32_t>{701U, 20U, 16U, 25U}));
+
+  std::vector<uint32_t> ins_named_oids;
+  InferSqlParameterTypes("INSERT INTO tn (b, a) VALUES ($1, $2)", 2, lookup,
+                         &ins_named_oids);
+  EXPECT_EQ(ins_named_oids, (std::vector<uint32_t>{20U, 701U}));
+
+  std::vector<uint32_t> upd_oids;
+  InferSqlParameterTypes("UPDATE tn SET a = $1 WHERE b = $2", 2, lookup,
+                         &upd_oids);
+  EXPECT_EQ(upd_oids, (std::vector<uint32_t>{701U, 20U}));
+
+  std::vector<uint32_t> where_oids;
+  InferSqlParameterTypes("SELECT a FROM tn WHERE b = $1 AND flag = $2", 2,
+                         lookup, &where_oids);
+  EXPECT_EQ(where_oids, (std::vector<uint32_t>{20U, 16U}));
+
+  std::vector<uint32_t> arith_oids;
+  InferSqlParameterTypes("SELECT $1 + 1, $2 - 1.5", 2, lookup, &arith_oids);
+  EXPECT_EQ(arith_oids, (std::vector<uint32_t>{20U, 701U}));
+
+  std::vector<uint32_t> declared_oids = {701U};
+  InferSqlParameterTypes("SELECT $1 + 1", 1, lookup, &declared_oids);
+  EXPECT_EQ(declared_oids, (std::vector<uint32_t>{701U}));
+
+  std::vector<uint32_t> unconstrained_oids;
+  InferSqlParameterTypes("SELECT $1", 1, lookup, &unconstrained_oids);
+  EXPECT_EQ(unconstrained_oids, (std::vector<uint32_t>{0U}));
+}
+
+TEST(PostgresProtocolTest, BindSqlParametersHandlesByteaTextAndBinary) {
+  const auto hex_bound =
+      BindSqlParameters("SELECT $1", {17U}, {0}, {"\\xdeadbeef"});
+  const auto esc_bound =
+      BindSqlParameters("SELECT $1", {17U}, {0}, {"ab\\\\c"});
+  const auto bin_bound =
+      BindSqlParameters("SELECT $1", {17U}, {1}, {std::string("\x00\xff", 2)});
+  const auto bad_hex = BindSqlParameters("SELECT $1", {17U}, {0}, {"\\xzz"});
+
+  ASSERT_TRUE(hex_bound.HasValue());
+  EXPECT_EQ(hex_bound.Value(), "SELECT b'\\xde\\xad\\xbe\\xef'");
+  ASSERT_TRUE(esc_bound.HasValue());
+  EXPECT_EQ(esc_bound.Value(), "SELECT b'\\x61\\x62\\x5c\\x63'");
+  ASSERT_TRUE(bin_bound.HasValue());
+  EXPECT_EQ(bin_bound.Value(), "SELECT b'\\x00\\xff'");
+  EXPECT_FALSE(bad_hex.HasValue());
+}
+
 }  // namespace tinylamb::pgwire

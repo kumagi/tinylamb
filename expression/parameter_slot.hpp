@@ -170,6 +170,8 @@ class ParameterSlot final : public ConstantValue {
         return {TypeTag::kBigInt};
       case ValueType::kDouble:
         return {TypeTag::kDouble};
+      case ValueType::kNumeric:
+        return {TypeTag::kNumeric};
       case ValueType::kVarChar:
         return {TypeTag::kVarChar};
       case ValueType::kBytes:

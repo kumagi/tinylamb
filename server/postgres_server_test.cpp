@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -51,11 +52,11 @@ bool SendAll(int fd, const std::string& bytes) {
   return true;
 }
 
-std::string ReadUntilReady(int fd) {
+std::string ReadUntilReady(int fd, int timeout_ms = 5000) {
   std::string result;
   while (true) {
     pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
-    if (poll(&descriptor, 1, 5000) <= 0) {
+    if (poll(&descriptor, 1, timeout_ms) <= 0) {
       return {};
     }
     std::array<char, 4096> buffer{};
@@ -1893,6 +1894,7 @@ TEST(PostgresServerTest, RowConflictFailsFastInsteadOfStallingTheLoop) {
   {
     PostgresServerOptions options;
     options.port = 0;
+    options.read_worker_threads = 0;
     PostgresServer server(path, options);
     std::string listen_error;
     ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
@@ -5981,6 +5983,168 @@ TEST(PostgresServerTest,
         << cached_parse_err;
 
     close(client);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+struct WriteIntentWaitEnvGuard {
+  std::string prev;
+  bool had_prev{false};
+
+  explicit WriteIntentWaitEnvGuard(const char* value) {
+    if (const char* existing = std::getenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
+        existing != nullptr) {
+      had_prev = true;
+      prev = existing;
+    }
+    if (value != nullptr) {
+      ::setenv("TINYLAMB_WRITE_INTENT_WAIT_MS", value, 1);
+    } else {
+      ::unsetenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
+    }
+  }
+
+  WriteIntentWaitEnvGuard(const WriteIntentWaitEnvGuard&) = delete;
+  WriteIntentWaitEnvGuard& operator=(const WriteIntentWaitEnvGuard&) = delete;
+  WriteIntentWaitEnvGuard(WriteIntentWaitEnvGuard&&) = delete;
+  WriteIntentWaitEnvGuard& operator=(WriteIntentWaitEnvGuard&&) = delete;
+
+  ~WriteIntentWaitEnvGuard() {
+    if (had_prev) {
+      ::setenv("TINYLAMB_WRITE_INTENT_WAIT_MS", prev.c_str(), 1);
+    } else {
+      ::unsetenv("TINYLAMB_WRITE_INTENT_WAIT_MS");
+    }
+  }
+};
+
+TEST(PostgresServerTest, WriteIntentWaitLimitRespectsEnvVar) {
+  WriteIntentWaitEnvGuard env_guard("300");
+  const std::string path = "postgres_server_wait_env_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 3;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int holder = ConnectClient(server.BoundPort());
+    const int waiter = ConnectClient(server.BoundPort());
+    ASSERT_GE(holder, 0);
+    ASSERT_GE(waiter, 0);
+    ASSERT_TRUE(SendAll(
+        holder,
+        QueryMessage("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64);")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+    ASSERT_TRUE(SendAll(holder, QueryMessage("INSERT INTO t VALUES (1, 0);")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+
+    ASSERT_TRUE(SendAll(holder, QueryMessage("BEGIN;")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+    ASSERT_TRUE(
+        SendAll(holder, QueryMessage("UPDATE t SET v = v + 1 WHERE id = 1;")));
+    ASSERT_NE(ReadUntilReady(holder).find("UPDATE 1"), std::string::npos);
+
+    const auto begin = std::chrono::steady_clock::now();
+    ASSERT_TRUE(
+        SendAll(waiter, QueryMessage("UPDATE t SET v = v + 10 WHERE id = 1;")));
+    const std::string conflicted = ReadUntilReady(waiter, 10000);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+
+    EXPECT_NE(conflicted.find("40001"), std::string::npos) << conflicted;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(200));
+    EXPECT_LT(elapsed, std::chrono::seconds(3));
+
+    ASSERT_TRUE(SendAll(holder, QueryMessage("COMMIT;")));
+    EXPECT_NE(ReadUntilReady(holder).find("COMMIT"), std::string::npos);
+    close(holder);
+    close(waiter);
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, WriteIntentWaitDefaultMatchesLockTimeoutDoc) {
+  WriteIntentWaitEnvGuard env_guard(nullptr);
+  const std::string path =
+      "postgres_server_wait_default_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 3;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int holder = ConnectClient(server.BoundPort());
+    const int waiter = ConnectClient(server.BoundPort());
+    ASSERT_GE(holder, 0);
+    ASSERT_GE(waiter, 0);
+    ASSERT_TRUE(SendAll(
+        holder,
+        QueryMessage("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64);")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+    ASSERT_TRUE(SendAll(holder, QueryMessage("INSERT INTO t VALUES (1, 0);")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+
+    ASSERT_TRUE(SendAll(holder, QueryMessage("BEGIN;")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+    ASSERT_TRUE(
+        SendAll(holder, QueryMessage("UPDATE t SET v = v + 1 WHERE id = 1;")));
+    ASSERT_NE(ReadUntilReady(holder).find("UPDATE 1"), std::string::npos);
+
+    std::string waiter_reply;
+    std::chrono::steady_clock::duration handover_elapsed{};
+    std::jthread waiter_thread([&] {
+      const auto t0 = std::chrono::steady_clock::now();
+      ASSERT_TRUE(SendAll(
+          waiter, QueryMessage("UPDATE t SET v = v + 10 WHERE id = 1;")));
+      waiter_reply = ReadUntilReady(waiter, 10000);
+      handover_elapsed = std::chrono::steady_clock::now() - t0;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ASSERT_TRUE(SendAll(holder, QueryMessage("COMMIT;")));
+    ASSERT_NE(ReadUntilReady(holder).find("COMMIT"), std::string::npos);
+    waiter_thread.join();
+
+    EXPECT_NE(waiter_reply.find("UPDATE 1"), std::string::npos) << waiter_reply;
+    EXPECT_GE(handover_elapsed, std::chrono::milliseconds(100));
+
+    ASSERT_TRUE(SendAll(holder, QueryMessage("BEGIN;")));
+    ASSERT_FALSE(ReadUntilReady(holder).empty());
+    ASSERT_TRUE(
+        SendAll(holder, QueryMessage("UPDATE t SET v = v + 1 WHERE id = 1;")));
+    ASSERT_NE(ReadUntilReady(holder).find("UPDATE 1"), std::string::npos);
+
+    const auto timeout_begin = std::chrono::steady_clock::now();
+    ASSERT_TRUE(
+        SendAll(waiter, QueryMessage("UPDATE t SET v = v + 10 WHERE id = 1;")));
+    const std::string timed_out = ReadUntilReady(waiter, 10000);
+    const auto timeout_elapsed =
+        std::chrono::steady_clock::now() - timeout_begin;
+
+    EXPECT_NE(timed_out.find("40001"), std::string::npos) << timed_out;
+    EXPECT_GE(timeout_elapsed, std::chrono::milliseconds(4000));
+    EXPECT_LT(timeout_elapsed, std::chrono::seconds(10));
+
+    ASSERT_TRUE(SendAll(holder, QueryMessage("COMMIT;")));
+    EXPECT_NE(ReadUntilReady(holder).find("COMMIT"), std::string::npos);
+    close(holder);
+    close(waiter);
     server.RequestStop();
     server_thread.join();
     EXPECT_EQ(run_result, 0) << run_error;

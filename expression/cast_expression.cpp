@@ -900,7 +900,7 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
   }
   if (upper == "NUMERIC" || upper == "BIGNUMERIC" || upper == "DECIMAL" ||
       upper == "BIGDECIMAL") {
-    return {ValueType::kNumeric, TypeTag::kDouble};
+    return {ValueType::kNumeric, TypeTag::kNumeric};
   }
   if (upper == "BYTES" || upper == "VECTOR" || upper == "BYTES FORMAT HEX" ||
       upper == "BYTES FORMAT BASE64") {

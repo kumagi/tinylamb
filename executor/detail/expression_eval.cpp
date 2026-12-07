@@ -1358,7 +1358,8 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
           return result;
         }
         Value out = result.MoveValue();
-        if (out.IsNull() || out.type != ValueType::kInt64) {
+        if (out.IsNull() || (out.type != ValueType::kInt64 &&
+                             out.type != ValueType::kNumeric)) {
           return out;
         }
         try {
@@ -1395,11 +1396,23 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
             }
           }
           if (case_type.GetType() == TypeTag::kDouble) {
-            const double converted =
-                out.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                       out.value.int_value))
-                                 : static_cast<double>(out.value.int_value);
-            return Value(converted);
+            if (out.type == ValueType::kInt64) {
+              const double converted =
+                  out.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
+                                         out.value.int_value))
+                                   : static_cast<double>(out.value.int_value);
+              return Value(converted);
+            }
+            if (out.type == ValueType::kNumeric) {
+              return Value(out.AsNumeric().ToDouble());
+            }
+          } else if (case_type.GetType() == TypeTag::kNumeric &&
+                     out.type == ValueType::kInt64) {
+            return Value::Numeric(
+                out.IsUnsigned()
+                    ? Numeric128::FromUint64(
+                          static_cast<uint64_t>(out.value.int_value), 0)
+                    : Numeric128::FromInt64(out.value.int_value, 0));
           }
         } catch (const std::exception& e) {
           // Subquery/aggregate branches may not resolve statically; keep the

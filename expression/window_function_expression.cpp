@@ -61,11 +61,18 @@ Type WindowResultType(std::string_view function,
       fn == "NTILE" || fn == "COUNT" || fn == "COUNTIF") {
     return {TypeTag::kBigInt};
   }
+  if (fn == "AVG") {
+    if (!args.empty() && args.front() &&
+        result_type_of(args.front()).GetType() == TypeTag::kNumeric) {
+      return {TypeTag::kNumeric};
+    }
+    return {TypeTag::kDouble};
+  }
   if (fn == "PERCENT_RANK" || fn == "CUME_DIST" || fn == "PERCENTILE_CONT" ||
-      fn == "AVG" || fn == "STDDEV_SAMP" || fn == "STDDEV_POP" ||
-      fn == "VAR_SAMP" || fn == "VAR_POP" || fn == "STDDEV" ||
-      fn == "VARIANCE" || fn == "COVAR_SAMP" || fn == "COVAR_POP" ||
-      fn == "CORR" || (fn.starts_with("REGR_") && fn != "REGR_COUNT")) {
+      fn == "STDDEV_SAMP" || fn == "STDDEV_POP" || fn == "VAR_SAMP" ||
+      fn == "VAR_POP" || fn == "STDDEV" || fn == "VARIANCE" ||
+      fn == "COVAR_SAMP" || fn == "COVAR_POP" || fn == "CORR" ||
+      (fn.starts_with("REGR_") && fn != "REGR_COUNT")) {
     return {TypeTag::kDouble};
   }
   if (fn == "APPROX_COUNT_DISTINCT" || fn == "REGR_COUNT" ||

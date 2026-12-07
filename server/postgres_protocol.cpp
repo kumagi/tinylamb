@@ -275,6 +275,84 @@ std::string_view TrimAsciiWhitespace(std::string_view sv) {
   return sv;
 }
 
+std::string FormatBytesSqlLiteral(std::string_view raw_bytes) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string out;
+  out.reserve(3 + (raw_bytes.size() * 4));
+  out += "b'";
+  for (unsigned char byte : raw_bytes) {
+    out += "\\x";
+    out.push_back(kHex[byte >> 4U]);
+    out.push_back(kHex[byte & 0x0FU]);
+  }
+  out.push_back('\'');
+  return out;
+}
+
+int HexNibble(char ch) {
+  if (ch >= '0' && ch <= '9') {
+    return ch - '0';
+  }
+  if (ch >= 'a' && ch <= 'f') {
+    return 10 + (ch - 'a');
+  }
+  if (ch >= 'A' && ch <= 'F') {
+    return 10 + (ch - 'A');
+  }
+  return -1;
+}
+
+StatusOr<std::string> DecodePgByteaText(std::string_view input) {
+  if (input.size() >= 2 && input[0] == '\\' &&
+      (input[1] == 'x' || input[1] == 'X')) {
+    const std::string_view hex = input.substr(2);
+    if ((hex.size() % 2U) != 0U) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid input syntax for type bytea: \"" +
+                             std::string(input) + "\"");
+    }
+    std::string out;
+    out.reserve(hex.size() / 2U);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+      const int hi = HexNibble(hex[i]);
+      const int lo = HexNibble(hex[i + 1]);
+      if (hi < 0 || lo < 0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid input syntax for type bytea: \"" +
+                               std::string(input) + "\"");
+      }
+      out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+  }
+  std::string out;
+  out.reserve(input.size());
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (input[i] != '\\') {
+      out.push_back(input[i]);
+      continue;
+    }
+    if (i + 1 < input.size() && input[i + 1] == '\\') {
+      out.push_back('\\');
+      ++i;
+      continue;
+    }
+    if (i + 3 < input.size() && input[i + 1] >= '0' && input[i + 1] <= '3' &&
+        input[i + 2] >= '0' && input[i + 2] <= '7' && input[i + 3] >= '0' &&
+        input[i + 3] <= '7') {
+      const int val = ((input[i + 1] - '0') << 6) |
+                      ((input[i + 2] - '0') << 3) | (input[i + 3] - '0');
+      out.push_back(static_cast<char>(val));
+      i += 3;
+      continue;
+    }
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "invalid input syntax for type bytea: \"" + std::string(input) + "\"");
+  }
+  return out;
+}
+
 }  // namespace
 
 StatusOr<std::string> RenderParamAsSqlLiteral(
@@ -354,6 +432,9 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
       }
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid binary boolean parameter value");
+    }
+    if (param_oid == 17) {  // bytea
+      return FormatBytesSqlLiteral(bytes);
     }
     if (param_oid == kPgNumericTypeOid) {  // numeric
       ASSIGN_OR_RETURN(Numeric128, num, Numeric128::FromPgBinary(bytes));
@@ -495,6 +576,10 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
           "invalid input syntax for type date: \"" + bytes + "\"");
     }
     return "DATE '" + Value::DateFromDays(days.Value()).AsString() + "'";
+  }
+  if (format_code == 0 && param_oid == 17) {  // bytea
+    ASSIGN_OR_RETURN(std::string, decoded, DecodePgByteaText(bytes));
+    return FormatBytesSqlLiteral(decoded);
   }
   if (format_code == 0 && param_oid == kPgNumericTypeOid) {  // numeric
     ASSIGN_OR_RETURN(Numeric128, num,
@@ -1029,6 +1114,1081 @@ StatusOr<std::string> BindSqlParameters(
     out.push_back(ch);
   }
   return out;
+}
+
+bool IsSupportedPgTypeOid(uint32_t oid) {
+  switch (oid) {
+    case 0:                  // unspecified
+    case kPgBoolTypeOid:     // 16: bool
+    case 17:                 // bytea
+    case 20:                 // int8
+    case 21:                 // int2
+    case 23:                 // int4
+    case 25:                 // text
+    case 114:                // json
+    case 700:                // float4
+    case 701:                // float8
+    case 1042:               // bpchar
+    case 1043:               // varchar
+    case 1082:               // date
+    case 1114:               // timestamp
+    case 1184:               // timestamptz
+    case kPgNumericTypeOid:  // 1700: numeric
+    case 3802:               // jsonb
+    case kPgVectorTypeOid:   // 16385: vector
+      return true;
+    default:
+      return false;
+  }
+}
+
+uint32_t ValueTypeToPgTypeOid(ValueType type) { return ToPgType(type).oid; }
+
+namespace {
+
+enum class SqlTokKind : uint8_t {
+  kIdent,
+  kParam,
+  kIntLit,
+  kFloatLit,
+  kStringLit,
+  kBytesLit,
+  kOp,
+  kLParen,
+  kRParen,
+  kComma,
+  kDot,
+  kOther,
+};
+
+struct SqlTok {
+  SqlTokKind kind{SqlTokKind::kOther};
+  std::string text{};
+  std::string upper{};
+  size_t param_index{0};
+  bool quoted{false};
+};
+
+std::string AsciiToUpper(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char ch : sv) {
+    out.push_back(
+        static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
+std::string AsciiToLower(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char ch : sv) {
+    out.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
+bool IsIdentStartChar(char ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+bool IsIdentContChar(char ch) {
+  return IsIdentStartChar(ch) || (ch >= '0' && ch <= '9');
+}
+
+std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
+  std::vector<SqlTok> tokens;
+  const size_t n = sql.size();
+  size_t i = 0;
+  while (i < n) {
+    const char ch = sql[i];
+    if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
+      ++i;
+      continue;
+    }
+    // Line comments: -- or #
+    if ((ch == '-' && i + 1 < n && sql[i + 1] == '-') || ch == '#') {
+      i += (ch == '#') ? 1 : 2;
+      while (i < n && sql[i] != '\n' && sql[i] != '\r') {
+        ++i;
+      }
+      continue;
+    }
+    // Nested block comments: /* ... */
+    if (ch == '/' && i + 1 < n && sql[i + 1] == '*') {
+      int depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') {
+          ++depth;
+          i += 2;
+        } else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/') {
+          --depth;
+          i += 2;
+        } else {
+          ++i;
+        }
+      }
+      continue;
+    }
+    // Single-quoted string (including '''...''')
+    if (ch == '\'') {
+      if (i + 2 < n && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+        i += 3;
+        while (i < n) {
+          if (sql[i] == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (sql[i] == '\'' && i + 2 < n && sql[i + 1] == '\'' &&
+                     sql[i + 2] == '\'') {
+            i += 3;
+            break;
+          } else {
+            ++i;
+          }
+        }
+      } else {
+        ++i;
+        while (i < n) {
+          if (sql[i] == '\\' && i + 1 < n) {
+            i += 2;
+          } else if (sql[i] == '\'') {
+            if (i + 1 < n && sql[i + 1] == '\'') {
+              i += 2;
+            } else {
+              ++i;
+              break;
+            }
+          } else {
+            ++i;
+          }
+        }
+      }
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kStringLit});
+      continue;
+    }
+    // Quoted identifiers: "..." or `...`
+    if (ch == '"' || ch == '`') {
+      const char q = ch;
+      ++i;
+      std::string ident;
+      while (i < n) {
+        if (sql[i] == '\\' && i + 1 < n) {
+          ident.push_back(sql[i + 1]);
+          i += 2;
+        } else if (sql[i] == q) {
+          if (q == '"' && i + 1 < n && sql[i + 1] == '"') {
+            ident.push_back('"');
+            i += 2;
+          } else {
+            ++i;
+            break;
+          }
+        } else {
+          ident.push_back(sql[i]);
+          ++i;
+        }
+      }
+      SqlTok tok;
+      tok.kind = SqlTokKind::kIdent;
+      tok.upper = AsciiToUpper(ident);
+      tok.text = std::move(ident);
+      tok.quoted = true;
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    // Dollar-quoted string or $N bind parameter
+    if (ch == '$') {
+      if (i + 1 < n &&
+          std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0) {
+        size_t j = i + 1;
+        size_t idx = 0;
+        bool overflow = false;
+        while (j < n && std::isdigit(static_cast<unsigned char>(sql[j])) != 0) {
+          const size_t digit = static_cast<size_t>(sql[j] - '0');
+          if (idx > (std::numeric_limits<size_t>::max() - digit) / 10U) {
+            overflow = true;
+          } else {
+            idx = (idx * 10U) + digit;
+          }
+          ++j;
+        }
+        if (j == n || !IsIdentContChar(sql[j])) {
+          SqlTok tok;
+          tok.kind = SqlTokKind::kParam;
+          tok.param_index = overflow ? 0 : idx;
+          tokens.push_back(std::move(tok));
+          i = j;
+          continue;
+        }
+      }
+      // Dollar-quoted string: $tag$...$tag$
+      size_t j = i + 1;
+      if (j < n && (sql[j] == '$' || IsIdentStartChar(sql[j]))) {
+        while (j < n && sql[j] != '$' && IsIdentContChar(sql[j])) {
+          ++j;
+        }
+        if (j < n && sql[j] == '$') {
+          const std::string_view tag = sql.substr(i, j - i + 1);
+          i = j + 1;
+          const size_t end = sql.find(tag, i);
+          if (end == std::string_view::npos) {
+            i = n;
+          } else {
+            i = end + tag.size();
+          }
+          tokens.push_back(SqlTok{.kind = SqlTokKind::kStringLit});
+          continue;
+        }
+      }
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kOther, .text = "$"});
+      ++i;
+      continue;
+    }
+    // Bytes / raw string literals: b'...', B'...', r'...', R'...', rb'...'
+    if ((ch == 'b' || ch == 'B' || ch == 'r' || ch == 'R') && i + 1 < n &&
+        (sql[i + 1] == '\'' ||
+         ((sql[i + 1] == 'b' || sql[i + 1] == 'B' || sql[i + 1] == 'r' ||
+           sql[i + 1] == 'R') &&
+          sql[i + 1] != ch && i + 2 < n && sql[i + 2] == '\''))) {
+      const bool is_bytes =
+          (ch == 'b' || ch == 'B' || sql[i + 1] == 'b' || sql[i + 1] == 'B');
+      i += (sql[i + 1] == '\'') ? 1 : 2;
+      // Consume the quoted string
+      ++i;
+      while (i < n) {
+        if (sql[i] == '\\' && i + 1 < n) {
+          i += 2;
+        } else if (sql[i] == '\'') {
+          if (i + 1 < n && sql[i + 1] == '\'') {
+            i += 2;
+          } else {
+            ++i;
+            break;
+          }
+        } else {
+          ++i;
+        }
+      }
+      tokens.push_back(SqlTok{.kind = is_bytes ? SqlTokKind::kBytesLit
+                                               : SqlTokKind::kStringLit});
+      continue;
+    }
+    // Numeric literals
+    if (std::isdigit(static_cast<unsigned char>(ch)) != 0 ||
+        (ch == '.' && i + 1 < n &&
+         std::isdigit(static_cast<unsigned char>(sql[i + 1])) != 0)) {
+      const size_t start = i;
+      bool is_float = false;
+      while (i < n && std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+        ++i;
+      }
+      if (i < n && sql[i] == '.') {
+        is_float = true;
+        ++i;
+        while (i < n && std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          ++i;
+        }
+      }
+      if (i < n && (sql[i] == 'e' || sql[i] == 'E')) {
+        is_float = true;
+        ++i;
+        if (i < n && (sql[i] == '+' || sql[i] == '-')) {
+          ++i;
+        }
+        while (i < n && std::isdigit(static_cast<unsigned char>(sql[i])) != 0) {
+          ++i;
+        }
+      }
+      SqlTok tok;
+      tok.kind = is_float ? SqlTokKind::kFloatLit : SqlTokKind::kIntLit;
+      tok.text = std::string(sql.substr(start, i - start));
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    // Unquoted identifier or keyword
+    if (IsIdentStartChar(ch)) {
+      const size_t start = i;
+      ++i;
+      while (i < n && IsIdentContChar(sql[i])) {
+        ++i;
+      }
+      SqlTok tok;
+      tok.kind = SqlTokKind::kIdent;
+      tok.text = std::string(sql.substr(start, i - start));
+      tok.upper = AsciiToUpper(tok.text);
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    // Punctuation & operators
+    if (ch == '(') {
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kLParen, .text = "("});
+      ++i;
+      continue;
+    }
+    if (ch == ')') {
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kRParen, .text = ")"});
+      ++i;
+      continue;
+    }
+    if (ch == ',') {
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kComma, .text = ","});
+      ++i;
+      continue;
+    }
+    if (ch == '.') {
+      tokens.push_back(SqlTok{.kind = SqlTokKind::kDot, .text = "."});
+      ++i;
+      continue;
+    }
+    if (i + 1 < n) {
+      const std::string_view two = sql.substr(i, 2);
+      if (two == "!=" || two == "<>" || two == "<=" || two == ">=" ||
+          two == "||" || two == "::") {
+        tokens.push_back(
+            SqlTok{.kind = SqlTokKind::kOp, .text = std::string(two)});
+        i += 2;
+        continue;
+      }
+    }
+    if (ch == '=' || ch == '<' || ch == '>' || ch == '+' || ch == '-' ||
+        ch == '*' || ch == '/' || ch == '%') {
+      tokens.push_back(
+          SqlTok{.kind = SqlTokKind::kOp, .text = std::string(1, ch)});
+      ++i;
+      continue;
+    }
+    tokens.push_back(
+        SqlTok{.kind = SqlTokKind::kOther, .text = std::string(1, ch)});
+    ++i;
+  }
+  return tokens;
+}
+
+bool IsKw(const SqlTok& tok, std::string_view kw) {
+  return tok.kind == SqlTokKind::kIdent && !tok.quoted && tok.upper == kw;
+}
+
+bool IsClauseOrKeyword(const SqlTok& tok) {
+  if (tok.kind != SqlTokKind::kIdent || tok.quoted) {
+    return false;
+  }
+  const std::string_view u = tok.upper;
+  return u == "SELECT" || u == "FROM" || u == "WHERE" || u == "JOIN" ||
+         u == "INNER" || u == "LEFT" || u == "RIGHT" || u == "FULL" ||
+         u == "CROSS" || u == "OUTER" || u == "ON" || u == "USING" ||
+         u == "GROUP" || u == "ORDER" || u == "HAVING" || u == "LIMIT" ||
+         u == "OFFSET" || u == "UNION" || u == "EXCEPT" || u == "INTERSECT" ||
+         u == "SET" || u == "VALUES" || u == "INTO" || u == "AS" ||
+         u == "AND" || u == "OR" || u == "NOT" || u == "IN" || u == "IS" ||
+         u == "NULL" || u == "TRUE" || u == "FALSE" || u == "LIKE" ||
+         u == "ILIKE" || u == "BETWEEN" || u == "CASE" || u == "WHEN" ||
+         u == "THEN" || u == "ELSE" || u == "END" || u == "RETURNING" ||
+         u == "NATURAL";
+}
+
+bool IsComparisonOp(const SqlTok& tok) {
+  if (tok.kind != SqlTokKind::kOp) {
+    return false;
+  }
+  return tok.text == "=" || tok.text == "!=" || tok.text == "<>" ||
+         tok.text == "<" || tok.text == "<=" || tok.text == ">" ||
+         tok.text == ">=";
+}
+
+bool IsArithmeticOp(const SqlTok& tok) {
+  if (tok.kind != SqlTokKind::kOp) {
+    return false;
+  }
+  return tok.text == "+" || tok.text == "-" || tok.text == "*" ||
+         tok.text == "/" || tok.text == "%";
+}
+
+bool IsNumericPgOid(uint32_t oid) {
+  return oid == 20 || oid == 21 || oid == 23 || oid == 700 || oid == 701 ||
+         oid == kPgNumericTypeOid;
+}
+
+uint32_t SqlTypeNameToPgOid(std::string_view upper_name) {
+  if (upper_name == "INT64" || upper_name == "BIGINT" || upper_name == "INT8" ||
+      upper_name == "INT") {
+    return 20;
+  }
+  if (upper_name == "INT32" || upper_name == "INTEGER" ||
+      upper_name == "INT4") {
+    return 23;
+  }
+  if (upper_name == "INT16" || upper_name == "SMALLINT" ||
+      upper_name == "INT2") {
+    return 21;
+  }
+  if (upper_name == "FLOAT64" || upper_name == "DOUBLE") {
+    return 701;
+  }
+  if (upper_name == "FLOAT32" || upper_name == "FLOAT" ||
+      upper_name == "REAL" || upper_name == "FLOAT4") {
+    return 700;
+  }
+  if (upper_name == "BOOL" || upper_name == "BOOLEAN") {
+    return kPgBoolTypeOid;
+  }
+  if (upper_name == "DATE") {
+    return 1082;
+  }
+  if (upper_name == "NUMERIC" || upper_name == "BIGNUMERIC" ||
+      upper_name == "DECIMAL" || upper_name == "BIGDECIMAL") {
+    return kPgNumericTypeOid;
+  }
+  if (upper_name == "BYTES" || upper_name == "BYTEA") {
+    return 17;
+  }
+  if (upper_name == "STRING" || upper_name == "TEXT" ||
+      upper_name == "VARCHAR" || upper_name == "CHAR" ||
+      upper_name == "CHARACTER" || upper_name == "BPCHAR") {
+    return 25;
+  }
+  if (upper_name == "VECTOR") {
+    return kPgVectorTypeOid;
+  }
+  return 0;
+}
+
+// Extracts the single parameter index from a simple expression slice `[begin,
+// end)` such as `$1`, `($1)`, `-$1`, `+$1`. Returns 0 if not a simple param.
+size_t ExtractSimpleParamIndex(const std::vector<SqlTok>& tokens, size_t begin,
+                               size_t end) {
+  while (begin + 2 <= end && tokens[begin].kind == SqlTokKind::kLParen &&
+         tokens[end - 1].kind == SqlTokKind::kRParen) {
+    // Only strip outer parens if they match each other.
+    int depth = 0;
+    bool wraps_all = true;
+    for (size_t k = begin; k < end; ++k) {
+      if (tokens[k].kind == SqlTokKind::kLParen) {
+        ++depth;
+      } else if (tokens[k].kind == SqlTokKind::kRParen) {
+        --depth;
+        if (depth == 0 && k + 1 < end) {
+          wraps_all = false;
+          break;
+        }
+      }
+    }
+    if (!wraps_all) {
+      break;
+    }
+    ++begin;
+    --end;
+  }
+  if (begin + 1 == end && tokens[begin].kind == SqlTokKind::kParam) {
+    return tokens[begin].param_index;
+  }
+  if (begin + 2 == end && tokens[begin].kind == SqlTokKind::kOp &&
+      (tokens[begin].text == "+" || tokens[begin].text == "-") &&
+      tokens[begin + 1].kind == SqlTokKind::kParam) {
+    return tokens[begin + 1].param_index;
+  }
+  return 0;
+}
+
+}  // namespace
+
+void InferSqlParameterTypes(std::string_view sql, size_t param_count,
+                            const TableSchemaLookup& lookup_table,
+                            std::vector<uint32_t>* param_types) {
+  if (param_types == nullptr) {
+    return;
+  }
+  param_types->resize(param_count, 0U);
+  if (param_count == 0) {
+    return;
+  }
+  std::vector<bool> fixed(param_count, false);
+  bool any_unspecified = false;
+  for (size_t i = 0; i < param_count; ++i) {
+    if ((*param_types)[i] != 0U) {
+      fixed[i] = true;
+    } else {
+      any_unspecified = true;
+    }
+  }
+  if (!any_unspecified) {
+    return;
+  }
+
+  auto set_inferred = [&](size_t one_based_idx, uint32_t oid) {
+    if (one_based_idx == 0 || one_based_idx > param_count || oid == 0U) {
+      return;
+    }
+    const size_t slot = one_based_idx - 1;
+    if (fixed[slot]) {
+      return;
+    }
+    if ((*param_types)[slot] == 0U) {
+      (*param_types)[slot] = oid;
+    } else if ((*param_types)[slot] == 20U && oid == 701U) {
+      // Widen int8 -> float8 if the same parameter is also used in float8
+      // context.
+      (*param_types)[slot] = oid;
+    }
+  };
+
+  const std::vector<SqlTok> tokens = TokenizeSqlForParamInference(sql);
+  const size_t n = tokens.size();
+
+  // Cached table schema lookup.
+  std::unordered_map<std::string, std::vector<TableColumnOid>> table_cache;
+  auto get_table_cols =
+      [&](std::string_view tbl) -> const std::vector<TableColumnOid>& {
+    const std::string key = AsciiToLower(tbl);
+    auto it = table_cache.find(key);
+    if (it != table_cache.end()) {
+      return it->second;
+    }
+    std::vector<TableColumnOid> cols;
+    if (lookup_table) {
+      cols = lookup_table(tbl);
+    }
+    return table_cache.emplace(key, std::move(cols)).first->second;
+  };
+
+  constexpr uint32_t kAmbiguousOid = 0xFFFFFFFFU;
+  std::unordered_map<std::string, uint32_t> qualified_col_oid;
+  std::unordered_map<std::string, uint32_t> unqualified_col_oid;
+
+  auto register_table = [&](std::string_view tbl, std::string_view alias) {
+    const auto& cols = get_table_cols(tbl);
+    if (cols.empty()) {
+      return;
+    }
+    const std::string tbl_lower = AsciiToLower(tbl);
+    const std::string alias_lower = AsciiToLower(alias);
+    for (const TableColumnOid& col : cols) {
+      if (col.pg_type_oid == 0U) {
+        continue;
+      }
+      const std::string col_lower = AsciiToLower(col.name);
+      qualified_col_oid[tbl_lower + "." + col_lower] = col.pg_type_oid;
+      if (!alias_lower.empty()) {
+        qualified_col_oid[alias_lower + "." + col_lower] = col.pg_type_oid;
+      }
+      auto it = unqualified_col_oid.find(col_lower);
+      if (it == unqualified_col_oid.end()) {
+        unqualified_col_oid.emplace(col_lower, col.pg_type_oid);
+      } else if (it->second != col.pg_type_oid) {
+        it->second = kAmbiguousOid;
+      }
+    }
+  };
+
+  // Reads a table name (handling optional `schema.table`) starting at `pos`
+  // and advances `*pos` past it. Returns empty string if not an identifier.
+  auto read_table_name = [&](size_t* pos) -> std::string {
+    if (*pos >= n || tokens[*pos].kind != SqlTokKind::kIdent ||
+        IsClauseOrKeyword(tokens[*pos])) {
+      return {};
+    }
+    std::string name = tokens[*pos].text;
+    ++(*pos);
+    if (*pos + 1 < n && tokens[*pos].kind == SqlTokKind::kDot &&
+        tokens[*pos + 1].kind == SqlTokKind::kIdent) {
+      name = tokens[*pos + 1].text;
+      *pos += 2;
+    }
+    return name;
+  };
+
+  auto read_optional_alias = [&](size_t* pos) -> std::string {
+    if (*pos < n && IsKw(tokens[*pos], "AS") && *pos + 1 < n &&
+        tokens[*pos + 1].kind == SqlTokKind::kIdent) {
+      std::string alias = tokens[*pos + 1].text;
+      *pos += 2;
+      return alias;
+    }
+    if (*pos < n && tokens[*pos].kind == SqlTokKind::kIdent &&
+        !IsClauseOrKeyword(tokens[*pos])) {
+      std::string alias = tokens[*pos].text;
+      ++(*pos);
+      return alias;
+    }
+    return {};
+  };
+
+  // Pass 1: Collect referenced tables from FROM / JOIN / UPDATE / DELETE /
+  // INSERT INTO.
+  for (size_t i = 0; i < n; ++i) {
+    if (IsKw(tokens[i], "FROM") || IsKw(tokens[i], "JOIN")) {
+      size_t p = i + 1;
+      while (p < n) {
+        const std::string tbl = read_table_name(&p);
+        if (tbl.empty()) {
+          break;
+        }
+        const std::string alias = read_optional_alias(&p);
+        register_table(tbl, alias);
+        if (IsKw(tokens[i], "FROM") && p < n &&
+            tokens[p].kind == SqlTokKind::kComma) {
+          ++p;
+          continue;
+        }
+        break;
+      }
+    } else if (IsKw(tokens[i], "UPDATE")) {
+      size_t p = i + 1;
+      const std::string tbl = read_table_name(&p);
+      if (!tbl.empty()) {
+        const std::string alias = read_optional_alias(&p);
+        register_table(tbl, alias);
+      }
+    } else if (IsKw(tokens[i], "DELETE") && i + 1 < n &&
+               !IsKw(tokens[i + 1], "FROM")) {
+      size_t p = i + 1;
+      const std::string tbl = read_table_name(&p);
+      if (!tbl.empty()) {
+        const std::string alias = read_optional_alias(&p);
+        register_table(tbl, alias);
+      }
+    }
+  }
+
+  auto lookup_col_oid_at = [&](size_t col_idx) -> uint32_t {
+    if (col_idx >= n || tokens[col_idx].kind != SqlTokKind::kIdent ||
+        IsClauseOrKeyword(tokens[col_idx])) {
+      return 0U;
+    }
+    const std::string col_lower = AsciiToLower(tokens[col_idx].text);
+    if (col_idx >= 2 && tokens[col_idx - 1].kind == SqlTokKind::kDot &&
+        tokens[col_idx - 2].kind == SqlTokKind::kIdent) {
+      const std::string key =
+          AsciiToLower(tokens[col_idx - 2].text) + "." + col_lower;
+      const auto it = qualified_col_oid.find(key);
+      return it != qualified_col_oid.end() ? it->second : 0U;
+    }
+    const auto it = unqualified_col_oid.find(col_lower);
+    if (it != unqualified_col_oid.end() && it->second != kAmbiguousOid) {
+      return it->second;
+    }
+    return 0U;
+  };
+
+  // Pass 2: INSERT [OR ...] INTO tbl [(col1, col2, ...)] VALUES ($1, $2, ...)
+  for (size_t i = 0; i < n; ++i) {
+    if (!IsKw(tokens[i], "INSERT")) {
+      continue;
+    }
+    size_t p = i + 1;
+    // Skip optional OR IGNORE / OR REPLACE / OR UPDATE.
+    if (p + 1 < n && IsKw(tokens[p], "OR")) {
+      p += 2;
+    }
+    if (p < n && IsKw(tokens[p], "INTO")) {
+      ++p;
+    }
+    const std::string tbl = read_table_name(&p);
+    if (tbl.empty()) {
+      continue;
+    }
+    const auto& cols = get_table_cols(tbl);
+    if (cols.empty()) {
+      continue;
+    }
+    std::vector<uint32_t> target_oids;
+    if (p < n && tokens[p].kind == SqlTokKind::kLParen) {
+      ++p;
+      while (p < n && tokens[p].kind != SqlTokKind::kRParen) {
+        if (tokens[p].kind == SqlTokKind::kIdent) {
+          const std::string want = AsciiToLower(tokens[p].text);
+          uint32_t found_oid = 0U;
+          for (const TableColumnOid& c : cols) {
+            if (AsciiToLower(c.name) == want) {
+              found_oid = c.pg_type_oid;
+              break;
+            }
+          }
+          target_oids.push_back(found_oid);
+        }
+        ++p;
+        if (p < n && tokens[p].kind == SqlTokKind::kComma) {
+          ++p;
+        }
+      }
+      if (p < n && tokens[p].kind == SqlTokKind::kRParen) {
+        ++p;
+      }
+    } else {
+      target_oids.reserve(cols.size());
+      for (const TableColumnOid& c : cols) {
+        target_oids.push_back(c.pg_type_oid);
+      }
+    }
+    if (p >= n || !IsKw(tokens[p], "VALUES")) {
+      continue;
+    }
+    ++p;
+    // Parse one or more VALUES tuples: (...), (...), ...
+    while (p < n && tokens[p].kind == SqlTokKind::kLParen) {
+      ++p;
+      size_t col_pos = 0;
+      size_t expr_begin = p;
+      int depth = 0;
+      while (p < n) {
+        if (tokens[p].kind == SqlTokKind::kLParen) {
+          ++depth;
+        } else if (tokens[p].kind == SqlTokKind::kRParen) {
+          if (depth == 0) {
+            if (col_pos < target_oids.size()) {
+              const size_t pidx =
+                  ExtractSimpleParamIndex(tokens, expr_begin, p);
+              if (pidx > 0) {
+                set_inferred(pidx, target_oids[col_pos]);
+              }
+            }
+            ++p;
+            break;
+          }
+          --depth;
+        } else if (tokens[p].kind == SqlTokKind::kComma && depth == 0) {
+          if (col_pos < target_oids.size()) {
+            const size_t pidx = ExtractSimpleParamIndex(tokens, expr_begin, p);
+            if (pidx > 0) {
+              set_inferred(pidx, target_oids[col_pos]);
+            }
+          }
+          ++col_pos;
+          expr_begin = p + 1;
+        }
+        ++p;
+      }
+      if (p < n && tokens[p].kind == SqlTokKind::kComma) {
+        ++p;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Pass 3: UPDATE tbl [[AS] alias] SET col = $1, ...
+  for (size_t i = 0; i < n; ++i) {
+    if (!IsKw(tokens[i], "UPDATE")) {
+      continue;
+    }
+    size_t p = i + 1;
+    const std::string tbl = read_table_name(&p);
+    if (tbl.empty()) {
+      continue;
+    }
+    (void)read_optional_alias(&p);
+    if (p >= n || !IsKw(tokens[p], "SET")) {
+      continue;
+    }
+    const auto& cols = get_table_cols(tbl);
+    if (cols.empty()) {
+      continue;
+    }
+    auto find_tbl_col_oid = [&](std::string_view col_name) -> uint32_t {
+      const std::string want = AsciiToLower(col_name);
+      for (const TableColumnOid& c : cols) {
+        if (AsciiToLower(c.name) == want) {
+          return c.pg_type_oid;
+        }
+      }
+      return 0U;
+    };
+    ++p;
+    int depth = 0;
+    while (p < n) {
+      if (depth == 0 &&
+          (IsKw(tokens[p], "WHERE") || IsKw(tokens[p], "FROM") ||
+           IsKw(tokens[p], "RETURNING") || tokens[p].text == ";")) {
+        break;
+      }
+      if (depth == 0 && tokens[p].kind == SqlTokKind::kIdent) {
+        size_t col_tok = p;
+        size_t eq_pos = p + 1;
+        if (eq_pos + 1 < n && tokens[eq_pos].kind == SqlTokKind::kDot &&
+            tokens[eq_pos + 1].kind == SqlTokKind::kIdent) {
+          col_tok = eq_pos + 1;
+          eq_pos += 2;
+        }
+        if (eq_pos < n && tokens[eq_pos].kind == SqlTokKind::kOp &&
+            tokens[eq_pos].text == "=") {
+          const uint32_t col_oid = find_tbl_col_oid(tokens[col_tok].text);
+          const size_t rhs_begin = eq_pos + 1;
+          size_t rhs_end = rhs_begin;
+          int rhs_depth = 0;
+          while (rhs_end < n) {
+            if (tokens[rhs_end].kind == SqlTokKind::kLParen) {
+              ++rhs_depth;
+            } else if (tokens[rhs_end].kind == SqlTokKind::kRParen) {
+              if (rhs_depth == 0) {
+                break;
+              }
+              --rhs_depth;
+            } else if (rhs_depth == 0 &&
+                       (tokens[rhs_end].kind == SqlTokKind::kComma ||
+                        IsKw(tokens[rhs_end], "WHERE") ||
+                        IsKw(tokens[rhs_end], "FROM") ||
+                        IsKw(tokens[rhs_end], "RETURNING") ||
+                        tokens[rhs_end].text == ";")) {
+              break;
+            }
+            ++rhs_end;
+          }
+          const size_t pidx =
+              ExtractSimpleParamIndex(tokens, rhs_begin, rhs_end);
+          if (pidx > 0 && col_oid != 0U) {
+            set_inferred(pidx, col_oid);
+          }
+          p = rhs_end;
+          if (p < n && tokens[p].kind == SqlTokKind::kComma) {
+            ++p;
+          }
+          continue;
+        }
+      }
+      if (tokens[p].kind == SqlTokKind::kLParen) {
+        ++depth;
+      } else if (tokens[p].kind == SqlTokKind::kRParen && depth > 0) {
+        --depth;
+      }
+      ++p;
+    }
+  }
+
+  // Pass 4: Column comparisons, IN, BETWEEN, LIKE.
+  for (size_t i = 0; i < n; ++i) {
+    // col <cmp> $N  or  col <cmp> +$N / -$N
+    if (IsComparisonOp(tokens[i])) {
+      // Left is column, right is $N
+      if (i >= 1 && tokens[i - 1].kind == SqlTokKind::kIdent) {
+        const uint32_t col_oid = lookup_col_oid_at(i - 1);
+        if (col_oid != 0U) {
+          if (i + 1 < n && tokens[i + 1].kind == SqlTokKind::kParam) {
+            set_inferred(tokens[i + 1].param_index, col_oid);
+          } else if (i + 2 < n && tokens[i + 1].kind == SqlTokKind::kOp &&
+                     (tokens[i + 1].text == "+" || tokens[i + 1].text == "-") &&
+                     tokens[i + 2].kind == SqlTokKind::kParam &&
+                     IsNumericPgOid(col_oid)) {
+            set_inferred(tokens[i + 2].param_index, col_oid);
+          }
+        }
+      }
+      // Left is $N, right is col (or qual.col)
+      if (i >= 1 && tokens[i - 1].kind == SqlTokKind::kParam && i + 1 < n &&
+          tokens[i + 1].kind == SqlTokKind::kIdent) {
+        size_t col_pos = i + 1;
+        if (col_pos + 2 < n && tokens[col_pos + 1].kind == SqlTokKind::kDot &&
+            tokens[col_pos + 2].kind == SqlTokKind::kIdent) {
+          col_pos += 2;
+        }
+        const bool is_func_call =
+            (col_pos + 1 < n &&
+             tokens[col_pos + 1].kind == SqlTokKind::kLParen);
+        if (!is_func_call) {
+          const uint32_t col_oid = lookup_col_oid_at(col_pos);
+          if (col_oid != 0U) {
+            set_inferred(tokens[i - 1].param_index, col_oid);
+          }
+        }
+      }
+    }
+    // col [NOT] IN ($1, $2, ...)
+    if (IsKw(tokens[i], "IN") && i >= 1 && i + 1 < n &&
+        tokens[i + 1].kind == SqlTokKind::kLParen) {
+      size_t col_idx = i - 1;
+      if (IsKw(tokens[col_idx], "NOT") && col_idx >= 1) {
+        --col_idx;
+      }
+      const uint32_t col_oid = lookup_col_oid_at(col_idx);
+      if (col_oid != 0U) {
+        size_t p = i + 2;
+        size_t item_begin = p;
+        int depth = 0;
+        while (p < n) {
+          if (tokens[p].kind == SqlTokKind::kLParen) {
+            ++depth;
+          } else if (tokens[p].kind == SqlTokKind::kRParen) {
+            if (depth == 0) {
+              const size_t pidx =
+                  ExtractSimpleParamIndex(tokens, item_begin, p);
+              if (pidx > 0) {
+                set_inferred(pidx, col_oid);
+              }
+              break;
+            }
+            --depth;
+          } else if (tokens[p].kind == SqlTokKind::kComma && depth == 0) {
+            const size_t pidx = ExtractSimpleParamIndex(tokens, item_begin, p);
+            if (pidx > 0) {
+              set_inferred(pidx, col_oid);
+            }
+            item_begin = p + 1;
+          }
+          ++p;
+        }
+      }
+    }
+    // col [NOT] BETWEEN $1 AND $2
+    if (IsKw(tokens[i], "BETWEEN") && i >= 1) {
+      size_t col_idx = i - 1;
+      if (IsKw(tokens[col_idx], "NOT") && col_idx >= 1) {
+        --col_idx;
+      }
+      const uint32_t col_oid = lookup_col_oid_at(col_idx);
+      if (col_oid != 0U) {
+        if (i + 1 < n && tokens[i + 1].kind == SqlTokKind::kParam) {
+          set_inferred(tokens[i + 1].param_index, col_oid);
+        }
+        // Find matching AND at depth 0 within a few tokens.
+        int depth = 0;
+        for (size_t p = i + 1; p < n; ++p) {
+          if (tokens[p].kind == SqlTokKind::kLParen) {
+            ++depth;
+          } else if (tokens[p].kind == SqlTokKind::kRParen) {
+            if (depth == 0) {
+              break;
+            }
+            --depth;
+          } else if (depth == 0 && IsKw(tokens[p], "AND")) {
+            if (p + 1 < n && tokens[p + 1].kind == SqlTokKind::kParam) {
+              set_inferred(tokens[p + 1].param_index, col_oid);
+            }
+            break;
+          }
+        }
+      }
+    }
+    // col [NOT] LIKE / ILIKE $N
+    if ((IsKw(tokens[i], "LIKE") || IsKw(tokens[i], "ILIKE")) && i + 1 < n &&
+        tokens[i + 1].kind == SqlTokKind::kParam) {
+      set_inferred(tokens[i + 1].param_index, 25U);
+    }
+  }
+
+  // Pass 5: Explicit CAST / ::, LIMIT / OFFSET, arithmetic, literal
+  // comparisons, string concat, boolean NOT.
+  for (size_t i = 0; i < n; ++i) {
+    // CAST($N AS <type>)
+    if (IsKw(tokens[i], "CAST") && i + 5 < n &&
+        tokens[i + 1].kind == SqlTokKind::kLParen &&
+        tokens[i + 2].kind == SqlTokKind::kParam && IsKw(tokens[i + 3], "AS") &&
+        tokens[i + 4].kind == SqlTokKind::kIdent) {
+      const uint32_t cast_oid = SqlTypeNameToPgOid(tokens[i + 4].upper);
+      if (cast_oid != 0U) {
+        set_inferred(tokens[i + 2].param_index, cast_oid);
+      }
+    }
+    // $N :: <type>
+    if (tokens[i].kind == SqlTokKind::kOp && tokens[i].text == "::" && i >= 1 &&
+        tokens[i - 1].kind == SqlTokKind::kParam && i + 1 < n &&
+        tokens[i + 1].kind == SqlTokKind::kIdent) {
+      const uint32_t cast_oid = SqlTypeNameToPgOid(tokens[i + 1].upper);
+      if (cast_oid != 0U) {
+        set_inferred(tokens[i - 1].param_index, cast_oid);
+      }
+    }
+    // LIMIT $N / OFFSET $N
+    if ((IsKw(tokens[i], "LIMIT") || IsKw(tokens[i], "OFFSET")) && i + 1 < n &&
+        tokens[i + 1].kind == SqlTokKind::kParam) {
+      set_inferred(tokens[i + 1].param_index, 20U);
+    }
+    // Arithmetic: $N <arith> lit/col  or  lit/col <arith> $N
+    if (IsArithmeticOp(tokens[i])) {
+      if (i >= 1 && tokens[i - 1].kind == SqlTokKind::kParam && i + 1 < n) {
+        const SqlTok& rhs = tokens[i + 1];
+        if (rhs.kind == SqlTokKind::kIntLit) {
+          set_inferred(tokens[i - 1].param_index, 20U);
+        } else if (rhs.kind == SqlTokKind::kFloatLit) {
+          set_inferred(tokens[i - 1].param_index, 701U);
+        } else if (rhs.kind == SqlTokKind::kIdent) {
+          size_t col_pos = i + 1;
+          if (col_pos + 2 < n && tokens[col_pos + 1].kind == SqlTokKind::kDot &&
+              tokens[col_pos + 2].kind == SqlTokKind::kIdent) {
+            col_pos += 2;
+          }
+          if (!(col_pos + 1 < n &&
+                tokens[col_pos + 1].kind == SqlTokKind::kLParen)) {
+            const uint32_t col_oid = lookup_col_oid_at(col_pos);
+            if (IsNumericPgOid(col_oid)) {
+              set_inferred(tokens[i - 1].param_index, col_oid);
+            }
+          }
+        }
+      }
+      if (i + 1 < n && tokens[i + 1].kind == SqlTokKind::kParam && i >= 1) {
+        const SqlTok& lhs = tokens[i - 1];
+        if (lhs.kind == SqlTokKind::kIntLit) {
+          set_inferred(tokens[i + 1].param_index, 20U);
+        } else if (lhs.kind == SqlTokKind::kFloatLit) {
+          set_inferred(tokens[i + 1].param_index, 701U);
+        } else if (lhs.kind == SqlTokKind::kIdent) {
+          const uint32_t col_oid = lookup_col_oid_at(i - 1);
+          if (IsNumericPgOid(col_oid)) {
+            set_inferred(tokens[i + 1].param_index, col_oid);
+          }
+        }
+      }
+    }
+    // Literal comparisons: $N <cmp> lit  or  lit <cmp> $N
+    if (IsComparisonOp(tokens[i])) {
+      auto infer_from_lit = [&](size_t pidx, size_t lit_pos, bool is_rhs) {
+        const SqlTok& tok = tokens[lit_pos];
+        if (tok.kind == SqlTokKind::kIntLit) {
+          set_inferred(pidx, 20U);
+        } else if (tok.kind == SqlTokKind::kFloatLit) {
+          set_inferred(pidx, 701U);
+        } else if (tok.kind == SqlTokKind::kBytesLit) {
+          set_inferred(pidx, 17U);
+        } else if (tok.kind == SqlTokKind::kStringLit) {
+          if (!is_rhs && lit_pos >= 1 && IsKw(tokens[lit_pos - 1], "DATE")) {
+            set_inferred(pidx, 1082U);
+          } else if (!is_rhs && lit_pos >= 1 &&
+                     (IsKw(tokens[lit_pos - 1], "NUMERIC") ||
+                      IsKw(tokens[lit_pos - 1], "BIGNUMERIC"))) {
+            set_inferred(pidx, kPgNumericTypeOid);
+          } else {
+            set_inferred(pidx, 25U);
+          }
+        } else if (IsKw(tok, "TRUE") || IsKw(tok, "FALSE")) {
+          set_inferred(pidx, kPgBoolTypeOid);
+        } else if (is_rhs && IsKw(tok, "DATE") && lit_pos + 1 < n &&
+                   tokens[lit_pos + 1].kind == SqlTokKind::kStringLit) {
+          set_inferred(pidx, 1082U);
+        } else if (is_rhs &&
+                   (IsKw(tok, "NUMERIC") || IsKw(tok, "BIGNUMERIC")) &&
+                   lit_pos + 1 < n &&
+                   tokens[lit_pos + 1].kind == SqlTokKind::kStringLit) {
+          set_inferred(pidx, kPgNumericTypeOid);
+        } else if (is_rhs && tok.kind == SqlTokKind::kOp &&
+                   (tok.text == "+" || tok.text == "-") && lit_pos + 1 < n) {
+          if (tokens[lit_pos + 1].kind == SqlTokKind::kIntLit) {
+            set_inferred(pidx, 20U);
+          } else if (tokens[lit_pos + 1].kind == SqlTokKind::kFloatLit) {
+            set_inferred(pidx, 701U);
+          }
+        }
+      };
+      if (i >= 1 && tokens[i - 1].kind == SqlTokKind::kParam && i + 1 < n) {
+        infer_from_lit(tokens[i - 1].param_index, i + 1, /*is_rhs=*/true);
+      }
+      if (i + 1 < n && tokens[i + 1].kind == SqlTokKind::kParam && i >= 1) {
+        infer_from_lit(tokens[i + 1].param_index, i - 1, /*is_rhs=*/false);
+      }
+    }
+    // String concatenation: $N || ... or ... || $N
+    if (tokens[i].kind == SqlTokKind::kOp && tokens[i].text == "||") {
+      if (i >= 1 && tokens[i - 1].kind == SqlTokKind::kParam) {
+        set_inferred(tokens[i - 1].param_index, 25U);
+      }
+      if (i + 1 < n && tokens[i + 1].kind == SqlTokKind::kParam) {
+        set_inferred(tokens[i + 1].param_index, 25U);
+      }
+    }
+    // Boolean NOT $N
+    if (IsKw(tokens[i], "NOT") && i + 1 < n &&
+        tokens[i + 1].kind == SqlTokKind::kParam) {
+      set_inferred(tokens[i + 1].param_index, kPgBoolTypeOid);
+    }
+  }
 }
 
 std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,

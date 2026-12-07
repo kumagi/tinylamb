@@ -424,6 +424,16 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
         item.expression->AsColumnValue().GetColumnName().name == "*") {
       return std::optional<PipelineGraph>(std::nullopt);
     }
+    if (item.expression->Type() == TypeTag::kFunctionCallExp) {
+      const auto& call = item.expression->AsFunctionCallExpression();
+      if ((call.FuncName() == "__value_table_value" ||
+           call.FuncName() == "__proto_new") &&
+          call.Args().size() == 1 && call.Args()[0] &&
+          call.Args()[0]->Type() == TypeTag::kColumnValue &&
+          call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
+        return std::optional<PipelineGraph>(std::nullopt);
+      }
+    }
   }
 
   auto sub_alias = [&](const Expression& e) -> Expression {

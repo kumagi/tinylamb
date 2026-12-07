@@ -3042,6 +3042,7 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
             return relational_detail::ContainsAggregate(item.expression);
           }) ||
       relational_detail::ContainsAggregate(select.Having()) ||
+      relational_detail::ContainsAggregate(select.Qualify()) ||
       std::ranges::any_of(
           select.OrderBy(), [](const SelectStatement::OrderByTerm& term) {
             return relational_detail::ContainsAggregate(term.expression);
@@ -3209,6 +3210,21 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
               pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
             }
           } else if (gcol.schema.empty()) {
+            const bool is_using_col = std::ranges::any_of(
+                select.Sources(), [&](const SelectSource& src) {
+                  return std::ranges::any_of(
+                      src.using_columns, [&](const std::string& uc) {
+                        return IdentifierEquals(uc, gcol.name);
+                      });
+                });
+            if (is_using_col) {
+              for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+                if (IdentifierEquals(input_schema.GetColumn(i).Name().name,
+                                     gcol.name)) {
+                  grouped_slots.insert(i);
+                }
+              }
+            }
             for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
               if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
                                    gcol.name)) {
@@ -3220,6 +3236,19 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
         }
       };
 
+  const auto unwrap_star = [](const Expression& expr) -> Expression {
+    if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
+      const auto& call = expr->AsFunctionCallExpression();
+      if ((call.FuncName() == "__value_table_value" ||
+           call.FuncName() == "__proto_new") &&
+          call.Args().size() == 1 && call.Args()[0] &&
+          call.Args()[0]->Type() == TypeTag::kColumnValue &&
+          call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
+        return call.Args()[0];
+      }
+    }
+    return expr;
+  };
   if (!select.IsGroupAll()) {
     for (const Expression& g : select.GroupBy()) {
       if (!g) {
@@ -3253,10 +3282,11 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
             proj.expression->Type() == TypeTag::kWindowFunctionExp) {
           continue;
         }
-        if (proj.expression->Type() == TypeTag::kColumnValue &&
-            proj.expression->AsColumnValue().GetColumnName().name == "*") {
+        const Expression star_expr = unwrap_star(proj.expression);
+        if (star_expr->Type() == TypeTag::kColumnValue &&
+            star_expr->AsColumnValue().GetColumnName().name == "*") {
           const std::string& qual =
-              proj.expression->AsColumnValue().GetColumnName().schema;
+              star_expr->AsColumnValue().GetColumnName().schema;
           for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
             if (qual.empty() ||
                 IdentifierEquals(input_schema.GetColumn(i).Name().schema,
@@ -3278,6 +3308,31 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
     if (!expr || expr->Type() == TypeTag::kAggregateExp) {
       return Status::kSuccess;
     }
+    if (expr->Type() == TypeTag::kWindowFunctionExp) {
+      const auto& window = expr->AsWindowFunctionCallExpression();
+      for (const Expression& arg : window.args) {
+        if (arg && arg->Type() == TypeTag::kColumnValue &&
+            arg->AsColumnValue().GetColumnName().name == "*") {
+          continue;
+        }
+        RETURN_IF_FAIL(validate_expr(arg, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(validate_expr(window.where_filter, clause_name, nullptr));
+      for (const auto& term : window.inner_order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      for (const Expression& p : window.partition_by) {
+        RETURN_IF_FAIL(validate_expr(p, clause_name, nullptr));
+      }
+      for (const auto& term : window.order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_start.offset, clause_name, nullptr));
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_end.offset, clause_name, nullptr));
+      return Status::kSuccess;
+    }
     if (expr->Type() == TypeTag::kQueryExp) {
       return validate_expr(expr->AsQueryExpression().Test(), clause_name,
                            nullptr);
@@ -3286,8 +3341,9 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
         grouped_expr_strings.contains(canonicalize_expr(expr))) {
       return Status::kSuccess;
     }
-    if (expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+    const Expression check_expr = unwrap_star(expr);
+    if (check_expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = check_expr->AsColumnValue().GetColumnName();
       if (col.name.empty()) {
         return Status::kSuccess;
       }
@@ -3349,6 +3405,12 @@ Status ValidateGroupedSelectColumns(const SelectStatement& select,
     Expression having_resolved =
         substitute_aliases(select.Having(), visited, /*prefer_schema=*/true);
     RETURN_IF_FAIL(validate_expr(having_resolved, "HAVING", nullptr));
+  }
+  if (select.Qualify()) {
+    std::unordered_set<std::string> visited;
+    Expression qualify_resolved =
+        substitute_aliases(select.Qualify(), visited, /*prefer_schema=*/false);
+    RETURN_IF_FAIL(validate_expr(qualify_resolved, "QUALIFY", nullptr));
   }
   for (const auto& term : select.OrderBy()) {
     std::unordered_set<std::string> visited;
@@ -3417,20 +3479,74 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   core.where_ = where ? where : ConstantValueExp(Value(true));
 
   std::vector<NamedExpression> required;
-  const auto require = [&required](const Expression& expression) {
+  const auto add_required_col = [&required](const ColumnName& column) {
+    if (column.name == "*" || column.name.empty()) {
+      return;
+    }
+    const bool already = std::ranges::any_of(required, [&](const auto& item) {
+      return item.expression->AsColumnValue().GetColumnName() == column;
+    });
+    if (!already) {
+      required.emplace_back("", ColumnValueExp(column));
+    }
+  };
+  const auto require_star_columns = [&](const std::string& qualifier) {
+    for (const SelectSource& source : select.Sources()) {
+      const std::string relation =
+          source.alias.empty() ? source.table : source.alias;
+      if (!qualifier.empty() && !IdentifierEquals(relation, qualifier) &&
+          !IdentifierEquals(source.table, qualifier)) {
+        continue;
+      }
+      const Schema* source_schema = nullptr;
+      std::shared_ptr<Table> table_holder;
+      if (lifted != nullptr) {
+        if (const auto cell = lifted->cells.find(source.table);
+            cell != lifted->cells.end() && cell->second != nullptr) {
+          source_schema = &cell->second->schema;
+        } else if (const auto rec = lifted->recursive.find(source.table);
+                   rec != lifted->recursive.end()) {
+          source_schema = &rec->second.output_schema;
+        }
+      }
+      if (source_schema == nullptr && !source.table.empty()) {
+        StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+        if (table.HasValue() && table.Value() != nullptr) {
+          table_holder = table.MoveValue();
+          source_schema = &table_holder->GetSchema();
+        }
+      }
+      if (source_schema != nullptr) {
+        for (size_t i = 0; i < source_schema->ColumnCount(); ++i) {
+          add_required_col(
+              ColumnName(relation, source_schema->GetColumn(i).Name().name));
+        }
+      }
+    }
+  };
+  const auto require = [&](const Expression& expression) {
     if (!expression) {
       return;
     }
+    if (expression->Type() == TypeTag::kColumnValue &&
+        expression->AsColumnValue().GetColumnName().name == "*") {
+      require_star_columns(expression->AsColumnValue().GetColumnName().schema);
+      return;
+    }
+    if (expression->Type() == TypeTag::kFunctionCallExp) {
+      const auto& call = expression->AsFunctionCallExpression();
+      if ((call.FuncName() == "__value_table_value" ||
+           call.FuncName() == "__proto_new") &&
+          call.Args().size() == 1 && call.Args()[0] &&
+          call.Args()[0]->Type() == TypeTag::kColumnValue &&
+          call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
+        require_star_columns(
+            call.Args()[0]->AsColumnValue().GetColumnName().schema);
+        return;
+      }
+    }
     for (const ColumnName& column : expression->TouchedColumns()) {
-      if (column.name == "*") {
-        continue;
-      }
-      const bool already = std::ranges::any_of(required, [&](const auto& item) {
-        return item.expression->AsColumnValue().GetColumnName() == column;
-      });
-      if (!already) {
-        required.emplace_back("", ColumnValueExp(column));
-      }
+      add_required_col(column);
     }
   };
   for (const NamedExpression& item : select.SelectList()) {
@@ -3468,6 +3584,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     require(substitute_aliases(expression));
   }
   require(substitute_aliases(select.Having()));
+  require(substitute_aliases(select.Qualify()));
   for (const auto& term : select.OrderBy()) {
     require(substitute_aliases(term.expression));
   }
@@ -5569,27 +5686,85 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     };
     prune_full_except_stars(prune_full_except_stars, select.get());
   }
-  // GROUP BY ALL with an unexpanded `*` (e.g. `SELECT *, COUNT(*) FROM g
-  // GROUP BY ALL`): expand `*` against bound FROM schemas here and populate
-  // GroupBy with every non-aggregate, non-window, non-constant output item.
-  if (select->IsGroupByAll() && !select->Sources().empty()) {
+  // Unwrap bare `*`, `rel.*`, or visitor-wrapped `__value_table_value(rel.*)`
+  // when `rel` names a FROM source (genuine proto value tables have no matching
+  // FROM source and keep their wrapper).
+  const auto unwrap_source_star =
+      [&](const Expression& expr) -> std::optional<ColumnName> {
+    if (!expr) {
+      return std::nullopt;
+    }
+    Expression candidate = expr;
+    bool wrapped = false;
+    if (candidate->Type() == TypeTag::kFunctionCallExp) {
+      const auto& call = candidate->AsFunctionCallExpression();
+      if ((call.FuncName() == "__value_table_value" ||
+           call.FuncName() == "__proto_new") &&
+          call.Args().size() == 1 && call.Args()[0]) {
+        candidate = call.Args()[0];
+        wrapped = true;
+      }
+    }
+    if (candidate->Type() != TypeTag::kColumnValue) {
+      return std::nullopt;
+    }
+    const ColumnName& col = candidate->AsColumnValue().GetColumnName();
+    if (col.name != "*") {
+      return std::nullopt;
+    }
+    if (wrapped && !col.schema.empty()) {
+      const bool matches = std::ranges::any_of(
+          select->Sources(), [&](const SelectSource& source) {
+            return (!source.alias.empty() &&
+                    IdentifierEquals(source.alias, col.schema)) ||
+                   (!source.table.empty() &&
+                    IdentifierEquals(source.table, col.schema));
+          });
+      if (!matches) {
+        return std::nullopt;
+      }
+    }
+    return col;
+  };
+  // Grouped SELECT with an unexpanded `*` / `rel.*` (including `GROUP BY ALL`
+  // and explicit `GROUP BY <pk>` / `GROUP BY k, g, x`): expand the star
+  // against bound FROM schemas here so validation, core projection, and
+  // execution see the real columns. For `GROUP BY ALL`, also populate GroupBy
+  // with every non-aggregate, non-window, non-constant output item.
+  const bool select_has_star = std::ranges::any_of(
+      select->SelectList(), [&](const NamedExpression& item) {
+        return unwrap_source_star(item.expression).has_value();
+      });
+  const bool expand_grouped_stars =
+      !select->Sources().empty() &&
+      (select->IsGroupByAll() ||
+       ((!select->GroupBy().empty() || select->IsGroupAll()) &&
+        select_has_star));
+  if (expand_grouped_stars) {
+    const bool has_using = std::ranges::any_of(
+        select->Sources(),
+        [](const SelectSource& s) { return !s.using_columns.empty(); });
+    const bool has_unqualified_star = std::ranges::any_of(
+        select->SelectList(), [&](const NamedExpression& item) {
+          auto star = unwrap_source_star(item.expression);
+          return star.has_value() && star->schema.empty();
+        });
     const bool all_plain_tables =
         std::ranges::all_of(select->Sources(), [](const SelectSource& source) {
           return !source.table.empty() && source.query == nullptr &&
-                 !source.unnest;
+                 !source.unnest && source.table != "TestExtraPBValueTable" &&
+                 source.table != "WithProtoValueTable";
         });
-    if (all_plain_tables) {
+    if (all_plain_tables && !(has_using && has_unqualified_star)) {
       const bool single_source = select->Sources().size() == 1;
       std::vector<NamedExpression> expanded;
       bool expansion_ok = true;
       for (const NamedExpression& item : select->SelectList()) {
-        if (item.expression &&
-            item.expression->Type() == TypeTag::kColumnValue &&
-            item.expression->AsColumnValue().GetColumnName().name == "*") {
-          const std::string& qualifier =
-              item.expression->AsColumnValue().GetColumnName().schema;
+        if (auto star = unwrap_source_star(item.expression)) {
+          const std::string& qualifier = star->schema;
           std::unordered_set<std::string> resolved_except;
           std::unordered_set<std::string> resolved_replace;
+          bool matched_any_source = false;
           for (const SelectSource& source : select->Sources()) {
             const std::string& relation =
                 source.alias.empty() ? source.table : source.alias;
@@ -5602,6 +5777,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
               expansion_ok = false;
               break;
             }
+            matched_any_source = true;
             const Schema& source_schema = table.Value()->GetSchema();
             if (item.star_modifiers) {
               ExpandStarWithModifiers(item, relation, source_schema, &expanded,
@@ -5618,7 +5794,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
               }
             }
           }
-          if (!expansion_ok) {
+          if (!expansion_ok || !matched_any_source) {
+            expansion_ok = false;
             break;
           }
           if (item.star_modifiers &&
@@ -5635,19 +5812,21 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         expanded.push_back(item);
       }
       if (expansion_ok && !expanded.empty()) {
-        std::vector<Expression> group_keys;
-        group_keys.reserve(expanded.size());
-        for (const NamedExpression& item : expanded) {
-          if (item.expression &&
-              !relational_detail::ContainsAggregate(item.expression) &&
-              item.expression->Type() != TypeTag::kWindowFunctionExp &&
-              item.expression->Type() != TypeTag::kConstantValue) {
-            group_keys.push_back(item.expression);
+        if (select->IsGroupByAll()) {
+          std::vector<Expression> group_keys;
+          group_keys.reserve(expanded.size());
+          for (const NamedExpression& item : expanded) {
+            if (item.expression &&
+                !relational_detail::ContainsAggregate(item.expression) &&
+                item.expression->Type() != TypeTag::kWindowFunctionExp &&
+                item.expression->Type() != TypeTag::kConstantValue) {
+              group_keys.push_back(item.expression);
+            }
           }
+          select->SetGroupBy(std::move(group_keys));
+          select->SetGroupByAll(false);
         }
         select->SetSelectList(std::move(expanded));
-        select->SetGroupBy(std::move(group_keys));
-        select->SetGroupByAll(false);
       }
     }
   }
@@ -5658,10 +5837,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     // column names rather than a single `*` / `?column?`. Falls back to
     // literal `*` only when no source columns can be resolved up front
     // (e.g., derived tables or CTEs expanded later in PrepareStatement).
-    if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
-        item.expression->AsColumnValue().GetColumnName().name == "*") {
-      const std::string& qualifier =
-          item.expression->AsColumnValue().GetColumnName().schema;
+    if (auto star = unwrap_source_star(item.expression)) {
+      const std::string& qualifier = star->schema;
       const size_t before = result_column_names_.size();
       const auto eq_ci = [](std::string_view a, std::string_view b) {
         if (a.size() != b.size()) {

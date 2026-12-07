@@ -1467,4 +1467,209 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
   tally.Summarize("audit RowInMask multi-word and 3VL");
 }
 
+namespace {
+
+ValueType StaticValueTypeOf(const Expression& expr, const Schema& schema) {
+  try {
+    switch (expr->ResultType(schema).GetType()) {
+      case TypeTag::kInteger:
+      case TypeTag::kBigInt:
+        return ValueType::kInt64;
+      case TypeTag::kDouble:
+        return ValueType::kDouble;
+      case TypeTag::kNumeric:
+        return ValueType::kNumeric;
+      case TypeTag::kVarChar:
+        return ValueType::kVarChar;
+      case TypeTag::kBytes:
+        return ValueType::kBytes;
+      case TypeTag::kDate:
+        return ValueType::kDate;
+      case TypeTag::kArray:
+        return ValueType::kArray;
+      default:
+        return ValueType::kNull;
+    }
+  } catch (const std::exception&) {
+    return ValueType::kNull;
+  }
+}
+
+void ExpectDeclaredTypeMatchesValue(const Expression& expr,
+                                    const Schema& schema, const Value& value,
+                                    std::string_view label) {
+  if (value.IsNull()) {
+    return;
+  }
+  const ValueType declared = StaticValueTypeOf(expr, schema);
+  if (declared != ValueType::kNull) {
+    EXPECT_EQ(declared, value.type)
+        << "[differential][declared-type] " << label
+        << " declared=" << ValueTypeToString(declared)
+        << " runtime=" << ValueTypeToString(value.type);
+  }
+}
+
+Value MustNumeric(std::string_view text) {
+  auto parsed = Numeric128::Parse(text);
+  EXPECT_TRUE(parsed.HasValue()) << "bad numeric literal: " << text;
+  return parsed.HasValue() ? Value::Numeric(parsed.MoveValue()) : Value();
+}
+
+}  // namespace
+
+TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
+  const Schema schema(
+      "nums",
+      {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+       Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+
+  const std::vector<Row> rows{
+      Row({MustNumeric("12.34"), MustNumeric("2.50"), Value(int64_t{3}),
+           Value(1.5)}),
+      Row({MustNumeric("-7.125"), MustNumeric("0.25"), Value(int64_t{-4}),
+           Value(-2.25)}),
+      Row({MustNumeric("10.00"), MustNumeric("0"), Value(int64_t{0}),
+           Value(0.0)}),
+      Row({MustNumeric("99999999999999999999999999999.999999999"),
+           MustNumeric("1"), Value(int64_t{1}), Value(1.0)}),
+      Row({MustNumeric("-99999999999999999999999999999.999999999"),
+           MustNumeric("-1"), Value(int64_t{-1}), Value(-1.0)}),
+      Row({Value(), MustNumeric("2.50"), Value(int64_t{3}), Value(1.5)}),
+      Row({MustNumeric("12.34"), Value(), Value(), Value()}),
+      Row({Value(), Value(), Value(), Value()}),
+  };
+
+  const std::vector<std::pair<std::string, Expression>> cases{
+      {"num/add",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                           ColumnValueExp("b"))},
+      {"num/sub",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kSubtract,
+                           ColumnValueExp("b"))},
+      {"num/mul",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                           ColumnValueExp("b"))},
+      {"num/div",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kDivide,
+                           ColumnValueExp("b"))},
+      {"num/mod",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kModulo,
+                           ColumnValueExp("b"))},
+      {"num/neg",
+       UnaryExpressionExp(ColumnValueExp("a"), UnaryOperation::kMinus)},
+      {"num+int",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                           ColumnValueExp("i"))},
+      {"int/num",
+       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kDivide,
+                           ColumnValueExp("a"))},
+      {"num+dbl",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                           ColumnValueExp("d"))},
+      {"dbl/num",
+       BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kDivide,
+                           ColumnValueExp("a"))},
+      {"num/eq",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                           ColumnValueExp("b"))},
+      {"num/ne",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kNotEquals,
+                           ColumnValueExp("b"))},
+      {"num/lt",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                           ColumnValueExp("b"))},
+      {"num/le", BinaryExpressionExp(ColumnValueExp("a"),
+                                     BinaryOperation::kLessThanEquals,
+                                     ColumnValueExp("b"))},
+      {"num/gt",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                           ColumnValueExp("b"))},
+      {"num/ge", BinaryExpressionExp(ColumnValueExp("a"),
+                                     BinaryOperation::kGreaterThanEquals,
+                                     ColumnValueExp("b"))},
+      {"num/lt-int",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kLessThan,
+                           ColumnValueExp("i"))},
+      {"num/gt-dbl",
+       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                           ColumnValueExp("d"))},
+      {"cast/num-to-num", CastExpressionExp(ColumnValueExp("a"), "NUMERIC")},
+      {"cast/int-to-num", CastExpressionExp(ColumnValueExp("i"), "NUMERIC")},
+      {"cast/dbl-to-num", CastExpressionExp(ColumnValueExp("d"), "NUMERIC")},
+      {"cast/num-to-dbl", CastExpressionExp(ColumnValueExp("a"), "FLOAT64")},
+      {"cast/num-to-str", CastExpressionExp(ColumnValueExp("a"), "STRING")},
+      {"safe-cast/bad-str-to-num",
+       CastExpressionExp(ConstantValueExp(TextValue("not_a_number")), "NUMERIC",
+                         /*return_null_on_error=*/true)},
+      {"case/num-num",
+       CaseExpressionExp(
+           {{BinaryExpressionExp(ColumnValueExp("a"),
+                                 BinaryOperation::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{0}))),
+             ColumnValueExp("a")}},
+           ColumnValueExp("b"))},
+      {"case/num-int",
+       CaseExpressionExp(
+           {{BinaryExpressionExp(ColumnValueExp("i"),
+                                 BinaryOperation::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{0}))),
+             ColumnValueExp("a")}},
+           ColumnValueExp("i"))},
+      {"case/num-dbl",
+       CaseExpressionExp(
+           {{BinaryExpressionExp(ColumnValueExp("i"),
+                                 BinaryOperation::kGreaterThan,
+                                 ConstantValueExp(Value(int64_t{0}))),
+             ColumnValueExp("a")}},
+           ColumnValueExp("d"))},
+      {"coalesce/num-num",
+       FunctionCallExp("coalesce", {ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"coalesce/num-int",
+       FunctionCallExp("coalesce", {ColumnValueExp("a"), ColumnValueExp("i")})},
+      {"if/num-num",
+       FunctionCallExp(
+           "if", {BinaryExpressionExp(ColumnValueExp("i"),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(int64_t{0}))),
+                  ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"safe_divide/num-num",
+       FunctionCallExp("safe_divide",
+                       {ColumnValueExp("a"), ColumnValueExp("b")})},
+      {"abs/num", FunctionCallExp("abs", {ColumnValueExp("a")})},
+      {"round/num", FunctionCallExp("round", {ColumnValueExp("a"),
+                                              ConstantValueExp(Value(2))})},
+  };
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      const Attempt ast = EvaluateAst(expr, row, schema);
+      const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
+      const Attempt detail = EvaluateDetailPath(expr, row, schema);
+      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+
+      if (ast.kind == Attempt::Kind::kValue) {
+        ExpectDeclaredTypeMatchesValue(expr, schema, ast.value, name);
+      }
+      if (rewritten_ast.kind == Attempt::Kind::kValue) {
+        ExpectDeclaredTypeMatchesValue(rewritten, schema, rewritten_ast.value,
+                                       name + "/rewritten");
+      }
+
+      tally.Compare(name, input,
+                    {{"ast", ast},
+                     {"rewritten_ast", rewritten_ast},
+                     {"bytecode", vm},
+                     {"relational", detail}});
+    }
+  }
+  tally.Summarize("numeric arithmetic/comparison/cast/boundaries");
+}
+
 }  // namespace tinylamb

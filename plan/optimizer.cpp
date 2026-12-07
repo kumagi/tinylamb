@@ -1754,6 +1754,8 @@ bool ConstantMatchesExpressionDomain(const Expression& key,
       return constant.type == ValueType::kInt64 && !constant.IsUnsigned();
     case TypeTag::kDouble:
       return constant.type == ValueType::kDouble;
+    case TypeTag::kNumeric:
+      return constant.type == ValueType::kNumeric;
     case TypeTag::kVarChar:
       return constant.type == ValueType::kVarChar;
     case TypeTag::kDate:

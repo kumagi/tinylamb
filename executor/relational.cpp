@@ -1626,6 +1626,21 @@ Status ValidateGroupedColumns(
               pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
             }
           } else if (gcol.schema.empty()) {
+            const bool is_using_col = std::ranges::any_of(
+                statement.Sources(), [&](const SelectSource& src) {
+                  return std::ranges::any_of(
+                      src.using_columns, [&](const std::string& uc) {
+                        return IdentifierEquals(uc, gcol.name);
+                      });
+                });
+            if (is_using_col) {
+              for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+                if (IdentifierEquals(input_schema.GetColumn(i).Name().name,
+                                     gcol.name)) {
+                  grouped_slots.insert(i);
+                }
+              }
+            }
             for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
               if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
                                    gcol.name)) {
@@ -1637,6 +1652,19 @@ Status ValidateGroupedColumns(
         }
       };
 
+  const auto unwrap_star = [](const Expression& expr) -> Expression {
+    if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
+      const auto& call = expr->AsFunctionCallExpression();
+      if ((call.FuncName() == "__value_table_value" ||
+           call.FuncName() == "__proto_new") &&
+          call.Args().size() == 1 && call.Args()[0] &&
+          call.Args()[0]->Type() == TypeTag::kColumnValue &&
+          call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
+        return call.Args()[0];
+      }
+    }
+    return expr;
+  };
   if (!statement.IsGroupAll()) {
     for (const Expression& g : statement.GroupBy()) {
       if (!g) {
@@ -1669,10 +1697,11 @@ Status ValidateGroupedColumns(
             proj.expression->Type() == TypeTag::kWindowFunctionExp) {
           continue;
         }
-        if (proj.expression->Type() == TypeTag::kColumnValue &&
-            proj.expression->AsColumnValue().GetColumnName().name == "*") {
+        const Expression star_expr = unwrap_star(proj.expression);
+        if (star_expr->Type() == TypeTag::kColumnValue &&
+            star_expr->AsColumnValue().GetColumnName().name == "*") {
           const std::string& qual =
-              proj.expression->AsColumnValue().GetColumnName().schema;
+              star_expr->AsColumnValue().GetColumnName().schema;
           for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
             if (qual.empty() ||
                 IdentifierEquals(input_schema.GetColumn(i).Name().schema,
@@ -1694,6 +1723,31 @@ Status ValidateGroupedColumns(
     if (!expr || expr->Type() == TypeTag::kAggregateExp) {
       return Status::kSuccess;
     }
+    if (expr->Type() == TypeTag::kWindowFunctionExp) {
+      const auto& window = expr->AsWindowFunctionCallExpression();
+      for (const Expression& arg : window.args) {
+        if (arg && arg->Type() == TypeTag::kColumnValue &&
+            arg->AsColumnValue().GetColumnName().name == "*") {
+          continue;
+        }
+        RETURN_IF_FAIL(validate_expr(arg, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(validate_expr(window.where_filter, clause_name, nullptr));
+      for (const auto& term : window.inner_order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      for (const Expression& p : window.partition_by) {
+        RETURN_IF_FAIL(validate_expr(p, clause_name, nullptr));
+      }
+      for (const auto& term : window.order_by) {
+        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
+      }
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_start.offset, clause_name, nullptr));
+      RETURN_IF_FAIL(
+          validate_expr(window.frame_end.offset, clause_name, nullptr));
+      return Status::kSuccess;
+    }
     if (expr->Type() == TypeTag::kQueryExp) {
       return validate_expr(expr->AsQueryExpression().Test(), clause_name,
                            nullptr);
@@ -1702,8 +1756,9 @@ Status ValidateGroupedColumns(
         grouped_expr_strings.contains(canonicalize_expr(expr))) {
       return Status::kSuccess;
     }
-    if (expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+    const Expression check_expr = unwrap_star(expr);
+    if (check_expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = check_expr->AsColumnValue().GetColumnName();
       if (col.name.empty()) {
         return Status::kSuccess;
       }
@@ -1760,6 +1815,12 @@ Status ValidateGroupedColumns(
                                  proj.star_modifiers.get()));
   }
   RETURN_IF_FAIL(validate_expr(having_expr, "HAVING", nullptr));
+  if (statement.Qualify()) {
+    std::unordered_set<std::string> visited;
+    Expression qualify_resolved =
+        substitute_order_aliases(statement.Qualify(), visited);
+    RETURN_IF_FAIL(validate_expr(qualify_resolved, "QUALIFY", nullptr));
+  }
   for (const Expression& order_expression : resolved_order_expressions) {
     std::unordered_set<std::string> visited;
     Expression substituted =
@@ -2410,6 +2471,12 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         GroupedJoinFusionSpec partial_fusion;
         if (partial) {
           partial_fusion = BuildGroupedJoinFusionSpec(partial->partial);
+          if (std::ranges::any_of(partial->partial.Sources(),
+                                  [](const SelectSource& s) {
+                                    return !s.using_columns.empty();
+                                  })) {
+            partial_fusion.eligible = false;
+          }
           partial_fusion.require_exact_integer_totals =
               !partial->allow_float_sums;
           const auto* runtime = context.execution_runtime();
@@ -4476,6 +4543,11 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       if (count_col_pos >= 0 && star_col_pos >= 0 &&
           count_col_pos != star_col_pos && sub_agg_pos >= 0) {
         GroupedJoinFusionSpec sub_fusion = BuildGroupedJoinFusionSpec(sub);
+        if (std::ranges::any_of(sub.Sources(), [](const SelectSource& s) {
+              return !s.using_columns.empty();
+            })) {
+          sub_fusion.eligible = false;
+        }
         if (sub_fusion.eligible && sub_fusion.aggregates.size() == 1) {
           sub_fusion.rollup_count_distribution = true;
           sub_fusion.rollup_count_col_first = (count_col_pos == 0);
@@ -4700,6 +4772,14 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   }
   GroupedJoinFusionSpec fusion_spec = BuildGroupedJoinFusionSpec(
       headless_having_stmt.has_value() ? *headless_having_stmt : statement);
+  // Fused grouped joins evaluate keys directly against the joined schema
+  // without USING column coalescing; keep JOIN ... USING on the standard
+  // materializing path so bare USING columns resolve unambiguously.
+  if (std::ranges::any_of(statement.Sources(), [](const SelectSource& s) {
+        return !s.using_columns.empty();
+      })) {
+    fusion_spec.eligible = false;
+  }
   if (post_having.active &&
       post_having.select_col < fusion_spec.select_items.size() &&
       fusion_spec.select_items[post_having.select_col] &&

@@ -1548,7 +1548,9 @@ class PostgresServer::
       database_->SetTransactionMetricsEnabled(metrics_enabled_);
       if (read_worker_count_ >= 2) {
         database_->SetDeadlockPolicy(Database::DeadlockPolicy::kDeadlockDetect);
-        database_->SetWriteIntentWaitLimit(std::chrono::milliseconds(25));
+        if (options_.write_intent_wait_limit.has_value()) {
+          database_->SetWriteIntentWaitLimit(*options_.write_intent_wait_limit);
+        }
         database_->SetMaxConcurrentIntentWaiters(
             std::max<size_t>(1, read_worker_count_ - 2));
       } else {
@@ -3923,6 +3925,23 @@ class PostgresServer::
                            "53200");
       return;
     }
+    for (const uint32_t oid : msg.param_types) {
+      if (!pgwire::IsSupportedPgTypeOid(oid)) {
+        FailExtendedProtocol(
+            client, "type with OID " + std::to_string(oid) + " does not exist",
+            "42704");
+        return;
+      }
+    }
+    const size_t max_inferred = MaxUnquotedParamIndex(msg.query);
+    if (max_inferred > kMaxBindParameterIndex) {
+      FailExtendedProtocol(client, "bind parameter index out of range",
+                           "08P01");
+      return;
+    }
+    // Match PostgreSQL: ignore trailing declared parameter OIDs beyond the
+    // highest $N referenced in the query, and pad omitted slots with 0.
+    msg.param_types.resize(max_inferred, 0U);
     std::optional<std::vector<ValueType>> result_column_types;
     if (split.Value().size() == 1) {
       const std::string& stmt_sql = split.Value()[0].text;
@@ -3932,13 +3951,10 @@ class PostgresServer::
                                  command == "ROLLBACK" || command == "ABORT" ||
                                  command == "SET";
       if (!is_txn_or_set) {
-        const size_t max_inferred = MaxUnquotedParamIndex(msg.query);
-        const size_t param_count =
-            std::max(msg.param_types.size(), max_inferred);
-        if (param_count > kMaxBindParameterIndex) {
-          FailExtendedProtocol(client, "bind parameter index out of range",
-                               "08P01");
-          return;
+        const size_t param_count = msg.param_types.size();
+        if (param_count > 0) {
+          InferPreparedParamTypes(client, stmt_sql, param_count,
+                                  &msg.param_types);
         }
         std::string check_sql = stmt_sql;
         bool has_untyped_param = false;
@@ -3946,8 +3962,7 @@ class PostgresServer::
           std::vector<std::optional<std::string>> dummy_params;
           dummy_params.reserve(param_count);
           for (size_t i = 0; i < param_count; ++i) {
-            const uint32_t oid =
-                i < msg.param_types.size() ? msg.param_types[i] : 0;
+            const uint32_t oid = msg.param_types[i];
             dummy_params.push_back(
                 DummyDescribeParamValue(oid, &has_untyped_param));
           }
@@ -4081,9 +4096,7 @@ class PostgresServer::
       FailExtendedProtocol(client, "too many portals in session", "53200");
       return;
     }
-    const size_t max_inferred = MaxUnquotedParamIndex(it->second.query);
-    const size_t expected_params =
-        std::max(it->second.param_types.size(), max_inferred);
+    const size_t expected_params = it->second.param_types.size();
     if (expected_params > kMaxBindParameterIndex) {
       FailExtendedProtocol(client, "bind parameter index out of range",
                            "08P01");
@@ -4234,17 +4247,12 @@ class PostgresServer::
             "25P02");
         return;
       }
-      const size_t max_inferred = MaxUnquotedParamIndex(it->second.query);
-      const size_t param_count =
-          std::max(it->second.param_types.size(), max_inferred);
+      const std::vector<uint32_t>& param_oids = it->second.param_types;
+      const size_t param_count = param_oids.size();
       if (param_count > kMaxBindParameterIndex) {
         FailExtendedProtocol(client, "bind parameter index out of range",
                              "08P01");
         return;
-      }
-      std::vector<uint32_t> param_oids = it->second.param_types;
-      if (param_oids.size() < param_count) {
-        param_oids.resize(param_count, 0U);
       }
       auto split = pgwire::SplitSqlStatementsWithPositions(it->second.query);
       if (!split.HasValue() || split.Value().empty()) {
@@ -6992,6 +7000,82 @@ class PostgresServer::
   static constexpr size_t kBindParameterIndexOutOfRange =
       kMaxBindParameterIndex + 1;
 
+  static uint32_t PgTypeOidForColumn(const Column& col) {
+    if (col.IsBool()) {
+      return pgwire::kPgBoolTypeOid;
+    }
+    if (col.IsFloat32()) {
+      return 700;
+    }
+    if (col.Type() == ValueType::kNumeric ||
+        col.GetDeclaredNumericKind() == DeclaredNumericKind::kNumeric ||
+        col.GetDeclaredNumericKind() == DeclaredNumericKind::kBigNumeric) {
+      return pgwire::kPgNumericTypeOid;
+    }
+    if (col.IsVector()) {
+      return pgwire::kPgVectorTypeOid;
+    }
+    if (col.Type() == ValueType::kBytes) {
+      return 17;
+    }
+    return pgwire::ValueTypeToPgTypeOid(col.Type());
+  }
+
+  void InferPreparedParamTypes(Client& client, std::string_view stmt_sql,
+                               size_t param_count,
+                               std::vector<uint32_t>* param_types) const {
+    if (param_types == nullptr || param_count == 0) {
+      return;
+    }
+    const bool has_zero = std::ranges::any_of(
+        *param_types, [](uint32_t oid) { return oid == 0U; });
+    if (!has_zero && param_types->size() >= param_count) {
+      return;
+    }
+    std::unique_ptr<TransactionContext> owned_txn;
+    TransactionContext* ctx = client.transaction
+                                  ? client.transaction.get()
+                                  : client.extended_implicit_txn.get();
+    auto lookup_table = [&](std::string_view table_name)
+        -> std::vector<pgwire::TableColumnOid> {
+      if (table_name.empty() ||
+          table_name.find('`') != std::string_view::npos) {
+        return {};
+      }
+      try {
+        ScopedSqlCpuAffinity sql_affinity;
+        ScopedUdfSessionScope udf_scope(client.id);
+        ScopedPreparedPlanSession plan_cache_scope(client.plan_cache.get());
+        if (ctx == nullptr) {
+          owned_txn = std::make_unique<TransactionContext>(
+              database_->BeginReadOnlyContext());
+          ctx = owned_txn.get();
+        }
+        SqlEngine schema_engine(*database_);
+        StatusOr<QueryResult> tbl_res = ExecuteServerSql(
+            schema_engine, *ctx,
+            "SELECT * FROM `" + std::string(table_name) + "` LIMIT 0");
+        if (!tbl_res.HasValue()) {
+          return {};
+        }
+        std::vector<pgwire::TableColumnOid> cols;
+        const auto& raw_cols = tbl_res.Value().Columns();
+        cols.reserve(raw_cols.size());
+        for (const Column& col : raw_cols) {
+          cols.push_back(pgwire::TableColumnOid{
+              .name = col.Name().name,
+              .pg_type_oid = PgTypeOidForColumn(col),
+          });
+        }
+        return cols;
+      } catch (...) {  // NOLINT(bugprone-empty-catch): best-effort inference.
+        return {};
+      }
+    };
+    pgwire::InferSqlParameterTypes(stmt_sql, param_count, lookup_table,
+                                   param_types);
+  }
+
   static std::optional<std::string> DummyDescribeParamValue(uint32_t oid,
                                                             bool* has_untyped) {
     switch (oid) {
@@ -7004,8 +7088,12 @@ class PostgresServer::
         return std::string("1.0");
       case 16:  // bool
         return std::string("false");
+      case 17:  // bytea
+        return std::string("\\x");
       case 1082:  // date
         return std::string("1970-01-01");
+      case pgwire::kPgNumericTypeOid:  // numeric
+        return std::string("0");
       case 25:    // text
       case 1042:  // bpchar
       case 1043:  // varchar

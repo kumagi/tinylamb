@@ -79,6 +79,10 @@ Value AggregateExpression::Evaluate(const Row& row,
 }
 
 Type AggregateExpression::ResultType(const Schema& schema) const {
+  if (type_ == AggregationType::kAvg && child_ &&
+      child_->ResultType(schema).GetType() == TypeTag::kNumeric) {
+    return {TypeTag::kNumeric};
+  }
   // P461/501: canonical declaration table (type/value.cpp); std::nullopt
   // means the result carries the child's type.
   if (const auto kind = CanonicalAggregateResultKind(type_); kind.has_value()) {
@@ -87,6 +91,8 @@ Type AggregateExpression::ResultType(const Schema& schema) const {
         return {TypeTag::kBigInt};
       case ValueType::kDouble:
         return {TypeTag::kDouble};
+      case ValueType::kNumeric:
+        return {TypeTag::kNumeric};
       case ValueType::kVarChar:
         return {TypeTag::kVarChar};
       case ValueType::kArray:
@@ -106,12 +112,18 @@ Type AggregateExpression::ResultType(const Schema& schema) const {
 
 Type AggregateExpression::ResultType(const Schema& left,
                                      const Schema& right) const {
+  if (type_ == AggregationType::kAvg && child_ &&
+      child_->ResultType(left, right).GetType() == TypeTag::kNumeric) {
+    return {TypeTag::kNumeric};
+  }
   if (const auto kind = CanonicalAggregateResultKind(type_); kind.has_value()) {
     switch (*kind) {
       case ValueType::kInt64:
         return {TypeTag::kBigInt};
       case ValueType::kDouble:
         return {TypeTag::kDouble};
+      case ValueType::kNumeric:
+        return {TypeTag::kNumeric};
       case ValueType::kVarChar:
         return {TypeTag::kVarChar};
       case ValueType::kArray:

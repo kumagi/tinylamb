@@ -1534,5 +1534,98 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(rows.back()[0], Value(int64_t{9}));
 }
 
+TEST_F(RelationalRegressionTest,
+       NumericSortTopNAndWindowWorkInLegacyAndPipeline) {
+  auto num = [](std::string_view s) {
+    auto parsed = Numeric128::Parse(s);
+    EXPECT_TRUE(parsed.HasValue());
+    return Value::Numeric(parsed.MoveValue());
+  };
+
+  {
+    auto setup = rs_->BeginContext();
+    const Schema sc(
+        "NumericSortTbl",
+        {Column("id", ValueType::kInt64), Column("grp", ValueType::kInt64),
+         Column("v", ValueType::kNumeric), Column("w", ValueType::kNumeric)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    ASSERT_TRUE(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{3}), Value(int64_t{1}),
+                                    num("10.00"), num("4.00")}))
+            .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{1}),
+                                    num("3.50"), num("2.00")}))
+            .HasValue());
+    ASSERT_TRUE(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{2}), Value(int64_t{2}),
+                                    num("9.00"), num("3.00")}))
+            .HasValue());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  struct ScopedEnv {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnv(const char* env_name, const char* val) : name(env_name) {
+      if (const char* cur = std::getenv(name); cur != nullptr) {
+        had_prev = true;
+        prev = cur;
+      }
+      if (val != nullptr) {
+        ::tinylamb::platform::SetEnv(name, val, 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name);
+      }
+    }
+    ~ScopedEnv() {
+      if (had_prev) {
+        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
+      } else {
+        ::tinylamb::platform::UnsetEnv(name);
+      }
+    }
+  };
+
+  const std::vector<std::string> queries{
+      "SELECT id, v / w FROM NumericSortTbl WHERE w != 0 ORDER BY id;",
+      "SELECT id, CAST(v AS NUMERIC) FROM NumericSortTbl ORDER BY id LIMIT 2;",
+      "SELECT id, CASE WHEN id > 1 THEN v ELSE w END FROM NumericSortTbl "
+      "ORDER BY id;",
+      "SELECT id, SUM(v) OVER (PARTITION BY grp), "
+      "AVG(v) OVER (PARTITION BY grp) FROM NumericSortTbl ORDER BY id;",
+  };
+
+  for (const std::string& sql : queries) {
+    std::vector<Row> pipeline_rows;
+    std::vector<Row> legacy_rows;
+    {
+      ScopedEnv mode("TINYLAMB_EXEC_ENGINE", nullptr);
+      pipeline_rows = RelationalRun(*rs_, sql);
+    }
+    {
+      ScopedEnv mode("TINYLAMB_EXEC_ENGINE", "legacy");
+      legacy_rows = RelationalRun(*rs_, sql);
+    }
+    ASSERT_EQ(pipeline_rows.size(), legacy_rows.size()) << sql;
+    for (size_t i = 0; i < pipeline_rows.size(); ++i) {
+      EXPECT_EQ(pipeline_rows[i], legacy_rows[i]) << sql << " row=" << i;
+    }
+  }
+
+  const auto win_rows = RelationalRun(
+      *rs_,
+      "SELECT id, SUM(v) OVER (PARTITION BY grp), "
+      "AVG(v) OVER (PARTITION BY grp) FROM NumericSortTbl ORDER BY id;");
+  ASSERT_EQ(win_rows.size(), 3U);
+  EXPECT_EQ(win_rows[0][1], num("13.50"));
+  EXPECT_EQ(win_rows[0][2], num("6.75"));
+  EXPECT_EQ(win_rows[1][1], num("9.00"));
+  EXPECT_EQ(win_rows[1][2], num("9.00"));
+  EXPECT_EQ(win_rows[2][1], num("13.50"));
+  EXPECT_EQ(win_rows[2][2], num("6.75"));
+}
+
 }  // namespace
 }  // namespace tinylamb

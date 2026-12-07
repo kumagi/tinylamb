@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
+#include <latch>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1512,6 +1514,182 @@ TEST_F(SqlUdfTest, JsonStrictConvertersPathAndCastFormat) {
                     "SELECT CAST('06/02/2020 17:00:53' AS TIMESTAMP FORMAT "
                     "'MM/DD/YYYY HH24:MI:SS' AT TIME ZONE 'UTC')")
           .HasValue());
+}
+
+TEST_F(SqlUdfTest,
+       OnConflictConcurrentInitialInsertDoUpdateNoDuplicatesOrLostUpdates) {
+  ASSERT_NO_THROW(
+      RunSql(engine_.get(), context_.get(),
+             "CREATE TABLE oc_race_upd (k INT64 PRIMARY KEY, v INT64)"));
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  constexpr int kThreads = 8;
+  constexpr int kKeys = 5;
+  constexpr int kItersPerKey = 8;
+  std::atomic<int> duplicate_errors{0};
+  std::atomic<int> other_errors{0};
+  std::atomic<int> total_committed{0};
+
+  for (int key = 1; key <= kKeys; ++key) {
+    std::latch start_gate(kThreads);
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    const std::string sql = "INSERT INTO oc_race_upd VALUES (" +
+                            std::to_string(key) +
+                            ", 1) ON CONFLICT (k) DO UPDATE SET v = v + 1";
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&]() {
+        SqlEngine worker_engine(*database_);
+        start_gate.arrive_and_wait();
+        for (int iter = 0; iter < kItersPerKey; ++iter) {
+          TransactionContext txn = database_->BeginContext();
+          StatusOr<QueryResult> res = worker_engine.Execute(txn, sql);
+          if (!res.HasValue()) {
+            if (res.GetStatus().GetCode() == StatusCode::kDuplicates) {
+              duplicate_errors.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              other_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.Abort();
+            continue;
+          }
+          (void)res.Value().Drain();
+          const Status exec_st = res.Value().GetStatus();
+          if (exec_st != Status::kSuccess) {
+            if (exec_st.GetCode() == StatusCode::kDuplicates) {
+              duplicate_errors.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              other_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.Abort();
+            continue;
+          }
+          const Status commit_st = txn.PreCommit();
+          if (commit_st != Status::kSuccess) {
+            other_errors.fetch_add(1, std::memory_order_relaxed);
+            txn.Abort();
+            continue;
+          }
+          total_committed.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    for (std::thread& worker : workers) {
+      worker.join();
+    }
+  }
+
+  EXPECT_EQ(duplicate_errors.load(), 0);
+  EXPECT_EQ(other_errors.load(), 0);
+  EXPECT_EQ(total_committed.load(), kThreads * kKeys * kItersPerKey);
+
+  TransactionContext verify_ctx = database_->BeginContext();
+  const auto rows = RunSql(engine_.get(), &verify_ctx,
+                           "SELECT k, v FROM oc_race_upd ORDER BY k");
+  ASSERT_EQ(rows.size(), static_cast<size_t>(kKeys));
+  for (int i = 0; i < kKeys; ++i) {
+    EXPECT_EQ(rows[i][0], Value(int64_t{i + 1}));
+    EXPECT_EQ(rows[i][1], Value(int64_t{kThreads * kItersPerKey}));
+  }
+}
+
+TEST_F(SqlUdfTest, OnConflictConcurrentInitialInsertDoNothingNoDuplicates) {
+  ASSERT_NO_THROW(
+      RunSql(engine_.get(), context_.get(),
+             "CREATE TABLE oc_race_ign (k INT64 PRIMARY KEY, v INT64)"));
+  ASSERT_NO_THROW(
+      RunSql(engine_.get(), context_.get(),
+             "CREATE TABLE oc_race_nontarget (k INT64 PRIMARY KEY, u INT64, "
+             "v INT64)"));
+  ASSERT_NO_THROW(RunSql(engine_.get(), context_.get(),
+                         "CREATE UNIQUE INDEX idx_oc_nontarget_u ON "
+                         "oc_race_nontarget (u)"));
+  ASSERT_NO_THROW(RunSql(engine_.get(), context_.get(),
+                         "INSERT INTO oc_race_nontarget VALUES (1, 100, 1)"));
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  constexpr int kThreads = 8;
+  constexpr int kKeys = 10;
+  std::atomic<int> duplicate_errors{0};
+  std::atomic<int> other_errors{0};
+  std::vector<int64_t> inserted_per_key(kKeys, 0);
+
+  for (int key = 1; key <= kKeys; ++key) {
+    std::latch start_gate(kThreads);
+    std::atomic<int64_t> key_inserted{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    const bool explicit_target = (key % 2 == 1);
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        SqlEngine worker_engine(*database_);
+        const std::string sql =
+            "INSERT INTO oc_race_ign VALUES (" + std::to_string(key) + ", " +
+            std::to_string(t) +
+            (explicit_target ? ") ON CONFLICT (k) DO NOTHING"
+                             : ") ON CONFLICT DO NOTHING");
+        start_gate.arrive_and_wait();
+        TransactionContext txn = database_->BeginContext();
+        StatusOr<QueryResult> res = worker_engine.Execute(txn, sql);
+        if (!res.HasValue()) {
+          if (res.GetStatus().GetCode() == StatusCode::kDuplicates) {
+            duplicate_errors.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            other_errors.fetch_add(1, std::memory_order_relaxed);
+          }
+          txn.Abort();
+          return;
+        }
+        const int64_t affected = res.Value().AffectedRows();
+        const Status exec_st = res.Value().GetStatus();
+        if (exec_st != Status::kSuccess) {
+          if (exec_st.GetCode() == StatusCode::kDuplicates) {
+            duplicate_errors.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            other_errors.fetch_add(1, std::memory_order_relaxed);
+          }
+          txn.Abort();
+          return;
+        }
+        const Status commit_st = txn.PreCommit();
+        if (commit_st != Status::kSuccess) {
+          other_errors.fetch_add(1, std::memory_order_relaxed);
+          txn.Abort();
+          return;
+        }
+        key_inserted.fetch_add(affected, std::memory_order_relaxed);
+      });
+    }
+    for (std::thread& worker : workers) {
+      worker.join();
+    }
+    inserted_per_key[key - 1] = key_inserted.load();
+  }
+
+  EXPECT_EQ(duplicate_errors.load(), 0);
+  EXPECT_EQ(other_errors.load(), 0);
+  for (int i = 0; i < kKeys; ++i) {
+    EXPECT_EQ(inserted_per_key[i], 1) << "key=" << (i + 1);
+  }
+
+  TransactionContext verify_ctx = database_->BeginContext();
+  const auto rows =
+      RunSql(engine_.get(), &verify_ctx, "SELECT COUNT(*) FROM oc_race_ign");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{kKeys}));
+
+  // A conflict on a non-target UNIQUE constraint must still surface
+  // kDuplicates rather than being swallowed by ON CONFLICT (k).
+  TransactionContext nontarget_ctx = database_->BeginContext();
+  StatusOr<QueryResult> nontarget_res =
+      engine_->Execute(nontarget_ctx,
+                       "INSERT INTO oc_race_nontarget VALUES (2, 100, 2) "
+                       "ON CONFLICT (k) DO UPDATE SET v = v + 1");
+  ASSERT_TRUE(nontarget_res.HasValue());
+  (void)nontarget_res.Value().Drain();
+  EXPECT_EQ(nontarget_res.Value().GetStatus().GetCode(),
+            StatusCode::kDuplicates);
+  nontarget_ctx.Abort();
 }
 
 }  // namespace tinylamb

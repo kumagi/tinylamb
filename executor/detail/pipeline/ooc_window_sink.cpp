@@ -1255,6 +1255,8 @@ class StreamingWindowAggState {
     uint_sum_ = 0;
     sum_is_uint64_ = false;
     double_sum_ = 0.0;
+    numeric_sum_ = Numeric128::Zero(0);
+    any_numeric_ = false;
     bit_acc_ = 0;
     bit_unsigned_count_ = 0;
     nth_seen_ = 0;
@@ -1349,12 +1351,44 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     if (fn_ == "SUM" || fn_ == "AVG") {
-      if (v.type != ValueType::kInt64 && v.type != ValueType::kDouble) {
+      if (v.type != ValueType::kInt64 && v.type != ValueType::kDouble &&
+          v.type != ValueType::kNumeric) {
         return StatusError(StatusCode::kInvalidArgument,
                            fn_ + " requires a numeric argument");
       }
-      if (v.type == ValueType::kDouble) {
-        if (!any_double_) {
+      if (v.type == ValueType::kNumeric) {
+        if (any_double_ ||
+            (fn_ == "AVG" && non_null_count_ > 1 && !any_numeric_)) {
+          double_sum_ += v.value.numeric_value.ToDouble();
+          any_double_ = true;
+        } else if (!any_numeric_) {
+          if (non_null_count_ > 1) {
+            numeric_sum_ = sum_is_uint64_ ? Numeric128::FromUint64(uint_sum_, 0)
+                                          : Numeric128::FromInt64(int_sum_, 0);
+            int_sum_ = 0;
+            uint_sum_ = 0;
+            sum_is_uint64_ = false;
+            ASSIGN_OR_RETURN(
+                Numeric128, updated,
+                Numeric128::Add(numeric_sum_, v.value.numeric_value));
+            numeric_sum_ = updated;
+          } else {
+            numeric_sum_ = v.value.numeric_value;
+          }
+          any_numeric_ = true;
+        } else {
+          ASSIGN_OR_RETURN(
+              Numeric128, updated,
+              Numeric128::Add(numeric_sum_, v.value.numeric_value));
+          numeric_sum_ = updated;
+        }
+      } else if (v.type == ValueType::kDouble) {
+        if (any_numeric_) {
+          double_sum_ += numeric_sum_.ToDouble();
+          numeric_sum_ = Numeric128::Zero(0);
+          any_numeric_ = false;
+          any_double_ = true;
+        } else if (!any_double_) {
           double_sum_ = sum_is_uint64_ ? static_cast<double>(uint_sum_)
                                        : static_cast<double>(int_sum_);
           int_sum_ = 0;
@@ -1363,6 +1397,14 @@ class StreamingWindowAggState {
           any_double_ = true;
         }
         double_sum_ += v.value.double_value;
+      } else if (any_numeric_) {
+        const Numeric128 input_num =
+            v.IsUnsigned() ? Numeric128::FromUint64(
+                                 static_cast<uint64_t>(v.value.int_value), 0)
+                           : Numeric128::FromInt64(v.value.int_value, 0);
+        ASSIGN_OR_RETURN(Numeric128, updated,
+                         Numeric128::Add(numeric_sum_, input_num));
+        numeric_sum_ = updated;
       } else if (fn_ == "AVG") {
         // AVG sums through a double intermediate (AggregateAccumulator
         // ground truth): per-value tag-respecting cast, never an overflow
@@ -1574,6 +1616,9 @@ class StreamingWindowAggState {
       return Value(static_cast<int64_t>(logical_trues_ > 0 ? 1 : 0));
     }
     if (fn_ == "SUM") {
+      if (any_numeric_) {
+        return Value::Numeric(numeric_sum_);
+      }
       if (sum_is_uint64_ && !any_double_) {
         return Value(static_cast<int64_t>(uint_sum_)).WithUnsigned();
       }
@@ -1586,6 +1631,13 @@ class StreamingWindowAggState {
       return Value(int_sum_);
     }
     if (fn_ == "AVG") {
+      if (any_numeric_) {
+        auto avg = Numeric128::Divide(
+            numeric_sum_, Numeric128::FromInt64(non_null_count_, 0));
+        return avg.HasValue() ? Value::Numeric(avg.MoveValue())
+                              : Value(numeric_sum_.ToDouble() /
+                                      static_cast<double>(non_null_count_));
+      }
       const double sum =
           any_double_ ? double_sum_ : static_cast<double>(int_sum_);
       return Value(sum / static_cast<double>(non_null_count_));
@@ -1642,6 +1694,7 @@ class StreamingWindowAggState {
   uint64_t uint_sum_{0};
   bool sum_is_uint64_{false};
   double double_sum_{0.0};
+  Numeric128 numeric_sum_{Numeric128::Zero(0)};
   int64_t bit_acc_{0};
   int64_t bit_unsigned_count_{0};
   size_t nth_target_{1};
@@ -1655,6 +1708,7 @@ class StreamingWindowAggState {
   std::array<int32_t, 64> bit_ones_{};
   bool count_star_{false};
   bool any_double_{false};
+  bool any_numeric_{false};
   bool has_best_{false};
   bool best_is_nan_{false};
   bool has_first_{false};
