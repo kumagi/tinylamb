@@ -65,6 +65,10 @@ ValueType CommonSetValueType(ValueType left, ValueType right) {
       (left == ValueType::kDouble && right == ValueType::kInt64)) {
     return ValueType::kDouble;
   }
+  if ((left == ValueType::kDate && right == ValueType::kVarChar) ||
+      (left == ValueType::kVarChar && right == ValueType::kDate)) {
+    return ValueType::kDate;
+  }
   // Incompatible element domains (e.g. INT64 vs DATE) are a user-query
   // error; keep a best-effort type here and let SetOperationExecutor
   // reject the row at execution time (no-exception-rule-migration.md).

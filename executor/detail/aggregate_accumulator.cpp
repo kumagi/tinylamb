@@ -378,7 +378,10 @@ Status AggregateAccumulator::TryApplyCore(
     }
     return Status::kSuccess;
   }
-  if (value.IsNull()) {
+  if (value.IsNull() && core_type != AggregationType::kPercentileCont &&
+      core_type != AggregationType::kPercentileDisc &&
+      !(core_type == AggregationType::kApproxQuantiles &&
+        expression->RespectNulls())) {
     return Status::kSuccess;
   }
   if (distinct_mode_) {
@@ -526,6 +529,10 @@ Status AggregateAccumulator::TryApplyCore(
       ++count;
       break;
     case AggregationType::kMin:
+      if (value.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "MIN does not support ARRAY arguments");
+      }
       if (!value.IsNull() && value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
         saw_nan_ = true;
@@ -539,6 +546,10 @@ Status AggregateAccumulator::TryApplyCore(
       ++count;
       break;
     case AggregationType::kMax:
+      if (value.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "MAX does not support ARRAY arguments");
+      }
       if (!value.IsNull() && value.type == ValueType::kDouble &&
           std::isnan(value.value.double_value)) {
         saw_nan_ = true;
@@ -634,6 +645,7 @@ Status AggregateAccumulator::TryApplyCore(
       for (const Value& element : elements) {
         array_values_.push_back(element);
       }
+      ++concat_array_count_;
       break;
     }
     case AggregationType::kElementwiseSum:
@@ -756,7 +768,7 @@ Status AggregateAccumulator::TryApplyCore(
         return StatusError(StatusCode::kInvalidArgument,
                            fname + " requires two arguments");
       }
-      if (val.IsNull()) {
+      if (val.IsNull() && !expression->RespectNulls()) {
         break;
       }
       if (percentile.IsNull() || (percentile.type != ValueType::kInt64 &&
@@ -778,7 +790,13 @@ Status AggregateAccumulator::TryApplyCore(
       }
       percentile_p_ = p;
       percentile_p_valid_ = true;
-      if (core_type_ == AggregationType::kPercentileDisc) {
+      if (val.IsNull()) {
+        if (core_type_ == AggregationType::kPercentileDisc) {
+          percentile_originals_.emplace_back();
+        } else {
+          ++percentile_null_count_;
+        }
+      } else if (core_type_ == AggregationType::kPercentileDisc) {
         percentile_originals_.push_back(val);
       } else if (val.type == ValueType::kDouble) {
         percentile_values_.push_back(val.value.double_value);
@@ -2117,21 +2135,18 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
          expression->GetType() == AggregationType::kStringAgg ||
          expression->GetType() == AggregationType::kArrayConcatAgg);
     const size_t limit = limited ? *expression->InnerLimit() : 0;
+    const bool is_concat_agg =
+        expression->GetType() == AggregationType::kArrayConcatAgg;
     for (const BufferedRow& row : rows) {
-      if (limited && array_values_.size() >= limit) {
+      // GoogleSQL: ARRAY_CONCAT_AGG LIMIT bounds the number of non-NULL input
+      // arrays (an empty array counts as 1), not the number of flattened output
+      // elements.
+      if (limited && (is_concat_agg ? concat_array_count_
+                                    : array_values_.size()) >= limit) {
         break;
       }
       RETURN_IF_FAIL(
           TryApplyCore(row.value, row.trailing_values, row.order_keys));
-      // kArrayConcatAgg expands one input row into many elements, so the
-      // per-row limit check above can overshoot; clamp to the element-stream
-      // limit the comment promises.
-      if (limited &&
-          expression->GetType() == AggregationType::kArrayConcatAgg &&
-          array_values_.size() > limit) {
-        array_values_.resize(limit);
-        break;
-      }
       // STRING_AGG delimiter comes from the first buffered row.
       if (expression->GetType() == AggregationType::kStringAgg &&
           !delimiter_.has_value()) {
@@ -2520,7 +2535,7 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
                                               : Value(bit_acc_))
                             : Value();
     case AggregationType::kArrayConcatAgg:
-      if (concat_elem_type_.empty() && array_values_.empty()) {
+      if (concat_array_count_ == 0) {
         // No non-NULL input arrays reached the accumulator: NULL array.
         return Value();
       }
@@ -2629,10 +2644,12 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       return percentile_originals_[pick];
     }
     case AggregationType::kPercentileCont: {
-      // GoogleSQL semantics: NULL inputs are ignored, NaN sorts before every
-      // other value (including -inf), and the result is linear interpolation
-      // over the sorted group values.
-      if (!percentile_p_valid_ || percentile_values_.empty()) {
+      // GoogleSQL semantics: default IGNORE NULLS (RESPECT NULLS sorts NULLs
+      // before every value), NaN sorts before -inf, and linear interpolation
+      // between NULL and a non-NULL value yields the non-NULL value.
+      const size_t total_count =
+          percentile_null_count_ + percentile_values_.size();
+      if (!percentile_p_valid_ || total_count == 0) {
         return Value();
       }
       const auto nan_first = [](double x, double y) {
@@ -2646,18 +2663,29 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
       std::sort(percentile_values_.begin(), percentile_values_.end(),
                 nan_first);
       const double position =
-          percentile_p_ * static_cast<double>(percentile_values_.size() - 1);
+          percentile_p_ * static_cast<double>(total_count - 1);
       // Defensive: p is validated in Add(), but a corrupted partial state must
       // not turn into an out-of-range index on a hostile deserialized value.
       if (!std::isfinite(position) || position < 0.0 ||
-          position > static_cast<double>(percentile_values_.size() - 1)) {
+          position > static_cast<double>(total_count - 1)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "invalid percentile position");
       }
-      const auto low = static_cast<size_t>(position);
-      const size_t high = low + 1 < percentile_values_.size() ? low + 1 : low;
-      const double a = percentile_values_[low];
-      const double b = percentile_values_[high];
+      const auto low = static_cast<size_t>(std::floor(position));
+      const auto high = static_cast<size_t>(std::ceil(position));
+      const bool low_null = low < percentile_null_count_;
+      const bool high_null = high < percentile_null_count_;
+      if (low_null && high_null) {
+        return Value();
+      }
+      if (low_null) {
+        return Value(percentile_values_[high - percentile_null_count_]);
+      }
+      if (high_null) {
+        return Value(percentile_values_[low - percentile_null_count_]);
+      }
+      const double a = percentile_values_[low - percentile_null_count_];
+      const double b = percentile_values_[high - percentile_null_count_];
       // Guard the degenerate fractions: 0 * inf is NaN, so exact positions
       // must return the boundary value untouched. The weighted form
       // a*(1-f) + b*f matches the reference engine on infinite bounds.

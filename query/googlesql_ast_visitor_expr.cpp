@@ -910,6 +910,9 @@ Status ValidateStructCastCoercibility(const GoogleSqlAstNode& node, bool safe) {
     }
     std::string field_type;
     for (const auto& part : field->children) {
+      if (part->kind == "Identifier" || IsAstTrivia(part->kind)) {
+        continue;
+      }
       ASSIGN_OR_RETURN(std::string, h_tmp_1391, (SqlTypeFromAst(*part)));
       field_type = std::move(h_tmp_1391);
       if (!field_type.empty()) {
@@ -1668,31 +1671,39 @@ StatusOr<Expression> VisitFunction(
     }
     if (child.kind == "LimitOffset") {
       if (const GoogleSqlAstNode* limit_node = child.Child("Limit")) {
-        if (const GoogleSqlAstNode* value = limit_node->Child("IntLiteral")) {
-          ASSIGN_OR_RETURN(uint64_t, hv65738_0, (ParseUnsignedLiteral(*value)));
-          inner_limit = WindowLimitFromUint64(hv65738_0);
-        } else {
+        for (const auto& limit_child : limit_node->children) {
+          if (limit_child->kind == "Location" || limit_child->kind == "Hint") {
+            continue;
+          }
+          if (limit_child->kind == "IntLiteral") {
+            ASSIGN_OR_RETURN(uint64_t, hv65738_0,
+                             (ParseUnsignedLiteral(*limit_child)));
+            inner_limit = WindowLimitFromUint64(hv65738_0);
+            break;
+          }
           // A non-literal LIMIT (e.g. `1+1`, `CAST(2 AS INT64)`) must not be
           // silently dropped: that would return the whole array instead of
-          // the requested prefix. Try a constant fold; otherwise reject.
+          // the requested prefix. Constant-fold column-free deterministic
+          // expressions; otherwise reject.
           ASSIGN_OR_RETURN(Expression, limit_expr,
-                           (VisitExpression(*limit_node)));
-          if (limit_expr && limit_expr->Type() == TypeTag::kConstantValue) {
-            const Value& cv = limit_expr->AsConstantValue().GetValue();
+                           (VisitExpression(*limit_child)));
+          if (limit_expr && limit_expr->TouchedColumns().empty() &&
+              SafeToReduceEvaluationCount(limit_expr)) {
+            ASSIGN_OR_RETURN(Value, cv,
+                             (limit_expr->TryEvaluate(Row(), Schema())));
             if (cv.type == ValueType::kInt64 && !cv.IsNull() &&
                 cv.value.int_value >= 0) {
               // kInt64 stores the value in the int_value bit pattern (already
               // range-checked >= 0 above); IsUnsigned() adds no information.
               inner_limit = WindowLimitFromUint64(
                   static_cast<uint64_t>(cv.value.int_value));
-            } else {
-              return AstError<Expression>(
-                  "aggregate LIMIT must be a non-negative integer constant");
+              break;
             }
-          } else {
             return AstError<Expression>(
-                "aggregate LIMIT must be a constant integer");
+                "aggregate LIMIT must be a non-negative integer constant");
           }
+          return AstError<Expression>(
+              "aggregate LIMIT must be a constant integer");
         }
       }
       for (const auto& lo_child : child.children) {
@@ -1762,7 +1773,9 @@ StatusOr<Expression> VisitFunction(
       aggregate->SetHaving(having, having_condition);
     }
     if (ignore_nulls) {
-      aggregate->SetIgnoreNulls(true);
+      aggregate->SetNullHandling(NullHandling::kIgnore);
+    } else if (respect_nulls) {
+      aggregate->SetNullHandling(NullHandling::kRespect);
     }
     if (where_filter) {
       aggregate->SetWhereFilter(where_filter);
@@ -2893,52 +2906,14 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
       continue;
     }
     if (child.kind == "OrderBy") {
-      ASSIGN_OR_RETURN(std::vector<WindowOrderTerm>, h_terms,
-                       (ParseOrderingList(child)));
-      if (inner_order_by.empty()) {
-        inner_order_by = std::move(h_terms);
-      } else {
-        for (WindowOrderTerm& term : h_terms) {
-          inner_order_by.push_back(std::move(term));
-        }
-      }
-      continue;
+      return AstError<Expression>(
+          "GoogleSQL AST: ORDER BY inside an aggregate function is not "
+          "allowed with OVER (...)");
     }
     if (child.kind == "LimitOffset") {
-      if (const GoogleSqlAstNode* limit_node = child.Child("Limit")) {
-        if (const GoogleSqlAstNode* value = limit_node->Child("IntLiteral")) {
-          ASSIGN_OR_RETURN(uint64_t, hv94767_0, (ParseUnsignedLiteral(*value)));
-          window->inner_limit = WindowLimitFromUint64(hv94767_0);
-        } else {
-          ASSIGN_OR_RETURN(Expression, limit_expr,
-                           (VisitExpression(*limit_node)));
-          if (limit_expr && limit_expr->Type() == TypeTag::kConstantValue) {
-            const Value& cv = limit_expr->AsConstantValue().GetValue();
-            if (cv.type == ValueType::kInt64 && !cv.IsNull() &&
-                cv.value.int_value >= 0) {
-              // kInt64 stores the value in the int_value bit pattern (already
-              // range-checked >= 0 above); IsUnsigned() adds no information.
-              window->inner_limit = WindowLimitFromUint64(
-                  static_cast<uint64_t>(cv.value.int_value));
-            } else {
-              return AstError<Expression>(
-                  "aggregate LIMIT must be a non-negative integer constant");
-            }
-          } else {
-            return AstError<Expression>(
-                "aggregate LIMIT must be a constant integer");
-          }
-        }
-      }
-      for (const auto& lo_child : child.children) {
-        if (lo_child != nullptr && lo_child->kind != "Limit") {
-          // There is no inner-offset slot on analytic aggregates either:
-          // reject any OFFSET sibling (bare literal or Offset wrapper)
-          // instead of silently returning rows from offset 0.
-          return AstError<Expression>("aggregate OFFSET is not supported");
-        }
-      }
-      continue;
+      return AstError<Expression>(
+          "GoogleSQL AST: LIMIT inside an aggregate function is not "
+          "allowed with OVER (...)");
     }
     ASSIGN_OR_RETURN(Expression, hv94904_0, (VisitExpression(child)));
     window->args.push_back(std::move(hv94904_0));
@@ -3448,6 +3423,115 @@ std::optional<std::vector<std::string>> StructProjectionFields(
 }
 
 namespace {
+
+struct StructFieldSchema {
+  std::string name;
+  std::vector<StructFieldSchema> subfields;
+  std::vector<StructFieldSchema> array_element_subfields;
+};
+
+StatusOr<std::vector<StructFieldSchema>> CollectStructFieldSchema(
+    const GoogleSqlAstNode& struct_type_node) {  // NOLINT(misc-no-recursion)
+  std::vector<StructFieldSchema> result;
+  for (const GoogleSqlAstNode* field :
+       struct_type_node.Children("StructField")) {
+    StructFieldSchema entry;
+    if (const GoogleSqlAstNode* id = field->Child("Identifier")) {
+      ASSIGN_OR_RETURN(std::string, name, (Identifier(*id)));
+      entry.name = std::move(name);
+    }
+    for (const auto& part : field->children) {
+      if (part->kind == "Identifier" || IsAstTrivia(part->kind)) {
+        continue;
+      }
+      if (part->kind == "StructType") {
+        ASSIGN_OR_RETURN(std::vector<StructFieldSchema>, subs,
+                         (CollectStructFieldSchema(*part)));
+        entry.subfields = std::move(subs);
+        break;
+      }
+      if (IsArrayTypeNode(part->kind)) {
+        for (const auto& arr_child : part->children) {
+          if (arr_child->kind == "StructType") {
+            ASSIGN_OR_RETURN(std::vector<StructFieldSchema>, subs,
+                             (CollectStructFieldSchema(*arr_child)));
+            entry.array_element_subfields = std::move(subs);
+            break;
+          }
+        }
+        break;
+      }
+    }
+    result.push_back(std::move(entry));
+  }
+  return result;
+}
+
+Value ApplyStructFieldSchemaToValue(  // NOLINT(misc-no-recursion)
+    const Value& val, const std::vector<StructFieldSchema>& schema) {
+  if (val.type != ValueType::kStruct || schema.empty()) {
+    return val;
+  }
+  const auto& sf = val.StructFields();
+  if (sf.size() != schema.size()) {
+    return val;
+  }
+  std::vector<std::pair<std::string, Value>> rebuilt;
+  rebuilt.reserve(sf.size());
+  for (size_t i = 0; i < sf.size(); ++i) {
+    const std::string& field_name =
+        schema[i].name.empty() ? sf[i].first : schema[i].name;
+    Value field_val = sf[i].second;
+    if (!schema[i].subfields.empty() && field_val.type == ValueType::kStruct) {
+      field_val = ApplyStructFieldSchemaToValue(field_val, schema[i].subfields);
+    } else if (!schema[i].array_element_subfields.empty() &&
+               field_val.IsArray()) {
+      std::vector<Value> elems;
+      elems.reserve(field_val.ArrayElements().size());
+      for (const Value& elem : field_val.ArrayElements()) {
+        elems.push_back(ApplyStructFieldSchemaToValue(
+            elem, schema[i].array_element_subfields));
+      }
+      field_val =
+          Value::Array(std::move(elems), field_val.ArrayElementSqlType());
+    }
+    rebuilt.emplace_back(field_name, std::move(field_val));
+  }
+  return Value::Struct(std::move(rebuilt));
+}
+
+Expression ApplyStructFieldSchemaToExpression(  // NOLINT(misc-no-recursion)
+    Expression expr, const std::vector<StructFieldSchema>& schema) {
+  if (!expr || schema.empty()) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    const Value& val = expr->AsConstantValue().GetValue();
+    if (val.type == ValueType::kStruct) {
+      return ConstantValueExp(ApplyStructFieldSchemaToValue(val, schema));
+    }
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kFunctionCallExp) {
+    const auto& fn = expr->AsFunctionCallExpression();
+    if (fn.FuncName() == "__struct_json__" &&
+        fn.Args().size() == schema.size() * 3) {
+      std::vector<Expression> args = fn.Args();
+      for (size_t i = 0; i < schema.size(); ++i) {
+        if (!schema[i].name.empty()) {
+          args[i * 3] = ConstantValueExp(Value(std::string(schema[i].name)));
+        }
+        if (!schema[i].subfields.empty()) {
+          args[(i * 3) + 1] = ApplyStructFieldSchemaToExpression(
+              std::move(args[(i * 3) + 1]), schema[i].subfields);
+        }
+      }
+      return FunctionCallExp("__struct_json__", std::move(args));
+    }
+  }
+  return expr;
+}
+
 void AlignAnonymousStructFieldNames(
     std::vector<Expression>* elements,
     const std::vector<std::string>* declared = nullptr) {
@@ -3748,7 +3832,9 @@ StatusOr<Expression> VisitExpression(
     std::string element_type;
     // Field names declared on ARRAY<STRUCT<name T, ...>>: parenthesized
     // struct elements carry no StructType of their own, so their eager JSON
-    // encoding uses generic fN keys until renamed here.
+    // encoding uses generic fN keys until renamed here (recursively across
+    // nested STRUCT / ARRAY<STRUCT> fields).
+    std::vector<StructFieldSchema> struct_field_schema;
     std::vector<std::string> struct_field_names;
     std::vector<Expression> elements;
     elements.reserve(node.children.size());
@@ -3771,11 +3857,14 @@ StatusOr<Expression> VisitExpression(
       }
       if (IsArrayTypeNode(child->kind)) {
         for (const auto& nested : child->children) {
-          for (const GoogleSqlAstNode* field :
-               nested->Children("StructField")) {
-            if (const GoogleSqlAstNode* id = field->Child("Identifier")) {
-              ASSIGN_OR_RETURN(std::string, hv110429_0, (Identifier(*id)));
-              struct_field_names.push_back(std::move(hv110429_0));
+          if (nested->kind == "StructType") {
+            ASSIGN_OR_RETURN(std::vector<StructFieldSchema>, schema,
+                             (CollectStructFieldSchema(*nested)));
+            struct_field_schema = std::move(schema);
+            for (const auto& f : struct_field_schema) {
+              if (!f.name.empty()) {
+                struct_field_names.push_back(f.name);
+              }
             }
           }
           ASSIGN_OR_RETURN(std::string, parsed, (SqlTypeFromAst(*nested)));
@@ -3845,6 +3934,12 @@ StatusOr<Expression> VisitExpression(
         array_query->SetArrayResult(true);
         array_query->SetArrayElementSqlType(element_type);
         return {array_query};
+      }
+    }
+    if (!struct_field_schema.empty()) {
+      for (Expression& elem : elements) {
+        elem = ApplyStructFieldSchemaToExpression(std::move(elem),
+                                                  struct_field_schema);
       }
     }
     // The callee applies declared names starting at element 0 (unlike the
@@ -4624,9 +4719,11 @@ StatusOr<Expression> VisitExpression(
         }
       }
     }
-    // BYTES -> STRING must carry valid UTF-8; GoogleSQL raises on invalid
-    // sequences rather than re-encoding them.
-    {
+    const GoogleSqlAstNode* format_clause = node.Child("FormatClause");
+    // BYTES -> STRING must carry valid UTF-8 unless a FORMAT clause (e.g.
+    // HEX/BASE64) encodes arbitrary bytes into text; GoogleSQL raises on
+    // invalid sequences rather than re-encoding them.
+    if (format_clause == nullptr) {
       ASSIGN_OR_RETURN(std::string, h_cast_t,
                        (SqlTypeFromAst(*node.children[1])));
       const std::string upper_cast_type = UpperCopy(std::move(h_cast_t));
@@ -4700,6 +4797,31 @@ StatusOr<Expression> VisitExpression(
     ASSIGN_OR_RETURN(Expression, hv135524_0,
                      (VisitExpression(*node.children[0])));
     Expression child = std::move(hv135524_0);
+    if (format_clause != nullptr) {
+      std::vector<const GoogleSqlAstNode*> fmt_parts;
+      for (const auto& fc : format_clause->children) {
+        if (!IsAstTrivia(fc->kind)) {
+          fmt_parts.push_back(fc.get());
+        }
+      }
+      if (fmt_parts.size() == 1 && fmt_parts[0]->kind == "StringLiteral") {
+        ASSIGN_OR_RETURN(std::string, fmt_str, (DecodeString(*fmt_parts[0])));
+        const std::string upper_fmt = UpperCopy(std::move(fmt_str));
+        if ((upper_type == "STRING" || upper_type == "VARCHAR") &&
+            (upper_fmt == "HEX" || upper_fmt == "BASE64")) {
+          return CastExpressionExp(std::move(child),
+                                   "STRING FORMAT " + upper_fmt, safe);
+        }
+        if (upper_type == "BYTES" &&
+            (upper_fmt == "HEX" || upper_fmt == "BASE64")) {
+          return CastExpressionExp(std::move(child),
+                                   "BYTES FORMAT " + upper_fmt, safe);
+        }
+      }
+      return AstError<Expression>(
+          "GoogleSQL AST: unsupported CAST FORMAT clause for type " +
+          upper_type);
+    }
     // A unary-minus integer literal is still a signed value.  UINT64 uses
     // the signed bit-pattern only after a valid non-negative value has been
     // cast, so do not let CAST(-1 AS UINT64) enter that representation.
@@ -4738,18 +4860,15 @@ StatusOr<Expression> VisitExpression(
 
   if (node.kind == "StructConstructorWithKeyword" ||
       node.kind == "StructConstructorWithParens") {
+    std::vector<StructFieldSchema> declared_schema;
     std::vector<std::string> field_names;
     if (const GoogleSqlAstNode* st = node.Child("StructType")) {
-      field_names.reserve(st->children.size());
-      for (const auto& child : st->children) {
-        if (child->kind == "StructField") {
-          if (const GoogleSqlAstNode* id = child->Child("Identifier")) {
-            ASSIGN_OR_RETURN(std::string, hv138409_0, (Identifier(*id)));
-            field_names.push_back(std::move(hv138409_0));
-          } else {
-            field_names.emplace_back("");
-          }
-        }
+      ASSIGN_OR_RETURN(std::vector<StructFieldSchema>, schema,
+                       (CollectStructFieldSchema(*st)));
+      declared_schema = std::move(schema);
+      field_names.reserve(declared_schema.size());
+      for (const auto& f : declared_schema) {
+        field_names.push_back(f.name);
       }
     }
     struct StructFieldSpec {
@@ -4843,7 +4962,12 @@ StatusOr<Expression> VisitExpression(
         }
         args.push_back(ConstantValueExp(Value(int64_t{1})));
       }
-      return FunctionCallExp("__struct_json__", std::move(args));
+      Expression built = FunctionCallExp("__struct_json__", std::move(args));
+      if (!declared_schema.empty()) {
+        built = ApplyStructFieldSchemaToExpression(std::move(built),
+                                                   declared_schema);
+      }
+      return built;
     }
     std::vector<std::pair<std::string, Value>> struct_fields;
     struct_fields.reserve(fields.size());
@@ -4851,7 +4975,11 @@ StatusOr<Expression> VisitExpression(
       struct_fields.emplace_back(std::move(field.name),
                                  std::move(field.folded));
     }
-    return ConstantValueExp(Value::Struct(std::move(struct_fields)));
+    Value struct_val = Value::Struct(std::move(struct_fields));
+    if (!declared_schema.empty()) {
+      struct_val = ApplyStructFieldSchemaToValue(struct_val, declared_schema);
+    }
+    return ConstantValueExp(std::move(struct_val));
   }
 
   if (node.kind == "DotIdentifier") {

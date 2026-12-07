@@ -1388,4 +1388,146 @@ TEST_F(SqlEngineExtraTest, DropIndexLifecycleAndIfExists) {
   EXPECT_EQ(ambiguous.GetStatus(), Status::kConflicts);
 }
 
+TEST_F(SqlEngineExtraTest,
+       RecursiveCteRejectsExceptAndIntersectAndHonorsUnionDistinct) {
+  auto run_status = [&](std::string_view sql) -> Status {
+    auto res = engine_->Execute(*context_, sql);
+    if (!res.HasValue()) {
+      return res.GetStatus();
+    }
+    res.Value().Drain();
+    return res.Value().GetStatus();
+  };
+
+  const Status except_st = run_status(
+      "WITH RECURSIVE z AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM z WHERE n < 5 "
+      "  EXCEPT DISTINCT SELECT 5"
+      ") SELECT n FROM z");
+  const Status intersect_st = run_status(
+      "WITH RECURSIVE z AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM z WHERE n < 5 "
+      "  INTERSECT DISTINCT SELECT 3"
+      ") SELECT n FROM z");
+  auto distinct_res =
+      engine_->Execute(*context_,
+                       "WITH RECURSIVE z AS ("
+                       "  SELECT 1 AS n UNION ALL SELECT 1 UNION DISTINCT "
+                       "  SELECT n + 1 FROM z WHERE n < 3"
+                       ") SELECT n FROM z ORDER BY n");
+
+  EXPECT_FALSE(except_st.ok());
+  EXPECT_NE(except_st.GetMessage().find("UNION ALL"), std::string::npos);
+  EXPECT_FALSE(intersect_st.ok());
+  EXPECT_NE(intersect_st.GetMessage().find("UNION ALL"), std::string::npos);
+  ASSERT_TRUE(distinct_res.HasValue()) << engine_->LastError();
+  EXPECT_EQ(
+      distinct_res.Value().Collect(),
+      (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)})}));
+  EXPECT_EQ(distinct_res.Value().GetStatus(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, SetOperationRejectsNumericStringUnification) {
+  auto run_status = [&](std::string_view sql) -> Status {
+    auto res = engine_->Execute(*context_, sql);
+    if (!res.HasValue()) {
+      return res.GetStatus();
+    }
+    res.Value().Drain();
+    return res.Value().GetStatus();
+  };
+
+  const Status int_str_distinct =
+      run_status("SELECT 10 AS x UNION DISTINCT SELECT '10'");
+  const Status int_str_all = run_status("SELECT 10 AS x UNION ALL SELECT '10'");
+  const Status dbl_str =
+      run_status("SELECT 1.0 AS x UNION DISTINCT SELECT '1'");
+  auto int_dbl =
+      engine_->Execute(*context_, "SELECT 1 AS x UNION ALL SELECT 1.5");
+
+  EXPECT_FALSE(int_str_distinct.ok());
+  EXPECT_FALSE(int_str_all.ok());
+  EXPECT_FALSE(dbl_str.ok());
+  ASSERT_TRUE(int_dbl.HasValue()) << engine_->LastError();
+  EXPECT_EQ(int_dbl.Value().Collect(),
+            (std::vector<Row>{Row({Value(1.0)}), Row({Value(1.5)})}));
+  EXPECT_EQ(int_dbl.Value().GetStatus(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       RecursiveCteIterationLimitErrorIncludesNameAndDepth) {
+  auto run_status = [&](std::string_view sql) -> Status {
+    auto res = engine_->Execute(*context_, sql);
+    if (!res.HasValue()) {
+      return res.GetStatus();
+    }
+    res.Value().Drain();
+    return res.Value().GetStatus();
+  };
+
+  const Status plain_limit = run_status(
+      "WITH RECURSIVE runaway_cte AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM runaway_cte WHERE n < 2000"
+      ") SELECT COUNT(*) FROM runaway_cte");
+  const Status depth_limit = run_status(
+      "WITH RECURSIVE bounded_cte AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM bounded_cte WHERE n < 2000"
+      ") WITH DEPTH BETWEEN 0 AND 2000 SELECT COUNT(*) FROM bounded_cte");
+
+  EXPECT_FALSE(plain_limit.ok());
+  EXPECT_NE(plain_limit.GetMessage().find("runaway_cte"), std::string::npos);
+  EXPECT_NE(plain_limit.GetMessage().find("1024"), std::string::npos);
+  EXPECT_FALSE(depth_limit.ok());
+  EXPECT_NE(depth_limit.GetMessage().find("bounded_cte"), std::string::npos);
+  EXPECT_NE(depth_limit.GetMessage().find("2000"), std::string::npos);
+  EXPECT_NE(depth_limit.GetMessage().find("1024"), std::string::npos);
+}
+
+TEST_F(SqlEngineExtraTest, PivotSupportsInListAliasesAndOuterAlias) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE pivot_alias_t (g INT64, q INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO pivot_alias_t VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30)");
+
+  auto res = engine_->Execute(
+      *context_,
+      "SELECT p.g, p.q1, p.q2 FROM ("
+      "  SELECT g, q, v FROM pivot_alias_t"
+      ") PIVOT(SUM(v) FOR q IN (1 AS q1, 2 AS q2)) AS p ORDER BY p.g");
+
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  EXPECT_EQ(res.Value().Collect(),
+            (std::vector<Row>{Row({Value(1), Value(10), Value(20)}),
+                              Row({Value(2), Value(30), Value()})}));
+}
+
+TEST_F(SqlEngineExtraTest,
+       TopLevelSetOperationLowersThroughPipelineWithoutMaterializing) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE setop_m1 (k INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE setop_m2 (k INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO setop_m1 VALUES (1), (2), (3), (4), (5), (6)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO setop_m2 VALUES (10), (20), (30)");
+
+  auto explain = engine_->Execute(*context_,
+                                  "EXPLAIN SELECT k FROM setop_m1 UNION "
+                                  "ALL SELECT k FROM setop_m2 LIMIT 3");
+  auto res = engine_->Execute(
+      *context_,
+      "SELECT k FROM setop_m1 UNION ALL SELECT k FROM setop_m2 LIMIT 3");
+
+  ASSERT_TRUE(explain.HasValue()) << engine_->LastError();
+  std::string plan_text;
+  for (const Row& r : explain.Value().Collect()) {
+    if (!r.values_.empty()) {
+      plan_text += r.values_[0].AsString() + "\n";
+    }
+  }
+  EXPECT_NE(plan_text.find("SetOperation"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("ConstantExecutor"), std::string::npos) << plan_text;
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  EXPECT_EQ(res.Value().Collect().size(), 3U);
+}
+
 }  // namespace tinylamb

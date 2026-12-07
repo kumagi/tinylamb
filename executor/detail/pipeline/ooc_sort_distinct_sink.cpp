@@ -27,6 +27,12 @@ StatusOr<Value> EvalRowExpression(const Expression& expr, const Schema& schema,
     if (offset >= 0 && static_cast<size_t>(offset) < row.Count()) {
       return row[static_cast<size_t>(offset)];
     }
+    if (schema.ColumnCount() <= row.Count()) {
+      auto fallback = expr->TryEvaluate(row, schema);
+      if (fallback.HasValue()) {
+        return fallback;
+      }
+    }
     return StatusError(
         StatusCode::kNotExists,
         "column not found in EvalRowExpression: " + col.ToString());

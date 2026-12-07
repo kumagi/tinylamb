@@ -4492,7 +4492,7 @@ Expression FoldAntiJoinColumnsToNull(const Expression& expr,
     }
     auto copy = std::make_shared<AggregateExpression>(
         agg.GetType(), std::move(folded_child), agg.Distinct());
-    copy->SetIgnoreNulls(agg.IgnoreNulls());
+    copy->SetNullHandling(agg.GetNullHandling());
     copy->SetArrayElementSqlType(agg.ArrayElementSqlType());
     return copy;
   }

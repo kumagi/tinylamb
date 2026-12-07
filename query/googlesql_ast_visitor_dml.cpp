@@ -1051,10 +1051,13 @@ StatusOr<SelectSource> ExpandPivotSource(SelectSource base,
   }
   pivot_subquery->MarkComplex();
 
+  ASSIGN_OR_RETURN(std::string, pivot_alias, (Alias(pivot)));
   SelectSource result;
   CarryPivotJoinContext(saved_join_context, &result);
   result.query = std::move(pivot_subquery);
-  result.alias = saved_alias.empty() ? "pivot_table" : saved_alias;
+  result.alias = !pivot_alias.empty()
+                     ? std::move(pivot_alias)
+                     : (saved_alias.empty() ? "pivot_table" : saved_alias);
   return result;
 }
 

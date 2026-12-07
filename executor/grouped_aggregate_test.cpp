@@ -1758,4 +1758,136 @@ TEST(GroupedAggregateTest, StreamAggregateMergesMixedCollationTagPeers) {
   EXPECT_DOUBLE_EQ(out.rows[1][2].AsDouble(), 5.0);
 }
 
+TEST(GroupedAggregateTest, PercentileRespectAndIgnoreNulls) {
+  auto make_percentile = [](AggregationType type, double p,
+                            NullHandling handling) {
+    auto expr =
+        std::make_shared<AggregateExpression>(type, ColumnValueExp("v"));
+    expr->SetTrailingArgs({ConstantValueExp(Value(p))});
+    expr->SetNullHandling(handling);
+    return NamedExpression("pct", Expression(std::move(expr)));
+  };
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value("a"), Value()}),
+      Row({Value(int64_t{1}), Value("b"), Value(10.0)}),
+      Row({Value(int64_t{1}), Value("c"), Value(20.0)}),
+      Row({Value(int64_t{1}), Value("d"), Value(30.0)}),
+  };
+
+  const Collected default_cont =
+      Collect(HashShape(rows, {Key("k")},
+                        {make_percentile(AggregationType::kPercentileCont, 0.5,
+                                         NullHandling::kDefault)}));
+  const Collected respect_cont_mid =
+      Collect(HashShape(rows, {Key("k")},
+                        {make_percentile(AggregationType::kPercentileCont, 0.5,
+                                         NullHandling::kRespect)}));
+  const Collected respect_cont_edge =
+      Collect(HashShape(rows, {Key("k")},
+                        {make_percentile(AggregationType::kPercentileCont, 0.25,
+                                         NullHandling::kRespect)}));
+  const Collected respect_disc =
+      Collect(HashShape(rows, {Key("k")},
+                        {make_percentile(AggregationType::kPercentileDisc, 0.5,
+                                         NullHandling::kRespect)}));
+
+  ASSERT_EQ(default_cont.status, Status::kSuccess);
+  ASSERT_EQ(default_cont.rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(default_cont.rows[0][1].AsDouble(), 20.0);
+
+  ASSERT_EQ(respect_cont_mid.status, Status::kSuccess);
+  ASSERT_EQ(respect_cont_mid.rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(respect_cont_mid.rows[0][1].AsDouble(), 15.0);
+
+  ASSERT_EQ(respect_cont_edge.status, Status::kSuccess);
+  ASSERT_EQ(respect_cont_edge.rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(respect_cont_edge.rows[0][1].AsDouble(), 10.0);
+
+  ASSERT_EQ(respect_disc.status, Status::kSuccess);
+  ASSERT_EQ(respect_disc.rows.size(), 1U);
+  EXPECT_DOUBLE_EQ(respect_disc.rows[0][1].AsDouble(), 10.0);
+}
+
+TEST(GroupedAggregateTest, ArrayConcatAggLimitCountsInputArrays) {
+  static const Schema arr_schema(
+      "arrs", {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
+  auto make_concat = [](size_t limit) {
+    auto expr = std::make_shared<AggregateExpression>(
+        AggregationType::kArrayConcatAgg, ColumnValueExp("a"));
+    expr->SetInnerLimit(limit);
+    return NamedExpression("c", Expression(std::move(expr)));
+  };
+  const std::vector<Row> multi_rows = {
+      Row({Value(int64_t{1}),
+           Value::Array({Value(int64_t{1}), Value(int64_t{2}),
+                         Value(int64_t{3}), Value(int64_t{4})},
+                        "INT64")}),
+      Row({Value(int64_t{1}),
+           Value::Array({Value(int64_t{5}), Value(int64_t{6})}, "INT64")}),
+      Row({Value(int64_t{1}),
+           Value::Array(
+               {Value(int64_t{7}), Value(int64_t{8}), Value(int64_t{9})},
+               "INT64")}),
+  };
+  const std::vector<Row> empty_first_rows = {
+      Row({Value(int64_t{1}), Value::Array({}, "INT64")}),
+      Row({Value(int64_t{1}), Value::Array({Value(int64_t{9})}, "INT64")}),
+  };
+
+  const Collected two_arrays = Collect(MakeShape<HashAggregateExecutor>(
+      arr_schema, multi_rows, {Key("k")}, {make_concat(2)}));
+  const Collected empty_first = Collect(MakeShape<HashAggregateExecutor>(
+      arr_schema, empty_first_rows, {Key("k")}, {make_concat(1)}));
+
+  ASSERT_EQ(two_arrays.status, Status::kSuccess);
+  ASSERT_EQ(two_arrays.rows.size(), 1U);
+  EXPECT_EQ(two_arrays.rows[0][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1}), Value(int64_t{2}),
+                                Value(int64_t{3}), Value(int64_t{4}),
+                                Value(int64_t{5}), Value(int64_t{6})}));
+
+  ASSERT_EQ(empty_first.status, Status::kSuccess);
+  ASSERT_EQ(empty_first.rows.size(), 1U);
+  EXPECT_TRUE(empty_first.rows[0][1].IsArray());
+  EXPECT_TRUE(empty_first.rows[0][1].ArrayElements().empty());
+}
+
+TEST(GroupedAggregateTest, StringAggRejectsNullDelimiterPerGoogleSql) {
+  auto expr = std::make_shared<AggregateExpression>(AggregationType::kStringAgg,
+                                                    Name());
+  expr->SetSecondaryArg(ConstantValueExp(Value()));
+  const std::vector<NamedExpression> aggs = {
+      NamedExpression("s", Expression(std::move(expr)))};
+  const std::vector<Row> single_row = {
+      Row({Value(int64_t{1}), Value("a"), Value(1.0)})};
+  const std::vector<Row> multi_rows = {
+      Row({Value(int64_t{1}), Value("a"), Value(1.0)}),
+      Row({Value(int64_t{1}), Value("b"), Value(2.0)}),
+  };
+
+  const Collected one_res = Collect(HashShape(single_row, {Key("k")}, aggs));
+  const Collected two_res = Collect(HashShape(multi_rows, {Key("k")}, aggs));
+
+  EXPECT_NE(one_res.status, Status::kSuccess);
+  EXPECT_NE(two_res.status, Status::kSuccess);
+}
+
+TEST(GroupedAggregateTest, MinMaxRejectArrayArguments) {
+  static const Schema arr_schema(
+      "arrs", {Column("k", ValueType::kInt64), Column("a", ValueType::kArray)});
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{1}),
+           Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")}),
+      Row({Value(int64_t{1}), Value::Array({Value(int64_t{3})}, "INT64")}),
+  };
+
+  const Collected min_res = Collect(MakeShape<HashAggregateExecutor>(
+      arr_schema, rows, {Key("k")}, {Min(ColumnValueExp("a"))}));
+  const Collected max_res = Collect(MakeShape<HashAggregateExecutor>(
+      arr_schema, rows, {Key("k")}, {Max(ColumnValueExp("a"))}));
+
+  EXPECT_NE(min_res.status, Status::kSuccess);
+  EXPECT_NE(max_res.status, Status::kSuccess);
+}
+
 }  // namespace tinylamb

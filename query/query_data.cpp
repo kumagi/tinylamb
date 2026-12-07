@@ -430,7 +430,7 @@ ResolveExpression(  // NOLINT(misc-no-recursion) // Recursive expression-tree
       const AggregateExpression& src = exp->AsAggregateExpression();
       auto agg = std::make_shared<AggregateExpression>(src.GetType(), child,
                                                        src.Distinct());
-      agg->SetIgnoreNulls(src.IgnoreNulls());
+      agg->SetNullHandling(src.GetNullHandling());
       agg->SetHaving(src.Having(), src.HavingCondition());
       agg->SetInnerLimit(src.InnerLimit());
       agg->SetArrayElementSqlType(src.ArrayElementSqlType());

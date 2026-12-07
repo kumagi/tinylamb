@@ -3100,7 +3100,7 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     // CoerceChunkToSchema + max_rows == 0 + Explain.
     const Schema s_int_str(
         "s0", {Column("a", ValueType::kInt64), Column("b", ValueType::kVarChar),
-               Column("c", ValueType::kInt64)});
+               Column("c", ValueType::kVarChar)});
     const Schema s_dbl_date(
         "s1", {Column("a", ValueType::kDouble), Column("b", ValueType::kDate),
                Column("c", ValueType::kVarChar)});
@@ -3112,7 +3112,7 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     concat_in.push_back(OocSetOpInputStream{
         .source = std::make_shared<RowVectorSource>(std::vector<Row>{
             Row({Value(static_cast<int64_t>(uint64_t{1} << 63)).WithUnsigned(),
-                 Value("2026-01-15"), Value(int64_t{7})}),
+                 Value("2026-01-15"), Value("7")}),
             Row({Value(), Value(), Value()})}),
         .operators = {},
         .schema = s_int_str});
@@ -3144,12 +3144,30 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
     }
     EXPECT_EQ(total, 3U);
 
+    // Incompatible numeric-to-string coercion is rejected (#39099).
+    const Schema s_incompat_int("sinc", {Column("a", ValueType::kInt64),
+                                         Column("b", ValueType::kVarChar),
+                                         Column("c", ValueType::kInt64)});
+    std::vector<OocSetOpInputStream> incompat_in;
+    incompat_in.push_back(OocSetOpInputStream{
+        .source = std::make_shared<RowVectorSource>(std::vector<Row>{
+            Row({Value(int64_t{1}), Value("2026-01-15"), Value(int64_t{7})})}),
+        .operators = {},
+        .schema = s_incompat_int});
+    incompat_in.push_back(OocSetOpInputStream{
+        .source = std::make_shared<RowVectorSource>(std::vector<Row>{
+            Row({Value(1.5), Value::Date("2026-01-16"), Value("tag")})}),
+        .operators = {},
+        .schema = s_dbl_date});
+    OocConcatSource incompat_src(std::move(incompat_in), s_out);
+    EXPECT_EQ(incompat_src.Open(&cctx), Status::kInvalidArgument);
+
     // Coercion error cases: column mismatch and bad date string.
     const Schema s_short("sshort", {Column("a", ValueType::kInt64)});
     std::vector<OocSetOpInputStream> bad_cols;
     bad_cols.push_back(OocSetOpInputStream{
         .source = std::make_shared<RowVectorSource>(std::vector<Row>{
-            Row({Value(int64_t{1}), Value("2026-01-01"), Value(int64_t{2})})}),
+            Row({Value(int64_t{1}), Value("2026-01-01"), Value("2")})}),
         .operators = {},
         .schema = s_int_str});
     bad_cols.push_back(
@@ -3158,16 +3176,12 @@ TEST(PipelineP3bTest, OocSetOpCoercionAndSkewSpillCoverage) {
                             .operators = {},
                             .schema = s_short});
     OocConcatSource bad_col_src(std::move(bad_cols), s_out);
-    ASSERT_EQ(bad_col_src.Open(&cctx), Status::kSuccess);
-    ASSERT_EQ(bad_col_src.NextBatch(&cctx, &chunk, 8).GetStatus(),
-              Status::kSuccess);
-    EXPECT_EQ(bad_col_src.NextBatch(&cctx, &chunk, 8).GetStatus(),
-              Status::kInvalidArgument);
+    EXPECT_EQ(bad_col_src.Open(&cctx), Status::kInvalidArgument);
 
     std::vector<OocSetOpInputStream> bad_date;
     bad_date.push_back(OocSetOpInputStream{
         .source = std::make_shared<RowVectorSource>(std::vector<Row>{
-            Row({Value(int64_t{1}), Value("not-a-date"), Value(int64_t{1})})}),
+            Row({Value(int64_t{1}), Value("not-a-date"), Value("1")})}),
         .operators = {},
         .schema = s_int_str});
     bad_date.push_back(OocSetOpInputStream{

@@ -2321,6 +2321,19 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                        TryFormatDateDays(arguments[0].DateDays()));
       return Value(std::move(text));
     }
+    if (arguments[0].type == ValueType::kVarChar && arguments[0].IsJson()) {
+      const std::string_view json_str = arguments[0].value.varchar_value;
+      if (!json_text::IsValid(json_str)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "STRING: invalid JSON text");
+      }
+      const auto root = json_doc::ParseDocument(json_str);
+      if (!root || root->type != json_doc::JVal::kStr) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "STRING: JSON value is not a string");
+      }
+      return Value(std::string(root->str));
+    }
     return Value(raw_str(arguments[0]));
   }
   if (name_view == "date") {
@@ -5576,15 +5589,16 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       // >= 2^63 would otherwise read back as a negative int64.
       const auto u = static_cast<uint64_t>(code);
       if (u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF)) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "CHR argument out of range");
+        return StatusError(StatusCode::kInvalidArgument,
+                           "CHR argument out of range: " + std::to_string(u));
       }
       code = static_cast<int64_t>(u);
     }
-    std::string res;
     if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-      return StatusError(StatusCode::kIsInfinity, "CHR argument out of range");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CHR argument out of range: " + std::to_string(code));
     }
+    std::string res;
     if (code <= 0x7F) {
       res.push_back(static_cast<char>(code));
     } else if (code <= 0x7FF) {

@@ -143,6 +143,9 @@ double NumericValueOf(const Value& value) noexcept {
   if (value.type == ValueType::kDouble) {
     return value.value.double_value;
   }
+  if (value.type == ValueType::kNumeric) {
+    return value.value.numeric_value.ToDouble();
+  }
   if (value.type == ValueType::kInt64) {
     return value.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
                                     value.value.int_value))
@@ -1411,6 +1414,10 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     if (fn_ == "MIN" || fn_ == "MAX") {
+      if (v.IsArray()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           fn_ + " does not support ARRAY arguments");
+      }
       if (v.type == ValueType::kDouble && std::isnan(v.value.double_value)) {
         best_val_ = v;
         has_best_ = true;
@@ -1686,6 +1693,11 @@ class SlidingMinMax {
                      EvalWindowExpr(window_.args[0], row, input_schema_, txn_));
     if (v.IsNull()) {
       return Status::kSuccess;
+    }
+    if (v.IsArray()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         std::string(is_min_ ? "MIN" : "MAX") +
+                             " does not support ARRAY arguments");
     }
     if (v.type == ValueType::kDouble && std::isnan(v.value.double_value)) {
       nans_.push_back(Entry{.pos = pos, .v = std::move(v)});
@@ -2481,6 +2493,12 @@ class SkewCallStream {
           }
           // NOLINTEND(bugprone-empty-catch)
         }
+        if (fn == "PERCENTILE_CONT" && v.type != ValueType::kInt64 &&
+            v.type != ValueType::kDouble && v.type != ValueType::kNumeric &&
+            !parsed.has_value()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "numeric value required");
+        }
         Value sort_key = parsed.has_value() ? Value(*parsed) : v;
         Value parsed_val = parsed.has_value() ? Value(*parsed) : Value();
         RETURN_IF_FAIL(sorter.AddRow(
@@ -2507,6 +2525,8 @@ class SkewCallStream {
       double p = 0.0;
       if (p_value.type == ValueType::kDouble) {
         p = p_value.value.double_value;
+      } else if (p_value.type == ValueType::kNumeric) {
+        p = p_value.value.numeric_value.ToDouble();
       } else if (p_value.type == ValueType::kInt64) {
         p = NumericValueOf(p_value);
       } else if (p_value.type == ValueType::kVarChar) {
@@ -2594,15 +2614,24 @@ class SkewCallStream {
         if (lo_val.IsNull()) {
           const_val_ = Value();
         } else if (lo_val.type == ValueType::kInt64 ||
-                   lo_val.type == ValueType::kDouble) {
+                   lo_val.type == ValueType::kDouble ||
+                   lo_val.type == ValueType::kNumeric) {
           const_val_ = Value(NumericValueOf(lo_val));
         } else {
           const_val_ = std::move(lo_val);
         }
         return Status::kSuccess;
       }
-      if (lo_val.IsNull() || hi_val.IsNull()) {
+      if (lo_val.IsNull() && hi_val.IsNull()) {
         const_val_ = Value();
+        return Status::kSuccess;
+      }
+      if (lo_val.IsNull()) {
+        const_val_ = Value(hi_parsed.value_or(NumericValueOf(hi_val)));
+        return Status::kSuccess;
+      }
+      if (hi_val.IsNull()) {
+        const_val_ = Value(lo_parsed.value_or(NumericValueOf(lo_val)));
         return Status::kSuccess;
       }
       const double a = lo_parsed.value_or(NumericValueOf(lo_val));
@@ -5855,6 +5884,7 @@ Status OocWindowSink::BuildGroups() {
     }
     const WindowFunctionCallExpression& call =
         item.expression->AsWindowFunctionCallExpression();
+    RETURN_IF_FAIL(relational_detail::ValidateWindowFunctionCall(call));
     const std::string group_key =
         WindowOrderTermsKey(call.partition_by, call.order_by);
     auto it = std::find(group_keys.begin(), group_keys.end(), group_key);

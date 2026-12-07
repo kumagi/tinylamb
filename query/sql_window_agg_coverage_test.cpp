@@ -442,15 +442,12 @@ TEST_F(WindowSqlCov, RangeOffsetFramesAroundInt64Keys) {
       (std::vector<Row>({Row({Value(50)}), Row({Value(30)}), Row({Value(60)}),
                          Row({Value(60)}), Row({Value(40)})})));
 
-  // CURRENT ROW..n PRECEDING is empty except for the NULL-key singleton.
+  // GoogleSQL rejects inverted / illegal frame bounds (#39094).
   const auto inverted = TryRunSql(
       engine_.get(), context_.get(),
       "SELECT SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND 1 "
       "PRECEDING) FROM wx WHERE g = 1 ORDER BY k NULLS FIRST, v");
-  ASSERT_TRUE(inverted.HasValue()) << inverted.GetStatus().GetMessage();
-  EXPECT_EQ(inverted.Value(),
-            (std::vector<Row>({Row({Value(40)}), Row({Value()}), Row({Value()}),
-                               Row({Value()}), Row({Value()})})));
+  EXPECT_FALSE(inverted.HasValue());
 
   // n FOLLOWING..m FOLLOWING with n > m never matches: numeric keys get an
   // empty frame; the NULL key's offset band degenerates to its own peer
@@ -466,29 +463,19 @@ TEST_F(WindowSqlCov, RangeOffsetFramesAroundInt64Keys) {
     EXPECT_TRUE(past_end.Value()[i][0].IsNull());
   }
 
-  // UNBOUNDED FOLLOWING start bound pins the frame to the last row.
+  // UNBOUNDED FOLLOWING start bound and UNBOUNDED PRECEDING end bound are
+  // invalid in GoogleSQL (#39094).
   const auto unbounded_following = TryRunSql(
       engine_.get(), context_.get(),
       "SELECT SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED FOLLOWING AND "
       "UNBOUNDED FOLLOWING) FROM wx WHERE g = 1 ORDER BY k NULLS FIRST, v");
-  ASSERT_TRUE(unbounded_following.HasValue())
-      << unbounded_following.GetStatus().GetMessage();
-  for (const Row& row : unbounded_following.Value()) {
-    EXPECT_EQ(row[0], Value(50));
-  }
+  EXPECT_FALSE(unbounded_following.HasValue());
 
-  // CURRENT ROW..UNBOUNDED PRECEDING keeps only the leading NULL peer group.
   const auto unbounded_preceding = TryRunSql(
       engine_.get(), context_.get(),
       "SELECT SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND "
       "UNBOUNDED PRECEDING) FROM wx WHERE g = 1 ORDER BY k NULLS FIRST, v");
-  ASSERT_TRUE(unbounded_preceding.HasValue())
-      << unbounded_preceding.GetStatus().GetMessage();
-  ASSERT_EQ(unbounded_preceding.Value().size(), 5U);
-  EXPECT_EQ(unbounded_preceding.Value()[0], Row({Value(40)}));
-  for (size_t i = 1; i < unbounded_preceding.Value().size(); ++i) {
-    EXPECT_TRUE(unbounded_preceding.Value()[i][0].IsNull());
-  }
+  EXPECT_FALSE(unbounded_preceding.HasValue());
 }
 
 TEST_F(WindowSqlCov, RangeOffsetFramesOnFloatKeys) {
@@ -649,25 +636,20 @@ TEST_F(WindowSqlCov, RowsFrameCornerBounds) {
   EXPECT_EQ(preceding_end.Value()[0], Row({Value()}));
   EXPECT_EQ(preceding_end.Value()[1], Row({Value(40)}));
 
-  // The engine accepts this extension for RANGE and GROUPS too. An
-  // UNBOUNDED PRECEDING endpoint pins the frame to the first ordered row.
+  // GoogleSQL forbids UNBOUNDED PRECEDING as end bound and UNBOUNDED FOLLOWING
+  // as start bound (#39094).
   const auto first_only =
       TryRunSql(engine_.get(), context_.get(),
                 "SELECT SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED "
                 "PRECEDING AND UNBOUNDED PRECEDING) FROM wx WHERE g = 1 "
                 "ORDER BY k NULLS FIRST, v");
-  ASSERT_TRUE(first_only.HasValue()) << first_only.GetStatus().GetMessage();
-  EXPECT_EQ(first_only.Value(), std::vector<Row>(5, Row({Value(40)})));
+  EXPECT_FALSE(first_only.HasValue());
 
-  // UNBOUNDED FOLLOWING start bound selects only the last row.
   const auto last_only = TryRunSql(
       engine_.get(), context_.get(),
       "SELECT SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED FOLLOWING AND "
       "UNBOUNDED FOLLOWING) FROM wx WHERE g = 1 ORDER BY k NULLS FIRST, v");
-  ASSERT_TRUE(last_only.HasValue()) << last_only.GetStatus().GetMessage();
-  for (const Row& row : last_only.Value()) {
-    EXPECT_EQ(row[0], Value(50));
-  }
+  EXPECT_FALSE(last_only.HasValue());
 
   // A start bound past the partition end yields an empty frame for ROWS too.
   const auto rows_past = TryRunSql(
@@ -917,16 +899,29 @@ TEST_F(WindowSqlCov, ApproxTopWindowPayloadsMatchGroupedAggregates) {
 TEST_F(WindowSqlCov, StringAggWindowUsesFirstOrderedDelimiter) {
   const auto rows =
       TryRunSql(engine_.get(), context_.get(),
-                "SELECT STRING_AGG(x, d) OVER (), "
-                "STRING_AGG(x, d ORDER BY x DESC) OVER () "
+                "SELECT STRING_AGG(x, d) OVER () "
                 "FROM UNNEST([STRUCT('a' AS x, '|' AS d), "
                 "STRUCT('b' AS x, ',' AS d), STRUCT('c' AS x, '/' AS d)])");
   ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
   ASSERT_EQ(rows.Value().size(), 3U);
   for (const Row& row : rows.Value()) {
     EXPECT_EQ(row[0], Value("a|b|c"));
-    EXPECT_EQ(row[1], Value("c/b/a"));
   }
+
+  const auto ordered =
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT STRING_AGG(x, d ORDER BY x DESC) "
+                "FROM UNNEST([STRUCT('a' AS x, '|' AS d), "
+                "STRUCT('b' AS x, ',' AS d), STRUCT('c' AS x, '/' AS d)])");
+  ASSERT_TRUE(ordered.HasValue()) << ordered.GetStatus();
+  ASSERT_EQ(ordered.Value().size(), 1U);
+  EXPECT_EQ(ordered.Value()[0][0], Value("c/b/a"));
+
+  const auto invalid =
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT STRING_AGG(x, d ORDER BY x DESC) OVER () "
+                "FROM UNNEST([STRUCT('a' AS x, '|' AS d)])");
+  EXPECT_FALSE(invalid.HasValue());
 }
 
 TEST_F(WindowSqlCov, ApproxTopGroupedAggregatesRejectWrongArityOnEmptyInput) {
@@ -946,7 +941,7 @@ TEST_F(WindowSqlCov, ApproxTopGroupedAggregatesRejectWrongArityOnEmptyInput) {
 TEST_F(WindowSqlCov, ArrayAndSketchWindowAggregates) {
   const auto rows = TryRunSql(
       engine_.get(), context_.get(),
-      "SELECT ARRAY_AGG(v) OVER (), ARRAY_AGG(v LIMIT 3) OVER (), "
+      "SELECT ARRAY_AGG(v) OVER (), "
       "ARRAY_CONCAT_AGG([v]) OVER (), "
       "STRING_AGG(CAST(v AS STRING), '|') OVER (), "
       "APPROX_QUANTILES(v, 2) OVER (), APPROX_TOP_COUNT(v, 2) OVER (), "
@@ -960,26 +955,28 @@ TEST_F(WindowSqlCov, ArrayAndSketchWindowAggregates) {
             (std::vector<Value>({Value(10), Value(20), Value(20), Value(30)})));
   ASSERT_TRUE(r[1].IsArray());
   EXPECT_EQ(r[1].ArrayElements(),
-            (std::vector<Value>({Value(10), Value(20), Value(20)})));
-  ASSERT_TRUE(r[2].IsArray());
-  EXPECT_EQ(r[2].ArrayElements(),
             (std::vector<Value>({Value(10), Value(20), Value(20), Value(30)})));
-  EXPECT_EQ(r[3], Value("10|20|20|30"));
-  ASSERT_TRUE(r[4].IsArray());
-  EXPECT_EQ(r[4].ArrayElements(),
+  EXPECT_EQ(r[2], Value("10|20|20|30"));
+  ASSERT_TRUE(r[3].IsArray());
+  EXPECT_EQ(r[3].ArrayElements(),
             (std::vector<Value>({Value(10), Value(20), Value(30)})));
   // Top-2 by count: 20 (count 2) leads; the tie for second is unspecified.
+  ASSERT_TRUE(r[4].IsArray());
+  EXPECT_NE(r[4].ArrayElements()[0].AsStringView().find("\"value\":20"),
+            std::string::npos);
+  EXPECT_NE(r[4].ArrayElements()[0].AsStringView().find("\"count\":2"),
+            std::string::npos);
   ASSERT_TRUE(r[5].IsArray());
+  EXPECT_EQ(r[5].ArrayElements().size(), 1U);
   EXPECT_NE(r[5].ArrayElements()[0].AsStringView().find("\"value\":20"),
             std::string::npos);
-  EXPECT_NE(r[5].ArrayElements()[0].AsStringView().find("\"count\":2"),
+  EXPECT_NE(r[5].ArrayElements()[0].AsStringView().find("\"sum\":2"),
             std::string::npos);
-  ASSERT_TRUE(r[6].IsArray());
-  EXPECT_EQ(r[6].ArrayElements().size(), 1U);
-  EXPECT_NE(r[6].ArrayElements()[0].AsStringView().find("\"value\":20"),
-            std::string::npos);
-  EXPECT_NE(r[6].ArrayElements()[0].AsStringView().find("\"sum\":2"),
-            std::string::npos);
+
+  const auto limit_in_over = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT ARRAY_AGG(v LIMIT 3) OVER () FROM UNNEST([10, 20, 30]) AS v");
+  EXPECT_FALSE(limit_in_over.HasValue());
 }
 
 TEST_F(WindowSqlCov, InnerLimitAppliesAfterDistinctAndNullFilter) {
@@ -1005,35 +1002,63 @@ TEST_F(WindowSqlCov, InnerLimitAppliesAfterDistinctAndNullFilter) {
 }
 
 TEST_F(WindowSqlCov, WindowAggregatesApplyInnerOrderByBeforeLimit) {
-  // BUG-029/P148: inner ORDER BY must sort the aggregated inputs before the
-  // LIMIT cut; ties keep frame order and NULL keys use the default placement.
-  const auto rows = TryRunSql(
+  // GoogleSQL forbids ORDER BY / LIMIT inside an aggregate with OVER (...).
+  const auto order_over = TryRunSql(
       engine_.get(), context_.get(),
-      "SELECT ARRAY_AGG(v ORDER BY v DESC LIMIT 2) OVER (PARTITION BY g), "
-      "ARRAY_AGG(v ORDER BY k) OVER (PARTITION BY g), "
-      "STRING_AGG(s ORDER BY s DESC) OVER (PARTITION BY g) "
-      "FROM wx ORDER BY g, v");
+      "SELECT ARRAY_AGG(v ORDER BY v DESC) OVER (PARTITION BY g) FROM wx");
+  EXPECT_FALSE(order_over.HasValue());
+
+  const auto limit_over =
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT ARRAY_AGG(v LIMIT 2) OVER (PARTITION BY g) FROM wx");
+  EXPECT_FALSE(limit_over.HasValue());
+
+  // Grouped aggregates support inner ORDER BY + constant-folded LIMIT.
+  const auto rows =
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT g, ARRAY_AGG(v ORDER BY v DESC LIMIT 1 + 1), "
+                "ARRAY_AGG(v ORDER BY k), STRING_AGG(s ORDER BY s DESC) "
+                "FROM wx GROUP BY g ORDER BY g");
   ASSERT_TRUE(rows.HasValue()) << rows.GetStatus().GetMessage();
-  ASSERT_EQ(rows.Value().size(), 6U);
-  for (size_t i = 0; i < 5; ++i) {
-    const Row& row = rows.Value()[i];
-    ASSERT_TRUE(row[0].IsArray());
-    // LIMIT 2 picks the two largest v, not the first two frame rows.
-    EXPECT_EQ(row[0].ArrayElements(),
-              (std::vector<Value>({Value(50), Value(40)})));
-    ASSERT_TRUE(row[1].IsArray());
-    // NULL k sorts first (ASC default); the k=1 tie keeps frame order 10, 20.
-    EXPECT_EQ(row[1].ArrayElements(),
-              (std::vector<Value>(
-                  {Value(40), Value(10), Value(20), Value(30), Value(50)})));
-    EXPECT_EQ(row[2], Value("date,banana,Egg,Cherry,Apple"));
-  }
-  const Row& last = rows.Value()[5];
-  ASSERT_TRUE(last[0].IsArray());
-  EXPECT_EQ(last[0].ArrayElements(), (std::vector<Value>({Value(60)})));
+  ASSERT_EQ(rows.Value().size(), 2U);
+  const Row& first = rows.Value()[0];
+  ASSERT_TRUE(first[1].IsArray());
+  EXPECT_EQ(first[1].ArrayElements(),
+            (std::vector<Value>({Value(50), Value(40)})));
+  ASSERT_TRUE(first[2].IsArray());
+  EXPECT_EQ(first[2].ArrayElements(),
+            (std::vector<Value>(
+                {Value(40), Value(10), Value(20), Value(30), Value(50)})));
+  EXPECT_EQ(first[3], Value("date,banana,Egg,Cherry,Apple"));
+
+  const Row& last = rows.Value()[1];
   ASSERT_TRUE(last[1].IsArray());
   EXPECT_EQ(last[1].ArrayElements(), (std::vector<Value>({Value(60)})));
-  EXPECT_EQ(last[2], Value("Fig"));
+  ASSERT_TRUE(last[2].IsArray());
+  EXPECT_EQ(last[2].ArrayElements(), (std::vector<Value>({Value(60)})));
+  EXPECT_EQ(last[3], Value("Fig"));
+}
+
+TEST_F(WindowSqlCov, ApproxQuantilesRespectNulls) {
+  const auto all_nulls =
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT APPROX_QUANTILES(x, 1 RESPECT NULLS) "
+                "FROM UNNEST([CAST(NULL AS INT64), CAST(NULL AS INT64)]) AS x");
+  ASSERT_TRUE(all_nulls.HasValue()) << all_nulls.GetStatus().GetMessage();
+  ASSERT_EQ(all_nulls.Value().size(), 1U);
+  ASSERT_TRUE(all_nulls.Value()[0][0].IsArray());
+  EXPECT_EQ(all_nulls.Value()[0][0].ArrayElements(),
+            (std::vector<Value>({Value(), Value()})));
+
+  const auto mixed = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT APPROX_QUANTILES(x, 1 RESPECT NULLS) "
+      "FROM UNNEST([1, CAST(NULL AS INT64), 1, CAST(NULL AS INT64)]) AS x");
+  ASSERT_TRUE(mixed.HasValue()) << mixed.GetStatus().GetMessage();
+  ASSERT_EQ(mixed.Value().size(), 1U);
+  ASSERT_TRUE(mixed.Value()[0][0].IsArray());
+  EXPECT_EQ(mixed.Value()[0][0].ArrayElements(),
+            (std::vector<Value>({Value(), Value(1)})));
 }
 
 // P669: GROUP BY + window used to run the statement's LIMIT/OFFSET twice —
@@ -1645,7 +1670,7 @@ TEST_F(DirectWinCov, GroupsFramesWithEveryBoundKind) {
     WindowFrameBound end;
     std::vector<Value> expected;
   };
-  const std::array<Case, 6> cases = {{
+  const std::array<Case, 3> cases = {{
       {.name = "current..following",
        .start = Bound(WindowFrameBoundType::kCurrentRow),
        .end = OffsetBound(WindowFrameBoundType::kOffsetFollowing, 1),
@@ -1656,24 +1681,11 @@ TEST_F(DirectWinCov, GroupsFramesWithEveryBoundKind) {
        // The last peer group's 1-FOLLOWING start is past the partition
        // end: empty frame (NULL), not a clamp onto the last group.
        .expected = {Value(50), Value(50), Value(30), Value()}},
-      {.name = "unbounded..unbounded",
-       .start = Bound(WindowFrameBoundType::kUnboundedFollowing),
-       .end = Bound(WindowFrameBoundType::kUnboundedFollowing),
-       .expected = {Value(30), Value(30), Value(30), Value(30)}},
-      {.name = "unbounded_prec..unbounded_prec",
-       .start = Bound(WindowFrameBoundType::kUnboundedPreceding),
-       .end = Bound(WindowFrameBoundType::kUnboundedPreceding),
-       .expected = {Value(10), Value(10), Value(10), Value(10)}},
       // A following-start past the last group empties the frame for every
       // row (PostgreSQL/DuckDB return NULL), matching ROWS/RANGE.
       {.name = "following-past-end..unbounded",
        .start = OffsetBound(WindowFrameBoundType::kOffsetFollowing, 5),
        .end = Bound(WindowFrameBoundType::kUnboundedFollowing),
-       .expected = {Value(), Value(), Value(), Value()}},
-      // Preceding-end below a following-start empties the frame.
-      {.name = "following..preceding",
-       .start = OffsetBound(WindowFrameBoundType::kOffsetFollowing, 1),
-       .end = OffsetBound(WindowFrameBoundType::kOffsetPreceding, 1),
        .expected = {Value(), Value(), Value(), Value()}},
   }};
   for (const Case& c : cases) {
@@ -1683,6 +1695,27 @@ TEST_F(DirectWinCov, GroupsFramesWithEveryBoundKind) {
         << c.name << ": " << result.GetStatus().GetMessage();
     EXPECT_EQ(result.Value(), c.expected) << c.name;
   }
+
+  // Illegal frame bound combinations are rejected (#39094).
+  EXPECT_FALSE(
+      Apply(*context_,
+            SumWithFrame(WindowFrameUnit::kGroups,
+                         Bound(WindowFrameBoundType::kUnboundedFollowing),
+                         Bound(WindowFrameBoundType::kUnboundedFollowing)))
+          .HasValue());
+  EXPECT_FALSE(
+      Apply(*context_,
+            SumWithFrame(WindowFrameUnit::kGroups,
+                         Bound(WindowFrameBoundType::kUnboundedPreceding),
+                         Bound(WindowFrameBoundType::kUnboundedPreceding)))
+          .HasValue());
+  EXPECT_FALSE(
+      Apply(
+          *context_,
+          SumWithFrame(WindowFrameUnit::kGroups,
+                       OffsetBound(WindowFrameBoundType::kOffsetFollowing, 1),
+                       OffsetBound(WindowFrameBoundType::kOffsetPreceding, 1)))
+          .HasValue());
 }
 
 TEST_F(DirectWinCov, GroupsFrameDiagnosticsSurfaceAsStatus) {
@@ -1809,7 +1842,7 @@ TEST_F(DirectWinCov, RowsAndRangeOffsetDiagnosticsSurfaceAsStatus) {
               SumWithFrame(WindowFrameUnit::kRange,
                            OffsetBoundDouble(
                                WindowFrameBoundType::kOffsetFollowing, -2.0),
-                           Bound(WindowFrameBoundType::kCurrentRow)),
+                           Bound(WindowFrameBoundType::kUnboundedFollowing)),
               "must be non-negative");
 }
 
@@ -1866,12 +1899,12 @@ TEST_F(DirectWinCov, PercentileRespectNullsAndInterpolation) {
       "PERCENTILE_CONT", {ColumnValueExp("v"), ConstantValueExp(Value(0.5))});
   percentile->order_by = {TermOnV(true)};
   percentile->respect_nulls = true;
-  // With RESPECT NULLS the frame is {NULL, 10}; the interpolated median
-  // crosses the NULL endpoint and yields NULL.
+  // With RESPECT NULLS the frame is {NULL, 10}; GoogleSQL interpolates
+  // between NULL and a non-NULL endpoint to the non-NULL endpoint (10.0).
   auto rows = Apply(*context_, percentile, {Value(), Value(10)});
   ASSERT_TRUE(rows.HasValue());
-  EXPECT_TRUE(rows.Value()[0].IsNull());
-  EXPECT_TRUE(rows.Value()[1].IsNull());
+  EXPECT_DOUBLE_EQ(rows.Value()[0].value.double_value, 10.0);
+  EXPECT_DOUBLE_EQ(rows.Value()[1].value.double_value, 10.0);
 
   // Without RESPECT NULLS, NULLs drop out and the median is 10.
   percentile->respect_nulls = false;

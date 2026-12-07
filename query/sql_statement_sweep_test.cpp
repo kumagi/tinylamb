@@ -3130,7 +3130,7 @@ TEST_F(SqlStatementSweepTest, PinnedDumpTable) {
        "ORDER BY 1",
        "4 rows | [1] | [2] | [3] | [4]"},
       {"SELECT a FROM t EXCEPT ALL SELECT k FROM g",
-       "6 rows | [5] | [2] | [7] | [8] | [9] | [10]"},
+       "6 rows | [2] | [5] | [7] | [8] | [9] | [10]"},
       {"SELECT a FROM (SELECT a FROM t UNION ALL SELECT k FROM g) WHERE a < 3 "
        "ORDER BY a",
        "5 rows | [1] | [1] | [2] | [2] | [2]"},

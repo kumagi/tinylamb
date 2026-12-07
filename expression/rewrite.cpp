@@ -204,18 +204,24 @@ std::string ToUpper(std::string_view s) {
 // navigator) lives in expression/json_doc.hpp so both function
 // evaluators and the constant-fold rewrite share one implementation.
 
-Value EvaluateJsonFunction(std::string_view func_name,
-                           std::string_view json_str,
-                           std::string_view path_str) {
+StatusOr<Value> EvaluateJsonFunction(std::string_view func_name,
+                                     std::string_view json_str,
+                                     std::string_view path_str,
+                                     bool is_json_input = false) {
   std::string name(func_name);
   for (char& c : name) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  const auto segments = json_doc::ParsePathSegments(path_str);
+  if (!segments.has_value()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Invalid JSONPath: " + std::string(path_str));
   }
   // Malformed JSON text ('{"a" 1}') yields NULL, exactly like the relational
   // accessor's parser; the tolerant document parser alone would have
   // repaired it and answered from the guess.
   if (!json_text::IsValid(json_str)) {
-    return {};
+    return Value{};
   }
   std::string_view s = json_str;
   // ParseJsonSimple is a tolerant parser that returns a JVal (it has no Status
@@ -224,21 +230,25 @@ Value EvaluateJsonFunction(std::string_view func_name,
   const json_doc::JVal root = json_doc::ParseJsonSimple(s);
   const json_doc::JVal* cur = json_doc::NavigateJsonPath(root, path_str);
   if (cur == nullptr) {
-    return {};
+    return Value{};
   }
 
   if (name == "json_extract_array" || name == "json_query_array" ||
       name == "json_value_array" || name == "json_extract_string_array") {
     if (cur->type != json_doc::JVal::kArr) {
-      return {};
+      return Value{};
     }
     std::vector<Value> elems;
     elems.reserve(cur->arr.size());
     for (const auto& item : cur->arr) {
       if (item) {
         if (name == "json_value_array" || name == "json_extract_string_array") {
-          elems.emplace_back(std::string(
-              item->type == json_doc::JVal::kStr ? item->str : item->raw));
+          if (item->type == json_doc::JVal::kNull) {
+            elems.emplace_back();
+          } else {
+            elems.emplace_back(std::string(
+                item->type == json_doc::JVal::kStr ? item->str : item->raw));
+          }
         } else {
           elems.emplace_back(std::string(item->canonical()));
         }
@@ -250,12 +260,19 @@ Value EvaluateJsonFunction(std::string_view func_name,
     if (cur->type == json_doc::JVal::kNull ||
         cur->type == json_doc::JVal::kArr ||
         cur->type == json_doc::JVal::kObj) {
-      return {};
+      return Value{};
     }
     return Value(
         std::string(cur->type == json_doc::JVal::kStr ? cur->str : cur->raw));
   }
-  return Value(std::string(cur->canonical()));
+  if (!is_json_input && cur->type == json_doc::JVal::kNull) {
+    return Value{};
+  }
+  Value out(std::string(cur->canonical()));
+  if (is_json_input) {
+    out = out.WithJson();
+  }
+  return out;
 }
 
 std::vector<Expression> SplitDisjuncts(const Expression& expression) {
@@ -1406,12 +1423,13 @@ bool ExpressionCannotThrowForPlanner(const Expression& expression) {
   return ExpressionCannotThrow(expression);
 }
 
-Value EvaluateJsonFunctionCall(std::string_view func_name,
-                               std::string_view json_str,
-                               std::string_view path_str) {
+StatusOr<Value> EvaluateJsonFunctionCall(std::string_view func_name,
+                                         std::string_view json_str,
+                                         std::string_view path_str,
+                                         bool is_json_input) {
   // Thin forwarder to the fold-side JSON evaluator so the constant-fold rule
   // and row-wise AST execution share one implementation (no divergence).
-  return EvaluateJsonFunction(func_name, json_str, path_str);
+  return EvaluateJsonFunction(func_name, json_str, path_str, is_json_input);
 }
 
 ExpressionPattern ExpressionPattern::Any(std::string capture) {
@@ -3598,9 +3616,13 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               }
               path = path_val.value.varchar_value;
             }
-            Value res = EvaluateJsonFunction(
-                fn.FuncName(), json_val.value.varchar_value, path);
-            return ConstantValueExp(res);
+            auto res = EvaluateJsonFunction(fn.FuncName(),
+                                            json_val.value.varchar_value, path,
+                                            json_val.IsJson());
+            if (!res.HasValue()) {
+              return Expression{};
+            }
+            return ConstantValueExp(res.MoveValue());
           }
           return Expression{};
         }));
@@ -5018,7 +5040,7 @@ Expression WithExpressionChildren(const Expression& expression,
       const auto& aggregate = expression->AsAggregateExpression();
       auto rebuilt = std::make_shared<AggregateExpression>(
           aggregate.GetType(), std::move(children[0]), aggregate.Distinct());
-      rebuilt->SetIgnoreNulls(aggregate.IgnoreNulls());
+      rebuilt->SetNullHandling(aggregate.GetNullHandling());
       if (aggregate.Having() != AggregateHavingModifier::kNone ||
           aggregate.HavingCondition()) {
         rebuilt->SetHaving(aggregate.Having(), aggregate.HavingCondition());

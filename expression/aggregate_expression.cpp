@@ -152,8 +152,10 @@ std::string AggregateExpression::ToString() const {
     }
     out += ", " + delim;
   }
-  if (ignore_nulls_) {
+  if (null_handling_ == NullHandling::kIgnore) {
     out += " IGNORE NULLS";
+  } else if (null_handling_ == NullHandling::kRespect) {
+    out += " RESPECT NULLS";
   }
   if (where_filter_) {
     out += " WHERE " + where_filter_->ToString();

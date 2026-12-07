@@ -2213,10 +2213,8 @@ TEST(FunctionCallTest, JsonDuplicateKeysLastWinsAndPathEmptyKeyEscapes) {
   EXPECT_EQ(empty_bracket.Value(), Value("5"));
   ASSERT_TRUE(empty_dot.HasValue());
   EXPECT_EQ(empty_dot.Value(), Value("5"));
-  ASSERT_TRUE(bad_esc.HasValue());
-  EXPECT_TRUE(bad_esc.Value().IsNull());
-  ASSERT_TRUE(lone_surr.HasValue());
-  EXPECT_TRUE(lone_surr.Value().IsNull());
+  EXPECT_EQ(bad_esc.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(lone_surr.GetStatus(), Status::kInvalidArgument);
 }
 
 TEST(FunctionCallTest, ReplaceRejectsNonStringOrBytesArguments) {
@@ -2235,6 +2233,86 @@ TEST(FunctionCallTest, ReplaceRejectsNonStringOrBytesArguments) {
   EXPECT_EQ(ok_str.Value(), Value("azc"));
   ASSERT_TRUE(ok_bytes.HasValue());
   EXPECT_EQ(ok_bytes.Value(), Value::Bytes("azc"));
+}
+
+TEST(FunctionCallTest, JsonNullExtractionAndPathValidation) {
+  auto ext_null =
+      ExecuteFunction("json_extract", {Value(R"({"a":null})"), Value("$.a")});
+  auto qry_null = ExecuteFunction("json_query", {Value("null"), Value("$")});
+  auto val_arr =
+      ExecuteFunction("json_value_array", {Value("[null,2]"), Value("$")});
+  auto json_typed_null = ExecuteFunction(
+      "json_extract", {Value(R"({"a":null})").WithJson(), Value("$.a")});
+  auto trailing_dot =
+      ExecuteFunction("json_extract", {Value(R"({"a":1})"), Value("$.a.")});
+  auto neg_idx =
+      ExecuteFunction("json_extract", {Value("[1,2]"), Value("$[-1]")});
+  auto bad_unclosed =
+      ExecuteFunction("json_extract", {Value(R"({"a":1})"), Value("$.a[")});
+  auto bad_empty =
+      ExecuteFunction("json_extract", {Value(R"({"a":1})"), Value("")});
+  auto bad_wild =
+      ExecuteFunction("json_extract", {Value(R"({"a":1})"), Value("$[*]")});
+  auto bad_lax =
+      ExecuteFunction("json_extract", {Value(R"({"a":1})"), Value("lax $.a")});
+
+  ASSERT_TRUE(ext_null.HasValue());
+  EXPECT_TRUE(ext_null.Value().IsNull());
+  ASSERT_TRUE(qry_null.HasValue());
+  EXPECT_TRUE(qry_null.Value().IsNull());
+  ASSERT_TRUE(val_arr.HasValue());
+  ASSERT_TRUE(val_arr.Value().IsArray());
+  ASSERT_EQ(val_arr.Value().ArrayElements().size(), 2U);
+  EXPECT_TRUE(val_arr.Value().ArrayElements()[0].IsNull());
+  EXPECT_EQ(val_arr.Value().ArrayElements()[1], Value("2"));
+  ASSERT_TRUE(json_typed_null.HasValue());
+  EXPECT_EQ(json_typed_null.Value(), Value("null").WithJson());
+  ASSERT_TRUE(trailing_dot.HasValue());
+  EXPECT_EQ(trailing_dot.Value(), Value("1"));
+  ASSERT_TRUE(neg_idx.HasValue());
+  EXPECT_TRUE(neg_idx.Value().IsNull());
+  EXPECT_EQ(bad_unclosed.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(bad_empty.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(bad_wild.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(bad_lax.GetStatus(), Status::kInvalidArgument);
+}
+
+TEST(FunctionCallTest, StrictJsonConvertersAndChrCompliance) {
+  auto str_ok = ExecuteFunction("string", {Value(R"("a")").WithJson()});
+  auto str_num = ExecuteFunction("string", {Value("123").WithJson()});
+  auto str_null = ExecuteFunction("string", {Value("null").WithJson()});
+  auto str_bool = ExecuteFunction("string", {Value("true").WithJson()});
+  auto i64_ok = ExecuteFunction("int64", {Value("1").WithJson()});
+  auto i64_whole = ExecuteFunction("int64", {Value("1.0").WithJson()});
+  auto i64_frac = ExecuteFunction("int64", {Value("1.9").WithJson()});
+  auto f64_ok = ExecuteFunction("float64", {Value("1.5").WithJson()});
+  auto bool_ok = ExecuteFunction("bool", {Value("true").WithJson()});
+  auto bool_num = ExecuteFunction("bool", {Value("1").WithJson()});
+  auto chr_zero = ExecuteFunction("chr", {Value(int64_t{0})});
+  auto chr_surr = ExecuteFunction("chr", {Value(int64_t{0xD800})});
+  auto chr_neg = ExecuteFunction("chr", {Value(int64_t{-1})});
+
+  ASSERT_TRUE(str_ok.HasValue());
+  EXPECT_EQ(str_ok.Value(), Value("a"));
+  EXPECT_EQ(str_num.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(str_null.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(str_bool.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(i64_ok.HasValue());
+  EXPECT_EQ(i64_ok.Value(), Value(int64_t{1}));
+  ASSERT_TRUE(i64_whole.HasValue());
+  EXPECT_EQ(i64_whole.Value(), Value(int64_t{1}));
+  EXPECT_EQ(i64_frac.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(f64_ok.HasValue());
+  EXPECT_DOUBLE_EQ(f64_ok.Value().value.double_value, 1.5);
+  ASSERT_TRUE(bool_ok.HasValue());
+  EXPECT_EQ(bool_ok.Value(), Value(int64_t{1}));
+  EXPECT_EQ(bool_num.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(chr_zero.HasValue());
+  EXPECT_EQ(chr_zero.Value(), Value(std::string(1, '\0')));
+  EXPECT_EQ(chr_surr.GetStatus(), Status::kInvalidArgument);
+  EXPECT_NE(ToString(chr_surr.GetStatus()).find("55296"), std::string::npos);
+  EXPECT_EQ(chr_neg.GetStatus(), Status::kInvalidArgument);
+  EXPECT_NE(ToString(chr_neg.GetStatus()).find("-1"), std::string::npos);
 }
 
 }  // namespace

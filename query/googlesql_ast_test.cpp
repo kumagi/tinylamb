@@ -1336,7 +1336,7 @@ TEST(GoogleSqlAstTest, GroupByAllAndDistinctAstVisitor) {
 
 TEST(GoogleSqlAstTest, RecoversAnalyticNullTreatmentModifiers) {
   auto statement = VisitSql(
-      "SELECT ARRAY_AGG('RESPECT NULLS' IGNORE NULLS ORDER BY v LIMIT 2) "
+      "SELECT ARRAY_AGG('RESPECT NULLS' IGNORE NULLS) "
       "OVER (), "
       "FIRST_VALUE(v IGNORE NULLS) OVER (), "
       "LAST_VALUE(v RESPECT NULLS) OVER (), "

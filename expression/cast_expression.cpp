@@ -902,12 +902,14 @@ std::pair<ValueType, TypeTag> ParseType(const std::string& type_name) {
       upper == "BIGDECIMAL") {
     return {ValueType::kNumeric, TypeTag::kDouble};
   }
-  if (upper == "BYTES" || upper == "VECTOR") {
+  if (upper == "BYTES" || upper == "VECTOR" || upper == "BYTES FORMAT HEX" ||
+      upper == "BYTES FORMAT BASE64") {
     return {ValueType::kBytes, TypeTag::kBytes};
   }
   if (upper == "STRING" || upper == "VARCHAR" || upper == "CHAR" ||
       upper == "TEXT" || upper == "JSON" || upper == "DATETIME" ||
       upper == "TIMESTAMP" || upper == "TIME" || upper == "INTERVAL" ||
+      upper == "STRING FORMAT HEX" || upper == "STRING FORMAT BASE64" ||
       upper.find("PB") != std::string::npos ||
       upper.find("PROTO") != std::string::npos) {
     return {ValueType::kVarChar, TypeTag::kVarChar};
@@ -1159,6 +1161,166 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
     return Value();
   }
   const std::string upper = ToUpper(type_name);
+  if (upper == "STRING FORMAT HEX" || upper == "STRING FORMAT BASE64") {
+    if (val.type != ValueType::kBytes) {
+      if (safe) {
+        return Value();
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CAST AS " + upper + " requires BYTES input");
+    }
+    const std::string_view raw = val.AsBytesView();
+    if (upper == "STRING FORMAT BASE64") {
+      return Value(json_text::EncodeBase64(raw));
+    }
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (const char ch : raw) {
+      const auto b = static_cast<unsigned char>(ch);
+      out.push_back(kHexDigits[(b >> 4) & 0x0F]);
+      out.push_back(kHexDigits[b & 0x0F]);
+    }
+    return Value(std::move(out));
+  }
+  if (upper == "BYTES FORMAT HEX" || upper == "BYTES FORMAT BASE64") {
+    if (val.type != ValueType::kVarChar) {
+      if (safe) {
+        return Value();
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CAST AS " + upper + " requires STRING input");
+    }
+    const std::string_view text = val.value.varchar_value;
+    if (upper == "BYTES FORMAT HEX") {
+      auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+          return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+          return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+          return c - 'A' + 10;
+        }
+        return -1;
+      };
+      std::string out;
+      out.reserve((text.size() + 1) / 2);
+      size_t i = 0;
+      if (text.size() % 2 != 0) {
+        const int low = hex_nibble(text[0]);
+        if (low < 0) {
+          if (safe) {
+            return Value();
+          }
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid HEX string for CAST AS BYTES");
+        }
+        out.push_back(static_cast<char>(low));
+        i = 1;
+      }
+      for (; i < text.size(); i += 2) {
+        const int hi = hex_nibble(text[i]);
+        const int lo = hex_nibble(text[i + 1]);
+        if (hi < 0 || lo < 0) {
+          if (safe) {
+            return Value();
+          }
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid HEX string for CAST AS BYTES");
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+      }
+      return Value::Bytes(std::move(out));
+    }
+    // BYTES FORMAT BASE64
+    auto b64_val = [](unsigned char c) -> int {
+      if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+      }
+      if (c >= 'a' && c <= 'z') {
+        return c - 'a' + 26;
+      }
+      if (c >= '0' && c <= '9') {
+        return c - '0' + 52;
+      }
+      if (c == '+') {
+        return 62;
+      }
+      if (c == '/') {
+        return 63;
+      }
+      return -1;
+    };
+    std::string cleaned;
+    cleaned.reserve(text.size());
+    for (const char ch : text) {
+      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+        continue;
+      }
+      cleaned.push_back(ch);
+    }
+    if (cleaned.size() % 4 != 0) {
+      if (safe) {
+        return Value();
+      }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Invalid BASE64 string for CAST AS BYTES");
+    }
+    std::string out;
+    out.reserve((cleaned.size() / 4) * 3);
+    for (size_t i = 0; i < cleaned.size(); i += 4) {
+      const char c0 = cleaned[i];
+      const char c1 = cleaned[i + 1];
+      const char c2 = cleaned[i + 2];
+      const char c3 = cleaned[i + 3];
+      const int v0 = b64_val(static_cast<unsigned char>(c0));
+      const int v1 = b64_val(static_cast<unsigned char>(c1));
+      if (v0 < 0 || v1 < 0) {
+        if (safe) {
+          return Value();
+        }
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Invalid BASE64 string for CAST AS BYTES");
+      }
+      if (c2 == '=') {
+        if (c3 != '=' || i + 4 != cleaned.size()) {
+          if (safe) {
+            return Value();
+          }
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid BASE64 padding for CAST AS BYTES");
+        }
+        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+      } else if (c3 == '=') {
+        const int v2 = b64_val(static_cast<unsigned char>(c2));
+        if (v2 < 0 || i + 4 != cleaned.size()) {
+          if (safe) {
+            return Value();
+          }
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid BASE64 padding for CAST AS BYTES");
+        }
+        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+        out.push_back(static_cast<char>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+      } else {
+        const int v2 = b64_val(static_cast<unsigned char>(c2));
+        const int v3 = b64_val(static_cast<unsigned char>(c3));
+        if (v2 < 0 || v3 < 0) {
+          if (safe) {
+            return Value();
+          }
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid BASE64 string for CAST AS BYTES");
+        }
+        out.push_back(static_cast<char>((v0 << 2) | (v1 >> 4)));
+        out.push_back(static_cast<char>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+        out.push_back(static_cast<char>(((v2 & 0x03) << 6) | v3));
+      }
+    }
+    return Value::Bytes(std::move(out));
+  }
   if (upper == "VECTOR" || upper.starts_with("VECTOR(")) {
     const std::string_view trimmed = TrimCivilWhitespace(upper);
     const size_t open = trimmed.find('(');

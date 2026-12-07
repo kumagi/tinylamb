@@ -304,8 +304,8 @@ inline bool SameQuerySubtrees(  // NOLINT(misc-no-recursion)
       const auto& la = left->AsAggregateExpression();
       const auto& ra = right->AsAggregateExpression();
       if (la.GetType() != ra.GetType() || la.Distinct() != ra.Distinct() ||
-          la.IgnoreNulls() != ra.IgnoreNulls() || la.Having() != ra.Having() ||
-          la.InnerLimit() != ra.InnerLimit() ||
+          la.GetNullHandling() != ra.GetNullHandling() ||
+          la.Having() != ra.Having() || la.InnerLimit() != ra.InnerLimit() ||
           la.ArrayElementSqlType() != ra.ArrayElementSqlType() ||
           la.TrailingArgs().size() != ra.TrailingArgs().size() ||
           la.InnerOrderBy().size() != ra.InnerOrderBy().size() ||
@@ -579,7 +579,7 @@ inline Expression RebuildAggregateAttributes(const Expression& expression,
   if (aborted()) {
     return expression;
   }
-  bound->SetIgnoreNulls(aggregate.IgnoreNulls());
+  bound->SetNullHandling(aggregate.GetNullHandling());
   if (aggregate.SecondaryArg()) {
     bound->SetSecondaryArg(map(aggregate.SecondaryArg()));
     if (aborted()) {

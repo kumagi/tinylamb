@@ -1853,7 +1853,9 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   constexpr size_t kMaxIterations = 1024;
   constexpr size_t kMaxRows = 10'000'000;
 
-  if (body_->UnionAll().empty()) {
+  if (body_->UnionAll().empty() ||
+      (!depth_spec_.has_value() &&
+       !StatementReferencesCte(*body_, cte_name_))) {
     // An anchor without recursive terms is an ordinary finite query. Only
     // rows inserted into the recursive work table count toward kMaxRows.
     ASSIGN_OR_RETURN(
@@ -1880,6 +1882,27 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   const std::vector<std::shared_ptr<SelectStatement>>& union_branches =
       use_grouped_tree ? body_->GetSetOperationTree()->branches
                        : body_->UnionAll();
+
+  const std::vector<SetOperationKind>& raw_kinds =
+      use_grouped_tree ? body_->GetSetOperationTree()->kinds
+                       : body_->SetOperationKinds();
+  const SetOperationKind default_kind = body_->UnionDistinct()
+                                            ? SetOperationKind::kUnion
+                                            : SetOperationKind::kUnionAll;
+  bool any_union_distinct = body_->UnionDistinct();
+  for (size_t i = 0; i < union_branches.size(); ++i) {
+    const SetOperationKind kind =
+        i < raw_kinds.size() ? raw_kinds[i] : default_kind;
+    if (kind != SetOperationKind::kUnionAll &&
+        kind != SetOperationKind::kUnion) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "recursive CTE " + cte_name_ +
+                             " only supports UNION ALL and UNION DISTINCT");
+    }
+    if (kind == SetOperationKind::kUnion) {
+      any_union_distinct = true;
+    }
+  }
 
   std::vector<SetOperationMatch> term_matches;
   term_matches.reserve(union_branches.size());
@@ -1939,7 +1962,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(anchor_res.FinishSpill());
 
   const bool track_depth = depth_spec_.has_value();
-  const bool distinct = body_->UnionDistinct();
+  const bool distinct = any_union_distinct;
   Schema work_schema = anchor_res.schema;
   if (track_depth) {
     work_schema = work_schema +
@@ -2708,12 +2731,26 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       break;
     }
     delta = std::move(next_delta);
+    if (track_depth && row_depth >= depth_spec_->upper) {
+      converged = true;
+      break;
+    }
   }
 
   cleanup_reached();
   if (!converged) {
+    if (track_depth) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "recursive CTE " + cte_name_ +
+                             " exceeded maximum iteration limit (" +
+                             std::to_string(kMaxIterations) +
+                             "); requested WITH DEPTH upper bound is " +
+                             std::to_string(depth_spec_->upper));
+    }
     return StatusError(StatusCode::kInvalidArgument,
-                       "recursive CTE exceeded maximum iteration limit (1024)");
+                       "recursive CTE " + cte_name_ +
+                           " exceeded maximum iteration limit (" +
+                           std::to_string(kMaxIterations) + ")");
   }
   RETURN_IF_FAIL(result_store_->Seal());
   RETURN_IF_FAIL(result_store_->ResetCursor());

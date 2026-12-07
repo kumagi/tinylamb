@@ -248,8 +248,7 @@ TEST_F(ExpressionEvalSqlTest, JsonPathNavigation) {
                Value("\"x\""));
   ExpectScalar("SELECT JSON_EXTRACT(doc, '$.arr[1]') FROM j WHERE id = 1",
                Value("20"));
-  ExpectScalar("SELECT JSON_EXTRACT(doc, '$.arr[*]') FROM j WHERE id = 1",
-               Value());
+  ExpectError("SELECT JSON_EXTRACT(doc, '$.arr[*]') FROM j WHERE id = 1");
   ExpectScalar("SELECT JSON_EXTRACT(doc, '$.missing') FROM j WHERE id = 1",
                Value());
   ExpectScalar("SELECT JSON_EXTRACT(doc, '$.b') FROM j WHERE id = 1",
@@ -313,7 +312,7 @@ TEST_F(ExpressionEvalSqlTest, DateAddAstParity) {
 TEST_F(ExpressionEvalSqlTest, WindowFrameNavigationWhereFilter) {
   RunSql(engine_.get(), context_.get(), "CREATE TABLE wnav (x INT64, y INT64)");
   RunSql(engine_.get(), context_.get(),
-      "INSERT INTO wnav VALUES (10, 1), (20, 2), (30, 3), (40, 4)");
+         "INSERT INTO wnav VALUES (10, 1), (20, 2), (30, 3), (40, 4)");
 
   const auto rows = RunSql(
       engine_.get(), context_.get(),
@@ -341,8 +340,10 @@ TEST_F(ExpressionEvalSqlTest, WindowFrameNavigationWhereFilter) {
 }
 
 TEST_F(ExpressionEvalSqlTest, DerivedSourceColumnScoping) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE dbase (k INT64, v VARCHAR)");
-  RunSql(engine_.get(), context_.get(), "INSERT INTO dbase VALUES (1, 'a'), (2, 'b')");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dbase (k INT64, v VARCHAR)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dbase VALUES (1, 'a'), (2, 'b')");
 
   ExpectScalar("SELECT k FROM (SELECT k FROM dbase) s ORDER BY k LIMIT 1",
                Value(int64_t{1}));

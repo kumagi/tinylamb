@@ -317,7 +317,8 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
                                        const RecursiveDepthSpec* depth_spec) {
   constexpr size_t kMaxIterations = 1024;
   constexpr size_t kMaxRows = 10'000'000;
-  if (body.UnionAll().empty()) {
+  if (body.UnionAll().empty() ||
+      (depth_spec == nullptr && !StatementReferencesCte(body, name))) {
     return ExecuteQuery(context, body, outer, inherited_ctes);
   }
 
@@ -350,7 +351,27 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   RETURN_IF_FAIL(anchor_result.FinishSpill());
 
   const bool track_depth = depth_spec != nullptr;
-  const bool distinct = body.UnionDistinct();
+  const std::vector<SetOperationKind>& raw_kinds =
+      use_grouped_tree ? body.GetSetOperationTree()->kinds
+                       : body.SetOperationKinds();
+  const SetOperationKind default_kind = body.UnionDistinct()
+                                            ? SetOperationKind::kUnion
+                                            : SetOperationKind::kUnionAll;
+  bool any_union_distinct = body.UnionDistinct();
+  for (size_t index = 0; index < union_branches.size(); ++index) {
+    const SetOperationKind kind =
+        index < raw_kinds.size() ? raw_kinds[index] : default_kind;
+    if (kind != SetOperationKind::kUnionAll &&
+        kind != SetOperationKind::kUnion) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "recursive CTE " + name +
+                             " only supports UNION ALL and UNION DISTINCT");
+    }
+    if (kind == SetOperationKind::kUnion) {
+      any_union_distinct = true;
+    }
+  }
+  const bool distinct = any_union_distinct;
   // Per-term column matching: the set-operation metadata is per pair, so one
   // body may mix positional and BY NAME pairs.
   std::vector<SetOperationMatch> term_matches;
@@ -712,9 +733,18 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     }
   }
   if (!converged) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "recursive CTE " + name + " exceeded maximum iteration limit (1024)");
+    if (track_depth) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "recursive CTE " + name +
+                             " exceeded maximum iteration limit (" +
+                             std::to_string(kMaxIterations) +
+                             "); requested WITH DEPTH upper bound is " +
+                             std::to_string(depth_spec->upper));
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "recursive CTE " + name +
+                           " exceeded maximum iteration limit (" +
+                           std::to_string(kMaxIterations) + ")");
   }
   RETURN_IF_FAIL(result.FinishSpill());
   RETURN_IF_FAIL(result.GetStatus());
