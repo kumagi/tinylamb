@@ -31,6 +31,7 @@
 #include "common/encoder.hpp"
 #include "common/fulltext_analyzer.hpp"
 #include "common/log_message.hpp"
+#include "common/string_util.hpp"
 #include "constraint.hpp"
 #include "value_type.hpp"
 
@@ -267,6 +268,11 @@ Status Column::ValidateAndCoerceValue(Value* value) const {
   }
   if (type_ == ValueType::kVarChar && value->type == ValueType::kStruct) {
     *value = Value(value->AsString());
+  }
+  if (type_ == ValueType::kVarChar && value->type == ValueType::kVarChar &&
+      !value->IsInterval() && !IsValidUtf8Text(value->value.varchar_value)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid UTF-8 string for column " + col_name_.name);
   }
   if (type_ == ValueType::kVarChar && max_length_ > 0 &&
       value->type == ValueType::kVarChar) {

@@ -6150,11 +6150,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "TO_JSON_STRING requires 1 or 2 arguments");
     }
-    if (arguments[0].IsNull()) {
+    if (arguments.size() == 2 && arguments[1].IsNull()) {
       return Value();
     }
-    const std::string s = raw_str(arguments[0]);
-    return Value(std::string(s));
+    ASSIGN_OR_RETURN(std::string, json_out,
+                     json_text::TryToJsonText(arguments[0]));
+    if (arguments.size() == 2 && arguments[1].Truthy()) {
+      json_out = json_text::PrettyPrintJson(json_out);
+    }
+    return Value(std::move(json_out));
   }
 
   // Math functions
@@ -7890,11 +7894,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return StatusError(StatusCode::kInvalidArgument,
                            "Parsed JSON is invalid");
       }
-      return Value(std::string(text));
+      return Value(std::string(text)).WithJson();
     }
     ASSIGN_OR_RETURN(std::string, json_out,
                      json_text::TryToJsonText(arguments[0]));
-    return Value(std::move(json_out));
+    return Value(std::move(json_out)).WithJson();
   }
 
   if (name_view == "to_hex") {

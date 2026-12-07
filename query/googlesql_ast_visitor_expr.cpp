@@ -3649,7 +3649,7 @@ StatusOr<Expression> VisitExpression(
     ASSIGN_OR_RETURN(std::string, hv106536_0, (DecodeString(*literal)));
     std::string text = std::move(hv106536_0);
     if (node.kind == "JSONLiteral") {
-      return ConstantValueExp(Value(std::move(text)));
+      return ConstantValueExp(Value(std::move(text)).WithJson());
     }
     errno = 0;
     char* parse_end = nullptr;

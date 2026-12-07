@@ -296,6 +296,8 @@ TEST(ValueTest, CollationSetterRejectsUnknownTags) {
   EXPECT_TRUE(value.SetCollation(5));
   EXPECT_EQ(value.Collation(), 5);
   EXPECT_FALSE(value.IsVector());
+  EXPECT_TRUE(value.IsJson());
+  EXPECT_FALSE(value.IsUnsigned());
   // NULL never takes a tag: WithCollation leaves it untouched, and even a
   // direct SetCollation(3) cannot make NULL masquerade as UINT64.
   Value null_value;

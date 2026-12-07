@@ -139,8 +139,11 @@ TEST(JsonTextRenderer, RendersValuesAndArrays) {
   const Value array =
       Value::Array({Value(int64_t{1}), Value(std::string("a"))}, "INT64");
   EXPECT_EQ(json_text::ToJsonText(array), "[1,\"a\"]");
-  // A struct-shaped VARCHAR payload passes through verbatim.
+  // Plain STRING values are always JSON-quoted, even when they look like JSON;
+  // values tagged WithJson() pass through verbatim.
   EXPECT_EQ(json_text::ToJsonText(Value(std::string("{\"a\":1}"))),
+            "\"{\\\"a\\\":1}\"");
+  EXPECT_EQ(json_text::ToJsonText(Value(std::string("{\"a\":1}")).WithJson()),
             "{\"a\":1}");
 }
 

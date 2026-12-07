@@ -3719,4 +3719,88 @@ TEST_F(QueryTest, TypedStructPreservesArrayDateStringEmptyNullAndNoSentinel) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest, JsonBytesAndInvalidUtf8GoogleSqlCompliance) {
+  SqlEngine engine(*db_);
+  auto ctx = db_->BeginContext();
+  RunPrepared(&engine, &ctx,
+              "CREATE TABLE json_utf8_t (id INT64, s STRING, b BYTES)");
+  RunPrepared(&engine, &ctx,
+              "INSERT INTO json_utf8_t VALUES "
+              "(1, '{\"a\":1}', b'Google'), "
+              "(2, 'plain', FROM_HEX('ff'))");
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  ctx = db_->BeginContext();
+  // 1. BYTES literals, FROM_HEX, and BYTES table columns all render as
+  //    RFC 4648 Base64 JSON strings in TO_JSON and TO_JSON_STRING.
+  auto bytes_lit = RunPrepared(
+      &engine, &ctx,
+      "SELECT TO_JSON(b'Google'), TO_JSON_STRING(b'Google'), "
+      "TO_JSON(FROM_HEX('ff')), TO_JSON_STRING(FROM_HEX('ff'))");
+  ASSERT_EQ(bytes_lit.size(), 1U);
+  EXPECT_TRUE(bytes_lit[0][0].IsJson());
+  EXPECT_EQ(bytes_lit[0][0].value.varchar_value, R"("R29vZ2xl")");
+  EXPECT_FALSE(bytes_lit[0][1].IsJson());
+  EXPECT_EQ(bytes_lit[0][1], Value(R"("R29vZ2xl")"));
+  EXPECT_TRUE(bytes_lit[0][2].IsJson());
+  EXPECT_EQ(bytes_lit[0][2].value.varchar_value, R"("/w==")");
+  EXPECT_FALSE(bytes_lit[0][3].IsJson());
+  EXPECT_EQ(bytes_lit[0][3], Value(R"("/w==")"));
+
+  // 2. Plain STRING (even when shaped like '{"a":1}') is always JSON-quoted,
+  //    while JSON literals and PARSE_JSON pass through as JSON objects.
+  auto str_vs_json = RunPrepared(
+      &engine, &ctx,
+      "SELECT TO_JSON(s), TO_JSON_STRING(s), TO_JSON(b), TO_JSON_STRING(b) "
+      "FROM json_utf8_t ORDER BY id");
+  ASSERT_EQ(str_vs_json.size(), 2U);
+  EXPECT_EQ(str_vs_json[0][0].value.varchar_value, R"("{\"a\":1}")");
+  EXPECT_EQ(str_vs_json[0][1], Value(R"("{\"a\":1}")"));
+  EXPECT_EQ(str_vs_json[0][2].value.varchar_value, R"("R29vZ2xl")");
+  EXPECT_EQ(str_vs_json[0][3], Value(R"("R29vZ2xl")"));
+  EXPECT_EQ(str_vs_json[1][0].value.varchar_value, R"("plain")");
+  EXPECT_EQ(str_vs_json[1][1], Value(R"("plain")"));
+  EXPECT_EQ(str_vs_json[1][2].value.varchar_value, R"("/w==")");
+  EXPECT_EQ(str_vs_json[1][3], Value(R"("/w==")"));
+
+  auto json_passthrough = RunPrepared(
+      &engine, &ctx,
+      "SELECT TO_JSON(JSON '{\"a\":1}'), TO_JSON_STRING(JSON '{\"a\":1}'), "
+      "TO_JSON(PARSE_JSON('{\"a\":1}')), TO_JSON_STRING(PARSE_JSON('{\"a\":1}'))");
+  ASSERT_EQ(json_passthrough.size(), 1U);
+  EXPECT_TRUE(json_passthrough[0][0].IsJson());
+  EXPECT_EQ(json_passthrough[0][0].value.varchar_value, R"({"a":1})");
+  EXPECT_EQ(json_passthrough[0][1], Value(R"({"a":1})"));
+  EXPECT_TRUE(json_passthrough[0][2].IsJson());
+  EXPECT_EQ(json_passthrough[0][2].value.varchar_value, R"({"a":1})");
+  EXPECT_EQ(json_passthrough[0][3], Value(R"({"a":1})"));
+
+  // 3. JSON_OBJECT distinguishes BYTES (Base64), STRING (quoted), and JSON
+  //    (nested object).
+  auto obj_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT JSON_OBJECT('b', FROM_HEX('ff'), 's', '{\"k\":1}', "
+      "'j', PARSE_JSON('{\"k\":1}'))");
+  ASSERT_EQ(obj_rows.size(), 1U);
+  EXPECT_TRUE(obj_rows[0][0].IsJson());
+  EXPECT_EQ(obj_rows[0][0].value.varchar_value,
+            R"({"b":"/w==","s":"{\"k\":1}","j":{"k":1}})");
+
+  // 4. Invalid UTF-8 BYTES -> STRING fails under CAST and yields NULL under
+  //    SAFE_CAST.
+  auto safe_cast =
+      RunPrepared(&engine, &ctx, "SELECT SAFE_CAST(FROM_HEX('ff') AS STRING)");
+  ASSERT_EQ(safe_cast.size(), 1U);
+  EXPECT_TRUE(safe_cast[0][0].IsNull());
+
+  auto bad_cast = engine.Prepare(ctx, "SELECT CAST(FROM_HEX('ff') AS STRING)");
+  if (bad_cast.HasValue()) {
+    Row r;
+    RowPosition rp;
+    EXPECT_FALSE(bad_cast.Value()->Next(&r, &rp));
+    EXPECT_NE(bad_cast.Value()->GetStatus(), Status::kSuccess);
+  }
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

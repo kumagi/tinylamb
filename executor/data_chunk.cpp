@@ -488,7 +488,8 @@ void ColumnVector::Append(const Value& value) {
   const bool mixed_text = !is_null && value.type == ValueType::kVarChar &&
                           type_ == ValueType::kVarChar && observed_collation_ &&
                           CollationOf(value) != collation_;
-  if ((value.IsInterval() || value.IsVector() || mixed_text) &&
+  if ((value.IsInterval() || value.IsVector() || value.IsJson() ||
+       mixed_text) &&
       !heterogeneous_) {
     PromoteToHeterogeneous();
     mixed_collation_ = mixed_text;
@@ -555,7 +556,8 @@ void ColumnVector::Append(Value&& value) {
   const bool mixed_text = !is_null && value.type == ValueType::kVarChar &&
                           type_ == ValueType::kVarChar && observed_collation_ &&
                           CollationOf(value) != collation_;
-  if ((value.IsInterval() || value.IsVector() || mixed_text) &&
+  if ((value.IsInterval() || value.IsVector() || value.IsJson() ||
+       mixed_text) &&
       !heterogeneous_) {
     PromoteToHeterogeneous();
     mixed_collation_ = mixed_text;
