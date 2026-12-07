@@ -6449,7 +6449,33 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "PARSE_DATETIME failed for: " + input);
     }
+    if (ct.second == 60) {
+      ct.second = 59;
+      ct = ShiftCivilTimeSeconds(ct, 1);
+    }
+    if (ct.year < 1 || ct.year > 9999) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_DATETIME result out of range for: " + input);
+    }
     return Value(FormatCivilTime(ct));
+  }
+
+  // Tags a boolean-producing expression's kInt64 payload with collation 4 so
+  // TO_JSON / TO_JSON_STRING / CAST(... AS JSON) / STRUCT render true/false
+  // instead of 1/0 while preserving NULL and non-int values untouched.
+  if (name_view == "__bool_tag__") {
+    if (values.size() != 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__bool_tag__ requires 1 argument");
+    }
+    if (values[0].IsNull()) {
+      return Value();
+    }
+    if (values[0].type == ValueType::kInt64) {
+      return Value(values[0].value.int_value != 0 ? int64_t{1} : int64_t{0})
+          .WithCollation(4);
+    }
+    return values[0];
   }
 
   // Deferred STRUCT(...) construction: arguments alternate field name and
@@ -8992,10 +9018,11 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
     return {TypeTag::kArray};
   }
   if (func_name_ == "json_array_length" || func_name_ == "lax_int64" ||
-      func_name_ == "lax_bool") {
+      func_name_ == "lax_bool" || func_name_ == "int64" ||
+      func_name_ == "bool" || func_name_ == "__bool_tag__") {
     return {TypeTag::kBigInt};
   }
-  if (func_name_ == "lax_float64") {
+  if (func_name_ == "lax_float64" || func_name_ == "float64") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "json_type" || func_name_ == "json_array" ||
@@ -9310,10 +9337,11 @@ Type FunctionCallExpression::ResultType(const Schema& left,
     return {TypeTag::kArray};
   }
   if (func_name_ == "json_array_length" || func_name_ == "lax_int64" ||
-      func_name_ == "lax_bool") {
+      func_name_ == "lax_bool" || func_name_ == "int64" ||
+      func_name_ == "bool" || func_name_ == "__bool_tag__") {
     return {TypeTag::kBigInt};
   }
-  if (func_name_ == "lax_float64") {
+  if (func_name_ == "lax_float64" || func_name_ == "float64") {
     return {TypeTag::kDouble};
   }
   if (func_name_ == "json_type" || func_name_ == "json_array" ||

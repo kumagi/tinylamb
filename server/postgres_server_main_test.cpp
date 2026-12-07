@@ -131,7 +131,7 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
     ::setenv("TINYLAMB_SERVER_PASSWORD", "testpw", 1);
     // NOLINTNEXTLINE(concurrency-mt-unsafe): post-fork child before execv.
-    ::setenv("TINYLAMB_MAX_CONNECTIONS", "8", 1);
+    ::setenv("TINYLAMB_MAX_CONNECTIONS", "abc", 1);
     std::vector<std::string> args = {
         exe.string(),
         db,
@@ -141,6 +141,8 @@ TEST(PostgresServerMainTest, EnvValidationStartupAndSigtermShutdown) {
         "0",
         "--read-workers",
         "1",
+        "--max-connections",
+        "8",
         "--idle-timeout",
         "5",
         "--allow-unauthenticated-remote",

@@ -342,8 +342,11 @@ StatusOr<Value> CastCivilTime(std::string_view text, std::string_view target) {
     if (!ymd.ok()) {
       return invalid();
     }
-    return Value::DateFromDays(
-        std::chrono::sys_days{ymd}.time_since_epoch().count());
+    const int64_t days = std::chrono::sys_days{ymd}.time_since_epoch().count();
+    if (days < kDateMinDays || days > kDateMaxDays) {
+      return invalid();
+    }
+    return Value::DateFromDays(days);
   }
   std::string formatted = FormatCivilTime(ct);
   if (target == "TIMESTAMP") {
@@ -784,7 +787,7 @@ std::string EncodeStructMemberText(const Value& value) {
                : IntegerToString(value.value.int_value);
   }
   if (value.type == ValueType::kDate) {
-    return "\"" + FormatDateDays(value.DateDays()) + "\"";
+    return "\"__tinylamb_date__:" + FormatDateDays(value.DateDays()) + "\"";
   }
   if (value.type == ValueType::kArray || value.type == ValueType::kStruct) {
     return json_text::ToJsonText(value);
@@ -1594,6 +1597,10 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         const bool quoted_input = raw_member.size() >= 2 && starts_quoted;
         Value member_value;
         if (quoted_input) {
+          constexpr std::string_view kDateMarker = "__tinylamb_date__:";
+          if (ToUpper(field_type) == "DATE" && raw.starts_with(kDateMarker)) {
+            raw.erase(0, kDateMarker.size());
+          }
           member_value = Value(std::move(raw));
         } else if (raw == "true" || raw == "false") {
           member_value = Value(raw == "true");
@@ -2191,6 +2198,13 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         break;
       }
       case ValueType::kVarChar: {
+        if (upper == "JSON") {
+          ASSIGN_OR_RETURN(
+              std::string, json_out,
+              json_text::TryToJsonText(val, /*stringify_wide_numbers=*/false,
+                                       /*reject_non_finite_doubles=*/true));
+          return Value(std::move(json_out)).WithJson();
+        }
         std::optional<uint64_t> max_length;
         RETURN_IF_FAIL(ParseLengthParam(upper, &max_length));
         auto finish_string = [&](std::string text) -> StatusOr<Value> {

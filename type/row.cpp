@@ -231,6 +231,161 @@ Status ResolveOutOfLineValue(const OutOfLineRef& ref, ValueType vt,
   return Status::kSuccess;
 }
 
+StatusOr<size_t> TryPeekValueSerializedSize(  // NOLINT(misc-no-recursion)
+    const char* src, size_t max_len, size_t need, ValueType vt,
+    size_t depth = 0) {
+  if (need > max_len) {
+    return StatusError(StatusCode::kCorrupt, "row exceeds available bytes");
+  }
+  // Use the same limit (and the same >= boundary on kArray) as the other
+  // decode paths in value.cpp: 32 array levels (depths 0..31) are valid and
+  // their scalar leaves at depth 32 are allowed, while a 33rd nested array
+  // (depth == 32) is rejected.
+  if (vt == ValueType::kArray && depth >= Value::kMaxArrayNestingDepth) {
+    return StatusError(StatusCode::kCorrupt, "array nesting depth exceeded");
+  }
+  switch (vt) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kDouble:
+      if (max_len - need < sizeof(int64_t)) {
+        return StatusError(StatusCode::kCorrupt, "row exceeds available bytes");
+      }
+      return need + sizeof(int64_t);
+    case ValueType::kNumeric:
+      if (max_len - need < Numeric128::kSerializedSize) {
+        return StatusError(StatusCode::kCorrupt, "row exceeds available bytes");
+      }
+      return need + Numeric128::kSerializedSize;
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
+      if (max_len - need < sizeof(bin_size_t)) {
+        return StatusError(StatusCode::kCorrupt, "truncated varchar header");
+      }
+      bin_size_t len = 0;
+      DeserializeSlot(src + need, &len);
+      if (max_len - need < sizeof(bin_size_t) + len) {
+        return StatusError(StatusCode::kCorrupt, "row exceeds available bytes");
+      }
+      return need + sizeof(bin_size_t) + len;
+    }
+    case ValueType::kArray: {
+      if (max_len - need < sizeof(uint32_t) + sizeof(bin_size_t)) {
+        return StatusError(StatusCode::kCorrupt, "truncated array header");
+      }
+      uint32_t elem_count = 0;
+      need += DeserializeU32(src + need, &elem_count);
+      constexpr uint32_t kMaxEncodedArrayElements = 1U << 20;
+      if (elem_count > kMaxEncodedArrayElements) {
+        return StatusError(StatusCode::kCorrupt, "corrupt array element count");
+      }
+      bin_size_t type_len = 0;
+      DeserializeSlot(src + need, &type_len);
+      if (max_len - need < sizeof(bin_size_t) + type_len) {
+        return StatusError(StatusCode::kCorrupt, "truncated array type header");
+      }
+      need += sizeof(bin_size_t) + type_len;
+      if (elem_count > max_len - need) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated array element presence byte");
+      }
+      for (uint32_t i = 0; i < elem_count; ++i) {
+        if (max_len - need < 1) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated array element presence byte");
+        }
+        const bool present = src[need++] != 0;
+        if (!present) {
+          continue;
+        }
+        if (max_len - need < 1) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated array element type byte");
+        }
+        const auto encoded_type = static_cast<uint8_t>(src[need++]);
+        if ((encoded_type & 0x80U) != 0U) {
+          return StatusError(StatusCode::kCorrupt, "invalid array element tag");
+        }
+        const auto elem_coll =
+            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
+        const auto raw_elem_vt = static_cast<uint8_t>(
+            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
+        if (elem_coll > 5 ||
+            raw_elem_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
+          return StatusError(StatusCode::kCorrupt, "invalid array element tag");
+        }
+        const auto elem_vt = static_cast<ValueType>(raw_elem_vt);
+        ASSIGN_OR_RETURN(
+            size_t, next_need,
+            TryPeekValueSerializedSize(src, max_len, need, elem_vt, depth + 1));
+        need = next_need;
+      }
+      return need;
+    }
+    case ValueType::kStruct: {
+      if (max_len - need < sizeof(uint32_t)) {
+        return StatusError(StatusCode::kCorrupt, "truncated struct header");
+      }
+      uint32_t field_count = 0;
+      need += DeserializeU32(src + need, &field_count);
+      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
+      if (field_count > kMaxEncodedStructFields) {
+        return StatusError(StatusCode::kCorrupt, "corrupt struct field count");
+      }
+      if (field_count > max_len - need) {
+        return StatusError(StatusCode::kCorrupt,
+                           "truncated struct field header");
+      }
+      for (uint32_t i = 0; i < field_count; ++i) {
+        if (max_len - need < sizeof(bin_size_t)) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated struct field name length");
+        }
+        bin_size_t name_len = 0;
+        DeserializeSlot(src + need, &name_len);
+        if (max_len - need < sizeof(bin_size_t) + name_len) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated struct field name");
+        }
+        need += sizeof(bin_size_t) + name_len;
+        if (max_len - need < 1) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated struct field presence byte");
+        }
+        const bool present = src[need++] != 0;
+        if (!present) {
+          continue;
+        }
+        if (max_len - need < 1) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated struct field type byte");
+        }
+        const auto encoded_type = static_cast<uint8_t>(src[need++]);
+        if ((encoded_type & 0x80U) != 0U) {
+          return StatusError(StatusCode::kCorrupt, "invalid struct field tag");
+        }
+        const auto field_coll =
+            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
+        const auto raw_field_vt = static_cast<uint8_t>(
+            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
+        if (field_coll > 5 ||
+            raw_field_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
+          return StatusError(StatusCode::kCorrupt, "invalid struct field tag");
+        }
+        const auto field_vt = static_cast<ValueType>(raw_field_vt);
+        ASSIGN_OR_RETURN(size_t, next_need,
+                         TryPeekValueSerializedSize(src, max_len, need,
+                                                    field_vt, depth + 1));
+        need = next_need;
+      }
+      return need;
+    }
+    default:
+      return StatusError(StatusCode::kCorrupt,
+                         "null column cannot be deserialized");
+  }
+}
+
 }  // namespace
 
 StatusOr<RowDecodePlan> RowDecodePlan::Build(const Schema& schema,
@@ -499,6 +654,10 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
       ++ref_idx;
       continue;
     }
+    RETURN_IF_FAIL(TryPeekValueSerializedSize(base, src_view.size(),
+                                              static_cast<size_t>(src - base),
+                                              columns[i].Type())
+                       .GetStatus());
     const size_t consumed =
         values_[i].DeserializeInto(src, columns[i].Type(), &error);
     if (error != Status::kSuccess) [[unlikely]] {
@@ -582,6 +741,10 @@ StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
       ++ref_idx;
       continue;
     }
+    RETURN_IF_FAIL(TryPeekValueSerializedSize(base, src_view.size(),
+                                              static_cast<size_t>(src - base),
+                                              schema_cols[i].Type())
+                       .GetStatus());
     if (keep) {
       Value& dst = values_[kept_idx];
       const size_t consumed =
@@ -667,6 +830,10 @@ StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
       ++ref_idx;
       continue;
     }
+    RETURN_IF_FAIL(TryPeekValueSerializedSize(base, src_view.size(),
+                                              static_cast<size_t>(src - base),
+                                              schema_cols[i].Type())
+                       .GetStatus());
     if (keep) {
       Value& dst = values_[i];
       const size_t consumed =
@@ -768,6 +935,10 @@ StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
       ++ref_idx;
       continue;
     }
+    RETURN_IF_FAIL(TryPeekValueSerializedSize(base, src_view.size(),
+                                              static_cast<size_t>(src - base),
+                                              plan.stored_types[i])
+                       .GetStatus());
     if (keep) {
       Value& dst = values_[dst_slot];
       const size_t consumed =
@@ -1633,144 +1804,14 @@ size_t Row::EncodeKeyMemcomparableFormatTo(const Schema& sc, char* dst) const {
 
 namespace {
 
-size_t PeekValueSerializedSize(  // NOLINT(misc-no-recursion)
-    const char* src, size_t max_len, size_t need, ValueType vt,
-    size_t depth = 0) {
-  // Use the same limit (and the same >= boundary on kArray) as the other
-  // decode paths in value.cpp: 32 array levels (depths 0..31) are valid and
-  // their scalar leaves at depth 32 are allowed, while a 33rd nested array
-  // (depth == 32) is rejected.
-  if (vt == ValueType::kArray && depth >= Value::kMaxArrayNestingDepth) {
-    throw std::runtime_error("array nesting depth exceeded");
+size_t PeekValueSerializedSize(const char* src, size_t max_len, size_t need,
+                               ValueType vt, size_t depth = 0) {
+  const StatusOr<size_t> res =
+      TryPeekValueSerializedSize(src, max_len, need, vt, depth);
+  if (!res.HasValue()) {
+    throw std::runtime_error(res.GetStatus().GetMessage());
   }
-  switch (vt) {
-    case ValueType::kInt64:
-    case ValueType::kDate:
-    case ValueType::kDouble:
-      if (max_len - need < sizeof(int64_t)) {
-        throw std::runtime_error("row exceeds available bytes");
-      }
-      return need + sizeof(int64_t);
-    case ValueType::kNumeric:
-      if (max_len - need < Numeric128::kSerializedSize) {
-        throw std::runtime_error("row exceeds available bytes");
-      }
-      return need + Numeric128::kSerializedSize;
-    case ValueType::kVarChar:
-    case ValueType::kBytes: {
-      if (max_len - need < sizeof(bin_size_t)) {
-        throw std::runtime_error("truncated varchar header");
-      }
-      bin_size_t len = 0;
-      DeserializeSlot(src + need, &len);
-      if (max_len - need < sizeof(bin_size_t) + len) {
-        throw std::runtime_error("row exceeds available bytes");
-      }
-      return need + sizeof(bin_size_t) + len;
-    }
-    case ValueType::kArray: {
-      if (max_len - need < sizeof(uint32_t) + sizeof(bin_size_t)) {
-        throw std::runtime_error("truncated array header");
-      }
-      uint32_t elem_count = 0;
-      need += DeserializeU32(src + need, &elem_count);
-      // Match Value::DeserializeInto / SkipSerializedInto: without this cap a
-      // corrupt image with many elements but enough trailing bytes would be
-      // "valid" to Peek and then rejected by the real decoder.
-      constexpr uint32_t kMaxEncodedArrayElements = 1U << 20;
-      if (elem_count > kMaxEncodedArrayElements) {
-        throw std::runtime_error("corrupt array element count");
-      }
-      bin_size_t type_len = 0;
-      DeserializeSlot(src + need, &type_len);
-      if (max_len - need < sizeof(bin_size_t) + type_len) {
-        throw std::runtime_error("truncated array type header");
-      }
-      need += sizeof(bin_size_t) + type_len;
-      if (elem_count > max_len - need) {
-        throw std::runtime_error("truncated array element presence byte");
-      }
-      for (uint32_t i = 0; i < elem_count; ++i) {
-        if (max_len - need < 1) {
-          throw std::runtime_error("truncated array element presence byte");
-        }
-        const bool present = src[need++] != 0;
-        if (!present) {
-          continue;
-        }
-        if (max_len - need < 1) {
-          throw std::runtime_error("truncated array element type byte");
-        }
-        const auto encoded_type = static_cast<uint8_t>(src[need++]);
-        if ((encoded_type & 0x80U) != 0U) {
-          throw std::runtime_error("invalid array element tag");
-        }
-        const auto elem_coll =
-            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
-        const auto raw_elem_vt = static_cast<uint8_t>(
-            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
-        if (elem_coll > 5 ||
-            raw_elem_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
-          throw std::runtime_error("invalid array element tag");
-        }
-        const auto elem_vt = static_cast<ValueType>(raw_elem_vt);
-        need = PeekValueSerializedSize(src, max_len, need, elem_vt, depth + 1);
-      }
-      return need;
-    }
-    case ValueType::kStruct: {
-      if (max_len - need < sizeof(uint32_t)) {
-        throw std::runtime_error("truncated struct header");
-      }
-      uint32_t field_count = 0;
-      need += DeserializeU32(src + need, &field_count);
-      constexpr uint32_t kMaxEncodedStructFields = 1U << 20;
-      if (field_count > kMaxEncodedStructFields) {
-        throw std::runtime_error("corrupt struct field count");
-      }
-      if (field_count > max_len - need) {
-        throw std::runtime_error("truncated struct field header");
-      }
-      for (uint32_t i = 0; i < field_count; ++i) {
-        if (max_len - need < sizeof(bin_size_t)) {
-          throw std::runtime_error("truncated struct field name length");
-        }
-        bin_size_t name_len = 0;
-        DeserializeSlot(src + need, &name_len);
-        if (max_len - need < sizeof(bin_size_t) + name_len) {
-          throw std::runtime_error("truncated struct field name");
-        }
-        need += sizeof(bin_size_t) + name_len;
-        if (max_len - need < 1) {
-          throw std::runtime_error("truncated struct field presence byte");
-        }
-        const bool present = src[need++] != 0;
-        if (!present) {
-          continue;
-        }
-        if (max_len - need < 1) {
-          throw std::runtime_error("truncated struct field type byte");
-        }
-        const auto encoded_type = static_cast<uint8_t>(src[need++]);
-        if ((encoded_type & 0x80U) != 0U) {
-          throw std::runtime_error("invalid struct field tag");
-        }
-        const auto field_coll =
-            static_cast<uint8_t>((encoded_type >> 3U) & 0x07U);
-        const auto raw_field_vt = static_cast<uint8_t>(
-            (encoded_type & 0x07U) | ((encoded_type & 0x40U) >> 3U));
-        if (field_coll > 5 ||
-            raw_field_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
-          throw std::runtime_error("invalid struct field tag");
-        }
-        const auto field_vt = static_cast<ValueType>(raw_field_vt);
-        need = PeekValueSerializedSize(src, max_len, need, field_vt, depth + 1);
-      }
-      return need;
-    }
-    default:
-      throw std::runtime_error("null column cannot be deserialized");
-  }
+  return res.Value();
 }
 
 }  // namespace

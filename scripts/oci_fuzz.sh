@@ -3,8 +3,10 @@
 #
 # Usage:
 #   scripts/oci_fuzz.sh deploy          # Sync code, build fuzzers on oci, start daemon
+#   scripts/oci_fuzz.sh sync            # Sync local source tree to oci
+#   scripts/oci_fuzz.sh build           # Configure and build fuzzers on oci
 #   scripts/oci_fuzz.sh status          # Show live worker status, throughput & findings
-#   scripts/oci_fuzz.sh collect         # Pull failing SQL queries & .test repros locally
+#   scripts/oci_fuzz.sh collect [--drain|--clear]  # Pull failing SQL queries & .test repros locally
 #   scripts/oci_fuzz.sh logs [pattern]  # View recent remote fuzzer logs
 #   scripts/oci_fuzz.sh start           # Start remote fuzzer supervisor
 #   scripts/oci_fuzz.sh stop            # Stop remote fuzzer supervisor
@@ -273,7 +275,21 @@ REMOTE
 }
 
 cmd_collect() (
+  if (( $# > 1 )); then
+    echo "[oci_fuzz] Error: unexpected extra arguments to collect: $*" >&2
+    echo "Usage: $0 collect [--drain|--clear]" >&2
+    exit 2
+  fi
   local mode="${1:-}"
+  case "${mode}" in
+    ""|--drain|--clear)
+      ;;
+    *)
+      echo "[oci_fuzz] Error: unknown collect mode: ${mode}" >&2
+      echo "Usage: $0 collect [--drain|--clear]" >&2
+      exit 2
+      ;;
+  esac
   echo "[oci_fuzz] Running remote collector and syncing new findings to ${LOCAL_FINDINGS_DIR} ..."
   ssh_oci "python3 ${REMOTE_ROOT_Q}/scripts/fuzz_collector.py --campaign-dir ${REMOTE_CAMPAIGN_Q}"
   mkdir -p "${LOCAL_FINDINGS_DIR}"
@@ -395,13 +411,14 @@ case "${1:-status}" in
     cmd_status
     ;;
   collect)
-    cmd_collect "${2:-}"
+    shift
+    cmd_collect "$@"
     ;;
   logs)
     cmd_logs "${2:-*}"
     ;;
   *)
-    echo "Usage: $0 {deploy|sync|build|start|stop|restart|status|collect|logs [pattern]}" >&2
+    echo "Usage: $0 {deploy|sync|build|start|stop|restart|status|collect [--drain|--clear]|logs [pattern]}" >&2
     exit 1
     ;;
 esac

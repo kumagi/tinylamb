@@ -173,7 +173,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_MAX_CONNECTIONS` | PostgreSQL server connection cap. |
+| `TINYLAMB_MAX_CONNECTIONS` | PostgreSQL server connection cap (`1..65536`; default `1024`). Overridden and ignored (not validated) when `--max-connections` is passed on the command line; when `--max-connections` is omitted, an invalid value causes `tinylamb_server` to exit with status 2. |
 | `TINYLAMB_SERVER_PASSWORD` | Shared password required from PostgreSQL server clients via v3 cleartext authentication (`AuthenticationCleartextPassword`); unset or empty disables password auth on loopback and causes non-loopback listeners to fail closed unless `--allow-unauthenticated-remote` is passed. |
 | `TINYLAMB_PARSE_TIMEOUT_SEC` | External GoogleSQL parse child timeout in seconds (default 5). |
 | `TINYLAMB_DISABLE_AUTO_ZYGOTE` | Disable automatic GoogleSQL parser-zygote startup only when the value is exactly `1`; explicit socket or binary overrides also skip auto-start. |

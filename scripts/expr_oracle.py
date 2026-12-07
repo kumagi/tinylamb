@@ -236,10 +236,10 @@ def like_match(value, pattern):
 
 
 def eval_in(target, items):
-    if not items:
-        return False
+    saw_any = False
     saw_null = is_null(target)
     for item in items:
+        saw_any = True
         if is_null(item):
             saw_null = True
             continue
@@ -249,6 +249,8 @@ def eval_in(target, items):
                     return True
             except Unknown:
                 saw_null = True
+    if not saw_any:
+        return False
     if saw_null:
         return Null("bool")
     return False
@@ -404,8 +406,10 @@ def eval_node(node):
             return Null("bool")
         return bool(r) if op == "like" else (not r)
     if op == "in":
+        # Lazy like the engine: candidates evaluate in order and the first
+        # match short-circuits, so errors in later candidates never surface.
         r = eval_in(eval_node(node[1]),
-                    [eval_node(item) for item in node[2:]])
+                    (eval_node(item) for item in node[2:]))
         return r if is_null(r) else bool(r)
     if op == "case":
         # Lazy like the engine: conditions evaluate in order and only the

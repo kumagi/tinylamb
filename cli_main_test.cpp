@@ -477,4 +477,31 @@ TEST_F(CliMainTest, UnclosedBeginAtEofRollsBackAndExitsNonZero) {
   EXPECT_EQ(out.find("[2]"), std::string::npos) << out;
 }
 
+TEST_F(CliMainTest, UsageMentionsDatabaseNamePrefixAndStripsDotDbSuffix) {
+  std::string out;
+  std::string err;
+
+  const int help_code =
+      RunCliRaw("SELECT 1;", "--help", dir_ / "stdout", &out, &err);
+
+  EXPECT_EQ(help_code, 0) << err;
+  EXPECT_NE(out.find("<database-name-prefix>"), std::string::npos) << out;
+
+  const std::filesystem::path with_suffix = dir_ / "fresh.db";
+  const int create_code =
+      RunCliRaw("CREATE TABLE t (k INT64); INSERT INTO t VALUES (42);",
+                ShellQuote(with_suffix.string()), dir_ / "stdout", &out, &err);
+
+  EXPECT_EQ(create_code, 0) << err;
+  EXPECT_TRUE(std::filesystem::exists(dir_ / "fresh.db"));
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "fresh.db.db"));
+
+  const int read_code =
+      RunCliRaw("SELECT k FROM t;", ShellQuote((dir_ / "fresh").string()),
+                dir_ / "stdout", &out, &err);
+
+  EXPECT_EQ(read_code, 0) << err;
+  EXPECT_NE(out.find("[42]"), std::string::npos) << out;
+}
+
 }  // namespace

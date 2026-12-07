@@ -172,7 +172,8 @@ void Usage(std::ostream& output, std::string_view program) {
       << "  --generate-only    stop after DBGEN and cardinality validation\n"
       << "  --load-only        stop after loading all eight tables\n"
       << "  --reuse-database   query an already loaded benchmark database\n"
-      << "  --force            replace this benchmark database\n";
+      << "  --force            replace this benchmark database\n"
+      << "  -h, --help         show this help message and exit\n";
 }
 
 template <typename Integer>
@@ -190,21 +191,31 @@ bool ParseDouble(std::string_view text, double* destination) {
   return error == std::errc() && parsed == end && std::isfinite(*destination);
 }
 
-bool ParseOptions(int argc, char** argv, Options* options) {
-  if (argc < 2) {
-    return false;
-  }
+enum class ParseStatus { kOk, kHelp, kError };
+
+ParseStatus ParseOptions(int argc, char** argv, Options* options,
+                         std::string* error) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--help" || arg == "-h") {
-      return false;
+      return ParseStatus::kHelp;
     }
   }
+  if (argc < 2) {
+    *error = "missing required <new-database-path>";
+    return ParseStatus::kError;
+  }
   const std::string_view first(argv[1]);
-  if (first.empty() || first.starts_with("-")) {
-    return false;
+  if (first.empty()) {
+    *error = "database path must not be empty";
+    return ParseStatus::kError;
+  }
+  if (first.starts_with("-")) {
+    *error = "expected <new-database-path>, got option: " + std::string(first);
+    return ParseStatus::kError;
   }
   options->database_path = first;
+  bool has_scale_factor = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument(argv[i]);
     if (argument == "--force") {
@@ -223,12 +234,23 @@ bool ParseOptions(int argc, char** argv, Options* options) {
       options->load_only = true;
       continue;
     }
-    if (argument == "--help" || i + 1 >= argc) {
-      return false;
+    const bool known_value_option =
+        argument == "--scale-factor" || argument == "--sf" ||
+        argument == "--data-dir" || argument == "--dbgen" ||
+        argument == "--dbgen-config" || argument == "--batch-rows" ||
+        argument == "--load-workers" || argument == "--query";
+    if (!known_value_option) {
+      *error = "unknown option: " + std::string(argument);
+      return ParseStatus::kError;
+    }
+    if (i + 1 >= argc) {
+      *error = "missing value for option: " + std::string(argument);
+      return ParseStatus::kError;
     }
     const std::string_view value(argv[++i]);
     bool parsed = true;
     if (argument == "--scale-factor" || argument == "--sf") {
+      has_scale_factor = true;
       parsed = ParseDouble(value, &options->scale_factor);
     } else if (argument == "--data-dir") {
       options->data_dir = value;
@@ -246,20 +268,42 @@ bool ParseOptions(int argc, char** argv, Options* options) {
       if (parsed) {
         options->query = query;
       }
-    } else {
-      parsed = false;
     }
     if (!parsed) {
-      return false;
+      *error = "invalid value for " + std::string(argument) + ": " +
+               std::string(value);
+      return ParseStatus::kError;
     }
   }
   if (options->data_dir.empty()) {
     options->data_dir = options->database_path.string() + ".tpch-data";
   }
-  return options->scale_factor > 0 && options->batch_rows > 0 &&
-         (!options->query || (*options->query >= 1 && *options->query <= 22)) &&
-         !(options->generate_only && options->load_only) &&
-         !(options->force && options->reuse_database);
+  if (!has_scale_factor) {
+    *error = "missing required option: --scale-factor";
+    return ParseStatus::kError;
+  }
+  if (!(options->scale_factor > 0)) {
+    *error = "--scale-factor must be positive";
+    return ParseStatus::kError;
+  }
+  if (options->batch_rows == 0) {
+    *error = "--batch-rows must be positive";
+    return ParseStatus::kError;
+  }
+  if (options->query && (*options->query < 1 || *options->query > 22)) {
+    *error = "--query must be between 1 and 22 (got " +
+             std::to_string(*options->query) + ")";
+    return ParseStatus::kError;
+  }
+  if (options->generate_only && options->load_only) {
+    *error = "--generate-only and --load-only cannot be combined";
+    return ParseStatus::kError;
+  }
+  if (options->force && options->reuse_database) {
+    *error = "--force and --reuse-database cannot be combined";
+    return ParseStatus::kError;
+  }
+  return ParseStatus::kOk;
 }
 
 std::string ScaleText(double scale_factor) {
@@ -1060,9 +1104,19 @@ bool RunQuery(tinylamb::Database& database, size_t query, double scale_factor,
 }  // namespace
 
 int main(int argc, char** argv) {
+  const std::string_view program =
+      argc == 0 ? "tinylamb_tpch_benchmark" : argv[0];
   Options options;
-  if (!ParseOptions(argc, argv, &options)) {
-    Usage(std::cerr, argc == 0 ? "tinylamb_tpch_benchmark" : argv[0]);
+  std::string parse_error;
+  const ParseStatus parse_status =
+      ParseOptions(argc, argv, &options, &parse_error);
+  if (parse_status == ParseStatus::kHelp) {
+    Usage(std::cout, program);
+    return 0;
+  }
+  if (parse_status == ParseStatus::kError) {
+    std::cerr << "error: " << parse_error << '\n';
+    Usage(std::cerr, program);
     return 2;
   }
 

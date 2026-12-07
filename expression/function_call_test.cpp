@@ -2534,5 +2534,73 @@ TEST_F(ScalarFunctionSqlTest, ComplianceBatchRegressions) {
   }
 }
 
+TEST(FunctionCallTest, StrictJsonConvertersReportAccurateResultTypes) {
+  Schema schema;
+  auto int64_expr =
+      FunctionCallExp("int64", {ConstantValueExp(Value("1").WithJson())});
+  auto float64_expr =
+      FunctionCallExp("float64", {ConstantValueExp(Value("1.5").WithJson())});
+  auto bool_expr =
+      FunctionCallExp("bool", {ConstantValueExp(Value("true").WithJson())});
+
+  EXPECT_EQ(int64_expr->ResultType(schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(int64_expr->ResultType(schema, schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(float64_expr->ResultType(schema).GetType(), TypeTag::kDouble);
+  EXPECT_EQ(float64_expr->ResultType(schema, schema).GetType(),
+            TypeTag::kDouble);
+  EXPECT_EQ(bool_expr->ResultType(schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(bool_expr->ResultType(schema, schema).GetType(), TypeTag::kBigInt);
+}
+
+TEST(FunctionCallTest, ParseDatetimeNormalizesLeapSecond60) {
+  auto leap_sec = ExecuteFunction(
+      "parse_datetime",
+      {Value("%Y-%m-%d %H:%M:%S"), Value("2020-01-01 00:00:60")});
+  auto day_rollover = ExecuteFunction(
+      "parse_datetime",
+      {Value("%Y-%m-%d %H:%M:%S"), Value("2020-01-01 23:59:60")});
+  auto year_overflow = ExecuteFunction(
+      "parse_datetime",
+      {Value("%Y-%m-%d %H:%M:%S"), Value("9999-12-31 23:59:60")});
+
+  ASSERT_TRUE(leap_sec.HasValue());
+  EXPECT_EQ(leap_sec.Value(), Value("2020-01-01 00:01:00"));
+  ASSERT_TRUE(day_rollover.HasValue());
+  EXPECT_EQ(day_rollover.Value(), Value("2020-01-02 00:00:00"));
+  EXPECT_EQ(year_overflow.GetStatus(), Status::kInvalidArgument);
+}
+
+TEST_F(ScalarFunctionSqlTest, JsonBoolDateStructCastRegressions) {
+  EXPECT_EQ(Scalar("SELECT CAST('a' AS JSON)"), Value("\"a\"").WithJson());
+  EXPECT_EQ(Scalar("SELECT JSON_TYPE(CAST('a' AS JSON))"), Value("string"));
+  EXPECT_EQ(Scalar("SELECT CAST('123' AS JSON)"), Value("\"123\"").WithJson());
+  EXPECT_EQ(Scalar("SELECT CAST(TRUE AS JSON)"), Value("true").WithJson());
+  EXPECT_EQ(Scalar("SELECT CAST(DATE '1970-01-02' AS JSON)"),
+            Value("\"1970-01-02\"").WithJson());
+  EXPECT_TRUE(SqlFails("SELECT CAST(CAST('nan' AS DOUBLE) AS JSON)"));
+  EXPECT_TRUE(
+      Scalar("SELECT SAFE_CAST(CAST('inf' AS DOUBLE) AS JSON)").IsNull());
+
+  EXPECT_EQ(Scalar("SELECT TO_JSON(TRUE)"), Value("true").WithJson());
+  EXPECT_EQ(Scalar("SELECT TO_JSON(FALSE)"), Value("false").WithJson());
+  EXPECT_EQ(Scalar("SELECT TO_JSON(1 = 1)"), Value("true").WithJson());
+  EXPECT_EQ(Scalar("SELECT TO_JSON_STRING(ARRAY<BOOL>[TRUE, FALSE])"),
+            Value("[true,false]"));
+  EXPECT_EQ(Scalar("SELECT TO_JSON_STRING([TRUE, FALSE])"),
+            Value("[true,false]"));
+
+  EXPECT_TRUE(SqlFails("SELECT CAST('32767-01-01' AS DATE)"));
+  EXPECT_TRUE(Scalar("SELECT SAFE_CAST('32767-01-01' AS DATE)").IsNull());
+
+  EXPECT_EQ(Scalar("SELECT PARSE_DATETIME('%Y-%m-%d %H:%M:%S', "
+                   "'2020-01-01 00:00:60')"),
+            Value("2020-01-01 00:01:00"));
+
+  Value struct_date = Scalar(
+      R"(SELECT get_field(CAST('{"d":"2020-01-01"}' AS STRUCT<d DATE>), 'd'))");
+  EXPECT_EQ(struct_date.type, ValueType::kDate);
+  EXPECT_EQ(struct_date, Value::TryDate("2020-01-01").MoveValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

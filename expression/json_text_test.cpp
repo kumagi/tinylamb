@@ -213,4 +213,37 @@ TEST(JsonTextRenderer, BytesRendersAsBase64AndInvalidUtf8StringErrors) {
   EXPECT_FALSE(json_text::DecodeJsonString("\"\xff\"").has_value());
 }
 
+TEST(JsonTextRenderer, RendersBoolArraysAndRejectsNonFiniteDoublesWhenStrict) {
+  const Value bool_array =
+      Value::Array({Value(int64_t{1}), Value(int64_t{0}), Value()}, "BOOL");
+  const Value tagged_true = Value(int64_t{1}).WithCollation(4);
+  const Value tagged_false = Value(int64_t{0}).WithCollation(4);
+  const Value nan_val(std::numeric_limits<double>::quiet_NaN());
+  const Value pos_inf(std::numeric_limits<double>::infinity());
+  const Value neg_inf(-std::numeric_limits<double>::infinity());
+  const Value arr_with_inf = Value::Array({Value(1.0), pos_inf}, "DOUBLE");
+
+  auto arr_json = json_text::TryToJsonText(bool_array);
+  auto true_json = json_text::TryToJsonText(tagged_true);
+  auto false_json = json_text::TryToJsonText(tagged_false);
+  auto strict_nan = json_text::TryToJsonText(nan_val, false, true);
+  auto strict_pos_inf = json_text::TryToJsonText(pos_inf, false, true);
+  auto strict_neg_inf = json_text::TryToJsonText(neg_inf, false, true);
+  auto strict_arr_inf = json_text::TryToJsonText(arr_with_inf, false, true);
+  auto neg_zero = json_text::TryToJsonText(Value(-0.0), false, true);
+
+  ASSERT_TRUE(arr_json.HasValue());
+  EXPECT_EQ(arr_json.Value(), "[true,false,null]");
+  ASSERT_TRUE(true_json.HasValue());
+  EXPECT_EQ(true_json.Value(), "true");
+  ASSERT_TRUE(false_json.HasValue());
+  EXPECT_EQ(false_json.Value(), "false");
+  EXPECT_FALSE(strict_nan.HasValue());
+  EXPECT_FALSE(strict_pos_inf.HasValue());
+  EXPECT_FALSE(strict_neg_inf.HasValue());
+  EXPECT_FALSE(strict_arr_inf.HasValue());
+  ASSERT_TRUE(neg_zero.HasValue());
+  EXPECT_EQ(neg_zero.Value(), "0");
+}
+
 }  // namespace tinylamb

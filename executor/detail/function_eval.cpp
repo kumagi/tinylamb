@@ -8464,6 +8464,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     return Value(static_cast<int64_t>(digest::FarmFingerprint64(input)));
   }
 
+  if (name_view == "__bool_tag__") {
+    if (arguments.size() != 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "__bool_tag__ requires 1 argument");
+    }
+    if (arguments[0].IsNull()) {
+      return Value();
+    }
+    if (arguments[0].type == ValueType::kInt64) {
+      return Value(arguments[0].value.int_value != 0 ? int64_t{1} : int64_t{0})
+          .WithCollation(4);
+    }
+    return arguments[0];
+  }
+
   // PARSE_JSON validates strict JSON text and hands it back in the engine's
   // string-based JSON representation; TO_JSON renders a scalar/struct value
   // as JSON text (same shape as the AST evaluator's branch).

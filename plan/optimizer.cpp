@@ -981,12 +981,12 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
   if (edges.size() != 1) {
     return;
   }
+  const Edge& edge = edges.front();
   // The single equality edge is the join key.  Extra conjuncts are tolerated
-  // only when they are IS NOT NULL tests: they cannot change the join
-  // multiplicity or the non-NULL containment proven below, so the FK / snapshot
-  // proof stays valid.  Any other predicate keeps the old conservative gate.
-  // The previous `predicate_conjunct_count == 1` condition made the IS NOT
-  // NULL check further down unreachable.
+  // only when they are IS NOT NULL tests on one of the two join key columns:
+  // NULL join keys never match under equi-join semantics, whereas IS NOT NULL
+  // on a non-key column can drop rows on the inner side and invalidate the
+  // unfiltered snapshot containment proof.
   size_t equality_count = 0;
   for (const Expression& conjunct : where_conjuncts) {
     if (!conjunct) {
@@ -999,14 +999,30 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
     }
     if (conjunct->Type() != TypeTag::kUnaryExp ||
         conjunct->AsUnaryExpression().Op() != UnaryOperation::kIsNotNull ||
-        !conjunct->AsUnaryExpression().Child()) {
+        !conjunct->AsUnaryExpression().Child() ||
+        conjunct->AsUnaryExpression().Child()->Type() !=
+            TypeTag::kColumnValue) {
+      return;
+    }
+    const ColumnName& tested =
+        conjunct->AsUnaryExpression().Child()->AsColumnValue().GetColumnName();
+    const std::unordered_set<std::string> tested_rels =
+        ColumnRelations(tested, tables);
+    if (tested_rels.size() != 1) {
+      return;
+    }
+    const std::string& tested_rel = *tested_rels.begin();
+    const bool matches_left_key = tested_rel == edge.left_relation &&
+                                  tested.name == edge.left_column.name;
+    const bool matches_right_key = tested_rel == edge.right_relation &&
+                                   tested.name == edge.right_column.name;
+    if (!matches_left_key && !matches_right_key) {
       return;
     }
   }
   if (equality_count != 1) {
     return;
   }
-  const Edge& edge = edges.front();
   for (int direction = 0; direction < 2; ++direction) {
     const std::string& outer_rel =
         direction == 0 ? edge.left_relation : edge.right_relation;

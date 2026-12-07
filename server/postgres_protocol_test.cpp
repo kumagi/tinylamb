@@ -1587,4 +1587,32 @@ TEST(PostgresProtocolTest, BindSqlParametersHandlesByteaTextAndBinary) {
   EXPECT_FALSE(bad_hex.HasValue());
 }
 
+TEST(PostgresProtocolTest, BindSqlParametersRejectsOutputExceedingMaxSize) {
+  const std::string sql = "SELECT $1,$1,$1,$1,$1,$1,$1,$1,$1,$1";
+  const std::vector<uint32_t> types = {25U};
+  const std::vector<uint16_t> formats = {0U};
+  const std::vector<std::optional<std::string>> params = {
+      std::string(100, 'a')};
+
+  const auto rejected =
+      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/512);
+  const auto allowed =
+      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/2048);
+  const auto unlimited =
+      BindSqlParameters(sql, types, formats, params, /*max_output_bytes=*/0);
+  const auto oversized_raw = BindSqlParameters("SELECT 1234567890", {}, {}, {},
+                                               /*max_output_bytes=*/8);
+
+  ASSERT_FALSE(rejected.HasValue());
+  EXPECT_EQ(rejected.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(rejected.GetStatus().GetMessage().find("exceeds maximum size"),
+            std::string::npos);
+  ASSERT_TRUE(allowed.HasValue());
+  EXPECT_GT(allowed.Value().size(), 1000U);
+  ASSERT_TRUE(unlimited.HasValue());
+  EXPECT_EQ(unlimited.Value(), allowed.Value());
+  ASSERT_FALSE(oversized_raw.HasValue());
+  EXPECT_EQ(oversized_raw.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb::pgwire

@@ -353,11 +353,14 @@ int main(int argc, char** argv) {
                      "standard output is closed\n";
         return 1;
       }
-      std::cout << "usage: tinylamb [--force] [-h|--help] <database-file> < "
-                   "input.sql\n"
-                << "  --force       truncate a torn WAL tail instead of "
-                   "failing\n"
-                << "  -h, --help    show this help message and exit\n";
+      std::cout
+          << "usage: tinylamb [--force] [-h|--help] "
+             "<database-name-prefix> < input.sql\n"
+          << "  <database-name-prefix>  path prefix for <prefix>.db and "
+             "<prefix>.log (a trailing .db is stripped)\n"
+          << "  --force                 truncate a torn WAL tail instead "
+             "of failing\n"
+          << "  -h, --help              show this help message and exit\n";
       std::cout.flush();
       if (!std::cout.good()) {
         std::cerr << "failed to write help output to standard output\n";
@@ -366,14 +369,16 @@ int main(int argc, char** argv) {
       return 0;
     } else if (!arg.empty() && arg.front() == '-') {
       std::cerr << "unknown option: " << arg << '\n'
-                << "usage: tinylamb [--force] <database-file> < input.sql\n";
+                << "usage: tinylamb [--force] <database-name-prefix> < "
+                   "input.sql\n";
       return 2;
     } else {
       args.push_back(arg);
     }
   }
   if (args.size() != 1 || args[0].empty()) {
-    std::cerr << "usage: tinylamb [--force] <database-file> < input.sql\n";
+    std::cerr
+        << "usage: tinylamb [--force] <database-name-prefix> < input.sql\n";
     return 2;
   }
   if (stdio_state.stdout_initially_closed) {
@@ -447,12 +452,21 @@ int main(int argc, char** argv) {
     return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
   }
 
+  // Normalize a trailing ".db" suffix so passing "fresh.db" opens fresh.db +
+  // fresh.log rather than silently creating fresh.db.db + fresh.db.log.
+  std::string db_prefix = args[0];
+  if (db_prefix.size() > 3 && db_prefix.ends_with(".db") &&
+      db_prefix[db_prefix.size() - 4] != '/' &&
+      db_prefix[db_prefix.size() - 4] != '\\') {
+    db_prefix.resize(db_prefix.size() - 3);
+  }
+
   // Same WAL geometry as the server entry point (T2853): a new database
   // preallocates its first WAL segment no matter which binary created it.
   auto database_or_status =
-      tinylamb::Database::Create(args[0], 1, /*preallocate_new_wal=*/true);
+      tinylamb::Database::Create(db_prefix, 1, /*preallocate_new_wal=*/true);
   if (!database_or_status.HasValue()) {
-    std::cerr << "failed to open database " << args[0] << ": "
+    std::cerr << "failed to open database " << db_prefix << ": "
               << database_or_status.GetStatus() << '\n';
     return 1;
   }

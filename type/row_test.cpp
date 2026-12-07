@@ -491,4 +491,68 @@ TEST(RowTest, TryDeserializePlannedRestoresCollationAndRejectsMalformedPlan) {
   EXPECT_EQ(bad_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(RowTest, TruncatedOutOfLineInlinePayloadReturnsCorrupt) {
+  class StubResolver final : public OutOfLineResolver {
+   public:
+    explicit StubResolver(std::string payload) : payload_(std::move(payload)) {}
+    StatusOr<std::string> ReadFull(const OutOfLineValueId&,
+                                   uint64_t) const override {
+      return payload_;
+    }
+    StatusOr<std::string> ReadRange(const OutOfLineValueId&, uint64_t,
+                                    uint64_t offset,
+                                    uint64_t count) const override {
+      return payload_.substr(offset, count);
+    }
+
+   private:
+    std::string payload_;
+  };
+
+  const Schema schema("t", {Column("ool", ValueType::kVarChar),
+                            Column("inline_s", ValueType::kVarChar),
+                            Column("tail_i", ValueType::kInt64)});
+  const std::string ool_payload = "external_payload_data";
+  const Row source({Value(std::string(ool_payload)),
+                    Value("inline_varchar_payload"), Value(int64_t{99})});
+  OutOfLineRef ref;
+  ref.column = 0;
+  ref.id.bytes[0] = 1;
+  ref.logical_length = ool_payload.size();
+  const std::vector<OutOfLineRef> refs{ref};
+  std::vector<char> buf(source.SizeWithOutOfLine(refs));
+  const size_t written = source.SerializeWithOutOfLine(refs, buf.data());
+  ASSERT_EQ(written, buf.size());
+  const StubResolver resolver(ool_payload);
+  // Truncate inside the inline VARCHAR payload (header + ref table intact).
+  const std::string_view truncated(buf.data(), buf.size() - 12);
+  ASSIGN_OR_ASSERT_FAIL(RowDecodePlan, plan,
+                        RowDecodePlan::Build(schema, {0, 1, 2}));
+  ASSIGN_OR_ASSERT_FAIL(RowDecodePlan, skip_plan,
+                        RowDecodePlan::Build(schema, {0, 2}));
+
+  Row full_out;
+  const auto full_res =
+      full_out.TryDeserializeWithResolver(truncated, schema, &resolver);
+  Row proj_out;
+  const auto proj_res = proj_out.TryDeserializeProjectedWithResolver(
+      truncated, schema, {0, 2}, &resolver);
+  Row sparse_out;
+  const auto sparse_res = sparse_out.TryDeserializeSparseWithResolver(
+      truncated, schema, {0, 2}, &resolver);
+  Row planned_out;
+  const auto planned_res =
+      planned_out.TryDeserializePlannedWithResolver(truncated, plan, &resolver);
+  Row planned_skip_out;
+  const auto planned_skip_res =
+      planned_skip_out.TryDeserializePlannedWithResolver(truncated, skip_plan,
+                                                         &resolver);
+
+  EXPECT_EQ(full_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(proj_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(sparse_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(planned_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+  EXPECT_EQ(planned_skip_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
 }  // namespace tinylamb

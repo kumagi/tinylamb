@@ -360,7 +360,8 @@ inline std::string EncodeBase64(std::string_view input) {
 // - Numerics render bare (non-finite doubles quoted); arrays & structs recurse;
 //   NULL -> null.
 inline StatusOr<std::string> TryToJsonText(
-    const Value& value, bool stringify_wide_numbers = false) {
+    const Value& value, bool stringify_wide_numbers = false,
+    bool reject_non_finite_doubles = false) {
   switch (value.type) {
     case ValueType::kVarChar: {
       const std::string_view text = value.value.varchar_value;
@@ -402,27 +403,48 @@ inline StatusOr<std::string> TryToJsonText(
       }
       return digits;
     }
-    case ValueType::kDouble:
-      if (std::isnan(value.value.double_value)) {
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      if (std::isnan(d)) {
+        if (reject_non_finite_doubles) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "NaN is not a valid JSON number");
+        }
         return std::string("\"NaN\"");
       }
-      if (std::isinf(value.value.double_value)) {
-        return std::string(value.value.double_value > 0 ? "\"Infinity\""
-                                                        : "\"-Infinity\"");
+      if (std::isinf(d)) {
+        if (reject_non_finite_doubles) {
+          return StatusError(StatusCode::kIsInfinity,
+                             d > 0 ? "Infinity is not a valid JSON number"
+                                   : "-Infinity is not a valid JSON number");
+        }
+        return std::string(d > 0 ? "\"Infinity\"" : "\"-Infinity\"");
       }
-      return FormatDoubleShortest(value.value.double_value);
+      return FormatDoubleShortest(d == 0.0 ? 0.0 : d);
+    }
     case ValueType::kNumeric:
       return value.AsNumeric().ToString();
     case ValueType::kNull:
       return std::string("null");
     case ValueType::kArray: {
       const auto& elements = value.ArrayElements();
+      const std::string_view elem_sql_type = value.ArrayElementSqlType();
+      const bool bool_elements =
+          elem_sql_type == "BOOL" || elem_sql_type == "BOOLEAN";
       std::vector<std::string> rendered;
       rendered.reserve(elements.size());
       size_t estimated = 2;
       for (const Value& element : elements) {
+        if (bool_elements && element.type == ValueType::kInt64) {
+          std::string elem_json =
+              element.value.int_value != 0 ? "true" : "false";
+          estimated += elem_json.size();
+          rendered.push_back(std::move(elem_json));
+          continue;
+        }
         ASSIGN_OR_RETURN(std::string, elem_json,
-                         TryToJsonText(element, stringify_wide_numbers));
+                         TryToJsonText(element, stringify_wide_numbers,
+                                       reject_non_finite_doubles));
         estimated += elem_json.size();
         rendered.push_back(std::move(elem_json));
       }
@@ -456,9 +478,9 @@ inline StatusOr<std::string> TryToJsonText(
         }
         out += EncodeJsonString(fields[i].first);
         out += ':';
-        ASSIGN_OR_RETURN(
-            std::string, field_json,
-            TryToJsonText(fields[i].second, stringify_wide_numbers));
+        ASSIGN_OR_RETURN(std::string, field_json,
+                         TryToJsonText(fields[i].second, stringify_wide_numbers,
+                                       reject_non_finite_doubles));
         out += field_json;
       }
       out += '}';

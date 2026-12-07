@@ -89,10 +89,17 @@ StatusOr<BindMessage> ParseBindMessage(std::string_view payload);
 StatusOr<DescribeMessage> ParseDescribeMessage(std::string_view payload);
 StatusOr<ExecuteMessage> ParseExecuteMessage(std::string_view payload);
 StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload);
+// Cap on the expanded SQL string produced by BindSqlParameters, preventing
+// multiplicative amplification when a single Bind parameter is referenced many
+// times (e.g. `SELECT $1,$1,...` with a large parameter). Passing
+// max_output_bytes = 0 disables the cap (unlimited).
+inline constexpr size_t kMaxBoundSqlBytes = 32U * 1024U * 1024U;
+
 StatusOr<std::string> BindSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params);
+    const std::vector<std::optional<std::string>>& params,
+    size_t max_output_bytes = kMaxBoundSqlBytes);
 
 // Returns true if `oid` is 0 (unspecified) or a PostgreSQL type OID recognized
 // by tinylamb's wire protocol.
