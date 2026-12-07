@@ -321,6 +321,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     const std::function<Expression(const Expression&)>& resolve_alias) {
   if (!core_plan || !select.WithQueries().empty() || select.WithTies() ||
       select.Qualify() != nullptr || select.HasDistinctOn() ||
+      select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
       !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
       relational_detail::HasWindowFunctions(select)) {
     return std::optional<PipelineGraph>(std::nullopt);

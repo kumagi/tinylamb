@@ -699,7 +699,8 @@ TEST_F(RelationalRegressionTest, PartitionOwnedNumericGroupsKeepGlobalTopN) {
     });
     const auto ordered =
         base + "ORDER BY c DESC,s DESC,k DESC,j DESC LIMIT 13 OFFSET 7";
-    EXPECT_EQ(RelationalRun(*rs_, ordered), rows(groups, 7, 13));
+    EXPECT_EQ(RelationalRun(*rs_, ordered, /*force_relational=*/true),
+              rows(groups, 7, 13));
     std::vector<Expected> filtered;
     filtered.reserve(filtered_map.size());
     for (const auto& [key, value] : filtered_map) {
@@ -713,24 +714,29 @@ TEST_F(RelationalRegressionTest, PartitionOwnedNumericGroupsKeepGlobalTopN) {
         "SELECT k,j,COUNT(*) c,SUM(v) s,AVG(CAST(w AS FLOAT64)) a "
         "FROM NumericGroups WHERE tag<>'' GROUP BY k,j "
         "ORDER BY c DESC,s DESC,k DESC,j DESC LIMIT 13 OFFSET 7";
-    EXPECT_EQ(RelationalRun(*rs_, filtered_sql), rows(filtered, 7, 13));
-    EXPECT_NE(ExplainAnalyze(*rs_, filtered_sql)
+    EXPECT_EQ(RelationalRun(*rs_, filtered_sql, /*force_relational=*/true),
+              rows(filtered, 7, 13));
+    EXPECT_NE(ExplainAnalyze(*rs_, filtered_sql, /*force_relational=*/true)
                   .find("partitioned_numeric_aggregations=1"),
               std::string::npos);
-    EXPECT_NE(ExplainAnalyze(*rs_, ordered)
+    EXPECT_NE(ExplainAnalyze(*rs_, ordered, /*force_relational=*/true)
                   .find("partitioned_numeric_aggregations=1"),
               std::string::npos);
     std::ranges::sort(groups, [](const Expected& a, const Expected& b) {
       return a.first < b.first;
     });
-    EXPECT_EQ(RelationalRun(*rs_, base + "LIMIT 19 OFFSET 11"),
+    EXPECT_EQ(RelationalRun(*rs_, base + "LIMIT 19 OFFSET 11",
+                            /*force_relational=*/true),
               rows(groups, 11, 19));
     std::stable_sort(
         groups.begin(), groups.end(),
         [](const Expected& a, const Expected& b) { return a.count > b.count; });
-    EXPECT_EQ(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 13 OFFSET 7"),
+    EXPECT_EQ(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 13 OFFSET 7",
+                            /*force_relational=*/true),
               rows(groups, 7, 13));
-    EXPECT_TRUE(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 0").empty());
+    EXPECT_TRUE(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 0",
+                              /*force_relational=*/true)
+                    .empty());
   }
 }
 

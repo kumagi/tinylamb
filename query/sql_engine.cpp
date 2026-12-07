@@ -1328,6 +1328,95 @@ bool PipelineEngineEnabled() noexcept {
   return std::string_view(env) != "legacy";
 }
 
+bool GroupedPipelineDisabled() noexcept {
+  const char* env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_GROUPED_PIPELINE");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
+                                               TransactionContext& ctx,
+                                               bool check_order_by) {
+  if (select.Sources().size() != 1 || select.Sources().front().table.empty()) {
+    return false;
+  }
+  const SelectSource& src = select.Sources().front();
+  auto tbl_or = ctx.GetTable(src.table);
+  if (!tbl_or.HasValue() || !tbl_or.Value()) {
+    return false;
+  }
+  const std::shared_ptr<Table>& tbl = tbl_or.Value();
+  if (tbl->GetBackingTlcsStore() != nullptr) {
+    return false;
+  }
+  const Schema& tbl_schema = tbl->GetSchema();
+  const auto& inc = tbl->IncarnationState();
+  if (inc != nullptr && inc->GetLSTableStoreRaw() != nullptr) {
+    const auto touches_varchar = [&](const Expression& expr) {
+      if (!expr) {
+        return false;
+      }
+      for (const ColumnName& col : expr->TouchedColumns()) {
+        int off = tbl_schema.Offset(col);
+        if (off < 0 && !col.schema.empty()) {
+          off = tbl_schema.Offset(ColumnName("", col.name));
+        }
+        if (off >= 0 && std::cmp_less(off, tbl_schema.ColumnCount()) &&
+            tbl_schema.GetColumn(static_cast<size_t>(off)).Type() ==
+                ValueType::kVarChar) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const Expression& g : select.GroupBy()) {
+      if (touches_varchar(g)) {
+        return false;
+      }
+      if (g && g->Type() == TypeTag::kColumnValue) {
+        const ColumnName& col = g->AsColumnValue().GetColumnName();
+        if (col.schema.empty()) {
+          for (const NamedExpression& item : select.SelectList()) {
+            if (!item.name.empty() && IdentifierEquals(item.name, col.name) &&
+                touches_varchar(item.expression)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (check_order_by) {
+    for (const SelectStatement::OrderByTerm& ord : select.OrderBy()) {
+      if (!ord.expression) {
+        return false;
+      }
+      for (const ColumnName& col : ord.expression->TouchedColumns()) {
+        bool resolved = tbl_schema.Offset(col) >= 0;
+        if (!resolved && !col.schema.empty()) {
+          const bool qualifier_matches =
+              (!src.alias.empty() && IdentifierEquals(col.schema, src.alias)) ||
+              IdentifierEquals(col.schema, src.table);
+          if (qualifier_matches) {
+            resolved = tbl_schema.Offset(ColumnName("", col.name)) >= 0;
+          }
+        }
+        if (!resolved && col.schema.empty()) {
+          resolved = std::ranges::any_of(
+              select.SelectList(), [&](const NamedExpression& item) {
+                return !item.name.empty() &&
+                       IdentifierEquals(item.name, col.name);
+              });
+        }
+        if (!resolved) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 StatusOr<Executor> LowerSelectPlanExecutor(
     const Plan& plan, TransactionContext& ctx, bool distinct,
     const std::vector<Expression>& order_expressions,
@@ -2849,12 +2938,26 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     return route == nullptr || std::string_view(route) != "cascades";
   }();
+  const bool force_ooc_pipeline =
+      PipelineEngineEnabled() && !force_relational_fallback_ &&
+      (!grouped_route_relational ||
+       ProcessMemoryBudget::Global().OpMemoryOverrideBytes() > 0 ||
+       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+       ProcessMemoryBudget::Global().Limit() <
+           ProcessMemoryBudget::kDefaultLimitBytes);
+  const bool single_table_non_tlcs_default =
+      PipelineEngineEnabled() && !force_relational_fallback_ &&
+      !GroupedPipelineDisabled() &&
+      SingleTableSupportsDefaultGroupedPipeline(select, ctx,
+                                                /*check_order_by=*/false);
+  const bool grouped_pipeline_enabled =
+      force_ooc_pipeline || single_table_non_tlcs_default;
   // Bare non-grouped columns outside aggregates evaluate against the group
   // representative row, whose identity is not stable across access-path
   // choices (e.g. IndexScan vs FullScan). Route such queries through the
   // relational grouping pipeline even under TINYLAMB_GROUPED_ROUTE=cascades.
   const bool depends_on_representative_row = [&]() {
-    if (grouped_route_relational) {
+    if (grouped_route_relational && !grouped_pipeline_enabled) {
       return false;
     }
     const auto resolve_col = [&](const ColumnName& col) -> ColumnName {
@@ -2945,14 +3048,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return WithPlanExplain(std::move(executor), std::move(relational_plan),
                            &result_column_types_, &result_columns_);
   };
-  const bool force_ooc_pipeline =
-      !grouped_route_relational ||
-      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() > 0 ||
-      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-      ProcessMemoryBudget::Global().Limit() <
-          ProcessMemoryBudget::kDefaultLimitBytes;
-  if (PipelineEngineEnabled() && force_ooc_pipeline &&
-      !depends_on_representative_row) {
+  if (grouped_pipeline_enabled && !depends_on_representative_row) {
     StatusOr<Plan> pipe_core = shared_core ? StatusOr<Plan>(shared_core)
                                            : Optimizer::Optimize(core, ctx);
     if (!pipe_core.HasValue()) {
@@ -2961,6 +3057,12 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     if (pipe_core.HasValue()) {
       Plan core_plan = std::move(pipe_core.Value());
+      if (!shared_core && !core_fingerprint.empty() &&
+          shared_grouping_cores_.size() < 8 &&
+          GroupingCoreCovers(core_plan->GetSchema(), core.select_)) {
+        shared_grouping_cores_.push_back(SharedGroupingCore{
+            .fingerprint = core_fingerprint, .plan = core_plan});
+      }
       StatusOr<Plan> opt_rel = Optimizer::OptimizeRelational(
           statement, Schema("", output_columns), ctx);
       Plan explain_target =
@@ -5188,9 +5290,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         !select->Having() && select->OrderBy().empty() && !select->HasLimit() &&
         !select->Distinct() &&
         Optimizer::SupportsGrouping(select->GroupBy(), select->SelectList());
+    const bool single_table_grouped_pipeline =
+        PipelineEngineEnabled() && !GroupedPipelineDisabled() &&
+        select->Sources().size() == 1 && !select->GroupBy().empty() &&
+        !select->AsStruct() && !select->IsGroupByAll() &&
+        SingleTableSupportsDefaultGroupedPipeline(*select, ctx,
+                                                  /*check_order_by=*/true);
     if (!force_relational_fallback_ && !has_table_sample &&
-        (select->Sources().size() > 1 || simple_grouped_memo) && has_grouping &&
-        !simple_count_star && !select->Qualify() &&
+        (select->Sources().size() > 1 || simple_grouped_memo ||
+         single_table_grouped_pipeline) &&
+        has_grouping && !simple_count_star && !select->Qualify() &&
         !relational_detail::HasWindowFunctions(*select) &&
         select->WithQueries().empty() && sources_plain && outer_bridge_slice &&
         // The bridge's requirement collector skips star columns; a
