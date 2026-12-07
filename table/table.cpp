@@ -87,19 +87,23 @@ void Table::NoteRowMutationEnd(Transaction& txn) const {
   }
 }
 
-void Table::RecordVectorDeltas(const Transaction& txn,
-                               const RowPosition* positions,
-                               size_t count) const {
-  if (incarnation_state_ == nullptr || !incarnation_state_->HasVectorIndex() ||
-      positions == nullptr || count == 0) {
-    return;
+bool Table::RecordVectorDeltas(const Transaction& txn,
+                               const RowPosition* positions, size_t count,
+                               bool pre_end_bump) const {
+  if (incarnation_state_ == nullptr || positions == nullptr || count == 0) {
+    return false;
   }
-  const uint64_t gen = incarnation_state_->LayoutGeneration();
+  if (!incarnation_state_->HasVectorIndex() && vector_indexes_.empty()) {
+    return false;
+  }
+  const uint64_t gen =
+      incarnation_state_->LayoutGeneration() + (pre_end_bump ? 1ULL : 0ULL);
   const txn_id_t txn_id = txn.ID();
   for (size_t i = 0; i < count; ++i) {
     incarnation_state_->RecordVectorDelta(gen, positions[i].page_id,
                                           positions[i].slot, txn_id);
   }
+  return true;
 }
 
 Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
@@ -369,6 +373,7 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   if (incarnation_state_ != nullptr) {
     incarnation_state_->EnableVectorDeltaTracking();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
   }
   const uint64_t generation = LayoutGeneration();
   const slot_t col_slot = idx.key_[0];
@@ -385,6 +390,11 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
     ++it;
   }
   RETURN_IF_FAIL(it.GetStatus());
+  if (LayoutGeneration() != generation) {
+    return StatusError(
+        StatusCode::kConflicts,
+        "table was modified while CREATE VECTOR INDEX was scanning; retry");
+  }
   ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, graph,
                    HnswIndex::Build(dim, rows, params));
   VectorIndexEntry entry{
@@ -395,6 +405,7 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
       .graph = std::move(graph),
   };
   vector_indexes_.push_back(std::move(entry));
+  txn.AddLayoutGenerationCheck(incarnation_state_, generation);
   return Status::kSuccess;
 }
 
@@ -437,6 +448,7 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
   if (!graph) {
     if (incarnation_state_ != nullptr) {
       incarnation_state_->EnableVectorDeltaTracking();
+      std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     const uint64_t rebuild_generation = LayoutGeneration();
     std::vector<std::pair<RowPosition, std::string>> rows;
@@ -455,7 +467,8 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
                      HnswIndex::Build(entry->dim, rows, entry->params));
     graph = built;
     built_generation = rebuild_generation;
-    if (incarnation_state_ != nullptr) {
+    if (incarnation_state_ != nullptr &&
+        LayoutGeneration() == rebuild_generation && txn.WriteSetEmpty()) {
       incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
                                                  rebuild_generation);
     }

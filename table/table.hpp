@@ -424,6 +424,9 @@ class Table {
 
   void SetIncarnationState(std::shared_ptr<TableIncarnation> state) {
     incarnation_state_ = std::move(state);
+    if (incarnation_state_ != nullptr && !vector_indexes_.empty()) {
+      incarnation_state_->EnableVectorDeltaTracking();
+    }
   }
 
   // Every row mutation brackets its work with these two calls, unconditionally
@@ -432,8 +435,8 @@ class Table {
   // `rewrites_in_place` additionally latches the UPDATE/DELETE marker.
   void NoteRowMutationStart(Transaction& txn, bool rewrites_in_place) const;
   void NoteRowMutationEnd(Transaction& txn) const;
-  void RecordVectorDeltas(const Transaction& txn, const RowPosition* positions,
-                          size_t count) const;
+  bool RecordVectorDeltas(const Transaction& txn, const RowPosition* positions,
+                          size_t count, bool pre_end_bump = false) const;
 
   // RAII bracket for one row mutation, so every early return (including the
   // failure paths) still closes the generation window.
@@ -454,10 +457,18 @@ class Table {
       }
     }
     ~RowMutationScope() {
-      table_->NoteRowMutationEnd(*txn_);
+      bool recorded = false;
       if (delta_count_ > 0) {
-        table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
-                                   delta_count_);
+        recorded = table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
+                                              delta_count_,
+                                              /*pre_end_bump=*/true);
+      }
+      table_->NoteRowMutationEnd(*txn_);
+      if (delta_count_ > 0 && !recorded) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        (void)table_->RecordVectorDeltas(*txn_, delta_positions_.data(),
+                                         delta_count_,
+                                         /*pre_end_bump=*/false);
       }
     }
 

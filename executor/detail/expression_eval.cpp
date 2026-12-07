@@ -2276,6 +2276,9 @@ void CollectStatementColumns(  // NOLINT(misc-no-recursion)
   for (const NamedExpression& projection : statement.SelectList()) {
     CollectExpressionColumns(projection.expression, columns);
   }
+  for (const Expression& key : statement.DistinctOn()) {
+    CollectExpressionColumns(key, columns);
+  }
   CollectExpressionColumns(statement.WhereClause(), columns);
   for (const Expression& key : statement.GroupBy()) {
     CollectExpressionColumns(key, columns);

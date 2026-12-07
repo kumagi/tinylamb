@@ -2785,14 +2785,42 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
                  .first;
       }
       auto& state = it->second;
-      if (state == nullptr) {
+      const bool newly_created_incarnation = (state == nullptr);
+      if (newly_created_incarnation) {
         state = std::make_shared<TableIncarnation>();
-        state->SetSplitVectorBuiltGen(state->LayoutGeneration());
+        state->SetSplitVectorBuiltGen(std::numeric_limits<uint64_t>::max());
       }
       if (storage_ != nullptr && state->SplitVectorPrefix().empty()) {
         state->SetSplitVectorPrefix(storage_->DBName() + ".vsplit." +
                                     std::string(table.GetSchema().Name()) +
                                     ".");
+      }
+      if (newly_created_incarnation && storage_ != nullptr &&
+          storage_->SnapshotWasCurrentAtOpen() &&
+          storage_->RecoveredWalEndLSN() > 0 &&
+          !state->SplitVectorPrefix().empty()) {
+        const Schema& schema = table.GetSchema();
+        const std::string prefix = state->SplitVectorPrefix();
+        const uint64_t expected_lsn =
+            static_cast<uint64_t>(storage_->RecoveredWalEndLSN());
+        bool has_vector_col = false;
+        bool all_vsplit_fresh = true;
+        for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+          if (!schema.GetColumn(c).IsVector()) {
+            continue;
+          }
+          has_vector_col = true;
+          const std::string path = prefix + std::to_string(c);
+          StatusOr<uint64_t> file_lsn =
+              SplitVectorFileReader::ReadCheckpointLSN(path);
+          if (!file_lsn.HasValue() || file_lsn.Value() != expected_lsn) {
+            all_vsplit_fresh = false;
+            break;
+          }
+        }
+        if (has_vector_col && all_vsplit_fresh) {
+          state->SetSplitVectorBuiltGen(state->LayoutGeneration());
+        }
       }
       table.SetIncarnationState(state);
     }
@@ -3207,7 +3235,12 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
     }
     RETURN_IF_FAIL(ctx.PreCommit());
   }
+  ASSIGN_OR_RETURN(lsn_t, ckpt_lsn, storage_->cm_->WriteCheckpoint());
   if (storage_->pm_ != nullptr) {
+    const lsn_t wal_lsn = storage_->logger_->BufferedLSN();
+    const uint64_t vsplit_lsn = (ckpt_lsn > 0 && ckpt_lsn == wal_lsn)
+                                    ? static_cast<uint64_t>(ckpt_lsn)
+                                    : 0ULL;
     TransactionContext vsplit_ctx = BeginReadOnlyContext();
     if (StatusOr<std::vector<std::string>> tables_or =
             TryListTables(vsplit_ctx);
@@ -3252,6 +3285,17 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
                     << name << ": " << it.GetStatus().GetMessage();
           continue;
         }
+        if (incarnation->LayoutGeneration() != scan_gen) {
+          incarnation->SetSplitVectorBuiltGen(
+              std::numeric_limits<uint64_t>::max());
+          for (const slot_t col_idx : vec_cols) {
+            incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                 nullptr);
+            std::error_code ec;
+            std::filesystem::remove(prefix + std::to_string(col_idx), ec);
+          }
+          continue;
+        }
         bool all_written = true;
         for (const slot_t col_idx : vec_cols) {
           const Column& col = schema.GetColumn(col_idx);
@@ -3275,7 +3319,8 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
             continue;
           }
           const std::string path = prefix + std::to_string(col_idx);
-          if (const Status st = blk_or.Value().WriteToFile(path, row_keys);
+          if (const Status st =
+                  blk_or.Value().WriteToFile(path, row_keys, vsplit_lsn);
               !st.ok()) {
             LOG(WARN)
                 << "WriteCheckpoint: SplitVectorBlock::WriteToFile failed for "
@@ -3288,11 +3333,20 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
         }
         if (all_written && incarnation->LayoutGeneration() == scan_gen) {
           incarnation->SetSplitVectorBuiltGen(scan_gen);
+        } else {
+          incarnation->SetSplitVectorBuiltGen(
+              std::numeric_limits<uint64_t>::max());
+          for (const slot_t col_idx : vec_cols) {
+            incarnation->SetSplitVectorReaderRaw(static_cast<uint32_t>(col_idx),
+                                                 nullptr);
+            std::error_code ec;
+            std::filesystem::remove(prefix + std::to_string(col_idx), ec);
+          }
         }
       }
     }
   }
-  return storage_->cm_->WriteCheckpoint();
+  return ckpt_lsn;
 }
 
 namespace {

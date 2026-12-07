@@ -664,13 +664,15 @@ struct SplitFileHeader {
   uint8_t reserved;
   uint32_t row_count;
   uint64_t lo_offset;
+  uint64_t checkpoint_lsn;
 };
 
 }  // namespace
 
 Status SplitVectorBlock::WriteToFile(
     const std::string& path,
-    const std::vector<std::pair<uint64_t, uint32_t>>& row_keys) const {
+    const std::vector<std::pair<uint64_t, uint32_t>>& row_keys,
+    uint64_t checkpoint_lsn) const {
   if (row_keys.size() != row_count) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SplitVectorBlock::WriteToFile row_keys size mismatch");
@@ -701,6 +703,7 @@ Status SplitVectorBlock::WriteToFile(
   hdr.reserved = 0;
   hdr.row_count = row_count;
   hdr.lo_offset = lo_offset;
+  hdr.checkpoint_lsn = checkpoint_lsn;
 
   Status st = WriteAllFd(fd, &hdr, sizeof(hdr));
   if (st == Status::kSuccess && row_count > 0) {
@@ -763,10 +766,12 @@ SplitVectorFileReader::SplitVectorFileReader(
     SplitVectorFileReader&& other) noexcept
     : fd_(other.fd_),
       lo_offset_(other.lo_offset_),
+      checkpoint_lsn_(other.checkpoint_lsn_),
       block_(std::move(other.block_)),
       row_keys_(std::move(other.row_keys_)) {
   other.fd_ = -1;
   other.lo_offset_ = 0;
+  other.checkpoint_lsn_ = 0;
 }
 
 SplitVectorFileReader& SplitVectorFileReader::operator=(
@@ -777,12 +782,32 @@ SplitVectorFileReader& SplitVectorFileReader::operator=(
     }
     fd_ = other.fd_;
     lo_offset_ = other.lo_offset_;
+    checkpoint_lsn_ = other.checkpoint_lsn_;
     block_ = std::move(other.block_);
     row_keys_ = std::move(other.row_keys_);
     other.fd_ = -1;
     other.lo_offset_ = 0;
+    other.checkpoint_lsn_ = 0;
   }
   return *this;
+}
+
+StatusOr<uint64_t> SplitVectorFileReader::ReadCheckpointLSN(
+    const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return StatusError(StatusCode::kNotExists,
+                       "split vector file not found: " + path);
+  }
+  SplitFileHeader hdr{};
+  const Status st = PreadAllFd(fd, &hdr, sizeof(hdr), 0);
+  ::close(fd);
+  RETURN_IF_FAIL(st);
+  if (hdr.magic != kFormatMagic || hdr.version != kFormatVersion ||
+      hdr.dim == 0 || hdr.dim > kMaxVectorDimension) {
+    return StatusError(StatusCode::kCorrupt, "invalid split vector header");
+  }
+  return hdr.checkpoint_lsn;
 }
 
 StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
@@ -802,6 +827,7 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
     return StatusError(StatusCode::kCorrupt, "invalid split vector header");
   }
   reader.lo_offset_ = hdr.lo_offset;
+  reader.checkpoint_lsn_ = hdr.checkpoint_lsn;
   reader.block_.dim = hdr.dim;
   reader.block_.row_count = hdr.row_count;
   reader.block_.lo_all_zero = (hdr.lo_all_zero != 0);

@@ -1505,6 +1505,23 @@ class PostgresServer::
       }
       fd = platform::kInvalidSocketFd;
     }
+    void Cancel() {
+      std::scoped_lock lock(mutex);
+      cancel_in_flight.store(true, std::memory_order_release);
+      if (active_txn != nullptr) {
+        active_txn->SetStatementTimeout(std::chrono::milliseconds(1));
+      }
+    }
+    [[nodiscard]] bool IsCancelled() const noexcept {
+      return cancel_in_flight.load(std::memory_order_acquire);
+    }
+    void SetActiveTransaction(Transaction* txn) {
+      std::scoped_lock lock(mutex);
+      active_txn = txn;
+      if (txn != nullptr && cancel_in_flight.load(std::memory_order_acquire)) {
+        txn->SetStatementTimeout(std::chrono::milliseconds(1));
+      }
+    }
     ssize_t Send(std::string_view response, int* failure) {
       std::scoped_lock lock(mutex);
       if (cancel_in_flight.load(std::memory_order_acquire)) {
@@ -1526,6 +1543,28 @@ class PostgresServer::
     std::mutex mutex;
     platform::SocketFd fd;
     std::atomic<bool> cancel_in_flight{false};
+    Transaction* active_txn{nullptr};
+  };
+
+  struct ScopedActiveTransaction {
+    ScopedActiveTransaction(ReplySocket* socket, Transaction* txn)
+        : socket_(socket) {
+      if (socket_ != nullptr) {
+        socket_->SetActiveTransaction(txn);
+      }
+    }
+    ScopedActiveTransaction(const ScopedActiveTransaction&) = delete;
+    ScopedActiveTransaction& operator=(const ScopedActiveTransaction&) = delete;
+    ScopedActiveTransaction(ScopedActiveTransaction&&) = delete;
+    ScopedActiveTransaction& operator=(ScopedActiveTransaction&&) = delete;
+    ~ScopedActiveTransaction() { Reset(); }
+    void Reset() {
+      if (socket_ != nullptr) {
+        socket_->SetActiveTransaction(nullptr);
+        socket_ = nullptr;
+      }
+    }
+    ReplySocket* socket_{nullptr};
   };
 
   struct ActiveSelectStream {
@@ -1714,6 +1753,7 @@ class PostgresServer::
         std::chrono::steady_clock::now()};
     bool potential_commit{false};
     std::shared_ptr<ReplySocket> reply_socket{};
+    std::shared_ptr<ReplySocket> cancel_socket{};
   };
 
   struct ReadCompletion {
@@ -4388,7 +4428,8 @@ class PostgresServer::
       bool permit_deferred_commit = false, SqlEngine* pooled_engine = nullptr,
       size_t start_idx = 0,
       std::unique_ptr<TransactionContext> resumed_implicit = nullptr,
-      lsn_t initial_durability_target = 0) {
+      lsn_t initial_durability_target = 0,
+      ReplySocket* cancel_socket = nullptr) {
     // CREATE [TEMP] FUNCTION definitions are thread-local frontend state.
     // Scope them to this connection so a session cannot resolve another
     // session's function on the shared event-loop thread.
@@ -4410,6 +4451,19 @@ class PostgresServer::
     std::unique_ptr<TransactionContext> implicit = std::move(resumed_implicit);
     bool ok = true;
     for (size_t idx = start_idx; idx < statements.size(); ++idx) {
+      if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+        if (client.transaction) {
+          EndOpenBlockDdl(client);
+          AbortOpenTransaction(client);
+          if (client.transaction_status == 'T') {
+            client.transaction_status = 'E';
+          }
+        }
+        Queue(client, pgwire::ErrorResponse(
+                          "canceling statement due to user request", "57014"));
+        ok = false;
+        break;
+      }
       const pgwire::SqlStatement& statement = statements[idx];
       // COMMIT/ROLLBACK ends the previous block, but the remaining statements
       // still share a new implicit block until the message ends or another
@@ -4446,7 +4500,8 @@ class PostgresServer::
         client.session_has_temp_objects = true;
       }
       if (!ExecuteStatement(client, statement, implicit, pooled_engine,
-                            statements, idx + 1, earlier_pending)) {
+                            statements, idx + 1, earlier_pending,
+                            cancel_socket)) {
         ok = false;
         break;
       }
@@ -4516,7 +4571,8 @@ class PostgresServer::
       std::unique_ptr<TransactionContext>& implicit,
       SqlEngine* pooled_engine = nullptr,
       const std::vector<pgwire::SqlStatement>& statements = {},
-      size_t next_statement_idx = 0, size_t earlier_pending = 0) {
+      size_t next_statement_idx = 0, size_t earlier_pending = 0,
+      ReplySocket* cancel_socket = nullptr) {
     const std::string& sql = statement.text;
     const std::string command = UppercaseCommand(sql);
     if (IsBeginStatement(sql)) {
@@ -4745,12 +4801,14 @@ class PostgresServer::
 
     try {
       ScopedSqlCpuAffinity sql_affinity;
+      ScopedActiveTransaction active_txn_guard(cancel_socket, &context->txn_);
       std::optional<SqlEngine> local_engine;
       SqlEngine& engine = (pooled_engine != nullptr)
                               ? *pooled_engine
                               : local_engine.emplace(*database_);
       StatusOr<QueryResult> executed = ExecuteServerSql(engine, *context, sql);
       if (!executed.HasValue()) {
+        active_txn_guard.Reset();
         const std::string error = engine.LastError().empty()
                                       ? StatusMessage(executed.GetStatus())
                                       : engine.LastError();
@@ -4767,6 +4825,7 @@ class PostgresServer::
       std::optional<QueryResult> result;
       result.emplace(std::move(executed.Value()));
       if (!result->Statement()) {
+        active_txn_guard.Reset();
         result.reset();
         FailStatement(client, automatic, implicit,
                       "SQL statement type is unavailable", "XX000");
@@ -4788,8 +4847,9 @@ class PostgresServer::
         std::string wire;
         bool eof = false;
         const Status chunk_st = PullSelectWireChunk(
-            stream.get(), kClientStreamChunkBytes, &wire, &eof);
+            stream.get(), kClientStreamChunkBytes, &wire, &eof, cancel_socket);
         if (chunk_st != Status::kSuccess) {
+          active_txn_guard.Reset();
           stream->result.reset();
           stream.reset();
           FailStatement(client, automatic, implicit, chunk_st.GetMessage(),
@@ -4803,6 +4863,7 @@ class PostgresServer::
         // a read-only worker whose transaction rejects write intents. Keep
         // every WITH on the normal path, which handles both cases.
         if (!eof) {
+          active_txn_guard.Reset();
           if (automatic) {
             RecordReplyDependency(client, *automatic);
           }
@@ -4879,6 +4940,7 @@ class PostgresServer::
         int64_t affected_rows = 0;
         const Status drain_status = DrainCommandResult(*result, &affected_rows);
         if (drain_status != Status::kSuccess) {
+          active_txn_guard.Reset();
           result.reset();
           FailStatement(
               client, automatic, implicit,
@@ -4891,6 +4953,7 @@ class PostgresServer::
       // Tear the executor (and its pins/read-set) down before committing so
       // FailStatement/PreCommit below can never outlive their context.
       result.reset();
+      active_txn_guard.Reset();
       if (automatic) {
         RecordReplyDependency(client, *automatic);
         // Standalone statement in a transaction-control message: legacy
@@ -5043,9 +5106,9 @@ class PostgresServer::
         result_formats);
   }
 
-  static Status PullSelectWireChunk(ActiveSelectStream* stream,
-                                    size_t max_bytes, std::string* wire_out,
-                                    bool* eof_out) {
+  static Status PullSelectWireChunk(
+      ActiveSelectStream* stream, size_t max_bytes, std::string* wire_out,
+      bool* eof_out, const ReplySocket* cancel_socket = nullptr) {
     wire_out->clear();
     *eof_out = false;
     // The PostgreSQL wire count is uint16. Reject oversized projections here
@@ -5066,6 +5129,10 @@ class PostgresServer::
         wire_out->reserve(std::min<size_t>(max_bytes + 4096, 262144));
       }
       while (wire_out->size() < max_bytes) {
+        if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+          return StatusError(StatusCode::kQueryCanceled,
+                             "canceling statement due to user request");
+        }
         if (stream->chunk_row_offset >= stream->chunk_row_count) {
           stream->chunk_row_offset = 0;
           stream->chunk_row_count = stream->result->NextBatch(&stream->chunk);
@@ -5130,6 +5197,10 @@ class PostgresServer::
     }
     Row row;
     while (wire_out->size() < max_bytes) {
+      if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+        return StatusError(StatusCode::kQueryCanceled,
+                           "canceling statement due to user request");
+      }
       if (!stream->result->Next(&row)) {
         Status st = stream->result->GetStatus();
         if (st != Status::kSuccess) {
@@ -5245,8 +5316,7 @@ class PostgresServer::
       } else if (target.read_query_in_flight) {
         target.cancel_requested = true;
         if (target.reply_socket) {
-          target.reply_socket->cancel_in_flight.store(
-              true, std::memory_order_release);
+          target.reply_socket->Cancel();
         }
       } else {
         for (auto& [portal_name, portal] : target.portals) {
@@ -6419,6 +6489,7 @@ class PostgresServer::
                   .statements = statements,
                   .session = nullptr};
     task.plan_cache = std::move(client.plan_cache);
+    task.cancel_socket = client.reply_socket;
     if (client.output.empty() && !client.output_overflow) {
       task.reply_socket = client.reply_socket;
     }
@@ -6458,6 +6529,7 @@ class PostgresServer::
     client.read_query_in_flight = true;
     client.read_started_at = std::chrono::steady_clock::now();
     task.session = std::move(session);
+    task.cancel_socket = client.reply_socket;
     if (client.output.empty() && !client.output_overflow) {
       task.reply_socket = client.reply_socket;
     }
@@ -6691,59 +6763,77 @@ class PostgresServer::
       std::unique_ptr<ActiveSelectStream> active_stream;
       lsn_t read_target = 0;
       bool literal_constant = false;
-      try {
-        ScopedPreparedPlanSession plans(task.session
-                                            ? task.session->plan_cache.get()
-                                            : task.plan_cache.get());
-        if (task.session) {
-          ExecuteStatements(
-              *task.session, task.statements,
-              deferred_commits_enabled_.load(std::memory_order_acquire),
-              &pooled_engine);
-          response = std::move(task.session->output);
-          active_stream = std::move(task.session->active_stream);
-        } else {
-          auto read_res = ExecuteReadTask(
-              task.statements,
-              deferred_commits_enabled_.load(std::memory_order_acquire)
-                  ? &read_target
-                  : nullptr,
-              &literal_constant, &pooled_engine);
-          response = std::move(read_res.first);
-          active_stream = std::move(read_res.second);
-        }
-      } catch (const std::exception&) {
-        const Status failure = StatusFromCurrentException("read worker failed");
-        active_stream.reset();
+      const bool cancelled_before_start =
+          task.cancel_socket != nullptr && task.cancel_socket->IsCancelled();
+      if (cancelled_before_start) {
         if (task.session) {
           EndOpenBlockDdl(*task.session);
-          CleanupActiveStream(*task.session);
           AbortOpenTransaction(*task.session);
           if (task.session->transaction_status == 'T') {
             task.session->transaction_status = 'E';
           }
         }
         response = pgwire::ErrorResponse(
-            std::string("read worker failed: ") + failure.GetMessage(),
-            SqlStateForStatus(failure, "XX000"));
-        response += pgwire::ReadyForQuery(
-            task.session ? task.session->transaction_status : 'I');
-      } catch (...) {
-        const Status failure = StatusFromCurrentException("read worker failed");
-        active_stream.reset();
-        if (task.session) {
-          EndOpenBlockDdl(*task.session);
-          CleanupActiveStream(*task.session);
-          AbortOpenTransaction(*task.session);
-          if (task.session->transaction_status == 'T') {
-            task.session->transaction_status = 'E';
+                       "canceling statement due to user request", "57014") +
+                   pgwire::ReadyForQuery(
+                       task.session ? task.session->transaction_status : 'I');
+      } else {
+        try {
+          ScopedPreparedPlanSession plans(task.session
+                                              ? task.session->plan_cache.get()
+                                              : task.plan_cache.get());
+          if (task.session) {
+            ExecuteStatements(
+                *task.session, task.statements,
+                deferred_commits_enabled_.load(std::memory_order_acquire),
+                &pooled_engine, 0, nullptr, 0, task.cancel_socket.get());
+            response = std::move(task.session->output);
+            active_stream = std::move(task.session->active_stream);
+          } else {
+            auto read_res = ExecuteReadTask(
+                task.statements,
+                deferred_commits_enabled_.load(std::memory_order_acquire)
+                    ? &read_target
+                    : nullptr,
+                &literal_constant, &pooled_engine, task.cancel_socket.get());
+            response = std::move(read_res.first);
+            active_stream = std::move(read_res.second);
           }
+        } catch (const std::exception&) {
+          const Status failure =
+              StatusFromCurrentException("read worker failed");
+          active_stream.reset();
+          if (task.session) {
+            EndOpenBlockDdl(*task.session);
+            CleanupActiveStream(*task.session);
+            AbortOpenTransaction(*task.session);
+            if (task.session->transaction_status == 'T') {
+              task.session->transaction_status = 'E';
+            }
+          }
+          response = pgwire::ErrorResponse(
+              std::string("read worker failed: ") + failure.GetMessage(),
+              SqlStateForStatus(failure, "XX000"));
+          response += pgwire::ReadyForQuery(
+              task.session ? task.session->transaction_status : 'I');
+        } catch (...) {
+          const Status failure =
+              StatusFromCurrentException("read worker failed");
+          active_stream.reset();
+          if (task.session) {
+            EndOpenBlockDdl(*task.session);
+            CleanupActiveStream(*task.session);
+            AbortOpenTransaction(*task.session);
+            if (task.session->transaction_status == 'T') {
+              task.session->transaction_status = 'E';
+            }
+          }
+          response = pgwire::ErrorResponse(
+              std::string("read worker failed: ") + failure.GetMessage(),
+              SqlStateForStatus(failure, "XX000"));
+          response += pgwire::ReadyForQuery(
+              task.session ? task.session->transaction_status : 'I');
         }
-        response = pgwire::ErrorResponse(
-            std::string("read worker failed: ") + failure.GetMessage(),
-            SqlStateForStatus(failure, "XX000"));
-        response += pgwire::ReadyForQuery(
-            task.session ? task.session->transaction_status : 'I');
       }
       if (metrics_enabled_) {
         execution_ns_.fetch_add(
@@ -7082,7 +7172,8 @@ class PostgresServer::
   std::pair<std::string, std::unique_ptr<ActiveSelectStream>> ExecuteReadTask(
       const std::vector<pgwire::SqlStatement>& statements,
       lsn_t* reply_target = nullptr, bool* literal_constant = nullptr,
-      SqlEngine* pooled_engine = nullptr) {
+      SqlEngine* pooled_engine = nullptr,
+      ReplySocket* cancel_socket = nullptr) {
     ScopedSqlCpuAffinity sql_affinity;
     if (literal_constant != nullptr) {
       *literal_constant = false;
@@ -7093,9 +7184,16 @@ class PostgresServer::
     // consistent database image.
     std::unique_ptr<TransactionContext> context =
         std::make_unique<TransactionContext>(database_->BeginReadOnlyContext());
+    ScopedActiveTransaction active_txn_guard(cancel_socket, &context->txn_);
     bool ok = true;
     lsn_t observed_dependency = 0;
     for (size_t idx = 0; idx < statements.size(); ++idx) {
+      if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+        response += pgwire::ErrorResponse(
+            "canceling statement due to user request", "57014");
+        ok = false;
+        break;
+      }
       const pgwire::SqlStatement& statement = statements[idx];
       try {
         std::optional<SqlEngine> local_engine;
@@ -7130,8 +7228,9 @@ class PostgresServer::
         stream->result = std::make_unique<QueryResult>(std::move(result));
         std::string chunk_wire;
         bool eof = false;
-        const Status chunk_st = PullSelectWireChunk(
-            stream.get(), kClientStreamChunkBytes, &chunk_wire, &eof);
+        const Status chunk_st =
+            PullSelectWireChunk(stream.get(), kClientStreamChunkBytes,
+                                &chunk_wire, &eof, cancel_socket);
         if (chunk_st != Status::kSuccess) {
           stream->result.reset();
           response += pgwire::ErrorResponse(
@@ -7169,6 +7268,7 @@ class PostgresServer::
             }
           }
           response += chunk_wire;
+          active_txn_guard.Reset();
           stream->owned_txn = std::move(context);
           stream->in_statement_block = false;
           stream->statements =
@@ -7192,6 +7292,7 @@ class PostgresServer::
         break;
       }
     }
+    active_txn_guard.Reset();
     if (context && !context->IsFinished()) {
       if (ok) {
         Status commit = Status::kSuccess;
@@ -7672,6 +7773,17 @@ class PostgresServer::
     EndOpenBlockDdl(found->second);
     EndExtendedImplicitDdl(found->second);
     CleanupActiveStream(found->second);
+    if (found->second.read_query_in_flight) {
+      // Cancel any in-flight worker task immediately so the worker aborts its
+      // active query/transaction and releases write-intent locks and the
+      // worker thread promptly rather than running to completion as a ghost
+      // session. The orphaned completion path in ProcessReadCompletions /
+      // StopReadWorkers / PublishReadCompletion then discards the result.
+      found->second.cancel_requested = true;
+      if (found->second.reply_socket) {
+        found->second.reply_socket->Cancel();
+      }
+    }
     if (found->second.transaction && !read_workers_.empty() &&
         !found->second.session_has_temp_objects) {
       CloseTransactionPortals(found->second);
