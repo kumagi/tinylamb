@@ -4033,4 +4033,113 @@ TEST_F(QueryTest, GroupedSetOperationHonorsByNameAndRejectsCorresponding) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(QueryTest,
+       CorrelatedUnnestAndArrayTransformIncludeOuterArrayInCacheKey) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE mm (c INT64, arr ARRAY<INT64>);");
+  RunSql(ctx, *db_,
+         "INSERT INTO mm VALUES (1, [1]), (1, [1, 2]), (1, [1, 1, 2]);");
+
+  const auto unnest_eq_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT c, (SELECT COUNT(*) FROM UNNEST(arr) e WHERE e = c) "
+                  "FROM mm ORDER BY ARRAY_LENGTH(arr);");
+  const auto unnest_ge_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT c, (SELECT COUNT(*) FROM UNNEST(arr) e WHERE e >= c) "
+                  "FROM mm ORDER BY ARRAY_LENGTH(arr);");
+  const auto transform_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT c, ARRAY_TRANSFORM(arr, x -> x = c) "
+                  "FROM mm ORDER BY ARRAY_LENGTH(arr);");
+  const auto filter_rows =
+      RunPrepared(&engine, &ctx,
+                  "SELECT c, ARRAY_FILTER(arr, x -> x = c) "
+                  "FROM mm ORDER BY ARRAY_LENGTH(arr);");
+
+  EXPECT_EQ(unnest_eq_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})}),
+                              Row({Value(int64_t{1}), Value(int64_t{1})}),
+                              Row({Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_EQ(unnest_ge_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})}),
+                              Row({Value(int64_t{1}), Value(int64_t{2})}),
+                              Row({Value(int64_t{1}), Value(int64_t{3})})}));
+  ASSERT_EQ(transform_rows.size(), 3U);
+  EXPECT_EQ(transform_rows[0][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1})}));
+  EXPECT_EQ(transform_rows[1][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1}), Value(int64_t{0})}));
+  EXPECT_EQ(transform_rows[2][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1}), Value(int64_t{1}),
+                                Value(int64_t{0})}));
+  ASSERT_EQ(filter_rows.size(), 3U);
+  EXPECT_EQ(filter_rows[0][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1})}));
+  EXPECT_EQ(filter_rows[1][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1})}));
+  EXPECT_EQ(filter_rows[2][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1}), Value(int64_t{1})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, RecursiveCteParenthesizedSetOpAnchorMatchesUnparenthesized) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  const std::string unparen_sql =
+      "WITH RECURSIVE q1 AS ("
+      "  SELECT 1 AS n UNION ALL SELECT 20 "
+      "  UNION ALL SELECT n + 2 FROM q1 WHERE n < 60"
+      ") SELECT COUNT(*) FROM q1;";
+  const std::string paren_sql =
+      "WITH RECURSIVE q1 AS ("
+      "  (SELECT 1 AS n UNION ALL SELECT 20) "
+      "  UNION ALL SELECT n + 2 FROM q1 WHERE n < 60"
+      ") SELECT COUNT(*) FROM q1;";
+
+  const auto unparen_no_table = RunPrepared(&engine, &ctx, unparen_sql);
+  const auto paren_no_table = RunPrepared(&engine, &ctx, paren_sql);
+  RunSql(ctx, *db_, "CREATE TABLE q1 (n INT64);");
+  RunSql(ctx, *db_, "INSERT INTO q1 VALUES (100), (200), (300);");
+  const auto paren_with_table = RunPrepared(&engine, &ctx, paren_sql);
+
+  const std::vector<Row> expected{Row({Value(int64_t{52})})};
+  EXPECT_EQ(unparen_no_table, expected);
+  EXPECT_EQ(paren_no_table, expected);
+  EXPECT_EQ(paren_with_table, expected);
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, RecursiveCteVisibleInsideDerivedFromSubquery) {
+  TransactionContext ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  const std::string derived_sql =
+      "WITH RECURSIVE e AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM e WHERE n < 3"
+      ") SELECT * FROM (SELECT n FROM e) d ORDER BY n;";
+  const std::string nested_derived_sql =
+      "WITH RECURSIVE e AS ("
+      "  SELECT 1 AS n UNION ALL SELECT n + 1 FROM e WHERE n < 3"
+      ") SELECT * FROM (SELECT * FROM (SELECT n FROM e) d1) d2 ORDER BY n;";
+
+  const auto no_table_rows = RunPrepared(&engine, &ctx, derived_sql);
+  const auto no_table_nested_rows =
+      RunPrepared(&engine, &ctx, nested_derived_sql);
+  RunSql(ctx, *db_, "CREATE TABLE e (n INT64);");
+  RunSql(ctx, *db_, "INSERT INTO e VALUES (100), (200);");
+  const auto shadowed_rows = RunPrepared(&engine, &ctx, derived_sql);
+  const auto shadowed_nested_rows =
+      RunPrepared(&engine, &ctx, nested_derived_sql);
+
+  const std::vector<Row> expected{Row({Value(int64_t{1})}),
+                                  Row({Value(int64_t{2})}),
+                                  Row({Value(int64_t{3})})};
+  EXPECT_EQ(no_table_rows, expected);
+  EXPECT_EQ(no_table_nested_rows, expected);
+  EXPECT_EQ(shadowed_rows, expected);
+  EXPECT_EQ(shadowed_nested_rows, expected);
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

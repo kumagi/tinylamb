@@ -2485,7 +2485,11 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     if (statement.Sources().empty() ||
         std::ranges::any_of(statement.Sources(),
                             [](const SelectSource& source) {
-                              return source.query != nullptr;
+                              return source.query != nullptr ||
+                                     source.unnest != nullptr ||
+                                     source.is_lateral ||
+                                     source.sample.has_value() ||
+                                     source.vector_search.has_value();
                             }) ||
         !statement.UnionAll().empty() ||
         statement.GetSetOperationTree() != nullptr || statement.Qualify() ||
@@ -2899,6 +2903,22 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     }
     std::vector<Expression> correlated_expressions =
         SplitConjuncts(statement.WhereClause());
+    for (const SelectSource& src : statement.Sources()) {
+      if (src.join_condition) {
+        // BuildInput already evaluated join_condition against the first outer
+        // row's scope; if it references an outer column, this materialized
+        // source cannot be reused across different outer rows.
+        for (const ColumnName& column : src.join_condition->TouchedColumns()) {
+          if (column.name != "*" && !LocalColumnOffset(source.schema, column)) {
+            return std::nullopt;
+          }
+        }
+        correlated_expressions.push_back(src.join_condition);
+      }
+      if (src.unnest) {
+        correlated_expressions.push_back(src.unnest);
+      }
+    }
     for (const NamedExpression& item : statement.SelectList()) {
       correlated_expressions.push_back(item.expression);
     }
@@ -5376,6 +5396,29 @@ StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
     for (const SelectSource& source : current.Sources()) {
       collect_expression(source.join_condition);
       collect_expression(source.unnest);
+      if (source.query != nullptr) {
+        collect_statement(*source.query);
+      }
+    }
+    for (const auto& [_, with_query] : current.WithQueries()) {
+      if (with_query != nullptr) {
+        collect_statement(*with_query);
+      }
+    }
+    for (const auto& branch : current.UnionAll()) {
+      if (branch != nullptr) {
+        collect_statement(*branch);
+      }
+    }
+    if (const auto& tree = current.GetSetOperationTree(); tree != nullptr) {
+      if (tree->first != nullptr && tree->first.get() != &current) {
+        collect_statement(*tree->first);
+      }
+      for (const auto& branch : tree->branches) {
+        if (branch != nullptr && branch.get() != &current) {
+          collect_statement(*branch);
+        }
+      }
     }
   };
   collect_statement(statement);

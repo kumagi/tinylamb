@@ -2058,7 +2058,7 @@ TEST(PipelineP3bTest, DirectOocWindowAndSetOpSkewCoverage) {
       ASSERT_EQ(pct_disc_st, Status::kSuccess);
       ASSERT_EQ(pct_disc_out.size(), inputs.size());
       EXPECT_EQ(pct_disc_out.front()[5].type, ValueType::kInt64);
-      EXPECT_EQ(pct_disc_out.front()[5].value.int_value, 121);
+      EXPECT_EQ(pct_disc_out.front()[5].value.int_value, 120);
 
       EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
     }

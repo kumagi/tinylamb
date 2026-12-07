@@ -47,6 +47,8 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/column_value.hpp"
+#include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
@@ -56,6 +58,7 @@
 #include "recovery/recovery_manager.hpp"
 #include "server/postgres_protocol.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 #include "type/vector.hpp"
@@ -1708,10 +1711,13 @@ class PostgresServer::
       std::string query;
       std::vector<uint16_t> result_formats;
       std::optional<std::vector<ValueType>> result_column_types;
+      bool source_has_params{false};
       bool described{false};
       bool is_select{false};
       bool completed{false};
+      bool completed_empty_query{false};
       bool cancelled{false};
+      std::string completed_tag;
       std::unique_ptr<ActiveSelectStream> stream;
     };
 
@@ -1977,6 +1983,121 @@ class PostgresServer::
                                   std::string_view sqlstate) {
     const std::string fatal = pgwire::ErrorResponse(message, sqlstate, "FATAL");
     (void)platform::SendNoSignal(fd, fatal.data(), fatal.size());
+  }
+
+  static ValueType TypeTagToValueType(TypeTag tag) {
+    switch (tag) {
+      case TypeTag::kInteger:
+      case TypeTag::kBigInt:
+        return ValueType::kInt64;
+      case TypeTag::kDouble:
+        return ValueType::kDouble;
+      case TypeTag::kVarChar:
+        return ValueType::kVarChar;
+      case TypeTag::kDate:
+        return ValueType::kDate;
+      case TypeTag::kBytes:
+        return ValueType::kBytes;
+      case TypeTag::kArray:
+        return ValueType::kArray;
+      default:
+        return ValueType::kNull;
+    }
+  }
+
+  // Fills unresolved (kNull) expression column types from the parsed SELECT
+  // list's static expression types, and prevents dummy/bound parameter literals
+  // from leaking into unaliased column names.
+  void ResolveDescribeMetadata(std::string_view sql, TransactionContext& ctx,
+                               bool source_has_params,
+                               std::vector<std::string>* column_names,
+                               std::vector<ValueType>* column_types) const {
+    const bool need_types = column_types != nullptr &&
+                            std::ranges::any_of(*column_types, [](ValueType t) {
+                              return t == ValueType::kNull;
+                            });
+    const bool need_names =
+        source_has_params && column_names != nullptr && !column_names->empty();
+    if (!need_types && !need_names) {
+      return;
+    }
+    const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return;
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue() || ast.Value() == nullptr) {
+      return;
+    }
+    const std::string_view visit_sql =
+        parsed.source_sql.empty() ? sql : std::string_view(parsed.source_sql);
+    auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
+    if (!visited.HasValue() || visited.Value() == nullptr ||
+        visited.Value()->Type() != StatementType::kSelect) {
+      return;
+    }
+    const auto& select = static_cast<const SelectStatement&>(*visited.Value());
+    const bool has_star = std::ranges::any_of(
+        select.SelectList(), [](const NamedExpression& item) {
+          return item.expression &&
+                 item.expression->Type() == TypeTag::kColumnValue &&
+                 item.expression->AsColumnValue().GetColumnName().name == "*";
+        });
+    if (has_star) {
+      return;
+    }
+    if (need_names && select.SelectList().size() == column_names->size()) {
+      for (size_t i = 0; i < column_names->size(); ++i) {
+        const NamedExpression& item = select.SelectList()[i];
+        if (!item.name.empty()) {
+          continue;
+        }
+        if (item.expression &&
+            item.expression->Type() == TypeTag::kColumnValue) {
+          continue;
+        }
+        (*column_names)[i] = "?column?";
+      }
+    }
+    if (!need_types || select.SelectList().size() != column_types->size()) {
+      return;
+    }
+    std::vector<Column> input_columns;
+    for (const SelectSource& src : select.Sources()) {
+      if (src.table.empty() || src.table.find('`') != std::string::npos) {
+        continue;
+      }
+      const std::string qualifier = src.alias.empty() ? src.table : src.alias;
+      SqlEngine schema_engine(*database_);
+      StatusOr<QueryResult> tbl_res = ExecuteServerSql(
+          schema_engine, ctx, "SELECT * FROM `" + src.table + "` LIMIT 0");
+      if (!tbl_res.HasValue()) {
+        continue;
+      }
+      for (Column col : tbl_res.Value().Columns()) {
+        col.Name().schema = qualifier;
+        input_columns.push_back(std::move(col));
+      }
+    }
+    const Schema input_schema("", std::move(input_columns));
+    for (size_t i = 0; i < column_types->size(); ++i) {
+      if ((*column_types)[i] != ValueType::kNull) {
+        continue;
+      }
+      const Expression& expr = select.SelectList()[i].expression;
+      if (!expr) {
+        continue;
+      }
+      try {
+        const ValueType inferred =
+            TypeTagToValueType(expr->ResultType(input_schema).GetType());
+        if (inferred != ValueType::kNull) {
+          (*column_types)[i] = inferred;
+        }
+      } catch (const std::exception&) {
+        // Leave as kNull (text fallback) if static typing cannot resolve.
+      }
+    }
   }
 
   static bool ResultTypesMatch(const std::vector<ValueType>& expected,
@@ -3267,7 +3388,11 @@ class PostgresServer::
             } else if (const auto stmt_type = executed.Value().Statement();
                        stmt_type.has_value() &&
                        *stmt_type == StatementType::kSelect) {
-              result_column_types = executed.Value().ColumnTypes();
+              std::vector<ValueType> probed = executed.Value().ColumnTypes();
+              ResolveDescribeMetadata(probe_sql, *ctx,
+                                      /*source_has_params=*/false, nullptr,
+                                      &probed);
+              result_column_types = std::move(probed);
             }
           } catch (const std::exception&) {
             const Status failure =
@@ -3418,6 +3543,7 @@ class PostgresServer::
     portal.query = std::move(bound_query);
     portal.result_formats = std::move(msg.result_formats);
     portal.result_column_types = it->second.result_column_types;
+    portal.source_has_params = (expected_params > 0);
     if (auto existing = client.portals.find(msg.portal_name);
         existing != client.portals.end()) {
       AbortStream(client, existing->second.stream);
@@ -3573,12 +3699,15 @@ class PostgresServer::
           if (result.Statement() &&
               *result.Statement() == StatementType::kSelect) {
             is_select = true;
-            col_count = result.ColumnNames().size();
+            std::vector<std::string> col_names = result.ColumnNames();
+            col_count = col_names.size();
             probed_types = result.ColumnTypes();
+            ResolveDescribeMetadata(probe_sql, *ctx,
+                                    /*source_has_params=*/param_count > 0,
+                                    &col_names, &probed_types);
             if (col_count <= std::numeric_limits<uint16_t>::max()) {
               row_desc_wire = pgwire::RowDescription(BuildColumnDescriptions(
-                  result.ColumnNames(), Row(), col_count, probed_types,
-                  result.Columns()));
+                  col_names, Row(), col_count, probed_types, result.Columns()));
             }
           }
         }
@@ -3691,13 +3820,25 @@ class PostgresServer::
         if (result.Statement() &&
             *result.Statement() == StatementType::kSelect) {
           is_select = true;
-          col_count = result.ColumnNames().size();
+          std::vector<std::string> col_names = result.ColumnNames();
+          col_count = col_names.size();
           probed_types = result.ColumnTypes();
+          ResolveDescribeMetadata(probe_sql, *ctx, portal.source_has_params,
+                                  &col_names, &probed_types);
+          if (portal.result_column_types.has_value() &&
+              portal.result_column_types->size() == probed_types.size()) {
+            for (size_t i = 0; i < probed_types.size(); ++i) {
+              if (probed_types[i] == ValueType::kNull &&
+                  (*portal.result_column_types)[i] != ValueType::kNull) {
+                probed_types[i] = (*portal.result_column_types)[i];
+              }
+            }
+          }
           const bool formats_ok = portal.result_formats.size() <= 1 ||
                                   portal.result_formats.size() == col_count;
           if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
             row_desc_wire = pgwire::RowDescription(
-                BuildColumnDescriptions(result.ColumnNames(), Row(), col_count,
+                BuildColumnDescriptions(col_names, Row(), col_count,
                                         probed_types, result.Columns()),
                 portal.result_formats);
           }
@@ -3774,10 +3915,17 @@ class PostgresServer::
       return;
     }
     if (portal.completed) {
-      FailExtendedProtocol(
-          client,
-          "portal \"" + msg.portal_name + "\" has already been completed",
-          "55000");
+      // PostgreSQL Extended Query protocol: a completed portal remains valid
+      // until closed or end of transaction; subsequent Execute returns an empty
+      // result without error or aborting an active transaction block.
+      if (portal.completed_empty_query) {
+        Queue(client, pgwire::EmptyQueryResponse());
+      } else {
+        Queue(client, pgwire::CommandComplete(
+                          portal.completed_tag.empty()
+                              ? std::string_view("SELECT 0")
+                              : std::string_view(portal.completed_tag)));
+      }
       return;
     }
 
@@ -3874,6 +4022,7 @@ class PostgresServer::
               if (client.reply_durability_target > database_->DurableWalLSN()) {
                 const bool in_client_txn = stream->in_client_txn;
                 portal.completed = true;
+                portal.completed_tag = "SELECT 0";
                 if (EnqueueStreamDurabilityWait(
                         client, client.reply_durability_target, &wire, nullptr,
                         in_client_txn, /*emit_rfq=*/false,
@@ -3891,6 +4040,7 @@ class PostgresServer::
               }
               client.reply_durability_target = 0;
               portal.completed = true;
+              portal.completed_tag = "SELECT 0";
               Queue(client, wire);
               return;
             }
@@ -3983,6 +4133,7 @@ class PostgresServer::
           if (client.reply_durability_target > database_->DurableWalLSN()) {
             const bool in_client_txn = stream->in_client_txn;
             portal.completed = true;
+            portal.completed_tag = "SELECT 0";
             if (EnqueueStreamDurabilityWait(
                     client, client.reply_durability_target, &wire, nullptr,
                     in_client_txn, /*emit_rfq=*/false,
@@ -4000,6 +4151,7 @@ class PostgresServer::
           }
           client.reply_durability_target = 0;
           portal.completed = true;
+          portal.completed_tag = "SELECT 0";
           Queue(client, wire);
           return;
         }
@@ -4065,6 +4217,7 @@ class PostgresServer::
         if (client.reply_durability_target > database_->DurableWalLSN()) {
           const bool in_client_txn = stream->in_client_txn;
           portal.completed = true;
+          portal.completed_tag = "SELECT 0";
           if (EnqueueStreamDurabilityWait(
                   client, client.reply_durability_target, &wire, &stream,
                   in_client_txn, /*emit_rfq=*/false,
@@ -4086,6 +4239,7 @@ class PostgresServer::
           client.output_offset = 0;
         }
         portal.completed = true;
+        portal.completed_tag = "SELECT 0";
         Queue(client, wire);
         client.active_stream = std::move(stream);
         return;
@@ -4105,6 +4259,7 @@ class PostgresServer::
       if (client.reply_durability_target > database_->DurableWalLSN()) {
         const bool in_client_txn = stream->in_client_txn;
         portal.completed = true;
+        portal.completed_tag = "SELECT 0";
         if (EnqueueStreamDurabilityWait(
                 client, client.reply_durability_target, &wire, nullptr,
                 in_client_txn, /*emit_rfq=*/false,
@@ -4121,6 +4276,7 @@ class PostgresServer::
       }
       client.reply_durability_target = 0;
       portal.completed = true;
+      portal.completed_tag = "SELECT 0";
       Queue(client, wire);
     };
 
@@ -4145,6 +4301,7 @@ class PostgresServer::
     }
     if (split.Value().empty()) {
       portal.completed = true;
+      portal.completed_empty_query = true;
       Queue(client, pgwire::EmptyQueryResponse());
       return;
     }
@@ -4168,6 +4325,7 @@ class PostgresServer::
       }
       if (client.transaction_status == 'E') {
         portal.completed = true;
+        portal.completed_tag = "BEGIN";
         Queue(client, pgwire::NoticeResponse(
                           "there is already a transaction in progress", "25001",
                           "WARNING"));
@@ -4202,6 +4360,7 @@ class PostgresServer::
       }
       client.transaction_status = 'T';
       portal.completed = true;
+      portal.completed_tag = "BEGIN";
       Queue(client, pgwire::CommandComplete("BEGIN"));
       return;
     }
@@ -4210,6 +4369,7 @@ class PostgresServer::
                                  client.extended_implicit_txn == nullptr &&
                                  client.transaction_status != 'E';
       portal.completed = true;
+      portal.completed_tag = "ROLLBACK";
       AbortOpenTransaction(client);
       AbortExtendedImplicitTransaction(client);
       EndOpenBlockDdl(client);
@@ -4225,6 +4385,7 @@ class PostgresServer::
     if (command == "COMMIT" || command == "END") {
       if (client.transaction_status == 'E') {
         portal.completed = true;
+        portal.completed_tag = "ROLLBACK";
         EndOpenBlockDdl(client);
         client.transaction_status = 'I';
         Queue(client, pgwire::CommandComplete("ROLLBACK"));
@@ -4233,6 +4394,7 @@ class PostgresServer::
       const bool no_open_block = client.transaction == nullptr &&
                                  client.extended_implicit_txn == nullptr;
       portal.completed = true;
+      portal.completed_tag = "COMMIT";
       std::unique_ptr<TransactionContext>& active_txn =
           client.transaction ? client.transaction
                              : client.extended_implicit_txn;
@@ -4289,6 +4451,7 @@ class PostgresServer::
     }
     if (command == "SET") {
       portal.completed = true;
+      portal.completed_tag = "SET";
       std::unique_ptr<TransactionContext> no_implicit;
       std::string set_error;
       std::string set_sqlstate;
@@ -4396,14 +4559,27 @@ class PostgresServer::
             expected_types = &*stmt_types;
           }
         }
+        std::vector<std::string> col_names = result->ColumnNames();
+        std::vector<ValueType> col_types = result->ColumnTypes();
+        ResolveDescribeMetadata(stmt.text, *context, portal.source_has_params,
+                                &col_names, &col_types);
         if (expected_types != nullptr &&
-            !ResultTypesMatch(*expected_types, result->ColumnTypes())) {
+            !ResultTypesMatch(*expected_types, col_types)) {
           fail_exec("cached plan must not change result type", "XX000");
           return;
         }
+        if (expected_types != nullptr &&
+            expected_types->size() == col_types.size()) {
+          for (size_t i = 0; i < col_types.size(); ++i) {
+            if (col_types[i] == ValueType::kNull &&
+                (*expected_types)[i] != ValueType::kNull) {
+              col_types[i] = (*expected_types)[i];
+            }
+          }
+        }
         auto stream = std::make_unique<ActiveSelectStream>();
-        stream->column_names = result->ColumnNames();
-        stream->column_types = result->ColumnTypes();
+        stream->column_names = std::move(col_names);
+        stream->column_types = std::move(col_types);
         stream->columns = result->Columns();
         stream->result_formats = portal.result_formats;
         stream->emit_row_description = !(portal.described && portal.is_select);
@@ -4434,6 +4610,7 @@ class PostgresServer::
         return;
       }
       portal.completed = true;
+      portal.completed_tag = CommandTag(type, 0);
       Queue(client, pgwire::CommandComplete(CommandTag(type, affected_rows)));
     } catch (const std::exception&) {
       const Status failure =

@@ -3718,8 +3718,8 @@ TEST(PostgresServerExtraTest,
   EXPECT_NE(ReadUntilReady(fd).find("34000"), std::string::npos);
 
   // Wrong param count (08P01), missing statement on Bind/Describe (26000),
-  // result-format mismatch on Bind (08P01), and re-executing completed portal
-  // (55000).
+  // result-format mismatch on Bind (08P01), and re-executing a completed portal
+  // returns an empty result (SELECT 0) without error.
   ASSERT_TRUE(SendAll(fd, make_bind("px", "s1", {"1"}) + frame('S', {})));
   EXPECT_NE(ReadUntilReady(fd).find("08P01"), std::string::npos);
 
@@ -3736,7 +3736,10 @@ TEST(PostgresServerExtraTest,
   ASSERT_TRUE(SendAll(fd, make_parse("sok", "SELECT id, v FROM ext_t") +
                               make_bind("pok", "sok", {}) + make_exec("pok") +
                               make_exec("pok") + frame('S', {})));
-  EXPECT_NE(ReadUntilReady(fd).find("55000"), std::string::npos);
+  const std::string reexec_reply = ReadUntilReady(fd);
+  EXPECT_EQ(reexec_reply.find("55000"), std::string::npos) << reexec_reply;
+  EXPECT_NE(reexec_reply.find("SELECT 0"), std::string::npos) << reexec_reply;
+  EXPECT_EQ(ReadyForQueryStatus(reexec_reply), 'I');
 
   // Read-only transaction DML rejection (25006) puts connection in 'E' state.
   ASSERT_TRUE(SendAll(fd, QueryMessage("BEGIN READ ONLY;")));

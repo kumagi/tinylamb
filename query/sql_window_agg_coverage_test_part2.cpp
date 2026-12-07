@@ -1495,4 +1495,53 @@ TEST_F(AggSmallCov, PercentileDiscSupportsDateStringAndBoolInputs) {
   EXPECT_EQ(agg_res[0][2], win_res[0][2]);
 }
 
+TEST_F(AggSmallCov, PercentileDiscUsesGoogleSqlCumeDistRank) {
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "CREATE TABLE disc_rank (x INT64);")
+                  .HasValue());
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "INSERT INTO disc_rank VALUES (4), (1), (3), (2);")
+                  .HasValue());
+  ASSERT_TRUE(TryRunSql(engine_.get(), context_.get(),
+                        "CREATE TABLE disc_nulls (s STRING);")
+                  .HasValue());
+  ASSERT_TRUE(
+      TryRunSql(engine_.get(), context_.get(),
+                "INSERT INTO disc_nulls VALUES ('c'), (NULL), ('b'), ('a');")
+          .HasValue());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, agg_res,
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT PERCENTILE_DISC(x, 0.0), PERCENTILE_DISC(x, 0.25), "
+                "PERCENTILE_DISC(x, 0.5), PERCENTILE_DISC(x, 0.75), "
+                "PERCENTILE_DISC(x, 1.0) FROM disc_rank;"));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, win_res,
+                        TryRunSql(engine_.get(), context_.get(),
+                                  "SELECT PERCENTILE_DISC(x, 0.0) OVER (), "
+                                  "PERCENTILE_DISC(x, 0.25) OVER (), "
+                                  "PERCENTILE_DISC(x, 0.5) OVER (), "
+                                  "PERCENTILE_DISC(x, 0.75) OVER (), "
+                                  "PERCENTILE_DISC(x, 1.0) OVER () "
+                                  "FROM disc_rank LIMIT 1;"));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, respect_nulls_res,
+      TryRunSql(engine_.get(), context_.get(),
+                "SELECT PERCENTILE_DISC(s, 0.5 RESPECT NULLS) OVER () "
+                "FROM disc_nulls LIMIT 1;"));
+
+  ASSERT_EQ(agg_res.size(), 1U);
+  ASSERT_EQ(win_res.size(), 1U);
+  EXPECT_EQ(agg_res[0][0], Value(int64_t{1}));
+  EXPECT_EQ(agg_res[0][1], Value(int64_t{1}));
+  EXPECT_EQ(agg_res[0][2], Value(int64_t{2}));
+  EXPECT_EQ(agg_res[0][3], Value(int64_t{3}));
+  EXPECT_EQ(agg_res[0][4], Value(int64_t{4}));
+  for (size_t i = 0; i < 5U; ++i) {
+    EXPECT_EQ(win_res[0][i], agg_res[0][i]) << "col=" << i;
+  }
+  ASSERT_EQ(respect_nulls_res.size(), 1U);
+  EXPECT_EQ(respect_nulls_res[0][0], Value("a"));
+}
+
 }  // namespace tinylamb

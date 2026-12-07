@@ -2531,9 +2531,22 @@ class SkewCallStream {
                            "PERCENTILE argument must be between 0 and 1");
       }
 
-      const double rank = p * static_cast<double>(total_frame_count - 1);
-      const auto lo_idx = static_cast<uint64_t>(std::floor(rank));
-      const auto hi_idx = static_cast<uint64_t>(std::ceil(rank));
+      double rank = 0.0;
+      uint64_t lo_idx = 0;
+      uint64_t hi_idx = 0;
+      if (fn == "PERCENTILE_DISC") {
+        // GoogleSQL PERCENTILE_DISC returns the first value with
+        // cume_dist >= p, i.e. 0-based index max(1, ceil(p * n)) - 1.
+        const double disc_pos =
+            std::ceil(p * static_cast<double>(total_frame_count));
+        hi_idx = disc_pos <= 1.0 ? 0
+                                 : std::min(static_cast<uint64_t>(disc_pos) - 1,
+                                            total_frame_count - 1);
+      } else {
+        rank = p * static_cast<double>(total_frame_count - 1);
+        lo_idx = static_cast<uint64_t>(std::floor(rank));
+        hi_idx = static_cast<uint64_t>(std::ceil(rank));
+      }
 
       Value lo_val;
       std::optional<double> lo_parsed;

@@ -3242,6 +3242,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
   for (const SelectSource& source : select.Sources()) {
     if (!source.unnest && !source.query && !source.table.empty() &&
         !select.IsRecursiveWith(source.table)) {
+      if (select.WithQueries().contains(source.table)) {
+        return StatusError(StatusCode::kNotImplemented,
+                           "non-recursive CTE " + source.table +
+                               " needs the relational route");
+      }
       const std::string relation =
           source.alias.empty() ? source.table : source.alias;
       table_relations.push_back(relation);
@@ -3264,6 +3269,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
   size_t rec_cte_idx = 0;
   for (const SelectSource& source : select.Sources()) {
     if (source.unnest) {
+      if (!select.WithQueries().empty() &&
+          relational_detail::ContainsQuery(source.unnest)) {
+        return StatusError(StatusCode::kNotImplemented,
+                           "UNNEST subquery with outer CTEs needs the "
+                           "relational route");
+      }
       if (current_group == cascades::kInvalidGroup) {
         current_group = memo.EnsureDerivedGroup({}, "dummy");
         memo.AddExpression(
@@ -3289,6 +3300,16 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
       memo.AddExpression(next_group, std::move(logical));
       current_group = next_group;
     } else if (source.query) {
+      if (!select.WithQueries().empty()) {
+        // ApplyExecutor runs derived sources with an empty CTE map, so any
+        // outer WITH/WITH RECURSIVE entry would be invisible (or silently
+        // shadowed by a same-named base table). Fall back to the
+        // dependency-ordered relational route, which threads the CTE map
+        // through derived FROM subqueries (including nested ones).
+        return StatusError(StatusCode::kNotImplemented,
+                           "derived source with outer CTEs needs the "
+                           "relational route");
+      }
       if (current_group == cascades::kInvalidGroup) {
         current_group = memo.EnsureDerivedGroup({}, "dummy");
         memo.AddExpression(
