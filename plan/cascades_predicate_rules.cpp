@@ -35,6 +35,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -48,6 +49,44 @@ namespace tinylamb::cascades::rule_detail {
 constexpr size_t kConstantUnnestValuesThreshold = 1024;
 
 namespace {
+
+bool MemoColumnHasCaseInsensitiveCollation(const Memo& memo,
+                                           const ColumnName& col,
+                                           const Schema& fallback_schema) {
+  auto is_ci = [](const Column& column) {
+    return CollationOf(column.GetCollation()) == Collation::kCaseInsensitive;
+  };
+  if (col.name.empty() || col.name == "*") {
+    return false;
+  }
+  const auto& schemas = memo.GetTableSchemas();
+  if (!col.schema.empty()) {
+    const auto it = schemas.find(col.schema);
+    if (it != schemas.end()) {
+      const int off = it->second.Offset(ColumnName("", col.name));
+      if (off >= 0) {
+        return is_ci(it->second.GetColumn(static_cast<size_t>(off)));
+      }
+    }
+  } else {
+    for (const auto& [rel, schema] : schemas) {
+      const int off = schema.Offset(ColumnName("", col.name));
+      if (off >= 0 && is_ci(schema.GetColumn(static_cast<size_t>(off)))) {
+        return true;
+      }
+    }
+  }
+  const int off = fallback_schema.Offset(col);
+  if (off >= 0) {
+    return is_ci(fallback_schema.GetColumn(static_cast<size_t>(off)));
+  }
+  const int unqualified_off = fallback_schema.Offset(ColumnName("", col.name));
+  if (unqualified_off >= 0) {
+    return is_ci(
+        fallback_schema.GetColumn(static_cast<size_t>(unqualified_off)));
+  }
+  return false;
+}
 
 bool ExtendedHasTrailingUnescapedBackslash(std::string_view pattern) {
   size_t count = 0;
@@ -1606,6 +1645,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
         }
         const Value& first_val = in_values.front();
         if (first_val.Collation() != 0 ||
+            MemoColumnHasCaseInsensitiveCollation(memo, *target_col,
+                                                  expression.output_schema) ||
             std::ranges::any_of(in_values, [&](const Value& v) {
               return v.Collation() != 0 ||
                      v.IsUnsigned() != first_val.IsUnsigned() ||
@@ -1766,8 +1807,10 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                       ResolveMemoColumnType(memo, col_name);
                   const bool type_safe =
                       !col_type.has_value() || *col_type == k.type;
-                  if (type_safe && !k.IsNull() && !bound.IsNull() &&
-                      k.type == bound.type &&
+                  const bool col_is_ci = MemoColumnHasCaseInsensitiveCollation(
+                      memo, col_name, expression.output_schema);
+                  if (type_safe && !col_is_ci && !k.IsNull() &&
+                      !bound.IsNull() && k.type == bound.type &&
                       k.IsUnsigned() == bound.IsUnsigned() &&
                       k.Collation() == 0 && bound.Collation() == 0) {
                     const StatusOr<Value> eval =
@@ -2684,26 +2727,18 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             if (!other_not_null) {
               continue;
             }
+            // Any single-relation predicate on the other side already lives in
+            // the other-side group's scan filter (push_selection_through_join
+            // merges it there). Such a filter can drop the matching row that
+            // either the catalog FK certificate or the unfiltered snapshot
+            // containment scan proved, causing a pushed TopN prefix to emit
+            // fewer rows than the plain join. Reject any filtered other side.
+            if (memo.Get(other_id).filter) {
+              continue;
+            }
             // At least one match per pushed row: snapshot proof or FOREIGN KEY.
             bool proven = memo.IsProvenOneToOne(pushed_rel, other_rel);
             if (!proven) {
-              // The declared-FK fallback below is scan-free: it trusts the
-              // catalog, so it cannot look at the rows that actually survive
-              // on the other side. Any single-relation predicate of the query
-              // already lives in the other-side group's scan filter
-              // (push_selection_through_join merges it there), and such a
-              // filter can remove exactly the row the FOREIGN KEY
-              // certificate guarantees -- `WHERE b.v > 5` on b drops the
-              // guaranteed parent, so a fact row inside the pushed
-              // top-(limit+offset) prefix would emit a row the plain join
-              // filters away. The other side must therefore be
-              // filter-free for the FK fallback; the snapshot proof
-              // (MarkProvenOneToOneJoins) is the filter-aware alternative,
-              // and its own WHERE gate keeps it to predicates that cannot
-              // rescue a filtered other side.
-              if (memo.Get(other_id).filter) {
-                continue;
-              }
               const std::vector<LogicalExpression> pushed_exprs =
                   memo.Get(pushed_id).expressions;
               for (const auto& candidate : pushed_exprs) {
@@ -2964,11 +2999,11 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
             if (!other_not_null) {
               continue;
             }
+            if (memo.Get(other_id).filter) {
+              continue;
+            }
             bool proven = memo.IsProvenOneToOne(pushed_rel, other_rel);
             if (!proven) {
-              if (memo.Get(other_id).filter) {
-                continue;
-              }
               const std::vector<LogicalExpression> pushed_exprs =
                   memo.Get(pushed_id).expressions;
               for (const auto& candidate : pushed_exprs) {

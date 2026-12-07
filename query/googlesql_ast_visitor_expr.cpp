@@ -889,6 +889,42 @@ Expression WrapIfBoolean(Expression expr, const GoogleSqlAstNode& node) {
   return expr;
 }
 
+bool IsBooleanForJsonAstNode(const GoogleSqlAstNode& node) {
+  if (IsPredicateAstNode(node)) {
+    return true;
+  }
+  if (node.kind == "FunctionCall") {
+    const GoogleSqlAstNode* fn_path = node.Child("PathExpression");
+    if (fn_path != nullptr) {
+      auto path_or = Path(*fn_path);
+      if (path_or.HasValue()) {
+        const std::string fn_name = Lower(path_or.MoveValue());
+        if (fn_name == "bool" || fn_name == "lax_bool" ||
+            fn_name == "safe.bool" || fn_name == "safe.lax_bool") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+Expression WrapIfBooleanForJson(Expression expr, const GoogleSqlAstNode& node) {
+  if (!IsBooleanForJsonAstNode(node)) {
+    return expr;
+  }
+  if (expr && expr->Type() == TypeTag::kConstantValue) {
+    Value v = expr->AsConstantValue().GetValue();
+    if (v.type == ValueType::kInt64) {
+      return ConstantValueExp(
+          Value(v.value.int_value != 0 ? int64_t{1} : int64_t{0})
+              .WithCollation(4));
+    }
+    return expr;
+  }
+  return FunctionCallExp("__bool_tag__", {std::move(expr)});
+}
+
 // Validate cast coercibility for literal struct sources. Anything not
 // statically checkable is left to the existing runtime behavior untouched.
 Status ValidateStructCastCoercibility(const GoogleSqlAstNode& node, bool safe) {
@@ -1722,6 +1758,10 @@ StatusOr<Expression> VisitFunction(
     Expression arg = std::move(hv65853_0);
     if (name == "concat" || name == "safe.concat") {
       arg = WrapIfBoolean(std::move(arg), child);
+    } else if (arguments.empty() &&
+               (name == "to_json" || name == "safe.to_json" ||
+                name == "to_json_string" || name == "safe.to_json_string")) {
+      arg = WrapIfBooleanForJson(std::move(arg), child);
     }
     arguments.push_back(std::move(arg));
   }
@@ -4847,6 +4887,9 @@ StatusOr<Expression> VisitExpression(
       return ConstantValueExp(Value(
           UpperCopy(node.children[0]->detail) == "TRUE" ? "true" : "false"));
     }
+    if (upper_type == "JSON") {
+      child = WrapIfBooleanForJson(std::move(child), *node.children[0]);
+    }
 
     // Reading an integer back out of an enum-valued string is handled at
     // runtime: CastValue resolves registry member names to their ordinals
@@ -4930,15 +4973,20 @@ StatusOr<Expression> VisitExpression(
           // Folding it at visit time would freeze one value for every row and
           // for every template replay; defer it to runtime like an
           // unevaluable aggregate/subquery instead.
-          field.deferred = val_expr;
+          field.deferred = WrapIfBooleanForJson(std::move(val_expr), *arg_node);
         } else if (val_expr) {
           StatusOr<Value> v_or = val_expr->TryEvaluate(Row(), Schema());
           if (v_or.HasValue()) {
             field.folded = v_or.MoveValue();
+            if (IsBooleanForJsonAstNode(*arg_node) &&
+                field.folded.type == ValueType::kInt64) {
+              field.folded.SetCollation(4);
+            }
           } else {
             // Aggregates and subqueries cannot be evaluated at visit time;
             // defer the field to runtime via the __struct_json__ path.
-            field.deferred = val_expr;
+            field.deferred =
+                WrapIfBooleanForJson(std::move(val_expr), *arg_node);
           }
         }
       }

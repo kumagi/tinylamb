@@ -1744,7 +1744,10 @@ lsn_t Logger::LowestRetainedLSN() const {
 
 void Logger::DrainAndStopWorker() {
   std::unique_lock enq_lk{enqueue_latch_};
-  finish_.store(true, std::memory_order_release);
+  {
+    std::scoped_lock lock(durable_mu_);
+    finish_.store(true, std::memory_order_release);
+  }
   durable_cv_.notify_all();
   NotifyWorker();
   while (!failed_.load(std::memory_order_acquire) &&

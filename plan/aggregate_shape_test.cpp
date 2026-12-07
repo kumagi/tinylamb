@@ -1584,18 +1584,25 @@ TEST(TopNEmitRowCountTest, ZeroLimitWithTiesEstimatesZero) {
   EXPECT_EQ(TopNPlan(input, keys, 0, 4, true).EmitRowCount(), 0U);
 }
 
-TEST(TopNEmitRowCountTest, PriorOffsetIsIncludedInTheEstimate) {
-  const Plan input = LeafWith(std::vector<Row>(10));
+TEST(TopNEmitRowCountTest, PriorOffsetIsAlreadySkippedByChild) {
+  const Plan input = LeafWith(std::vector<Row>(15));
   const Expression key = ColumnValueExp(ColumnName("k"));
   const std::vector<TopNKey> keys{{key, true, std::nullopt}};
-  // An outer LIMIT consumed 4 rows before this TopN applies its own offset 3.
-  EXPECT_EQ(TopNPlan(input, keys, /*limit=*/2, /*offset=*/3,
-                     /*with_ties=*/false, /*prior_offset=*/4)
+
+  // Halo TopN: inner TopN already skipped prior_offset=5 rows, so `input` has
+  // halo_count=15 rows and only this node's own offset=5 applies to `input`.
+  const TopNPlan halo_topn(input, keys, /*limit=*/10, /*offset=*/5,
+                           /*with_ties=*/false, /*prior_offset=*/5);
+
+  EXPECT_EQ(halo_topn.EmitRowCount(), 10U);
+  EXPECT_TRUE(halo_topn.EnforcesLimit(10, 10));
+  EXPECT_EQ(TopNPlan(input, keys, 10, 5, /*with_ties=*/true, /*prior_offset=*/5)
                 .EmitRowCount(),
-            2U);
-  EXPECT_EQ(TopNPlan(input, keys, 5, 3, true, 4).EmitRowCount(), 3U);
-  // Total skip past the input must still yield zero.
-  EXPECT_EQ(TopNPlan(input, keys, 5, 8, false, 4).EmitRowCount(), 0U);
+            10U);
+  EXPECT_EQ(TopNPlan(input, keys, 5, 15, /*with_ties=*/false,
+                     /*prior_offset=*/5)
+                .EmitRowCount(),
+            0U);
 }
 
 // T2668: keys carry NULLS placement into the order contract that

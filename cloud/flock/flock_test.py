@@ -365,6 +365,60 @@ class FlockTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "1..64 workers"):
                         catalog_snapshot.build(root / "db", ["SELECT 1"], root / "out", Path("worker"), bad_peers)
 
+    def test_coordinator_cli_rejects_invalid_inputs_and_timeout(self):
+        import subprocess
+        coord_py = Path(__file__).resolve().parent / "coordinator.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_cluster = root / "cluster.json"
+            valid_cluster.write_text(json.dumps([["true"]]))
+            bad_json = root / "bad.json"
+            bad_json.write_text("{not-json")
+            list_json = root / "list.json"
+            list_json.write_text("[]")
+            valid_manifest = json.dumps(dict(version=1, layout="catalog", images=[dict(rank=0)], catalog=[]))
+            valid_snap = root / "snap.json"
+            valid_snap.write_text(json.dumps(dict(
+                manifest=valid_manifest,
+                snapshot=hashlib.sha256(valid_manifest.encode()).hexdigest(),
+                urls=["https://example.invalid/0.tar"],
+            )))
+
+            cases = [
+                (["--cluster", str(root / "missing.json"), "--snapshot", str(valid_snap), "--all"],
+                 "coordinator: invalid cluster file"),
+                (["--cluster", str(bad_json), "--snapshot", str(valid_snap), "--all"],
+                 "coordinator: invalid cluster file"),
+                (["--cluster", str(list_json), "--snapshot", str(valid_snap), "--all"],
+                 "coordinator: invalid cluster file"),
+                (["--cluster", str(valid_cluster), "--snapshot", str(root / "missing_snap.json"), "--all"],
+                 "coordinator: invalid snapshot file"),
+                (["--cluster", str(valid_cluster), "--snapshot", str(bad_json), "--all"],
+                 "coordinator: invalid snapshot file"),
+                (["--cluster", str(valid_cluster), "--snapshot", str(list_json), "--all"],
+                 "coordinator: invalid snapshot file"),
+                (["--cluster", str(valid_cluster), "--snapshot", str(valid_snap), "--all", "--timeout", "0"],
+                 "positive integer"),
+                (["--cluster", str(valid_cluster), "--snapshot", str(valid_snap), "--all", "--timeout", "-5"],
+                 "positive integer"),
+            ]
+            for argv, expected in cases:
+                with self.subTest(argv=argv):
+                    proc = subprocess.run(
+                        [sys.executable, str(coord_py), *argv],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn(expected, proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            list(run_coordinator([["true"]], {}, None, None, 0))
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            list(run_coordinator([["true"]], {}, None, None, -1))
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            list(run_coordinator([["true"]], [], None, None, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

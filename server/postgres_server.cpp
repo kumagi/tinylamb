@@ -2771,6 +2771,9 @@ class PostgresServer::
   }
 
   static std::string_view BindErrorSqlState(std::string_view message) {
+    if (message.find("exceeds maximum size") != std::string_view::npos) {
+      return "54000";
+    }
     if (message.find("out of range") != std::string_view::npos) {
       return "22003";
     }
@@ -2781,6 +2784,16 @@ class PostgresServer::
       return "22P02";
     }
     return "08P01";
+  }
+
+  [[nodiscard]] size_t MaxBoundSqlBytes() const {
+    if (options_.max_message_bytes == 0) {
+      return pgwire::kMaxBoundSqlBytes;
+    }
+    constexpr size_t kHalfMax = std::numeric_limits<size_t>::max() / 2;
+    return options_.max_message_bytes > kHalfMax
+               ? std::numeric_limits<size_t>::max()
+               : options_.max_message_bytes * 2;
   }
 
   void SweepIdleClients() {
@@ -3969,7 +3982,8 @@ class PostgresServer::
                 DummyDescribeParamValue(oid, &has_untyped_param));
           }
           auto bound = pgwire::BindSqlParameters(
-              check_sql, msg.param_types, /*param_formats=*/{}, dummy_params);
+              check_sql, msg.param_types, /*param_formats=*/{}, dummy_params,
+              MaxBoundSqlBytes());
           if (bound.HasValue()) {
             check_sql = std::move(bound).MoveValue();
           }
@@ -4113,9 +4127,9 @@ class PostgresServer::
           "08P01");
       return;
     }
-    auto bound =
-        pgwire::BindSqlParameters(it->second.query, it->second.param_types,
-                                  msg.param_formats, msg.params);
+    auto bound = pgwire::BindSqlParameters(
+        it->second.query, it->second.param_types, msg.param_formats, msg.params,
+        MaxBoundSqlBytes());
     if (!bound.HasValue()) {
       const std::string err_msg = StatusMessage(bound.GetStatus());
       FailExtendedProtocol(client, err_msg, BindErrorSqlState(err_msg));
@@ -4278,9 +4292,9 @@ class PostgresServer::
           dummy_params.push_back(
               DummyDescribeParamValue(oid, &has_untyped_param));
         }
-        auto bound =
-            pgwire::BindSqlParameters(describe_sql, it->second.param_types,
-                                      /*param_formats=*/{}, dummy_params);
+        auto bound = pgwire::BindSqlParameters(
+            describe_sql, it->second.param_types,
+            /*param_formats=*/{}, dummy_params, MaxBoundSqlBytes());
         if (!bound.HasValue()) {
           Queue(client, pgwire::ParameterDescription(param_oids));
           Queue(client, pgwire::NoData());
@@ -7149,8 +7163,9 @@ class PostgresServer::
   }
 
   // Returns the highest $N (1-based) bind parameter index appearing outside
-  // quotes (single, double, backtick, dollar-quoted) and comments (--, #, /*),
-  // saturated at kBindParameterIndexOutOfRange.
+  // quotes (single, double, triple-single, triple-double, backtick,
+  // dollar-quoted) and comments (--, #, /*), saturated at
+  // kBindParameterIndexOutOfRange.
   static size_t MaxUnquotedParamIndex(std::string_view text) {
     auto is_ident_start = [](char ch) {
       return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
@@ -7161,6 +7176,7 @@ class PostgresServer::
     bool in_single = false;
     bool in_double = false;
     bool in_backtick = false;
+    char triple_quote = '\0';
     bool in_dollar = false;
     std::string dollar_tag;
     bool in_line_comment = false;
@@ -7189,6 +7205,18 @@ class PostgresServer::
           i += dollar_tag.size() - 1;
           in_dollar = false;
           dollar_tag.clear();
+        }
+        continue;
+      }
+      if (triple_quote != '\0') {
+        if (c == '\\' && i + 1 < text.size()) {
+          ++i;
+          continue;
+        }
+        if (c == triple_quote && i + 2 < text.size() &&
+            text[i + 1] == triple_quote && text[i + 2] == triple_quote) {
+          i += 2;
+          triple_quote = '\0';
         }
         continue;
       }
@@ -7245,10 +7273,20 @@ class PostgresServer::
         continue;
       }
       if (c == '\'') {
+        if (i + 2 < text.size() && text[i + 1] == '\'' && text[i + 2] == '\'') {
+          triple_quote = '\'';
+          i += 2;
+          continue;
+        }
         in_single = true;
         continue;
       }
       if (c == '"') {
+        if (i + 2 < text.size() && text[i + 1] == '"' && text[i + 2] == '"') {
+          triple_quote = '"';
+          i += 2;
+          continue;
+        }
         in_double = true;
         continue;
       }
@@ -7304,11 +7342,16 @@ class PostgresServer::
         statements, [](const pgwire::SqlStatement& statement) {
           const std::vector<LockingTokenSpan> tokens =
               TokenizeForLockingScan(statement.text);
-          if (tokens.empty()) {
+          size_t first_idx = 0;
+          while (first_idx < tokens.size() && tokens[first_idx].upper == "(") {
+            ++first_idx;
+          }
+          if (first_idx >= tokens.size()) {
             return false;
           }
-          const std::string& first = tokens[0].upper;
-          return first == "SELECT" || first == "WITH" || first == "EXPLAIN";
+          const std::string& first = tokens[first_idx].upper;
+          return first == "SELECT" || first == "WITH" ||
+                 (first_idx == 0 && first == "EXPLAIN");
         });
   }
 

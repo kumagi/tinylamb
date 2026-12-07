@@ -2132,6 +2132,94 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinRejectsFilteredOtherSide) {
 }
 
 TEST(CascadesTest,
+     TopNPushThroughProvenOneToOneJoinRejectsFilteredOtherSideWithSnapshot) {
+  TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/true,
+                                /*fk_reference=*/"dim(id)",
+                                /*filter_null=*/true, /*residual=*/false,
+                                /*other_side_filter=*/true);
+  const GroupId topn = fixture.topn;
+
+  SearchEngine search(std::move(fixture.memo), RuleSet::Default());
+  search.Explore(topn);
+
+  EXPECT_FALSE(search.AppliedRuleNames().contains(
+      "topn_push_through_proven_one_to_one_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(search.GetMemo()));
+}
+
+TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {Column("id", ValueType::kInt64), ci_col});
+
+  Memo memo;
+  memo.SetTableSchemas({{"t", schema}});
+  (void)memo.Build({"t"});
+  const GroupId scan = memo.EnsureGroup({"t"});
+  memo.AddExpression(scan,
+                     LogicalExpression{.operation = LogicalOperator::kScan,
+                                       .table = "t",
+                                       .output_schema = schema});
+  const Expression col_expr = ColumnValueExp(ColumnName("t", "s"));
+  const Expression or_pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(col_expr, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("Apple"))),
+          BinaryOperation::kOr,
+          BinaryExpressionExp(col_expr, BinaryOperation::kEquals,
+                              ConstantValueExp(Value("Banana")))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(col_expr, BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Cherry"))));
+  const GroupId sel = memo.EnsureDerivedGroup({"t"}, "ci_in_list");
+  memo.AddExpression(sel,
+                     LogicalExpression{.operation = LogicalOperator::kSelection,
+                                       .children = {scan},
+                                       .predicate = or_pred,
+                                       .output_schema = schema});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(sel);
+
+  EXPECT_FALSE(search.AppliedRuleNames().contains("in_list_to_semi_join"));
+}
+
+TEST(CascadesTest,
+     FunctionalDependencyFilterReductionRejectsCaseInsensitiveColumn) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {Column("id", ValueType::kInt64), ci_col});
+
+  Memo memo;
+  memo.SetTableSchemas({{"t", schema}});
+  (void)memo.Build({"t"});
+  const GroupId scan = memo.EnsureGroup({"t"});
+  memo.AddExpression(scan,
+                     LogicalExpression{.operation = LogicalOperator::kScan,
+                                       .table = "t",
+                                       .output_schema = schema});
+  const Expression col_expr = ColumnValueExp(ColumnName("t", "s"));
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(col_expr, BinaryOperation::kEquals,
+                          ConstantValueExp(Value("a"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col_expr, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value("B"))));
+  const GroupId sel = memo.EnsureDerivedGroup({"t"}, "ci_fd_reduce");
+  memo.AddExpression(sel,
+                     LogicalExpression{.operation = LogicalOperator::kSelection,
+                                       .children = {scan},
+                                       .predicate = pred,
+                                       .output_schema = schema});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(sel);
+
+  EXPECT_FALSE(search.AppliedRuleNames().contains(
+      "functional_dependency_filter_reduction"));
+}
+
+TEST(CascadesTest,
      TopNPushThroughProvenOneToOneJoinRejectsWrongForeignKeyColumn) {
   TopNProvenJoinFixture fixture(true, false, "dim(code)");
   const GroupId topn = fixture.topn;

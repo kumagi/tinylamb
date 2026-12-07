@@ -1127,6 +1127,74 @@ TEST_F(OptimizerTest, TopNPushSkippedWhenReferentialIntegrityFails) {
             expected);
 }
 
+TEST_F(OptimizerTest, TopNPushSkippedWhenOtherSideHasNonKeyIsNotNullFilter) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, a,
+        rs_->CreateTable(writer,
+                         Schema("TopnA", {Column("id", ValueType::kInt64),
+                                          Column("x", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, b,
+        rs_->CreateTable(
+            writer,
+            Schema("TopnB", {Column("id", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey)),
+                             Column("v", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        a.Insert(writer.txn_, Row({Value(1), Value(1)})).GetStatus());
+    ASSERT_SUCCESS(
+        a.Insert(writer.txn_, Row({Value(2), Value(2)})).GetStatus());
+    ASSERT_SUCCESS(
+        a.Insert(writer.txn_, Row({Value(3), Value(3)})).GetStatus());
+    ASSERT_SUCCESS(b.Insert(writer.txn_, Row({Value(1), Value()})).GetStatus());
+    ASSERT_SUCCESS(
+        b.Insert(writer.txn_, Row({Value(2), Value(10)})).GetStatus());
+    ASSERT_SUCCESS(
+        b.Insert(writer.txn_, Row({Value(3), Value(20)})).GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    TransactionContext stats_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stats_ctx, "TopnA"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(stats_ctx, "TopnB"));
+    ASSERT_SUCCESS(stats_ctx.PreCommit());
+  }
+
+  QueryData query{
+      {"TopnA", "TopnB"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("TopnA", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("TopnB", "id"))),
+          BinaryOperation::kAnd,
+          UnaryExpressionExp(ColumnValueExp(ColumnName("TopnB", "v")),
+                             UnaryOperation::kIsNotNull)),
+      {NamedExpression("id", ColumnValueExp(ColumnName("TopnA", "id"))),
+       NamedExpression("x", ColumnValueExp(ColumnName("TopnA", "x")))}};
+  query.order_expressions_.push_back(ColumnValueExp(ColumnName("TopnA", "x")));
+  query.order_ascending_.push_back(true);
+  query.limit_count_ = 2;
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(query.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, plan, Optimizer::Optimize(query, ctx, OptimizerOptions::Default()));
+  Executor exec = plan->EmitExecutor(ctx);
+  std::vector<int64_t> ids;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    ids.push_back(row[0].value.int_value);
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const std::vector<int64_t> expected{2, 3};
+  std::ostringstream dump;
+  plan->Dump(dump, 0);
+  EXPECT_EQ(ids, expected) << dump.str();
+}
+
 TEST_F(OptimizerTest, ClusteringPenaltySteersSelectiveRangeScanChoice) {
   // Two 2000-row tables with an index on key: one in ascending order,
   // one permuted with adjacent comparisons balanced in both directions.

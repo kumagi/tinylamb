@@ -204,11 +204,11 @@ class Logger final {
   // before they reach the files replays the same rollback as restart loser
   // cleanup -- so serving the bytes from the ring removes that wait.
   //
-  // Lock-free and safe against concurrent appends: producers only overwrite
-  // ring position x after the buffered pointer passes x + buffer size, and
-  // the copied range is re-verified against a fresh buffered load after the
-  // memcpy (the pointer is monotonic, so a passing re-check proves no byte
-  // of the range was rewritten while it was being copied). Bytes below the
+  // Safe against concurrent appends via a non-blocking shared lock on
+  // `ring_mu_` (`try_lock_shared`): readers never block on an active writer
+  // (falling back to segment files on contention), and holding the shared lock
+  // across the `memcpy` excludes `AddLog`'s exclusive `ring_mu_` writes so no
+  // byte in the copied range can be overwritten concurrently. Bytes below the
   // open-time WAL end (ring_floor_lsn_) never passed through this ring --
   // the buffer starts zeroed -- and are never served.
   bool TryCopyBuffered(lsn_t lsn, char* dst, size_t len) const;

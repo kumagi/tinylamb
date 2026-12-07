@@ -1243,5 +1243,60 @@ TEST_F(TpccWorkloadTest, StockLevelRespectsDistinctItemWindow) {
   EXPECT_LE(stock.low_stock, distinct_items);
 }
 
+TEST_F(TpccWorkloadTest, NewOrderStockReplenishmentBoundary) {
+  const TpccScale scale = TpccScale::ForTest();
+  std::string error;
+  ASSERT_EQ(TpccWorkload::Initialize(*database_, scale, &error),
+            Status::kSuccess)
+      << error;
+
+  // TPC-C 2.4.2.2: if s_quantity >= ol_quantity + 10, decrement by
+  // ol_quantity; otherwise add 91 - ol_quantity. With initial s_quantity = 15,
+  // ol_quantity == 5 sits exactly on the boundary and must yield 10 (not 101),
+  // whereas ol_quantity >= 6 must replenish to 15 + 91 - ol_quantity.
+  bool saw_exact_boundary = false;
+  bool saw_replenish = false;
+  TpccWorkload workload(*database_, scale, 1001, 0);
+  for (int attempt = 0; attempt < 32 && !(saw_exact_boundary && saw_replenish);
+       ++attempt) {
+    Run("UPDATE stock SET s_quantity = 15;");
+
+    const TpccTransactionResult order =
+        workload.Execute(TpccTransactionType::kNewOrder);
+    if (!order.committed) {
+      continue;
+    }
+
+    const std::vector<Row> lines =
+        Run("SELECT ol_supply_w_id, ol_i_id, ol_quantity FROM order_line "
+            "WHERE ol_w_id = " +
+            std::to_string(order.warehouse_id) +
+            " AND ol_d_id = " + std::to_string(order.district_id) +
+            " AND ol_o_id = " + std::to_string(order.order_id) + ";");
+    ASSERT_FALSE(lines.empty());
+    for (const Row& line : lines) {
+      const int64_t supply_w = line[0].value.int_value;
+      const int64_t item_id = line[1].value.int_value;
+      const int64_t qty = line[2].value.int_value;
+      const std::vector<Row> stock_rows =
+          Run("SELECT s_quantity FROM stock WHERE s_w_id = " +
+              std::to_string(supply_w) +
+              " AND s_i_id = " + std::to_string(item_id) + ";");
+      ASSERT_EQ(stock_rows.size(), 1);
+      const int64_t actual = stock_rows[0][0].value.int_value;
+      const int64_t expected = (15 >= qty + 10) ? (15 - qty) : (15 + 91 - qty);
+      EXPECT_EQ(actual, expected) << "ol_quantity=" << qty;
+      if (qty == 5) {
+        saw_exact_boundary = true;
+      } else if (qty > 5) {
+        saw_replenish = true;
+      }
+    }
+  }
+
+  EXPECT_TRUE(saw_exact_boundary);
+  EXPECT_TRUE(saw_replenish);
+}
+
 }  // namespace
 }  // namespace tinylamb

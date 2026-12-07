@@ -39,8 +39,51 @@ def collect(stream, attempt, budget):
         rows.extend(frame["rows"])
 
 
+def _positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {parsed}")
+    return parsed
+
+
+def _load_json_file(path, label):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"coordinator: invalid {label} file: {path}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _validate_cluster(commands):
+    if (not isinstance(commands, list) or not commands or
+            any(not isinstance(cmd, list) or not cmd or
+                any(not isinstance(arg, str) for arg in cmd)
+                for cmd in commands)):
+        raise ValueError("expected non-empty JSON array of worker argv arrays")
+
+
+def _validate_snapshot(cap):
+    if (not isinstance(cap, dict) or not isinstance(cap.get("manifest"), str) or
+            not isinstance(cap.get("snapshot"), str) or
+            not isinstance(cap.get("urls"), list)):
+        raise ValueError("expected JSON object with manifest, snapshot, and urls")
+    try:
+        manifest = json.loads(cap["manifest"])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid manifest JSON: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("images"), list):
+        raise ValueError("manifest must be a JSON object with an images list")
+    return manifest
+
+
 def run(commands, cap, header, sqls, timeout, transfer_mode=None):
-    manifest = json.loads(cap["manifest"])
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError("timeout must be a positive number")
+    _validate_cluster(commands)
+    manifest = _validate_snapshot(cap)
     digest = hashlib.sha256(cap["manifest"].encode()).hexdigest()
     n = len(commands)
     if (digest != cap["snapshot"] or not 1 <= n <= 64 or
@@ -196,18 +239,45 @@ def run(commands, cap, header, sqls, timeout, transfer_mode=None):
             proc.wait()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cluster", required=True, type=Path, help="JSON array of worker argv arrays")
     p.add_argument("--snapshot", required=True, type=Path, help="publish.py capability file")
     p.add_argument("--header", type=Path, default=Path(__file__).resolve().parents[2]/"benchmark/tpch_queries.hpp")
-    p.add_argument("--timeout", type=int, default=180, help="seconds per exchange stage")
+    p.add_argument("--timeout", type=_positive_int, default=180, help="seconds per exchange stage (positive integer)")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--sql", action="append", help="one SQL file per request, or - for stdin")
     g.add_argument("--all", action="store_true")
     p.add_argument("--transfer", choices=("off","forward","both"), help="override predicate transfer for a sharded join tree")
-    args = p.parse_args()
-    sqls = None if args.all else [sys.stdin.read() if f == "-" else Path(f).read_text() for f in args.sql]
-    for result in run(json.loads(args.cluster.read_text()), json.loads(args.snapshot.read_text()),
-                      args.header, sqls, args.timeout, args.transfer):
+    args = p.parse_args(argv)
+    commands = _load_json_file(args.cluster, "cluster")
+    try:
+        _validate_cluster(commands)
+    except ValueError as exc:
+        print(f"coordinator: invalid cluster file: {args.cluster}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    cap = _load_json_file(args.snapshot, "snapshot")
+    try:
+        _validate_snapshot(cap)
+    except ValueError as exc:
+        print(f"coordinator: invalid snapshot file: {args.snapshot}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    if args.all:
+        sqls = None
+    else:
+        sqls = []
+        for f in args.sql:
+            if f == "-":
+                sqls.append(sys.stdin.read())
+            else:
+                try:
+                    sqls.append(Path(f).read_text())
+                except (OSError, UnicodeDecodeError) as exc:
+                    print(f"coordinator: invalid sql file: {f}: {exc}", file=sys.stderr)
+                    raise SystemExit(2)
+    for result in run(commands, cap, args.header, sqls, args.timeout, args.transfer):
         print(json.dumps(result, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

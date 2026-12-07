@@ -897,7 +897,15 @@ StatusOr<CloseMessage> ParseCloseMessage(std::string_view payload) {
 StatusOr<std::string> BindSqlParameters(
     std::string_view sql, const std::vector<uint32_t>& param_types,
     const std::vector<uint16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& params) {
+    const std::vector<std::optional<std::string>>& params,
+    size_t max_output_bytes) {
+  auto exceeded_limit = []() {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "bound SQL statement exceeds maximum size");
+  };
+  if (max_output_bytes > 0 && sql.size() > max_output_bytes) {
+    return exceeded_limit();
+  }
   if (params.empty()) {
     return std::string(sql);
   }
@@ -911,7 +919,25 @@ StatusOr<std::string> BindSqlParameters(
     rendered.push_back(std::move(lit));
   }
   std::string out;
-  out.reserve(sql.size() + (params.size() * 8));
+  const size_t reserve_hint =
+      sql.size() + std::min<size_t>(params.size() * 8, 65536);
+  out.reserve(max_output_bytes > 0 ? std::min(reserve_hint, max_output_bytes)
+                                   : reserve_hint);
+  auto append_char = [&](char c) -> bool {
+    if (max_output_bytes > 0 && out.size() >= max_output_bytes) {
+      return false;
+    }
+    out.push_back(c);
+    return true;
+  };
+  auto append_str = [&](std::string_view s) -> bool {
+    if (max_output_bytes > 0 && (s.size() > max_output_bytes ||
+                                 out.size() > max_output_bytes - s.size())) {
+      return false;
+    }
+    out.append(s);
+    return true;
+  };
   bool single_quote = false;
   bool double_quote = false;
   bool backtick_quote = false;
@@ -923,20 +949,28 @@ StatusOr<std::string> BindSqlParameters(
   for (size_t i = 0; i < sql.size(); ++i) {
     const char ch = sql[i];
     if (line_comment) {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       if (ch == '\n' || ch == '\r') {
         line_comment = false;
       }
       continue;
     }
     if (block_comment_depth > 0) {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-        out.push_back('*');
+        if (!append_char('*')) {
+          return exceeded_limit();
+        }
         ++i;
         ++block_comment_depth;
       } else if (ch == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-        out.push_back('/');
+        if (!append_char('/')) {
+          return exceeded_limit();
+        }
         ++i;
         --block_comment_depth;
       }
@@ -944,40 +978,53 @@ StatusOr<std::string> BindSqlParameters(
     }
     if (dollar_quote) {
       if (sql.substr(i, dollar_tag.size()) == dollar_tag) {
-        out.append(dollar_tag);
+        if (!append_str(dollar_tag)) {
+          return exceeded_limit();
+        }
         i += dollar_tag.size() - 1;
         dollar_quote = false;
         dollar_tag.clear();
         continue;
       }
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       continue;
     }
     if (triple_quote != '\0') {
       if (ch == '\\' && i + 1 < sql.size()) {
-        out.push_back(ch);
-        out.push_back(sql[++i]);
+        if (!append_char(ch) || !append_char(sql[++i])) {
+          return exceeded_limit();
+        }
         continue;
       }
       if (ch == triple_quote && i + 2 < sql.size() &&
           sql[i + 1] == triple_quote && sql[i + 2] == triple_quote) {
-        out.push_back(ch);
-        out.push_back(sql[i + 1]);
-        out.push_back(sql[i + 2]);
+        if (!append_str(sql.substr(i, 3))) {
+          return exceeded_limit();
+        }
         i += 2;
         triple_quote = '\0';
         continue;
       }
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       continue;
     }
     if (single_quote) {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       if (ch == '\\' && i + 1 < sql.size()) {
-        out.push_back(sql[++i]);
+        if (!append_char(sql[++i])) {
+          return exceeded_limit();
+        }
       } else if (ch == '\'') {
         if (i + 1 < sql.size() && sql[i + 1] == '\'') {
-          out.push_back(sql[++i]);
+          if (!append_char(sql[++i])) {
+            return exceeded_limit();
+          }
         } else {
           single_quote = false;
         }
@@ -985,12 +1032,18 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (double_quote) {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       if (ch == '\\' && i + 1 < sql.size()) {
-        out.push_back(sql[++i]);
+        if (!append_char(sql[++i])) {
+          return exceeded_limit();
+        }
       } else if (ch == '"') {
         if (i + 1 < sql.size() && sql[i + 1] == '"') {
-          out.push_back(sql[++i]);
+          if (!append_char(sql[++i])) {
+            return exceeded_limit();
+          }
         } else {
           double_quote = false;
         }
@@ -998,27 +1051,37 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (backtick_quote) {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       if (ch == '\\' && i + 1 < sql.size()) {
-        out.push_back(sql[++i]);
+        if (!append_char(sql[++i])) {
+          return exceeded_limit();
+        }
       } else if (ch == '`') {
         backtick_quote = false;
       }
       continue;
     }
     if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-      out.append("--");
+      if (!append_str("--")) {
+        return exceeded_limit();
+      }
       ++i;
       line_comment = true;
       continue;
     }
     if (ch == '#') {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       line_comment = true;
       continue;
     }
     if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      out.append("/*");
+      if (!append_str("/*")) {
+        return exceeded_limit();
+      }
       ++i;
       block_comment_depth = 1;
       continue;
@@ -1026,27 +1089,37 @@ StatusOr<std::string> BindSqlParameters(
     if (ch == '\'') {
       if (i + 2 < sql.size() && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
         triple_quote = '\'';
-        out.append("'''");
+        if (!append_str("'''")) {
+          return exceeded_limit();
+        }
         i += 2;
         continue;
       }
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       single_quote = true;
       continue;
     }
     if (ch == '"') {
       if (i + 2 < sql.size() && sql[i + 1] == '"' && sql[i + 2] == '"') {
         triple_quote = '"';
-        out.append(R"(""")");
+        if (!append_str(R"(""")")) {
+          return exceeded_limit();
+        }
         i += 2;
         continue;
       }
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       double_quote = true;
       continue;
     }
     if (ch == '`') {
-      out.push_back(ch);
+      if (!append_char(ch)) {
+        return exceeded_limit();
+      }
       backtick_quote = true;
       continue;
     }
@@ -1056,7 +1129,9 @@ StatusOr<std::string> BindSqlParameters(
       if (i + 1 < sql.size() && sql[i + 1] == '$') {
         dollar_tag = "$$";
         dollar_quote = true;
-        out.append("$$");
+        if (!append_str("$$")) {
+          return exceeded_limit();
+        }
         ++i;
         continue;
       }
@@ -1072,7 +1147,9 @@ StatusOr<std::string> BindSqlParameters(
         if (j < sql.size() && sql[j] == '$') {
           dollar_tag.assign(sql.substr(i, j - i + 1));
           dollar_quote = true;
-          out.append(dollar_tag);
+          if (!append_str(dollar_tag)) {
+            return exceeded_limit();
+          }
           i = j;
           continue;
         }
@@ -1101,17 +1178,22 @@ StatusOr<std::string> BindSqlParameters(
             param_sql.front() == '-') {
           // Break `-` + `-5` so parameter substitution never forms a `--`
           // SQL line comment delimiter.
-          out.push_back('(');
-          out.append(param_sql);
-          out.push_back(')');
+          if (!append_char('(') || !append_str(param_sql) ||
+              !append_char(')')) {
+            return exceeded_limit();
+          }
         } else {
-          out.append(param_sql);
+          if (!append_str(param_sql)) {
+            return exceeded_limit();
+          }
         }
         i = j - 1;
         continue;
       }
     }
-    out.push_back(ch);
+    if (!append_char(ch)) {
+      return exceeded_limit();
+    }
   }
   return out;
 }

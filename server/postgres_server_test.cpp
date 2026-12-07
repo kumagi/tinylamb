@@ -6348,5 +6348,253 @@ TEST(PostgresServerTest, CancelRaceWithCommittedWriteMatchesDatabaseState) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, BindRejectsAmplifiedParameterSubstitutionWith54000) {
+  const std::string path =
+      "postgres_server_bind_amplification_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.max_message_bytes = 1024;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    auto make_parse = [](const std::string& name, const std::string& sql) {
+      std::string body;
+      body.append(name.c_str(), name.size() + 1);
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 1);
+      pgwire::AppendUint32(&body, 25U);
+      return body;
+    };
+    auto make_bind = [](const std::string& portal, const std::string& stmt,
+                        const std::string& param) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      body.append(stmt.c_str(), stmt.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 1);
+      pgwire::AppendUint32(&body, static_cast<uint32_t>(param.size()));
+      body.append(param);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+
+    const std::string sql = "SELECT $1,$1,$1,$1,$1,$1,$1,$1,$1,$1";
+    const std::string large_param(300, 'x');
+    ASSERT_TRUE(
+        SendAll(client, frame('P', make_parse("amp", sql)) +
+                            frame('B', make_bind("", "amp", large_param)) +
+                            frame('S', {})));
+    const std::string reply = ReadUntilReady(client);
+
+    EXPECT_NE(reply.find("54000"), std::string::npos) << reply;
+    EXPECT_NE(reply.find("exceeds maximum size"), std::string::npos) << reply;
+    EXPECT_EQ(reply.back(), 'I');
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, ExtendedQueryTripleQuotedLiteralsMatchBindParamCount) {
+  const std::string path =
+      "postgres_server_triple_quote_param_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    auto make_parse = [](const std::string& name, const std::string& sql) {
+      std::string body;
+      body.append(name.c_str(), name.size() + 1);
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_bind = [](const std::string& portal, const std::string& stmt,
+                        const std::vector<std::string>& params) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      body.append(stmt.c_str(), stmt.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(params.size()));
+      for (const std::string& p : params) {
+        pgwire::AppendUint32(&body, static_cast<uint32_t>(p.size()));
+        body.append(p);
+      }
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_exec = [](const std::string& portal) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      pgwire::AppendUint32(&body, 0);
+      return body;
+    };
+
+    ASSERT_TRUE(
+        SendAll(client, frame('P', make_parse("tq0", "SELECT '''it's $1'''")) +
+                            frame('B', make_bind("", "tq0", {})) +
+                            frame('E', make_exec("")) + frame('S', {})));
+    const std::string reply0 = ReadUntilReady(client);
+
+    EXPECT_EQ(reply0.find("ERROR"), std::string::npos) << reply0;
+    EXPECT_NE(reply0.find("it's $1"), std::string::npos) << reply0;
+
+    ASSERT_TRUE(
+        SendAll(client, frame('P', make_parse("tq1", "SELECT '''it's''', $1")) +
+                            frame('B', make_bind("", "tq1", {"42"})) +
+                            frame('E', make_exec("")) + frame('S', {})));
+    const std::string reply1 = ReadUntilReady(client);
+
+    EXPECT_EQ(reply1.find("ERROR"), std::string::npos) << reply1;
+    EXPECT_NE(reply1.find("it's"), std::string::npos) << reply1;
+    EXPECT_NE(reply1.find("42"), std::string::npos) << reply1;
+
+    ASSERT_TRUE(SendAll(
+        client, frame('P', make_parse("tq2", R"(SELECT """a"b $1""", $1)")) +
+                    frame('B', make_bind("", "tq2", {"7"})) +
+                    frame('E', make_exec("")) + frame('S', {})));
+    const std::string reply2 = ReadUntilReady(client);
+
+    EXPECT_EQ(reply2.find("ERROR"), std::string::npos) << reply2;
+    EXPECT_NE(reply2.find(R"(a"b $1)"), std::string::npos) << reply2;
+    EXPECT_NE(reply2.find('7'), std::string::npos) << reply2;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest,
+     DescribeParenthesizedSelectSetOperationReturnsRowDescription) {
+  const std::string path =
+      "postgres_server_paren_setop_describe_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(body.size() + 4));
+      out += body;
+      return out;
+    };
+    auto make_parse = [](const std::string& name, const std::string& sql) {
+      std::string body;
+      body.append(name.c_str(), name.size() + 1);
+      body.append(sql.c_str(), sql.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      return body;
+    };
+    auto make_describe = [](char target, const std::string& name) {
+      std::string body;
+      body.push_back(target);
+      body.append(name.c_str(), name.size() + 1);
+      return body;
+    };
+    auto make_bind = [](const std::string& portal, const std::string& stmt,
+                        const std::vector<uint16_t>& result_formats) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      body.append(stmt.c_str(), stmt.size() + 1);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, 0);
+      pgwire::AppendUint16(&body, static_cast<uint16_t>(result_formats.size()));
+      for (const uint16_t fmt : result_formats) {
+        pgwire::AppendUint16(&body, fmt);
+      }
+      return body;
+    };
+    auto make_exec = [](const std::string& portal) {
+      std::string body;
+      body.append(portal.c_str(), portal.size() + 1);
+      pgwire::AppendUint32(&body, 0);
+      return body;
+    };
+    auto collect_tags = [](const std::string& wire) {
+      std::string tags;
+      size_t offset = 0;
+      while (offset + 5 <= wire.size()) {
+        tags.push_back(wire[offset]);
+        const auto len = pgwire::ReadUint32(wire, offset + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            offset + 1 + len.Value() > wire.size()) {
+          break;
+        }
+        offset += 1 + len.Value();
+      }
+      return tags;
+    };
+
+    const std::string sql = "(SELECT 1 AS a) UNION ALL (SELECT 2 AS a)";
+    ASSERT_TRUE(SendAll(client, frame('P', make_parse("u", sql)) +
+                                    frame('D', make_describe('S', "u")) +
+                                    frame('S', {})));
+    const std::string desc_stmt = ReadUntilReady(client);
+
+    EXPECT_EQ(collect_tags(desc_stmt), "1tTZ") << desc_stmt;
+
+    ASSERT_TRUE(SendAll(
+        client, frame('B', make_bind("bad", "u", {0, 0})) + frame('S', {})));
+    const std::string bad_bind = ReadUntilReady(client);
+
+    EXPECT_NE(bad_bind.find("08P01"), std::string::npos) << bad_bind;
+
+    ASSERT_TRUE(SendAll(client, frame('B', make_bind("p", "u", {})) +
+                                    frame('D', make_describe('P', "p")) +
+                                    frame('E', make_exec("p")) +
+                                    frame('S', {})));
+    const std::string exec_reply = ReadUntilReady(client);
+
+    EXPECT_EQ(collect_tags(exec_reply), "2TDDCZ") << exec_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

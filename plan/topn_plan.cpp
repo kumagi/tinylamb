@@ -44,18 +44,16 @@ size_t TopNPlan::EmitRowCount() const {
   if (limit_ == 0) {
     return 0;
   }
-  // The executor skips prior_offset_ rows in an outer LIMIT node plus this
-  // node's own offset_. EnforcesLimit() already accounts for both; the row
-  // estimate must too, or cost/spill decisions see too many output rows.
-  if (offset_ > std::numeric_limits<size_t>::max() - prior_offset_) {
-    return 0;
-  }
-  const size_t skip = prior_offset_ + offset_;
+  // `prior_offset_` counts prefix rows already skipped by a lower operator
+  // (e.g. window_halo_topn's inner TopN offset), so those rows are already
+  // excluded from `child_->EmitRowCount()`. Only this node's own `offset_`
+  // skips rows from `child_`, matching LimitPlan::EmitRowCount and
+  // TopNExecutor.
   const size_t input = child_->EmitRowCount();
-  if (input <= skip) {
+  if (input <= offset_) {
     return 0;
   }
-  const size_t remaining = input - skip;
+  const size_t remaining = input - offset_;
   if (with_ties_) {
     return remaining;
   }

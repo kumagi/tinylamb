@@ -1032,4 +1032,30 @@ TEST_F(LoggerTest,
   RemoveLogAndSegments(log_name_);
 }
 
+TEST_F(LoggerTest, WaitForDurableWakesOnFinishWithoutHanging) {
+  l_.reset();
+  RemoveLogAndSegments(log_name_);
+
+  for (int iter = 0; iter < 16; ++iter) {
+    const std::string iter_name = log_name_ + "_finish_" + std::to_string(iter);
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(iter_name, 4096, 60'000, 4096, false));
+    std::atomic<bool> waiter_started{false};
+    Status wait_status = Status::kSuccess;
+
+    std::thread waiter([&] {
+      waiter_started.store(true, std::memory_order_release);
+      wait_status = logger->WaitForDurable(1'000'000);
+    });
+    while (!waiter_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    ASSERT_SUCCESS(logger->Finish());
+    waiter.join();
+
+    EXPECT_NE(wait_status, Status::kSuccess);
+    RemoveLogAndSegments(iter_name);
+  }
+}
+
 }  // namespace tinylamb

@@ -3494,4 +3494,109 @@ TEST(ExpressionTest, CastExpressionFormatHexAndBase64) {
   EXPECT_TRUE(b64_safe_bad.Value().IsNull());
 }
 
+TEST(ExpressionTest, CastToJsonEncodesValuesAndRejectsNonFiniteDoubles) {
+  Row row;
+  Schema schema;
+
+  auto str_json = CastExpression(ConstantValueExp(Value("a")), "JSON", false)
+                      .TryEvaluate(row, schema);
+  auto num_str_json =
+      CastExpression(ConstantValueExp(Value("123")), "JSON", false)
+          .TryEvaluate(row, schema);
+  auto passthrough_json =
+      CastExpression(ConstantValueExp(Value(R"({"k":1})").WithJson()), "JSON",
+                     false)
+          .TryEvaluate(row, schema);
+  auto bool_json =
+      CastExpression(ConstantValueExp(Value(int64_t{1}).WithCollation(4)),
+                     "JSON", false)
+          .TryEvaluate(row, schema);
+  auto date_json =
+      CastExpression(ConstantValueExp(Value::TryDate("1970-01-02").MoveValue()),
+                     "JSON", false)
+          .TryEvaluate(row, schema);
+  auto bytes_json =
+      CastExpression(ConstantValueExp(Value::Bytes("abc")), "JSON", false)
+          .TryEvaluate(row, schema);
+  auto nan_json =
+      CastExpression(
+          ConstantValueExp(Value(std::numeric_limits<double>::quiet_NaN())),
+          "JSON", false)
+          .TryEvaluate(row, schema);
+  auto safe_inf_json =
+      CastExpression(
+          ConstantValueExp(Value(std::numeric_limits<double>::infinity())),
+          "JSON", true)
+          .TryEvaluate(row, schema);
+
+  ASSERT_TRUE(str_json.HasValue());
+  EXPECT_TRUE(str_json.Value().IsJson());
+  EXPECT_EQ(str_json.Value(), Value("\"a\"").WithJson());
+  ASSERT_TRUE(num_str_json.HasValue());
+  EXPECT_TRUE(num_str_json.Value().IsJson());
+  EXPECT_EQ(num_str_json.Value(), Value("\"123\"").WithJson());
+  ASSERT_TRUE(passthrough_json.HasValue());
+  EXPECT_TRUE(passthrough_json.Value().IsJson());
+  EXPECT_EQ(passthrough_json.Value(), Value(R"({"k":1})").WithJson());
+  ASSERT_TRUE(bool_json.HasValue());
+  EXPECT_TRUE(bool_json.Value().IsJson());
+  EXPECT_EQ(bool_json.Value(), Value("true").WithJson());
+  ASSERT_TRUE(date_json.HasValue());
+  EXPECT_TRUE(date_json.Value().IsJson());
+  EXPECT_EQ(date_json.Value(), Value("\"1970-01-02\"").WithJson());
+  ASSERT_TRUE(bytes_json.HasValue());
+  EXPECT_TRUE(bytes_json.Value().IsJson());
+  EXPECT_EQ(bytes_json.Value(), Value("\"YWJj\"").WithJson());
+  EXPECT_FALSE(nan_json.HasValue());
+  ASSERT_TRUE(safe_inf_json.HasValue());
+  EXPECT_TRUE(safe_inf_json.Value().IsNull());
+}
+
+TEST(ExpressionTest, CastToDateRejectsOutOfRangeYearsWithoutClamping) {
+  Row row;
+  Schema schema;
+
+  auto max_valid =
+      CastExpression(ConstantValueExp(Value("32086-12-23")), "DATE", false)
+          .TryEvaluate(row, schema);
+  auto one_day_past =
+      CastExpression(ConstantValueExp(Value("32086-12-24")), "DATE", false)
+          .TryEvaluate(row, schema);
+  auto year_32767 =
+      CastExpression(ConstantValueExp(Value("32767-01-01")), "DATE", false)
+          .TryEvaluate(row, schema);
+  auto safe_year_32767 =
+      CastExpression(ConstantValueExp(Value("32767-01-01")), "DATE", true)
+          .TryEvaluate(row, schema);
+
+  ASSERT_TRUE(max_valid.HasValue());
+  EXPECT_EQ(max_valid.Value(), Value::DateFromDays(kDateMaxDays));
+  EXPECT_FALSE(one_day_past.HasValue());
+  EXPECT_FALSE(year_32767.HasValue());
+  ASSERT_TRUE(safe_year_32767.HasValue());
+  EXPECT_TRUE(safe_year_32767.Value().IsNull());
+}
+
+TEST(ExpressionTest, CastToStructWithDateFieldPreservesDateMarker) {
+  Row row;
+  Schema schema;
+
+  auto casted = CastExpression(ConstantValueExp(Value(R"({"d":"2020-01-01"})")),
+                               "STRUCT<d DATE>", false)
+                    .TryEvaluate(row, schema);
+  ASSERT_TRUE(casted.HasValue());
+  auto field = FunctionCallExp("get_field", {ConstantValueExp(casted.Value()),
+                                             ConstantValueExp(Value("d"))})
+                   ->TryEvaluate(row, schema);
+  auto recasted =
+      CastExpression(ConstantValueExp(casted.Value()), "STRUCT<d DATE>", false)
+          .TryEvaluate(row, schema);
+
+  ASSERT_TRUE(field.HasValue());
+  EXPECT_EQ(field.Value().type, ValueType::kDate);
+  EXPECT_EQ(field.Value(), Value::TryDate("2020-01-01").MoveValue());
+  ASSERT_TRUE(recasted.HasValue());
+  EXPECT_EQ(recasted.Value(), casted.Value());
+}
+
 }  // namespace tinylamb
