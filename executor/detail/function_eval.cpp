@@ -4965,46 +4965,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         std::popcount(static_cast<uint64_t>(input.value.int_value))));
   }
   if (name_view == "normalize_and_casefold" || name_view == "normalize") {
-    if (arguments.empty() || arguments.size() > 2) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         name + " requires 1 or 2 arguments");
-    }
-    if (arguments[0].IsNull()) {
-      return Value();
-    }
-    if (arguments[0].type != ValueType::kVarChar) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         name + " requires a STRING argument");
-    }
-    // Mirrors the AST ground truth (function_call_expression.cpp): text
-    // stays in composed form, so NFC/NFKC are accepted; decomposed input
-    // (combining diacriticals) is rejected instead of silently
-    // mis-normalized, and the decomposed normalization modes are rejected.
-    if (arguments.size() == 2) {
-      if (arguments[1].type != ValueType::kVarChar) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           name + " normalization mode must be a STRING");
-      }
-      std::string mode;
-      mode.reserve(raw_str(arguments[1]).size());
-      for (char c : raw_str(arguments[1])) {
-        mode.push_back(
-            static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-      }
-      if (mode != "NFC" && mode != "NFKC") {
-        return StatusError(StatusCode::kNotImplemented,
-                           name + " supports NFC/NFKC only, got " + mode);
-      }
-    }
-    if (UnicodeContainsCombiningDiacritical(raw_str(arguments[0]))) {
-      return StatusError(
-          StatusCode::kNotImplemented,
-          name + " cannot compose decomposed input (combining marks)");
-    }
-    if (name_view == "normalize") {
-      return arguments[0];
-    }
-    return Value(UnicodeCaseFold(raw_str(arguments[0])));
+    return ExecuteFunction(name, arguments);
   }
   if (name_view == "trim") {
     if (arguments.empty() || arguments.size() > 2) {

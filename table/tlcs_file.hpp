@@ -280,6 +280,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::string& path, const Schema& schema);
   [[nodiscard]] static StatusOr<std::shared_ptr<TlcsFile>> OpenWithStoredSchema(
       const std::string& path, Schema* schema_out);
+  // Returns true iff `path` exists, carries a valid TLCS header magic and
+  // header CRC-32C, and its format version differs from `kFormatVersion`
+  // (ADR-0011 Rule 4).
+  [[nodiscard]] static bool IsVersionMismatch(const std::string& path);
 
   [[nodiscard]] const std::string& Path() const noexcept { return path_; }
   [[nodiscard]] uint64_t FileSize() const noexcept { return file_size_; }

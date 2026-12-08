@@ -662,7 +662,7 @@ TEST(PipelineP3bTest, OocGroupAggSinkNonCombinableFinalizeReleasesGrant) {
   auto source = sink.Finalize(&ctx);
 
   ASSERT_TRUE(source.HasValue()) << source.GetStatus();
-  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  EXPECT_GT(ctx.grant.UsedBytes(), 0U);
   ASSERT_EQ(source.Value()->Open(&ctx), Status::kSuccess);
   size_t total_rows = 0;
   DataChunk out;
@@ -675,6 +675,8 @@ TEST(PipelineP3bTest, OocGroupAggSinkNonCombinableFinalizeReleasesGrant) {
     total_rows += out.Size();
   }
   EXPECT_EQ(total_rows, 4U);
+  source.Value().reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 }  // namespace

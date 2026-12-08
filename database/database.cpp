@@ -1014,6 +1014,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     }
     RETURN_IF_FAIL(cleanup_ctx.PreCommit());
   }
+  RETURN_IF_FAIL(database->ReconcileVersionMismatchedTlcsOnOpen());
   // Register only a successfully initialized database. If Create() fails
   // after opening a path, a later process may create a database with the same
   // name before this process exits; the exit-time sweep must not unlink that
@@ -3029,7 +3030,7 @@ StatusOr<bool> Database::TableExists(TransactionContext& ctx,
 
 StatusOr<Table> Database::GetTable(TransactionContext& ctx,
                                    std::string_view schema_name) {
-  const auto bind_incarnation = [&](Table& table) {
+  const auto bind_incarnation = [&](Table& table) -> Status {
     {
       std::scoped_lock incarnation_lock(table_incarnations_mu_);
       auto it = table_incarnations_.find(table.GetSchema().Name());
@@ -3097,14 +3098,14 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
       }
       table.SetIncarnationState(state);
     }
-    MaybeAttachBackingTlcs(table);
+    return MaybeAttachBackingTlcs(table);
   };
   ASSIGN_OR_RETURN(std::string, entry, ReadTableCatalogEntry(ctx, schema_name));
   Table table;
   if (!Deserialize(entry, &table)) {
     return Status::kCorrupt;
   }
-  bind_incarnation(table);
+  RETURN_IF_FAIL(bind_incarnation(table));
   return table;
 }
 
@@ -3716,16 +3717,162 @@ bool StubChainMatchesTlcs(PageManager& pm, page_id_t first_pid,
 
 }  // namespace
 
-void Database::MaybeAttachBackingTlcs(Table& table) {
+Status Database::ReconcileVersionMismatchedTlcsOnOpen() {
+  if (storage_ == nullptr || storage_->pm_ == nullptr) {
+    return Status::kSuccess;
+  }
+  struct TableCandidate {
+    std::string name;
+    Schema schema;
+    page_id_t first_pid{0};
+  };
+  std::vector<TableCandidate> candidates;
+  {
+    TransactionContext scan_ctx = BeginReadOnlyContext();
+    BPlusTreeIterator iter = catalog_.Begin(scan_ctx.txn_);
+    for (; iter.IsValid(); ++iter) {
+      if (IsTempTablePhysicalName(iter.Key())) {
+        continue;
+      }
+      Table tbl;
+      if (!Deserialize(iter.Value(), &tbl)) {
+        return Status::kCorrupt;
+      }
+      if (tbl.FirstPageId() != 0) {
+        candidates.push_back(TableCandidate{
+            .name = std::string(tbl.GetSchema().Name()),
+            .schema = tbl.GetSchema(),
+            .first_pid = tbl.FirstPageId(),
+        });
+      }
+    }
+    RETURN_IF_FAIL(iter.GetStatus());
+    RETURN_IF_FAIL(scan_ctx.PreCommit());
+  }
+
+  for (const TableCandidate& cand : candidates) {
+    const std::string path =
+        TlcsPathForTable(storage_->DBName(), cand.first_pid);
+    if (!TlcsFile::IsVersionMismatch(path)) {
+      continue;
+    }
+    std::vector<std::pair<page_id_t, slot_t>> stub_pages;
+    {
+      std::unordered_set<page_id_t> seen;
+      page_id_t pid = cand.first_pid;
+      while (pid != 0 && seen.insert(pid).second) {
+        StatusOr<PageRef> page = storage_->pm_->GetPage(pid, /*shared=*/true);
+        if (!page.HasValue() || page.Value().IsNull() ||
+            page.Value()->Type() != PageType::kRowPage) {
+          break;
+        }
+        const RowPage& rp = page.Value()->body.row_page;
+        if (rp.IsColumnarStub()) {
+          stub_pages.emplace_back(pid, rp.RowCount());
+        }
+        const page_id_t next_pid = rp.next_page_id_;
+        page.Value().PageUnlock();
+        pid = next_pid;
+      }
+    }
+    if (stub_pages.empty()) {
+      LOG(WARN) << "ReconcileVersionMismatchedTlcsOnOpen: discarding "
+                   "version-mismatched TLCS file "
+                << path << " and rebuilding from row pages for table "
+                << cand.name;
+      std::error_code rm_ec;
+      std::filesystem::remove(path, rm_ec);
+      if (rm_ec) {
+        return StatusError(StatusCode::kIOError,
+                           "failed to remove version-mismatched TLCS file " +
+                               path + ": " + rm_ec.message());
+      }
+      TransactionContext rebuild_ctx = BeginContext();
+      const Status rebuild_st =
+          CompactTableToTlcs(rebuild_ctx, cand.name, /*write_checkpoint=*/false,
+                             /*refresh_statistics=*/false);
+      if (rebuild_st == Status::kSuccess) {
+        RETURN_IF_FAIL(rebuild_ctx.PreCommit());
+      } else if (rebuild_st == Status::kNotImplemented) {
+        // Table cannot be compacted to TLCS (e.g. search index present);
+        // the incompatible file is discarded and row pages remain intact.
+        static_cast<void>(rebuild_ctx.Abort());
+      } else {
+        static_cast<void>(rebuild_ctx.Abort());
+        return rebuild_st;
+      }
+      continue;
+    }
+
+    // Table pages are columnar stubs; check whether a current-version `.bak.*`
+    // backup matches the recovered stub chain before failing.
+    bool restored_backup = false;
+    const std::filesystem::path p(path);
+    const std::filesystem::path dir =
+        p.parent_path().empty() ? std::filesystem::path(".") : p.parent_path();
+    const std::string bak_prefix = p.filename().string() + ".bak.";
+    std::error_code dir_ec;
+    for (std::filesystem::directory_iterator it(dir, dir_ec), end;
+         !dir_ec && it != end; it.increment(dir_ec)) {
+      const std::string fname = it->path().filename().string();
+      if (!fname.starts_with(bak_prefix)) {
+        continue;
+      }
+      StatusOr<std::shared_ptr<TlcsFile>> bak_opened =
+          TlcsFile::Open(it->path().string(), cand.schema);
+      if (!bak_opened.HasValue()) {
+        continue;
+      }
+      const TlcsFile& bak = *bak_opened.Value();
+      bool matches = bak.FirstPageId() == cand.first_pid;
+      for (const auto& [spid, expected_rows] : stub_pages) {
+        if (!matches) {
+          break;
+        }
+        const uint32_t bidx = bak.FindBlockIndex(spid);
+        if (bidx == LSTableStore::kInvalidBlockIndex) {
+          matches = false;
+          break;
+        }
+        StatusOr<uint32_t> rc = bak.BlockRowCount(bidx);
+        if (!rc.HasValue() || rc.Value() != expected_rows) {
+          matches = false;
+        }
+      }
+      if (!matches) {
+        continue;
+      }
+      std::error_code ren_ec;
+      std::filesystem::rename(it->path(), p, ren_ec);
+      if (!ren_ec) {
+        restored_backup = true;
+        break;
+      }
+    }
+    if (!restored_backup) {
+      std::error_code rm_ec;
+      std::filesystem::remove(path, rm_ec);
+      return StatusError(
+          StatusCode::kCorrupt,
+          "TLCS file " + path +
+              " has incompatible format version and table pages are columnar "
+              "stubs (cannot rebuild from row pages); reload database per "
+              "ADR-0011");
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status Database::MaybeAttachBackingTlcs(Table& table) {
   const page_id_t first_pid = table.FirstPageId();
   if (first_pid == 0 || table.GetBackingTlcsStore() != nullptr ||
       storage_ == nullptr || storage_->pm_ == nullptr) {
-    return;
+    return Status::kSuccess;
   }
   std::scoped_lock attach_lock(tlcs_attach_mu_);
   if (table.GetBackingTlcsStore() != nullptr ||
       tlcs_probed_pids_.contains(first_pid)) {
-    return;
+    return Status::kSuccess;
   }
   std::vector<std::pair<page_id_t, slot_t>> stub_pages;
   {
@@ -3736,7 +3883,7 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
       if (!page.HasValue() || page.Value().IsNull() ||
           page.Value()->Type() != PageType::kRowPage) {
         if (pid == first_pid) {
-          return;
+          return Status::kSuccess;
         }
         break;
       }
@@ -3750,7 +3897,18 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
       pid = next_pid;
     }
   }
-  if (!stub_pages.empty()) {
+  const std::string path = TlcsPathForTable(storage_->DBName(), first_pid);
+  if (stub_pages.empty()) {
+    if (TlcsFile::IsVersionMismatch(path)) {
+      LOG(WARN) << "Discarding version-mismatched backing tlcs file " << path
+                << " for row-paged table " << table.GetSchema().Name();
+      std::error_code rm_ec;
+      std::filesystem::remove(path, rm_ec);
+    }
+    tlcs_probed_pids_.insert(first_pid);
+    return Status::kSuccess;
+  }
+  {
     const auto stub_pages_match = [&](const TlcsFile& candidate) -> bool {
       if (candidate.FirstPageId() != first_pid) {
         return false;
@@ -3768,15 +3926,19 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
       return true;
     };
 
-    const std::string path = TlcsPathForTable(storage_->DBName(), first_pid);
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
     if (ec) {
       LOG(WARN) << "Failed to stat backing tlcs file " << path << ": "
                 << ec.message();
-      return;
+      return StatusError(
+          StatusCode::kIOError,
+          "failed to stat backing tlcs file " + path + ": " + ec.message());
     }
     std::shared_ptr<TlcsFile> tlcs;
+    bool open_failed = false;
+    Status open_status = Status::kSuccess;
+    bool version_mismatch = false;
     if (exists) {
       StatusOr<std::shared_ptr<TlcsFile>> opened =
           TlcsFile::Open(path, table.GetSchema());
@@ -3790,9 +3952,11 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
                        "checking for pre-recompaction backup";
         }
       } else {
+        open_failed = true;
+        open_status = opened.GetStatus();
+        version_mismatch = TlcsFile::IsVersionMismatch(path);
         LOG(WARN) << "Failed to open backing tlcs file " << path << ": "
-                  << opened.GetStatus();
-        return;
+                  << open_status;
       }
     }
     if (tlcs == nullptr) {
@@ -3831,6 +3995,19 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
         break;
       }
     }
+    if (tlcs == nullptr && open_failed) {
+      if (version_mismatch) {
+        std::error_code rm_ec;
+        std::filesystem::remove(path, rm_ec);
+        return StatusError(
+            StatusCode::kCorrupt,
+            "TLCS file " + path +
+                " has incompatible format version and table pages are columnar "
+                "stubs (cannot rebuild from row pages); reload database per "
+                "ADR-0011");
+      }
+      return open_status;
+    }
     if (tlcs != nullptr) {
       const uint64_t gen = table.LayoutGeneration();
       if (gen != 0 && !table.RowsRewrittenInPlace() &&
@@ -3842,6 +4019,7 @@ void Database::MaybeAttachBackingTlcs(Table& table) {
     }
   }
   tlcs_probed_pids_.insert(first_pid);
+  return Status::kSuccess;
 }
 
 Status Database::CompactTableToTlcs(TransactionContext& ctx,

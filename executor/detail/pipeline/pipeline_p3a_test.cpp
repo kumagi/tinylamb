@@ -37,6 +37,7 @@
 #include "expression/jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -106,7 +107,7 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
       PipelineLowering::LowerToExecutor(
           make_plan({Row({Value(1), Value(INT64_MAX)})}), ctx));
   EXPECT_TRUE(DrainExecutor(overflow.get()).empty());
-  EXPECT_EQ(overflow->GetStatus(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(overflow->GetStatus(), StatusCode::kIsInfinity);
 }
 
 TEST(PipelineP3aTest, FilterProjectLimitAndMetricsWorkEndToEnd) {
@@ -802,6 +803,52 @@ TEST(PipelineP3aTest,
   EXPECT_NE(post_drain.str().find("(groups=7, input_rows=1500)"),
             std::string::npos)
       << post_drain.str();
+}
+
+TEST(PipelineP3aTest, SinklessQueryTakesZeroGrantAndRunsWhenPoolExhausted) {
+  auto db_or = Database::Create("p3a_sinkless_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue());
+  auto db = db_or.MoveValue();
+  Schema sc("t", {Column("a", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(ctx, sc).HasValue());
+    Table tbl = db->GetTable(ctx, "t").MoveValue();
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.txn_.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{4} << 20);
+  const size_t query_ceiling =
+      budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  ASSERT_GT(query_ceiling, 0U);
+  // Exhaust the entire query pool so any grant-requiring query would queue.
+  ASSERT_TRUE(budget.TryReserve(MemoryPoolKind::kQuery, query_ceiling));
+
+  TransactionContext ctx = db->BeginContext();
+  Table scan_tbl = db->GetTable(ctx, "t").MoveValue();
+  Plan scan_plan = std::make_shared<FullScanPlan>(
+      scan_tbl, TableStatistics(scan_tbl.GetSchema()));
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(scan_plan, ctx));
+
+  EXPECT_EQ(graph.estimated_grant_bytes, 0U);
+  EXPECT_EQ(graph.min_grant_bytes, 0U);
+
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk chunk;
+  size_t total_rows = 0;
+  while (exec.NextBatch(&chunk) > 0) {
+    total_rows += chunk.Size();
+  }
+  EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(total_rows, 16U);
+
+  budget.Release(MemoryPoolKind::kQuery, query_ceiling);
+  budget.ResetForTest(0);
 }
 
 }  // namespace

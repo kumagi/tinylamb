@@ -589,6 +589,9 @@ tinylamb_add_layer(tinylamb_expression
         expression/named_expression.cpp
         DEPENDS tinylamb::database)
 
+find_package(ICU COMPONENTS uc i18n REQUIRED)
+target_link_libraries(tinylamb_expression PUBLIC ICU::uc ICU::i18n)
+
 if(LLVM_FOUND AND TINYLAMB_ENABLE_LLVM_JIT)
     target_compile_definitions(tinylamb_expression PRIVATE TINYLAMB_HAS_LLVM=1)
     target_include_directories(tinylamb_expression SYSTEM PRIVATE

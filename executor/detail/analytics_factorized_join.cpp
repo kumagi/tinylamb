@@ -2357,6 +2357,22 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     }
   }
 
+  auto charge_worker_groups = [&](WorkerLocal& wl) -> bool {
+    if (wl.group_keys.size() <= wl.charged_groups) {
+      return true;
+    }
+    const size_t new_groups = wl.group_keys.size() - wl.charged_groups;
+    const size_t batch = std::max<size_t>(new_groups, 64);
+    size_t batch_bytes = 0;
+    if (__builtin_mul_overflow(batch, per_worker_group_bytes, &batch_bytes) ||
+        !wl.charge.TryAdd(batch_bytes)) {
+      wl.invalid = true;
+      return false;
+    }
+    wl.charged_groups += batch;
+    return true;
+  };
+
   bool fast_phase_b_done = false;
   const bool can_fast_int_phase_b =
       probe_rel.HasColumnarOnly() && is_int_join_key && use_dense_int &&
@@ -2479,6 +2495,10 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             dst_aggs =
                 wl.flat_group_aggs.data() + (static_cast<size_t>(gid) * n_aggs);
           }
+          if (!charge_worker_groups(wl)) {
+            fast_b_fallback.store(true, std::memory_order_relaxed);
+            return;
+          }
           for (size_t pa = 0; pa < probe_agg_indices.size(); ++pa) {
             const slot_t ai = probe_agg_indices[pa];
             AggSlotState& dst = dst_aggs[ai];
@@ -2528,6 +2548,11 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     if (!fast_b_fallback.load(std::memory_order_relaxed)) {
       fast_phase_b_done = true;
     } else {
+      for (const WorkerLocal& wl : locals) {
+        if (wl.invalid) {
+          return std::optional<Relation>{};
+        }
+      }
       for (WorkerLocal& wl : locals) {
         wl.group_keys.clear();
         wl.flat_group_aggs.clear();
@@ -2734,18 +2759,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                            (static_cast<size_t>(it->second) * n_aggs);
               }
 
-              if (wl.group_keys.size() > wl.charged_groups) {
-                const size_t new_groups =
-                    wl.group_keys.size() - wl.charged_groups;
-                const size_t batch = std::max<size_t>(new_groups, 64);
-                size_t batch_bytes = 0;
-                if (__builtin_mul_overflow(batch, per_worker_group_bytes,
-                                           &batch_bytes) ||
-                    !wl.charge.TryAdd(batch_bytes)) {
-                  wl.invalid = true;
-                  return false;
-                }
-                wl.charged_groups += batch;
+              if (!charge_worker_groups(wl)) {
+                return false;
               }
 
               // For non-direct probe agg expressions, ensure combined_scratch.

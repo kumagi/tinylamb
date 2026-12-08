@@ -32,7 +32,7 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang libicu-dev
           # The SQL tests assume the GoogleSQL frontend (GoogleSqlFrontend::
           # Available() is baked in at configure time); OFF would fail 300+
           # of them, so keep the default ON here.
@@ -61,7 +61,7 @@ jobs:
       - name: build and run GoogleSQL compliance
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang libicu-dev
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_GOOGLESQL=ON

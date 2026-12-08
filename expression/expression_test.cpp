@@ -3655,4 +3655,26 @@ TEST(ExpressionTest, IntegerArithmeticOverflowReturnsIsInfinity) {
   EXPECT_EQ(SqlStateForStatus(uadd_ovf.GetStatus()), "22003");
 }
 
+TEST(ExpressionTest, SubNanosecondTimestampStringsDoNotCollapseInComparison) {
+  const Value ts9("2026-01-01 00:00:00.123456789+00");
+  const Value ts12("2026-01-01 00:00:00.123456789123+00");
+  const Value ts_short("2026-01-01 00:00:00.5+00");
+  const Value ts_padded("2026-01-01 00:00:00.500+00");
+  const Value ts_trailing_dot("2026-01-01 00:00:00.+00");
+  const Value ts_zero("2026-01-01 00:00:00+00");
+
+  const auto eq_sub_ns = TryEvaluateBinary(BinaryOperation::kEquals, ts12, ts9);
+  const auto eq_canonical =
+      TryEvaluateBinary(BinaryOperation::kEquals, ts_short, ts_padded);
+  const auto eq_trailing_dot =
+      TryEvaluateBinary(BinaryOperation::kEquals, ts_trailing_dot, ts_zero);
+
+  ASSERT_TRUE(eq_sub_ns.HasValue());
+  EXPECT_EQ(eq_sub_ns.Value(), Value(false));
+  ASSERT_TRUE(eq_canonical.HasValue());
+  EXPECT_EQ(eq_canonical.Value(), Value(true));
+  ASSERT_TRUE(eq_trailing_dot.HasValue());
+  EXPECT_EQ(eq_trailing_dot.Value(), Value(false));
+}
+
 }  // namespace tinylamb

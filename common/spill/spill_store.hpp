@@ -170,6 +170,7 @@ class SpillStore {
   [[nodiscard]] Status EnsureFileOpenLocked();
   void ReturnBlocksLocked(const std::vector<uint32_t>& blocks) noexcept;
   void MaybeTruncateWhenEmptyLocked() noexcept;
+  void SyncGlobalTempReleaseLocked() noexcept;
 
   SpillStoreOptions options_;
 
@@ -196,6 +197,7 @@ class SpillStore {
   mutable std::atomic<uint64_t> bytes_read_{0};
   mutable std::atomic<uint64_t> advise_calls_{0};
   uint64_t current_active_bytes_{0};
+  uint64_t global_temp_reserved_bytes_{0};
   uint64_t peak_active_bytes_{0};
   uint64_t physical_file_bytes_{0};
   uint64_t peak_physical_file_bytes_{0};

@@ -5748,10 +5748,14 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   // actually persisted, not just what the scan predicted.
   lsn_t streamed_dirty_lsn = 0;
   bool streamed_dirty_write = false;
-  // Disk-backed records written into this checkpoint already carry their
-  // new block-file offsets plus the source descriptor/committed_seq identity
-  // they were copied from, so fixup never overwrites a newer image evicted or
-  // updated concurrently before the generation swap.
+  // Disk-backed records written into a compacted blocks file carry their new
+  // block-file offsets plus the source descriptor/committed_seq identity they
+  // were copied from, so fixup never overwrites a newer image evicted or
+  // updated concurrently before the generation swap. Per ADR 0009 stage 1,
+  // fixups never grow an unbounded all-pages vector in RAM: once a batch of
+  // `kCheckpointPageBatchSize` entries fills, it is serialized into a local
+  // `SpillStore` segment and cleared, then streamed back in bounded batches
+  // after `target_blocks_gen` is installed.
   struct CheckpointDiskFixup {
     page_id_t pid{0};
     uint64_t new_offset{0};
@@ -5761,7 +5765,77 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     bool has_src_seq{false};
     uint64_t src_seq{0};
   };
+  constexpr size_t kEncodedCheckpointFixupBytes = 45;
+  auto encode_fixup_batch = [](const std::vector<CheckpointDiskFixup>& fixups,
+                               std::string* out) {
+    out->clear();
+    out->reserve(fixups.size() * kEncodedCheckpointFixupBytes);
+    for (const CheckpointDiskFixup& f : fixups) {
+      AppendU64(out, f.pid);
+      AppendU64(out, f.new_offset);
+      AppendU32(out, f.new_length);
+      const uint8_t flags = static_cast<uint8_t>((f.has_src_desc ? 1U : 0U) |
+                                                 (f.has_src_seq ? 2U : 0U));
+      out->push_back(static_cast<char>(flags));
+      AppendU64(out, f.src_desc.disk_offset);
+      AppendU32(out, f.src_desc.disk_length);
+      AppendU32(out, f.src_desc.file_gen);
+      AppendU64(out, f.src_seq);
+    }
+  };
+  auto decode_fixup_batch = [](std::string_view raw,
+                               std::vector<CheckpointDiskFixup>* out) {
+    out->clear();
+    const size_t count = raw.size() / kEncodedCheckpointFixupBytes;
+    out->reserve(count);
+    auto read_u32 = [&](size_t off) -> uint32_t {
+      uint32_t v = 0;
+      std::memcpy(&v, raw.data() + off, sizeof(v));
+      return v;
+    };
+    auto read_u64 = [&](size_t off) -> uint64_t {
+      uint64_t v = 0;
+      std::memcpy(&v, raw.data() + off, sizeof(v));
+      return v;
+    };
+    for (size_t i = 0; i < count; ++i) {
+      const size_t base = i * kEncodedCheckpointFixupBytes;
+      CheckpointDiskFixup f;
+      f.pid = read_u64(base);
+      f.new_offset = read_u64(base + 8);
+      f.new_length = read_u32(base + 16);
+      const auto flags = static_cast<uint8_t>(raw[base + 20]);
+      f.has_src_desc = (flags & 1U) != 0U;
+      f.has_src_seq = (flags & 2U) != 0U;
+      f.src_desc.disk_offset = read_u64(base + 21);
+      f.src_desc.disk_length = read_u32(base + 29);
+      f.src_desc.file_gen = read_u32(base + 33);
+      f.src_seq = read_u64(base + 37);
+      out->push_back(f);
+    }
+  };
   std::vector<CheckpointDiskFixup> checkpoint_disk_fixups;
+  std::unique_ptr<SpillStore> fixup_spill;
+  SpillSegmentId fixup_spill_seg = kInvalidSpillSegmentId;
+  uint64_t spilled_fixup_count = 0;
+  size_t peak_fixup_entries = 0;
+  std::string fixup_io_buf;
+  auto flush_fixups_to_spill = [&]() -> Status {
+    if (checkpoint_disk_fixups.empty()) {
+      return Status::kSuccess;
+    }
+    if (fixup_spill == nullptr) {
+      fixup_spill = std::make_unique<SpillStore>();
+      ASSIGN_OR_RETURN(SpillSegmentId, seg, fixup_spill->AllocateSegment());
+      fixup_spill_seg = seg;
+    }
+    encode_fixup_batch(checkpoint_disk_fixups, &fixup_io_buf);
+    RETURN_IF_FAIL(fixup_spill->Append(fixup_spill_seg, fixup_io_buf.data(),
+                                       fixup_io_buf.size()));
+    spilled_fixup_count += checkpoint_disk_fixups.size();
+    checkpoint_disk_fixups.clear();
+    return Status::kSuccess;
+  };
 
   while (write_status == Status::kSuccess) {
     batch.clear();
@@ -6217,7 +6291,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       write_status =
           writer.AppendU32(static_cast<uint32_t>(out_records.size()));
       for (const PendingBlockWrite& rec : out_records) {
-        if (use_disk_blocks && !rec.is_stub) {
+        if (compacted_blocks && !rec.is_stub) {
           checkpoint_disk_fixups.push_back(CheckpointDiskFixup{
               .pid = rec.pid,
               .new_offset = rec.disk_offset,
@@ -6227,6 +6301,11 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               .has_src_seq = rec.has_src_seq,
               .src_seq = rec.src_seq,
           });
+          peak_fixup_entries =
+              std::max(peak_fixup_entries, checkpoint_disk_fixups.size());
+          if (checkpoint_disk_fixups.size() >= kCheckpointPageBatchSize) {
+            write_status = flush_fixups_to_spill();
+          }
         }
         if (write_status != Status::kSuccess) {
           break;
@@ -6618,59 +6697,86 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       // Every (pid, offset, length) was already known there, so the old
       // full-file re-read/re-parse of <db>.db is neither needed nor wanted:
       // it added checkpoint latency and evicted the just-warmed page cache.
+      last_checkpoint_disk_fixup_peak_entries_.store(peak_fixup_entries,
+                                                     std::memory_order_relaxed);
       std::unordered_set<uint64_t> pinned_resident_gens;
-      {
-        constexpr size_t kFixupBatchSize = 256;
-        for (size_t start = 0; start < checkpoint_disk_fixups.size();
-             start += kFixupBatchSize) {
-          const size_t end =
-              std::min(start + kFixupBatchSize, checkpoint_disk_fixups.size());
-          std::scoped_lock lk(blocks_mu_);
-          for (size_t i = start; i < end; ++i) {
-            const CheckpointDiskFixup& fixup = checkpoint_disk_fixups[i];
-            if (const EvictedPageDesc* cur = evicted_pages_.Find(fixup.pid);
-                cur != nullptr) {
-              // Only rewrite the descriptor when it still matches the exact
-              // source image that was copied into target_blocks_gen; a newer
-              // eviction into an older generation stays untouched and keeps
-              // its generation pinned below.
-              if (fixup.has_src_desc &&
-                  cur->file_gen == fixup.src_desc.file_gen &&
-                  cur->disk_offset == fixup.src_desc.disk_offset &&
-                  cur->disk_length == fixup.src_desc.disk_length) {
-                evicted_pages_.Set(
-                    fixup.pid,
-                    EvictedPageDesc{
-                        .disk_offset = fixup.new_offset,
-                        .disk_length = fixup.new_length,
-                        .file_gen = static_cast<uint32_t>(target_blocks_gen)});
-              }
-            } else if (auto it = blocks_.find(fixup.pid);
-                       it != blocks_.end() && it->second != nullptr) {
-              RowPage& rp = it->second->body.row_page;
-              if (!rp.evicted_ && rp.committed_allocated_) {
-                const bool seq_matches =
-                    fixup.has_src_seq && rp.committed_seq_ == fixup.src_seq;
-                const bool desc_matches =
-                    fixup.has_src_desc && !rp.disk_dirty_ &&
-                    rp.disk_file_gen_ == fixup.src_desc.file_gen &&
-                    rp.disk_offset_ == fixup.src_desc.disk_offset &&
-                    rp.disk_length_ == fixup.src_desc.disk_length;
-                if (seq_matches || desc_matches) {
-                  rp.disk_offset_ = fixup.new_offset;
-                  rp.disk_length_ = fixup.new_length;
-                  rp.disk_file_gen_ = static_cast<uint32_t>(target_blocks_gen);
-                  rp.disk_dirty_ = false;
-                } else if (!rp.disk_dirty_ &&
-                           rp.disk_offset_ != RowPage::kInvalidDiskOffset &&
-                           rp.disk_file_gen_ != target_blocks_gen) {
-                  pinned_resident_gens.insert(rp.disk_file_gen_);
+      auto apply_fixup_batch =
+          [&](const std::vector<CheckpointDiskFixup>& fixups) {
+            if (fixups.empty()) {
+              return;
+            }
+            std::scoped_lock lk(blocks_mu_);
+            for (const CheckpointDiskFixup& fixup : fixups) {
+              if (const EvictedPageDesc* cur = evicted_pages_.Find(fixup.pid);
+                  cur != nullptr) {
+                // Only rewrite the descriptor when it still matches the exact
+                // source image that was copied into target_blocks_gen; a newer
+                // eviction into an older generation stays untouched and keeps
+                // its generation pinned below.
+                if (fixup.has_src_desc &&
+                    cur->file_gen == fixup.src_desc.file_gen &&
+                    cur->disk_offset == fixup.src_desc.disk_offset &&
+                    cur->disk_length == fixup.src_desc.disk_length) {
+                  evicted_pages_.Set(
+                      fixup.pid,
+                      EvictedPageDesc{.disk_offset = fixup.new_offset,
+                                      .disk_length = fixup.new_length,
+                                      .file_gen = static_cast<uint32_t>(
+                                          target_blocks_gen)});
+                }
+              } else if (auto it = blocks_.find(fixup.pid);
+                         it != blocks_.end() && it->second != nullptr) {
+                RowPage& rp = it->second->body.row_page;
+                if (!rp.evicted_ && rp.committed_allocated_) {
+                  const bool seq_matches =
+                      fixup.has_src_seq && rp.committed_seq_ == fixup.src_seq;
+                  const bool desc_matches =
+                      fixup.has_src_desc && !rp.disk_dirty_ &&
+                      rp.disk_file_gen_ == fixup.src_desc.file_gen &&
+                      rp.disk_offset_ == fixup.src_desc.disk_offset &&
+                      rp.disk_length_ == fixup.src_desc.disk_length;
+                  if (seq_matches || desc_matches) {
+                    rp.disk_offset_ = fixup.new_offset;
+                    rp.disk_length_ = fixup.new_length;
+                    rp.disk_file_gen_ =
+                        static_cast<uint32_t>(target_blocks_gen);
+                    rp.disk_dirty_ = false;
+                  } else if (!rp.disk_dirty_ &&
+                             rp.disk_offset_ != RowPage::kInvalidDiskOffset &&
+                             rp.disk_file_gen_ != target_blocks_gen) {
+                    pinned_resident_gens.insert(rp.disk_file_gen_);
+                  }
                 }
               }
             }
+          };
+      if (spilled_fixup_count > 0 && fixup_spill != nullptr &&
+          fixup_spill_seg != kInvalidSpillSegmentId) {
+        std::vector<CheckpointDiskFixup> spilled_batch;
+        spilled_batch.reserve(kCheckpointPageBatchSize);
+        uint64_t read_offset = 0;
+        uint64_t remaining = spilled_fixup_count;
+        while (remaining > 0) {
+          const uint64_t chunk_entries =
+              std::min<uint64_t>(remaining, kCheckpointPageBatchSize);
+          const size_t chunk_bytes =
+              static_cast<size_t>(chunk_entries) * kEncodedCheckpointFixupBytes;
+          fixup_io_buf.resize(chunk_bytes);
+          if (fixup_spill->Read(fixup_spill_seg, read_offset,
+                                fixup_io_buf.data(),
+                                chunk_bytes) != Status::kSuccess) {
+            break;
           }
+          read_offset += chunk_bytes;
+          remaining -= chunk_entries;
+          decode_fixup_batch(fixup_io_buf, &spilled_batch);
+          apply_fixup_batch(spilled_batch);
         }
+        fixup_spill->DropSegment(fixup_spill_seg);
+        fixup_spill.reset();
       }
+      apply_fixup_batch(checkpoint_disk_fixups);
+      checkpoint_disk_fixups.clear();
       if (dir_sync_rc == 0) {
         // Any page evicted to an older generation after the checkpoint scan
         // passed its pid is not in checkpoint_disk_fixups (or skipped fixup

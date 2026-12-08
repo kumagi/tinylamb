@@ -20,6 +20,11 @@
 
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX gmtime_r/timegm
 #include <time.h>
+#include <unicode/bytestream.h>
+#include <unicode/casemap.h>
+#include <unicode/normalizer2.h>
+#include <unicode/stringpiece.h>
+#include <unicode/unistr.h>
 
 #include <algorithm>
 #include <array>
@@ -2940,44 +2945,79 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires 1 or 2 arguments");
     }
-    if (values[0].IsNull()) {
+    if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
       return Value();
     }
     if (values[0].type != ValueType::kVarChar) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires a STRING argument");
     }
-    // The engine keeps text in composed form and has no decompose/compose
-    // tables: NFC/NFKC are identity-preserving for composed input.  Decomposed
-    // input (combining marks, e.g. 'e' + U+0301) is rejected instead of being
-    // silently mis-normalized; the decomposed normalization modes are rejected
-    // outright.  NFKC compatibility mappings are likewise not applied.
+    std::string mode = "NFC";
     if (values.size() == 2) {
       if (values[1].type != ValueType::kVarChar) {
         return StatusError(StatusCode::kInvalidArgument,
                            name + " normalization mode must be a STRING");
       }
       const std::string mode_text = raw_str(values[1]);
-      std::string mode;
+      mode.clear();
       mode.reserve(mode_text.size());
       for (char c : mode_text) {
         mode.push_back(
             static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
       }
-      if (mode != "NFC" && mode != "NFKC") {
-        return StatusError(StatusCode::kNotImplemented,
-                           name + " supports NFC/NFKC only, got " + mode);
+    }
+    const bool casefold = (name_view == "normalize_and_casefold");
+    const std::string input = raw_str(values[0]);
+    if (input.size() >
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " input string too large");
+    }
+    UErrorCode err = U_ZERO_ERROR;
+    const icu::Normalizer2* normalizer = nullptr;
+    bool nfkc_casefold_direct = false;
+    if (mode == "NFC") {
+      normalizer = icu::Normalizer2::getNFCInstance(err);
+    } else if (mode == "NFKC") {
+      if (casefold) {
+        normalizer = icu::Normalizer2::getNFKCCasefoldInstance(err);
+        nfkc_casefold_direct = true;
+      } else {
+        normalizer = icu::Normalizer2::getNFKCInstance(err);
       }
+    } else if (mode == "NFD") {
+      normalizer = icu::Normalizer2::getNFDInstance(err);
+    } else if (mode == "NFKD") {
+      normalizer = icu::Normalizer2::getNFKDInstance(err);
+    } else {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " invalid normalization mode: " + mode);
     }
-    if (UnicodeContainsCombiningDiacritical(raw_str(values[0]))) {
-      return StatusError(
-          StatusCode::kNotImplemented,
-          name + " cannot compose decomposed input (combining marks)");
+    if (U_FAILURE(err) || normalizer == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " failed to initialize ICU normalizer");
     }
-    if (name_view == "normalize") {
-      return values[0];
+    if (input.empty()) {
+      return Value(std::string());
     }
-    return Value(UnicodeCaseFold(raw_str(values[0])));
+    std::string folded;
+    std::string_view to_normalize = input;
+    if (casefold && !nfkc_casefold_direct) {
+      folded = UnicodeCaseFold(input);
+      to_normalize = folded;
+    }
+    const icu::UnicodeString src =
+        icu::UnicodeString::fromUTF8(icu::StringPiece(
+            to_normalize.data(), static_cast<int32_t>(to_normalize.size())));
+    icu::UnicodeString dst;
+    normalizer->normalize(src, dst, err);
+    if (U_FAILURE(err)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " ICU normalization failed");
+    }
+    std::string out;
+    dst.toUTF8String(out);
+    return Value(std::move(out));
   }
   auto to_numeric_double = [](const Value& val,
                               const std::string& fname) -> StatusOr<double> {
@@ -4207,14 +4247,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return is_bytes ? Value::Bytes(std::move(s)) : Value(std::move(s));
   }
   if (name_view == "contains_substr") {
-    // T2237: CONTAINS_SUBSTR(expression, search[, json_scope]) — case
-    // insensitive containment across a STRING or the STRING leaves of an
-    // ARRAY (STRUCTs have no representation in the engine's Value tier).
-    // GoogleSQL layers NFKC normalization on top; this function does not
-    // apply it (the engine exposes NFKC only via explicit NORMALIZE(x,
-    // 'NFKC'), and LOWER behaves the same way), so the fold here is
-    // UnicodeCaseFold only. json_scope is accepted and validated but has no
-    // JSON-path semantics to change.
+    // T2237: CONTAINS_SUBSTR(expression, search[, json_scope]) — NFKC
+    // normalized, case-folded containment across a STRING or the STRING leaves
+    // of an ARRAY (STRUCTs have no representation in the engine's Value tier).
+    // json_scope is accepted and validated but has no JSON-path semantics to
+    // change.
     if (values.size() < 2 || values.size() > 3) {
       return StatusError(StatusCode::kInvalidArgument,
                          "CONTAINS_SUBSTR requires 2 or 3 arguments");
@@ -4239,10 +4276,33 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "CONTAINS_SUBSTR search value must be STRING");
     }
-    const std::string needle = UnicodeCaseFold(raw_str(values[1]));
+    auto nfkc_casefold = [](std::string_view input) -> std::string {
+      if (input.empty()) {
+        return {};
+      }
+      UErrorCode err = U_ZERO_ERROR;
+      const icu::Normalizer2* normalizer =
+          icu::Normalizer2::getNFKCCasefoldInstance(err);
+      if (U_FAILURE(err) || normalizer == nullptr ||
+          input.size() >
+              static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        return UnicodeCaseFold(input);
+      }
+      const icu::UnicodeString src = icu::UnicodeString::fromUTF8(
+          icu::StringPiece(input.data(), static_cast<int32_t>(input.size())));
+      icu::UnicodeString dst;
+      normalizer->normalize(src, dst, err);
+      if (U_FAILURE(err)) {
+        return UnicodeCaseFold(input);
+      }
+      std::string out;
+      dst.toUTF8String(out);
+      return out;
+    };
+    const std::string needle = nfkc_casefold(raw_str(values[1]));
     // Recursive so nested ARRAY<ARRAY<STRING>> leaves are searched too.
     std::function<bool(const Value&)> walk =
-        [&needle, &walk, &raw_str](const Value& v) -> bool {
+        [&needle, &walk, &raw_str, &nfkc_casefold](const Value& v) -> bool {
       if (v.IsNull()) {
         return false;  // NULL elements never match (GoogleSQL semantics)
       }
@@ -4251,7 +4311,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             v.ArrayElements(),
             [&](const Value& element) { return walk(element); });
       }
-      return UnicodeCaseFold(raw_str(v)).find(needle) != std::string::npos;
+      return nfkc_casefold(raw_str(v)).find(needle) != std::string::npos;
     };
     return Value(walk(values[0]));
   }
@@ -7615,49 +7675,63 @@ StatusOr<Value> ExecuteFunction(const std::string& name,
 }
 
 std::string UnicodeUpper(std::string_view value) {
-  return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
+  if (value.empty()) {
+    return {};
+  }
+  if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
+  }
+  std::string out;
+  out.reserve(value.size());
+  icu::StringByteSink<std::string> sink(&out);
+  UErrorCode err = U_ZERO_ERROR;
+  icu::CaseMap::utf8ToUpper(
+      "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
+      sink, nullptr, err);
+  if (U_FAILURE(err)) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
+  }
+  return out;
 }
 
 std::string UnicodeLower(std::string_view value) {
-  return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
+  if (value.empty()) {
+    return {};
+  }
+  if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
+  }
+  std::string out;
+  out.reserve(value.size());
+  icu::StringByteSink<std::string> sink(&out);
+  UErrorCode err = U_ZERO_ERROR;
+  icu::CaseMap::utf8ToLower(
+      "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
+      sink, nullptr, err);
+  if (U_FAILURE(err)) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
+  }
+  return out;
 }
 
 std::string UnicodeCaseFold(std::string_view value) {
-  // Full case folding for the entries where folding diverges from lowercase
-  // within the engine's Latin/Latin-1/Greek coverage; everything else falls
-  // back to lowercase.  Comparison-oriented: casefold('STRASSE') and
-  // casefold('STRA\303\237E') both yield "strasse" — the sharp s folds to
-  // "ss" via the kFullFolding entry below.
-  static const std::unordered_map<uint32_t, std::string> kFullFolding = {
-      {0x00DF, "ss"},  // ß
-      {0x03C2, "\xCF\x83" /* ς final sigma -> σ U+03C3 */},
-      {0x00B5, "\xCE\xBC" /* µ MICRO SIGN → μ GREEK SMALL MU */},
-      {0x0130, "i\xCC\x87" /* İ → i + COMBINING DOT ABOVE */},
-      {0xFB00, "ff"},
-      {0xFB01, "fi"},
-      {0xFB02, "fl"},
-      {0xFB03, "ffi"},
-      {0xFB04, "ffl"},
-      {0xFB05, "st"},
-      {0xFB06, "st"},
-  };
-  std::string result;
-  result.reserve(value.size());
-  for (size_t offset = 0; offset < value.size();) {
-    const auto decoded = DecodeUtf8(value, offset);
-    if (!decoded.has_value()) {
-      result.push_back(value[offset++]);
-      continue;
-    }
-    const auto found = kFullFolding.find(decoded->code_point);
-    if (found != kFullFolding.end()) {
-      result += found->second;
-    } else {
-      AppendUtf8(&result, UnicodeCaseCodePoint(decoded->code_point, false));
-    }
-    offset += decoded->length;
+  if (value.empty()) {
+    return {};
   }
-  return result;
+  if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
+  }
+  std::string out;
+  out.reserve(value.size());
+  icu::StringByteSink<std::string> sink(&out);
+  UErrorCode err = U_ZERO_ERROR;
+  icu::CaseMap::utf8Fold(
+      0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
+      sink, nullptr, err);
+  if (U_FAILURE(err)) {
+    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
+  }
+  return out;
 }
 
 bool UnicodeContainsCombiningDiacritical(std::string_view value) {

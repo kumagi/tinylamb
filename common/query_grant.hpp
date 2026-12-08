@@ -141,6 +141,14 @@ class QueryMemoryGrant {
   void ReleaseConsumed(size_t bytes) noexcept;
   void ReleaseGrant() noexcept;
 
+  // ADR 0003/0004: returns true once the process memory arbiter has asked
+  // spillable query operators (ReclaimStage::kSpillableQuery) to spill.
+  [[nodiscard]] bool SpillRequested() const noexcept;
+  // Called at chunk boundaries after spilling to return unused grant headroom
+  // back to the query pool and wake waiting queries.
+  size_t ReleaseUnusedGrantForReclaim(size_t min_retain_bytes = size_t{64}
+                                                                << 10) noexcept;
+
   [[nodiscard]] ActiveConsumerGuard TrackActiveConsumer() {
     return ActiveConsumerGuard(this);
   }
@@ -151,6 +159,11 @@ class QueryMemoryGrant {
 
  private:
   friend class QueryMemoryCoordinator;
+  struct ReclaimState {
+    std::atomic<bool> spill_requested{false};
+    std::atomic<size_t> reclaim_target_bytes{0};
+  };
+
   QueryMemoryGrant(ProcessMemoryBudget* budget, size_t granted_bytes,
                    bool limited, uint64_t wait_ns) noexcept;
 
@@ -168,6 +181,8 @@ class QueryMemoryGrant {
   std::atomic<size_t> used_bytes_{0};
   std::atomic<size_t> reported_peak_bytes_{0};
   std::atomic<size_t> active_consumers_{0};
+  std::shared_ptr<ReclaimState> reclaim_state_;
+  uint64_t reclaim_hook_id_{0};
   bool limited_{false};
   uint64_t wait_ns_{0};
 };

@@ -1761,5 +1761,58 @@ TEST_F(VectorSqlTest, SplitVectorSidecarSurvivesConcurrentOtherTableCommits) {
   EXPECT_EQ(Table::LastSplitVectorScanStats().rows_scanned, 40U);
 }
 
+TEST_F(VectorSqlTest, CreateVectorIndexPreCommitRejectsConcurrentCommit) {
+  ASSERT_TRUE(Exec("CREATE TABLE vec_race (id INT64, v VECTOR(4))").HasValue());
+  const std::string base_payload = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string concurrent_payload = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_race");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (int64_t id = 1; id <= 8; ++id) {
+      Row row({Value(id), Value::VectorFromPayload(base_payload)});
+      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto ddl_ctx = db_->BeginContext();
+  IndexSchema idx_schema("vec_race_idx", {1}, {}, IndexMode::kNonUnique);
+  ASSERT_EQ(db_->CreateVectorIndex(ddl_ctx, "vec_race", idx_schema),
+            Status::kSuccess);
+
+  {
+    auto writer_ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(writer_ctx, "vec_race");
+    ASSERT_TRUE(tbl_or.HasValue());
+    Row late_row(
+        {Value(int64_t{999}), Value::VectorFromPayload(concurrent_payload)});
+    ASSERT_TRUE(tbl_or.Value().Insert(writer_ctx.txn_, late_row).HasValue());
+    ASSERT_EQ(writer_ctx.PreCommit(), Status::kSuccess);
+  }
+
+  EXPECT_EQ(ddl_ctx.PreCommit(), Status::kConflicts);
+
+  {
+    auto retry_ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(retry_ctx, "vec_race", idx_schema),
+              Status::kSuccess);
+    ASSERT_EQ(retry_ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    auto query_ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(query_ctx, "vec_race");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto hits_or = tbl_or.Value().VectorSearch(query_ctx.txn_, "vec_race_idx",
+                                               concurrent_payload, 1, 32);
+    ASSERT_TRUE(hits_or.HasValue()) << hits_or.GetStatus();
+    ASSERT_EQ(hits_or.Value().size(), 1U);
+    EXPECT_EQ(hits_or.Value()[0].first[0].value.int_value, 999);
+    ASSERT_EQ(query_ctx.PreCommit(), Status::kSuccess);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

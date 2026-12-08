@@ -4579,5 +4579,116 @@ TEST(TlcsFileTest,
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, VersionMismatchedTlcsDiscardedAndRebuiltFromRowPagesOnOpen) {
+  const std::string prefix = "tlcs_ver_rebuild_" + RandomString();
+  Schema schema("ver_rebuild_tbl", {Column("id", ValueType::kInt64),
+                                    Column("name", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row({Value(i), Value("row_" + std::to_string(i))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  {
+    std::array<uint8_t, 72> hdr{};
+    std::memcpy(hdr.data(), "TLCS0001", 8);
+    WriteLe32(hdr.data() + 8, 1U);  // Old format version (!= kFormatVersion).
+    WriteLe64(hdr.data() + 24, first_pid);
+    WriteLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
+    std::ofstream f(tlcs_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(f.good());
+    f.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+    ASSERT_TRUE(f.good());
+  }
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  StatusOr<std::unique_ptr<Database>> reopened = Database::Create(prefix);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  db = reopened.MoveValue();
+
+  EXPECT_FALSE(TlcsFile::IsVersionMismatch(tlcs_path));
+  ASSERT_TRUE(std::filesystem::exists(tlcs_path));
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ver_rebuild_tbl"));
+    ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(),
+              TlcsFile::kFormatVersion);
+    Iterator it = tbl.BeginFullScan(ctx.txn_);
+    int64_t count = 0;
+    for (; it.IsValid(); ++it, ++count) {
+      const Row r = *it;
+      EXPECT_EQ(r[0].AsInt64(), count);
+      EXPECT_EQ(r[1].AsStringView(), "row_" + std::to_string(count));
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    EXPECT_EQ(count, 64);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest,
+     VersionMismatchedTlcsWithStubPagesDiscardedAndExplicitlyRejected) {
+  const std::string prefix = "tlcs_ver_stub_" + RandomString();
+  Schema schema("ver_stub_tbl", {Column("id", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "ver_stub_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  {
+    std::fstream f(tlcs_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    std::array<uint8_t, 72> hdr{};
+    f.read(reinterpret_cast<char*>(hdr.data()), hdr.size());
+    ASSERT_TRUE(f.good());
+    WriteLe32(hdr.data() + 8, 1U);
+    WriteLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
+    f.seekp(0);
+    f.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+    ASSERT_TRUE(f.good());
+  }
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  StatusOr<std::unique_ptr<Database>> reopened = Database::Create(prefix);
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_FALSE(std::filesystem::exists(tlcs_path));
+
+  std::error_code ec;
+  for (const auto& suffix : {".db", ".log", ".log.meta", ".last_checkpoint"}) {
+    std::filesystem::remove(prefix + suffix, ec);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

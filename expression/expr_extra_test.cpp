@@ -6,6 +6,7 @@
 // collation (byte order when no COLLATE tag is present).
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -28,6 +29,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/lambda_expression.hpp"
+#include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/sql_udf.hpp"
 #include "expression/table_sample_spec.hpp"
@@ -590,14 +592,35 @@ TEST(ExprExtraTest, Utf8AsciiUnicodeChrNormalizeAbsAndSignEdges) {
                                     ConstantValueExp(Value(int64_t{1}))})
           ->TryEvaluate(Row({}), Schema())
           .HasValue());
-  EXPECT_FALSE(FunctionCallExp("normalize", {ConstantValueExp(Value("a")),
-                                             ConstantValueExp(Value("NFD"))})
-                   ->TryEvaluate(Row({}), Schema())
-                   .HasValue());
-  EXPECT_FALSE(
+  EXPECT_EQ(FunctionCallExp("normalize", {ConstantValueExp(Value("a")),
+                                          ConstantValueExp(Value("NFD"))})
+                ->Evaluate(Row({}), Schema()),
+            Value("a"));
+  EXPECT_EQ(FunctionCallExp("normalize",
+                            {ConstantValueExp(Value(std::string("e\xCC\x81"))),
+                             ConstantValueExp(Value("NFC"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("\xC3\xA9")));
+  EXPECT_EQ(FunctionCallExp("normalize",
+                            {ConstantValueExp(Value(std::string("\xC3\xA9"))),
+                             ConstantValueExp(Value("NFD"))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("e\xCC\x81")));
+  EXPECT_EQ(
       FunctionCallExp("normalize",
-                      {ConstantValueExp(Value(std::string("e\xCC\x81"))),
-                       ConstantValueExp(Value("NFC"))})
+                      {ConstantValueExp(Value(std::string("\xE2\x85\xA8"))),
+                       ConstantValueExp(Value("NFKC"))})
+          ->Evaluate(Row({}), Schema()),
+      Value("IX"));
+  EXPECT_EQ(
+      FunctionCallExp("normalize",
+                      {ConstantValueExp(Value(std::string("\xEF\xAC\x81"))),
+                       ConstantValueExp(Value("NFKD"))})
+          ->Evaluate(Row({}), Schema()),
+      Value("fi"));
+  EXPECT_FALSE(
+      FunctionCallExp("normalize", {ConstantValueExp(Value("a")),
+                                    ConstantValueExp(Value("INVALID_MODE"))})
           ->TryEvaluate(Row({}), Schema())
           .HasValue());
   EXPECT_EQ(FunctionCallExp("normalize", {ConstantValueExp(Value("Cafe")),
@@ -609,6 +632,48 @@ TEST(ExprExtraTest, Utf8AsciiUnicodeChrNormalizeAbsAndSignEdges) {
                              ConstantValueExp(Value("NFC"))})
                 ->Evaluate(Row({}), Schema()),
             Value("cafe"));
+  EXPECT_EQ(
+      FunctionCallExp("normalize_and_casefold",
+                      {ConstantValueExp(Value(std::string("\xE2\x85\xA8"))),
+                       ConstantValueExp(Value("NFKC"))})
+          ->Evaluate(Row({}), Schema()),
+      Value("ix"));
+  EXPECT_EQ(FunctionCallExp("normalize_and_casefold",
+                            {ConstantValueExp(Value(std::string("\xC3\x9F"))),
+                             ConstantValueExp(Value("NFC"))})
+                ->Evaluate(Row({}), Schema()),
+            Value("ss"));
+
+  // ICU full case mappings (#39073) and NFKC+casefold CONTAINS_SUBSTR (#39074).
+  EXPECT_EQ(FunctionCallExp("upper",
+                            {ConstantValueExp(Value(std::string("\xC3\x9F")))})
+                ->Evaluate(Row({}), Schema()),
+            Value("SS"));
+  EXPECT_EQ(FunctionCallExp(
+                "upper", {ConstantValueExp(Value(std::string("\xEF\xAC\x81")))})
+                ->Evaluate(Row({}), Schema()),
+            Value("FI"));
+  EXPECT_EQ(FunctionCallExp("lower",
+                            {ConstantValueExp(Value(std::string("\xC4\xB0")))})
+                ->Evaluate(Row({}), Schema()),
+            Value(std::string("i\xCC\x87")));
+  EXPECT_EQ(
+      FunctionCallExp("contains_substr",
+                      {ConstantValueExp(Value(std::string("\xE2\x85\xA8"))),
+                       ConstantValueExp(Value("ix"))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{1}));
+  EXPECT_EQ(FunctionCallExp("contains_substr",
+                            {ConstantValueExp(Value(std::string("e\xCC\x81"))),
+                             ConstantValueExp(Value(std::string("\xC3\x89")))})
+                ->Evaluate(Row({}), Schema()),
+            Value(int64_t{1}));
+  EXPECT_EQ(
+      FunctionCallExp("contains_substr",
+                      {ConstantValueExp(Value(std::string("\xEF\xAC\x81le"))),
+                       ConstantValueExp(Value("FI"))})
+          ->Evaluate(Row({}), Schema()),
+      Value(int64_t{1}));
 
   EXPECT_TRUE(FunctionCallExp("abs", {ConstantValueExp(Value())})
                   ->Evaluate(Row({}), Schema())
@@ -1051,6 +1116,92 @@ TEST(ExprExtraTest, GetFieldProtoShimAndUnregisteredEnumCastsCoverBranches) {
   EXPECT_FALSE(FunctionCallExp("rand", {ConstantValueExp(Value(int64_t{1}))})
                    ->TryEvaluate(Row({}), Schema())
                    .HasValue());
+}
+
+TEST(ExprExtraTest, ProtoWireSgroupNonFiniteDoubleAndAbsentEnumDefault) {
+  // #38581: real proto2 SGROUP (wire type 3) / EGROUP (wire type 4) encoding.
+  const std::string group_bytes("\x08\x01\xdb\x01\x08\x07\xdc\x01", 8);
+  const std::optional<std::string> decoded =
+      DecodeProtoWireBytes("googlesql_test.KitchenSinkPB", group_bytes);
+  ASSERT_TRUE(decoded.has_value());
+  Value key1;
+  ASSERT_TRUE(TryReadProtoTextField(*decoded, "int64_key_1", &key1).Value());
+  EXPECT_EQ(key1, Value(int64_t{1}));
+  Value opt_group;
+  ASSERT_TRUE(
+      TryReadProtoTextField(*decoded, "OptionalGroup", &opt_group).Value());
+  Value inner_val;
+  ASSERT_TRUE(TryReadProtoTextField(opt_group.value.varchar_value, "int64_val",
+                                    &inner_val)
+                  .Value());
+  EXPECT_EQ(inner_val, Value(int64_t{7}));
+
+  // Unmatched EGROUP or truncated SGROUP must be rejected.
+  const std::string unmatched_egroup("\xdc\x01", 2);
+  EXPECT_FALSE(
+      DecodeProtoWireBytes("googlesql_test.KitchenSinkPB", unmatched_egroup)
+          .has_value());
+  const std::string truncated_sgroup("\x08\x01\xdb\x01\x08\x07", 6);
+  EXPECT_FALSE(
+      DecodeProtoWireBytes("googlesql_test.KitchenSinkPB", truncated_sgroup)
+          .has_value());
+
+  // #39062: non-finite DOUBLE values format unquoted and read back as DOUBLE,
+  // while STRING "nan"/"inf" stay quoted and read back as VARCHAR.
+  const StatusOr<std::string> constructed = TryConstructProtoText(
+      "googlesql_test.KitchenSinkPB",
+      {{"int64_key_1", Value(int64_t{5})},
+       {"int64_key_2", Value(int64_t{6})},
+       {"double_val", Value(std::numeric_limits<double>::quiet_NaN())},
+       {"string_val", Value("nan")}});
+  ASSERT_TRUE(constructed.HasValue()) << constructed.GetStatus();
+  EXPECT_NE(constructed.Value().find("double_val: nan"), std::string::npos);
+  EXPECT_EQ(constructed.Value().find("double_val: \"nan\""), std::string::npos);
+  EXPECT_NE(constructed.Value().find("string_val: \"nan\""), std::string::npos);
+
+  Value dv;
+  ASSERT_TRUE(
+      TryReadProtoTextField(constructed.Value(), "double_val", &dv).Value());
+  EXPECT_EQ(dv.type, ValueType::kDouble);
+  EXPECT_TRUE(std::isnan(dv.value.double_value));
+
+  Value sv;
+  ASSERT_TRUE(
+      TryReadProtoTextField(constructed.Value(), "string_val", &sv).Value());
+  EXPECT_EQ(sv.type, ValueType::kVarChar);
+  EXPECT_EQ(sv.value.varchar_value, "nan");
+
+  const StatusOr<std::string> inf_constructed = TryConstructProtoText(
+      "googlesql_test.KitchenSinkPB",
+      {{"int64_key_1", Value(int64_t{5})},
+       {"int64_key_2", Value(int64_t{6})},
+       {"double_val", Value(std::numeric_limits<double>::infinity())}});
+  ASSERT_TRUE(inf_constructed.HasValue());
+  Value inf_v;
+  ASSERT_TRUE(
+      TryReadProtoTextField(inf_constructed.Value(), "double_val", &inf_v)
+          .Value());
+  EXPECT_EQ(inf_v.type, ValueType::kDouble);
+  EXPECT_TRUE(std::isinf(inf_v.value.double_value));
+  EXPECT_GT(inf_v.value.double_value, 0.0);
+
+  // #39063: AbsentEnumDefault resolves from registered EnumSchema and does not
+  // guess prefixes from unrelated keys or hardcode test_enum -> ENUM0.
+  Value ks_enum;
+  ASSERT_TRUE(TryReadProtoTextField("int64_key_1: 5 int64_key_2: 6",
+                                    "test_enum", &ks_enum)
+                  .Value());
+  EXPECT_EQ(ks_enum, Value("TESTENUM0"));
+
+  Value unrelated_enum;
+  ASSERT_TRUE(
+      TryReadProtoTextField("foo_enum: BAR1", "test_enum", &unrelated_enum)
+          .Value());
+  EXPECT_EQ(unrelated_enum, Value("TESTENUM0"));
+
+  Value proto3_enum;
+  ASSERT_TRUE(TryReadProtoTextField("", "test_enum", &proto3_enum).Value());
+  EXPECT_EQ(proto3_enum, Value("ENUM0"));
 }
 
 }  // namespace tinylamb

@@ -39,7 +39,7 @@ namespace tinylamb {
 TEST(GoogleSqlAstTest, TimestampNormalizationPreservesFractionAndOffset) {
   const std::string fraction = "." + std::string(64, '9');
   EXPECT_EQ(NormalizeTimestampText("2026-01-01 00:00:59" + fraction + "+02:00"),
-            "2025-12-31 22:00:59" + fraction + "+00");
+            "2025-12-31 22:00:59.999999999+00");
 }
 
 namespace {

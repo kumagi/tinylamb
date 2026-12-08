@@ -7932,6 +7932,51 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenWithStoredSchema(
   return OpenInternal(path, nullptr, schema_out);
 }
 
+bool TlcsFile::IsVersionMismatch(const std::string& path) {
+  std::error_code ec;
+  const uint64_t fsize = std::filesystem::file_size(path, ec);
+  if (ec || fsize < kTlcsHeaderBytes) {
+    return false;
+  }
+  const int fd = platform::OpenFile(
+      path, platform::OpenFlags{.mode = platform::OpenMode::kReadOnly});
+  if (fd < 0) {
+    return false;
+  }
+  std::array<uint8_t, kTlcsHeaderBytes> hdr{};
+  const Status read_st = PreadAllFd(fd, hdr.data(), kTlcsHeaderBytes, 0);
+  platform::CloseFile(fd);
+  if (read_st != Status::kSuccess) {
+    return false;
+  }
+  if (std::string_view(reinterpret_cast<const char*>(hdr.data()),
+                       kTlcsMagic.size()) != kTlcsMagic) {
+    return false;
+  }
+  size_t pos = kTlcsMagic.size();
+  uint32_t version = 0;
+  uint32_t flags = 0;
+  uint64_t layout_generation = 0;
+  uint64_t first_pid = 0;
+  uint64_t total_rows = 0;
+  uint32_t block_count = 0;
+  uint32_t column_count = 0;
+  uint64_t dir_offset = 0;
+  uint64_t dir_length = 0;
+  uint32_t dir_crc = 0;
+  uint32_t hdr_crc = 0;
+  if (!ReadU32(hdr, &pos, &version) || !ReadU32(hdr, &pos, &flags) ||
+      !ReadU64(hdr, &pos, &layout_generation) ||
+      !ReadU64(hdr, &pos, &first_pid) || !ReadU64(hdr, &pos, &total_rows) ||
+      !ReadU32(hdr, &pos, &block_count) || !ReadU32(hdr, &pos, &column_count) ||
+      !ReadU64(hdr, &pos, &dir_offset) || !ReadU64(hdr, &pos, &dir_length) ||
+      !ReadU32(hdr, &pos, &dir_crc) || !ReadU32(hdr, &pos, &hdr_crc)) {
+    return false;
+  }
+  const uint32_t computed_hdr_crc = Crc32C(hdr.data(), kTlcsHeaderBytes - 4);
+  return computed_hdr_crc == hdr_crc && version != kFormatVersion;
+}
+
 StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
     const std::string& path, const Schema* expected_schema,
     Schema* schema_out) {
@@ -7979,7 +8024,13 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   }
   file->layout_generation_.store(layout_generation, std::memory_order_relaxed);
   const uint32_t computed_hdr_crc = Crc32C(hdr.data(), kTlcsHeaderBytes - 4);
-  if (computed_hdr_crc != hdr_crc || version != kFormatVersion ||
+  if (computed_hdr_crc == hdr_crc && version != kFormatVersion) {
+    return StatusError(StatusCode::kCorrupt,
+                       "tlcs format version mismatch: got " +
+                           std::to_string(version) + ", expected " +
+                           std::to_string(kFormatVersion));
+  }
+  if (computed_hdr_crc != hdr_crc ||
       (expected_schema != nullptr &&
        (!expected_schema->HasSupportedColumnCount() ||
         column_count != expected_schema->ColumnCount())) ||

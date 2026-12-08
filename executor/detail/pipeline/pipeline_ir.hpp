@@ -199,6 +199,13 @@ class PipelineSink {
     (void)ctx;
     return Status::kSuccess;
   }
+  // Called at chunk boundaries when the global memory arbiter requests
+  // spillable query operators (ReclaimStage::kSpillableQuery, ADR 0003/0004)
+  // to spill buffered state and return unused grant headroom.
+  [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* ctx) {
+    (void)ctx;
+    return Status::kSuccess;
+  }
   [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) = 0;
   [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>>

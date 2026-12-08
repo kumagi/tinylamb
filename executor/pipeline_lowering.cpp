@@ -2740,8 +2740,10 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     graph.estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
     graph.min_grant_bytes = size_t{64} << 10;
   } else {
-    graph.estimated_grant_bytes = size_t{64} << 10;
-    graph.min_grant_bytes = size_t{16} << 10;
+    // ADR 0004 item 3: sink-less streaming queries (e.g. point lookups) run
+    // without acquiring a query memory grant or waiting in the admission queue.
+    graph.estimated_grant_bytes = 0;
+    graph.min_grant_bytes = 0;
   }
   return graph;
 }
