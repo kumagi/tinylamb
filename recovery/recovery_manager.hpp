@@ -151,8 +151,17 @@ class RecoveryManager {
     int fd;
   };
 
+  struct DiscardedTailSummary {
+    size_t record_count{0};
+    size_t committed_txns{0};
+    lsn_t first_record_lsn{0};
+    lsn_t last_record_end_lsn{0};
+  };
+
   [[nodiscard]] TailDamage ClassifyTailDamage(lsn_t valid_end,
                                               lsn_t on_disk) const;
+  [[nodiscard]] DiscardedTailSummary ScanDiscardedTail(lsn_t valid_end,
+                                                       lsn_t on_disk) const;
   [[nodiscard]] ReadAtResult ReadAtDetailed(lsn_t lsn, char* dst,
                                             size_t len) const;
   [[nodiscard]] std::optional<lsn_t> PreRollPaddingEnd(

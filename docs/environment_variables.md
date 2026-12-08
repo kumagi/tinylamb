@@ -29,10 +29,10 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_WRITE_INTENT_WAIT_MS` | Write-intent wait bound override. |
+| `TINYLAMB_WRITE_INTENT_WAIT_MS` | Write-intent wait bound override in milliseconds (default `5000`). Only takes effect when waiting is enabled (e.g. PostgreSQL server with `read_worker_threads >= 2`, which selects `kDeadlockDetect`); when `read_worker_threads < 2` (`0` or `1`, or single-threaded CLI/REPL), the server intentionally configures `kNoWait` (immediate `40001` on conflict) to prevent single-thread event-loop self-deadlock. See [`docs/lock_timeout.md`](lock_timeout.md). |
 | `TINYLAMB_DDL_QUIESCENCE_TIMEOUT_MS` | Max milliseconds a DDL drop waits for table-lease quiescence before retrying as a conflict (`common/incarnation.hpp`, default `60000`; non-numeric values fall back to the default). |
 | `TINYLAMB_STATEMENT_TIMEOUT_MS` | Default per-statement timeout in milliseconds (default `0` = disabled; also configurable via `Transaction::SetStatementTimeout`). |
-| `TINYLAMB_DEADLOCK_POLICY` | Benchmark/test deadlock policy: `wait_die`, `wound_wait`, `deadlock_detect`/`detect`, or unset for engine default. |
+| `TINYLAMB_DEADLOCK_POLICY` | Benchmark/test deadlock policy: `wait_die`, `wound_wait`, `deadlock_detect`/`detect`, or unset for engine default. Note: `tinylamb_server` sets `kDeadlockDetect` when `read_worker_threads >= 2` and intentionally forces `kNoWait` when `read_worker_threads < 2` (`0` or `1`) to prevent single-thread self-deadlock. |
 | `TINYLAMB_DISABLE_INDEX_RESERVATION` | Index undo-space diagnostic modes: `0`=on (default), `1`=off, `2`=no shared map, `3`=no per-transaction vector, `4`=registration on with admission discount off, `5`=discount on with tree drain retry off. |
 | `TINYLAMB_INTENT_NO_PROGRESS_RESET` | Enabled when set to a nonempty value other than `"0"` (`transaction/transaction_manager.cpp`): restores the entry-time write-intent deadline instead of the default no-progress reset; unset, empty, or `"0"` keeps the default. |
 

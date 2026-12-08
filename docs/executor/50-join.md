@@ -288,8 +288,10 @@ unsigned は拒否）を持つ区間結合を、右キーの整列済み配列�
   `kInvalidArgument` を返す。非一致のときは `NULL` 補完の左行を出す。
 - semi は左行のみ、anti は非一致の左行のみを出す。
 - 出力は全結合結果を実体化してから `Next` / `NextBatch` で返す。順序は
-  左入力順（left-major）、同一左行内では右キー順である。行位置は左側の
-  `RowPosition` を引き継ぐ。
+  左入力順（left-major）、同一左行内では右キー順である。行位置は一致行および
+  左基準の出力（semi・anti・left/full outer・single の左埋め行）では左側の
+  `RowPosition` を引き継ぎ、right/full outer の非一致右行（右埋め行）では
+  右側の `RowPosition` を引き継ぐ。
 
 実装規則は `plan/band_join_plan.cpp`、実行器は
 `executor/band_join.cpp`、回帰は `executor/band_join_test.cpp` にある。

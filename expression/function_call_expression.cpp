@@ -75,6 +75,7 @@
 #include "common/regex_guard.hpp"
 #include "common/string_util.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
@@ -578,6 +579,150 @@ std::string FormatCivilTime(const CivilTime& ct) {
              ct.month, ct.day, ct.hour, ct.minute, ct.second);
   }
   return std::string{buf.data()};
+}
+
+std::string FormatCivilTimeOfDay(const CivilTime& ct) {
+  std::array<char, 32> buf{};
+  if (ct.subsecond_nanos != 0) {
+    if (ct.subsecond_nanos % 1000000 == 0) {
+      // NOLINTNEXTLINE(cert-err33-c)
+      snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%03ld", ct.hour,
+               ct.minute, ct.second,
+               static_cast<long>(ct.subsecond_nanos / 1000000));
+    } else if (ct.subsecond_nanos % 1000 == 0) {
+      // NOLINTNEXTLINE(cert-err33-c)
+      snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%06ld", ct.hour,
+               ct.minute, ct.second,
+               static_cast<long>(ct.subsecond_nanos / 1000));
+    } else {
+      // NOLINTNEXTLINE(cert-err33-c)
+      snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09ld", ct.hour,
+               ct.minute, ct.second, static_cast<long>(ct.subsecond_nanos));
+    }
+  } else {
+    // NOLINTNEXTLINE(cert-err33-c)
+    snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", ct.hour, ct.minute,
+             ct.second);
+  }
+  return std::string{buf.data()};
+}
+
+// Adds or subtracts a time-only interval (MICROSECOND, MILLISECOND, SECOND,
+// MINUTE, HOUR) to/from a TIME value, wrapping modulo 24 hours per GoogleSQL.
+StatusOr<Value> AddOrSubTimeIntervalNanos(std::string_view func_name,
+                                          const Value& base,
+                                          platform::Int128 delta_nanos) {
+  ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(base)));
+  const bool is_sub = func_name == "time_sub";
+  if (is_sub) {
+    delta_nanos = -delta_nanos;
+  }
+  constexpr int64_t kNanosPerSec = 1'000'000'000LL;
+  constexpr platform::Int128 kDayNanos =
+      platform::Int128{86'400LL} * platform::Int128{kNanosPerSec};
+  const platform::Int128 base_nanos =
+      (platform::Int128{ct.hour * 3600LL + ct.minute * 60LL + ct.second} *
+       platform::Int128{kNanosPerSec}) +
+      platform::Int128{ct.subsecond_nanos};
+  platform::Int128 wrapped = (base_nanos + delta_nanos) % kDayNanos;
+  if (wrapped < 0) {
+    wrapped += kDayNanos;
+  }
+  const int64_t ns = static_cast<int64_t>(wrapped);
+  const int64_t total_sec = ns / kNanosPerSec;
+  CivilTime out;
+  out.hour = static_cast<int>(total_sec / 3600);
+  out.minute = static_cast<int>((total_sec % 3600) / 60);
+  out.second = static_cast<int>(total_sec % 60);
+  out.subsecond_nanos = ns % kNanosPerSec;
+  return Value(FormatCivilTimeOfDay(out));
+}
+
+StatusOr<platform::Int128> TimeIntervalUnitScaleNanos(
+    std::string_view func_name, std::string_view unit) {
+  if (unit == "hour" || unit == "hours") {
+    return platform::Int128{3'600'000'000'000LL};
+  }
+  if (unit == "minute" || unit == "minutes") {
+    return platform::Int128{60'000'000'000LL};
+  }
+  if (unit == "second" || unit == "seconds") {
+    return platform::Int128{1'000'000'000LL};
+  }
+  if (unit == "millisecond" || unit == "milliseconds") {
+    return platform::Int128{1'000'000LL};
+  }
+  if (unit == "microsecond" || unit == "microseconds") {
+    return platform::Int128{1'000LL};
+  }
+  return StatusError(StatusCode::kInvalidArgument,
+                     std::string(func_name) +
+                         " unsupported interval part: " + std::string(unit));
+}
+
+template <typename EvalFn>
+StatusOr<Value> EvaluateTimeAddOrSub(std::string_view func_name,
+                                     const std::vector<Expression>& args,
+                                     EvalFn&& eval_arg) {
+  if (args.size() != 2 || args[0] == nullptr || args[1] == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TIME_ADD/TIME_SUB requires TIME and INTERVAL");
+  }
+  auto to_lower = [](std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+  };
+  if (args[1]->Type() == TypeTag::kIntervalExp) {
+    const auto& interval = args[1]->AsIntervalExpression();
+    const std::string unit = to_lower(interval.Unit());
+    ASSIGN_OR_RETURN(platform::Int128, scale,
+                     (TimeIntervalUnitScaleNanos(func_name, unit)));
+    ASSIGN_OR_RETURN(Value, base, (eval_arg(args[0])));
+    if (base.IsNull()) {
+      return Value();
+    }
+    platform::Int128 delta_nanos = 0;
+    if (!interval.RawAmount().empty()) {
+      const IntervalValue& iv = interval.GetIntervalValue();
+      delta_nanos = platform::Int128{iv.nanos};
+    } else {
+      delta_nanos = platform::Int128{interval.Amount()} * scale;
+    }
+    return AddOrSubTimeIntervalNanos(func_name, base, delta_nanos);
+  }
+  if (args[1]->Type() == TypeTag::kFunctionCallExp &&
+      args[1]->AsFunctionCallExpression().FuncName() == "make_interval" &&
+      args[1]->AsFunctionCallExpression().Args().size() == 2) {
+    const auto& mi_args = args[1]->AsFunctionCallExpression().Args();
+    ASSIGN_OR_RETURN(Value, base, (eval_arg(args[0])));
+    ASSIGN_OR_RETURN(Value, amount_val, (eval_arg(mi_args[0])));
+    ASSIGN_OR_RETURN(Value, unit_val, (eval_arg(mi_args[1])));
+    if (unit_val.IsNull()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_ADD/TIME_SUB requires interval part");
+    }
+    const std::string unit =
+        to_lower(unit_val.type == ValueType::kVarChar
+                     ? std::string_view(unit_val.value.varchar_value)
+                     : std::string_view{});
+    ASSIGN_OR_RETURN(platform::Int128, scale,
+                     (TimeIntervalUnitScaleNanos(func_name, unit)));
+    if (base.IsNull() || amount_val.IsNull()) {
+      return Value();
+    }
+    if (amount_val.type != ValueType::kInt64) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_ADD/TIME_SUB interval amount must be INT64");
+    }
+    const platform::Int128 delta_nanos =
+        platform::Int128{amount_val.value.int_value} * scale;
+    return AddOrSubTimeIntervalNanos(func_name, base, delta_nanos);
+  }
+  return StatusError(StatusCode::kInvalidArgument,
+                     "TIME_ADD/TIME_SUB requires TIME and INTERVAL");
 }
 
 std::string FormatTimeZoneOffset(int tz_offset_sec) {
@@ -4547,8 +4692,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return is_bytes ? Value::Bytes(std::move(res)) : Value(std::move(res));
   }
 
-  if (name_view == "left" || name_view == "byte_left") {
-    const char* fn_label = name_view == "byte_left" ? "BYTE_LEFT" : "LEFT";
+  if (name_view == "left" || name_view == "byte_left" ||
+      name_view == "utf8_left") {
+    const char* fn_label =
+        name_view == "byte_left"
+            ? "BYTE_LEFT"
+            : (name_view == "utf8_left" ? "UTF8_LEFT" : "LEFT");
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          std::string(fn_label) + " requires 2 arguments");
@@ -4564,7 +4713,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                                       "() cannot be negative");
     }
     const bool is_bytes =
-        (name_view == "byte_left" || values[0].type == ValueType::kBytes);
+        (name_view == "byte_left" ||
+         (name_view == "left" && values[0].type == ValueType::kBytes));
     if (len == 0) {
       return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
@@ -4574,8 +4724,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return Value(utf8_substr(s, 0, static_cast<size_t>(len)));
   }
 
-  if (name_view == "right" || name_view == "byte_right") {
-    const char* fn_label = name_view == "byte_right" ? "BYTE_RIGHT" : "RIGHT";
+  if (name_view == "right" || name_view == "byte_right" ||
+      name_view == "utf8_right") {
+    const char* fn_label =
+        name_view == "byte_right"
+            ? "BYTE_RIGHT"
+            : (name_view == "utf8_right" ? "UTF8_RIGHT" : "RIGHT");
     if (values.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          std::string(fn_label) + " requires 2 arguments");
@@ -4591,7 +4745,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                                       "() cannot be negative");
     }
     const bool is_bytes =
-        (name_view == "byte_right" || values[0].type == ValueType::kBytes);
+        (name_view == "byte_right" ||
+         (name_view == "right" && values[0].type == ValueType::kBytes));
     if (len == 0) {
       return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
@@ -6257,8 +6412,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     return Value(raw_str(values[0]));
   }
   if (name_view == "format_timestamp" || name_view == "format_datetime" ||
-      name_view == "format_date") {
-    if (values.size() < 2 || values.size() > 3) {
+      name_view == "format_date" || name_view == "format_time") {
+    if (name_view == "format_time") {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "FORMAT_TIME requires 2 arguments");
+      }
+    } else if (values.size() < 2 || values.size() > 3) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " takes 2 or 3 arguments");
     }
@@ -6546,6 +6706,200 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          "PARSE_DATETIME result out of range for: " + input);
     }
     return Value(FormatCivilTime(ct));
+  }
+
+  if (name_view == "parse_time") {
+    if (values.size() != 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIME requires 2 arguments");
+    }
+    if (values[0].IsNull() || values[1].IsNull()) {
+      return Value();
+    }
+    const std::string fmt = raw_str(values[0]);
+    const std::string input = raw_str(values[1]);
+    struct tm tm = {};
+    tm.tm_year = 70;
+    tm.tm_mon = 0;
+    tm.tm_mday = 1;
+    int64_t subsecond_nanos = 0;
+    // Parse with optional %E<n|*>S fractional-second specifiers alongside
+    // standard strptime tokens.
+    std::string piece;
+    const char* rp = input.c_str();
+    auto flush_piece = [&]() -> bool {
+      if (piece.empty()) {
+        return true;
+      }
+      rp = ParseTimeWithUtcEpoch(rp, piece.c_str(), &tm, nullptr);
+      piece.clear();
+      return rp != nullptr;
+    };
+    bool parse_ok = true;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+      if (fmt[i] != '%' || i + 1 >= fmt.size()) {
+        piece.push_back(fmt[i]);
+        continue;
+      }
+      if (fmt[i + 1] == '%') {
+        piece.append("%%");
+        ++i;
+        continue;
+      }
+      if (fmt[i + 1] == 'E' && i + 3 < fmt.size() &&
+          (fmt[i + 2] == '*' || (fmt[i + 2] >= '1' && fmt[i + 2] <= '9')) &&
+          fmt[i + 3] == 'S') {
+        if (!flush_piece()) {
+          parse_ok = false;
+          break;
+        }
+        // Parse 1-2 digits of whole seconds.
+        if (rp[0] < '0' || rp[0] > '9') {
+          parse_ok = false;
+          break;
+        }
+        int sec = rp[0] - '0';
+        ++rp;
+        if (rp[0] >= '0' && rp[0] <= '9') {
+          sec = (sec * 10) + (rp[0] - '0');
+          ++rp;
+        }
+        tm.tm_sec = sec;
+        if (*rp == '.') {
+          ++rp;
+          const char* frac_start = rp;
+          while (*rp >= '0' && *rp <= '9') {
+            ++rp;
+          }
+          const size_t digits = static_cast<size_t>(rp - frac_start);
+          if (digits == 0 || digits > 9) {
+            parse_ok = false;
+            break;
+          }
+          std::string frac(frac_start, digits);
+          while (frac.size() < 9) {
+            frac.push_back('0');
+          }
+          int64_t ns = 0;
+          const auto [end_p, ec] =
+              std::from_chars(frac.data(), frac.data() + frac.size(), ns);
+          if (ec != std::errc{} || end_p != frac.data() + frac.size()) {
+            parse_ok = false;
+            break;
+          }
+          subsecond_nanos = ns;
+        }
+        i += 3;
+        continue;
+      }
+      piece.push_back(fmt[i]);
+    }
+    if (parse_ok && !flush_piece()) {
+      parse_ok = false;
+    }
+    if (!parse_ok || rp == nullptr || *rp != '\0') {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIME failed for: " + input);
+    }
+    if (tm.tm_hour < 0 || tm.tm_hour > 23 || tm.tm_min < 0 || tm.tm_min > 59 ||
+        tm.tm_sec < 0 || tm.tm_sec > 60) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "PARSE_TIME failed for: " + input);
+    }
+    CivilTime ct;
+    ct.hour = tm.tm_hour;
+    ct.minute = tm.tm_min;
+    ct.second = tm.tm_sec;
+    ct.subsecond_nanos = subsecond_nanos;
+    if (ct.second == 60) {
+      ct.second = 0;
+      ct.minute += 1;
+      ct.hour += ct.minute / 60;
+      ct.minute %= 60;
+      ct.hour %= 24;
+    }
+    return Value(FormatCivilTimeOfDay(ct));
+  }
+
+  if (name_view == "time_trunc") {
+    if (values.size() != 2) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_TRUNC requires 2 arguments");
+    }
+    if (values[0].IsNull()) {
+      return Value();
+    }
+    if (values[1].IsNull()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_TRUNC requires a non-null part");
+    }
+    ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
+    std::string unit = raw_str(values[1]);
+    for (char& c : unit) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (unit == "hour" || unit == "hours") {
+      ct.minute = 0;
+      ct.second = 0;
+      ct.subsecond_nanos = 0;
+    } else if (unit == "minute" || unit == "minutes") {
+      ct.second = 0;
+      ct.subsecond_nanos = 0;
+    } else if (unit == "second" || unit == "seconds") {
+      ct.subsecond_nanos = 0;
+    } else if (unit == "millisecond" || unit == "milliseconds") {
+      ct.subsecond_nanos = (ct.subsecond_nanos / 1'000'000) * 1'000'000;
+    } else if (unit == "microsecond" || unit == "microseconds") {
+      ct.subsecond_nanos = (ct.subsecond_nanos / 1'000) * 1'000;
+    } else {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_TRUNC unsupported part: " + unit);
+    }
+    return Value(FormatCivilTimeOfDay(ct));
+  }
+
+  if (name_view == "time_diff") {
+    if (values.size() != 3) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_DIFF requires 3 arguments");
+    }
+    if (values[0].IsNull() || values[1].IsNull()) {
+      return Value();
+    }
+    if (values[2].IsNull()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_DIFF requires a non-null part");
+    }
+    ASSIGN_OR_RETURN(CivilTime, ct1, (TryValueToCivilTime(values[0])));
+    ASSIGN_OR_RETURN(CivilTime, ct2, (TryValueToCivilTime(values[1])));
+    std::string unit = raw_str(values[2]);
+    for (char& c : unit) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const int64_t sec1 = (ct1.hour * 3600LL) + (ct1.minute * 60LL) + ct1.second;
+    const int64_t sec2 = (ct2.hour * 3600LL) + (ct2.minute * 60LL) + ct2.second;
+    if (unit == "hour" || unit == "hours") {
+      return Value(static_cast<int64_t>(ct1.hour - ct2.hour));
+    }
+    if (unit == "minute" || unit == "minutes") {
+      return Value(static_cast<int64_t>(((ct1.hour * 60LL) + ct1.minute) -
+                                        ((ct2.hour * 60LL) + ct2.minute)));
+    }
+    if (unit == "second" || unit == "seconds") {
+      return Value(sec1 - sec2);
+    }
+    if (unit == "millisecond" || unit == "milliseconds") {
+      const int64_t ms1 = (sec1 * 1'000LL) + (ct1.subsecond_nanos / 1'000'000);
+      const int64_t ms2 = (sec2 * 1'000LL) + (ct2.subsecond_nanos / 1'000'000);
+      return Value(ms1 - ms2);
+    }
+    if (unit == "microsecond" || unit == "microseconds") {
+      const int64_t us1 = (sec1 * 1'000'000LL) + (ct1.subsecond_nanos / 1'000);
+      const int64_t us2 = (sec2 * 1'000'000LL) + (ct2.subsecond_nanos / 1'000);
+      return Value(us1 - us2);
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TIME_DIFF unsupported part: " + unit);
   }
 
   // Tags a boolean-producing expression's kInt64 payload with collation 4 so
@@ -6899,8 +7253,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       name_view == "json_value" || name_view == "json_extract_scalar" ||
       name_view == "json_extract_array" || name_view == "json_query_array" ||
       name_view == "json_value_array" ||
-      name_view == "json_extract_string_array") {
-    if (values.empty() || values.size() > 2) {
+      name_view == "json_extract_string_array" || name_view == "json_exists") {
+    if (name_view == "json_exists") {
+      if (values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "JSON_EXISTS requires 2 arguments");
+      }
+    } else if (values.empty() || values.size() > 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires 1 or 2 arguments");
     }
@@ -8535,6 +8894,11 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
     }
     return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
   }
+  if (func_name_ == "time_add" || func_name_ == "time_sub") {
+    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
+      return arg->TryEvaluate(row, schema);
+    });
+  }
   // Conditional-evaluation semantics: only the taken (or error-handled)
   // branch is evaluated, so errors inside untaken branches never surface.
   // Branch results are normalized via NormalizeIfBranch (see above).
@@ -8642,6 +9006,13 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
   std::vector<Value> values;
   values.reserve(args_.size());
   for (const auto& arg : args_) {
+    if (((func_name_ == "time_trunc" && values.size() == 1) ||
+         (func_name_ == "time_diff" && values.size() == 2)) &&
+        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
+      values.emplace_back(
+          std::string(arg->AsColumnValue().GetColumnName().name));
+      continue;
+    }
     ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema));
     values.push_back(std::move(value));
   }
@@ -8691,6 +9062,11 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
       return Value();
     }
     return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
+  }
+  if (func_name_ == "time_add" || func_name_ == "time_sub") {
+    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
+      return arg->TryEvaluate(left, left_schema, right, right_schema);
+    });
   }
   // Lazy conditional-evaluation semantics (mirrors the plain overload,
   // including the branch-type normalization).
@@ -8811,6 +9187,13 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
   std::vector<Value> values;
   values.reserve(args_.size());
   for (const auto& arg : args_) {
+    if (((func_name_ == "time_trunc" && values.size() == 1) ||
+         (func_name_ == "time_diff" && values.size() == 2)) &&
+        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
+      values.emplace_back(
+          std::string(arg->AsColumnValue().GetColumnName().name));
+      continue;
+    }
     ASSIGN_OR_RETURN(Value, value,
                      arg->TryEvaluate(left, left_schema, right, right_schema));
     values.push_back(std::move(value));
@@ -8844,6 +9227,11 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
       return Value();
     }
     return AddOrSubInterval(func_name_, date, args_[1]->AsIntervalExpression());
+  }
+  if (func_name_ == "time_add" || func_name_ == "time_sub") {
+    return EvaluateTimeAddOrSub(func_name_, args_, [&](const Expression& arg) {
+      return arg->TryEvaluate(row, schema, context);
+    });
   }
   // Lazy conditional-evaluation semantics (mirrors the plain overload,
   // including the branch-type normalization).
@@ -8957,6 +9345,13 @@ StatusOr<Value> FunctionCallExpression::TryEvaluate(
   std::vector<Value> values;
   values.reserve(args_.size());
   for (const auto& arg : args_) {
+    if (((func_name_ == "time_trunc" && values.size() == 1) ||
+         (func_name_ == "time_diff" && values.size() == 2)) &&
+        arg != nullptr && arg->Type() == TypeTag::kColumnValue) {
+      values.emplace_back(
+          std::string(arg->AsColumnValue().GetColumnName().name));
+      continue;
+    }
     ASSIGN_OR_RETURN(Value, value, arg->TryEvaluate(row, schema, context));
     values.push_back(std::move(value));
   }
@@ -9158,14 +9553,18 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
       func_name_ == "code_points_to_string" ||
       func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
-      func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
-      func_name_ == "initcap" || func_name_ == "chr" ||
+      func_name_ == "right" || func_name_ == "utf8_left" ||
+      func_name_ == "utf8_right" || func_name_ == "lpad" ||
+      func_name_ == "rpad" || func_name_ == "initcap" || func_name_ == "chr" ||
       func_name_ == "soundex" || func_name_ == "translate" ||
       func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
       func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
-      func_name_ == "byte_regexp_replace" || func_name_.starts_with("json_") ||
+      func_name_ == "byte_regexp_replace" ||
+      (func_name_.starts_with("json_") && func_name_ != "json_exists") ||
       func_name_ == "to_json_string" || func_name_ == "extract_time" ||
-      func_name_ == "extract_datetime" ||
+      func_name_ == "extract_datetime" || func_name_ == "time_add" ||
+      func_name_ == "time_sub" || func_name_ == "time_trunc" ||
+      func_name_ == "format_time" || func_name_ == "parse_time" ||
       func_name_ == "safe_convert_bytes_to_string") {
     return {TypeTag::kVarChar};
   }
@@ -9186,6 +9585,7 @@ Type FunctionCallExpression::ResultType(const Schema& schema) const {
       func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
       func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
       func_name_ == "is_nan" || func_name_ == "is_inf" ||
+      func_name_ == "json_exists" || func_name_ == "time_diff" ||
       func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
       func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
       func_name_ == "__shift_left" || func_name_ == "__shift_right" ||
@@ -9477,14 +9877,18 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "byte_substr" || func_name_ == "byte_reverse" ||
       func_name_ == "code_points_to_string" ||
       func_name_ == "code_points_to_bytes" || func_name_ == "left" ||
-      func_name_ == "right" || func_name_ == "lpad" || func_name_ == "rpad" ||
-      func_name_ == "initcap" || func_name_ == "chr" ||
+      func_name_ == "right" || func_name_ == "utf8_left" ||
+      func_name_ == "utf8_right" || func_name_ == "lpad" ||
+      func_name_ == "rpad" || func_name_ == "initcap" || func_name_ == "chr" ||
       func_name_ == "soundex" || func_name_ == "translate" ||
       func_name_ == "regexp_extract" || func_name_ == "byte_regexp_extract" ||
       func_name_ == "regexp_substr" || func_name_ == "regexp_replace" ||
-      func_name_ == "byte_regexp_replace" || func_name_.starts_with("json_") ||
+      func_name_ == "byte_regexp_replace" ||
+      (func_name_.starts_with("json_") && func_name_ != "json_exists") ||
       func_name_ == "to_json_string" || func_name_ == "extract_time" ||
-      func_name_ == "extract_datetime" ||
+      func_name_ == "extract_datetime" || func_name_ == "time_add" ||
+      func_name_ == "time_sub" || func_name_ == "time_trunc" ||
+      func_name_ == "format_time" || func_name_ == "parse_time" ||
       func_name_ == "safe_convert_bytes_to_string") {
     return {TypeTag::kVarChar};
   }
@@ -9505,6 +9909,7 @@ Type FunctionCallExpression::ResultType(const Schema& left,
       func_name_ == "byte_regexp_instr" || func_name_ == "div" ||
       func_name_ == "array_length" || func_name_ == "farm_fingerprint" ||
       func_name_ == "is_nan" || func_name_ == "is_inf" ||
+      func_name_ == "json_exists" || func_name_ == "time_diff" ||
       func_name_.starts_with("extract_") || func_name_ == "__bit_and" ||
       func_name_ == "__bit_or" || func_name_ == "__bit_xor" ||
       func_name_ == "__shift_left" || func_name_ == "__shift_right" ||

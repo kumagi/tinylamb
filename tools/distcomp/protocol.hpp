@@ -104,9 +104,17 @@ inline bool ReadExact(int fd, void* data, size_t len,
   return true;
 }
 
+inline constexpr uint32_t kProtocolMagicVersion =
+    0x44430002U;  // "DC" + v2 (adds 64-bit job_id for worker deduplication)
+
 inline void AppendU32(std::string& buf, uint32_t v) {
   uint32_t net = htonl(v);
   buf.append(reinterpret_cast<const char*>(&net), sizeof(net));
+}
+
+inline void AppendU64(std::string& buf, uint64_t v) {
+  AppendU32(buf, static_cast<uint32_t>(v >> 32));
+  AppendU32(buf, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
 }
 
 inline void AppendI32(std::string& buf, int32_t v) {
@@ -132,6 +140,16 @@ inline bool ReadU32(const uint8_t*& p, const uint8_t* end, uint32_t& out) {
   std::memcpy(&net, p, 4);
   p += 4;
   out = ntohl(net);
+  return true;
+}
+
+inline bool ReadU64(const uint8_t*& p, const uint8_t* end, uint64_t& out) {
+  uint32_t hi = 0;
+  uint32_t lo = 0;
+  if (!ReadU32(p, end, hi) || !ReadU32(p, end, lo)) {
+    return false;
+  }
+  out = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
   return true;
 }
 

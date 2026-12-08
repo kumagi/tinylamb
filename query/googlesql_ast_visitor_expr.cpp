@@ -896,7 +896,8 @@ bool IsBooleanForJsonAstNode(const GoogleSqlAstNode& node) {
       if (path_or.HasValue()) {
         const std::string fn_name = Lower(path_or.MoveValue());
         if (fn_name == "bool" || fn_name == "lax_bool" ||
-            fn_name == "safe.bool" || fn_name == "safe.lax_bool") {
+            fn_name == "json_exists" || fn_name == "safe.bool" ||
+            fn_name == "safe.lax_bool" || fn_name == "safe.json_exists") {
           return true;
         }
       }
@@ -1749,6 +1750,32 @@ StatusOr<Expression> VisitFunction(
         }
       }
       continue;
+    }
+    // Lower bare time-part identifiers (e.g. HOUR, MINUTE, SECOND,
+    // MILLISECOND, MICROSECOND) in TIME_TRUNC(t, part) and
+    // TIME_DIFF(t1, t2, part) to string constants so they do not become
+    // unresolved column references.
+    const std::string_view base_fn_name =
+        (name.starts_with("safe.") && name.size() > 5)
+            ? std::string_view(name).substr(5)
+            : std::string_view(name);
+    if (((base_fn_name == "time_trunc" && arguments.size() == 1) ||
+         (base_fn_name == "time_diff" && arguments.size() == 2)) &&
+        (child.kind == "PathExpression" || child.kind == "Identifier")) {
+      std::string part_name;
+      if (child.kind == "Identifier") {
+        ASSIGN_OR_RETURN(std::string, id, (Identifier(child)));
+        part_name = std::move(id);
+      } else {
+        ASSIGN_OR_RETURN(std::string, path_text, (Path(child)));
+        if (path_text.find('.') == std::string::npos) {
+          part_name = std::move(path_text);
+        }
+      }
+      if (!part_name.empty()) {
+        arguments.push_back(ConstantValueExp(Value(std::move(part_name))));
+        continue;
+      }
     }
     ASSIGN_OR_RETURN(Expression, hv65853_0, (VisitExpression(child)));
     Expression arg = std::move(hv65853_0);

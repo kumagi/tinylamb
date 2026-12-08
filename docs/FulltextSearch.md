@@ -103,7 +103,7 @@ value = empty
 4. **自己読み取り。** FindPendingLsmWrite と ForEachPendingLsmWrite のステージ済み・WAL 再読の両方に、バッチ内のキー検索を加える。同一キーへの後続 DELETE や再登録もログ順で解決する。[Transaction](../transaction/transaction.cpp)・[WAL 再読経路](../transaction/transaction_manager.cpp)
 5. **Recovery。** 現行の 2 パスで確定した owner のみを再生する。tree の destroy LSN と各キーの既存 LSN を確認して適用する。fuzzy checkpoint 後の再生ではキーごとに反映済みか判断する。チェックポイント公開前の WAL durability 待ち、再生開始位置、セグメント回収の規則を引き継ぐ。[復旧不変条件](recovery_invariants.md)・[commit durability](commit_durability.md)
 
-実装時は型番号を末尾に割り当て、codec の型上限・サイズ計算・ダンプ名を更新する。件数・長さ・総サイズ・重複・順序・CRC を反映前に検証する。形式の扱いは [ADR 0011](adr/0011-no-on-disk-compatibility.md) に従い、レコードのバージョンを 7 から 8 に上げる。新バイナリは v7 の WAL を読まず、旧バイナリは v8 を明示的なエラーで拒否する（誤って読んでログを切り詰めない）。既存 DB は再ロードする。変更は同じコミットで [WAL 仕様](wal_format.md) に記録する。[現行 WAL 形式と破損末尾の扱い](wal_format.md)・[WAL 再読の ADR](adr/0008-staged-records-wal-reread.md)
+実装時は型番号を末尾に割り当て、codec の型上限・サイズ計算・ダンプ名を更新する。件数・長さ・総サイズ・重複・順序・CRC を反映前に検証する。形式の扱いは [ADR 0011](adr/0011-no-on-disk-compatibility.md) に従い、`kLsmPutBatch` 導入時にレコードのバージョンを 7 から 8 に上げた（現行の WAL レコード版は v9 であり、v7/v8 を含む旧版の WAL は読まず明示的なエラーで拒否する）。既存 DB は再ロードする。変更は同じコミットで [WAL 仕様](wal_format.md) に記録する。[現行 WAL 形式と破損末尾の扱い](wal_format.md)・[WAL 再読の ADR](adr/0008-staged-records-wal-reread.md)
 
 ## 適用範囲（クラウド構成）
 
@@ -140,14 +140,14 @@ SQL は頻出 2 文字、希少 2 文字、1 文字（頻出・希少）、全�
 - **キー形式**: `0x02 | bigram を 0 埋めした 8 バイト | bigram 長 | BE64(page_id) | BE16(slot)`（`table/search_index.hpp`）。本文中の memcomparable_varchar と同じ考え方だが、bigram は最大 8 バイトなので固定長 10 バイトの前置部に収まる。1 文字の項は前置部 `0x02 | 文字` の範囲を 1 回読む。
 - **カタログ**: 検索索引は `Table::search_indexes_`（`IndexMode::kSearchBigram`）に置く。通常の `indexes_` に入れないので、等価・範囲・index-only の経路や UNIQUE 検査が誤って使うことはない。カタログには末尾に追記する。
 - **更新**: INSERT は通常索引の後に posting を登録し、失敗時は行と通常索引を戻す。UPDATE は検索対象の列が変わったか、行が移動したときに新位置へ登録する。登録に失敗した場合は行が既に更新済みなので、トランザクションを失敗状態にしてコミットさせない。DELETE、abort の補償、slot の再利用では posting を消さない。
-- **索引経路**: `executor/detail/scan_source.cpp` の `TrySearchIndexSource`。条件は、走査述語の最上位の論理積に `SEARCH_SUBSTRING(列, 文字列リテラル)` があること。候補を行位置順に読み、表のページ鎖に載っていないページはスキップする。可視版を `Table::Read` で読み、`SEARCH_SUBSTRING` を含む走査フィルタ全体で再評価して、ヒープ順で返す。多文字の項は異なる bigram を最大 3 個交差する。読んだ posting が表の行数（最低 65,536）を超えたら全走査に戻る。EXPLAIN ANALYZE には `search_index_scans`・`search_index_candidates`・`search_index_fallbacks` を出す。`TINYLAMB_DISABLE_SEARCH_INDEX` で索引経路を止められる。
-- **まだ無いもの**: 束縛パラメータ（prepared statement）・LIMIT・統計による経路選択（いずれも全走査で正しく答える）、索引の削除と再構築。
+- **索引経路**: `executor/detail/scan_source.cpp` の `TrySearchIndexSource`。条件は、走査述語の最上位の論理積に `SEARCH_SUBSTRING(列, 文字列リテラル)`（または後述の定数パターンの `LIKE`）があること。候補を行位置順に読み、表のページ鎖に載っていないページはスキップする。可視版を `Table::Read` で読み、`SEARCH_SUBSTRING` を含む走査フィルタ全体で再評価して、ヒープ順で返す。現行の `CollectSearchCandidates` は全 bigram リスト（1 文字の項は先頭一致範囲）を件数見積もりの少ない順に読み交差させ、次のリストの見積もりが残りの候補の 8 倍を超えるか削減率が 1/8 未満なら打ち切る（後述「posting の読む順: Zoekt 方式」）。posting 予算（`SEARCH_SUBSTRING` は表の行数または 65,536 の大きい方）を超過して全走査に戻るのは先頭リストが未完了のときのみで、2 本目以降は打ち切ってその時点の候補で照合する。EXPLAIN ANALYZE には `search_index_scans`・`search_index_candidates`・`search_index_fallbacks` を出す。`TINYLAMB_DISABLE_SEARCH_INDEX` で索引経路を止められる。
+- **まだ無いもの**: 束縛パラメータ（prepared statement）・統計による経路選択（いずれも全走査で正しく答える）、LIMIT を考慮した早期打ち切りや費用見積もり（なお `LIMIT` 付きの検索自体は `LoadSource` で索引経路が選ばれた場合、索引経路で候補を具体化してから TopN に渡して実行される）、索引の削除と再構築。
 - **TLCS**: 検索索引を持つ表は TLCS 圧縮（自動を含む）の対象外とする（`kNotImplemented`）。圧縮の前後で行位置が変わらないことの確認と、[ページ形式](page_format.md) への不変条件の明記が先に必要なため。
 - **テスト**: `common/fulltext_analyzer_test.cpp`（不正な UTF-8 を含む乱択参照比較と、索引が候補を漏らさないことの確認）、`query/fulltext_search_test.cpp`（索引あり・なしの表で同じ DML と検索を行う差分試験。旧スナップショット、大きな本文への UPDATE、削除と再挿入、自トランザクションの未コミット行、乱択 DML を含む）。
 
 ## 実装状況（採用の順序 2: 行単位のバッチ WAL）
 
-- **WAL**: `kLsmPutBatch`（型番号 17、末尾に追加）を加え、レコードの版を 7 から 8 に上げた。payload は木 ID、共通末尾（行位置 10 バイト）、件数と長さ付きのキー先頭部。件数は 1〜4096。復号時に件数の範囲、長さ、余りバイト、昇順（重複なし）、`lsm_had_prev` が立っていないことを確かめる。詳細は [WAL 仕様](wal_format.md)。
+- **WAL**: `kLsmPutBatch`（型番号 17、末尾に追加）を加え、導入時にレコードの版を 7 から 8 に上げた（現行の WAL レコード版は v9）。payload は木 ID、共通末尾（行位置 10 バイト）、件数と長さ付きのキー先頭部。件数は 1〜4096。復号時に件数の範囲、長さ、余りバイト、昇順（重複なし）、`lsm_had_prev` が立っていないことを確かめる。詳細は [WAL 仕様](wal_format.md)。
 - **書き込み**: `PageManager::LsmInsertBatch`。メモリ上の層（memtable と確定済みの overlay）で既に生きているキーは飛ばす。sorted run にしか無いキーは空値で書き直す（空値なので結果は変わらない）。他トランザクションだけが所有する未確定キーがあれば `kConflicts` を返す。新設キーが無ければ WAL を書かない。1 行の bigram は 4096 個ごとに 1 レコードに分ける。
 - **適用**: abort、再起動時の再生、未確定書き込みの自己読み取り（ステージ済みと WAL 再読の両方）は、レコードを 1 キーずつの `kLsmPut` に展開して既存の単一キー処理を通す。commit だけは専用の `ApplyLsmPutBatchCommit` で、木のラッチを 1 回取って全キーを確定する。空値・前像なしのキーなので確定後の像は常に「生きている空値」になり、キーごとに sorted run を探さない。この最適化を許すため、`LsmInsertBatch` で書く木は空値だけを持ち、キー単位の更新・削除をしないことを API の約束にした。
 - **比較用**: `TINYLAMB_SEARCH_INDEX_SINGLE_PUT=1` で、従来どおり posting ごとに `kLsmPut` を書く。
@@ -308,7 +308,7 @@ SQL は頻出 2 文字、希少 2 文字、1 文字（頻出・希少）、全�
 5. **`LsmInsertBatch` の約束**: これで書く木は空値だけを持ち、キー単位の更新・削除をしない。この約束を前提に、commit はキーごとに sorted run を探さない。
 6. **他トランザクションのキー**: 他のトランザクションだけが所有する未確定 posting に当たったら `kConflicts` を返す。
 7. **sorted run のブロック形式 v2**: posting 専用にせず、全 LSM 木に効く汎用の前方圧縮にした。比較用に v1 で書く設定を残した。
-8. **全走査への切り替え**: posting の読み出し予算は max(65,536, 表の行数)。超えたら全走査に戻る。
+8. **全走査への切り替え**: `SEARCH_SUBSTRING` の posting 読み出し予算は max(65,536, 表の行数)（統計のある `LIKE` は max(4,096, 表の行数 / 50 * 4)）。先頭リストが予算内で完了しない場合のみ `over_budget` として全走査に戻る。2 本目以降のリストで予算を使い切った場合は全走査に戻らず、その時点の候補で照合する（`LIKE` では最終候補数が統計上の行数の 1/50 を超えた場合も全走査に戻る）。
 9. **不正な UTF-8 の扱い**: 整形式の先頭にならないバイトは 1 バイトで 1 文字とした。0xFF は終端記号と衝突しうるが、偽陽性になるだけ。
 
 ### 既知の穴と未検証のこと

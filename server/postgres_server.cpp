@@ -3606,23 +3606,103 @@ class PostgresServer::
         app_name != startup->parameters.end()) {
       client.application_name = app_name->second;
     }
-    if (const auto encoding = startup->parameters.find("client_encoding");
-        encoding != startup->parameters.end()) {
-      std::string upper_enc;
-      upper_enc.reserve(encoding->second.size());
-      for (const char ch : encoding->second) {
-        upper_enc.push_back(
-            static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+    auto trim_ascii = [](std::string_view sv) {
+      size_t start = 0;
+      while (start < sv.size() &&
+             std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
+        ++start;
       }
-      if (upper_enc != "UTF8" && upper_enc != "UTF-8" &&
-          upper_enc != "UNICODE" && upper_enc != "SQL_ASCII") {
-        Queue(client,
-              pgwire::ErrorResponse(
-                  R"(invalid value for parameter "client_encoding": ")" +
-                      encoding->second + "\"",
-                  "28000", "FATAL"));
-        client.close_after_write = true;
-        return false;
+      size_t end = sv.size();
+      while (end > start &&
+             std::isspace(static_cast<unsigned char>(sv[end - 1])) != 0) {
+        --end;
+      }
+      return sv.substr(start, end - start);
+    };
+    auto to_lower_ascii = [](std::string_view sv) {
+      std::string out;
+      out.reserve(sv.size());
+      for (const char ch : sv) {
+        out.push_back(
+            static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+      }
+      return out;
+    };
+    auto reject_startup_param = [&](std::string_view message,
+                                    std::string_view sqlstate) {
+      Queue(client, pgwire::ErrorResponse(message, sqlstate, "FATAL"));
+      client.close_after_write = true;
+      return false;
+    };
+    for (const auto& [raw_name, raw_value] : startup->parameters) {
+      const std::string name = to_lower_ascii(raw_name);
+      const std::string_view trimmed = trim_ascii(raw_value);
+      const std::string lower_val = to_lower_ascii(trimmed);
+      if (name == "client_encoding") {
+        if (lower_val != "utf8" && lower_val != "utf-8" &&
+            lower_val != "unicode" && lower_val != "sql_ascii") {
+          return reject_startup_param(
+              R"(invalid value for parameter "client_encoding": ")" +
+                  raw_value + "\"",
+              "28000");
+        }
+      } else if (name == "default_transaction_read_only") {
+        if (lower_val != "off" && lower_val != "false" && lower_val != "0") {
+          return reject_startup_param(
+              R"(unsupported value for parameter "default_transaction_read_only": ")" +
+                  raw_value + "\"",
+              "0A000");
+        }
+      } else if (name == "timezone") {
+        if (lower_val != "utc" && lower_val != "etc/utc" &&
+            lower_val != "gmt" && lower_val != "+00" && lower_val != "+00:00" &&
+            lower_val != "z") {
+          return reject_startup_param(
+              R"(unsupported value for parameter "TimeZone": ")" + raw_value +
+                  "\"",
+              "0A000");
+        }
+      } else if (name == "datestyle") {
+        bool has_iso = false;
+        bool valid_tokens = !trimmed.empty();
+        size_t pos = 0;
+        while (valid_tokens && pos <= trimmed.size()) {
+          const size_t comma = trimmed.find(',', pos);
+          const std::string_view part = comma == std::string_view::npos
+                                            ? trimmed.substr(pos)
+                                            : trimmed.substr(pos, comma - pos);
+          const std::string token = to_lower_ascii(trim_ascii(part));
+          if (token == "iso") {
+            has_iso = true;
+          } else if (token != "mdy" && token != "dmy" && token != "ymd") {
+            valid_tokens = false;
+          }
+          if (comma == std::string_view::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+        if (!has_iso || !valid_tokens) {
+          return reject_startup_param(
+              R"(unsupported value for parameter "DateStyle": ")" + raw_value +
+                  "\"",
+              "0A000");
+        }
+      } else if (name == "options") {
+        if (!trimmed.empty()) {
+          return reject_startup_param(
+              R"(unsupported startup parameter "options": command-line options are not supported)",
+              "0A000");
+        }
+      } else if (name == "standard_conforming_strings") {
+        // CompleteStartup advertises standard_conforming_strings=off because
+        // GoogleSQL interprets backslash escapes in string literals.
+        if (lower_val != "off" && lower_val != "false" && lower_val != "0") {
+          return reject_startup_param(
+              R"(unsupported value for parameter "standard_conforming_strings": ")" +
+                  raw_value + "\"",
+              "0A000");
+        }
       }
     }
     if (!options_.password.empty()) {

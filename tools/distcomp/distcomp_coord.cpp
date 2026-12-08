@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -148,6 +149,16 @@ class Coordinator {
         local_busy_(static_cast<size_t>(local_cap)) {}
 
   [[nodiscard]] const std::string& Token() const { return token_; }
+
+  // Generate a non-zero, process-unique 64-bit job_id seeded from OS entropy
+  // so coordinator restarts do not collide with a long-lived worker's cache.
+  uint64_t NextJobId() {
+    uint64_t id = next_job_id_.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) {
+      id = next_job_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return id;
+  }
 
   struct SlotAssign {
     bool local = true;
@@ -332,9 +343,21 @@ class Coordinator {
     return -1;
   }
 
+  static uint64_t MakeInitialJobId() {
+    std::random_device rd;
+    uint64_t r =
+        (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t pid = static_cast<uint64_t>(::getpid());
+    r ^= (t * 0x9E3779B97F4A7C15ULL) ^ (pid << 16);
+    return r == 0 ? 1 : r;
+  }
+
   std::string remote_ip_;
   uint16_t remote_port_;
   std::string token_;
+  std::atomic<uint64_t> next_job_id_{MakeInitialJobId()};
   int local_cap_;
   int remote_cap_;
   std::mutex mu_;
@@ -465,12 +488,6 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     ::close(ufd);
     return;
   }
-  // The local UNIX-socket hop is trusted; the remote worker is not. Prepend
-  // the shared secret as the first field of the TCP frame so the worker can
-  // authenticate before it feeds cwd/argv to execvp.
-  std::string forward_req;
-  distcomp::AppendStr(forward_req, coord.Token());
-  forward_req.append(req);
   const auto* p = reinterpret_cast<const uint8_t*>(req.data());
   const auto* end = p + req.size();
   std::string cwd;
@@ -611,6 +628,17 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   } out_gen_guard{out_key};
 
   // Remote execution on EVO-X2.
+  // Prepend the shared secret (first field, checked before any payload
+  // parsing), wire protocol version, and a stable per-task job_id so that if
+  // the connection drops after send and we reconnect + resend forward_req, the
+  // worker deduplicates the retry instead of re-executing the compiler.
+  const uint64_t job_id = coord.NextJobId();
+  std::string forward_req;
+  distcomp::AppendStr(forward_req, coord.Token());
+  distcomp::AppendU32(forward_req, distcomp::kProtocolMagicVersion);
+  distcomp::AppendU64(forward_req, job_id);
+  forward_req.append(req);
+
   int rfd = coord.GetRemoteFd(slot.idx);
   if (rfd < 0) {
     rfd = coord.ConnectRemote();

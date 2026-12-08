@@ -2719,5 +2719,78 @@ TEST_F(ScalarFunctionSqlTest, ProtoNonFiniteDoubleAbsentEnumAndSgroupSql) {
   EXPECT_EQ(absent_enum, Value("TESTENUM0"));
 }
 
+TEST(FunctionCallTest, TimeJsonExistsAndUtf8LeftRightAstAndResultTypes) {
+  Schema schema;
+
+  auto time_add = FunctionCallExp(
+      "time_add",
+      {ConstantValueExp(Value("23:30:00")), IntervalExpressionExp(2, "hour")});
+  auto time_sub =
+      FunctionCallExp("time_sub", {ConstantValueExp(Value("00:15:00")),
+                                   IntervalExpressionExp(30, "minute")});
+  auto time_diff =
+      FunctionCallExp("time_diff", {ConstantValueExp(Value("15:30:00")),
+                                    ConstantValueExp(Value("14:35:00")),
+                                    ConstantValueExp(Value("HOUR"))});
+  auto time_trunc =
+      FunctionCallExp("time_trunc", {ConstantValueExp(Value("15:30:45.123456")),
+                                     ConstantValueExp(Value("MINUTE"))});
+  auto format_time =
+      FunctionCallExp("format_time", {ConstantValueExp(Value("%I:%M %p")),
+                                      ConstantValueExp(Value("15:30:00"))});
+  auto parse_time =
+      FunctionCallExp("parse_time", {ConstantValueExp(Value("%I:%M:%S %p")),
+                                     ConstantValueExp(Value("02:23:38 PM"))});
+  auto json_exists = FunctionCallExp(
+      "json_exists", {ConstantValueExp(Value(R"({"a": null, "b": 1})")),
+                      ConstantValueExp(Value("$.a"))});
+  auto utf8_left =
+      FunctionCallExp("utf8_left", {ConstantValueExp(Value("あいうえお")),
+                                    ConstantValueExp(Value(int64_t{3}))});
+  auto utf8_right =
+      FunctionCallExp("utf8_right", {ConstantValueExp(Value("あいうえお")),
+                                     ConstantValueExp(Value(int64_t{2}))});
+
+  EXPECT_EQ(time_add->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(time_add->ResultType(schema, schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(time_sub->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(time_diff->ResultType(schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(time_diff->ResultType(schema, schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(time_trunc->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(format_time->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(parse_time->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(json_exists->ResultType(schema).GetType(), TypeTag::kBigInt);
+  EXPECT_EQ(json_exists->ResultType(schema, schema).GetType(),
+            TypeTag::kBigInt);
+  EXPECT_EQ(utf8_left->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(utf8_right->ResultType(schema).GetType(), TypeTag::kVarChar);
+
+  EXPECT_EQ(time_add->Evaluate(Row(), schema), Value("01:30:00"));
+  EXPECT_EQ(time_sub->Evaluate(Row(), schema), Value("23:45:00"));
+  EXPECT_EQ(time_diff->Evaluate(Row(), schema), Value(int64_t{1}));
+  EXPECT_EQ(time_trunc->Evaluate(Row(), schema), Value("15:30:00"));
+  EXPECT_EQ(format_time->Evaluate(Row(), schema), Value("03:30 PM"));
+  EXPECT_EQ(parse_time->Evaluate(Row(), schema), Value("14:23:38"));
+  EXPECT_EQ(json_exists->Evaluate(Row(), schema), Value(true));
+  EXPECT_EQ(utf8_left->Evaluate(Row(), schema), Value("あいう"));
+  EXPECT_EQ(utf8_right->Evaluate(Row(), schema), Value("えお"));
+
+  auto missing_path = ExecuteFunction(
+      "json_exists", {Value(R"({"a": null})"), Value("$.missing")});
+  auto null_arg = ExecuteFunction("json_exists", {Value(), Value("$.a")});
+  auto bad_path =
+      ExecuteFunction("json_exists", {Value(R"({"a": 1})"), Value("invalid")});
+  auto parse_subsec = ExecuteFunction(
+      "parse_time", {Value("%H:%M:%E6S"), Value("15:30:45.123456")});
+
+  ASSERT_TRUE(missing_path.HasValue());
+  EXPECT_EQ(missing_path.Value(), Value(false));
+  ASSERT_TRUE(null_arg.HasValue());
+  EXPECT_TRUE(null_arg.Value().IsNull());
+  EXPECT_EQ(bad_path.GetStatus(), Status::kInvalidArgument);
+  ASSERT_TRUE(parse_subsec.HasValue());
+  EXPECT_EQ(parse_subsec.Value(), Value("15:30:45.123456"));
+}
+
 }  // namespace
 }  // namespace tinylamb
