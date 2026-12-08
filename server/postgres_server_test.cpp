@@ -7265,5 +7265,117 @@ TEST(PostgresServerTest, StartupGucParameterValidation) {
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, SimpleQueryPreValidationRejectsTrailingBadExplain) {
+  const std::string path = "postgres_server_explain_preval-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE t_exp (id INT64);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("BEGIN; INSERT INTO t_exp VALUES (1); "
+                                     "COMMIT; EXPLAIN SELECT * FROM;")));
+    const std::string err_reply = ReadUntilReady(client);
+
+    EXPECT_NE(err_reply.find("42601"), std::string::npos) << err_reply;
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("SELECT COUNT(*) FROM t_exp;")));
+    const std::string count_reply = ReadUntilReady(client);
+
+    EXPECT_EQ(ErrorPayloads(count_reply), "");
+    EXPECT_NE(count_reply.find(std::string("\x00\x00\x00\x01"
+                                           "0",
+                                           5)),
+              std::string::npos)
+        << count_reply;
+
+    close(client);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, OutputOverflowStopsSubsequentInsertAndCommit) {
+  const std::string path = "postgres_server_overflow_stop-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("CREATE TABLE t_ovf (id INT64);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    // 25 x ~200 KiB exceeds the 4 MiB queued-output cap before the trailing
+    // INSERT; the server must latch output_overflow, stop executing, and NOT
+    // commit the INSERT.
+    std::string big_query;
+    for (int i = 0; i < 25; ++i) {
+      big_query += "SELECT REPEAT('x', 200000); ";
+    }
+    big_query += "INSERT INTO t_ovf VALUES (1);";
+    ASSERT_TRUE(SendAll(client, QueryMessage(big_query)));
+
+    // Drain until the server closes the overflowing connection.
+    timeval tv{};
+    tv.tv_sec = 5;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::array<char, 4096> buf{};
+    std::string received;
+    while (true) {
+      const ssize_t n = recv(client, buf.data(), buf.size(), 0);
+      if (n <= 0) {
+        break;
+      }
+      received.append(buf.data(), static_cast<size_t>(n));
+    }
+    close(client);
+
+    EXPECT_NE(received.find("53200"), std::string::npos) << received;
+
+    const int verifier = ConnectClient(server.BoundPort());
+    ASSERT_GE(verifier, 0);
+    ASSERT_TRUE(SendAll(verifier, QueryMessage("SELECT COUNT(*) FROM t_ovf;")));
+    const std::string count_reply = ReadUntilReady(verifier);
+
+    EXPECT_EQ(ErrorPayloads(count_reply), "");
+    EXPECT_NE(count_reply.find(std::string("\x00\x00\x00\x01"
+                                           "0",
+                                           5)),
+              std::string::npos)
+        << count_reply;
+
+    close(verifier);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

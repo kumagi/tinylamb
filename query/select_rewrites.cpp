@@ -3930,6 +3930,11 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   for (const Expression& expression : outer->GroupBy()) {
     outer_exprs.push_back(expression);
   }
+  for (const Expression& expression : outer->DistinctOn()) {
+    if (expression) {
+      outer_exprs.push_back(expression);
+    }
+  }
   if (outer->Having()) {
     outer_exprs.push_back(outer->Having());
   }
@@ -4083,6 +4088,15 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
     }
     new_group.push_back(std::move(*mapped));
   }
+  std::vector<Expression> new_distinct_on;
+  new_distinct_on.reserve(outer->DistinctOn().size());
+  for (const Expression& expression : outer->DistinctOn()) {
+    std::optional<Expression> mapped = substitute_field(expression);
+    if (!mapped.has_value()) {
+      return false;
+    }
+    new_distinct_on.push_back(std::move(*mapped));
+  }
   std::optional<Expression> new_having = substitute_field(outer->Having());
   if (!new_where.has_value() || !new_having.has_value()) {
     return false;
@@ -4137,6 +4151,7 @@ bool FlattenOneDerivedSource(SelectStatement* outer, size_t index,
   outer->SetSelectList(std::move(new_select));
   outer->SetOrderBy(std::move(new_order));
   outer->SetGroupBy(std::move(new_group));
+  outer->SetDistinctOn(std::move(new_distinct_on));
   outer->SetHaving(std::move(*new_having));
   return true;
 }

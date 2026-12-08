@@ -20,6 +20,7 @@
 
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -48,7 +49,9 @@
 namespace tinylamb {
 namespace {
 
-bool IsIdentChar(unsigned char c) { return std::isalnum(c) != 0 || c == '_'; }
+bool IsIdentChar(unsigned char c) {
+  return std::isalnum(c) != 0 || c == '_' || c == '$';
+}
 
 bool TryParseDouble(std::string_view token, double* out) {
   // strtod preserves the old decimal and range behavior, including ERANGE
@@ -86,7 +89,7 @@ bool KeywordAt(std::string_view sql, size_t pos, std::string_view keyword) {
     return false;
   }
   for (size_t i = 0; i < keyword.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(sql[pos + i])) != keyword[i]) {
+    if (AsciiToUpper(sql[pos + i]) != keyword[i]) {
       return false;
     }
   }
@@ -903,7 +906,8 @@ size_t DollarQuoteDelimiterEnd(std::string_view sql, size_t pos) {
     return pos;
   }
   size_t j = pos + 1;
-  while (j < sql.size() && IsIdentChar(static_cast<unsigned char>(sql[j]))) {
+  while (j < sql.size() && sql[j] != '$' &&
+         IsIdentChar(static_cast<unsigned char>(sql[j]))) {
     ++j;
   }
   if (j < sql.size() && sql[j] == '$') {
@@ -1137,7 +1141,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         continue;
       }
     }
-    const int upper_c = std::toupper(c);
+    const char upper_c = AsciiToUpper(static_cast<char>(c));
     if ((upper_c == 'L' || upper_c == 'O' || upper_c == 'I') &&
         (KeywordAt(sql, i, "LIMIT") || KeywordAt(sql, i, "OFFSET") ||
          KeywordAt(sql, i, "INTERVAL"))) {

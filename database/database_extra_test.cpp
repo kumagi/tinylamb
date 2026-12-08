@@ -1653,4 +1653,36 @@ TEST_F(DatabaseExtraTest,
   EXPECT_EQ(rename_minted, Status::kSuccess);
 }
 
+TEST_F(DatabaseExtraTest, LogSegmentBytesEnvAboveOneTiBFallsBackToDefault) {
+  const char* prev_env = std::getenv("TINYLAMB_LOG_SEGMENT_BYTES");
+  const std::optional<std::string> saved =
+      prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
+  const std::string two_tib = std::to_string(static_cast<uint64_t>(2) << 40);
+  ASSERT_EQ(::setenv("TINYLAMB_LOG_SEGMENT_BYTES", two_tib.c_str(), 1), 0);
+  const auto restore_env = [&]() {
+    if (saved.has_value()) {
+      ::setenv("TINYLAMB_LOG_SEGMENT_BYTES", saved->c_str(), 1);
+    } else {
+      ::unsetenv("TINYLAMB_LOG_SEGMENT_BYTES");
+    }
+  };
+
+  const std::string name = "huge_seg_env_" + RandomString();
+  {
+    auto db_or = Database::Create(name);
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+    TransactionContext ctx = db_or.Value()->BeginContext();
+    ASSERT_TRUE(
+        db_or.Value()
+            ->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)}))
+            .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  restore_env();
+
+  auto reopened = Database::Create(name);
+  ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+  reopened.Value()->DeleteAll();
+}
+
 }  // namespace tinylamb

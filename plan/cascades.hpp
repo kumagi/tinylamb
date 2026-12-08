@@ -300,13 +300,18 @@ class Memo {
   // may only *read* this set (the snapshot I/O lives in optimizer.cpp);
   // a declared FOREIGN KEY is the scan-free equivalent checked by the rule
   // itself. Keys are relation identities (alias when given).
-  void MarkProvenOneToOne(const std::string& outer, const std::string& inner) {
+  void MarkProvenOneToOne(const std::string& outer, const std::string& inner,
+                          bool from_snapshot = false) {
     proven_one_to_one_.insert(outer + '\0' + inner);
+    if (from_snapshot) {
+      has_snapshot_proof_ = true;
+    }
   }
   [[nodiscard]] bool IsProvenOneToOne(const std::string& outer,
                                       const std::string& inner) const {
     return proven_one_to_one_.contains(outer + '\0' + inner);
   }
+  [[nodiscard]] bool HasSnapshotProof() const { return has_snapshot_proof_; }
 
   // Bitset of `relations` over the memo-wide relation index.
   [[nodiscard]] uint64_t RelationMask(
@@ -380,6 +385,7 @@ class Memo {
   std::vector<GroupId> touched_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
   std::unordered_set<std::string> proven_one_to_one_;
+  bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
   // Parallel to groups_: 1 after join_enumeration has partitioned that group.
   std::vector<uint8_t> join_enumerated_;

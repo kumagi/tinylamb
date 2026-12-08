@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -2149,6 +2150,176 @@ TEST_F(SqlEngineExtraTest, TimeFunctionsJsonExistsAndUtf8LeftRightSql) {
   EXPECT_THROW(RunSql(engine_.get(), context_.get(),
                       "SELECT TIME_TRUNC(TIME '10:00:00', DAY)"),
                std::exception);
+}
+
+TEST_F(SqlEngineExtraTest,
+       UpdateStructFieldDefaultResolvesToNullNotSiblingColumnDefault) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE upd_sf_def (id INT64, f INT64 DEFAULT 99, s STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO upd_sf_def VALUES (1, 10, STRUCT(42 AS f))");
+
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE upd_sf_def SET s.f = DEFAULT WHERE id = 1");
+  const auto after_struct_default =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT f, s.f FROM upd_sf_def WHERE id = 1");
+
+  ASSERT_EQ(after_struct_default.size(), 1U);
+  EXPECT_EQ(after_struct_default[0][0], Value(int64_t{10}));
+  EXPECT_TRUE(after_struct_default[0][1].IsNull());
+
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE upd_sf_def SET upd_sf_def.f = DEFAULT WHERE id = 1");
+  const auto after_plain_default = RunSql(
+      engine_.get(), context_.get(), "SELECT f FROM upd_sf_def WHERE id = 1");
+
+  ASSERT_EQ(after_plain_default.size(), 1U);
+  EXPECT_EQ(after_plain_default[0][0], Value(int64_t{99}));
+}
+
+TEST_F(SqlEngineExtraTest, ParseExplainAndAnalyzeUseAsciiCaseFolding) {
+  const auto c_explain =
+      RunSql(engine_.get(), context_.get(), "explain select 1");
+  EXPECT_FALSE(c_explain.empty());
+  const auto c_pipeline =
+      RunSql(engine_.get(), context_.get(), "explain (pipeline) select 1");
+  EXPECT_FALSE(c_pipeline.empty());
+
+  const char* prev = std::setlocale(LC_ALL, nullptr);
+  const std::string saved = prev != nullptr ? prev : "C";
+  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+    struct LocaleGuard {
+      std::string saved_locale;
+      ~LocaleGuard() { std::setlocale(LC_ALL, saved_locale.c_str()); }
+    } guard{saved};
+
+    const auto tr_explain =
+        RunSql(engine_.get(), context_.get(), "explain select 1");
+    const auto tr_analyze =
+        RunSql(engine_.get(), context_.get(), "explain analyze select 1");
+    const auto tr_pipeline =
+        RunSql(engine_.get(), context_.get(), "explain (pipeline) select 1");
+
+    EXPECT_FALSE(tr_explain.empty());
+    EXPECT_FALSE(tr_analyze.empty());
+    EXPECT_FALSE(tr_pipeline.empty());
+  }
+}
+
+TEST_F(SqlEngineExtraTest, StatementClockFolderPinsCtasAndStarReplace) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE clock_src (id INT64, ts STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO clock_src VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE clock_ctas AS "
+         "SELECT CURRENT_TIMESTAMP() AS ts, id FROM clock_src");
+  const auto ctas_distinct =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(DISTINCT ts) FROM clock_ctas");
+  const uint64_t fills_before =
+      PlanCacheStats().fills.load(std::memory_order_relaxed);
+  const auto replace_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT * REPLACE(CURRENT_TIMESTAMP() AS ts) FROM clock_src");
+  const uint64_t fills_after =
+      PlanCacheStats().fills.load(std::memory_order_relaxed);
+
+  EXPECT_EQ(ctas_distinct, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  ASSERT_EQ(replace_rows.size(), 3U);
+  EXPECT_EQ(replace_rows[0][1], replace_rows[1][1]);
+  EXPECT_EQ(replace_rows[1][1], replace_rows[2][1]);
+  // StatementClockFolder sets dml_fold_applied_ when it folds * REPLACE,
+  // keeping the pinned timestamp out of the compiled-plan cache.
+  EXPECT_EQ(fills_after, fills_before);
+}
+
+TEST_F(SqlEngineExtraTest, SafeAnalyticFunctionsExecute) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE safe_win_t (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO safe_win_t VALUES (1, 10), (2, 20), (3, 30)");
+
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT id, SAFE.SUM(v) OVER (ORDER BY id), "
+                           "SAFE.MEDIAN(v) OVER (PARTITION BY 1) "
+                           "FROM safe_win_t ORDER BY id");
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][1], Value(int64_t{10}));
+  EXPECT_EQ(rows[1][1], Value(int64_t{30}));
+  EXPECT_EQ(rows[2][1], Value(int64_t{60}));
+  EXPECT_DOUBLE_EQ(rows[0][2].AsDouble(), 20.0);
+}
+
+TEST_F(SqlEngineExtraTest, NotEnforcedPkAndFkAllowDuplicatesAndOrphans) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE pk_ne (k INT64 PRIMARY KEY NOT ENFORCED)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO pk_ne VALUES (1), (1)");
+  const auto pk_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT COUNT(*) FROM pk_ne");
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE p_ne (id INT64 PRIMARY KEY)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE c_ne (pid INT64 REFERENCES p_ne(id) NOT ENFORCED)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE c_ne2 (pid INT64, FOREIGN KEY (pid) REFERENCES p_ne(id) "
+         "NOT ENFORCED)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO c_ne VALUES (999)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO c_ne2 VALUES (999)");
+  const auto fk_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT pid FROM c_ne");
+  const auto fk2_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT pid FROM c_ne2");
+
+  EXPECT_EQ(pk_rows, (std::vector<Row>{Row({Value(int64_t{2})})}));
+  EXPECT_EQ(fk_rows, (std::vector<Row>{Row({Value(int64_t{999})})}));
+  EXPECT_EQ(fk2_rows, (std::vector<Row>{Row({Value(int64_t{999})})}));
+}
+
+TEST_F(SqlEngineExtraTest, DropViewIfExistsHandlesMissingCleanly) {
+  auto ok =
+      engine_->Execute(*context_, "DROP VIEW IF EXISTS missing_view_3554");
+  auto missing = engine_->Execute(*context_, "DROP VIEW missing_view_3554");
+
+  ASSERT_TRUE(ok.HasValue()) << engine_->LastError();
+  ok.Value().Drain();
+  EXPECT_EQ(ok.Value().GetStatus(), Status::kSuccess);
+  ASSERT_FALSE(missing.HasValue());
+  EXPECT_EQ(missing.GetStatus(), Status::kNotExists);
+}
+
+TEST_F(SqlEngineExtraTest, ForeignKeyReferencedByCheckUsesAsciiLowering) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ITEM (id INT64 PRIMARY KEY)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE item_child (pid INT64 REFERENCES item(id))");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ITEM VALUES (1)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO item_child VALUES (1)");
+  ASSERT_EQ(context_->txn_.PreCommit(), Status::kSuccess);
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  auto del_c = engine_->Execute(*context_, "DELETE FROM ITEM WHERE id = 1");
+  ASSERT_TRUE(del_c.HasValue()) << engine_->LastError();
+  del_c.Value().Drain();
+  EXPECT_EQ(del_c.Value().GetStatus(), Status::kConflicts);
+
+  const char* prev = std::setlocale(LC_ALL, nullptr);
+  const std::string saved = prev != nullptr ? prev : "C";
+  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+    struct LocaleGuard {
+      std::string saved_locale;
+      ~LocaleGuard() { std::setlocale(LC_ALL, saved_locale.c_str()); }
+    } guard{saved};
+
+    auto del_tr = engine_->Execute(*context_, "DELETE FROM ITEM WHERE id = 1");
+    ASSERT_TRUE(del_tr.HasValue()) << engine_->LastError();
+    del_tr.Value().Drain();
+    EXPECT_EQ(del_tr.Value().GetStatus(), Status::kConflicts);
+  }
 }
 
 }  // namespace tinylamb

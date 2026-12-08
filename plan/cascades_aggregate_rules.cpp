@@ -2060,6 +2060,14 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                   if (!preds_ok || fact_keys.empty() || fact_keys.size() > 4) {
                     continue;
                   }
+                  // Distinct folds case-insensitive (CI) variants into one
+                  // representative row, which can flip case-sensitive join
+                  // predicates (e.g. STARTS_WITH) on that column.
+                  if (std::ranges::any_of(fact_keys, [&](const ColumnName& fk) {
+                        return ColumnHasNonBinaryCollation(memo, fk);
+                      })) {
+                    continue;
+                  }
                   std::ranges::sort(
                       fact_keys, [](const ColumnName& a, const ColumnName& b) {
                         return a.name < b.name;

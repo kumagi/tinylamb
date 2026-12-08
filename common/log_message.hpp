@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -101,6 +102,7 @@ namespace tinylamb::detail {
 void SetMinLogLevel(LogLevel level) noexcept;
 [[nodiscard]] LogLevel MinLogLevel() noexcept;
 [[nodiscard]] bool LogLevelEnabled(LogLevel level) noexcept;
+[[nodiscard]] LogLevel ParseLogLevel(std::string_view text) noexcept;
 }  // namespace tinylamb::detail
 
 class LogMessage;
@@ -189,7 +191,7 @@ class LogStream {
     return *this;
   }
 
-  ~LogStream();
+  ~LogStream() noexcept;
 
  private:
   friend class LogMessage;

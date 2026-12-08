@@ -4091,6 +4091,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     std::string fmt = raw_str(arguments[0]);
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(arguments[1])));
+    const bool is_instant =
+        (name_view == "format_timestamp") ||
+        (arguments[1].type == ValueType::kVarChar &&
+         !ExplicitZoneSuffix(arguments[1].value.varchar_value).empty());
     int tz_offset_sec = 0;
     if (arguments.size() == 3) {
       if (arguments[2].IsNull()) {
@@ -4098,29 +4102,29 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       std::string tz_str = raw_str(arguments[2]);
       {
-        // FORMAT_TIMESTAMP renders an instant: `ct` is the UTC reading, so
-        // the zone's offset must be resolved AT that instant (at_utc), not
-        // as though the UTC fields were local wall time — the two differ by
-        // up to a day and can straddle a DST transition. DATETIME/DATE args
-        // are civil fields and keep the local-time reading.
+        // Instants (FORMAT_TIMESTAMP or TIMESTAMP values passed to
+        // FORMAT_DATE/FORMAT_DATETIME) have `ct` in UTC, so resolve the zone's
+        // offset AT that instant (at_utc=true), not as though the UTC fields
+        // were local wall time. Civil DATETIME/DATE args have no UTC instant
+        // attached: resolve at local wall time for %z/%Ez formatting only and
+        // do not shift `ct`.
         ASSIGN_OR_RETURN(int, parsed_offset,
-                         (ParseTimeZoneOffset(
-                             tz_str, &ct, name_view == "format_timestamp")));
+                         (ParseTimeZoneOffset(tz_str, &ct, is_instant)));
         tz_offset_sec = parsed_offset;
       }
-    } else if (name_view == "format_datetime" ||
-               name_view == "format_timestamp") {
+    } else if (is_instant) {
       {
         ASSIGN_OR_RETURN(
             int, parsed_offset,
-            (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct,
-                                 name_view == "format_timestamp")));
+            (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct, /*at_utc=*/true)));
         tz_offset_sec = parsed_offset;
       }
     }
-    // Apply the full offset (including sub-minute LMT seconds) in one go,
-    // matching the AST FORMAT_* arm.
-    ct = ShiftCivilTimeSeconds(ct, tz_offset_sec);
+    if (is_instant) {
+      // Apply the full offset (including sub-minute LMT seconds) in one go,
+      // matching the AST FORMAT_* arm.
+      ct = ShiftCivilTimeSeconds(ct, tz_offset_sec);
+    }
     struct tm tm = {};
     tm.tm_year = ct.year - 1900;
     tm.tm_mon = ct.month - 1;
@@ -4129,16 +4133,14 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     tm.tm_min = ct.minute;
     tm.tm_sec = ct.second;
     const int64_t tm_epoch_sec = platform::TimeGm(&tm);
-    // The civil fields are already shifted into the requested zone. Supply
-    // its numeric offset explicitly because TimeGm calibrated the tm in UTC.
+    // Supply the numeric offset explicitly because TimeGm calibrated the tm in
+    // UTC.
     ExpandNumericTimeZone(fmt, tz_offset_sec);
     // Expand %s/%Es/%Os arithmetically from UTC epoch seconds so strftime(3)
-    // does not reinterpret `tm` using the process's host TZ. For
-    // FORMAT_TIMESTAMP, undo the display-zone shift so %s renders the true UTC
-    // instant.
-    const int64_t epoch_sec = name_view == "format_timestamp"
-                                  ? (tm_epoch_sec - tz_offset_sec)
-                                  : tm_epoch_sec;
+    // does not reinterpret `tm` using the process's host TZ. For instants,
+    // undo the display-zone shift so %s renders the true UTC instant.
+    const int64_t epoch_sec =
+        is_instant ? (tm_epoch_sec - tz_offset_sec) : tm_epoch_sec;
     ExpandEpochSeconds(fmt, epoch_sec);
     RETURN_IF_FAIL(ExpandExtendedFormatTokens(fmt, ct));
     // strftime's 0 means both "buffer too small" and "legitimately empty

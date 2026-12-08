@@ -64,7 +64,7 @@ size_t LogSegmentSizeFromEnv() {
                    std::numeric_limits<size_t>::max()))) {
     return Logger::kDefaultLogSegmentSize;
   }
-  if (bytes < kPageSize) {
+  if (bytes < kPageSize || bytes > Logger::kMaxSegmentSize) {
     return Logger::kDefaultLogSegmentSize;
   }
   return static_cast<size_t>(bytes);

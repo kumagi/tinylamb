@@ -85,6 +85,10 @@ class Logger final {
   // needed (see docs/wal_format.md), so a long-running database stops
   // growing its log without renumbering LSNs or moving live bytes.
   static constexpr size_t kDefaultLogSegmentSize = size_t{16} << 20;
+  // Upper bound matching ReadSegmentMetadata so WriteSegmentMetadata /
+  // Logger::Create / TINYLAMB_LOG_SEGMENT_BYTES never persist an unreadable
+  // segment geometry.
+  static constexpr uint64_t kMaxSegmentSize = uint64_t{1} << 40;  // 1 TiB
 
   // LSN address -> segment file name. Zero padding keeps `ls` output sorted
   // and makes the suffix unambiguous against other `<name>.log*` artifacts.

@@ -53,6 +53,7 @@
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_engine_internal.hpp"
 #include "query/sql_template.hpp"
 #include "query/statement.hpp"
 #include "recovery/recovery_manager.hpp"
@@ -3177,7 +3178,7 @@ class PostgresServer::
     // remaining backlog (up to 16 MiB), so a burst of N frames cost
     // O(N^2) bytes of copying. The buffer is compacted once at loop exit.
     size_t consumed = 0;
-    while (!client.close_after_write) {
+    while (!client.close_after_write && !client.output_overflow) {
       if (client.read_query_in_flight || client.active_stream != nullptr) {
         break;
       }
@@ -3861,17 +3862,36 @@ class PostgresServer::
           continue;
         }
         if (cmd == "COMMIT" || cmd == "END" || cmd == "ROLLBACK" ||
-            cmd == "ABORT" || cmd == "SET" || cmd == "EXPLAIN" ||
-            cmd == "COPY") {
+            cmd == "ABORT" || cmd == "SET" || cmd == "COPY") {
           continue;
         }
-        const SqlTemplate templated = ExtractSqlTemplate(stmt.text);
+        std::string_view parse_target = stmt.text;
+        pgwire::SqlStatement position_stmt = stmt;
+        if (cmd == "EXPLAIN") {
+          const std::optional<ExplainRequest> explain = ParseExplain(stmt.text);
+          if (explain.has_value()) {
+            if (!explain->error.empty()) {
+              if (client.transaction) {
+                AbortOpenTransaction(client);
+                client.transaction_status = 'E';
+              }
+              Queue(client, pgwire::ErrorResponse(explain->error, "42601"));
+              Queue(client, pgwire::ReadyForQuery(client.transaction_status));
+              return;
+            }
+            parse_target = explain->query;
+            position_stmt.text = std::string(explain->query);
+            position_stmt.position +=
+                static_cast<size_t>(explain->query.data() - stmt.text.data());
+          }
+        }
+        const SqlTemplate templated = ExtractSqlTemplate(parse_target);
         if (templated.templatable &&
             validated_fingerprints.contains(templated.fingerprint)) {
           continue;
         }
         const GoogleSqlParseResult syntax_check =
-            GoogleSqlFrontend::Parse(stmt.text);
+            GoogleSqlFrontend::Parse(parse_target);
         if (!syntax_check.ok && !syntax_check.retryable) {
           if (client.transaction) {
             AbortOpenTransaction(client);
@@ -3884,7 +3904,7 @@ class PostgresServer::
           while (true) {
             const size_t newline = rest.find('\n');
             if (auto pos = pgwire::SqlErrorPosition(rest.substr(0, newline),
-                                                    stmt, 0)) {
+                                                    position_stmt, 0)) {
               position = pos;
               break;
             }
@@ -5528,6 +5548,17 @@ class PostgresServer::
     std::unique_ptr<TransactionContext> implicit = std::move(resumed_implicit);
     bool ok = true;
     for (size_t idx = start_idx; idx < statements.size(); ++idx) {
+      if (client.output_overflow) {
+        if (client.transaction) {
+          EndOpenBlockDdl(client);
+          AbortOpenTransaction(client);
+          if (client.transaction_status == 'T') {
+            client.transaction_status = 'E';
+          }
+        }
+        ok = false;
+        break;
+      }
       if (cancel_socket != nullptr && cancel_socket->IsCancelled()) {
         if (client.transaction) {
           EndOpenBlockDdl(client);
@@ -5579,6 +5610,17 @@ class PostgresServer::
       if (!ExecuteStatement(client, statement, implicit, pooled_engine,
                             statements, idx + 1, earlier_pending,
                             cancel_socket)) {
+        ok = false;
+        break;
+      }
+      if (client.output_overflow) {
+        if (client.transaction) {
+          EndOpenBlockDdl(client);
+          AbortOpenTransaction(client);
+          if (client.transaction_status == 'T') {
+            client.transaction_status = 'E';
+          }
+        }
         ok = false;
         break;
       }
@@ -6045,6 +6087,14 @@ class PostgresServer::
         stream->result.reset();
         stream.reset();
         Queue(client, wire);
+        if (client.output_overflow) {
+          result.reset();
+          active_txn_guard.Reset();
+          if (automatic) {
+            AbortContext(client, *automatic);
+          }
+          return false;
+        }
       } else {
         int64_t affected_rows = 0;
         const Status drain_status = DrainCommandResult(*result, &affected_rows);
@@ -6065,6 +6115,14 @@ class PostgresServer::
           return false;
         }
         Queue(client, pgwire::CommandComplete(CommandTag(type, affected_rows)));
+        if (client.output_overflow) {
+          result.reset();
+          active_txn_guard.Reset();
+          if (automatic) {
+            AbortContext(client, *automatic);
+          }
+          return false;
+        }
       }
       // Tear the executor (and its pins/read-set) down before committing so
       // FailStatement/PreCommit below can never outlive their context.
@@ -7450,7 +7508,11 @@ class PostgresServer::
         continue;
       }
       if (c == '\'') {
-        if (i + 2 < text.size() && text[i + 1] == '\'' && text[i + 2] == '\'') {
+        size_t run = 0;
+        while (i + run < text.size() && text[i + run] == '\'') {
+          ++run;
+        }
+        if (run == 3 || run >= 6) {
           triple_quote = '\'';
           i += 2;
           continue;
@@ -7459,7 +7521,11 @@ class PostgresServer::
         continue;
       }
       if (c == '"') {
-        if (i + 2 < text.size() && text[i + 1] == '"' && text[i + 2] == '"') {
+        size_t run = 0;
+        while (i + run < text.size() && text[i + run] == '"') {
+          ++run;
+        }
+        if (run == 3 || run >= 6) {
           triple_quote = '"';
           i += 2;
           continue;

@@ -325,15 +325,15 @@ TEST(CascadesTest, AggregateUnionTranspose) {
           .operation = LogicalOperator::kAggregation,
           .children = {union_all},
           .target_list = {NamedExpression(
-                              "sum_val",
-                              AggregateExpressionExp(AggregationType::kSum,
+                              "min_val",
+                              AggregateExpressionExp(AggregationType::kMin,
                                                      ColumnValueExp("val"))),
                           NamedExpression(
                               "cnt_total",
                               AggregateExpressionExp(AggregationType::kCount,
                                                      ColumnValueExp("cnt")))},
           .output_schema =
-              Schema("out", {Column("sum_val", ValueType::kInt64),
+              Schema("out", {Column("min_val", ValueType::kInt64),
                              Column("cnt_total", ValueType::kInt64)})});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
@@ -1405,12 +1405,12 @@ TEST(CascadesTest,
     }
   }
   {
-    const Expression plain_sum =
-        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"));
+    const Expression plain_min =
+        AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("x"));
     const Expression having_gt_5 = BinaryExpressionExp(
         ColumnValueExp(ColumnName("", "s")), BinaryOperation::kGreaterThan,
         ConstantValueExp(Value(int64_t{5})));
-    auto [search, agg_group] = run_union_agg(plain_sum, having_gt_5);
+    auto [search, agg_group] = run_union_agg(plain_min, having_gt_5);
     bool found_pushed = false;
     for (const LogicalExpression& expr :
          search.GetMemo().Get(agg_group).expressions) {
@@ -2316,6 +2316,277 @@ TEST(CascadesTest,
       }
     }
     EXPECT_TRUE(found_eager_dist);
+  }
+}
+
+TEST(CascadesTest, JoinPredicateTransitivityAndRedundancySkipMixedCollation) {
+  Column ci_b("b", ValueType::kVarChar);
+  ci_b.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  std::unordered_map<std::string, Schema> schemas;
+  schemas.emplace("t1", Schema("t1", {Column("a", ValueType::kVarChar)}));
+  schemas.emplace("t2", Schema("t2", {ci_b}));
+  schemas.emplace("t3", Schema("t3", {Column("c", ValueType::kVarChar)}));
+
+  {
+    Memo memo;
+    (void)memo.Build({"t1", "t2", "t3"});
+    memo.SetTableSchemas(schemas);
+    const GroupId j12 = memo.EnsureGroup({"t1", "t2"});
+    const GroupId g3 = memo.EnsureGroup({"t3"});
+    const GroupId root = memo.EnsureGroup({"t1", "t2", "t3"});
+    const Expression eq1 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t1", "a")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t2", "b")));
+    const Expression eq2 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t2", "b")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t3", "c")));
+    memo.AddExpression(root,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {j12, g3},
+                                         .predicate = BinaryExpressionExp(
+                                             eq1, BinaryOperation::kAnd, eq2)});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(root);
+
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(root).expressions) {
+      if (expr.operation == LogicalOperator::kJoin && expr.predicate &&
+          *expr.predicate) {
+        const std::string pred = (*expr.predicate)->ToString();
+        EXPECT_EQ(pred.find("t1.a = t3.c"), std::string::npos) << pred;
+        EXPECT_EQ(pred.find("t3.c = t1.a"), std::string::npos) << pred;
+      }
+    }
+  }
+
+  {
+    Memo memo;
+    (void)memo.Build({"t1", "t2", "t3"});
+    memo.SetTableSchemas(schemas);
+    const GroupId j12 = memo.EnsureGroup({"t1", "t2"});
+    const GroupId g3 = memo.EnsureGroup({"t3"});
+    const GroupId root = memo.EnsureGroup({"t1", "t2", "t3"});
+    const Expression eq1 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t1", "a")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t2", "b")));
+    const Expression eq2 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t2", "b")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t3", "c")));
+    const Expression eq3 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t1", "a")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("t3", "c")));
+    memo.AddExpression(
+        root, LogicalExpression{
+                  .operation = LogicalOperator::kJoin,
+                  .children = {j12, g3},
+                  .predicate = BinaryExpressionExp(
+                      BinaryExpressionExp(eq1, BinaryOperation::kAnd, eq2),
+                      BinaryOperation::kAnd, eq3)});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(root);
+
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(root).expressions) {
+      if (expr.operation == LogicalOperator::kJoin && expr.predicate &&
+          *expr.predicate) {
+        const std::string pred = (*expr.predicate)->ToString();
+        EXPECT_TRUE(pred.find("t1.a = t3.c") != std::string::npos ||
+                    pred.find("t3.c = t1.a") != std::string::npos)
+            << pred;
+      }
+    }
+  }
+}
+
+TEST(CascadesTest, InferredInequalityPushdownSkipsMixedCollation) {
+  Column ci_y("y", ValueType::kVarChar);
+  ci_y.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Memo memo;
+  (void)memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kVarChar)})},
+                        {"b", Schema("b", {ci_y})}});
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  memo.MergeScanFilter(
+      ga, BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                              BinaryOperation::kGreaterThan,
+                              ConstantValueExp(Value(std::string("B")))));
+  const GroupId root = memo.EnsureGroup({"a", "b"});
+  memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {ga, gb},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "x")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("b", "y")))});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(root);
+
+  const Expression b_filter = search.GetMemo().Get(gb).filter;
+  EXPECT_FALSE(b_filter) << b_filter->ToString();
+}
+
+TEST(CascadesTest, AggregateUnionTransposeRefusesInt64Sum) {
+  Memo memo;
+  (void)memo.Build({"t1", "t2"});
+  const GroupId s1 = memo.EnsureGroup({"t1"});
+  const GroupId s2 = memo.EnsureGroup({"t2"});
+  const GroupId u_group = memo.EnsureDerivedGroup({"t1", "t2"}, "u");
+  memo.AddExpression(
+      u_group,
+      LogicalExpression{
+          .operation = LogicalOperator::kUnionAll,
+          .children = {s1, s2},
+          .target_list = {NamedExpression("x", ColumnValueExp("x"))},
+          .output_schema = Schema("u", {Column("x", ValueType::kInt64)})});
+  const GroupId agg_group =
+      memo.EnsureDerivedGroup({"t1", "t2"}, "agg_sum_over_u");
+  memo.AddExpression(
+      agg_group,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {u_group},
+          .target_list = {NamedExpression(
+              "s", AggregateExpressionExp(AggregationType::kSum,
+                                          ColumnValueExp("x")))},
+          .output_schema = Schema("out", {Column("s", ValueType::kInt64)})});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(agg_group);
+
+  for (const LogicalExpression& expr :
+       search.GetMemo().Get(agg_group).expressions) {
+    if (expr.operation == LogicalOperator::kAggregation &&
+        expr.children.size() == 1) {
+      EXPECT_FALSE(search.GetMemo()
+                       .Get(expr.children[0])
+                       .tag.starts_with("union_all_pushed_aggs:"));
+    }
+  }
+}
+
+TEST(CascadesTest, CastPushdownOnComparisonSkipsCollatedColumn) {
+  Column ci_s("s", ValueType::kVarChar);
+  ci_s.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Memo memo;
+  (void)memo.Build({"t"});
+  memo.SetTableSchemas({{"t", Schema("t", {ci_s})}});
+  const GroupId scan_g = memo.EnsureGroup({"t"});
+  const GroupId sel_g = memo.EnsureDerivedGroup({"t"}, "sel_cast_ci");
+  const Expression cast_eq = BinaryExpressionExp(
+      CastExpressionExp(ColumnValueExp(ColumnName("t", "s")), "STRING",
+                        /*return_null_on_error=*/false),
+      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("abc"))));
+  memo.AddExpression(sel_g,
+                     LogicalExpression{.operation = LogicalOperator::kSelection,
+                                       .children = {scan_g},
+                                       .predicate = cast_eq});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(sel_g);
+
+  for (const LogicalExpression& expr :
+       search.GetMemo().Get(sel_g).expressions) {
+    if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
+        *expr.predicate) {
+      EXPECT_NE((*expr.predicate)->ToString().find("CAST"), std::string::npos)
+          << (*expr.predicate)->ToString();
+    }
+  }
+}
+
+TEST(CascadesTest, DistinctEagerOverJoinAndFactJoinSkipCollatedColumn) {
+  Column ci_name("name", ValueType::kVarChar);
+  ci_name.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column("id", ValueType::kInt64), ci_name})},
+         {"r", Schema("r", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("y", ValueType::kInt64)})}});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId join_g = memo.EnsureGroup({"l", "r"});
+    memo.AddExpression(
+        join_g, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {gl, gr},
+                                  .predicate = BinaryExpressionExp(
+                                      ColumnValueExp(ColumnName("l", "id")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("r", "id")))});
+    const GroupId dist_g = memo.EnsureDerivedGroup({"l", "r"}, "dist_ci");
+    memo.AddExpression(
+        dist_g, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                  .children = {join_g}});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(dist_g);
+
+    for (size_t gid = 0; gid < search.GetMemo().GroupCount(); ++gid) {
+      EXPECT_FALSE(search.GetMemo()
+                       .Get(static_cast<GroupId>(gid))
+                       .tag.starts_with("distinct_eager:l:"));
+    }
+  }
+
+  {
+    Memo memo;
+    (void)memo.Build({"f", "d1", "d2"});
+    memo.SetTableSchemas(
+        {{"f", Schema("f", {ci_name, Column("d_sk", ValueType::kInt64)})},
+         {"d1", Schema("d1", {Column("name", ValueType::kVarChar)})},
+         {"d2", Schema("d2", {Column("d_sk", ValueType::kInt64),
+                              Column("dt", ValueType::kInt64)})}});
+    const GroupId gf = memo.EnsureGroup({"f"});
+    const GroupId gd1 = memo.EnsureGroup({"d1"});
+    const GroupId gd2 = memo.EnsureGroup({"d2"});
+    const GroupId j1 = memo.EnsureDerivedGroup({"f", "d1"}, "j1");
+    memo.AddExpression(
+        j1, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {gf, gd1},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("f", "name")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("d1", "name")))});
+    const GroupId j2 = memo.EnsureDerivedGroup({"f", "d1", "d2"}, "j2");
+    memo.AddExpression(
+        j2, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {j1, gd2},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("f", "d_sk")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("d2", "d_sk")))});
+    const GroupId proj =
+        memo.EnsureDerivedGroup({"f", "d1", "d2"}, "proj_dim_ci");
+    memo.AddExpression(
+        proj, LogicalExpression{
+                  .operation = LogicalOperator::kProjection,
+                  .children = {j2},
+                  .target_list = {
+                      NamedExpression("name",
+                                      ColumnValueExp(ColumnName("d1", "name"))),
+                      NamedExpression(
+                          "dt", ColumnValueExp(ColumnName("d2", "dt")))}});
+    const GroupId dist =
+        memo.EnsureDerivedGroup({"f", "d1", "d2"}, "dist_dim_ci");
+    memo.AddExpression(
+        dist, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                .children = {proj}});
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(dist);
+
+    for (size_t gid = 0; gid < search.GetMemo().GroupCount(); ++gid) {
+      EXPECT_FALSE(search.GetMemo()
+                       .Get(static_cast<GroupId>(gid))
+                       .tag.starts_with("eager_distinct_fact:"));
+    }
   }
 }
 

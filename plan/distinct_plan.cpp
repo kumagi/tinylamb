@@ -161,17 +161,22 @@ bool SkipScanDistinctPlan::IsOrderedBy(
       ascending.size() != expressions.size()) {
     return false;
   }
-  // ARRAY memcomparable keys are count-first whereas ORDER BY is lexicographic.
+  // ARRAY/STRUCT memcomparable keys are count/name-first whereas ORDER BY is
+  // lexicographic.
   for (size_t i = 0; i < expressions.size(); ++i) {
-    if (i < index_.sc_.key_.size() &&
-        static_cast<size_t>(index_.sc_.key_[i]) <
-            table_.GetSchema().ColumnCount() &&
-        table_.GetSchema().GetColumn(index_.sc_.key_[i]).Type() ==
-            ValueType::kArray) {
-      return false;
+    if (i < index_.sc_.key_.size() && static_cast<size_t>(index_.sc_.key_[i]) <
+                                          table_.GetSchema().ColumnCount()) {
+      const ValueType col_type =
+          table_.GetSchema().GetColumn(index_.sc_.key_[i]).Type();
+      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
+        return false;
+      }
     }
-    if (i < stats_.Columns() && stats_.Column(i).Type() == ValueType::kArray) {
-      return false;
+    if (i < stats_.Columns()) {
+      const ValueType stat_type = stats_.Column(i).Type();
+      if (stat_type == ValueType::kArray || stat_type == ValueType::kStruct) {
+        return false;
+      }
     }
   }
   // memcomparable NaN sorts above every DOUBLE, while ORDER BY sorts it

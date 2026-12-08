@@ -477,7 +477,9 @@ bool SplitVectorBlock::CosineDistanceInterval(uint32_t row_idx,
   }
   const double n_lo = norm_lo[row_idx];
   const double n_hi = norm_hi[row_idx];
-  if (n_lo <= 0.0 || !std::isfinite(n_lo) || !std::isfinite(n_hi)) {
+  const double eb = err_bound[row_idx];
+  if (n_lo <= 0.0 || n_lo > n_hi || eb < 0.0 || !std::isfinite(n_lo) ||
+      !std::isfinite(n_hi) || !std::isfinite(eb)) {
     return false;
   }
   // Guard against FP32 squared-norm underflow/subnormal/overflow on the query
@@ -904,6 +906,48 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
   if (off != reader.lo_offset_) {
     return StatusError(StatusCode::kCorrupt,
                        "split vector file lo_offset mismatch");
+  }
+  for (uint32_t r = 0; r < n; ++r) {
+    if (reader.block_.nulls[r] > 1 || reader.block_.is_zero[r] > 1) {
+      return StatusError(StatusCode::kCorrupt, "invalid split vector row flag");
+    }
+    const double n_lo = reader.block_.norm_lo[r];
+    const double n_hi = reader.block_.norm_hi[r];
+    const double eb = reader.block_.err_bound[r];
+    if (!std::isfinite(n_lo) || !std::isfinite(n_hi) || !std::isfinite(eb) ||
+        n_lo < 0.0 || n_hi < 0.0 || eb < 0.0 || n_lo > n_hi) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid split vector norm or error bound");
+    }
+    if (reader.block_.nulls[r] != 0 || reader.block_.is_zero[r] != 0) {
+      continue;
+    }
+    if (n_hi <= 0.0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "non-zero split vector row has zero norm_hi");
+    }
+    const size_t base = static_cast<size_t>(r) * hdr.dim;
+    double h_norm_sq = 0.0;
+    for (uint16_t j = 0; j < hdr.dim; ++j) {
+      const float h_val = std::bit_cast<float>(
+          static_cast<uint32_t>(reader.block_.hi_stream[base + j]) << 16U);
+      if (!std::isfinite(h_val)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "non-finite hi_stream element in split vector file");
+      }
+      const double hd = static_cast<double>(h_val);
+      h_norm_sq += hd * hd;
+    }
+    const double h_norm = std::sqrt(h_norm_sq);
+    // Triangle inequality: ||h|| - err_bound <= ||v|| <= ||h|| + err_bound,
+    // and [norm_lo, norm_hi] must enclose ||v|| (norm_lo may be 0 when Build
+    // forces exact fallback).
+    if (n_lo > (h_norm + eb) * (1.0 + 1e-6) + 1e-12 ||
+        n_hi + eb < h_norm * (1.0 - 1e-6)) {
+      return StatusError(
+          StatusCode::kCorrupt,
+          "split vector norm bounds inconsistent with hi_stream and err_bound");
+    }
   }
   // Notice: lo_stream is intentionally NOT read here; it remains on disk and
   // is pread per boundary row inside FilterRange().

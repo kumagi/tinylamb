@@ -2024,8 +2024,12 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 distributable = false;
                 break;
               }
-              if (agg.GetType() != AggregationType::kSum &&
-                  agg.GetType() != AggregationType::kCount &&
+              // SUM is excluded: INT64 SUM checks overflow on every sequential
+              // addition, so splitting into per-branch partial sums can mask
+              // (or introduce) an overflow error (e.g. [5e18] UNION ALL
+              // [5e18, -5e18]). Only COUNT, MIN, MAX are order-independent and
+              // overflow-equivalent across UNION ALL branches.
+              if (agg.GetType() != AggregationType::kCount &&
                   agg.GetType() != AggregationType::kMin &&
                   agg.GetType() != AggregationType::kMax) {
                 distributable = false;
@@ -3348,6 +3352,31 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                 side == 0 ? left_relations.front() : right_relations.front();
             const std::string other_rel =
                 side == 0 ? right_relations.front() : left_relations.front();
+            // Distinct folds case-insensitive (CI) string variants to the
+            // first representative seen. Pushing Distinct below a join can
+            // drop a variant needed by a case-sensitive residual predicate
+            // (e.g. STARTS_WITH(l.name, 'A')).
+            if (RelationHasNonBinaryCollation(memo, pushed_rel)) {
+              continue;
+            }
+            bool pushed_has_collated_output = false;
+            for (const LogicalExpression& pushed_expr :
+                 memo.Get(pushed_id).expressions) {
+              for (size_t ci = 0; ci < pushed_expr.output_schema.ColumnCount();
+                   ++ci) {
+                if (pushed_expr.output_schema.GetColumn(ci).GetCollation() !=
+                    0) {
+                  pushed_has_collated_output = true;
+                  break;
+                }
+              }
+              if (pushed_has_collated_output) {
+                break;
+              }
+            }
+            if (pushed_has_collated_output) {
+              continue;
+            }
             std::unordered_set<std::string> other_join_cols;
             other_join_cols.reserve(join_conjuncts.size() * 2);
             for (const Expression& conjunct : join_conjuncts) {
@@ -3966,7 +3995,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                          (upper == "INT64" || upper == "INT" ||
                           upper == "INTEGER")) ||
                         (source == ValueType::kVarChar &&
-                         !col_meta.IsInterval() && constant.Collation() == 0 &&
+                         !col_meta.IsInterval() &&
+                         col_meta.GetCollation() == 0 &&
+                         constant.Collation() == 0 &&
                          (upper == "STRING" || upper == "VARCHAR" ||
                           upper == "TEXT")) ||
                         (source == ValueType::kDouble &&

@@ -18,8 +18,12 @@
 
 #include <gtest/gtest.h>
 
+#include <clocale>
+#include <iostream>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,4 +127,72 @@ TEST(LogMessageTest, AuditConcurrentMessagesStayOnOneLine) {
     ++count;
   }
   EXPECT_EQ(count, 800U);
+}
+
+TEST(LogMessageTest, DestructorSwallowsStreamExceptionsDuringStackUnwinding) {
+  const ScopedTraceLogLevel trace_level;
+  class FailingStreambuf final : public std::streambuf {
+   protected:
+    int_type overflow(int_type) override { return traits_type::eof(); }
+    std::streamsize xsputn(const char*, std::streamsize) override { return 0; }
+  };
+  FailingStreambuf failing_buf;
+  std::streambuf* const prev_buf = std::cerr.rdbuf(&failing_buf);
+  const std::ios::iostate prev_exc = std::cerr.exceptions();
+  std::cerr.clear();
+  std::cerr.exceptions(std::ios::badbit | std::ios::failbit);
+
+  struct LogOnUnwind {
+    ~LogOnUnwind() { LOG(INFO) << "logged-during-unwind"; }
+  };
+
+  bool caught_original = false;
+  try {
+    LogOnUnwind guard;
+    throw std::runtime_error("original-error");
+  } catch (const std::runtime_error& ex) {
+    caught_original = (std::string(ex.what()) == "original-error");
+  }
+
+  std::cerr.exceptions(prev_exc);
+  std::cerr.rdbuf(prev_buf);
+  std::cerr.clear();
+
+  EXPECT_TRUE(caught_original);
+}
+
+TEST(LogMessageTest, ParseLogLevelIsAsciiCaseInsensitiveAcrossLocales) {
+  auto check_all = [] {
+    using ::tinylamb::detail::ParseLogLevel;
+    EXPECT_EQ(ParseLogLevel("trace"), LogLevel::kTrace);
+    EXPECT_EQ(ParseLogLevel("TRACE"), LogLevel::kTrace);
+    EXPECT_EQ(ParseLogLevel("debug"), LogLevel::kDebug);
+    EXPECT_EQ(ParseLogLevel("DEBUG"), LogLevel::kDebug);
+    EXPECT_EQ(ParseLogLevel("user"), LogLevel::kUser);
+    EXPECT_EQ(ParseLogLevel("USER"), LogLevel::kUser);
+    EXPECT_EQ(ParseLogLevel("info"), LogLevel::kInfo);
+    EXPECT_EQ(ParseLogLevel("INFO"), LogLevel::kInfo);
+    EXPECT_EQ(ParseLogLevel("InFo"), LogLevel::kInfo);
+    EXPECT_EQ(ParseLogLevel("notice"), LogLevel::kNotice);
+    EXPECT_EQ(ParseLogLevel("NOTICE"), LogLevel::kNotice);
+    EXPECT_EQ(ParseLogLevel("NoTiCe"), LogLevel::kNotice);
+    EXPECT_EQ(ParseLogLevel("warn"), LogLevel::kWarn);
+    EXPECT_EQ(ParseLogLevel("warning"), LogLevel::kWarn);
+    EXPECT_EQ(ParseLogLevel("WARNING"), LogLevel::kWarn);
+    EXPECT_EQ(ParseLogLevel("error"), LogLevel::kError);
+    EXPECT_EQ(ParseLogLevel("alert"), LogLevel::kAlert);
+    EXPECT_EQ(ParseLogLevel("fatal"), LogLevel::kFatal);
+    EXPECT_EQ(ParseLogLevel(""), LogLevel::kTrace);
+    EXPECT_EQ(ParseLogLevel("unknown"), LogLevel::kTrace);
+  };
+
+  check_all();
+
+  const char* prev_locale_raw = std::setlocale(LC_ALL, nullptr);
+  const std::string prev_locale =
+      prev_locale_raw != nullptr ? std::string(prev_locale_raw) : "C";
+  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+    check_all();
+    std::setlocale(LC_ALL, prev_locale.c_str());
+  }
 }

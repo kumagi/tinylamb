@@ -2921,11 +2921,16 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
   // Set when the call is the MEDIAN(x) OVER (...) alias; the synthesized
   // PERCENTILE_CONT percentile argument is appended after the real ones.
   bool median_window_alias = false;
+  bool is_safe_call = false;
 
   size_t arg_start = 0;
   if (call->children[0]->kind == "PathExpression") {
     ASSIGN_OR_RETURN(std::string, hv93668_0, (Path(*call->children[0])));
     std::string fn = UpperCopy(std::move(hv93668_0));
+    if (fn.starts_with("SAFE.") && fn.size() > 5) {
+      is_safe_call = true;
+      fn.erase(0, 5);
+    }
     if (fn == "MEDIAN") {
       // Same PERCENTILE_CONT(x, 0.5) alias as the aggregate route; the
       // window evaluator dispatches on this exact name.
@@ -3032,6 +3037,9 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
           "Window framing clause is not allowed for analytic function " +
           Lower(fn));
     }
+  }
+  if (is_safe_call) {
+    return Expression(FunctionCallExp("nulliferror", {std::move(window)}));
   }
   return window;
 }

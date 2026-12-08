@@ -2016,5 +2016,60 @@ TEST_F(VectorSqlTest, TlcsCompactionSkipsVectorIndexedTableAndPreservesSearch) {
   }
 }
 
+TEST_F(VectorSqlTest, DropVectorIndexReleasesGraphAndStopsDeltaTracking) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_drop_leak (id INT64, v VECTOR(4))").HasValue());
+  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_drop_leak");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                           Value::VectorFromPayload(p1)}))
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(
+                  ctx, "vec_drop_leak",
+                  IndexSchema("v_drop_idx", {1}, {}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  std::shared_ptr<TableIncarnation> inc;
+  {
+    auto ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_drop_leak");
+    ASSERT_TRUE(tbl_or.HasValue());
+    inc = tbl_or.Value().IncarnationState();
+  }
+  ASSERT_NE(inc, nullptr);
+  EXPECT_NE(inc->GetVectorIndexGraphRaw("v_drop_idx"), nullptr);
+  EXPECT_TRUE(inc->HasVectorIndex());
+
+  // Aborted DROP INDEX must keep the graph and delta tracking intact.
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->DropIndex(ctx, "v_drop_idx", "vec_drop_leak"),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  EXPECT_NE(inc->GetVectorIndexGraphRaw("v_drop_idx"), nullptr);
+  EXPECT_TRUE(inc->HasVectorIndex());
+
+  // Committed DROP INDEX must release the graph and stop delta tracking.
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->DropIndex(ctx, "v_drop_idx", "vec_drop_leak"),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(inc->GetVectorIndexGraphRaw("v_drop_idx"), nullptr);
+  EXPECT_FALSE(inc->HasVectorIndex());
+}
+
 }  // namespace
 }  // namespace tinylamb

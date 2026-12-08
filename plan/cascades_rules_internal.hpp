@@ -31,6 +31,11 @@ bool ContainsAggregate(const Expression& expression);
 bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
                                 const ColumnName& right);
 
+bool ColumnHasNonBinaryCollation(const Memo& memo, const ColumnName& col);
+
+bool RelationHasNonBinaryCollation(const Memo& memo,
+                                   const std::string& relation);
+
 bool IsSameTable(const std::string& t1, const std::string& t2);
 
 bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,

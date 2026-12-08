@@ -35,24 +35,15 @@ namespace tinylamb {
 namespace {
 
 bool IsIdentStart(char c) {
-  return (std::isalpha(static_cast<unsigned char>(c)) != 0) || c == '_';
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
-bool IsIdentChar(char c) {
-  return (std::isalnum(static_cast<unsigned char>(c)) != 0) || c == '_';
-}
+bool IsIdentChar(char c) { return IsIdentStart(c) || (c >= '0' && c <= '9'); }
 bool IsSpaceChar(char c) {
-  return std::isspace(static_cast<unsigned char>(c)) != 0;
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v';
 }
 
-std::string ToLowerCopy(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
+std::string ToLowerCopy(std::string_view s) { return AsciiToLower(s); }
 
 // Case-insensitive equality used for field-name matching.
 bool NameEquals(std::string_view a, std::string_view b) {
@@ -60,8 +51,7 @@ bool NameEquals(std::string_view a, std::string_view b) {
     return false;
   }
   for (size_t i = 0; i < a.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(a[i])) !=
-        std::tolower(static_cast<unsigned char>(b[i]))) {
+    if (AsciiToLower(a[i]) != AsciiToLower(b[i])) {
       return false;
     }
   }

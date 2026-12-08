@@ -2737,5 +2737,32 @@ TEST_F(SelectRewritesTest,
                         Row({Value(3), Value(20), Value(302), Value("c")})}));
 }
 
+TEST_F(SelectRewritesTest, FlattenDerivedSourceRewritesOuterDistinctOn) {
+  ASSERT_TRUE(
+      engine_
+          ->Execute(*ctx_, "CREATE TABLE don_t (a INT64, x INT64, id INT64);")
+          .HasValue());
+  auto ins = engine_->Execute(
+      *ctx_, "INSERT INTO don_t VALUES (1, 10, 1), (1, 20, 2), (2, 10, 3);");
+  ASSERT_TRUE(ins.HasValue());
+  ins.Value().Drain();
+  ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+
+  const std::string sql =
+      "SELECT DISTINCT ON (d.x) d.x, d.id "
+      "FROM (SELECT a AS x, id FROM don_t) d "
+      "ORDER BY d.x, d.id";
+  auto stmt = ParseSelect(sql);
+  ASSERT_NE(stmt, nullptr);
+  const bool flattened = FlattenDerivedSources(stmt.get(), *ctx_);
+  auto res = engine_->Execute(*ctx_, sql);
+
+  EXPECT_TRUE(flattened);
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  const auto rows = res.Value().Collect();
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value(1)}),
+                                    Row({Value(2), Value(3)})}));
+}
+
 }  // namespace
 }  // namespace tinylamb

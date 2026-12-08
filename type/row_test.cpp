@@ -645,4 +645,101 @@ TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {
   std::filesystem::remove(path, ec);
 }
 
+TEST(RowTest, SplitVectorFileReaderRejectsCorruptNormAndErrBounds) {
+  const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                     ("split_vec_bounds_" + RandomString());
+  const std::array<float, 2> vec = {1.0f, 0.1f};
+  std::string payload;
+  ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(
+      SplitVectorBlock, block,
+      SplitVectorBlock::Build(2, {std::string_view(payload)}));
+  ASSERT_EQ(block.WriteToFile(path.string(), {{1, 0}}, 1), Status::kSuccess);
+
+  std::string valid_raw;
+  {
+    std::ifstream in(path, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    valid_raw.assign(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
+  }
+  // Layout after 32-byte header for 1 row:
+  // keys (12) + nulls (1) + is_zero (1) = 14 -> doubles start at offset 46.
+  constexpr size_t kDoublesOff = 32 + 12 + 1 + 1;
+  ASSERT_GE(valid_raw.size(), kDoublesOff + 3 * sizeof(double));
+
+  auto patch_and_open = [&](double n_lo, double n_hi, double eb) {
+    std::string raw = valid_raw;
+    std::memcpy(raw.data() + kDoublesOff, &n_lo, sizeof(double));
+    std::memcpy(raw.data() + kDoublesOff + sizeof(double), &n_hi,
+                sizeof(double));
+    std::memcpy(raw.data() + kDoublesOff + 2 * sizeof(double), &eb,
+                sizeof(double));
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    out.close();
+    return SplitVectorFileReader::Open(path.string());
+  };
+
+  // Shrink norms below ||hi|| with err_bound=0 (would forge [0, 0] distance).
+  const auto shrunk = patch_and_open(1e-12, 1e-12, 0.0);
+  EXPECT_FALSE(shrunk.HasValue());
+  EXPECT_EQ(shrunk.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Inverted interval norm_lo > norm_hi.
+  const auto inverted = patch_and_open(2.0, 1.0, 0.1);
+  EXPECT_FALSE(inverted.HasValue());
+  EXPECT_EQ(inverted.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Negative / non-finite err_bound.
+  const auto neg_err = patch_and_open(0.9, 1.1, -0.01);
+  EXPECT_FALSE(neg_err.HasValue());
+  EXPECT_EQ(neg_err.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  const auto nan_err =
+      patch_and_open(0.9, 1.1, std::numeric_limits<double>::quiet_NaN());
+  EXPECT_FALSE(nan_err.HasValue());
+  EXPECT_EQ(nan_err.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Inflated norm_lo above ||hi|| + err_bound.
+  const auto inflated = patch_and_open(100.0, 100.0, 0.0);
+  EXPECT_FALSE(inflated.HasValue());
+  EXPECT_EQ(inflated.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
+  Schema sc("t", {Column("s", ValueType::kStruct)});
+  // Construct a serialized row with 40 nested single-field structs
+  // (exceeding Value::kMaxArrayNestingDepth == 32).
+  // Format: [1-byte has_null_map=0] then 40 nested kStruct headers:
+  //   u32(field_count=1) + u16(name_len=0) + u8(present=1) + u8(type=kStruct)
+  // terminated by a leaf kInt64 (8 bytes).
+  constexpr size_t kDepth = Value::kMaxArrayNestingDepth + 8;
+  std::string raw;
+  raw.push_back(0);  // no null bitmap
+  const uint8_t kStructTag = static_cast<uint8_t>(
+      (static_cast<uint8_t>(ValueType::kStruct) & 0x07U) |
+      ((static_cast<uint8_t>(ValueType::kStruct) & 0x08U) << 3U));
+  const uint8_t kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
+  for (size_t i = 0; i < kDepth; ++i) {
+    char fc[4];
+    SerializeU32(fc, 1U);
+    raw.append(fc, 4);
+    char nl[2];
+    SerializeSlot(nl, 0U);
+    raw.append(nl, 2);
+    raw.push_back(1);  // present
+    raw.push_back(static_cast<char>(i + 1 < kDepth ? kStructTag : kInt64Tag));
+  }
+  char leaf[8]{};
+  raw.append(leaf, 8);
+
+  Row out;
+  EXPECT_THROW((void)out.DeserializeBounded(raw.data(), raw.size(), sc),
+               std::runtime_error);
+}
+
 }  // namespace tinylamb

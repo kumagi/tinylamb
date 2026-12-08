@@ -328,7 +328,9 @@ Status OutOfLineStore::ReadChunkFromDisk(const OutOfLineValueId& id,
     return StatusError(StatusCode::kCorrupt,
                        "missing blob segment file: " + path);
   }
-  if (loc.frame_length < kFrameOverheadBytes) {
+  if (loc.frame_length < kFrameOverheadBytes ||
+      loc.frame_length !=
+          kFrameOverheadBytes + static_cast<uint64_t>(loc.payload_length)) {
     return StatusError(StatusCode::kCorrupt,
                        "invalid blob frame length in directory");
   }
@@ -866,8 +868,18 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt out-of-line directory header");
   }
+  if (next_seg == 0) {
+    return StatusError(StatusCode::kCorrupt,
+                       "out-of-line next_segment_id must be non-zero");
+  }
+  constexpr size_t kSegmentEntryBytes = 8 + 8 + 8 + 1;
+  if (static_cast<uint64_t>(seg_count) > data.size() / kSegmentEntryBytes) {
+    return StatusError(StatusCode::kCorrupt,
+                       "out-of-line segment count exceeds directory size");
+  }
   std::unordered_map<uint64_t, SegmentMeta> loaded_segs;
   loaded_segs.reserve(seg_count);
+  uint64_t max_seg_id = 0;
   std::vector<std::pair<std::string, uint64_t>> segments_to_truncate;
   for (uint32_t i = 0; i < seg_count; ++i) {
     SegmentMeta m;
@@ -878,6 +890,17 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     }
     m.sealed = (data[0] != 0);
     data.remove_prefix(1);
+    if (m.segment_id == 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line segment id must be non-zero");
+    }
+    if (m.committed_end >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        m.stored_frame_bytes > m.committed_end) {
+      return StatusError(StatusCode::kCorrupt,
+                         "invalid out-of-line segment byte counters");
+    }
+    max_seg_id = std::max(max_seg_id, m.segment_id);
     // Validate companion segment file exists and covers committed_end.
     const std::string path = SegmentPath(m.segment_id);
     const ScopedFd sfd(OpenBlobReadOnly(path));
@@ -899,11 +922,28 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
                          "duplicate out-of-line segment id");
     }
   }
+  if (next_seg <= max_seg_id) {
+    return StatusError(
+        StatusCode::kCorrupt,
+        "out-of-line next_segment_id must exceed all loaded segment ids");
+  }
+  if (active_seg != 0 && !loaded_segs.contains(active_seg)) {
+    return StatusError(
+        StatusCode::kCorrupt,
+        "out-of-line active_segment_id missing from segment manifest");
+  }
 
   uint32_t val_count = 0;
   if (!ReadU32(&data, &val_count)) {
     return StatusError(StatusCode::kCorrupt,
                        "truncated out-of-line value count");
+  }
+  constexpr size_t kMinValueHeaderBytes = OutOfLineValueId::kByteSize + 20;
+  constexpr size_t kChunkLocBytes = 8 + 8 + 4 + 4 + 4;
+  if (static_cast<uint64_t>(val_count) >
+      data.size() / (kMinValueHeaderBytes + kChunkLocBytes)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "out-of-line value count exceeds directory size");
   }
   std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
       loaded_vals;
@@ -926,7 +966,17 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
       return StatusError(StatusCode::kCorrupt,
                          "invalid out-of-line value metadata");
     }
+    const uint64_t expected_chunks = (e.total_length - 1) / e.chunk_size + 1;
+    if (expected_chunks != e.chunk_count) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line value chunk_count mismatch");
+    }
+    if (static_cast<uint64_t>(e.chunk_count) > data.size() / kChunkLocBytes) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line chunk count exceeds directory size");
+    }
     e.chunks.reserve(e.chunk_count);
+    uint64_t sum_payload = 0;
     for (uint32_t c = 0; c < e.chunk_count; ++c) {
       ChunkLoc loc;
       if (!ReadU64(&data, &loc.segment_id) || !ReadU64(&data, &loc.offset) ||
@@ -936,13 +986,28 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
         return StatusError(StatusCode::kCorrupt,
                            "truncated out-of-line chunk location");
       }
+      if (loc.payload_length == 0 || loc.payload_length > e.chunk_size ||
+          (c + 1 < e.chunk_count && loc.payload_length != e.chunk_size)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "invalid out-of-line chunk payload length");
+      }
+      if (loc.frame_length !=
+          kFrameOverheadBytes + static_cast<uint64_t>(loc.payload_length)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-line chunk frame_length mismatch");
+      }
       const auto sit = loaded_segs.find(loc.segment_id);
-      if (sit == loaded_segs.end() ||
-          loc.offset + loc.frame_length > sit->second.committed_end) {
+      if (sit == loaded_segs.end() || loc.offset > sit->second.committed_end ||
+          loc.frame_length > sit->second.committed_end - loc.offset) {
         return StatusError(StatusCode::kCorrupt,
                            "out-of-line chunk exceeds segment committed_end");
       }
+      sum_payload += loc.payload_length;
       e.chunks.push_back(loc);
+    }
+    if (sum_payload != e.total_length) {
+      return StatusError(StatusCode::kCorrupt,
+                         "out-of-line value total_length mismatch");
     }
     if (!loaded_vals.emplace(id, std::move(e)).second) {
       return StatusError(StatusCode::kCorrupt,

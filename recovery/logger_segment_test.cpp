@@ -489,4 +489,14 @@ TEST_F(LoggerSegmentTest, DeleteAllRemovesSegmentSeries) {
   EXPECT_FALSE(std::filesystem::exists(name + ".log.meta"));
 }
 
+TEST_F(LoggerSegmentTest, RejectsSegmentSizeAboveOneTiB) {
+  const auto oversized = static_cast<size_t>(Logger::kMaxSegmentSize + 1);
+
+  const auto create_or = Logger::Create(base_, 4096, 1, oversized);
+
+  EXPECT_FALSE(create_or.HasValue());
+  EXPECT_EQ(create_or.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_FALSE(std::filesystem::exists(Logger::SegmentMetadataPath(base_)));
+}
+
 }  // namespace tinylamb

@@ -44,15 +44,9 @@
 namespace tinylamb {
 namespace {
 // GoogleSQL spells type names in cast errors in lower case ("Bad int64
-// value: abc", "uint64 out of range: ..."); `upper` is the canonical
+// value: abc", "uint64 out of range: ..."); callers pass the canonical
 // upper-case target name used for dispatch.
-std::string AsciiLowerCopy(std::string_view text) {
-  std::string out(text);
-  for (char& c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
+std::string AsciiLowerCopy(std::string_view text) { return AsciiToLower(text); }
 }  // namespace
 
 namespace {
