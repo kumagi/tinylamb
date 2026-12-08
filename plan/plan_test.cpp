@@ -53,6 +53,7 @@
 #include "merge_join_plan.hpp"
 #include "page/page_manager.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/skip_scan_distinct_plan.hpp"
 #include "product_plan.hpp"
 #include "projection_plan.hpp"
 #include "selection_plan.hpp"
@@ -1612,6 +1613,35 @@ TEST_F(PlanTest, IndexOnlyScanPlanOrderedBy) {
   EXPECT_FALSE(plan->IsOrderedBy({nullptr}, {true}));
   EXPECT_FALSE(plan->IsOrderedBy({nullptr}, {true}, {std::nullopt}));
   EXPECT_FALSE(plan->IsOrderedBy({ColumnValueExp(ColumnName("Sc2.d1"))}, {}));
+}
+
+TEST_F(PlanTest, IndexOnlyAndSkipScanRejectStructKeyOrder) {
+  auto ctx = rs_->BeginContext();
+  Schema struct_schema("StructIdx", {Column("s", ValueType::kStruct),
+                                     Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, struct_schema));
+  ASSERT_SUCCESS(
+      rs_->CreateIndex(ctx, "StructIdx", IndexSchema("StructIdxKey", {0}, {})));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  auto read_ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        read_ctx.GetTable("StructIdx"));
+  TableStatistics stats(struct_schema);
+  const std::vector<ColumnName> provided{ColumnName("StructIdx.s")};
+  const std::vector<Expression> req{ColumnValueExp(ColumnName("StructIdx.s"))};
+
+  IndexOnlyScanPlan index_only(*table, table->GetIndex(0), stats, {}, {}, true,
+                               nullptr, provided);
+  SkipScanDistinctPlan skip_scan(
+      *table, table->GetIndex(0), stats, /*ascending=*/true,
+      {NamedExpression("s", ColumnValueExp(ColumnName("StructIdx.s")))},
+      Schema("StructIdxOut", {Column("s", ValueType::kStruct)}));
+
+  EXPECT_FALSE(index_only.IsOrderedBy(req, {true}));
+  EXPECT_FALSE(index_only.IsOrderedBy(req, {true}, {true}));
+  EXPECT_FALSE(skip_scan.IsOrderedBy(req, {true}));
+  EXPECT_FALSE(skip_scan.IsOrderedBy(req, {true}, {true}));
 }
 
 // An explicit NULLS FIRST/LAST must not be mistaken for a direction check:

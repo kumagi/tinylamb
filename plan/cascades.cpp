@@ -899,10 +899,12 @@ Expression EqualityConstantExpr(const Expression& predicate,
 }
 }  // namespace
 
-// True when catalog schemas prove `left` and `right` have different ValueTypes.
-// Cross-type numeric equality (e.g. INT64 `2^53 + 1` vs DOUBLE `2^53`) is NOT
-// transitive and does not preserve order comparisons; when schemas are absent
-// (synthetic memo unit tests), keep the untyped behavior.
+// True when catalog schemas prove `left` and `right` have different ValueTypes
+// or different collations. Cross-type numeric equality (e.g. INT64 `2^53 + 1`
+// vs DOUBLE `2^53`) and mixed-collation string equality (e.g. binary VARCHAR
+// vs `und:ci` VARCHAR) are NOT transitive and do not preserve order
+// comparisons; when schemas are absent (synthetic memo unit tests), keep the
+// untyped behavior.
 // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
 //   (cpp_cross_type_int64_double_nontransitive_bug,
 //    same_domain_infer_join_constants_and_inequalities_sound)
@@ -922,8 +924,42 @@ bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
   if (lo < 0 || ro < 0) {
     return false;
   }
-  return lf->second.GetColumn(static_cast<size_t>(lo)).Type() !=
-         rf->second.GetColumn(static_cast<size_t>(ro)).Type();
+  const Column& lcol = lf->second.GetColumn(static_cast<size_t>(lo));
+  const Column& rcol = rf->second.GetColumn(static_cast<size_t>(ro));
+  return lcol.Type() != rcol.Type() ||
+         lcol.GetCollation() != rcol.GetCollation();
+}
+
+bool ColumnHasNonBinaryCollation(const Memo& memo, const ColumnName& col) {
+  if (col.schema.empty()) {
+    return false;
+  }
+  const auto& schemas = memo.GetTableSchemas();
+  const auto it = schemas.find(col.schema);
+  if (it == schemas.end()) {
+    return false;
+  }
+  const int off = it->second.Offset(ColumnName("", col.name));
+  if (off < 0) {
+    return false;
+  }
+  return it->second.GetColumn(static_cast<size_t>(off)).GetCollation() != 0;
+}
+
+bool RelationHasNonBinaryCollation(const Memo& memo,
+                                   const std::string& relation) {
+  const auto& schemas = memo.GetTableSchemas();
+  const auto it = schemas.find(relation);
+  if (it == schemas.end()) {
+    return false;
+  }
+  const Schema& schema = it->second;
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    if (schema.GetColumn(i).GetCollation() != 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 namespace {

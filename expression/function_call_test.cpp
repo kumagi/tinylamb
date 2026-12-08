@@ -2792,5 +2792,53 @@ TEST(FunctionCallTest, TimeJsonExistsAndUtf8LeftRightAstAndResultTypes) {
   EXPECT_EQ(parse_subsec.Value(), Value("15:30:45.123456"));
 }
 
+TEST_F(ScalarFunctionSqlTest, ToJsonStringNullAndFormatCivilTimeZoneParity) {
+  // GoogleSQL compliance: TO_JSON_STRING(NULL) returns JSON "null" (non-NULL
+  // STRING), while a NULL second (pretty_print) argument returns SQL NULL.
+  const Value null_json = Scalar("SELECT TO_JSON_STRING(NULL)");
+  const Value typed_null_json =
+      Scalar("SELECT TO_JSON_STRING(CAST(NULL AS INT64))");
+  const Value null_pretty = Scalar("SELECT TO_JSON_STRING(1, NULL)");
+
+  EXPECT_FALSE(null_json.IsNull());
+  EXPECT_EQ(null_json, Value("null"));
+  EXPECT_FALSE(typed_null_json.IsNull());
+  EXPECT_EQ(typed_null_json, Value("null"));
+  EXPECT_TRUE(null_pretty.IsNull());
+
+  // Civil DATE/DATETIME with explicit timezone argument must not shift wall
+  // clock fields, while TIMESTAMP values still shift into the target zone.
+  const auto fmt_date_ast =
+      ExecuteFunction("format_date", {Value("%Y-%m-%d %H:%M"),
+                                      Value::TryDate("2020-01-01").MoveValue(),
+                                      Value("America/New_York")});
+  const auto fmt_date_tz_ast =
+      ExecuteFunction("format_date", {Value("%Y-%m-%d %z"),
+                                      Value::TryDate("2020-01-01").MoveValue(),
+                                      Value("America/New_York")});
+  const auto fmt_dt_ast = ExecuteFunction(
+      "format_datetime", {Value("%Y-%m-%d %H:%M"), Value("2020-01-01 00:00:00"),
+                          Value("America/New_York")});
+  const auto fmt_ts_in_dt_ast =
+      ExecuteFunction("format_datetime", {Value("%Y-%m-%d %H:%M"),
+                                          Value("2001-02-03 12:05:06.789+00"),
+                                          Value("America/New_York")});
+
+  ASSERT_TRUE(fmt_date_ast.HasValue());
+  EXPECT_EQ(fmt_date_ast.Value(), Value("2020-01-01 00:00"));
+  ASSERT_TRUE(fmt_date_tz_ast.HasValue());
+  EXPECT_EQ(fmt_date_tz_ast.Value(), Value("2020-01-01 -0500"));
+  ASSERT_TRUE(fmt_dt_ast.HasValue());
+  EXPECT_EQ(fmt_dt_ast.Value(), Value("2020-01-01 00:00"));
+  ASSERT_TRUE(fmt_ts_in_dt_ast.HasValue());
+  EXPECT_EQ(fmt_ts_in_dt_ast.Value(), Value("2001-02-03 07:05"));
+
+  // Exercise the batch evaluator path over a table scan as well.
+  EXPECT_EQ(Scalar("SELECT FORMAT_DATETIME('%Y-%m-%d %H:%M', "
+                   "TIMESTAMP '2001-02-03 12:05:06.789+00', "
+                   "'America/New_York')"),
+            Value("2001-02-03 07:05"));
+}
+
 }  // namespace
 }  // namespace tinylamb

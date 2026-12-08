@@ -34,6 +34,17 @@ void AppendCString(std::string* output, std::string_view value) {
   output->push_back('\0');
 }
 
+// A run of 4 or 5 consecutive quotes (e.g. `''''` or `""""`) is a
+// doubled-quote single-quoted literal / identifier, not a triple-quoted
+// opener; 3 or 6+ starts a triple-quoted literal (matching sql_template.cpp).
+bool IsTripleQuoteStart(std::string_view sql, size_t pos, char quote) {
+  size_t run = 0;
+  while (pos + run < sql.size() && sql[pos + run] == quote) {
+    ++run;
+  }
+  return run == 3 || run >= 6;
+}
+
 std::string Message(char type, const std::string& payload) {
   std::string result;
   result.reserve(payload.size() + 5);
@@ -1087,7 +1098,7 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '\'') {
-      if (i + 2 < sql.size() && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+      if (IsTripleQuoteStart(sql, i, '\'')) {
         triple_quote = '\'';
         if (!append_str("'''")) {
           return exceeded_limit();
@@ -1102,7 +1113,7 @@ StatusOr<std::string> BindSqlParameters(
       continue;
     }
     if (ch == '"') {
-      if (i + 2 < sql.size() && sql[i + 1] == '"' && sql[i + 2] == '"') {
+      if (IsTripleQuoteStart(sql, i, '"')) {
         triple_quote = '"';
         if (!append_str(R"(""")")) {
           return exceeded_limit();
@@ -1316,7 +1327,7 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
     }
     // Single-quoted string (including '''...''')
     if (ch == '\'') {
-      if (i + 2 < n && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+      if (IsTripleQuoteStart(sql, i, '\'')) {
         i += 3;
         while (i < n) {
           if (sql[i] == '\\' && i + 1 < n) {
@@ -3262,8 +3273,7 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       continue;
     }
     if (!double_quote && !backtick_quote && current_char == '\'') {
-      if (!single_quote && i + 2 < sql.size() && sql[i + 1] == '\'' &&
-          sql[i + 2] == '\'') {
+      if (!single_quote && IsTripleQuoteStart(sql, i, '\'')) {
         triple_quote = '\'';
         Append(current_char);
         Append(sql[i + 1]);
@@ -3282,8 +3292,7 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       continue;
     }
     if (!single_quote && !backtick_quote && current_char == '"') {
-      if (!double_quote && i + 2 < sql.size() && sql[i + 1] == '"' &&
-          sql[i + 2] == '"') {
+      if (!double_quote && IsTripleQuoteStart(sql, i, '"')) {
         triple_quote = '"';
         Append(current_char);
         Append(sql[i + 1]);

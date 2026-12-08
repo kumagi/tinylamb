@@ -302,11 +302,15 @@ bool IndexOnlyScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
           std::span{provided_order_}.first(expressions.size()))) {
     return false;
   }
+  // ARRAY/STRUCT memcomparable keys are count/name-first whereas ORDER BY is
+  // lexicographic.
   for (size_t i = 0; i < expressions.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
-      return false;
+    if (off >= 0) {
+      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
+      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
+        return false;
+      }
     }
   }
   return true;
@@ -325,9 +329,11 @@ bool IndexOnlyScanPlan::IsOrderedBy(
   }
   for (size_t i = 0; i < expressions.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(off).Type() == ValueType::kArray) {
-      return false;
+    if (off >= 0) {
+      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
+      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
+        return false;
+      }
     }
   }
   return true;

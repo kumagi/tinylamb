@@ -130,6 +130,17 @@ class PlanBase {
     return explain_info_;
   }
 
+  // True when optimization relied on a revocable snapshot-level data proof
+  // (e.g. snapshot containment join elimination or snapshot-scanned 1:1 TopN
+  // pushdown) rather than a schema-level constraint such as a declared
+  // FOREIGN KEY. Callers that cache plans across transactions or statements
+  // must not reuse a plan carrying this flag, because later DML without a
+  // schema epoch bump can invalidate the proof.
+  void MarkDependsOnSnapshotProof() { depends_on_snapshot_proof_ = true; }
+  [[nodiscard]] bool DependsOnSnapshotProof() const {
+    return depends_on_snapshot_proof_;
+  }
+
   virtual void Dump(std::ostream& o, int indent) const = 0;
   virtual void Explain(std::ostream& o, int indent) const;
   [[nodiscard]] virtual std::string ToString() const = 0;
@@ -170,6 +181,7 @@ class PlanBase {
 
  private:
   PlanExplainInfo explain_info_{};
+  bool depends_on_snapshot_proof_{false};
 };
 
 using Plan = std::shared_ptr<PlanBase>;

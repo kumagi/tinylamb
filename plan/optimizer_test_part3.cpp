@@ -1103,6 +1103,93 @@ TEST_F(OptimizerTest, TopNPushThroughSnapshotProvenOneToOneJoin) {
             expected);
 }
 
+TEST_F(OptimizerTest, SnapshotProofMarksPlanUncacheableWhileSchemaFkDoesNot) {
+  BuildTopNOneToOneTables(rs_.get());
+
+  {
+    // Snapshot containment join elimination marks the returned plan.
+    QueryData elim_query;
+    elim_query.from_ = {"TopnFact", "TopnDim"};
+    elim_query.select_ = {
+        NamedExpression("id", ColumnValueExp(ColumnName("TopnFact", "id")))};
+    elim_query.where_ = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("TopnFact", "dim_id")),
+        BinaryOperation::kEquals, ColumnValueExp(ColumnName("TopnDim", "id")));
+
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(elim_query, ctx));
+    EXPECT_TRUE(plan->DependsOnSnapshotProof());
+  }
+
+  {
+    // Snapshot-scanned 1:1 TopN proof marks the returned plan.
+    QueryData topn_query;
+    topn_query.from_ = {"TopnFact", "TopnDim"};
+    topn_query.select_ = {
+        NamedExpression("id", ColumnValueExp(ColumnName("TopnFact", "id"))),
+        NamedExpression("val", ColumnValueExp(ColumnName("TopnDim", "val")))};
+    topn_query.where_ = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("TopnFact", "dim_id")),
+        BinaryOperation::kEquals, ColumnValueExp(ColumnName("TopnDim", "id")));
+    topn_query.order_expressions_.push_back(
+        ColumnValueExp(ColumnName("TopnFact", "id")));
+    topn_query.order_ascending_.push_back(true);
+    topn_query.limit_count_ = 5;
+
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(topn_query.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(topn_query, ctx));
+    EXPECT_TRUE(plan->DependsOnSnapshotProof());
+  }
+
+  {
+    // Schema-level FOREIGN KEY + IS NOT NULL proof does NOT depend on snapshot.
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        rs_->CreateTable(
+            writer,
+            Schema("FkDim", {Column("id", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey)),
+                             Column("label", ValueType::kInt64)})));
+    Constraint fk(Constraint::kForeign, Value(std::string("FkDim(id)")));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        rs_->CreateTable(
+            writer, Schema("FkFact", {Column("id", ValueType::kInt64),
+                                      Column("dim_id", ValueType::kInt64, fk),
+                                      Column("payload", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        dim.Insert(writer.txn_, Row({Value(1), Value(10)})).GetStatus());
+    ASSERT_SUCCESS(
+        fact.Insert(writer.txn_, Row({Value(1), Value(1), Value(100)}))
+            .GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    QueryData fk_query;
+    fk_query.from_ = {"FkFact", "FkDim"};
+    fk_query.select_ = {
+        NamedExpression("id", ColumnValueExp(ColumnName("FkFact", "id"))),
+        NamedExpression("label", ColumnValueExp(ColumnName("FkDim", "label")))};
+    fk_query.where_ = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("FkFact", "dim_id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("FkDim", "id"))),
+        BinaryOperation::kAnd,
+        UnaryExpressionExp(ColumnValueExp(ColumnName("FkFact", "dim_id")),
+                           UnaryOperation::kIsNotNull));
+    fk_query.order_expressions_.push_back(
+        ColumnValueExp(ColumnName("FkFact", "id")));
+    fk_query.order_ascending_.push_back(true);
+    fk_query.limit_count_ = 1;
+
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(fk_query.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(fk_query, ctx));
+    EXPECT_FALSE(plan->DependsOnSnapshotProof());
+  }
+}
+
 TEST_F(OptimizerTest, TopNPushSkippedWhenReferentialIntegrityFails) {
   BuildTopNOneToOneTables(rs_.get());
   // An unmatched key and a NULL key sort first, so an unsound push of

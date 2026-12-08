@@ -2028,6 +2028,13 @@ class StatementClockFolder {
       case StatementType::kMerge:
         FoldMerge(statement);
         break;
+      case StatementType::kCreateTable: {
+        auto& ct = dynamic_cast<CreateTableStatement&>(*statement);
+        if (ct.AsQuery()) {
+          FoldSelect(*ct.AsQuery());
+        }
+        break;
+      }
       case StatementType::kCreateMaterializedView: {
         auto& cmv = dynamic_cast<CreateMaterializedViewStatement&>(*statement);
         if (cmv.Query()) {
@@ -2377,6 +2384,24 @@ class StatementClockFolder {
           }
           item.expression = std::move(next);
           any = true;
+        }
+        if (item.star_modifiers != nullptr &&
+            !item.star_modifiers->replace_items.empty()) {
+          bool star_changed = false;
+          StarModifiers updated = *item.star_modifiers;
+          for (StarReplaceItem& rep : updated.replace_items) {
+            bool rc = false;
+            Expression rnext = RewriteExpr(rep.expression, &rc);
+            if (rc) {
+              rep.expression = std::move(rnext);
+              star_changed = true;
+            }
+          }
+          if (star_changed) {
+            item.star_modifiers =
+                std::make_shared<const StarModifiers>(std::move(updated));
+            any = true;
+          }
         }
       }
       if (any) {

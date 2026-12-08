@@ -2942,6 +2942,9 @@ Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, target.table_canonical));
   const std::string canonical(tbl.GetSchema().Name());
   std::optional<page_id_t> destroy_root;
+  std::optional<std::string> dropped_vector_index_name;
+  std::shared_ptr<TableIncarnation> dropped_vector_incarnation;
+  bool has_remaining_vector_indexes = false;
   switch (target.kind) {
     case IndexKind::kRegular:
       destroy_root = tbl.indexes_[target.offset].Root();
@@ -2954,8 +2957,11 @@ Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
                                 static_cast<std::ptrdiff_t>(target.offset));
       break;
     case IndexKind::kVector:
+      dropped_vector_index_name = tbl.vector_indexes_[target.offset].sc.name_;
+      dropped_vector_incarnation = tbl.IncarnationState();
       tbl.vector_indexes_.erase(tbl.vector_indexes_.begin() +
                                 static_cast<std::ptrdiff_t>(target.offset));
+      has_remaining_vector_indexes = !tbl.vector_indexes_.empty();
       break;
   }
   tbl.incarnation_ = SchemaEpoch();
@@ -2968,6 +2974,35 @@ Status Database::DropIndex(TransactionContext& ctx, std::string_view index_name,
     ctx.txn_.MarkFailed();
     MarkCatalogMutated(ctx);
     return st;
+  }
+  if (dropped_vector_index_name.has_value() &&
+      dropped_vector_incarnation != nullptr) {
+    class VectorIndexDropHook final : public TransactionFinishHook {
+     public:
+      VectorIndexDropHook(std::shared_ptr<TableIncarnation> inc,
+                          std::string name, bool has_remaining)
+          : incarnation_(std::move(inc)),
+            name_(std::move(name)),
+            has_remaining_(has_remaining) {}
+
+      void OnTransactionFinished(TransactionStatus status) noexcept override {
+        if (status == TransactionStatus::kCommitted &&
+            incarnation_ != nullptr) {
+          try {
+            incarnation_->RemoveVectorIndexGraph(name_, has_remaining_);
+          } catch (...) {
+          }
+        }
+      }
+
+     private:
+      std::shared_ptr<TableIncarnation> incarnation_;
+      std::string name_;
+      bool has_remaining_{false};
+    };
+    ctx.txn_.AddFinishHook(std::make_shared<VectorIndexDropHook>(
+        std::move(dropped_vector_incarnation),
+        std::move(*dropped_vector_index_name), has_remaining_vector_indexes));
   }
   {
     std::scoped_lock cache_lock(ctx.CacheMutex());

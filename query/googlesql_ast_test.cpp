@@ -5,8 +5,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <clocale>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -20,12 +23,14 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/sql_template.hpp"
 #include "query/statement.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"
@@ -2005,5 +2010,245 @@ TEST(GoogleSqlAstTest, OverflowLimitErrorStripsCliBanner) {
       << parsed.error;
   EXPECT_EQ(parsed.error.find("Usage:"), std::string::npos) << parsed.error;
 }
+
+TEST(GoogleSqlAstTest, FetchFirstIgnoresOffsetIdentifierBeforeFetch) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  auto parse_select =
+      [](const std::string& sql) -> StatusOr<std::unique_ptr<Statement>> {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                     GoogleSqlAstParser::Parse(parsed.ast));
+    return GoogleSqlAstVisitor::Visit(*ast, parsed.source_sql);
+  };
+
+  auto bare_col = parse_select("SELECT offset FROM t FETCH FIRST 3 ROWS ONLY");
+  auto dotted_col =
+      parse_select("SELECT t.offset FROM t FETCH FIRST 3 ROWS ONLY");
+  auto order_desc = parse_select(
+      "SELECT offset FROM t ORDER BY offset DESC FETCH FIRST 3 ROWS ONLY");
+  auto with_clause = parse_select(
+      "SELECT offset FROM t ORDER BY offset OFFSET 2 ROWS FETCH FIRST 3 ROWS "
+      "ONLY");
+
+  ASSERT_TRUE(bare_col.HasValue()) << bare_col.GetStatus().GetMessage();
+  const auto& s1 = dynamic_cast<const SelectStatement&>(*bare_col.Value());
+  EXPECT_EQ(s1.Limit(), 3U);
+  EXPECT_EQ(s1.Offset(), 0U);
+
+  ASSERT_TRUE(dotted_col.HasValue()) << dotted_col.GetStatus().GetMessage();
+  const auto& s2 = dynamic_cast<const SelectStatement&>(*dotted_col.Value());
+  EXPECT_EQ(s2.Limit(), 3U);
+  EXPECT_EQ(s2.Offset(), 0U);
+
+  ASSERT_TRUE(order_desc.HasValue()) << order_desc.GetStatus().GetMessage();
+  const auto& s3 = dynamic_cast<const SelectStatement&>(*order_desc.Value());
+  EXPECT_EQ(s3.Limit(), 3U);
+  EXPECT_EQ(s3.Offset(), 0U);
+
+  ASSERT_TRUE(with_clause.HasValue()) << with_clause.GetStatus().GetMessage();
+  const auto& s4 = dynamic_cast<const SelectStatement&>(*with_clause.Value());
+  EXPECT_EQ(s4.Limit(), 3U);
+  EXPECT_EQ(s4.Offset(), 2U);
+}
+
+TEST(GoogleSqlAstTest, EscapedBacktickIdentifierDoesNotBlankFollowingIlike) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT `a\\`b` FROM t WHERE x ILIKE 'y%' GROUP BY DISTINCT `a\\`b`";
+
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
+  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
+}
+
+TEST(GoogleSqlAstTest, WithTiesIgnoresLimitOffsetInsideTripleQuotedString) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT '''a\nLimitOffset [0-9]\nb''' AS s FROM t "
+      "ORDER BY s FETCH FIRST 1 ROWS WITH TIES";
+
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
+  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
+  const auto& select = dynamic_cast<const SelectStatement&>(*visited.Value());
+  EXPECT_TRUE(select.WithTies());
+  EXPECT_EQ(select.Limit(), 1U);
+  ASSERT_EQ(select.SelectList().size(), 1U);
+  ASSERT_EQ(select.SelectList()[0].expression->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(select.SelectList()[0].expression->AsConstantValue().GetValue(),
+            Value("a\nLimitOffset [0-9]\nb"));
+}
+
+TEST(GoogleSqlAstTest, SafeAnalyticFunctionStripsPrefixAndWrapsNullIfError) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const std::string sql =
+      "SELECT SAFE.SUM(v) OVER (ORDER BY id), "
+      "SAFE.MEDIAN(v) OVER (ORDER BY id), "
+      "SAFE.IS_FIRST(0) OVER (ORDER BY id) FROM t";
+
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(parsed.ok) << parsed.error;
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue()) << ast.GetStatus().GetMessage();
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), parsed.source_sql);
+  ASSERT_TRUE(visited.HasValue()) << visited.GetStatus().GetMessage();
+  const auto& select = dynamic_cast<const SelectStatement&>(*visited.Value());
+  ASSERT_EQ(select.SelectList().size(), 3U);
+
+  const std::array<std::string_view, 3> expected_fns = {
+      "SUM", "PERCENTILE_CONT", "IS_FIRST"};
+  for (size_t i = 0; i < expected_fns.size(); ++i) {
+    const Expression& expr = select.SelectList()[i].expression;
+    ASSERT_EQ(expr->Type(), TypeTag::kFunctionCallExp) << "index=" << i;
+    const auto& fn = expr->AsFunctionCallExpression();
+    EXPECT_EQ(fn.FuncName(), "nulliferror");
+    ASSERT_EQ(fn.Args().size(), 1U);
+    ASSERT_EQ(fn.Args()[0]->Type(), TypeTag::kWindowFunctionExp);
+    EXPECT_EQ(fn.Args()[0]->AsWindowFunctionCallExpression().function,
+              expected_fns[i]);
+  }
+}
+
+TEST(GoogleSqlAstTest, NotEnforcedPrimaryKeyAndForeignKeyAreDeclarative) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  auto parse_create =
+      [](const std::string& sql) -> StatusOr<std::unique_ptr<Statement>> {
+    GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return StatusError(StatusCode::kInvalidArgument, parsed.error);
+    }
+    ASSIGN_OR_RETURN(std::unique_ptr<GoogleSqlAstNode>, ast,
+                     GoogleSqlAstParser::Parse(parsed.ast));
+    return GoogleSqlAstVisitor::Visit(*ast, parsed.source_sql);
+  };
+
+  auto col_pk =
+      parse_create("CREATE TABLE t1 (k INT64 PRIMARY KEY NOT ENFORCED)");
+  auto col_fk =
+      parse_create("CREATE TABLE c1 (pid INT64 REFERENCES p(id) NOT ENFORCED)");
+  auto tbl_fk = parse_create(
+      "CREATE TABLE c2 (pid INT64, FOREIGN KEY (pid) REFERENCES p(id) NOT "
+      "ENFORCED)");
+
+  ASSERT_TRUE(col_pk.HasValue()) << col_pk.GetStatus().GetMessage();
+  const auto& pk_stmt =
+      dynamic_cast<const CreateTableStatement&>(*col_pk.Value());
+  ASSERT_EQ(pk_stmt.Columns().size(), 1U);
+  EXPECT_EQ(pk_stmt.Columns()[0].GetConstraint().ctype, Constraint::kNothing);
+
+  ASSERT_TRUE(col_fk.HasValue()) << col_fk.GetStatus().GetMessage();
+  const auto& cfk_stmt =
+      dynamic_cast<const CreateTableStatement&>(*col_fk.Value());
+  EXPECT_TRUE(cfk_stmt.ForeignKeys().empty());
+  ASSERT_EQ(cfk_stmt.Columns().size(), 1U);
+  EXPECT_EQ(cfk_stmt.Columns()[0].GetConstraint().ctype, Constraint::kNothing);
+
+  ASSERT_TRUE(tbl_fk.HasValue()) << tbl_fk.GetStatus().GetMessage();
+  const auto& tfk_stmt =
+      dynamic_cast<const CreateTableStatement&>(*tbl_fk.Value());
+  EXPECT_TRUE(tfk_stmt.ForeignKeys().empty());
+}
+
+TEST(GoogleSqlAstTest, DollarInIdentifierBoundaryConsistentInFetchAndTemplate) {
+  const SqlTemplate tpl =
+      ExtractSqlTemplate("SELECT $tag$hello$tag$, INTERVAL 5 DAY + 1");
+
+  EXPECT_TRUE(tpl.templatable);
+  ASSERT_EQ(tpl.parameters.size(), 2U);
+  EXPECT_EQ(tpl.parameters[0], Value("hello"));
+  EXPECT_EQ(tpl.parameters[1], Value(int64_t{1}));
+
+  // `$` is part of an identifier boundary in template scanning: `INTERVAL$x 5`
+  // must NOT match the `INTERVAL` keyword, so `5` is extracted as a parameter.
+  const SqlTemplate dollar_ident = ExtractSqlTemplate("SELECT INTERVAL$x, 5");
+  ASSERT_EQ(dollar_ident.parameters.size(), 1U);
+  EXPECT_EQ(dollar_ident.parameters[0], Value(int64_t{5}));
+
+  if (!GoogleSqlFrontend::Available()) {
+    return;
+  }
+  // `a$offset` must not be mistaken for an OFFSET clause before FETCH FIRST;
+  // the frontend rewrites FETCH FIRST to LIMIT 2 without truncating at
+  // `offset`.
+  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(
+      "SELECT a$offset FROM t FETCH FIRST 2 ROWS ONLY");
+  EXPECT_FALSE(parsed.ok);
+  EXPECT_NE(parsed.error.find("LIMIT 2"), std::string::npos) << parsed.error;
+}
+
+TEST(GoogleSqlAstTest, SqlTemplateKeywordScanIsAsciiCaseInsensitive) {
+  const SqlTemplate c_tpl = ExtractSqlTemplate("SELECT interval 5 DAY + 1");
+
+  ASSERT_EQ(c_tpl.parameters.size(), 1U);
+  EXPECT_EQ(c_tpl.parameters[0], Value(int64_t{1}));
+  EXPECT_EQ(c_tpl.fingerprint, "SELECT interval 5 DAY + 0");
+
+  const char* prev = std::setlocale(LC_ALL, nullptr);
+  const std::string saved = prev != nullptr ? prev : "C";
+  if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+    const SqlTemplate tr_tpl = ExtractSqlTemplate("SELECT interval 5 DAY + 1");
+    std::setlocale(LC_ALL, saved.c_str());
+
+    EXPECT_EQ(tr_tpl.fingerprint, c_tpl.fingerprint);
+    EXPECT_EQ(tr_tpl.parameters, c_tpl.parameters);
+  }
+}
+
+#ifndef _WIN32
+TEST(GoogleSqlAstTest, ParseSucceedsUnderSigChldIgnored) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  const auto prev_handler = std::signal(SIGCHLD, SIG_IGN);
+  struct Guard {
+    void (*prev)(int);
+    ~Guard() { std::signal(SIGCHLD, prev); }
+  } guard{prev_handler};
+
+  // Disable zygote so this exercises the direct spawn + reap loop.
+  const char* prev_zygote = std::getenv("TINYLAMB_NO_ZYGOTE");
+  const std::string saved_zygote = prev_zygote != nullptr ? prev_zygote : "";
+  const bool had_zygote = prev_zygote != nullptr;
+  ::setenv("TINYLAMB_NO_ZYGOTE", "1", 1);
+  struct EnvGuard {
+    bool had;
+    std::string val;
+    ~EnvGuard() {
+      if (had) {
+        ::setenv("TINYLAMB_NO_ZYGOTE", val.c_str(), 1);
+      } else {
+        ::unsetenv("TINYLAMB_NO_ZYGOTE");
+      }
+    }
+  } env_guard{had_zygote, saved_zygote};
+
+  GoogleSqlParseResult parsed =
+      GoogleSqlFrontend::Parse("SELECT 1234567 AS sigchld_reap_test");
+
+  EXPECT_TRUE(parsed.ok) << parsed.error;
+}
+#endif
 
 }  // namespace tinylamb

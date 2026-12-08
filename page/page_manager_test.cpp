@@ -2894,5 +2894,136 @@ TEST_F(PageManagerTest, CompactingCheckpointBoundsDiskFixupVector) {
   ASSERT_SUCCESS(read_txn.PreCommit());
 }
 
+TEST_F(PageManagerTest, OutOfLineLoadDirectoryRejectsBadSegmentIdsAndShape) {
+  const std::string base = "ool_dir_validate_" + RandomString();
+  OutOfLineStore store(base);
+  const std::string payload(128, 'a');
+  uint32_t chunk_count = 0;
+  uint32_t whole_crc = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      OutOfLineValueId, id,
+      store.StagePendingValue(1, payload, 64, &chunk_count, &whole_crc));
+  (void)id;
+  store.CommitTxn(1);
+  ASSERT_SUCCESS(store.PackCommittedToSegments());
+
+  std::string valid_dir;
+  ASSERT_SUCCESS(store.SerializeDirectory(&valid_dir));
+  // Header layout: magic(4) + version(4) + next_seg(8) + active_seg(8) +
+  // seg_count(4) = 28 bytes.
+  ASSERT_GE(valid_dir.size(), 28U + 25U);
+
+  auto load_patched = [&](const std::string& raw) {
+    OutOfLineStore probe(base);
+    return probe.LoadDirectory(raw);
+  };
+
+  // #39272: next_segment_id <= max_segment_id (1 <= 1).
+  {
+    std::string raw = valid_dir;
+    const uint64_t bad_next = 1;
+    std::memcpy(raw.data() + 8, &bad_next, sizeof(bad_next));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39272: dangling active_segment_id not in loaded segments.
+  {
+    std::string raw = valid_dir;
+    const uint64_t bad_active = 99;
+    std::memcpy(raw.data() + 16, &bad_active, sizeof(bad_active));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39272: segment_id == 0.
+  {
+    std::string raw = valid_dir;
+    const uint64_t zero_seg = 0;
+    std::memcpy(raw.data() + 28, &zero_seg, sizeof(zero_seg));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39274: huge seg_count (0xFFFFFFFF) rejected before reserve without OOM.
+  {
+    std::string raw = valid_dir;
+    const uint32_t huge_segs = 0xFFFFFFFFU;
+    std::memcpy(raw.data() + 24, &huge_segs, sizeof(huge_segs));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39274: stored_frame_bytes > committed_end.
+  {
+    std::string raw = valid_dir;
+    const uint64_t huge_stored = uint64_t{1} << 40;
+    std::memcpy(raw.data() + 28 + 16, &huge_stored, sizeof(huge_stored));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39274: total_length mismatch with chunk_count / payload sum.
+  {
+    std::string raw = valid_dir;
+    // val_count(4) at offset 28+25=53; first value id(16) at 57; total_len(8)
+    // at 73.
+    const uint64_t bad_total = 127;
+    std::memcpy(raw.data() + 73, &bad_total, sizeof(bad_total));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // #39274: frame_length != kFrameOverheadBytes + payload_length.
+  {
+    std::string raw = valid_dir;
+    // First ChunkLoc starts at 73 + 8 + 4 + 4 + 4 = 93;
+    // frame_length is at 93 + 8 + 8 = 109.
+    const uint32_t bad_frame_len = 10;
+    std::memcpy(raw.data() + 109, &bad_frame_len, sizeof(bad_frame_len));
+    EXPECT_EQ(load_patched(raw).GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Valid directory still loads cleanly.
+  EXPECT_EQ(load_patched(valid_dir), Status::kSuccess);
+
+  std::error_code ec;
+  std::filesystem::remove(store.SegmentPath(1), ec);
+}
+
+TEST_F(PageManagerTest, LsmStalePutCommittedAfterDestroyDoesNotResurrectTree) {
+  constexpr page_id_t kTreeId = 77701;
+  constexpr page_id_t kBatchTreeId = 77702;
+
+  // T1 logs LsmInsert on kTreeId (rec_lsn < destroy_lsn) before T2 destroys it.
+  Transaction t1 = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmInsert(t1, kTreeId, "k1", "v1"));
+
+  Transaction t2 = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmDestroy(t2, kTreeId));
+  ASSERT_SUCCESS(t2.PreCommit());
+
+  // T1 commits after T2's destroy already committed.
+  ASSERT_SUCCESS(t1.PreCommit());
+
+  Transaction reader = tm_->Begin();
+  const auto read_or = pm_->LsmRead(kTreeId, "k1", &reader);
+  EXPECT_FALSE(read_or.HasValue());
+  EXPECT_EQ(read_or.GetStatus(), Status::kNotExists);
+  EXPECT_TRUE(pm_->LsmScanRange(kTreeId, "", "", true, &reader).empty());
+  ASSERT_SUCCESS(reader.PreCommit());
+
+  // Same scenario for kLsmPutBatch.
+  Transaction b1 = tm_->Begin();
+  size_t inserted = 0;
+  ASSERT_SUCCESS(
+      pm_->LsmInsertBatch(b1, kBatchTreeId, "b", {"k1", "k2"}, &inserted));
+  EXPECT_EQ(inserted, 2U);
+
+  Transaction b2 = tm_->Begin();
+  ASSERT_SUCCESS(pm_->LsmDestroy(b2, kBatchTreeId));
+  ASSERT_SUCCESS(b2.PreCommit());
+
+  ASSERT_SUCCESS(b1.PreCommit());
+
+  Transaction breader = tm_->Begin();
+  EXPECT_TRUE(pm_->LsmScanRange(kBatchTreeId, "", "", true, &breader).empty());
+  ASSERT_SUCCESS(breader.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb

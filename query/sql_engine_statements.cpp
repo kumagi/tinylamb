@@ -150,14 +150,7 @@ CachedReferencedByEntry& ReferencedByCache() {
   return cache;
 }
 
-std::string LowerAsciiCopy(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const unsigned char ch : text) {
-    out.push_back(static_cast<char>(std::tolower(ch)));
-  }
-  return out;
-}
+std::string LowerAsciiCopy(std::string_view text) { return AsciiToLower(text); }
 
 }  // namespace
 
@@ -781,7 +774,7 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
       return false;
     }
     for (size_t i = 0; i < keyword.size(); ++i) {
-      if (std::toupper(static_cast<unsigned char>((*input)[i])) != keyword[i]) {
+      if (AsciiToUpper((*input)[i]) != keyword[i]) {
         return false;
       }
     }
@@ -823,8 +816,7 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql) {
     std::string word;
     word.reserve(len);
     for (size_t i = 0; i < len; ++i) {
-      word.push_back(static_cast<char>(
-          std::toupper(static_cast<unsigned char>((*input)[i]))));
+      word.push_back(AsciiToUpper((*input)[i]));
     }
     input->remove_prefix(len);
     return word;
@@ -1086,7 +1078,7 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
       return false;
     }
     for (size_t i = 0; i < keyword.size(); ++i) {
-      if (std::toupper(static_cast<unsigned char>((*input)[i])) != keyword[i]) {
+      if (AsciiToUpper((*input)[i]) != keyword[i]) {
         return false;
       }
     }
@@ -4517,13 +4509,36 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
       // pinned by the dml_update* compliance cases).
       if (value->Type() == TypeTag::kFunctionCallExp &&
           value->AsFunctionCallExpression().FuncName() == "__column_default") {
-        const int target_offset = update_schema.Offset(ColumnName(target.name));
-        value = ConstantValueExp(
-            target_offset >= 0
-                ? update_schema.GetColumn(static_cast<slot_t>(target_offset))
-                      .DefaultValue()
-                      .value_or(Value())
-                : Value());
+        // Strip an optional table/alias qualifier before deciding whether the
+        // target is a plain column (`f` / `t.f` / `alias.f`) or a dotted
+        // STRUCT field (`s.f` / `t.s.f`). Dotted STRUCT fields have no
+        // declared column default and must resolve to NULL rather than picking
+        // up an unrelated column that happens to share the field name.
+        ColumnName stripped = target;
+        if (!stripped.schema.empty() && !stripped.name.empty() &&
+            (IdentifierEquals(stripped.schema, update.TableName()) ||
+             (!update.Alias().empty() &&
+              IdentifierEquals(stripped.schema, update.Alias())))) {
+          std::string name = std::move(stripped.name);
+          const size_t dot = name.find('.');
+          if (dot == std::string::npos) {
+            stripped = ColumnName(std::string(), std::move(name));
+          } else {
+            stripped = ColumnName(name.substr(0, dot), name.substr(dot + 1));
+          }
+        }
+        if (!stripped.schema.empty()) {
+          value = ConstantValueExp(Value());
+        } else {
+          const int target_offset =
+              update_schema.Offset(ColumnName(stripped.name));
+          value = ConstantValueExp(
+              target_offset >= 0
+                  ? update_schema.GetColumn(static_cast<slot_t>(target_offset))
+                        .DefaultValue()
+                        .value_or(Value())
+                  : Value());
+        }
       }
     }
   }
@@ -5715,12 +5730,18 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
   StatusOr<std::string> definition =
       database_->GetViewDefinition(ctx, drop.ViewName());
   if (!definition.HasValue()) {
-    if (drop.IfExists() && definition.GetStatus() == Status::kNotExists) {
-      return Executor(std::make_shared<ConstantExecutor>(
-          Row({Value("DROP VIEW"), Value(0)})));
+    if (definition.GetStatus() == Status::kNotExists) {
+      if (drop.IfExists()) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("DROP VIEW"), Value(0)})));
+      }
+      last_error_ = "view " + drop.ViewName() + " does not exist";
+      return Status::kNotExists;
     }
-    last_error_ = "view " + drop.ViewName() + " does not exist";
-    return Status::kNotExists;
+    // Preserve a real catalog failure (kCorrupt/kIOError/kConflicts) instead
+    // of rewriting it into a misleading "does not exist".
+    last_error_ = std::string(definition.GetStatus().GetMessage());
+    return definition.GetStatus();
   }
   RETURN_IF_FAIL(database_->DeleteViewDefinition(ctx, drop.ViewName()));
   registry.erase(dropped_name);

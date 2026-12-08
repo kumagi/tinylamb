@@ -1744,7 +1744,10 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       const GoogleSqlAstNode* attrs =
           schema != nullptr ? schema->Child("ColumnAttributeList") : nullptr;
       if (attrs != nullptr) {
-        if (attrs->Child("PrimaryKeyColumnAttribute") != nullptr &&
+        if (const GoogleSqlAstNode* pk_attr =
+                attrs->Child("PrimaryKeyColumnAttribute");
+            pk_attr != nullptr &&
+            pk_attr->detail.find("NOT ENFORCED") == std::string::npos &&
             attrs->detail.find("NOT ENFORCED") == std::string::npos) {
           columns.back() = columns.back().WithNotNull(true).WithConstraint(
               Constraint(Constraint::kPrimaryKey));
@@ -1759,6 +1762,10 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
           if (reference == nullptr) {
             return AstError<std::unique_ptr<Statement>>(
                 "GoogleSQL AST: bad FOREIGN KEY");
+          }
+          if (attr->detail.find("NOT ENFORCED") != std::string::npos ||
+              reference->detail.find("NOT ENFORCED") != std::string::npos) {
+            continue;  // declarative only; matching table-level PK/FK behavior
           }
           ASSIGN_OR_RETURN(ForeignKeyDef, h_fk,
                            (VisitForeignKeyReference(
@@ -1850,6 +1857,9 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
       if (child_list == nullptr || reference == nullptr) {
         return AstError<std::unique_ptr<Statement>>(
             "GoogleSQL AST: bad FOREIGN KEY");
+      }
+      if (reference->detail.find("NOT ENFORCED") != std::string::npos) {
+        continue;  // declarative only; matching table-level PK behavior
       }
       std::vector<std::string> child_columns;
       for (const GoogleSqlAstNode* id : child_list->Children("Identifier")) {

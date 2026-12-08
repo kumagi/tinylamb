@@ -665,16 +665,39 @@ class TableIncarnation {
   void SetVectorIndexGraphRaw(std::string name,
                               std::shared_ptr<const void> graph,
                               uint64_t built_generation = 0) {
-    if (graph != nullptr) {
-      has_vector_index_.store(true, std::memory_order_release);
-    }
     std::shared_ptr<const void> old;
     {
       std::scoped_lock lock(vector_index_mu_);
-      auto& slot = vector_index_graphs_[std::move(name)];
-      old = std::move(slot.graph);
-      slot.graph = std::move(graph);
-      slot.built_generation = built_generation;
+      if (graph != nullptr) {
+        has_vector_index_.store(true, std::memory_order_release);
+        auto& slot = vector_index_graphs_[std::move(name)];
+        old = std::move(slot.graph);
+        slot.graph = std::move(graph);
+        slot.built_generation = built_generation;
+      } else {
+        auto it = vector_index_graphs_.find(name);
+        if (it != vector_index_graphs_.end()) {
+          old = std::move(it->second.graph);
+          vector_index_graphs_.erase(it);
+        }
+      }
+    }
+  }
+  void RemoveVectorIndexGraph(const std::string& name,
+                              bool has_remaining_vector_indexes) {
+    std::shared_ptr<const void> old;
+    {
+      std::scoped_lock lock(vector_index_mu_);
+      auto it = vector_index_graphs_.find(name);
+      if (it != vector_index_graphs_.end()) {
+        old = std::move(it->second.graph);
+        vector_index_graphs_.erase(it);
+      }
+      if (!has_remaining_vector_indexes && vector_index_graphs_.empty()) {
+        has_vector_index_.store(false, std::memory_order_release);
+        vector_deltas_.clear();
+        vector_delta_overflow_gen_ = 0;
+      }
     }
   }
 

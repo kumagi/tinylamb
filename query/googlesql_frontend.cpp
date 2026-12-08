@@ -933,11 +933,37 @@ GoogleSqlParseResult ParseRawSubprocess(
         return RetryableParserFailure("cannot start GoogleSQL: " + reason);
       }
       if (child == 0) {
-        dup2(input_pipe[0], STDIN_FILENO);
-        dup2(output_pipe[1], STDOUT_FILENO);
-        dup2(output_pipe[1], STDERR_FILENO);
-        CloseAll(input_pipe);
-        CloseAll(output_pipe);
+        int child_in = input_pipe[0];
+        int child_out = output_pipe[1];
+        if (child_in <= STDERR_FILENO) {
+          child_in = ::fcntl(child_in, F_DUPFD, STDERR_FILENO + 1);
+          if (child_in < 0) {
+            _exit(127);
+          }
+        }
+        if (child_out <= STDERR_FILENO) {
+          child_out = ::fcntl(child_out, F_DUPFD, STDERR_FILENO + 1);
+          if (child_out < 0) {
+            _exit(127);
+          }
+        }
+        if (::dup2(child_in, STDIN_FILENO) < 0 ||
+            ::dup2(child_out, STDOUT_FILENO) < 0 ||
+            ::dup2(child_out, STDERR_FILENO) < 0) {
+          _exit(127);
+        }
+        if (child_in != input_pipe[0]) {
+          ::close(child_in);
+        }
+        if (child_out != output_pipe[1]) {
+          ::close(child_out);
+        }
+        for (int fd :
+             {input_pipe[0], input_pipe[1], output_pipe[0], output_pipe[1]}) {
+          if (fd > STDERR_FILENO) {
+            ::close(fd);
+          }
+        }
         execl(resolved.c_str(), resolved.c_str(), "--mode=parse", "-",
               static_cast<char*>(nullptr));
         _exit(127);
@@ -1143,6 +1169,7 @@ GoogleSqlParseResult ParseRawSubprocess(
   // Reap the child with a deadline; escalate to SIGKILL on overrun.
   int status = 0;
   bool reaped = false;
+  bool auto_reaped = false;
   std::chrono::microseconds poll_backoff{50};
   while (std::chrono::steady_clock::now() < deadline) {
     const pid_t done = waitpid(
@@ -1154,17 +1181,34 @@ GoogleSqlParseResult ParseRawSubprocess(
     if (done < 0 && errno == EINTR) {
       continue;
     }
+    if (done < 0 && errno == ECHILD) {
+      // Child was already reaped (e.g. SIGCHLD=SIG_IGN or external reaper).
+      // Do not wait until the deadline or SIGKILL a potentially recycled PID.
+      reaped = true;
+      auto_reaped = true;
+      break;
+    }
     std::this_thread::sleep_for(poll_backoff);
     poll_backoff = std::min(poll_backoff * 2, std::chrono::microseconds(2000));
   }
   if (!reaped) {
-    kill(child, SIGKILL);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    const pid_t check = waitpid(
+        child, &status, WNOHANG);  // NOLINT(misc-include-cleaner) glibc macro
+    if (check == child) {
+      reaped = true;
+    } else if (check < 0 && errno == ECHILD) {
+      reaped = true;
+      auto_reaped = true;
+    } else {
+      kill(child, SIGKILL);
+      while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+      }
+      return RetryableParserFailure("GoogleSQL parser timed out");
     }
-    return RetryableParserFailure("GoogleSQL parser timed out");
   }
-  if (!WIFEXITED(status) ||        // NOLINT(misc-include-cleaner) glibc macro
-      WEXITSTATUS(status) != 0) {  // NOLINT(misc-include-cleaner) glibc macro
+  if (!auto_reaped &&
+      (!WIFEXITED(status) ||         // NOLINT(misc-include-cleaner) glibc macro
+       WEXITSTATUS(status) != 0)) {  // NOLINT(misc-include-cleaner) glibc macro
     return {.ok = false,
             .ast = {},
             .source_sql = {},
@@ -1344,6 +1388,10 @@ std::string MaskLiteralsAndComments(std::string_view sql,
       const size_t begin = i;
       ++i;
       while (i < sql.size() && sql[i] != '`') {
+        if (sql[i] == '\\' && i + 1 < sql.size()) {
+          i += 2;
+          continue;
+        }
         ++i;
       }
       i = std::min(sql.size(), i + 1);
@@ -1443,7 +1491,8 @@ std::pair<size_t, size_t> FindOuterKeywordSpan(std::string_view mask,
                                                std::string_view keyword,
                                                size_t from = 0) {
   const auto identifier = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+           c == '$';
   };
   const auto is_space = [](char c) {
     return std::isspace(static_cast<unsigned char>(c)) != 0;
@@ -1595,11 +1644,105 @@ bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
       return std::string(sql.substr(from, end - from));
     };
 
-    size_t offset_pos = FindOuterKeyword(mask, "offset");
+    // An OFFSET clause preceding FETCH must be the clause immediately before
+    // FETCH (not an identifier like `SELECT offset FROM t` or `t.offset`).
+    // Scan all outer `offset` tokens before `fetch_pos` and keep the last one
+    // that parses as a valid `OFFSET <expr> [ROW|ROWS]` directly before FETCH.
+    auto is_offset_clause = [&](size_t pos, std::string* out_val) {
+      // Reject member access (`t.offset`) and clause-introducer predecessors
+      // (`SELECT offset`, `WHERE offset = 1`, `ORDER BY offset DESC`, etc.).
+      size_t prev = pos;
+      while (prev > 0 &&
+             std::isspace(static_cast<unsigned char>(mask[prev - 1])) != 0) {
+        --prev;
+      }
+      if (prev > 0) {
+        const char prev_ch = mask[prev - 1];
+        if (prev_ch == '.' || prev_ch == ',' || prev_ch == '(' ||
+            prev_ch == '=' || prev_ch == '<' || prev_ch == '>' ||
+            prev_ch == '+' || prev_ch == '-' || prev_ch == '*' ||
+            prev_ch == '/') {
+          return false;
+        }
+        if (is_ident(prev_ch)) {
+          size_t word_start = prev;
+          while (word_start > 0 && is_ident(mask[word_start - 1])) {
+            --word_start;
+          }
+          const std::string_view prev_word =
+              std::string_view(mask).substr(word_start, prev - word_start);
+          static constexpr std::array<std::string_view, 14> kBadPrev = {
+              "select", "distinct", "all", "as",     "from",    "join", "on",
+              "using",  "where",    "by",  "having", "qualify", "and",  "or"};
+          if (std::ranges::find(kBadPrev, prev_word) != kBadPrev.end()) {
+            return false;
+          }
+        }
+      }
+
+      const size_t cur = skip_space_and_comments(pos + 6, fetch_pos);
+      const size_t arg_end = argument_end(cur, fetch_pos);
+      std::string candidate = argument(cur, arg_end);
+      if (candidate.empty()) {
+        return false;
+      }
+      if (arg_end < fetch_pos) {
+        // Must be followed by ROW or ROWS and then only whitespace/comments
+        // until fetch_pos.
+        size_t after_row = arg_end;
+        if (mask.compare(after_row, 4, "rows") == 0 &&
+            (after_row + 4 >= mask.size() || !is_ident(mask[after_row + 4]))) {
+          after_row += 4;
+        } else if (mask.compare(after_row, 3, "row") == 0 &&
+                   (after_row + 3 >= mask.size() ||
+                    !is_ident(mask[after_row + 3]))) {
+          after_row += 3;
+        } else {
+          return false;
+        }
+        if (skip_space_and_comments(after_row, fetch_pos) != fetch_pos) {
+          return false;
+        }
+      } else {
+        // Bare `OFFSET <expr> FETCH ...` (no ROW/ROWS): reject if the span
+        // starts with an operator or contains a depth-0 SQL clause keyword
+        // (such as `FROM`, `DESC`, `WHERE`).
+        if (cur < mask.size()) {
+          const char first = mask[cur];
+          if (first == '=' || first == '!' || first == '<' || first == '>' ||
+              first == ',') {
+            return false;
+          }
+        }
+        const std::string_view span =
+            std::string_view(mask).substr(cur, fetch_pos - cur);
+        static constexpr std::array<std::string_view, 15> kClauseWords = {
+            "from",    "where",     "group",  "having", "order",
+            "qualify", "window",    "asc",    "desc",   "nulls",
+            "union",   "intersect", "except", "as",     "join"};
+        for (std::string_view kw : kClauseWords) {
+          if (FindOuterKeyword(span, kw) != std::string::npos) {
+            return false;
+          }
+        }
+      }
+      *out_val = std::move(candidate);
+      return true;
+    };
+
+    size_t offset_pos = std::string::npos;
     std::string offset_val;
-    if (offset_pos != std::string::npos && offset_pos < fetch_pos) {
-      const size_t cur = skip_space_and_comments(offset_pos + 6, fetch_pos);
-      offset_val = argument(cur, argument_end(cur, fetch_pos));
+    for (size_t search_from = 0; search_from < fetch_pos;) {
+      const size_t cand = FindOuterKeyword(mask, "offset", search_from);
+      if (cand == std::string::npos || cand >= fetch_pos) {
+        break;
+      }
+      std::string cand_val;
+      if (is_offset_clause(cand, &cand_val)) {
+        offset_pos = cand;
+        offset_val = std::move(cand_val);
+      }
+      search_from = cand + 6;
     }
 
     const size_t count_start =
@@ -2874,8 +3017,53 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
     if (with_ties) {
       // The FETCH prepass rewrites only the outer clause. The AST dump is
       // depth-first, so its last LimitOffset can belong to a nested query.
-      // Choose the shallowest LimitOffset node, which belongs to the outer
-      // query being rewritten.
+      // Choose the shallowest real LimitOffset node, skipping continuation
+      // lines of multiline string/bytes literals so literal text like a
+      // column-0 `LimitOffset` line cannot impersonate an AST node.
+      auto ast_literal_continues = [](std::string_view label) {
+        const size_t first = label.find_first_not_of(' ');
+        if (first == std::string_view::npos) {
+          return false;
+        }
+        label.remove_prefix(first);
+        if (!label.starts_with("StringLiteral(") &&
+            !label.starts_with("StringLiteralComponent(") &&
+            !label.starts_with("BytesLiteral(") &&
+            !label.starts_with("BytesLiteralComponent(")) {
+          return false;
+        }
+        size_t cursor = label.find('(') + 1;
+        bool raw_prefix = false;
+        while (cursor < label.size() &&
+               (label[cursor] == 'r' || label[cursor] == 'R' ||
+                label[cursor] == 'b' || label[cursor] == 'B')) {
+          raw_prefix =
+              raw_prefix || label[cursor] == 'r' || label[cursor] == 'R';
+          ++cursor;
+        }
+        if (cursor >= label.size()) {
+          return true;
+        }
+        const char quote = label[cursor];
+        if (quote != '\'' && quote != '"') {
+          return false;
+        }
+        const bool triple = cursor + 2 < label.size() &&
+                            label[cursor + 1] == quote &&
+                            label[cursor + 2] == quote;
+        cursor += triple ? 3 : 1;
+        for (; cursor < label.size(); ++cursor) {
+          if (!raw_prefix && label[cursor] == '\\') {
+            ++cursor;
+          } else if (label[cursor] == quote &&
+                     (!triple || (cursor + 2 < label.size() &&
+                                  label[cursor + 1] == quote &&
+                                  label[cursor + 2] == quote))) {
+            return false;
+          }
+        }
+        return true;
+      };
       size_t limit_pos = std::string::npos;
       size_t limit_indent = std::numeric_limits<size_t>::max();
       size_t line_start = 0;
@@ -2883,9 +3071,30 @@ GoogleSqlParseResult ParseViaSubprocess(std::string_view sql) {
         const size_t line_end = res.ast.find('\n', line_start);
         const size_t end =
             line_end == std::string::npos ? res.ast.size() : line_end;
+        std::string_view line(res.ast.data() + line_start, end - line_start);
+        if (ast_literal_continues(line)) {
+          std::string logical(line);
+          size_t next_start =
+              line_end == std::string::npos ? res.ast.size() : line_end + 1;
+          while (ast_literal_continues(logical) &&
+                 next_start < res.ast.size()) {
+            const size_t next_end = res.ast.find('\n', next_start);
+            const size_t seg_end =
+                next_end == std::string::npos ? res.ast.size() : next_end;
+            logical.push_back('\n');
+            logical.append(res.ast.data() + next_start, seg_end - next_start);
+            next_start =
+                next_end == std::string::npos ? res.ast.size() : next_end + 1;
+          }
+          line_start = next_start;
+          continue;
+        }
         const size_t indent = res.ast.find_first_not_of(' ', line_start);
-        if (indent < end && res.ast.compare(indent, 11, "LimitOffset") == 0 &&
-            indent - line_start < limit_indent) {
+        const bool is_limit_offset =
+            indent < end && indent > line_start &&
+            res.ast.compare(indent, 11, "LimitOffset") == 0 &&
+            (indent + 11 == end || res.ast[indent + 11] == ' ');
+        if (is_limit_offset && indent - line_start < limit_indent) {
           limit_pos = indent;
           limit_indent = indent - line_start;
         }

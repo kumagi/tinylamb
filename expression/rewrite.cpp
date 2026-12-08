@@ -23,6 +23,7 @@
 #include "common/constants.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
+#include "common/string_util.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -1231,10 +1232,8 @@ bool ContainsUnsignedOperand(  // NOLINT(misc-no-recursion)
     case TypeTag::kConstantValue:
       return expression->AsConstantValue().GetValue().IsUnsigned();
     case TypeTag::kCastExp: {
-      std::string upper = expression->AsCastExpression().TargetTypeName();
-      for (char& ch : upper) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-      }
+      const std::string upper =
+          AsciiToUpper(expression->AsCastExpression().TargetTypeName());
       return upper.starts_with("UINT");
     }
     default:

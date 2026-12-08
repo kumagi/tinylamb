@@ -237,12 +237,16 @@ StatusOr<size_t> TryPeekValueSerializedSize(  // NOLINT(misc-no-recursion)
   if (need > max_len) {
     return StatusError(StatusCode::kCorrupt, "row exceeds available bytes");
   }
-  // Use the same limit (and the same >= boundary on kArray) as the other
-  // decode paths in value.cpp: 32 array levels (depths 0..31) are valid and
-  // their scalar leaves at depth 32 are allowed, while a 33rd nested array
-  // (depth == 32) is rejected.
-  if (vt == ValueType::kArray && depth >= Value::kMaxArrayNestingDepth) {
-    return StatusError(StatusCode::kCorrupt, "array nesting depth exceeded");
+  // Use the same limit (and the same >= boundary on kArray / kStruct) as the
+  // other decode paths in value.cpp: 32 nested levels (depths 0..31) are valid
+  // and their scalar leaves at depth 32 are allowed, while a 33rd nested array
+  // or struct (depth == 32) is rejected.
+  if ((vt == ValueType::kArray || vt == ValueType::kStruct) &&
+      depth >= Value::kMaxArrayNestingDepth) {
+    return StatusError(StatusCode::kCorrupt,
+                       vt == ValueType::kArray
+                           ? "array nesting depth exceeded"
+                           : "struct nesting depth exceeded");
   }
   switch (vt) {
     case ValueType::kInt64:

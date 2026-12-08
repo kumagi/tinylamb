@@ -1114,7 +1114,7 @@ void MarkProvenOneToOneJoins(const QueryData& query, TransactionContext& ctx,
     }
     if (SnapshotContainsKeys(outer_table, outer_offset, inner_table,
                              inner_offset, ctx.txn_)) {
-      memo.MarkProvenOneToOne(outer_rel, inner_rel);
+      memo.MarkProvenOneToOne(outer_rel, inner_rel, /*from_snapshot=*/true);
     }
   }
 }
@@ -3451,7 +3451,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
       query.outer_joins_.empty()) {
     if (std::optional<QueryData> eliminated =
             TryEliminateUnusedJoins(query, expanded_select, ctx)) {
-      return Optimize(*eliminated, ctx, options);
+      ASSIGN_OR_RETURN(Plan, plan, Optimize(*eliminated, ctx, options));
+      if (plan != nullptr) {
+        plan->MarkDependsOnSnapshotProof();
+      }
+      return plan;
     }
   }
   // M6: drop the null-supplying side of a LEFT join whose unique equi-key
@@ -4472,9 +4476,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     return Status::kNotImplemented;
   }
   AttachAppliedRuleNames(best->plan, search);
+  if (search.GetMemo().HasSnapshotProof() && best->plan != nullptr) {
+    best->plan->MarkDependsOnSnapshotProof();
+  }
   const auto preserve_explain = [](Plan& target, const Plan& source) {
     if (target != nullptr && source != nullptr) {
       target->SetExplainInfo(source->ExplainInfo());
+      if (source->DependsOnSnapshotProof()) {
+        target->MarkDependsOnSnapshotProof();
+      }
     }
   };
 
@@ -4494,7 +4504,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
                     actual_schema.GetColumn(i).Name();
     }
     if (!same_layout) {
-      projection->SetExplainInfo(best->plan->ExplainInfo());
+      preserve_explain(projection, best->plan);
       best->plan = std::move(projection);
     }
   }
@@ -4557,6 +4567,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
       product->PreferSemiReduction();
     }
     preserve_explain(joined, best->plan);
+    if (inner_plan != nullptr && inner_plan->DependsOnSnapshotProof()) {
+      joined->MarkDependsOnSnapshotProof();
+    }
     best->plan = std::move(joined);
   }
 

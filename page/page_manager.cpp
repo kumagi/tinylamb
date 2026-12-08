@@ -4463,24 +4463,30 @@ Status PageManager::ApplyLsmPutBatchCommit(txn_id_t txn_id, lsn_t commit_lsn,
     std::scoped_lock lk(trees_mu_);
     tree = GetOrCreateTreeLocked(r.pid);
   }
+  bool applied_committed = false;
   {
     std::unique_lock tree_lk(tree->mutex);
-    tree->committed_destroyed = false;
-    for (const std::string& key : keys) {
-      lsn_t existing_lsn = 0;
-      if (auto it = tree->committed_mem.find(key);
-          it != tree->committed_mem.end()) {
-        existing_lsn = it->second.committed_lsn;
-      } else if (auto im = tree->immutable_mem.find(key);
-                 im != tree->immutable_mem.end()) {
-        existing_lsn = im->second.committed_lsn;
+    if (rec_lsn >= tree->committed_destroy_lsn) {
+      applied_committed = true;
+      tree->committed_destroyed = false;
+      for (const std::string& key : keys) {
+        lsn_t existing_lsn = 0;
+        if (auto it = tree->committed_mem.find(key);
+            it != tree->committed_mem.end()) {
+          existing_lsn = it->second.committed_lsn;
+        } else if (auto im = tree->immutable_mem.find(key);
+                   im != tree->immutable_mem.end()) {
+          existing_lsn = im->second.committed_lsn;
+        }
+        tree->SetCommittedEntryLocked(
+            key, LsmTreeState::CommittedEntry{
+                     .value = std::string(),
+                     .deleted = false,
+                     .committed_lsn = std::max(rec_lsn, existing_lsn),
+                 });
       }
-      tree->SetCommittedEntryLocked(
-          key, LsmTreeState::CommittedEntry{
-                   .value = std::string(),
-                   .deleted = false,
-                   .committed_lsn = std::max(rec_lsn, existing_lsn),
-               });
+    }
+    for (const std::string& key : keys) {
       tree->UpdateOrEraseMemtableEntryLocked(
           key, [&](LsmTreeState::MemEntry& me) {
             RemoveOneOwnerFromFront(&me.uncommitted_owners, txn_id);
@@ -4492,7 +4498,7 @@ Status PageManager::ApplyLsmPutBatchCommit(txn_id_t txn_id, lsn_t commit_lsn,
     }
     AccountTreeMemoryLocked(*tree);
   }
-  if (state != nullptr) {
+  if (applied_committed && state != nullptr) {
     state->any_lsm_commit = true;
     state->last_lsm_tree = r.pid;
   }
@@ -4719,43 +4725,48 @@ Status PageManager::ApplyTransactionCommitRecord(
         std::scoped_lock lk(trees_mu_);
         tree = GetOrCreateTreeLocked(r.pid);
       }
+      bool applied_committed = false;
       {
         std::unique_lock tree_lk(tree->mutex);
-        if (!is_delete) {
-          tree->committed_destroyed = false;
-        }
-        lsn_t existing_lsn = 0;
-        std::string committed_val;
-        ASSIGN_OR_RETURN(bool, committed_found,
-                         LsmLookupCommittedLocked(*tree, r.key, &committed_val,
-                                                  &existing_lsn));
-        bool committed_del = !committed_found;
-        const bool before_del = !is_delete && !r.lsm_had_prev;
-        const std::string_view before_bytes =
-            before_del ? std::string_view{} : std::string_view(r.undo_data);
-        const std::string_view after_bytes =
-            is_delete ? std::string_view{} : std::string_view(r.redo_data);
-        // Multi-value index lists can be mutated concurrently by disjoint
-        // transactions on the same secondary-index key; a later-logged
-        // transaction may commit first and advance existing_lsn above an
-        // earlier-logged transaction's rec_lsn. Always merge index-list deltas
-        // regardless of existing_lsn so out-of-order commits neither drop an
-        // insert nor leave a deleted RowPosition behind.
-        if (TryApplyIndexListDelta(before_bytes, before_del, after_bytes,
-                                   is_delete, &committed_val, &committed_del)) {
-          tree->SetCommittedEntryLocked(
-              r.key, LsmTreeState::CommittedEntry{
-                         .value = std::move(committed_val),
-                         .deleted = committed_del,
-                         .committed_lsn = std::max(rec_lsn, existing_lsn),
-                     });
-        } else if (rec_lsn >= existing_lsn) {
-          tree->SetCommittedEntryLocked(
-              r.key, LsmTreeState::CommittedEntry{
-                         .value = is_delete ? std::string() : r.redo_data,
-                         .deleted = is_delete,
-                         .committed_lsn = rec_lsn,
-                     });
+        if (rec_lsn >= tree->committed_destroy_lsn) {
+          applied_committed = true;
+          if (!is_delete) {
+            tree->committed_destroyed = false;
+          }
+          lsn_t existing_lsn = 0;
+          std::string committed_val;
+          ASSIGN_OR_RETURN(bool, committed_found,
+                           LsmLookupCommittedLocked(
+                               *tree, r.key, &committed_val, &existing_lsn));
+          bool committed_del = !committed_found;
+          const bool before_del = !is_delete && !r.lsm_had_prev;
+          const std::string_view before_bytes =
+              before_del ? std::string_view{} : std::string_view(r.undo_data);
+          const std::string_view after_bytes =
+              is_delete ? std::string_view{} : std::string_view(r.redo_data);
+          // Multi-value index lists can be mutated concurrently by disjoint
+          // transactions on the same secondary-index key; a later-logged
+          // transaction may commit first and advance existing_lsn above an
+          // earlier-logged transaction's rec_lsn. Always merge index-list
+          // deltas regardless of existing_lsn so out-of-order commits neither
+          // drop an insert nor leave a deleted RowPosition behind.
+          if (TryApplyIndexListDelta(before_bytes, before_del, after_bytes,
+                                     is_delete, &committed_val,
+                                     &committed_del)) {
+            tree->SetCommittedEntryLocked(
+                r.key, LsmTreeState::CommittedEntry{
+                           .value = std::move(committed_val),
+                           .deleted = committed_del,
+                           .committed_lsn = std::max(rec_lsn, existing_lsn),
+                       });
+          } else if (rec_lsn >= existing_lsn) {
+            tree->SetCommittedEntryLocked(
+                r.key, LsmTreeState::CommittedEntry{
+                           .value = is_delete ? std::string() : r.redo_data,
+                           .deleted = is_delete,
+                           .committed_lsn = rec_lsn,
+                       });
+          }
         }
         tree->UpdateOrEraseMemtableEntryLocked(
             r.key, [&](LsmTreeState::MemEntry& me) {
@@ -4767,7 +4778,7 @@ Status PageManager::ApplyTransactionCommitRecord(
         }
         AccountTreeMemoryLocked(*tree);
       }
-      if (state != nullptr) {
+      if (applied_committed && state != nullptr) {
         state->any_lsm_commit = true;
         state->last_lsm_tree = r.pid;
       }
@@ -4781,14 +4792,18 @@ Status PageManager::ApplyTransactionCommitRecord(
       }
       if (tree != nullptr) {
         std::unique_lock tree_lk(tree->mutex);
-        ++tree->destroy_epoch;
-        tree->committed_destroyed = true;
-        tree->destroyed_by_txn = 0;
-        tree->committed_destroy_lsn = rec_lsn;
-        for (const LsmSortedRun& old_r : tree->runs) {
-          lsm_cache_.InvalidateRun(old_r.run_id);
+        if (rec_lsn >= tree->committed_destroy_lsn) {
+          ++tree->destroy_epoch;
+          tree->committed_destroyed = true;
+          tree->committed_destroy_lsn = rec_lsn;
+          for (const LsmSortedRun& old_r : tree->runs) {
+            lsm_cache_.InvalidateRun(old_r.run_id);
+          }
+          tree->ClearAllEntriesLocked();
         }
-        tree->ClearAllEntriesLocked();
+        if (tree->destroyed_by_txn == txn_id) {
+          tree->destroyed_by_txn = 0;
+        }
         if (tree->active_uncommitted_ops > 0) {
           --tree->active_uncommitted_ops;
         }

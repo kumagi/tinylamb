@@ -18,7 +18,6 @@
 
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -28,6 +27,7 @@
 #include <tuple>
 
 #include "common/platform/process.hpp"
+#include "common/string_util.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -39,24 +39,15 @@
 namespace tinylamb::detail {
 [[noreturn]] void LogFatalAbort() { std::abort(); }
 
-namespace {
-// One relaxed atomic is enough: a stale read only means a few extra messages
-// around a level change at process startup.
-std::atomic<int> g_min_log_level{static_cast<int>(LogLevel::kTrace)};
-std::once_flag g_log_level_env_once;
-
-LogLevel ParseLogLevelEnv() {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LOG_LEVEL");
-  if (env == nullptr || *env == '\0') {
+LogLevel ParseLogLevel(std::string_view text) noexcept {
+  if (text.empty() || text.size() > 16) {
     return LogLevel::kTrace;
   }
-  const std::string value = [env] {
-    std::string s(env);
-    for (char& c : s) {
-      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    }
-    return s;
-  }();
+  std::array<char, 16> buf{};
+  for (size_t i = 0; i < text.size(); ++i) {
+    buf[i] = ::tinylamb::AsciiToUpper(text[i]);
+  }
+  const std::string_view value(buf.data(), text.size());
   if (value == "TRACE") {
     return LogLevel::kTrace;  // NOLINT(readability-braces-around-statements)
   }
@@ -85,6 +76,20 @@ LogLevel ParseLogLevelEnv() {
     return LogLevel::kFatal;  // NOLINT(readability-braces-around-statements)
   }
   return LogLevel::kTrace;
+}
+
+namespace {
+// One relaxed atomic is enough: a stale read only means a few extra messages
+// around a level change at process startup.
+std::atomic<int> g_min_log_level{static_cast<int>(LogLevel::kTrace)};
+std::once_flag g_log_level_env_once;
+
+LogLevel ParseLogLevelEnv() noexcept {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LOG_LEVEL");
+  if (env == nullptr || *env == '\0') {
+    return LogLevel::kTrace;
+  }
+  return ParseLogLevel(env);
 }
 
 void EnsureLogLevelInitialized() noexcept {
@@ -132,10 +137,15 @@ bool LogUsesColor() {
 }
 }  // namespace
 
-LogStream::~LogStream() {
+LogStream::~LogStream() noexcept {
   if (enabled_) {
-    tinylamb::platform::SyncedOStream(std::cerr)
-        << message_.str() << (LogUsesColor() ? "\033[0;39;49m" : "") << "\n";
+    try {
+      tinylamb::platform::SyncedOStream(std::cerr)
+          << message_.view() << (LogUsesColor() ? "\033[0;39;49m" : "") << "\n";
+    } catch (...) {
+      // Destructors must never throw: swallow stream/allocation failures so
+      // stack unwinding does not std::terminate and FATAL still aborts.
+    }
   }
   if (fatal_) {
     std::abort();

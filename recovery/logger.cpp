@@ -329,7 +329,6 @@ StatusOr<size_t> Logger::ReadSegmentMetadata(const std::filesystem::path& base,
   }
   // A segment size must leave room for the LSN arithmetic that multiplies
   // it by a segment index; reject implausibly large values even on 64-bit.
-  constexpr uint64_t kMaxSegmentSize = uint64_t{1} << 40;  // 1 TiB
   if (segment_size > kMaxSegmentSize) {
     return StatusError(
         StatusCode::kCorrupt,
@@ -343,9 +342,10 @@ StatusOr<size_t> Logger::ReadSegmentMetadata(const std::filesystem::path& base,
 
 Status Logger::WriteSegmentMetadata(const std::filesystem::path& base,
                                     size_t segment_size, bool fixed_size) {
-  if (segment_size == 0) {
+  if (segment_size == 0 ||
+      static_cast<uint64_t>(segment_size) > kMaxSegmentSize) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "WAL segment size must be > 0");
+                       "WAL segment size must be in (0, 1 TiB]");
   }
   const std::filesystem::path path = SegmentMetadataPath(base);
   std::error_code ec;
@@ -744,9 +744,10 @@ Status Logger::MigrateLegacyLog(const std::filesystem::path& base,
 StatusOr<std::unique_ptr<Logger>> Logger::Create(
     const std::filesystem::path& logfile, size_t buffer_size, size_t every_ms,
     size_t segment_size, bool preallocate_new_series, bool allow_torn_footer) {
-  if (segment_size == 0) {
+  if (segment_size == 0 ||
+      static_cast<uint64_t>(segment_size) > kMaxSegmentSize) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "WAL segment size must be > 0");
+                       "WAL segment size must be in (0, 1 TiB]");
   }
   // A crash between WriteSegmentMetadata's temp write and its rename leaves
   // the temp behind. Do not unlink it here: the db-file lock does not cover

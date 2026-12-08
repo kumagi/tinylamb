@@ -1633,4 +1633,40 @@ TEST(PostgresProtocolTest, ErrorResponseStripsDoubleErrorAndInternalPrefixes) {
       << double_space_err;
 }
 
+TEST(PostgresProtocolTest, FourQuoteRunDoesNotTriggerTripleQuoteMode) {
+  const auto split_single = SplitSqlStatements("SELECT ''''; SELECT 2;");
+  const auto split_double = SplitSqlStatements(R"(SELECT """"; SELECT 2;)");
+  const auto split_six = SplitSqlStatements("SELECT ''''''; SELECT 2;");
+  const auto split_triple = SplitSqlStatements("SELECT '''a;b'''; SELECT 2;");
+
+  ASSERT_TRUE(split_single.HasValue());
+  ASSERT_EQ(split_single.Value().size(), 2U);
+  EXPECT_EQ(split_single.Value()[0], "SELECT ''''");
+  EXPECT_EQ(split_single.Value()[1], "SELECT 2");
+
+  ASSERT_TRUE(split_double.HasValue());
+  ASSERT_EQ(split_double.Value().size(), 2U);
+  EXPECT_EQ(split_double.Value()[0], R"(SELECT """")");
+  EXPECT_EQ(split_double.Value()[1], "SELECT 2");
+
+  ASSERT_TRUE(split_six.HasValue());
+  ASSERT_EQ(split_six.Value().size(), 2U);
+  EXPECT_EQ(split_six.Value()[0], "SELECT ''''''");
+  EXPECT_EQ(split_six.Value()[1], "SELECT 2");
+
+  ASSERT_TRUE(split_triple.HasValue());
+  ASSERT_EQ(split_triple.Value().size(), 2U);
+  EXPECT_EQ(split_triple.Value()[0], "SELECT '''a;b'''");
+  EXPECT_EQ(split_triple.Value()[1], "SELECT 2");
+
+  const auto bound = BindSqlParameters("SELECT '''', $1;", {23U}, {0U}, {"42"});
+  ASSERT_TRUE(bound.HasValue()) << bound.GetStatus();
+  EXPECT_EQ(bound.Value(), "SELECT '''', 42;");
+
+  const auto bound_double =
+      BindSqlParameters(R"(SELECT """", $1;)", {23U}, {0U}, {"7"});
+  ASSERT_TRUE(bound_double.HasValue()) << bound_double.GetStatus();
+  EXPECT_EQ(bound_double.Value(), R"(SELECT """", 7;)");
+}
+
 }  // namespace tinylamb::pgwire

@@ -6,6 +6,7 @@
 // collation (byte order when no COLLATE tag is present).
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -31,6 +32,7 @@
 #include "expression/lambda_expression.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/sql_udf.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
@@ -1202,6 +1204,65 @@ TEST(ExprExtraTest, ProtoWireSgroupNonFiniteDoubleAndAbsentEnumDefault) {
   Value proto3_enum;
   ASSERT_TRUE(TryReadProtoTextField("", "test_enum", &proto3_enum).Value());
   EXPECT_EQ(proto3_enum, Value("ENUM0"));
+}
+
+TEST(ExprExtraTest, LocaleIndependentProtoTextCastAndUnsignedRewrite) {
+  const char* prev_locale = std::setlocale(LC_ALL, nullptr);
+  const std::string saved_locale = prev_locale != nullptr ? prev_locale : "C";
+  struct LocaleGuard {
+    std::string saved;
+    ~LocaleGuard() { std::setlocale(LC_ALL, saved.c_str()); }
+  } guard{saved_locale};
+
+  // Switch to Turkish locale if installed on this host (still exercises the
+  // ASCII-only paths under C locale otherwise).
+  std::setlocale(LC_ALL, "tr_TR.UTF-8");
+
+  Value insert_val;
+  Value limit_val;
+  Value distinct_val;
+  ASSERT_TRUE(TryReadProtoTextField("INSERT: 1 LIMIT: 2 DISTINCT: 3", "insert",
+                                    &insert_val)
+                  .Value());
+  ASSERT_TRUE(TryReadProtoTextField("INSERT: 1 LIMIT: 2 DISTINCT: 3", "limit",
+                                    &limit_val)
+                  .Value());
+  ASSERT_TRUE(TryReadProtoTextField("INSERT: 1 LIMIT: 2 DISTINCT: 3",
+                                    "distinct", &distinct_val)
+                  .Value());
+
+  EXPECT_EQ(insert_val, Value(int64_t{1}));
+  EXPECT_EQ(limit_val, Value(int64_t{2}));
+  EXPECT_EQ(distinct_val, Value(int64_t{3}));
+
+  auto bad_int64 = CastExpressionExp(ConstantValueExp(Value("abc")), "INT64");
+  const StatusOr<Value> cast_res = bad_int64->TryEvaluate(Row(), Schema());
+
+  ASSERT_FALSE(cast_res.HasValue());
+  EXPECT_NE(cast_res.GetStatus().GetMessage().find("Bad int64 value"),
+            std::string::npos)
+      << cast_res.GetStatus().GetMessage();
+
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  auto signed_mul_zero = BinaryExpressionExp(
+      CastExpressionExp(ColumnValueExp("x"), "int64"),
+      BinaryOperation::kMultiply, ConstantValueExp(Value(int64_t{0})));
+  auto lower_uint_mul_zero = BinaryExpressionExp(
+      CastExpressionExp(ColumnValueExp("x"), "uint64"),
+      BinaryOperation::kMultiply, ConstantValueExp(Value(int64_t{0})));
+  auto upper_uint_mul_zero = BinaryExpressionExp(
+      CastExpressionExp(ColumnValueExp("x"), "UINT64"),
+      BinaryOperation::kMultiply, ConstantValueExp(Value(int64_t{0})));
+  const Expression signed_rewritten =
+      RewriteTypedArithmetic(signed_mul_zero, schema);
+  const Expression lower_rewritten =
+      RewriteTypedArithmetic(lower_uint_mul_zero, schema);
+  const Expression upper_rewritten =
+      RewriteTypedArithmetic(upper_uint_mul_zero, schema);
+
+  EXPECT_EQ(signed_rewritten->Type(), TypeTag::kCaseExp);
+  EXPECT_EQ(lower_rewritten->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(upper_rewritten->Type(), TypeTag::kBinaryExp);
 }
 
 }  // namespace tinylamb
