@@ -1311,5 +1311,62 @@ TEST_F(RecoveryManagerTest, ValidOversizedLegacyWalMigratesAfterRecoverFrom) {
   RemoveLogAndSegments(log_path);
 }
 
+TEST_F(RecoveryManagerTest,
+       ForceTruncationReportsDroppedRecordsAndCommittedTxns) {
+  const std::string prefix = "rm_force_loss_report-" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 4096;
+
+  std::string wal_bytes;
+  wal_bytes.append(LogRecord::BeginLogRecord(0, 1).Serialize());
+  wal_bytes.append(LogRecord::CommitLogRecord(0, 1).Serialize());
+  const lsn_t valid_end = wal_bytes.size();
+  wal_bytes.append(24, '\x5a');
+  const lsn_t first_dropped = wal_bytes.size();
+  wal_bytes.append(LogRecord::BeginLogRecord(0, 2).Serialize());
+  wal_bytes.append(LogRecord::CommitLogRecord(0, 2).Serialize());
+  wal_bytes.append(LogRecord::BeginLogRecord(0, 3).Serialize());
+  wal_bytes.append(LogRecord::CommitLogRecord(0, 3).Serialize());
+  const lsn_t last_dropped_end = wal_bytes.size();
+  {
+    std::ofstream out(log_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(wal_bytes.data(), static_cast<std::streamsize>(wal_bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+
+  std::string stderr_output;
+  {
+    auto pm = PageManager::Create(prefix + ".db", 64, false).MoveValue();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(log_path, 4096, 1, kSeg, false));
+    RecoveryManager rm(log_path, pm->GetPool(), logger->SegmentSize());
+    rm.SetLogger(logger.get());
+    rm.SetTornTailTruncationAllowedForInstance(true);
+    TransactionManager tm(pm.get(), logger.get(), &rm);
+
+    testing::internal::CaptureStderr();
+    const Status recovered = rm.RecoverFrom(0, &tm);
+    stderr_output = testing::internal::GetCapturedStderr();
+
+    ASSERT_SUCCESS(recovered);
+    EXPECT_TRUE(rm.RecoveryTornTailTruncated());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  const std::string expected_lsn_range =
+      "dropped 4 records (LSN " + std::to_string(first_dropped) + ".." +
+      std::to_string(last_dropped_end) + ") including 2 committed transactions";
+  EXPECT_NE(stderr_output.find(expected_lsn_range), std::string::npos)
+      << stderr_output;
+  EXPECT_NE(stderr_output.find("[" + std::to_string(valid_end) + ".." +
+                               std::to_string(wal_bytes.size()) + ")"),
+            std::string::npos)
+      << stderr_output;
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
 }  // namespace
 }  // namespace tinylamb

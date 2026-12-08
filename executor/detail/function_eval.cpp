@@ -1427,6 +1427,132 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     return value;
   }
+  if (name_view == "time_add" || name_view == "time_sub") {
+    if (call.Args().size() != 2 || call.Args()[0] == nullptr ||
+        call.Args()[1] == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TIME_ADD/TIME_SUB requires TIME and INTERVAL");
+    }
+    auto unit_scale_nanos =
+        [&](std::string_view unit) -> StatusOr<platform::Int128> {
+      if (unit == "hour" || unit == "hours") {
+        return platform::Int128{3'600'000'000'000LL};
+      }
+      if (unit == "minute" || unit == "minutes") {
+        return platform::Int128{60'000'000'000LL};
+      }
+      if (unit == "second" || unit == "seconds") {
+        return platform::Int128{1'000'000'000LL};
+      }
+      if (unit == "millisecond" || unit == "milliseconds") {
+        return platform::Int128{1'000'000LL};
+      }
+      if (unit == "microsecond" || unit == "microseconds") {
+        return platform::Int128{1'000LL};
+      }
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(name_view) +
+              " unsupported interval part: " + std::string(unit));
+    };
+    auto apply_time_delta =
+        [&](const Value& base,
+            platform::Int128 delta_nanos) -> StatusOr<Value> {
+      ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(base)));
+      if (name_view == "time_sub") {
+        delta_nanos = -delta_nanos;
+      }
+      constexpr int64_t kNanosPerSec = 1'000'000'000LL;
+      constexpr platform::Int128 kDayNanos =
+          platform::Int128{86'400LL} * platform::Int128{kNanosPerSec};
+      const platform::Int128 base_nanos =
+          (platform::Int128{ct.hour * 3600LL + ct.minute * 60LL + ct.second} *
+           platform::Int128{kNanosPerSec}) +
+          platform::Int128{ct.subsecond_nanos};
+      platform::Int128 wrapped = (base_nanos + delta_nanos) % kDayNanos;
+      if (wrapped < 0) {
+        wrapped += kDayNanos;
+      }
+      const int64_t ns = static_cast<int64_t>(wrapped);
+      const int64_t total_sec = ns / kNanosPerSec;
+      const int h = static_cast<int>(total_sec / 3600);
+      const int m = static_cast<int>((total_sec % 3600) / 60);
+      const int s = static_cast<int>(total_sec % 60);
+      const int64_t sub = ns % kNanosPerSec;
+      std::array<char, 32> buf{};
+      if (sub != 0) {
+        if (sub % 1000000 == 0) {
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%03ld", h, m,
+                         s, static_cast<long>(sub / 1000000));
+        } else if (sub % 1000 == 0) {
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%06ld", h, m,
+                         s, static_cast<long>(sub / 1000));
+        } else {
+          (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09ld", h, m,
+                         s, static_cast<long>(sub));
+        }
+      } else {
+        (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", h, m, s);
+      }
+      return Value(std::string(buf.data()));
+    };
+    const Expression& iv_arg = call.Args()[1];
+    if (iv_arg->Type() == TypeTag::kIntervalExp) {
+      const auto& interval = iv_arg->AsIntervalExpression();
+      std::string unit = std::string(interval.Unit());
+      for (char& c : unit) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      ASSIGN_OR_RETURN(platform::Int128, scale, (unit_scale_nanos(unit)));
+      ASSIGN_OR_RETURN(
+          Value, base,
+          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      if (base.IsNull()) {
+        return Value();
+      }
+      const platform::Int128 delta_nanos =
+          !interval.RawAmount().empty()
+              ? platform::Int128{interval.GetIntervalValue().nanos}
+              : platform::Int128{interval.Amount()} * scale;
+      return apply_time_delta(base, delta_nanos);
+    }
+    if (iv_arg->Type() == TypeTag::kFunctionCallExp &&
+        iv_arg->AsFunctionCallExpression().FuncName() == "make_interval" &&
+        iv_arg->AsFunctionCallExpression().Args().size() == 2) {
+      const auto& mi_args = iv_arg->AsFunctionCallExpression().Args();
+      ASSIGN_OR_RETURN(
+          Value, base,
+          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(
+          Value, amount_val,
+          (TryEvaluate(mi_args[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(
+          Value, unit_val,
+          (TryEvaluate(mi_args[1], scope, aggregates, context, ctes)));
+      if (unit_val.IsNull()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIME_ADD/TIME_SUB requires interval part");
+      }
+      std::string unit = unit_val.type == ValueType::kVarChar
+                             ? std::string(unit_val.value.varchar_value)
+                             : std::string{};
+      for (char& c : unit) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      ASSIGN_OR_RETURN(platform::Int128, scale, (unit_scale_nanos(unit)));
+      if (base.IsNull() || amount_val.IsNull()) {
+        return Value();
+      }
+      if (amount_val.type != ValueType::kInt64) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIME_ADD/TIME_SUB interval amount must be INT64");
+      }
+      return apply_time_delta(
+          base, platform::Int128{amount_val.value.int_value} * scale);
+    }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TIME_ADD/TIME_SUB requires TIME and INTERVAL");
+  }
   if (name_view == "date_add" || name_view == "date_sub" ||
       name_view == "datetime_add" || name_view == "datetime_sub" ||
       name_view == "timestamp_add" || name_view == "timestamp_sub") {
@@ -1864,10 +1990,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   arguments.reserve(call.Args().size());
   const bool truncates_civil_time =
       name_view == "date_trunc" || name_view == "datetime_trunc" ||
-      name_view == "timestamp_trunc" || name_view == "last_day";
-  const bool diffs_civil_time = name_view == "date_diff" ||
-                                name_view == "datetime_diff" ||
-                                name_view == "timestamp_diff";
+      name_view == "timestamp_trunc" || name_view == "time_trunc" ||
+      name_view == "last_day";
+  const bool diffs_civil_time =
+      name_view == "date_diff" || name_view == "datetime_diff" ||
+      name_view == "timestamp_diff" || name_view == "time_diff";
   for (const Expression& argument : call.Args()) {
     // Convert date-part identifiers to their literal names before evaluation.
     if (((truncates_civil_time && arguments.size() == 1) ||
@@ -5491,8 +5618,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     return Value::Bytes(std::move(s));
   }
 
-  if (name_view == "left" || name_view == "byte_left") {
-    const char* fn_label = name_view == "byte_left" ? "BYTE_LEFT" : "LEFT";
+  if (name_view == "left" || name_view == "byte_left" ||
+      name_view == "utf8_left") {
+    const char* fn_label =
+        name_view == "byte_left"
+            ? "BYTE_LEFT"
+            : (name_view == "utf8_left" ? "UTF8_LEFT" : "LEFT");
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          std::string(fn_label) + " requires 2 arguments");
@@ -5511,7 +5642,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                                       "() cannot be negative");
     }
     const bool is_bytes =
-        (name_view == "byte_left" || arguments[0].type == ValueType::kBytes);
+        (name_view == "byte_left" ||
+         (name_view == "left" && arguments[0].type == ValueType::kBytes));
     if (len == 0) {
       return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
@@ -5521,8 +5653,12 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     return Value(utf8_substr(s, 0, static_cast<size_t>(len)));
   }
 
-  if (name_view == "right" || name_view == "byte_right") {
-    const char* fn_label = name_view == "byte_right" ? "BYTE_RIGHT" : "RIGHT";
+  if (name_view == "right" || name_view == "byte_right" ||
+      name_view == "utf8_right") {
+    const char* fn_label =
+        name_view == "byte_right"
+            ? "BYTE_RIGHT"
+            : (name_view == "utf8_right" ? "UTF8_RIGHT" : "RIGHT");
     if (arguments.size() != 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          std::string(fn_label) + " requires 2 arguments");
@@ -5541,7 +5677,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                                                       "() cannot be negative");
     }
     const bool is_bytes =
-        (name_view == "byte_right" || arguments[0].type == ValueType::kBytes);
+        (name_view == "byte_right" ||
+         (name_view == "right" && arguments[0].type == ValueType::kBytes));
     if (len == 0) {
       return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
     }
@@ -6524,8 +6661,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       name_view == "json_value" || name_view == "json_extract_scalar" ||
       name_view == "json_extract_array" || name_view == "json_query_array" ||
       name_view == "json_value_array" ||
-      name_view == "json_extract_string_array") {
-    if (arguments.empty() || arguments.size() > 2) {
+      name_view == "json_extract_string_array" || name_view == "json_exists") {
+    if (name_view == "json_exists") {
+      if (arguments.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "JSON_EXISTS requires 2 arguments");
+      }
+    } else if (arguments.empty() || arguments.size() > 2) {
       return StatusError(StatusCode::kInvalidArgument,
                          name + " requires 1 or 2 arguments");
     }
@@ -8139,7 +8281,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   // T2241: PARSE_DATETIME is implemented AST-first (expression layer); the
   // batch delegates so the format parsing, the 1970 field defaults and the
   // canonical zone-less rendering cannot diverge between the engines.
-  if (name_view == "parse_datetime") {
+  if (name_view == "parse_datetime" || name_view == "parse_time" ||
+      name_view == "format_time" || name_view == "time_trunc" ||
+      name_view == "time_diff") {
     return ExecuteFunction(name, arguments);
   }
 

@@ -1,0 +1,467 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "job_cache.hpp"
+#include "protocol.hpp"
+
+namespace {
+
+namespace fs = std::filesystem;
+
+#define CHECK(cond)                                                  \
+  do {                                                               \
+    if (!(cond)) {                                                   \
+      std::cerr << "CHECK failed at " << __FILE__ << ":" << __LINE__ \
+                << ": " #cond "\n";                                  \
+      std::exit(1);                                                  \
+    }                                                                \
+  } while (0)
+
+void TestProtocolU64RoundTrip() {
+  const std::vector<uint64_t> values = {
+      0ULL,
+      1ULL,
+      0xFFFFFFFFULL,
+      0x100000000ULL,
+      0x0123456789ABCDEFULL,
+      0xFFFFFFFFFFFFFFFFULL,
+  };
+  std::string buf;
+  for (uint64_t v : values) {
+    distcomp::AppendU64(buf, v);
+  }
+
+  const auto* p = reinterpret_cast<const uint8_t*>(buf.data());
+  const auto* end = p + buf.size();
+  for (uint64_t expected : values) {
+    uint64_t got = 0;
+    CHECK(distcomp::ReadU64(p, end, got));
+    CHECK(got == expected);
+  }
+  uint64_t extra = 0;
+  CHECK(!distcomp::ReadU64(p, end, extra));
+
+  std::string truncated(7, '\0');
+  const auto* tp = reinterpret_cast<const uint8_t*>(truncated.data());
+  CHECK(!distcomp::ReadU64(tp, tp + truncated.size(), extra));
+}
+
+void TestCompletedReplayDeduplicates() {
+  distcomp::JobDedupCache cache(16, 1024);
+  std::atomic<int> executions{0};
+
+  auto run = [&](uint64_t id, const std::string& payload) {
+    return cache.ExecuteOrJoin(id, [&]() -> std::optional<distcomp::JobResult> {
+      executions.fetch_add(1, std::memory_order_relaxed);
+      return distcomp::JobResult{.response = payload, .cacheable = true};
+    });
+  };
+
+  auto r1 = run(42, "resp-42");
+  auto r2 = run(42, "should-not-run");
+  auto r3 = run(43, "resp-43");
+
+  CHECK(r1.has_value() && *r1 == "resp-42");
+  CHECK(r2.has_value() && *r2 == "resp-42");
+  CHECK(r3.has_value() && *r3 == "resp-43");
+  CHECK(executions.load() == 2);
+  CHECK(cache.CachedCount() == 2);
+  CHECK(cache.InFlightCount() == 0);
+}
+
+void TestInFlightJoinDeduplicates() {
+  distcomp::JobDedupCache cache(16, 1024);
+  std::atomic<int> executions{0};
+  std::promise<void> started;
+  std::promise<void> release;
+  auto release_fut = release.get_future().share();
+
+  auto leader = std::async(std::launch::async, [&] {
+    return cache.ExecuteOrJoin(
+        100, [&]() -> std::optional<distcomp::JobResult> {
+          executions.fetch_add(1, std::memory_order_relaxed);
+          started.set_value();
+          release_fut.wait();
+          return distcomp::JobResult{.response = "shared-result",
+                                     .cacheable = true};
+        });
+  });
+
+  started.get_future().wait();
+  CHECK(cache.InFlightCount() == 1);
+
+  auto waiter1 = std::async(std::launch::async, [&] {
+    return cache.ExecuteOrJoin(
+        100, [&]() -> std::optional<distcomp::JobResult> {
+          executions.fetch_add(1, std::memory_order_relaxed);
+          return distcomp::JobResult{.response = "wrong-1", .cacheable = true};
+        });
+  });
+  auto waiter2 = std::async(std::launch::async, [&] {
+    return cache.ExecuteOrJoin(
+        100, [&]() -> std::optional<distcomp::JobResult> {
+          executions.fetch_add(1, std::memory_order_relaxed);
+          return distcomp::JobResult{.response = "wrong-2", .cacheable = true};
+        });
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  release.set_value();
+
+  auto r0 = leader.get();
+  auto r1 = waiter1.get();
+  auto r2 = waiter2.get();
+
+  CHECK(r0.has_value() && *r0 == "shared-result");
+  CHECK(r1.has_value() && *r1 == "shared-result");
+  CHECK(r2.has_value() && *r2 == "shared-result");
+  CHECK(executions.load() == 1);
+  CHECK(cache.InFlightCount() == 0);
+  CHECK(cache.CachedCount() == 1);
+}
+
+void TestLruEvictionByCountAndBytes() {
+  distcomp::JobDedupCache cache(2, 20);
+  std::atomic<int> executions{0};
+
+  auto run = [&](uint64_t id, const std::string& payload) {
+    return cache.ExecuteOrJoin(id, [&]() -> std::optional<distcomp::JobResult> {
+      executions.fetch_add(1, std::memory_order_relaxed);
+      return distcomp::JobResult{.response = payload, .cacheable = true};
+    });
+  };
+
+  CHECK(*run(1, "12345678") == "12345678");
+  CHECK(*run(2, "abcdefgh") == "abcdefgh");
+  CHECK(cache.CachedCount() == 2);
+  CHECK(cache.CachedBytes() == 16);
+
+  // Touch job 1 so job 2 becomes LRU.
+  CHECK(*run(1, "unused") == "12345678");
+  CHECK(executions.load() == 2);
+
+  // Inserting job 3 evicts job 2 (entry cap = 2).
+  CHECK(*run(3, "zzzzzzzz") == "zzzzzzzz");
+  CHECK(cache.CachedCount() == 2);
+  CHECK(*run(1, "unused") == "12345678");
+  CHECK(executions.load() == 3);
+
+  // Inserting a 15-byte entry evicts existing entries to stay within 20 bytes.
+  CHECK(*run(4, std::string(15, 'x')) == std::string(15, 'x'));
+  CHECK(cache.CachedCount() == 1);
+  CHECK(cache.CachedBytes() == 15);
+
+  // Oversized response (> max_bytes) is returned but not cached.
+  CHECK(*run(5, std::string(25, 'y')) == std::string(25, 'y'));
+  CHECK(cache.CachedCount() == 1);
+  CHECK(cache.CachedBytes() == 15);
+}
+
+void TestUncacheableAndLeaderFailure() {
+  distcomp::JobDedupCache cache(8, 1024);
+  std::atomic<int> executions{0};
+
+  auto r1 = cache.ExecuteOrJoin(7, [&]() -> std::optional<distcomp::JobResult> {
+    executions.fetch_add(1, std::memory_order_relaxed);
+    return distcomp::JobResult{.response = "fork failed", .cacheable = false};
+  });
+  CHECK(r1.has_value() && *r1 == "fork failed");
+  CHECK(cache.CachedCount() == 0);
+
+  auto r2 = cache.ExecuteOrJoin(7, [&]() -> std::optional<distcomp::JobResult> {
+    executions.fetch_add(1, std::memory_order_relaxed);
+    return distcomp::JobResult{.response = "ok", .cacheable = true};
+  });
+  CHECK(r2.has_value() && *r2 == "ok");
+  CHECK(executions.load() == 2);
+
+  // Leader returning std::nullopt unblocks waiters cleanly.
+  std::promise<void> started;
+  std::promise<void> release;
+  auto leader = std::async(std::launch::async, [&] {
+    return cache.ExecuteOrJoin(8, [&]() -> std::optional<distcomp::JobResult> {
+      started.set_value();
+      release.get_future().wait();
+      return std::nullopt;
+    });
+  });
+  started.get_future().wait();
+  auto waiter = std::async(std::launch::async, [&] {
+    return cache.ExecuteOrJoin(8, [&]() -> std::optional<distcomp::JobResult> {
+      return distcomp::JobResult{.response = "unexpected", .cacheable = true};
+    });
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  release.set_value();
+  CHECK(!leader.get().has_value());
+  CHECK(!waiter.get().has_value());
+  CHECK(cache.InFlightCount() == 0);
+
+  // Leader throwing cleans up in_flight_ so subsequent callers are not wedged.
+  bool threw = false;
+  try {
+    (void)cache.ExecuteOrJoin(9, [&]() -> std::optional<distcomp::JobResult> {
+      throw std::runtime_error("boom");
+    });
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(cache.InFlightCount() == 0);
+}
+
+uint16_t PickEphemeralPort() {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = 0;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  socklen_t len = sizeof(addr);
+  CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  uint16_t port = ntohs(addr.sin_port);
+  ::close(fd);
+  return port;
+}
+
+int ConnectLocalhost(uint16_t port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+std::string BuildWorkerRequest(const std::string& token, uint32_t proto_ver,
+                               uint64_t job_id, const std::string& cwd,
+                               const std::vector<std::string>& argv) {
+  std::string frame;
+  distcomp::AppendStr(frame, token);
+  distcomp::AppendU32(frame, proto_ver);
+  distcomp::AppendU64(frame, job_id);
+  distcomp::AppendStr(frame, cwd);
+  distcomp::AppendU32(frame, static_cast<uint32_t>(argv.size()));
+  for (const auto& arg : argv) {
+    distcomp::AppendStr(frame, arg);
+  }
+  return frame;
+}
+
+struct DecodedResponse {
+  int32_t exit_code = -1;
+  std::string out;
+  std::string err;
+  std::string o_bytes;
+  std::string d_bytes;
+};
+
+DecodedResponse DecodeWorkerResponse(const std::string& resp) {
+  DecodedResponse d;
+  const auto* p = reinterpret_cast<const uint8_t*>(resp.data());
+  const auto* end = p + resp.size();
+  CHECK(distcomp::ReadI32(p, end, d.exit_code));
+  CHECK(distcomp::ReadStr(p, end, d.out));
+  CHECK(distcomp::ReadStr(p, end, d.err));
+  CHECK(distcomp::ReadStr(p, end, d.o_bytes));
+  CHECK(distcomp::ReadStr(p, end, d.d_bytes));
+  return d;
+}
+
+size_t CountLines(const fs::path& path) {
+  std::ifstream in(path);
+  size_t lines = 0;
+  std::string line;
+  while (std::getline(in, line)) {
+    ++lines;
+  }
+  return lines;
+}
+
+void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
+  const uint16_t port = PickEphemeralPort();
+  const std::string token = "test-secret-token";
+
+  std::string tmp_tmpl = "/tmp/distcomp_dedup_test_XXXXXX";
+  char* tmp_c = ::mkdtemp(tmp_tmpl.data());
+  CHECK(tmp_c != nullptr);
+  const fs::path tmp_dir(tmp_c);
+  struct TmpGuard {
+    fs::path dir;
+    ~TmpGuard() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } tmp_guard{tmp_dir};
+
+  const fs::path script_path = tmp_dir / "fake_cc.sh";
+  {
+    std::ofstream script(script_path);
+    script << "#!/bin/sh\n"
+           << "set -eu\n"
+           << "counter_file=\"$1\"\n"
+           << "sleep_sec=\"$2\"\n"
+           << "shift 2\n"
+           << "out=\"\"\n"
+           << "while [ $# -gt 0 ]; do\n"
+           << "  if [ \"$1\" = \"-o\" ]; then\n"
+           << "    out=\"$2\"\n"
+           << "    shift 2\n"
+           << "  else\n"
+           << "    shift\n"
+           << "  fi\n"
+           << "done\n"
+           << "if [ \"$sleep_sec\" != \"0\" ]; then\n"
+           << "  sleep \"$sleep_sec\"\n"
+           << "fi\n"
+           << "echo run >> \"$counter_file\"\n"
+           << "printf 'OBJ-PAYLOAD' > \"$out\"\n"
+           << "echo 'compiler-stdout'\n";
+  }
+  CHECK(::chmod(script_path.c_str(), 0755) == 0);
+
+  pid_t worker_pid = ::fork();
+  CHECK(worker_pid >= 0);
+  if (worker_pid == 0) {
+    ::setenv("DISTCOMP_TOKEN", token.c_str(), 1);
+    std::string port_str = std::to_string(port);
+    ::execl(worker_bin.c_str(), worker_bin.c_str(), "--bind", "127.0.0.1",
+            "--port", port_str.c_str(), nullptr);
+    ::_exit(127);
+  }
+  struct WorkerGuard {
+    pid_t pid;
+    ~WorkerGuard() {
+      if (pid > 0) {
+        ::kill(pid, SIGTERM);
+        int st = 0;
+        ::waitpid(pid, &st, 0);
+      }
+    }
+  } worker_guard{worker_pid};
+
+  int fd1 = -1;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    fd1 = ConnectLocalhost(port);
+    if (fd1 >= 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  CHECK(fd1 >= 0);
+
+  // 1. Completed-job replay across separate connections must not re-run
+  // command.
+  const fs::path counter1 = tmp_dir / "counter1.txt";
+  const std::string req1 = BuildWorkerRequest(
+      token, distcomp::kProtocolMagicVersion, 1001, tmp_dir.string(),
+      {script_path.string(), counter1.string(), "0", "-c", "-o", "a.o"});
+  CHECK(distcomp::SendFrame(fd1, req1));
+  std::string raw_resp1;
+  CHECK(distcomp::RecvFrame(fd1, raw_resp1));
+  ::close(fd1);
+
+  DecodedResponse d1 = DecodeWorkerResponse(raw_resp1);
+  CHECK(d1.exit_code == 0);
+  CHECK(d1.out == "compiler-stdout\n");
+  CHECK(d1.o_bytes == "OBJ-PAYLOAD");
+  CHECK(CountLines(counter1) == 1);
+
+  int fd2 = ConnectLocalhost(port);
+  CHECK(fd2 >= 0);
+  CHECK(distcomp::SendFrame(fd2, req1));
+  std::string raw_resp1_retry;
+  CHECK(distcomp::RecvFrame(fd2, raw_resp1_retry));
+  ::close(fd2);
+  CHECK(raw_resp1_retry == raw_resp1);
+  CHECK(CountLines(counter1) == 1);
+
+  // 2. In-flight deduplication when the first connection drops mid-compile.
+  const fs::path counter2 = tmp_dir / "counter2.txt";
+  const std::string req2 = BuildWorkerRequest(
+      token, distcomp::kProtocolMagicVersion, 2002, tmp_dir.string(),
+      {script_path.string(), counter2.string(), "0.3", "-c", "-o", "b.o"});
+
+  int fd3 = ConnectLocalhost(port);
+  CHECK(fd3 >= 0);
+  CHECK(distcomp::SendFrame(fd3, req2));
+  // Let the worker receive the frame and start executing, then drop fd3.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ::close(fd3);
+
+  // Immediately reconnect and resend the same job_id while still in-flight.
+  int fd4 = ConnectLocalhost(port);
+  CHECK(fd4 >= 0);
+  CHECK(distcomp::SendFrame(fd4, req2));
+  std::string raw_resp2;
+  CHECK(distcomp::RecvFrame(fd4, raw_resp2));
+  ::close(fd4);
+
+  DecodedResponse d2 = DecodeWorkerResponse(raw_resp2);
+  CHECK(d2.exit_code == 0);
+  CHECK(d2.o_bytes == "OBJ-PAYLOAD");
+  CHECK(CountLines(counter2) == 1);
+
+  // 3. Invalid protocol version or job_id == 0 is rejected (connection closed).
+  int fd5 = ConnectLocalhost(port);
+  CHECK(fd5 >= 0);
+  const std::string bad_ver_req = BuildWorkerRequest(
+      token, 0xDEADBEEFU, 3003, tmp_dir.string(), {"/bin/true"});
+  CHECK(distcomp::SendFrame(fd5, bad_ver_req));
+  std::string bad_resp;
+  CHECK(!distcomp::RecvFrame(fd5, bad_resp));
+  ::close(fd5);
+
+  int fd6 = ConnectLocalhost(port);
+  CHECK(fd6 >= 0);
+  const std::string zero_id_req =
+      BuildWorkerRequest(token, distcomp::kProtocolMagicVersion, 0,
+                         tmp_dir.string(), {"/bin/true"});
+  CHECK(distcomp::SendFrame(fd6, zero_id_req));
+  CHECK(!distcomp::RecvFrame(fd6, bad_resp));
+  ::close(fd6);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  TestProtocolU64RoundTrip();
+  TestCompletedReplayDeduplicates();
+  TestInFlightJoinDeduplicates();
+  TestLruEvictionByCountAndBytes();
+  TestUncacheableAndLeaderFailure();
+  if (argc >= 2) {
+    TestWorkerEndToEndDeduplication(argv[1]);
+  }
+  std::cout << "distcomp_job_cache_test: ALL PASSED\n";
+  return 0;
+}

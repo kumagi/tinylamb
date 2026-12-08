@@ -53,6 +53,26 @@ event-driven (sleeps until a wait-for edge exists) and resolves a cycle by
 wounding the youngest participant within one notification. `kLegacy` remains
 selectable explicitly for benchmarks.
 
+## Single-worker / event-loop mode (`read_worker_threads < 2`)
+
+In `tinylamb_server` (`server/postgres_server.cpp`), write-intent waiting and
+deadlock detection depend on the worker pool size (`read_worker_threads` /
+`--read-workers`):
+
+- **`read_worker_threads < 2`** (`0` or `1`, as well as single-threaded
+  CLI/REPL execution): write-intent waiting and deadlock detection are
+  **intentionally disabled** (`DeadlockPolicy::kNoWait`), returning an
+  immediate serialization conflict (`40001`) on row write-intent contention.
+  With zero workers (inline execution on the event-loop thread) or a single
+  worker thread, blocking a waiter on a conflicting intent holder whose
+  `COMMIT`/`ROLLBACK` message is queued behind the waiter on the same thread
+  would cause a single-thread event-loop self-deadlock.
+- **`read_worker_threads >= 2`**: the server enables
+  `DeadlockPolicy::kDeadlockDetect` with `TINYLAMB_WRITE_INTENT_WAIT_MS`
+  (default 5 seconds) and caps concurrent intent waiters at
+  `max(1, read_worker_threads - 2)` so at least one worker remains free to
+  process the intent holder's `COMMIT`/`ROLLBACK`.
+
 ## Write-intent wait failure classification
 
 Every failed write-intent wait records *why* it gave up —

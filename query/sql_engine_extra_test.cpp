@@ -2068,4 +2068,87 @@ TEST_F(SqlEngineExtraTest, StructArrayAggCastDateStarPreservesArrayDateType) {
   EXPECT_EQ(rows[0][3].AsString(), "2022-03-03");
 }
 
+TEST_F(SqlEngineExtraTest, TimeFunctionsJsonExistsAndUtf8LeftRightSql) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_time_fn (id INT64, t STRING, delta INT64, j STRING)");
+  RunSql(engine_.get(), context_.get(),
+         R"(INSERT INTO t_time_fn VALUES
+              (1, '23:30:00', 2, '{"a": null, "b": [1, 2]}'),
+              (2, '00:15:30.500000', -1, '{"b": 42}'))");
+
+  const std::vector<Row> time_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT "
+      "TIME_ADD(TIME '23:30:00', INTERVAL 2 HOUR), "
+      "TIME_SUB(TIME '00:15:00', INTERVAL 30 MINUTE), "
+      "TIME_ADD(TIME '23:59:59.500000', INTERVAL 600 MILLISECOND), "
+      "TIME_DIFF(TIME '15:30:00', TIME '14:35:00', HOUR), "
+      "TIME_DIFF(TIME '10:00:01.500', TIME '10:00:00.600', MILLISECOND), "
+      "TIME_TRUNC(TIME '15:30:45.123456', HOUR), "
+      "TIME_TRUNC(TIME '15:30:45.123456', MINUTE), "
+      "TIME_TRUNC(TIME '15:30:45.123456', SECOND), "
+      "FORMAT_TIME('%R', TIME '15:30:00'), "
+      "FORMAT_TIME('%H:%M:%E3S', TIME '15:30:05.123456'), "
+      "PARSE_TIME('%I:%M:%S %p', '02:23:38 PM'), "
+      "PARSE_TIME('%H:%M:%E6S', '15:30:45.123456')");
+
+  ASSERT_EQ(time_rows.size(), 1U);
+  EXPECT_EQ(time_rows[0][0], Value("01:30:00"));
+  EXPECT_EQ(time_rows[0][1], Value("23:45:00"));
+  EXPECT_EQ(time_rows[0][2], Value("00:00:00.100"));
+  EXPECT_EQ(time_rows[0][3], Value(int64_t{1}));
+  EXPECT_EQ(time_rows[0][4], Value(int64_t{900}));
+  EXPECT_EQ(time_rows[0][5], Value("15:00:00"));
+  EXPECT_EQ(time_rows[0][6], Value("15:30:00"));
+  EXPECT_EQ(time_rows[0][7], Value("15:30:45"));
+  EXPECT_EQ(time_rows[0][8], Value("15:30"));
+  EXPECT_EQ(time_rows[0][9], Value("15:30:05.123"));
+  EXPECT_EQ(time_rows[0][10], Value("14:23:38"));
+  EXPECT_EQ(time_rows[0][11], Value("15:30:45.123456"));
+
+  const std::vector<Row> col_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT id, TIME_ADD(t, INTERVAL delta HOUR), "
+             "TIME_DIFF(t, TIME '12:00:00', HOUR), "
+             "TIME_TRUNC(t, MINUTE), "
+             "JSON_EXISTS(j, '$.a'), JSON_EXISTS(j, '$.b'), "
+             "JSON_EXISTS(j, '$.missing') "
+             "FROM t_time_fn ORDER BY id");
+
+  ASSERT_EQ(col_rows.size(), 2U);
+  EXPECT_EQ(col_rows[0][1], Value("01:30:00"));
+  EXPECT_EQ(col_rows[0][2], Value(int64_t{11}));
+  EXPECT_EQ(col_rows[0][3], Value("23:30:00"));
+  EXPECT_EQ(col_rows[0][4], Value(true));
+  EXPECT_EQ(col_rows[0][5], Value(true));
+  EXPECT_EQ(col_rows[0][6], Value(false));
+  EXPECT_EQ(col_rows[1][1], Value("23:15:30.500"));
+  EXPECT_EQ(col_rows[1][2], Value(int64_t{-12}));
+  EXPECT_EQ(col_rows[1][3], Value("00:15:00"));
+  EXPECT_EQ(col_rows[1][4], Value(false));
+  EXPECT_EQ(col_rows[1][5], Value(true));
+  EXPECT_EQ(col_rows[1][6], Value(false));
+
+  const std::vector<Row> str_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT UTF8_LEFT('あいうえお', 3), UTF8_RIGHT('あいうえお', 2), "
+             "JSON_EXISTS(NULL, '$.a'), JSON_EXISTS('{\"a\": 1}', NULL)");
+
+  ASSERT_EQ(str_rows.size(), 1U);
+  EXPECT_EQ(str_rows[0][0], Value("あいう"));
+  EXPECT_EQ(str_rows[0][1], Value("えお"));
+  EXPECT_TRUE(str_rows[0][2].IsNull());
+  EXPECT_TRUE(str_rows[0][3].IsNull());
+
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "SELECT JSON_EXISTS('{\"a\": 1}', 'bad_path')"),
+               std::exception);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "SELECT TIME_ADD(TIME '10:00:00', INTERVAL 1 DAY)"),
+               std::exception);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "SELECT TIME_TRUNC(TIME '10:00:00', DAY)"),
+               std::exception);
+}
+
 }  // namespace tinylamb

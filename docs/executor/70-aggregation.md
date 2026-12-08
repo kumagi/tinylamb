@@ -118,7 +118,7 @@
 
 型付き処理と JIT `SUM` は `NeedsGroupContext()` を確認し、`HAVING MAX/MIN`、集約内 `LIMIT` / `ORDER BY`、補助引数などが必要な集約を除外する。`DISTINCT` や `FILTER` の条件も判定する。汎用経路では `HAVING MAX/MIN` の条件式を評価して `AggregateInput.condition` に渡し、共通集約器が修飾を適用する。
 
-型付きの定数処理は `COUNT`、`SUM`、`AVG`、`MIN`、`MAX` に限定する。それ以外の集約を未実装の定数分岐に割り当てず、汎用経路へ送る。
+型付きの定数処理は `IsTypedAggregate` に含まれる `COUNT`、`SUM`、`AVG`、`MIN`、`MAX`、`BIT_AND`、`BIT_OR`、`BIT_XOR`、`LOGICAL_AND`、`LOGICAL_OR` に対応し、`AccumulateTypedBatch` の `kTypedConstant` 分岐で折り畳む。それ以外の集約（`STRING_AGG`、`COUNTIF`、`ARRAY_AGG`、統計・スケッチ集約など）は汎用経路へ送る。
 
 汎用処理も JIT `SUM` も、子の停止後に状態を確認する。子が失敗した場合は失敗状態を保持して `false` を返し、部分合計を成功行として組み立てない。式評価・最終化の失敗も状態として伝播する。
 

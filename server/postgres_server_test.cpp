@@ -7125,5 +7125,145 @@ TEST(PostgresServerTest,
   Database::Create(path).MoveValue()->DeleteAll();
 }
 
+TEST(PostgresServerTest, StartupGucParameterValidation) {
+  const std::string path = "postgres_server_startup_guc-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    const uint16_t port = server.BoundPort();
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    auto connect_raw = [port]() -> int {
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      if (fd < 0) {
+        return -1;
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(port);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+      }
+      return fd;
+    };
+    auto make_startup =
+        [](const std::vector<std::pair<std::string, std::string>>& params) {
+          std::string body;
+          for (const auto& [k, v] : params) {
+            body.append(k);
+            body.push_back('\0');
+            body.append(v);
+            body.push_back('\0');
+          }
+          body.push_back('\0');
+          std::string packet;
+          pgwire::AppendUint32(&packet, static_cast<uint32_t>(8 + body.size()));
+          pgwire::AppendUint32(&packet, pgwire::kProtocolVersion30);
+          packet.append(body);
+          return packet;
+        };
+
+    auto read_all = [](int fd) {
+      std::string result;
+      while (true) {
+        pollfd descriptor{.fd = fd, .events = POLLIN, .revents = 0};
+        if (poll(&descriptor, 1, 5000) <= 0) {
+          break;
+        }
+        std::array<char, 4096> buffer{};
+        const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
+        if (received <= 0) {
+          break;
+        }
+        result.append(buffer.data(), static_cast<size_t>(received));
+      }
+      return result;
+    };
+
+    const std::vector<std::pair<std::string, std::string>> rejected_0a000 = {
+        {"default_transaction_read_only", "on"},
+        {"TimeZone", "Asia/Tokyo"},
+        {"timezone", "America/New_York"},
+        {"DateStyle", "Postgres, MDY"},
+        {"options", "-c work_mem=64MB"},
+        {"standard_conforming_strings", "on"},
+    };
+    for (const auto& [key, value] : rejected_0a000) {
+      const int client = connect_raw();
+      ASSERT_GE(client, 0);
+      ASSERT_TRUE(SendAll(
+          client, make_startup(
+                      {{"user", "test"}, {"database", "test"}, {key, value}})));
+      const std::string reply = read_all(client);
+      close(client);
+
+      EXPECT_NE(reply.find('E'), std::string::npos) << key << "=" << value;
+      EXPECT_NE(reply.find("FATAL"), std::string::npos) << reply;
+      EXPECT_NE(reply.find("0A000"), std::string::npos) << reply;
+    }
+
+    {
+      const int client = connect_raw();
+      ASSERT_GE(client, 0);
+      ASSERT_TRUE(
+          SendAll(client, make_startup({{"user", "test"},
+                                        {"database", "test"},
+                                        {"client_encoding", "LATIN1"}})));
+      const std::string reply = read_all(client);
+      close(client);
+
+      EXPECT_NE(reply.find("FATAL"), std::string::npos) << reply;
+      EXPECT_NE(reply.find("28000"), std::string::npos) << reply;
+    }
+
+    {
+      const int client = connect_raw();
+      ASSERT_GE(client, 0);
+      ASSERT_TRUE(SendAll(
+          client, make_startup({{"user", "test"},
+                                {"database", "test"},
+                                {"application_name", "psql"},
+                                {"extra_float_digits", "3"},
+                                {"TimeZone", "UTC"},
+                                {"DateStyle", "ISO, MDY"},
+                                {"default_transaction_read_only", "off"},
+                                {"standard_conforming_strings", "off"},
+                                {"client_min_messages", "warning"},
+                                {"search_path", "public"}})));
+      const std::string reply = ReadUntilReady(client);
+      close(client);
+
+      EXPECT_EQ(ErrorPayloads(reply), "") << reply;
+      EXPECT_NE(reply.find('Z'), std::string::npos) << reply;
+    }
+
+    {
+      const int client = connect_raw();
+      ASSERT_GE(client, 0);
+      ASSERT_TRUE(SendAll(client, make_startup({{"user", "test"},
+                                                {"timezone", "etc/utc"},
+                                                {"DateStyle", "ISO"}})));
+      const std::string reply = ReadUntilReady(client);
+      close(client);
+
+      EXPECT_EQ(ErrorPayloads(reply), "") << reply;
+      EXPECT_NE(reply.find('Z'), std::string::npos) << reply;
+    }
+
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

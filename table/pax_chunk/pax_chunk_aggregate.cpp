@@ -2450,11 +2450,11 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
           // lean/TinylambOpt/ResearchProofs/UnconditionalBlockSumAvgReuse.lean
           // (sound)
           const double block_sum = Chimp128Double(metadata.sum);
-          // The block-sum shortcut recombines values in metadata order, which
-          // can differ from row-by-row IEEE addition at overflow boundaries
-          // (±inf).  Fall back to per-row decode when the block sum or the
-          // running total is non-finite, so the shortcut agrees with the
-          // row-level ground truth on overflow detection.
+          // The block-sum shortcut recombines values in metadata order. Finite
+          // floating-point reassociation across blocks is intentionally
+          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics,
+          // while non-finite block sums or running totals fall back to per-row
+          // decode so overflow detection (±inf) matches row-level evaluation.
           if (!std::isinf(block_sum) && !std::isinf(sum + block_sum)) {
             count += metadata.rows;
             sum += block_sum;
@@ -2640,6 +2640,9 @@ bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
         }
         if (all_match(minimum, maximum) && nulls == 0) {
           const double block_sum = AlpRdTansDouble(metadata.sum);
+          // Finite floating-point reassociation across blocks is intentionally
+          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
+          // non-finite cases fall back to per-row decode.
           if (!std::isinf(block_sum) && !std::isinf(sum + block_sum)) {
             count += metadata.rows;
             sum += block_sum;
@@ -2824,6 +2827,9 @@ bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
         }
         if (all_match(minimum, maximum) && nulls == 0) {
           const double block_sum = PatasDouble(metadata.sum);
+          // Finite floating-point reassociation across blocks is intentionally
+          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
+          // non-finite cases fall back to per-row decode.
           if (!std::isinf(block_sum) && !std::isinf(sum + block_sum)) {
             count += metadata.rows;
             sum += block_sum;
@@ -2947,6 +2953,9 @@ bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
         }
         if (all_match(mn, mx)) {
           const double block_sum = Chimp128Double(md.sum);
+          // Finite floating-point reassociation across blocks is intentionally
+          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
+          // non-finite/NaN cases fall back to per-row decode.
           if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
               !std::isinf(sum + block_sum)) {
             count += md.rows;
@@ -2986,6 +2995,9 @@ bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
         }
         if (all_match(mn, mx)) {
           const double block_sum = AlpRdTansDouble(md.sum);
+          // Finite floating-point reassociation across blocks is intentionally
+          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
+          // non-finite/NaN cases fall back to per-row decode.
           if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
               !std::isinf(sum + block_sum)) {
             count += md.rows;
@@ -3024,6 +3036,9 @@ bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
       }
       if (all_match(mn, mx)) {
         const double block_sum = PatasDouble(md.sum);
+        // Finite floating-point reassociation across blocks is intentionally
+        // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
+        // non-finite/NaN cases fall back to per-row decode.
         if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
             !std::isinf(sum + block_sum)) {
           count += md.rows;

@@ -807,6 +807,89 @@ RecoveryManager::TailDamage RecoveryManager::ClassifyTailDamage(
   return TailDamage::kTornRecord;
 }
 
+RecoveryManager::DiscardedTailSummary RecoveryManager::ScanDiscardedTail(
+    lsn_t valid_end, lsn_t on_disk) const {
+  DiscardedTailSummary summary;
+  if (valid_end >= on_disk) {
+    return summary;
+  }
+
+  CompactTxnBitmap seen_commits;
+  constexpr size_t kScanChunk = 4096;
+  std::array<char, kScanChunk> chunk{};
+  const uint16_t magic = LogRecord::kLogRecordMagic;
+  lsn_t cursor = valid_end;
+  while (cursor < on_disk) {
+    if (const auto next = PreRollPaddingEnd(cursor);
+        next.has_value() && *next > cursor && *next <= on_disk) {
+      cursor = *next;
+      continue;
+    }
+
+    const size_t want =
+        static_cast<size_t>(std::min<lsn_t>(kScanChunk, on_disk - cursor));
+    const ReadAtResult read = ReadAtDetailed(cursor, chunk.data(), want);
+    bool found_record = false;
+    for (size_t off = 0; off + sizeof(uint32_t) <= read.bytes; ++off) {
+      if (std::memcmp(chunk.data() + off, &magic, sizeof(magic)) != 0) {
+        continue;
+      }
+      uint16_t version = 0;
+      std::memcpy(&version, chunk.data() + off + sizeof(magic),
+                  sizeof(version));
+      if (version != LogRecord::kCurrentVersion) {
+        continue;
+      }
+      const lsn_t candidate = cursor + static_cast<lsn_t>(off);
+      LogRecord record;
+      if (ReadLogDetailed(candidate, &record).status !=
+          LogReadStatus::kComplete) {
+        continue;
+      }
+      const lsn_t record_size = record.Size();
+      if (record_size == 0 || candidate > on_disk - record_size) {
+        continue;
+      }
+      const lsn_t record_end = candidate + record_size;
+      if (summary.record_count == 0) {
+        summary.first_record_lsn = candidate;
+      }
+      summary.last_record_end_lsn = record_end;
+      ++summary.record_count;
+      if (record.type == LogType::kCommit &&
+          !seen_commits.Contains(record.owner)) {
+        std::ignore = seen_commits.Insert(record.owner);
+        ++summary.committed_txns;
+      }
+      cursor = record_end;
+      found_record = true;
+      break;
+    }
+    if (found_record) {
+      continue;
+    }
+    if (read.bytes == want && cursor + read.bytes < on_disk) {
+      cursor += read.bytes > 3 ? read.bytes - 3 : read.bytes;
+      continue;
+    }
+    if (cursor + read.bytes >= on_disk || segment_size_ == 0) {
+      break;
+    }
+    const lsn_t seg =
+        static_cast<lsn_t>(Logger::SegmentIndex(cursor, segment_size_));
+    if (seg == std::numeric_limits<lsn_t>::max() ||
+        segment_size_ > std::numeric_limits<lsn_t>::max() / (seg + 1)) {
+      break;
+    }
+    const lsn_t next_seg = (seg + 1) * static_cast<lsn_t>(segment_size_);
+    if (next_seg <= cursor || next_seg >= on_disk) {
+      break;
+    }
+    cursor = next_seg;
+  }
+  return summary;
+}
+
 Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
                                     TransactionManager* tm) {
   try {
@@ -871,6 +954,20 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
                                                      " of " + log_name_);
       }
       if (recovery_logger != nullptr) {
+        if (TornTailTruncationAllowedForInstance()) {
+          const DiscardedTailSummary loss =
+              ScanDiscardedTail(valid_end, on_disk);
+          const lsn_t range_begin =
+              loss.record_count > 0 ? loss.first_record_lsn : valid_end;
+          const lsn_t range_end =
+              loss.record_count > 0 ? loss.last_record_end_lsn : on_disk;
+          LOG(WARN) << "Truncating torn WAL tail (--force): discarded "
+                    << (on_disk - valid_end) << " bytes [" << valid_end << ".."
+                    << on_disk << "), dropped " << loss.record_count
+                    << " records (LSN " << range_begin << ".." << range_end
+                    << ") including " << loss.committed_txns
+                    << " committed transactions";
+        }
         LOG(WARN) << "Truncating torn WAL tail: " << on_disk << " -> "
                   << valid_end;
         RETURN_IF_FAIL(recovery_logger->TruncateTo(valid_end));

@@ -269,6 +269,11 @@ StatusOr<Value> EvaluateJsonFunction(std::string_view func_name,
   // json_text::IsValid gate above. A failed navigation below yields NULL.
   const json_doc::JVal root = json_doc::ParseJsonSimple(s);
   const json_doc::JVal* cur = json_doc::NavigateJsonPath(root, path_str);
+  if (name == "json_exists") {
+    // Per GoogleSQL spec, JSON_EXISTS returns true even when the value at the
+    // path is JSON null, and false only when the path does not exist.
+    return Value(cur != nullptr);
+  }
   if (cur == nullptr) {
     return Value{};
   }
@@ -3672,10 +3677,13 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               name == "JSON_VALUE" || name == "JSON_EXTRACT_SCALAR" ||
               name == "JSON_EXTRACT_ARRAY" || name == "JSON_QUERY_ARRAY" ||
               name == "JSON_VALUE_ARRAY" ||
-              name == "JSON_EXTRACT_STRING_ARRAY") {
-            // The evaluator accepts only 1 or 2 arguments; folding a
-            // wider call would silently erase its arity error.
-            if (fn.Args().empty() || fn.Args().size() > 2 || !fn.Args()[0] ||
+              name == "JSON_EXTRACT_STRING_ARRAY" || name == "JSON_EXISTS") {
+            // The evaluator accepts only 1 or 2 arguments (JSON_EXISTS requires
+            // exactly 2); folding a wider call would silently erase its arity
+            // error.
+            if (fn.Args().empty() || fn.Args().size() > 2 ||
+                (name == "JSON_EXISTS" && fn.Args().size() != 2) ||
+                !fn.Args()[0] ||
                 fn.Args()[0]->Type() != TypeTag::kConstantValue) {
               return Expression{};
             }

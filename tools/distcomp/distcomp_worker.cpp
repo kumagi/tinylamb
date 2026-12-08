@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "job_cache.hpp"
 #include "protocol.hpp"
 
 namespace {
@@ -274,8 +275,258 @@ void ReadTwoPipes(ScopedFd out_guard, ScopedFd err_guard,
 
 std::atomic<uint64_t> g_auth_failures{0};
 
+std::optional<distcomp::JobResult> ExecuteCompileJob(
+    const std::string& cwd, std::vector<std::string> argv,
+    const std::string& shm_root, uint32_t job_timeout_sec) {
+  uint64_t seq = g_job_seq.fetch_add(1, std::memory_order_relaxed);
+  std::string shm_prefix = shm_root + "/job_" + std::to_string(seq);
+  std::string tmp_o = shm_prefix + ".o";
+  std::string tmp_d = shm_prefix + ".d";
+  TempFileGuard tmp_guard(tmp_o, tmp_d);
+
+  bool has_o = false;
+  bool has_d = false;
+  bool has_md = false;
+  bool has_mt = false;
+  std::string orig_o;
+  for (size_t i = 1; i < argv.size(); ++i) {
+    if (argv[i] == "-o" && i + 1 < argv.size()) {
+      orig_o = std::move(argv[i + 1]);
+      argv[i + 1] = tmp_o;
+      has_o = true;
+      ++i;
+    } else if (argv[i].starts_with("-o") && argv[i].size() > 2 &&
+               !argv[i].starts_with("-opt-") &&
+               argv[i].find('=') == std::string::npos &&
+               ([](const std::string& path) {
+                 auto ends_with = [&](const char* suffix) {
+                   const size_t n = std::strlen(suffix);
+                   return path.size() >= n &&
+                          path.compare(path.size() - n, n, suffix) == 0;
+                 };
+                 return path.find('/') != std::string::npos ||
+                        ends_with(".o") || ends_with(".obj") ||
+                        ends_with(".lo") || ends_with(".os") ||
+                        ends_with(".pch") || ends_with(".gch");
+               })(argv[i].substr(2))) {
+      orig_o = argv[i].substr(2);
+      argv[i] = "-o" + tmp_o;
+      has_o = true;
+    } else if (argv[i] == "-MF" && i + 1 < argv.size()) {
+      argv[i + 1] = tmp_d;
+      has_d = true;
+      ++i;
+    } else if (argv[i].starts_with("-MF") && argv[i].size() > 3) {
+      argv[i] = "-MF" + tmp_d;
+      has_d = true;
+    } else if (argv[i] == "-MD" || argv[i] == "-MMD") {
+      has_md = true;
+    } else if ((argv[i] == "-MT" || argv[i] == "-MQ") && i + 1 < argv.size()) {
+      has_mt = true;
+      ++i;
+    } else if ((argv[i].starts_with("-MT") || argv[i].starts_with("-MQ")) &&
+               argv[i].size() > 3) {
+      has_mt = true;
+    }
+  }
+  if (has_md && !has_d) {
+    argv.emplace_back("-MF");
+    argv.push_back(tmp_d);
+    has_d = true;
+  }
+  if (has_md && !has_mt && !orig_o.empty()) {
+    argv.emplace_back("-MT");
+    argv.push_back(std::move(orig_o));
+  }
+
+  // Build argv pointer array BEFORE fork() so the child performs no heap
+  // allocations in a multithreaded process after fork().
+  std::vector<char*> c_args;
+  c_args.reserve(argv.size() + 1);
+  for (auto& s : argv) {
+    c_args.push_back(s.data());
+  }
+  c_args.push_back(nullptr);
+
+  int out_pipe[2];
+  int err_pipe[2];
+  if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+    return std::nullopt;
+  }
+  ScopedFd out_read(out_pipe[0]);
+  ScopedFd out_write(out_pipe[1]);
+  if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
+    return std::nullopt;
+  }
+  ScopedFd err_read(err_pipe[0]);
+  ScopedFd err_write(err_pipe[1]);
+
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    // Each client runs on its own thread and forks its own compiler. A
+    // failed fork must never reach waitpid(pid, ...): pid == -1 would make
+    // it reap an unrelated thread's child (or block until one exits).
+    const int fork_errno = errno;
+    out_read.Reset();
+    out_write.Reset();
+    err_read.Reset();
+    err_write.Reset();
+    errno = fork_errno;
+    std::perror("distcomp_worker: fork");
+    std::string error_frame;
+    distcomp::AppendI32(error_frame, 1);
+    distcomp::AppendStr(error_frame, "");
+    distcomp::AppendStr(error_frame, "fork failed");
+    distcomp::AppendStr(error_frame, "");
+    distcomp::AppendStr(error_frame, "");
+    return distcomp::JobResult{.response = std::move(error_frame),
+                               .cacheable = false};
+  }
+  if (pid == 0) {
+    // Put the compiler and any subprocesses it spawns into their own
+    // process group so a job timeout can kill the entire tree.
+    ::setpgid(0, 0);
+    // Restore default SIGPIPE so compiler children do not inherit SIG_IGN.
+    std::signal(SIGPIPE, SIG_DFL);
+    ::dup2(out_write.fd, STDOUT_FILENO);
+    ::dup2(err_write.fd, STDERR_FILENO);
+    if (::chdir(cwd.c_str()) != 0) {
+      ::_exit(127);
+    }
+    ::execvp(c_args[0], c_args.data());
+    ::_exit(127);
+  }
+  ::setpgid(pid, pid);
+  ChildProcessGuard child_guard(pid);
+
+  out_write.Reset();
+  err_write.Reset();
+
+  std::string out_str;
+  std::string err_str;
+  bool timed_out = false;
+  int status = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(job_timeout_sec);
+  ReadTwoPipes(std::move(out_read), std::move(err_read), deadline, &out_str,
+               &err_str, &timed_out);
+
+  // A compiler can close stdout/stderr early and still hang before exiting.
+  // Poll waitpid(WNOHANG) up to the same job deadline before falling back to
+  // SIGKILL so a silent hang after EOF cannot wedge the worker thread.
+  pid_t waited = -1;
+  if (!timed_out) {
+    for (;;) {
+      waited = ::waitpid(pid, &status, WNOHANG);
+      if (waited == pid) {
+        child_guard.MarkReaped();
+        break;
+      }
+      if (waited < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        child_guard.MarkReaped();
+        break;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        timed_out = true;
+        break;
+      }
+      const auto remaining_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+              .count();
+      const auto sleep_ms =
+          std::min<int64_t>(std::max<int64_t>(remaining_ms, 1), 20);
+      std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+    }
+  }
+
+  if (timed_out) {
+    // Child has not been reaped yet, so pid and process group -pid cannot
+    // have been recycled by the OS.
+    ::kill(-pid, SIGKILL);
+    ::kill(pid, SIGKILL);
+    do {
+      waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    child_guard.MarkReaped();
+  }
+  int32_t exit_code = 1;
+  if (timed_out) {
+    exit_code = 124;
+    err_str.append("\n[distcomp: compiler job timed out after " +
+                   std::to_string(job_timeout_sec) + "s]\n");
+  } else if (waited < 0) {
+    std::perror("waitpid");
+  } else if (WIFEXITED(status)) {
+    exit_code = WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
+    const int signal = WTERMSIG(status);
+    std::cerr << "compiler killed by signal " << signal << '\n';
+    exit_code = 128 + signal;
+  }
+
+  std::string o_bytes;
+  std::string d_bytes;
+  const size_t base_resp_size = sizeof(int32_t) + (sizeof(uint32_t) * 4) +
+                                out_str.size() + err_str.size();
+  bool response_oversized = base_resp_size > distcomp::kMaxFrameBytes;
+  size_t remaining_budget =
+      response_oversized ? 0 : (distcomp::kMaxFrameBytes - base_resp_size);
+  if (exit_code == 0 && has_o && !response_oversized) {
+    bool oversized = false;
+    if (!ReadFileToString(tmp_o, remaining_budget, o_bytes, &oversized)) {
+      if (oversized) {
+        response_oversized = true;
+      } else {
+        exit_code = 1;
+      }
+    } else {
+      remaining_budget -= o_bytes.size();
+    }
+  }
+  if (exit_code == 0 && has_d && !response_oversized) {
+    bool oversized = false;
+    if (!ReadFileToString(tmp_d, remaining_budget, d_bytes, &oversized)) {
+      if (oversized) {
+        response_oversized = true;
+      } else {
+        exit_code = 1;
+      }
+    } else {
+      remaining_budget -= d_bytes.size();
+    }
+  }
+  tmp_guard.Cleanup();
+
+  // Verify serialized response size against the protocol frame limit before
+  // building/sending so the receiver never sees an oversized frame header.
+  const size_t resp_size = base_resp_size + o_bytes.size() + d_bytes.size();
+  std::string resp;
+  if (response_oversized || resp_size > distcomp::kMaxFrameBytes) {
+    const std::string msg =
+        "distcomp_worker: compile response exceeds 256 MiB frame limit\n";
+    distcomp::AppendI32(resp, 1);
+    distcomp::AppendStr(resp, "");
+    distcomp::AppendStr(resp, msg);
+    distcomp::AppendStr(resp, "");
+    distcomp::AppendStr(resp, "");
+  } else {
+    resp.reserve(resp_size);
+    distcomp::AppendI32(resp, exit_code);
+    distcomp::AppendStr(resp, out_str);
+    distcomp::AppendStr(resp, err_str);
+    distcomp::AppendStr(resp, o_bytes);
+    distcomp::AppendStr(resp, d_bytes);
+  }
+  return distcomp::JobResult{.response = std::move(resp), .cacheable = true};
+}
+
 void HandleClient(int client_fd, const std::string& expected_token,
-                  const std::string& shm_root, uint32_t job_timeout_sec) {
+                  const std::string& shm_root, uint32_t job_timeout_sec,
+                  distcomp::JobDedupCache& job_cache) {
   distcomp::TuneTcpSocket(client_fd);
   // Bound idle unauthenticated connections so they cannot pin slots forever;
   // cleared once the first frame authenticates.
@@ -360,6 +611,17 @@ void HandleClient(int client_fd, const std::string& expected_token,
     }
     g_auth_failures.store(0, std::memory_order_relaxed);
 
+    uint32_t proto_ver = 0;
+    uint64_t job_id = 0;
+    if (!distcomp::ReadU32(p, end, proto_ver) ||
+        proto_ver != distcomp::kProtocolMagicVersion ||
+        !distcomp::ReadU64(p, end, job_id) || job_id == 0) {
+      std::cerr << "distcomp_worker: rejecting request with invalid protocol "
+                   "version or job_id on fd "
+                << client_fd << "\n";
+      break;
+    }
+
     std::string cwd;
     uint32_t argc = 0;
     if (!distcomp::ReadStr(p, end, cwd) || !distcomp::ReadU32(p, end, argc)) {
@@ -379,263 +641,19 @@ void HandleClient(int client_fd, const std::string& expected_token,
         break;
       }
     }
-    if (!ok || argv.empty()) {
+    if (!ok || argv.empty() || cwd.empty()) {
       break;
     }
 
-    uint64_t seq = g_job_seq.fetch_add(1, std::memory_order_relaxed);
-    std::string shm_prefix = shm_root + "/job_" + std::to_string(seq);
-    std::string tmp_o = shm_prefix + ".o";
-    std::string tmp_d = shm_prefix + ".d";
-    TempFileGuard tmp_guard(tmp_o, tmp_d);
-
-    bool has_o = false;
-    bool has_d = false;
-    bool has_md = false;
-    bool has_mt = false;
-    std::string orig_o;
-    for (size_t i = 1; i < argv.size(); ++i) {
-      if (argv[i] == "-o" && i + 1 < argv.size()) {
-        orig_o = std::move(argv[i + 1]);
-        argv[i + 1] = tmp_o;
-        has_o = true;
-        ++i;
-      } else if (argv[i].starts_with("-o") && argv[i].size() > 2 &&
-                 !argv[i].starts_with("-opt-") &&
-                 argv[i].find('=') == std::string::npos &&
-                 ([](const std::string& path) {
-                   auto ends_with = [&](const char* suffix) {
-                     const size_t n = std::strlen(suffix);
-                     return path.size() >= n &&
-                            path.compare(path.size() - n, n, suffix) == 0;
-                   };
-                   return path.find('/') != std::string::npos ||
-                          ends_with(".o") || ends_with(".obj") ||
-                          ends_with(".lo") || ends_with(".os") ||
-                          ends_with(".pch") || ends_with(".gch");
-                 })(argv[i].substr(2))) {
-        orig_o = argv[i].substr(2);
-        argv[i] = "-o" + tmp_o;
-        has_o = true;
-      } else if (argv[i] == "-MF" && i + 1 < argv.size()) {
-        argv[i + 1] = tmp_d;
-        has_d = true;
-        ++i;
-      } else if (argv[i].starts_with("-MF") && argv[i].size() > 3) {
-        argv[i] = "-MF" + tmp_d;
-        has_d = true;
-      } else if (argv[i] == "-MD" || argv[i] == "-MMD") {
-        has_md = true;
-      } else if ((argv[i] == "-MT" || argv[i] == "-MQ") &&
-                 i + 1 < argv.size()) {
-        has_mt = true;
-        ++i;
-      } else if ((argv[i].starts_with("-MT") || argv[i].starts_with("-MQ")) &&
-                 argv[i].size() > 3) {
-        has_mt = true;
-      }
-    }
-    if (has_md && !has_d) {
-      argv.emplace_back("-MF");
-      argv.push_back(tmp_d);
-      has_d = true;
-    }
-    if (has_md && !has_mt && !orig_o.empty()) {
-      argv.emplace_back("-MT");
-      argv.push_back(std::move(orig_o));
-    }
-
-    if (cwd.empty()) {
+    const std::optional<std::string> resp =
+        job_cache.ExecuteOrJoin(job_id, [&] {
+          return ExecuteCompileJob(cwd, std::move(argv), shm_root,
+                                   job_timeout_sec);
+        });
+    if (!resp.has_value()) {
       break;
     }
-
-    // Build argv pointer array BEFORE fork() so the child performs no heap
-    // allocations in a multithreaded process after fork().
-    std::vector<char*> c_args;
-    c_args.reserve(argv.size() + 1);
-    for (auto& s : argv) {
-      c_args.push_back(s.data());
-    }
-    c_args.push_back(nullptr);
-
-    int out_pipe[2];
-    int err_pipe[2];
-    if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
-      break;
-    }
-    ScopedFd out_read(out_pipe[0]);
-    ScopedFd out_write(out_pipe[1]);
-    if (::pipe2(err_pipe, O_CLOEXEC) != 0) {
-      break;
-    }
-    ScopedFd err_read(err_pipe[0]);
-    ScopedFd err_write(err_pipe[1]);
-
-    pid_t pid = ::fork();
-    if (pid < 0) {
-      // Each client runs on its own thread and forks its own compiler. A
-      // failed fork must never reach waitpid(pid, ...): pid == -1 would make
-      // it reap an unrelated thread's child (or block until one exits).
-      const int fork_errno = errno;
-      out_read.Reset();
-      out_write.Reset();
-      err_read.Reset();
-      err_write.Reset();
-      errno = fork_errno;
-      std::perror("distcomp_worker: fork");
-      std::string error_frame;
-      distcomp::AppendI32(error_frame, 1);
-      distcomp::AppendStr(error_frame, "");
-      distcomp::AppendStr(error_frame, "fork failed");
-      distcomp::AppendStr(error_frame, "");
-      distcomp::AppendStr(error_frame, "");
-      if (!distcomp::SendFrame(client_fd, error_frame)) {
-        break;
-      }
-      continue;
-    }
-    if (pid == 0) {
-      // Put the compiler and any subprocesses it spawns into their own
-      // process group so a job timeout can kill the entire tree.
-      ::setpgid(0, 0);
-      // Restore default SIGPIPE so compiler children do not inherit SIG_IGN.
-      std::signal(SIGPIPE, SIG_DFL);
-      ::dup2(out_write.fd, STDOUT_FILENO);
-      ::dup2(err_write.fd, STDERR_FILENO);
-      if (::chdir(cwd.c_str()) != 0) {
-        ::_exit(127);
-      }
-      ::execvp(c_args[0], c_args.data());
-      ::_exit(127);
-    }
-    ::setpgid(pid, pid);
-    ChildProcessGuard child_guard(pid);
-
-    out_write.Reset();
-    err_write.Reset();
-
-    std::string out_str;
-    std::string err_str;
-    bool timed_out = false;
-    int status = 0;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::seconds(job_timeout_sec);
-    ReadTwoPipes(std::move(out_read), std::move(err_read), deadline, &out_str,
-                 &err_str, &timed_out);
-
-    // A compiler can close stdout/stderr early and still hang before exiting.
-    // Poll waitpid(WNOHANG) up to the same job deadline before falling back to
-    // SIGKILL so a silent hang after EOF cannot wedge the worker thread.
-    pid_t waited = -1;
-    if (!timed_out) {
-      for (;;) {
-        waited = ::waitpid(pid, &status, WNOHANG);
-        if (waited == pid) {
-          child_guard.MarkReaped();
-          break;
-        }
-        if (waited < 0) {
-          if (errno == EINTR) {
-            continue;
-          }
-          child_guard.MarkReaped();
-          break;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          timed_out = true;
-          break;
-        }
-        const auto remaining_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                                  now)
-                .count();
-        const auto sleep_ms =
-            std::min<int64_t>(std::max<int64_t>(remaining_ms, 1), 20);
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-      }
-    }
-
-    if (timed_out) {
-      // Child has not been reaped yet, so pid and process group -pid cannot
-      // have been recycled by the OS.
-      ::kill(-pid, SIGKILL);
-      ::kill(pid, SIGKILL);
-      do {
-        waited = ::waitpid(pid, &status, 0);
-      } while (waited < 0 && errno == EINTR);
-      child_guard.MarkReaped();
-    }
-    int32_t exit_code = 1;
-    if (timed_out) {
-      exit_code = 124;
-      err_str.append("\n[distcomp: compiler job timed out after " +
-                     std::to_string(job_timeout_sec) + "s]\n");
-    } else if (waited < 0) {
-      std::perror("waitpid");
-    } else if (WIFEXITED(status)) {
-      exit_code = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-      const int signal = WTERMSIG(status);
-      std::cerr << "compiler killed by signal " << signal << '\n';
-      exit_code = 128 + signal;
-    }
-
-    std::string o_bytes;
-    std::string d_bytes;
-    const size_t base_resp_size = sizeof(int32_t) + (sizeof(uint32_t) * 4) +
-                                  out_str.size() + err_str.size();
-    bool response_oversized = base_resp_size > distcomp::kMaxFrameBytes;
-    size_t remaining_budget =
-        response_oversized ? 0 : (distcomp::kMaxFrameBytes - base_resp_size);
-    if (exit_code == 0 && has_o && !response_oversized) {
-      bool oversized = false;
-      if (!ReadFileToString(tmp_o, remaining_budget, o_bytes, &oversized)) {
-        if (oversized) {
-          response_oversized = true;
-        } else {
-          exit_code = 1;
-        }
-      } else {
-        remaining_budget -= o_bytes.size();
-      }
-    }
-    if (exit_code == 0 && has_d && !response_oversized) {
-      bool oversized = false;
-      if (!ReadFileToString(tmp_d, remaining_budget, d_bytes, &oversized)) {
-        if (oversized) {
-          response_oversized = true;
-        } else {
-          exit_code = 1;
-        }
-      } else {
-        remaining_budget -= d_bytes.size();
-      }
-    }
-    tmp_guard.Cleanup();
-
-    // Verify serialized response size against the protocol frame limit before
-    // building/sending so the receiver never sees an oversized frame header.
-    const size_t resp_size = base_resp_size + o_bytes.size() + d_bytes.size();
-    std::string resp;
-    if (response_oversized || resp_size > distcomp::kMaxFrameBytes) {
-      const std::string msg =
-          "distcomp_worker: compile response exceeds 256 MiB frame limit\n";
-      distcomp::AppendI32(resp, 1);
-      distcomp::AppendStr(resp, "");
-      distcomp::AppendStr(resp, msg);
-      distcomp::AppendStr(resp, "");
-      distcomp::AppendStr(resp, "");
-    } else {
-      resp.reserve(resp_size);
-      distcomp::AppendI32(resp, exit_code);
-      distcomp::AppendStr(resp, out_str);
-      distcomp::AppendStr(resp, err_str);
-      distcomp::AppendStr(resp, o_bytes);
-      distcomp::AppendStr(resp, d_bytes);
-    }
-
-    if (!distcomp::SendFrame(client_fd, resp)) {
+    if (!distcomp::SendFrame(client_fd, *resp)) {
       break;
     }
   }
@@ -762,6 +780,7 @@ int main(int argc, char** argv) {
 
   std::cout << "distcomp_worker listening on " << bind_ip << ":" << port
             << std::endl;
+  distcomp::JobDedupCache job_cache;
   struct ClientThread {
     std::shared_ptr<std::atomic<bool>> done;
     std::thread thread;
@@ -808,19 +827,19 @@ int main(int argc, char** argv) {
     try {
       client_threads.reserve(client_threads.size() + 1);
       auto done = std::make_shared<std::atomic<bool>>(false);
-      std::thread worker(
-          [cfd, token = expected_token, shm_root, job_timeout_sec, done] {
-            try {
-              HandleClient(cfd, token, shm_root, job_timeout_sec);
-            } catch (const std::exception& error) {
-              std::cerr << "distcomp worker: " << error.what() << '\n';
-              ::close(cfd);
-            } catch (...) {
-              ::close(cfd);
-            }
-            g_active_connections.fetch_sub(1);
-            done->store(true, std::memory_order_release);
-          });
+      std::thread worker([cfd, token = expected_token, shm_root,
+                          job_timeout_sec, &job_cache, done] {
+        try {
+          HandleClient(cfd, token, shm_root, job_timeout_sec, job_cache);
+        } catch (const std::exception& error) {
+          std::cerr << "distcomp worker: " << error.what() << '\n';
+          ::close(cfd);
+        } catch (...) {
+          ::close(cfd);
+        }
+        g_active_connections.fetch_sub(1);
+        done->store(true, std::memory_order_release);
+      });
       client_threads.push_back(
           ClientThread{.done = std::move(done), .thread = std::move(worker)});
     } catch (const std::exception& error) {
