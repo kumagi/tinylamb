@@ -2125,9 +2125,32 @@ bool MergeCompatibleUnionBranches(SelectStatement* outer,
     }
     expanded_lists.push_back(std::move(*expanded));
   }
+  // Verify post-expansion projection equivalence across all branches:
+  // star modifiers (EXCEPT / REPLACE) live on NamedExpression::star_modifiers
+  // and are invisible to the pre-expansion `expression->ToString()` check, so
+  // two branches like `SELECT t.* EXCEPT(a)` and `SELECT t.* EXCEPT(b)` (or
+  // differing REPLACE expressions / widths) diverge only after expansion.
+  const std::vector<NamedExpression>& expanded_head = expanded_lists[0];
+  if (expanded_head.empty()) {
+    return false;
+  }
+  for (size_t i = 1; i < expanded_lists.size(); ++i) {
+    const std::vector<NamedExpression>& expanded_branch = expanded_lists[i];
+    if (expanded_branch.size() != expanded_head.size()) {
+      return false;
+    }
+    for (size_t c = 0; c < expanded_head.size(); ++c) {
+      if (!expanded_head[c].expression || !expanded_branch[c].expression ||
+          expanded_head[c].star_modifiers ||
+          expanded_branch[c].star_modifiers ||
+          expanded_head[c].expression->ToString() !=
+              expanded_branch[c].expression->ToString()) {
+        return false;
+      }
+    }
+  }
   std::optional<std::vector<SelectStatement::OrderByTerm>> rebound_order;
   if (std::ranges::any_of(is_ordinal, [](bool flag) { return flag; })) {
-    const std::vector<NamedExpression>& expanded_head = expanded_lists[0];
     std::vector<SelectStatement::OrderByTerm> order_terms;
     order_terms.reserve(outer->OrderBy().size());
     for (size_t i = 0; i < outer->OrderBy().size(); ++i) {

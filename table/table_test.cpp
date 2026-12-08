@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <iomanip>
 #include <memory>
@@ -44,6 +45,7 @@
 #include "page/page_manager.hpp"
 #include "recovery/recovery_manager.hpp"
 #include "table/iterator.hpp"
+#include "table/search_index.hpp"
 #include "transaction/transaction_manager.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
@@ -2238,6 +2240,144 @@ TEST_F(TableTest, RowMutationScopePreservesMoreThanTwoVectorDeltas) {
     EXPECT_EQ(deltas[i].second, expected[i].slot);
   }
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(TableTest, CreateIndexAndSearchIndexRejectStaleSnapshotAfterCommit) {
+  Schema schema("stale_idx_tbl", {Column("id", ValueType::kInt64),
+                                  Column("body", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "stale_idx_tbl"));
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row{Value(1), Value("alpha beta")}).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ddl_ctx = rs_->BeginContext();
+  {
+    TransactionContext writer_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          rs_->GetTable(writer_ctx, "stale_idx_tbl"));
+    ASSERT_TRUE(
+        tbl.Insert(writer_ctx.txn_, Row{Value(2), Value("quantum flux")})
+            .HasValue());
+    ASSERT_SUCCESS(writer_ctx.PreCommit());
+  }
+
+  const Status idx_st =
+      rs_->CreateIndex(ddl_ctx, "stale_idx_tbl",
+                       IndexSchema("idx_id", {0}, {}, IndexMode::kUnique));
+  EXPECT_EQ(idx_st, Status::kConflicts);
+  ASSERT_SUCCESS(ddl_ctx.Abort());
+
+  TransactionContext search_ddl_ctx = rs_->BeginContext();
+  {
+    TransactionContext writer_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl,
+                          rs_->GetTable(writer_ctx, "stale_idx_tbl"));
+    ASSERT_TRUE(
+        tbl.Insert(writer_ctx.txn_, Row{Value(3), Value("stellar wind")})
+            .HasValue());
+    ASSERT_SUCCESS(writer_ctx.PreCommit());
+  }
+
+  const Status search_st = rs_->CreateIndex(
+      search_ddl_ctx, "stale_idx_tbl",
+      IndexSchema("idx_body", {1}, {}, IndexMode::kSearchBigram));
+  EXPECT_EQ(search_st, Status::kConflicts);
+  ASSERT_SUCCESS(search_ddl_ctx.Abort());
+}
+
+TEST_F(TableTest, FailedRelocationUpdatePreservesVectorDeltaAndSearchPostings) {
+  Column v_col("v", ValueType::kBytes);
+  v_col.SetVectorDimension(4);
+  Schema schema(
+      "reloc_restore_tbl",
+      {Column("id", ValueType::kInt64), Column("k1", ValueType::kInt64),
+       Column("k2", ValueType::kInt64), Column("body", ValueType::kVarChar),
+       v_col});
+  auto make_vec = [](float a, float b, float c, float d) {
+    const float vals[4] = {a, b, c, d};
+    std::string payload(sizeof(uint16_t) + sizeof(vals), '\0');
+    const uint16_t dim = 4;
+    std::memcpy(payload.data(), &dim, sizeof(dim));
+    std::memcpy(payload.data() + sizeof(dim), vals, sizeof(vals));
+    return Value::VectorFromPayload(payload);
+  };
+  const Value v_target = make_vec(1.0f, 0.0f, 0.0f, 0.0f);
+  const Value v_other = make_vec(0.0f, 1.0f, 0.0f, 0.0f);
+  RowPosition target_pos;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "reloc_restore_tbl",
+        IndexSchema("idx_k1", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(
+        rs_->CreateIndex(ctx, "reloc_restore_tbl",
+                         IndexSchema("idx_k2", {2}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "reloc_restore_tbl",
+        IndexSchema("idx_body", {3}, {}, IndexMode::kSearchBigram)));
+    ASSERT_SUCCESS(rs_->CreateVectorIndex(
+        ctx, "reloc_restore_tbl",
+        IndexSchema("idx_v", {4}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "reloc_restore_tbl"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos1,
+        tbl.Insert(ctx.txn_, Row{Value(1), Value(10), Value(100),
+                                 Value("zephyr beacon"), v_target}));
+    target_pos = pos1;
+    // Fill the rest of target_pos's page so growing row 1 forces relocation.
+    const std::string pad(1500, 'p');
+    for (int64_t i = 2; i <= 40; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row{Value(i), Value(i), Value(100 + i),
+                                           Value(std::string(pad)), v_other})
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "reloc_restore_tbl"));
+    // Grow body to force relocation; k2=102 collides with row 2 on the 2nd
+    // ordinary index (idx_k2) AFTER source slot target_pos has been deleted.
+    Row grown({Value(1), Value(11), Value(102), Value(std::string(6000, 'g')),
+               v_target});
+    auto upd = tbl.Update(ctx.txn_, target_pos, grown);
+    ASSERT_FALSE(upd.HasValue());
+    EXPECT_EQ(upd.GetStatus(), Status::kDuplicates);
+    EXPECT_FALSE(ctx.txn_.IsFailed());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = rs_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "reloc_restore_tbl"));
+    // VectorSearch must still find row 1 via the recorded vector delta.
+    auto hits_or = tbl.VectorSearch(ctx.txn_, "idx_v",
+                                    v_target.value.varchar_value, 1, 32);
+    ASSERT_TRUE(hits_or.HasValue()) << hits_or.GetStatus();
+    ASSERT_EQ(hits_or.Value().size(), 1U);
+    EXPECT_EQ(hits_or.Value()[0].first[0].value.int_value, 1);
+
+    // Search index postings must contain row 1's relocated position.
+    ASSERT_EQ(tbl.SearchIndexCount(), 1U);
+    const Index& sidx = tbl.GetSearchIndex(0);
+    auto cands_or = CollectSearchCandidates(ctx.txn_, sidx, "zephyr", 1024);
+    ASSERT_TRUE(cands_or.HasValue()) << cands_or.GetStatus();
+    bool found_row1 = false;
+    for (const RowPosition& rp : cands_or.Value().positions) {
+      auto r = tbl.Read(ctx.txn_, rp);
+      if (r.HasValue() && r.Value()[0].value.int_value == 1) {
+        found_row1 = true;
+        EXPECT_NE(rp, target_pos);
+      }
+    }
+    EXPECT_TRUE(found_row1);
+  }
 }
 
 }  // namespace tinylamb

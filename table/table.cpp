@@ -124,6 +124,15 @@ Status Table::CreateIndex(Transaction& txn, const IndexSchema& idx) {
   // index forever (and a UNIQUE index could accept their duplicate keys).
   // Bracket the build with the same layout-generation gate ANALYZE uses.
   const uint64_t generation = LayoutGeneration();
+  if (txn.HasCommitsAfterSnapshot()) {
+    // A concurrent commit published after this transaction's snapshot was
+    // frozen may already be reflected in `generation`, so the build scan would
+    // miss its rows while the post-scan and PreCommit generation checks pass.
+    return StatusError(
+        StatusCode::kConflicts,
+        "table snapshot is stale due to concurrent commits while starting "
+        "CREATE INDEX; retry");
+  }
   page_id_t root_pid = 0;
   {
     ASSIGN_OR_RETURN(
@@ -275,6 +284,15 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
   // build scan runs is invisible to the scan, so its postings would be
   // missing forever.
   const uint64_t generation = LayoutGeneration();
+  if (txn.HasCommitsAfterSnapshot()) {
+    // A concurrent commit published after this transaction's snapshot was
+    // frozen may already be reflected in `generation`, so the build scan would
+    // miss its rows while the post-scan and PreCommit generation checks pass.
+    return StatusError(
+        StatusCode::kConflicts,
+        "table snapshot is stale due to concurrent commits while starting "
+        "CREATE INDEX; retry");
+  }
   page_id_t root_pid = 0;
   {
     ASSIGN_OR_RETURN(
@@ -377,6 +395,15 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
     std::atomic_thread_fence(std::memory_order_seq_cst);
   }
   const uint64_t generation = LayoutGeneration();
+  if (txn.HasCommitsAfterSnapshot()) {
+    // A concurrent commit published after this transaction's snapshot was
+    // frozen may already be reflected in `generation`, so the build scan would
+    // miss its rows while the post-scan and PreCommit generation checks pass.
+    return StatusError(
+        StatusCode::kConflicts,
+        "table snapshot is stale due to concurrent commits while starting "
+        "CREATE INDEX; retry");
+  }
   const slot_t col_slot = idx.key_[0];
   const uint16_t dim = col.VectorDimension();
   std::vector<std::pair<RowPosition, std::string>> rows;
@@ -476,9 +503,21 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     graph = built;
     built_generation = rebuild_generation;
     if (incarnation_state_ != nullptr &&
-        LayoutGeneration() == rebuild_generation && txn.WriteSetEmpty()) {
-      incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
-                                                 rebuild_generation);
+        LayoutGeneration() == rebuild_generation && txn.WriteSetEmpty() &&
+        !txn.HasCommitsAfterSnapshot()) {
+      // Only publish a lazily rebuilt graph when no commit after txn's
+      // snapshot could have been omitted from the scan and no uncommitted
+      // writer can hold an earlier-generation delta that `built_generation`
+      // would exclude.
+      if (txn.HasAnyPageVersionChains()) {
+        txn.SweepCommittedVersionChains();
+      }
+      if (!txn.HasAnyPageVersionChains() &&
+          LayoutGeneration() == rebuild_generation &&
+          !txn.HasCommitsAfterSnapshot()) {
+        incarnation_state_->SetVectorIndexGraphRaw(entry->sc.name_, graph,
+                                                   rebuild_generation);
+      }
     }
     rebuilt_now = true;
   }
@@ -2096,6 +2135,20 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
     const Status restore_status =
         restore_physical_row(new_pos, /*target_was_inserted=*/true);
     reinstate_old_keys(indexes_.size(), new_pos);
+    // The original row was physically relocated from pos to new_pos: record
+    // vector deltas for both slots and insert search postings for original_row
+    // at new_pos so a subsequent COMMIT does not leave it invisible.
+    mutation.RecordVectorDelta(pos);
+    if (new_pos != pos) {
+      mutation.RecordVectorDelta(new_pos);
+      for (const Index& idx : search_indexes_) {
+        const Status search_st = IndexInsert(txn, idx, original_row, new_pos);
+        if (search_st != Status::kSuccess) {
+          LogCompensationFailure(txn, "update-rollback search postings",
+                                 search_st);
+        }
+      }
+    }
     return contextualize(
         restore_status == Status::kSuccess ? failure : restore_status,
         "relocation index update");

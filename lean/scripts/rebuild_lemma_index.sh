@@ -3,43 +3,27 @@
 #
 # The index is a generated artifact under the gitignored .lake/ directory.
 # lemma_search.py warns when sources are newer than the index; run this script
-# to refresh it. `lake build` is required first so DumpLemmaIndex.lean sees
-# up-to-date oleans for every proof module it imports.
+# to refresh it. Minimal root modules are discovered dynamically from all
+# TinylambOpt.* sources so no module can be silently excluded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.elan/bin:$PATH"
 
-MODULES=(
-  TinylambOpt
-  TinylambOpt.ResearchProofs.Compression.Text_All
-  TinylambOpt.ResearchProofs.Frontiers.WorkloadBases_All
-  TinylambOpt.ResearchProofs.Atlas.RangePlans_All
-  TinylambOpt.ResearchProofs.StorageExecution.AllGoalProofs
-  TinylambOpt.ResearchProofs.JitFrontiers.AllGoalProofs
-  TinylambOpt.ResearchProofs.EngineBoundaries.AllGoalProofs
-  TinylambOpt.ResearchProofs.LayerContracts.AllGoalProofs
-  TinylambOpt.ResearchProofs.ResourcePolicies.AllGoalProofs
-  TinylambOpt.ResearchProofs.QueryRewrites.AllGoalProofs
-  TinylambOpt.ProposedProofs.BenchmarkRematch.AllGoalProofs
-  TinylambOpt.ResearchProofs.ClickBenchLayout.AllGoalProofs
-  TinylambOpt.ResearchProofs.BenchmarkRematch.AllGoalProofs
-  TinylambOpt.ResearchProofs.November26.AllGoalProofs
-  TinylambOpt.ResearchProofs.Batch5.AllGoalProofs
-  TinylambOpt.ResearchProofs.ClickstreamLayout.AllGoalProofs
-  TinylambOpt.ResearchProofs.EngineDecisions.AllGoalProofs
-  TinylambOpt.ResearchProofs.RestartRaces.AllGoalProofs
-  TinylambOpt.ResearchProofs.JitKernels.AllGoalProofs
-  TinylambOpt.ResearchProofs.ProposedGoals.ClickBench.AllGoalProofs
-  TinylambOpt.ResearchProofs.ProposedGoals.TpcdsPart2.AllGoalProofs
-  TinylambOpt.ResearchProofs.DatabaseCorrectness.AllGoalProofs
-  TinylambOpt.ResearchProofs.S3Durability.AllGoalProofs
-)
+mkdir -p .lake/lemma_index
+ROOTS_FILE=".lake/lemma_index/roots.txt"
+python3 scripts/build_lemma_index.py --list-roots > "${ROOTS_FILE}"
+mapfile -t MODULES < "${ROOTS_FILE}"
 
-echo "[1/3] lake build (${#MODULES[@]} modules)"
+if [[ ${#MODULES[@]} -eq 0 ]]; then
+  echo "error: no TinylambOpt modules discovered" >&2
+  exit 1
+fi
+
+echo "[1/3] lake build (${#MODULES[@]} root modules)"
 lake build "${MODULES[@]}"
 
 echo "[2/3] dump kernel types -> .lake/lemma_index/raw.jsonl"
-lake env lean DumpLemmaIndex.lean
+lake env lean --run DumpLemmaIndex.lean "${ROOTS_FILE}"
 
 echo "[3/3] build sqlite index"
 python3 scripts/build_lemma_index.py

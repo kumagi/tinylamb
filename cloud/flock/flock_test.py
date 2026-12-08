@@ -468,6 +468,97 @@ class FlockTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_local_top_k_bound_rejects_aliased_projection_and_mismatched_order_col(self):
+        class _Column:
+            def __init__(self, name, table="", db="", catalog="", alias=""):
+                self.name = name
+                self.table = table
+                self.db = db
+                self.catalog = catalog
+                self.alias = alias
+
+        class _Alias:
+            def __init__(self, this, alias):
+                self.this = this
+                self.alias = alias
+
+        class _Star:
+            def __init__(self, **args):
+                self.args = args
+
+        class _Literal:
+            def __init__(self, val):
+                self.this = str(val)
+                self.is_int = True
+
+        class _Node:
+            def __init__(self, **args):
+                self.args = args
+                self.expressions = args.get("expressions", [])
+                self.expression = args.get("expression")
+                self.this = args.get("this")
+
+            def find_all(self, cls):
+                if cls is _Star:
+                    return [e for e in self.expressions if isinstance(e, _Star)]
+                return []
+
+        class _Exp:
+            Column = _Column
+            Star = _Star
+            Literal = _Literal
+
+            def __getattr__(self, name):
+                return type(name, (), {})
+
+        sqlglot_mod = ModuleType("sqlglot")
+        sqlglot_mod.exp = _Exp()
+        sqlglot_mod.parse = lambda *a, **kw: []
+        sqlglot_mod.parse_one = lambda *a, **kw: None
+        opt_mod = ModuleType("sqlglot.optimizer")
+        scope_mod = ModuleType("sqlglot.optimizer.scope")
+        scope_mod.traverse_scope = lambda *a, **kw: []
+        stubs = {
+            "sqlglot": sqlglot_mod,
+            "sqlglot.optimizer": opt_mod,
+            "sqlglot.optimizer.scope": scope_mod,
+        }
+        with patch.dict(sys.modules, stubs):
+            sys.modules.pop("catalog_snapshot", None)
+            import catalog_snapshot as cs
+
+            limit2 = _Node(expression=_Literal(2))
+            order_b = _Node(expressions=[_Node(this=_Column("b"))])
+            plain = _Node(
+                expressions=[_Column("a"), _Column("b")],
+                from_=_Node(),
+                order=order_b,
+                limit=limit2,
+            )
+            aliased = _Node(
+                expressions=[_Alias(_Column("a"), "b"), _Column("c")],
+                from_=_Node(),
+                order=order_b,
+                limit=limit2,
+            )
+            col_with_alias = _Node(
+                expressions=[_Column("a", alias="b"), _Column("c")],
+                from_=_Node(),
+                order=order_b,
+                limit=limit2,
+            )
+            bad_qualifier = _Node(
+                expressions=[_Column("a"), _Column("b")],
+                from_=_Node(),
+                order=_Node(expressions=[_Node(this=_Column("b", table="other"))]),
+                limit=limit2,
+            )
+            self.assertEqual(cs.local_top_k_bound(plain, available={"a", "b"}, source_alias="t"), 2)
+            self.assertIsNone(cs.local_top_k_bound(aliased, available={"a", "b", "c"}, source_alias="t"))
+            self.assertIsNone(cs.local_top_k_bound(col_with_alias, available={"a", "b", "c"}, source_alias="t"))
+            self.assertIsNone(cs.local_top_k_bound(bad_qualifier, available={"a", "b"}, source_alias="t"))
+            self.assertIsNone(cs.local_top_k_bound(plain, available={"a"}, source_alias="t"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3031,9 +3031,15 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
   // GROUP BY col) WHERE ranking <= K)` (where 1 <= K is TRUE and <same> matches
   // `stmt`'s own base tables + non-subquery predicates) into `col IS NOT NULL`.
   if (stmt->WhereClause() && !stmt->Sources().empty()) {
+    struct CanonicalBaseInfo {
+      std::string sig;
+      std::unordered_map<std::string, std::string> alias_to_tbl;
+      size_t table_count = 0;
+      std::string single_table;
+    };
     auto canonical_base_sig = [](const SelectStatement& s,
                                  const Expression* skip_conj,
-                                 std::string* sig_out) -> bool {
+                                 CanonicalBaseInfo* out) -> bool {
       std::unordered_map<std::string, std::string> alias_to_tbl;
       std::vector<std::string> tbl_multiset;
       tbl_multiset.reserve(s.Sources().size());
@@ -3118,8 +3124,27 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
       for (const std::string& p : norm_preds) {
         sig += p + "&";
       }
-      *sig_out = std::move(sig);
+      out->sig = std::move(sig);
+      out->alias_to_tbl = std::move(alias_to_tbl);
+      out->table_count = tbl_multiset.size();
+      out->single_table =
+          tbl_multiset.size() == 1 ? tbl_multiset[0] : std::string();
       return true;
+    };
+    auto resolve_canonical_col =
+        [](const ColumnName& cn,
+           const CanonicalBaseInfo& info) -> std::optional<std::string> {
+      if (!cn.schema.empty()) {
+        const auto it = info.alias_to_tbl.find(LoweredStarName(cn.schema));
+        if (it == info.alias_to_tbl.end()) {
+          return std::nullopt;
+        }
+        return it->second + "." + LoweredStarName(cn.name);
+      }
+      if (info.table_count == 1) {
+        return info.single_table + "." + LoweredStarName(cn.name);
+      }
+      return LoweredStarName(cn.name);
     };
 
     std::vector<Expression> conjs = SplitConjuncts(stmt->WhereClause());
@@ -3134,8 +3159,8 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
           qexp.Query() == nullptr) {
         continue;
       }
-      const std::string outer_col_low =
-          LoweredStarName(qexp.Test()->AsColumnValue().GetColumnName().name);
+      const ColumnName& outer_col =
+          qexp.Test()->AsColumnValue().GetColumnName();
       const SelectStatement* cur_sq = qexp.Query().get();
       // Unwrap `SELECT s_state FROM (<inner>) tmp1 WHERE ranking <= 5` when
       // `ranking` in `<inner>` is ConstantValue(1) and `1 <= 5` folds to true!
@@ -3148,23 +3173,34 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
           cur_sq->SelectList()[0].expression &&
           cur_sq->SelectList()[0].expression->Type() == TypeTag::kColumnValue) {
         const SelectStatement& inner_sq = *cur_sq->Sources()[0].query;
-        const std::string proj_nm = cur_sq->SelectList()[0]
-                                        .expression->AsColumnValue()
-                                        .GetColumnName()
-                                        .name;
+        const ColumnName& proj_col =
+            cur_sq->SelectList()[0].expression->AsColumnValue().GetColumnName();
+        if (!proj_col.schema.empty() &&
+            (cur_sq->Sources()[0].alias.empty() ||
+             !IdentifierEquals(proj_col.schema, cur_sq->Sources()[0].alias))) {
+          continue;
+        }
+        const std::string& proj_nm = proj_col.name;
         std::unordered_map<std::string, Expression> const_cols;
-        std::string inner_key_col;
+        std::optional<ColumnName> inner_key_col;
+        bool ambiguous_inner_key = false;
         for (size_t i = 0; i < inner_sq.SelectList().size(); ++i) {
           const std::string inm =
               InferSelectItemOutputName(inner_sq.SelectList()[i], i);
           const Expression& ie = inner_sq.SelectList()[i].expression;
-          if (IdentifierEquals(inm, proj_nm) && ie &&
-              ie->Type() == TypeTag::kColumnValue) {
-            inner_key_col =
-                LoweredStarName(ie->AsColumnValue().GetColumnName().name);
+          if (IdentifierEquals(inm, proj_nm)) {
+            if (inner_key_col.has_value() || !ie ||
+                ie->Type() != TypeTag::kColumnValue) {
+              ambiguous_inner_key = true;
+              break;
+            }
+            inner_key_col = ie->AsColumnValue().GetColumnName();
           } else if (ie && ie->Type() == TypeTag::kConstantValue) {
             const_cols.emplace(LoweredStarName(inm), ie);
           }
+        }
+        if (ambiguous_inner_key || !inner_key_col.has_value()) {
+          continue;
         }
         bool wrapper_true = !cur_sq->WhereClause();
         if (cur_sq->WhereClause() && !const_cols.empty()) {
@@ -3186,23 +3222,31 @@ bool FoldSingletonRankInStatement(  // NOLINT(misc-no-recursion)
             wrapper_true = true;
           }
         }
-        if (wrapper_true && inner_key_col == outer_col_low &&
-            inner_sq.GroupBy().size() == 1 && !inner_sq.Having() &&
-            !inner_sq.Qualify() && !inner_sq.HasLimit() &&
+        if (wrapper_true && inner_sq.GroupBy().size() == 1 &&
+            !inner_sq.Having() && !inner_sq.Qualify() && !inner_sq.HasLimit() &&
             inner_sq.Offset() == 0 && inner_sq.UnionAll().empty() &&
             inner_sq.GetSetOperationTree() == nullptr &&
             inner_sq.GroupBy()[0] &&
-            inner_sq.GroupBy()[0]->Type() == TypeTag::kColumnValue &&
-            LoweredStarName(
-                inner_sq.GroupBy()[0]->AsColumnValue().GetColumnName().name) ==
-                outer_col_low) {
-          std::string outer_sig;
-          std::string inner_sig;
-          if (canonical_base_sig(*stmt, &cj, &outer_sig) &&
-              canonical_base_sig(inner_sq, nullptr, &inner_sig) &&
-              outer_sig == inner_sig) {
-            cj = UnaryExpressionExp(qexp.Test(), UnaryOperation::kIsNotNull);
-            where_changed = true;
+            inner_sq.GroupBy()[0]->Type() == TypeTag::kColumnValue) {
+          CanonicalBaseInfo outer_info;
+          CanonicalBaseInfo inner_info;
+          if (canonical_base_sig(*stmt, &cj, &outer_info) &&
+              canonical_base_sig(inner_sq, nullptr, &inner_info) &&
+              outer_info.sig == inner_info.sig) {
+            const std::optional<std::string> outer_key =
+                resolve_canonical_col(outer_col, outer_info);
+            const std::optional<std::string> inner_proj_key =
+                resolve_canonical_col(*inner_key_col, inner_info);
+            const std::optional<std::string> inner_gb_key =
+                resolve_canonical_col(
+                    inner_sq.GroupBy()[0]->AsColumnValue().GetColumnName(),
+                    inner_info);
+            if (outer_key.has_value() && inner_proj_key.has_value() &&
+                inner_gb_key.has_value() && *outer_key == *inner_proj_key &&
+                *outer_key == *inner_gb_key) {
+              cj = UnaryExpressionExp(qexp.Test(), UnaryOperation::kIsNotNull);
+              where_changed = true;
+            }
           }
         }
       }

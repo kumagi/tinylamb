@@ -858,4 +858,250 @@ TEST_F(WindowSpillTest, SkewedPartitionEvaluatesGroupsOffsetAndExcludeFrames) {
   budget.ResetTestKnobs();
 }
 
+TEST_F(WindowSpillTest,
+       PartitionStreamFlushSorterFailureDoesNotDropPartitionOnRetry) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema in_schema("ps_sort_fail", {Column("p", ValueType::kInt64),
+                                          Column("o", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "ps_sort_fail_out",
+      {Column("p", ValueType::kInt64), Column("o", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("s1", ValueType::kInt64),
+       Column("s2", ValueType::kInt64)});
+
+  auto w1 = std::make_shared<WindowFunctionCallExpression>();
+  w1->function = "SUM";
+  w1->args = {ColumnValueExp("v")};
+  w1->partition_by = {ColumnValueExp("p")};
+  w1->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp("o"), .ascending = true}};
+
+  auto w2 = std::make_shared<WindowFunctionCallExpression>();
+  w2->function = "SUM";
+  w2->args = {ColumnValueExp("v")};
+  w2->partition_by = {ColumnValueExp("p")};
+  w2->order_by = {
+      WindowOrderTerm{.expression = ColumnValueExp("o"), .ascending = false}};
+
+  const std::vector<NamedExpression> outputs{{"s1", w1}, {"s2", w2}};
+  const std::vector<Row> rows{
+      Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{30})}),
+      Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{40})}),
+  };
+
+  bool saw_injected_failure = false;
+  for (uint64_t countdown = 1; countdown <= 16; ++countdown) {
+    budget.ResetTestKnobs();
+    budget.SetTestOpMemoryBytes(size_t{64} << 10);
+    budget.SetTestAlwaysSpill(true);
+
+    OocWindowSink sink(in_schema, out_schema, outputs,
+                       /*preserve_input_order=*/true,
+                       /*spill_capable_plan=*/true,
+                       /*plan_memory_budget_bytes=*/0,
+                       /*input_partition_ordered=*/true);
+    PipelineContext pctx(context_.get(), QueryMemoryGrant{});
+    ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+    DataChunk chunk;
+    for (const Row& r : rows) {
+      chunk.Append(r, RowPosition());
+    }
+    ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+    ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+
+    budget.SetTestSpillIoFailCountdown(countdown);
+    auto first = sink.Finalize(&pctx);
+    budget.SetTestSpillIoFailCountdown(0);
+    if (first.HasValue()) {
+      continue;
+    }
+    saw_injected_failure = true;
+
+    // Retrying Finalize after a sorter-drain spill failure must never silently
+    // succeed with a dropped partition.
+    auto retry = sink.Finalize(&pctx);
+    if (retry.HasValue()) {
+      auto src = retry.MoveValue();
+      ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+      std::vector<Row> actual;
+      DataChunk out_chunk;
+      while (true) {
+        auto has_or = src->NextBatch(&pctx, &out_chunk, 64);
+        ASSERT_TRUE(has_or.HasValue()) << has_or.GetStatus().GetMessage();
+        if (!has_or.Value()) {
+          break;
+        }
+        for (size_t i = 0; i < out_chunk.Size(); ++i) {
+          actual.push_back(out_chunk.RowAt(i));
+        }
+      }
+      EXPECT_EQ(actual.size(), rows.size()) << "countdown=" << countdown;
+    } else {
+      EXPECT_NE(retry.GetStatus(), Status::kSuccess);
+    }
+  }
+  budget.ResetTestKnobs();
+  EXPECT_TRUE(saw_injected_failure);
+}
+
+TEST_F(WindowSpillTest,
+       PartitionStreamInMemoryAppendFailureDoesNotCorruptOnRetry) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema in_schema("ps_mem_fail", {Column("p", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64),
+                                         Column("pad", ValueType::kVarChar)});
+  const Schema out_schema(
+      "ps_mem_fail_out",
+      {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("pad", ValueType::kVarChar), Column("s", ValueType::kInt64)});
+
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "SUM";
+  call->args = {ColumnValueExp("v")};
+  call->partition_by = {ColumnValueExp("p")};
+  const std::vector<NamedExpression> outputs{{"s", call}};
+
+  std::vector<Row> rows;
+  uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  for (int64_t i = 0; i < 96; ++i) {
+    std::string payload(2048, '\0');
+    for (char& ch : payload) {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      ch = static_cast<char>('!' + ((rng * 0x2545f4914f6cdd1dULL) % 90));
+    }
+    rows.push_back(
+        Row({Value(int64_t{1}), Value(i + 1), Value(std::move(payload))}));
+  }
+
+  bool saw_append_failure = false;
+  for (uint64_t countdown = 1; countdown <= 12; ++countdown) {
+    budget.ResetTestKnobs();
+    budget.SetTestOpMemoryBytes(size_t{512} << 10);
+    OocWindowSink sink(in_schema, out_schema, outputs,
+                       /*preserve_input_order=*/true,
+                       /*spill_capable_plan=*/false,
+                       /*plan_memory_budget_bytes=*/0,
+                       /*input_partition_ordered=*/true);
+    PipelineContext pctx(context_.get(), QueryMemoryGrant{});
+    ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+    DataChunk chunk;
+    for (const Row& r : rows) {
+      chunk.Append(r, RowPosition());
+    }
+    ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+    ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+
+    // Force streamed_output_store_ to spill during in-memory AppendRow and
+    // inject a spill I/O failure mid-partition.
+    budget.SetTestAlwaysSpill(true);
+    budget.SetTestSpillIoFailCountdown(countdown);
+    auto first = sink.Finalize(&pctx);
+    budget.SetTestSpillIoFailCountdown(0);
+    if (first.HasValue()) {
+      continue;
+    }
+
+    // If failure occurred during AppendRow (before StreamedPartitionCount
+    // incremented), retrying Finalize must fail with the recorded error instead
+    // of re-evaluating partially-emptied cur_part_rows_ and duplicating rows.
+    auto retry = sink.Finalize(&pctx);
+    if (sink.StreamedPartitionCount() == 0) {
+      saw_append_failure = true;
+      EXPECT_FALSE(retry.HasValue()) << "countdown=" << countdown;
+    } else if (retry.HasValue()) {
+      auto src = retry.MoveValue();
+      ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+      std::vector<Row> actual;
+      DataChunk out_chunk;
+      while (true) {
+        auto has_or = src->NextBatch(&pctx, &out_chunk, 64);
+        ASSERT_TRUE(has_or.HasValue()) << has_or.GetStatus().GetMessage();
+        if (!has_or.Value()) {
+          break;
+        }
+        for (size_t i = 0; i < out_chunk.Size(); ++i) {
+          actual.push_back(out_chunk.RowAt(i));
+        }
+      }
+      EXPECT_EQ(actual.size(), rows.size()) << "countdown=" << countdown;
+    }
+  }
+  budget.ResetTestKnobs();
+  EXPECT_TRUE(saw_append_failure);
+}
+
+TEST_F(WindowSpillTest,
+       OocWindowStreamSourceLoadNextPartitionFailureDoesNotCorruptLookahead) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const Schema in_schema("src_la_fail", {Column("p", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64),
+                                         Column("pad", ValueType::kVarChar)});
+  const Schema out_schema(
+      "src_la_fail_out",
+      {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("pad", ValueType::kVarChar), Column("s", ValueType::kInt64)});
+
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "SUM";
+  call->args = {ColumnValueExp("v")};
+  call->partition_by = {ColumnValueExp("p")};
+  const std::vector<NamedExpression> outputs{{"s", call}};
+
+  std::vector<Row> rows;
+  const std::string payload(512, 'y');
+  for (int64_t p = 1; p <= 2; ++p) {
+    for (int64_t i = 0; i < 6; ++i) {
+      rows.push_back(
+          Row({Value(p), Value(i + 1), Value(std::string(payload))}));
+    }
+  }
+
+  bool saw_injected_failure = false;
+  for (uint64_t countdown = 1; countdown <= 12; ++countdown) {
+    budget.ResetTestKnobs();
+    budget.SetTestOpMemoryBytes(size_t{64} << 10);
+    budget.SetTestAlwaysSpill(true);
+
+    OocWindowSink sink(in_schema, out_schema, outputs,
+                       /*preserve_input_order=*/false,
+                       /*spill_capable_plan=*/true);
+    PipelineContext pctx(context_.get(), QueryMemoryGrant{});
+    ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+    DataChunk chunk;
+    for (const Row& r : rows) {
+      chunk.Append(r, RowPosition());
+    }
+    ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+    ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+    auto src_or = sink.Finalize(&pctx);
+    ASSERT_TRUE(src_or.HasValue()) << src_or.GetStatus().GetMessage();
+    auto src = src_or.MoveValue();
+    ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+
+    budget.SetTestSpillIoFailCountdown(countdown);
+    DataChunk out_chunk;
+    StatusOr<bool> first = src->NextBatch(&pctx, &out_chunk, 64);
+    budget.SetTestSpillIoFailCountdown(0);
+    if (first.HasValue()) {
+      continue;
+    }
+    saw_injected_failure = true;
+
+    // Retrying NextBatch after LoadNextPartition failed on push_row must fail
+    // cleanly rather than reading a moved-from lookahead_row_.
+    StatusOr<bool> retry = src->NextBatch(&pctx, &out_chunk, 64);
+    EXPECT_FALSE(retry.HasValue()) << "countdown=" << countdown;
+  }
+  budget.ResetTestKnobs();
+  EXPECT_TRUE(saw_injected_failure);
+}
+
 }  // namespace tinylamb

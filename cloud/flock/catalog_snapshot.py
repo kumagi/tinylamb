@@ -262,7 +262,8 @@ def local_scan_plan(tree, src, shard, columns, predicate):
         col.name.lower() in available and not col.db and not col.catalog
         and (not col.table or col.table.lower() == src.alias_or_name.lower())
         for col in term.find_all(exp.Column))]
-    bound = local_top_k_bound(tree) if len(pushed) == len(terms) and len(list(tree.find_all(exp.Select))) == 1 else None
+    bound = (local_top_k_bound(tree, available=available, source_alias=src.alias_or_name)
+             if len(pushed) == len(terms) and len(list(tree.find_all(exp.Select))) == 1 else None)
     if bound is None and not pushed:
         return None
     source = src.copy()
@@ -279,18 +280,25 @@ def local_scan_plan(tree, src, shard, columns, predicate):
     return "filtered-scan", mapper.sql("bigquery")
 
 
-def local_top_k_bound(tree):
+def local_top_k_bound(tree, *, available=None, source_alias=None):
     allowed = {"expressions", "from_", "where", "order", "limit", "offset"}
     if (not tree.args.get("limit") or not tree.args.get("order")
             or any(value and key not in allowed for key, value in tree.args.items())):
         return None
     # Changing the projection must not rebind an ORDER BY alias or ordinal.
-    if any(not isinstance(item, (exp.Column, exp.Star)) for item in tree.expressions):
+    if any(not isinstance(item, (exp.Column, exp.Star)) or getattr(item, "alias", "")
+           for item in tree.expressions):
         return None
     if any(any(star.args.values()) for star in tree.find_all(exp.Star)):
         return None
-    if any(not isinstance(term.this, exp.Column) for term in tree.args["order"].expressions):
-        return None
+    for term in tree.args["order"].expressions:
+        col = term.this
+        if not isinstance(col, exp.Column) or col.db or col.catalog:
+            return None
+        if available is not None and col.name.lower() not in available:
+            return None
+        if source_alias is not None and col.table and col.table.lower() != source_alias.lower():
+            return None
     local_limit = 0
     for key in ("limit", "offset"):
         clause = tree.args.get(key)

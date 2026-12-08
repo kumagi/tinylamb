@@ -324,11 +324,13 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
   const auto push_ck = [&](std::unordered_set<std::string> ck) {
     PushCandidateKey(props, &seen_ck_keys, std::move(ck));
   };
-  // Cross-type numeric equality (INT64 vs DOUBLE around 2^53) is not
-  // transitive; merging mismatched catalog types into one equivalence class
-  // can make inferred inequalities wrong (Lean:
-  // `cpp_cross_type_int64_double_nontransitive_bug`). Only proven-same or
-  // unknown types may be merged, for both selection and join equalities.
+  // Cross-type numeric equality (INT64 vs DOUBLE around 2^53) and mixed-
+  // collation string equality (e.g. case-insensitive vs binary/plain VARCHAR)
+  // are not substitutable under inferred filters; merging mismatched catalog
+  // types or collations into one equivalence class can make inferred predicates
+  // wrong (Lean: `cpp_cross_type_int64_double_nontransitive_bug`). Only
+  // proven-same or unknown types/collations may be merged, for both selection
+  // and join equalities.
   const auto columns_proven_mismatched_type = [&](const ColumnName& c1,
                                                   const ColumnName& c2) {
     // The catalog is keyed by relation identity, including query aliases.
@@ -368,7 +370,8 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
            (first->Type() != second->Type() ||
             first->IsUnsigned() != second->IsUnsigned() ||
             first->IsInterval() != second->IsInterval() ||
-            first->GetTextDomain() != second->GetTextDomain());
+            first->GetTextDomain() != second->GetTextDomain() ||
+            first->GetCollation() != second->GetCollation());
   };
 
   if (group.expressions.empty()) {
@@ -1913,9 +1916,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
     if (expression.operation == LogicalOperator::kTopN &&
         child_properties.size() == 1 && !child_properties[0].ordering.empty() &&
         !topn_had_explicit_collation) {
-      child_properties[0].collation = std::string(CollationName(
-          CollationOfColumnsInMemo(memo_, expression.children[0],
-                                   child_properties[0].ordering)));
+      child_properties[0].collation =
+          std::string(CollationName(CollationOfColumnsInMemo(
+              memo_, expression.children[0], child_properties[0].ordering)));
     }
     std::vector<std::vector<PhysicalProperties>> property_sets{
         child_properties};
@@ -1935,9 +1938,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
           partial[0].sort_nulls_first.resize(prefix);
         }
         if (!topn_had_explicit_collation) {
-          partial[0].collation = std::string(CollationName(
-              CollationOfColumnsInMemo(memo_, expression.children[0],
-                                       partial[0].ordering)));
+          partial[0].collation =
+              std::string(CollationName(CollationOfColumnsInMemo(
+                  memo_, expression.children[0], partial[0].ordering)));
         }
         property_sets.push_back(std::move(partial));
       }
@@ -1973,9 +1976,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
             expression.operation == LogicalOperator::kSort
                 ? expression.sort_nulls_first
                 : std::vector<std::optional<bool>>(keys.size(), true);
-        ordered[0].collation = std::string(CollationName(
-            CollationOfColumnsInMemo(memo_, expression.children[0],
-                                     ordered[0].ordering)));
+        ordered[0].collation =
+            std::string(CollationName(CollationOfColumnsInMemo(
+                memo_, expression.children[0], ordered[0].ordering)));
         if (std::ranges::find(property_sets, ordered) == property_sets.end()) {
           property_sets.push_back(std::move(ordered));
         }

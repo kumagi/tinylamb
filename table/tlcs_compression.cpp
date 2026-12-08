@@ -676,12 +676,14 @@ bool DecodeTemporalTextRow(std::span<const uint8_t> encoded, uint32_t row,
 // 3. Sorted Front-Coded Block Dictionary + Bit-Packed IDs
 // ============================================================================
 
+constexpr size_t kMaxFrontDictDecodedBytes = 64ULL * 1024ULL * 1024ULL;
+
 bool TryEncodeVarCharFrontDict(std::span<const char> bytes,
                                std::span<const uint32_t> ends,
                                const uint8_t* nulls, uint32_t n,
                                std::vector<uint8_t>* out) {
   out->clear();
-  if (n < 16 || ends.size() != n) {
+  if (n < 16 || ends.size() != n || bytes.size() > kMaxFrontDictDecodedBytes) {
     return false;
   }
   const size_t raw_total = bytes.size() + (static_cast<size_t>(n) * 4ULL);
@@ -795,13 +797,14 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
   if (bw != expected_bw || bw > 32U) {
     return false;
   }
-  dict_ends->resize(dict_size);
-  dict_bytes->Ensure(std::max<size_t>(encoded.size() * 2U, 4096U));
-  size_t written = 0;
-  uint32_t prev_begin = 0;
-  uint32_t prev_len = 0;
+  const size_t entries_start = pos;
   const uint8_t* const enc_ptr = encoded.data();
   const size_t enc_size = encoded.size();
+  // Validate the front-coded dictionary and bound its expanded size BEFORE
+  // allocating scratch storage so a crafted LCP chain cannot force a multi-GiB
+  // allocation from a small payload.
+  size_t total_dict_bytes = 0;
+  uint32_t scan_prev_len = 0;
   for (uint32_t i = 0; i < dict_size; ++i) {
     uint32_t lcp = 0;
     uint32_t suffix_len = 0;
@@ -812,43 +815,49 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
     if (i == 0 && lcp != 0) {
       return false;
     }
-    if (i > 0 && lcp > prev_len) {
+    if (i > 0 && (lcp > scan_prev_len || suffix_len == 0)) {
       return false;
     }
     if (suffix_len > enc_size - pos) {
       return false;
     }
     const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
-    if (cur_len > std::numeric_limits<uint32_t>::max() - written) {
+    if (cur_len > kMaxFrontDictDecodedBytes - total_dict_bytes) {
       return false;
     }
-    if (written + cur_len > dict_bytes->capacity) {
-      const size_t new_cap =
-          std::max(written + cur_len, dict_bytes->capacity * 2U);
-      // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
-      auto next = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
-      if (written > 0) {
-        std::memcpy(next.get(), dict_bytes->data.get(), written);
-      }
-      dict_bytes->data = std::move(next);
-      dict_bytes->capacity = new_cap;
-    }
+    pos += suffix_len;
+    scan_prev_len = static_cast<uint32_t>(cur_len);
+    total_dict_bytes += cur_len;
+  }
+  const size_t expected_id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
+  if (enc_size - pos != expected_id_bytes) {
+    return false;
+  }
+
+  dict_ends->resize(dict_size);
+  if (total_dict_bytes > 0) {
+    dict_bytes->Ensure(total_dict_bytes);
+  }
+  size_t copy_pos = entries_start;
+  size_t written = 0;
+  uint32_t prev_begin = 0;
+  for (uint32_t i = 0; i < dict_size; ++i) {
+    uint32_t lcp = 0;
+    uint32_t suffix_len = 0;
+    (void)ReadVarU32Fast(encoded, &copy_pos, &lcp);
+    (void)ReadVarU32Fast(encoded, &copy_pos, &suffix_len);
+    const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
     uint8_t* const dst = dict_bytes->data.get() + written;
     if (lcp > 0) {
       std::memcpy(dst, dict_bytes->data.get() + prev_begin, lcp);
     }
     if (suffix_len > 0) {
-      std::memcpy(dst + lcp, enc_ptr + pos, suffix_len);
-      pos += suffix_len;
+      std::memcpy(dst + lcp, enc_ptr + copy_pos, suffix_len);
+      copy_pos += suffix_len;
     }
     prev_begin = static_cast<uint32_t>(written);
-    prev_len = static_cast<uint32_t>(cur_len);
     written += cur_len;
     (*dict_ends)[i] = static_cast<uint32_t>(written);
-  }
-  const size_t expected_id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-  if (enc_size - pos != expected_id_bytes) {
-    return false;
   }
   *dict_size_out = dict_size;
   *bw_out = bw;
@@ -881,6 +890,7 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
     thread_local std::vector<uint32_t> dict_lens;
     dict_lens.resize(dict_size);
     uint32_t prev_len = 0;
+    size_t total_dict_bytes = 0;
     for (uint32_t i = 0; i < dict_size; ++i) {
       uint32_t lcp = 0;
       uint32_t suffix_len = 0;
@@ -891,16 +901,20 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
       if (i == 0 && lcp != 0) {
         return false;
       }
-      if (i > 0 && lcp > prev_len) {
+      if (i > 0 && (lcp > prev_len || suffix_len == 0)) {
         return false;
       }
       if (suffix_len > encoded.size() - pos) {
         return false;
       }
       pos += suffix_len;
-      const uint32_t cur_len = lcp + suffix_len;
-      dict_lens[i] = cur_len;
-      prev_len = cur_len;
+      const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
+      if (cur_len > kMaxFrontDictDecodedBytes - total_dict_bytes) {
+        return false;
+      }
+      total_dict_bytes += cur_len;
+      dict_lens[i] = static_cast<uint32_t>(cur_len);
+      prev_len = static_cast<uint32_t>(cur_len);
     }
     const size_t expected_id_bytes =
         (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
@@ -924,7 +938,7 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
         return false;
       }
       total += dlens[id];
-      if (total > std::numeric_limits<uint32_t>::max()) {
+      if (total > kMaxFrontDictDecodedBytes) {
         return false;
       }
       ends_dst[r] = static_cast<uint32_t>(total);
@@ -981,7 +995,7 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
         return false;
       }
     }
-    if (total_bytes > std::numeric_limits<uint32_t>::max()) {
+    if (total_bytes > kMaxFrontDictDecodedBytes) {
       dict_bytes.TrimIfLarge();
       return false;
     }
@@ -1029,7 +1043,7 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
     ids_dst[r] = id;
     const uint32_t d_begin = id == 0 ? 0U : dends[id - 1];
     total_bytes += dends[id] - d_begin;
-    if (total_bytes > std::numeric_limits<uint32_t>::max()) {
+    if (total_bytes > kMaxFrontDictDecodedBytes) {
       dict_bytes.TrimIfLarge();
       return false;
     }

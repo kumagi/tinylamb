@@ -591,32 +591,166 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
     return Status::kSuccess;
   };
-  // Reverse-FK checks (parent -> child NO ACTION) for UPSERT/REPLACE must use
-  // statement-end semantics matching UPDATE::Execute: a parent key vacated by
-  // one row and re-supplied by a later row in the same statement (e.g. a swap
-  // or replace+insert) is still present at statement end and must not be
-  // falsely rejected. Materialize the source only when reverse-FK checks can
-  // actually trigger (UPSERT/REPLACE on a referenced table).
+  // Reverse-FK checks (parent -> child NO ACTION) for UPSERT/REPLACE/ON
+  // CONFLICT DO UPDATE must use statement-end semantics matching
+  // UPDATE::Execute: a parent key vacated by one row and re-supplied by a later
+  // row in the same statement (e.g. a swap or replace+insert) is still present
+  // at statement end and must not be falsely rejected. Materialize the source
+  // only when reverse-FK checks can actually trigger on a referenced table.
+  struct ReverseFkUpdate {
+    RowPosition pos;
+    const Row* old_row{nullptr};
+    const Row* final_row{nullptr};
+  };
+  const auto verify_reverse_fk_checks =
+      [&](const std::vector<ReverseFkUpdate>& updates,
+          const std::vector<const Row*>& post_rows) -> Status {
+    if (updates.empty()) {
+      return Status::kSuccess;
+    }
+    for (const ReferencedByCheck& check : ref_checks_) {
+      std::unordered_set<std::string> supplied_keys;
+      for (const Row* post_row : post_rows) {
+        if (check.parent_offset < post_row->values_.size() &&
+            !(*post_row)[check.parent_offset].IsNull()) {
+          supplied_keys.insert(
+              ForeignKeyString((*post_row)[check.parent_offset]));
+        }
+      }
+      std::unordered_map<std::string, std::pair<Value, size_t>> vacated_keys;
+      for (const ReverseFkUpdate& upd : updates) {
+        if (check.parent_offset >= upd.old_row->values_.size() ||
+            check.parent_offset >= upd.final_row->values_.size()) {
+          continue;
+        }
+        const Value& old_key = (*upd.old_row)[check.parent_offset];
+        const Value& new_key = (*upd.final_row)[check.parent_offset];
+        if (old_key.IsNull() || old_key == new_key) {
+          continue;
+        }
+        const std::string old_key_str = ForeignKeyString(old_key);
+        if (supplied_keys.contains(old_key_str)) {
+          continue;
+        }
+        auto [it, _] = vacated_keys.emplace(old_key_str,
+                                            std::make_pair(old_key, size_t{0}));
+        ++it->second.second;
+      }
+      if (vacated_keys.empty()) {
+        continue;
+      }
+      if (check.parent_offset >= target_->GetSchema().ColumnCount()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "referenced key offset exceeds target schema width");
+      }
+      // A non-unique referenced column may still have untouched rows with
+      // the same key; a snapshot occurrence beyond the number being changed
+      // proves the key still exists at statement end.
+      if (!target_->GetSchema()
+               .GetColumn(check.parent_offset)
+               .GetConstraint()
+               .IsUnique()) {
+        const std::vector<slot_t> projection{
+            static_cast<slot_t>(check.parent_offset)};
+        auto current = target_->BeginFullScan(*txn_, projection);
+        size_t steps = 0;
+        for (; current.IsValid(); ++current) {
+          if ((++steps & 255U) == 0 && txn_->HasStatementTimeout()) {
+            RETURN_IF_FAIL(txn_->CheckStatementTimeout());
+          }
+          const Row& parent = *current;
+          if (parent.values_.empty() || parent[0].IsNull()) {
+            continue;
+          }
+          auto found = vacated_keys.find(ForeignKeyString(parent[0]));
+          if (found == vacated_keys.end()) {
+            continue;
+          }
+          if (found->second.second > 0) {
+            --found->second.second;
+            continue;
+          }
+          vacated_keys.erase(found);
+          if (vacated_keys.empty()) {
+            break;
+          }
+        }
+        RETURN_IF_FAIL(current.GetStatus());
+      }
+      if (vacated_keys.empty()) {
+        continue;
+      }
+      const bool self_ref = is_self_reference(check.child);
+      ASSIGN_OR_RETURN(
+          std::optional<std::string>, referenced,
+          FindReferencedParentKey(
+              *check.child, *txn_, check.child_offset,
+              [&](const std::function<Status(const Value&)>& emit) -> Status {
+                for (const auto& [_, val_and_count] : vacated_keys) {
+                  RETURN_IF_FAIL(emit(val_and_count.first));
+                }
+                return Status::kSuccess;
+              },
+              [&](const std::function<Status(const RowPosition&)>& emit)
+                  -> Status {
+                if (!self_ref) {
+                  return Status::kSuccess;
+                }
+                for (const ReverseFkUpdate& upd : updates) {
+                  RETURN_IF_FAIL(emit(upd.pos));
+                }
+                return Status::kSuccess;
+              }));
+      if (referenced.has_value()) {
+        return StatusError(
+            StatusCode::kConflicts,
+            "insert on table " + target_name +
+                " violates foreign key constraint (referenced by " +
+                std::string(check.child->GetSchema().Name()) + ")");
+      }
+      if (self_ref) {
+        for (const Row* post_row : post_rows) {
+          if (check.child_offset < post_row->values_.size()) {
+            const Value& child_key = (*post_row)[check.child_offset];
+            if (!child_key.IsNull() &&
+                vacated_keys.contains(ForeignKeyString(child_key))) {
+              return StatusError(
+                  StatusCode::kConflicts,
+                  "insert on table " + target_name +
+                      " violates foreign key constraint (referenced by " +
+                      std::string(check.child->GetSchema().Name()) + ")");
+            }
+          }
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
   std::vector<Row> materialized_rows;
-  const bool use_materialized_rows =
-      !ref_checks_.empty() && (mode_ == InsertExecutionMode::kUpsert ||
-                               mode_ == InsertExecutionMode::kReplace);
-  if (use_materialized_rows) {
+  bool use_materialized_rows = false;
+  const auto materialize_source_rows = [&]() -> Status {
+    if (use_materialized_rows) {
+      return Status::kSuccess;
+    }
     uint64_t mat_steps = 0;
     DataChunk mat_batch;
     while (src_->NextBatch(&mat_batch) != 0) {
       for (size_t i = 0; i < mat_batch.Size(); ++i) {
         if ((++mat_steps & 255U) == 0 && txn_->HasStatementTimeout()) {
-          const Status ts = txn_->CheckStatementTimeout();
-          if (ts != Status::kSuccess) {
-            return FailWith(ts);
-          }
+          RETURN_IF_FAIL(txn_->CheckStatementTimeout());
         }
         materialized_rows.push_back(mat_batch.RowAt(i));
       }
     }
-    if (src_->GetStatus() != Status::kSuccess) {
-      return FailWith(src_->GetStatus());
+    RETURN_IF_FAIL(src_->GetStatus());
+    use_materialized_rows = true;
+    return Status::kSuccess;
+  };
+  if (!ref_checks_.empty() && (mode_ == InsertExecutionMode::kUpsert ||
+                               mode_ == InsertExecutionMode::kReplace)) {
+    if (const Status mat_st = materialize_source_rows();
+        mat_st != Status::kSuccess) {
+      return FailWith(mat_st);
     }
     std::unordered_map<std::string, Row> simulated_rows;
     std::unordered_map<std::string, std::pair<RowPosition, Row>>
@@ -676,150 +810,26 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       }
     }
     if (!updated_existing.empty()) {
-      for (const ReferencedByCheck& check : ref_checks_) {
-        std::unordered_set<std::string> supplied_keys;
-        const auto record_supplied = [&](const Row& post_row) {
-          if (check.parent_offset < post_row.values_.size() &&
-              !post_row[check.parent_offset].IsNull()) {
-            supplied_keys.insert(
-                ForeignKeyString(post_row[check.parent_offset]));
-          }
-        };
-        for (const auto& [_, post_row] : simulated_rows) {
-          record_supplied(post_row);
-        }
-        for (const Row& post_row : new_without_key) {
-          record_supplied(post_row);
-        }
-        std::unordered_map<std::string, std::pair<Value, size_t>> vacated_keys;
-        for (const auto& [key, pos_and_old] : updated_existing) {
-          const Row& old_row = pos_and_old.second;
-          const Row& final_row = simulated_rows.at(key);
-          if (check.parent_offset >= old_row.values_.size() ||
-              check.parent_offset >= final_row.values_.size()) {
-            continue;
-          }
-          const Value& old_key = old_row[check.parent_offset];
-          const Value& new_key = final_row[check.parent_offset];
-          if (old_key.IsNull() || old_key == new_key) {
-            continue;
-          }
-          const std::string old_key_str = ForeignKeyString(old_key);
-          if (supplied_keys.contains(old_key_str)) {
-            continue;
-          }
-          auto [it, _] = vacated_keys.emplace(
-              old_key_str, std::make_pair(old_key, size_t{0}));
-          ++it->second.second;
-        }
-        if (vacated_keys.empty()) {
-          continue;
-        }
-        if (check.parent_offset >= target_->GetSchema().ColumnCount()) {
-          return FailWith(
-              StatusError(StatusCode::kCorrupt,
-                          "referenced key offset exceeds target schema width"));
-        }
-        // A non-unique referenced column may still have untouched rows with
-        // the same key; a snapshot occurrence beyond the number being changed
-        // proves the key still exists at statement end.
-        if (!target_->GetSchema()
-                 .GetColumn(check.parent_offset)
-                 .GetConstraint()
-                 .IsUnique()) {
-          const std::vector<slot_t> projection{
-              static_cast<slot_t>(check.parent_offset)};
-          auto current = target_->BeginFullScan(*txn_, projection);
-          size_t steps = 0;
-          for (; current.IsValid(); ++current) {
-            if ((++steps & 255U) == 0 && txn_->HasStatementTimeout()) {
-              const Status ts = txn_->CheckStatementTimeout();
-              if (ts != Status::kSuccess) {
-                return FailWith(ts);
-              }
-            }
-            const Row& parent = *current;
-            if (parent.values_.empty() || parent[0].IsNull()) {
-              continue;
-            }
-            auto found = vacated_keys.find(ForeignKeyString(parent[0]));
-            if (found == vacated_keys.end()) {
-              continue;
-            }
-            if (found->second.second > 0) {
-              --found->second.second;
-              continue;
-            }
-            vacated_keys.erase(found);
-            if (vacated_keys.empty()) {
-              break;
-            }
-          }
-          if (current.GetStatus() != Status::kSuccess) {
-            return FailWith(current.GetStatus());
-          }
-        }
-        if (vacated_keys.empty()) {
-          continue;
-        }
-        const bool self_ref = is_self_reference(check.child);
-        StatusOr<std::optional<std::string>> referenced =
-            FindReferencedParentKey(
-                *check.child, *txn_, check.child_offset,
-                [&](const std::function<Status(const Value&)>& emit) -> Status {
-                  for (const auto& [_, val_and_count] : vacated_keys) {
-                    RETURN_IF_FAIL(emit(val_and_count.first));
-                  }
-                  return Status::kSuccess;
-                },
-                [&](const std::function<Status(const RowPosition&)>& emit)
-                    -> Status {
-                  if (!self_ref) {
-                    return Status::kSuccess;
-                  }
-                  for (const auto& [_, pos_and_old] : updated_existing) {
-                    RETURN_IF_FAIL(emit(pos_and_old.first));
-                  }
-                  return Status::kSuccess;
-                });
-        if (!referenced.HasValue()) {
-          return FailWith(referenced.GetStatus());
-        }
-        if (referenced.Value().has_value()) {
-          return FailWith(StatusError(
-              StatusCode::kConflicts,
-              "insert on table " + target_name +
-                  " violates foreign key constraint (referenced by " +
-                  std::string(check.child->GetSchema().Name()) + ")"));
-        }
-        if (self_ref) {
-          const auto check_self_post = [&](const Row& post_row) -> Status {
-            if (check.child_offset < post_row.values_.size()) {
-              const Value& child_key = post_row[check.child_offset];
-              if (!child_key.IsNull() &&
-                  vacated_keys.contains(ForeignKeyString(child_key))) {
-                return StatusError(
-                    StatusCode::kConflicts,
-                    "insert on table " + target_name +
-                        " violates foreign key constraint (referenced by " +
-                        std::string(check.child->GetSchema().Name()) + ")");
-              }
-            }
-            return Status::kSuccess;
-          };
-          for (const auto& [_, post_row] : simulated_rows) {
-            if (const Status st = check_self_post(post_row);
-                st != Status::kSuccess) {
-              return FailWith(st);
-            }
-          }
-          for (const Row& post_row : new_without_key) {
-            if (const Status st = check_self_post(post_row);
-                st != Status::kSuccess) {
-              return FailWith(st);
-            }
-          }
-        }
+      std::vector<ReverseFkUpdate> updates;
+      updates.reserve(updated_existing.size());
+      for (const auto& [key, pos_and_old] : updated_existing) {
+        updates.push_back(ReverseFkUpdate{
+            .pos = pos_and_old.first,
+            .old_row = &pos_and_old.second,
+            .final_row = &simulated_rows.at(key),
+        });
+      }
+      std::vector<const Row*> post_rows;
+      post_rows.reserve(simulated_rows.size() + new_without_key.size());
+      for (const auto& [_, post_row] : simulated_rows) {
+        post_rows.push_back(&post_row);
+      }
+      for (const Row& post_row : new_without_key) {
+        post_rows.push_back(&post_row);
+      }
+      if (const Status ref_st = verify_reverse_fk_checks(updates, post_rows);
+          ref_st != Status::kSuccess) {
+        return FailWith(ref_st);
       }
     }
   }
@@ -940,6 +950,161 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
       if (!covered) {
         non_target_unique_indexes.push_back(&idx);
       }
+    }
+  }
+  if (!ref_checks_.empty() &&
+      on_conflict_.action == OnConflictExecAction::kDoUpdate &&
+      !conflict_trackers.empty()) {
+    if (const Status mat_st = materialize_source_rows();
+        mat_st != Status::kSuccess) {
+      return FailWith(mat_st);
+    }
+    struct SimOnConflictRow {
+      std::optional<RowPosition> existing_pos;
+      Row old_row;
+      Row current_row;
+      bool modified{false};
+    };
+    UniqueKeyTracker& target_tracker = conflict_trackers.front();
+    std::vector<SimOnConflictRow> sim_rows;
+    std::unordered_map<std::string, size_t> sim_key_to_slot;
+    std::unordered_set<std::string> sim_vacated_keys;
+    const Schema& target_schema = target_->GetSchema();
+    for (const Row& src_row : materialized_rows) {
+      const bool has_conflict_key = target_tracker.HasKeyColumns(src_row);
+      const std::string conflict_key =
+          has_conflict_key ? target_tracker.RowKey(src_row) : std::string();
+      std::optional<size_t> matched_slot;
+      if (has_conflict_key) {
+        if (const auto sim_it = sim_key_to_slot.find(conflict_key);
+            sim_it != sim_key_to_slot.end()) {
+          matched_slot = sim_it->second;
+        } else if (!sim_vacated_keys.contains(conflict_key)) {
+          std::optional<RowPosition> found_pos;
+          if (const Status lk_st =
+                  target_tracker.Lookup(*target_, *txn_, src_row, conflict_key,
+                                        &pk_charge, &found_pos);
+              lk_st != Status::kSuccess) {
+            return FailWith(lk_st);
+          }
+          if (found_pos.has_value()) {
+            StatusOr<Row> existing = target_->Read(*txn_, *found_pos);
+            if (!existing.HasValue()) {
+              return FailWith(existing.GetStatus());
+            }
+            const Row existing_row = existing.MoveValue();
+            const size_t slot = sim_rows.size();
+            sim_rows.push_back(SimOnConflictRow{
+                .existing_pos = *found_pos,
+                .old_row = existing_row,
+                .current_row = existing_row,
+                .modified = false,
+            });
+            sim_key_to_slot[conflict_key] = slot;
+            matched_slot = slot;
+          }
+        }
+      }
+      if (!matched_slot.has_value()) {
+        const size_t slot = sim_rows.size();
+        sim_rows.push_back(SimOnConflictRow{
+            .existing_pos = std::nullopt,
+            .old_row = Row(),
+            .current_row = src_row,
+            .modified = false,
+        });
+        if (has_conflict_key) {
+          sim_vacated_keys.erase(conflict_key);
+          sim_key_to_slot[conflict_key] = slot;
+        }
+        continue;
+      }
+      if (on_conflict_.eval_ctx == nullptr) {
+        return FailWith(StatusError(
+            StatusCode::kInvalidArgument,
+            "ON CONFLICT DO UPDATE requires an evaluation context"));
+      }
+      SimOnConflictRow& entry = sim_rows[*matched_slot];
+      relational_detail::Scope excluded_scope;
+      excluded_scope.row = &src_row;
+      excluded_scope.schema = &excluded_qualified_schema;
+      relational_detail::Scope eval_scope;
+      eval_scope.row = &entry.current_row;
+      eval_scope.schema = &target_qualified_schema;
+      eval_scope.outer = &excluded_scope;
+      if (on_conflict_.where_clause) {
+        StatusOr<Value> where_val = relational_detail::TryEvaluate(
+            on_conflict_.where_clause, eval_scope, nullptr,
+            *on_conflict_.eval_ctx, {});
+        if (!where_val.HasValue()) {
+          return FailWith(where_val.GetStatus());
+        }
+        if (!relational_detail::Truthy(where_val.Value())) {
+          continue;
+        }
+      }
+      Row updated = entry.current_row;
+      for (const auto& [col_offset, value_expr] : on_conflict_.updates) {
+        if (col_offset >= updated.values_.size() ||
+            col_offset >= target_schema.ColumnCount()) {
+          return FailWith(
+              StatusError(StatusCode::kInvalidArgument,
+                          "ON CONFLICT DO UPDATE column out of range"));
+        }
+        const Column& col = target_schema.GetColumn(col_offset);
+        Value val;
+        if (value_expr && value_expr->Type() == TypeTag::kFunctionCallExp &&
+            value_expr->AsFunctionCallExpression().FuncName() ==
+                "__column_default") {
+          val = col.DefaultValue().value_or(Value());
+        } else {
+          StatusOr<Value> evaluated = relational_detail::TryEvaluate(
+              value_expr, eval_scope, nullptr, *on_conflict_.eval_ctx, {});
+          if (!evaluated.HasValue()) {
+            return FailWith(evaluated.GetStatus());
+          }
+          val = evaluated.MoveValue();
+        }
+        if (const Status coerce_st = CoerceColumnValue(col, &val);
+            coerce_st != Status::kSuccess) {
+          return FailWith(coerce_st);
+        }
+        updated[col_offset] = std::move(val);
+      }
+      entry.current_row = std::move(updated);
+      entry.modified = true;
+      if (has_conflict_key) {
+        if (target_tracker.HasKeyColumns(entry.current_row)) {
+          const std::string updated_ckey =
+              target_tracker.RowKey(entry.current_row);
+          if (updated_ckey != conflict_key) {
+            sim_key_to_slot.erase(conflict_key);
+            sim_vacated_keys.insert(conflict_key);
+            sim_vacated_keys.erase(updated_ckey);
+            sim_key_to_slot[updated_ckey] = *matched_slot;
+          }
+        } else {
+          sim_key_to_slot.erase(conflict_key);
+          sim_vacated_keys.insert(conflict_key);
+        }
+      }
+    }
+    std::vector<ReverseFkUpdate> updates;
+    std::vector<const Row*> post_rows;
+    post_rows.reserve(sim_rows.size());
+    for (const SimOnConflictRow& entry : sim_rows) {
+      post_rows.push_back(&entry.current_row);
+      if (entry.existing_pos.has_value() && entry.modified) {
+        updates.push_back(ReverseFkUpdate{
+            .pos = *entry.existing_pos,
+            .old_row = &entry.old_row,
+            .final_row = &entry.current_row,
+        });
+      }
+    }
+    if (const Status ref_st = verify_reverse_fk_checks(updates, post_rows);
+        ref_st != Status::kSuccess) {
+      return FailWith(ref_st);
     }
   }
   const auto emit_returning = [&](const Row& final_row) -> Status {

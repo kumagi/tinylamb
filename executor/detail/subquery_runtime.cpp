@@ -5404,19 +5404,23 @@ StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
         local_quals.insert(AsciiToLower(source.table));
       }
     }
-    // Inside a non-lateral derived table or CTE that has its own table/query
-    // sources, unqualified column names bind locally rather than to outer
-    // tables; including them would pull unrelated outer columns with the same
-    // name into the cache key and defeat correlated apply caching. Always
-    // collect unqualified references from UNNEST expressions (which may
-    // reference outer arrays) and from derived queries without non-UNNEST
-    // sources.
+    // Inside a non-lateral derived table that has its own table/query sources,
+    // unqualified column names bind locally rather than to outer tables;
+    // including them would pull unrelated outer columns with the same name
+    // into the cache key and defeat correlated apply caching. Always collect
+    // unqualified references from UNNEST expressions (which may reference
+    // outer arrays), from derived queries without non-UNNEST sources, and from
+    // subquery-local WITH bodies (whose unqualified names not matched locally
+    // resolve against the enclosing outer scope).
     const bool include_unqualified =
         !in_derived_source || !has_non_unnest_source;
     for (const NamedExpression& item : current.SelectList()) {
       collect_expression(item.expression, include_unqualified, local_quals);
     }
     for (const Expression& item : current.GroupBy()) {
+      collect_expression(item, include_unqualified, local_quals);
+    }
+    for (const Expression& item : current.DistinctOn()) {
       collect_expression(item, include_unqualified, local_quals);
     }
     collect_expression(current.WhereClause(), include_unqualified, local_quals);
@@ -5438,7 +5442,7 @@ StatusOr<std::string> CorrelatedApplyCacheKey(const SelectStatement& statement,
     }
     for (const auto& [_, with_query] : current.WithQueries()) {
       if (with_query != nullptr) {
-        collect_statement(*with_query, /*in_derived_source=*/true);
+        collect_statement(*with_query, /*in_derived_source=*/false);
       }
     }
     for (const auto& branch : current.UnionAll()) {

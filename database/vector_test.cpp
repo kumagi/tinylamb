@@ -1814,5 +1814,207 @@ TEST_F(VectorSqlTest, CreateVectorIndexPreCommitRejectsConcurrentCommit) {
   }
 }
 
+TEST_F(VectorSqlTest, CreateVectorIndexRejectsConcurrentDdlClobber) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_ddl_clobber (id INT64, k INT64, v VECTOR(4))")
+          .HasValue());
+  const std::string payload = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_ddl_clobber");
+    ASSERT_TRUE(tbl_or.HasValue());
+    for (int64_t i = 1; i <= 16; ++i) {
+      Row row({Value(i), Value(i * 10), Value::VectorFromPayload(payload)});
+      ASSERT_TRUE(tbl_or.Value().Insert(ctx.txn_, row).HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto vec_ctx = db_->BeginContext();
+  {
+    auto idx_ctx = db_->BeginContext();
+    ASSERT_EQ(
+        db_->CreateIndex(idx_ctx, "vec_ddl_clobber",
+                         IndexSchema("idx_k", {1}, {}, IndexMode::kNonUnique)),
+        Status::kSuccess);
+    ASSERT_EQ(idx_ctx.PreCommit(), Status::kSuccess);
+  }
+
+  IndexSchema vec_schema("idx_v", {2}, {}, IndexMode::kNonUnique);
+  EXPECT_EQ(db_->CreateVectorIndex(vec_ctx, "vec_ddl_clobber", vec_schema),
+            Status::kConflicts);
+  ASSERT_EQ(vec_ctx.Abort(), Status::kSuccess);
+
+  {
+    auto verify_ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(verify_ctx, "vec_ddl_clobber");
+    ASSERT_TRUE(tbl_or.HasValue());
+    EXPECT_EQ(tbl_or.Value().IndexCount(), 1U);
+    EXPECT_EQ(tbl_or.Value().GetIndex(0).sc_.name_, "idx_k");
+  }
+}
+
+TEST_F(VectorSqlTest, CreateVectorIndexRejectsStaleSnapshotAfterCommit) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_stale_snap (id INT64, v VECTOR(4))").HasValue());
+  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_stale_snap");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                           Value::VectorFromPayload(p1)}))
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto ddl_ctx = db_->BeginContext();
+  {
+    auto writer_ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(writer_ctx, "vec_stale_snap");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_TRUE(
+        tbl_or.Value()
+            .Insert(writer_ctx.txn_,
+                    Row({Value(int64_t{2}), Value::VectorFromPayload(p2)}))
+            .HasValue());
+    ASSERT_EQ(writer_ctx.PreCommit(), Status::kSuccess);
+  }
+
+  IndexSchema vec_schema("vec_stale_idx", {1}, {}, IndexMode::kNonUnique);
+  EXPECT_EQ(db_->CreateVectorIndex(ddl_ctx, "vec_stale_snap", vec_schema),
+            Status::kConflicts);
+  ASSERT_EQ(ddl_ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(VectorSqlTest,
+       VectorSearchLazyRebuildDoesNotPoisonCacheFromStaleSnapshot) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vec_lazy_poison (id INT64, v VECTOR(4))").HasValue());
+  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_lazy_poison");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                           Value::VectorFromPayload(p1)}))
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(
+                  ctx, "vec_lazy_poison",
+                  IndexSchema("v_lazy_idx", {1}, {}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_lazy_poison");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_NE(tbl_or.Value().IncarnationState(), nullptr);
+    tbl_or.Value().IncarnationState()->SetVectorIndexGraphRaw("v_lazy_idx",
+                                                              nullptr, 0);
+  }
+
+  auto stale_reader = db_->BeginReadOnlyContext();
+  {
+    auto writer = db_->BeginContext();
+    auto tbl_or = db_->GetTable(writer, "vec_lazy_poison");
+    ASSERT_TRUE(tbl_or.HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(writer.txn_, Row({Value(int64_t{2}),
+                                              Value::VectorFromPayload(p2)}))
+                    .HasValue());
+    ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    auto tbl_or = db_->GetTable(stale_reader, "vec_lazy_poison");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto stale_hits =
+        tbl_or.Value().VectorSearch(stale_reader.txn_, "v_lazy_idx", p2, 1, 32);
+    ASSERT_TRUE(stale_hits.HasValue()) << stale_hits.GetStatus();
+    ASSERT_EQ(stale_hits.Value().size(), 1U);
+    EXPECT_EQ(stale_hits.Value()[0].first[0].value.int_value, 1);
+  }
+
+  {
+    auto fresh_reader = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(fresh_reader, "vec_lazy_poison");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto fresh_hits =
+        tbl_or.Value().VectorSearch(fresh_reader.txn_, "v_lazy_idx", p2, 1, 32);
+    ASSERT_TRUE(fresh_hits.HasValue()) << fresh_hits.GetStatus();
+    ASSERT_EQ(fresh_hits.Value().size(), 1U);
+    EXPECT_EQ(fresh_hits.Value()[0].first[0].value.int_value, 2);
+  }
+}
+
+TEST_F(VectorSqlTest, TlcsCompactionSkipsVectorIndexedTableAndPreservesSearch) {
+  ASSERT_TRUE(Exec("CREATE TABLE vec_tlcs (id INT64, v VECTOR(4))").HasValue());
+  const std::string p1 = MakePayload({1.0f, 0.0f, 0.0f, 0.0f});
+  const std::string p2 = MakePayload({0.0f, 1.0f, 0.0f, 0.0f});
+  const std::string p3 = MakePayload({0.0f, 0.0f, 1.0f, 0.0f});
+  {
+    auto ctx = db_->BeginContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_tlcs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto r1 = tbl_or.Value().Insert(
+        ctx.txn_, Row({Value(int64_t{1}), Value::VectorFromPayload(p1)}));
+    ASSERT_TRUE(r1.HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(ctx.txn_, Row({Value(int64_t{2}),
+                                           Value::VectorFromPayload(p2)}))
+                    .HasValue());
+    ASSERT_TRUE(tbl_or.Value()
+                    .Insert(ctx.txn_, Row({Value(int64_t{3}),
+                                           Value::VectorFromPayload(p3)}))
+                    .HasValue());
+    ASSERT_EQ(tbl_or.Value().Delete(ctx.txn_, r1.Value()), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto ctx = db_->BeginContext();
+    ASSERT_EQ(db_->CreateVectorIndex(
+                  ctx, "vec_tlcs",
+                  IndexSchema("vec_tlcs_idx", {1}, {}, IndexMode::kNonUnique)),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  {
+    auto ctx = db_->BeginContext();
+    EXPECT_EQ(db_->CompactTableToTlcs(ctx, "vec_tlcs",
+                                      /*write_checkpoint=*/false,
+                                      /*refresh_statistics=*/false),
+              Status::kNotImplemented);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(db_->CompactAllTablesToTlcs(), Status::kSuccess);
+
+  {
+    auto ctx = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ctx, "vec_tlcs");
+    ASSERT_TRUE(tbl_or.HasValue());
+    auto hits2 =
+        tbl_or.Value().VectorSearch(ctx.txn_, "vec_tlcs_idx", p2, 1, 32);
+    ASSERT_TRUE(hits2.HasValue()) << hits2.GetStatus();
+    ASSERT_EQ(hits2.Value().size(), 1U);
+    EXPECT_EQ(hits2.Value()[0].first[0].value.int_value, 2);
+
+    auto hits3 =
+        tbl_or.Value().VectorSearch(ctx.txn_, "vec_tlcs_idx", p3, 1, 32);
+    ASSERT_TRUE(hits3.HasValue()) << hits3.GetStatus();
+    ASSERT_EQ(hits3.Value().size(), 1U);
+    EXPECT_EQ(hits3.Value()[0].first[0].value.int_value, 3);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

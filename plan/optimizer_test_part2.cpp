@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
+#include "plan/index_only_scan_plan.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/skip_scan_distinct_plan.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 
@@ -1604,6 +1607,245 @@ TEST_F(OptimizerTest, ZigZagJoinChoosesTwoOrderedIndexesAndCanFallback) {
   }
   EXPECT_EQ(fallback_executor->GetStatus(), Status::kSuccess);
   EXPECT_EQ(rows, 1000U);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest,
+       SkipScanDistinctRejectsIndexOnlyScanWithResidualPredicate) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, table,
+        rs_->CreateTable(
+            setup, Schema("SkipScanPred", {Column("x", ValueType::kInt64),
+                                           Column("y", ValueType::kInt64)})));
+    for (int64_t i = 1; i <= 4; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        setup, "SkipScanPred",
+        IndexSchema("SkipScanPredIdx", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(setup, "SkipScanPred"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        context.GetTable("SkipScanPred"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        context.GetStats("SkipScanPred"));
+  ASSERT_EQ(table->IndexCount(), 1U);
+  const Index& index = table->GetIndex(0);
+  const Expression mod_predicate = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("SkipScanPred", "x")),
+                          BinaryOperation::kModulo, ConstantValueExp(Value(2))),
+      BinaryOperation::kEquals, ConstantValueExp(Value(0)));
+  const cascades::ImplementationRule* skip_scan_rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "skip_scan_distinct") {
+      skip_scan_rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(skip_scan_rule, nullptr);
+  cascades::Memo memo;
+  const cascades::GroupId child_group = memo.Build({"SkipScanPred"});
+  cascades::LogicalExpression logical;
+  logical.operation = cascades::LogicalOperator::kDistinct;
+  logical.children = {child_group};
+  const auto apply_rule = [&](Expression predicate) {
+    Plan scan = std::make_shared<IndexOnlyScanPlan>(
+        *table, index, *stats, std::vector<Value>{}, std::vector<Value>{},
+        /*ascending=*/true, std::move(predicate));
+    std::vector<cascades::BestPlan> children{cascades::BestPlan{
+        .plan = scan,
+        .estimated_rows = static_cast<double>(scan->EmitRowCount())}};
+    return skip_scan_rule->Apply(memo, child_group, logical, children,
+                                 cascades::PhysicalProperties{},
+                                 cascades::RuleContext::Empty());
+  };
+
+  const auto with_residual = apply_rule(mod_predicate);
+  const auto with_false = apply_rule(ConstantValueExp(Value(false)));
+  const auto with_true = apply_rule(ConstantValueExp(Value(true)));
+
+  EXPECT_TRUE(with_residual.empty());
+  EXPECT_TRUE(with_false.empty());
+  ASSERT_EQ(with_true.size(), 1U);
+  EXPECT_NE(
+      std::dynamic_pointer_cast<SkipScanDistinctPlan>(with_true.front().plan),
+      nullptr);
+
+  QueryData query{
+      {"SkipScanPred"},
+      mod_predicate,
+      {NamedExpression("x", ColumnValueExp(ColumnName("SkipScanPred", "x")))}};
+  query.distinct_ = true;
+  query.order_expressions_ = {ColumnValueExp(ColumnName("SkipScanPred", "x"))};
+  query.order_ascending_ = {true};
+  query.limit_count_ = 10;
+  ASSERT_SUCCESS(query.Rewrite(context));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  Executor executor = plan->EmitExecutor(context);
+  std::vector<int64_t> values;
+  Row row;
+  while (executor->Next(&row, nullptr)) {
+    values.push_back(row[0].value.int_value);
+    row = Row();
+  }
+
+  EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(values, (std::vector<int64_t>{2, 4}));
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
+TEST_F(OptimizerTest,
+       MergeJoinRuleDeclinesMixedCaseInsensitiveAndPlainJoinKeys) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    Column ci_col("k", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column plain_col("k", ValueType::kVarChar);
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, left_ci,
+        rs_->CreateTable(setup, Schema("MergeCiLeft", {ci_col})));
+    ASSERT_SUCCESS(
+        left_ci
+            .Insert(setup.txn_,
+                    Row({Value("a").WithCollation(
+                        static_cast<uint8_t>(Collation::kCaseInsensitive))}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        left_ci
+            .Insert(setup.txn_,
+                    Row({Value("c").WithCollation(
+                        static_cast<uint8_t>(Collation::kCaseInsensitive))}))
+            .GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, right_plain,
+        rs_->CreateTable(setup, Schema("MergePlainRight", {plain_col})));
+    ASSERT_SUCCESS(
+        right_plain.Insert(setup.txn_, Row({Value("B")})).GetStatus());
+    ASSERT_SUCCESS(
+        right_plain.Insert(setup.txn_, Row({Value("a")})).GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, right_ci,
+        rs_->CreateTable(setup, Schema("MergeCiRight", {ci_col})));
+    ASSERT_SUCCESS(
+        right_ci
+            .Insert(setup.txn_,
+                    Row({Value("B").WithCollation(
+                        static_cast<uint8_t>(Collation::kCaseInsensitive))}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        right_ci
+            .Insert(setup.txn_,
+                    Row({Value("A").WithCollation(
+                        static_cast<uint8_t>(Collation::kCaseInsensitive))}))
+            .GetStatus());
+
+    ASSERT_SUCCESS(rs_->RefreshStatistics(setup, "MergeCiLeft"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(setup, "MergePlainRight"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(setup, "MergeCiRight"));
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  TransactionContext context = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left_ci_tbl,
+                        context.GetTable("MergeCiLeft"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_plain_tbl,
+                        context.GetTable("MergePlainRight"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_ci_tbl,
+                        context.GetTable("MergeCiRight"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, left_ci_stats,
+                        context.GetStats("MergeCiLeft"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, right_plain_stats,
+                        context.GetStats("MergePlainRight"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, right_ci_stats,
+                        context.GetStats("MergeCiRight"));
+  const cascades::ImplementationRule* merge_rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "merge_join") {
+      merge_rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(merge_rule, nullptr);
+  const auto apply_merge = [&](const std::string& l_name, const Table& l_tbl,
+                               const TableStatistics& l_stats,
+                               const std::string& r_name, const Table& r_tbl,
+                               const TableStatistics& r_stats) {
+    Plan l_plan = std::make_shared<FullScanPlan>(l_tbl, l_stats);
+    Plan r_plan = std::make_shared<FullScanPlan>(r_tbl, r_stats);
+    cascades::Memo memo;
+    const cascades::GroupId root = memo.Build({l_name, r_name});
+    cascades::LogicalExpression logical;
+    logical.operation = cascades::LogicalOperator::kJoin;
+    logical.children = memo.Get(root).expressions.front().children;
+    logical.predicate = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(l_name, "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(r_name, "k")));
+    std::vector<cascades::BestPlan> children{
+        cascades::BestPlan{
+            .plan = l_plan,
+            .estimated_rows = static_cast<double>(l_plan->EmitRowCount())},
+        cascades::BestPlan{
+            .plan = r_plan,
+            .estimated_rows = static_cast<double>(r_plan->EmitRowCount())}};
+    return merge_rule->Apply(memo, root, logical, children,
+                             cascades::PhysicalProperties{},
+                             cascades::RuleContext::Empty());
+  };
+
+  const auto ci_vs_plain =
+      apply_merge("MergeCiLeft", *left_ci_tbl, *left_ci_stats,
+                  "MergePlainRight", *right_plain_tbl, *right_plain_stats);
+  const auto plain_vs_ci =
+      apply_merge("MergePlainRight", *right_plain_tbl, *right_plain_stats,
+                  "MergeCiLeft", *left_ci_tbl, *left_ci_stats);
+  const auto ci_vs_ci =
+      apply_merge("MergeCiLeft", *left_ci_tbl, *left_ci_stats, "MergeCiRight",
+                  *right_ci_tbl, *right_ci_stats);
+
+  EXPECT_TRUE(ci_vs_plain.empty());
+  EXPECT_TRUE(plain_vs_ci.empty());
+  ASSERT_EQ(ci_vs_ci.size(), 1U);
+  EXPECT_NE(std::dynamic_pointer_cast<MergeJoinPlan>(ci_vs_ci.front().plan),
+            nullptr);
+
+  QueryData query{
+      {"MergeCiLeft", "MergePlainRight"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("MergeCiLeft", "k")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("MergePlainRight", "k"))),
+      {NamedExpression("lk", ColumnValueExp(ColumnName("MergeCiLeft", "k"))),
+       NamedExpression("rk",
+                       ColumnValueExp(ColumnName("MergePlainRight", "k")))}};
+  query.order_expressions_ = {ColumnValueExp(ColumnName("MergeCiLeft", "k"))};
+  query.order_ascending_ = {true};
+  ASSERT_SUCCESS(query.Rewrite(context));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  std::ostringstream dump;
+  dump << *plan;
+  Executor executor = plan->EmitExecutor(context);
+  std::vector<std::pair<std::string, std::string>> pairs;
+  Row row;
+  while (executor->Next(&row, nullptr)) {
+    pairs.emplace_back(std::string(row[0].value.varchar_value),
+                       std::string(row[1].value.varchar_value));
+    row = Row();
+  }
+
+  EXPECT_EQ(dump.str().find("MergeJoin"), std::string::npos) << dump.str();
+  EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(pairs.size(), 1U);
+  EXPECT_EQ(pairs.front(), (std::pair<std::string, std::string>{"a", "a"}));
   ASSERT_SUCCESS(context.PreCommit());
 }
 

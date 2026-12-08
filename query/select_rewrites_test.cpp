@@ -2618,5 +2618,124 @@ TEST_F(SelectRewritesTest, PushOuterSemiJoinDomainSkipsCorrelatedInSubquery) {
   EXPECT_EQ(corr_rows[0][0], Value(int64_t{1}));
 }
 
+TEST_F(SelectRewritesTest,
+       FoldSingletonPartitionRankRejectsDifferentTableSameColumnName) {
+  ASSERT_TRUE(engine_->Execute(*ctx_, "CREATE TABLE fsr_t1 (k INT64, x INT64);")
+                  .HasValue());
+  ASSERT_TRUE(engine_->Execute(*ctx_, "CREATE TABLE fsr_t2 (k INT64, x INT64);")
+                  .HasValue());
+  auto ins1 = engine_->Execute(*ctx_, "INSERT INTO fsr_t1 VALUES (1, 10);");
+  ASSERT_TRUE(ins1.HasValue());
+  ins1.Value().Drain();
+  auto ins2 = engine_->Execute(*ctx_, "INSERT INTO fsr_t2 VALUES (2, 10);");
+  ASSERT_TRUE(ins2.HasValue());
+  ins2.Value().Drain();
+
+  const std::string mismatch_sql =
+      "SELECT b.k FROM fsr_t1 a, fsr_t2 b WHERE a.x = b.x AND b.k IN ("
+      "SELECT k FROM ("
+      "SELECT a2.k, RANK() OVER (PARTITION BY a2.k ORDER BY SUM(a2.x)) AS "
+      "ranking FROM fsr_t1 a2, fsr_t2 b2 WHERE a2.x = b2.x GROUP BY a2.k"
+      ") tmp WHERE ranking <= 5)";
+  const std::string match_sql =
+      "SELECT a.k FROM fsr_t1 a, fsr_t2 b WHERE a.x = b.x AND a.k IN ("
+      "SELECT k FROM ("
+      "SELECT a2.k, RANK() OVER (PARTITION BY a2.k ORDER BY SUM(a2.x)) AS "
+      "ranking FROM fsr_t1 a2, fsr_t2 b2 WHERE a2.x = b2.x GROUP BY a2.k"
+      ") tmp WHERE ranking <= 5)";
+  auto mismatch_stmt = ParseSelect(mismatch_sql);
+  auto match_stmt = ParseSelect(match_sql);
+  ASSERT_NE(mismatch_stmt, nullptr);
+  ASSERT_NE(match_stmt, nullptr);
+
+  FoldSingletonPartitionRankToOne(mismatch_stmt.get());
+  FoldSingletonPartitionRankToOne(match_stmt.get());
+  auto mismatch_res = engine_->Execute(*ctx_, mismatch_sql);
+  auto match_res = engine_->Execute(*ctx_, match_sql);
+
+  ASSERT_NE(mismatch_stmt->WhereClause(), nullptr);
+  EXPECT_NE(mismatch_stmt->WhereClause()->ToString().find("IN"),
+            std::string::npos);
+  ASSERT_TRUE(mismatch_res.HasValue()) << engine_->LastError();
+  EXPECT_TRUE(mismatch_res.Value().Collect().empty());
+
+  ASSERT_NE(match_stmt->WhereClause(), nullptr);
+  EXPECT_EQ(match_stmt->WhereClause()->ToString().find("IN"),
+            std::string::npos);
+  ASSERT_TRUE(match_res.HasValue()) << engine_->LastError();
+  auto match_rows = match_res.Value().Collect();
+  ASSERT_EQ(match_rows.size(), 1U);
+  EXPECT_EQ(match_rows[0][0], Value(int64_t{1}));
+}
+
+TEST_F(SelectRewritesTest,
+       MergeCompatibleUnionBranchesChecksExpandedStarModifiers) {
+  const std::string diff_except_sql =
+      "SELECT t.* EXCEPT(price) FROM items t WHERE t.category = 10 "
+      "UNION ALL "
+      "SELECT t.* EXCEPT(category) FROM items t WHERE t.category = 20";
+  const std::string diff_replace_sql =
+      "SELECT t.* REPLACE(t.price + 1 AS price) FROM items t "
+      "WHERE t.category = 10 "
+      "UNION ALL "
+      "SELECT t.* REPLACE(t.price + 2 AS price) FROM items t "
+      "WHERE t.category = 20";
+  const std::string diff_width_sql =
+      "SELECT t.* EXCEPT(price) FROM items t WHERE t.category = 10 "
+      "UNION ALL "
+      "SELECT t.* EXCEPT(category, price) FROM items t WHERE t.category = 20";
+  const std::string same_except_sql =
+      "SELECT t.* EXCEPT(price) FROM items t WHERE t.category = 10 "
+      "UNION ALL "
+      "SELECT t.* EXCEPT(price) FROM items t WHERE t.category = 20";
+  auto diff_except_stmt = ParseSelect(diff_except_sql);
+  auto diff_replace_stmt = ParseSelect(diff_replace_sql);
+  auto diff_width_stmt = ParseSelect(diff_width_sql);
+  auto same_except_stmt = ParseSelect(same_except_sql);
+  ASSERT_NE(diff_except_stmt, nullptr);
+  ASSERT_NE(diff_replace_stmt, nullptr);
+  ASSERT_NE(diff_width_stmt, nullptr);
+  ASSERT_NE(same_except_stmt, nullptr);
+
+  const bool merged_diff_except =
+      MergeCompatibleUnionBranches(diff_except_stmt.get(), *ctx_);
+  const bool merged_diff_replace =
+      MergeCompatibleUnionBranches(diff_replace_stmt.get(), *ctx_);
+  const bool merged_diff_width =
+      MergeCompatibleUnionBranches(diff_width_stmt.get(), *ctx_);
+  const bool merged_same_except =
+      MergeCompatibleUnionBranches(same_except_stmt.get(), *ctx_);
+  auto diff_except_res = engine_->Execute(*ctx_, diff_except_sql);
+  auto diff_replace_res = engine_->Execute(*ctx_, diff_replace_sql);
+
+  EXPECT_FALSE(merged_diff_except);
+  EXPECT_EQ(diff_except_stmt->UnionAll().size(), 1U);
+  EXPECT_FALSE(merged_diff_replace);
+  EXPECT_EQ(diff_replace_stmt->UnionAll().size(), 1U);
+  EXPECT_FALSE(merged_diff_width);
+  EXPECT_EQ(diff_width_stmt->UnionAll().size(), 1U);
+  EXPECT_TRUE(merged_same_except);
+  EXPECT_TRUE(same_except_stmt->UnionAll().empty());
+
+  ASSERT_TRUE(diff_except_res.HasValue()) << engine_->LastError();
+  auto except_rows = diff_except_res.Value().Collect();
+  std::ranges::sort(except_rows, {},
+                    [](const Row& row) { return row[0].AsInt64(); });
+  EXPECT_EQ(except_rows,
+            (std::vector<Row>{Row({Value(1), Value(10), Value("a")}),
+                              Row({Value(2), Value(10), Value("b")}),
+                              Row({Value(3), Value(300), Value("c")})}));
+
+  ASSERT_TRUE(diff_replace_res.HasValue()) << engine_->LastError();
+  auto replace_rows = diff_replace_res.Value().Collect();
+  std::ranges::sort(replace_rows, {},
+                    [](const Row& row) { return row[0].AsInt64(); });
+  EXPECT_EQ(
+      replace_rows,
+      (std::vector<Row>{Row({Value(1), Value(10), Value(101), Value("a")}),
+                        Row({Value(2), Value(10), Value(201), Value("b")}),
+                        Row({Value(3), Value(20), Value(302), Value("c")})}));
+}
+
 }  // namespace
 }  // namespace tinylamb
