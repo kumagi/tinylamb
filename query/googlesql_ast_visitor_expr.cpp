@@ -3197,31 +3197,63 @@ std::optional<std::string> NormalizeTimestampTextImpl(const std::string& text) {
   const int64_t epoch = platform::TimeGm(&t);
   struct tm utc = {};
   platform::GmTime(epoch, &utc);
-  std::string_view fraction;
-  const size_t dot_pos = text.find('.');
+  int64_t subsecond_nanos = 0;
+  const size_t dot_pos = base_time.find('.');
   if (dot_pos != std::string::npos) {
-    size_t end_digit = dot_pos + 1;
-    while (end_digit < text.size() && text[end_digit] >= '0' &&
-           text[end_digit] <= '9') {
-      ++end_digit;
+    size_t pos = dot_pos + 1;
+    size_t digits = 0;
+    while (pos < base_time.size() && base_time[pos] >= '0' &&
+           base_time[pos] <= '9') {
+      if (digits < 9) {
+        subsecond_nanos = (subsecond_nanos * 10) + (base_time[pos] - '0');
+      }
+      ++digits;
+      ++pos;
     }
-    if (end_digit == dot_pos + 1) {
+    if (digits == 0) {
       // A trailing '.' with no fractional digits would normalize to the
       // malformed "...:00.+00". GoogleSQL rejects that spelling.
       return std::nullopt;
     }
-    fraction = std::string_view(text).substr(dot_pos, end_digit - dot_pos);
+    // Truncate fractional digits past nanoseconds and pad shorter fractions to
+    // 9 digits so literal folding produces the exact same canonical form as
+    // CAST(... AS TIMESTAMP) (0 / 3 / 6 / 9 digits) and GROUP BY / DISTINCT
+    // hashing agrees with timestamp equality.
+    while (digits < 9) {
+      subsecond_nanos *= 10;
+      ++digits;
+    }
   }
-  std::array<char, 32> base{};
-  const int length =
-      snprintf(base.data(), base.size(), "%04d-%02d-%02d %02d:%02d:%02d",
-               utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
-               utc.tm_min, utc.tm_sec);
+  std::array<char, 64> base{};
+  int length = 0;
+  if (subsecond_nanos == 0) {
+    // NOLINTNEXTLINE(cert-err33-c)
+    length = snprintf(base.data(), base.size(), "%04d-%02d-%02d %02d:%02d:%02d",
+                      utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                      utc.tm_hour, utc.tm_min, utc.tm_sec);
+  } else if (subsecond_nanos % 1000000 == 0) {
+    // NOLINTNEXTLINE(cert-err33-c)
+    length = snprintf(base.data(), base.size(),
+                      "%04d-%02d-%02d %02d:%02d:%02d.%03ld", utc.tm_year + 1900,
+                      utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                      utc.tm_sec, static_cast<long>(subsecond_nanos / 1000000));
+  } else if (subsecond_nanos % 1000 == 0) {
+    // NOLINTNEXTLINE(cert-err33-c)
+    length = snprintf(base.data(), base.size(),
+                      "%04d-%02d-%02d %02d:%02d:%02d.%06ld", utc.tm_year + 1900,
+                      utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                      utc.tm_sec, static_cast<long>(subsecond_nanos / 1000));
+  } else {
+    // NOLINTNEXTLINE(cert-err33-c)
+    length = snprintf(base.data(), base.size(),
+                      "%04d-%02d-%02d %02d:%02d:%02d.%09ld", utc.tm_year + 1900,
+                      utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                      utc.tm_sec, static_cast<long>(subsecond_nanos));
+  }
   if (length < 0 || static_cast<size_t>(length) >= base.size()) {
     return std::nullopt;
   }
   std::string normalized(base.data(), static_cast<size_t>(length));
-  normalized.append(fraction);
   normalized += "+00";
   return normalized;
 }

@@ -842,18 +842,28 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       Instant instant;
       instant.seconds = platform::TimeGm(&tm);
       // Fractional seconds compare by VALUE (".5" == ".500000"), not as
-      // digit strings; digits past nanoseconds are truncated.
+      // digit strings. Canonical TIMESTAMP literals and CAST(... AS TIMESTAMP)
+      // carry at most 9 fractional digits (nanoseconds); reject empty
+      // fractions (".") and >9-digit sub-nanosecond strings so raw strings
+      // with extra digits fall back to string comparison and agree with
+      // GROUP BY / COUNT(DISTINCT) hashing.
       size_t pos = 19;
       if (pos < text.size() && text[pos] == '.') {
         ++pos;
+        size_t digits = 0;
         int64_t scale = 100000000;
         while (pos < text.size() &&
                std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
-          if (scale > 0) {
-            instant.nanos += (text[pos] - '0') * scale;
-            scale /= 10;
+          if (digits >= 9) {
+            return std::nullopt;
           }
+          instant.nanos += (text[pos] - '0') * scale;
+          scale /= 10;
+          ++digits;
           ++pos;
+        }
+        if (digits == 0) {
+          return std::nullopt;
         }
       }
       // Only a fractional part and a zone marker may follow the 19-char

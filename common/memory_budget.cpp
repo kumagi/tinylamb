@@ -1185,6 +1185,41 @@ void ProcessMemoryBudget::ResetTestKnobs() noexcept {
   inject_spill_io_fail_countdown_.store(0, std::memory_order_release);
 }
 
+bool ProcessMemoryBudget::TryReserveTempBytes(size_t bytes,
+                                              size_t limit_bytes) noexcept {
+  if (bytes == 0) {
+    return true;
+  }
+  size_t cur = temp_bytes_used_.load(std::memory_order_acquire);
+  while (true) {
+    if (limit_bytes > 0 && (cur > limit_bytes || bytes > limit_bytes - cur)) {
+      return false;
+    }
+    if (bytes > std::numeric_limits<size_t>::max() - cur) {
+      return false;
+    }
+    if (temp_bytes_used_.compare_exchange_weak(cur, cur + bytes,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+      return true;
+    }
+  }
+}
+
+void ProcessMemoryBudget::ReleaseTempBytes(size_t bytes) noexcept {
+  if (bytes == 0) {
+    return;
+  }
+  size_t cur = temp_bytes_used_.load(std::memory_order_acquire);
+  while (cur != 0) {
+    const size_t next = cur > bytes ? cur - bytes : 0;
+    if (temp_bytes_used_.compare_exchange_weak(
+            cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      break;
+    }
+  }
+}
+
 void ProcessMemoryBudget::SetDefaultTempDirectory(
     const std::filesystem::path& dir) {
   std::scoped_lock lk(g_temp_dir_mu);

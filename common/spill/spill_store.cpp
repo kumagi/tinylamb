@@ -118,6 +118,7 @@ SpillStore::~SpillStore() {
   active_blocks_ = 0;
   leaked_blocks_ = 0;
   current_active_bytes_ = 0;
+  SyncGlobalTempReleaseLocked();
   if (fd_ >= 0) {
     // Best-effort close on an unlinked temp file; a destructor has no caller
     // to report a close error to.
@@ -171,6 +172,15 @@ void SpillStore::ReturnBlocksLocked(
   active_blocks_ =
       active_blocks_ > blocks.size() ? active_blocks_ - blocks.size() : 0;
   current_active_bytes_ = (active_blocks_ + leaked_blocks_) * kBlockSize;
+  SyncGlobalTempReleaseLocked();
+}
+
+void SpillStore::SyncGlobalTempReleaseLocked() noexcept {
+  if (global_temp_reserved_bytes_ > current_active_bytes_) {
+    const uint64_t delta = global_temp_reserved_bytes_ - current_active_bytes_;
+    global_temp_reserved_bytes_ = current_active_bytes_;
+    ProcessMemoryBudget::Global().ReleaseTempBytes(static_cast<size_t>(delta));
+  }
 }
 
 void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
@@ -183,6 +193,7 @@ void SpillStore::MaybeTruncateWhenEmptyLocked() noexcept {
   free_blocks_.clear();
   leaked_blocks_ = 0;
   current_active_bytes_ = 0;
+  SyncGlobalTempReleaseLocked();
   next_block_index_ = 0;
   physical_file_bytes_ = 0;
 }
@@ -340,6 +351,21 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     } catch (const std::bad_alloc&) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "spill store append plan allocation failed");
+    }
+    if (needed_blocks > 0 && options_.use_global_temp_limit) {
+      const size_t needed_bytes = needed_blocks * kBlockSize;
+      const size_t global_limit_raw =
+          ProcessMemoryBudget::Global().TempLimitBytes();
+      const size_t global_limit =
+          global_limit_raw > 0
+              ? (((global_limit_raw - 1) / kBlockSize) + 1) * kBlockSize
+              : 0;
+      if (!ProcessMemoryBudget::Global().TryReserveTempBytes(needed_bytes,
+                                                             global_limit)) {
+        return StatusError(StatusCode::kNoSpace,
+                           "spill store temporary space limit exceeded");
+      }
+      global_temp_reserved_bytes_ += needed_bytes;
     }
     for (size_t i = 0; i < needed_blocks; ++i) {
       if (!free_blocks_.empty()) {

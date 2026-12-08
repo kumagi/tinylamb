@@ -2843,5 +2843,56 @@ TEST_F(PageManagerTest, LsmCompactionUnderConcurrentDestroyStaysClean) {
   EXPECT_TRUE(scan.empty());
 }
 
+TEST_F(PageManagerTest, CompactingCheckpointBoundsDiskFixupVector) {
+  constexpr size_t kNumPages = 600;
+  constexpr size_t kRowsPerPage = 3;
+  std::vector<page_id_t> pids;
+  pids.reserve(kNumPages);
+  // 3 * 4 KiB = 12 KiB per page * 600 pages ~= 7.2 MiB per checkpoint;
+  // 10 overwrite rounds push the blocks file past the 64 MiB compaction
+  // threshold with >80% dead space so `compacted_blocks` fires with >256
+  // disk-backed pages.
+  const std::string payload(4096, 'x');
+
+  {
+    Transaction txn = tm_->Begin();
+    for (size_t i = 0; i < kNumPages; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, pref,
+                            pm_->AllocateNewPage(txn, PageType::kRowPage));
+      pids.push_back(pref->PageID());
+      for (size_t r = 0; r < kRowsPerPage; ++r) {
+        ASSIGN_OR_ASSERT_FAIL(slot_t, slot, pref->Insert(txn, payload));
+        (void)slot;
+      }
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+  }
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+  const std::string updated(4096, 'y');
+  for (int round = 0; round < 11; ++round) {
+    Transaction txn = tm_->Begin();
+    for (size_t i = 0; i < kNumPages; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(PageRef, pref, pm_->GetPage(pids[i]));
+      ASSERT_SUCCESS(pref->Update(txn, 0, updated));
+    }
+    ASSERT_SUCCESS(txn.PreCommit());
+    ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(0));
+    if (pm_->LastCheckpointDiskFixupPeakEntries() > 0) {
+      break;
+    }
+  }
+
+  EXPECT_EQ(pm_->LastCheckpointDiskFixupPeakEntries(), 256U);
+
+  Transaction read_txn = tm_->Begin();
+  for (page_id_t pid : pids) {
+    ASSIGN_OR_ASSERT_FAIL(PageRef, pref, pm_->GetPage(pid));
+    ASSIGN_OR_ASSERT_FAIL(std::string_view, got, pref->Read(read_txn, 0));
+    EXPECT_EQ(got, updated);
+  }
+  ASSERT_SUCCESS(read_txn.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -1063,6 +1063,13 @@ std::string FormatProtoTextScalar(std::string_view raw_token) {
     // INT64 0/1 or the keyword string depending on the producer.
     return token;
   }
+  const std::string lower_token = ToLowerCopy(token);
+  if (lower_token == "nan" || lower_token == "inf" || lower_token == "+inf" ||
+      lower_token == "-inf" || lower_token == "infinity" ||
+      lower_token == "+infinity" || lower_token == "-infinity") {
+    // Non-finite IEEE-754 float literals are bare tokens in proto TEXT.
+    return token;
+  }
   if (token.front() == '"' || token.front() == '\'') {
     // Re-emit quoted tokens canonically double-quoted.
     std::string decoded;
@@ -1160,47 +1167,97 @@ bool IsKnownMessageField(std::string_view lower_name) {
   return kFields.contains(std::string(lower_name));
 }
 
-// Absent enum-typed fields read as their type's first member.  The member
+std::optional<std::string> FirstMemberOfEnumSchema(
+    std::string_view enum_short_name) {
+  for (const EnumSchema& schema : Enums()) {
+    if (NameEquals(schema.short_name, enum_short_name) &&
+        !schema.members.empty()) {
+      return schema.members.front().first;
+    }
+  }
+  return std::nullopt;
+}
+
+bool MessageHasField(const std::string& message_name,
+                     std::string_view field_name) {
+  const auto* fields = FindProtoMessageFields(message_name);
+  if (fields == nullptr) {
+    return false;
+  }
+  for (const ProtoFieldSchema& field : *fields) {
+    if (NameEquals(field.name, field_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Absent enum-typed fields read as their registered enum schema's first
+// member. Unrelated fields' values are never inspected to invent a prefix.
 std::optional<std::string> AbsentEnumDefault(
     std::string_view key, const std::vector<ProtoTextEntry>& entries) {
-  std::string lower = ToLowerCopy(key);
+  if (const auto unique = FindUniqueProtoField(key);
+      unique.has_value() && unique->is_enum) {
+    return FirstMemberOfEnumSchema(unique->type_name);
+  }
+  const std::string lower = ToLowerCopy(key);
   if (lower.find("enum") == std::string::npos) {
     return std::nullopt;
   }
+  // If any entry already stored under this exact key matches a registered
+  // enum schema, use that schema's first member.
   for (const ProtoTextEntry& entry : entries) {
-    if (entry.is_message || entry.name.starts_with("[")) {
+    if (entry.is_message || !NameEquals(entry.name, key)) {
       continue;
     }
-    const std::string_view token = entry.text;
-    if (token.empty() ||
-        (std::isupper(static_cast<unsigned char>(token[0])) == 0)) {
-      continue;
-    }
-    bool member_shaped = true;
-    for (const char c : token) {
-      if (!(IsIdentChar(c))) {
-        member_shaped = false;
-        break;
+    for (const EnumSchema& schema : Enums()) {
+      int64_t ord = 0;
+      if (EnumValueForMember(schema.short_name, entry.text, &ord) &&
+          !schema.members.empty()) {
+        return schema.members.front().first;
       }
     }
-    if (!member_shaped) {
-      continue;
-    }
-    size_t digits = 0;
-    while (digits < token.size() &&
-           (std::isdigit(static_cast<unsigned char>(
-                token[token.size() - 1 - digits])) != 0)) {
-      ++digits;
-    }
-    if (digits == 0 || digits >= token.size()) {
-      continue;
-    }
-    std::string prefix(token.substr(0, token.size() - digits));
-    prefix.push_back('0');
-    return prefix;
   }
+  // Disambiguate `test_enum` between proto2 KitchenSinkPB/KitchenSinkEnumPB
+  // (TestEnum -> TESTENUM0) and Proto3KitchenSink (TestProto3Enum -> ENUM0)
+  // using registered message schemas rather than hardcoding ENUM0 or guessing
+  // prefixes from arbitrary unrelated entries.
   if (lower == "test_enum") {
-    return std::string("ENUM0");
+    bool has_proto2_clue = false;
+    bool all_entries_in_proto3 = true;
+    for (const ProtoTextEntry& entry : entries) {
+      if (entry.name.starts_with("[")) {
+        has_proto2_clue = true;
+        all_entries_in_proto3 = false;
+        continue;
+      }
+      const bool in_proto3 =
+          MessageHasField("googlesql_test.Proto3KitchenSink", entry.name) ||
+          NameEquals(entry.name, "nested_value") ||
+          NameEquals(entry.name, "nested_repeated_value");
+      const bool in_proto2 =
+          MessageHasField("googlesql_test.KitchenSinkPB", entry.name) ||
+          MessageHasField("googlesql_test.KitchenSinkEnumPB", entry.name);
+      if (in_proto2 && !in_proto3) {
+        has_proto2_clue = true;
+      }
+      if (!in_proto3) {
+        all_entries_in_proto3 = false;
+      }
+      if (!entry.is_message && NameEquals(entry.name, "repeated_test_enum")) {
+        int64_t ord = 0;
+        if (EnumValueForMember("TestEnum", entry.text, &ord)) {
+          has_proto2_clue = true;
+        }
+      }
+    }
+    if (has_proto2_clue) {
+      return FirstMemberOfEnumSchema("TestEnum");
+    }
+    if (entries.empty() || all_entries_in_proto3) {
+      return FirstMemberOfEnumSchema("TestProto3Enum");
+    }
+    return FirstMemberOfEnumSchema("TestEnum");
   }
   std::string prefix;
   prefix.reserve(lower.size());
@@ -1316,6 +1373,14 @@ Value NormalizeEnumToken(const std::vector<std::string>& members,
 std::string FormatScalarValueInProtoText(const std::string& type_name,
                                          const std::string& field_name,
                                          const Value& value) {
+  if (value.type == ValueType::kDouble) {
+    if (std::isnan(value.value.double_value)) {
+      return "nan";
+    }
+    if (std::isinf(value.value.double_value)) {
+      return value.value.double_value < 0 ? "-inf" : "inf";
+    }
+  }
   if (value.type == ValueType::kVarChar) {
     const std::string_view text = value.value.varchar_value;
     const std::string key =
@@ -2131,10 +2196,77 @@ bool ReadBase128(std::string_view bytes, size_t* i, uint64_t* out) {
   return false;
 }
 
-}  // namespace
+constexpr int kMaxProtoWireGroupDepth = 64;
 
-std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
-                                                std::string_view bytes) {
+bool SkipProtoWireGroup(std::string_view bytes, size_t* pos, int group_field,
+                        int depth) {
+  if (depth > kMaxProtoWireGroupDepth) {
+    return false;
+  }
+  while (*pos < bytes.size()) {
+    uint64_t tag = 0;
+    if (!ReadBase128(bytes, pos, &tag)) {
+      return false;
+    }
+    const uint64_t wire_field = tag >> 3;
+    if (wire_field == 0 || wire_field > 536870911ULL) {
+      return false;
+    }
+    const int field_number = static_cast<int>(wire_field);
+    const int wire_type = static_cast<int>(tag & 0x7);
+    if (wire_type == 0) {
+      uint64_t dummy = 0;
+      if (!ReadBase128(bytes, pos, &dummy)) {
+        return false;
+      }
+    } else if (wire_type == 1) {
+      if (*pos + 8 > bytes.size()) {
+        return false;
+      }
+      *pos += 8;
+    } else if (wire_type == 2) {
+      uint64_t length = 0;
+      if (!ReadBase128(bytes, pos, &length) || length > bytes.size() - *pos) {
+        return false;
+      }
+      *pos += length;
+    } else if (wire_type == 3) {
+      if (!SkipProtoWireGroup(bytes, pos, field_number, depth + 1)) {
+        return false;
+      }
+    } else if (wire_type == 4) {
+      return field_number == group_field;
+    } else if (wire_type == 5) {
+      if (*pos + 4 > bytes.size()) {
+        return false;
+      }
+      *pos += 4;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+std::string NestedWireTypeName(std::string_view field_name) {
+  if (field_name == "nested_value") {
+    return "googlesql_test.KitchenSinkPB.Nested";
+  }
+  if (field_name == "OptionalGroup") {
+    return "googlesql_test.KitchenSinkPB.OptionalGroup";
+  }
+  if (field_name == "OptionalGroupNested") {
+    return "googlesql_test.KitchenSinkPB.OptionalGroup.OptionalGroupNested";
+  }
+  return {};
+}
+
+std::optional<std::string> DecodeProtoWireBytesImpl(
+    const std::string& type_name, std::string_view bytes, size_t* pos,
+    std::optional<int> end_group_field, int depth) {
+  if (depth > kMaxProtoWireGroupDepth) {
+    return std::nullopt;
+  }
   const auto& maps = WireFieldMaps();
   const auto map_it = maps.find(ToLowerCopy(type_name));
   if (map_it == maps.end()) {
@@ -2144,11 +2276,11 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
   const bool proto2 =
       ToLowerCopy(type_name).find("kitchensinkenumpb") != std::string::npos;
   std::vector<std::pair<std::string, std::string>> entries;
-  entries.reserve(bytes.size());
-  size_t i = 0;
-  while (i < bytes.size()) {
+  entries.reserve(bytes.size() - *pos);
+  bool saw_end_group = false;
+  while (*pos < bytes.size()) {
     uint64_t tag = 0;
-    if (!ReadBase128(bytes, &i, &tag)) {
+    if (!ReadBase128(bytes, pos, &tag)) {
       return std::nullopt;
     }
     const uint64_t wire_field = tag >> 3;
@@ -2157,15 +2289,23 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
     }
     const int field_number = static_cast<int>(wire_field);
     const int wire_type = static_cast<int>(tag & 0x7);
+    if (wire_type == 4) {  // EGROUP
+      if (!end_group_field.has_value() || *end_group_field != field_number) {
+        return std::nullopt;
+      }
+      saw_end_group = true;
+      break;
+    }
     const auto field_it = fields.find(field_number);
     if (wire_type == 1) {
-      if (i + 8 > bytes.size()) {
+      if (*pos + 8 > bytes.size()) {
         return std::nullopt;
       }
       uint64_t bits = 0;
       for (int byte = 0; byte < 8; ++byte) {
-        bits |= static_cast<uint64_t>(static_cast<unsigned char>(bytes[i++]))
-                << (byte * 8);
+        bits |=
+            static_cast<uint64_t>(static_cast<unsigned char>(bytes[(*pos)++]))
+            << (byte * 8);
       }
       if (field_it != fields.end() &&
           std::string_view(field_it->second.name) == "double_val") {
@@ -2195,11 +2335,11 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
     }
     if (wire_type == 2) {
       uint64_t length = 0;
-      if (!ReadBase128(bytes, &i, &length) || length > bytes.size() - i) {
+      if (!ReadBase128(bytes, pos, &length) || length > bytes.size() - *pos) {
         return std::nullopt;
       }
-      const std::string_view nested = bytes.substr(i, length);
-      i += length;
+      const std::string_view nested = bytes.substr(*pos, length);
+      *pos += length;
       if (field_it == fields.end()) {
         continue;
       }
@@ -2216,19 +2356,11 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
         }
         continue;
       }
-      std::string nested_type;
-      if (std::string_view(field_it->second.name) == "nested_value") {
-        nested_type = "googlesql_test.KitchenSinkPB.Nested";
-      } else if (std::string_view(field_it->second.name) == "OptionalGroup") {
-        nested_type = "googlesql_test.KitchenSinkPB.OptionalGroup";
-      } else if (std::string_view(field_it->second.name) ==
-                 "OptionalGroupNested") {
-        nested_type =
-            "googlesql_test.KitchenSinkPB.OptionalGroup.OptionalGroupNested";
-      }
+      const std::string nested_type = NestedWireTypeName(field_it->second.name);
       if (!nested_type.empty()) {
-        std::optional<std::string> decoded =
-            DecodeProtoWireBytes(nested_type, nested);
+        size_t nested_pos = 0;
+        std::optional<std::string> decoded = DecodeProtoWireBytesImpl(
+            nested_type, nested, &nested_pos, std::nullopt, depth + 1);
         if (!decoded.has_value()) {
           return std::nullopt;
         }
@@ -2247,11 +2379,34 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
       }
       continue;
     }
+    if (wire_type == 3) {  // SGROUP
+      const std::string nested_type =
+          field_it != fields.end() ? NestedWireTypeName(field_it->second.name)
+                                   : std::string{};
+      if (!nested_type.empty()) {
+        std::optional<std::string> decoded = DecodeProtoWireBytesImpl(
+            nested_type, bytes, pos, field_number, depth + 1);
+        if (!decoded.has_value()) {
+          return std::nullopt;
+        }
+        entries.emplace_back(field_it->second.name, std::move(*decoded));
+      } else if (!SkipProtoWireGroup(bytes, pos, field_number, depth + 1)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (wire_type == 5) {  // fixed32
+      if (*pos + 4 > bytes.size()) {
+        return std::nullopt;
+      }
+      *pos += 4;
+      continue;
+    }
     if (wire_type != 0) {
       return std::nullopt;
     }
     uint64_t value = 0;
-    if (!ReadBase128(bytes, &i, &value)) {
+    if (!ReadBase128(bytes, pos, &value)) {
       return std::nullopt;
     }
     if (field_it == fields.end()) {
@@ -2283,6 +2438,9 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
       token = IntegerToString(static_cast<int64_t>(value));
     }
     entries.emplace_back(name, std::move(token));
+  }
+  if (end_group_field.has_value() && !saw_end_group) {
+    return std::nullopt;
   }
   // Proto wire decoding may see a singular field more than once.  Scalar
   // fields use the last value, while embedded messages merge their members;
@@ -2334,6 +2492,14 @@ std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
     }
   }
   return out;
+}
+
+}  // namespace
+
+std::optional<std::string> DecodeProtoWireBytes(const std::string& type_name,
+                                                std::string_view bytes) {
+  size_t pos = 0;
+  return DecodeProtoWireBytesImpl(type_name, bytes, &pos, std::nullopt, 0);
 }
 
 StatusOr<bool> TryReadProtoTextField(std::string_view text,

@@ -398,6 +398,11 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
   }
   ASSIGN_OR_RETURN(std::shared_ptr<HnswIndex>, graph,
                    HnswIndex::Build(dim, rows, params));
+  if (LayoutGeneration() != generation) {
+    return StatusError(
+        StatusCode::kConflicts,
+        "table was modified while CREATE VECTOR INDEX was building; retry");
+  }
   VectorIndexEntry entry{
       .sc = idx,
       .dim = dim,
@@ -406,6 +411,8 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
       .graph = std::move(graph),
   };
   vector_indexes_.push_back(std::move(entry));
+  // Extend the freshness bracket until PreCommit so a concurrent DML staged
+  // between graph build and DDL commit is also caught.
   txn.AddLayoutGenerationCheck(incarnation_state_, generation);
   return Status::kSuccess;
 }

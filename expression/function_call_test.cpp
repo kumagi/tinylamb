@@ -2664,5 +2664,60 @@ TEST(FunctionCallTest, SafeCastVectorErrorsNameSafeCastVector) {
             std::string::npos);
 }
 
+TEST_F(ScalarFunctionSqlTest, IcuUnicodeCaseNormalizeAndContainsSubstr) {
+  const auto rows = RunSql(
+      "WITH t AS ("
+      "  SELECT 1 AS id, '\xC3\x9F' AS s UNION ALL "
+      "  SELECT 2, '\xEF\xAC\x81' UNION ALL "
+      "  SELECT 3, '\xC4\xB0' UNION ALL "
+      "  SELECT 4, '\xE2\x85\xA8' UNION ALL "
+      "  SELECT 5, 'e\xCC\x81'"
+      ") "
+      "SELECT id, UPPER(s), LOWER(s), NORMALIZE(s, 'NFKC'), "
+      "NORMALIZE(s, 'NFC'), NORMALIZE_AND_CASEFOLD(s, 'NFKC'), "
+      "CONTAINS_SUBSTR(s, 'ix'), CONTAINS_SUBSTR(s, 'ss') "
+      "FROM t ORDER BY id");
+
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(rows[0][1], Value("SS"));
+  EXPECT_EQ(rows[0][7], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][1], Value("FI"));
+  EXPECT_EQ(rows[1][3], Value("fi"));
+  EXPECT_EQ(rows[2][2], Value(std::string("i\xCC\x87")));
+  EXPECT_EQ(rows[3][3], Value("IX"));
+  EXPECT_EQ(rows[3][5], Value("ix"));
+  EXPECT_EQ(rows[3][6], Value(int64_t{1}));
+  EXPECT_EQ(rows[4][4], Value(std::string("\xC3\xA9")));
+}
+
+TEST_F(ScalarFunctionSqlTest, ProtoNonFiniteDoubleAbsentEnumAndSgroupSql) {
+  const Value nan_plus = Scalar(
+      "SELECT NEW googlesql_test.KitchenSinkPB("
+      "5 AS int64_key_1, 6 AS int64_key_2, "
+      "CAST('nan' AS DOUBLE) AS double_val).double_val + 1.0");
+  EXPECT_EQ(nan_plus.type, ValueType::kDouble);
+  EXPECT_TRUE(std::isnan(nan_plus.value.double_value));
+
+  const Value nan_same = Scalar(
+      "SELECT NEW googlesql_test.KitchenSinkPB("
+      "5 AS int64_key_1, 6 AS int64_key_2, "
+      "CAST('nan' AS DOUBLE) AS double_val).double_val "
+      "IS NOT DISTINCT FROM CAST('nan' AS DOUBLE)");
+  EXPECT_EQ(nan_same, Value(int64_t{1}));
+
+  const Value inf_val = Scalar(
+      "SELECT NEW googlesql_test.KitchenSinkPB("
+      "5 AS int64_key_1, 6 AS int64_key_2, "
+      "CAST('inf' AS DOUBLE) AS double_val).double_val");
+  EXPECT_EQ(inf_val.type, ValueType::kDouble);
+  EXPECT_TRUE(std::isinf(inf_val.value.double_value));
+  EXPECT_GT(inf_val.value.double_value, 0.0);
+
+  const Value absent_enum = Scalar(
+      "SELECT CAST('int64_key_1:5 int64_key_2:6' AS "
+      "googlesql_test.KitchenSinkPB).test_enum");
+  EXPECT_EQ(absent_enum, Value("TESTENUM0"));
+}
+
 }  // namespace
 }  // namespace tinylamb

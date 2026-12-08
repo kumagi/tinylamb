@@ -215,8 +215,12 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
 
   const size_t chunk_bytes = EstimateChunkMemoryBytes(chunk);
   const size_t budget = EffectiveBudgetBytes();
+  const bool arbiter_spill = options_.grant != nullptr &&
+                             options_.grant->SpillRequested() &&
+                             options_.spill_store != nullptr;
   bool need_spill = options_.force_spill ||
-                    ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+                    ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+                    arbiter_spill;
   const size_t resident_limit =
       budget == 0 ? std::numeric_limits<size_t>::max() : budget;
   if (!need_spill &&
@@ -254,6 +258,10 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
     }
     if (grant_cache_) {
       grant_cache_->Release(reserved + extra_reserved);
+      grant_cache_->FlushUnusedCache();
+    }
+    if (arbiter_spill) {
+      (void)options_.grant->ReleaseUnusedGrantForReclaim();
     }
     total_rows_ += chunk_rows;
     return Status::kSuccess;

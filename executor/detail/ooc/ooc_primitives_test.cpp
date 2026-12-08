@@ -1794,5 +1794,46 @@ TEST(SpillableStoreTest, SpillChunkIoFailureAbortsLatchesAndReleasesGrant) {
   EXPECT_EQ(sstore.Seal().GetCode(), StatusCode::kIOError);
 }
 
+TEST(OocPrimitivesTest, SpillableStoreSpillsOnArbiterReclaimRequest) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{8} << 20);
+  QueryMemoryCoordinator coord(&budget);
+  auto grant_or = coord.AcquireGrant(size_t{2} << 20, size_t{256} << 10, 50);
+  ASSERT_TRUE(grant_or.HasValue());
+  QueryMemoryGrant grant = grant_or.MoveValue();
+
+  SpillStore spill_store;
+  SpillableStore sstore(SpillableStore::Options{
+      .spill_store = &spill_store,
+      .memory_budget_bytes = size_t{1} << 20,
+      .grant = &grant,
+      .io_buffer_bytes = size_t{64} << 10,
+      .force_spill = false,
+  });
+
+  DataChunk first;
+  first.Append(Row({Value(std::string(4096, 'a'))}), RowPosition());
+  ASSERT_EQ(sstore.AppendChunk(std::move(first)), Status::kSuccess);
+  EXPECT_FALSE(sstore.Spilled());
+
+  const size_t granted_before = grant.GrantedBytes();
+  Status oom;
+  EXPECT_FALSE(budget.TryReserveWithReclaim(
+      MemoryPoolKind::kQuery,
+      budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &oom));
+  EXPECT_TRUE(grant.SpillRequested());
+
+  DataChunk second;
+  second.Append(Row({Value(std::string(4096, 'b'))}), RowPosition());
+  ASSERT_EQ(sstore.AppendChunk(std::move(second)), Status::kSuccess);
+
+  EXPECT_TRUE(sstore.Spilled());
+  EXPECT_LT(grant.GrantedBytes(), granted_before);
+
+  sstore.Reset();
+  grant.ReleaseGrant();
+  budget.ResetForTest(0);
+}
+
 }  // namespace
 }  // namespace tinylamb

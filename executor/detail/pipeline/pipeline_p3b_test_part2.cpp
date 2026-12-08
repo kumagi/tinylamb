@@ -549,9 +549,9 @@ TEST(PipelineP3bTest,
     }
   }
 
-  // C8: Unsupported GROUPS sliding frame returns kNotImplemented (not OOM).
+  // C8: GROUPS sliding frame on skewed partition evaluates identically to the
+  // in-memory window evaluator instead of returning kNotImplemented (#38431).
   {
-    TestKnobsGuard tight_guard(96ULL << 10);
     std::vector<NamedExpression> grp_out;
     grp_out.emplace_back(
         "grp_sum",
@@ -559,14 +559,34 @@ TEST(PipelineP3bTest,
                        WindowFrameUnit::kGroups, two_prec, cur_row, true));
     Schema grp_schema =
         in_schema + Schema("g_out", {Column("grp_sum", ValueType::kInt64)});
+    std::vector<Row> expected_grp;
+    {
+      TestKnobsGuard oracle_guard(size_t{64} << 20);
+      auto oracle_sink = std::make_shared<OocWindowSink>(
+          in_schema, grp_schema, grp_out, /*preserve_input_order=*/true,
+          /*spill_capable_plan=*/true);
+      Status st;
+      expected_grp =
+          ExecuteSink(grp_schema, input, oracle_sink, &st, nullptr, &txn);
+      ASSERT_EQ(st.GetCode(), StatusCode::kSuccess) << st.GetMessage();
+      EXPECT_FALSE(oracle_sink->Spilled());
+    }
+
+    TestKnobsGuard tight_guard(96ULL << 10);
     auto sink = std::make_shared<OocWindowSink>(in_schema, grp_schema, grp_out,
-                                                /*preserve_input_order=*/false,
+                                                /*preserve_input_order=*/true,
                                                 /*spill_capable_plan=*/true);
     Status st;
     std::vector<Row> out =
         ExecuteSink(grp_schema, input, sink, &st, nullptr, &txn);
-    EXPECT_TRUE(out.empty());
-    EXPECT_EQ(st.GetCode(), StatusCode::kNotImplemented);
+    ASSERT_EQ(st.GetCode(), StatusCode::kSuccess) << st.GetMessage();
+    EXPECT_TRUE(sink->Spilled());
+    ASSERT_EQ(out.size(), expected_grp.size());
+    for (size_t i = 0; i < expected_grp.size(); ++i) {
+      ASSERT_TRUE(RowsApproxEqual(expected_grp[i], out[i]))
+          << "Mismatch at row " << i << ": expected=" << expected_grp[i]
+          << " actual=" << out[i];
+    }
   }
 
   // C7 & C10: Non-spill-capable plan forced by plan budget / tight B_op still

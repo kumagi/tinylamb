@@ -15,6 +15,7 @@
 
 #include "common/incarnation.hpp"
 #include "common/platform/process.hpp"
+#include "common/spill/spill_store.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
@@ -697,6 +698,46 @@ TEST(MemoryBudgetTest, ThreadColumnarReleasedBytesTracksOnlyCallingThread) {
   EXPECT_EQ(after_other - before, 0U);
   EXPECT_EQ(after_self - before, 2048U);
   b.ResetForTest(0);
+}
+
+TEST(MemoryBudgetTest, SpillStoreGlobalTempLimitIsAggregateAcrossInstances) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(0);
+  b.SetTestTempLimitBytes(2 * SpillStore::kBlockSize);
+
+  const std::string one_block(SpillStore::kBlockSize, 'z');
+  {
+    SpillStore store_a;
+    SpillStore store_b;
+    auto seg_a = store_a.AllocateSegment();
+    auto seg_b = store_b.AllocateSegment();
+    ASSERT_TRUE(seg_a.HasValue());
+    ASSERT_TRUE(seg_b.HasValue());
+
+    ASSERT_EQ(store_a.Append(seg_a.Value(), one_block.data(), one_block.size()),
+              Status::kSuccess);
+    ASSERT_EQ(store_b.Append(seg_b.Value(), one_block.data(), one_block.size()),
+              Status::kSuccess);
+    EXPECT_EQ(b.TempBytesUsed(), 2 * SpillStore::kBlockSize);
+
+    // Aggregate cap is reached across both independent stores.
+    EXPECT_EQ(store_a.Append(seg_a.Value(), one_block.data(), one_block.size())
+                  .GetCode(),
+              StatusCode::kNoSpace);
+    EXPECT_EQ(store_b.Append(seg_b.Value(), one_block.data(), one_block.size())
+                  .GetCode(),
+              StatusCode::kNoSpace);
+
+    // Dropping store_a's segment frees global temp space for store_b.
+    store_a.DropSegment(seg_a.Value());
+    EXPECT_EQ(b.TempBytesUsed(), SpillStore::kBlockSize);
+    EXPECT_EQ(store_b.Append(seg_b.Value(), one_block.data(), one_block.size()),
+              Status::kSuccess);
+    EXPECT_EQ(b.TempBytesUsed(), 2 * SpillStore::kBlockSize);
+  }
+
+  EXPECT_EQ(b.TempBytesUsed(), 0U);
+  b.ResetTestKnobs();
 }
 
 }  // namespace tinylamb

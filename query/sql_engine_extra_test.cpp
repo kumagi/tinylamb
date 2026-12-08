@@ -1988,4 +1988,84 @@ TEST_F(SqlEngineExtraTest,
       << fallback_plan;
 }
 
+TEST_F(SqlEngineExtraTest,
+       SubNanosecondTimestampsAgreeAcrossLiteralCastComparisonAndDistinct) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ts_subns (x TIMESTAMP)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ts_subns VALUES "
+         "(TIMESTAMP '2026-01-01 00:00:00.123456789123+00'), "
+         "(TIMESTAMP '2026-01-01 00:00:00.123456789+00'), "
+         "(CAST('2026-01-01 00:00:00.123456789999+00' AS TIMESTAMP))");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE ts_raw_str (s STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ts_raw_str VALUES "
+         "('2026-01-01 00:00:00.123456789123'), "
+         "('2026-01-01 00:00:00.123456789')");
+
+  const std::vector<Row> ts_eq =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT TIMESTAMP '2026-01-01 00:00:00.123456789123+00' = "
+             "TIMESTAMP '2026-01-01 00:00:00.123456789+00', "
+             "TIMESTAMP '2026-01-01 00:00:00.5+00' = "
+             "TIMESTAMP '2026-01-01 00:00:00.500000+00'");
+  const std::vector<Row> ts_distinct =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(DISTINCT x), COUNT(*) FROM ts_subns");
+  const std::vector<Row> ts_grouped =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT x, COUNT(*) FROM ts_subns GROUP BY x");
+  const std::vector<Row> frac_distinct =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(DISTINCT t) FROM UNNEST(["
+             "TIMESTAMP '2026-01-01 00:00:00.5+00', "
+             "TIMESTAMP '2026-01-01 00:00:00.500+00', "
+             "TIMESTAMP '2026-01-01 00:00:00.500000+00']) AS t");
+  const std::vector<Row> raw_str_check = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT COUNT(DISTINCT s), "
+      "('2026-01-01 00:00:00.123456789123' = '2026-01-01 00:00:00.123456789') "
+      "FROM ts_raw_str");
+
+  ASSERT_EQ(ts_eq.size(), 1U);
+  EXPECT_EQ(ts_eq[0][0], Value(true));
+  EXPECT_EQ(ts_eq[0][1], Value(true));
+  ASSERT_EQ(ts_distinct.size(), 1U);
+  EXPECT_EQ(ts_distinct[0][0], Value(int64_t{1}));
+  EXPECT_EQ(ts_distinct[0][1], Value(int64_t{3}));
+  ASSERT_EQ(ts_grouped.size(), 1U);
+  EXPECT_EQ(ts_grouped[0][0], Value("2026-01-01 00:00:00.123456789+00"));
+  EXPECT_EQ(ts_grouped[0][1], Value(int64_t{3}));
+  ASSERT_EQ(frac_distinct.size(), 1U);
+  EXPECT_EQ(frac_distinct[0][0], Value(int64_t{1}));
+  ASSERT_EQ(raw_str_check.size(), 1U);
+  EXPECT_EQ(raw_str_check[0][0], Value(int64_t{2}));
+  EXPECT_EQ(raw_str_check[0][1], Value(false));
+}
+
+TEST_F(SqlEngineExtraTest, StructArrayAggCastDateStarPreservesArrayDateType) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TEMP AGGREGATE FUNCTION BunchOfArgsDate(a ANY TYPE) AS ("
+         "STRUCT(ARRAY_AGG(a) AS aarr, COUNT(a) AS acount, "
+         "MIN(a) AS amin, MAX(a) AS amax))");
+
+  const std::vector<Row> rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT BunchOfArgsDate(CAST(e AS DATE)).* "
+             "FROM UNNEST(['2020-01-01', '2000-02-02', '2022-03-03']) AS e");
+
+  ASSERT_EQ(rows.size(), 1U);
+  ASSERT_EQ(rows[0].values_.size(), 4U);
+  EXPECT_EQ(rows[0][0].type, ValueType::kArray);
+  EXPECT_EQ(rows[0][0].ArrayElementSqlType(), "DATE");
+  ASSERT_EQ(rows[0][0].ArrayElements().size(), 3U);
+  for (const Value& elem : rows[0][0].ArrayElements()) {
+    EXPECT_EQ(elem.type, ValueType::kDate);
+  }
+  EXPECT_EQ(rows[0][1], Value(int64_t{3}));
+  EXPECT_EQ(rows[0][2].type, ValueType::kDate);
+  EXPECT_EQ(rows[0][2].AsString(), "2000-02-02");
+  EXPECT_EQ(rows[0][3].type, ValueType::kDate);
+  EXPECT_EQ(rows[0][3].AsString(), "2022-03-03");
+}
+
 }  // namespace tinylamb

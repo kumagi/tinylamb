@@ -499,6 +499,10 @@ class PageManager {
   [[nodiscard]] uint64_t UncommittedSpillFaults() const noexcept {
     return uncommitted_spill_faults_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] size_t LastCheckpointDiskFixupPeakEntries() const noexcept {
+    return last_checkpoint_disk_fixup_peak_entries_.load(
+        std::memory_order_relaxed);
+  }
   [[nodiscard]] size_t TotalLsmWriteBufferBytes() const noexcept {
     return total_lsm_mem_bytes_.load(std::memory_order_relaxed);
   }
@@ -729,6 +733,7 @@ class PageManager {
   std::unordered_map<page_id_t, uint64_t> uncommitted_spills_;
   std::atomic<uint64_t> uncommitted_spill_evictions_{0};
   std::atomic<uint64_t> uncommitted_spill_faults_{0};
+  std::atomic<size_t> last_checkpoint_disk_fixup_peak_entries_{0};
   [[nodiscard]] std::shared_ptr<SpillStore> GetOrCreateUncommittedSpillStore();
   void DropUncommittedSpillSegment(uint64_t seg_id) noexcept;
   struct ReclaimBridge {

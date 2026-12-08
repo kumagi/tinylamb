@@ -891,5 +891,51 @@ TEST(AnalyticsFactorizedJoinTest, Wave9ProvedKernelsAndSelfJoinBridgeParity) {
   }
 }
 
+TEST(AnalyticsFactorizedJoinTest,
+     FastIntProbeChargesGroupGrowthAndFallsBackUnderTightBudget) {
+  auto db =
+      Database::Create("afj_fast_int_charge_" + RandomString()).MoveValue();
+  SqlEngine eng(*db);
+  ExecDml(&eng, db.get(), "CREATE TABLE dim (k INT64)");
+  ExecDml(&eng, db.get(), "CREATE TABLE fact (k INT64, g INT64, v INT64)");
+  {
+    TransactionContext ctx = db->BeginContext();
+    Table td = db->GetTable(ctx, "dim").MoveValue();
+    Table tf = db->GetTable(ctx, "fact").MoveValue();
+    for (int64_t k = 1; k <= 8; ++k) {
+      ASSERT_TRUE(td.Insert(ctx.txn_, Row({Value(k)})).HasValue());
+    }
+    // High-cardinality INT64 group keys above kDirectGroupKeyLimit (16384)
+    // exercise both direct_gid and int_map growth in the fast INT probe path.
+    for (int64_t i = 0; i < 400; ++i) {
+      const int64_t g = (i < 200) ? i : (20000 + i);
+      ASSERT_TRUE(
+          tf.Insert(ctx.txn_, Row({Value((i % 8) + 1), Value(g), Value(i)}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  const std::string sql =
+      "SELECT f.g, SUM(f.v) AS sv, COUNT(*) AS cnt "
+      "FROM fact f INNER JOIN dim d ON f.k = d.k "
+      "GROUP BY f.g ORDER BY f.g";
+  const auto baseline = RunQuery(&eng, db.get(), sql);
+  ASSERT_EQ(baseline.size(), 400U);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(0);
+  budget.SetTestOpMemoryBytes(size_t{32} << 10);
+  const auto tight = RunQuery(&eng, db.get(), sql);
+  budget.ResetTestKnobs();
+
+  ASSERT_EQ(tight.size(), baseline.size());
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    EXPECT_EQ(tight[i][0], baseline[i][0]);
+    EXPECT_EQ(tight[i][1], baseline[i][1]);
+    EXPECT_EQ(tight[i][2], baseline[i][2]);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

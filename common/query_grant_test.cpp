@@ -226,4 +226,32 @@ TEST(QueryGrantTest, ConstructorsAreNoexceptAndIssueValidToken) {
   EXPECT_FALSE(empty.LifetimeToken().expired());
 }
 
+TEST(QueryGrantTest, SpillableQueryReclaimHookSignalsAndReturnsUnusedGrant) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(size_t{4} << 20);
+  QueryMemoryCoordinator coord(&b);
+
+  auto g1_or = coord.AcquireGrant(size_t{2} << 20, size_t{512} << 10, 50);
+  ASSERT_TRUE(g1_or.HasValue());
+  QueryMemoryGrant g1 = g1_or.MoveValue();
+  ASSERT_GT(g1.GrantedBytes(), size_t{256} << 10);
+  EXPECT_FALSE(g1.SpillRequested());
+
+  // Requesting more than the remaining query pool triggers ProcessMemoryBudget
+  // reclaim (including ReclaimStage::kSpillableQuery).
+  Status oom;
+  EXPECT_FALSE(b.TryReserveWithReclaim(
+      MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
+      &oom));
+
+  EXPECT_TRUE(g1.SpillRequested());
+  const size_t before_grant = g1.GrantedBytes();
+  const size_t returned = g1.ReleaseUnusedGrantForReclaim(size_t{64} << 10);
+  EXPECT_GT(returned, 0U);
+  EXPECT_EQ(g1.GrantedBytes(), before_grant - returned);
+
+  g1.ReleaseGrant();
+  b.ResetForTest(0);
+}
+
 }  // namespace tinylamb

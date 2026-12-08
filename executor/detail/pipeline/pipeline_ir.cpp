@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "common/platform/process.hpp"
+#include "database/transaction_context.hpp"
 
 namespace tinylamb {
 
@@ -350,6 +351,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   DataChunk batch;
   bool exhausted = false;
   while (!exhausted) {
+    if (ctx_->txn != nullptr) {
+      RETURN_IF_FAIL(ctx_->txn->txn_.CheckStatementTimeout());
+    }
     batch.Reset();
     ASSIGN_OR_RETURN(bool, has_batch,
                      stage->source->NextBatch(ctx_.get(), &batch));
@@ -359,6 +363,10 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
     if (!batch.Empty()) {
       RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, batch));
+      if (ctx_->grant.SpillRequested()) {
+        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
+        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+      }
     }
   }
 

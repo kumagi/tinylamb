@@ -421,6 +421,14 @@ class ProcessMemoryBudget {
   [[nodiscard]] size_t TempLimitBytes() const noexcept {
     return temp_limit_bytes_.load(std::memory_order_acquire);
   }
+  // Process-wide aggregate temporary spill disk usage across all SpillStore
+  // instances participating in the global temp limit (ADR 0005 / ADR 0007).
+  [[nodiscard]] size_t TempBytesUsed() const noexcept {
+    return temp_bytes_used_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool TryReserveTempBytes(size_t bytes,
+                                         size_t limit_bytes) noexcept;
+  void ReleaseTempBytes(size_t bytes) noexcept;
   [[nodiscard]] bool ConsumeInjectedMemoryFailure() noexcept;
   [[nodiscard]] bool ConsumeInjectedSpillIoFailure() noexcept;
 
@@ -535,6 +543,7 @@ class ProcessMemoryBudget {
   std::atomic<size_t> op_memory_override_bytes_{0};
   std::atomic<bool> always_spill_enabled_{false};
   std::atomic<size_t> temp_limit_bytes_{0};
+  std::atomic<size_t> temp_bytes_used_{0};
   std::atomic<uint64_t> inject_memory_fail_countdown_{0};
   std::atomic<uint64_t> inject_spill_io_fail_countdown_{0};
   OocQueryMetrics telemetry_{};

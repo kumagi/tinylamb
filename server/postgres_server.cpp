@@ -1809,6 +1809,17 @@ class PostgresServer::
         active_txn->SetStatementTimeout(std::chrono::milliseconds(1));
       }
     }
+    void CancelAndSendFatal(std::string_view fatal) {
+      std::scoped_lock lock(mutex);
+      cancel_in_flight.store(true, std::memory_order_release);
+      if (active_txn != nullptr) {
+        active_txn->SetStatementTimeout(std::chrono::milliseconds(1));
+      }
+      if (platform::IsValidSocketFd(fd) && !fatal.empty()) {
+        (void)platform::SendNoSignal(fd, fatal.data(), fatal.size(),
+                                     MSG_DONTWAIT);
+      }
+    }
     [[nodiscard]] bool IsCancelled() const noexcept {
       return cancel_in_flight.load(std::memory_order_acquire);
     }
@@ -2647,7 +2658,8 @@ class PostgresServer::
     if (sqlstate != "42703" || message == nullptr) {
       return;
     }
-    if (!message->empty() && *message != "NotExists") {
+    if (!message->empty() && *message != "NotExists" &&
+        !message->starts_with("column not found:")) {
       return;
     }
     if (!sql.empty() && ctx != nullptr) {
@@ -5806,6 +5818,12 @@ class PostgresServer::
       StatusOr<QueryResult> executed = ExecuteServerSql(engine, *context, sql);
       if (!executed.HasValue()) {
         active_txn_guard.Reset();
+        if (executed.GetStatus() == Status::kQueryCanceled &&
+            cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+          FailStatement(client, automatic, implicit,
+                        "canceling statement due to user request", "57014");
+          return false;
+        }
         std::string error = engine.LastError().empty()
                                 ? StatusMessage(executed.GetStatus())
                                 : engine.LastError();
@@ -5856,8 +5874,15 @@ class PostgresServer::
           active_txn_guard.Reset();
           stream->result.reset();
           stream.reset();
-          FailStatement(client, automatic, implicit, chunk_st.GetMessage(),
-                        ServerSqlStateForStatus(chunk_st, {}, "XX000"));
+          const bool user_cancelled = chunk_st == Status::kQueryCanceled &&
+                                      cancel_socket != nullptr &&
+                                      cancel_socket->IsCancelled();
+          FailStatement(
+              client, automatic, implicit,
+              user_cancelled ? "canceling statement due to user request"
+                             : chunk_st.GetMessage(),
+              user_cancelled ? "57014"
+                             : ServerSqlStateForStatus(chunk_st, {}, "XX000"));
           return false;
         }
         // A WITH statement is not certified as a snapshot read: its leading
@@ -7812,10 +7837,31 @@ class PostgresServer::
   void StopReadWorkers() {
     RequestStop();
     deferred_commits_enabled_.store(false, std::memory_order_release);
+    // Close the listening socket immediately on shutdown drain so new TCP
+    // connections get prompt ECONNREFUSED instead of hanging in the listen
+    // backlog while in-flight workers drain.
+    if (platform::IsValidSocketFd(listener_fd_)) {
+      static_cast<void>(poller_.Remove(listener_fd_));
+      platform::CloseSocket(listener_fd_);
+      listener_fd_ = platform::kInvalidSocketFd;
+    }
+    // Notify every active client with FATAL 57P01 (admin_shutdown) before
+    // closing its socket, and cancel any in-flight worker query cleanly.
+    const std::string admin_shutdown = pgwire::ErrorResponse(
+        "terminating connection due to administrator command", "57P01",
+        "FATAL");
     // Drain accepted messages and abort unfinished blocks on workers before
     // the database is destroyed. No worker references a map-owned Client.
     while (!clients_.empty()) {
-      CloseClient(clients_.begin()->first);
+      const auto it = clients_.begin();
+      const platform::SocketFd fd = it->first;
+      if (it->second.reply_socket) {
+        it->second.reply_socket->CancelAndSendFatal(admin_shutdown);
+      } else if (platform::IsValidSocketFd(fd)) {
+        static_cast<void>(platform::SendNoSignal(
+            fd, admin_shutdown.data(), admin_shutdown.size(), MSG_DONTWAIT));
+      }
+      CloseClient(fd);
     }
     std::deque<ReadCompletion> completions;
     {
@@ -8366,6 +8412,13 @@ class PostgresServer::
         StatusOr<QueryResult> executed =
             ExecuteServerSql(engine, *context, statement.text);
         if (!executed.HasValue()) {
+          if (executed.GetStatus() == Status::kQueryCanceled &&
+              cancel_socket != nullptr && cancel_socket->IsCancelled()) {
+            response += pgwire::ErrorResponse(
+                "canceling statement due to user request", "57014");
+            ok = false;
+            break;
+          }
           std::string error = engine.LastError().empty()
                                   ? StatusMessage(executed.GetStatus())
                                   : engine.LastError();
@@ -8404,9 +8457,14 @@ class PostgresServer::
                                 &chunk_wire, &eof, cancel_socket);
         if (chunk_st != Status::kSuccess) {
           stream->result.reset();
+          const bool user_cancelled = chunk_st == Status::kQueryCanceled &&
+                                      cancel_socket != nullptr &&
+                                      cancel_socket->IsCancelled();
           response += pgwire::ErrorResponse(
-              chunk_st.GetMessage(),
-              ServerSqlStateForStatus(chunk_st, {}, "XX000"));
+              user_cancelled ? "canceling statement due to user request"
+                             : chunk_st.GetMessage(),
+              user_cancelled ? "57014"
+                             : ServerSqlStateForStatus(chunk_st, {}, "XX000"));
           ok = false;
           break;
         }

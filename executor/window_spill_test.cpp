@@ -31,6 +31,8 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/values.hpp"
 #include "executor/window.hpp"
@@ -689,6 +691,171 @@ TEST_F(WindowSpillTest, WindowArrayAggOnBytesLabelsElementTypeAsBytes) {
     ASSERT_TRUE(v.IsArray());
     EXPECT_EQ(v.ArrayElementSqlType(), "BYTES");
   }
+}
+
+TEST_F(WindowSpillTest, OocWindowSinkChargesInMemoryOutputColumnsAndSpills) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(0);
+  // Input rows (~120 bytes each * 64 = ~8 KiB) fit well within B_op/2 (~16
+  // KiB), but 8 wide STRING_AGG / FIRST_VALUE output columns push total > B_op
+  // (32 KiB), forcing the in-memory fast path to spill into OOC mode instead of
+  // bypassing the budget.
+  budget.SetTestOpMemoryBytes(size_t{32} << 10);
+
+  Schema in_schema(
+      "w", {Column("p", ValueType::kInt64), Column("o", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  std::vector<NamedExpression> outputs;
+  std::vector<Column> out_cols = {Column("p", ValueType::kInt64),
+                                  Column("o", ValueType::kInt64),
+                                  Column("s", ValueType::kVarChar)};
+  for (int i = 0; i < 8; ++i) {
+    auto win = std::make_shared<WindowFunctionCallExpression>();
+    win->function = "FIRST_VALUE";
+    win->args = {ColumnValueExp("s")};
+    win->partition_by = {ColumnValueExp("p")};
+    win->order_by = {{ColumnValueExp("o"), true, false}};
+    outputs.push_back({"w" + std::to_string(i), std::move(win)});
+    out_cols.emplace_back("w" + std::to_string(i), ValueType::kVarChar);
+  }
+  Schema out_schema("w_out", std::move(out_cols));
+
+  OocWindowSink sink(in_schema, out_schema, outputs,
+                     /*preserve_input_order=*/false,
+                     /*spill_capable_plan=*/true);
+  PipelineContext pctx(context_.get(), QueryMemoryGrant{});
+  ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+  DataChunk chunk;
+  for (int64_t i = 0; i < 48; ++i) {
+    chunk.Append(Row({Value(i % 4), Value(i), Value(std::string(128, 'a'))}),
+                 RowPosition());
+  }
+  ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+  auto src_or = sink.Finalize(&pctx);
+  ASSERT_TRUE(src_or.HasValue()) << src_or.GetStatus().GetMessage();
+  auto src = src_or.MoveValue();
+
+  ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+  size_t out_rows = 0;
+  DataChunk out_chunk;
+  while (true) {
+    auto has_or = src->NextBatch(&pctx, &out_chunk, 64);
+    ASSERT_TRUE(has_or.HasValue()) << has_or.GetStatus().GetMessage();
+    if (!has_or.Value()) {
+      break;
+    }
+    out_rows += out_chunk.Size();
+  }
+
+  EXPECT_EQ(out_rows, 48U);
+  EXPECT_TRUE(sink.Spilled());
+
+  budget.ResetTestKnobs();
+}
+
+TEST_F(WindowSpillTest, SkewedPartitionEvaluatesGroupsOffsetAndExcludeFrames) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(0);
+  budget.SetTestAlwaysSpill(true);
+  budget.SetTestOpMemoryBytes(size_t{16} << 10);
+
+  Schema in_schema(
+      "g", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  // 5 peer groups: k in {10, 20, 30, 40, 50}, 3 rows per peer group (15 rows).
+  for (int64_t g = 1; g <= 5; ++g) {
+    for (int64_t r = 1; r <= 3; ++r) {
+      rows.emplace_back(std::vector<Value>{Value(g * 10), Value(g * 100 + r)});
+    }
+  }
+
+  auto make_groups_win = [](WindowFrameExclusion excl) {
+    auto win = std::make_shared<WindowFunctionCallExpression>();
+    win->function = "SUM";
+    win->args = {ColumnValueExp("v")};
+    win->order_by = {{ColumnValueExp("k"), true, false}};
+    win->has_frame = true;
+    win->frame_unit = WindowFrameUnit::kGroups;
+    win->frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                        ConstantValueExp(Value(int64_t{1}))};
+    win->frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                      ConstantValueExp(Value(int64_t{1}))};
+    win->exclusion = excl;
+    return win;
+  };
+
+  auto win_none = make_groups_win(WindowFrameExclusion::kNone);
+  auto win_excl_cur = make_groups_win(WindowFrameExclusion::kCurrentRow);
+  auto win_excl_grp = make_groups_win(WindowFrameExclusion::kGroup);
+
+  std::vector<Value> expected_none;
+  std::vector<Value> expected_cur;
+  std::vector<Value> expected_grp;
+  ASSERT_EQ(
+      relational_detail::ComputeOneWindow(*context_, *win_none, rows, in_schema,
+                                          nullptr, {}, &expected_none),
+      Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, *win_excl_cur, rows,
+                                                in_schema, nullptr, {},
+                                                &expected_cur),
+            Status::kSuccess);
+  ASSERT_EQ(relational_detail::ComputeOneWindow(*context_, *win_excl_grp, rows,
+                                                in_schema, nullptr, {},
+                                                &expected_grp),
+            Status::kSuccess);
+
+  std::vector<NamedExpression> outputs = {
+      {"s_none", win_none},
+      {"s_cur", win_excl_cur},
+      {"s_grp", win_excl_grp},
+  };
+  Schema out_schema(
+      "g_out",
+      {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+       Column("s_none", ValueType::kInt64), Column("s_cur", ValueType::kInt64),
+       Column("s_grp", ValueType::kInt64)});
+
+  OocWindowSink sink(in_schema, out_schema, outputs,
+                     /*preserve_input_order=*/true,
+                     /*spill_capable_plan=*/true);
+  PipelineContext pctx(context_.get(), QueryMemoryGrant{});
+  ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+
+  DataChunk chunk;
+  for (const Row& r : rows) {
+    chunk.Append(r, RowPosition());
+  }
+  ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+  auto src_or = sink.Finalize(&pctx);
+  ASSERT_TRUE(src_or.HasValue()) << src_or.GetStatus().GetMessage();
+  auto src = src_or.MoveValue();
+
+  ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+  std::vector<Row> actual;
+  DataChunk out_chunk;
+  while (true) {
+    auto has_or = src->NextBatch(&pctx, &out_chunk, 64);
+    ASSERT_TRUE(has_or.HasValue()) << has_or.GetStatus().GetMessage();
+    if (!has_or.Value()) {
+      break;
+    }
+    for (size_t i = 0; i < out_chunk.Size(); ++i) {
+      actual.push_back(out_chunk.RowAt(i));
+    }
+  }
+
+  ASSERT_EQ(actual.size(), rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(actual[i][2], expected_none[i]) << "row " << i;
+    EXPECT_EQ(actual[i][3], expected_cur[i]) << "row " << i;
+    EXPECT_EQ(actual[i][4], expected_grp[i]) << "row " << i;
+  }
+  EXPECT_TRUE(sink.Spilled());
+
+  budget.ResetTestKnobs();
 }
 
 }  // namespace tinylamb

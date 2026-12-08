@@ -374,7 +374,8 @@ class Database final : public CatalogReader {
 
   StatusOr<std::string> ReadTableCatalogEntry(TransactionContext& ctx,
                                               std::string_view name);
-  void MaybeAttachBackingTlcs(Table& table);
+  Status MaybeAttachBackingTlcs(Table& table);
+  Status ReconcileVersionMismatchedTlcsOnOpen();
   // Marks `ctx` as having uncommitted catalog/statistics writes.
   // TransactionManager advances LastCatalogCommitTimestamp() and SchemaEpoch()
   // atomically right before PublishCommit() makes the commit visible to new

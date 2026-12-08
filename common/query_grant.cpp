@@ -166,7 +166,38 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
     : budget_(budget),
       granted_bytes_(granted_bytes),
       limited_(limited),
-      wait_ns_(wait_ns) {}
+      wait_ns_(wait_ns) {
+  if (budget_ != nullptr && limited_ && granted_bytes > 0) {
+    try {
+      reclaim_state_ = std::make_shared<ReclaimState>();
+      std::weak_ptr<ReclaimState> weak_state = reclaim_state_;
+      reclaim_hook_id_ = budget_->RegisterReclaimHook(
+          ReclaimStage::kSpillableQuery,
+          [weak_state](size_t target_bytes) -> size_t {
+            if (auto state = weak_state.lock()) {
+              state->spill_requested.store(true, std::memory_order_release);
+              size_t cur =
+                  state->reclaim_target_bytes.load(std::memory_order_relaxed);
+              while (true) {
+                const size_t next =
+                    target_bytes > std::numeric_limits<size_t>::max() - cur
+                        ? std::numeric_limits<size_t>::max()
+                        : cur + target_bytes;
+                if (state->reclaim_target_bytes.compare_exchange_weak(
+                        cur, next, std::memory_order_acq_rel,
+                        std::memory_order_relaxed)) {
+                  break;
+                }
+              }
+            }
+            return 0;
+          });
+    } catch (...) {
+      reclaim_state_.reset();
+      reclaim_hook_id_ = 0;
+    }
+  }
+}
 
 QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
     : alive_token_(nullptr),
@@ -177,6 +208,8 @@ QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
           other.reported_peak_bytes_.exchange(0, std::memory_order_relaxed)),
       active_consumers_(
           other.active_consumers_.load(std::memory_order_acquire)),
+      reclaim_state_(std::move(other.reclaim_state_)),
+      reclaim_hook_id_(other.reclaim_hook_id_),
       limited_(other.limited_),
       wait_ns_(other.wait_ns_) {
   // ActiveConsumerGuard holds a raw pointer to the grant whose counter it
@@ -200,6 +233,7 @@ QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
   other.granted_bytes_.store(0, std::memory_order_release);
   other.used_bytes_.store(0, std::memory_order_release);
   other.active_consumers_.store(0, std::memory_order_release);
+  other.reclaim_hook_id_ = 0;
   other.limited_ = false;
   other.wait_ns_ = 0;
 }
@@ -242,12 +276,15 @@ QueryMemoryGrant& QueryMemoryGrant::operator=(
     reported_peak_bytes_.store(
         other.reported_peak_bytes_.exchange(0, std::memory_order_relaxed),
         std::memory_order_relaxed);
+    reclaim_state_ = std::move(other.reclaim_state_);
+    reclaim_hook_id_ = other.reclaim_hook_id_;
     limited_ = other.limited_;
     wait_ns_ = other.wait_ns_;
     other.budget_ = nullptr;
     other.granted_bytes_.store(0, std::memory_order_release);
     other.used_bytes_.store(0, std::memory_order_release);
     other.active_consumers_.store(0, std::memory_order_release);
+    other.reclaim_hook_id_ = 0;
     other.limited_ = false;
     other.wait_ns_ = 0;
   }
@@ -366,7 +403,46 @@ void QueryMemoryGrant::ReleaseConsumed(size_t bytes) noexcept {
   }
 }
 
+bool QueryMemoryGrant::SpillRequested() const noexcept {
+  return reclaim_state_ != nullptr &&
+         reclaim_state_->spill_requested.load(std::memory_order_acquire);
+}
+
+size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
+    size_t min_retain_bytes) noexcept {
+  if (!limited_ || budget_ == nullptr || reclaim_state_ == nullptr ||
+      !reclaim_state_->spill_requested.load(std::memory_order_acquire)) {
+    return 0;
+  }
+  const size_t target = reclaim_state_->reclaim_target_bytes.exchange(
+      0, std::memory_order_acq_rel);
+  if (target == 0) {
+    return 0;
+  }
+  size_t granted = granted_bytes_.load(std::memory_order_acquire);
+  while (true) {
+    const size_t used = used_bytes_.load(std::memory_order_acquire);
+    const size_t floor = std::max(used, min_retain_bytes);
+    if (granted <= floor) {
+      return 0;
+    }
+    const size_t give_back = std::min(granted - floor, target);
+    if (granted_bytes_.compare_exchange_weak(granted, granted - give_back,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+      budget_->Release(MemoryPoolKind::kQuery, give_back);
+      budget_->RecordReclaim(give_back);
+      return give_back;
+    }
+  }
+}
+
 void QueryMemoryGrant::ReleaseGrant() noexcept {
+  if (budget_ != nullptr && reclaim_hook_id_ != 0) {
+    budget_->UnregisterReclaimHook(reclaim_hook_id_);
+    reclaim_hook_id_ = 0;
+  }
+  reclaim_state_.reset();
   const size_t granted = granted_bytes_.exchange(0, std::memory_order_acq_rel);
   used_bytes_.store(0, std::memory_order_release);
   if (budget_ != nullptr && granted > 0) {
