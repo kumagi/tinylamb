@@ -4,6 +4,7 @@
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "plan/cascades_test.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb::cascades {
 
@@ -2895,6 +2896,67 @@ TEST(CascadesTest, OuterFetchTiesPushesThroughLeftJoin) {
   bad_search.Explore(bad_topn);
   EXPECT_FALSE(bad_search.AppliedRuleNames().contains(
       "push_topn_with_ties_through_left_join"));
+}
+
+TEST(CascadesTest, EquivalenceClassDoesNotMergeMismatchedCollations) {
+  Column ci_col("x", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column plain_col("x", ValueType::kVarChar);
+
+  Memo memo;
+  (void)memo.Build({"a", "b", "c"});
+  memo.SetTableSchemas({{"a", Schema("a", {ci_col})},
+                        {"b", Schema("b", {plain_col})},
+                        {"c", Schema("c", {ci_col})}});
+  const GroupId scan_a = memo.EnsureGroup({"a"});
+  const GroupId scan_b = memo.EnsureGroup({"b"});
+  const GroupId scan_c = memo.EnsureGroup({"c"});
+  const GroupId join_ab = memo.EnsureDerivedGroup({"a", "b"}, "join_ab");
+  const GroupId join_ac = memo.EnsureDerivedGroup({"a", "c"}, "join_ac");
+  const GroupId sel_ab = memo.EnsureDerivedGroup({"a", "b"}, "sel_ab");
+
+  ASSERT_TRUE(memo.AddExpression(
+      join_ab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                 .children = {scan_a, scan_b},
+                                 .predicate = BinaryExpressionExp(
+                                     ColumnValueExp(ColumnName("a", "x")),
+                                     BinaryOperation::kEquals,
+                                     ColumnValueExp(ColumnName("b", "x")))}));
+  ASSERT_TRUE(memo.AddExpression(
+      join_ac, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                 .children = {scan_a, scan_c},
+                                 .predicate = BinaryExpressionExp(
+                                     ColumnValueExp(ColumnName("a", "x")),
+                                     BinaryOperation::kEquals,
+                                     ColumnValueExp(ColumnName("c", "x")))}));
+  ASSERT_TRUE(memo.AddExpression(
+      sel_ab, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {join_ab},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("a", "x")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value("A")))}));
+
+  EXPECT_FALSE(memo.Get(join_ab).logical_properties.AreEqual("a.x", "b.x"));
+  EXPECT_FALSE(memo.Get(sel_ab).logical_properties.AreEqual("a.x", "b.x"));
+  EXPECT_TRUE(memo.Get(join_ac).logical_properties.AreEqual("a.x", "c.x"));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(sel_ab);
+
+  bool inferred_on_b = false;
+  for (const auto& expr : search.GetMemo().Get(sel_ab).expressions) {
+    if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
+        *expr.predicate) {
+      for (const auto& conjunct : SplitConjuncts(*expr.predicate)) {
+        if (conjunct &&
+            conjunct->ToString().find("b.x = 'A'") != std::string::npos) {
+          inferred_on_b = true;
+        }
+      }
+    }
+  }
+  EXPECT_FALSE(inferred_on_b);
 }
 
 }  // namespace tinylamb::cascades

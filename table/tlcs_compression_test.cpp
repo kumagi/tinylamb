@@ -560,5 +560,78 @@ TEST(TlcsCompressionTest, FrontDictRejectsUint32TotalBytesOverflow) {
   EXPECT_FALSE(full_ok);
 }
 
+TEST(TlcsCompressionTest, FrontDictRejectsLcpChainExpansionBomb) {
+  auto append_u32_le = [](std::vector<uint8_t>* out, uint32_t v) {
+    out->push_back(static_cast<uint8_t>(v & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out->push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+  };
+  auto append_varu32 = [](std::vector<uint8_t>* out, uint32_t v) {
+    while (v >= 0x80U) {
+      out->push_back(static_cast<uint8_t>((v & 0x7FU) | 0x80U));
+      v >>= 7;
+    }
+    out->push_back(static_cast<uint8_t>(v));
+  };
+  constexpr uint32_t kDictSize = 32'768U;
+  constexpr uint8_t kBitWidth = 15U;
+  constexpr uint32_t kEntryLen = 200'000U;
+  const size_t id_bytes =
+      (static_cast<size_t>(kDictSize) * kBitWidth + 7ULL) / 8ULL;
+
+  // Variant 1: zero-suffix LCP chain (lcp = 200,000, suffix_len = 0).
+  std::vector<uint8_t> zero_suffix_bomb;
+  append_u32_le(&zero_suffix_bomb, kDictSize);
+  zero_suffix_bomb.push_back(kBitWidth);
+  append_varu32(&zero_suffix_bomb, 0U);
+  append_varu32(&zero_suffix_bomb, kEntryLen);
+  zero_suffix_bomb.resize(zero_suffix_bomb.size() + kEntryLen,
+                          static_cast<uint8_t>('a'));
+  for (uint32_t i = 1; i < kDictSize; ++i) {
+    append_varu32(&zero_suffix_bomb, kEntryLen);
+    append_varu32(&zero_suffix_bomb, 0U);
+  }
+  zero_suffix_bomb.resize(zero_suffix_bomb.size() + id_bytes, 0U);
+
+  // Variant 2: 1-byte suffix LCP chain (lcp = 199,999, suffix_len = 1) that
+  // would still expand to ~6.5 GiB from ~420 KiB of input.
+  std::vector<uint8_t> one_byte_suffix_bomb;
+  append_u32_le(&one_byte_suffix_bomb, kDictSize);
+  one_byte_suffix_bomb.push_back(kBitWidth);
+  append_varu32(&one_byte_suffix_bomb, 0U);
+  append_varu32(&one_byte_suffix_bomb, kEntryLen);
+  one_byte_suffix_bomb.resize(one_byte_suffix_bomb.size() + kEntryLen,
+                              static_cast<uint8_t>('a'));
+  for (uint32_t i = 1; i < kDictSize; ++i) {
+    append_varu32(&one_byte_suffix_bomb, kEntryLen - 1U);
+    append_varu32(&one_byte_suffix_bomb, 1U);
+    one_byte_suffix_bomb.push_back(static_cast<uint8_t>('b'));
+  }
+  one_byte_suffix_bomb.resize(one_byte_suffix_bomb.size() + id_bytes, 0U);
+
+  std::vector<uint8_t> out_bytes;
+  std::vector<uint32_t> out_ends;
+  std::vector<uint32_t> matches;
+
+  EXPECT_FALSE(DecodeVarCharFrontDictBytes(zero_suffix_bomb, nullptr, kDictSize,
+                                           &out_bytes, &out_ends,
+                                           /*lengths_only=*/false));
+  EXPECT_FALSE(DecodeVarCharFrontDictBytes(zero_suffix_bomb, nullptr, kDictSize,
+                                           &out_bytes, &out_ends,
+                                           /*lengths_only=*/true));
+  EXPECT_FALSE(MatchVarCharFrontDictContains(zero_suffix_bomb, nullptr,
+                                             kDictSize, "a", &matches));
+
+  EXPECT_FALSE(DecodeVarCharFrontDictBytes(one_byte_suffix_bomb, nullptr,
+                                           kDictSize, &out_bytes, &out_ends,
+                                           /*lengths_only=*/false));
+  EXPECT_FALSE(DecodeVarCharFrontDictBytes(one_byte_suffix_bomb, nullptr,
+                                           kDictSize, &out_bytes, &out_ends,
+                                           /*lengths_only=*/true));
+  EXPECT_FALSE(MatchVarCharFrontDictContains(one_byte_suffix_bomb, nullptr,
+                                             kDictSize, "a", &matches));
+}
+
 }  // namespace
 }  // namespace tinylamb::tlcs_compression

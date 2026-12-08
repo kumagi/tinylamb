@@ -440,9 +440,17 @@ def check(root, importer, worker):
         ])
         for sql in ("SELECT DISTINCT k FROM facts ORDER BY k LIMIT 2",
                     "SELECT v AS k FROM facts ORDER BY k LIMIT 2",
+                    "SELECT k AS v, v AS k FROM facts ORDER BY v DESC LIMIT 2",
+                    "SELECT * REPLACE(k AS v) FROM facts ORDER BY v DESC LIMIT 2",
                     "SELECT k FROM facts WHERE RAND()>0.1 ORDER BY k LIMIT 2",
                     "SELECT k FROM facts ORDER BY 1 LIMIT 2"):
             assert compile_plan(sql, schemas)["strategy"] != "local-top-k"
+        alias_order_plan = compile_plan(
+            "SELECT k AS v, v AS k FROM facts ORDER BY v DESC, k DESC LIMIT 2",
+            schemas,
+        )
+        assert alias_order_plan["strategy"] != "local-top-k"
+        plans.append((alias_order_plan, [[2, 3], [2, 2]]))
         direct_sql = ("SELECT r.k FROM refs AS r WHERE EXISTS (SELECT * FROM facts AS f, "
                       "refs AS d WHERE r.k=f.v AND f.k=d.k AND d.k=2)")
         direct = compile_plan(direct_sql, schemas)

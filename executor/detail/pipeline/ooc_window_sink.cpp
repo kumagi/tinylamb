@@ -3105,6 +3105,113 @@ class SkewCallStream {
       return Status::kSuccess;
     }
 
+    if (is_whole_partition && call_.exclusion == WindowFrameExclusion::kNone &&
+        fn == "APPROX_QUANTILES") {
+      if (call_.args.size() < 2) {
+        mode_ = Mode::kConstantValue;
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+      SegmentRowReader scan(store_, seg_id_,
+                            std::max<size_t>(4096, budget_bytes_ / 4));
+      RETURN_IF_FAIL(scan.Open());
+      ExternalSorter::Options opts;
+      opts.spill_store = store_;
+      opts.memory_budget_bytes = budget_bytes_;
+      opts.grant = grant_;
+      opts.keys = {OocSortKey{
+          .column_index = 0, .ascending = true, .nulls_first = true}};
+      ExternalSorter sorter(opts);
+
+      bool have_first = false;
+      Row first_row;
+      uint64_t kept_count = 0;
+      std::string elem_type = "INT64";
+      bool have_elem_type = false;
+      Row r;
+      while (true) {
+        ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
+        if (!got) {
+          break;
+        }
+        if (!have_first) {
+          first_row = r;
+          have_first = true;
+        }
+        ASSIGN_OR_RETURN(Value, v,
+                         EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+        if (!call_.respect_nulls && v.IsNull()) {
+          continue;
+        }
+        if (!have_elem_type && !v.IsNull()) {
+          elem_type = v.IsArray() ? ("ARRAY<" + v.ArrayElementSqlType() + ">")
+                                  : std::string(ElementSqlTypeName(v.type));
+          have_elem_type = true;
+        }
+        RETURN_IF_FAIL(sorter.AddRow(Row({std::move(v)})));
+        ++kept_count;
+      }
+      if (!have_first || kept_count == 0) {
+        mode_ = Mode::kConstantValue;
+        const_val_ = Value();
+        return Status::kSuccess;
+      }
+      ASSIGN_OR_RETURN(
+          Value, n_value,
+          EvalWindowExpr(call_.args[1], first_row, input_schema_, txn_));
+      if (n_value.IsNull()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Null number of quantiles is not supported");
+      }
+      int64_t num = -1;
+      if (n_value.type == ValueType::kInt64) {
+        num = n_value.value.int_value;
+      } else if (n_value.type == ValueType::kDouble) {
+        const double d = n_value.value.double_value;
+        if (std::isnan(d) || d < 1.0 || d > 100000.0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Invalid number of quantiles");
+        }
+        num = static_cast<int64_t>(d);
+      } else {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "APPROX_QUANTILES requires an integer count");
+      }
+      if (num <= 0 || num > 100000) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Invalid number of quantiles");
+      }
+      RETURN_IF_FAIL(sorter.Finish());
+      std::vector<uint64_t> targets;
+      targets.reserve(static_cast<size_t>(num) + 1);
+      for (int64_t i = 0; i <= num; ++i) {
+        const platform::Int128 idx128 =
+            static_cast<platform::Int128>(i) *
+            static_cast<platform::Int128>(kept_count - 1) /
+            static_cast<platform::Int128>(num);
+        targets.push_back(static_cast<uint64_t>(idx128));
+      }
+      std::vector<Value> quantiles;
+      quantiles.reserve(targets.size());
+      size_t ti = 0;
+      uint64_t pos = 0;
+      Row sorted_row;
+      while (ti < targets.size()) {
+        ASSIGN_OR_RETURN(bool, got, sorter.NextRow(&sorted_row));
+        if (!got) {
+          break;
+        }
+        while (ti < targets.size() && targets[ti] == pos) {
+          quantiles.push_back(sorted_row[0]);
+          ++ti;
+        }
+        ++pos;
+      }
+      const_val_ = Value::Array(std::move(quantiles), elem_type);
+      mode_ = Mode::kConstantValue;
+      return Status::kSuccess;
+    }
+
     // Standard single-pass or monotonic prefix frames:
     //   1. Default with ORDER BY: RANGE UNBOUNDED PRECEDING .. CURRENT ROW
     //   2. ROWS UNBOUNDED PRECEDING .. CURRENT ROW / k PRECEDING / k FOLLOWING
@@ -5699,6 +5806,9 @@ class OocWindowStreamSource final : public PipelineSource {
 
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override {
+    if (fatal_error_ != Status::kSuccess) {
+      return fatal_error_;
+    }
     if (max_rows == 0) {
       out->Reset(output_schema_, 0);
       return false;
@@ -5735,8 +5845,11 @@ class OocWindowStreamSource final : public PipelineSource {
         while (emitted < max_rows) {
           Row r;
           Value v;
-          ASSIGN_OR_RETURN(bool, got, active_skew_stream_->Next(&r, &v));
-          if (!got) {
+          StatusOr<bool> got_res = active_skew_stream_->Next(&r, &v);
+          if (!got_res.HasValue()) {
+            return FailStream(got_res.GetStatus());
+          }
+          if (!got_res.Value()) {
             CleanupActiveSkew();
             break;
           }
@@ -5762,8 +5875,11 @@ class OocWindowStreamSource final : public PipelineSource {
       }
 
       // 3. Read next partition from `sorter_`.
-      ASSIGN_OR_RETURN(bool, loaded, LoadNextPartition(ctx));
-      if (!loaded) {
+      StatusOr<bool> loaded_res = LoadNextPartition(ctx);
+      if (!loaded_res.HasValue()) {
+        return FailStream(loaded_res.GetStatus());
+      }
+      if (!loaded_res.Value()) {
         sorter_.reset();
         if (part_grant_cache_.has_value()) {
           part_grant_cache_->ReleaseAll();
@@ -5790,6 +5906,22 @@ class OocWindowStreamSource final : public PipelineSource {
   [[nodiscard]] std::string Describe() const override { return "Window"; }
 
  private:
+  Status FailStream(Status st) {
+    fatal_error_ = st;
+    has_lookahead_ = false;
+    lookahead_row_ = Row();
+    active_mem_rows_.clear();
+    mem_cursor_ = 0;
+    CleanupActiveSkew();
+    sorter_.reset();
+    if (part_grant_cache_.has_value()) {
+      part_grant_cache_->ReleaseAll();
+      part_grant_cache_.reset();
+    }
+    guard_.reset();
+    return st;
+  }
+
   void CleanupActiveSkew() noexcept {
     active_skew_stream_.reset();
     if (skew_store_ != nullptr) {
@@ -5865,8 +5997,9 @@ class OocWindowStreamSource final : public PipelineSource {
       return Status::kSuccess;
     };
 
-    RETURN_IF_FAIL(push_row(std::move(lookahead_row_)));
+    Row first_row = std::move(lookahead_row_);
     has_lookahead_ = false;
+    RETURN_IF_FAIL(push_row(std::move(first_row)));
 
     while (true) {
       Row nxt;
@@ -5952,6 +6085,7 @@ class OocWindowStreamSource final : public PipelineSource {
   bool sorter_eof_{false};
   bool has_lookahead_{false};
   Row lookahead_row_;
+  Status fatal_error_{Status::kSuccess};
 
   std::vector<Row> active_mem_rows_;
   size_t mem_cursor_{0};
@@ -6400,6 +6534,7 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
   cur_part_bytes_ = 0;
   cur_part_sorter_.reset();
   streamed_output_store_.reset();
+  stream_flush_failure_ = Status::kSuccess;
   runtime_spilled_->store(false, std::memory_order_relaxed);
   runtime_partitions_->store(0, std::memory_order_relaxed);
   runtime_peak_resident_rows_->store(0, std::memory_order_relaxed);
@@ -6412,9 +6547,16 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
     return StatusError(StatusCode::kInvalidArgument,
                        "OocWindowSink requires non-null TransactionContext");
   }
+  if (stream_flush_failure_ != Status::kSuccess) {
+    return stream_flush_failure_;
+  }
   if (cur_part_sorter_ == nullptr && cur_part_rows_.empty()) {
     return Status::kSuccess;
   }
+  auto fail_stream_flush = [&](const Status& st) -> Status {
+    stream_flush_failure_ = st;
+    return st;
+  };
   const bool always_spill =
       ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
       (ctx != nullptr && ctx->grant.SpillRequested());
@@ -6445,17 +6587,29 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
         &output_exceeded_budget));
     if (!output_exceeded_budget) {
       RecordPeakRows(*runtime_peak_resident_rows_, cur_part_rows_.size());
-      runtime_partitions_->fetch_add(1, std::memory_order_relaxed);
-      runtime_streamed_partitions_->fetch_add(1, std::memory_order_relaxed);
+      for (Row& r : cur_part_rows_) {
+        const Status append_st = streamed_output_store_->AppendRow(r);
+        if (append_st != Status::kSuccess) {
+          // streamed_output_store_ may already hold a prefix of this partition
+          // and cur_part_rows_ is partially drained; release resident memory
+          // and poison the stream state so a retry cannot re-evaluate or
+          // duplicate rows.
+          std::vector<Row>().swap(cur_part_rows_);
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
+          }
+          cur_part_bytes_ = 0;
+          return fail_stream_flush(append_st);
+        }
+        r = Row();
+      }
+      std::vector<Row>().swap(cur_part_rows_);
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
       }
       cur_part_bytes_ = 0;
-      for (Row& r : cur_part_rows_) {
-        RETURN_IF_FAIL(streamed_output_store_->AppendRow(r));
-        r = Row();
-      }
-      std::vector<Row>().swap(cur_part_rows_);
+      runtime_partitions_->fetch_add(1, std::memory_order_relaxed);
+      runtime_streamed_partitions_->fetch_add(1, std::memory_order_relaxed);
       if (streamed_output_store_->Spilled()) {
         runtime_spilled_->store(true, std::memory_order_relaxed);
       }
@@ -6472,11 +6626,14 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
     opts.keys = std::move(part_keys);
     opts.force_spill = true;
     auto local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
-    for (Row& prev : cur_part_rows_) {
-      prev.values_.resize(base_cols_spill);
-      RETURN_IF_FAIL(AppendKeyedRow(ctx, std::move(prev), next_seq_++,
-                                    groups_[0], local_sorter.get()));
+    uint64_t seq = next_seq_;
+    for (const Row& prev : cur_part_rows_) {
+      Row copy = prev;
+      copy.values_.resize(base_cols_spill);
+      RETURN_IF_FAIL(AppendKeyedRow(ctx, std::move(copy), seq++, groups_[0],
+                                    local_sorter.get()));
     }
+    next_seq_ = seq;
     cur_part_sorter_ = std::move(local_sorter);
     std::vector<Row>().swap(cur_part_rows_);
     cur_part_bytes_ = 0;
@@ -6487,6 +6644,30 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
 
   RETURN_IF_FAIL(cur_part_sorter_->Finish());
   std::unique_ptr<ExternalSorter> cur_sorter = std::move(cur_part_sorter_);
+  // Keep cur_sorter alive in cur_part_sorter_ if an error aborts before
+  // cur_sorter starts being drained, so a retry does not silently drop this
+  // partition. Once draining starts, disarm the guard and record any failure
+  // in stream_flush_failure_ so retries cannot silently succeed with a missing
+  // or partial partition.
+  bool restore_cur_part_on_exit = true;
+  struct StreamSorterRestoreGuard {
+    std::unique_ptr<ExternalSorter>* dst{nullptr};
+    std::unique_ptr<ExternalSorter>* cur{nullptr};
+    bool* active{nullptr};
+    StreamSorterRestoreGuard(std::unique_ptr<ExternalSorter>* d,
+                             std::unique_ptr<ExternalSorter>* c, bool* a)
+        : dst(d), cur(c), active(a) {}
+    StreamSorterRestoreGuard(const StreamSorterRestoreGuard&) = delete;
+    StreamSorterRestoreGuard& operator=(const StreamSorterRestoreGuard&) =
+        delete;
+    StreamSorterRestoreGuard(StreamSorterRestoreGuard&&) = delete;
+    StreamSorterRestoreGuard& operator=(StreamSorterRestoreGuard&&) = delete;
+    ~StreamSorterRestoreGuard() {
+      if (*active && *cur != nullptr && *dst == nullptr) {
+        *dst = std::move(*cur);
+      }
+    }
+  } cur_part_guard(&cur_part_sorter_, &cur_sorter, &restore_cur_part_on_exit);
   if (cur_sorter->Spilled()) {
     runtime_spilled_->store(true, std::memory_order_relaxed);
   }
@@ -6500,17 +6681,28 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
     next_opts.spill_store = &ctx->spill_store;
     next_opts.memory_budget_bytes = half_budget;
     next_opts.grant = &ctx->grant;
-    ASSIGN_OR_RETURN(std::vector<OocSortKey>, next_keys,
-                     MakeSorterKeysForGroup(base_cols, groups_[g + 1]));
-    next_opts.keys = std::move(next_keys);
+    StatusOr<std::vector<OocSortKey>> next_keys =
+        MakeSorterKeysForGroup(base_cols, groups_[g + 1]);
+    if (!next_keys.HasValue()) {
+      return restore_cur_part_on_exit
+                 ? next_keys.GetStatus()
+                 : fail_stream_flush(next_keys.GetStatus());
+    }
+    next_opts.keys = next_keys.MoveValue();
     next_opts.force_spill = always_spill;
     auto next_sorter = std::make_unique<ExternalSorter>(std::move(next_opts));
-    RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-        groups_[g], half_budget, runtime_spilled_, runtime_partitions_,
-        runtime_peak_resident_rows_, groups_[g + 1], next_sorter.get()));
+    restore_cur_part_on_exit = false;
+    if (const Status st = DrainSortedGroupIntoSorter(
+            *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
+            groups_[g], half_budget, runtime_spilled_, runtime_partitions_,
+            runtime_peak_resident_rows_, groups_[g + 1], next_sorter.get());
+        st != Status::kSuccess) {
+      return fail_stream_flush(st);
+    }
     cur_sorter.reset();
-    RETURN_IF_FAIL(next_sorter->Finish());
+    if (const Status st = next_sorter->Finish(); st != Status::kSuccess) {
+      return fail_stream_flush(st);
+    }
     if (next_sorter->Spilled()) {
       runtime_spilled_->store(true, std::memory_order_relaxed);
     }
@@ -6523,8 +6715,9 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
       (groups_.size() > 1 || !last_group.order_by.empty());
   if (need_restore) {
     if (base_cols > std::numeric_limits<slot_t>::max()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "sort key column index out of range");
+      const Status st = StatusError(StatusCode::kInvalidArgument,
+                                    "sort key column index out of range");
+      return restore_cur_part_on_exit ? st : fail_stream_flush(st);
     }
     ExternalSorter::Options restore_opts;
     restore_opts.spill_store = &ctx->spill_store;
@@ -6538,37 +6731,56 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
     restore_opts.force_spill = always_spill;
     auto restore_sorter =
         std::make_unique<ExternalSorter>(std::move(restore_opts));
-    RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-        last_group, half_budget, runtime_spilled_, runtime_partitions_,
-        runtime_peak_resident_rows_, std::nullopt, restore_sorter.get()));
+    restore_cur_part_on_exit = false;
+    if (const Status st = DrainSortedGroupIntoSorter(
+            *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
+            last_group, half_budget, runtime_spilled_, runtime_partitions_,
+            runtime_peak_resident_rows_, std::nullopt, restore_sorter.get());
+        st != Status::kSuccess) {
+      return fail_stream_flush(st);
+    }
     cur_sorter.reset();
-    RETURN_IF_FAIL(restore_sorter->Finish());
+    if (const Status st = restore_sorter->Finish(); st != Status::kSuccess) {
+      return fail_stream_flush(st);
+    }
     if (restore_sorter->Spilled()) {
       runtime_spilled_->store(true, std::memory_order_relaxed);
     }
     Row r;
     while (true) {
-      ASSIGN_OR_RETURN(bool, got, restore_sorter->NextRow(&r));
-      if (!got) {
+      StatusOr<bool> got_res = restore_sorter->NextRow(&r);
+      if (!got_res.HasValue()) {
+        return fail_stream_flush(got_res.GetStatus());
+      }
+      if (!got_res.Value()) {
         break;
       }
-      RETURN_IF_FAIL(streamed_output_store_->AppendRow(
-          TrimToWidth(std::move(r), base_cols)));
+      if (const Status st = streamed_output_store_->AppendRow(
+              TrimToWidth(std::move(r), base_cols));
+          st != Status::kSuccess) {
+        return fail_stream_flush(st);
+      }
     }
   } else {
+    restore_cur_part_on_exit = false;
     OocWindowStreamSource part_source(
         input_schema_, output_schema_, outputs_.size(), std::move(cur_sorter),
         last_group, half_budget, std::nullopt, runtime_spilled_,
         runtime_partitions_, runtime_peak_resident_rows_);
     DataChunk batch;
     while (true) {
-      ASSIGN_OR_RETURN(bool, got,
-                       part_source.NextBatch(ctx, &batch, kDefaultVectorSize));
-      if (!got) {
+      StatusOr<bool> got_res =
+          part_source.NextBatch(ctx, &batch, kDefaultVectorSize);
+      if (!got_res.HasValue()) {
+        return fail_stream_flush(got_res.GetStatus());
+      }
+      if (!got_res.Value()) {
         break;
       }
-      RETURN_IF_FAIL(streamed_output_store_->AppendChunk(batch));
+      if (const Status st = streamed_output_store_->AppendChunk(batch);
+          st != Status::kSuccess) {
+        return fail_stream_flush(st);
+      }
     }
   }
 
@@ -6652,6 +6864,9 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
       (ctx != nullptr && ctx->grant.SpillRequested());
 
   if (partition_stream_mode_) {
+    if (stream_flush_failure_ != Status::kSuccess) {
+      return stream_flush_failure_;
+    }
     if (ctx == nullptr || ctx->txn == nullptr) {
       return StatusError(StatusCode::kInvalidArgument,
                          "OocWindowSink requires non-null TransactionContext");
@@ -6782,6 +6997,9 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     PipelineContext* ctx) {
   if (partition_stream_mode_) {
+    if (stream_flush_failure_ != Status::kSuccess) {
+      return stream_flush_failure_;
+    }
     if (have_cur_part_key_) {
       RETURN_IF_FAIL(FlushCurrentStreamPartition(ctx));
       have_cur_part_key_ = false;

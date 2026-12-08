@@ -4351,7 +4351,8 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
                    (ResolveForeignKeyChecks(ctx, *table)));
   std::vector<ReferencedByCheck> ref_checks;
   if (exec_mode == InsertExecutionMode::kUpsert ||
-      exec_mode == InsertExecutionMode::kReplace) {
+      exec_mode == InsertExecutionMode::kReplace ||
+      on_conflict_config.action == OnConflictExecAction::kDoUpdate) {
     ASSIGN_OR_RETURN(std::vector<ReferencedByCheck>, resolved_ref_checks,
                      (ResolveReferencedByChecks(database_, ctx, *table)));
     ref_checks = std::move(resolved_ref_checks);

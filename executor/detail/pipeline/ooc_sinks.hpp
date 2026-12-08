@@ -776,6 +776,7 @@ class OocWindowSink final : public PipelineSink {
   size_t cur_part_bytes_{0};
   std::unique_ptr<ExternalSorter> cur_part_sorter_;
   std::unique_ptr<SpillableStore> streamed_output_store_;
+  Status stream_flush_failure_{Status::kSuccess};
 
   std::shared_ptr<std::atomic<bool>> runtime_spilled_{
       std::make_shared<std::atomic<bool>>(false)};

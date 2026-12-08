@@ -2746,8 +2746,10 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
   }
   // Run table lookup, full scan, and HNSW build outside catalog_mu_ so
   // concurrent catalog operations are not blocked by the index build.
+  const uint64_t before_schema_epoch = SchemaEpoch();
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
+  const uint64_t pre_build_incarnation = tbl.incarnation_;
   RETURN_IF_FAIL(tbl.CreateVectorIndex(ctx.txn_, idx, params));
 
   const VectorIndexEntry& created =
@@ -2759,6 +2761,62 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
 
   {
     std::scoped_lock lock(catalog_mu_);
+    if (ctx.txn_.HasOtherCatalogDirtyTransactions()) {
+      return StatusError(
+          StatusCode::kConflicts,
+          "concurrent DDL in progress while creating vector index; retry");
+    }
+    if (ctx.txn_.IsCatalogDirty()) {
+      if (SchemaEpoch() != before_schema_epoch) {
+        return StatusError(
+            StatusCode::kConflicts,
+            "catalog changed concurrently while creating vector index; retry");
+      }
+    } else {
+      // Re-read the latest committed table metadata so we never clobber a
+      // concurrent DDL (CREATE/DROP INDEX, RENAME COLUMN, DROP TABLE, etc.)
+      // that committed before or during the HNSW build.
+      TransactionContext fresh_ctx = BeginReadOnlyContext();
+      StatusOr<Table> latest_or = GetTable(fresh_ctx, canonical);
+      auto matches_pre_build = [&](const Table& latest) -> bool {
+        if (latest.FirstPageId() != tbl.FirstPageId() ||
+            latest.IncarnationState() != incarnation ||
+            latest.incarnation_ != pre_build_incarnation ||
+            latest.GetSchema() != tbl.GetSchema() ||
+            latest.IndexCount() != tbl.IndexCount() ||
+            latest.SearchIndexCount() != tbl.SearchIndexCount() ||
+            latest.VectorIndexCount() + 1 != tbl.VectorIndexCount()) {
+          return false;
+        }
+        for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+          if (latest.GetIndex(i).Root() != tbl.GetIndex(i).Root() ||
+              latest.GetIndex(i).sc_ != tbl.GetIndex(i).sc_) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
+          if (latest.GetSearchIndex(i).Root() != tbl.GetSearchIndex(i).Root() ||
+              latest.GetSearchIndex(i).sc_ != tbl.GetSearchIndex(i).sc_) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < latest.VectorIndexCount(); ++i) {
+          if (latest.GetVectorIndex(i).sc != tbl.GetVectorIndex(i).sc) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!latest_or.HasValue() || !matches_pre_build(latest_or.Value())) {
+        return StatusError(
+            StatusCode::kConflicts,
+            "table metadata changed concurrently while creating vector index; "
+            "retry");
+      }
+    }
+    if (incarnation != nullptr) {
+      ctx.txn_.AddLiveIncarnationCheck(incarnation);
+    }
     tbl.incarnation_ = SchemaEpoch();
     ASSIGN_OR_RETURN(std::string, encoded, TryEncode(tbl));
     if (const Status st = catalog_.Update(ctx.txn_, canonical, encoded);
@@ -4062,9 +4120,10 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   if (tbl.FirstPageId() == 0) {
     return Status::kNotExists;
   }
-  if (tbl.SearchIndexCount() > 0) {
-    // Search postings address rows by RowPosition and are not rebuilt by
-    // the TLCS rewrite (docs/FulltextSearch.md); keep such tables row-paged.
+  if (tbl.SearchIndexCount() > 0 || tbl.VectorIndexCount() > 0) {
+    // Search postings and in-memory HNSW vector graphs address rows by
+    // RowPosition and are not rebuilt by the TLCS rewrite; keep such tables
+    // row-paged.
     return Status::kNotImplemented;
   }
   const std::shared_ptr<TableIncarnation> incarnation = tbl.incarnation_state_;
@@ -4208,7 +4267,9 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
       if (!latest.HasValue() ||
           latest.Value().FirstPageId() != tbl.FirstPageId() ||
           latest.Value().GetSchema() != tbl.GetSchema() ||
-          latest.Value().IndexCount() != tbl.IndexCount()) {
+          latest.Value().IndexCount() != tbl.IndexCount() ||
+          latest.Value().SearchIndexCount() != tbl.SearchIndexCount() ||
+          latest.Value().VectorIndexCount() != tbl.VectorIndexCount()) {
         return Status::kConflicts;
       }
       for (size_t i = 0; i < tbl.IndexCount(); ++i) {

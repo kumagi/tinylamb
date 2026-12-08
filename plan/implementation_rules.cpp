@@ -2225,6 +2225,27 @@ bool SamePhysicalJoinType(const Schema& left_schema, const ColumnName& left,
   return lcol.Type() == rcol.Type() && lcol.IsUnsigned() == rcol.IsUnsigned();
 }
 
+// MergeJoin compares keys under ResolveCollation(lhs, rhs), while each side's
+// Sort encodes keys under its own value collation. A mixed case-insensitive vs
+// plain/binary key pair sorts one side folded and the other binary, causing the
+// merge walk to skip valid matches; decline mixed pairs from merge-join keys.
+bool MergeJoinCollationCompatible(const Schema& left_schema,
+                                  const ColumnName& left,
+                                  const Schema& right_schema,
+                                  const ColumnName& right) {
+  const int left_offset = left_schema.Offset(left);
+  const int right_offset = right_schema.Offset(right);
+  if (left_offset < 0 || right_offset < 0) {
+    return false;
+  }
+  const Collation lcol = CollationOf(
+      left_schema.GetColumn(static_cast<size_t>(left_offset)).GetCollation());
+  const Collation rcol = CollationOf(
+      right_schema.GetColumn(static_cast<size_t>(right_offset)).GetCollation());
+  return (lcol == Collation::kCaseInsensitive) ==
+         (rcol == Collation::kCaseInsensitive);
+}
+
 bool HasNullSafeCrossJoinEquality(const Expression& predicate, const Plan& left,
                                   const Plan& right) {
   return std::ranges::any_of(
@@ -3790,7 +3811,9 @@ std::vector<PlanAlternative> MergeJoinAlternative(
       continue;
     }
     if (!SamePhysicalJoinType(left.plan->GetSchema(), left_column,
-                              right.plan->GetSchema(), right_column)) {
+                              right.plan->GetSchema(), right_column) ||
+        !MergeJoinCollationCompatible(left.plan->GetSchema(), left_column,
+                                      right.plan->GetSchema(), right_column)) {
       continue;
     }
     left_columns.push_back(left_column);
@@ -5567,6 +5590,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               index.sc_.HasCaseInsensitiveKey() || index.sc_.key_.size() != 1 ||
               !index_only->BeginKey().empty() ||
               !index_only->EndKey().empty()) {
+            return alternatives;
+          }
+          // SkipScanDistinctPlan carries no filter and walks the whole index;
+          // reject any child IndexOnlyScanPlan that still has a residual
+          // predicate (anything other than null or a constant truthy value).
+          const Expression& scan_predicate = index_only->ScanPredicate();
+          if (scan_predicate &&
+              (scan_predicate->Type() != TypeTag::kConstantValue ||
+               !scan_predicate->AsConstantValue().GetValue().Truthy())) {
             return alternatives;
           }
           const Schema& scan_schema = index_only->GetSchema();

@@ -1627,5 +1627,81 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(win_rows[2][2], num("6.75"));
 }
 
+TEST_F(RelationalRegressionTest,
+       OnConflictDoUpdateReverseForeignKeyRejectsRekey) {
+  RelationalRun(*rs_, "CREATE TABLE p_oc_fk (id INT64 PRIMARY KEY, v STRING);");
+  RelationalRun(
+      *rs_,
+      "CREATE TABLE c_oc_fk (cid INT64 PRIMARY KEY, pid INT64 REFERENCES "
+      "p_oc_fk(id));");
+  RelationalRun(*rs_, "INSERT INTO p_oc_fk VALUES (1, 'a');");
+  RelationalRun(*rs_, "INSERT INTO c_oc_fk VALUES (10, 1);");
+
+  {
+    auto ctx = rs_->BeginContext();
+    SqlEngine engine(*rs_);
+    auto prepared = engine.Prepare(ctx,
+                                   "INSERT INTO p_oc_fk VALUES (1, 'x') "
+                                   "ON CONFLICT(id) DO UPDATE SET id = 2;");
+    ASSERT_TRUE(prepared.HasValue()) << prepared.GetStatus().GetMessage();
+    Row row;
+    EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+    EXPECT_EQ(prepared.Value()->GetStatus().GetCode(), StatusCode::kConflicts);
+    ASSERT_SUCCESS(ctx.txn_.Abort());
+  }
+
+  const auto parent_after_reject =
+      RelationalRun(*rs_, "SELECT id, v FROM p_oc_fk ORDER BY id;");
+  ASSERT_EQ(parent_after_reject.size(), 1U);
+  EXPECT_EQ(parent_after_reject[0], Row({Value(int64_t{1}), Value("a")}));
+
+  RelationalRun(*rs_,
+                "INSERT INTO p_oc_fk VALUES (1, 'x') "
+                "ON CONFLICT(id) DO UPDATE SET id = 2 WHERE p_oc_fk.v = 'no';");
+
+  RelationalRun(*rs_,
+                "INSERT INTO p_oc_fk VALUES (1, 'b') "
+                "ON CONFLICT(id) DO UPDATE SET v = excluded.v;");
+
+  const auto parent_after_non_rekey =
+      RelationalRun(*rs_, "SELECT id, v FROM p_oc_fk ORDER BY id;");
+  ASSERT_EQ(parent_after_non_rekey.size(), 1U);
+  EXPECT_EQ(parent_after_non_rekey[0], Row({Value(int64_t{1}), Value("b")}));
+
+  RelationalRun(*rs_,
+                "INSERT INTO p_oc_fk VALUES (1, 'moved'), (1, 'resupplied') "
+                "ON CONFLICT(id) DO UPDATE SET id = 2, v = excluded.v;");
+
+  const auto parent_after_resupply =
+      RelationalRun(*rs_, "SELECT id, v FROM p_oc_fk ORDER BY id;");
+  ASSERT_EQ(parent_after_resupply.size(), 2U);
+  EXPECT_EQ(parent_after_resupply[0],
+            Row({Value(int64_t{1}), Value("resupplied")}));
+  EXPECT_EQ(parent_after_resupply[1], Row({Value(int64_t{2}), Value("moved")}));
+}
+
+TEST_F(RelationalRegressionTest,
+       CorrelatedApplyCacheIncludesWithBodyUnqualifiedOuterRef) {
+  RelationalRun(*rs_, "CREATE TABLE t_with_cache (id INT64, thresh INT64);");
+  RelationalRun(*rs_, "CREATE TABLE u_with_cache (id INT64, v INT64);");
+  RelationalRun(*rs_, "INSERT INTO t_with_cache VALUES (1, 5), (1, 100);");
+  RelationalRun(*rs_, "INSERT INTO u_with_cache VALUES (1, 50), (1, 150);");
+
+  const auto rows =
+      RelationalRun(*rs_,
+                    "SELECT t.id, t.thresh, "
+                    "       (WITH c AS (SELECT v FROM u_with_cache u "
+                    "                   WHERE u.id = t.id AND v > thresh) "
+                    "        SELECT SUM(v) FROM c) "
+                    "FROM t_with_cache t "
+                    "ORDER BY t.thresh;");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{5}), Value(int64_t{200})}));
+  EXPECT_EQ(rows[1],
+            Row({Value(int64_t{1}), Value(int64_t{100}), Value(int64_t{150})}));
+}
+
 }  // namespace
 }  // namespace tinylamb
