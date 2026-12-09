@@ -701,7 +701,716 @@ void OocMergeJoinSource::DumpExplain(std::ostream& out, int indent) const {
                   right_.stream.operators);
 }
 
-// --- 2. OocBandJoinSource ---
+// --- 2. OocAppendableChunkStore & OocBandJoinSource ---
+
+struct OocAppendableChunkStore {
+  struct Options {
+    SpillStore* spill_store{nullptr};
+    size_t memory_budget_bytes{16ULL << 20};
+    QueryMemoryGrant* grant{nullptr};
+    size_t io_buffer_bytes{SpillStore::kBlockSize};
+    bool force_spill{false};
+  };
+
+  struct ChunkMeta {
+    uint64_t start_row{0};
+    size_t row_count{0};
+    bool has_non_null{false};
+    int64_t min_key{0};
+    int64_t max_key{0};
+  };
+
+  struct SegmentMeta {
+    SpillSegmentId segment_id{kInvalidSpillSegmentId};
+    uint64_t start_row{0};
+    uint64_t row_count{0};
+    bool has_non_null{false};
+    int64_t min_key{0};
+    int64_t max_key{0};
+  };
+
+  enum class BandDecision : uint8_t {
+    kMatch = 0,
+    kSkip = 1,
+    kStopAll = 2,
+  };
+
+  explicit OocAppendableChunkStore(Options options)
+      : options_(options),
+        spill_store_alive_(options_.spill_store != nullptr
+                               ? options_.spill_store->LifetimeToken()
+                               : SpillStore::LifetimeTokenHandle{}) {
+    if (options_.grant != nullptr) {
+      consumer_guard_.emplace(options_.grant);
+      const size_t refill =
+          options_.memory_budget_bytes > 0
+              ? std::min<size_t>(
+                    QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                    std::max<size_t>(65536, options_.memory_budget_bytes / 4))
+              : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+      grant_cache_.emplace(options_.grant, refill);
+    }
+  }
+
+  ~OocAppendableChunkStore() { Reset(); }
+
+  OocAppendableChunkStore(const OocAppendableChunkStore&) = delete;
+  OocAppendableChunkStore& operator=(const OocAppendableChunkStore&) = delete;
+
+  [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept {
+    size_t b = options_.memory_budget_bytes;
+    if (options_.grant != nullptr) {
+      const size_t grant_op = options_.grant->OperatorBudgetBytes();
+      if (b == 0 || grant_op < b) {
+        b = grant_op;
+      }
+    }
+    return b;
+  }
+
+  [[nodiscard]] size_t EffectiveIoBufferBytes() const noexcept {
+    const size_t budget = EffectiveBudgetBytes();
+    if (budget > 0) {
+      return std::min(options_.io_buffer_bytes,
+                      std::max<size_t>(4096, budget / 4));
+    }
+    return options_.io_buffer_bytes;
+  }
+
+  [[nodiscard]] size_t StagingFlushBytes() const noexcept {
+    const size_t budget = EffectiveBudgetBytes();
+    if (budget == 0) {
+      return 256ULL << 10;
+    }
+    return std::max<size_t>(4096, std::min<size_t>(budget / 4, 256ULL << 10));
+  }
+
+  [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
+  [[nodiscard]] bool WillSpillOnAppend() const noexcept {
+    return spilled_ || options_.force_spill ||
+           ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+           (options_.grant != nullptr && options_.grant->SpillRequested() &&
+            options_.spill_store != nullptr);
+  }
+  [[nodiscard]] bool Empty() const noexcept {
+    return total_rows_ == 0 && staging_chunk_.Empty();
+  }
+  [[nodiscard]] uint64_t RowCount() const noexcept {
+    return total_rows_ + staging_chunk_.Size();
+  }
+
+  static BandDecision EvaluateBand(bool has_non_null, int64_t min_key,
+                                   int64_t max_key, BinaryOperation op,
+                                   int64_t lv) noexcept {
+    if (!has_non_null) {
+      return BandDecision::kSkip;
+    }
+    switch (op) {
+      case BinaryOperation::kLessThan:
+        return max_key <= lv ? BandDecision::kSkip : BandDecision::kMatch;
+      case BinaryOperation::kLessThanEquals:
+        return max_key < lv ? BandDecision::kSkip : BandDecision::kMatch;
+      case BinaryOperation::kGreaterThan:
+        return min_key >= lv ? BandDecision::kStopAll : BandDecision::kMatch;
+      case BinaryOperation::kGreaterThanEquals:
+        return min_key > lv ? BandDecision::kStopAll : BandDecision::kMatch;
+      default:
+        return BandDecision::kStopAll;
+    }
+  }
+
+  void TrimCodecScratch() {
+    const size_t threshold =
+        std::max<size_t>(64ULL << 10, StagingFlushBytes() * 4);
+    if (scratch_codec_.capacity() > threshold) {
+      std::string empty;
+      scratch_codec_.swap(empty);
+    }
+  }
+
+  [[nodiscard]] Status TransitionToSpill() {
+    if (spilled_) {
+      return Status::kSuccess;
+    }
+    if (options_.spill_store == nullptr) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "OocAppendableChunkStore exceeded memory budget with "
+                         "no SpillStore configured");
+    }
+    auto writer = std::make_unique<SpillSegmentWriter>(
+        options_.spill_store, EffectiveIoBufferBytes());
+    Status opened = writer->EnsureOpen();
+    if (opened != Status::kSuccess) {
+      writer->Abort();
+      return opened;
+    }
+    uint64_t w_start = 0;
+    uint64_t w_rows = 0;
+    bool w_has_nn = false;
+    int64_t w_min = 0;
+    int64_t w_max = 0;
+    if (!mem_meta_.empty()) {
+      w_start = mem_meta_.front().start_row;
+    } else {
+      w_start = total_rows_;
+    }
+    for (size_t i = 0; i < mem_chunks_.size(); ++i) {
+      const Status st = WriteDataChunk(writer.get(), mem_chunks_[i],
+                                       &scratch_codec_, StagingFlushBytes());
+      TrimCodecScratch();
+      if (st != Status::kSuccess) {
+        writer->Abort();
+        return st;
+      }
+      w_rows += mem_meta_[i].row_count;
+      if (mem_meta_[i].has_non_null) {
+        if (!w_has_nn) {
+          w_min = mem_meta_[i].min_key;
+          w_max = mem_meta_[i].max_key;
+          w_has_nn = true;
+        } else {
+          w_min = std::min(w_min, mem_meta_[i].min_key);
+          w_max = std::max(w_max, mem_meta_[i].max_key);
+        }
+      }
+    }
+    Status flush = writer->Flush();
+    if (flush != Status::kSuccess) {
+      writer->Abort();
+      return flush;
+    }
+    writer_ = std::move(writer);
+    writer_start_row_ = w_start;
+    writer_row_count_ = w_rows;
+    writer_has_non_null_ = w_has_nn;
+    writer_min_key_ = w_min;
+    writer_max_key_ = w_max;
+    std::vector<DataChunk>().swap(mem_chunks_);
+    std::vector<ChunkMeta>().swap(mem_meta_);
+    if (grant_cache_.has_value()) {
+      if (staging_reserved_bytes_ == 0) {
+        grant_cache_->ReleaseAll();
+      } else {
+        grant_cache_->Release(mem_bytes_);
+      }
+    }
+    mem_bytes_ = 0;
+    spilled_ = true;
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status WriteChunkToWriter(const DataChunk& chunk,
+                                          bool has_non_null, int64_t min_key,
+                                          int64_t max_key) {
+    if (options_.spill_store == nullptr) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "OocAppendableChunkStore missing SpillStore");
+    }
+    bool created_writer = false;
+    if (writer_ == nullptr) {
+      writer_ = std::make_unique<SpillSegmentWriter>(options_.spill_store,
+                                                     EffectiveIoBufferBytes());
+      Status opened = writer_->EnsureOpen();
+      if (opened != Status::kSuccess) {
+        writer_->Abort();
+        writer_.reset();
+        return opened;
+      }
+      writer_start_row_ = total_rows_;
+      writer_row_count_ = 0;
+      writer_has_non_null_ = false;
+      writer_min_key_ = 0;
+      writer_max_key_ = 0;
+      created_writer = true;
+    }
+    Status st = WriteDataChunk(writer_.get(), chunk, &scratch_codec_,
+                               StagingFlushBytes());
+    TrimCodecScratch();
+    if (st != Status::kSuccess) {
+      writer_->Abort();
+      writer_.reset();
+      if (created_writer && segments_.empty()) {
+        spilled_ = false;
+      }
+      return st;
+    }
+    writer_row_count_ += chunk.Size();
+    if (has_non_null) {
+      if (!writer_has_non_null_) {
+        writer_min_key_ = min_key;
+        writer_max_key_ = max_key;
+        writer_has_non_null_ = true;
+      } else {
+        writer_min_key_ = std::min(writer_min_key_, min_key);
+        writer_max_key_ = std::max(writer_max_key_, max_key);
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status FlushStaging() {
+    if (staging_chunk_.Empty()) {
+      if (staging_reserved_bytes_ > 0 && grant_cache_.has_value()) {
+        grant_cache_->Release(staging_reserved_bytes_);
+        staging_reserved_bytes_ = 0;
+      }
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(AppendReadyChunk(
+        std::move(staging_chunk_), staging_reserved_bytes_,
+        staging_has_non_null_, staging_min_key_, staging_max_key_));
+    staging_chunk_.Reset();
+    staging_bytes_ = 0;
+    staging_reserved_bytes_ = 0;
+    staging_has_non_null_ = false;
+    staging_min_key_ = 0;
+    staging_max_key_ = 0;
+    return Status::kSuccess;
+  }
+
+  template <typename ChunkRef>
+  [[nodiscard]] Status AppendReadyChunk(ChunkRef&& chunk, size_t reserved,
+                                        bool has_non_null, int64_t min_key,
+                                        int64_t max_key) {
+    const size_t chunk_rows = chunk.Size();
+    if (spilled_) {
+      RETURN_IF_FAIL(WriteChunkToWriter(chunk, has_non_null, min_key, max_key));
+      if (grant_cache_ && reserved > 0) {
+        grant_cache_->Release(reserved);
+      }
+      total_rows_ += chunk_rows;
+      return Status::kSuccess;
+    }
+
+    const size_t chunk_bytes = EstimateChunkMemoryBytes(chunk);
+    const size_t budget = EffectiveBudgetBytes();
+    const bool arbiter_spill = options_.grant != nullptr &&
+                               options_.grant->SpillRequested() &&
+                               options_.spill_store != nullptr;
+    bool need_spill = options_.force_spill ||
+                      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+                      arbiter_spill;
+    const size_t resident_limit =
+        budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+    if (!need_spill &&
+        chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit)) {
+      need_spill = true;
+    }
+    const size_t extra = chunk_bytes - std::min(reserved, chunk_bytes);
+    size_t extra_reserved = 0;
+    if (!need_spill && grant_cache_.has_value()) {
+      if (!grant_cache_->Reserve(extra)) {
+        need_spill = true;
+      } else {
+        extra_reserved = extra;
+      }
+    }
+
+    if (need_spill) {
+      const Status trans = TransitionToSpill();
+      if (trans != Status::kSuccess) {
+        if (grant_cache_ && extra_reserved > 0) {
+          grant_cache_->Release(extra_reserved);
+        }
+        return trans;
+      }
+      const Status wr =
+          WriteChunkToWriter(chunk, has_non_null, min_key, max_key);
+      if (wr != Status::kSuccess) {
+        if (grant_cache_ && extra_reserved > 0) {
+          grant_cache_->Release(extra_reserved);
+        }
+        return wr;
+      }
+      if (grant_cache_) {
+        grant_cache_->Release(reserved + extra_reserved);
+        grant_cache_->FlushUnusedCache();
+      }
+      if (arbiter_spill) {
+        (void)options_.grant->ReleaseUnusedGrantForReclaim();
+      }
+      total_rows_ += chunk_rows;
+      return Status::kSuccess;
+    }
+
+    try {
+      mem_meta_.push_back(ChunkMeta{.start_row = total_rows_,
+                                    .row_count = chunk_rows,
+                                    .has_non_null = has_non_null,
+                                    .min_key = min_key,
+                                    .max_key = max_key});
+      mem_chunks_.push_back(std::forward<ChunkRef>(chunk));
+    } catch (const std::bad_alloc&) {
+      if (mem_meta_.size() > mem_chunks_.size()) {
+        mem_meta_.pop_back();
+      }
+      if (grant_cache_ && extra_reserved > 0) {
+        grant_cache_->Release(extra_reserved);
+      }
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "appendable chunk store buffer allocation failed");
+    }
+    if (grant_cache_ && reserved > chunk_bytes) {
+      grant_cache_->Release(reserved - chunk_bytes);
+    }
+    mem_bytes_ += chunk_bytes;
+    total_rows_ += chunk_rows;
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status AppendChunk(const DataChunk& chunk,
+                                   bool has_non_null = false,
+                                   int64_t min_key = 0, int64_t max_key = 0) {
+    if (chunk.Empty()) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(FlushStaging());
+    return AppendReadyChunk(chunk, 0, has_non_null, min_key, max_key);
+  }
+
+  [[nodiscard]] Status AppendChunk(DataChunk&& chunk, bool has_non_null = false,
+                                   int64_t min_key = 0, int64_t max_key = 0) {
+    if (chunk.Empty()) {
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(FlushStaging());
+    return AppendReadyChunk(std::move(chunk), 0, has_non_null, min_key,
+                            max_key);
+  }
+
+  [[nodiscard]] Status AppendRow(const Row& row, RowPosition pos,
+                                 std::optional<int64_t> key = std::nullopt) {
+    try {
+      const size_t row_bytes =
+          EstimateRowMemoryBytes(row) + sizeof(RowPosition);
+      size_t reserved_for_row = 0;
+      if (grant_cache_.has_value()) {
+        if (!grant_cache_->Reserve(row_bytes)) {
+          if (!staging_chunk_.Empty()) {
+            RETURN_IF_FAIL(FlushStaging());
+          }
+          if (!grant_cache_->Reserve(row_bytes)) {
+            if (!spilled_) {
+              RETURN_IF_FAIL(TransitionToSpill());
+            }
+            DataChunk single;
+            single.Append(row, pos);
+            RETURN_IF_FAIL(WriteChunkToWriter(
+                single, key.has_value(), key.value_or(0), key.value_or(0)));
+            ++total_rows_;
+            return Status::kSuccess;
+          }
+        }
+        reserved_for_row = row_bytes;
+      }
+      staging_chunk_.Append(row, pos);
+      staging_reserved_bytes_ += reserved_for_row;
+      staging_bytes_ += row_bytes;
+      if (key.has_value()) {
+        if (!staging_has_non_null_) {
+          staging_min_key_ = *key;
+          staging_max_key_ = *key;
+          staging_has_non_null_ = true;
+        } else {
+          staging_min_key_ = std::min(staging_min_key_, *key);
+          staging_max_key_ = std::max(staging_max_key_, *key);
+        }
+      }
+      const size_t budget = EffectiveBudgetBytes();
+      const size_t cap = StagingFlushBytes();
+      if (staging_chunk_.Size() >= kDefaultVectorSize ||
+          staging_bytes_ >= cap ||
+          (!spilled_ && budget > 0 &&
+           staging_bytes_ >= budget - std::min(mem_bytes_, budget))) {
+        RETURN_IF_FAIL(FlushStaging());
+      }
+      return Status::kSuccess;
+    } catch (const std::bad_alloc&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "appendable chunk store row allocation failed");
+    } catch (const std::length_error&) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "appendable chunk store row too large");
+    }
+  }
+
+  [[nodiscard]] Status SealActiveWriter() {
+    RETURN_IF_FAIL(FlushStaging());
+    if (writer_ != nullptr) {
+      if (writer_row_count_ == 0) {
+        writer_->Abort();
+        writer_.reset();
+      } else {
+        StatusOr<SpillSegmentId> id_or = writer_->Finish(true);
+        if (!id_or.HasValue()) {
+          writer_->Abort();
+          writer_.reset();
+          return id_or.GetStatus();
+        }
+        segments_.push_back(SegmentMeta{.segment_id = id_or.Value(),
+                                        .start_row = writer_start_row_,
+                                        .row_count = writer_row_count_,
+                                        .has_non_null = writer_has_non_null_,
+                                        .min_key = writer_min_key_,
+                                        .max_key = writer_max_key_});
+        writer_.reset();
+        writer_row_count_ = 0;
+        writer_has_non_null_ = false;
+        std::string().swap(scratch_codec_);
+      }
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status ResetCursor() {
+    RETURN_IF_FAIL(SealActiveWriter());
+    reader_.reset();
+    read_seg_idx_ = 0;
+    read_mem_idx_ = 0;
+    read_gidx_ = 0;
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] StatusOr<bool> NextChunk(
+      DataChunk* out, uint64_t* chunk_start_row_out = nullptr) try {
+    while (read_seg_idx_ < segments_.size()) {
+      if (reader_ == nullptr) {
+        if (options_.spill_store == nullptr || spill_store_alive_.expired()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "SpillStore is no longer alive; cannot read spilled cache");
+        }
+        auto next_reader = std::make_unique<SpillSegmentReader>(
+            options_.spill_store, segments_[read_seg_idx_].segment_id,
+            EffectiveIoBufferBytes());
+        RETURN_IF_FAIL(next_reader->Open());
+        reader_ = std::move(next_reader);
+        read_gidx_ = segments_[read_seg_idx_].start_row;
+      }
+      StatusOr<bool> got = ReadDataChunk(reader_.get(), out, &scratch_codec_);
+      TrimCodecScratch();
+      if (!got.HasValue()) {
+        reader_.reset();
+        return got.GetStatus();
+      }
+      if (got.Value()) {
+        if (chunk_start_row_out != nullptr) {
+          *chunk_start_row_out = read_gidx_;
+        }
+        read_gidx_ += out->Size();
+        return true;
+      }
+      reader_.reset();
+      ++read_seg_idx_;
+    }
+    if (read_mem_idx_ < mem_chunks_.size()) {
+      *out = mem_chunks_[read_mem_idx_];
+      if (chunk_start_row_out != nullptr) {
+        *chunk_start_row_out = mem_meta_[read_mem_idx_].start_row;
+      }
+      read_gidx_ = mem_meta_[read_mem_idx_].start_row + out->Size();
+      ++read_mem_idx_;
+      return true;
+    }
+    out->Reset();
+    return false;
+  } catch (const std::length_error&) {
+    return Status::kTooBigData;
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+
+  [[nodiscard]] StatusOr<bool> NextChunkForBand(
+      DataChunk* out, uint64_t* chunk_start_row_out, BinaryOperation comparison,
+      int64_t left_key, bool* stopped_by_bound = nullptr) try {
+    if (stopped_by_bound != nullptr) {
+      *stopped_by_bound = false;
+    }
+    while (read_seg_idx_ < segments_.size()) {
+      const SegmentMeta& seg = segments_[read_seg_idx_];
+      if (reader_ == nullptr) {
+        const BandDecision dec = EvaluateBand(
+            seg.has_non_null, seg.min_key, seg.max_key, comparison, left_key);
+        if (dec == BandDecision::kSkip) {
+          ++read_seg_idx_;
+          continue;
+        }
+        if (dec == BandDecision::kStopAll) {
+          read_seg_idx_ = segments_.size();
+          read_mem_idx_ = mem_chunks_.size();
+          if (stopped_by_bound != nullptr) {
+            *stopped_by_bound = true;
+          }
+          out->Reset();
+          return false;
+        }
+        if (options_.spill_store == nullptr || spill_store_alive_.expired()) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              "SpillStore is no longer alive; cannot read spilled cache");
+        }
+        auto next_reader = std::make_unique<SpillSegmentReader>(
+            options_.spill_store, seg.segment_id, EffectiveIoBufferBytes());
+        RETURN_IF_FAIL(next_reader->Open());
+        reader_ = std::move(next_reader);
+        read_gidx_ = seg.start_row;
+      }
+      StatusOr<bool> got = ReadDataChunk(reader_.get(), out, &scratch_codec_);
+      TrimCodecScratch();
+      if (!got.HasValue()) {
+        reader_.reset();
+        return got.GetStatus();
+      }
+      if (got.Value()) {
+        if (chunk_start_row_out != nullptr) {
+          *chunk_start_row_out = read_gidx_;
+        }
+        read_gidx_ += out->Size();
+        return true;
+      }
+      reader_.reset();
+      ++read_seg_idx_;
+    }
+    while (read_mem_idx_ < mem_chunks_.size()) {
+      const ChunkMeta& meta = mem_meta_[read_mem_idx_];
+      const BandDecision dec = EvaluateBand(meta.has_non_null, meta.min_key,
+                                            meta.max_key, comparison, left_key);
+      if (dec == BandDecision::kSkip) {
+        ++read_mem_idx_;
+        continue;
+      }
+      if (dec == BandDecision::kStopAll) {
+        read_mem_idx_ = mem_chunks_.size();
+        if (stopped_by_bound != nullptr) {
+          *stopped_by_bound = true;
+        }
+        out->Reset();
+        return false;
+      }
+      *out = mem_chunks_[read_mem_idx_];
+      if (chunk_start_row_out != nullptr) {
+        *chunk_start_row_out = meta.start_row;
+      }
+      read_gidx_ = meta.start_row + out->Size();
+      ++read_mem_idx_;
+      return true;
+    }
+    out->Reset();
+    return false;
+  } catch (const std::length_error&) {
+    return Status::kTooBigData;
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+
+  [[nodiscard]] Status SeekToRow(uint64_t target_gidx, DataChunk* chunk_out,
+                                 size_t* row_in_chunk_out,
+                                 uint64_t* chunk_start_row_out) {
+    RETURN_IF_FAIL(ResetCursor());
+    while (read_seg_idx_ < segments_.size() &&
+           segments_[read_seg_idx_].start_row +
+                   segments_[read_seg_idx_].row_count <=
+               target_gidx) {
+      ++read_seg_idx_;
+    }
+    if (read_seg_idx_ >= segments_.size()) {
+      while (read_mem_idx_ < mem_meta_.size() &&
+             mem_meta_[read_mem_idx_].start_row +
+                     mem_meta_[read_mem_idx_].row_count <=
+                 target_gidx) {
+        ++read_mem_idx_;
+      }
+    }
+    while (true) {
+      uint64_t start_row = 0;
+      ASSIGN_OR_RETURN(bool, got, NextChunk(chunk_out, &start_row));
+      if (!got) {
+        *row_in_chunk_out = 0;
+        if (chunk_start_row_out != nullptr) {
+          *chunk_start_row_out = target_gidx;
+        }
+        return Status::kSuccess;
+      }
+      if (start_row + chunk_out->Size() > target_gidx) {
+        *row_in_chunk_out = static_cast<size_t>(target_gidx - start_row);
+        if (chunk_start_row_out != nullptr) {
+          *chunk_start_row_out = start_row;
+        }
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  void Reset() noexcept {
+    reader_.reset();
+    if (writer_ != nullptr) {
+      writer_->Abort();
+      writer_.reset();
+    }
+    for (const SegmentMeta& seg : segments_) {
+      SpillStore::DropSegmentIfAlive(options_.spill_store, spill_store_alive_,
+                                     seg.segment_id);
+    }
+    segments_.clear();
+    std::vector<DataChunk>().swap(mem_chunks_);
+    std::vector<ChunkMeta>().swap(mem_meta_);
+    staging_chunk_.Reset();
+    staging_bytes_ = 0;
+    staging_reserved_bytes_ = 0;
+    staging_has_non_null_ = false;
+    staging_min_key_ = 0;
+    staging_max_key_ = 0;
+    mem_bytes_ = 0;
+    total_rows_ = 0;
+    spilled_ = false;
+    writer_start_row_ = 0;
+    writer_row_count_ = 0;
+    writer_has_non_null_ = false;
+    writer_min_key_ = 0;
+    writer_max_key_ = 0;
+    read_seg_idx_ = 0;
+    read_mem_idx_ = 0;
+    read_gidx_ = 0;
+    std::string().swap(scratch_codec_);
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+  }
+
+  Options options_;
+  SpillStore::LifetimeTokenHandle spill_store_alive_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+
+  std::vector<DataChunk> mem_chunks_;
+  std::vector<ChunkMeta> mem_meta_;
+  DataChunk staging_chunk_;
+  size_t staging_bytes_{0};
+  size_t staging_reserved_bytes_{0};
+  bool staging_has_non_null_{false};
+  int64_t staging_min_key_{0};
+  int64_t staging_max_key_{0};
+  size_t mem_bytes_{0};
+  uint64_t total_rows_{0};
+  bool spilled_{false};
+
+  std::unique_ptr<SpillSegmentWriter> writer_;
+  uint64_t writer_start_row_{0};
+  uint64_t writer_row_count_{0};
+  bool writer_has_non_null_{false};
+  int64_t writer_min_key_{0};
+  int64_t writer_max_key_{0};
+  std::vector<SegmentMeta> segments_;
+  std::string scratch_codec_;
+
+  std::unique_ptr<SpillSegmentReader> reader_;
+  size_t read_seg_idx_{0};
+  size_t read_mem_idx_{0};
+  uint64_t read_gidx_{0};
+};
 
 OocBandJoinSource::OocBandJoinSource(
     OocSetOpInputStream left, OocSetOpInputStream right, slot_t left_col,
@@ -719,11 +1428,14 @@ OocBandJoinSource::OocBandJoinSource(
       kind_(kind),
       left_width_(left_width),
       right_width_(right_width),
-      output_schema_(std::move(output_schema)) {}
+      output_schema_(std::move(output_schema)),
+      lazy_right_((comparison_ == BinaryOperation::kGreaterThan ||
+                   comparison_ == BinaryOperation::kGreaterThanEquals) &&
+                  kind_ != JoinKind::kRightOuter &&
+                  kind_ != JoinKind::kFullOuter) {}
 
 OocBandJoinSource::~OocBandJoinSource() {
-  left_block_.clear();
-  left_key_index_.clear();
+  right_cache_.reset();
   right_matched_bits_.clear();
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
@@ -770,103 +1482,127 @@ StatusOr<bool> OocBandJoinSource::PairPasses(const Row& l, const Row& r) const {
   return !res.IsNull() && res.Truthy();
 }
 
-Status OocBandJoinSource::Open(PipelineContext* ctx) {
-  budget_bytes_ =
-      std::max<size_t>(kMinJoinMemBudget, ctx->OperatorBudgetBytes());
-  if (grant_cache_.has_value()) {
-    grant_cache_->ReleaseAll();
+Status OocBandJoinSource::EnsureRightOpened(PipelineContext* ctx) {
+  if (right_opened_) {
+    return Status::kSuccess;
   }
-  left_block_charged_bytes_ = 0;
-  right_bits_charged_bytes_ = 0;
-  consumer_guard_.emplace(&ctx->grant);
-  const size_t refill =
-      std::min<size_t>(QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                       std::max<size_t>(65536, budget_bytes_ / 4));
-  grant_cache_.emplace(&ctx->grant, refill);
-  SpillableStore::Options sopts;
-  sopts.spill_store = &ctx->spill_store;
-  sopts.memory_budget_bytes = budget_bytes_ / 2;
-  sopts.grant = &ctx->grant;
-  sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  right_store_ = std::make_unique<SpillableStore>(sopts);
-  right_matched_bits_.clear();
-  have_prev_left_key_ = false;
-  prev_left_key_ = 0;
-  left_eof_ = false;
-  in_left_chunk_.Reset();
-  in_left_idx_ = 0;
-  left_block_.clear();
-  cur_left_idx_ = 0;
-  left_key_index_.clear();
-  cand_lo_ = 0;
-  cand_hi_ = 0;
-  cur_cand_idx_ = 0;
-  right_row_current_ = false;
-  right_pass_active_ = false;
-  cur_right_chunk_.Reset();
-  cur_right_idx_ = 0;
-  cur_right_global_idx_ = 0;
-  flushing_left_outer_ = false;
-  left_outer_idx_ = 0;
-  flushing_right_outer_ = false;
-  right_outer_done_ = false;
-  right_outer_global_idx_ = 0;
-  pair_sorter_.reset();
-  emitting_pairs_ = false;
-  tagged_row_ = Row();
-  // A source can be reopened (e.g. a prepared statement rerun) with a
-  // different key type. Drop the type latched by the previous run so it is
-  // inferred again from this run's rows instead of rejecting them all.
-  key_type_.reset();
-
   if (right_.source != nullptr) {
     RETURN_IF_FAIL(right_.source->Open(ctx));
   }
   for (const auto& op : right_.operators) {
     RETURN_IF_FAIL(op->Open(ctx));
   }
+  right_opened_ = true;
+  return Status::kSuccess;
+}
 
-  bool eof = false;
-  int64_t prev_right = 0;
-  bool have_prev_right = false;
-  while (!eof) {
-    DataChunk chunk;
-    ASSIGN_OR_RETURN(bool, got,
-                     PullStreamChunk(ctx, right_.source.get(), right_.operators,
-                                     &chunk, kDefaultVectorSize, &eof));
-    if (!got || chunk.Empty()) {
-      break;
-    }
-    for (size_t i = 0; i < chunk.Size(); ++i) {
-      const Row r = chunk.RowAt(i);
-      ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, right_col_));
-      if (k.has_value()) {
-        if (!key_type_.has_value()) {
-          key_type_ = r[right_col_].type;
-        }
-        if (have_prev_right && *k < prev_right) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BandJoin right input is not ordered");
-        }
-        prev_right = *k;
-        have_prev_right = true;
-      }
-      RETURN_IF_FAIL(right_store_->AppendRow(r, chunk.PositionAt(i)));
-    }
+Status OocBandJoinSource::Open(PipelineContext* ctx) {
+  budget_bytes_ =
+      std::max<size_t>(kMinJoinMemBudget, ctx->OperatorBudgetBytes());
+  if (grant_cache_.has_value()) {
+    grant_cache_->ReleaseAll();
   }
-  RETURN_IF_FAIL(right_store_->Seal());
+  right_bits_charged_bytes_ = 0;
+  consumer_guard_.emplace(&ctx->grant);
+  const size_t refill =
+      std::min<size_t>(QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                       std::max<size_t>(65536, budget_bytes_ / 4));
+  grant_cache_.emplace(&ctx->grant, refill);
 
-  if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
-    const auto words =
-        static_cast<size_t>((right_store_->RowCount() + 63) / 64);
-    right_bits_charged_bytes_ = words * sizeof(uint64_t);
-    if (grant_cache_.has_value() && right_bits_charged_bytes_ > 0 &&
-        !grant_cache_->Reserve(right_bits_charged_bytes_)) {
-      right_bits_charged_bytes_ = 0;
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "BandJoin bitmap allocation exceeds grant");
+  OocAppendableChunkStore::Options sopts;
+  sopts.spill_store = &ctx->spill_store;
+  sopts.memory_budget_bytes = budget_bytes_ / 2;
+  sopts.grant = &ctx->grant;
+  sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  right_cache_ = std::make_unique<OocAppendableChunkStore>(sopts);
+
+  right_matched_bits_.clear();
+  have_prev_left_key_ = false;
+  prev_left_key_ = 0;
+  have_prev_right_key_ = false;
+  prev_right_key_ = 0;
+  left_eof_ = false;
+  in_left_chunk_.Reset();
+  in_left_idx_ = 0;
+  has_cur_left_ = false;
+  cur_left_row_ = Row();
+  cur_left_pos_ = RowPosition();
+  cur_left_key_.reset();
+  cur_left_matched_ = false;
+  cur_left_matches_ = 0;
+  right_opened_ = false;
+  right_stream_eof_ = false;
+  right_lookahead_chunk_.Reset();
+  right_lookahead_idx_ = 0;
+  right_lookahead_validated_idx_ = 0;
+  right_phase_ = RightScanPhase::kIdle;
+  cur_right_chunk_.Reset();
+  cur_right_idx_ = 0;
+  cur_right_chunk_start_gidx_ = 0;
+  cur_right_global_idx_ = 0;
+  right_cursor_needs_reseek_ = false;
+  flushing_right_outer_ = false;
+  right_outer_done_ = false;
+  right_outer_global_idx_ = 0;
+  // A source can be reopened (e.g. a prepared statement rerun) with a
+  // different key type. Drop the type latched by the previous run so it is
+  // inferred again from this run's rows instead of rejecting them all.
+  key_type_.reset();
+
+  if (!lazy_right_) {
+    RETURN_IF_FAIL(EnsureRightOpened(ctx));
+    while (!right_stream_eof_) {
+      DataChunk chunk;
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamChunk(ctx, right_.source.get(), right_.operators, &chunk,
+                          kDefaultVectorSize, &right_stream_eof_));
+      if (!got || chunk.Empty()) {
+        break;
+      }
+      bool has_nn = false;
+      int64_t chunk_min = 0;
+      int64_t chunk_max = 0;
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        const Row r = chunk.RowAt(i);
+        ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, right_col_));
+        if (k.has_value()) {
+          if (!key_type_.has_value()) {
+            key_type_ = r[right_col_].type;
+          }
+          if (have_prev_right_key_ && *k < prev_right_key_) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "BandJoin right input is not ordered");
+          }
+          prev_right_key_ = *k;
+          have_prev_right_key_ = true;
+          if (!has_nn) {
+            chunk_min = *k;
+            chunk_max = *k;
+            has_nn = true;
+          } else {
+            chunk_min = std::min(chunk_min, *k);
+            chunk_max = std::max(chunk_max, *k);
+          }
+        }
+      }
+      RETURN_IF_FAIL(right_cache_->AppendChunk(std::move(chunk), has_nn,
+                                               chunk_min, chunk_max));
     }
-    right_matched_bits_.assign(words, 0);
+    RETURN_IF_FAIL(right_cache_->SealActiveWriter());
+
+    if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
+      const auto words =
+          static_cast<size_t>((right_cache_->RowCount() + 63) / 64);
+      right_bits_charged_bytes_ = words * sizeof(uint64_t);
+      if (grant_cache_.has_value() && right_bits_charged_bytes_ > 0 &&
+          !grant_cache_->Reserve(right_bits_charged_bytes_)) {
+        right_bits_charged_bytes_ = 0;
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "BandJoin bitmap allocation exceeds grant");
+      }
+      right_matched_bits_.assign(words, 0);
+    }
   }
 
   if (left_.source != nullptr) {
@@ -878,110 +1614,98 @@ Status OocBandJoinSource::Open(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocBandJoinSource::PullNextLeftBlock(PipelineContext* ctx) {
-  try {
-    left_block_.clear();
-    if (grant_cache_.has_value() && left_block_charged_bytes_ > 0) {
-      grant_cache_->Release(left_block_charged_bytes_);
-      left_block_charged_bytes_ = 0;
+Status OocBandJoinSource::PullNextLeftRow(PipelineContext* ctx) {
+  while (in_left_idx_ >= in_left_chunk_.Size()) {
+    in_left_chunk_.Reset();
+    in_left_idx_ = 0;
+    if (left_eof_) {
+      has_cur_left_ = false;
+      return Status::kSuccess;
     }
-    cur_left_idx_ = 0;
-    left_key_index_.clear();
-    cand_lo_ = cand_hi_ = cur_cand_idx_ = 0;
-    right_row_current_ = false;
-    size_t block_bytes = 0;
-    const size_t max_block_bytes = std::max<size_t>(16384, budget_bytes_ / 2);
+    ASSIGN_OR_RETURN(
+        bool, got,
+        PullStreamChunk(ctx, left_.source.get(), left_.operators,
+                        &in_left_chunk_, kDefaultVectorSize, &left_eof_));
+    if (!got || in_left_chunk_.Empty()) {
+      left_eof_ = true;
+      has_cur_left_ = false;
+      return Status::kSuccess;
+    }
+  }
+  Row r = in_left_chunk_.RowAt(in_left_idx_);
+  const RowPosition pos = in_left_chunk_.PositionAt(in_left_idx_);
+  ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, left_col_));
+  if (k.has_value()) {
+    if (!key_type_.has_value()) {
+      key_type_ = r[left_col_].type;
+    }
+    if (have_prev_left_key_ && *k < prev_left_key_) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "BandJoin left input is not ordered");
+    }
+    prev_left_key_ = *k;
+    have_prev_left_key_ = true;
+  }
+  ++in_left_idx_;
+  cur_left_row_ = std::move(r);
+  cur_left_pos_ = pos;
+  cur_left_key_ = k;
+  cur_left_matched_ = false;
+  cur_left_matches_ = 0;
+  has_cur_left_ = true;
+  return Status::kSuccess;
+}
 
-    while (block_bytes < max_block_bytes) {
-      if (in_left_idx_ >= in_left_chunk_.Size()) {
-        in_left_chunk_.Reset();
-        in_left_idx_ = 0;
-        if (left_eof_) {
-          break;
-        }
-        ASSIGN_OR_RETURN(
-            bool, got,
-            PullStreamChunk(ctx, left_.source.get(), left_.operators,
-                            &in_left_chunk_, kDefaultVectorSize, &left_eof_));
-        if (!got || in_left_chunk_.Empty()) {
-          left_eof_ = true;
-          break;
-        }
-      }
-      if (left_block_.capacity() == 0) {
-        left_block_.reserve(std::min(in_left_chunk_.Size() - in_left_idx_,
-                                     max_block_bytes / sizeof(LeftEntry)));
-      }
-      Row r = in_left_chunk_.RowAt(in_left_idx_);
-      const RowPosition pos = in_left_chunk_.PositionAt(in_left_idx_);
-      ASSIGN_OR_RETURN(std::optional<int64_t>, k, ReadKey(r, left_col_));
-      const size_t rb =
-          EstimateRowMemoryBytes(r) + sizeof(LeftEntry) +
-          (k.has_value() ? sizeof(std::pair<int64_t, size_t>) : 0);
-      if (grant_cache_.has_value() && !grant_cache_->Reserve(rb)) {
-        if (!left_block_.empty()) {
-          break;
-        }
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "band join left block allocation failed");
-      }
-      ++in_left_idx_;
-      if (k.has_value()) {
-        if (!key_type_.has_value()) {
-          key_type_ = r[left_col_].type;
-        }
-        if (have_prev_left_key_ && *k < prev_left_key_) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BandJoin left input is not ordered");
-        }
-        prev_left_key_ = *k;
-        have_prev_left_key_ = true;
-      }
-      block_bytes += rb;
-      left_block_charged_bytes_ += rb;
-      if (k.has_value()) {
-        left_key_index_.emplace_back(*k, left_block_.size());
-      }
-      left_block_.push_back(
-          LeftEntry{.row = std::move(r), .pos = pos, .key = k});
-    }
-    // The input is verified ordered (see above), but sort defensively so the
-    // binary searches below are valid even if a NULL key split the run.
-    std::sort(left_key_index_.begin(), left_key_index_.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "band join left block allocation failed");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "band join left block is too large");
+void OocBandJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
+  if (cur_left_matched_) {
+    return;
+  }
+  if (kind_ == JoinKind::kAnti) {
+    out->Append(cur_left_row_, cur_left_pos_);
+  } else if (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kFullOuter ||
+             kind_ == JoinKind::kSingle) {
+    out->Append(cur_left_row_ + NullRow(right_width_), cur_left_pos_);
+  } else if (kind_ == JoinKind::kMark) {
+    out->Append(cur_left_row_ + Row({Value(int64_t{0})}), cur_left_pos_);
   }
 }
 
 StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
                                             DataChunk* out, size_t max_rows) {
-  const bool left_outer = kind_ == JoinKind::kLeftOuter ||
-                          kind_ == JoinKind::kFullOuter ||
-                          kind_ == JoinKind::kSingle;
   const bool right_outer =
       kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter;
   const bool semi = kind_ == JoinKind::kSemi;
-  const bool emits_pairs =
-      kind_ == JoinKind::kInner || left_outer || right_outer;
   const bool anti = kind_ == JoinKind::kAnti;
+  const bool mark = kind_ == JoinKind::kMark;
 
   out->Reset(output_schema_, max_rows);
 
   while (out->Size() < max_rows) {
+    // 1. Flush unmatched right rows for kRightOuter / kFullOuter.
     if (flushing_right_outer_) {
+      if (right_cursor_needs_reseek_) {
+        if (!out->Empty()) {
+          return true;
+        }
+        RETURN_IF_FAIL(right_cache_->SeekToRow(
+            right_outer_global_idx_, &cur_right_chunk_, &cur_right_idx_,
+            &cur_right_chunk_start_gidx_));
+        right_cursor_needs_reseek_ = false;
+      }
       while (out->Size() < max_rows) {
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+          if (!out->Empty() && right_cache_->Spilled()) {
+            return true;
+          }
           cur_right_chunk_.Reset();
           cur_right_idx_ = 0;
-          ASSIGN_OR_RETURN(bool, got,
-                           right_store_->NextChunk(&cur_right_chunk_));
-          if (!got) {
+          StatusOr<bool> got = right_cache_->NextChunk(
+              &cur_right_chunk_, &cur_right_chunk_start_gidx_);
+          if (!got.HasValue()) {
+            right_cursor_needs_reseek_ = true;
+            return got.GetStatus();
+          }
+          if (!got.Value()) {
             flushing_right_outer_ = false;
             right_outer_done_ = true;
             break;
@@ -1000,204 +1724,291 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
       continue;
     }
 
-    if (flushing_left_outer_) {
-      while (out->Size() < max_rows && left_outer_idx_ < left_block_.size()) {
-        const LeftEntry& le = left_block_[left_outer_idx_++];
-        if (!le.matched) {
-          if (anti) {
-            out->Append(le.row, le.pos);
-          } else if (left_outer) {
-            out->Append(le.row + NullRow(right_width_), le.pos);
+    // 2. Pull the next left row if none is active.
+    if (!has_cur_left_) {
+      RETURN_IF_FAIL(PullNextLeftRow(ctx));
+      if (!has_cur_left_) {
+        if (right_outer && !right_outer_done_ && !right_cache_->Empty()) {
+          if (!out->Empty() && right_cache_->Spilled()) {
+            return true;
           }
-        } else if (semi) {
-          out->Append(le.row, le.pos);
-        }
-      }
-      if (left_outer_idx_ >= left_block_.size()) {
-        flushing_left_outer_ = false;
-        left_block_.clear();
-      }
-      continue;
-    }
-
-    if (emitting_pairs_) {
-      // Replay the right-major pair stream left-major: the tags are (left
-      // block index, right global index), and left_block_ is still alive.
-      while (out->Size() < max_rows) {
-        ASSIGN_OR_RETURN(bool, got, pair_sorter_->NextRow(&tagged_row_));
-        if (!got) {
-          pair_sorter_.reset();
-          emitting_pairs_ = false;
-          flushing_left_outer_ = true;
-          left_outer_idx_ = 0;
-          break;
-        }
-        const size_t total = tagged_row_.Count();
-        if (total < 3) {
-          return StatusError(StatusCode::kCorrupt,
-                             "BandJoin tagged pair row is too narrow");
-        }
-        const auto le_idx = static_cast<size_t>(tagged_row_[0].value.int_value);
-        if (le_idx >= left_block_.size()) {
-          return StatusError(StatusCode::kCorrupt,
-                             "BandJoin tagged pair row names a dead entry");
-        }
-        std::vector<Value> vals;
-        vals.reserve(total - 2);
-        for (size_t i = 2; i < total; ++i) {
-          vals.push_back(tagged_row_[i]);
-        }
-        out->Append(Row(std::move(vals)), left_block_[le_idx].pos);
-      }
-      continue;
-    }
-
-    if (right_pass_active_) {
-      while (out->Size() < max_rows) {
-        if (right_row_current_ && cur_cand_idx_ >= cand_hi_) {
-          // Finished the candidate list for this right row: move on.
-          ++cur_right_idx_;
-          ++cur_right_global_idx_;
-          right_row_current_ = false;
-          cand_lo_ = cand_hi_ = cur_cand_idx_ = 0;
-        }
-        while (cur_right_idx_ >= cur_right_chunk_.Size()) {
+          Status rst = right_cache_->ResetCursor();
+          if (rst != Status::kSuccess) {
+            return rst;
+          }
           cur_right_chunk_.Reset();
           cur_right_idx_ = 0;
-          ASSIGN_OR_RETURN(bool, got,
-                           right_store_->NextChunk(&cur_right_chunk_));
-          if (!got) {
-            if (pair_sorter_ != nullptr) {
-              RETURN_IF_FAIL(pair_sorter_->Finish());
-              right_pass_active_ = false;
-              emitting_pairs_ = true;
+          cur_right_chunk_start_gidx_ = 0;
+          right_outer_global_idx_ = 0;
+          right_cursor_needs_reseek_ = false;
+          flushing_right_outer_ = true;
+          continue;
+        }
+        break;
+      }
+      // NULL left key cannot satisfy any ordered band comparison.
+      if (!cur_left_key_.has_value()) {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        continue;
+      }
+    }
+
+    if (right_phase_ == RightScanPhase::kIdle) {
+      // Decide whether to replay right_cache_, pull lazily, or finish.
+      if (!right_cache_->Empty()) {
+        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
+          return true;
+        }
+        Status rst = right_cache_->ResetCursor();
+        if (rst != Status::kSuccess) {
+          return rst;
+        }
+        cur_right_chunk_.Reset();
+        cur_right_idx_ = 0;
+        cur_right_chunk_start_gidx_ = 0;
+        cur_right_global_idx_ = 0;
+        right_cursor_needs_reseek_ = false;
+        right_phase_ = RightScanPhase::kReplayCache;
+      } else if (lazy_right_ && !right_stream_eof_) {
+        right_phase_ = RightScanPhase::kPullLazyRight;
+      } else {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        continue;
+      }
+    }
+
+    const int64_t lv = *cur_left_key_;
+
+    // 3. Phase A: Replay cached right chunks with chunk-level key-range
+    //    pruning.
+    if (right_phase_ == RightScanPhase::kReplayCache) {
+      if (right_cursor_needs_reseek_) {
+        if (!out->Empty()) {
+          return true;
+        }
+        RETURN_IF_FAIL(right_cache_->SeekToRow(
+            cur_right_global_idx_, &cur_right_chunk_, &cur_right_idx_,
+            &cur_right_chunk_start_gidx_));
+        right_cursor_needs_reseek_ = false;
+      }
+      bool stop_right_scan = false;
+      bool short_circuited = false;
+      bool cache_exhausted = false;
+      while (out->Size() < max_rows) {
+        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+          if (!out->Empty() && right_cache_->Spilled()) {
+            return true;
+          }
+          cur_right_chunk_.Reset();
+          cur_right_idx_ = 0;
+          bool stopped_by_bound = false;
+          StatusOr<bool> got = right_cache_->NextChunkForBand(
+              &cur_right_chunk_, &cur_right_chunk_start_gidx_, comparison_, lv,
+              &stopped_by_bound);
+          if (!got.HasValue()) {
+            right_cursor_needs_reseek_ = true;
+            return got.GetStatus();
+          }
+          if (!got.Value()) {
+            if (stopped_by_bound) {
+              stop_right_scan = true;
             } else {
-              right_pass_active_ = false;
-              flushing_left_outer_ = true;
-              left_outer_idx_ = 0;
+              cache_exhausted = true;
             }
             break;
           }
-        }
-        if (!right_pass_active_) {
-          break;
+          cur_right_global_idx_ = cur_right_chunk_start_gidx_;
         }
         const Row rr = cur_right_chunk_.RowAt(cur_right_idx_);
-        if (!right_row_current_) {
-          right_row_current_ = true;
-          // Both sides arrive ordered by key, so only a contiguous range of
-          // `left_key_index_` can satisfy the band predicate. Binary-search
-          // it instead of comparing this right row against every left entry.
-          ASSIGN_OR_RETURN(std::optional<int64_t>, rk, ReadKey(rr, right_col_));
-          if (!rk.has_value()) {
-            cand_lo_ = 0;
-            cand_hi_ = 0;
-            cur_cand_idx_ = 0;
-            continue;  // no candidates; the next iteration advances the row
-          }
-          const auto lo_it = std::lower_bound(
-              left_key_index_.begin(), left_key_index_.end(), *rk,
-              [](const auto& e, int64_t key) { return e.first < key; });
-          const auto hi_it = std::upper_bound(
-              left_key_index_.begin(), left_key_index_.end(), *rk,
-              [](int64_t key, const auto& e) { return key < e.first; });
-          const size_t lo = lo_it - left_key_index_.begin();
-          const size_t hi = hi_it - left_key_index_.begin();
-          switch (comparison_) {
-            case BinaryOperation::kLessThan:
-              cand_lo_ = 0;
-              cand_hi_ = lo;  // lv < rv
-              break;
-            case BinaryOperation::kLessThanEquals:
-              cand_lo_ = 0;
-              cand_hi_ = hi;  // lv <= rv
-              break;
-            case BinaryOperation::kGreaterThan:
-              cand_lo_ = hi;  // lv > rv
-              cand_hi_ = left_key_index_.size();
-              break;
-            case BinaryOperation::kGreaterThanEquals:
-              cand_lo_ = lo;  // lv >= rv
-              cand_hi_ = left_key_index_.size();
-              break;
-            default:
-              cand_lo_ = 0;
-              cand_hi_ = 0;
-              break;
-          }
-          cur_cand_idx_ = cand_lo_;
-          if (cur_cand_idx_ >= cand_hi_) {
-            continue;  // empty band; next iteration advances the row
-          }
-        }
-        const size_t le_idx = left_key_index_[cur_cand_idx_].second;
-        LeftEntry& le = left_block_[le_idx];
-        ASSIGN_OR_RETURN(bool, passes, PairPasses(le.row, rr));
-        if (!passes) {
-          ++cur_cand_idx_;
+        const uint64_t ridx = cur_right_chunk_start_gidx_ + cur_right_idx_;
+        ++cur_right_idx_;
+        cur_right_global_idx_ = ridx + 1;
+
+        ASSIGN_OR_RETURN(std::optional<int64_t>, rk, ReadKey(rr, right_col_));
+        if (!rk.has_value()) {
           continue;
         }
-        if (kind_ == JoinKind::kSingle && le.matches >= 1) {
+        bool in_band = false;
+        switch (comparison_) {
+          case BinaryOperation::kLessThan:
+            in_band = (lv < *rk);
+            break;
+          case BinaryOperation::kLessThanEquals:
+            in_band = (lv <= *rk);
+            break;
+          case BinaryOperation::kGreaterThan:
+            if (lv > *rk) {
+              in_band = true;
+            } else {
+              stop_right_scan = true;
+            }
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            if (lv >= *rk) {
+              in_band = true;
+            } else {
+              stop_right_scan = true;
+            }
+            break;
+          default:
+            stop_right_scan = true;
+            break;
+        }
+        if (stop_right_scan) {
+          break;
+        }
+        if (!in_band) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(bool, passes, PairPasses(cur_left_row_, rr));
+        if (!passes) {
+          continue;
+        }
+        if (kind_ == JoinKind::kSingle && cur_left_matches_ >= 1) {
           return StatusError(StatusCode::kInvalidArgument,
                              "BandJoin single join matched more than once");
         }
-        if (emits_pairs) {
-          // The pair stream arrives right-major; the contract emits it
-          // left-major (left input order, right-key order inside one left
-          // row). Prepend the (left block index, right global index) tags --
-          // the right store is key-ordered so the second tag reproduces it --
-          // and let the bounded sorter restore the order at replay.
-          RETURN_IF_FAIL(pair_sorter_->AddRow(
-              Row({Value(static_cast<int64_t>(le_idx)),
-                   Value(static_cast<int64_t>(cur_right_global_idx_))}) +
-              le.row + rr));
-        }
-        ++cur_cand_idx_;
-        le.matched = true;
-        ++le.matches;
+        cur_left_matched_ = true;
+        ++cur_left_matches_;
         if (right_outer) {
-          SetBit(&right_matched_bits_, cur_right_global_idx_);
+          SetBit(&right_matched_bits_, ridx);
+        }
+        if (semi) {
+          out->Append(cur_left_row_, cur_left_pos_);
+          short_circuited = true;
+          break;
+        }
+        if (anti) {
+          short_circuited = true;
+          break;
+        }
+        if (mark) {
+          out->Append(cur_left_row_ + Row({Value(int64_t{1})}), cur_left_pos_);
+          short_circuited = true;
+          break;
+        }
+        out->Append(cur_left_row_ + rr, cur_left_pos_);
+      }
+      if (short_circuited) {
+        has_cur_left_ = false;
+        right_phase_ = RightScanPhase::kIdle;
+      } else if (stop_right_scan) {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        right_phase_ = RightScanPhase::kIdle;
+      } else if (cache_exhausted) {
+        if (lazy_right_ && !right_stream_eof_) {
+          right_phase_ = RightScanPhase::kPullLazyRight;
+        } else {
+          EmitUnmatchedLeftRow(out);
+          has_cur_left_ = false;
+          right_phase_ = RightScanPhase::kIdle;
         }
       }
       continue;
     }
 
-    RETURN_IF_FAIL(PullNextLeftBlock(ctx));
-    if (left_block_.empty()) {
-      if (right_outer && !right_outer_done_ && !right_store_->Empty()) {
-        RETURN_IF_FAIL(right_store_->ResetCursor());
-        cur_right_chunk_.Reset();
-        cur_right_idx_ = 0;
-        right_outer_global_idx_ = 0;
-        flushing_right_outer_ = true;
-        continue;
+    // 4. Phase B (lazy monotonic `>` / `>=`): pull right chunks on-demand only
+    //    while `right_key < lv` (or `<= lv`).
+    if (right_phase_ == RightScanPhase::kPullLazyRight) {
+      RETURN_IF_FAIL(EnsureRightOpened(ctx));
+      bool done_left_row = false;
+      while (out->Size() < max_rows) {
+        while (right_lookahead_idx_ >= right_lookahead_chunk_.Size()) {
+          right_lookahead_chunk_.Reset();
+          right_lookahead_idx_ = 0;
+          right_lookahead_validated_idx_ = 0;
+          if (right_stream_eof_) {
+            done_left_row = true;
+            break;
+          }
+          const size_t pull_cap = std::max<size_t>(
+              1, std::min<size_t>(kDefaultVectorSize, max_rows));
+          ASSIGN_OR_RETURN(
+              bool, got,
+              PullStreamChunk(ctx, right_.source.get(), right_.operators,
+                              &right_lookahead_chunk_, pull_cap,
+                              &right_stream_eof_));
+          if (!got || right_lookahead_chunk_.Empty()) {
+            right_stream_eof_ = true;
+            done_left_row = true;
+            break;
+          }
+        }
+        if (done_left_row) {
+          break;
+        }
+        const Row rr = right_lookahead_chunk_.RowAt(right_lookahead_idx_);
+        const RowPosition rpos =
+            right_lookahead_chunk_.PositionAt(right_lookahead_idx_);
+        ASSIGN_OR_RETURN(std::optional<int64_t>, rk, ReadKey(rr, right_col_));
+        if (right_lookahead_idx_ >= right_lookahead_validated_idx_) {
+          if (rk.has_value()) {
+            if (!key_type_.has_value()) {
+              key_type_ = rr[right_col_].type;
+            }
+            if (have_prev_right_key_ && *rk < prev_right_key_) {
+              return StatusError(StatusCode::kInvalidArgument,
+                                 "BandJoin right input is not ordered");
+            }
+            prev_right_key_ = *rk;
+            have_prev_right_key_ = true;
+          }
+          right_lookahead_validated_idx_ = right_lookahead_idx_ + 1;
+        }
+        if (!rk.has_value()) {
+          ++right_lookahead_idx_;
+          continue;
+        }
+        const bool in_band = (comparison_ == BinaryOperation::kGreaterThan)
+                                 ? (lv > *rk)
+                                 : (lv >= *rk);
+        if (!in_band) {
+          // Keep this row in right_lookahead_ for larger future left keys.
+          done_left_row = true;
+          break;
+        }
+        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
+          return true;
+        }
+        RETURN_IF_FAIL(right_cache_->AppendRow(rr, rpos, *rk));
+        ++right_lookahead_idx_;
+
+        ASSIGN_OR_RETURN(bool, passes, PairPasses(cur_left_row_, rr));
+        if (!passes) {
+          continue;
+        }
+        if (kind_ == JoinKind::kSingle && cur_left_matches_ >= 1) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "BandJoin single join matched more than once");
+        }
+        cur_left_matched_ = true;
+        ++cur_left_matches_;
+        if (semi) {
+          out->Append(cur_left_row_, cur_left_pos_);
+          done_left_row = true;
+          break;
+        }
+        if (anti) {
+          done_left_row = true;
+          break;
+        }
+        if (mark) {
+          out->Append(cur_left_row_ + Row({Value(int64_t{1})}), cur_left_pos_);
+          done_left_row = true;
+          break;
+        }
+        out->Append(cur_left_row_ + rr, cur_left_pos_);
       }
-      break;
-    }
-    if (right_store_->Empty()) {
-      flushing_left_outer_ = true;
-      left_outer_idx_ = 0;
+      if (done_left_row) {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        right_phase_ = RightScanPhase::kIdle;
+      }
       continue;
     }
-    RETURN_IF_FAIL(right_store_->ResetCursor());
-    cur_right_chunk_.Reset();
-    cur_right_idx_ = 0;
-    cur_right_global_idx_ = 0;
-    cur_left_idx_ = 0;
-    cand_lo_ = cand_hi_ = cur_cand_idx_ = 0;
-    right_row_current_ = false;
-    if (emits_pairs) {
-      ExternalSorter::Options sopts;
-      sopts.spill_store = &ctx->spill_store;
-      sopts.memory_budget_bytes =
-          std::max<size_t>(kMinJoinMemBudget, budget_bytes_ / 4);
-      sopts.grant = &ctx->grant;
-      sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-      sopts.keys = {OocSortKey{.column_index = 0},
-                    OocSortKey{.column_index = 1}};
-      pair_sorter_ = std::make_unique<ExternalSorter>(std::move(sopts));
-    }
-    right_pass_active_ = true;
   }
 
   return !out->Empty();
@@ -1841,6 +2652,335 @@ void OocCrossJoinProbeSource::DumpExplain(std::ostream& out, int indent) const {
   DumpStreamChain(out, indent + 2, /*is_dump=*/true,
                   cross_ctx_->right_source_explain,
                   cross_ctx_->right_ops_explain);
+}
+
+// --- 3b. OocLazyCrossJoinSource ---
+
+OocLazyCrossJoinSource::OocLazyCrossJoinSource(
+    std::shared_ptr<OocCrossJoinContext> cross_ctx,
+    OocSetOpInputStream left_stream, OocSetOpInputStream right_stream)
+    : cross_ctx_(std::move(cross_ctx)),
+      left_(std::move(left_stream)),
+      right_(std::move(right_stream)) {}
+
+OocLazyCrossJoinSource::~OocLazyCrossJoinSource() { right_cache_.reset(); }
+
+Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
+  budget_bytes_ =
+      std::max<size_t>(kMinJoinMemBudget, ctx->OperatorBudgetBytes());
+  OocAppendableChunkStore::Options sopts;
+  sopts.spill_store = &ctx->spill_store;
+  sopts.memory_budget_bytes = budget_bytes_ / 2;
+  sopts.grant = &ctx->grant;
+  sopts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  right_cache_ = std::make_unique<OocAppendableChunkStore>(sopts);
+
+  left_eof_ = false;
+  in_left_chunk_.Reset();
+  in_left_idx_ = 0;
+  has_cur_left_ = false;
+  cur_left_row_ = Row();
+  cur_left_pos_ = RowPosition();
+  cur_left_matched_ = false;
+  cur_left_matches_ = 0;
+
+  right_opened_ = false;
+  right_stream_eof_ = false;
+  right_phase_ = RightScanPhase::kIdle;
+  cur_right_chunk_.Reset();
+  cur_right_idx_ = 0;
+  cur_right_gidx_ = 0;
+  right_cursor_needs_reseek_ = false;
+
+  if (left_.source != nullptr) {
+    RETURN_IF_FAIL(left_.source->Open(ctx));
+  }
+  for (const auto& op : left_.operators) {
+    RETURN_IF_FAIL(op->Open(ctx));
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocLazyCrossJoinSource::PairPasses(const Row& left_row,
+                                                  const Row& right_row) const {
+  if (!cross_ctx_->residual) {
+    return true;
+  }
+  const Row combined = left_row + right_row;
+  if (cross_ctx_->kind == JoinKind::kInner) {
+    return relational_detail::EvaluateConjunctsTolerant(
+        cross_ctx_->residual_conjuncts, [&](const Expression& conjunct) {
+          return conjunct->TryEvaluate(combined, cross_ctx_->combined_schema);
+        });
+  }
+  ASSIGN_OR_RETURN(
+      Value, res,
+      cross_ctx_->residual->TryEvaluate(combined, cross_ctx_->combined_schema));
+  return !res.IsNull() && res.Truthy();
+}
+
+Status OocLazyCrossJoinSource::EnsureRightOpened(PipelineContext* ctx) {
+  if (right_opened_) {
+    return Status::kSuccess;
+  }
+  if (right_.source != nullptr) {
+    RETURN_IF_FAIL(right_.source->Open(ctx));
+  }
+  for (const auto& op : right_.operators) {
+    RETURN_IF_FAIL(op->Open(ctx));
+  }
+  right_opened_ = true;
+  return Status::kSuccess;
+}
+
+Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
+  while (in_left_idx_ >= in_left_chunk_.Size()) {
+    in_left_chunk_.Reset();
+    in_left_idx_ = 0;
+    if (left_eof_) {
+      has_cur_left_ = false;
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(
+        bool, got,
+        PullStreamChunk(ctx, left_.source.get(), left_.operators,
+                        &in_left_chunk_, kDefaultVectorSize, &left_eof_));
+    if (!got || in_left_chunk_.Empty()) {
+      left_eof_ = true;
+      has_cur_left_ = false;
+      return Status::kSuccess;
+    }
+  }
+  cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_);
+  cur_left_pos_ = in_left_chunk_.PositionAt(in_left_idx_);
+  ++in_left_idx_;
+  cur_left_matched_ = false;
+  cur_left_matches_ = 0;
+  has_cur_left_ = true;
+  return Status::kSuccess;
+}
+
+void OocLazyCrossJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
+  if (cur_left_matched_) {
+    return;
+  }
+  const JoinKind kind = cross_ctx_->kind;
+  if (kind == JoinKind::kAnti) {
+    out->Append(cur_left_row_, cur_left_pos_);
+  } else if (kind == JoinKind::kLeftOuter || kind == JoinKind::kSingle) {
+    out->Append(cur_left_row_ + NullRow(cross_ctx_->right_width),
+                cur_left_pos_);
+  } else if (kind == JoinKind::kMark) {
+    out->Append(cur_left_row_ + Row({Value(int64_t{0})}), cur_left_pos_);
+  }
+}
+
+StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
+                                                 DataChunk* out,
+                                                 size_t max_rows) {
+  const JoinKind kind = cross_ctx_->kind;
+  const bool semi = kind == JoinKind::kSemi;
+  const bool anti = kind == JoinKind::kAnti;
+  const bool mark = kind == JoinKind::kMark;
+
+  out->Reset(cross_ctx_->output_schema, max_rows);
+
+  while (out->Size() < max_rows) {
+    if (!has_cur_left_) {
+      RETURN_IF_FAIL(PullNextLeftRow(ctx));
+      if (!has_cur_left_) {
+        break;
+      }
+    }
+
+    if (right_phase_ == RightScanPhase::kIdle) {
+      if (!right_cache_->Empty()) {
+        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
+          return true;
+        }
+        RETURN_IF_FAIL(right_cache_->ResetCursor());
+        cur_right_chunk_.Reset();
+        cur_right_idx_ = 0;
+        cur_right_gidx_ = 0;
+        right_cursor_needs_reseek_ = false;
+        right_phase_ = RightScanPhase::kReplayCache;
+      } else if (!right_stream_eof_) {
+        cur_right_chunk_.Reset();
+        cur_right_idx_ = 0;
+        right_phase_ = RightScanPhase::kStreamRight;
+      } else {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        continue;
+      }
+    }
+
+    if (right_phase_ == RightScanPhase::kReplayCache) {
+      if (right_cursor_needs_reseek_) {
+        if (!out->Empty()) {
+          return true;
+        }
+        RETURN_IF_FAIL(right_cache_->SeekToRow(
+            cur_right_gidx_, &cur_right_chunk_, &cur_right_idx_, nullptr));
+        right_cursor_needs_reseek_ = false;
+      }
+      bool short_circuited = false;
+      bool cache_exhausted = false;
+      while (out->Size() < max_rows) {
+        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+          if (!out->Empty() && right_cache_->Spilled()) {
+            return true;
+          }
+          cur_right_chunk_.Reset();
+          cur_right_idx_ = 0;
+          StatusOr<bool> got = right_cache_->NextChunk(&cur_right_chunk_);
+          if (!got.HasValue()) {
+            right_cursor_needs_reseek_ = true;
+            return got.GetStatus();
+          }
+          if (!got.Value()) {
+            cache_exhausted = true;
+            break;
+          }
+        }
+        const Row rr = cur_right_chunk_.RowAt(cur_right_idx_++);
+        ++cur_right_gidx_;
+        ASSIGN_OR_RETURN(bool, ok, PairPasses(cur_left_row_, rr));
+        if (!ok) {
+          continue;
+        }
+        if (kind == JoinKind::kSingle && ++cur_left_matches_ > 1) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "single join matched more than once");
+        }
+        cur_left_matched_ = true;
+        if (semi) {
+          out->Append(cur_left_row_, cur_left_pos_);
+          short_circuited = true;
+          break;
+        }
+        if (anti) {
+          short_circuited = true;
+          break;
+        }
+        if (mark) {
+          out->Append(cur_left_row_ + Row({Value(int64_t{1})}), cur_left_pos_);
+          short_circuited = true;
+          break;
+        }
+        out->Append(cur_left_row_ + rr, cur_left_pos_);
+      }
+      if (short_circuited) {
+        has_cur_left_ = false;
+        right_phase_ = RightScanPhase::kIdle;
+      } else if (cache_exhausted) {
+        if (!right_stream_eof_) {
+          cur_right_chunk_.Reset();
+          cur_right_idx_ = 0;
+          right_phase_ = RightScanPhase::kStreamRight;
+        } else {
+          EmitUnmatchedLeftRow(out);
+          has_cur_left_ = false;
+          right_phase_ = RightScanPhase::kIdle;
+        }
+      }
+      continue;
+    }
+
+    if (right_phase_ == RightScanPhase::kStreamRight) {
+      RETURN_IF_FAIL(EnsureRightOpened(ctx));
+      bool done_left_row = false;
+      while (out->Size() < max_rows) {
+        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+          if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
+            return true;
+          }
+          cur_right_chunk_.Reset();
+          cur_right_idx_ = 0;
+          const size_t pull_cap =
+              !cross_ctx_->residual
+                  ? std::max<size_t>(1,
+                                     std::min<size_t>(kDefaultVectorSize,
+                                                      max_rows - out->Size()))
+                  : kDefaultVectorSize;
+          ASSIGN_OR_RETURN(
+              bool, got,
+              PullStreamChunk(ctx, right_.source.get(), right_.operators,
+                              &cur_right_chunk_, pull_cap, &right_stream_eof_));
+          if (!got || cur_right_chunk_.Empty()) {
+            right_stream_eof_ = true;
+            done_left_row = true;
+            break;
+          }
+          // Cache this right chunk for any subsequent left rows. If we already
+          // know left is at EOF with no buffered left rows remaining, skip
+          // caching since no future left row will ever replay it.
+          const bool last_left_row =
+              left_eof_ && in_left_idx_ >= in_left_chunk_.Size();
+          if (!last_left_row) {
+            RETURN_IF_FAIL(right_cache_->AppendChunk(cur_right_chunk_));
+          }
+        }
+        const Row rr = cur_right_chunk_.RowAt(cur_right_idx_++);
+        ASSIGN_OR_RETURN(bool, ok, PairPasses(cur_left_row_, rr));
+        if (!ok) {
+          continue;
+        }
+        if (kind == JoinKind::kSingle && ++cur_left_matches_ > 1) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "single join matched more than once");
+        }
+        cur_left_matched_ = true;
+        if (semi) {
+          out->Append(cur_left_row_, cur_left_pos_);
+          done_left_row = true;
+          break;
+        }
+        if (anti) {
+          done_left_row = true;
+          break;
+        }
+        if (mark) {
+          out->Append(cur_left_row_ + Row({Value(int64_t{1})}), cur_left_pos_);
+          done_left_row = true;
+          break;
+        }
+        out->Append(cur_left_row_ + rr, cur_left_pos_);
+      }
+      if (done_left_row) {
+        EmitUnmatchedLeftRow(out);
+        has_cur_left_ = false;
+        right_phase_ = RightScanPhase::kIdle;
+      }
+      continue;
+    }
+  }
+
+  return !out->Empty();
+}
+
+std::string OocLazyCrossJoinSource::Describe() const {
+  if (!cross_ctx_->residual && cross_ctx_->kind == JoinKind::kInner &&
+      !cross_ctx_->prefer_bnl) {
+    return "CrossJoin";
+  }
+  return "BatchNestedLoopJoin";
+}
+
+void OocLazyCrossJoinSource::DumpExplain(std::ostream& out, int indent) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  if (!cross_ctx_->residual && cross_ctx_->kind == JoinKind::kInner &&
+      !cross_ctx_->prefer_bnl) {
+    out << pad << "CrossJoin:\n";
+  } else {
+    out << pad
+        << "BatchNestedLoopJoin(block_size=" << cross_ctx_->block_size_hint
+        << ", kind=" << static_cast<int>(cross_ctx_->kind) << ")\n";
+  }
+  DumpStreamChain(out, indent + 2, /*is_dump=*/true, left_.source,
+                  left_.operators);
+  DumpStreamChain(out, indent + 2, /*is_dump=*/true, right_.source,
+                  right_.operators);
 }
 
 // --- 4. OocRecursiveCteSource ---

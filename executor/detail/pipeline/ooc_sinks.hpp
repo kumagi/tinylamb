@@ -1268,12 +1268,17 @@ class OocMergeJoinSource final : public PipelineSource {
   uint64_t unmatched_right_global_idx_{0};
 };
 
-// Streaming/spilling BandJoin (`BandJoinPlan`): drains right into
-// `SpillableStore`, validates ordering, and evaluates left blocks against
-// sorted right window using a working budget floored at 16 KiB
-// (`max(16 KiB, budget_bytes)`). Left blocks target at most
-// `max(16 KiB, budget_bytes_ / 2)`; for tiny grants this floor can exceed the
-// operator's requested budget.
+struct OocAppendableChunkStore;
+
+// Streaming/spilling BandJoin (`BandJoinPlan`): emits directly in left-major
+// order without any external pair sorter.
+// - For monotonic `>` / `>=` without `kRightOuter`/`kFullOuter`: pulls right
+//   chunks lazily on-demand only while `right_key <= current_left_key`, caching
+//   pulled chunks in an OOC `OocAppendableChunkStore` (stopping immediately on
+//   empty left or downstream LIMIT).
+// - For `<` / `<=` or `kRightOuter`/`kFullOuter`: drains right into
+//   `OocAppendableChunkStore` with chunk-level `[min_key, max_key]` bounds and
+//   emits left-major directly per left row (skipping non-matching chunks).
 class OocBandJoinSource final : public PipelineSource {
  public:
   OocBandJoinSource(OocSetOpInputStream left, OocSetOpInputStream right,
@@ -1297,10 +1302,18 @@ class OocBandJoinSource final : public PipelineSource {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  enum class RightScanPhase : uint8_t {
+    kIdle = 0,
+    kReplayCache = 1,
+    kPullLazyRight = 2,
+  };
+
   [[nodiscard]] StatusOr<std::optional<int64_t>> ReadKey(const Row& r,
                                                          slot_t col) const;
   [[nodiscard]] StatusOr<bool> PairPasses(const Row& l, const Row& r) const;
-  Status PullNextLeftBlock(PipelineContext* ctx);
+  [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
+  [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
+  void EmitUnmatchedLeftRow(DataChunk* out) const;
 
   OocSetOpInputStream left_;
   OocSetOpInputStream right_;
@@ -1315,55 +1328,47 @@ class OocBandJoinSource final : public PipelineSource {
   size_t right_width_{0};
   Schema output_schema_;
   size_t budget_bytes_{0};
+  bool lazy_right_{false};
 
-  std::unique_ptr<SpillableStore> right_store_;
+  std::unique_ptr<OocAppendableChunkStore> right_cache_;
   std::optional<ValueType> key_type_;
   bool have_prev_left_key_{false};
   int64_t prev_left_key_{0};
+  bool have_prev_right_key_{false};
+  int64_t prev_right_key_{0};
   std::vector<uint64_t> right_matched_bits_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  size_t left_block_charged_bytes_{0};
   size_t right_bits_charged_bytes_{0};
 
-  // Left block + right pass streaming state:
-  struct LeftEntry {
-    Row row;
-    RowPosition pos;
-    std::optional<int64_t> key;
-    bool matched{false};
-    uint64_t matches{0};
-  };
+  // Left row streaming state (O(1) memory):
   bool left_eof_{false};
   DataChunk in_left_chunk_;
   size_t in_left_idx_{0};
-  std::vector<LeftEntry> left_block_;
-  size_t cur_left_idx_{0};
-  // Sorted (key, left_block_ index) pairs for non-NULL left keys. A right row
-  // binary-searches this to visit only left entries inside its band instead
-  // of the whole block (O(R log L + matches) rather than O(R x L)).
-  std::vector<std::pair<int64_t, size_t>> left_key_index_;
-  size_t cand_lo_{0};
-  size_t cand_hi_{0};
-  size_t cur_cand_idx_{0};
-  bool right_row_current_{false};
-  bool right_pass_active_{false};
+  bool has_cur_left_{false};
+  Row cur_left_row_;
+  RowPosition cur_left_pos_;
+  std::optional<int64_t> cur_left_key_;
+  bool cur_left_matched_{false};
+  uint64_t cur_left_matches_{0};
+
+  // Right scan state (replay cache + lazy right lookahead):
+  bool right_opened_{false};
+  bool right_stream_eof_{false};
+  DataChunk right_lookahead_chunk_;
+  size_t right_lookahead_idx_{0};
+  size_t right_lookahead_validated_idx_{0};
+  RightScanPhase right_phase_{RightScanPhase::kIdle};
   DataChunk cur_right_chunk_;
   size_t cur_right_idx_{0};
+  uint64_t cur_right_chunk_start_gidx_{0};
   uint64_t cur_right_global_idx_{0};
-  bool flushing_left_outer_{false};
-  size_t left_outer_idx_{0};
+  bool right_cursor_needs_reseek_{false};
+
+  // Right-outer unmatched flush state:
   bool flushing_right_outer_{false};
   bool right_outer_done_{false};
   uint64_t right_outer_global_idx_{0};
-  // The BandJoin contract emits joined rows left-major (left input order,
-  // right-key order inside one left row) while the band pass visits pairs
-  // right-major. Kinds that emit combined rows therefore route each matched
-  // pair through a bounded sorter tagged (left block index, right global
-  // index); the sorted replay is the contract order.
-  std::unique_ptr<ExternalSorter> pair_sorter_;
-  bool emitting_pairs_{false};
-  Row tagged_row_;
 };
 
 // Shared build context for non-equi ProductPlan (`CrossJoin` / BNL).
@@ -1468,6 +1473,72 @@ class
   bool flushing_right_unmatched_{false};
   bool right_outer_done_{false};
   uint64_t right_flush_global_idx_{0};
+};
+
+// Lazy streaming Cross / BNL Join source for non-RightOuter/FullOuter shapes
+// (`kInner`, `kLeftOuter`, `kSemi`, `kAnti`, `kSingle`, `kMark`):
+// - Pulls the first left row BEFORE touching right (0 right rows on empty
+//   left).
+// - Streams right chunks on-demand for left row 0 while caching pulled chunks
+//   in an OOC `OocAppendableChunkStore`, emitting matches immediately so
+//   downstream LIMIT never drains right.
+// - Replays cached right chunks on subsequent left rows, resuming streaming
+//   from `right_` if an earlier left row exited early (e.g. `kSemi`/`kAnti`).
+class OocLazyCrossJoinSource final : public PipelineSource {
+ public:
+  OocLazyCrossJoinSource(std::shared_ptr<OocCrossJoinContext> cross_ctx,
+                         OocSetOpInputStream left_stream,
+                         OocSetOpInputStream right_stream);
+  ~OocLazyCrossJoinSource() override;
+  OocLazyCrossJoinSource(const OocLazyCrossJoinSource&) = delete;
+  OocLazyCrossJoinSource& operator=(const OocLazyCrossJoinSource&) = delete;
+  OocLazyCrossJoinSource(OocLazyCrossJoinSource&&) = delete;
+  OocLazyCrossJoinSource& operator=(OocLazyCrossJoinSource&&) = delete;
+
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] std::string Describe() const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  enum class RightScanPhase : uint8_t {
+    kIdle = 0,
+    kReplayCache = 1,
+    kStreamRight = 2,
+  };
+
+  [[nodiscard]] StatusOr<bool> PairPasses(const Row& left_row,
+                                          const Row& right_row) const;
+  [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
+  [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
+  void EmitUnmatchedLeftRow(DataChunk* out) const;
+
+  std::shared_ptr<OocCrossJoinContext> cross_ctx_;
+  OocSetOpInputStream left_;
+  OocSetOpInputStream right_;
+  size_t budget_bytes_{0};
+  std::unique_ptr<OocAppendableChunkStore> right_cache_;
+
+  bool left_eof_{false};
+  DataChunk in_left_chunk_;
+  size_t in_left_idx_{0};
+  bool has_cur_left_{false};
+  Row cur_left_row_;
+  RowPosition cur_left_pos_;
+  bool cur_left_matched_{false};
+  uint64_t cur_left_matches_{0};
+
+  bool right_opened_{false};
+  bool right_stream_eof_{false};
+  RightScanPhase right_phase_{RightScanPhase::kIdle};
+  DataChunk cur_right_chunk_;
+  size_t cur_right_idx_{0};
+  uint64_t cur_right_gidx_{0};
+  bool right_cursor_needs_reseek_{false};
 };
 
 // OOC Recursive CTE evaluator (`RecursiveCtePlan`): replaces unbounded memory

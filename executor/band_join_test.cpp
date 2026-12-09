@@ -637,7 +637,7 @@ TEST(BandJoinTest, PostingBandJoinPreservesSignedOverflowError) {
   const std::vector<Row> output = Drain(&join);
 
   EXPECT_TRUE(output.empty());
-  EXPECT_EQ(join.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kIsInfinity);
 }
 
 }  // namespace tinylamb

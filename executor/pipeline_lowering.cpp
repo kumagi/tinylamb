@@ -1893,24 +1893,35 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       cross_ctx->right_source_explain = right_stream.source;
       cross_ctx->right_ops_explain = right_stream.operators;
 
-      auto build_sink = std::make_shared<OocCrossJoinBuildSink>(cross_ctx);
-      const size_t build_stage_id = graph->stages.size();
-      graph->stages.push_back(PipelineStage{
-          .id = build_stage_id,
-          .name = build_sink->Describe(),
-          .source = std::move(right_stream.source),
-          .operators = std::move(right_stream.operators),
-          .sink = std::move(build_sink),
-          .output_binding = nullptr,
-      });
-
       OocSetOpInputStream left_input{
           .source = std::move(left_stream.source),
           .operators = std::move(left_stream.operators),
           .schema = std::move(left_stream.schema),
       };
-      out->source = std::make_shared<OocCrossJoinProbeSource>(
-          std::move(cross_ctx), std::move(left_input));
+      if (prod->Kind() == JoinKind::kRightOuter ||
+          prod->Kind() == JoinKind::kFullOuter) {
+        auto build_sink = std::make_shared<OocCrossJoinBuildSink>(cross_ctx);
+        const size_t build_stage_id = graph->stages.size();
+        graph->stages.push_back(PipelineStage{
+            .id = build_stage_id,
+            .name = build_sink->Describe(),
+            .source = std::move(right_stream.source),
+            .operators = std::move(right_stream.operators),
+            .sink = std::move(build_sink),
+            .output_binding = nullptr,
+        });
+        out->source = std::make_shared<OocCrossJoinProbeSource>(
+            std::move(cross_ctx), std::move(left_input));
+      } else {
+        OocSetOpInputStream right_input{
+            .source = std::move(right_stream.source),
+            .operators = std::move(right_stream.operators),
+            .schema = std::move(right_stream.schema),
+        };
+        out->source = std::make_shared<OocLazyCrossJoinSource>(
+            std::move(cross_ctx), std::move(left_input),
+            std::move(right_input));
+      }
       out->operators.clear();
       out->schema = prod->GetSchema();
       out->scan_origin.reset();
@@ -2552,20 +2563,13 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       cross_ctx->prefer_bnl = true;
       cross_ctx->right_source_explain = rsrc;
 
-      auto build_sink = std::make_shared<OocCrossJoinBuildSink>(cross_ctx);
-      graph->stages.push_back(PipelineStage{
-          .id = graph->stages.size(),
-          .name = build_sink->Describe(),
-          .source = std::move(rsrc),
-          .operators = {},
-          .sink = std::move(build_sink),
-          .output_binding = nullptr,
-      });
-      out->source = std::make_shared<OocCrossJoinProbeSource>(
+      out->source = std::make_shared<OocLazyCrossJoinSource>(
           std::move(cross_ctx),
           OocSetOpInputStream{.source = std::move(lstream.source),
                               .operators = std::move(lstream.operators),
-                              .schema = std::move(lstream.schema)});
+                              .schema = std::move(lstream.schema)},
+          OocSetOpInputStream{
+              .source = std::move(rsrc), .operators = {}, .schema = right_out});
       out->operators.clear();
       out->schema = lm->GetSchema();
       out->scan_origin.reset();
@@ -2626,20 +2630,14 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         cross_ctx->right_source_explain = rstream.source;
         cross_ctx->right_ops_explain = rstream.operators;
 
-        auto build_sink = std::make_shared<OocCrossJoinBuildSink>(cross_ctx);
-        graph->stages.push_back(PipelineStage{
-            .id = graph->stages.size(),
-            .name = build_sink->Describe(),
-            .source = std::move(rstream.source),
-            .operators = std::move(rstream.operators),
-            .sink = std::move(build_sink),
-            .output_binding = nullptr,
-        });
-        out->source = std::make_shared<OocCrossJoinProbeSource>(
+        out->source = std::make_shared<OocLazyCrossJoinSource>(
             std::move(cross_ctx),
             OocSetOpInputStream{.source = std::move(lstream.source),
                                 .operators = std::move(lstream.operators),
-                                .schema = std::move(lstream.schema)});
+                                .schema = std::move(lstream.schema)},
+            OocSetOpInputStream{.source = std::move(rstream.source),
+                                .operators = std::move(rstream.operators),
+                                .schema = std::move(rstream.schema)});
       }
       out->operators.clear();
       out->schema = zz->GetSchema();
