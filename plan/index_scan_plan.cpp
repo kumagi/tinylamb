@@ -424,13 +424,80 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
          std::isfinite(lowest.front().value.value.double_value);
 }
 
+bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
+  if (provided_order_.empty() || index_.sc_.key_.empty() || expr_count == 0) {
+    return true;
+  }
+  const auto is_binary_varchar = [&](size_t k) {
+    const Column& col = table_.GetSchema().GetColumn(index_.sc_.key_[k]);
+    return col.Type() == ValueType::kVarChar && !col.IsInterval() &&
+           col.GetCollation() !=
+               static_cast<uint8_t>(Collation::kCaseInsensitive) &&
+           index_.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
+  };
+  const size_t checked = std::min(expr_count, provided_order_.size());
+  for (size_t i = 1; i < checked; ++i) {
+    size_t pos = index_.sc_.key_.size();
+    for (size_t k = 0; k < index_.sc_.key_.size(); ++k) {
+      if (table_.GetSchema().GetColumn(index_.sc_.key_[k]).Name() ==
+          provided_order_[i]) {
+        pos = k;
+        break;
+      }
+    }
+    if (pos == index_.sc_.key_.size() || is_binary_varchar(pos)) {
+      return false;
+    }
+  }
+  size_t key_pos = index_.sc_.key_.size();
+  for (size_t k = 0; k < index_.sc_.key_.size(); ++k) {
+    if (table_.GetSchema().GetColumn(index_.sc_.key_[k]).Name() ==
+        provided_order_.front()) {
+      key_pos = k;
+      break;
+    }
+  }
+  if (key_pos == index_.sc_.key_.size()) {
+    return false;
+  }
+  if (!is_binary_varchar(key_pos)) {
+    return true;
+  }
+  const auto range_excludes_enum_band = [&](const std::vector<Value>& begin_k,
+                                            const std::vector<Value>& end_k) {
+    for (size_t k = 0; k < key_pos; ++k) {
+      if (k >= begin_k.size() || k >= end_k.size() || begin_k[k].IsNull() ||
+          begin_k[k] != end_k[k] ||
+          (begin_k[k].type == ValueType::kDouble &&
+           std::isnan(begin_k[k].value.double_value))) {
+        return false;
+      }
+    }
+    const bool upper_below = end_k.size() > key_pos &&
+                             end_k[key_pos].type == ValueType::kVarChar &&
+                             !end_k[key_pos].IsInterval() &&
+                             end_k[key_pos].AsStringView() < "TESTENUM";
+    const bool lower_above = begin_k.size() > key_pos &&
+                             begin_k[key_pos].type == ValueType::kVarChar &&
+                             !begin_k[key_pos].IsInterval() &&
+                             begin_k[key_pos].AsStringView() >= "TESTENUN";
+    return upper_below || lower_above;
+  };
+  if (!point_ranges_.empty()) {
+    return std::ranges::all_of(point_ranges_, [&](const auto& r) {
+      return range_excludes_enum_band(r.first, r.second);
+    });
+  }
+  return range_excludes_enum_band(begin_key_, end_key_);
+}
+
 bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                 const std::vector<bool>& ascending) const {
   // Point ranges are sorted and disjoint before construction, so scanning
   // them in sequence preserves the advertised global key order.
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
                     table_.GetSchema()) ||
-      !DoubleKeyOrderIsSound()) {
+      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(expressions.size())) {
     return false;
   }
   // ARRAY/STRUCT memcomparable keys are count-first whereas ORDER BY is
@@ -453,7 +520,7 @@ bool IndexScanPlan::IsOrderedBy(
     const std::vector<std::optional<bool>>& nulls_first) const {
   if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
                     nulls_first, table_.GetSchema()) ||
-      !DoubleKeyOrderIsSound()) {
+      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(expressions.size())) {
     return false;
   }
   for (size_t i = 0; i < expressions.size(); ++i) {

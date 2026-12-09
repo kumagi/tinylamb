@@ -12,6 +12,23 @@ BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")
 OUT_12 = BASE / "sf_scaling_12"
 LS_RES = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / "results"
 PLOT_OUT = Path(os.environ.get("PLOT_OUT", str(Path(__file__).resolve().parent)))
+V4_SUMMARY = os.environ.get("V4_SUMMARY_JSON")
+
+
+def _load_v4_summary() -> dict:
+    if V4_SUMMARY:
+        return json.loads(Path(V4_SUMMARY).read_text())
+    candidates = [
+        OUT_12 / "summary_12suites_sf_v4.json",
+        Path(__file__).resolve().parent / "summary_12suites_tl_dd_ls_8t.json",
+    ]
+    for path in candidates:
+        if path.exists():
+            return json.loads(path.read_text())
+    raise FileNotFoundError(
+        "Missing TinyLamb+DuckDB summary JSON; set V4_SUMMARY_JSON or provide "
+        f"{candidates[0]}"
+    )
 
 
 def sf_tag(sf: float) -> str:
@@ -24,7 +41,7 @@ def sf_label(sf: float) -> str:
 
 
 def main():
-    v4 = json.loads((OUT_12 / "summary_12suites_sf_v4.json").read_text())
+    v4 = _load_v4_summary()
     ls_cbi = json.loads((LS_RES / "cloud_bi.json").read_text())
 
     summary = {"sfs": v4["sfs"], "scalable": {}, "fixed": {}}
@@ -74,7 +91,7 @@ def main():
             "lakeserve_bytes": d["bytes"],
         }
 
-    (PLOT_OUT / "summary_12suites_tl_dd_ls.json").write_text(json.dumps(summary, indent=2))
+    (PLOT_OUT / "summary_12suites_tl_dd_ls_8t.json").write_text(json.dumps(summary, indent=2))
 
     print("=== SPEED @SF=100 (TinyLamb vs DuckDB vs Lakeserve) ===")
     for suite, pts in summary["scalable"].items():

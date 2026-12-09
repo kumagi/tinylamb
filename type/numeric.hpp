@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -156,6 +157,10 @@ class Numeric128 {
   [[nodiscard]] double ToDouble() const;
   // Converts to int64_t using half-away-from-zero rounding and range checking.
   [[nodiscard]] StatusOr<int64_t> TryToInt64() const;
+  // Exact integer conversions without rounding; returns nullopt if fractional
+  // digits are non-zero or the value falls outside the target integer range.
+  [[nodiscard]] std::optional<int64_t> TryToExactInt64() const noexcept;
+  [[nodiscard]] std::optional<uint64_t> TryToExactUint64() const noexcept;
 
   // Compact 17-byte fixed-width serialization.
   void Serialize(std::string* out) const;

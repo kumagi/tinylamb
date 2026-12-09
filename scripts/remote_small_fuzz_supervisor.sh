@@ -466,9 +466,14 @@ if ! sync_corpus_to_tmpfs; then
 fi
 update_summary
 
-PIDS=()
+declare -A WORKER_PIDS=()
+SUPERVISOR_STOPPING=0
+RESPAWN_BACKOFF_SECONDS="${RESPAWN_BACKOFF_SECONDS:-5}"
+
 cleanup_supervisor() {
-  for pid in "${PIDS[@]}"; do
+  SUPERVISOR_STOPPING=1
+  for pid in "${WORKER_PIDS[@]}"; do
+    [[ -n "${pid}" ]] || continue
     kill -TERM -"${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || \
       echo "[supervisor] warning: failed to terminate worker ${pid}" >&2
   done
@@ -481,9 +486,38 @@ cleanup_supervisor() {
 trap cleanup_supervisor SIGINT SIGTERM
 
 SCRIPT_PATH="${ROOT_DIR}/scripts/remote_small_fuzz_supervisor.sh"
+spawn_worker() {
+  local wid="$1"
+  setsid "${SCRIPT_PATH}" --worker "${wid}" &
+  WORKER_PIDS["${wid}"]=$!
+}
+
 for ((w = 1; w <= NUM_WORKERS; ++w)); do
-  setsid "${SCRIPT_PATH}" --worker "${w}" &
-  PIDS+=($!)
+  spawn_worker "${w}"
 done
 
-wait
+while [[ "${SUPERVISOR_STOPPING}" -eq 0 ]]; do
+  wait -n 2>/dev/null || true
+  [[ "${SUPERVISOR_STOPPING}" -eq 0 ]] || break
+  respawned=0
+  for ((w = 1; w <= NUM_WORKERS; ++w)); do
+    pid="${WORKER_PIDS[${w}]:-}"
+    if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then
+      rc=0
+      wait "${pid}" 2>/dev/null || rc=$?
+      echo "[supervisor] warning: worker ${w} (PID ${pid}) exited with status ${rc}; clearing stale status and respawning after ${RESPAWN_BACKOFF_SECONDS}s" >&2
+      rm -f -- "${CAMPAIGN_DIR}/status/worker-${w}.json" 2>/dev/null || true
+      respawned=1
+      WORKER_PIDS["${w}"]=""
+    fi
+  done
+  if [[ "${respawned}" -eq 1 ]]; then
+    sleep "${RESPAWN_BACKOFF_SECONDS}"
+    [[ "${SUPERVISOR_STOPPING}" -eq 0 ]] || break
+    for ((w = 1; w <= NUM_WORKERS; ++w)); do
+      if [[ -z "${WORKER_PIDS[${w}]:-}" ]]; then
+        spawn_worker "${w}"
+      fi
+    done
+  fi
+done

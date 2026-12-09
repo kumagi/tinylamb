@@ -32,11 +32,12 @@
   - `recovery/log_record.hpp` — `LogType` 17 種。txn 毎の `prev_lsn` 逆連鎖。
     レコードは `kCurrentVersion`(=8)と CRC32C チェックサム・長さ枠を持つ
     (D9、docs/wal_format.md 参照)。複製では §5.2 のヘッダ拡張を再利用する。
-  - `recovery/recovery_manager.hpp` — `RecoverFrom(checkpoint_lsn, tm)` /
-    `SinglePageRecovery`
-    (CRC 不良ページのログ再構築)。page_lsn ガードで REDO 冪等
+  - `recovery/recovery_manager.hpp` — `RecoverFrom(checkpoint_lsn, tm)`。
+    page_lsn ガードで REDO 冪等
     (`recovery/recovery_manager.cpp` の `RecoveryManager::RecoverFrom` と
     `page/page_manager.cpp` の `PageManager::ReplayCommittedRecord`)。
+    なお CRC 不良ページの WAL 単独再構築（`SinglePageRecovery`）は現行に存在せず、
+    破損コピーは再取得する方針（`docs/distributed_migration.md` §M3）。
   - `recovery/checkpoint_manager.hpp` — fuzzy checkpoint。
     `RecoveryManager::RecoverFrom` は `PageManager::LoadFuzzyCheckpoint` 経由で
     checkpoint の replay LSN を読み込み、WAL 再生の起点として使う。
@@ -57,11 +58,14 @@
   - `database/page_storage.hpp` の `PageStorage` — PageStorage が Logger/Recovery/Transaction/
     Checkpoint 各 manager を所有。障害注入の `EmulateCrash()` は PageStorage ではなく
     `database/database.hpp` の `Database::EmulateCrash` メソッド。
-  - `server/postgres_server.cpp` — 単一 epoll スレッド + 共有 worker pool。SELECT だけでなく
+  - `server/postgres_server.cpp` — 単一 epoll スレッド + 共有 worker pool + 専用の
+    `DurabilityWorkerLoop` スレッド。SELECT だけでなく
     INSERT/UPDATE/DELETE/MERGE と BEGIN/COMMIT/ROLLBACK/SET も `ScheduleSessionQuery` で
-    worker へ渡り、ワーカ側の `ExecuteReadTask` が `SqlEngine::Execute` とコミットを実行する。
-    コミットの durability 待ちも epoll スレッドではなくワーカ上で起きる。
-    seal 待ち化には callback 完了への改修が要る(§9)。
+    worker へ渡り、ワーカ側の `ExecuteReadTask` が `SqlEngine::Execute` とコミット公開を実行する。
+    deferred commit 経路ではワーカが `reply_durability_target` を立て、durability 待ちは
+    別スレッドの `DurabilityWorkerLoop` がキュー経由で処理する（非 deferred / インライン経路では
+    epoll・インライン側でも待機する）。seal 待ち化ではこの `DurabilityWorkerLoop` / インライン待ち
+    の両経路を含めて callback 完了へ改修する必要がある(§9)。
 - コンパイル規約・スタイルはリポジトリ従来通り(Apache 2.0 ヘッダ、clang-format、
   コメント最小限)。CMake は `CMakeLists.txt` の `add_simple_test` 関数と
   `tinylamb::*` エイリアスの慣例に従う。fuzzer ターゲットは
@@ -314,7 +318,7 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
 - **連続 prefix 規則(I-4)**: receiver が ack するのは自保持の連続 prefix の末端
   のみ。ギャップ検出時は該当区間の再送を要求する。「durable_lsn 以下は完全」が
   保証され、failover 時の最新性比較が単純になる。
-- backup は受信ログに対し `SinglePageRecovery` 相当の即時 REDO を行い
+- backup は受信ログに対し page_lsn ガード付きの即時 REDO を行い
   ホットスタンバイとして振る舞う(適用 watermark は読み出し提供時に使用、§5.7)。
 - **背圧と停滞 replica の扱い**: voter backup 向けの送信キューは 1GB 上限。
   超過したら制御プレーンへ報告し、当該 replica を「要再同期」状態へ自動遷移
@@ -322,7 +326,7 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
   quorum 内の他 voter が健在なら primary の書き込みは継続する。
   learner の停滞は単なる警報。
 - **catch-up の初期化**: 新 learner は base backup(ファイルコピー + tail 追従)で
-  追いつく。手順と安全性根拠(WAL 冪等 REDO・torn page の SinglePageRecovery・
+  追いつく。手順と安全性根拠(WAL 冪等 REDO・チェックサム検証と破損コピーの再取得・
   append-only による単調 prefix コピー)は `distributed_migration.md` §M3。
 
 ### 5.6 可視化とロック
@@ -427,8 +431,9 @@ REDO (committed-only):
 ## 8. チェックポイントと WAL サイズ
 
 - `CheckpointManager` は「sealed_epoch 以下の範囲」でのみ checkpoint を取る。
-  DPT の page_lsn は stream LSN の組で表現されるため、DPT entry に stream_id を
-  追加する(現行 DPT は `pair<page_id_t, lsn_t>`)。
+  現行実装に WAL 上の DPT は存在せず（§7）、チェックポイントスナップショットが
+  単一の replay anchor LSN を保持する。分散版では各ストリームの sealed watermark /
+  replay anchor（`(stream_id, lsn)` 集合）を記録するよう拡張する。
 - checkpoint 中も書き込みは止めない(既存設計)。fuzzy checkpoint の境界は
   kBeginCheckpoint/kEndCheckpoint レコードで従来通り決まる。
 - 現行版には `Logger::RecycleUpTo()` によるセグメント・リサイクルが既に存在し、
@@ -446,7 +451,7 @@ REDO (committed-only):
 | `recovery/logger.hpp/.cpp` | `SyncUntil(lsn)`(seal 用 group flush barrier)追加。既存バックグラウンドフラッシュは温存 |
 | `recovery/log_record.hpp/.cpp` | kEpochBegin/kShardHeader 追加、Serialize/Decode。`prev_lsn` の (stream, lsn) 組化は `LogRecord` の外側(txn 側)で保持する |
 | `recovery/recovery_manager.*` | マルチストリーム Analysis/REDO/UNDO(§7)。コンストラクタは stream パス集合を受ける形へ。master record 参照 |
-| `recovery/checkpoint_manager.*` | DPT entry へ stream_id 追加 |
+| `recovery/checkpoint_manager.*` | ストリーム別 replay anchor / sealed watermark の記録対応 |
 | `transaction/transaction_manager.*` | PreCommit の 3 分割(LogCommit / FinalizeCommit、§5.4)。CommitVersions は FinalizeCommit 側へ移動(transaction_table_lock の規律は保持)。Abort は現状維持 |
 | `database/page_storage.*` | ストリーム集合の保持、page→stream 写像、durability モードの伝播 |
 | `server/postgres_server.cpp` | 書き込み txn 完了を callback で epoll ループへ復帰(既存の read completion eventfd パターンを流用)。redirect エラー応答 |

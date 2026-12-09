@@ -62,9 +62,9 @@ def parse_query(q):
             s = s2
             break
     name_hint = None
-    # optional declaration name: ident(.ident)* followed by ':' or ' (' (lookahead)
-    m = re.match(r'^(' + IDENT + r'(?:\.' + IDENT + r')*)(?=\s*:|\s+\()', s)
-    if m and not s.startswith('('):
+    # optional declaration name: ident(.ident)* followed by ':', '(', '{', or '[' (lookahead)
+    m = re.match(r'^(' + IDENT + r'(?:\.' + IDENT + r')*)(?=\s*:|\s+[\(\{\[])', s)
+    if m and not s.startswith(('(', '{', '[')):
         name_hint = m.group(1).split('.')[-1]
         s = s[m.end():].lstrip()
         if s.startswith(':'):
@@ -84,7 +84,7 @@ def forall_ify(s):
     n = len(s)
     groups = []
     while i < n:
-        while i < n and s[i] in ' \t':
+        while i < n and s[i].isspace():
             i += 1
         if i < n and s[i] in '({[':
             from lemma_canon import matching_close, split_top
@@ -92,17 +92,19 @@ def forall_ify(s):
             if j < 0:
                 break
             inner = s[i + 1:j]
-            # binder-shaped iff it has a top-level ':' inside
-            if split_top(inner, ':') > 0:
+            # binder-shaped: has top-level ':', or is a typeclass `[Inst]` / implicit `{α β}` binder
+            if (split_top(inner, ':') > 0
+                    or (s[i] == '[' and inner.strip())
+                    or (s[i] == '{' and inner.strip() and re.fullmatch(r'(?:\s*' + IDENT + r')+\s*', inner))):
                 groups.append(s[i:j + 1])
                 i = j + 1
                 continue
         break
     if not groups:
         return s
-    # after groups, expect ':' (possibly after whitespace)
+    # after groups, expect ':' (possibly after whitespace/newlines)
     k = i
-    while k < n and s[k] in ' \t':
+    while k < n and s[k].isspace():
         k += 1
     if k < n and s[k] == ':':
         body = s[k + 1:].strip()
@@ -297,8 +299,8 @@ def main():
         print_results(rows, meta)
         return
 
-    # a lone identifier is a name lookup unless --exact asks for signature equality
-    if not exact_only and re.fullmatch(IDENT, query):
+    # a lone (possibly qualified) identifier is a name lookup unless --exact asks for signature equality
+    if not exact_only and re.fullmatch(IDENT + r'(?:\.' + IDENT + r')*', query):
         qn = query.lower()
         name_subs = [qn] + ([name_q] if name_q is not None else [])
         where_sql, params = build_where(a, name_subs=name_subs)
@@ -309,7 +311,7 @@ def main():
             )
             best = heapq.nsmallest(
                 top,
-                ((name.split('.')[-1].lower() != qn, name, cid)
+                ((name.lower() != qn and name.split('.')[-1].lower() != qn, name, cid)
                  for cid, name in cur),
             )
         else:
@@ -319,7 +321,7 @@ def main():
             )
             best = heapq.nsmallest(
                 top,
-                ((name.split('.')[-1].lower() != qn, name, cid)
+                ((name.lower() != qn and name.split('.')[-1].lower() != qn, name, cid)
                  for cid, name, ctoks in cur
                  if matches_contains(name, ctoks, contains_lower)),
             )

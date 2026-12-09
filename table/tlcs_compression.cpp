@@ -153,20 +153,55 @@ struct RawByteScratch {
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninitialized buf.
   std::unique_ptr<uint8_t[]> data;
   size_t capacity{0};
+  ProcessMemoryCharge memory_charge{MemoryPoolKind::kColumnar};
 
-  void Ensure(size_t need) {
+  void Ensure(size_t need, size_t max_growth_cap = 0) {
     if (need > capacity) {
-      const size_t new_cap = std::max(need, capacity * 2U);
+      size_t new_cap = std::max(need, capacity * 2U);
+      if (max_growth_cap > 0 && need <= max_growth_cap) {
+        new_cap = std::min(new_cap, max_growth_cap);
+      }
       // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
       data = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
       capacity = new_cap;
     }
   }
 
+  [[nodiscard]] bool EnsureBudgeted(size_t need,
+                                    size_t charge_threshold) noexcept {
+    if (need > capacity) {
+      size_t new_cap = std::max(need, capacity * 2U);
+      if (need <= charge_threshold) {
+        new_cap = std::min(new_cap, charge_threshold);
+      }
+      const size_t target_charge = new_cap > charge_threshold ? new_cap : 0;
+      const size_t prev_charge = memory_charge.Bytes();
+      if (target_charge > prev_charge &&
+          !memory_charge.TryAddWithReclaim(target_charge - prev_charge)) {
+        return false;
+      }
+      try {
+        // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
+        data = std::make_unique_for_overwrite<uint8_t[]>(new_cap);
+        capacity = new_cap;
+      } catch (...) {
+        if (target_charge > prev_charge) {
+          memory_charge.Release(target_charge - prev_charge);
+        }
+        return false;
+      }
+      if (target_charge < prev_charge) {
+        memory_charge.Release(prev_charge - target_charge);
+      }
+    }
+    return true;
+  }
+
   void TrimIfLarge(size_t max_cap = 4U << 20U) {
     if (capacity > max_cap) {
       data.reset();
       capacity = 0;
+      memory_charge.ReleaseAll();
     }
   }
 };
@@ -1941,13 +1976,15 @@ bool TryCompressZstdFrame(std::span<const uint8_t> payload, uint8_t inner_tag,
 #endif
 }
 
-bool DecompressZstdFrameRaw(std::span<const uint8_t> encoded,
-                            uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
-                            std::span<const uint8_t>* payload_out) {
-  *payload_out = {};
 #ifdef TINYLAMB_HAS_ZSTD
-  constexpr size_t kHdr = 10U;
-  if (encoded.size() <= kHdr) {
+namespace {
+
+constexpr size_t kZstdFrameHdr = 10U;
+
+bool ParseZstdFrameHeader(std::span<const uint8_t> encoded,
+                          uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
+                          uint32_t* orig_len_out, uint32_t* expected_crc_out) {
+  if (encoded.size() <= kZstdFrameHdr) {
     return false;
   }
   const uint8_t inner_tag = encoded[0];
@@ -1959,27 +1996,117 @@ bool DecompressZstdFrameRaw(std::span<const uint8_t> encoded,
   if (orig_len == 0 || orig_len > (256U << 20U)) {
     return false;
   }
-  const unsigned long long frame_size =
-      ZSTD_getFrameContentSize(encoded.data() + kHdr, encoded.size() - kHdr);
+  const unsigned long long frame_size = ZSTD_getFrameContentSize(
+      encoded.data() + kZstdFrameHdr, encoded.size() - kZstdFrameHdr);
   if (frame_size == ZSTD_CONTENTSIZE_ERROR ||
       frame_size == ZSTD_CONTENTSIZE_UNKNOWN || frame_size != orig_len) {
     return false;
   }
-  thread_local RawByteScratch tl_buf;
-  tl_buf.TrimIfLarge();
-  tl_buf.Ensure(orig_len);
+  *inner_tag_out = inner_tag;
+  *inner_subtag_out = inner_subtag;
+  *orig_len_out = orig_len;
+  *expected_crc_out = expected_crc;
+  return true;
+}
+
+bool DecompressZstdPayloadInto(std::span<const uint8_t> encoded,
+                               uint32_t orig_len, uint32_t expected_crc,
+                               uint8_t* dst) {
   thread_local ThreadLocalZstdDCtx tl_dctx;
   ZSTD_DCtx* dctx = tl_dctx.Get();
   const size_t dsize =
       dctx != nullptr
-          ? ZSTD_decompressDCtx(dctx, tl_buf.data.get(), orig_len,
-                                encoded.data() + kHdr, encoded.size() - kHdr)
-          : ZSTD_decompress(tl_buf.data.get(), orig_len, encoded.data() + kHdr,
-                            encoded.size() - kHdr);
+          ? ZSTD_decompressDCtx(dctx, dst, orig_len,
+                                encoded.data() + kZstdFrameHdr,
+                                encoded.size() - kZstdFrameHdr)
+          : ZSTD_decompress(dst, orig_len, encoded.data() + kZstdFrameHdr,
+                            encoded.size() - kZstdFrameHdr);
   if (ZSTD_isError(dsize) != 0 || dsize != orig_len) {
     return false;
   }
-  if (Crc32C(tl_buf.data.get(), orig_len) != expected_crc) {
+  return Crc32C(dst, orig_len) == expected_crc;
+}
+
+}  // namespace
+#endif
+
+bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
+                               uint8_t* inner_tag_out,
+                               uint8_t* inner_subtag_out,
+                               ZstdDecodedFrame* frame_out) {
+  frame_out->payload = {};
+  frame_out->owned_buf.reset();
+  frame_out->memory_charge.ReleaseAll();
+#ifdef TINYLAMB_HAS_ZSTD
+  uint8_t inner_tag = 0;
+  uint8_t inner_subtag = 0;
+  uint32_t orig_len = 0;
+  uint32_t expected_crc = 0;
+  if (!ParseZstdFrameHeader(encoded, &inner_tag, &inner_subtag, &orig_len,
+                            &expected_crc)) {
+    return false;
+  }
+  uint8_t* dst = nullptr;
+  if (orig_len <= kMaxRetainedZstdScratchBytes) {
+    thread_local RawByteScratch tl_small_buf;
+    tl_small_buf.Ensure(orig_len, kMaxRetainedZstdScratchBytes);
+    dst = tl_small_buf.data.get();
+  } else {
+    if (!frame_out->memory_charge.TryAddWithReclaim(orig_len)) {
+      return false;
+    }
+    try {
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninit buf.
+      frame_out->owned_buf =
+          std::make_unique_for_overwrite<uint8_t[]>(orig_len);
+    } catch (...) {
+      frame_out->memory_charge.ReleaseAll();
+      return false;
+    }
+    dst = frame_out->owned_buf.get();
+  }
+  if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc, dst)) {
+    frame_out->owned_buf.reset();
+    frame_out->memory_charge.ReleaseAll();
+    return false;
+  }
+  if (inner_tag_out != nullptr) {
+    *inner_tag_out = inner_tag;
+  }
+  if (inner_subtag_out != nullptr) {
+    *inner_subtag_out = inner_subtag;
+  }
+  frame_out->payload = std::span<const uint8_t>(dst, orig_len);
+  return true;
+#else
+  (void)encoded;
+  (void)inner_tag_out;
+  (void)inner_subtag_out;
+  return false;
+#endif
+}
+
+bool DecompressZstdFrameRaw(std::span<const uint8_t> encoded,
+                            uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
+                            std::span<const uint8_t>* payload_out) {
+  *payload_out = {};
+#ifdef TINYLAMB_HAS_ZSTD
+  uint8_t inner_tag = 0;
+  uint8_t inner_subtag = 0;
+  uint32_t orig_len = 0;
+  uint32_t expected_crc = 0;
+  if (!ParseZstdFrameHeader(encoded, &inner_tag, &inner_subtag, &orig_len,
+                            &expected_crc)) {
+    return false;
+  }
+  thread_local RawByteScratch tl_buf;
+  tl_buf.TrimIfLarge(kMaxRetainedZstdScratchBytes);
+  if (!tl_buf.EnsureBudgeted(orig_len, kMaxRetainedZstdScratchBytes)) {
+    return false;
+  }
+  if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc,
+                                 tl_buf.data.get())) {
+    tl_buf.TrimIfLarge(kMaxRetainedZstdScratchBytes);
     return false;
   }
   if (inner_tag_out != nullptr) {
@@ -2002,12 +2129,34 @@ bool DecompressZstdFrame(std::span<const uint8_t> encoded,
                          uint8_t* inner_tag_out, uint8_t* inner_subtag_out,
                          std::vector<uint8_t>* payload_out) {
   payload_out->clear();
-  std::span<const uint8_t> raw;
-  if (!DecompressZstdFrameRaw(encoded, inner_tag_out, inner_subtag_out, &raw)) {
+#ifdef TINYLAMB_HAS_ZSTD
+  uint8_t inner_tag = 0;
+  uint8_t inner_subtag = 0;
+  uint32_t orig_len = 0;
+  uint32_t expected_crc = 0;
+  if (!ParseZstdFrameHeader(encoded, &inner_tag, &inner_subtag, &orig_len,
+                            &expected_crc)) {
     return false;
   }
-  payload_out->assign(raw.begin(), raw.end());
+  payload_out->resize(orig_len);
+  if (!DecompressZstdPayloadInto(encoded, orig_len, expected_crc,
+                                 payload_out->data())) {
+    payload_out->clear();
+    return false;
+  }
+  if (inner_tag_out != nullptr) {
+    *inner_tag_out = inner_tag;
+  }
+  if (inner_subtag_out != nullptr) {
+    *inner_subtag_out = inner_subtag;
+  }
   return true;
+#else
+  (void)encoded;
+  (void)inner_tag_out;
+  (void)inner_subtag_out;
+  return false;
+#endif
 }
 
 bool TryEncodeZstdVarChar(std::span<const char> bytes,
@@ -2167,11 +2316,12 @@ bool DecodeZstdVarChar(std::span<const uint8_t> encoded, const uint8_t* nulls,
                        std::vector<uint32_t>* ends_out) {
   uint8_t tag = 0;
   uint8_t subtag = 0;
-  std::span<const uint8_t> packed;
-  if (!DecompressZstdFrameRaw(encoded, &tag, &subtag, &packed)) {
+  ZstdDecodedFrame frame;
+  if (!DecompressZstdFrameScoped(encoded, &tag, &subtag, &frame)) {
     return false;
   }
-  return DecodeZstdVarCharUnpackedImpl(packed, nulls, n, bytes_out, ends_out,
+  return DecodeZstdVarCharUnpackedImpl(frame.payload, nulls, n, bytes_out,
+                                       ends_out,
                                        /*lengths_only=*/false, {});
 }
 

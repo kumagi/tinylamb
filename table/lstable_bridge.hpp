@@ -829,6 +829,7 @@ struct LSTableStore {
   mutable std::mutex full_pax_mutex_;
   mutable std::atomic<bool> full_pax_ready_{false};
   mutable std::shared_ptr<const PaxChunk> full_pax_chunk_;
+  mutable std::shared_ptr<ProcessMemoryCharge> full_pax_memory_charge_;
 };
 
 [[nodiscard]] std::shared_ptr<const LSTableStore> BuildLSTableStore(

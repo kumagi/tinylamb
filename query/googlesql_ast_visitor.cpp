@@ -1003,6 +1003,18 @@ StatusOr<SelectSource> VisitTableSource(
     }
     return Status::kSuccess;
   };
+  auto apply_pivot_or_unpivot = [&](SelectSource s) -> StatusOr<SelectSource> {
+    if (const GoogleSqlAstNode* pivot = node.Child("PivotClause")) {
+      ASSIGN_OR_RETURN(SelectSource, pivoted,
+                       (ExpandPivotSource(std::move(s), *pivot)));
+      s = std::move(pivoted);
+    } else if (const GoogleSqlAstNode* unpivot = node.Child("UnpivotClause")) {
+      ASSIGN_OR_RETURN(SelectSource, unpivoted,
+                       (ExpandUnpivotSource(s, *unpivot)));
+      s = std::move(unpivoted);
+    }
+    return s;
+  };
   if (node.kind == "TablePathExpression") {
     if (const GoogleSqlAstNode* unnest = node.Child("UnnestExpression")) {
       if (node.Child("SampleClause") != nullptr) {
@@ -1041,7 +1053,7 @@ StatusOr<SelectSource> VisitTableSource(
       if (source.alias.empty()) {
         source.alias = "unnest";
       }
-      return source;
+      return apply_pivot_or_unpivot(std::move(source));
     }
     const GoogleSqlAstNode* path = node.Child("PathExpression");
     if (path == nullptr) {
@@ -1067,7 +1079,7 @@ StatusOr<SelectSource> VisitTableSource(
       if (st_off != Status::kSuccess) {
         return st_off;
       }
-      return source;
+      return apply_pivot_or_unpivot(std::move(source));
     }
     const std::string dotted = std::move(path_parts.front());
     source.table = dotted;
@@ -1120,12 +1132,7 @@ StatusOr<SelectSource> VisitTableSource(
         view_source.using_columns = std::move(source.using_columns);
         view_source.is_lateral = source.is_lateral;
         view_source.from_nested_join = source.from_nested_join;
-        if (const GoogleSqlAstNode* sample = node.Child("SampleClause")) {
-          ASSIGN_OR_RETURN(TableSampleSpec, parsed,
-                           (VisitTableSample(*sample)));
-          view_source.sample = std::move(parsed);
-        }
-        return view_source;
+        source = std::move(view_source);
       }
     }
   } else if (node.kind == "TVF") {
@@ -1247,7 +1254,7 @@ StatusOr<SelectSource> VisitTableSource(
       if (source.alias.empty()) {
         source.alias = "value";
       }
-      return source;
+      return apply_pivot_or_unpivot(std::move(source));
     }
     if (Lower(function_name) == "vector_search") {
       if (node.Child("SampleClause") != nullptr) {
@@ -1398,7 +1405,7 @@ StatusOr<SelectSource> VisitTableSource(
       }
       source.table = spec.table;
       source.vector_search = std::move(spec);
-      return source;
+      return apply_pivot_or_unpivot(std::move(source));
     }
     const SqlUdf* tvf_found = FindUdf(Lower(function_name));
     if (tvf_found == nullptr) {
@@ -1513,12 +1520,6 @@ StatusOr<SelectSource> VisitTableSource(
       source.alias = Lower(function_name);
     }
     source.query = std::move(expanded);
-    if (const GoogleSqlAstNode* sample = node.Child("SampleClause")) {
-      ASSIGN_OR_RETURN(TableSampleSpec, hv244005_0,
-                       (VisitTableSample(*sample)));
-      source.sample = std::move(hv244005_0);
-    }
-    return source;
   } else if (node.kind == "TableSubquery") {
     const GoogleSqlAstNode* query = node.Child("Query");
     if (query == nullptr) {
@@ -1556,15 +1557,9 @@ StatusOr<SelectSource> VisitTableSource(
     return AstError<SelectSource>("GoogleSQL AST: unsupported table source " +
                                   node.kind);
   }
-  if (const GoogleSqlAstNode* pivot = node.Child("PivotClause")) {
-    ASSIGN_OR_RETURN(SelectSource, hv170954_0,
-                     (ExpandPivotSource(std::move(source), *pivot)));
-    source = std::move(hv170954_0);
-  } else if (const GoogleSqlAstNode* unpivot = node.Child("UnpivotClause")) {
-    ASSIGN_OR_RETURN(SelectSource, hv171091_0,
-                     (ExpandUnpivotSource(source, *unpivot)));
-    source = std::move(hv171091_0);
-  }
+  ASSIGN_OR_RETURN(SelectSource, post_pivot,
+                   (apply_pivot_or_unpivot(std::move(source))));
+  source = std::move(post_pivot);
   if (const GoogleSqlAstNode* sample = node.Child("SampleClause")) {
     ASSIGN_OR_RETURN(TableSampleSpec, parsed, (VisitTableSample(*sample)));
     source.sample = std::move(parsed);

@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -150,6 +151,220 @@ TEST(ExpressionEvalDetailTest, DecodingSchemaInvalidatesCachedColumnOffsets) {
   EXPECT_EQ(
       relational_detail::TryLookup(ColumnName("t", "a"), scope).MoveValue(),
       Value(42));
+}
+
+TEST(ExpressionEvalDetailTest, BatchAstParityFixes) {
+  auto db =
+      Database::Create("expression_eval_parity-" + RandomString()).MoveValue();
+  TransactionContext ctx = db->BeginContext();
+  const Schema empty_schema("t", {});
+  const Row empty_row({});
+  const relational_detail::Scope scope{.row = &empty_row,
+                                       .schema = &empty_schema};
+  const relational_detail::CteMap ctes;
+
+  auto expect_parity = [&](const std::string& label, const Expression& expr) {
+    SCOPED_TRACE(label);
+    StatusOr<Value> ast = expr->TryEvaluate(empty_row, empty_schema);
+    StatusOr<Value> batch =
+        relational_detail::TryEvaluate(expr, scope, nullptr, ctx, ctes);
+    EXPECT_EQ(batch.HasValue(), ast.HasValue());
+    if (ast.HasValue() && batch.HasValue()) {
+      const Value& a = ast.Value();
+      const Value& b = batch.Value();
+      EXPECT_EQ(b.type, a.type);
+      EXPECT_EQ(b, a);
+      if (a.type == ValueType::kDouble && a.value.double_value == 0.0) {
+        EXPECT_EQ(std::signbit(b.value.double_value),
+                  std::signbit(a.value.double_value));
+      }
+      if (a.IsArray()) {
+        EXPECT_EQ(b.ArrayElementSqlType(), a.ArrayElementSqlType());
+        EXPECT_EQ(b.ArrayElements().size(), a.ArrayElements().size());
+        const size_t n =
+            std::min(b.ArrayElements().size(), a.ArrayElements().size());
+        for (size_t i = 0; i < n; ++i) {
+          EXPECT_EQ(b.ArrayElements()[i].type, a.ArrayElements()[i].type);
+          EXPECT_EQ(b.ArrayElements()[i], a.ArrayElements()[i]);
+        }
+      }
+    }
+    return batch;
+  };
+
+  // #39576: batch POW NUMERIC operand
+  auto pow_base_num = expect_parity(
+      "POW(NUMERIC 2, 3)",
+      FunctionCallExp(
+          "pow", {ConstantValueExp(Value::Numeric(Numeric128::FromInt64(2, 0))),
+                  ConstantValueExp(Value(int64_t{3}))}));
+  ASSERT_TRUE(pow_base_num.HasValue());
+  EXPECT_EQ(pow_base_num.Value(), Value(8.0));
+
+  auto pow_exp_num = expect_parity(
+      "POW(2, NUMERIC 3)",
+      FunctionCallExp(
+          "pow",
+          {ConstantValueExp(Value(int64_t{2})),
+           ConstantValueExp(Value::Numeric(Numeric128::FromInt64(3, 0)))}));
+  ASSERT_TRUE(pow_exp_num.HasValue());
+  EXPECT_EQ(pow_exp_num.Value(), Value(8.0));
+
+  // #39577: batch GREATEST/LEAST NUMERIC result type promotion
+  auto greatest_num_int = expect_parity(
+      "GREATEST(NUMERIC 1, 2)",
+      FunctionCallExp(
+          "greatest",
+          {ConstantValueExp(Value::Numeric(Numeric128::FromInt64(1, 0))),
+           ConstantValueExp(Value(int64_t{2}))}));
+  ASSERT_TRUE(greatest_num_int.HasValue());
+  EXPECT_EQ(greatest_num_int.Value().type, ValueType::kNumeric);
+
+  auto greatest_num_dbl = expect_parity(
+      "GREATEST(NUMERIC 3, 2.5)",
+      FunctionCallExp(
+          "greatest",
+          {ConstantValueExp(Value::Numeric(Numeric128::FromInt64(3, 0))),
+           ConstantValueExp(Value(2.5))}));
+  ASSERT_TRUE(greatest_num_dbl.HasValue());
+  EXPECT_EQ(greatest_num_dbl.Value().type, ValueType::kDouble);
+  EXPECT_EQ(greatest_num_dbl.Value(), Value(3.0));
+
+  auto least_num_int = expect_parity(
+      "LEAST(NUMERIC 5, 2)",
+      FunctionCallExp(
+          "least",
+          {ConstantValueExp(Value::Numeric(Numeric128::FromInt64(5, 0))),
+           ConstantValueExp(Value(int64_t{2}))}));
+  ASSERT_TRUE(least_num_int.HasValue());
+  EXPECT_EQ(least_num_int.Value().type, ValueType::kNumeric);
+
+  // #39578: batch SECH/CSCH/COTH large finite input
+  auto sech_large =
+      expect_parity("SECH(1000.0)",
+                    FunctionCallExp("sech", {ConstantValueExp(Value(1000.0))}));
+  ASSERT_TRUE(sech_large.HasValue());
+  EXPECT_EQ(sech_large.Value(), Value(0.0));
+
+  auto csch_neg_large = expect_parity(
+      "CSCH(-1000.0)",
+      FunctionCallExp("csch", {ConstantValueExp(Value(-1000.0))}));
+  ASSERT_TRUE(csch_neg_large.HasValue());
+  EXPECT_EQ(csch_neg_large.Value(), Value(-0.0));
+  EXPECT_TRUE(std::signbit(csch_neg_large.Value().value.double_value));
+
+  auto coth_large =
+      expect_parity("COTH(1000.0)",
+                    FunctionCallExp("coth", {ConstantValueExp(Value(1000.0))}));
+  ASSERT_TRUE(coth_large.HasValue());
+  EXPECT_EQ(coth_large.Value(), Value(1.0));
+
+  // #39579: batch ToInt64WithText NUMERIC branch
+  auto repeat_num = expect_parity(
+      "REPEAT('a', NUMERIC 3)",
+      FunctionCallExp(
+          "repeat",
+          {ConstantValueExp(Value("a")),
+           ConstantValueExp(Value::Numeric(Numeric128::FromInt64(3, 0)))}));
+  ASSERT_TRUE(repeat_num.HasValue());
+  EXPECT_EQ(repeat_num.Value(), Value("aaa"));
+
+  auto left_num = expect_parity(
+      "LEFT('abc', NUMERIC 2)",
+      FunctionCallExp(
+          "left",
+          {ConstantValueExp(Value("abc")),
+           ConstantValueExp(Value::Numeric(Numeric128::FromInt64(2, 0)))}));
+  ASSERT_TRUE(left_num.HasValue());
+  EXPECT_EQ(left_num.Value(), Value("ab"));
+
+  auto instr_num = expect_parity(
+      "INSTR('aXbXc', 'X', 1, NUMERIC 2)",
+      FunctionCallExp(
+          "instr",
+          {ConstantValueExp(Value("aXbXc")), ConstantValueExp(Value("X")),
+           ConstantValueExp(Value(int64_t{1})),
+           ConstantValueExp(Value::Numeric(Numeric128::FromInt64(2, 0)))}));
+  ASSERT_TRUE(instr_num.HasValue());
+  EXPECT_EQ(instr_num.Value(), Value(int64_t{4}));
+
+  // #39580: batch UNICODE UTF-8 decode on truncated/malformed sequences
+  auto unicode_trunc3 = expect_parity(
+      "UNICODE(\\xE2\\x82)",
+      FunctionCallExp("unicode", {ConstantValueExp(Value("\xE2\x82"))}));
+  ASSERT_TRUE(unicode_trunc3.HasValue());
+  EXPECT_EQ(unicode_trunc3.Value(), Value(int64_t{226}));
+
+  auto unicode_bad2 = expect_parity(
+      "UNICODE(\\xC3()",
+      FunctionCallExp("unicode", {ConstantValueExp(Value("\xC3("))}));
+  ASSERT_TRUE(unicode_bad2.HasValue());
+  EXPECT_EQ(unicode_bad2.Value(), Value(int64_t{232}));
+
+  auto unicode_bad5 = expect_parity(
+      "UNICODE(\\xF8 + 4 cont)",
+      FunctionCallExp("unicode",
+                      {ConstantValueExp(Value("\xF8\x80\x80\x80\x80"))}));
+  ASSERT_TRUE(unicode_bad5.HasValue());
+  EXPECT_EQ(unicode_bad5.Value(), Value(int64_t{248}));
+
+  // #39581: batch ArrayExp declared-type guard & element coercion
+  auto bad_declared_arr = expect_parity(
+      "ARRAY<INT64>['a']",
+      ArrayExpressionExp({ConstantValueExp(Value("a"))}, "INT64"));
+  EXPECT_FALSE(bad_declared_arr.HasValue());
+
+  auto coerced_dbl_arr = expect_parity(
+      "ARRAY[1, 2.5]", ArrayExpressionExp({ConstantValueExp(Value(int64_t{1})),
+                                           ConstantValueExp(Value(2.5))},
+                                          ""));
+  ASSERT_TRUE(coerced_dbl_arr.HasValue());
+  EXPECT_EQ(coerced_dbl_arr.Value().ArrayElementSqlType(), "DOUBLE");
+  ASSERT_EQ(coerced_dbl_arr.Value().ArrayElements().size(), 2U);
+  EXPECT_EQ(coerced_dbl_arr.Value().ArrayElements()[0].type,
+            ValueType::kDouble);
+  EXPECT_EQ(coerced_dbl_arr.Value().ArrayElements()[0], Value(1.0));
+
+  auto bytes_arr = expect_parity(
+      "ARRAY[b'ab']",
+      ArrayExpressionExp({ConstantValueExp(Value::Bytes("ab"))}, ""));
+  ASSERT_TRUE(bytes_arr.HasValue());
+  EXPECT_EQ(bytes_arr.Value().ArrayElementSqlType(), "BYTES");
+
+  // #39553 mirror: short-circuit AND/OR BOOL domain check
+  Expression div_by_zero = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide,
+      ConstantValueExp(Value(int64_t{0})));
+  auto str_or_err = expect_parity(
+      "'abc' OR (1/0)", BinaryExpressionExp(ConstantValueExp(Value("abc")),
+                                            BinaryOperation::kOr, div_by_zero));
+  EXPECT_FALSE(str_or_err.HasValue());
+
+  auto int2_or_err = expect_parity(
+      "2 OR (1/0)", BinaryExpressionExp(ConstantValueExp(Value(int64_t{2})),
+                                        BinaryOperation::kOr, div_by_zero));
+  EXPECT_FALSE(int2_or_err.HasValue());
+
+  auto str_and_true = expect_parity(
+      "'abc' AND TRUE",
+      BinaryExpressionExp(ConstantValueExp(Value("abc")), BinaryOperation::kAnd,
+                          ConstantValueExp(Value(true))));
+  EXPECT_FALSE(str_and_true.HasValue());
+
+  auto false_and_err =
+      expect_parity("FALSE AND (1/0)",
+                    BinaryExpressionExp(ConstantValueExp(Value(false)),
+                                        BinaryOperation::kAnd, div_by_zero));
+  ASSERT_TRUE(false_and_err.HasValue());
+  EXPECT_EQ(false_and_err.Value(), Value(false));
+
+  auto true_or_err = expect_parity(
+      "TRUE OR (1/0)", BinaryExpressionExp(ConstantValueExp(Value(true)),
+                                           BinaryOperation::kOr, div_by_zero));
+  ASSERT_TRUE(true_or_err.HasValue());
+  EXPECT_EQ(true_or_err.Value(), Value(true));
+
+  db->DeleteAll();
 }
 
 // ------------------------------------------------------------- SQL sweeps --

@@ -136,6 +136,49 @@ class BuildTrackerCoverageTest(unittest.TestCase):
         self.assertEqual(pair_index.get("TinylambOpt/Q.lean|range_clip_idem"), [1])
         self.assertNotIn("TinylambOpt/P.lean|lemmas", pair_index)
 
+    def test_norm_path_strips_repeated_lean_and_absolute_prefixes(self):
+        self.assertEqual(
+            btc.norm_path("lean/lean/TinylambOpt/Foo.lean"),
+            "TinylambOpt/Foo.lean",
+        )
+        self.assertEqual(
+            btc.norm_path("./lean/lean/TinylambOpt/Bar.lean"),
+            "TinylambOpt/Bar.lean",
+        )
+        self.assertEqual(
+            btc.norm_path("/home/user/tinylamb/lean/TinylambOpt/Baz.lean"),
+            "TinylambOpt/Baz.lean",
+        )
+        self.assertEqual(
+            btc.norm_path("~/develop/tinylamb/lean/TinylambOpt/Qux.lean"),
+            "TinylambOpt/Qux.lean",
+        )
+
+    def test_is_lean_dup_issue_matches_reproved_identical_and_japanese_terms(self):
+        # Pattern from #17827
+        issue_17827 = {
+            "id": 17827,
+            "title": "Lean zipIdx helper lemmas are repeatedly re-proved privately across files",
+            "body": "See `lean/lean/TinylambOpt/A.lean:10` — `zipIdx_add` and `TinylambOpt/B.lean:20`.",
+        }
+        issue_identical = {
+            "id": 20001,
+            "title": "[lean] identical helper lemmas in two modules",
+            "body": "See TinylambOpt/C.lean:5.",
+        }
+        issue_jp = {
+            "id": 20002,
+            "title": "[lean] 同一補題の整理",
+            "body": "See TinylambOpt/D.lean:5.",
+        }
+        self.assertTrue(btc.is_lean_dup_issue(issue_17827))
+        self.assertTrue(btc.is_lean_dup_issue(issue_identical))
+        self.assertTrue(btc.is_lean_dup_issue(issue_jp))
+
+        pair_index, _, n_issues = btc.build_coverage([issue_17827])
+        self.assertEqual(n_issues, 1)
+        self.assertEqual(pair_index.get("TinylambOpt/A.lean|zipIdx_add"), [0])
+
 
 if __name__ == "__main__":
     unittest.main()

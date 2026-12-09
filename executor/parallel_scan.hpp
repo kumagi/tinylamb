@@ -138,9 +138,11 @@ class ParallelScan final : public ExecutorBase {
            !composite_runtime_filters_.empty();
   }
   [[nodiscard]] bool RejectedByIntegerMembership() const;
+  [[nodiscard]] Status CheckScanTimeout() const noexcept;
   void Start(size_t batch_size);
   void RunWorker(size_t batch_size, size_t worker_index);
-  bool Enqueue(size_t morsel_index, DataChunk chunk);
+  bool Enqueue(size_t morsel_index, DataChunk chunk,
+               bool needs_recheck = false);
   // Re-checks parked rows (programs raised in the workers) and appends the
   // survivors to `destination`.  Runs on the consumer thread at end-of-scan.
   size_t DrainDeferred(DataChunk* destination, size_t max_rows);
@@ -203,7 +205,11 @@ class ParallelScan final : public ExecutorBase {
   // every downstream accumulation order (join build side, per-group FP
   // partial sums) scheduling-dependent.  All fields below are guarded by
   // mutex_.
-  std::map<size_t, std::deque<DataChunk>> inflight_;
+  struct InflightChunk {
+    DataChunk chunk;
+    bool needs_recheck{false};
+  };
+  std::map<size_t, std::deque<InflightChunk>> inflight_;
   size_t inflight_chunks_{0};
   std::vector<bool> morsels_done_;
   size_t next_out_morsel_{0};

@@ -4221,16 +4221,48 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   // GROUP BY / HAVING / ORDER BY may reference SELECT-list aliases at any
   // expression depth; the core query knows nothing of output aliases, so
   // collect the aliased expressions' base columns instead of the alias
-  // names themselves.  Over-substitution is safe here: the requirement set
-  // is a superset of what the grouping pipeline needs.
-  const std::function<Expression(const Expression&)> substitute_aliases =
-      [&](const Expression& expression) -> Expression {
+  // names themselves. GROUP BY and HAVING resolve FROM-clause base columns
+  // before SELECT aliases (schema-first), while ORDER BY and QUALIFY resolve
+  // SELECT aliases first.
+  const auto has_base_column = [&](std::string_view col_name) -> bool {
+    for (const SelectSource& source : select.Sources()) {
+      const Schema* source_schema = nullptr;
+      std::shared_ptr<Table> table_holder;
+      if (lifted != nullptr) {
+        if (const auto cell = lifted->cells.find(source.table);
+            cell != lifted->cells.end() && cell->second != nullptr) {
+          source_schema = &cell->second->schema;
+        } else if (const auto rec = lifted->recursive.find(source.table);
+                   rec != lifted->recursive.end()) {
+          source_schema = &rec->second.output_schema;
+        }
+      }
+      if (source_schema == nullptr && !source.table.empty()) {
+        StatusOr<std::shared_ptr<Table>> table = ctx.GetTable(source.table);
+        if (table.HasValue() && table.Value() != nullptr) {
+          table_holder = table.MoveValue();
+          source_schema = &table_holder->GetSchema();
+        }
+      }
+      if (source_schema != nullptr &&
+          source_schema->Offset(ColumnName("", std::string(col_name))) >= 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const std::function<Expression(const Expression&, bool)>
+      substitute_aliases_impl =
+          [&](const Expression& expression, bool prefer_schema) -> Expression {
     if (!expression) {
       return expression;
     }
     if (expression->Type() == TypeTag::kColumnValue) {
       const ColumnName& name = expression->AsColumnValue().GetColumnName();
       if (!name.schema.empty()) {
+        return expression;
+      }
+      if (prefer_schema && has_base_column(name.name)) {
         return expression;
       }
       for (const NamedExpression& item : select.SelectList()) {
@@ -4242,14 +4274,21 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     std::vector<Expression> rewritten;
     for (const Expression& child : ExpressionChildren(expression)) {
-      rewritten.push_back(substitute_aliases(child));
+      rewritten.push_back(substitute_aliases_impl(child, prefer_schema));
     }
     return WithExpressionChildren(expression, std::move(rewritten));
   };
+  const auto substitute_aliases = [&](const Expression& expression) {
+    return substitute_aliases_impl(expression, /*prefer_schema=*/false);
+  };
+  const auto substitute_aliases_schema_first =
+      [&](const Expression& expression) {
+        return substitute_aliases_impl(expression, /*prefer_schema=*/true);
+      };
   for (const Expression& expression : select.GroupBy()) {
-    require(substitute_aliases(expression));
+    require(substitute_aliases_schema_first(expression));
   }
-  require(substitute_aliases(select.Having()));
+  require(substitute_aliases_schema_first(select.Having()));
   require(substitute_aliases(select.Qualify()));
   for (const auto& term : select.OrderBy()) {
     require(substitute_aliases(term.expression));
@@ -4421,7 +4460,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     grouped_expr_strings.reserve(select.GroupBy().size());
     if (!select.IsGroupAll()) {
       for (const Expression& g : select.GroupBy()) {
-        const Expression resolved_g = substitute_aliases(g);
+        const Expression resolved_g = substitute_aliases_schema_first(g);
         if (!resolved_g) {
           continue;
         }
@@ -4456,7 +4495,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return true;
       }
     }
-    if (has_ungrouped_column(substitute_aliases(select.Having()))) {
+    if (has_ungrouped_column(
+            substitute_aliases_schema_first(select.Having()))) {
       return true;
     }
     return std::ranges::any_of(select.OrderBy(), [&](const auto& term) {

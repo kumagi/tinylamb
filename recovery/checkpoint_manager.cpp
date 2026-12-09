@@ -207,8 +207,36 @@ void CheckpointManager::WorkerThreadTask() {
           durable_lsn > lowest_retained
               ? static_cast<uint64_t>(durable_lsn - lowest_retained)
               : 0;
-      if (retained_bytes < WalLagCheckpointBytes()) {
+      const uint64_t lag_threshold = WalLagCheckpointBytes();
+      if (retained_bytes < lag_threshold) {
         continue;
+      }
+      const lsn_t last_snap =
+          last_checkpoint_snap_lsn_.load(std::memory_order_acquire);
+      const lsn_t last_replay =
+          last_checkpoint_replay_lsn_.load(std::memory_order_acquire);
+      if (last_snap > 0) {
+        const uint64_t new_durable_bytes =
+            durable_lsn > last_snap
+                ? static_cast<uint64_t>(durable_lsn - last_snap)
+                : 0;
+        if (new_durable_bytes < lag_threshold) {
+          lsn_t oldest_active = std::numeric_limits<lsn_t>::max();
+          {
+            std::scoped_lock lk(tm_->transaction_table_lock);
+            for (const auto& it : tm_->active_transactions_) {
+              std::scoped_lock chain_guard(it.second->chain_mu_);
+              if (it.second->HasLogRecord() &&
+                  it.second->FirstLSN() < oldest_active) {
+                oldest_active = it.second->FirstLSN();
+              }
+            }
+          }
+          const lsn_t candidate_replay = std::min(durable_lsn, oldest_active);
+          if (candidate_replay <= last_replay) {
+            continue;
+          }
+        }
       }
     }
     bool checkpoint_ok = false;
@@ -348,6 +376,9 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
   MaybeWarnWalRetention(retained_bytes, oldest_active_txn_id,
                         oldest_active_first_lsn, replay_start_lsn,
                         lowest_retained, durable_lsn);
+  last_checkpoint_snap_lsn_.store(snap_lsn, std::memory_order_release);
+  last_checkpoint_replay_lsn_.store(replay_start_lsn,
+                                    std::memory_order_release);
   return replay_start_lsn;
 }
 

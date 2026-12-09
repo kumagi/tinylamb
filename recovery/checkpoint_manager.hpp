@@ -136,6 +136,12 @@ class CheckpointManager {
   // arrived while the checkpoint was running.
   uint64_t request_generation_ = 0;
   std::atomic<uint64_t> worker_checkpoints_{0};
+  // Durable frontier and replay anchor recorded by the last successful
+  // WriteCheckpoint(), used by the periodic WAL-lag watchdog to avoid
+  // repeating full checkpoints while retained WAL is pinned or unrecyclable
+  // and neither frontier has made progress.
+  std::atomic<lsn_t> last_checkpoint_snap_lsn_{0};
+  std::atomic<lsn_t> last_checkpoint_replay_lsn_{0};
   // One-shot diagnostic for a logger-less manager: the worker cannot measure
   // WAL lag in that configuration, so warn once instead of staying silent.
   std::atomic<bool> no_logger_warned_{false};

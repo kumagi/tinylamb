@@ -392,7 +392,7 @@ def bench_analytics(sfs: list[float]):
             if tmp_gen.exists():
                 shutil.rmtree(tmp_gen)
             subprocess.run(
-                [sys.executable, str(BASE / "comparison/analytics_bench.py"),
+                [sys.executable, str(COMPARISON_DIR / "analytics_bench.py"),
                  "--output", str(tmp_gen), "--generate-only", "--scale", str(sf)],
                 check=True,
             )

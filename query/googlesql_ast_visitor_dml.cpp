@@ -2477,6 +2477,38 @@ StatusOr<std::unique_ptr<Statement>> VisitUpdate(const GoogleSqlAstNode& root) {
           source_alias = std::move(hv226910_0);
         }
       }
+      if (source_table->Child("PivotClause") != nullptr ||
+          source_table->Child("UnpivotClause") != nullptr) {
+        SelectSource base;
+        base.table = source_name;
+        base.alias = source_alias;
+        SelectSource expanded;
+        if (const GoogleSqlAstNode* pivot =
+                source_table->Child("PivotClause")) {
+          ASSIGN_OR_RETURN(SelectSource, pivoted,
+                           (ExpandPivotSource(std::move(base), *pivot)));
+          expanded = std::move(pivoted);
+        } else {
+          const GoogleSqlAstNode* unpivot =
+              source_table->Child("UnpivotClause");
+          ASSIGN_OR_RETURN(SelectSource, unpivoted,
+                           (ExpandUnpivotSource(base, *unpivot)));
+          expanded = std::move(unpivoted);
+        }
+        if (expanded.query != nullptr) {
+          source = std::move(expanded.query);
+        } else {
+          auto wrapped = std::make_shared<SelectStatement>(
+              std::vector<NamedExpression>{
+                  NamedExpression("", ColumnValueExp("*"))},
+              std::vector<std::string>{}, Expression{});
+          wrapped->SetSources({expanded});
+          source = std::move(wrapped);
+        }
+        if (!expanded.alias.empty()) {
+          source_alias = std::move(expanded.alias);
+        }
+      }
     } else {
       const GoogleSqlAstNode* query_node = source_subquery->Child("Query");
       if (query_node == nullptr) {
@@ -2489,6 +2521,38 @@ StatusOr<std::unique_ptr<Statement>> VisitUpdate(const GoogleSqlAstNode& root) {
       ASSIGN_OR_RETURN(std::string, update_from_alias,
                        (Alias(*source_subquery)));
       source_alias = std::move(update_from_alias);
+      if (source_subquery->Child("PivotClause") != nullptr ||
+          source_subquery->Child("UnpivotClause") != nullptr) {
+        SelectSource base;
+        base.query = source;
+        base.alias = source_alias;
+        SelectSource expanded;
+        if (const GoogleSqlAstNode* pivot =
+                source_subquery->Child("PivotClause")) {
+          ASSIGN_OR_RETURN(SelectSource, pivoted,
+                           (ExpandPivotSource(std::move(base), *pivot)));
+          expanded = std::move(pivoted);
+        } else {
+          const GoogleSqlAstNode* unpivot =
+              source_subquery->Child("UnpivotClause");
+          ASSIGN_OR_RETURN(SelectSource, unpivoted,
+                           (ExpandUnpivotSource(base, *unpivot)));
+          expanded = std::move(unpivoted);
+        }
+        if (expanded.query != nullptr) {
+          source = std::move(expanded.query);
+        } else {
+          auto wrapped = std::make_shared<SelectStatement>(
+              std::vector<NamedExpression>{
+                  NamedExpression("", ColumnValueExp("*"))},
+              std::vector<std::string>{}, Expression{});
+          wrapped->SetSources({expanded});
+          source = std::move(wrapped);
+        }
+        if (!expanded.alias.empty()) {
+          source_alias = std::move(expanded.alias);
+        }
+      }
       if (source_alias.empty()) {
         return AstError<std::unique_ptr<Statement>>(
             "GoogleSQL AST: UPDATE ... FROM subquery requires an alias");
@@ -2693,6 +2757,36 @@ StatusOr<std::unique_ptr<Statement>> VisitMerge(const GoogleSqlAstNode& root) {
     source = std::make_shared<SelectStatement>(
         std::vector<NamedExpression>{NamedExpression("", ColumnValueExp("*"))},
         std::vector<std::string>{source_name}, Expression{});
+    if (source_table->Child("PivotClause") != nullptr ||
+        source_table->Child("UnpivotClause") != nullptr) {
+      SelectSource base;
+      base.table = source_name;
+      base.alias = source_alias;
+      SelectSource expanded;
+      if (const GoogleSqlAstNode* pivot = source_table->Child("PivotClause")) {
+        ASSIGN_OR_RETURN(SelectSource, pivoted,
+                         (ExpandPivotSource(std::move(base), *pivot)));
+        expanded = std::move(pivoted);
+      } else {
+        const GoogleSqlAstNode* unpivot = source_table->Child("UnpivotClause");
+        ASSIGN_OR_RETURN(SelectSource, unpivoted,
+                         (ExpandUnpivotSource(base, *unpivot)));
+        expanded = std::move(unpivoted);
+      }
+      if (expanded.query != nullptr) {
+        source = std::move(expanded.query);
+      } else {
+        auto wrapped = std::make_shared<SelectStatement>(
+            std::vector<NamedExpression>{
+                NamedExpression("", ColumnValueExp("*"))},
+            std::vector<std::string>{}, Expression{});
+        wrapped->SetSources({expanded});
+        source = std::move(wrapped);
+      }
+      if (!expanded.alias.empty()) {
+        source_alias = std::move(expanded.alias);
+      }
+    }
   } else {
     const GoogleSqlAstNode* query_node = source_subquery->Child("Query");
     if (query_node == nullptr) {
@@ -2704,6 +2798,38 @@ StatusOr<std::unique_ptr<Statement>> VisitMerge(const GoogleSqlAstNode& root) {
     source = std::move(merge_source_tmp);
     ASSIGN_OR_RETURN(std::string, merge_alias_tmp, (Alias(*source_subquery)));
     source_alias = std::move(merge_alias_tmp);
+    if (source_subquery->Child("PivotClause") != nullptr ||
+        source_subquery->Child("UnpivotClause") != nullptr) {
+      SelectSource base;
+      base.query = source;
+      base.alias = source_alias;
+      SelectSource expanded;
+      if (const GoogleSqlAstNode* pivot =
+              source_subquery->Child("PivotClause")) {
+        ASSIGN_OR_RETURN(SelectSource, pivoted,
+                         (ExpandPivotSource(std::move(base), *pivot)));
+        expanded = std::move(pivoted);
+      } else {
+        const GoogleSqlAstNode* unpivot =
+            source_subquery->Child("UnpivotClause");
+        ASSIGN_OR_RETURN(SelectSource, unpivoted,
+                         (ExpandUnpivotSource(base, *unpivot)));
+        expanded = std::move(unpivoted);
+      }
+      if (expanded.query != nullptr) {
+        source = std::move(expanded.query);
+      } else {
+        auto wrapped = std::make_shared<SelectStatement>(
+            std::vector<NamedExpression>{
+                NamedExpression("", ColumnValueExp("*"))},
+            std::vector<std::string>{}, Expression{});
+        wrapped->SetSources({expanded});
+        source = std::move(wrapped);
+      }
+      if (!expanded.alias.empty()) {
+        source_alias = std::move(expanded.alias);
+      }
+    }
     if (source_alias.empty()) {
       return AstError<std::unique_ptr<Statement>>(
           "GoogleSQL AST: MERGE source subquery requires an alias");

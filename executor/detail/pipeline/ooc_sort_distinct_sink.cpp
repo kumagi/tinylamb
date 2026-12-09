@@ -82,15 +82,41 @@ class ExternalSorterOutputSource final : public PipelineSource {
     if (max_rows == 0) {
       return false;
     }
+    if (pending_cursor_ < pending_batch_.Size()) {
+      while (pending_cursor_ < pending_batch_.Size() &&
+             out->Size() < max_rows &&
+             (!limit_.has_value() || emitted_ < *limit_)) {
+        out->Append(pending_batch_.RowAt(pending_cursor_++));
+        ++emitted_;
+      }
+      if (pending_cursor_ >= pending_batch_.Size()) {
+        pending_batch_.Reset();
+        pending_cursor_ = 0;
+      }
+      if (out->Size() >= max_rows ||
+          (limit_.has_value() && emitted_ >= *limit_)) {
+        return true;
+      }
+    }
     if (!sorter_ || (limit_.has_value() && emitted_ >= *limit_)) {
-      return false;
+      return !out->Empty();
     }
     Row row;
     while (out->Size() < max_rows) {
       if (limit_.has_value() && emitted_ >= *limit_) {
         break;
       }
-      ASSIGN_OR_RETURN(bool, has_row, sorter_->NextRow(&row));
+      StatusOr<bool> has_row_or = sorter_->NextRow(&row);
+      if (!has_row_or.HasValue()) {
+        if (!out->Empty()) {
+          emitted_ -= out->Size();
+          pending_batch_ = std::move(*out);
+          pending_cursor_ = 0;
+          out->Reset();
+        }
+        return has_row_or.GetStatus();
+      }
+      const bool has_row = has_row_or.Value();
       if (!has_row) {
         sorter_.reset();
         break;
@@ -143,6 +169,8 @@ class ExternalSorterOutputSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   size_t skipped_{0};
   size_t emitted_{0};
+  DataChunk pending_batch_;
+  size_t pending_cursor_{0};
   std::string label_;
 };
 
@@ -309,12 +337,13 @@ class DistinctOutputSource final : public PipelineSource {
         guard_.reset();
         return false;
       }
-      const PartitionLeaf& leaf = leaves_.leaves[leaf_idx_++];
+      const PartitionLeaf& leaf = leaves_.leaves[leaf_idx_];
       // Dedup EVERY spilled leaf through ExternalSorter, which streams under
       // this source's query grant and removes consecutive equal keys during
       // emission, so no leaf-sized resident containers are needed here.
       ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, sk,
                        BuildSkewSorter(leaf));
+      ++leaf_idx_;
       skew_sorter_ = std::move(sk);
       have_prev_key_ = false;
     }

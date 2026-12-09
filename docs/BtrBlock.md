@@ -101,7 +101,7 @@ node        = scheme:u8 | type:u8 | children:u8 | reserved_zero:u8
 次の経路を同じ検証済みデコーダーに接続する。1本だけ対応すると、全走査は正しくても stub の hydration や再コンパクションで異なる行を作る。
 
 - `ParseDirGroupBody` の既知タグ上限とストリーム範囲検証、`Open` / `OpenWithStoredSchema` のバージョン検証。
-- `DecodeBlockColumnsWithOptions` の paged / mmap の両方、`PlanColumnDecode` と `DecodeSingleColumnBlockForCache` の resident 化、`DecodeSingleRowByBlockIndex` からの点読み。初版の点読みは1列ブロックの検証付き展開で正しさを確保する。
+- `DecodeBlockColumnsWithOptions` の paged / mmap の両方、`PlanColumnDecode` と `DecodeSingleColumnBlockForCache` の resident 化、`DecodeColumnBlockFromFile`（`BuildResidentStoreInternal` および `BuildColumnCacheEntries` から呼ばれる常駐ストア／列キャッシュ用の読み口。未対応の encoding タグを素通りさせて未初期化バッファや生バイトとして扱わないよう明示的に検証・拒否する）、`DecodeSingleRowByBlockIndex` からの点読み。初版の点読みは1列ブロックの検証付き展開で正しさを確保する。
 - `TryGatherMmapFixedColumns` は対応していない木を通常デコードに返す。VARCHAR の `varchar_rows` は既存の厳密昇順 ordinals、lengths-only は末尾オフセットの契約を保つ。ローカル辞書を返す最適化を入れるまでは `dict_encoded=false` とし、通常の bytes + ends を埋める。[各読み口](../table/tlcs_file.hpp)
 - 必要なバッファは列・呼出し元ごとの scratch に持ち、ピークは子列、出力、保持中の従来候補も含めて計上する。選択中の候補を全件保持しない。キャッシュに残す辞書と展開済みデータは既存の columnar pool に計上し、reclaim 中の既存のロック順を守る。[メモリ管理](../common/memory_budget.hpp)・[ロック順](lock_order.md)
 

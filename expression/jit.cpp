@@ -2170,6 +2170,7 @@ struct ValidatedProgram {
           case BinaryOperation::kAnd:
           case BinaryOperation::kOr:
           case BinaryOperation::kXor:
+            out.has_fallible_ops = true;
             break;
           default:
             return std::nullopt;
@@ -2225,6 +2226,11 @@ struct ValidatedProgram {
       case BytecodeOp::kJumpIfFalse:
       case BytecodeOp::kJumpIfTrue:
       case BytecodeOp::kJumpIfNotNull: {
+        if ((inst.opcode == BytecodeOp::kJumpIfFalse ||
+             inst.opcode == BytecodeOp::kJumpIfTrue) &&
+            inst.operand != 0) {
+          out.has_fallible_ops = true;
+        }
         if (inst.jump_target < 1) {
           return std::nullopt;
         }
@@ -2754,6 +2760,14 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
         llvm::Value* truthy =
             builder.CreateICmpNE(top.bits, const_cast<llvm::Value*>(i64_zero));
         llvm::Value* not_null = builder.CreateNot(top.is_null);
+        if (inst.operand != 0) {
+          llvm::Value* is_bool = builder.CreateICmpULE(
+              top.bits, const_cast<llvm::Value*>(i64_one));
+          llvm::Value* non_bool =
+              builder.CreateAnd(not_null, builder.CreateNot(is_bool));
+          row_err =
+              builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
+        }
         llvm::Value* decides =
             inst.opcode == BytecodeOp::kJumpIfFalse
                 ? builder.CreateAnd(not_null, builder.CreateNot(truthy))
@@ -2907,6 +2921,17 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
           //   lean/TinylambOpt/ResearchProofs/JitFrontiers/PredicateBallots_All.lean
           //     (Conjunction: MaskedTruth, NullOutput, DisjointOutputs)
           case BinaryOperation::kAnd: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
             llvm::Value* l_nz = builder.CreateICmpNE(
                 left.bits, const_cast<llvm::Value*>(i64_zero));
             llvm::Value* r_nz = builder.CreateICmpNE(
@@ -2931,6 +2956,17 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
             break;
           }
           case BinaryOperation::kOr: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
             llvm::Value* l_nz = builder.CreateICmpNE(
                 left.bits, const_cast<llvm::Value*>(i64_zero));
             llvm::Value* r_nz = builder.CreateICmpNE(
@@ -2953,6 +2989,17 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
             break;
           }
           case BinaryOperation::kXor: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
             llvm::Value* lt = builder.CreateICmpNE(
                 left.bits, const_cast<llvm::Value*>(i64_zero));
             llvm::Value* rt = builder.CreateICmpNE(

@@ -418,6 +418,7 @@ struct SchemaBoundExprType {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
   bool is_interval{false};
+  bool is_boolean{false};
   Collation collation{Collation::kNone};
   bool is_constant{false};
   Value const_val{};
@@ -428,8 +429,7 @@ bool SchemaExprNameEquals(std::string_view a, std::string_view b) {
     return false;
   }
   for (size_t i = 0; i < a.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(a[i])) !=
-        std::tolower(static_cast<unsigned char>(b[i]))) {
+    if (AsciiToLower(a[i]) != AsciiToLower(b[i])) {
       return false;
     }
   }
@@ -479,16 +479,20 @@ std::optional<SchemaBoundExprType> MakeConstantSchemaBoundType(
   if (val.IsNull()) {
     return SchemaBoundExprType{
         .type = ValueType::kNull,
+        .is_boolean = true,
         .is_constant = true,
         .const_val = val,
     };
   }
   if (val.type == ValueType::kInt64 || val.type == ValueType::kDouble ||
       val.type == ValueType::kDate || val.type == ValueType::kVarChar) {
+    const bool is_bool = val.type == ValueType::kInt64 && !val.IsUnsigned() &&
+                         (val.value.int_value == 0 || val.value.int_value == 1);
     return SchemaBoundExprType{
         .type = val.type,
         .is_unsigned = val.IsUnsigned(),
         .is_interval = val.IsInterval(),
+        .is_boolean = is_bool,
         .collation = val.type == ValueType::kVarChar ? CollationOf(val)
                                                      : Collation::kNone,
         .is_constant = true,
@@ -573,7 +577,8 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
       switch (unary.Op()) {
         case UnaryOperation::kIsNull:
         case UnaryOperation::kIsNotNull:
-          return SchemaBoundExprType{.type = ValueType::kInt64};
+          return SchemaBoundExprType{.type = ValueType::kInt64,
+                                     .is_boolean = true};
         case UnaryOperation::kNot:
         case UnaryOperation::kIsTrue:
         case UnaryOperation::kIsNotTrue:
@@ -582,10 +587,10 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
           // T3698 / #38076: TryEvaluateUnary rejects any INT64 outside {0, 1}
           // (and any non-INT64) for NOT and IS [NOT] TRUE/FALSE. Because the
           // engine carries BOOL as kInt64 without a distinct schema ValueType,
-          // only a NULL operand (or a constant already evaluated above) is
-          // statically guaranteed not to throw.
-          if (ct->type == ValueType::kNull) {
-            return SchemaBoundExprType{.type = ValueType::kInt64};
+          // only a statically boolean/NULL operand is guaranteed not to throw.
+          if (ct->is_boolean || ct->type == ValueType::kNull) {
+            return SchemaBoundExprType{.type = ValueType::kInt64,
+                                       .is_boolean = true};
           }
           return std::nullopt;
         case UnaryOperation::kMinus:
@@ -623,7 +628,11 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor:
-          return SchemaBoundExprType{.type = ValueType::kInt64};
+          if (lt->is_boolean && rt->is_boolean) {
+            return SchemaBoundExprType{.type = ValueType::kInt64,
+                                       .is_boolean = true};
+          }
+          return std::nullopt;
         case BinaryOperation::kEquals:
         case BinaryOperation::kNotEquals:
         case BinaryOperation::kLessThan:
@@ -633,7 +642,8 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kIsDistinctFrom:
         case BinaryOperation::kIsNotDistinctFrom:
           if (SchemaTypesComparableNonThrowing(*lt, *rt)) {
-            return SchemaBoundExprType{.type = ValueType::kInt64};
+            return SchemaBoundExprType{.type = ValueType::kInt64,
+                                       .is_boolean = true};
           }
           return std::nullopt;
         case BinaryOperation::kLike:
@@ -937,7 +947,17 @@ bool ExpressionCannotThrow(const Expression& expression) {  // NOLINT
           if (binary.Op() == BinaryOperation::kAnd ||
               binary.Op() == BinaryOperation::kOr ||
               binary.Op() == BinaryOperation::kXor) {
-            return true;
+            // Logical AND/OR/XOR reject non-BOOL operands; only constants
+            // already validated by TryEvaluateBinary are proven non-throwing
+            // without a schema proof above.
+            if (IsConstant(binary.Left()) && IsConstant(binary.Right())) {
+              return TryEvaluateBinary(
+                         binary.Op(),
+                         binary.Left()->AsConstantValue().GetValue(),
+                         binary.Right()->AsConstantValue().GetValue())
+                  .HasValue();
+            }
+            return false;
           }
           if (IsConstant(binary.Left()) && IsConstant(binary.Right())) {
             return TryEvaluateBinary(
@@ -1000,7 +1020,7 @@ bool ConstantBool(const Expression& expression, bool* value) {
   if (constant.IsNull()) {
     return false;
   }
-  if (constant.type != ValueType::kInt64 ||
+  if (constant.type != ValueType::kInt64 || constant.IsUnsigned() ||
       (constant.value.int_value != 0 && constant.value.int_value != 1)) {
     return false;
   }
@@ -1958,6 +1978,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               return ConstantValueExp(Value(false));
             }
             if (has_right && !right &&
+                !StaticallyNonBoolean(bindings.at("left")) &&
                 ExpressionCannotThrow(bindings.at("left"))) {
               return ConstantValueExp(Value(false));
             }
@@ -1979,6 +2000,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
               return ConstantValueExp(Value(true));
             }
             if (has_right && right &&
+                !StaticallyNonBoolean(bindings.at("left")) &&
                 ExpressionCannotThrow(bindings.at("left"))) {
               return ConstantValueExp(Value(true));
             }

@@ -568,6 +568,7 @@ int main(int argc, char** argv) {
             << "seed=" << seed << '\n'
             << "transport=" << (use_mysql ? "mysql" : "postgres") << '\n';
   uint64_t total = 0;
+  uint64_t total_engine_aborts = 0;
   for (size_t t = 0; t < tinylamb::kTpccTransactionTypeCount; ++t) {
     Metrics merged;
     for (auto& worker : metrics) {
@@ -618,6 +619,8 @@ int main(int argc, char** argv) {
       std::cout << prefix << "first_error=" << merged.error << '\n';
     }
     total += merged.committed;
+    total_engine_aborts += engine_aborts;
   }
   std::cout << "tps=" << static_cast<double>(total) / seconds << '\n';
+  return total_engine_aborts == 0 ? 0 : 3;
 }

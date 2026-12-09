@@ -12,7 +12,11 @@ namespace tinylamb::flock {
 // planner admits NULL, integer and binary-collation string keys only.
 inline std::string CountKey(const Value& key) {
   if (key.IsNull()) return "null";
-  if (key.type == ValueType::kInt64) return std::to_string(key.AsInt64());
+  if (key.type == ValueType::kInt64) {
+    return key.IsUnsigned()
+               ? std::to_string(static_cast<uint64_t>(key.AsInt64()))
+               : std::to_string(key.AsInt64());
+  }
   if (key.type == ValueType::kVarChar && !key.Collation() && !key.IsInterval())
     return json_text::EncodeJsonString(key.AsStringView());
   throw std::invalid_argument("invalid count key");

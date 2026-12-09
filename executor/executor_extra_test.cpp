@@ -45,6 +45,7 @@
 #include "executor/minmax_index.hpp"
 #include "executor/parallel_aggregation.hpp"
 #include "executor/parallel_hash_join.hpp"
+#include "executor/parallel_scan.hpp"
 #include "executor/pdqsort.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
@@ -2608,6 +2609,80 @@ TEST(RelationalExtraSafetyTest, GroupedCteDistinctOnAndBranchForUpdateSafety) {
   EXPECT_EQ(n, 0U);
 
   ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
+TEST(ParallelScanLSTableTimeoutTest, FoldAndWorkerPathsPollStatementDeadline) {
+  const std::string db_name = "lstable_timeout_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  {
+    TransactionContext writer = db->BeginContext();
+    const Schema schema("items", {Column("v", ValueType::kInt64),
+                                  Column("tag", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db->CreateTable(writer, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(writer, "items"));
+    for (int64_t i = 0; i < 600; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(writer.txn_,
+                     Row({Value(i), Value("tag_" + std::to_string(i % 7))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "items"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, tbl), nullptr);
+
+  const Transaction::ScopedThreadStatementDeadline expired(-1);
+  ASSERT_EQ(Transaction::CheckThreadStatementTimeout(),
+            StatusCode::kQueryCanceled);
+
+  {
+    ParallelScan scan(reader.txn_, tbl, 2);
+    auto folded = scan.TryFoldLSTableBlocks(
+        2, [](size_t, const LSTablePageBlock&, const uint32_t*, size_t) {
+          return Status::kSuccess;
+        });
+    EXPECT_EQ(folded.GetStatus(), StatusCode::kQueryCanceled);
+    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
+  }
+
+  {
+    ParallelScan scan(reader.txn_, tbl, 2, 8, std::vector<slot_t>{0});
+    auto folded = scan.TryFoldTypedMorsels(
+        [](size_t, const TypedCellBatch&) { return Status::kSuccess; });
+    EXPECT_EQ(folded.GetStatus(), StatusCode::kQueryCanceled);
+    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
+  }
+
+  {
+    ParallelScan scan(reader.txn_, tbl, 2);
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value("tag_1")));
+    std::vector<Expression> conjuncts{pred};
+    auto filter =
+        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
+    auto programs =
+        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
+    ASSERT_TRUE(programs.complete);
+    scan.SetRowFilter(std::move(conjuncts), std::move(filter),
+                      std::move(programs));
+    auto counted = scan.TryCountDictionaryMatches();
+    EXPECT_EQ(counted.GetStatus(), StatusCode::kQueryCanceled);
+    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
+  }
+
+  {
+    ParallelScan scan(reader.txn_, tbl, 2);
+    DataChunk chunk;
+    EXPECT_EQ(scan.NextBatch(&chunk, 64), 0U);
+    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
+  }
+
+  ASSERT_SUCCESS(reader.Abort());
   db->DeleteAll();
 }
 

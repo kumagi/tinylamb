@@ -135,6 +135,110 @@ class BuildLemmaIndexTest(unittest.TestCase):
         # Every root must be a real TinylambOpt module.
         self.assertTrue(set(roots).issubset(mods.keys()))
 
+    def test_def_body_gkey_alpha_normalizes_binders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_tree(root, {
+                'TinylambOpt.A': 'def f := 1\n',
+                'TinylambOpt.B': 'def g := 1\n',
+            })
+            idx = root / '.lake' / 'lemma_index'
+            idx.mkdir(parents=True)
+            raw = idx / 'raw.jsonl'
+            mods_file = idx / 'modules.txt'
+            db = idx / 'index.sqlite'
+            raw.write_text(
+                '\n'.join([
+                    json.dumps({
+                        'name': 'TinylambOpt.A.f',
+                        'kind': 'def',
+                        'isPrivate': False,
+                        'module': 'TinylambOpt.A',
+                        'type': 'Nat → Nat → Nat',
+                        'value': 'fun (sb sa : Nat) => sb + sa',
+                    }),
+                    json.dumps({
+                        'name': 'TinylambOpt.B.g',
+                        'kind': 'def',
+                        'isPrivate': False,
+                        'module': 'TinylambOpt.B',
+                        'type': 'Nat → Nat → Nat',
+                        'value': 'fun (g : Nat) (a : Nat) => g + a',
+                    }),
+                ]) + '\n',
+                encoding='utf-8',
+            )
+            mods_file.write_text('TinylambOpt.A\nTinylambOpt.B\n', encoding='utf-8')
+
+            bli.build_index(lean_root=root, raw_path=raw, mods_path=mods_file, db_path=db)
+
+            con = sqlite3.connect(db)
+            try:
+                gkeys = [r[0] for r in con.execute('SELECT gkey FROM decls ORDER BY name')]
+                self.assertEqual(len(gkeys), 2)
+                self.assertEqual(gkeys[0], gkeys[1])
+            finally:
+                con.close()
+
+    def test_lemma_canon_splits_grouped_binders(self):
+        import lemma_canon as lc
+
+        self.assertEqual(
+            lc.canon('∀ (x y : Nat), x = y'),
+            lc.canon('∀ (x : Nat) (y : Nat), x = y'),
+        )
+        self.assertEqual(
+            lc.canon('∀ {x y : Nat}, x = y'),
+            lc.canon('∀ {x : Nat} {y : Nat}, x = y'),
+        )
+        self.assertEqual(
+            lc.canon('∃ (x y : Nat), x = y'),
+            lc.canon('∃ (x : Nat) (y : Nat), x = y'),
+        )
+        self.assertEqual(
+            lc.canon('fun (x y : Nat) => x + y'),
+            lc.canon('fun (x : Nat) => fun (y : Nat) => x + y'),
+        )
+        self.assertEqual(
+            lc.canon('fun\t(x y : Nat) => x + y'),
+            lc.canon('fun (x : Nat) => fun (y : Nat) => x + y'),
+        )
+
+    def test_lemma_search_parse_query_implicit_and_multiline_binders(self):
+        import lemma_canon as lc
+        import lemma_search as ls
+
+        hint, sig = ls.parse_query('theorem foo {n : Nat} (h : n > 0) : n ≠ 0')
+        self.assertEqual(hint, 'foo')
+        self.assertEqual(lc.canon(sig), lc.canon('∀ {n : Nat} (h : n > 0), n ≠ 0'))
+
+        hint2, sig2 = ls.parse_query('lemma bar [DecidableEq α]\n  (x y : α)\n  : x = y → y = x')
+        self.assertEqual(hint2, 'bar')
+        self.assertEqual(
+            lc.canon(sig2),
+            lc.canon('∀ [DecidableEq α] (x : α) (y : α), x = y → y = x'),
+        )
+
+    def test_check_unimported_proofs_ignores_commented_imports(self):
+        import check_unimported_proofs as cup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'Sample.lean'
+            p.write_text(
+                'import TinylambOpt.Real\n'
+                '-- import TinylambOpt.LineCommented\n'
+                '/- doc comment\n'
+                'import TinylambOpt.BlockCommented\n'
+                '/- nested\n'
+                'import TinylambOpt.NestedCommented\n'
+                '-/\n'
+                'import defines its own thing\n'
+                '-/\n'
+                'def s := "\nimport TinylambOpt.InString\n"\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(cup.get_imports(p, {}), ['TinylambOpt.Real'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -562,11 +562,11 @@ std::shared_ptr<SelectStatement> PushGroupedCteJoinDomains(
     const std::string& name, const CteMap& ctes) {
   const auto& body = *consumer.WithQueries().at(name);
   if (consumer.IsRecursiveWith(name) || body.GroupBy().empty() ||
-      body.IsGroupAll() || body.HasLimit() || body.Offset() != 0 ||
-      ContainsQuery(body.Having()) || body.Qualify() ||
-      !body.UnionAll().empty() || body.GetSetOperationTree() ||
-      !body.WithQueries().empty() || HasWindowFunctions(body) ||
-      StatementContainsVolatileFunction(body) ||
+      body.IsGroupAll() || body.Distinct() || body.HasDistinctOn() ||
+      body.HasLimit() || body.Offset() != 0 || ContainsQuery(body.Having()) ||
+      body.Qualify() || !body.UnionAll().empty() ||
+      body.GetSetOperationTree() || !body.WithQueries().empty() ||
+      HasWindowFunctions(body) || StatementContainsVolatileFunction(body) ||
       ContainsQuery(body.WhereClause()) ||
       StatementContainsVolatileFunction(consumer)) {
     return nullptr;
@@ -1196,7 +1196,8 @@ std::shared_ptr<SelectStatement> PushSharedGroupedCtePredicates(
           }
         }
         bool can_push_sub = d_slot.has_value() && !part->Having() &&
-                            !part->Distinct() && !derived.HasLimit() &&
+                            !part->Distinct() && !part->HasDistinctOn() &&
+                            !derived.HasDistinctOn() && !derived.HasLimit() &&
                             derived.Offset() == 0 && !derived.Qualify() &&
                             !derived.IsGroupAll() &&
                             !HasWindowFunctions(derived);
@@ -1220,9 +1221,9 @@ std::shared_ptr<SelectStatement> PushSharedGroupedCtePredicates(
                 !match.columns.empty() || !branch ||
                 !branch->WithQueries().empty() || !branch->UnionAll().empty() ||
                 branch->GetSetOperationTree() || branch->Having() ||
-                branch->Qualify() || branch->HasLimit() ||
-                branch->Offset() != 0 || branch->IsGroupAll() ||
-                HasWindowFunctions(*branch) ||
+                branch->HasDistinctOn() || branch->Qualify() ||
+                branch->HasLimit() || branch->Offset() != 0 ||
+                branch->IsGroupAll() || HasWindowFunctions(*branch) ||
                 branch->SelectList().size() != derived.SelectList().size()) {
               can_push_sub = false;
             }
@@ -1231,7 +1232,7 @@ std::shared_ptr<SelectStatement> PushSharedGroupedCtePredicates(
           can_push_sub = false;
         }
         auto can_push_branch = [&](const SelectStatement& branch) -> bool {
-          if (*d_slot >= branch.SelectList().size()) {
+          if (branch.HasDistinctOn() || *d_slot >= branch.SelectList().size()) {
             return false;
           }
           const Expression& b_expr = branch.SelectList()[*d_slot].expression;

@@ -899,6 +899,26 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
     const platform::ExtendedFloat cand = FrameNumericOf(candidate);
     return asc ? cand <= limit : cand >= limit;
   };
+  auto date_at_or_after_limit = [&](const Value& candidate,
+                                    int64_t boundary) -> bool {
+    const bool asc = window.order_by[0].ascending;
+    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
+    if (candidate.IsNull()) {
+      return !nulls_first;
+    }
+    return asc ? candidate.value.int_value >= boundary
+               : candidate.value.int_value <= boundary;
+  };
+  auto date_at_or_before_limit = [&](const Value& candidate,
+                                     int64_t boundary) -> bool {
+    const bool asc = window.order_by[0].ascending;
+    const bool nulls_first = window.order_by[0].nulls_first.value_or(asc);
+    if (candidate.IsNull()) {
+      return nulls_first;
+    }
+    return asc ? candidate.value.int_value <= boundary
+               : candidate.value.int_value >= boundary;
+  };
   auto start_of = [&](const WindowFrameBound& bound) -> std::optional<size_t> {
     switch (bound.type) {
       case WindowFrameBoundType::kUnboundedPreceding:
@@ -932,17 +952,12 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
           if (!boundary.has_value()) {
             return std::nullopt;
           }
-          for (size_t j = 0; j <= position; ++j) {
-            const Value& candidate = order_values[j][0];
-            if (candidate.IsNull()) {
-              continue;
-            }
-            if (asc ? candidate.value.int_value >= *boundary
-                    : candidate.value.int_value <= *boundary) {
+          for (size_t j = 0; j < m; ++j) {
+            if (date_at_or_after_limit(order_values[j][0], *boundary)) {
               return j;
             }
           }
-          return position;
+          return std::nullopt;
         }
         const platform::ExtendedFloat off = opt_bound->numeric;
         // A numeric RANGE offset only makes sense over a numeric key.  A DATE
@@ -995,12 +1010,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
             return std::nullopt;
           }
           for (size_t j = 0; j < m; ++j) {
-            const Value& candidate = order_values[j][0];
-            if (candidate.IsNull()) {
-              continue;
-            }
-            if (asc ? candidate.value.int_value >= *boundary
-                    : candidate.value.int_value <= *boundary) {
+            if (date_at_or_after_limit(order_values[j][0], *boundary)) {
               return j;
             }
           }
@@ -1069,12 +1079,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
             return std::nullopt;
           }
           for (size_t j = 0; j < m; ++j) {
-            const Value& candidate = order_values[j][0];
-            if (candidate.IsNull()) {
-              continue;
-            }
-            if (asc ? candidate.value.int_value <= *boundary
-                    : candidate.value.int_value >= *boundary) {
+            if (date_at_or_before_limit(order_values[j][0], *boundary)) {
               reached = j;
             }
           }
@@ -1144,13 +1149,8 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
               opt_bound->interval.days == 0 && opt_bound->interval.nanos == 0) {
             return peer_end[position];
           }
-          for (size_t j = 0; j <= position; ++j) {
-            const Value& candidate = order_values[j][0];
-            if (candidate.IsNull()) {
-              continue;
-            }
-            if (asc ? candidate.value.int_value <= *boundary
-                    : candidate.value.int_value >= *boundary) {
+          for (size_t j = 0; j < m; ++j) {
+            if (date_at_or_before_limit(order_values[j][0], *boundary)) {
               reached = j;
             }
           }

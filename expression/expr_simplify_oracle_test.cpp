@@ -227,31 +227,25 @@ TEST(ExprSimplifyOracle, BooleanConnectivesPreserveTypeAndValueOnNonBooleans) {
   const Row empty_row;
   const Schema empty_schema;
 
-  // 1. String: "foo" AND "foo" evaluates to 1 (kInt64), NOT "foo" (kVarChar).
+  // 1. String: "foo" AND "foo" rejects non-BOOL operands and must not be
+  // simplified to "foo".
   Expression str_expr = ConstantValueExp(Value("foo"));
   Expression and_str =
       BinaryExpressionExp(str_expr, BinaryOperation::kAnd, str_expr);
-  Value original_and_str = and_str->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(original_and_str.type, ValueType::kInt64);
-  EXPECT_EQ(original_and_str.value.int_value, 1);
+  EXPECT_FALSE(and_str->TryEvaluate(empty_row, empty_schema).HasValue());
   Expression rewritten_and_str = rewriter.Rewrite(and_str);
-  Value rewritten_val_str =
-      rewritten_and_str->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(rewritten_val_str.type, ValueType::kInt64);
-  EXPECT_EQ(rewritten_val_str.value.int_value, 1);
+  EXPECT_FALSE(
+      rewritten_and_str->TryEvaluate(empty_row, empty_schema).HasValue());
 
-  // 2. Double: 2.5 AND 2.5 evaluates to 1 (kInt64), NOT 2.5 (kDouble).
+  // 2. Double: 2.5 AND 2.5 rejects non-BOOL operands and must not be
+  // simplified to 2.5.
   Expression dbl_expr = ConstantValueExp(Value(2.5));
   Expression and_dbl =
       BinaryExpressionExp(dbl_expr, BinaryOperation::kAnd, dbl_expr);
-  Value original_and_dbl = and_dbl->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(original_and_dbl.type, ValueType::kInt64);
-  EXPECT_EQ(original_and_dbl.value.int_value, 1);
+  EXPECT_FALSE(and_dbl->TryEvaluate(empty_row, empty_schema).HasValue());
   Expression rewritten_and_dbl = rewriter.Rewrite(and_dbl);
-  Value rewritten_val_dbl =
-      rewritten_and_dbl->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(rewritten_val_dbl.type, ValueType::kInt64);
-  EXPECT_EQ(rewritten_val_dbl.value.int_value, 1);
+  EXPECT_FALSE(
+      rewritten_and_dbl->TryEvaluate(empty_row, empty_schema).HasValue());
 
   // 3. Double negation: NOT NOT 2.5 rejects non-BOOL operands and must not be
   // simplified to 2.5 (kDouble).
@@ -265,28 +259,26 @@ TEST(ExprSimplifyOracle, BooleanConnectivesPreserveTypeAndValueOnNonBooleans) {
       rewritten_not_not_dbl->TryEvaluate(empty_row, empty_schema);
   EXPECT_FALSE(rewritten_val_not_not_dbl.HasValue());
 
-  // 4. Non-boolean Integer: 2 AND 2 evaluates to 1 (kInt64), NOT 2 (kInt64).
+  // 4. Non-boolean Integer: 2 AND 2 rejects non-BOOL operands and must not be
+  // simplified to 2.
   Expression two_expr = ConstantValueExp(Value(int64_t{2}));
   Expression and_two =
       BinaryExpressionExp(two_expr, BinaryOperation::kAnd, two_expr);
-  Value original_and_two = and_two->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(original_and_two.value.int_value, 1);
+  EXPECT_FALSE(and_two->TryEvaluate(empty_row, empty_schema).HasValue());
   Expression rewritten_and_two = rewriter.Rewrite(and_two);
-  Value rewritten_val_two =
-      rewritten_and_two->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(rewritten_val_two.value.int_value, 1);
+  EXPECT_FALSE(
+      rewritten_and_two->TryEvaluate(empty_row, empty_schema).HasValue());
 
-  // 5. Absorption: 2 AND (2 OR 3) evaluates to 1 (kInt64), NOT 2.
+  // 5. Absorption: 2 AND (2 OR 3) rejects non-BOOL operands and must not be
+  // simplified to 2.
   Expression three_expr = ConstantValueExp(Value(int64_t{3}));
   Expression absorb = BinaryExpressionExp(
       two_expr, BinaryOperation::kAnd,
       BinaryExpressionExp(two_expr, BinaryOperation::kOr, three_expr));
-  Value original_absorb = absorb->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(original_absorb.value.int_value, 1);
+  EXPECT_FALSE(absorb->TryEvaluate(empty_row, empty_schema).HasValue());
   Expression rewritten_absorb = rewriter.Rewrite(absorb);
-  Value rewritten_val_absorb =
-      rewritten_absorb->Evaluate(empty_row, empty_schema);
-  EXPECT_EQ(rewritten_val_absorb.value.int_value, 1);
+  EXPECT_FALSE(
+      rewritten_absorb->TryEvaluate(empty_row, empty_schema).HasValue());
 }
 
 TEST(ExprSimplifyOracle, ExtendedOpsSeededIterationsPreserveSemantics) {

@@ -109,6 +109,15 @@ The Analytics 5 and Cloud/BI 4 generators and queries live in `benchmark/compari
 export BENCH_BASE=/path/to/benchmark-datasets
 export LAKESERVE_BENCH_ROOT=/path/to/lakeserve-bench
 export LAKESERVE_BIN=/path/to/lakeserve/target/release/lakeserve
+# Optional overrides for TinyLamb binaries & comparison harness (defaults:
+# COMPARISON_DIR=benchmark/comparison, TINYLAMB_* under $BENCH_BASE/bin/v4):
+export COMPARISON_DIR="$(pwd)/benchmark/comparison"
+export TINYLAMB_SERVER=/path/to/build/tinylamb_server
+export TINYLAMB_TPCDS_COMPARE=/path/to/build/tinylamb_tpcds_compare
+export TINYLAMB_GOOGLESQL_BIN=/path/to/execute_query
+# Optional TinyLamb+DuckDB size baseline JSON for plotters (falls back to the
+# committed summary_12suites_tl_dd_ls_{32t,8t}.json when $BENCH_BASE/sf_scaling_12/summary_12suites_sf_v4.json is absent):
+# export V4_SUMMARY_JSON=/path/to/summary_12suites_sf_v4.json
 
 # Smoke test (SF=0.1 + Cloud/BI)
 python3 benchmark/comparison/reports/lakeserve/run_lakeserve_12suites.py --smoke

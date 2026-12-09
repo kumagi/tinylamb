@@ -100,6 +100,69 @@ bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
          std::isfinite(lowest.front().value.value.double_value);
 }
 
+// Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*") by
+// EnumRank while memcomparable index keys store raw bytes. Without seek bounds
+// that exclude ["TESTENUM", "TESTENUN"), index byte order cannot prove ORDER BY
+// compatibility.
+bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
+                            const std::vector<Value>& begin_key,
+                            const std::vector<Value>& end_key,
+                            std::span<const ColumnName> provided_order) {
+  if (provided_order.empty() || index.sc_.key_.empty()) {
+    return true;
+  }
+  const auto is_binary_varchar = [&](size_t k) {
+    const Column& col = table.GetSchema().GetColumn(index.sc_.key_[k]);
+    return col.Type() == ValueType::kVarChar && !col.IsInterval() &&
+           col.GetCollation() !=
+               static_cast<uint8_t>(Collation::kCaseInsensitive) &&
+           index.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
+  };
+  for (const ColumnName& name : provided_order.subspan(1)) {
+    size_t pos = index.sc_.key_.size();
+    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
+      if (table.GetSchema().GetColumn(index.sc_.key_[k]).Name() == name) {
+        pos = k;
+        break;
+      }
+    }
+    if (pos == index.sc_.key_.size() || is_binary_varchar(pos)) {
+      return false;
+    }
+  }
+  size_t key_pos = index.sc_.key_.size();
+  for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
+    if (table.GetSchema().GetColumn(index.sc_.key_[k]).Name() ==
+        provided_order.front()) {
+      key_pos = k;
+      break;
+    }
+  }
+  if (key_pos == index.sc_.key_.size()) {
+    return false;
+  }
+  if (!is_binary_varchar(key_pos)) {
+    return true;
+  }
+  for (size_t k = 0; k < key_pos; ++k) {
+    if (k >= begin_key.size() || k >= end_key.size() || begin_key[k].IsNull() ||
+        begin_key[k] != end_key[k] ||
+        (begin_key[k].type == ValueType::kDouble &&
+         std::isnan(begin_key[k].value.double_value))) {
+      return false;
+    }
+  }
+  const bool upper_below = end_key.size() > key_pos &&
+                           end_key[key_pos].type == ValueType::kVarChar &&
+                           !end_key[key_pos].IsInterval() &&
+                           end_key[key_pos].AsStringView() < "TESTENUM";
+  const bool lower_above = begin_key.size() > key_pos &&
+                           begin_key[key_pos].type == ValueType::kVarChar &&
+                           !begin_key[key_pos].IsInterval() &&
+                           begin_key[key_pos].AsStringView() >= "TESTENUN";
+  return upper_below || lower_above;
+}
+
 bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
                   const std::vector<Expression>& expressions,
                   const std::vector<bool>& ascending,
@@ -299,6 +362,9 @@ bool IndexOnlyScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                     table_.GetSchema().Name()) ||
       !DoubleKeyOrderIsSound(
           table_, index_, stats_, begin_key_, end_key_,
+          std::span{provided_order_}.first(expressions.size())) ||
+      !VarCharKeyOrderIsSound(
+          table_, index_, begin_key_, end_key_,
           std::span{provided_order_}.first(expressions.size()))) {
     return false;
   }
@@ -324,6 +390,9 @@ bool IndexOnlyScanPlan::IsOrderedBy(
                     nulls_first, table_.GetSchema().Name()) ||
       !DoubleKeyOrderIsSound(
           table_, index_, stats_, begin_key_, end_key_,
+          std::span{provided_order_}.first(expressions.size())) ||
+      !VarCharKeyOrderIsSound(
+          table_, index_, begin_key_, end_key_,
           std::span{provided_order_}.first(expressions.size()))) {
     return false;
   }

@@ -614,17 +614,28 @@ if [[ "${1:-}" == "--worker" ]]; then
   exit 0
 fi
 
-PIDS=()
-PROCESS_GROUP_PIDS=()
+declare -A WORKER_PIDS=()
+WORKER_IDS=(1 2 3 4)
+if [[ "${OOC_JOBS}" -gt 0 ]]; then
+  WORKER_IDS+=(5)
+fi
+WATCHDOG_PID=""
+SUPERVISOR_STOPPING=0
+RESPAWN_BACKOFF_SECONDS="${RESPAWN_BACKOFF_SECONDS:-5}"
+
 cleanup_supervisor() {
+  SUPERVISOR_STOPPING=1
   echo "[$(date -Is)] Stopping supervisor and child workers..."
-  for pid in "${PROCESS_GROUP_PIDS[@]}"; do
+  for pid in "${WORKER_PIDS[@]}"; do
     kill -TERM -"${pid}" 2>/dev/null ||
       log_warn "cleanup_supervisor: failed to signal pid ${pid}"
   done
   # The collector watchdog is a direct child in the supervisor's process
   # group, not a setsid worker; signal it as a PID, never as a process group.
-  for pid in "${PIDS[@]}"; do
+  if [[ -n "${WATCHDOG_PID}" ]]; then
+    kill -TERM "${WATCHDOG_PID}" 2>/dev/null || true
+  fi
+  for pid in "${WORKER_PIDS[@]}"; do
     kill -TERM "${pid}" 2>/dev/null || true
   done
   pkill -P $$ 2>/dev/null || true
@@ -651,29 +662,48 @@ python3 "${REPO_DIR}/scripts/fuzz_collector.py" --campaign-dir "${CAMPAIGN_DIR}"
   log_warn "initial fuzz_collector.py refresh failed"
 
 SCRIPT_PATH="${REPO_DIR}/scripts/remote_fuzz_supervisor.sh"
-setsid "${SCRIPT_PATH}" --worker 1 &
-PIDS+=($!)
-PROCESS_GROUP_PIDS+=($!)
+spawn_worker() {
+  local wid="$1"
+  setsid "${SCRIPT_PATH}" --worker "${wid}" &
+  WORKER_PIDS["${wid}"]=$!
+}
 
-setsid "${SCRIPT_PATH}" --worker 2 &
-PIDS+=($!)
-PROCESS_GROUP_PIDS+=($!)
-
-setsid "${SCRIPT_PATH}" --worker 3 &
-PIDS+=($!)
-PROCESS_GROUP_PIDS+=($!)
-
-setsid "${SCRIPT_PATH}" --worker 4 &
-PIDS+=($!)
-PROCESS_GROUP_PIDS+=($!)
-
-if [[ "${OOC_JOBS}" -gt 0 ]]; then
-  setsid "${SCRIPT_PATH}" --worker 5 &
-  PIDS+=($!)
-  PROCESS_GROUP_PIDS+=($!)
-fi
+for wid in "${WORKER_IDS[@]}"; do
+  spawn_worker "${wid}"
+done
 
 collector_watchdog_loop &
-PIDS+=($!)
+WATCHDOG_PID=$!
 
-wait
+while [[ "${SUPERVISOR_STOPPING}" -eq 0 ]]; do
+  wait -n 2>/dev/null || true
+  [[ "${SUPERVISOR_STOPPING}" -eq 0 ]] || break
+  respawned=0
+  for wid in "${WORKER_IDS[@]}"; do
+    pid="${WORKER_PIDS[${wid}]:-}"
+    if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then
+      rc=0
+      wait "${pid}" 2>/dev/null || rc=$?
+      log_warn "worker ${wid} (PID ${pid}) exited with status ${rc}; clearing stale status and respawning after ${RESPAWN_BACKOFF_SECONDS}s"
+      rm -f -- "${CAMPAIGN_DIR}/status/worker-${wid}.json" 2>/dev/null || true
+      respawned=1
+      WORKER_PIDS["${wid}"]=""
+    fi
+  done
+  if [[ -n "${WATCHDOG_PID}" ]] && ! kill -0 "${WATCHDOG_PID}" 2>/dev/null; then
+    rc=0
+    wait "${WATCHDOG_PID}" 2>/dev/null || rc=$?
+    log_warn "collector_watchdog_loop (PID ${WATCHDOG_PID}) exited with status ${rc}; respawning"
+    collector_watchdog_loop &
+    WATCHDOG_PID=$!
+  fi
+  if [[ "${respawned}" -eq 1 ]]; then
+    sleep "${RESPAWN_BACKOFF_SECONDS}"
+    [[ "${SUPERVISOR_STOPPING}" -eq 0 ]] || break
+    for wid in "${WORKER_IDS[@]}"; do
+      if [[ -z "${WORKER_PIDS[${wid}]:-}" ]]; then
+        spawn_worker "${wid}"
+      fi
+    done
+  fi
+done

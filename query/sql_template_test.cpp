@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -1195,6 +1196,84 @@ TEST(SqlTemplateTest, RebindPreservesCompositeIntervalRawAmount) {
   ASSERT_EQ(select.SelectList().size(), 1U);
   const std::string text = select.SelectList()[0].expression->ToString();
   EXPECT_NE(text.find("1-2"), std::string::npos) << text;
+}
+
+TEST(SqlTemplateTest, BooleanFetchAndBytesTemplateConsistency) {
+  const SqlTemplate bool_fetch =
+      ExtractSqlTemplate("SELECT TRUE AS b FROM t FETCH FIRST 5 ROWS ONLY;");
+  EXPECT_FALSE(bool_fetch.templatable);
+  EXPECT_TRUE(bool_fetch.parameters.empty());
+
+  const SqlTemplate fetch_only = ExtractSqlTemplate(
+      "SELECT a FROM t WHERE a > 1 FETCH FIRST 5 ROWS ONLY;");
+  ASSERT_EQ(fetch_only.parameters.size(), 1U);
+  EXPECT_EQ(fetch_only.parameters[0], Value(int64_t{1}));
+
+  const SqlTemplate bytes_tpl = ExtractSqlTemplate("SELECT b'x' FROM t;");
+  ASSERT_TRUE(bytes_tpl.templatable);
+  ASSERT_EQ(bytes_tpl.parameters.size(), 1U);
+  EXPECT_TRUE(bytes_tpl.parameters[0].IsBytes());
+  EXPECT_EQ(bytes_tpl.parameters[0].value.varchar_value, "x");
+
+  if (GoogleSqlFrontend::Available()) {
+    auto original = ParseSql("SELECT b'x' FROM t;");
+    ASSERT_TRUE(original);
+    auto rebound = BindStatementLiterals(*original, {Value::Bytes("y")});
+    ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+    const auto& sel = dynamic_cast<const SelectStatement&>(*rebound.Value());
+    ASSERT_EQ(sel.SelectList().size(), 1U);
+    const Value& val =
+        sel.SelectList()[0].expression->AsConstantValue().GetValue();
+    EXPECT_TRUE(val.IsBytes());
+    EXPECT_EQ(val.value.varchar_value, "y");
+  }
+}
+
+TEST(SqlTemplateTest, DateTimeAndTimeLiteralsDeclineTemplating) {
+  const SqlTemplate dt =
+      ExtractSqlTemplate("SELECT DATETIME '2026-01-01 23:59:60';");
+  EXPECT_FALSE(dt.templatable);
+
+  const SqlTemplate tm = ExtractSqlTemplate("SELECT TIME '01:02:03';");
+  EXPECT_FALSE(tm.templatable);
+
+  const SqlTemplate dt_comment =
+      ExtractSqlTemplate("SELECT DATETIME /*c*/ '2026-01-01 23:59:60';");
+  EXPECT_FALSE(dt_comment.templatable);
+}
+
+TEST(SqlTemplateTest, TimestampCommentAndTypedArrayNormalizeOnBind) {
+  const SqlTemplate commented =
+      ExtractSqlTemplate("SELECT TIMESTAMP /*c*/ '2026-01-01 05:00:00+02:00';");
+  ASSERT_TRUE(commented.templatable);
+  ASSERT_EQ(commented.parameters.size(), 1U);
+  EXPECT_EQ(commented.parameters[0].value.varchar_value,
+            "2026-01-01 03:00:00+00");
+
+  if (GoogleSqlFrontend::Available()) {
+    auto original = ParseSql(
+        "SELECT [TIMESTAMP '2026-01-01 05:00:00+02:00', "
+        "'2026-01-01 05:00:00+02:00'];");
+    ASSERT_TRUE(original);
+    auto rebound =
+        BindStatementLiterals(*original, {Value("2026-02-01 07:00:00+02:00"),
+                                          Value("2026-02-01 09:00:00+03:00")});
+    ASSERT_TRUE(rebound.HasValue()) << rebound.GetStatus();
+    const auto& sel = dynamic_cast<const SelectStatement&>(*rebound.Value());
+    ASSERT_EQ(sel.SelectList().size(), 1U);
+    const auto& arr = sel.SelectList()[0].expression->AsArrayExpression();
+    ASSERT_EQ(arr.Elements().size(), 2U);
+    EXPECT_EQ(
+        arr.Elements()[0]->AsConstantValue().GetValue().value.varchar_value,
+        "2026-02-01 05:00:00+00");
+    EXPECT_EQ(
+        arr.Elements()[1]->AsConstantValue().GetValue().value.varchar_value,
+        "2026-02-01 06:00:00+00");
+
+    auto invalid = BindStatementLiterals(
+        *original, {Value("2026-02-01 07:00:00+02:00"), Value("not-a-ts")});
+    EXPECT_FALSE(invalid.HasValue());
+  }
 }
 
 }  // namespace

@@ -919,4 +919,137 @@ TEST(GoogleSqlFrontendTest, JsonTableInsideStringOrCommentIsIgnored) {
   EXPECT_FALSE(result.not_implemented);
 }
 
+#ifdef TINYLAMB_OS_POSIX
+TEST(GoogleSqlFrontendTest, ParseCacheSeparatesDifferentParserBinaries) {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb_frontend_cache_bin_" + std::to_string(getpid()));
+  std::filesystem::create_directories(dir);
+  const UnwindGuard cleanup_dir([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  const auto stub_a = dir / "parse_a";
+  const auto stub_b = dir / "parse_b";
+  {
+    std::ofstream a(stub_a);
+    a << "#!/bin/sh\ncat >/dev/null\nprintf 'QueryStatement_A\\n'\n";
+    ASSERT_TRUE(a.good());
+    std::ofstream b(stub_b);
+    b << "#!/bin/sh\ncat >/dev/null\nprintf 'QueryStatement_B\\n'\n";
+    ASSERT_TRUE(b.good());
+  }
+  std::filesystem::permissions(stub_a, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  std::filesystem::permissions(stub_b, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+
+  const char* old_bin = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  const std::optional<std::string> previous_bin =
+      old_bin != nullptr ? std::optional<std::string>(old_bin) : std::nullopt;
+  const char* old_sock =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const std::optional<std::string> previous_sock =
+      old_sock != nullptr ? std::optional<std::string>(old_sock) : std::nullopt;
+  const UnwindGuard restore_env([&] {
+    if (previous_bin) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                   previous_bin->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (previous_sock) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                   previous_sock->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+
+  const std::string sql = "SELECT 538538";
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub_a.c_str(), 1),
+      0);
+  const GoogleSqlParseResult res_a = GoogleSqlFrontend::Parse(sql);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub_b.c_str(), 1),
+      0);
+  const GoogleSqlParseResult res_b = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(res_a.ok) << res_a.error;
+  ASSERT_TRUE(res_b.ok) << res_b.error;
+  EXPECT_EQ(res_a.ast, "QueryStatement_A\n");
+  EXPECT_EQ(res_b.ast, "QueryStatement_B\n");
+}
+
+TEST(GoogleSqlFrontendTest, ParseCacheSkipsOversizedAstOutput) {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("tinylamb_frontend_cache_bytes_" + std::to_string(getpid()));
+  std::filesystem::create_directories(dir);
+  const UnwindGuard cleanup_dir([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  const auto counter = dir / "count";
+  const auto stub = dir / "parse_big";
+  {
+    std::ofstream script(stub);
+    script << "#!/bin/sh\ncat >/dev/null\n"
+              "printf 'x' >> \""
+           << counter.string()
+           << "\"\n"
+              "printf 'QueryStatement\\n'\n"
+              "dd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'a'\n"
+              "printf '\\n'\n";
+    ASSERT_TRUE(script.good());
+  }
+  std::filesystem::permissions(stub, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+
+  const char* old_bin = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  const std::optional<std::string> previous_bin =
+      old_bin != nullptr ? std::optional<std::string>(old_bin) : std::nullopt;
+  const char* old_sock =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const std::optional<std::string> previous_sock =
+      old_sock != nullptr ? std::optional<std::string>(old_sock) : std::nullopt;
+  const UnwindGuard restore_env([&] {
+    if (previous_bin) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                   previous_bin->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (previous_sock) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                   previous_sock->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+  ASSERT_EQ(
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN", stub.c_str(), 1),
+      0);
+
+  const std::string sql = "SELECT 537537";
+  const GoogleSqlParseResult first = GoogleSqlFrontend::Parse(sql);
+  const GoogleSqlParseResult second = GoogleSqlFrontend::Parse(sql);
+
+  ASSERT_TRUE(first.ok) << first.error;
+  ASSERT_TRUE(second.ok) << second.error;
+  EXPECT_GT(first.ast.size(), 4ULL << 20);
+  std::ifstream in(counter);
+  std::string marks;
+  std::getline(in, marks);
+  EXPECT_EQ(marks.size(), 2U);
+}
+#endif
+
 }  // namespace tinylamb

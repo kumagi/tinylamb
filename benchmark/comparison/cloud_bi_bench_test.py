@@ -90,6 +90,11 @@ class CloudBIQueriesTest(unittest.TestCase):
         # Missing `complete` key or `engines_requested` must be rejected.
         with self.assertRaises(ValueError):
             bench.validate_measurements_complete({"records": [{"suite": "PBench"}]})
+        # Committed report measurements.json must pass --plot-only validation.
+        import json
+        committed = Path(__file__).parent / "reports" / "cloud-bi" / "measurements.json"
+        if committed.exists():
+            bench.validate_measurements_complete(json.loads(committed.read_text()))
 
     def test_duplicate_engines_rejected_in_run_and_cli(self):
         import argparse

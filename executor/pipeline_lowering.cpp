@@ -1189,7 +1189,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               }
               auto full_scan = std::make_shared<FullScan>(
                   tctx.txn_, *scan_plan->ScanSource(), scan_plan->MaxRows(),
-                  /*lock_rows=*/false, /*wait_for_write_intent=*/true,
+                  scan_plan->LockRows(), scan_plan->WaitForWriteIntent(),
                   std::move(clustered_order), scan_plan->Projection());
               full_scan->SetVectorRangeFilter(table_col, query, threshold,
                                               strict_less);

@@ -354,6 +354,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     if (ctx_->txn != nullptr) {
       RETURN_IF_FAIL(ctx_->txn->txn_.CheckStatementTimeout());
     }
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     batch.Reset();
     ASSIGN_OR_RETURN(bool, has_batch,
                      stage->source->NextBatch(ctx_.get(), &batch));
@@ -485,6 +486,21 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     OocQueryScope ooc_scope(&ctx_->ooc_metrics);
     DataChunk batch;
     while (destination->Empty() && !root_exhausted_) {
+      if (ctx_->txn != nullptr) {
+        const Status timeout_st = ctx_->txn->txn_.CheckStatementTimeout();
+        if (timeout_st != Status::kSuccess) {
+          completed_metrics_ = ctx_->Snapshot();
+          FailWith(timeout_st);
+          return 0;
+        }
+      }
+      if (const Status thread_timeout_st =
+              Transaction::CheckThreadStatementTimeout();
+          thread_timeout_st != Status::kSuccess) {
+        completed_metrics_ = ctx_->Snapshot();
+        FailWith(thread_timeout_st);
+        return 0;
+      }
       size_t fetch_rows = max_rows;
       for (const auto& op : root_ops_) {
         if (const auto demand = op->MaxInputDemand(); demand.has_value()) {

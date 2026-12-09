@@ -13,6 +13,24 @@ BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")
 OUT_12 = BASE / "sf_scaling_12"
 RES32 = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / "results_32t"
 PLOT_OUT = Path(os.environ.get("PLOT_OUT", str(Path(__file__).resolve().parent)))
+V4_SUMMARY = os.environ.get("V4_SUMMARY_JSON")
+
+
+def _load_v4_sizes() -> dict:
+    if V4_SUMMARY:
+        return json.loads(Path(V4_SUMMARY).read_text())
+    candidates = [
+        OUT_12 / "summary_12suites_sf_v4.json",
+        Path(__file__).resolve().parent / "summary_12suites_tl_dd_ls_32t.json",
+        Path(__file__).resolve().parent / "summary_12suites_tl_dd_ls_8t.json",
+    ]
+    for path in candidates:
+        if path.exists():
+            return json.loads(path.read_text())
+    raise FileNotFoundError(
+        "Missing TinyLamb+DuckDB on-disk size summary JSON; set V4_SUMMARY_JSON or provide "
+        f"{candidates[0]}"
+    )
 
 SFS = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 
@@ -34,7 +52,7 @@ def load_per_q_sum(path: Path) -> float | None:
 
 
 def main():
-    v4_sizes = json.loads((OUT_12 / "summary_12suites_sf_v4.json").read_text())
+    v4_sizes = _load_v4_sizes()
     ls_cbi = json.loads((RES32 / "lakeserve/cloud_bi.json").read_text())
     tl_dd_cbi = json.loads((RES32 / "cloud_bi/measurements.json").read_text())
 

@@ -248,17 +248,38 @@ bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
 
 bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, std::string_view cte_name) {
-  bool shadowed = false;
-  for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+  const auto check_with_entry =
+      [&](const std::string& with_name,
+          const std::shared_ptr<SelectStatement>& with_body)
+      -> std::optional<bool> {
+    const bool shadows_here = IdentifierEquals(with_name, cte_name);
+    if (shadows_here && stmt.IsRecursiveWith(with_name)) {
+      return false;
+    }
     if (with_body != nullptr && StatementReferencesCte(*with_body, cte_name)) {
       return true;
     }
-    if (IdentifierEquals(with_name, cte_name)) {
-      shadowed = true;
+    if (shadows_here) {
+      return false;
     }
-  }
-  if (shadowed) {
-    return false;
+    return std::nullopt;
+  };
+  if (!stmt.WithQueryOrder().empty()) {
+    for (const std::string& with_name : stmt.WithQueryOrder()) {
+      auto it = stmt.WithQueries().find(with_name);
+      if (it == stmt.WithQueries().end()) {
+        continue;
+      }
+      if (auto decided = check_with_entry(it->first, it->second)) {
+        return *decided;
+      }
+    }
+  } else {
+    for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+      if (auto decided = check_with_entry(with_name, with_body)) {
+        return *decided;
+      }
+    }
   }
   for (const SelectSource& src : stmt.Sources()) {
     if (src.query != nullptr) {

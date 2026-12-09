@@ -271,7 +271,7 @@ Executor SelectionPlan::EmitExecutor(TransactionContext& ctx) const {
       scan_node = rn->GetSource().get();
     }
     if (const auto* fsp = dynamic_cast<const FullScanPlan*>(scan_node);
-        fsp != nullptr && fsp->ScanSource() != nullptr) {
+        fsp != nullptr && fsp->ScanSource() != nullptr && !fsp->LockRows()) {
       CosineRangeFilter vrf;
       if (TryExtractCosineRangeFilter(exp_, src_->GetSchema(), &vrf)) {
         slot_t table_col = vrf.schema_col;
@@ -384,11 +384,13 @@ Executor SortedByIndexKey(Executor scan, const Schema& output_schema,
                           bool ascending) {
   std::vector<SortExecutor::Key> keys;
   keys.reserve(index.sc_.key_.size());
-  for (const slot_t offset : index.sc_.key_) {
+  for (size_t i = 0; i < index.sc_.key_.size(); ++i) {
+    const slot_t offset = index.sc_.key_[i];
     keys.push_back(SortExecutor::Key{
         .expression =
             ColumnValueExp(table.GetSchema().GetColumn(offset).Name()),
-        .ascending = ascending});
+        .ascending = ascending,
+        .collation = index.sc_.KeyCollation(i)});
   }
   if (keys.empty()) {
     return scan;

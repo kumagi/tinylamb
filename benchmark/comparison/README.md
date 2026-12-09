@@ -327,7 +327,7 @@ p95／p99はtailとして分け、HTAPはreader／transactionの役割別にも�
 ### 長時間の差分検証
 
 以下のオプションは`run.py`のもので、上記の`gaps.py`では使用できない。
-`--skip-olap`でOLTP/HTAPだけを実行できる。`--oltp-cases hot_update:1 update:16`
+`--skip-olap`はmicro OLAPループのみをスキップする（`--tpch-scale`の既定値は`0.01`のためTPC-H読込とTPC-H OLAPは引き続き実行される）。OLTP/HTAPだけを実行したい場合は`--skip-olap --tpch-scale 0`を併せて指定する。`--oltp-cases hot_update:1 update:16`
 は選択済みworkload/clientsの組合せを絞り、`--oltp-engines tinylamb postgresql`
 は比較対象を絞る（起動・fixture検証は引き続き3製品）。
 `--warmup 10 --seconds 60 --trials 5 --fresh-trials --server-metrics`

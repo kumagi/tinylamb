@@ -162,10 +162,14 @@ plumbing; the DP-era search logic is gone.
 - **O4 Context plumbing**: `RuleContext` replaces the former thread-local.
 - **O5 Join-graph metadata**: conjunct masks on the Memo
   (`CutConnected`, `JoinGraphDisconnected`).
-- **O6 Ordering/LIMIT boundary**: optimizer folds LIMIT only over
-  order-delivering children (Top-K); the engine remains the safety net for
-  sort and limit, skipping wrappers only when the plan already satisfies
-  them (`EnforcesLimit`, `IsOrderedBy`).
+- **O6 Ordering/LIMIT/DISTINCT boundary**: the Memo carries root-layer
+  `kDistinct` / `kTopN` / `kSort` groups with `distinct` and `topn`
+  implementation rules (and the limit rule folds Sort+Limit into `TopNPlan`).
+  The engine remains the safety net for post-plan Distinct, Sort, and Limit:
+  under the default pipeline path, `PipelineLowering` applies `post_distinct` /
+  `post_sort` / `post_limit` (legacy executor wrappers run only on the
+  non-pipeline branch), skipping each stage only when the plan proves
+  satisfaction (`EnforcesDistinct`, `IsOrderedBy`, `EnforcesLimit`).
 
 ## Phase 8 — Query Coverage Gaps
 
@@ -295,8 +299,13 @@ passed in the 2026-08-26 validation; no current test count is asserted here.
      joins).
   2. A plan may only truncate (`LimitPlan`) when it delivers any required
      ordering; otherwise pass through.
-  3. The engine owns Distinct → Sort → Limit above the plan and skips each
-     wrapper only on proof from the plan (`EnforcesLimit`, `IsOrderedBy`).
+  3. Post-plan Distinct → Sort → Limit ownership is gated by plan proofs
+     (`EnforcesDistinct`, `IsOrderedBy`, `EnforcesLimit`): under the default
+     pipeline path `PipelineLowering` applies `post_distinct` / `post_sort` /
+     `post_limit` (while the legacy wrapper chain applies only on the
+     non-pipeline branch), and the Memo may already satisfy these layers via
+     `kDistinct` / `kTopN` / `kSort` rules so the engine must not double-apply
+     them.
 - If reality diverges from this document, update this document in the same
   change.
 - Tests: `plan/cascades_test_part*.cpp` (`cascades_test`) for framework checks,

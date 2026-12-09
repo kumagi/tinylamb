@@ -1175,6 +1175,60 @@ StatusOr<int64_t> Numeric128::TryToInt64() const {
   return -static_cast<int64_t>(mag);
 }
 
+std::optional<int64_t> Numeric128::TryToExactInt64() const noexcept {
+  if (IsZero()) {
+    return int64_t{0};
+  }
+  const bool neg = IsNegative();
+  u128 mag = AbsU128(*this);
+  if (scale_ > 0) {
+    const u128 divisor = kPow10U128[scale_];
+    if (mag % divisor != 0) {
+      return std::nullopt;
+    }
+    mag /= divisor;
+  }
+  constexpr u128 kMaxPos =
+      static_cast<u128>(std::numeric_limits<int64_t>::max());
+  constexpr u128 kMaxNeg = kMaxPos + 1;
+  if (!neg) {
+    if (mag > kMaxPos) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(mag);
+  }
+  if (mag > kMaxNeg) {
+    return std::nullopt;
+  }
+  if (mag == kMaxNeg) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  return -static_cast<int64_t>(mag);
+}
+
+std::optional<uint64_t> Numeric128::TryToExactUint64() const noexcept {
+  if (IsNegative()) {
+    return std::nullopt;
+  }
+  if (IsZero()) {
+    return uint64_t{0};
+  }
+  u128 mag = AbsU128(*this);
+  if (scale_ > 0) {
+    const u128 divisor = kPow10U128[scale_];
+    if (mag % divisor != 0) {
+      return std::nullopt;
+    }
+    mag /= divisor;
+  }
+  constexpr u128 kMaxUint64 =
+      static_cast<u128>(std::numeric_limits<uint64_t>::max());
+  if (mag > kMaxUint64) {
+    return std::nullopt;
+  }
+  return static_cast<uint64_t>(mag);
+}
+
 void Numeric128::SerializeTo(char* dst) const noexcept {
   WriteLe64(dst, static_cast<uint64_t>(hi_));
   WriteLe64(dst + 8, lo_);

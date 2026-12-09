@@ -179,6 +179,19 @@ bool SkipScanDistinctPlan::IsOrderedBy(
       }
     }
   }
+  if (!index_.sc_.key_.empty() && static_cast<size_t>(index_.sc_.key_[0]) <
+                                      table_.GetSchema().ColumnCount()) {
+    const Column& key_col = table_.GetSchema().GetColumn(index_.sc_.key_[0]);
+    if (key_col.Type() == ValueType::kVarChar && !key_col.IsInterval() &&
+        key_col.GetCollation() !=
+            static_cast<uint8_t>(Collation::kCaseInsensitive) &&
+        index_.sc_.KeyCollation(0) != Collation::kCaseInsensitive) {
+      // Binary VARCHAR ORDER BY ranks synthetic ENUM spellings ("TESTENUM*")
+      // by EnumRank while index keys store raw bytes; an unbounded skip scan
+      // cannot prove the ENUM band is absent.
+      return false;
+    }
+  }
   // memcomparable NaN sorts above every DOUBLE, while ORDER BY sorts it
   // first. If the key column contains NaN, the skip-scan byte order cannot
   // prove the requested ascending order (mirrors DoubleKeyOrderIsSound).

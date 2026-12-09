@@ -2243,11 +2243,12 @@ bool DecodeCompressedVarCharPayload(
     case TlcsColumnEncoding::kZstdVarChar: {
       uint8_t tag = 0;
       uint8_t subtag = 0;
-      std::span<const uint8_t> inner;
-      if (!tlcs_compression::DecompressZstdFrameRaw(raw, &tag, &subtag,
-                                                    &inner)) {
+      tlcs_compression::ZstdDecodedFrame frame;
+      if (!tlcs_compression::DecompressZstdFrameScoped(raw, &tag, &subtag,
+                                                       &frame)) {
         return false;
       }
+      const std::span<const uint8_t> inner = frame.payload;
       if (tag == 0U) {
         if (!selected_rows.empty() && selected_rows_applied != nullptr) {
           *selected_rows_applied = true;
@@ -2293,11 +2294,12 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
   if (meta.encoding == TlcsColumnEncoding::kZstdNumeric) {
     uint8_t inner_tag = 0;
     uint8_t inner_fw = 0;
-    std::span<const uint8_t> inner;
-    if (!tlcs_compression::DecompressZstdFrameRaw(raw, &inner_tag, &inner_fw,
-                                                  &inner)) {
+    tlcs_compression::ZstdDecodedFrame frame;
+    if (!tlcs_compression::DecompressZstdFrameScoped(raw, &inner_tag, &inner_fw,
+                                                     &frame)) {
       return false;
     }
+    const std::span<const uint8_t> inner = frame.payload;
     const auto inner_enc = static_cast<TlcsColumnEncoding>(inner_tag);
     if (inner_enc == TlcsColumnEncoding::kBitPackedFor) {
       return tlcs_compression::DecodeBitPackedFor(inner, n, meta.for_base, dst);
@@ -4601,10 +4603,12 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
 
   uint8_t tag = 0;
   uint8_t subtag = 0;
-  std::span<const uint8_t> inner;
-  if (!tlcs_compression::DecompressZstdFrameRaw(enc, &tag, &subtag, &inner)) {
+  tlcs_compression::ZstdDecodedFrame frame;
+  if (!tlcs_compression::DecompressZstdFrameScoped(enc, &tag, &subtag,
+                                                   &frame)) {
     return StatusError(StatusCode::kCorrupt, "tlcs zstd frame decode failed");
   }
+  const std::span<const uint8_t> inner = frame.payload;
   if (tag == 0U) {
     if (!tlcs_compression::MatchZstdVarCharUnpackedContains(
             inner, nulls_ptr, n, needle, matching_rows_out)) {

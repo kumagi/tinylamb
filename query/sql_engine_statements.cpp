@@ -4627,38 +4627,40 @@ StatusOr<Executor> SqlEngine::ExecuteUpdate(TransactionContext& ctx,
               IdentifierEquals(name.schema, value_table_alias)) &&
              IdentifierEquals(name.name, value_table_alias);
     };
+    std::function<Expression(const Expression&)> bind_alias =
+        [&](const Expression& expr) -> Expression {
+      if (!expr) {
+        return expr;
+      }
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const ColumnName& name = expr->AsColumnValue().GetColumnName();
+        if (matches_alias(name)) {
+          return ColumnValueExp(only_column);
+        }
+        if (!name.schema.empty() &&
+            IdentifierEquals(name.schema, value_table_alias)) {
+          return ColumnValueExp(ColumnName(update.TableName(), name.name));
+        }
+        return expr;
+      }
+      std::vector<Expression> children = ExpressionChildren(expr);
+      bool changed = false;
+      for (Expression& child : children) {
+        Expression mapped = bind_alias(child);
+        changed |= child->ToString() != mapped->ToString();
+        child = std::move(mapped);
+      }
+      return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
+    };
     for (auto& [target, expression] : set_clause) {
       if (matches_alias(target)) {
         target = ColumnName(target.schema, only_column.name);
       }
+      if (expression) {
+        expression = bind_alias(expression);
+      }
     }
     if (where_clause) {
-      std::function<Expression(const Expression&)> bind_alias =
-          [&](const Expression& expr) -> Expression {
-        if (!expr) {
-          return expr;
-        }
-        if (expr->Type() == TypeTag::kColumnValue) {
-          const ColumnName& name = expr->AsColumnValue().GetColumnName();
-          if (matches_alias(name)) {
-            return ColumnValueExp(only_column);
-          }
-          if (!name.schema.empty() &&
-              IdentifierEquals(name.schema, value_table_alias)) {
-            return ColumnValueExp(ColumnName(update.TableName(), name.name));
-          }
-          return expr;
-        }
-        std::vector<Expression> children = ExpressionChildren(expr);
-        bool changed = false;
-        for (Expression& child : children) {
-          Expression mapped = bind_alias(child);
-          changed |= child->ToString() != mapped->ToString();
-          child = std::move(mapped);
-        }
-        return changed ? WithExpressionChildren(expr, std::move(children))
-                       : expr;
-      };
       where_clause = bind_alias(where_clause);
     }
   }

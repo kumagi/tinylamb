@@ -414,5 +414,8 @@ int main(int argc, char** argv) {
             << "completed_queries=" << transactions << '\n'
             << "errors=" << errors.load() << '\n'
             << "qps=" << static_cast<double>(transactions) / elapsed << '\n';
-  return errors.load() == 0 ? 0 : 1;
+  if (transactions == 0 && errors.load() == 0) {
+    std::cerr << "no queries completed during measurement window\n";
+  }
+  return (errors.load() == 0 && transactions > 0) ? 0 : 1;
 }
