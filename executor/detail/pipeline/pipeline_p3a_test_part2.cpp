@@ -1087,5 +1087,317 @@ TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
   }
 }
 
+TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
+  auto db_or = Database::Create("fused_probe_agg_c4_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  auto txn = db->BeginContext();
+
+  const Schema posts_s("posts", {Column("id", ValueType::kInt64),
+                                 Column("view_count", ValueType::kInt64),
+                                 Column("creation_yr", ValueType::kInt64),
+                                 Column("tags", ValueType::kVarChar)});
+  const Schema tags_s("tags", {Column("tid", ValueType::kInt64),
+                               Column("tag_name", ValueType::kVarChar),
+                               Column("tag_count", ValueType::kInt64)});
+
+  std::vector<Row> posts_rows;
+  posts_rows.reserve(6000);
+  int64_t expected_cnt = 0;
+  int64_t expected_sum = 0;
+  constexpr int64_t kSqlTagDupes = 50;
+  for (int64_t i = 1; i <= 6000; ++i) {
+    const int64_t yr = 2008 + (i % 18);
+    const int64_t views = (i * 17) % 10000;
+    Value tag;
+    if (i % 13 == 0) {
+      tag = Value();  // NULL
+    } else if (i % 4 == 0) {
+      tag = Value("sql");
+    } else {
+      tag = Value("tag-" + std::to_string(i % 60));
+    }
+    const bool keep_filter = (tag.IsNull() || tag.AsStringView() == "sql") &&
+                             yr >= 2010 && yr <= 2018;
+    if (keep_filter) {
+      posts_rows.push_back(Row({Value(i), Value(views), Value(yr), tag}));
+      if (tag.IsNull()) {
+        expected_cnt += 1;
+        expected_sum += views;
+      } else {
+        expected_cnt += kSqlTagDupes;
+        expected_sum += kSqlTagDupes * views;
+      }
+    }
+  }
+
+  std::vector<Row> tags_rows;
+  tags_rows.reserve(200);
+  for (int64_t i = 1; i <= 200; ++i) {
+    std::string tname = (i % 4 == 0) ? "sql" : ("tag-" + std::to_string(i));
+    tags_rows.push_back(
+        Row({Value(i), Value(std::move(tname)), Value(i * 10)}));
+  }
+
+  auto run_case = [&](size_t requested_dop, size_t budget_override,
+                      size_t grant_limit_bytes) {
+    ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+    struct ResetMb {
+      ProcessMemoryBudget* b;
+      ~ResetMb() { b->ResetForTest(0); }
+    } mb_guard{&mb};
+    std::optional<OpBudgetOverrideGuard> op_guard;
+    if (budget_override > 0) {
+      op_guard.emplace(budget_override);
+    }
+    if (grant_limit_bytes > 0) {
+      mb.ResetForTest(grant_limit_bytes * 2, grant_limit_bytes * 2,
+                      grant_limit_bytes * 2, false);
+    }
+
+    auto lplan = std::make_shared<ValuesPlan>(posts_s, posts_rows);
+    auto rplan = std::make_shared<ValuesPlan>(tags_s, tags_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("tags")}, rplan,
+        std::vector<ColumnName>{ColumnName("tag_name")}, JoinKind::kLeftOuter);
+    auto agg = std::make_shared<HashAggregatePlan>(
+        join,
+        AggregatePayload{
+            .group_keys = {},
+            .aggregates =
+                {
+                    NamedExpression(
+                        "n", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("*"))),
+                    NamedExpression("v", AggregateExpressionExp(
+                                             AggregationType::kSum,
+                                             ColumnValueExp("view_count"))),
+                },
+        });
+
+    auto graph_or = PipelineLowering::Lower(agg, txn);
+    ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+    PipelineGraph graph = graph_or.MoveValue();
+    graph.requested_dop = requested_dop;
+
+    std::optional<QueryMemoryGrant> pre_grant;
+    if (grant_limit_bytes > 0) {
+      QueryMemoryCoordinator coord(&mb);
+      auto g_or = coord.AcquireGrant(grant_limit_bytes, grant_limit_bytes);
+      ASSERT_TRUE(g_or.HasValue()) << g_or.GetStatus();
+      pre_grant.emplace(g_or.MoveValue());
+    }
+    PipelineExecutor exec(&txn, std::move(graph), std::move(pre_grant));
+    auto out = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess)
+        << "dop=" << requested_dop << " budget=" << budget_override
+        << " grant=" << grant_limit_bytes << " err=" << exec.GetStatus();
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0].AsInt64(), expected_cnt);
+    EXPECT_EQ(out[0][1].AsInt64(), expected_sum);
+  };
+
+  // In-memory 32-thread parallel probe+agg.
+  run_case(/*requested_dop=*/32, /*budget_override=*/0,
+           /*grant_limit_bytes=*/0);
+  // Spilled build with 32-thread build + tight memory grant.
+  run_case(/*requested_dop=*/32, /*budget_override=*/64ULL << 10,
+           /*grant_limit_bytes=*/1ULL << 20);
+}
+
+TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
+  auto db_or = Database::Create("fused_probe_agg_q10_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  auto txn = db->BeginContext();
+
+  // Shape of TPC-H Q10: (customer JOIN nation JOIN orders) JOIN lineitem
+  // followed by wide GROUP BY + SUM(l_extendedprice * (1 - l_discount))
+  // under 32 threads and tight memory grant forcing both build spill and
+  // group-agg spill.
+  const Schema cust_ord_s("", {Column("o_orderkey", ValueType::kInt64),
+                               Column("c_custkey", ValueType::kInt64),
+                               Column("c_name", ValueType::kVarChar),
+                               Column("c_acctbal", ValueType::kDouble),
+                               Column("n_name", ValueType::kVarChar),
+                               Column("c_address", ValueType::kVarChar),
+                               Column("c_phone", ValueType::kVarChar),
+                               Column("c_comment", ValueType::kVarChar)});
+  const Schema line_s("", {Column("l_orderkey", ValueType::kInt64),
+                           Column("l_extendedprice", ValueType::kDouble),
+                           Column("l_discount", ValueType::kDouble)});
+
+  std::vector<Row> co_rows;
+  co_rows.reserve(24000);
+  const std::string addr(80, 'A');
+  const std::string comment(120, 'C');
+  for (int64_t i = 1; i <= 24000; ++i) {
+    const int64_t ck = (i % 6000) + 1;
+    co_rows.push_back(Row({
+        Value(i),
+        Value(ck),
+        Value("Customer#" + std::to_string(ck)),
+        Value(static_cast<double>(ck) * 1.5),
+        Value("NATION-" + std::to_string(ck % 25)),
+        Value(addr + std::to_string(ck)),
+        Value("10-200-300-" + std::to_string(ck)),
+        Value(comment + std::to_string(ck)),
+    }));
+  }
+
+  std::vector<Row> line_rows;
+  line_rows.reserve(24000);
+  for (int64_t i = 1; i <= 24000; ++i) {
+    const int64_t ok = (i % 24000) + 1;
+    line_rows.push_back(Row(
+        {Value(ok), Value(static_cast<double>(i % 1000) + 1.0), Value(0.05)}));
+  }
+
+  auto build_plan = [&]() {
+    auto lplan = std::make_shared<ValuesPlan>(line_s, line_rows);
+    auto rplan = std::make_shared<ValuesPlan>(cust_ord_s, co_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("l_orderkey")}, rplan,
+        std::vector<ColumnName>{ColumnName("o_orderkey")}, JoinKind::kInner);
+    Expression rev_expr = BinaryExpressionExp(
+        ColumnValueExp("l_extendedprice"), BinaryOperation::kMultiply,
+        BinaryExpressionExp(ConstantValueExp(Value(1.0)),
+                            BinaryOperation::kSubtract,
+                            ColumnValueExp("l_discount")));
+    return std::make_shared<HashAggregatePlan>(
+        join,
+        AggregatePayload{
+            .group_keys =
+                {
+                    NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
+                    NamedExpression("c_name", ColumnValueExp("c_name")),
+                    NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
+                    NamedExpression("c_phone", ColumnValueExp("c_phone")),
+                    NamedExpression("n_name", ColumnValueExp("n_name")),
+                    NamedExpression("c_address", ColumnValueExp("c_address")),
+                    NamedExpression("c_comment", ColumnValueExp("c_comment")),
+                },
+            .aggregates =
+                {
+                    NamedExpression(
+                        "revenue", AggregateExpressionExp(AggregationType::kSum,
+                                                          std::move(rev_expr))),
+                },
+        });
+  };
+
+  auto grouped = build_plan();
+  auto legacy_exec = grouped->EmitExecutor(txn);
+  auto legacy_rows = DrainExecutor(legacy_exec.get());
+  ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess);
+
+  auto normalize = [](const std::vector<Row>& rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream oss;
+      for (size_t i = 0; i + 1 < r.Count(); ++i) {
+        if (i > 0) oss << '|';
+        oss << r[i];
+      }
+      oss << '|'
+          << static_cast<int64_t>(
+                 std::llround(r[r.Count() - 1].AsDouble() * 100.0));
+      out.push_back(oss.str());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+  const auto expected = normalize(legacy_rows);
+
+  // Tight grant + 32 threads (no op_guard): forces OocHashBuildSink spill at
+  // dop=32 AND OocFusedHashProbeAggSink Grace probe alongside OocGroupAggSink
+  // spill.
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetMb {
+    ProcessMemoryBudget* b;
+    ~ResetMb() { b->ResetForTest(0); }
+  } mb_guard{&mb};
+  const size_t grant_bytes = 2ULL << 20;
+  mb.ResetForTest(grant_bytes * 2, grant_bytes * 2, grant_bytes * 2, false);
+
+  auto graph_or = PipelineLowering::Lower(grouped, txn);
+  ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+  PipelineGraph graph = graph_or.MoveValue();
+  graph.requested_dop = 32;
+
+  QueryMemoryCoordinator coord(&mb);
+  auto g_or = coord.AcquireGrant(grant_bytes, grant_bytes);
+  ASSERT_TRUE(g_or.HasValue()) << g_or.GetStatus();
+  PipelineExecutor exec(&txn, std::move(graph), g_or.MoveValue());
+  auto fused_rows = DrainExecutor(&exec);
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+  EXPECT_GE(exec.Metrics().effective_dop, 16U);
+  EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
+  EXPECT_EQ(normalize(fused_rows), expected);
+}
+
+TEST(PipelineP3aTest,
+     HashBuildSink32WorkersTightGrantSpillDoesNotExhaustGrant) {
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  struct ResetMb {
+    ProcessMemoryBudget* b;
+    ~ResetMb() { b->ResetForTest(0); }
+  } mb_guard{&mb};
+  const size_t grant_bytes = 2ULL << 20;
+  mb.ResetForTest(grant_bytes * 2, grant_bytes * 2, grant_bytes * 2, false);
+
+  Schema s("",
+           {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  const std::string pad(2048, 'X');
+  std::vector<Row> rows;
+  rows.reserve(40000);
+  for (int64_t i = 0; i < 40000; ++i) {
+    rows.push_back(Row({Value(i), Value(std::string(pad))}));
+  }
+
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = s;
+  spec.right_schema = s;
+  spec.kind = JoinKind::kInner;
+  auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+
+  PipelineGraph g;
+  g.output_schema = s + s;
+  g.requested_dop = 32;
+  g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "Build32",
+      .source = std::make_shared<RowVectorSource>(std::move(rows)),
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(join_ctx),
+      .output_binding = nullptr,
+  });
+  g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "Probe",
+      .source = std::make_shared<OocAdaptiveHashProbeSource>(
+          join_ctx,
+          std::make_shared<RowVectorSource>(
+              std::vector<Row>{Row({Value(int64_t{42}), Value("p")})}),
+          std::vector<std::shared_ptr<PipelineOperator>>{}),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+
+  QueryMemoryCoordinator coord(&mb);
+  auto g_or = coord.AcquireGrant(grant_bytes, grant_bytes);
+  ASSERT_TRUE(g_or.HasValue()) << g_or.GetStatus();
+  PipelineExecutor exec(nullptr, std::move(g), g_or.MoveValue());
+  auto out = DrainExecutor(&exec);
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+  EXPECT_EQ(exec.Metrics().effective_dop, 32U);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0].AsInt64(), 42);
+}
+
 }  // namespace
 }  // namespace tinylamb

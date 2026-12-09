@@ -683,23 +683,23 @@ Status AppendToGraceBuckets(
                                         codec_scratch));
       }
     }
-    // Everything buffered was just flushed; if even one row cannot be reserved
-    // the grant is exhausted, and appending anyway would hold memory the
-    // query grant never accounted for.
+    // Everything buffered was just flushed; return any unused refill slack back
+    // to the shared QueryMemoryGrant so sibling parallel workers or concurrent
+    // operators are not starved.
+    grant_cache->ReleaseAll();
     if (!grant_cache->Reserve(rb)) {
-      // During migration the original row is still charged. If there is
-      // no room for staging, encode this row directly and keep no batch.
-      if (already_resident) {
-        DataChunk single;
-        single.Append(std::move(row), pos);
-        RETURN_IF_FAIL(WriteDataChunk(writers[bucket].get(), single,
-                                      codec_scratch, kGraceWriteBatchBytes));
-        ++row_counts[bucket];
-        est_bytes[bucket] += rb;
-        return Status::kSuccess;
-      }
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "OOC hash join: grace staging grant exhausted");
+      // No room to stage this row in memory (e.g., during spill migration,
+      // sibling parallel workers holding grant bytes, or a single row larger
+      // than remaining grant). Encode and write it directly without staging so
+      // zero extra bytes remain resident.
+      (void)already_resident;
+      DataChunk single;
+      single.Append(std::move(row), pos);
+      RETURN_IF_FAIL(WriteDataChunk(writers[bucket].get(), single,
+                                    codec_scratch, kGraceWriteBatchBytes));
+      ++row_counts[bucket];
+      est_bytes[bucket] += rb;
+      return Status::kSuccess;
     }
   }
   chunks[bucket].Append(std::move(row), pos);
@@ -959,7 +959,9 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
         per_worker_budget > 0
             ? std::min<size_t>(
                   QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                  std::max<size_t>(65536, per_worker_budget / 4))
+                  std::min<size_t>(
+                      per_worker_budget,
+                      std::max<size_t>(4096, per_worker_budget / 4)))
             : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
     workers_.resize(worker_count_);
     for (WorkerState& w : workers_) {
@@ -3028,13 +3030,27 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
 
 Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
                                                          PendingJoinPair pair) {
-  const size_t budget = ctx->OperatorBudgetBytes();
-  const OocHashJoinSpec& spec = join_ctx_->spec;
-  const size_t est_index_bytes = EstimateJoinHashIndexBytes(pair.build_rows);
-  const bool fits = (budget == 0) || (pair.build_rows == 0) ||
-                    (pair.build_bytes + est_index_bytes <= budget);
   QueryMemoryGrant::LocalBatchCache* cache_ptr =
       grant_cache_.has_value() ? &*grant_cache_ : nullptr;
+  if (cache_ptr != nullptr) {
+    cache_ptr->ReleaseAll();
+  }
+  size_t budget = ctx->OperatorBudgetBytes();
+  const bool grant_limited = ctx->grant.GrantedBytes() > 0;
+  if (grant_limited) {
+    const size_t avail =
+        ctx->grant.GrantedBytes() > ctx->grant.UsedBytes()
+            ? (ctx->grant.GrantedBytes() - ctx->grant.UsedBytes())
+            : 0;
+    if (budget == 0 || avail < budget) {
+      budget = avail;
+    }
+  }
+  const bool has_budget = (budget > 0) || grant_limited;
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const size_t est_index_bytes = EstimateJoinHashIndexBytes(pair.build_rows);
+  const bool fits = !has_budget || (pair.build_rows == 0) ||
+                    (pair.build_bytes + est_index_bytes <= budget);
 
   if (fits) {
     auto cur = std::make_unique<GracePartitionCursor>();
@@ -3050,21 +3066,37 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     cur->probe_row_count = pair.probe_rows;
     cur->chunked_skew_mode = false;
     cur->grant_cache = cache_ptr;
+    Status open_st = Status::kSuccess;
     if (pair.build_rows == 0) {
       cur->build_eof = true;
       cur->emitting_unmatched_probe_pass = true;
       cur->probe_reader = std::make_unique<SpillSegmentReader>(
           &ctx->spill_store, pair.probe_seg, cur->io_buf_bytes);
-      RETURN_IF_FAIL(cur->probe_reader->Open());
+      open_st = cur->probe_reader->Open();
       cur->probe_pass_eof = false;
     } else {
-      RETURN_IF_FAIL(cur->LoadNextBuildSlice());
+      open_st = cur->LoadNextBuildSlice();
     }
-    // The pending pair owns its segments until the cursor is ready.
-    cur->spill_store_alive = ctx->spill_store.LifetimeToken();
-    pending_pairs_.pop_back();
-    active_pair_cursor_ = std::move(cur);
-    return Status::kSuccess;
+    if (open_st.ok()) {
+      // The pending pair owns its segments until the cursor is ready.
+      cur->spill_store_alive = ctx->spill_store.LifetimeToken();
+      pending_pairs_.pop_back();
+      active_pair_cursor_ = std::move(cur);
+      return Status::kSuccess;
+    }
+    if (open_st.GetCode() != StatusCode::kMemoryLimitExceeded ||
+        pair.build_rows == 0) {
+      return open_st;
+    }
+    // Actual slice+index bytes exceeded remaining grant (e.g., concurrent
+    // consumer holding grant bytes). Release cursor memory without dropping
+    // pair's segments and fall through to recursive split / chunked skew mode.
+    cur->build_seg = kInvalidSpillSegmentId;
+    cur->probe_seg = kInvalidSpillSegmentId;
+    cur.reset();
+    if (cache_ptr != nullptr) {
+      cache_ptr->ReleaseAll();
+    }
   }
 
   // Recursive split vs skew fallback (`< 20%` shrink or max_depth):
@@ -3833,10 +3865,98 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
     }
   }
 
-  RETURN_IF_FAIL(agg_sink_->Init(ctx, worker_count_));
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  skip_empty_build_ =
+      !spilled_build_ && join_ctx_->finalized &&
+      join_ctx_->build_total_rows == 0 &&
+      (spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi);
+  if (skip_empty_build_) {
+    RETURN_IF_FAIL(agg_sink_->Init(ctx, worker_count_));
+    join_ctx_->probe_opened = false;
+    join_ctx_->ReleaseResidentMemory();
+    consumer_guard_.reset();
+    return Status::kSuccess;
+  }
+
+  // Probe-only ungrouped scalar aggregate fast path: avoids O(M * N) joined
+  // chunk materialization on many-to-many joins (e.g. STATS-CEB C4) when no
+  // build-side column is referenced by post_join_ops_ or agg_sink_.
+  probe_only_scalar_fast_path_ = false;
+  fast_agg_specs_.clear();
+  chain_len_by_head_row_.clear();
+  if (!spilled_build_ && join_ctx_->finalized && post_join_ops_.empty() &&
+      !spec.residual_predicate && !spec.build_left &&
+      (spec.kind == JoinKind::kInner || spec.kind == JoinKind::kLeftOuter) &&
+      agg_sink_->GroupKeys().empty() && !agg_sink_->HavingPredicate() &&
+      !agg_sink_->InputFilter() && !agg_sink_->OutputLimit().has_value() &&
+      !agg_sink_->Aggregates().empty()) {
+    const Schema& agg_in = agg_sink_->InputSchema();
+    const size_t left_cols_count = spec.left_schema.ColumnCount();
+    bool all_fast = true;
+    std::vector<FastScalarAggSpec> specs;
+    specs.reserve(agg_sink_->Aggregates().size());
+    for (const AggregateExpression* ae : agg_sink_->Aggregates()) {
+      if (ae == nullptr || ae->Distinct() || ae->HasWhereFilter() ||
+          ae->NeedsGroupContext() || ae->HasInnerGroupBy() ||
+          !ae->InnerOrderBy().empty()) {
+        all_fast = false;
+        break;
+      }
+      if (ae->GetType() == AggregationType::kCount &&
+          (ae->Child() == nullptr ||
+           (ae->Child()->Type() == TypeTag::kColumnValue &&
+            ae->Child()->AsColumnValue().GetColumnName().name == "*"))) {
+        specs.push_back(FastScalarAggSpec{
+            .kind = FastScalarAggSpec::Kind::kCountStar, .probe_col = 0});
+        continue;
+      }
+      if (ae->Child() == nullptr ||
+          ae->Child()->Type() != TypeTag::kColumnValue) {
+        all_fast = false;
+        break;
+      }
+      const int off =
+          agg_in.Offset(ae->Child()->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= left_cols_count ||
+          static_cast<size_t>(off) > std::numeric_limits<slot_t>::max()) {
+        all_fast = false;
+        break;
+      }
+      const auto slot = static_cast<slot_t>(off);
+      if (ae->GetType() == AggregationType::kCount) {
+        specs.push_back(FastScalarAggSpec{
+            .kind = FastScalarAggSpec::Kind::kCountCol, .probe_col = slot});
+        continue;
+      }
+      if (ae->GetType() == AggregationType::kSum &&
+          spec.left_schema.GetColumn(slot).Type() == ValueType::kInt64 &&
+          !spec.left_schema.GetColumn(slot).IsUnsigned()) {
+        specs.push_back(FastScalarAggSpec{
+            .kind = FastScalarAggSpec::Kind::kSumInt64, .probe_col = slot});
+        continue;
+      }
+      all_fast = false;
+      break;
+    }
+    if (all_fast) {
+      probe_only_scalar_fast_path_ = true;
+      fast_agg_specs_ = std::move(specs);
+      std::string init_scratch;
+      RebuildChainCounts(&init_scratch);
+    }
+  }
+
+  if (!probe_only_scalar_fast_path_) {
+    RETURN_IF_FAIL(agg_sink_->Init(ctx, worker_count_));
+  }
 
   workers_.clear();
   workers_.resize(worker_count_);
+  if (probe_only_scalar_fast_path_) {
+    for (WorkerState& ws : workers_) {
+      ws.fast_aggs.assign(fast_agg_specs_.size(), FastScalarAggState{});
+    }
+  }
   for (const auto& op : post_join_ops_) {
     if (op == nullptr) {
       continue;
@@ -3861,18 +3981,6 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
         }
       }
     }
-  }
-
-  const OocHashJoinSpec& spec = join_ctx_->spec;
-  skip_empty_build_ =
-      !spilled_build_ && join_ctx_->finalized &&
-      join_ctx_->build_total_rows == 0 &&
-      (spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi);
-  if (skip_empty_build_) {
-    join_ctx_->probe_opened = false;
-    join_ctx_->ReleaseResidentMemory();
-    consumer_guard_.reset();
-    return Status::kSuccess;
   }
 
   join_ctx_->probe_opened = true;
@@ -3904,6 +4012,198 @@ Status OocFusedHashProbeAggSink::Init(PipelineContext* ctx,
         spilled_state_->p_writers[b] =
             std::make_unique<SpillSegmentWriter>(&ctx->spill_store, wbuf);
       }
+    }
+  }
+  return Status::kSuccess;
+}
+
+void OocFusedHashProbeAggSink::RebuildChainCounts(std::string* key_scratch) {
+  chain_len_by_head_row_.assign(join_ctx_->build_rows.size(), 0);
+  if (join_ctx_->build_rows.empty()) {
+    return;
+  }
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const std::vector<slot_t>& build_cols =
+      spec.build_left ? spec.left_cols : spec.right_cols;
+  const std::vector<bool>* ns =
+      join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
+  for (size_t idx = 0; idx < join_ctx_->build_rows.size(); ++idx) {
+    const ExtractedJoinKey bk = ExtractJoinKey(
+        join_ctx_->build_rows[idx], build_cols, join_ctx_->key_mode,
+        join_ctx_->int_key_type, key_scratch, ns, join_ctx_->any_null_safe,
+        &join_ctx_->build_key_ci);
+    if (!bk.valid) {
+      continue;
+    }
+    const size_t head =
+        join_ctx_->hash_index.Find(bk.hash, bk.int_key, *key_scratch);
+    if (head != JoinHashIndex::kNil) {
+      ++chain_len_by_head_row_[join_ctx_->hash_index.RowIndex(head)];
+    }
+  }
+}
+
+Status OocFusedHashProbeAggSink::ConsumeFastScalar(WorkerState* w,
+                                                   const DataChunk& input) {
+  const OocHashJoinSpec& spec = join_ctx_->spec;
+  const std::vector<slot_t>& probe_cols = spec.left_cols;
+  const std::vector<bool>* ns =
+      join_ctx_->any_null_safe ? &spec.key_null_safe : nullptr;
+  const bool is_left_outer = (spec.kind == JoinKind::kLeftOuter);
+  const bool check_runtime_filter = join_ctx_->runtime_filter != nullptr &&
+                                    !join_ctx_->dynamic_filter_published &&
+                                    probe_cols.size() == 1;
+  const bool single_col_direct = probe_cols.size() == 1 &&
+                                 !join_ctx_->any_null_safe &&
+                                 probe_cols[0] < input.ColumnCount();
+  const ColumnVector* key_col =
+      single_col_direct ? &input.ColumnAt(probe_cols[0]) : nullptr;
+  const bool direct_varchar_key =
+      single_col_direct &&
+      join_ctx_->key_mode == JoinHashIndex::KeyMode::kBytes &&
+      key_col->Type() == ValueType::kVarChar && !key_col->IsHeterogeneous() &&
+      !key_col->HasMixedCollation() &&
+      key_col->StringData().size() >= input.Size();
+  const bool direct_varchar_ci =
+      direct_varchar_key &&
+      ((!join_ctx_->build_key_ci.empty() && join_ctx_->build_key_ci[0] != 0U) ||
+       key_col->ColumnCollation() == Collation::kCaseInsensitive);
+  const bool direct_int_key =
+      single_col_direct &&
+      join_ctx_->key_mode == JoinHashIndex::KeyMode::kInt64 &&
+      key_col->Type() == join_ctx_->int_key_type && !key_col->IsUnsigned() &&
+      !key_col->IsHeterogeneous() &&
+      key_col->IntegerData().size() >= input.Size();
+
+  for (size_t r = 0; r < input.Size(); ++r) {
+    if (check_runtime_filter) {
+      ++w->actual_probe_rows;
+      ++w->dynamic_filter_probe_rows;
+      if (probe_cols[0] >= input.ColumnCount()) {
+        ++w->dynamic_filter_null_rejected;
+        continue;
+      }
+      const Value key = input.ColumnAt(probe_cols[0]).ValueAt(r);
+      if (key.IsNull()) {
+        ++w->dynamic_filter_null_rejected;
+        continue;
+      }
+      if ((key.type != ValueType::kInt64 && key.type != ValueType::kDate) ||
+          join_ctx_->runtime_filter->Reject(key.value.int_value)) {
+        ++w->dynamic_filter_rejected;
+        continue;
+      }
+    } else {
+      ++w->actual_probe_rows;
+    }
+
+    size_t head = JoinHashIndex::kNil;
+    bool pk_valid = false;
+    bool pk_null = false;
+    if (!join_ctx_->build_rows.empty()) {
+      if (direct_varchar_key) {
+        if (key_col->IsNull(r)) {
+          pk_null = true;
+        } else {
+          w->key_scratch.clear();
+          AppendJoinComparableVarCharBytes(key_col->StringData()[r],
+                                           &w->key_scratch, direct_varchar_ci);
+          const uint64_t h = HashBytesKey(w->key_scratch);
+          pk_valid = true;
+          head = join_ctx_->hash_index.Find(h, 0, w->key_scratch);
+        }
+      } else if (direct_int_key) {
+        if (key_col->IsNull(r)) {
+          pk_null = true;
+        } else {
+          const int64_t kv = key_col->IntegerData()[r];
+          pk_valid = true;
+          head =
+              join_ctx_->hash_index.Find(HashInt64Key(kv), kv, w->key_scratch);
+        }
+      } else {
+        const Row row = input.RowAt(r);
+        const ExtractedJoinKey pk =
+            ExtractJoinKey(row, probe_cols, join_ctx_->key_mode,
+                           join_ctx_->int_key_type, &w->key_scratch, ns,
+                           join_ctx_->any_null_safe, &join_ctx_->build_key_ci);
+        pk_valid = pk.valid;
+        pk_null = pk.has_non_safe_null;
+        if (pk.valid) {
+          head =
+              join_ctx_->hash_index.Find(pk.hash, pk.int_key, w->key_scratch);
+        }
+      }
+    }
+    if (join_ctx_->small_build_runtime_filter &&
+        !join_ctx_->dynamic_filter_published &&
+        join_ctx_->runtime_filter == nullptr && spec.kind == JoinKind::kInner &&
+        head == JoinHashIndex::kNil) {
+      if (!pk_valid && pk_null) {
+        ++w->dynamic_filter_null_rejected;
+      } else {
+        ++w->dynamic_filter_rejected;
+      }
+    }
+
+    uint64_t mult = 0;
+    if (head != JoinHashIndex::kNil) {
+      mult = chain_len_by_head_row_[join_ctx_->hash_index.RowIndex(head)];
+    } else if (is_left_outer) {
+      mult = 1;
+    } else {
+      continue;
+    }
+    w->join_matches += static_cast<size_t>(mult);
+
+    for (size_t a = 0; a < fast_agg_specs_.size(); ++a) {
+      const FastScalarAggSpec& aspec = fast_agg_specs_[a];
+      FastScalarAggState& st = w->fast_aggs[a];
+      if (aspec.kind == FastScalarAggSpec::Kind::kCountStar) {
+        st.count += mult;
+        continue;
+      }
+      if (aspec.probe_col >= input.ColumnCount()) {
+        continue;
+      }
+      const ColumnVector& col = input.ColumnAt(aspec.probe_col);
+      if ((col.Type() == ValueType::kNull && !col.IsHeterogeneous()) ||
+          col.IsNull(r)) {
+        continue;
+      }
+      if (aspec.kind == FastScalarAggSpec::Kind::kCountCol) {
+        st.count += mult;
+        continue;
+      }
+      int64_t val = 0;
+      if (!col.IsHeterogeneous() && col.Type() == ValueType::kInt64 &&
+          !col.IsUnsigned() && col.IntegerData().size() > r) {
+        val = col.IntegerData()[r];
+      } else {
+        const Value v = col.ValueAt(r);
+        if (v.IsNull()) {
+          continue;
+        }
+        if (v.type != ValueType::kInt64 || v.IsUnsigned()) {
+          return StatusError(StatusCode::kRuntimeError,
+                             "unexpected non-INT64 value in fast scalar SUM");
+        }
+        val = v.value.int_value;
+      }
+      if (mult > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        if (val != 0) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow in SUM");
+        }
+      } else {
+        int64_t prod = 0;
+        if (__builtin_mul_overflow(static_cast<int64_t>(mult), val, &prod) ||
+            __builtin_add_overflow(st.int_sum, prod, &st.int_sum)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow in SUM");
+        }
+      }
+      st.count += mult;
     }
   }
   return Status::kSuccess;
@@ -4039,12 +4339,19 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
                                          idx);
           }
         }
+        if (probe_only_scalar_fast_path_) {
+          RebuildChainCounts(&w->key_scratch);
+        }
       }
       if (need_ci_lock) {
         wlock.unlock();
         rlock.lock();
       }
     }
+  }
+
+  if (probe_only_scalar_fast_path_) {
+    return ConsumeFastScalar(w, input);
   }
 
   const bool check_runtime_filter = join_ctx_->runtime_filter != nullptr &&
@@ -4298,6 +4605,47 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedHashProbeAggSink::Finalize(
     join_ctx_->dynamic_filter_probe_rows += w.dynamic_filter_probe_rows;
     join_ctx_->dynamic_filter_rejected += w.dynamic_filter_rejected;
     join_ctx_->dynamic_filter_null_rejected += w.dynamic_filter_null_rejected;
+  }
+  if (probe_only_scalar_fast_path_) {
+    std::vector<FastScalarAggState> merged(fast_agg_specs_.size());
+    for (const WorkerState& w : workers_) {
+      for (size_t a = 0; a < fast_agg_specs_.size(); ++a) {
+        merged[a].count += w.fast_aggs[a].count;
+        if (fast_agg_specs_[a].kind == FastScalarAggSpec::Kind::kSumInt64) {
+          if (__builtin_add_overflow(merged[a].int_sum, w.fast_aggs[a].int_sum,
+                                     &merged[a].int_sum)) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer overflow in SUM");
+          }
+        }
+      }
+    }
+    std::vector<Value> row_vals;
+    row_vals.reserve(fast_agg_specs_.size());
+    for (size_t a = 0; a < fast_agg_specs_.size(); ++a) {
+      if (fast_agg_specs_[a].kind == FastScalarAggSpec::Kind::kSumInt64) {
+        if (merged[a].count == 0) {
+          row_vals.emplace_back();
+        } else {
+          row_vals.emplace_back(merged[a].int_sum);
+        }
+      } else {
+        row_vals.emplace_back(static_cast<int64_t>(merged[a].count));
+      }
+    }
+    DataChunk out_chunk;
+    out_chunk.Append(Row(std::move(row_vals)));
+    workers_.clear();
+    chain_len_by_head_row_.clear();
+    if (grant_cache_.has_value()) {
+      grant_cache_->ReleaseAll();
+    }
+    grant_cache_.reset();
+    consumer_guard_.reset();
+    join_ctx_->ReleaseResidentMemory();
+    std::vector<DataChunk> chunks;
+    chunks.push_back(std::move(out_chunk));
+    return std::make_shared<ChunkVectorSource>(std::move(chunks), label_);
   }
   workers_.clear();
   if (grant_cache_.has_value()) {

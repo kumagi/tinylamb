@@ -4193,4 +4193,36 @@ TEST(ExpressionRewriteTest, SchemaBoundMatchingUsesAsciiCaseFolding) {
   EXPECT_EQ(rewritten->AsConstantValue().GetValue(), Value(false));
 }
 
+TEST(ExpressionRewriteTest,
+     SafeToReduceEvaluationCountMarksInLikeStartsWithAsBoolean) {
+  const Schema schema("t",
+                      {Column(ColumnName("t", "id"), ValueType::kInt64),
+                       Column(ColumnName("t", "st"), ValueType::kVarChar)});
+  const Expression id_eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "id")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression in_pred = InExpressionExp(
+      ColumnValueExp(ColumnName("t", "st")),
+      {ConstantValueExp(Value("TN")), ConstantValueExp(Value("TX"))});
+  const Expression like_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "st")), BinaryOperation::kLike,
+      ConstantValueExp(Value("T%")));
+  const Expression starts_pred = FunctionCallExp(
+      "starts_with",
+      {ColumnValueExp(ColumnName("t", "st")), ConstantValueExp(Value("T"))});
+
+  const Expression and_in =
+      BinaryExpressionExp(id_eq, BinaryOperation::kAnd, in_pred);
+  const Expression and_like =
+      BinaryExpressionExp(id_eq, BinaryOperation::kAnd, like_pred);
+  const Expression and_starts =
+      BinaryExpressionExp(id_eq, BinaryOperation::kAnd, starts_pred);
+  const Expression not_in = UnaryExpressionExp(in_pred, UnaryOperation::kNot);
+
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(and_in, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(and_like, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(and_starts, schema));
+  EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(not_in, schema));
+}
+
 }  // namespace tinylamb

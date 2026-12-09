@@ -4375,10 +4375,11 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
       EXPECT_EQ(col3.point_decoded_bytes,
                 static_cast<uint64_t>(kDim) * sizeof(double));
     } else {
-      EXPECT_EQ(col2.block_decoded_rows, static_cast<uint64_t>(kDim * kDim));
-      EXPECT_EQ(col2.point_decoded_rows, 0U);
-      // Compressed `val DOUBLE` (kPaxNativeNumeric ALP/BitWeave) still uses
-      // surviving-row point gather: 20 rows decoded, 0 full-block rows.
+      // Compressed `payload VARCHAR` (kZstdVarChar) and `val DOUBLE`
+      // (kPaxNativeNumeric ALP/BitWeave) both use surviving-row point gather:
+      // 20 rows decoded, 0 full-block rows.
+      EXPECT_EQ(col2.block_decoded_rows, 0U);
+      EXPECT_EQ(col2.point_decoded_rows, static_cast<uint64_t>(kDim));
       EXPECT_EQ(col3.block_decoded_rows, 0U);
       EXPECT_EQ(col3.point_decoded_rows, static_cast<uint64_t>(kDim));
       EXPECT_EQ(col3.point_decoded_bytes,

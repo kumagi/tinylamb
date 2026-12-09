@@ -473,6 +473,7 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
   EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
   EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
+  EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", "1");
   PopulateJoinAggDataset(this, /*fact_rows=*/1200, /*dim_rows=*/100);
   const std::vector<std::string> queries = {
       "SELECT f_key, COUNT(*) AS c, SUM(amount) AS sm "
@@ -492,7 +493,7 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   for (const std::string& q : queries) {
     const std::string explain_pipe = ExplainText("EXPLAIN PIPELINE " + q);
     const std::string analyze = ExplainText("EXPLAIN ANALYZE " + q);
-    const std::vector<std::string> default_rows = capture_lines(q);
+    const std::vector<std::string> pipe_rows = capture_lines(q);
     std::vector<std::string> legacy_rows;
     {
       EnvVarGuard legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
@@ -517,8 +518,10 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
     EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos)
         << q << "\n"
         << analyze;
-    EXPECT_EQ(default_rows, legacy_rows) << q;
-    EXPECT_EQ(default_rows, disabled_rows) << q;
+    EXPECT_NE(analyze.find("spill_bytes=0B"), std::string::npos) << q << "\n"
+                                                                 << analyze;
+    EXPECT_EQ(pipe_rows, legacy_rows) << q;
+    EXPECT_EQ(pipe_rows, disabled_rows) << q;
   }
 
   const std::string explain_topn = ExplainText("EXPLAIN " + queries[0]);
@@ -526,6 +529,54 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
       << explain_topn;
   EXPECT_NE(explain_topn.find("TopN limit=15"), std::string::npos)
       << explain_topn;
+}
+
+TEST_F(PipelineP3aSqlTest,
+       SingleTableGroupByPreservesFastPathAndSpillsUnderTightBudget) {
+  OocKnobsResetGuard reset_knobs;
+  EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
+  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
+  EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
+  EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", nullptr);
+  PopulateJoinAggDataset(this, /*fact_rows=*/2000, /*dim_rows=*/200);
+  const std::vector<std::string> queries = {
+      "SELECT f_key, COUNT(*) AS n FROM fact GROUP BY f_key ORDER BY n DESC, "
+      "f_key ASC;",
+      "SELECT f_key, SUM(amount) AS sm FROM fact GROUP BY f_key "
+      "ORDER BY f_key ASC;",
+  };
+  const auto capture_lines = [&](const std::string& q) {
+    std::vector<std::string> lines;
+    for (const Row& r : MustRun(q)) {
+      lines.push_back(SerializeRow(r));
+    }
+    return lines;
+  };
+
+  for (const std::string& q : queries) {
+    const std::string default_analyze = ExplainText("EXPLAIN ANALYZE " + q);
+    const std::vector<std::string> default_rows = capture_lines(q);
+
+    std::string tight_analyze;
+    std::vector<std::string> tight_rows;
+    {
+      ProcessMemoryBudget::Global().SetTestOpMemoryBytes(64ULL << 10);
+      tight_analyze = ExplainText("EXPLAIN ANALYZE " + q);
+      tight_rows = capture_lines(q);
+      ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
+    }
+
+    EXPECT_EQ(default_analyze.find("GroupAgg"), std::string::npos)
+        << q << "\n"
+        << default_analyze;
+    EXPECT_NE(tight_analyze.find("GroupAgg"), std::string::npos)
+        << q << "\n"
+        << tight_analyze;
+    EXPECT_NE(tight_analyze.find("legacy_source_ms=0"), std::string::npos)
+        << q << "\n"
+        << tight_analyze;
+    EXPECT_EQ(default_rows, tight_rows) << q;
+  }
 }
 
 }  // namespace

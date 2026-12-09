@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/log_message.hpp"
+#include "common/parallel_work.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -341,6 +342,9 @@ class GroupedAggregateReportingSink final : public PipelineSink {
   explicit GroupedAggregateReportingSink(std::shared_ptr<OocGroupAggSink> inner)
       : inner_(std::move(inner)) {}
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return inner_->SupportsParallelConsume();
+  }
   Status Init(PipelineContext* ctx, size_t worker_count = 1) override {
     return inner_->Init(ctx, worker_count);
   }
@@ -349,6 +353,9 @@ class GroupedAggregateReportingSink final : public PipelineSink {
     return inner_->Consume(ctx, worker_id, input);
   }
   Status Combine(PipelineContext* ctx) override { return inner_->Combine(ctx); }
+  Status OnSpillRequested(PipelineContext* ctx) override {
+    return inner_->OnSpillRequested(ctx);
+  }
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override {
     return inner_->Finalize(ctx);
@@ -779,12 +786,15 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   graph.output_schema = std::move(stream.schema);
 
   // EmitRowCount()==0 also means "cardinality unknown" (no statistics,
-  // subqueries), not necessarily an empty input. Keep a modest floor so the
-  // request does not collapse to the 256 KiB clamp and spill prematurely.
-  const size_t core_rows = std::max<size_t>(core_plan->EmitRowCount(), 1024);
+  // subqueries), not necessarily an empty input. Request a sensible working-set
+  // floor so the grant does not collapse to the 256 KiB clamp and thrash disk
+  // spill when ample query memory is available; QueryMemoryCoordinator still
+  // clamps to the active pool/per-query budget under memory pressure.
+  const size_t raw_emit_rows = core_plan->EmitRowCount();
+  const size_t core_rows = std::max<size_t>(raw_emit_rows, 1024);
   const size_t core_cols = std::max<size_t>(1, core_schema.ColumnCount());
   constexpr size_t kEstimatedBytesPerCell = 24;
-  const size_t est_bytes =
+  size_t est_bytes =
       // ~24 bytes per Value slot is an optimistic fixed-size estimate;
       // VARCHAR/PAX cells can be much larger. This guards size_t overflow,
       // not a real memory bound.
@@ -792,10 +802,18 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
                       core_cols
           ? std::numeric_limits<size_t>::max()
           : core_rows * core_cols * kEstimatedBytesPerCell;
+  if (raw_emit_rows == 0) {
+    est_bytes = std::max<size_t>(est_bytes, size_t{64} << 20);
+  } else {
+    est_bytes = std::max<size_t>(est_bytes, size_t{4} << 20);
+  }
   graph.estimated_grant_bytes = PipelineGrantRequestBytes(est_bytes);
   // A wide GROUP BY key needs a larger floor than the historical flat 64 KiB;
   // keep it below the request clamp so the coordinator can still shrink it.
   graph.min_grant_bytes = std::clamp<size_t>(core_cols, 64, 256) << 10;
+  const size_t dop_tasks =
+      raw_emit_rows == 0 ? 8 : std::max<size_t>(1, raw_emit_rows / 4096);
+  graph.requested_dop = ParallelWorkerCount(dop_tasks);
   return std::optional<PipelineGraph>(std::move(graph));
 }
 

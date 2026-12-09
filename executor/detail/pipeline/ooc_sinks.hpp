@@ -242,6 +242,16 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
     return output_limit_;
   }
+  [[nodiscard]] const Schema& InputSchema() const noexcept {
+    return input_schema_;
+  }
+  [[nodiscard]] const std::vector<Expression>& GroupKeys() const noexcept {
+    return group_keys_;
+  }
+  [[nodiscard]] const std::vector<const AggregateExpression*>& Aggregates()
+      const noexcept {
+    return aggregates_;
+  }
   [[nodiscard]] const Schema& OutputSchema() const noexcept {
     return output_schema_;
   }
@@ -868,12 +878,24 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  struct FastScalarAggSpec {
+    enum class Kind : uint8_t { kCountStar, kCountCol, kSumInt64 };
+    Kind kind{Kind::kCountStar};
+    slot_t probe_col{0};
+  };
+
+  struct FastScalarAggState {
+    uint64_t count{0};
+    int64_t int_sum{0};
+  };
+
   struct WorkerState {
     DataChunk joined_scratch;
     DataChunk post_scratch;
     std::vector<std::shared_ptr<PipelineOperator>> post_ops;
     std::string key_scratch;
     OocAdaptiveHashProbeSource::ActiveProbeRowState probe_state;
+    std::vector<FastScalarAggState> fast_aggs;
     size_t actual_probe_rows{0};
     size_t join_matches{0};
     size_t dynamic_filter_probe_rows{0};
@@ -883,6 +905,9 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
 
   struct SpilledGraceState;
 
+  void RebuildChainCounts(std::string* key_scratch);
+  [[nodiscard]] Status ConsumeFastScalar(WorkerState* w,
+                                         const DataChunk& input);
   [[nodiscard]] Status FlushJoinedChunk(PipelineContext* ctx, size_t worker_id,
                                         WorkerState* w);
   [[nodiscard]] Status ConsumeInMemory(PipelineContext* ctx, size_t worker_id,
@@ -899,6 +924,9 @@ class OocFusedHashProbeAggSink final : public PipelineSink {
   size_t worker_count_{1};
   bool spilled_build_{false};
   bool skip_empty_build_{false};
+  bool probe_only_scalar_fast_path_{false};
+  std::vector<FastScalarAggSpec> fast_agg_specs_;
+  std::vector<uint64_t> chain_len_by_head_row_;
   std::vector<WorkerState> workers_;
   std::shared_mutex ci_index_mu_;
   std::unique_ptr<SpilledGraceState> spilled_state_;

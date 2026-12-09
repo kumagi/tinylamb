@@ -660,10 +660,12 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
               if (pat.IsNull() ||
                   (pat.type == ValueType::kVarChar &&
                    !HasTrailingUnescapedBackslash(pat.value.varchar_value))) {
-                return SchemaBoundExprType{.type = ValueType::kInt64};
+                return SchemaBoundExprType{.type = ValueType::kInt64,
+                                           .is_boolean = true};
               }
             } else if (rt->type == ValueType::kNull) {
-              return SchemaBoundExprType{.type = ValueType::kInt64};
+              return SchemaBoundExprType{.type = ValueType::kInt64,
+                                         .is_boolean = true};
             }
           }
           return std::nullopt;
@@ -692,7 +694,7 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
           return std::nullopt;
         }
       }
-      return SchemaBoundExprType{.type = ValueType::kInt64};
+      return SchemaBoundExprType{.type = ValueType::kInt64, .is_boolean = true};
     }
     case TypeTag::kCaseExp: {
       const auto& c = expr->AsCaseExpression();
@@ -706,14 +708,19 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
               .type = bt.type,
               .is_unsigned = bt.is_unsigned,
               .is_interval = bt.is_interval,
+              .is_boolean = bt.is_boolean,
               .collation = bt.collation,
           };
           return true;
         }
-        return result_type->type == bt.type &&
-               result_type->is_unsigned == bt.is_unsigned &&
-               result_type->is_interval == bt.is_interval &&
-               result_type->collation == bt.collation;
+        if (result_type->type == bt.type &&
+            result_type->is_unsigned == bt.is_unsigned &&
+            result_type->is_interval == bt.is_interval &&
+            result_type->collation == bt.collation) {
+          result_type->is_boolean = result_type->is_boolean && bt.is_boolean;
+          return true;
+        }
+        return false;
       };
       for (const auto& [cond, val] : c.when_clauses_) {
         if (!TryResolveSchemaBoundNonThrowingType(cond, schema, depth + 1)
@@ -734,7 +741,7 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
         }
       }
       return result_type.value_or(
-          SchemaBoundExprType{.type = ValueType::kNull});
+          SchemaBoundExprType{.type = ValueType::kNull, .is_boolean = true});
     }
     case TypeTag::kFunctionCallExp: {
       const auto& fn = expr->AsFunctionCallExpression();
@@ -768,21 +775,26 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
             res = SchemaBoundExprType{.type = at.type,
                                       .is_unsigned = at.is_unsigned,
                                       .is_interval = at.is_interval,
+                                      .is_boolean = at.is_boolean,
                                       .collation = at.collation};
           } else if (res->type != at.type ||
                      res->is_unsigned != at.is_unsigned ||
                      res->is_interval != at.is_interval ||
                      res->collation != at.collation) {
             return std::nullopt;
+          } else {
+            res->is_boolean = res->is_boolean && at.is_boolean;
           }
         }
-        return res.value_or(SchemaBoundExprType{.type = ValueType::kNull});
+        return res.value_or(
+            SchemaBoundExprType{.type = ValueType::kNull, .is_boolean = true});
       }
       if (name == "nullif" && arg_types.size() == 2) {
         if (SchemaTypesComparableNonThrowing(arg_types[0], arg_types[1])) {
           return SchemaBoundExprType{.type = arg_types[0].type,
                                      .is_unsigned = arg_types[0].is_unsigned,
                                      .is_interval = arg_types[0].is_interval,
+                                     .is_boolean = arg_types[0].is_boolean,
                                      .collation = arg_types[0].collation};
         }
         return std::nullopt;
@@ -842,7 +854,8 @@ TryResolveSchemaBoundNonThrowingType(  // NOLINT(misc-no-recursion)
            arg_types[1].type == ValueType::kNull) &&
           arg_types[0].collation != Collation::kCaseInsensitive &&
           arg_types[1].collation != Collation::kCaseInsensitive) {
-        return SchemaBoundExprType{.type = ValueType::kInt64};
+        return SchemaBoundExprType{.type = ValueType::kInt64,
+                                   .is_boolean = true};
       }
       if ((name == "extract_year" || name == "extract_month" ||
            name == "extract_day" || name == "extract_quarter" ||

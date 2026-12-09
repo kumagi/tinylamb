@@ -49,6 +49,7 @@
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_compression.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -2649,7 +2650,7 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
     ASSERT_GT(tlcs->BlockCount(), 0U);
 
     size_t pax_num_cols = 0;
-    size_t pax_vc_cols = 0;
+    size_t compressed_vc_cols = 0;
     auto dg0 = tlcs->GetDirGroup(0);
     ASSERT_TRUE(dg0.HasValue());
     ASSERT_FALSE(dg0.Value()->blocks.empty());
@@ -2658,12 +2659,16 @@ TEST(TlcsFileTest, PaxNative67SchemeRoundTripAndBenchmarkSchemas) {
     for (const auto& cm : blk0.columns) {
       if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric) {
         ++pax_num_cols;
-      } else if (cm.encoding == TlcsColumnEncoding::kPaxNativeVarChar) {
-        ++pax_vc_cols;
+      } else if (cm.encoding == TlcsColumnEncoding::kPaxNativeVarChar ||
+                 cm.encoding == TlcsColumnEncoding::kZstdVarChar ||
+                 cm.encoding == TlcsColumnEncoding::kVarCharFrontDict ||
+                 cm.encoding == TlcsColumnEncoding::kTemporalText ||
+                 cm.encoding == TlcsColumnEncoding::kVarCharPhraseTable) {
+        ++compressed_vc_cols;
       }
     }
     EXPECT_EQ(pax_num_cols, 6U);
-    EXPECT_EQ(pax_vc_cols, 2U);
+    EXPECT_EQ(compressed_vc_cols, 2U);
 
     for (uint32_t row_idx : {0U, 1U, 2U, 3U, 10U, 19U, 1024U, 2499U}) {
       Row got;
@@ -4972,6 +4977,115 @@ TEST(TlcsFileTest,
 
     EXPECT_EQ(BuildLSTableStore(ctx.txn_, tbl), nullptr);
     EXPECT_FALSE(tbl.LSTableCapacityRejected(tbl.LayoutGeneration()));
+  }
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest,
+     VarcharCompactionPrefersZstdOverPaxNativeAndEnablesContainsFastPath) {
+  const std::string prefix = "tlcs_vc_zstd_choice_" + RandomString();
+  Schema schema("hits_like", {Column("url", ValueType::kVarChar),
+                              Column("title", ValueType::kVarChar),
+                              Column("event_time", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr uint32_t kRows = 2048;
+  std::vector<uint32_t> expected_google_rows;
+  size_t raw_url_bytes = 0;
+  size_t raw_title_bytes = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (uint32_t i = 0; i < kRows; ++i) {
+      std::string url = "https://news.example.com/section_" +
+                        std::to_string(i % 400) + "/article/story_" +
+                        std::to_string(i) + "?utm_source=search&ref=home";
+      const bool has_google = (i % 37 == 0);
+      std::string title =
+          has_google ? ("Breaking Google Search Update #" + std::to_string(i))
+                     : ("Daily World Headline Report #" + std::to_string(i) +
+                        " - Politics and Technology");
+      if (has_google) {
+        expected_google_rows.push_back(i);
+      }
+      const uint32_t sec = i % 60;
+      const uint32_t min = (i / 60) % 60;
+      char ts_buf[32];
+      std::snprintf(ts_buf, sizeof(ts_buf), "2013-07-15 12:%02u:%02u+00", min,
+                    sec);
+      raw_url_bytes += url.size();
+      raw_title_bytes += title.size();
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(std::move(url)),
+                                    Value(std::move(title)), Value(ts_buf)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "hits_like"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "hits_like"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_EQ(tlcs->BlockCount(), 1U);
+    auto dg0 = tlcs->GetDirGroup(0);
+    ASSERT_TRUE(dg0.HasValue());
+    ASSERT_EQ(dg0.Value()->blocks.size(), 1U);
+    const auto& blk0 = dg0.Value()->blocks[0];
+    ASSERT_EQ(blk0.columns.size(), 3U);
+
+    if (tlcs_compression::HasZstdSupport()) {
+      EXPECT_EQ(blk0.columns[0].encoding, TlcsColumnEncoding::kZstdVarChar);
+      EXPECT_EQ(blk0.columns[1].encoding, TlcsColumnEncoding::kZstdVarChar);
+      EXPECT_EQ(blk0.columns[2].encoding, TlcsColumnEncoding::kZstdVarChar);
+      EXPECT_LT(blk0.columns[0].data_size, raw_url_bytes / 3U);
+      EXPECT_LT(blk0.columns[1].data_size, raw_title_bytes / 3U);
+
+      std::vector<uint32_t> matched;
+      uint32_t block_rows = 0;
+      auto match_or = tlcs->TryMatchCompressedVarCharContains(
+          0, 1, "Google", &block_rows, &matched);
+      ASSERT_TRUE(match_or.HasValue());
+      EXPECT_TRUE(match_or.Value());
+      EXPECT_EQ(block_rows, kRows);
+      EXPECT_EQ(matched, expected_google_rows);
+    }
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "hits_like"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value("https://news.example.com/extra"),
+                                  Value("Extra Headline"),
+                                  Value("2013-07-15 12:59:59+00")}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    ScopedEnvVar force_fsst("TINYLAMB_FORCE_SCHEME", "FSST");
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "hits_like"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "hits_like"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    auto dg0 = tlcs->GetDirGroup(0);
+    ASSERT_TRUE(dg0.HasValue());
+    const auto& blk0 = dg0.Value()->blocks[0];
+    EXPECT_EQ(blk0.columns[0].encoding, TlcsColumnEncoding::kPaxNativeVarChar);
+    EXPECT_EQ(blk0.columns[1].encoding, TlcsColumnEncoding::kPaxNativeVarChar);
   }
   db->DeleteAll();
 }

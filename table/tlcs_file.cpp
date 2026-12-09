@@ -1432,7 +1432,7 @@ Status FlushStagedBlock(const BlockStaging& stage,
       meta.data_size = static_cast<uint64_t>(n) * 8ULL;
       RETURN_IF_FAIL(writer.Append(scratch_for.data(), meta.data_size));
     } else if (IsByteStringType(sc.type)) {
-      if (enable_compression && use_pax_native && n > 0) {
+      if (enable_compression && force_pax_scheme && n > 0) {
         const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
             sc.varchar_bytes, sc.varchar_ends,
             sc.has_null ? std::span<const uint8_t>(sc.nulls.data(), n)
@@ -1449,7 +1449,8 @@ Status FlushStagedBlock(const BlockStaging& stage,
       }
       // Lean: Compression/Container.lean (sound_PerChunkChoice,
       // sound_RawEnvelope): pick the strictly smallest representation among
-      // TemporalText, FrontDict, ZstdVarChar, PhraseTable, and raw kVarChar.
+      // TemporalText, FrontDict, ZstdVarChar, PaxNativeVarChar, PhraseTable,
+      // and raw kVarChar.
       if (enable_compression) {
         const auto vc_bytes = std::span<const char>(
             reinterpret_cast<const char*>(sc.varchar_bytes.data()),
@@ -1500,7 +1501,23 @@ Status FlushStagedBlock(const BlockStaging& stage,
                                                      zstd_level(), &cand)) {
             consider(TlcsColumnEncoding::kZstdVarChar, cand);
           }
-          // 4. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
+          // 4. PAX-native adaptive VARCHAR block when Zstd is unavailable or
+          //    did not beat raw (avoids paying 1024-row PAX encoding cost on
+          //    every Zstd-compressed block and preserves Zstd/FrontDict
+          //    compressed-domain LIKE / sparse / lengths-only fast paths).
+          if (use_pax_native && n > 0 &&
+              (!tlcs_compression::HasZstdSupport() ||
+               best_enc == TlcsColumnEncoding::kVarChar)) {
+            const PaxNativeBlock pax_blk = EncodePaxNativeVarcharBlock(
+                sc.varchar_bytes, sc.varchar_ends,
+                sc.has_null ? std::span<const uint8_t>(sc.nulls.data(), n)
+                            : std::span<const uint8_t>{},
+                n, c < pax_hints.size() ? &pax_hints[c] : nullptr);
+            if (SerializePaxNativeBlock(pax_blk, &scratch_for)) {
+              consider(TlcsColumnEncoding::kPaxNativeVarChar, scratch_for);
+            }
+          }
+          // 5. Pure-C++ PhraseTable DP shortest parse (non-Zstd builds only).
           if (!tlcs_compression::HasZstdSupport() &&
               tlcs_compression::TryEncodeVarCharPhraseTable(
                   vc_bytes, vc_ends, nulls_ptr, n, &cand)) {
