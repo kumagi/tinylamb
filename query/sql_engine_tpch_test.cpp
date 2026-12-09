@@ -15,6 +15,7 @@
 
 #include "benchmark/tpch_queries.hpp"
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
@@ -1126,6 +1127,165 @@ TEST_F(SqlEngineTpchTest, Q22NotExistsIgnoresNullOrderCustkey) {
                                    ? rows[0][2].AsNumeric().ToDouble()
                                    : rows[0][2].value.double_value;
   EXPECT_NEAR(total_acctbal, 100.0, 1e-6);
+  EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+}
+
+struct ScopedScanProjectionEnv {
+  explicit ScopedScanProjectionEnv(const char* value) {
+    if (const char* cur = ::tinylamb::platform::GetEnv(kVar); cur != nullptr) {
+      had_prev = true;
+      prev = cur;
+    }
+    if (value == nullptr) {
+      ::tinylamb::platform::UnsetEnv(kVar);
+    } else {
+      ::tinylamb::platform::SetEnv(kVar, value, 1);
+    }
+  }
+  ~ScopedScanProjectionEnv() {
+    if (had_prev) {
+      ::tinylamb::platform::SetEnv(kVar, prev.c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv(kVar);
+    }
+  }
+  ScopedScanProjectionEnv(const ScopedScanProjectionEnv&) = delete;
+  ScopedScanProjectionEnv& operator=(const ScopedScanProjectionEnv&) = delete;
+
+  static constexpr const char* kVar = "TINYLAMB_SCAN_PROJECTION";
+  bool had_prev = false;
+  std::string prev;
+};
+
+std::string RowsToExplainText(const std::vector<Row>& rows,
+                              bool strip_timing = false) {
+  std::ostringstream oss;
+  for (const Row& row : rows) {
+    if (row.Count() > 0 && row[0].type == ValueType::kVarChar) {
+      const std::string_view line = row[0].value.varchar_value;
+      if (strip_timing && line.starts_with("Planning Time:")) {
+        continue;
+      }
+      oss << line << '\n';
+    }
+  }
+  return oss.str();
+}
+
+TEST_F(SqlEngineTpchTest,
+       WideTableFullScanNarrowsProjectionAndPushesWorkerFilterByDefault) {
+  const ScopedScanProjectionEnv default_on(nullptr);
+  TransactionContext context = database_->BeginContext();
+  Run(*database_, context,
+      "CREATE TABLE wide_scan_t ("
+      "c0 INT64, c1 DOUBLE, c2 INT64, c3 STRING, c4 STRING, "
+      "c5 INT64, c6 INT64, c7 STRING, c8 INT64, c9 INT64);");
+  {
+    auto tbl_or = context.GetTable("wide_scan_t");
+    ASSERT_TRUE(tbl_or.HasValue());
+    Table& tbl = *tbl_or.Value();
+    constexpr int64_t kRows = 8500;
+    for (int64_t i = 0; i < kRows; ++i) {
+      const double c1 = static_cast<double>(i % 100);
+      Row row({Value(i), Value(c1), Value(i * 2), Value("pad_a"),
+               Value("pad_b"), Value(i + 1), Value(i + 2), Value("pad_c"),
+               Value(i + 3), Value(i + 4)});
+      ASSERT_TRUE(tbl.Insert(context.txn_, row).HasValue());
+    }
+  }
+  Run(*database_, context, "ANALYZE;");
+
+  const std::string sql = "SELECT c0, c2 FROM wide_scan_t WHERE c1 < 5.0;";
+  const std::string default_plan =
+      RowsToExplainText(Run(*database_, context, "EXPLAIN " + sql));
+  const std::vector<Row> default_rows = Run(*database_, context, sql);
+  const std::vector<Row> guarded_div_rows =
+      Run(*database_, context,
+          "SELECT c0, c2 FROM wide_scan_t WHERE c1 > 0.0 AND 100.0 / c1 >= "
+          "25.0;");
+
+  EXPECT_NE(default_plan.find("columns=3/10"), std::string::npos)
+      << default_plan;
+  EXPECT_NE(default_plan.find("worker-filter"), std::string::npos)
+      << default_plan;
+  EXPECT_EQ(default_plan.find("Selection:"), std::string::npos) << default_plan;
+  EXPECT_EQ(default_rows.size(), 425U);
+  EXPECT_EQ(guarded_div_rows.size(), 340U);
+
+  std::string disabled_plan;
+  std::vector<Row> disabled_rows;
+  {
+    const ScopedScanProjectionEnv disable("0");
+    disabled_plan =
+        RowsToExplainText(Run(*database_, context, "EXPLAIN " + sql));
+    disabled_rows = Run(*database_, context, sql);
+  }
+
+  EXPECT_EQ(disabled_plan.find("columns="), std::string::npos) << disabled_plan;
+  EXPECT_EQ(disabled_rows.size(), default_rows.size());
+  EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineTpchTest,
+       Q19PlanStaysFastAndStableAcrossRepeatedRunsWithScanProjection) {
+  const ScopedScanProjectionEnv default_on(nullptr);
+  TransactionContext context = database_->BeginContext();
+  CreateSchema(*database_, context);
+  {
+    auto part_or = context.GetTable("part");
+    auto lineitem_or = context.GetTable("lineitem");
+    ASSERT_TRUE(part_or.HasValue());
+    ASSERT_TRUE(lineitem_or.HasValue());
+    Table& part = *part_or.Value();
+    Table& lineitem = *lineitem_or.Value();
+    for (int64_t p = 1; p <= 200; ++p) {
+      const char* brand = (p == 1) ? "Brand#53" : "Brand#99";
+      const char* container = (p == 1) ? "SM CASE" : "WRAP BOX";
+      const int64_t psize = (p == 1) ? 3 : 40;
+      Row row({Value(p), Value("Part"), Value("M"), Value(brand),
+               Value("STANDARD"), Value(psize), Value(container), Value(10.0),
+               Value("")});
+      ASSERT_TRUE(part.Insert(context.txn_, row).HasValue());
+    }
+    constexpr int64_t kLineitemRows = 8500;
+    for (int64_t i = 1; i <= kLineitemRows; ++i) {
+      const bool match = (i <= 4);
+      const int64_t partkey = match ? 1 : (2 + (i % 199));
+      const double qty = match ? 10.0 : 50.0;
+      const double price = match ? 100.0 : 200.0;
+      const double discount = match ? 0.1 : 0.05;
+      const char* shipmode = match ? "AIR" : "TRUCK";
+      const char* instruct = match ? "DELIVER IN PERSON" : "NONE";
+      Row row({Value(i), Value(partkey), Value(static_cast<int64_t>(1)),
+               Value(static_cast<int64_t>(1)), Value(qty), Value(price),
+               Value(discount), Value(0.02), Value("R"), Value("O"),
+               Value::Date("1995-03-15"), Value::Date("1995-03-20"),
+               Value::Date("1995-03-25"), Value(instruct), Value(shipmode),
+               Value("")});
+      ASSERT_TRUE(lineitem.Insert(context.txn_, row).HasValue());
+    }
+  }
+  Run(*database_, context, "ANALYZE;");
+
+  std::string first_plan;
+  for (int run = 0; run < 5; ++run) {
+    const std::string plan = RowsToExplainText(
+        Run(*database_, context, "EXPLAIN " + std::string(kTpchQueries[18])),
+        /*strip_timing=*/true);
+    const std::vector<Row> rows = Run(*database_, context, kTpchQueries[18]);
+    ASSERT_EQ(rows.size(), 1U);
+    const double revenue = rows[0][0].IsNumeric()
+                               ? rows[0][0].AsNumeric().ToDouble()
+                               : rows[0][0].value.double_value;
+    EXPECT_NEAR(revenue, 360.0, 1e-6);
+    if (run == 0) {
+      first_plan = plan;
+      EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+      EXPECT_EQ(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+    } else {
+      EXPECT_EQ(plan, first_plan);
+    }
+  }
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
 

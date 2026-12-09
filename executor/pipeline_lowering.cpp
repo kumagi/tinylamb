@@ -1241,9 +1241,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         } else if (auto* pscan =
                        dynamic_cast<ParallelScan*>(ses->Underlying().get())) {
           // Same gate as SelectionPlan::EmitExecutor: an ordered scan relies
-          // on morsel-ordered handoff and a projected scan re-materializes
-          // parked rows under the unprojected table schema, so neither may
-          // take a row filter. Share the A/B hatch too.
+          // on morsel-ordered handoff, so it may not take a row filter.
+          // Projected scans filter directly in projected-row schema.
           if (pscan->CanTakeRowFilter() &&
               ::tinylamb::platform::GetEnv(
                   "TINYLAMB_DISABLE_WORKER_SCAN_FILTER") == nullptr &&

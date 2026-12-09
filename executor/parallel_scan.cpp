@@ -52,16 +52,9 @@ void ParallelScan::SetRowFilter(
         "SetRowFilter is not supported on an ordered ParallelScan"));
     return;
   }
-  if (projection_.has_value()) {
-    FailWith(StatusError(StatusCode::kInvalidArgument,
-                         "SetRowFilter requires an unprojected ParallelScan"));
-    return;
-  }
-  if (!projection_) {
-    const auto peeks = relational_detail::BuildIntegerPeeks(
-        filter, nullptr, table_->GetSchema());
-    peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
-  }
+  const auto peeks = relational_detail::BuildIntegerPeeks(
+      filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
+  peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
   row_filter_conjuncts_ = std::move(conjuncts);
   row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
       std::move(filter));
@@ -72,11 +65,13 @@ void ParallelScan::SetRowFilter(
   // attached. Prepare the predicate columns so immutable membership synopses
   // can reject an impossible equality without visiting every heap row.
   // If a value may exist, Start still restores the full-row fallback.
-  if (!projection_ && !lstable_store_ &&
+  if (!lstable_store_ &&
       std::ranges::any_of(peek_compares_, [](const auto& compare) {
         return compare.op == BinaryOperation::kEquals;
       })) {
-    const auto prepared = PrepareLSTableColumns({});
+    const std::vector<slot_t> req =
+        projection_ ? *projection_ : std::vector<slot_t>{};
+    const auto prepared = PrepareLSTableColumns(req);
     if (!prepared.HasValue()) {
       FailWith(prepared.GetStatus());
     }
@@ -203,7 +198,10 @@ ParallelScan::ParallelScan(Transaction& txn, const Table& table,
       peek_compares_(std::move(peek_compares)),
       ordered_(ordered) {
   if (projection_) {
-    const size_t width = table_->GetSchema().ColumnCount();
+    const Schema& source = table_->GetSchema();
+    const size_t width = source.ColumnCount();
+    std::vector<Column> columns;
+    columns.reserve(projection_->size());
     for (size_t i = 0; i < projection_->size(); ++i) {
       if ((*projection_)[i] >= width ||
           (i > 0 && (*projection_)[i - 1] >= (*projection_)[i])) {
@@ -212,7 +210,9 @@ ParallelScan::ParallelScan(Transaction& txn, const Table& table,
                         "scan projection must be ascending and in range");
         return;
       }
+      columns.push_back(source.GetColumn((*projection_)[i]));
     }
+    projected_schema_.emplace(source.Name(), std::move(columns));
   }
   StatusOr<TableLease> lease = table_->AcquireLease(txn_->ID());
   if (!lease.HasValue()) {
@@ -629,10 +629,15 @@ StatusOr<bool> ParallelScan::PrepareLSTableColumns(
   }
   if (row_filter_) {
     for (const auto& pred : row_filter_->simple) {
-      if (pred.column >= table_->GetSchema().ColumnCount()) {
+      const size_t table_col = projection_
+                                   ? (pred.column < projection_->size()
+                                          ? (*projection_)[pred.column]
+                                          : table_->GetSchema().ColumnCount())
+                                   : pred.column;
+      if (table_col >= table_->GetSchema().ColumnCount()) {
         return false;
       }
-      needed.push_back(static_cast<slot_t>(pred.column));
+      needed.push_back(static_cast<slot_t>(table_col));
     }
   }
   const auto contains = [&](const auto& store) {
@@ -1961,7 +1966,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
             if (row_filter_ != nullptr && !skip_worker_filter &&
                 !kleene_all_pass) {
               const int decision = relational_detail::MatchScanFilterWorker(
-                  row_scratch, table_->GetSchema(), *row_filter_,
+                  row_scratch, RowSchema(), *row_filter_,
                   *row_filter_programs_);
               if (decision == 0) {
                 continue;
@@ -1979,7 +1984,11 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                   }
                 }
                 DataChunk deferred_chunk;
-                deferred_chunk.Initialize(table_->GetSchema(), 1);
+                if (projection_) {
+                  deferred_chunk.Initialize(projection_types, 1);
+                } else {
+                  deferred_chunk.Initialize(table_->GetSchema(), 1);
+                }
                 deferred_chunk.Append(static_cast<const Row&>(row_scratch),
                                       position);
                 if (!Enqueue(morsel_index, std::move(deferred_chunk),
@@ -2112,8 +2121,7 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
           // Decide the row inside the decode worker: rejected rows never
           // reach a chunk, so the consumer thread pays nothing for them.
           const int decision = relational_detail::MatchScanFilterWorker(
-              *iterator, table_->GetSchema(), *row_filter_,
-              *row_filter_programs_);
+              *iterator, RowSchema(), *row_filter_, *row_filter_programs_);
           if (decision == 0) {
             ++iterator;
             continue;
@@ -2138,7 +2146,11 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
               }
             }
             DataChunk deferred_chunk;
-            deferred_chunk.Initialize(table_->GetSchema(), 1);
+            if (projection_) {
+              deferred_chunk.Initialize(projection_types, 1);
+            } else {
+              deferred_chunk.Initialize(table_->GetSchema(), 1);
+            }
             deferred_chunk.Append(std::move(deferred_row), position);
             if (!Enqueue(morsel_index, std::move(deferred_chunk),
                          /*needs_recheck=*/true)) {
@@ -2334,12 +2346,13 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
 
     DataChunk chunk;
     if (entry.needs_recheck && row_filter_ != nullptr) {
-      chunk.Reset(table_->GetSchema(), entry.chunk.Size());
+      const Schema& row_schema = RowSchema();
+      chunk.Reset(row_schema, entry.chunk.Size());
       for (size_t index = 0; index < entry.chunk.Size(); ++index) {
         const Row row = entry.chunk.RowAt(index);
         StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
             row_filter_conjuncts_, [&](const Expression& conjunct) {
-              return conjunct->TryEvaluate(row, table_->GetSchema());
+              return conjunct->TryEvaluate(row, row_schema);
             });
         if (!pass.HasValue()) {
           FailWith(pass.GetStatus());
@@ -2401,15 +2414,16 @@ size_t ParallelScan::DrainDeferred(DataChunk* destination, size_t max_rows) {
                        std::tie(rhs.second.page_id, rhs.second.slot);
               });
   }
+  const Schema& row_schema = RowSchema();
   if (destination->Size() == 0) {
-    destination->Reset(table_->GetSchema(), max_rows);
+    destination->Reset(row_schema, max_rows);
   }
   while (deferred_offset_ < deferred_.size() &&
          destination->Size() < max_rows) {
     const auto& [row, position] = deferred_[deferred_offset_++];
     StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
         row_filter_conjuncts_, [&](const Expression& conjunct) {
-          return conjunct->TryEvaluate(row, table_->GetSchema());
+          return conjunct->TryEvaluate(row, row_schema);
         });
     if (!pass.HasValue()) {
       deferred_drained_ = true;
