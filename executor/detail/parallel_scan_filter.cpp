@@ -34,6 +34,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/jit.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
@@ -47,6 +48,127 @@
 namespace tinylamb::relational_detail {
 
 namespace {
+
+bool TryBuildCompressedJitColumnInput(const ColumnarColumn& col, size_t nrows,
+                                      std::vector<uint8_t>* all_null_buf,
+                                      JitColumnEncodingSpec* out_spec,
+                                      JitColumnInput* out_input) {
+  if (!col.is_uniform || col.is_unsigned || col.type != ValueType::kInt64) {
+    return false;
+  }
+  switch (col.encoding) {
+    case ColumnarColumn::Encoding::kFlat: {
+      if (col.ints.size() < nrows) {
+        return false;
+      }
+      if (col.has_null && col.nulls.size() < nrows) {
+        return false;
+      }
+      *out_spec = {.encoding = JitColumnEncoding::kFlat,
+                   .bit_width = 64,
+                   .has_nulls = col.has_null};
+      *out_input = {.values = col.ints.data(),
+                    .nulls = col.has_null ? col.nulls.data() : nullptr,
+                    .has_nulls = col.has_null,
+                    .encoding = JitColumnEncoding::kFlat,
+                    .bit_width = 64};
+      return true;
+    }
+    case ColumnarColumn::Encoding::kConstant: {
+      if (col.const_is_null) {
+        if (all_null_buf->size() < nrows) {
+          all_null_buf->assign(nrows, 1);
+        }
+        *out_spec = {.encoding = JitColumnEncoding::kConstant,
+                     .bit_width = 64,
+                     .has_nulls = true};
+        *out_input = {.nulls = all_null_buf->data(),
+                      .has_nulls = true,
+                      .encoding = JitColumnEncoding::kConstant,
+                      .bit_width = 64,
+                      .base_value = 0};
+        return true;
+      }
+      *out_spec = {.encoding = JitColumnEncoding::kConstant,
+                   .bit_width = 64,
+                   .has_nulls = false};
+      *out_input = {.has_nulls = false,
+                    .has_bounds = true,
+                    .min_value = col.const_int,
+                    .max_value = col.const_int,
+                    .encoding = JitColumnEncoding::kConstant,
+                    .bit_width = 64,
+                    .base_value = col.const_int};
+      return true;
+    }
+    case ColumnarColumn::Encoding::kFrameOfReference: {
+      if (col.for_width != 0 && col.for_width != 1 && col.for_width != 2 &&
+          col.for_width != 4) {
+        return false;
+      }
+      if (col.for_width != 0 && col.for_bytes == nullptr) {
+        return false;
+      }
+      if (col.has_null && col.borrowed_nulls == nullptr) {
+        return false;
+      }
+      const auto bw = static_cast<uint8_t>(col.for_width * 8U);
+      *out_spec = {.encoding = JitColumnEncoding::kForBitPack,
+                   .bit_width = bw,
+                   .has_nulls = col.has_null};
+      *out_input = {.nulls = col.has_null ? col.borrowed_nulls : nullptr,
+                    .has_nulls = col.has_null,
+                    .encoding = JitColumnEncoding::kForBitPack,
+                    .bit_width = bw,
+                    .base_value = col.for_base,
+                    .packed_codes = col.for_bytes};
+      return true;
+    }
+    case ColumnarColumn::Encoding::kDictionary: {
+      if (col.dict == nullptr) {
+        return false;
+      }
+      const auto entries = col.dict->IntEntries();
+      if (col.borrowed_dict_u8 != nullptr && col.borrowed_count >= nrows) {
+        if (col.has_null && col.borrowed_nulls == nullptr) {
+          return false;
+        }
+        *out_spec = {.encoding = JitColumnEncoding::kDictInt64,
+                     .bit_width = 8,
+                     .has_nulls = col.has_null};
+        *out_input = {.nulls = col.has_null ? col.borrowed_nulls : nullptr,
+                      .has_nulls = col.has_null,
+                      .encoding = JitColumnEncoding::kDictInt64,
+                      .bit_width = 8,
+                      .packed_codes = col.borrowed_dict_u8,
+                      .dict_values = entries.data(),
+                      .dict_size = entries.size()};
+        return true;
+      }
+      if (col.dict_codes.size() >= nrows) {
+        if (col.has_null && col.nulls.size() < nrows) {
+          return false;
+        }
+        *out_spec = {.encoding = JitColumnEncoding::kDictInt64,
+                     .bit_width = 32,
+                     .has_nulls = col.has_null};
+        *out_input = {.nulls = col.has_null ? col.nulls.data() : nullptr,
+                      .has_nulls = col.has_null,
+                      .encoding = JitColumnEncoding::kDictInt64,
+                      .bit_width = 32,
+                      .packed_codes = reinterpret_cast<const uint8_t*>(
+                          col.dict_codes.data()),
+                      .dict_values = entries.data(),
+                      .dict_size = entries.size()};
+        return true;
+      }
+      return false;
+    }
+    case ColumnarColumn::Encoding::kGathered:
+      return false;
+  }
+  return false;
+}
 
 bool BytecodeColumnTruthy(const ColumnarColumn& col, size_t r) {
   if (!col.is_uniform) {
@@ -1207,6 +1329,14 @@ bool TryFilterColumnarTable(TransactionContext& context,
     std::vector<ColumnarColumn> view_scratches;
     std::vector<uint8_t> flat_view_ready;
     ColumnarColumn truthy_col;
+    std::vector<uint8_t> jit_all_null_buf;
+    std::vector<uint8_t> jit_keep_bytes;
+    std::vector<JitColumnEncodingSpec> jit_schema_specs;
+    std::vector<JitColumnEncodingSpec> jit_cached_specs;
+    std::vector<JitColumnInput> jit_schema_inputs;
+    std::vector<JitColumnInput> jit_ref_inputs;
+    std::optional<JitBranchlessProgram> jit_residual_prog;
+    bool jit_residual_ineligible = false;
     Row scratch_row;
     Row full_row;
     size_t local_accepted_rows = 0;
@@ -1642,6 +1772,56 @@ bool TryFilterColumnarTable(TransactionContext& context,
               has_sel = saved_has_sel;
             } else {
               handled_fast_scaled = true;
+            }
+          }
+        }
+        if (!handled_fast_scaled && !has_sel && !jit_residual_ineligible &&
+            chunk.columns.size() == match_schema.ColumnCount() &&
+            programs.residual->ResultType() == ValueType::kInt64) {
+          const size_t ncols = match_schema.ColumnCount();
+          jit_schema_specs.assign(ncols, JitColumnEncodingSpec{});
+          jit_schema_inputs.resize(ncols);
+          bool all_cols_ok = true;
+          for (size_t c = 0; c < ncols; ++c) {
+            if (c < residual_needed_cols.size() &&
+                residual_needed_cols[c] != 0) {
+              if (!TryBuildCompressedJitColumnInput(
+                      chunk.columns[c], nrows, &jit_all_null_buf,
+                      &jit_schema_specs[c], &jit_schema_inputs[c])) {
+                all_cols_ok = false;
+                break;
+              }
+            }
+          }
+          if (all_cols_ok) {
+            if (!jit_residual_prog.has_value() ||
+                jit_schema_specs != jit_cached_specs) {
+              jit_residual_prog = JitBranchlessProgram::Compile(
+                  *programs.residual, match_schema, jit_schema_specs);
+              if (jit_residual_prog.has_value()) {
+                jit_cached_specs = jit_schema_specs;
+              } else {
+                jit_residual_ineligible = true;
+              }
+            }
+            if (jit_residual_prog.has_value()) {
+              const auto& ref_cols = jit_residual_prog->ReferencedColumns();
+              jit_ref_inputs.resize(ref_cols.size());
+              for (size_t u = 0; u < ref_cols.size(); ++u) {
+                jit_ref_inputs[u] = jit_schema_inputs[ref_cols[u]];
+              }
+              jit_keep_bytes.resize(nrows);
+              if (jit_residual_prog->Filter(jit_ref_inputs, nrows,
+                                            jit_keep_bytes.data())) {
+                sel.clear();
+                for (size_t i = 0; i < nrows; ++i) {
+                  if (jit_keep_bytes[i] != 0) {
+                    sel.push_back(static_cast<uint32_t>(i));
+                  }
+                }
+                has_sel = true;
+                handled_fast_scaled = true;
+              }
             }
           }
         }

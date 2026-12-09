@@ -51,6 +51,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/pax_jit.hpp"
 #include "expression/proto_text.hpp"
@@ -878,6 +879,157 @@ Schema RefineSchemaFromColumnarTable(const Schema& base_schema,
     *all_uniform_non_null = uniform_non_null;
   }
   return {base_schema.Name(), std::move(cols)};
+}
+
+bool TryBuildCompressedJitFromLSTableBlock(const LSTableColumnBlock& col,
+                                           size_t row_off, size_t row_cnt,
+                                           JitColumnEncodingSpec* out_spec,
+                                           JitColumnInput* out_input) {
+  if (col.type != ValueType::kInt64 || col.is_unsigned) {
+    return false;
+  }
+  const uint8_t* null_ptr = nullptr;
+  if (col.has_null) {
+    const std::span<const uint8_t> ns = col.Nulls();
+    if (ns.size() < row_off + row_cnt) {
+      return false;
+    }
+    null_ptr = ns.data() + row_off;
+  }
+  const bool has_bounds = col.has_min_max && col.min_int <= col.max_int;
+  if (col.HasRawIntCells() && col.int_cells.size() >= row_off + row_cnt) {
+    *out_spec = {.encoding = JitColumnEncoding::kFlat,
+                 .bit_width = 64,
+                 .has_nulls = col.has_null};
+    *out_input = {.values = col.int_cells.data() + row_off,
+                  .nulls = null_ptr,
+                  .has_nulls = col.has_null,
+                  .has_bounds = has_bounds,
+                  .min_value = has_bounds ? col.min_int : 0,
+                  .max_value = has_bounds ? col.max_int : 0,
+                  .encoding = JitColumnEncoding::kFlat,
+                  .bit_width = 64};
+    return true;
+  }
+  if (col.dict != nullptr && !col.dict->IntEntries().empty()) {
+    const auto entries = col.dict->IntEntries();
+    if (col.is_const_code) {
+      if (col.const_code >= entries.size()) {
+        return false;
+      }
+      const int64_t val = entries[col.const_code];
+      *out_spec = {.encoding = JitColumnEncoding::kConstant,
+                   .bit_width = 64,
+                   .has_nulls = col.has_null};
+      *out_input = {.nulls = null_ptr,
+                    .has_nulls = col.has_null,
+                    .has_bounds = true,
+                    .min_value = val,
+                    .max_value = val,
+                    .encoding = JitColumnEncoding::kConstant,
+                    .bit_width = 64,
+                    .base_value = val};
+      return true;
+    }
+    if (col.dict->active && col.dict_codes.size() >= row_off + row_cnt) {
+      *out_spec = {.encoding = JitColumnEncoding::kDictInt64,
+                   .bit_width = 8,
+                   .has_nulls = col.has_null};
+      *out_input = {.nulls = null_ptr,
+                    .has_nulls = col.has_null,
+                    .has_bounds = has_bounds,
+                    .min_value = has_bounds ? col.min_int : 0,
+                    .max_value = has_bounds ? col.max_int : 0,
+                    .encoding = JitColumnEncoding::kDictInt64,
+                    .bit_width = 8,
+                    .packed_codes = col.dict_codes.data() + row_off,
+                    .dict_values = entries.data(),
+                    .dict_size = entries.size()};
+      return true;
+    }
+    if (col.wide_code_count >= row_off + row_cnt) {
+      const auto wc = col.dict->WideCodes();
+      const size_t start_row = col.wide_code_begin + row_off;
+      if (col.dict->packed_code_bits > 0 && col.dict->packed_code_bits <= 32) {
+        const size_t bw = col.dict->packed_code_bits;
+        if ((start_row * bw) % 8 == 0) {
+          const size_t byte_off = (start_row * bw) / 8;
+          const size_t need_bytes = ((row_cnt * bw) + 7) / 8;
+          if (byte_off + need_bytes <= wc.size()) {
+            *out_spec = {.encoding = JitColumnEncoding::kDictInt64,
+                         .bit_width = static_cast<uint8_t>(bw),
+                         .has_nulls = col.has_null};
+            *out_input = {.nulls = null_ptr,
+                          .has_nulls = col.has_null,
+                          .has_bounds = has_bounds,
+                          .min_value = has_bounds ? col.min_int : 0,
+                          .max_value = has_bounds ? col.max_int : 0,
+                          .encoding = JitColumnEncoding::kDictInt64,
+                          .bit_width = static_cast<uint8_t>(bw),
+                          .packed_codes = wc.data() + byte_off,
+                          .dict_values = entries.data(),
+                          .dict_size = entries.size()};
+            return true;
+          }
+        }
+      } else if (col.dict->wide_code_bytes == 2 ||
+                 col.dict->wide_code_bytes == 4) {
+        const size_t cb = col.dict->wide_code_bytes;
+        const size_t byte_off = start_row * cb;
+        const size_t need_bytes = row_cnt * cb;
+        if (byte_off + need_bytes <= wc.size()) {
+          const auto bw = static_cast<uint8_t>(cb * 8U);
+          *out_spec = {.encoding = JitColumnEncoding::kDictInt64,
+                       .bit_width = bw,
+                       .has_nulls = col.has_null};
+          *out_input = {.nulls = null_ptr,
+                        .has_nulls = col.has_null,
+                        .has_bounds = has_bounds,
+                        .min_value = has_bounds ? col.min_int : 0,
+                        .max_value = has_bounds ? col.max_int : 0,
+                        .encoding = JitColumnEncoding::kDictInt64,
+                        .bit_width = bw,
+                        .packed_codes = wc.data() + byte_off,
+                        .dict_values = entries.data(),
+                        .dict_size = entries.size()};
+          return true;
+        }
+      }
+    }
+  }
+  if (col.for_width == 0) {
+    *out_spec = {.encoding = JitColumnEncoding::kConstant,
+                 .bit_width = 64,
+                 .has_nulls = col.has_null};
+    *out_input = {.nulls = null_ptr,
+                  .has_nulls = col.has_null,
+                  .has_bounds = true,
+                  .min_value = col.for_base,
+                  .max_value = col.for_base,
+                  .encoding = JitColumnEncoding::kConstant,
+                  .bit_width = 64,
+                  .base_value = col.for_base};
+    return true;
+  }
+  if ((col.for_width == 1 || col.for_width == 2 || col.for_width == 4) &&
+      col.for_bytes.size() >= (row_off + row_cnt) * col.for_width) {
+    const auto bw = static_cast<uint8_t>(col.for_width * 8U);
+    *out_spec = {.encoding = JitColumnEncoding::kForBitPack,
+                 .bit_width = bw,
+                 .has_nulls = col.has_null};
+    *out_input = {
+        .nulls = null_ptr,
+        .has_nulls = col.has_null,
+        .has_bounds = has_bounds,
+        .min_value = has_bounds ? col.min_int : 0,
+        .max_value = has_bounds ? col.max_int : 0,
+        .encoding = JitColumnEncoding::kForBitPack,
+        .bit_width = bw,
+        .base_value = col.for_base,
+        .packed_codes = col.for_bytes.data() + (row_off * col.for_width)};
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -6625,7 +6777,12 @@ bool TryParallelTableScan(
             const uint32_t* slice_sel =
                 sel != nullptr ? (sel + offset) : nullptr;
             std::span<const BytecodeColumnView> views_span;
-            if (pushed_needs_bytecode_views) {
+            bool slice_views_ready = false;
+            const auto ensure_bytecode_views = [&]() {
+              if (slice_views_ready || !pushed_needs_bytecode_views) {
+                return;
+              }
+              slice_views_ready = true;
               prepare_blk_views();
               if (slice_sel == nullptr && offset > 0) {
                 scan_scratch.slice_views = scan_scratch.blk_views;
@@ -6655,7 +6812,7 @@ bool TryParallelTableScan(
               } else {
                 views_span = scan_scratch.blk_views;
               }
-            }
+            };
             for (size_t k = 0; k < pushed_plan->items.size(); ++k) {
               const auto& item = pushed_plan->items[k];
               ColumnarColumn& dst_col = cur_chunk.columns[k];
@@ -6683,6 +6840,60 @@ bool TryParallelTableScan(
                       item.substr_has_length, &dst_col, prev_rows);
                   break;
                 case CompiledColumnarProjection::Kind::kBytecode: {
+                  if (slice_sel == nullptr && n > 0 && dst_col.IsFlat() &&
+                      dst_col.is_uniform && !dst_col.is_unsigned &&
+                      dst_col.type == ValueType::kInt64 &&
+                      item.bytecode->ResultType() == ValueType::kInt64) {
+                    const size_t ncols = result_schema.ColumnCount();
+                    std::vector<JitColumnEncodingSpec> jit_specs(ncols);
+                    std::vector<JitColumnInput> jit_inputs(ncols);
+                    bool jit_cols_ok = true;
+                    for (const BytecodeInstruction& inst :
+                         item.bytecode->Instructions()) {
+                      if (inst.opcode == BytecodeOp::kLoadColumn) {
+                        if (inst.operand >= ncols ||
+                            !TryBuildCompressedJitFromLSTableBlock(
+                                resolve_blk_col(inst.operand), offset, n,
+                                &jit_specs[inst.operand],
+                                &jit_inputs[inst.operand])) {
+                          jit_cols_ok = false;
+                          break;
+                        }
+                      }
+                    }
+                    if (jit_cols_ok) {
+                      auto jit_prog = JitBranchlessProgram::Compile(
+                          *item.bytecode, result_schema, jit_specs);
+                      if (jit_prog.has_value()) {
+                        const auto& ref_cols = jit_prog->ReferencedColumns();
+                        std::vector<JitColumnInput> ref_inputs(ref_cols.size());
+                        for (size_t u = 0; u < ref_cols.size(); ++u) {
+                          ref_inputs[u] = jit_inputs[ref_cols[u]];
+                        }
+                        dst_col.ints.resize(prev_rows + n);
+                        std::vector<uint8_t> jit_out_nulls(n, 0);
+                        bool any_null = false;
+                        if (jit_prog->Evaluate(
+                                ref_inputs, n, dst_col.ints.data() + prev_rows,
+                                jit_out_nulls.data(), &any_null)) {
+                          if (any_null || dst_col.has_null) {
+                            if (!dst_col.has_null) {
+                              dst_col.nulls.assign(prev_rows, 0);
+                              dst_col.has_null = true;
+                            } else if (dst_col.nulls.size() < prev_rows) {
+                              dst_col.nulls.resize(prev_rows, 0);
+                            }
+                            dst_col.nulls.resize(prev_rows + n);
+                            std::memcpy(dst_col.nulls.data() + prev_rows,
+                                        jit_out_nulls.data(), n);
+                          }
+                          break;
+                        }
+                        dst_col.ints.resize(prev_rows);
+                      }
+                    }
+                  }
+                  ensure_bytecode_views();
                   BytecodeColumnSink sink = dst_col.AsBytecodeSink(prev_rows);
                   Status eval_err{Status::kSuccess};
                   const auto st = item.bytecode->TryEvaluateColumnarBatch(

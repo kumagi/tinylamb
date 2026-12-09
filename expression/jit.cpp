@@ -2085,6 +2085,7 @@ namespace {
 constexpr size_t kMaxJitReferencedColumns = 32;
 constexpr size_t kZeroNullSliceRows = 4096;
 alignas(64) constexpr std::array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
+constexpr int64_t kDummyDictZero = 0;
 
 struct ValidatedProgram {
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
@@ -2094,6 +2095,7 @@ struct ValidatedProgram {
   std::vector<Int64RangeSpec> int64_ranges;
   std::vector<ReciprocalDivModSpec> reciprocals;
   std::vector<uint16_t> referenced_columns;
+  std::vector<JitColumnEncodingSpec> column_encodings;
   std::vector<uint16_t> inst_dense_col;
   std::vector<size_t> depths;
   bool has_fallible_ops{false};
@@ -2105,9 +2107,14 @@ struct ValidatedProgram {
 // `if_conversion_sound_and_complete` theorem in
 // `lean/TinylambOpt/BranchlessJitCodegen.lean`.
 [[maybe_unused]] std::optional<ValidatedProgram> ValidateForBranchlessJit(
-    const BytecodeProgram& program, const Schema& schema) {
+    const BytecodeProgram& program, const Schema& schema,
+    std::span<const JitColumnEncodingSpec> schema_encodings) {
   if (program.ResultType() != ValueType::kInt64 ||
       program.Instructions().empty()) {
+    return std::nullopt;
+  }
+  if (!schema_encodings.empty() &&
+      schema_encodings.size() != schema.ColumnCount()) {
     return std::nullopt;
   }
   ValidatedProgram out;
@@ -2323,17 +2330,53 @@ struct ValidatedProgram {
     return std::nullopt;
   }
 
+  out.column_encodings.reserve(out.referenced_columns.size());
+  for (uint16_t col_idx : out.referenced_columns) {
+    JitColumnEncodingSpec spec{};
+    if (!schema_encodings.empty()) {
+      spec = schema_encodings[col_idx];
+    }
+    switch (spec.encoding) {
+      case JitColumnEncoding::kFlat:
+      case JitColumnEncoding::kConstant:
+        spec.bit_width = 64;
+        break;
+      case JitColumnEncoding::kForBitPack:
+      case JitColumnEncoding::kDictInt64:
+        if (spec.bit_width > 64) {
+          return std::nullopt;
+        }
+        break;
+      default:
+        return std::nullopt;
+    }
+    out.column_encodings.push_back(spec);
+  }
+
   // Build deterministic minimal specialization cache key over reachable,
-  // dense-column-normalized bytecode + literal constants so identical shapes
-  // across tables/queries share one compiled LLJIT module.
+  // dense-column-normalized bytecode + literal constants + column encodings
+  // so identical shapes across tables/queries share one compiled LLJIT module
+  // while distinct encoding specs never collide.
   // Lean proof:
   //   lean/TinylambOpt/ResearchProofs/JitFrontiers/SpecializationCache/
   //     (Goal_BoundComparison_UnusedScale, Goal_NullPolicy_DeadLiteral,
   //      Goal_BoundComparison_CompileOnce, Goal_BoundComparison_Substitute)
   std::string key;
-  key.reserve((n * 12) + 32);
+  key.reserve((n * 12) + (out.column_encodings.size() * 8) + 48);
   key.append("cols=");
   key.append(std::to_string(out.referenced_columns.size()));
+  key.append(";enc=");
+  for (size_t u = 0; u < out.column_encodings.size(); ++u) {
+    if (u > 0) {
+      key.push_back(',');
+    }
+    const JitColumnEncodingSpec& es = out.column_encodings[u];
+    key.append(std::to_string(static_cast<uint32_t>(es.encoding)));
+    key.push_back(':');
+    key.append(std::to_string(static_cast<uint32_t>(es.bit_width)));
+    key.push_back(':');
+    key.push_back(es.has_nulls ? '1' : '0');
+  }
   key.push_back(';');
   for (size_t pc = 0; pc < n; ++pc) {
     if (out.depths[pc] == ValidatedProgram::kUnreached) {
@@ -2433,12 +2476,22 @@ bool FitsI64(platform::Int128 v) noexcept {
 }  // namespace
 
 struct JitBranchlessProgram::Impl {
-  using EvalFn = void (*)(const int64_t* const* col_values,
-                          const uint8_t* const* col_nulls, uint64_t count,
+  struct CompiledColDesc {
+    const void* data_ptr{nullptr};
+    const uint8_t* nulls_ptr{nullptr};
+    const int64_t* dict_ptr{nullptr};
+    int64_t base_or_dict_size{0};
+  };
+  static_assert(sizeof(CompiledColDesc) == 32);
+  static_assert(offsetof(CompiledColDesc, data_ptr) == 0);
+  static_assert(offsetof(CompiledColDesc, nulls_ptr) == 8);
+  static_assert(offsetof(CompiledColDesc, dict_ptr) == 16);
+  static_assert(offsetof(CompiledColDesc, base_or_dict_size) == 24);
+
+  using EvalFn = void (*)(const CompiledColDesc* cols, uint64_t count,
                           int64_t* out_values, uint8_t* out_nulls,
                           uint8_t* out_any_null, uint8_t* out_any_err);
-  using FilterFn = void (*)(const int64_t* const* col_values,
-                            const uint8_t* const* col_nulls, uint64_t count,
+  using FilterFn = void (*)(const CompiledColDesc* cols, uint64_t count,
                             uint8_t* out_keep, uint8_t* out_any_err);
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -2461,7 +2514,7 @@ namespace {
 
 using BranchlessImplPtr = std::shared_ptr<JitBranchlessProgram::Impl>;
 // Live programs retain their own shared ownership after cache eviction.
-constexpr size_t kMaxBranchlessCacheEntries = 64;
+constexpr size_t kMaxBranchlessCacheEntries = 128;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 std::unordered_map<std::string, BranchlessImplPtr>& branchless_program_cache =
     *new std::unordered_map<std::string, BranchlessImplPtr>;
@@ -2477,9 +2530,92 @@ struct SsaCutEdge {
   std::vector<SsaLane> stk;    // bottom-to-top (back() is stack top)
 };
 
+// Unpacks an unsigned `bit_width`-bit LSB-first code at row `index` from
+// `packed_ptr` without ever reading past `total_bytes =
+// ceil(count*bit_width/8)`.
+llvm::Value* EmitBitUnpackCode(llvm::Module* module, llvm::IRBuilder<>& builder,
+                               llvm::Value* packed_ptr, llvm::Value* index,
+                               llvm::Value* total_bytes,
+                               llvm::Value* last_valid_byte,
+                               uint8_t bit_width) {
+  llvm::Type* i64 = builder.getInt64Ty();
+  llvm::Type* i32 = builder.getInt32Ty();
+  llvm::Type* i16 = builder.getInt16Ty();
+  llvm::Type* i8 = builder.getInt8Ty();
+
+  if (bit_width == 0) {
+    return builder.getInt64(0);
+  }
+  if (bit_width == 8) {
+    llvm::Value* b =
+        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, index));
+    return builder.CreateZExt(b, i64);
+  }
+  if (bit_width == 16) {
+    auto* ld =
+        builder.CreateLoad(i16, builder.CreateGEP(i16, packed_ptr, index));
+    ld->setAlignment(llvm::Align(1));
+    return builder.CreateZExt(ld, i64);
+  }
+  if (bit_width == 32) {
+    auto* ld =
+        builder.CreateLoad(i32, builder.CreateGEP(i32, packed_ptr, index));
+    ld->setAlignment(llvm::Align(1));
+    return builder.CreateZExt(ld, i64);
+  }
+  if (bit_width == 64) {
+    auto* ld =
+        builder.CreateLoad(i64, builder.CreateGEP(i64, packed_ptr, index));
+    ld->setAlignment(llvm::Align(1));
+    return ld;
+  }
+
+  // Arbitrary 1..63 bit LSB-first bit-packed stream.
+  llvm::Value* bit_pos = builder.CreateMul(index, builder.getInt64(bit_width));
+  llvm::Value* byte_pos = builder.CreateLShr(bit_pos, builder.getInt64(3));
+  llvm::Value* bit_off = builder.CreateAnd(bit_pos, builder.getInt64(7));
+
+  const unsigned max_span = (static_cast<unsigned>(bit_width) + 14U) / 8U;
+  const unsigned lo_bytes = std::min(max_span, 8U);
+  llvm::Value* lo64 = nullptr;
+  for (unsigned b = 0; b < lo_bytes; ++b) {
+    llvm::Value* addr =
+        b == 0 ? byte_pos : builder.CreateAdd(byte_pos, builder.getInt64(b));
+    llvm::Value* safe_addr =
+        b == 0 ? byte_pos
+               : builder.CreateSelect(builder.CreateICmpULT(addr, total_bytes),
+                                      addr, last_valid_byte);
+    llvm::Value* bv = builder.CreateZExt(
+        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, safe_addr)),
+        i64);
+    if (b == 0) {
+      lo64 = bv;
+    } else {
+      lo64 = builder.CreateOr(lo64,
+                              builder.CreateShl(bv, builder.getInt64(b * 8U)));
+    }
+  }
+
+  llvm::Value* shifted = nullptr;
+  if (max_span <= 8U) {
+    shifted = builder.CreateLShr(lo64, bit_off);
+  } else {
+    llvm::Value* addr8 = builder.CreateAdd(byte_pos, builder.getInt64(8));
+    llvm::Value* safe_addr8 = builder.CreateSelect(
+        builder.CreateICmpULT(addr8, total_bytes), addr8, last_valid_byte);
+    llvm::Value* hi8 = builder.CreateZExt(
+        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, safe_addr8)),
+        i64);
+    llvm::Function* fshr = IntrinsicDecl(module, llvm::Intrinsic::fshr, {i64});
+    shifted = builder.CreateCall(fshr, {hi8, lo64, bit_off});
+  }
+  const uint64_t mask = (uint64_t{1} << bit_width) - 1ULL;
+  return builder.CreateAnd(shifted, builder.getInt64(mask));
+}
+
 // Emits an `internal noinline` inner loop with direct `NoAlias` output pointer
 // arguments (so LLVM BasicAA + LoopVectorize sees zero memory aliasing) plus
-// an external C-callable wrapper accepting pointer arrays.
+// an external C-callable wrapper accepting a `CompiledColDesc` array.
 bool EmitBranchlessKernelPair(llvm::Module* module,
                               const ValidatedProgram& spec, bool nullable_cols,
                               bool checked_arith, bool filter_only,
@@ -2494,23 +2630,57 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
 
   const size_t k = spec.referenced_columns.size();
 
-  // Inner function parameter layout:
-  //   [0 .. k-1]           : const int64_t* col_val_u
-  //   [k .. 2k-1] (if nul) : const uint8_t* col_null_u
-  //   count                : i64
-  //   if filter_only:
-  //     out_keep (NoAlias), out_any_err (NoAlias)
-  //   else:
-  //     out_values (NoAlias), out_nulls (NoAlias),
-  //     out_any_null (NoAlias), out_any_err (NoAlias)
+  // Inner function parameter layout (per column `u`, specialized by encoding):
+  //   kFlat:       ptr values
+  //   kConstant:   i64 base_value
+  //   kForBitPack: [ptr packed_codes (if bit_width > 0)], i64 base_value
+  //   kDictInt64:  [ptr packed_codes (if bit_width > 0)], ptr dict_values,
+  //                i64 dict_size
+  //   followed by ptr nulls_u for each `u` with
+  //     `nullable_cols && spec.column_encodings[u].has_nulls`
+  //   followed by i64 count and NoAlias output pointers.
   std::vector<llvm::Type*> inner_params;
-  inner_params.reserve((nullable_cols ? 2 * k : k) + 5);
+  std::vector<unsigned> readonly_param_indices;
+  inner_params.reserve((k * 4) + 5);
   for (size_t u = 0; u < k; ++u) {
-    inner_params.push_back(ptr_ty);
+    const JitColumnEncodingSpec& es = spec.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        readonly_param_indices.push_back(
+            static_cast<unsigned>(inner_params.size()));
+        inner_params.push_back(ptr_ty);
+        break;
+      case JitColumnEncoding::kConstant:
+        inner_params.push_back(i64);
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          readonly_param_indices.push_back(
+              static_cast<unsigned>(inner_params.size()));
+          inner_params.push_back(ptr_ty);
+        }
+        inner_params.push_back(i64);
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          readonly_param_indices.push_back(
+              static_cast<unsigned>(inner_params.size()));
+          inner_params.push_back(ptr_ty);
+        }
+        readonly_param_indices.push_back(
+            static_cast<unsigned>(inner_params.size()));
+        inner_params.push_back(ptr_ty);
+        inner_params.push_back(i64);
+        break;
+    }
   }
   if (nullable_cols) {
     for (size_t u = 0; u < k; ++u) {
-      inner_params.push_back(ptr_ty);
+      if (spec.column_encodings[u].has_nulls) {
+        readonly_param_indices.push_back(
+            static_cast<unsigned>(inner_params.size()));
+        inner_params.push_back(ptr_ty);
+      }
     }
   }
   inner_params.push_back(i64);  // count
@@ -2536,23 +2706,47 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   //      ForwardCopy.GatherCache)
   // Input column buffers are strictly read-only and never escape; output
   // buffers are disjoint (checked at the C++ entry boundary) and never escape.
-  const size_t input_ptr_count = nullable_cols ? 2 * k : k;
-  for (size_t p = 0; p < input_ptr_count; ++p) {
-    inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::ReadOnly);
+  for (unsigned p : readonly_param_indices) {
+    inner_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
   }
   for (size_t p = first_out_param; p < inner_params.size(); ++p) {
     inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
   }
 
   auto* arg_it = inner_fn->arg_begin();
-  std::vector<llvm::Value*> col_val_ptrs(k);
+  std::vector<llvm::Value*> col_data_ptrs(k, nullptr);
+  std::vector<llvm::Value*> col_dict_ptrs(k, nullptr);
+  std::vector<llvm::Value*> col_scalars(k, nullptr);
   std::vector<llvm::Value*> col_null_ptrs(k, nullptr);
   for (size_t u = 0; u < k; ++u) {
-    col_val_ptrs[u] = arg_it++;
+    const JitColumnEncodingSpec& es = spec.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        col_data_ptrs[u] = arg_it++;
+        break;
+      case JitColumnEncoding::kConstant:
+        col_scalars[u] = arg_it++;
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          col_data_ptrs[u] = arg_it++;
+        }
+        col_scalars[u] = arg_it++;
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          col_data_ptrs[u] = arg_it++;
+        }
+        col_dict_ptrs[u] = arg_it++;
+        col_scalars[u] = arg_it++;
+        break;
+    }
   }
   if (nullable_cols) {
     for (size_t u = 0; u < k; ++u) {
-      col_null_ptrs[u] = arg_it++;
+      if (spec.column_encodings[u].has_nulls) {
+        col_null_ptrs[u] = arg_it++;
+      }
     }
   }
   llvm::Value* count = arg_it++;
@@ -2590,6 +2784,25 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   auto* exit = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
 
   builder.SetInsertPoint(entry);
+  std::vector<llvm::Value*> col_total_bytes(k, nullptr);
+  std::vector<llvm::Value*> col_last_valid_byte(k, nullptr);
+  for (size_t u = 0; u < k; ++u) {
+    const JitColumnEncodingSpec& es = spec.column_encodings[u];
+    const bool needs_bitpack_bounds =
+        (es.encoding == JitColumnEncoding::kForBitPack ||
+         es.encoding == JitColumnEncoding::kDictInt64) &&
+        es.bit_width > 0 && es.bit_width != 8 && es.bit_width != 16 &&
+        es.bit_width != 32 && es.bit_width != 64;
+    if (needs_bitpack_bounds) {
+      llvm::Value* total_bits =
+          builder.CreateMul(count, builder.getInt64(es.bit_width));
+      llvm::Value* tb =
+          builder.CreateLShr(builder.CreateAdd(total_bits, builder.getInt64(7)),
+                             builder.getInt64(3));
+      col_total_bytes[u] = tb;
+      col_last_valid_byte[u] = builder.CreateSub(tb, builder.getInt64(1));
+    }
+  }
   builder.CreateBr(loop);
 
   builder.SetInsertPoint(loop);
@@ -2611,16 +2824,50 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   // ========================================================================
   builder.SetInsertPoint(body);
 
-  // Pre-load each referenced column once per row inside `body`.
+  llvm::Value* row_err = builder.getFalse();
+
+  // Pre-load/decode each referenced column once per row in-register inside
+  // `body` according to its compile-time `JitColumnEncodingSpec`.
   std::vector<SsaLane> loaded_cols(k);
   for (size_t u = 0; u < k; ++u) {
-    llvm::Value* v =
-        builder.CreateLoad(i64, builder.CreateGEP(i64, col_val_ptrs[u], index));
+    const JitColumnEncodingSpec& es = spec.column_encodings[u];
     llvm::Value* is_n = builder.getFalse();
-    if (nullable_cols) {
+    if (col_null_ptrs[u] != nullptr) {
       llvm::Value* nb = builder.CreateLoad(
           i8, builder.CreateGEP(i8, col_null_ptrs[u], index));
       is_n = builder.CreateICmpNE(nb, builder.getInt8(0));
+    }
+    llvm::Value* v = nullptr;
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        v = builder.CreateLoad(i64,
+                               builder.CreateGEP(i64, col_data_ptrs[u], index));
+        break;
+      case JitColumnEncoding::kConstant:
+        v = col_scalars[u];
+        break;
+      case JitColumnEncoding::kForBitPack: {
+        llvm::Value* code = EmitBitUnpackCode(
+            module, builder, col_data_ptrs[u], index, col_total_bytes[u],
+            col_last_valid_byte[u], es.bit_width);
+        v = es.bit_width == 0 ? col_scalars[u]
+                              : builder.CreateAdd(col_scalars[u], code);
+        break;
+      }
+      case JitColumnEncoding::kDictInt64: {
+        llvm::Value* code = EmitBitUnpackCode(
+            module, builder, col_data_ptrs[u], index, col_total_bytes[u],
+            col_last_valid_byte[u], es.bit_width);
+        llvm::Value* in_bounds = builder.CreateICmpULT(code, col_scalars[u]);
+        llvm::Value* oob = builder.CreateAnd(builder.CreateNot(is_n),
+                                             builder.CreateNot(in_bounds));
+        row_err = builder.CreateOr(row_err, oob);
+        llvm::Value* safe_code =
+            builder.CreateSelect(in_bounds, code, builder.getInt64(0));
+        v = builder.CreateLoad(
+            i64, builder.CreateGEP(i64, col_dict_ptrs[u], safe_code));
+        break;
+      }
     }
     loaded_cols[u] = {.bits = v, .is_null = is_n};
   }
@@ -2693,7 +2940,6 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   cut_edges.reserve(num_insts);
   cut_edges.push_back(
       SsaCutEdge{.target = 0, .cond = builder.getTrue(), .stk = {}});
-  llvm::Value* row_err = builder.getFalse();
 
   const llvm::Value* const i64_zero = builder.getInt64(0);
   const llvm::Value* const i64_one = builder.getInt64(1);
@@ -3209,32 +3455,59 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   }
   builder.CreateRetVoid();
 
-  // Emit thin C-ABI outer trampoline unpacking pointer arrays into direct args.
+  // Emit thin C-ABI outer trampoline unpacking `CompiledColDesc` array into
+  // direct specialized arguments.
+  auto* col_desc_ty = llvm::StructType::get(ctx, {ptr_ty, ptr_ty, ptr_ty, i64});
   std::vector<llvm::Type*> outer_params =
-      filter_only
-          ? std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64, ptr_ty, ptr_ty}
-          : std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64,   ptr_ty,
-                                     ptr_ty, ptr_ty, ptr_ty};
+      filter_only ? std::vector<llvm::Type*>{ptr_ty, i64, ptr_ty, ptr_ty}
+                  : std::vector<llvm::Type*>{ptr_ty, i64,    ptr_ty,
+                                             ptr_ty, ptr_ty, ptr_ty};
   auto* outer_fn_ty = llvm::FunctionType::get(void_ty, outer_params, false);
   auto* outer_fn = llvm::Function::Create(
       outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
   auto* oarg = outer_fn->arg_begin();
-  llvm::Value* arr_vals = oarg++;
-  llvm::Value* arr_nulls = oarg++;
+  llvm::Value* arr_cols = oarg++;
   llvm::Value* o_count = oarg++;
 
   auto* outer_entry = llvm::BasicBlock::Create(ctx, "entry", outer_fn);
   builder.SetInsertPoint(outer_entry);
+  auto load_desc_field = [&](size_t u, unsigned field,
+                             llvm::Type* ty) -> llvm::Value* {
+    llvm::Value* gep = builder.CreateGEP(
+        col_desc_ty, arr_cols, {builder.getInt64(u), builder.getInt32(field)});
+    return builder.CreateLoad(ty, gep);
+  };
   std::vector<llvm::Value*> call_args;
   call_args.reserve(inner_params.size());
   for (size_t u = 0; u < k; ++u) {
-    call_args.push_back(builder.CreateLoad(
-        ptr_ty, builder.CreateGEP(ptr_ty, arr_vals, builder.getInt64(u))));
+    const JitColumnEncodingSpec& es = spec.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        call_args.push_back(load_desc_field(u, 0, ptr_ty));
+        break;
+      case JitColumnEncoding::kConstant:
+        call_args.push_back(load_desc_field(u, 3, i64));
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          call_args.push_back(load_desc_field(u, 0, ptr_ty));
+        }
+        call_args.push_back(load_desc_field(u, 3, i64));
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          call_args.push_back(load_desc_field(u, 0, ptr_ty));
+        }
+        call_args.push_back(load_desc_field(u, 2, ptr_ty));
+        call_args.push_back(load_desc_field(u, 3, i64));
+        break;
+    }
   }
   if (nullable_cols) {
     for (size_t u = 0; u < k; ++u) {
-      call_args.push_back(builder.CreateLoad(
-          ptr_ty, builder.CreateGEP(ptr_ty, arr_nulls, builder.getInt64(u))));
+      if (spec.column_encodings[u].has_nulls) {
+        call_args.push_back(load_desc_field(u, 1, ptr_ty));
+      }
     }
   }
   call_args.push_back(o_count);
@@ -3261,13 +3534,20 @@ JitBranchlessProgram::~JitBranchlessProgram() = default;
 
 std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
     const BytecodeProgram& program, const Schema& schema) {
+  return Compile(program, schema, {});
+}
+
+std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
+    const BytecodeProgram& program, const Schema& schema,
+    std::span<const JitColumnEncodingSpec> column_encodings) {
 #ifndef TINYLAMB_HAS_LLVM
   (void)program;
   (void)schema;
+  (void)column_encodings;
   return std::nullopt;
 #else
   std::optional<ValidatedProgram> validated =
-      ValidateForBranchlessJit(program, schema);
+      ValidateForBranchlessJit(program, schema, column_encodings);
   if (!validated) {
     return std::nullopt;
   }
@@ -3419,9 +3699,33 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
 #endif
 }
 
+std::optional<JitBranchlessProgram> JitBranchlessProgram::TryCompile(
+    const Expression& expr, const Schema& schema) {
+  return TryCompile(expr, schema, {});
+}
+
+std::optional<JitBranchlessProgram> JitBranchlessProgram::TryCompile(
+    const Expression& expr, const Schema& schema,
+    std::span<const JitColumnEncodingSpec> column_encodings) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  std::optional<BytecodeProgram> bc = BytecodeCompiler::Compile(expr, schema);
+  if (!bc) {
+    return std::nullopt;
+  }
+  return Compile(*bc, schema, column_encodings);
+}
+
 const std::vector<uint16_t>& JitBranchlessProgram::ReferencedColumns()
     const noexcept {
   return referenced_columns_;
+}
+
+const std::vector<JitColumnEncodingSpec>&
+JitBranchlessProgram::ColumnEncodings() const noexcept {
+  static const std::vector<JitColumnEncodingSpec> kEmpty;
+  return impl_ ? impl_->spec.column_encodings : kEmpty;
 }
 
 double JitBranchlessProgram::CompileMilliseconds() const noexcept {
@@ -3494,6 +3798,30 @@ bool JitBranchlessProgram::ProveOverflowFree(
                   .may_be_null = col.has_nulls,
                   .lo = col.min_value,
                   .hi = col.max_value};
+        } else if (col.encoding == JitColumnEncoding::kConstant ||
+                   (col.encoding == JitColumnEncoding::kForBitPack &&
+                    col.bit_width == 0)) {
+          slot = {.may_be_nonnull = true,
+                  .may_be_null = col.has_nulls,
+                  .lo = col.base_value,
+                  .hi = col.base_value};
+        } else if (col.encoding == JitColumnEncoding::kForBitPack &&
+                   col.bit_width < 63) {
+          const platform::Int128 max_delta =
+              (platform::Int128{1} << col.bit_width) - 1;
+          const platform::Int128 hi =
+              static_cast<platform::Int128>(col.base_value) + max_delta;
+          if (FitsI64(hi)) {
+            slot = {.may_be_nonnull = true,
+                    .may_be_null = col.has_nulls,
+                    .lo = col.base_value,
+                    .hi = static_cast<int64_t>(hi)};
+          } else {
+            slot = {.may_be_nonnull = true,
+                    .may_be_null = col.has_nulls,
+                    .lo = std::numeric_limits<int64_t>::min(),
+                    .hi = std::numeric_limits<int64_t>::max()};
+          }
         } else if (!col.has_bounds && col.has_nulls) {
           // Unbounded or all-null: must conservatively assume full INT64 range
           // unless caller provided bounds.
@@ -3907,6 +4235,134 @@ bool ByteSpansOverlap(const void* a, size_t a_bytes, const void* b,
   return a0 < b1 && b0 < a1;
 }
 
+bool ValidateRuntimeColumns(const ValidatedProgram& spec,
+                            std::span<const JitColumnInput> columns) noexcept {
+  if (columns.size() != spec.referenced_columns.size()) {
+    return false;
+  }
+  for (size_t u = 0; u < columns.size(); ++u) {
+    const JitColumnInput& col = columns[u];
+    const JitColumnEncodingSpec& expected = spec.column_encodings[u];
+    if (col.encoding != expected.encoding) {
+      return false;
+    }
+    if (!expected.has_nulls && col.has_nulls) {
+      return false;
+    }
+    if (col.has_nulls && col.nulls == nullptr) {
+      return false;
+    }
+    switch (col.encoding) {
+      case JitColumnEncoding::kFlat:
+        if (col.values == nullptr) {
+          return false;
+        }
+        break;
+      case JitColumnEncoding::kConstant:
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (col.bit_width != expected.bit_width) {
+          return false;
+        }
+        if (col.bit_width > 0 && col.packed_codes == nullptr) {
+          return false;
+        }
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (col.bit_width != expected.bit_width) {
+          return false;
+        }
+        if (col.bit_width > 0 && col.packed_codes == nullptr) {
+          return false;
+        }
+        if (col.dict_size > 0 && col.dict_values == nullptr) {
+          return false;
+        }
+        break;
+    }
+  }
+  return true;
+}
+
+bool InputColumnOverlaps(const JitColumnInput& col, size_t count,
+                         const void* out_ptr, size_t out_bytes) noexcept {
+  if (col.has_nulls && ByteSpansOverlap(col.nulls, count, out_ptr, out_bytes)) {
+    return true;
+  }
+  switch (col.encoding) {
+    case JitColumnEncoding::kFlat:
+      return ByteSpansOverlap(col.values, count * sizeof(int64_t), out_ptr,
+                              out_bytes);
+    case JitColumnEncoding::kConstant:
+      return false;
+    case JitColumnEncoding::kForBitPack:
+      if (col.bit_width > 0) {
+        const size_t packed_bytes =
+            ((count * static_cast<size_t>(col.bit_width)) + 7U) / 8U;
+        return ByteSpansOverlap(col.packed_codes, packed_bytes, out_ptr,
+                                out_bytes);
+      }
+      return false;
+    case JitColumnEncoding::kDictInt64:
+      if (col.bit_width > 0) {
+        const size_t packed_bytes =
+            ((count * static_cast<size_t>(col.bit_width)) + 7U) / 8U;
+        if (ByteSpansOverlap(col.packed_codes, packed_bytes, out_ptr,
+                             out_bytes)) {
+          return true;
+        }
+      }
+      if (col.dict_size > 0) {
+        return ByteSpansOverlap(
+            col.dict_values,
+            static_cast<size_t>(col.dict_size) * sizeof(int64_t), out_ptr,
+            out_bytes);
+      }
+      return false;
+  }
+  return false;
+}
+
+void FillColDescs(const ValidatedProgram& spec,
+                  std::span<const JitColumnInput> columns, size_t row_offset,
+                  bool any_input_nulls,
+                  JitBranchlessProgram::Impl::CompiledColDesc* out) noexcept {
+  for (size_t u = 0; u < columns.size(); ++u) {
+    const JitColumnInput& col = columns[u];
+    auto& desc = out[u];
+    desc = {};
+    switch (col.encoding) {
+      case JitColumnEncoding::kFlat:
+        desc.data_ptr = col.values + row_offset;
+        break;
+      case JitColumnEncoding::kConstant:
+        desc.base_or_dict_size = col.base_value;
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (col.bit_width > 0) {
+          desc.data_ptr =
+              col.packed_codes +
+              ((row_offset * static_cast<size_t>(col.bit_width)) / 8U);
+        }
+        desc.base_or_dict_size = col.base_value;
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (col.bit_width > 0) {
+          desc.data_ptr =
+              col.packed_codes +
+              ((row_offset * static_cast<size_t>(col.bit_width)) / 8U);
+        }
+        desc.dict_ptr = col.dict_size > 0 ? col.dict_values : &kDummyDictZero;
+        desc.base_or_dict_size = static_cast<int64_t>(col.dict_size);
+        break;
+    }
+    if (any_input_nulls && spec.column_encodings[u].has_nulls) {
+      desc.nulls_ptr =
+          col.has_nulls ? (col.nulls + row_offset) : kZeroNullSlice.data();
+    }
+  }
+}
+
 }  // namespace
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -3926,18 +4382,17 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     }
     return true;
   }
+  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+    return false;
+  }
   const size_t val_bytes = count * sizeof(int64_t);
   for (const JitColumnInput& col : columns) {
-    if (ByteSpansOverlap(col.values, val_bytes, out_values, val_bytes) ||
-        ByteSpansOverlap(col.values, val_bytes, out_nulls, count) ||
-        (col.has_nulls &&
-         (ByteSpansOverlap(col.nulls, count, out_values, val_bytes) ||
-          ByteSpansOverlap(col.nulls, count, out_nulls, count)))) {
+    if (InputColumnOverlaps(col, count, out_values, val_bytes) ||
+        InputColumnOverlaps(col, count, out_nulls, count)) {
       return false;
     }
   }
 
-  const size_t k = columns.size();
   bool any_input_nulls = false;
   for (const JitColumnInput& col : columns) {
     if (col.has_nulls) {
@@ -3950,19 +4405,16 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     *out_used_unchecked = unchecked;
   }
 
-  std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
-  std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
 
   if (!any_input_nulls) {
-    for (size_t u = 0; u < k; ++u) {
-      val_ptrs[u] = columns[u].values;
-    }
+    FillColDescs(impl_->spec, columns, 0, false, descs.data());
     uint8_t any_null = 0;
     uint8_t any_err = 0;
     const Impl::EvalFn fn =
         unchecked ? impl_->eval_nonnull_unchecked : impl_->eval_nonnull_checked;
-    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), out_values,
-       out_nulls, &any_null, &any_err);
+    fn(descs.data(), static_cast<uint64_t>(count), out_values, out_nulls,
+       &any_null, &any_err);
     if (out_has_any_null != nullptr) {
       *out_has_any_null = any_null != 0;
     }
@@ -3975,15 +4427,11 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
   size_t offset = 0;
   while (offset < count) {
     const size_t slice = std::min(count - offset, kZeroNullSliceRows);
-    for (size_t u = 0; u < k; ++u) {
-      val_ptrs[u] = columns[u].values + offset;
-      null_ptrs[u] = columns[u].has_nulls ? (columns[u].nulls + offset)
-                                          : kZeroNullSlice.data();
-    }
+    FillColDescs(impl_->spec, columns, offset, true, descs.data());
     uint8_t slice_null = 0;
     uint8_t slice_err = 0;
-    fn(val_ptrs.data(), null_ptrs.data(), static_cast<uint64_t>(slice),
-       out_values + offset, out_nulls + offset, &slice_null, &slice_err);
+    fn(descs.data(), static_cast<uint64_t>(slice), out_values + offset,
+       out_nulls + offset, &slice_null, &slice_err);
     if (slice_err != 0) {
       return false;
     }
@@ -4009,16 +4457,15 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
     }
     return true;
   }
-  const size_t val_bytes = count * sizeof(int64_t);
+  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+    return false;
+  }
   for (const JitColumnInput& col : columns) {
-    if (ByteSpansOverlap(col.values, val_bytes, out_keep, count) ||
-        (col.has_nulls &&
-         ByteSpansOverlap(col.nulls, count, out_keep, count))) {
+    if (InputColumnOverlaps(col, count, out_keep, count)) {
       return false;
     }
   }
 
-  const size_t k = columns.size();
   bool any_input_nulls = false;
   for (const JitColumnInput& col : columns) {
     if (col.has_nulls) {
@@ -4031,18 +4478,14 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
     *out_used_unchecked = unchecked;
   }
 
-  std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
-  std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
 
   if (!any_input_nulls) {
-    for (size_t u = 0; u < k; ++u) {
-      val_ptrs[u] = columns[u].values;
-    }
+    FillColDescs(impl_->spec, columns, 0, false, descs.data());
     uint8_t any_err = 0;
     const Impl::FilterFn fn = unchecked ? impl_->filter_nonnull_unchecked
                                         : impl_->filter_nonnull_checked;
-    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), out_keep,
-       &any_err);
+    fn(descs.data(), static_cast<uint64_t>(count), out_keep, &any_err);
     return any_err == 0;
   }
 
@@ -4051,14 +4494,10 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
   size_t offset = 0;
   while (offset < count) {
     const size_t slice = std::min(count - offset, kZeroNullSliceRows);
-    for (size_t u = 0; u < k; ++u) {
-      val_ptrs[u] = columns[u].values + offset;
-      null_ptrs[u] = columns[u].has_nulls ? (columns[u].nulls + offset)
-                                          : kZeroNullSlice.data();
-    }
+    FillColDescs(impl_->spec, columns, offset, true, descs.data());
     uint8_t slice_err = 0;
-    fn(val_ptrs.data(), null_ptrs.data(), static_cast<uint64_t>(slice),
-       out_keep + offset, &slice_err);
+    fn(descs.data(), static_cast<uint64_t>(slice), out_keep + offset,
+       &slice_err);
     if (slice_err != 0) {
       return false;
     }
@@ -4082,8 +4521,10 @@ bool JitBranchlessProgram::FilterFirstMatch(
     }
     return true;
   }
+  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+    return false;
+  }
 
-  const size_t k = columns.size();
   bool any_input_nulls = false;
   for (const JitColumnInput& col : columns) {
     if (col.has_nulls) {
@@ -4102,8 +4543,7 @@ bool JitBranchlessProgram::FilterFirstMatch(
                                 : (unchecked ? impl_->filter_nonnull_unchecked
                                              : impl_->filter_nonnull_checked);
 
-  std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
-  std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
   constexpr size_t kBallotLanes = 64;
   std::array<uint8_t, kBallotLanes> keep_buf{};
 
@@ -4116,16 +4556,9 @@ bool JitBranchlessProgram::FilterFirstMatch(
   size_t offset = 0;
   while (offset < count) {
     const size_t slice = std::min(count - offset, kBallotLanes);
-    for (size_t u = 0; u < k; ++u) {
-      val_ptrs[u] = columns[u].values + offset;
-      if (any_input_nulls) {
-        null_ptrs[u] = columns[u].has_nulls ? (columns[u].nulls + offset)
-                                            : kZeroNullSlice.data();
-      }
-    }
+    FillColDescs(impl_->spec, columns, offset, any_input_nulls, descs.data());
     uint8_t slice_err = 0;
-    fn(val_ptrs.data(), any_input_nulls ? null_ptrs.data() : nullptr,
-       static_cast<uint64_t>(slice), keep_buf.data(), &slice_err);
+    fn(descs.data(), static_cast<uint64_t>(slice), keep_buf.data(), &slice_err);
     if (slice_err != 0) {
       return false;
     }
