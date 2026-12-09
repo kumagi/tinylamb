@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "gtest/gtest.h"
@@ -701,6 +702,192 @@ TEST(OutOfLineStorageTest, StartupTruncatesUnsealedTailAndUnlinksOrphanBlob) {
     EXPECT_EQ(rows.Value()[0][0], StrVal(payload));
     reopened->DeleteAll();
   }
+}
+
+class ScopedMemoryBudgetGuard {
+ public:
+  ScopedMemoryBudgetGuard(size_t limit_bytes, size_t storage_limit_bytes = 0) {
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetTestKnobs();
+    budget.ResetForTest(limit_bytes, storage_limit_bytes,
+                        /*columnar_limit_bytes=*/0,
+                        /*check_rss_pressure=*/false);
+  }
+  ScopedMemoryBudgetGuard(const ScopedMemoryBudgetGuard&) = delete;
+  ScopedMemoryBudgetGuard& operator=(const ScopedMemoryBudgetGuard&) = delete;
+  ~ScopedMemoryBudgetGuard() {
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetTestKnobs();
+    budget.ResetForTest(ProcessMemoryBudget::kDefaultLimitBytes);
+  }
+};
+
+TEST(OutOfLineStorageTest, TightTxBudgetSpillsPendingReadsAndReleasesOnAbort) {
+  const std::string db_name = "ool_spill_abort_" + RandomString();
+  const std::string payload = MakePattern(160 * 1024, 17, /*include_nul=*/true);
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+  auto db_or = Database::Create(db_name);
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  std::unique_ptr<Database> db = db_or.MoveValue();
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_TRUE(
+        db->CreateTable(ctx, Schema("p", {Column("id", ValueType::kInt64),
+                                          Column("bin", ValueType::kBytes)}))
+            .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  OutOfLineStore* store = db->GetOutOfLineStore();
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(store->IoStats().pending_spill_bytes, 0U);
+  ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
+  while (tx_pressure.TryAdd(64 * 1024)) {
+  }
+
+  auto ctx = db->BeginContext();
+  auto tbl = ctx.GetTable("p").MoveValue();
+  auto pos_or =
+      tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), Value::Bytes(payload)}));
+  ASSERT_TRUE(pos_or.HasValue()) << pos_or.GetStatus();
+  const uint64_t spilled_during_txn = store->IoStats().pending_spill_bytes;
+  auto full_read = tbl->Read(ctx.txn_, pos_or.Value());
+  ASSERT_TRUE(full_read.HasValue()) << full_read.GetStatus();
+  OutOfLineValueId pending_id;
+  {
+    auto ref = ctx.txn_.GetPageManager()->GetPage(pos_or.Value().page_id, true);
+    ASSERT_TRUE(ref.HasValue());
+    auto refs = Row::ExtractOutOfLineRefs(
+        ref.Value()->body.row_page.LivePacked().View(pos_or.Value().slot),
+        tbl->GetSchema());
+    ASSERT_TRUE(refs.HasValue());
+    ASSERT_EQ(refs.Value().size(), 1U);
+    pending_id = refs.Value()[0].id;
+  }
+  auto partial_read = store->ReadRange(ctx.txn_.ID(), pending_id,
+                                       /*offset=*/50000, /*count=*/4096);
+  ASSERT_TRUE(partial_read.HasValue()) << partial_read.GetStatus();
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+
+  EXPECT_EQ(spilled_during_txn, payload.size());
+  EXPECT_EQ(full_read.Value()[1], Value::Bytes(payload));
+  EXPECT_EQ(partial_read.Value(), payload.substr(50000, 4096));
+  EXPECT_EQ(store->IoStats().pending_spill_bytes, 0U);
+  EXPECT_EQ(ProcessMemoryBudget::Global().TempBytesUsed(), 0U);
+  tx_pressure.ReleaseAll();
+  db->DeleteAll();
+}
+
+TEST(OutOfLineStorageTest,
+     TightTxBudgetSpilledValuePersistsAcrossCheckpointAndReopen) {
+  const std::string db_name = "ool_spill_ckpt_" + RandomString();
+  const std::string payload =
+      MakePattern(160 * 1024, 33, /*include_nul=*/false);
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+  {
+    auto db_or = Database::Create(db_name);
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+    std::unique_ptr<Database> db = db_or.MoveValue();
+    {
+      auto ctx = db->BeginContext();
+      ASSERT_TRUE(db->CreateTable(
+                        ctx, Schema("c", {Column("id", ValueType::kInt64),
+                                          Column("body", ValueType::kVarChar)}))
+                      .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    OutOfLineStore* store = db->GetOutOfLineStore();
+    ASSERT_NE(store, nullptr);
+    ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
+    while (tx_pressure.TryAdd(64 * 1024)) {
+    }
+
+    {
+      auto ctx = db->BeginContext();
+      auto tbl = ctx.GetTable("c").MoveValue();
+      auto pos =
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{1}), StrVal(payload)}));
+      ASSERT_TRUE(pos.HasValue()) << pos.GetStatus();
+      EXPECT_EQ(store->IoStats().pending_spill_bytes, payload.size());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      EXPECT_EQ(store->IoStats().pending_spill_bytes, payload.size());
+    }
+    ASSERT_TRUE(db->WriteCheckpoint(false).HasValue());
+
+    EXPECT_EQ(store->IoStats().pending_spill_bytes, 0U);
+    EXPECT_EQ(ProcessMemoryBudget::Global().TempBytesUsed(), 0U);
+    EXPECT_EQ(store->VerifyAll(), Status::kSuccess);
+    tx_pressure.ReleaseAll();
+    db->EmulateCrash();
+  }
+
+  {
+    auto reopened_or = Database::Create(db_name);
+    ASSERT_TRUE(reopened_or.HasValue()) << reopened_or.GetStatus();
+    std::unique_ptr<Database> reopened = reopened_or.MoveValue();
+    auto ctx = reopened->BeginReadOnlyContext();
+    auto rows = ExecCollect(*reopened, ctx, "SELECT id, body FROM c");
+
+    ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+    ASSERT_EQ(rows.Value().size(), 1U);
+    EXPECT_EQ(rows.Value()[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows.Value()[0][1], StrVal(payload));
+    EXPECT_EQ(reopened->GetOutOfLineStore()->IoStats().pending_spill_bytes, 0U);
+    reopened->DeleteAll();
+  }
+}
+
+TEST(OutOfLineStorageTest, WalOnlyRecoveryUnderTightTxBudgetSpillsAndRecovers) {
+  const std::string db_name = "ool_spill_rec_" + RandomString();
+  const std::string payload = MakePattern(160 * 1024, 51, /*include_nul=*/true);
+  {
+    auto db_or = Database::Create(db_name);
+    ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+    std::unique_ptr<Database> db = db_or.MoveValue();
+    {
+      auto ctx = db->BeginContext();
+      ASSERT_TRUE(
+          db->CreateTable(ctx, Schema("w", {Column("id", ValueType::kInt64),
+                                            Column("bin", ValueType::kBytes)}))
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      auto ctx = db->BeginContext();
+      auto tbl = ctx.GetTable("w").MoveValue();
+      ASSERT_TRUE(
+          tbl->Insert(ctx.txn_, Row({Value(int64_t{7}), Value::Bytes(payload)}))
+              .HasValue());
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+      ASSERT_EQ(ctx.txn_.CommitWait(), Status::kSuccess);
+    }
+    db->EmulateCrash();
+  }
+
+  ScopedMemoryBudgetGuard budget_guard(/*limit_bytes=*/12 * 1024 * 1024);
+  ProcessMemoryCharge tx_pressure(MemoryPoolKind::kTx);
+  ASSERT_TRUE(tx_pressure.TryAdd(1580 * 1024));
+  const uint64_t spill_bytes_before =
+      ProcessMemoryBudget::Global().TelemetrySnapshot().spill_bytes;
+  auto reopened_or = Database::Create(db_name);
+  ASSERT_TRUE(reopened_or.HasValue()) << reopened_or.GetStatus();
+  std::unique_ptr<Database> reopened = reopened_or.MoveValue();
+  OutOfLineStore* store = reopened->GetOutOfLineStore();
+  ASSERT_NE(store, nullptr);
+  const uint64_t spill_bytes_after =
+      ProcessMemoryBudget::Global().TelemetrySnapshot().spill_bytes;
+  tx_pressure.ReleaseAll();
+  auto ctx = reopened->BeginReadOnlyContext();
+  auto rows = ExecCollect(*reopened, ctx, "SELECT id, bin FROM w");
+
+  EXPECT_GE(spill_bytes_after - spill_bytes_before, payload.size());
+  ASSERT_TRUE(rows.HasValue()) << rows.GetStatus();
+  ASSERT_EQ(rows.Value().size(), 1U);
+  EXPECT_EQ(rows.Value()[0][0], Value(int64_t{7}));
+  EXPECT_EQ(rows.Value()[0][1], Value::Bytes(payload));
+  EXPECT_EQ(store->VerifyAll(), Status::kSuccess);
+  EXPECT_EQ(store->IoStats().pending_spill_bytes, 0U);
+  EXPECT_EQ(ProcessMemoryBudget::Global().TempBytesUsed(), 0U);
+  reopened->DeleteAll();
 }
 
 }  // namespace

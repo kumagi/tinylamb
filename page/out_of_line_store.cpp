@@ -110,6 +110,78 @@ Status ReadAllAt(int fd, void* buf, size_t len, uint64_t offset) {
   return Status::kSuccess;
 }
 
+void SubSaturating(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
+  if (delta == 0) {
+    return;
+  }
+  uint64_t cur = counter.load(std::memory_order_acquire);
+  while (cur > 0) {
+    const uint64_t next = cur > delta ? cur - delta : 0;
+    if (counter.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                      std::memory_order_acquire)) {
+      break;
+    }
+  }
+}
+
+Status WriteSpillAllAt(int fd, const void* buf, size_t len, uint64_t offset) {
+  const auto* p = static_cast<const char*>(buf);
+  size_t written = 0;
+  while (written < len) {
+    const ssize_t rc = platform::Pwrite(fd, p + written, len - written,
+                                        static_cast<int64_t>(offset + written));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == ENOSPC) {
+        return StatusError(
+            StatusCode::kNoSpace,
+            "no space left on device writing pending out-of-line spill file");
+      }
+      return StatusError(StatusCode::kIOError,
+                         "pwrite failed on pending out-of-line spill file");
+    }
+    if (rc == 0) {
+      return StatusError(StatusCode::kIOError,
+                         "short pwrite on pending out-of-line spill file");
+    }
+    written += static_cast<size_t>(rc);
+  }
+  return Status::kSuccess;
+}
+
+Status ReadSpillAllAt(int fd, void* buf, size_t len, uint64_t offset) {
+  if (len == 0) {
+    return Status::kSuccess;
+  }
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    return StatusError(
+        StatusCode::kIOError,
+        "injected spill I/O failure reading pending out-of-line value");
+  }
+  auto* p = static_cast<char*>(buf);
+  size_t read_bytes = 0;
+  while (read_bytes < len) {
+    const ssize_t rc =
+        platform::Pread(fd, p + read_bytes, len - read_bytes,
+                        static_cast<int64_t>(offset + read_bytes));
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return StatusError(StatusCode::kIOError,
+                         "pread failed on pending out-of-line spill file");
+    }
+    if (rc == 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "unexpected EOF reading pending out-of-line spill");
+    }
+    read_bytes += static_cast<size_t>(rc);
+  }
+  return Status::kSuccess;
+}
+
 int OpenBlobReadOnly(const std::string& path) {
   platform::OpenFlags flags;
   flags.mode = platform::OpenMode::kReadOnly;
@@ -156,6 +228,103 @@ auto& GetOrInitSegmentMeta(SegmentMap& map, uint64_t seg_id) {
 }
 
 }  // namespace
+
+struct OutOfLineStore::PendingSpillFile {
+  int fd{-1};
+  uint64_t next_offset{0};
+  size_t reserved_temp_bytes{0};
+  uint64_t active_spill_bytes{0};
+  std::shared_ptr<std::atomic<uint64_t>> store_pending_spill_bytes;
+
+  PendingSpillFile() = default;
+  PendingSpillFile(int f,
+                   std::shared_ptr<std::atomic<uint64_t>> counter) noexcept
+      : fd(f), store_pending_spill_bytes(std::move(counter)) {}
+  PendingSpillFile(const PendingSpillFile&) = delete;
+  PendingSpillFile& operator=(const PendingSpillFile&) = delete;
+  ~PendingSpillFile() {
+    if (fd >= 0) {
+      platform::ReleaseFile(fd);
+      fd = -1;
+    }
+    if (reserved_temp_bytes > 0) {
+      ProcessMemoryBudget::Global().ReleaseTempBytes(reserved_temp_bytes);
+      reserved_temp_bytes = 0;
+    }
+    if (store_pending_spill_bytes != nullptr && active_spill_bytes > 0) {
+      SubSaturating(*store_pending_spill_bytes, active_spill_bytes);
+      active_spill_bytes = 0;
+    }
+  }
+
+  Status Append(std::string_view data, uint64_t* out_offset) {
+    if (fd < 0) {
+      return StatusError(StatusCode::kIOError,
+                         "pending out-of-line spill file is not open");
+    }
+    if (data.empty()) {
+      *out_offset = next_offset;
+      return Status::kSuccess;
+    }
+    auto& budget = ProcessMemoryBudget::Global();
+    const size_t temp_limit = budget.TempLimitBytes();
+    if (!budget.TryReserveTempBytes(data.size(), temp_limit)) {
+      return StatusError(StatusCode::kNoSpace,
+                         "temporary spill disk limit exceeded for pending "
+                         "out-of-line value");
+    }
+    const uint64_t write_offset = next_offset;
+    constexpr size_t kSliceBytes = 64 * 1024;
+    size_t pos = 0;
+    while (pos < data.size()) {
+      if (budget.ConsumeInjectedSpillIoFailure()) {
+        budget.ReleaseTempBytes(data.size());
+        return StatusError(
+            StatusCode::kIOError,
+            "injected spill I/O failure writing pending out-of-line value");
+      }
+      const size_t n = std::min<size_t>(kSliceBytes, data.size() - pos);
+      const Status ws =
+          WriteSpillAllAt(fd, data.data() + pos, n, write_offset + pos);
+      if (ws != Status::kSuccess) {
+        budget.ReleaseTempBytes(data.size());
+        return ws;
+      }
+      pos += n;
+    }
+    next_offset += data.size();
+    reserved_temp_bytes += data.size();
+    active_spill_bytes += data.size();
+    if (store_pending_spill_bytes != nullptr) {
+      store_pending_spill_bytes->fetch_add(data.size(),
+                                           std::memory_order_relaxed);
+    }
+    budget.RecordSpillBytes(data.size());
+    *out_offset = write_offset;
+    return Status::kSuccess;
+  }
+};
+
+StatusOr<std::shared_ptr<OutOfLineStore::PendingSpillFile>>
+OutOfLineStore::OpenPendingSpillFile() const {
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
+    return StatusError(
+        StatusCode::kIOError,
+        "injected spill I/O failure opening pending out-of-line spill file");
+  }
+  const int fd = platform::OpenUnlinkedTempFile(
+      ProcessMemoryBudget::ResolveTempDirectory());
+  if (fd < 0) {
+    if (errno == ENOSPC) {
+      return StatusError(
+          StatusCode::kNoSpace,
+          "no space left on device creating pending out-of-line spill file");
+    }
+    return StatusError(StatusCode::kIOError,
+                       "failed to create pending out-of-line spill file");
+  }
+  return std::make_shared<PendingSpillFile>(fd, pending_spill_bytes_);
+}
 
 OutOfLineStore::OutOfLineStore(std::string db_name)
     : db_name_(std::move(db_name)) {}
@@ -231,14 +400,38 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
   entry.chunk_count = chunk_count;
   entry.whole_crc32c = whole_crc;
   entry.chunks.reserve(chunk_count);
-  size_t pos = 0;
-  for (uint32_t i = 0; i < chunk_count; ++i) {
-    const size_t n = std::min<size_t>(chunk_size, payload.size() - pos);
-    MemChunk chunk;
-    chunk.data.assign(payload.data() + pos, n);
-    chunk.crc32c = Crc32cOf(chunk.data.data(), chunk.data.size());
-    entry.chunks.push_back(std::move(chunk));
-    pos += n;
+
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const bool keep_resident =
+      !force_spill && entry.tx_charge.TryAddWithReclaim(payload.size());
+
+  if (keep_resident) {
+    size_t pos = 0;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+      const size_t n = std::min<size_t>(chunk_size, payload.size() - pos);
+      MemChunk chunk;
+      chunk.data.assign(payload.data() + pos, n);
+      chunk.length = static_cast<uint32_t>(n);
+      chunk.crc32c = Crc32cOf(chunk.data.data(), chunk.data.size());
+      entry.chunks.push_back(std::move(chunk));
+      pos += n;
+    }
+  } else {
+    ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, spill_file,
+                     OpenPendingSpillFile());
+    uint64_t base_offset = 0;
+    RETURN_IF_FAIL(spill_file->Append(payload, &base_offset));
+    entry.spill_file = std::move(spill_file);
+    size_t pos = 0;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+      const size_t n = std::min<size_t>(chunk_size, payload.size() - pos);
+      MemChunk chunk;
+      chunk.spill_offset = base_offset + pos;
+      chunk.length = static_cast<uint32_t>(n);
+      chunk.crc32c = Crc32cOf(payload.data() + pos, n);
+      entry.chunks.push_back(std::move(chunk));
+      pos += n;
+    }
   }
 
   auto entry_sp = std::make_shared<MemValueEntry>(std::move(entry));
@@ -280,8 +473,17 @@ uint64_t OutOfLineStore::CurrentCommitEpoch() const {
 }
 
 void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  pending_by_txn_.erase(txn_id);
+  std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
+                     OutOfLineValueIdHash>
+      dropped;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    if (const auto it = pending_by_txn_.find(txn_id);
+        it != pending_by_txn_.end()) {
+      dropped = std::move(it->second);
+      pending_by_txn_.erase(it);
+    }
+  }
 }
 
 std::shared_ptr<const OutOfLineGenerationPin> OutOfLineStore::AcquirePin() {
@@ -456,16 +658,40 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
     out.reserve(count);
     uint64_t cur = offset;
     uint64_t rem = count;
+    std::string spill_buf;
     for (uint32_t c = first_chunk; c <= last_chunk && rem > 0; ++c) {
       const MemChunk& mc = mem_snap->chunks[c];
-      const uint32_t crc = Crc32cOf(mc.data.data(), mc.data.size());
-      if (crc != mc.crc32c) {
-        return StatusError(StatusCode::kCorrupt,
-                           "in-memory out-of-line chunk CRC32C mismatch");
+      std::string_view chunk_view;
+      if (mem_snap->spill_file != nullptr) {
+        if (mem_snap->spill_file->fd < 0) {
+          return StatusError(StatusCode::kCorrupt,
+                             "closed pending spill file for out-of-line value");
+        }
+        spill_buf.resize(mc.length);
+        RETURN_IF_FAIL(ReadSpillAllAt(mem_snap->spill_file->fd,
+                                      spill_buf.data(), mc.length,
+                                      mc.spill_offset));
+        const uint32_t crc = Crc32cOf(spill_buf.data(), spill_buf.size());
+        if (crc != mc.crc32c) {
+          return StatusError(StatusCode::kCorrupt,
+                             "spilled out-of-line chunk CRC32C mismatch");
+        }
+        chunk_view = spill_buf;
+      } else {
+        const uint32_t crc = Crc32cOf(mc.data.data(), mc.data.size());
+        if (crc != mc.crc32c) {
+          return StatusError(StatusCode::kCorrupt,
+                             "in-memory out-of-line chunk CRC32C mismatch");
+        }
+        chunk_view = mc.data;
       }
       const size_t in_chunk = static_cast<size_t>(cur % mem_snap->chunk_size);
-      const size_t take = std::min<size_t>(rem, mc.data.size() - in_chunk);
-      out.append(mc.data.data() + in_chunk, take);
+      if (in_chunk > chunk_view.size()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-line chunk shorter than offset");
+      }
+      const size_t take = std::min<size_t>(rem, chunk_view.size() - in_chunk);
+      out.append(chunk_view.data() + in_chunk, take);
       chunks_read_.fetch_add(1, std::memory_order_relaxed);
       bytes_read_.fetch_add(take, std::memory_order_relaxed);
       cur += take;
@@ -546,17 +772,87 @@ Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
                                           const OutOfLineValueId& id,
                                           uint32_t chunk_no,
                                           std::string_view payload) {
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  auto& pending = recovery_staging_[owner][id];
-  const auto it = pending.chunks.find(chunk_no);
-  if (it != pending.chunks.end()) {
-    if (it->second != payload) {
+  std::shared_ptr<PendingSpillFile> existing_spill_file;
+  uint64_t dup_spill_offset = 0;
+  uint32_t dup_length = 0;
+  uint32_t dup_crc = 0;
+  bool verify_dup_spill = false;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    if (const auto oit = recovery_staging_.find(owner);
+        oit != recovery_staging_.end()) {
+      if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
+        if (const auto cit = vit->second.chunks.find(chunk_no);
+            cit != vit->second.chunks.end()) {
+          const RecoveryChunk& existing = cit->second;
+          if (!existing.spilled) {
+            if (existing.data != payload) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "conflicting duplicate WAL value chunk");
+            }
+            return Status::kSuccess;
+          }
+          existing_spill_file = vit->second.spill_file;
+          dup_spill_offset = existing.spill_offset;
+          dup_length = existing.length;
+          dup_crc = existing.crc32c;
+          verify_dup_spill = true;
+        } else {
+          existing_spill_file = vit->second.spill_file;
+        }
+      }
+    }
+  }
+
+  const uint32_t payload_crc = Crc32cOf(payload.data(), payload.size());
+  if (verify_dup_spill) {
+    if (dup_length != payload.size() || dup_crc != payload_crc ||
+        existing_spill_file == nullptr || existing_spill_file->fd < 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "conflicting duplicate WAL value chunk");
+    }
+    std::string existing_bytes(dup_length, '\0');
+    RETURN_IF_FAIL(ReadSpillAllAt(existing_spill_file->fd,
+                                  existing_bytes.data(), dup_length,
+                                  dup_spill_offset));
+    if (existing_bytes != payload) {
       return StatusError(StatusCode::kCorrupt,
                          "conflicting duplicate WAL value chunk");
     }
     return Status::kSuccess;
   }
-  pending.chunks.emplace(chunk_no, std::string(payload));
+
+  RecoveryChunk rc;
+  rc.length = static_cast<uint32_t>(payload.size());
+  rc.crc32c = payload_crc;
+
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const bool keep_resident =
+      !force_spill && rc.tx_charge.TryAddWithReclaim(payload.size());
+  std::shared_ptr<PendingSpillFile> spill_file_to_store;
+  if (keep_resident) {
+    rc.data.assign(payload.data(), payload.size());
+  } else {
+    spill_file_to_store = existing_spill_file;
+    if (spill_file_to_store == nullptr) {
+      ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, opened,
+                       OpenPendingSpillFile());
+      spill_file_to_store = std::move(opened);
+    }
+    uint64_t spill_offset = 0;
+    RETURN_IF_FAIL(spill_file_to_store->Append(payload, &spill_offset));
+    rc.spill_offset = spill_offset;
+    rc.spilled = true;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    auto& pending = recovery_staging_[owner][id];
+    if (spill_file_to_store != nullptr && pending.spill_file == nullptr) {
+      pending.spill_file = std::move(spill_file_to_store);
+    }
+    pending.chunks.emplace(chunk_no, std::move(rc));
+  }
   return Status::kSuccess;
 }
 
@@ -567,7 +863,9 @@ Status OutOfLineStore::SealRecoveryValue(
     return StatusError(StatusCode::kCorrupt, "invalid WAL ValueSeal metadata");
   }
   // Check idempotent replay against an already-committed value (e.g. WAL
-  // overlapping checkpoint).
+  // overlapping checkpoint) and extract staged chunks under dir_mu_ so all
+  // verification, CRC32C, and spill I/O run outside dir_mu_.
+  RecoveryPending staged_pending;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
     if (const auto dit = committed_disk_.find(id);
@@ -582,7 +880,10 @@ Status OutOfLineStore::SealRecoveryValue(
       }
       if (const auto oit = recovery_staging_.find(owner);
           oit != recovery_staging_.end()) {
-        oit->second.erase(id);
+        if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
+          staged_pending = std::move(vit->second);
+          oit->second.erase(vit);
+        }
       }
       return Status::kSuccess;
     }
@@ -597,56 +898,104 @@ Status OutOfLineStore::SealRecoveryValue(
       }
       if (const auto oit = recovery_staging_.find(owner);
           oit != recovery_staging_.end()) {
-        oit->second.erase(id);
+        if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
+          staged_pending = std::move(vit->second);
+          oit->second.erase(vit);
+        }
       }
       return Status::kSuccess;
     }
+    const auto oit = recovery_staging_.find(owner);
+    if (oit == recovery_staging_.end()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "WAL ValueSeal missing staged chunks");
+    }
+    const auto vit = oit->second.find(id);
+    if (vit == oit->second.end()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "WAL ValueSeal missing staged value chunks");
+    }
+    staged_pending = std::move(vit->second);
+    oit->second.erase(vit);
+    if (oit->second.empty()) {
+      recovery_staging_.erase(oit);
+    }
   }
 
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  const auto oit = recovery_staging_.find(owner);
-  if (oit == recovery_staging_.end()) {
-    return StatusError(StatusCode::kCorrupt,
-                       "WAL ValueSeal missing staged chunks");
-  }
-  const auto vit = oit->second.find(id);
-  if (vit == oit->second.end()) {
-    return StatusError(StatusCode::kCorrupt,
-                       "WAL ValueSeal missing staged value chunks");
-  }
-  auto& staged = vit->second.chunks;
+  auto& staged = staged_pending.chunks;
   if (staged.size() != chunk_count) {
     return StatusError(StatusCode::kCorrupt,
                        "WAL ValueSeal chunk count mismatch");
   }
+  const bool any_spilled = staged_pending.spill_file != nullptr;
   MemValueEntry entry;
   entry.total_length = total_length;
   entry.chunk_size = chunk_size;
   entry.chunk_count = chunk_count;
   entry.whole_crc32c = whole_crc32c;
   entry.chunks.reserve(chunk_count);
+
   uint64_t sum_len = 0;
   Crc32c whole_hasher;
+  std::string read_buf;
   for (uint32_t i = 0; i < chunk_count; ++i) {
     const auto cit = staged.find(i);
     if (cit == staged.end()) {
       return StatusError(StatusCode::kCorrupt, "WAL ValueSeal missing chunk");
     }
-    const std::string& data = cit->second;
-    if (i + 1 < chunk_count && data.size() != chunk_size) {
+    RecoveryChunk& rc = cit->second;
+    if (i + 1 < chunk_count && rc.length != chunk_size) {
       return StatusError(StatusCode::kCorrupt,
                          "non-final WAL value chunk length mismatch");
     }
-    if (data.empty() || data.size() > chunk_size) {
+    if (rc.length == 0 || rc.length > chunk_size) {
       return StatusError(StatusCode::kCorrupt,
                          "invalid WAL value chunk length");
     }
-    sum_len += data.size();
-    whole_hasher.Update(data.data(), data.size());
-    MemChunk mc;
-    mc.crc32c = Crc32cOf(data.data(), data.size());
-    mc.data = std::move(cit->second);
-    entry.chunks.push_back(std::move(mc));
+    sum_len += rc.length;
+    if (rc.spilled) {
+      if (staged_pending.spill_file == nullptr ||
+          staged_pending.spill_file->fd < 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "missing spill file for recovered WAL chunk");
+      }
+      read_buf.resize(rc.length);
+      RETURN_IF_FAIL(ReadSpillAllAt(staged_pending.spill_file->fd,
+                                    read_buf.data(), rc.length,
+                                    rc.spill_offset));
+      if (Crc32cOf(read_buf.data(), read_buf.size()) != rc.crc32c) {
+        return StatusError(StatusCode::kCorrupt,
+                           "spilled recovery WAL chunk CRC32C mismatch");
+      }
+      whole_hasher.Update(read_buf.data(), read_buf.size());
+      MemChunk mc;
+      mc.spill_offset = rc.spill_offset;
+      mc.length = rc.length;
+      mc.crc32c = rc.crc32c;
+      entry.chunks.push_back(std::move(mc));
+    } else {
+      whole_hasher.Update(rc.data.data(), rc.data.size());
+      if (any_spilled) {
+        uint64_t spill_offset = 0;
+        RETURN_IF_FAIL(
+            staged_pending.spill_file->Append(rc.data, &spill_offset));
+        rc.data.clear();
+        rc.data.shrink_to_fit();
+        rc.tx_charge.ReleaseAll();
+        MemChunk mc;
+        mc.spill_offset = spill_offset;
+        mc.length = rc.length;
+        mc.crc32c = rc.crc32c;
+        entry.chunks.push_back(std::move(mc));
+      } else {
+        rc.tx_charge.TransferTo(entry.tx_charge, rc.tx_charge.Bytes());
+        MemChunk mc;
+        mc.data = std::move(rc.data);
+        mc.length = rc.length;
+        mc.crc32c = rc.crc32c;
+        entry.chunks.push_back(std::move(mc));
+      }
+    }
   }
   if (sum_len != total_length) {
     return StatusError(StatusCode::kCorrupt,
@@ -656,16 +1005,25 @@ Status OutOfLineStore::SealRecoveryValue(
     return StatusError(StatusCode::kCorrupt,
                        "WAL ValueSeal whole CRC32C mismatch");
   }
-  entry.commit_epoch = ++commit_epoch_;
-  committed_mem_.emplace(
-      id, std::make_shared<const MemValueEntry>(std::move(entry)));
-  oit->second.erase(vit);
+  if (any_spilled) {
+    entry.spill_file = std::move(staged_pending.spill_file);
+  }
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    entry.commit_epoch = ++commit_epoch_;
+    committed_mem_.emplace(
+        id, std::make_shared<const MemValueEntry>(std::move(entry)));
+  }
   return Status::kSuccess;
 }
 
 void OutOfLineStore::DiscardRecoveryStaging() {
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  recovery_staging_.clear();
+  decltype(recovery_staging_) dropped;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    dropped = std::move(recovery_staging_);
+    recovery_staging_.clear();
+  }
 }
 
 Status OutOfLineStore::AppendFrameToSegment(
@@ -693,6 +1051,62 @@ Status OutOfLineStore::AppendFrameToSegment(
   RETURN_IF_FAIL(WriteAllAt(sfd.fd, frame.data(), frame.size(), offset));
   *out_crc = crc;
   *out_frame_len = static_cast<uint32_t>(frame.size());
+  return Status::kSuccess;
+}
+
+Status OutOfLineStore::AppendSpilledFrameToSegment(
+    uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
+    uint32_t chunk_no, int spill_fd, uint64_t spill_offset,
+    uint32_t payload_len, uint32_t expected_payload_crc, uint32_t* out_crc,
+    uint32_t* out_frame_len) const {
+  if (spill_fd < 0) {
+    return StatusError(StatusCode::kCorrupt,
+                       "closed pending spill file during segment pack");
+  }
+  const std::string path = SegmentPath(segment_id);
+  const ScopedFd sfd(OpenBlobReadWriteCreate(path));
+  if (sfd.fd < 0) {
+    return StatusError(StatusCode::kIOError,
+                       "failed to open blob segment for append: " + path);
+  }
+  std::string header;
+  header.reserve(kFrameHeaderBytes);
+  AppendU32(&header, kFrameMagic);
+  header.push_back(static_cast<char>(kFrameVersion));
+  header.append(reinterpret_cast<const char*>(id.bytes.data()),
+                OutOfLineValueId::kByteSize);
+  AppendU32(&header, chunk_no);
+  AppendU32(&header, payload_len);
+  RETURN_IF_FAIL(WriteAllAt(sfd.fd, header.data(), header.size(), offset));
+
+  Crc32c frame_hasher;
+  frame_hasher.Update(header.data() + 4, header.size() - 4);
+  Crc32c payload_hasher;
+
+  constexpr size_t kStreamBufBytes = 64 * 1024;
+  std::string buf(std::min<size_t>(kStreamBufBytes, payload_len), '\0');
+  size_t copied = 0;
+  while (copied < payload_len) {
+    const size_t n = std::min<size_t>(buf.size(), payload_len - copied);
+    RETURN_IF_FAIL(
+        ReadSpillAllAt(spill_fd, buf.data(), n, spill_offset + copied));
+    payload_hasher.Update(buf.data(), n);
+    frame_hasher.Update(buf.data(), n);
+    RETURN_IF_FAIL(
+        WriteAllAt(sfd.fd, buf.data(), n, offset + kFrameHeaderBytes + copied));
+    copied += n;
+  }
+  if (payload_hasher.Finalize() != expected_payload_crc) {
+    return StatusError(StatusCode::kCorrupt,
+                       "spilled out-of-line chunk CRC32C mismatch on pack");
+  }
+  const uint32_t frame_crc = frame_hasher.Finalize();
+  char footer[kFrameFooterBytes];
+  std::memcpy(footer, &frame_crc, sizeof(frame_crc));
+  RETURN_IF_FAIL(WriteAllAt(sfd.fd, footer, sizeof(footer),
+                            offset + kFrameHeaderBytes + payload_len));
+  *out_crc = frame_crc;
+  *out_frame_len = static_cast<uint32_t>(kFrameOverheadBytes + payload_len);
   return Status::kSuccess;
 }
 
@@ -757,8 +1171,10 @@ Status OutOfLineStore::PackCommittedToSegments() {
     disk.commit_epoch = mem.commit_epoch;
     disk.chunks.reserve(mem.chunks.size());
     for (uint32_t c = 0; c < mem.chunks.size(); ++c) {
-      const std::string& payload = mem.chunks[c].data;
-      const size_t frame_bytes = kFrameOverheadBytes + payload.size();
+      const MemChunk& mc = mem.chunks[c];
+      const size_t payload_len =
+          mem.spill_file != nullptr ? mc.length : mc.data.size();
+      const size_t frame_bytes = kFrameOverheadBytes + payload_len;
       if (cur_seg == 0 ||
           (cur_offset > 0 && cur_offset + frame_bytes > seg_cap)) {
         if (cur_seg != 0) {
@@ -770,13 +1186,19 @@ Status OutOfLineStore::PackCommittedToSegments() {
       }
       uint32_t crc = 0;
       uint32_t written_len = 0;
-      RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, id, c, payload,
-                                          &crc, &written_len));
+      if (mem.spill_file != nullptr) {
+        RETURN_IF_FAIL(AppendSpilledFrameToSegment(
+            cur_seg, cur_offset, id, c, mem.spill_file->fd, mc.spill_offset,
+            mc.length, mc.crc32c, &crc, &written_len));
+      } else {
+        RETURN_IF_FAIL(AppendFrameToSegment(cur_seg, cur_offset, id, c, mc.data,
+                                            &crc, &written_len));
+      }
       ChunkLoc loc;
       loc.segment_id = cur_seg;
       loc.offset = cur_offset;
       loc.frame_length = written_len;
-      loc.payload_length = static_cast<uint32_t>(payload.size());
+      loc.payload_length = static_cast<uint32_t>(payload_len);
       loc.crc32c = crc;
       disk.chunks.push_back(loc);
       cur_offset += written_len;
@@ -1039,14 +1461,22 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
   }
 
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
-    next_segment_id_ = next_seg;
-    active_segment_id_ = active_seg;
-    segments_ = std::move(loaded_segs);
-    committed_disk_ = std::move(loaded_vals);
-    committed_mem_.clear();
-    pending_by_txn_.clear();
-    recovery_staging_.clear();
+    decltype(committed_mem_) dropped_committed_mem;
+    decltype(pending_by_txn_) dropped_pending;
+    decltype(recovery_staging_) dropped_recovery;
+    {
+      std::lock_guard<std::mutex> lock(dir_mu_);
+      next_segment_id_ = next_seg;
+      active_segment_id_ = active_seg;
+      segments_ = std::move(loaded_segs);
+      committed_disk_ = std::move(loaded_vals);
+      dropped_committed_mem = std::move(committed_mem_);
+      dropped_pending = std::move(pending_by_txn_);
+      dropped_recovery = std::move(recovery_staging_);
+      committed_mem_.clear();
+      pending_by_txn_.clear();
+      recovery_staging_.clear();
+    }
   }
 
   // Startup cleanup: truncate crash-leftover unsealed tail bytes on referenced
@@ -1127,15 +1557,23 @@ void OutOfLineStore::SweepOrphanSegments() {
 
 void OutOfLineStore::ResetInMemory() {
   {
-    std::lock_guard<std::mutex> lock(dir_mu_);
-    next_segment_id_ = 1;
-    active_segment_id_ = 0;
-    commit_epoch_ = 0;
-    segments_.clear();
-    committed_disk_.clear();
-    committed_mem_.clear();
-    pending_by_txn_.clear();
-    recovery_staging_.clear();
+    decltype(committed_mem_) dropped_committed_mem;
+    decltype(pending_by_txn_) dropped_pending;
+    decltype(recovery_staging_) dropped_recovery;
+    {
+      std::lock_guard<std::mutex> lock(dir_mu_);
+      next_segment_id_ = 1;
+      active_segment_id_ = 0;
+      commit_epoch_ = 0;
+      segments_.clear();
+      committed_disk_.clear();
+      dropped_committed_mem = std::move(committed_mem_);
+      dropped_pending = std::move(pending_by_txn_);
+      dropped_recovery = std::move(recovery_staging_);
+      committed_mem_.clear();
+      pending_by_txn_.clear();
+      recovery_staging_.clear();
+    }
   }
   auto& reg = GetDeferredUnlinkRegistry();
   std::lock_guard<std::mutex> lock(reg.mu);
@@ -1409,7 +1847,7 @@ OutOfLineIoStatsSnapshot OutOfLineStore::IoStats() const noexcept {
   s.logical_bytes_written =
       logical_bytes_written_.load(std::memory_order_relaxed);
   s.wal_payload_bytes = wal_payload_bytes_.load(std::memory_order_relaxed);
-  s.pending_spill_bytes = pending_spill_bytes_.load(std::memory_order_relaxed);
+  s.pending_spill_bytes = pending_spill_bytes_->load(std::memory_order_relaxed);
   s.initial_pack_bytes = initial_pack_bytes_.load(std::memory_order_relaxed);
   s.gc_relocated_bytes = gc_relocated_bytes_.load(std::memory_order_relaxed);
   s.directory_bytes_written =
@@ -1422,7 +1860,6 @@ OutOfLineIoStatsSnapshot OutOfLineStore::IoStats() const noexcept {
 void OutOfLineStore::ResetIoStats() noexcept {
   logical_bytes_written_.store(0, std::memory_order_relaxed);
   wal_payload_bytes_.store(0, std::memory_order_relaxed);
-  pending_spill_bytes_.store(0, std::memory_order_relaxed);
   initial_pack_bytes_.store(0, std::memory_order_relaxed);
   gc_relocated_bytes_.store(0, std::memory_order_relaxed);
   directory_bytes_written_.store(0, std::memory_order_relaxed);
