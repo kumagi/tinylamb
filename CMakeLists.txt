@@ -11,7 +11,8 @@ option(TINYLAMB_ENABLE_WARNINGS "Enable compiler warnings" ON)
 option(TINYLAMB_ENABLE_PEDANTIC_WARNINGS
        "Enable additional strict compiler warnings" ON)
 option(TINYLAMB_ENABLE_CONVERSION_WARNINGS
-       "Enable noisy implicit numeric conversion warnings" OFF)
+       "Enable noisy implicit numeric conversion warnings (requires TINYLAMB_ENABLE_WARNINGS=ON, TINYLAMB_ENABLE_PEDANTIC_WARNINGS=ON, GCC/Clang)"
+       OFF)
 option(TINYLAMB_ENABLE_SANITIZERS "Build with AddressSanitizer and UBSan" OFF)
 option(TINYLAMB_ENABLE_COVERAGE "Build with coverage instrumentation" OFF)
 option(TINYLAMB_ENABLE_GOOGLESQL
@@ -20,8 +21,25 @@ option(TINYLAMB_ENABLE_LLVM_JIT "Build LLVM ORC expression kernels" ON)
 option(TINYLAMB_ENABLE_FUZZ "Build libFuzzer targets" OFF)
 option(TINYLAMB_ENABLE_TSAN "Build with ThreadSanitizer" OFF)
 option(TINYLAMB_TSAN_DETECT_DEADLOCKS
-       "Run TSan tests with detect_deadlocks=1 (lock-order inversion detection)" OFF)
+       "Run TSan tests with detect_deadlocks=1 (lock-order inversion detection; requires TINYLAMB_ENABLE_TSAN=ON)"
+       OFF)
 option(TINYLAMB_ENABLE_LTO "Enable IPO/LTO for Release builds" OFF)
+
+if(TINYLAMB_TSAN_DETECT_DEADLOCKS AND NOT TINYLAMB_ENABLE_TSAN)
+    message(FATAL_ERROR
+            "TINYLAMB_TSAN_DETECT_DEADLOCKS=ON requires TINYLAMB_ENABLE_TSAN=ON")
+endif()
+if(TINYLAMB_ENABLE_CONVERSION_WARNINGS)
+    if(NOT TINYLAMB_ENABLE_WARNINGS OR NOT TINYLAMB_ENABLE_PEDANTIC_WARNINGS)
+        message(FATAL_ERROR
+                "TINYLAMB_ENABLE_CONVERSION_WARNINGS=ON requires "
+                "TINYLAMB_ENABLE_WARNINGS=ON and TINYLAMB_ENABLE_PEDANTIC_WARNINGS=ON")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        message(FATAL_ERROR
+                "TINYLAMB_ENABLE_CONVERSION_WARNINGS=ON requires GCC or Clang")
+    endif()
+endif()
 
 # Centralized third-party versions (M6.6).
 # 1.17.0: the 1.14 gtest-printers.h `(CharType)*` template argument does not

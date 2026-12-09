@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -55,9 +56,35 @@ void LsmIndexIterator::Clear() {
 }
 
 LsmIndexIterator::~LsmIndexIterator() = default;
-LsmIndexIterator::LsmIndexIterator(LsmIndexIterator&&) noexcept = default;
-LsmIndexIterator& LsmIndexIterator::operator=(LsmIndexIterator&&) noexcept =
-    default;
+LsmIndexIterator::LsmIndexIterator(LsmIndexIterator&& other) noexcept
+    : stable_leaf_cache_(other.stable_leaf_cache_),
+      idx_(other.idx_),
+      tree_(other.tree_),
+      txn_(other.txn_),
+      entries_(std::move(other.entries_)),
+      emitted_(std::move(other.emitted_)),
+      scan_cursor_(std::move(other.scan_cursor_)),
+      valid_(other.valid_),
+      status_(other.status_) {
+  other.Clear();
+}
+LsmIndexIterator& LsmIndexIterator::operator=(
+    LsmIndexIterator&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  stable_leaf_cache_ = other.stable_leaf_cache_;
+  idx_ = other.idx_;
+  tree_ = other.tree_;
+  txn_ = other.txn_;
+  entries_ = std::move(other.entries_);
+  emitted_ = std::move(other.emitted_);
+  scan_cursor_ = std::move(other.scan_cursor_);
+  valid_ = other.valid_;
+  status_ = other.status_;
+  other.Clear();
+  return *this;
+}
 
 LsmIndexIterator::LsmIndexIterator(LsmIndex* tree, Transaction* txn,
                                    std::string_view begin, std::string_view end,
@@ -311,9 +338,14 @@ StatusOr<std::vector<std::string>> LsmIndex::ScanPartitionBoundaries(
                                          &status);
   RETURN_IF_FAIL(status);
   constexpr size_t kKeysPerVirtualLeaf = 128;
-  const size_t step =
-      std::max<size_t>(1, leaves_per_partition) * kKeysPerVirtualLeaf;
+  const size_t clamped_leaves =
+      std::min(std::max<size_t>(1, leaves_per_partition),
+               std::numeric_limits<size_t>::max() / kKeysPerVirtualLeaf);
+  const size_t step = clamped_leaves * kKeysPerVirtualLeaf;
   std::vector<std::string> boundaries;
+  if (step >= entries.size()) {
+    return boundaries;
+  }
   // The loop visits every step-th entry and emits at most one boundary per
   // visited entry, so the tight bound is entries.size()/step (step >= 1).
   boundaries.reserve((entries.size() / step) + 1);

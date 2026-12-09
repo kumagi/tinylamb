@@ -26,6 +26,8 @@ SHARDS = [
     "RankedMasksA", "RankedMasksB",
 ]
 GOAL_RE = re.compile(r"^\s*def\s+([A-Za-z0-9_'./]+\.Goal)\s*:\s*Prop\b")
+GOAL_PENDING_COLON_RE = re.compile(r"^\s*def\s+([A-Za-z0-9_'./]+\.Goal)\s*:\s*$")
+GOAL_PENDING_HEAD_RE = re.compile(r"^\s*def\s+([A-Za-z0-9_'./]+\.Goal)\s*$")
 FULL_GOAL_RE = re.compile(rf"{re.escape(PREFIX)}[A-Za-z0-9_'./]+\.Goal")
 
 
@@ -39,26 +41,55 @@ def display_path(path: Path) -> str:
 def goal_inventory() -> set[str]:
     goals: set[str] = set()
     for path in sorted(GOAL_DIR.glob("*.lean")):
-        if path.name == "Boundaries.lean":
-            continue
-        namespaces: list[str] = []
+        scopes: list[tuple[str, str | None]] = []
+        pending_goal: tuple[str, bool] | None = None
         for raw in path.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
+            line = raw.split("--", 1)[0].strip()
+            if not line:
+                continue
+            if pending_goal is not None:
+                suffix, has_colon = pending_goal
+                pending_goal = None
+                if (has_colon and re.match(r"^Prop\b", line)) or (
+                    not has_colon and re.match(r"^:\s*Prop\b", line)
+                ):
+                    ns_parts = [name for kind, name in scopes if kind == "namespace" and name]
+                    full = ".".join([*ns_parts, suffix])
+                    if not full.startswith(PREFIX):
+                        raise ValueError(f"{path}: Goal outside prefix: {full}")
+                    goals.add(full)
+                    continue
             if line.startswith("namespace "):
-                namespaces.append(line.removeprefix("namespace ").strip())
+                scopes.append(("namespace", line.removeprefix("namespace ").strip()))
+            elif line == "section" or line.startswith("section "):
+                sec_name = line.removeprefix("section").strip() or None
+                scopes.append(("section", sec_name))
+            elif line == "end":
+                if not scopes:
+                    raise ValueError(f"{path}: unbalanced bare end")
+                scopes.pop()
             elif line.startswith("end "):
                 ended = line.removeprefix("end ").strip()
-                if not namespaces or namespaces[-1] != ended:
-                    raise ValueError(f"{path}: unbalanced namespace end {ended!r}")
-                namespaces.pop()
+                if not scopes or scopes[-1][1] != ended:
+                    raise ValueError(f"{path}: unbalanced scope end {ended!r}")
+                scopes.pop()
             else:
                 match = GOAL_RE.match(line)
                 if match:
                     suffix = match.group(1)
-                    full = ".".join([*namespaces, suffix])
+                    ns_parts = [name for kind, name in scopes if kind == "namespace" and name]
+                    full = ".".join([*ns_parts, suffix])
                     if not full.startswith(PREFIX):
                         raise ValueError(f"{path}: Goal outside prefix: {full}")
                     goals.add(full)
+                else:
+                    m_colon = GOAL_PENDING_COLON_RE.match(line)
+                    if m_colon:
+                        pending_goal = (m_colon.group(1), True)
+                    else:
+                        m_head = GOAL_PENDING_HEAD_RE.match(line)
+                        if m_head:
+                            pending_goal = (m_head.group(1), False)
     return goals
 
 

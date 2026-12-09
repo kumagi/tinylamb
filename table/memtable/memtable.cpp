@@ -339,7 +339,8 @@ Status MemTable::Put(const Row& r, bool sync) try {
     if (v.type != ValueType::kNull && v.type != ValueType::kInt64 &&
         v.type != ValueType::kVarChar && v.type != ValueType::kDouble &&
         v.type != ValueType::kDate && v.type != ValueType::kArray &&
-        v.type != ValueType::kBytes) {
+        v.type != ValueType::kBytes && v.type != ValueType::kStruct &&
+        v.type != ValueType::kNumeric) {
       return Status::kUnknownType;
     }
   }
@@ -463,9 +464,36 @@ Status MemTable::Sync(std::vector<char>* blob_out,
                       std::vector<uint32_t>* row_run_out,
                       size_t* generation_out,
                       std::vector<uint8_t>* deleted_out) try {
+  // Reject same-thread re-entrant Sync (e.g. from inside a durability
+  // callback) rather than self-deadlocking on flush_mutex_.
+  const std::thread::id self_tid = std::this_thread::get_id();
+  if (sync_owner_thread_.load(std::memory_order_acquire) == self_tid) {
+    if (blob_out != nullptr) {
+      blob_out->clear();
+    }
+    if (key_run_out != nullptr) {
+      key_run_out->clear();
+    }
+    if (row_run_out != nullptr) {
+      row_run_out->clear();
+    }
+    if (deleted_out != nullptr) {
+      deleted_out->clear();
+    }
+    return StatusError(StatusCode::kConflicts,
+                       "re-entrant MemTable::Sync from durability callback");
+  }
   // One drain across all shards at a time; concurrent Sync waits for the
   // current flush to finish entirely (matches previous external contract).
   std::scoped_lock flush_lk(flush_mutex_);
+  struct SyncOwnerGuard {
+    std::atomic<std::thread::id>* owner;
+    ~SyncOwnerGuard() {
+      owner->store(std::thread::id{}, std::memory_order_release);
+    }
+  };
+  sync_owner_thread_.store(self_tid, std::memory_order_release);
+  SyncOwnerGuard owner_guard{&sync_owner_thread_};
 
   // Phase 1: O(1)-per-shard critical sections seal every non-empty shard.
   // Writers only ever contend here, briefly, on their own shard.
@@ -648,14 +676,22 @@ Status MemTable::Sync(std::vector<char>* blob_out,
       deleted_out->clear();
     }
   };
-  // flush_mutex_ is held, so this read is ordered against
-  // SetDurabilityCallback's store; (fn, ctx) are always a matched pair.
-  if (durability_fn_ != nullptr) {
+  // Snapshot (fn, ctx) under the leaf durability_mu_ and release before
+  // invoking fn so the callback may call SetDurabilityCallback without
+  // self-deadlocking.
+  DurabilityFn durability_fn = nullptr;
+  void* durability_ctx = nullptr;
+  {
+    std::scoped_lock cb_lk(durability_mu_);
+    durability_fn = durability_fn_;
+    durability_ctx = durability_ctx_;
+  }
+  if (durability_fn != nullptr) {
     try {
       // blob_out is std::vector<char>: data() is already char*, so the cast
       // only adds const. No type punning, alignment or endian assumption.
-      durability_fn_(reinterpret_cast<const char*>(blob_out->data()),
-                     blob_out->size(), durability_ctx_);
+      durability_fn(reinterpret_cast<const char*>(blob_out->data()),
+                    blob_out->size(), durability_ctx);
     } catch (const std::exception& e) {
       clear_outputs();
       return StatusError(

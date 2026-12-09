@@ -111,6 +111,9 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
     col.SetInterval(c.IsInterval());
     col.SetCollation(c.GetCollation());
     col.SetTextDomain(c.GetTextDomain());
+    if (c.IsVector()) {
+      col.SetVectorDimension(c.VectorDimension());
+    }
     cols.push_back(std::move(col));
   }
   return Schema(std::string(schema.Name()), std::move(cols));
@@ -793,9 +796,11 @@ void ExtractColumnsFromStore(
             reinterpret_cast<const uint8_t*>(col.for16_codes.data()),
             col.for16_codes.size() * sizeof(uint16_t));
       }
-      col_bytes += col.nulls.size() + col.varchar_bytes.size() +
-                   (col.varchar_ends.size() * sizeof(uint32_t)) +
-                   (col.for16_codes.size() * sizeof(uint16_t));
+      col_bytes +=
+          col.nulls.size() + col.varchar_bytes.size() +
+          (col.varchar_ends.size() * sizeof(uint32_t)) +
+          (col.for16_codes.size() * sizeof(uint16_t)) +
+          (col.pax_native != nullptr ? col.pax_native->EncodedBytes() : 0);
       row_base += rc;
     }
 
@@ -1269,7 +1274,14 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         full_pax_ready_.store(true, std::memory_order_release);
         return nullptr;
     }
-    lst_cols.emplace_back(ColumnName(std::string(col.Name().name)), vt);
+    Column lst_col(ColumnName(std::string(col.Name().name)), vt);
+    lst_col.SetInterval(col.IsInterval());
+    lst_col.SetCollation(col.GetCollation());
+    lst_col.SetTextDomain(col.GetTextDomain());
+    if (col.IsVector()) {
+      lst_col.SetVectorDimension(col.VectorDimension());
+    }
+    lst_cols.push_back(std::move(lst_col));
   }
   const Schema lst_schema(std::string(table_schema.Name()), std::move(lst_cols),
                           0, 1);
@@ -1501,9 +1513,9 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         return resident;
       }
       if (backing_tlcs->IsPaged()) {
-        if (max_bytes == LSTableStore::kBuildByteLimit) {
-          table.NoteLSTableCapacityRejected(generation);
-        }
+        // A resident miss on a paged TLCS (e.g. mmap-only tier or transient
+        // open-time budget miss) is not a permanent capacity verdict for the
+        // generation; GetOrBuildLSTableStore still checks explicit byte limits.
         return nullptr;
       }
     } else {
@@ -1821,11 +1833,11 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
             !mem_charge->TryAddWithReclaim(restored_raw_bytes)) {
           if (estimated_bytes > effective_max_bytes) {
             remember_projection_limit();
-          }
-          if (projection == nullptr &&
-              max_bytes == LSTableStore::kBuildByteLimit &&
-              table.LayoutGeneration() == generation) {
-            table.NoteLSTableCapacityRejected(generation);
+            if (projection == nullptr &&
+                max_bytes == LSTableStore::kBuildByteLimit &&
+                table.LayoutGeneration() == generation) {
+              table.NoteLSTableCapacityRejected(generation);
+            }
           }
           return nullptr;
         }
@@ -2693,18 +2705,22 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
   }
 
+  // Always record schema-level metadata regardless of row count or projection.
+  for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+    store->has_unsigned_column =
+        store->has_unsigned_column || schema.GetColumn(i).IsUnsigned();
+  }
+  std::optional<Schema> lst_schema = ConvertToLSTableSchema(schema);
+  if (lst_schema.has_value()) {
+    store->lstable_schema = *lst_schema;
+  }
+
   // Also build a PaxChunk for up to one row group (1024 rows) so
   // native PaxChunk metadata / codecs are materialized on the store.
   try {
-    std::optional<Schema> lst_schema = ConvertToLSTableSchema(schema);
     constexpr size_t kMaxPaxSampleRows = PaxChunk::kRowGroupSize;
     if (lst_schema.has_value() && projection == nullptr &&
         store->total_rows <= kMaxPaxSampleRows) {
-      store->lstable_schema = *lst_schema;
-      for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-        store->has_unsigned_column =
-            store->has_unsigned_column || schema.GetColumn(i).IsUnsigned();
-      }
       MemTable mem(*lst_schema);
       int64_t row_id = 0;
       for (const LSTablePageBlock& blk : store->blocks) {
@@ -2820,6 +2836,10 @@ namespace {
 void CopyColumnBlockView(const LSTableColumnBlock& src,
                          const LSTableColumnDictionary* dst_dict,
                          LSTableColumnBlock* dst) noexcept {
+  dst->nulls.clear();
+  dst->varchar_bytes.clear();
+  dst->varchar_ends.clear();
+  dst->for16_codes.clear();
   dst->type = src.type;
   dst->is_unsigned = src.is_unsigned;
   dst->has_null = src.has_null;
@@ -2922,6 +2942,13 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
   if (transient_out == nullptr) {
     return nullptr;
   }
+  auto transient_charge =
+      std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kQuery);
+  if (decoded->charged_bytes > 0 &&
+      !transient_charge->TryAddWithReclaim(decoded->charged_bytes)) {
+    return nullptr;
+  }
+  decoded->memory_charge = std::move(transient_charge);
   transient_out->push_back(std::move(decoded));
   return &transient_out->back()->block;
 }
@@ -2948,6 +2975,8 @@ const LSTablePageBlock* LSTableStore::MaterializeBlockView(
   dst_b.identity_slots = src_b.identity_slots;
   if (!src_b.identity_slots) {
     dst_b.slots = src_b.slots;
+  } else {
+    dst_b.slots.clear();
   }
   if (dst_b.columns.size() != src_b.columns.size() ||
       dst_b.columns.Stored().size() != src_b.columns.Stored().size()) {
@@ -2993,6 +3022,9 @@ const LSTablePageBlock* LSTableStore::MaterializeBlockView(
       }
     }
   } else {
+    for (LSTableColumnBlock& col : dst_b.columns.Stored()) {
+      col = LSTableColumnBlock{};
+    }
     for (const slot_t c : needed_cols) {
       if (!materialize_col(c)) {
         return nullptr;
@@ -3032,6 +3064,31 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   }
   store->memory_charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
+  const size_t nblocks = layout->block_row_counts.size();
+  size_t view_bytes = nblocks * sizeof(LSTablePageBlock);
+  for (size_t c = 0; c < col_count; ++c) {
+    const auto& entry = columns[c];
+    if (!entry) {
+      continue;
+    }
+    if (entry->blocks.size() != nblocks) {
+      return nullptr;
+    }
+    for (const std::string& s : entry->dictionary.entries) {
+      view_bytes += sizeof(std::string) + s.size();
+    }
+  }
+  for (size_t bi = 0; bi < nblocks; ++bi) {
+    const bool identity_slots = bi < layout->block_identity_slots.size()
+                                    ? (layout->block_identity_slots[bi] != 0)
+                                    : true;
+    if (!identity_slots && bi < layout->block_slots.size()) {
+      view_bytes += layout->block_slots[bi].size() * sizeof(slot_t);
+    }
+  }
+  if (view_bytes > 0 && !store->memory_charge->TryAddWithReclaim(view_bytes)) {
+    return nullptr;
+  }
   store->page_ids = layout->page_ids;
   store->flat_page_to_block = layout->flat_page_to_block;
   store->page_to_block = layout->page_to_block;
@@ -3067,14 +3124,10 @@ std::shared_ptr<const LSTableStore> AssembleLSTableStoreView(
   store->column_min_int.assign(col_count, std::numeric_limits<int64_t>::max());
   store->column_max_int.assign(col_count, std::numeric_limits<int64_t>::min());
 
-  const size_t nblocks = layout->block_row_counts.size();
   for (size_t c = 0; c < col_count; ++c) {
     const auto& entry = columns[c];
     if (!entry) {
       continue;
-    }
-    if (entry->blocks.size() != nblocks) {
-      return nullptr;
     }
     store->column_has_null[c] = entry->has_null ? 1 : 0;
     store->column_is_monotonic[c] = entry->is_monotonic ? 1 : 0;

@@ -324,96 +324,65 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Build(
   }
   VectorColumnStatistics stats;
   stats.dim = dim;
-  stats.total_rows = payloads.size();
 
-  // Decode and normalize all non-null, non-zero vectors (keeping exact counts).
-  std::vector<std::vector<float>> unit_vecs;
-  std::vector<float> tmp;
-  for (const auto& opt : payloads) {
-    if (!opt.has_value()) {
-      ++stats.null_count;
-      continue;
-    }
-    uint16_t rdim = 0;
-    RETURN_IF_FAIL(DecodeVectorPayload(*opt, &rdim, &tmp));
-    if (rdim != dim) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "vector dimension mismatch in statistics build");
-    }
-    std::vector<float> u;
-    if (!NormalizeUnit(tmp, &u)) {
-      ++stats.zero_count;
-      continue;
-    }
-    unit_vecs.push_back(std::move(u));
-  }
-
-  if (unit_vecs.empty() || byte_budget <= kHeaderBytes ||
-      max_sample_rows == 0) {
-    return stats;
-  }
   const size_t per_c = PerCentroidBytes(dim);
-  const size_t max_k_by_budget = (byte_budget - kHeaderBytes) / per_c;
-  if (max_k_by_budget == 0) {
-    return stats;
-  }
+  const size_t max_k_by_budget =
+      byte_budget > kHeaderBytes ? (byte_budget - kHeaderBytes) / per_c : 0;
 
-  // Reservoir-style deterministic sample for centroid learning.
-  std::mt19937_64 rng(seed);
-  std::vector<std::vector<float>> sample_vecs;
-  if (unit_vecs.size() > max_sample_rows) {
-    std::vector<size_t> sample_idx(unit_vecs.size());
-    for (size_t i = 0; i < unit_vecs.size(); ++i) {
-      sample_idx[i] = i;
+  // Bounded reservoir sample of normalized non-zero vectors (O(max_sample_rows
+  // * dim) memory instead of materializing all rows).
+  if (max_k_by_budget > 0 && max_sample_rows > 0 && !payloads.empty()) {
+    std::mt19937_64 rng(seed);
+    std::vector<std::vector<float>> sample_vecs;
+    sample_vecs.reserve(std::min(payloads.size(), max_sample_rows));
+    std::vector<float> tmp;
+    uint64_t seen_valid = 0;
+    for (const auto& opt : payloads) {
+      if (!opt.has_value()) {
+        continue;
+      }
+      uint16_t rdim = 0;
+      RETURN_IF_FAIL(DecodeVectorPayload(*opt, &rdim, &tmp));
+      if (rdim != dim) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "vector dimension mismatch in statistics build");
+      }
+      std::vector<float> u;
+      if (!NormalizeUnit(tmp, &u)) {
+        continue;
+      }
+      if (sample_vecs.size() < max_sample_rows) {
+        sample_vecs.push_back(std::move(u));
+      } else {
+        std::uniform_int_distribution<uint64_t> pick(0, seen_valid);
+        const uint64_t j = pick(rng);
+        if (j < max_sample_rows) {
+          sample_vecs[static_cast<size_t>(j)] = std::move(u);
+        }
+      }
+      ++seen_valid;
     }
-    std::shuffle(sample_idx.begin(), sample_idx.end(), rng);
-    sample_idx.resize(max_sample_rows);
-    sample_vecs.reserve(sample_idx.size());
-    for (const size_t idx : sample_idx) {
-      sample_vecs.push_back(unit_vecs[idx]);
-    }
-  } else {
-    sample_vecs = unit_vecs;
-  }
-  stats.sample_count = sample_vecs.size();
-
-  std::vector<std::vector<float>> centers =
-      LearnCentroids(dim, sample_vecs, max_k_by_budget, &rng);
-  const size_t actual_k = centers.size();
-
-  // Fix FP32 centroids, then assign ALL visible non-zero rows to compute exact
-  // per-centroid counts, max Euclidean radii, and 8-bin distance histograms.
-  stats.centroids.resize(actual_k);
-  for (size_t c = 0; c < actual_k; ++c) {
-    stats.centroids[c].center = std::move(centers[c]);
-  }
-  std::vector<std::pair<size_t, double>> full_assign;
-  full_assign.reserve(unit_vecs.size());
-  for (const auto& v : unit_vecs) {
-    size_t best_c = 0;
-    double best_d = EuclidDist(v, stats.centroids[0].center);
-    for (size_t c = 1; c < actual_k; ++c) {
-      const double d = EuclidDist(v, stats.centroids[c].center);
-      if (d < best_d) {
-        best_d = d;
-        best_c = c;
+    if (!sample_vecs.empty()) {
+      stats.sample_count = sample_vecs.size();
+      std::vector<std::vector<float>> centers =
+          LearnCentroids(dim, sample_vecs, max_k_by_budget, &rng);
+      stats.centroids.resize(centers.size());
+      for (size_t c = 0; c < centers.size(); ++c) {
+        stats.centroids[c].center = std::move(centers[c]);
       }
     }
-    auto& cs = stats.centroids[best_c];
-    ++cs.count;
-    cs.max_euclid_dist = std::max(cs.max_euclid_dist, best_d);
-    full_assign.emplace_back(best_c, best_d);
   }
-  for (const auto& [c, d] : full_assign) {
-    auto& cs = stats.centroids[c];
-    size_t bin = 0;
-    if (cs.max_euclid_dist > 0.0) {
-      const double frac = std::clamp(d / cs.max_euclid_dist, 0.0, 1.0);
-      bin = std::min<size_t>(
-          VectorCentroidStats::kHistogramBins - 1,
-          static_cast<size_t>(frac * VectorCentroidStats::kHistogramBins));
+
+  // Pass 1 (streaming): compute exact total_rows, null_count, zero_count,
+  // per-centroid counts, and max Euclidean radii in O(dim) working memory.
+  for (const auto& opt : payloads) {
+    RETURN_IF_FAIL(stats.AccumulateRow(opt));
+  }
+  // Pass 2 (streaming): populate exact 8-bin distance histograms.
+  if (!stats.centroids.empty()) {
+    for (const auto& opt : payloads) {
+      RETURN_IF_FAIL(stats.AccumulateHistogramRow(opt));
     }
-    ++cs.hist_bins[bin];
   }
   return stats;
 }
@@ -428,12 +397,10 @@ double VectorColumnStatistics::EstimateCosineRangeSelectivity(
   if (!NormalizeUnit(query, &q_unit)) {
     return 0.0;  // Zero query vector produces NaN cosine distance.
   }
-  const uint64_t invalid_rows = null_count + zero_count;
-  const uint64_t valid_rows =
-      invalid_rows >= total_rows ? 0 : total_rows - invalid_rows;
-  if (valid_rows == 0) {
+  if (null_count >= total_rows || zero_count >= total_rows - null_count) {
     return 0.0;
   }
+  const uint64_t valid_rows = total_rows - null_count - zero_count;
   if (cosine_threshold >= 2.0) {
     return static_cast<double>(valid_rows) / static_cast<double>(total_rows);
   }
@@ -446,7 +413,8 @@ double VectorColumnStatistics::EstimateCosineRangeSelectivity(
   }
   double estimated_matches = 0.0;
   for (const VectorCentroidStats& cs : centroids) {
-    if (cs.count == 0) {
+    if (cs.count == 0 || !std::isfinite(cs.max_euclid_dist) ||
+        cs.max_euclid_dist < 0.0) {
       continue;
     }
     const double d_qc = EuclidDist(q_unit, cs.center);
@@ -527,12 +495,21 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Deserialize(
     return StatusError(StatusCode::kCorrupt,
                        "corrupt VectorColumnStatistics header");
   }
-  if (data.size() !=
-      static_cast<size_t>(ncentroids) * PerCentroidBytes(s.dim)) {
+  if (s.null_count > s.total_rows ||
+      s.zero_count > s.total_rows - s.null_count) {
+    return StatusError(StatusCode::kCorrupt,
+                       "inconsistent row counts in VectorColumnStatistics");
+  }
+  const uint64_t valid_rows = s.total_rows - s.null_count - s.zero_count;
+  const uint64_t expected_payload_bytes =
+      static_cast<uint64_t>(ncentroids) *
+      static_cast<uint64_t>(PerCentroidBytes(s.dim));
+  if (static_cast<uint64_t>(data.size()) != expected_payload_bytes) {
     return StatusError(StatusCode::kCorrupt,
                        "corrupt VectorColumnStatistics payload length");
   }
   s.centroids.resize(ncentroids);
+  uint64_t total_centroid_rows = 0;
   for (uint32_t c = 0; c < ncentroids; ++c) {
     auto& cs = s.centroids[c];
     cs.center.resize(s.dim);
@@ -549,11 +526,33 @@ StatusOr<VectorColumnStatistics> VectorColumnStatistics::Deserialize(
     if (!ReadPod(&data, &cs.count) || !ReadPod(&data, &cs.max_euclid_dist)) {
       return StatusError(StatusCode::kCorrupt, "truncated centroid stats");
     }
+    if (!std::isfinite(cs.max_euclid_dist) || cs.max_euclid_dist < 0.0) {
+      return StatusError(StatusCode::kCorrupt, "invalid centroid radius");
+    }
+    if (cs.count > valid_rows - total_centroid_rows) {
+      return StatusError(StatusCode::kCorrupt,
+                         "centroid row counts exceed valid rows");
+    }
+    total_centroid_rows += cs.count;
+    uint64_t hist_sum = 0;
     for (uint64_t& b : cs.hist_bins) {
       if (!ReadPod(&data, &b)) {
         return StatusError(StatusCode::kCorrupt, "truncated histogram bin");
       }
+      if (b > cs.count - hist_sum) {
+        return StatusError(StatusCode::kCorrupt,
+                           "histogram bin counts exceed centroid count");
+      }
+      hist_sum += b;
     }
+    if (hist_sum != cs.count) {
+      return StatusError(StatusCode::kCorrupt,
+                         "histogram bin sum does not match centroid count");
+    }
+  }
+  if (ncentroids > 0 && total_centroid_rows != valid_rows) {
+    return StatusError(StatusCode::kCorrupt,
+                       "centroid row count sum does not match valid rows");
   }
   return s;
 }

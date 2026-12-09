@@ -112,8 +112,10 @@ bool IsKnownPgBackendMessageType(char type) {
 
 ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
                           const std::atomic<bool>* stopping = nullptr,
-                          bool require_command_complete = false) {
+                          bool require_command_complete = false,
+                          bool require_data_row = false) {
   bool saw_command_complete = false;
+  bool saw_data_row = false;
   std::string input;
   const auto deadline =
       stopping == nullptr
@@ -170,11 +172,19 @@ ReadStatus ReadUntilReady(SocketFd fd, bool* server_error,
         *server_error = true;
       } else if (type == 'C') {
         saw_command_complete = true;
+      } else if (type == 'D') {
+        if (length < 6) {
+          return ReadStatus::kError;
+        }
+        saw_data_row = true;
       }
       cursor += 1 + length;
       if (type == 'Z') {
         if (require_command_complete && !*server_error &&
             !saw_command_complete) {
+          return ReadStatus::kError;
+        }
+        if (require_data_row && !*server_error && !saw_data_row) {
           return ReadStatus::kError;
         }
         return ReadStatus::kReady;
@@ -360,7 +370,8 @@ int main(int argc, char** argv) {
             break;
           }
           const ReadStatus status = ReadUntilReady(
-              fd, &server_error, &stopping, /*require_command_complete=*/true);
+              fd, &server_error, &stopping, /*require_command_complete=*/true,
+              /*require_data_row=*/true);
           if (status == ReadStatus::kStopped) {
             break;
           }

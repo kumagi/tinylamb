@@ -5488,4 +5488,267 @@ TEST(PostgresServerExtraTest, VectorOidPgTypeAndExtendedQueryWireFormats) {
   }
 }
 
+TEST(PostgresServerExtraTest,
+     PipelinedValidFramesExceedingSingleMessageLimitAreNotDropped) {
+  const std::string path = "pg_extra_pipeline_cap_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.max_message_bytes = 256;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    std::jthread server_thread([&] { server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int fd = ConnectClient(server.BoundPort());
+    ASSERT_GE(fd, 0);
+    FdGuard guard(fd);
+
+    constexpr int kCount = 40;
+    std::string burst;
+    for (int i = 0; i < kCount; ++i) {
+      burst += QueryMessage("SELECT " + std::to_string(i) + ";");
+    }
+    ASSERT_GT(burst.size(), options.max_message_bytes + 5);
+    ASSERT_TRUE(SendAll(fd, burst));
+
+    for (int i = 0; i < kCount; ++i) {
+      const std::string reply = ReadUntilReady(fd);
+      ASSERT_EQ(ReadyForQueryStatus(reply), 'I')
+          << "frame " << i << ": " << reply;
+      EXPECT_EQ(reply.find("54000"), std::string::npos) << reply;
+    }
+
+    server.RequestStop();
+    server_thread.join();
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest,
+     CancelRequestWhileIdleDoesNotDestroySuspendedPortal) {
+  const std::string path = "pg_extra_cancel_portal_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    std::jthread server_thread([&] { server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const auto connect_raw = [&]() -> int {
+      const int s = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+      if (s < 0) {
+        return -1;
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(server.BoundPort());
+      if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+          connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(s);
+        return -1;
+      }
+      return s;
+    };
+    const auto frame = [](char type, const std::string& body) {
+      std::string msg;
+      msg.push_back(type);
+      pgwire::AppendUint32(&msg, static_cast<uint32_t>(body.size() + 4));
+      msg += body;
+      return msg;
+    };
+
+    const int fd = connect_raw();
+    ASSERT_GE(fd, 0);
+    FdGuard guard(fd);
+    std::string startup;
+    pgwire::AppendUint32(&startup, 0);
+    pgwire::AppendUint32(&startup, pgwire::kProtocolVersion30);
+    startup.append("user\0tinylamb\0\0", 15);
+    const auto len = static_cast<uint32_t>(startup.size());
+    startup[0] = static_cast<char>((len >> 24U) & 0xffU);
+    startup[1] = static_cast<char>((len >> 16U) & 0xffU);
+    startup[2] = static_cast<char>((len >> 8U) & 0xffU);
+    startup[3] = static_cast<char>(len & 0xffU);
+    ASSERT_TRUE(SendAll(fd, startup));
+    const std::string greeting = ReadUntilReady(fd);
+    ASSERT_EQ(ReadyForQueryStatus(greeting), 'I');
+
+    uint32_t backend_pid = 0;
+    uint32_t backend_secret = 0;
+    size_t pos = 0;
+    while (pos + 5 <= greeting.size()) {
+      const char t = greeting[pos];
+      const uint32_t flen = pgwire::ReadUint32(greeting, pos + 1).Value();
+      if (t == 'K' && flen == 12) {
+        backend_pid = pgwire::ReadUint32(greeting, pos + 5).Value();
+        backend_secret = pgwire::ReadUint32(greeting, pos + 9).Value();
+      }
+      pos += 1 + flen;
+    }
+    ASSERT_NE(backend_secret, 0U);
+
+    ASSERT_TRUE(
+        SendAll(fd, QueryMessage("CREATE TABLE cp (id INT64); "
+                                 "INSERT INTO cp VALUES (1), (2), (3);")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'I');
+    ASSERT_TRUE(SendAll(fd, QueryMessage("BEGIN;")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(fd)), 'T');
+
+    std::string parse_body("s1\0SELECT id FROM cp ORDER BY id\0", 33);
+    pgwire::AppendUint16(&parse_body, 0);
+    std::string bind_body("p1\0s1\0", 6);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    pgwire::AppendUint16(&bind_body, 0);
+    std::string exec1("p1\0", 3);
+    pgwire::AppendUint32(&exec1, 1);
+
+    ASSERT_TRUE(SendAll(fd, frame('P', parse_body) + frame('B', bind_body) +
+                                frame('E', exec1) + frame('S', {})));
+    const std::string first_fetch = ReadUntilReady(fd);
+    ASSERT_EQ(ReadyForQueryStatus(first_fetch), 'T');
+    ASSERT_NE(first_fetch.find('s'), std::string::npos);
+
+    {
+      const int cfd = connect_raw();
+      ASSERT_GE(cfd, 0);
+      FdGuard cg(cfd);
+      std::string cancel_pkt;
+      pgwire::AppendUint32(&cancel_pkt, 16);
+      pgwire::AppendUint32(&cancel_pkt, pgwire::kCancelRequestCode);
+      pgwire::AppendUint32(&cancel_pkt, backend_pid);
+      pgwire::AppendUint32(&cancel_pkt, backend_secret);
+      ASSERT_TRUE(SendAll(cfd, cancel_pkt));
+      pollfd pfd{.fd = cfd, .events = POLLIN, .revents = 0};
+      ASSERT_GT(poll(&pfd, 1, 5000), 0);
+      char ignored = 0;
+      ASSERT_EQ(recv(cfd, &ignored, 1, 0), 0);
+    }
+
+    std::string exec_rest("p1\0", 3);
+    pgwire::AppendUint32(&exec_rest, 0);
+    ASSERT_TRUE(SendAll(fd, frame('E', exec_rest) + frame('S', {})));
+    const std::string second_fetch = ReadUntilReady(fd);
+
+    EXPECT_EQ(ReadyForQueryStatus(second_fetch), 'T') << second_fetch;
+    EXPECT_EQ(second_fetch.find("57014"), std::string::npos) << second_fetch;
+    EXPECT_NE(second_fetch.find("SELECT 3"), std::string::npos) << second_fetch;
+
+    server.RequestStop();
+    server_thread.join();
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
+TEST(PostgresServerExtraTest,
+     PasswordMessageWithEmbeddedNulReturnsProtocolErrorWithoutLockout) {
+  const std::string path = "pg_extra_pw_nul_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.password = "secret";
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    std::jthread server_thread([&] { server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const auto connect_and_start = [&]() -> int {
+      const int s = platform::OpenSocket(AF_INET, SOCK_STREAM, 0, {});
+      if (s < 0) {
+        return -1;
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(server.BoundPort());
+      if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+          connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(s);
+        return -1;
+      }
+      std::string startup;
+      pgwire::AppendUint32(&startup, 0);
+      pgwire::AppendUint32(&startup, pgwire::kProtocolVersion30);
+      startup.append("user\0tinylamb\0\0", 15);
+      const auto len = static_cast<uint32_t>(startup.size());
+      startup[0] = static_cast<char>((len >> 24U) & 0xffU);
+      startup[1] = static_cast<char>((len >> 16U) & 0xffU);
+      startup[2] = static_cast<char>((len >> 8U) & 0xffU);
+      startup[3] = static_cast<char>(len & 0xffU);
+      if (!SendAll(s, startup)) {
+        close(s);
+        return -1;
+      }
+      std::array<char, 64> buf{};
+      const ssize_t n = recv(s, buf.data(), buf.size(), 0);
+      if (n <= 0) {
+        close(s);
+        return -1;
+      }
+      return s;
+    };
+
+    for (int i = 0; i < 6; ++i) {
+      const int fd = connect_and_start();
+      ASSERT_GE(fd, 0);
+      FdGuard guard(fd);
+      const std::string bad_pw("secret\0junk\0", 12);
+      std::string msg;
+      msg.push_back('p');
+      pgwire::AppendUint32(&msg, static_cast<uint32_t>(bad_pw.size() + 4));
+      msg += bad_pw;
+      ASSERT_TRUE(SendAll(fd, msg));
+
+      std::string reply;
+      std::array<char, 512> buf{};
+      while (true) {
+        pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+        if (poll(&pfd, 1, 5000) <= 0) {
+          break;
+        }
+        const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
+        if (n <= 0) {
+          break;
+        }
+        reply.append(buf.data(), static_cast<size_t>(n));
+      }
+      EXPECT_NE(reply.find("08P01"), std::string::npos) << reply;
+      EXPECT_EQ(reply.find("28P01"), std::string::npos) << reply;
+    }
+
+    const int ok_fd = connect_and_start();
+    ASSERT_GE(ok_fd, 0);
+    FdGuard ok_guard(ok_fd);
+    const std::string good_pw("secret\0", 7);
+    std::string ok_msg;
+    ok_msg.push_back('p');
+    pgwire::AppendUint32(&ok_msg, static_cast<uint32_t>(good_pw.size() + 4));
+    ok_msg += good_pw;
+    ASSERT_TRUE(SendAll(ok_fd, ok_msg));
+    const std::string auth_ok = ReadUntilReady(ok_fd);
+
+    EXPECT_EQ(ReadyForQueryStatus(auth_ok), 'I') << auth_ok;
+
+    server.RequestStop();
+    server_thread.join();
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

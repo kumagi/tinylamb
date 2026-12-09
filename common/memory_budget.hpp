@@ -418,6 +418,14 @@ class ProcessMemoryBudget {
   [[nodiscard]] bool AlwaysSpillEnabled() const noexcept {
     return always_spill_enabled_.load(std::memory_order_acquire);
   }
+  static constexpr size_t kMalformedTempLimitFallbackBytes = size_t{1} << 30;
+
+  // Parses TINYLAMB_TEMP_LIMIT_BYTES: unset/empty or explicit "0" means
+  // unlimited (0), valid unsigned integers set that cap, and malformed values
+  // log a warning and fall back to a finite conservative cap rather than
+  // silently disabling the limit.
+  [[nodiscard]] static size_t ParseTempLimitBytes(const char* raw) noexcept;
+
   [[nodiscard]] size_t TempLimitBytes() const noexcept {
     return temp_limit_bytes_.load(std::memory_order_acquire);
   }

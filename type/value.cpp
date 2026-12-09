@@ -992,6 +992,7 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
   }
   type = as_type;
   collation_ = 0;
+  static thread_local size_t deserialize_depth = 0;
   switch (as_type) {
     case ValueType::kNull:
       owned_data.clear();
@@ -999,8 +1000,20 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
                                 "Cannot parse without type.");
       return 0;
     case ValueType::kInt64:
-    case ValueType::kDate:
       return DeserializeInteger(src, &value.int_value);
+    case ValueType::kDate: {
+      int64_t days = 0;
+      const size_t consumed = DeserializeInteger(src, &days);
+      if (days < kDateMinDays || days > kDateMaxDays) {
+        owned_data.clear();
+        type = ValueType::kNull;
+        *out_status = StatusError(StatusCode::kCorrupt,
+                                  "corrupt date: day count out of range");
+        return 0;
+      }
+      value.int_value = days;
+      return consumed;
+    }
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       std::string_view decoded;
@@ -1024,7 +1037,6 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
       return Numeric128::kSerializedSize;
     }
     case ValueType::kArray: {
-      static thread_local size_t deserialize_depth = 0;
       if (deserialize_depth >= kMaxArrayNestingDepth) {
         owned_data.clear();
         type = ValueType::kNull;
@@ -1090,7 +1102,6 @@ size_t Value::DeserializeInto(const char* src, ValueType as_type,
       return static_cast<size_t>(cursor - src);
     }
     case ValueType::kStruct: {
-      static thread_local size_t deserialize_depth = 0;
       if (deserialize_depth >= kMaxArrayNestingDepth) {
         owned_data.clear();
         type = ValueType::kNull;
@@ -1165,6 +1176,7 @@ StatusOr<size_t> Value::TryDeserialize(const char* src, ValueType as_type) {
 
 size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
                                  Status* out_status) {
+  static thread_local size_t skip_depth = 0;
   switch (as_type) {
     case ValueType::kNull:
       *out_status = StatusError(StatusCode::kInvalidArgument,
@@ -1184,7 +1196,6 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
       return sizeof(bin_size_t) + len;
     }
     case ValueType::kArray: {
-      static thread_local size_t skip_depth = 0;
       if (skip_depth >= kMaxArrayNestingDepth) {
         *out_status = StatusError(StatusCode::kCorrupt,
                                   "corrupt array: nesting depth exceeded");
@@ -1231,7 +1242,6 @@ size_t Value::SkipSerializedInto(const char* src, ValueType as_type,
       return static_cast<size_t>(cursor - src);
     }
     case ValueType::kStruct: {
-      static thread_local size_t skip_depth = 0;
       if (skip_depth >= kMaxArrayNestingDepth) {
         *out_status = StatusError(StatusCode::kCorrupt,
                                   "corrupt struct: nesting depth exceeded");
@@ -2281,6 +2291,7 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
   }
   const auto prefix = static_cast<uint8_t>(*cursor++);
   decoded.collation_ = 0;
+  static thread_local size_t memcmp_decode_depth = 0;
   switch (prefix) {
     case static_cast<uint8_t>(ValueType::kNull):
       // Mirror of the 1-byte NULL encoding above: an index key carrying a
@@ -2366,7 +2377,6 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       return publish(len + 1);
     }
     case static_cast<uint8_t>(ValueType::kArray): {
-      static thread_local size_t memcmp_decode_depth = 0;
       if (memcmp_decode_depth >= kMaxArrayNestingDepth) {
         return StatusError(
             StatusCode::kCorrupt,
@@ -2456,7 +2466,6 @@ StatusOr<size_t> Value::TryDecodeMemcomparableFormat(std::string_view src) try {
       return publish(static_cast<size_t>(p - cursor) + 1);
     }
     case kMemcomparableStruct: {
-      static thread_local size_t memcmp_decode_depth = 0;
       if (memcmp_decode_depth >= kMaxArrayNestingDepth) {
         return StatusError(
             StatusCode::kCorrupt,
@@ -2687,22 +2696,22 @@ StatusOr<bool> Value::TryLess(const Value& rhs) const {
         }
         if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
             (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
-          const double ld =
-              lf.type == ValueType::kDouble
-                  ? lf.value.double_value
-                  : (lf.IsUnsigned()
-                         ? static_cast<double>(
-                               static_cast<uint64_t>(lf.value.int_value))
-                         : static_cast<double>(lf.value.int_value));
-          const double rd =
-              rf.type == ValueType::kDouble
-                  ? rf.value.double_value
-                  : (rf.IsUnsigned()
-                         ? static_cast<double>(
-                               static_cast<uint64_t>(rf.value.int_value))
-                         : static_cast<double>(rf.value.int_value));
-          if (ld != rd) {
-            return ld < rd;
+          const auto compare_int_double = [](const Value& iv, double d) -> int {
+            if (std::isnan(d)) {
+              return 1;  // GoogleSQL: NaN < all non-NaN numbers
+            }
+            const Numeric128 iv_num =
+                iv.IsUnsigned()
+                    ? Numeric128::FromUint64(
+                          static_cast<uint64_t>(iv.value.int_value), 0)
+                    : Numeric128::FromInt64(iv.value.int_value, 0);
+            return iv_num.CompareWithDouble(d);
+          };
+          const int cmp = lf.type == ValueType::kInt64
+                              ? compare_int_double(lf, rf.value.double_value)
+                              : -compare_int_double(rf, lf.value.double_value);
+          if (cmp != 0) {
+            return cmp < 0;
           }
           continue;
         }
@@ -2842,22 +2851,22 @@ StatusOr<bool> Value::TryGreater(const Value& rhs) const {
         }
         if ((lf.type == ValueType::kInt64 && rf.type == ValueType::kDouble) ||
             (lf.type == ValueType::kDouble && rf.type == ValueType::kInt64)) {
-          const double ld =
-              lf.type == ValueType::kDouble
-                  ? lf.value.double_value
-                  : (lf.IsUnsigned()
-                         ? static_cast<double>(
-                               static_cast<uint64_t>(lf.value.int_value))
-                         : static_cast<double>(lf.value.int_value));
-          const double rd =
-              rf.type == ValueType::kDouble
-                  ? rf.value.double_value
-                  : (rf.IsUnsigned()
-                         ? static_cast<double>(
-                               static_cast<uint64_t>(rf.value.int_value))
-                         : static_cast<double>(rf.value.int_value));
-          if (ld != rd) {
-            return ld > rd;
+          const auto compare_int_double = [](const Value& iv, double d) -> int {
+            if (std::isnan(d)) {
+              return 1;  // GoogleSQL: NaN < all non-NaN numbers
+            }
+            const Numeric128 iv_num =
+                iv.IsUnsigned()
+                    ? Numeric128::FromUint64(
+                          static_cast<uint64_t>(iv.value.int_value), 0)
+                    : Numeric128::FromInt64(iv.value.int_value, 0);
+            return iv_num.CompareWithDouble(d);
+          };
+          const int cmp = lf.type == ValueType::kInt64
+                              ? compare_int_double(lf, rf.value.double_value)
+                              : -compare_int_double(rf, lf.value.double_value);
+          if (cmp != 0) {
+            return cmp > 0;
           }
           continue;
         }
@@ -3451,6 +3460,7 @@ Decoder& operator>>(Decoder& e, Value& v) {
   }
   v.type = decoded_type;
   v.collation_ = collation;
+  static thread_local size_t decoder_depth = 0;
   switch (v.type) {
     case tinylamb::ValueType::kNull:
       // Keep the stream's tag: the Encoder writes Collation()<<3 for every
@@ -3502,7 +3512,6 @@ Decoder& operator>>(Decoder& e, Value& v) {
       break;
     }
     case tinylamb::ValueType::kArray: {
-      static thread_local size_t decoder_depth = 0;
       if (decoder_depth >= Value::kMaxArrayNestingDepth) {
         e.Fail();
         return e;
@@ -3532,7 +3541,6 @@ Decoder& operator>>(Decoder& e, Value& v) {
       break;
     }
     case tinylamb::ValueType::kStruct: {
-      static thread_local size_t decoder_depth = 0;
       if (decoder_depth >= Value::kMaxArrayNestingDepth) {
         e.Fail();
         return e;

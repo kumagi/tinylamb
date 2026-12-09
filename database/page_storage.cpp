@@ -319,7 +319,7 @@ StatusOr<std::unique_ptr<PageStorage>> PageStorage::Create(
   // record: a full .db serialization here would be a pure no-op that only
   // rewrites the file and its fsync on every clean open.
   const bool snapshot_already_current =
-      storage->rm_->RecoveryAnchorLSN() >= wal_end &&
+      wal_end_or.HasValue() && storage->rm_->RecoveryAnchorLSN() >= wal_end &&
       !storage->rm_->RecoveryTornTailTruncated();
   storage->recovered_wal_end_lsn_ = wal_end;
   storage->snapshot_was_current_at_open_ = snapshot_already_current;

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -111,16 +112,18 @@ class MemTable final {
   // SetDurabilityCallback installs an optional hook invoked at the end of
   // each successful Sync with the serialized blob. Use it to append to a
   // WAL or write a run file without polling Sync outputs manually.
+  //
+  // Re-entrancy contract: the callback may safely call SetDurabilityCallback
+  // (e.g. to unregister itself). Calling Sync() or Put/Delete(..., sync=true)
+  // re-entrantly from inside the callback is rejected with Status::kConflicts
+  // instead of deadlocking.
   using DurabilityFn = void (*)(const char* data, size_t len, void* ctx);
   void SetDurabilityCallback(DurabilityFn fn, void* ctx) {
-    // Publish (fn, ctx) as a pair under flush_mutex_. Two separate atomics
-    // cannot do this: with two racing reconfigurations, a Sync that acquires
-    // fn from publication #1 could pair it with ctx from publication #2
-    // (each atomic's release/acquire only covers its own word). Sync already
-    // holds flush_mutex_ across the drain and its callback invocation, so
-    // guarding the store with the same mutex makes publish/consume
-    // mutually exclusive and the pair always consistent.
-    std::scoped_lock lk(flush_mutex_);
+    // Publish (fn, ctx) as a pair under durability_mu_ (a leaf mutex never held
+    // during callback invocation). Sync snapshots both under durability_mu_
+    // before calling fn, so a callback that calls SetDurabilityCallback does
+    // not self-deadlock while concurrent publishers still remain consistent.
+    std::scoped_lock lk(durability_mu_);
     durability_fn_ = fn;
     durability_ctx_ = ctx;
   }
@@ -226,6 +229,7 @@ class MemTable final {
   // independent locks and scale near-linearly up to kNumShards.
   std::vector<Shard> shards_;
   std::mutex flush_mutex_;  // at most one drain across all shards at a time
+  std::atomic<std::thread::id> sync_owner_thread_{};
   // Fixed-width key fast path (see Put): a key column of kInt64/kDouble
   // always encodes to 9 memcomparable bytes, resolved once from the schema
   // so the ingest loop never pays the encode call chain per row.
@@ -237,11 +241,9 @@ class MemTable final {
   // offsets are uint32, so anything past UINT32_MAX cannot be addressed.
   std::atomic<size_t> drain_budget_{std::numeric_limits<uint32_t>::max()};
   std::atomic<bool> global_version_mode_{false};
-  // Sync() runs on one thread while SetDurabilityCallback() may be called
-  // from another; the raw pointer/function pair was a data race (TSan
-  // flags it). Both members are guarded by flush_mutex_: Sync reads them
-  // under the mutex it already holds and SetDurabilityCallback stores them
-  // under it, so a drain always sees a consistent (fn, ctx) pair.
+  // Leaf mutex guarding only the (durability_fn_, durability_ctx_) pair; never
+  // held while invoking durability_fn_ so callbacks can safely reconfigure it.
+  std::mutex durability_mu_;
   DurabilityFn durability_fn_{nullptr};
   void* durability_ctx_{nullptr};
 };

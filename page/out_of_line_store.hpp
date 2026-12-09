@@ -302,11 +302,13 @@ class OutOfLineStore {
   std::unordered_map<uint64_t, SegmentMeta> segments_;
   std::unordered_map<OutOfLineValueId, DiskValueEntry, OutOfLineValueIdHash>
       committed_disk_;
-  std::unordered_map<OutOfLineValueId, MemValueEntry, OutOfLineValueIdHash>
+  std::unordered_map<OutOfLineValueId, std::shared_ptr<const MemValueEntry>,
+                     OutOfLineValueIdHash>
       committed_mem_;
   std::unordered_map<
       txn_id_t,
-      std::unordered_map<OutOfLineValueId, MemValueEntry, OutOfLineValueIdHash>>
+      std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
+                         OutOfLineValueIdHash>>
       pending_by_txn_;
   // Recovery staging keyed by (owner -> value_id -> chunks).
   std::unordered_map<txn_id_t,

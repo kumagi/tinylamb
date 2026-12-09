@@ -24,7 +24,7 @@ Coverage caveats learned the hard way:
   dotted suffixes only — last-segment matching over-covers (`Goal` appears
   in every goal issue).
 """
-import json, re, sqlite3, sys
+import argparse, json, os, re, sqlite3, sys, time
 from pathlib import Path
 from collections import defaultdict, Counter
 
@@ -76,31 +76,71 @@ def const_covered(csig, raw_toks, goal_toks):
             return True
     return False
 
-# ---- load coverage data ----
-pi = json.load(open('/tmp/pair_index_fresh.json'))
-pair_base = defaultdict(set)
-for k in pi:
-    f, n = k.split('|', 1)
-    pair_base[(f, n.split('.')[-1])].add(k)
+def is_pair_covered(keys, pair_base):
+    pcov = sum(1 for k in keys if k in pair_base)
+    return pcov >= max(2, (len(keys) + 1) // 2)
 
-cov = json.load(open('/tmp/canon_issue_v2.json'))
-btoks, trunc = cov['btoks'], cov['trunc']
-tok2iss = {json.dumps(b, sort_keys=True) for b in btoks.values()}
-raw_toks, goal_toks = set(), set()
-for csig in cov['canon_issue']:
-    for t in TOK.findall(csig):
-        raw_toks.add(t)
-        if '.' in t and (t.endswith('Goal') or '.Goal' in t):
-            goal_toks.add(t)
-trunc_ps = [tp for tp, _ in trunc if len(tp) >= 40]
 
-# ---- source decls for line numbers ----
-decls = json.load(open('/tmp/decls_all.json'))
-by_file = defaultdict(list)
-for d in decls:
-    by_file[d['file']].append(d)
+def trunc_covered(csig, trunc_ps):
+    """Return True only when csig starts with a sufficiently specific truncated
+    signature (not a bare binder prefix and never reverse-prefix)."""
+    for tp in trunc_ps:
+        if len(tp) < 40 or not csig.startswith(tp):
+            continue
+        if len(csig) > len(tp) and (csig[len(tp)].isalnum() or csig[len(tp)] in "_'.?!"):
+            continue
+        if tp.startswith('∀'):
+            if ',' not in tp or len(tp.split(',', 1)[1].strip()) < 20:
+                continue
+        return True
+    return False
 
-def locate(file, kname):
+
+def validate_coverage_inputs(
+    pair_path,
+    canon_path,
+    decls_path,
+    index_path=None,
+    max_age_sec=86400,
+    max_skew_sec=300,
+    allow_stale=False,
+    now=None,
+):
+    paths = [Path(pair_path), Path(canon_path), Path(decls_path)]
+    missing = [str(p) for p in paths if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing coverage input(s): " + ", ".join(missing) +
+            ". Regenerate with build_tracker_coverage.py and dump_source_decls.py."
+        )
+    if allow_stale:
+        return
+    now = time.time() if now is None else now
+    mtimes = {p: p.stat().st_mtime for p in paths}
+    skew = abs(mtimes[paths[0]] - mtimes[paths[1]])
+    if skew > max_skew_sec:
+        raise ValueError(
+            f"Inconsistent coverage inputs: {paths[0]} and {paths[1]} mtime skew "
+            f"is {skew:.0f}s (> {max_skew_sec}s). Regenerate both together with "
+            "build_tracker_coverage.py (or pass --allow-stale)."
+        )
+    for p, mt in mtimes.items():
+        age = now - mt
+        if age > max_age_sec:
+            raise ValueError(
+                f"Stale coverage input {p} (age {age/3600:.1f}h > {max_age_sec/3600:.1f}h). "
+                "Regenerate coverage inputs or pass --allow-stale."
+            )
+    if index_path is not None and Path(index_path).is_file():
+        idx_mt = Path(index_path).stat().st_mtime
+        if mtimes[paths[2]] + max_skew_sec < idx_mt:
+            raise ValueError(
+                f"Stale source index {paths[2]} (older than {index_path}). "
+                "Regenerate with dump_source_decls.py or pass --allow-stale."
+            )
+
+
+def locate_in_index(by_file, file, kname):
     """Return 'file:line — `name` (vis, kind)' for the decl whose source name
     is the longest dot-suffix of the kernel name within this file."""
     cands = [d for d in by_file.get(file, [])
@@ -119,72 +159,121 @@ def locate(file, kname):
         out.append(f"- … 同ファイル内に同名候補 {len(cands)-3} 件")
     return out
 
-# ---- group ----
-con = sqlite3.connect(LEAN + '/.lake/lemma_index/index.sqlite')
-rows = con.execute("""SELECT name,kind,private,module,file,sig,csig,gkey FROM decls
-                      WHERE kind IN ('theorem','def') AND generated=0""").fetchall()
-groups = defaultdict(list)
-for r in rows:
-    groups[r[7]].append(r)  # r[7] = gkey (r[6] = csig)
-multi = {k: v for k, v in groups.items() if len(v) >= 2}
 
-cands = []
-for gkey, mem in multi.items():
-    # drop groups whose members are all auto-generated companions
-    if all(is_gen(r[0]) for r in mem):
-        continue
-    kinds = {r[1] for r in mem}
-    # coverage: pair-based
-    keys = [(mod2file(r[3]), base(r[0])) for r in mem]
-    pcov = sum(1 for k in keys if k in pair_base)
-    if pcov >= (len(mem) + 1) // 2:
-        continue
-    # coverage: exact token-multiset (theorems only)
-    if kinds == {'theorem'}:
-        b = bt_of(mem[0][6])  # csig
-        if 4 <= len(b) <= 200 and json.dumps(dict(b), sort_keys=True) in tok2iss:
-            continue
-        csig = mem[0][6]
-        if const_covered(csig, raw_toks, goal_toks):
-            continue
-        if any(csig.startswith(tp) or tp.startswith(csig) for tp in trunc_ps):
-            continue
-    cands.append((gkey, mem))
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--pair-index', default='/tmp/pair_index_fresh.json')
+    ap.add_argument('--canon-issue', default='/tmp/canon_issue_v2.json')
+    ap.add_argument('--decls-all', default='/tmp/decls_all.json')
+    ap.add_argument('--index-db', default=LEAN + '/.lake/lemma_index/index.sqlite')
+    ap.add_argument('--out', default='/tmp/payloads_kernel.json')
+    ap.add_argument('--max-age-hours', type=float, default=24.0)
+    ap.add_argument('--max-skew-seconds', type=float, default=300.0)
+    ap.add_argument('--allow-stale', action='store_true')
+    args = ap.parse_args(argv)
 
-print('candidate groups:', len(cands))
+    validate_coverage_inputs(
+        args.pair_index,
+        args.canon_issue,
+        args.decls_all,
+        index_path=args.index_db,
+        max_age_sec=args.max_age_hours * 3600.0,
+        max_skew_sec=args.max_skew_seconds,
+        allow_stale=args.allow_stale,
+    )
 
-# ---- payloads ----
-payloads = []
-for gkey, mem in cands:
-    kinds = sorted({r[1] for r in mem})
-    n_priv = sum(1 for r in mem if r[2])
-    n_files = len({mod2file(r[3]) for r in mem})
-    same_file = n_files == 1
-    names = sorted({base(r[0]) for r in mem})
-    shown = names[:4]
-    name_str = ', '.join(f'`{n}`' for n in shown) + (f' ほか {len(names)-4} 名' if len(names) > 4 else '')
-    if n_priv:
-        title = f"[lean][重複] private 宣言 {name_str} が {n_files} ファイルで同一カーネルシグネチャ — 共通モジュールへ公開して重複排除"
-    else:
-        title = f"[lean][重複] 宣言 {name_str} が {n_files} ファイルで同一カーネルシグネチャ — canonical を 1 つに絞って重複排除"
-    if len(title) > 200:
-        title = title[:197] + '...'
-    # locations: every member, capped
-    locs = []
-    for r in mem[:60]:
-        locs += locate(mod2file(r[3]), r[0])
-    if len(mem) > 60:
-        locs.append(f"- … ほか {len(mem)-60} 箇所")
-    if 'def' in kinds:
-        body_txt = gkey.split('\n:=\n', 1)[1] if '\n:=\n' in gkey else ''
-        sig = (mem[0][5][:120] + ' := ' + body_txt[:140]).replace('\n', ' ')
-    else:
-        sig = mem[0][5][:220].replace('\n', ' ')  # raw ppExpr type
-    body_note = ''
-    if 'def' in kinds:
-        body_note = ' def/abbrev はカーネル本体（ppExpr）も一致しています。'
-    same_note = '同一ファイル内での重複です。' if same_file else ''
-    body = f"""場所:
+    # ---- load coverage data ----
+    with open(args.pair_index) as f:
+        pi = json.load(f)
+    pair_base = defaultdict(set)
+    for k in pi:
+        f_part, n = k.split('|', 1)
+        pair_base[(f_part, n.split('.')[-1])].add(k)
+
+    with open(args.canon_issue) as f:
+        cov = json.load(f)
+    btoks, trunc = cov['btoks'], cov['trunc']
+    tok2iss = {json.dumps(b, sort_keys=True) for b in btoks.values()}
+    raw_toks, goal_toks = set(), set()
+    for csig in cov['canon_issue']:
+        for t in TOK.findall(csig):
+            raw_toks.add(t)
+            if '.' in t and (t.endswith('Goal') or '.Goal' in t):
+                goal_toks.add(t)
+    trunc_ps = [tp for tp, _ in trunc if len(tp) >= 40]
+
+    # ---- source decls for line numbers ----
+    with open(args.decls_all) as f:
+        decls = json.load(f)
+    by_file = defaultdict(list)
+    for d in decls:
+        by_file[d['file']].append(d)
+
+    # ---- group ----
+    con = sqlite3.connect(args.index_db)
+    rows = con.execute("""SELECT name,kind,private,module,file,sig,csig,gkey FROM decls
+                          WHERE kind IN ('theorem','def') AND generated=0""").fetchall()
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r[7]].append(r)  # r[7] = gkey (r[6] = csig)
+    multi = {k: v for k, v in groups.items() if len(v) >= 2}
+
+    cands = []
+    for gkey, mem in multi.items():
+        # drop groups whose members are all auto-generated companions
+        if all(is_gen(r[0]) for r in mem):
+            continue
+        kinds = {r[1] for r in mem}
+        # coverage: pair-based
+        keys = [(mod2file(r[3]), base(r[0])) for r in mem]
+        if is_pair_covered(keys, pair_base):
+            continue
+        # coverage: exact token-multiset (theorems only)
+        if kinds == {'theorem'}:
+            b = bt_of(mem[0][6])  # csig
+            if 4 <= len(b) <= 200 and json.dumps(dict(b), sort_keys=True) in tok2iss:
+                continue
+            csig = mem[0][6]
+            if const_covered(csig, raw_toks, goal_toks):
+                continue
+            if trunc_covered(csig, trunc_ps):
+                continue
+        cands.append((gkey, mem))
+
+    print('candidate groups:', len(cands))
+
+    # ---- payloads ----
+    payloads = []
+    for gkey, mem in cands:
+        kinds = sorted({r[1] for r in mem})
+        n_priv = sum(1 for r in mem if r[2])
+        n_files = len({mod2file(r[3]) for r in mem})
+        same_file = n_files == 1
+        names = sorted({base(r[0]) for r in mem})
+        shown = names[:4]
+        name_str = ', '.join(f'`{n}`' for n in shown) + (f' ほか {len(names)-4} 名' if len(names) > 4 else '')
+        if n_priv:
+            title = f"[lean][重複] private 宣言 {name_str} が {n_files} ファイルで同一カーネルシグネチャ — 共通モジュールへ公開して重複排除"
+        else:
+            title = f"[lean][重複] 宣言 {name_str} が {n_files} ファイルで同一カーネルシグネチャ — canonical を 1 つに絞って重複排除"
+        if len(title) > 200:
+            title = title[:197] + '...'
+        # locations: every member, capped
+        locs = []
+        for r in mem[:60]:
+            locs += locate_in_index(by_file, mod2file(r[3]), r[0])
+        if len(mem) > 60:
+            locs.append(f"- … ほか {len(mem)-60} 箇所")
+        if 'def' in kinds:
+            body_txt = gkey.split('\n:=\n', 1)[1] if '\n:=\n' in gkey else ''
+            sig = (mem[0][5][:120] + ' := ' + body_txt[:140]).replace('\n', ' ')
+        else:
+            sig = mem[0][5][:220].replace('\n', ' ')  # raw ppExpr type
+        body_note = ''
+        if 'def' in kinds:
+            body_note = ' def/abbrev はカーネル本体（ppExpr）も一致しています。'
+        same_note = '同一ファイル内での重複です。' if same_file else ''
+        body = f"""場所:
 {chr(10).join(locs)}
 
 種別: 重複／保守性（証明ブックの合理化）。{same_note}
@@ -197,11 +286,16 @@ for gkey, mem in cands:
 
 対応: AGENTS.md の規約どおり、モデル共通モジュールに public 宣言を 1 つ置き、各ファイルはそれを import/open してローカル定義を削除してください。private コピーは `private` 修飾を外して公開側へ移すのが筋です。
 """
-    payloads.append({'title': title, 'body': body,
-                     'status': 'open', 'severity': 'normal',
-                     'tags': ['dedup', 'lean', 'kernel-scan', 'private' if n_priv else 'public', '重複']})
+        payloads.append({'title': title, 'body': body,
+                         'status': 'open', 'severity': 'normal',
+                         'tags': ['dedup', 'lean', 'kernel-scan', 'private' if n_priv else 'public', '重複']})
 
-json.dump(payloads, open('/tmp/payloads_kernel.json', 'w'), ensure_ascii=False)
-print('payloads:', len(payloads))
-print('size dist:', Counter(min(len(m), 10) for _, m in cands).most_common(10))
-print('kinds:', Counter(tuple(sorted({r[1] for r in m})) for _, m in cands).most_common())
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(payloads, f, ensure_ascii=False)
+    print('payloads:', len(payloads))
+    print('size dist:', Counter(min(len(m), 10) for _, m in cands).most_common(10))
+    print('kinds:', Counter(tuple(sorted({r[1] for r in m})) for _, m in cands).most_common())
+
+
+if __name__ == '__main__':
+    main()

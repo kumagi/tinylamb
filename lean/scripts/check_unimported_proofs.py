@@ -152,6 +152,26 @@ run_cmd do
     let some idx := env.getModuleIdxFor? name | continue
     let mod := env.header.moduleNames[idx.toNat]!
     unless targetMods.contains mod do continue
+    if let .axiomInfo _ := info then
+      unless name.toString.contains "_native.native_decide.ax_" ||
+             name.toString.contains "_native.bv_decide.ax_" do
+        throwError "{{mod}}: unexpected axiom declaration {{name}}"
+    if let .opaqueInfo _ := info then
+      let axioms ← collectAxioms name
+      for ax in axioms do
+        if ax.toString.contains "_native.native_decide.ax_" ||
+           ax.toString.contains "_native.bv_decide.ax_" then
+          continue
+        unless allowedAxioms.contains ax do
+          throwError "{{mod}}: opaque {{name}} depends on disallowed axiom {{ax}}"
+    if let .inductInfo _ := info then
+      let axioms ← collectAxioms name
+      for ax in axioms do
+        if ax.toString.contains "_native.native_decide.ax_" ||
+           ax.toString.contains "_native.bv_decide.ax_" then
+          continue
+        unless allowedAxioms.contains ax do
+          throwError "{{mod}}: inductive {{name}} depends on disallowed axiom {{ax}}"
     let isPropDecl ←
       if info.isTheorem then
         pure true

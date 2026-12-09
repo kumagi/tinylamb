@@ -224,6 +224,10 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     if (IsZeroVector(vec)) {
       continue;
     }
+    if (!idx->indexed_positions_.insert(pos).second) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "duplicate RowPosition in HNSW build");
+    }
     const auto level =
         static_cast<uint32_t>(std::floor(-std::log(uni(rng)) * level_mult));
     const auto new_id = static_cast<uint32_t>(idx->nodes_.size());
@@ -232,7 +236,6 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Build(
     node.vec = std::move(vec);
     node.neighbors.resize(level + 1);
     idx->nodes_.push_back(std::move(node));
-    idx->indexed_positions_.insert(pos);
 
     if (new_id == 0) {
       idx->entry_point_ = 0;
@@ -467,6 +470,9 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
         return StatusError(StatusCode::kCorrupt, "non-finite HNSW vector");
       }
     }
+    if (IsZeroVector(n.vec)) {
+      return StatusError(StatusCode::kCorrupt, "zero-norm HNSW vector");
+    }
     uint32_t nlayers = 0;
     if (!ReadPod(&data, &nlayers) || nlayers == 0 || nlayers > max_lvl + 1 ||
         static_cast<size_t>(nlayers) > data.size() / sizeof(uint32_t)) {
@@ -489,7 +495,10 @@ StatusOr<std::shared_ptr<HnswIndex>> HnswIndex::Deserialize(
         n.neighbors[l][d] = nbr;
       }
     }
-    idx->indexed_positions_.insert(n.pos);
+    if (!idx->indexed_positions_.insert(n.pos).second) {
+      return StatusError(StatusCode::kCorrupt,
+                         "duplicate RowPosition in HNSW index");
+    }
     idx->nodes_.push_back(std::move(n));
   }
   if (!data.empty()) {

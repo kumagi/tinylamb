@@ -251,14 +251,31 @@ int main(int argc, char** argv) {
       options.like = true;
     } else if (arg == "--only") {
       const auto v = next();
-      if (!v) {
-        std::cerr << "missing --only value\n";
+      if (!v || v->empty()) {
+        std::cerr << "missing or empty --only value\n";
         return 2;
       }
       options.only = std::string(*v);
     } else {
       std::cerr << "unknown argument " << arg << "\n";
       PrintUsage(std::cerr);
+      return 2;
+    }
+  }
+  if (!options.only.empty()) {
+    constexpr std::string_view kKnownLabels[] = {
+        "ascii-word", "absent", "1-char",    "2-char",
+        "3-char",     "6-char", "2+2-terms",
+    };
+    bool known = false;
+    for (const std::string_view label : kKnownLabels) {
+      if (options.only == label) {
+        known = true;
+        break;
+      }
+    }
+    if (!known) {
+      std::cerr << "unknown --only label: " << options.only << "\n";
       return 2;
     }
   }
@@ -371,10 +388,12 @@ int main(int argc, char** argv) {
     const size_t end = text.find_first_of(",) \n", begin);
     return text.substr(begin, end - begin);
   };
+  size_t executed_queries = 0;
   for (const Query& query : queries) {
     if (!options.only.empty() && query.label != options.only) {
       continue;
     }
+    ++executed_queries;
     // --like times `body LIKE '%text%'` instead: the same index path with
     // the LIKE rechecked. Its scan column is the relational route's full
     // scan, since a search-indexed LIKE is routed there either way.
@@ -388,17 +407,24 @@ int main(int argc, char** argv) {
     size_t matches = 0;
     std::vector<int64_t> expected_ids;
     bool have_expected = false;
-    auto extract_sorted_ids = [](const std::vector<tinylamb::Row>& rows) {
-      std::vector<int64_t> ids;
-      ids.reserve(rows.size());
-      for (const tinylamb::Row& row : rows) {
-        if (!row.values_.empty() &&
-            row.values_[0].type == tinylamb::ValueType::kInt64) {
-          ids.push_back(row.values_[0].value.int_value);
+    auto extract_sorted_ids = [](const std::vector<tinylamb::Row>& rows,
+                                 std::vector<int64_t>* ids,
+                                 std::string* error) -> bool {
+      ids->clear();
+      ids->reserve(rows.size());
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const tinylamb::Row& row = rows[i];
+        if (row.values_.size() != 1 ||
+            row.values_[0].type != tinylamb::ValueType::kInt64) {
+          *error = "row " + std::to_string(i) +
+                   " has unexpected shape/type (columns=" +
+                   std::to_string(row.values_.size()) + ")";
+          return false;
         }
+        ids->push_back(row.values_[0].value.int_value);
       }
-      std::ranges::sort(ids);
-      return ids;
+      std::ranges::sort(*ids);
+      return true;
     };
     for (size_t r = 0; r < options.repeat; ++r) {
       for (const bool use_index : {true, false}) {
@@ -414,7 +440,14 @@ int main(int argc, char** argv) {
             std::chrono::duration<double, std::milli>(Clock::now() - begin)
                 .count();
         (use_index ? index_ms : scan_ms).push_back(ms);
-        std::vector<int64_t> ids = extract_sorted_ids(rows);
+        std::vector<int64_t> ids;
+        std::string extract_error;
+        if (!extract_sorted_ids(rows, &ids, &extract_error)) {
+          std::cerr << "INVALID RESULT for " << query.text << " ("
+                    << (use_index ? "index" : "scan") << " rep " << r
+                    << "): " << extract_error << "\n";
+          return 1;
+        }
         if (!have_expected) {
           expected_ids = std::move(ids);
           matches = expected_ids.size();
@@ -460,6 +493,10 @@ int main(int argc, char** argv) {
   }
   if (!options.keep) {
     database->DeleteAll();
+  }
+  if (!options.only.empty() && executed_queries == 0) {
+    std::cerr << "no queries matched --only " << options.only << "\n";
+    return 2;
   }
   return 0;
 }

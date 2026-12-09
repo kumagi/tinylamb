@@ -935,6 +935,11 @@ StatusOr<std::unique_ptr<Logger>> Logger::Create(
   // start_segment comes from a segment file name, so the product must be
   // range-checked before it becomes an LSN (a wrapped start LSN would make
   // recovery skip records).
+  if (!fixed_size && !pending_legacy_migration && seg_size > segment_size) {
+    platform::CloseFile(fd);
+    return StatusError(StatusCode::kCorrupt,
+                       "WAL segment is larger than its configured geometry");
+  }
   const auto segment_offset =
       static_cast<lsn_t>(fixed_size ? fixed_tail.end : seg_size);
   if (start_segment > std::numeric_limits<lsn_t>::max() / segment_size ||
@@ -1398,7 +1403,7 @@ Status Logger::RollToLocked(uint64_t index) {
     platform::CloseFile(dst_);
     dst_ = -1;
   }
-  if (fixed_size_segments_) {
+  {
     std::error_code ec;
     const auto future_path = SegmentPath(base_path_, index);
     const bool present = std::filesystem::exists(future_path, ec);
@@ -1408,8 +1413,10 @@ Status Logger::RollToLocked(uint64_t index) {
     }
     if (present) {
       // A zero-length residue of a crash between the segment file's creation
-      // and its initialization is not content: re-initialize it instead of
-      // refusing the roll (P425/390).
+      // and its initialization is not content: re-initialize/reuse it instead
+      // of refusing the roll (P425/390). Any non-empty future segment must be
+      // rejected in both fixed and legacy modes so writes never append past
+      // stale bytes and desync the LSN stream.
       std::error_code size_ec;
       const auto future_size = std::filesystem::file_size(future_path, size_ec);
       if (size_ec || future_size != 0) {
@@ -1505,7 +1512,9 @@ Status Logger::TruncateTo(lsn_t valid_end) {
     platform::CloseFile(dst_);
     dst_ = -1;
   }
-  for (uint64_t index = tail_index + 1; index <= highest; ++index) {
+  // Remove stale segments above tail_index in descending order so a crash
+  // mid-truncation never leaves a segment hole that would block --force reopen.
+  for (uint64_t index = highest; index > tail_index; --index) {
     const std::filesystem::path path = SegmentPath(base_path_, index);
     std::error_code ec;
     std::filesystem::remove(path, ec);

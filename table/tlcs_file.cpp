@@ -7358,6 +7358,10 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
       bytes += decoded->owned_varchar_bytes.size() +
                (decoded->owned_varchar_ends.size() * sizeof(uint32_t));
     }
+    if (n > 0 && (!std::ranges::is_sorted(dc.varchar_ends_view) ||
+                  dc.varchar_ends_view.back() > dc.varchar_bytes_view.size())) {
+      return false;
+    }
   } else if (n > 0 && !IsByteStringType(sm.type)) {
     const uint8_t* mmap_src = using_mmap ? (base + sm.data_offset) : nullptr;
     const bool mmap_aligned64 =

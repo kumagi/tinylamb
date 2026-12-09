@@ -800,5 +800,31 @@ TEST(SpillStoreTest, RefillFailureInvalidatesBufferBeforeSubsequentSeek) {
   store.DropSegment(seg);
 }
 
+TEST(SpillStoreTest, ReaderRejectsNullDestinationOnBufferedPath) {
+  TempDirGuard dir("spill_store_null_dst");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto seg_or = store.AllocateSegment();
+  ASSERT_TRUE(seg_or.HasValue());
+  const SpillSegmentId seg = seg_or.Value();
+  const std::string payload = "hello world 123456";
+  ASSERT_EQ(store.Append(seg, payload.data(), payload.size()),
+            Status::kSuccess);
+
+  SpillSegmentReader reader(&store, seg, /*buffer_bytes=*/64);
+  char first = 0;
+  ASSERT_EQ(reader.ReadExact(&first, 1), Status::kSuccess);
+  EXPECT_EQ(first, 'h');
+
+  EXPECT_EQ(reader.ReadExact(nullptr, 0), Status::kSuccess);
+  EXPECT_EQ(reader.ReadExact(nullptr, 4).GetCode(),
+            StatusCode::kInvalidArgument);
+  auto zero_up_to = reader.ReadUpTo(nullptr, 0);
+  ASSERT_TRUE(zero_up_to.HasValue());
+  EXPECT_EQ(zero_up_to.Value(), 0U);
+  EXPECT_EQ(reader.ReadUpTo(nullptr, 4).GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  store.DropSegment(seg);
+}
+
 }  // namespace
 }  // namespace tinylamb

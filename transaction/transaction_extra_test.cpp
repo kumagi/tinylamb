@@ -1198,5 +1198,100 @@ TEST(TransactionExtraTest, RuntimeStatsPreservesZeroOldestSnapshot) {
   RemoveLogAndSegments(log_name);
 }
 
+TEST(TransactionExtraTest, WaitForRowWriteIntentReevaluatesWaitDieOnHandover) {
+  const std::string log_name = "wait_die_handover-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+  tm.SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kWaitDie);
+
+  const RowPosition rp{7, 0};
+  Transaction t1 = tm.Begin();  // oldest (id 1)
+  Transaction t2 = tm.Begin();  // middle (id 2)
+  Transaction t3 = tm.Begin();  // youngest (id 3)
+  ASSERT_LT(t1.ID(), t2.ID());
+  ASSERT_LT(t2.ID(), t3.ID());
+
+  // T3 (youngest) holds rp; T2 (older than T3) is allowed to wait under
+  // Wait-Die. Then T3 aborts and T1 (older than T2) immediately acquires rp
+  // (handover). Whenever T1 wins the handover before T2 re-checks, T2 must
+  // re-evaluate Wait-Die and die promptly with kConflicts rather than waiting
+  // for the 5s escape hatch.
+  bool observed_handover_conflict = false;
+  for (int attempt = 0; attempt < 20 && !observed_handover_conflict;
+       ++attempt) {
+    Transaction a1 = tm.Begin();
+    Transaction a2 = tm.Begin();
+    Transaction a3 = tm.Begin();
+    ASSERT_LT(a1.ID(), a2.ID());
+    ASSERT_LT(a2.ID(), a3.ID());
+    ASSERT_TRUE(a3.TryAddWriteSet(rp));
+
+    std::atomic<bool> a2_started{false};
+    std::atomic<StatusCode> a2_result{StatusCode::kSuccess};
+    const auto start = std::chrono::steady_clock::now();
+    std::thread waiter([&] {
+      a2_started.store(true, std::memory_order_release);
+      const Status st = tm.WaitForRowWriteIntent(a2, rp);
+      a2_result.store(st.GetCode(), std::memory_order_release);
+    });
+
+    while (!a2_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    ASSERT_EQ(tm.Abort(a3), Status::kSuccess);
+    ASSERT_TRUE(a1.TryAddWriteSet(rp));
+    waiter.join();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    const StatusCode code = a2_result.load(std::memory_order_acquire);
+    EXPECT_TRUE(code == StatusCode::kConflicts || code == StatusCode::kSuccess);
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    if (code == StatusCode::kConflicts) {
+      observed_handover_conflict = true;
+    }
+
+    EXPECT_EQ(tm.Abort(a2), Status::kSuccess);
+    EXPECT_EQ(tm.Abort(a1), Status::kSuccess);
+  }
+  EXPECT_TRUE(observed_handover_conflict);
+
+  EXPECT_EQ(tm.Abort(t3), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t2), Status::kSuccess);
+  EXPECT_EQ(tm.Abort(t1), Status::kSuccess);
+  RemoveLogAndSegments(log_name);
+}
+
+TEST(TransactionExtraTest,
+     CatalogOnlyPreCommitKeepsCommittedStatusOnDurabilityFailure) {
+  const std::string log_name = "cat_only_durable-" + RandomString() + ".log";
+  auto logger_holder = Logger::Create(log_name).MoveValue();
+  ASSERT_NE(logger_holder, nullptr);
+  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
+
+  struct CaptureFinishHook : TransactionFinishHook {
+    TransactionStatus observed{TransactionStatus::kUnknown};
+    void OnTransactionFinished(TransactionStatus status) noexcept override {
+      observed = status;
+    }
+  };
+  auto hook = std::make_shared<CaptureFinishHook>();
+
+  Transaction txn = tm.Begin();
+  txn.AddFinishHook(hook);
+  txn.MarkCatalogDirty();
+  txn.RecordDurabilityDependence(logger_holder->BufferedLSN() + 1024);
+  // Stop logger so WaitForWalDurable fails with a durability error.
+  ASSERT_EQ(logger_holder->Finish(), Status::kSuccess);
+
+  const Status st = tm.PreCommit(txn);
+
+  EXPECT_NE(st, Status::kSuccess);
+  EXPECT_EQ(hook->observed, TransactionStatus::kCommitted);
+  RemoveLogAndSegments(log_name);
+}
+
 }  // namespace
 }  // namespace tinylamb

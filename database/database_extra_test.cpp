@@ -1685,4 +1685,153 @@ TEST_F(DatabaseExtraTest, LogSegmentBytesEnvAboveOneTiBFallsBackToDefault) {
   reopened.Value()->DeleteAll();
 }
 
+TEST_F(DatabaseExtraTest, CreateDropCreateAbortLeavesNoGhostIncarnation) {
+  const Schema schema("ghost_tbl", {Column("id", ValueType::kInt64)});
+
+  TransactionContext ctx = db_->BeginContext();
+  auto t1 = db_->CreateTable(ctx, schema);
+  ASSERT_TRUE(t1.HasValue()) << t1.GetStatus();
+  const auto inc1 = t1.Value().IncarnationState();
+  ASSERT_SUCCESS(db_->DropTable(ctx, "ghost_tbl"));
+  auto t2 = db_->CreateTable(ctx, schema);
+  ASSERT_TRUE(t2.HasValue()) << t2.GetStatus();
+  const auto inc2 = t2.Value().IncarnationState();
+  ASSERT_SUCCESS(ctx.txn_.Abort());
+
+  EXPECT_FALSE(db_->IsCurrentIncarnation("ghost_tbl", inc1));
+  EXPECT_FALSE(db_->IsCurrentIncarnation("ghost_tbl", inc2));
+  TransactionContext verify = db_->BeginContext();
+  EXPECT_EQ(db_->GetTable(verify, "ghost_tbl").GetStatus(), Status::kNotExists);
+}
+
+TEST_F(DatabaseExtraTest, PersistentForeignKeyCannotReferenceTempTable) {
+  const std::string temp_parent =
+      MakeTempTablePhysicalName(TempTableSessionScope(), "fk_temp_parent");
+  TransactionContext ctx = db_->BeginContext();
+  ASSERT_TRUE(db_->CreateTable(ctx, Schema(temp_parent,
+                                           {Column("id", ValueType::kInt64)}))
+                  .HasValue());
+
+  const Schema persistent_child(
+      "persistent_fk_child",
+      {Column("pid", ValueType::kInt64,
+              Constraint(Constraint::kForeign, Value(temp_parent + "(id)")))});
+  const auto child_res = db_->CreateTable(ctx, persistent_child);
+
+  EXPECT_EQ(child_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_SUCCESS(ctx.txn_.Abort());
+}
+
+TEST_F(DatabaseExtraTest, DropTableCommitHookRemovesTlcsBackupAndTempSidecars) {
+  const Schema schema("tlcs_bak_drop", {Column("id", ValueType::kInt64)});
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    auto tbl = db_->CreateTable(ctx, schema);
+    ASSERT_TRUE(tbl.HasValue()) << tbl.GetStatus();
+    first_pid = tbl.Value().FirstPageId();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string tlcs_base =
+      prefix_ + ".db.tlcs." + std::to_string(first_pid);
+  const std::string bak_path = tlcs_base + ".bak.1";
+  const std::string tmp_path = tlcs_base + ".tmp.2";
+  {
+    std::ofstream f1(bak_path, std::ios::binary | std::ios::trunc);
+    f1 << "bak";
+    std::ofstream f2(tmp_path, std::ios::binary | std::ios::trunc);
+    f2 << "tmp";
+  }
+  ASSERT_TRUE(std::filesystem::exists(bak_path));
+  ASSERT_TRUE(std::filesystem::exists(tmp_path));
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(ctx, "tlcs_bak_drop"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(bak_path));
+  EXPECT_FALSE(std::filesystem::exists(tmp_path));
+}
+
+TEST_F(DatabaseExtraTest, GetOrAddFunctionDistinguishesArityOverloads) {
+  const auto serialize = [](const Function& f) {
+    std::stringstream ss;
+    Encoder e(ss);
+    e << f;
+    return ss.str();
+  };
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    auto fn1 = db_->GetOrAddFunction(ctx, "ov_fn", 1);
+    auto fn2 = db_->GetOrAddFunction(ctx, "ov_fn", 2);
+    ASSERT_TRUE(fn1.HasValue()) << fn1.GetStatus();
+    ASSERT_TRUE(fn2.HasValue()) << fn2.GetStatus();
+    EXPECT_NE(serialize(fn1.Value()), serialize(fn2.Value()));
+    EXPECT_EQ(serialize(fn1.Value()), serialize(Function("ov_fn", 1)));
+    EXPECT_EQ(serialize(fn2.Value()), serialize(Function("ov_fn", 2)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext verify = db_->BeginContext();
+  auto fn1_again = db_->GetOrAddFunction(verify, "OV_FN", 1);
+  auto fn2_again = db_->GetOrAddFunction(verify, "OV_FN", 2);
+  ASSERT_TRUE(fn1_again.HasValue()) << fn1_again.GetStatus();
+  ASSERT_TRUE(fn2_again.HasValue()) << fn2_again.GetStatus();
+  EXPECT_EQ(serialize(fn1_again.Value()), serialize(Function("ov_fn", 1)));
+  EXPECT_EQ(serialize(fn2_again.Value()), serialize(Function("ov_fn", 2)));
+}
+
+TEST_F(DatabaseExtraTest,
+       PutMaterializedViewDefinitionRejectsCommittedTableAndViewCollisions) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("plain_tbl_mv",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(
+        db_->PutViewDefinition(ctx, "plain_view_mv", "SELECT 1", false));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db_->BeginContext();
+  const Status on_table =
+      db_->PutMaterializedViewDefinition(ctx, "plain_tbl_mv", "SELECT 1");
+  const Status on_view =
+      db_->PutMaterializedViewDefinition(ctx, "plain_view_mv", "SELECT 1");
+
+  EXPECT_EQ(on_table.GetCode(), StatusCode::kAlreadyExists);
+  EXPECT_EQ(on_view.GetCode(), StatusCode::kAlreadyExists);
+  ASSERT_SUCCESS(ctx.txn_.Abort());
+}
+
+TEST_F(DatabaseExtraTest,
+       DropTableRejectsForeignKeyChildCommittedAfterSnapshot) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("fk_snap_parent",
+                                             {Column("id", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext drop_ctx = db_->BeginContext();
+  {
+    TransactionContext child_ctx = db_->BeginContext();
+    const Schema child_schema(
+        "fk_snap_child", {Column("pid", ValueType::kInt64,
+                                 Constraint(Constraint::kForeign,
+                                            Value("fk_snap_parent(id)")))});
+    ASSERT_TRUE(db_->CreateTable(child_ctx, child_schema).HasValue());
+    ASSERT_SUCCESS(child_ctx.PreCommit());
+  }
+
+  const Status drop_status = db_->DropTable(drop_ctx, "fk_snap_parent");
+
+  EXPECT_EQ(drop_status.GetCode(), StatusCode::kConflicts);
+  ASSERT_SUCCESS(drop_ctx.txn_.Abort());
+}
+
 }  // namespace tinylamb

@@ -10,10 +10,17 @@ from collections import defaultdict
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '.'
 OUT = sys.argv[2] if len(sys.argv) > 2 else '/tmp/decls_all.json'
 
-MODS = r'(?:private|protected|noncomputable|scoped|local)\s+'
+MODS = r'(?:private|protected|noncomputable|scoped|local|partial)\s+'
 KIND = r'(?:theorem|lemma|def|abbrev|instance|opaque|axiom)'
 NAME = r'[A-Za-z_«][A-Za-z0-9_\'.»?!]*(?:\.[A-Za-z_«][A-Za-z0-9_\'».?!]*)*'
-DECL_RE = re.compile(r'(?m)^[ \t]*(?:@\[[^\]\n]*\][ \t]*)*(?P<mods>(?:' + MODS + r')*)(?P<kind>' + KIND + r')[ \t]+(?P<name>' + NAME + r')')
+DECL_RE = re.compile(
+    r'(?m)^[ \t]*(?:@\[[^\]\n]*\][ \t]*)*'
+    r'(?P<mods>(?:' + MODS + r')*)'
+    r'(?:'
+    r'(?P<kind>' + KIND + r')[ \t]+(?P<name>' + NAME + r')'
+    r'|(?P<anon_kind>instance)(?=[ \t]*[:(\[{])'
+    r')'
+)
 NS_RE = re.compile(r'(?m)^[ \t]*namespace[ \t]+([A-Za-z_][\w.]*)')
 OPEN_RE = re.compile(r'(?m)^[ \t]*open[ \t]+([^\n]+)')
 VAR_RE = re.compile(r'(?m)^[ \t]*variable[ \t]+(.+)')
@@ -84,14 +91,18 @@ def norm(s):
 def main():
     decls = []
     files_scanned = 0
+    failed_files = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
         if '.lake' in dirpath.split(os.sep): continue
         for fn in filenames:
             if not fn.endswith('.lean'): continue
             path = os.path.join(dirpath, fn)
             try:
-                text = open(path, encoding='utf-8').read()
-            except Exception:
+                with open(path, encoding='utf-8') as f:
+                    text = f.read()
+            except Exception as exc:
+                failed_files.append((path, str(exc)))
+                print(f'ERROR: failed to read {path}: {exc}', file=sys.stderr)
                 continue
             files_scanned += 1
             masked = mask_code(text)
@@ -125,8 +136,8 @@ def main():
                         if cur_ns: cur_ns.pop()
                     elif k == 'open': opens.append(a)
                     ei += 1
-                kind = m.group('kind')
-                name = m.group('name')
+                kind = m.group('kind') or m.group('anon_kind')
+                name = m.group('name') or f'<anonymous@{line_no + 1}>'
                 mods = m.group('mods') or ''
                 is_priv = 'private' in mods.split()
                 sig, endpos, term = scan_sig(masked, m.end())
@@ -155,8 +166,11 @@ def main():
                     'body': body,
                     'term': term,
                 })
-    json.dump(decls, open(OUT, 'w'), ensure_ascii=False)
-    print(f'# files={files_scanned} decls={len(decls)}', file=sys.stderr)
+    with open(OUT, 'w', encoding='utf-8') as f:
+        json.dump(decls, f, ensure_ascii=False)
+    print(f'# files={files_scanned} decls={len(decls)} failed={len(failed_files)}', file=sys.stderr)
+    if failed_files:
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()

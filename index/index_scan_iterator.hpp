@@ -71,10 +71,10 @@ class IndexScanIterator : public IteratorBase {
     return bpt_ == rhs.bpt_ && &table_ == &rhs.table_ &&
            &index_ == &rhs.index_ && &txn_ == &rhs.txn_ &&
            ascending_ == rhs.ascending_ && resolve_head_ == rhs.resolve_head_ &&
-           is_unique_ == rhs.is_unique_ && invalidated_ == rhs.invalidated_ &&
-           status_ == rhs.status_ && value_offset_ == rhs.value_offset_ &&
-           begin_key_ == rhs.begin_key_ && end_key_ == rhs.end_key_ &&
-           entry_loaded_ == rhs.entry_loaded_ &&
+           stores_single_value_ == rhs.stores_single_value_ &&
+           invalidated_ == rhs.invalidated_ && status_ == rhs.status_ &&
+           value_offset_ == rhs.value_offset_ && begin_key_ == rhs.begin_key_ &&
+           end_key_ == rhs.end_key_ && entry_loaded_ == rhs.entry_loaded_ &&
            distinct_keys_mode_ == rhs.distinct_keys_mode_ &&
            cache_heap_images_ == rhs.cache_heap_images_ &&
            integer_peeks_ == rhs.integer_peeks_ &&
@@ -85,7 +85,7 @@ class IndexScanIterator : public IteratorBase {
   }
   [[nodiscard]] bool IsValid() const override;
   [[nodiscard]] Status GetStatus() const override { return status_; }
-  [[nodiscard]] bool IsUnique() const { return is_unique_; }
+  [[nodiscard]] bool IsUnique() const;
   [[nodiscard]] const Row& GetKey() const { return keys_; }
   [[nodiscard]] const Row& Include() const { return include_; }
   [[nodiscard]] std::string GetValue() const;
@@ -168,7 +168,7 @@ class IndexScanIterator : public IteratorBase {
   std::vector<Value> end_key_;
   bool ascending_;
   bool resolve_head_;
-  bool is_unique_;
+  bool stores_single_value_;
   // Set by Clear(): once cleared the iterator must never report valid again
   // even though the underlying LsmIndexIterator may still iterate.
   bool invalidated_{false};

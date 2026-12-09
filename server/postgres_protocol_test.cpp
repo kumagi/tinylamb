@@ -1669,4 +1669,136 @@ TEST(PostgresProtocolTest, FourQuoteRunDoesNotTriggerTripleQuoteMode) {
   EXPECT_EQ(bound_double.Value(), R"(SELECT """", 7;)");
 }
 
+TEST(PostgresProtocolTest, Float4TextFormatUsesFloat32ShortestRepresentation) {
+  const std::vector<ColumnDescription> cols = {
+      ColumnDescription{.name = "f4",
+                        .type = ValueType::kDouble,
+                        .pg_type_oid = 700,
+                        .pg_type_length = 4},
+  };
+  const double widened = static_cast<double>(0.1F);
+  const Row row({Value(widened)});
+
+  const auto wire = TryDataRow(row, {0}, cols);
+  ASSERT_TRUE(wire.HasValue()) << wire.GetStatus();
+  const auto cell_len = ReadUint32(wire.Value(), 7);
+  ASSERT_TRUE(cell_len.HasValue());
+  const std::string cell = wire.Value().substr(11, cell_len.Value());
+
+  EXPECT_EQ(cell, "0.1");
+
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kDouble});
+  chunk.Append(row);
+  std::string chunk_wire;
+  size_t rows_written = 0;
+  ASSERT_EQ(AppendDataRowsFromChunk(&chunk_wire, chunk, 0, 1, 0, {0},
+                                    &rows_written, cols),
+            Status::kSuccess);
+  ASSERT_EQ(rows_written, 1U);
+  const auto chunk_cell_len = ReadUint32(chunk_wire, 7);
+  ASSERT_TRUE(chunk_cell_len.HasValue());
+  EXPECT_EQ(chunk_wire.substr(11, chunk_cell_len.Value()), "0.1");
+}
+
+TEST(PostgresProtocolTest, BinaryDataRowRespectsInt2AndInt4Oids) {
+  const std::vector<ColumnDescription> cols = {
+      ColumnDescription{
+          .name = "i2", .type = ValueType::kInt64, .pg_type_oid = 21},
+      ColumnDescription{
+          .name = "i4", .type = ValueType::kInt64, .pg_type_oid = 23},
+  };
+  const Row row({Value(int64_t{42}), Value(int64_t{-7})});
+
+  const auto wire = TryDataRow(row, {1, 1}, cols);
+
+  ASSERT_TRUE(wire.HasValue()) << wire.GetStatus();
+  const auto len0 = ReadUint32(wire.Value(), 7);
+  ASSERT_TRUE(len0.HasValue());
+  EXPECT_EQ(len0.Value(), 2U);
+  const auto val0 = ReadUint16(wire.Value(), 11);
+  ASSERT_TRUE(val0.HasValue());
+  EXPECT_EQ(val0.Value(), 42U);
+
+  const auto len1 = ReadUint32(wire.Value(), 13);
+  ASSERT_TRUE(len1.HasValue());
+  EXPECT_EQ(len1.Value(), 4U);
+  const auto val1 = ReadUint32(wire.Value(), 17);
+  ASSERT_TRUE(val1.HasValue());
+  EXPECT_EQ(std::bit_cast<int32_t>(val1.Value()), -7);
+
+  DataChunk chunk;
+  chunk.Initialize({ValueType::kInt64, ValueType::kInt64});
+  chunk.Append(row);
+  std::string chunk_wire;
+  size_t rows_written = 0;
+  ASSERT_EQ(AppendDataRowsFromChunk(&chunk_wire, chunk, 0, 1, 0, {1, 1},
+                                    &rows_written, cols),
+            Status::kSuccess);
+  EXPECT_EQ(chunk_wire, wire.Value());
+}
+
+TEST(PostgresProtocolTest,
+     RowDescriptionDerivesTypeLengthFromOidWhenUnspecified) {
+  const std::vector<ColumnDescription> cols = {
+      ColumnDescription{
+          .name = "c_i8", .type = ValueType::kInt64, .pg_type_oid = 20},
+      ColumnDescription{
+          .name = "c_i4", .type = ValueType::kInt64, .pg_type_oid = 23},
+      ColumnDescription{
+          .name = "c_txt", .type = ValueType::kVarChar, .pg_type_oid = 25},
+  };
+
+  const std::string desc = RowDescription(cols);
+
+  size_t pos = 7;  // 'T' + uint32 len + uint16 count
+  const auto read_col_len = [&]() -> int16_t {
+    const size_t nul = desc.find('\0', pos);
+    pos = nul + 1 + 4 + 2 + 4;  // skip name\0 + table_oid + attnum + type_oid
+    const uint16_t raw = ReadUint16(desc, pos).Value();
+    pos += 2 + 4 + 2;  // skip typlen + typmod + fmt
+    return std::bit_cast<int16_t>(raw);
+  };
+  EXPECT_EQ(read_col_len(), 8);
+  EXPECT_EQ(read_col_len(), 4);
+  EXPECT_EQ(read_col_len(), -1);
+}
+
+TEST(PostgresProtocolTest, WireControlFieldsSanitizeEmbeddedNuls) {
+  const std::string bad_sev("ERR\0OR", 6);
+  const std::string bad_tag("SEL\0ECT 1", 9);
+  const std::string bad_name("app\0name", 8);
+  const std::string bad_val("val\0ue", 6);
+
+  const std::string err = ErrorResponse("msg", "42601", bad_sev);
+  const std::string notice = NoticeResponse("msg", "01000", bad_sev);
+  const std::string cc = CommandComplete(bad_tag);
+  const std::string ps = ParameterStatus(bad_name, bad_val);
+  std::string ps_appended;
+  AppendParameterStatus(&ps_appended, bad_name, bad_val);
+
+  EXPECT_NE(err.find("SERR OR\0", 0, 8), std::string::npos);
+  EXPECT_NE(err.find("VERR OR\0", 0, 8), std::string::npos);
+  EXPECT_NE(notice.find("SERR OR\0", 0, 8), std::string::npos);
+  EXPECT_NE(cc.find("SEL ECT 1\0", 0, 10), std::string::npos);
+  EXPECT_EQ(ps, ps_appended);
+  EXPECT_NE(ps.find("app name\0val ue\0", 0, 16), std::string::npos);
+}
+
+TEST(PostgresProtocolTest, ParseStartupPacketHandlesNullErrorOutParam) {
+  const auto empty_res = ParseStartupPacket("", nullptr);
+  const auto short_res = ParseStartupPacket("1234", nullptr);
+
+  EXPECT_FALSE(empty_res.has_value());
+  EXPECT_FALSE(short_res.has_value());
+}
+
+TEST(PostgresProtocolTest, TextDateBindParameterTrimsAsciiWhitespace) {
+  const auto bound =
+      BindSqlParameters("SELECT $1;", {1082U}, {0U}, {"  2020-01-15 \t"});
+
+  ASSERT_TRUE(bound.HasValue()) << bound.GetStatus();
+  EXPECT_EQ(bound.Value(), "SELECT DATE '2020-01-15';");
+}
+
 }  // namespace tinylamb::pgwire

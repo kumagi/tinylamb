@@ -2546,6 +2546,10 @@ TEST(TlcsFileTest,
         lazy_store->MaterializeBlockView(0, &scratch);
     ASSERT_NE(mat0, nullptr);
     EXPECT_FALSE(scratch.transient.empty());
+    for (const auto& t : scratch.transient) {
+      ASSERT_NE(t->memory_charge, nullptr);
+      EXPECT_GT(t->memory_charge->Bytes(), 0U);
+    }
     EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 0U);
     EXPECT_EQ(lazy_store->column_owners[1]->LazyDecodedBlockCount(), 0U);
     ASSERT_EQ(mat0->row_count, 32768U);
@@ -4576,6 +4580,12 @@ TEST(TlcsFileTest, DecodeBlockRejectsCorruptRawVarcharEnds) {
 
   EXPECT_EQ(s.GetCode(), StatusCode::kCorrupt);
 
+  LSTableColumnCacheEntry lazy_entry;
+  lazy_entry.type = ValueType::kVarChar;
+  std::unique_ptr<LSTableLazyDecodedBlock> lazy_block;
+  EXPECT_FALSE(
+      tlcs->DecodeSingleColumnBlockForCache(0, 1, lazy_entry, &lazy_block));
+
   tlcs.reset();
   std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
   cleanup->DeleteAll();
@@ -4795,6 +4805,175 @@ TEST(TlcsFileTest,
   for (const auto& suffix : {".db", ".log", ".log.meta", ".last_checkpoint"}) {
     std::filesystem::remove(prefix + suffix, ec);
   }
+}
+
+TEST(
+    TlcsFileTest,
+    GetOrBuildFullPaxChunkPreservesCollationAndStorePopulatesUnsignedAbove1024) {
+  const std::string prefix = "tlcs_meta_preserve_" + RandomString();
+  Column u_col("uid", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  Column ci_col("name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Schema schema("meta_tbl", {std::move(u_col), std::move(ci_col)});
+
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < 1100; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i).WithUnsigned(),
+                                    Value("Name" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "meta_tbl"));
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ctx.txn_, tbl);
+    ASSERT_NE(store, nullptr);
+    EXPECT_GT(store->total_rows, PaxChunk::kRowGroupSize);
+    EXPECT_TRUE(store->has_unsigned_column);
+    ASSERT_TRUE(store->lstable_schema.has_value());
+    EXPECT_EQ(store->lstable_schema->GetColumn(2).GetCollation(),
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
+  }
+
+  // Also test GetOrBuildFullPaxChunk on a signed table with a collated column.
+  Column ci_col2("label", ValueType::kVarChar);
+  ci_col2.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Schema signed_schema("collated_pax_tbl",
+                       {Column("id", ValueType::kInt64), std::move(ci_col2)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, signed_schema));
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value("Label" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "collated_pax_tbl"));
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(ctx.txn_, tbl);
+    ASSERT_NE(store, nullptr);
+    std::shared_ptr<const PaxChunk> chunk =
+        store->GetOrBuildFullPaxChunk(tbl.GetSchema());
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_TRUE(store->lstable_schema.has_value());
+    EXPECT_EQ(store->lstable_schema->GetColumn(2).GetCollation(),
+              static_cast<uint8_t>(Collation::kCaseInsensitive));
+  }
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest,
+     AssembleViewChargesCopiesAndLazyScratchClearsStaleSlotsAndColumns) {
+  auto layout = std::make_shared<LSTableBlockLayout>();
+  layout->first_pid = 1;
+  layout->total_rows = 4;
+  layout->page_ids = {1, 2};
+  layout->block_page_lsns = {10, 20};
+  layout->block_row_counts = {2, 2};
+  layout->block_identity_slots = {0, 1};
+  layout->block_slots = {{5, 7}, {}};
+
+  auto col0 = std::make_shared<LSTableColumnCacheEntry>();
+  col0->type = ValueType::kInt64;
+  col0->integer_column = {10, 20, 30, 40};
+  col0->blocks.resize(2);
+  col0->blocks[0].type = ValueType::kInt64;
+  col0->blocks[0].int_cells =
+      std::span<const int64_t>(col0->integer_column).subspan(0, 2);
+  col0->blocks[1].type = ValueType::kInt64;
+  col0->blocks[1].int_cells =
+      std::span<const int64_t>(col0->integer_column).subspan(2, 2);
+
+  auto col1 = std::make_shared<LSTableColumnCacheEntry>();
+  col1->type = ValueType::kVarChar;
+  col1->dictionary.active = true;
+  col1->dictionary.entries = {"alpha_dict_entry", "beta_dict_entry"};
+  col1->blocks.resize(2);
+  col1->blocks[0].type = ValueType::kVarChar;
+  col1->blocks[0].dict = &col1->dictionary;
+  col1->blocks[1].type = ValueType::kVarChar;
+  col1->blocks[1].dict = &col1->dictionary;
+
+  std::shared_ptr<const LSTableStore> view =
+      AssembleLSTableStoreView(/*generation=*/1, /*col_count=*/2, layout,
+                               {col0, col1}, /*projection=*/nullptr);
+  ASSERT_NE(view, nullptr);
+  ASSERT_NE(view->memory_charge, nullptr);
+  EXPECT_GT(view->memory_charge->Bytes(), 0U);
+
+  // Verify MaterializeBlockView clears stale slots and unrequested columns on
+  // scratch reuse.
+  auto mutable_view = std::const_pointer_cast<LSTableStore>(view);
+  mutable_view->is_block_lazy = true;
+  LSTableStore::LazyBlockScratch scratch;
+  const LSTablePageBlock* b0 = mutable_view->MaterializeBlockView(0, &scratch);
+  ASSERT_NE(b0, nullptr);
+  EXPECT_FALSE(b0->identity_slots);
+  EXPECT_EQ(b0->slots, (std::vector<slot_t>{5, 7}));
+  EXPECT_EQ(b0->columns[1].type, ValueType::kVarChar);
+
+  const std::array<slot_t, 1> only_col0 = {0};
+  const LSTablePageBlock* b1 =
+      mutable_view->MaterializeBlockView(1, &scratch, only_col0);
+  ASSERT_NE(b1, nullptr);
+  EXPECT_TRUE(b1->identity_slots);
+  EXPECT_TRUE(b1->slots.empty());
+  EXPECT_EQ(b1->columns[0].IntAt(0), 30);
+  EXPECT_EQ(b1->columns[1].type, ValueType::kNull);
+  EXPECT_EQ(b1->columns[1].dict, nullptr);
+}
+
+TEST(TlcsFileTest,
+     PagedTlcsResidentMissDoesNotPoisonCapacityAndChargesTransient) {
+  const std::string prefix = "tlcs_paged_no_poison_" + RandomString();
+  Schema schema("paged_tbl", {Column("id", ValueType::kInt64),
+                              Column("s", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value(i), Value("row_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "paged_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  db = Database::Create(prefix).MoveValue();
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "paged_tbl"));
+    auto backing = tbl.GetBackingTlcsStore();
+    ASSERT_NE(backing, nullptr);
+    ASSERT_TRUE(backing->IsPaged());
+    ASSERT_EQ(backing->ResidentStore(), nullptr);
+
+    EXPECT_EQ(BuildLSTableStore(ctx.txn_, tbl), nullptr);
+    EXPECT_FALSE(tbl.LSTableCapacityRejected(tbl.LayoutGeneration()));
+  }
+  db->DeleteAll();
 }
 
 }  // namespace

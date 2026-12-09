@@ -13,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -212,30 +213,62 @@ struct TableSpec {
 };
 
 int64_t ParseInt64(std::string_view sv) {
+  if (sv.empty()) {
+    throw std::runtime_error("empty INT64 field in .tbl input");
+  }
   int64_t v = 0;
-  std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+    throw std::runtime_error("invalid INT64 field in .tbl input: '" +
+                             std::string(sv) + "'");
+  }
   return v;
 }
 
 int64_t ParseScaled2(std::string_view sv) {
+  const std::string_view orig = sv;
   bool neg = false;
   if (!sv.empty() && sv.front() == '-') {
     neg = true;
     sv.remove_prefix(1);
   }
+  if (sv.empty()) {
+    throw std::runtime_error("empty scaled decimal field in .tbl input");
+  }
   int64_t whole = 0;
   int64_t frac = 0;
   const size_t dot = sv.find('.');
-  if (dot == std::string_view::npos) {
-    std::from_chars(sv.data(), sv.data() + sv.size(), whole);
-  } else {
-    const std::string_view whole_sv = sv.substr(0, dot);
-    std::from_chars(whole_sv.data(), whole_sv.data() + whole_sv.size(), whole);
-    std::string_view f = sv.substr(dot + 1);
+  const std::string_view whole_sv =
+      dot == std::string_view::npos ? sv : sv.substr(0, dot);
+  if (whole_sv.empty()) {
+    throw std::runtime_error("invalid scaled decimal field in .tbl input: '" +
+                             std::string(orig) + "'");
+  }
+  const auto [wptr, wec] = std::from_chars(
+      whole_sv.data(), whole_sv.data() + whole_sv.size(), whole);
+  if (wec != std::errc{} || wptr != whole_sv.data() + whole_sv.size() ||
+      whole < 0) {
+    throw std::runtime_error("invalid scaled decimal field in .tbl input: '" +
+                             std::string(orig) + "'");
+  }
+  if (dot != std::string_view::npos) {
+    const std::string_view f = sv.substr(dot + 1);
+    if (f.empty() || f.size() > 2) {
+      throw std::runtime_error(
+          "invalid scaled decimal fraction in .tbl input: '" +
+          std::string(orig) + "'");
+    }
+    for (const char ch : f) {
+      if (ch < '0' || ch > '9') {
+        throw std::runtime_error(
+            "invalid scaled decimal fraction in .tbl input: '" +
+            std::string(orig) + "'");
+      }
+    }
     if (f.size() == 1) {
       frac = int64_t{f[0] - '0'} * 10;
-    } else if (f.size() >= 2) {
-      frac = ((f[0] - '0') * 10) + (f[1] - '0');
+    } else {
+      frac = (int64_t{f[0] - '0'} * 10) + int64_t{f[1] - '0'};
     }
   }
   const int64_t res = (whole * 100) + frac;
@@ -277,6 +310,43 @@ struct LoadedTable {
   std::vector<std::vector<std::string>> raw_strs;
 };
 
+std::string ComputePaxCacheKey(const fs::path& tbl_path,
+                               const TableSpec& spec) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_bytes = [&](const void* data, size_t len) {
+    const auto* p = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= p[i];
+      h *= 1099511628211ULL;
+    }
+  };
+  auto mix_str = [&](std::string_view s) {
+    const uint64_t len = s.size();
+    mix_bytes(&len, sizeof(len));
+    mix_bytes(s.data(), s.size());
+  };
+  std::error_code ec;
+  const fs::path abs_path = fs::weakly_canonical(tbl_path, ec);
+  mix_str("pax-cache-v1");
+  mix_str((ec ? tbl_path : abs_path).string());
+  const uint64_t file_size = fs::file_size(tbl_path, ec);
+  mix_bytes(&file_size, sizeof(file_size));
+  const auto mtime =
+      fs::last_write_time(tbl_path, ec).time_since_epoch().count();
+  mix_bytes(&mtime, sizeof(mtime));
+  mix_str(spec.name);
+  for (const ColSpec& col : spec.cols) {
+    mix_str(col.name);
+    const auto kind = static_cast<uint8_t>(col.kind);
+    const uint8_t is_pk = col.is_pk ? 1 : 0;
+    mix_bytes(&kind, sizeof(kind));
+    mix_bytes(&is_pk, sizeof(is_pk));
+  }
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0') << std::setw(16) << h;
+  return oss.str();
+}
+
 LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
                                const fs::path& cache_dir, bool rebuild) {
   Schema sc = BuildSchema(spec);
@@ -291,8 +361,10 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
   out.raw_ints.resize(spec.cols.size());
   out.raw_strs.resize(spec.cols.size());
 
-  const fs::path cache_file = cache_dir / (std::string(spec.name) + ".pax");
-  const bool use_cache = !rebuild && fs::is_regular_file(cache_file);
+  const fs::path cache_file =
+      cache_dir / (std::string(spec.name) + "." +
+                   ComputePaxCacheKey(tbl_path, spec) + ".pax");
+  bool use_cache = !rebuild && fs::is_regular_file(cache_file);
 
   std::vector<char> blob;
   std::vector<SortedRun::Entry> index;
@@ -304,8 +376,14 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
   }
 
   std::string line;
+  size_t line_no = 0;
+  size_t loaded_rows = 0;
   size_t raw_bytes = 0;
   while (std::getline(ifs, line)) {
+    ++line_no;
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
     if (line.empty()) {
       continue;
     }
@@ -315,6 +393,12 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
     size_t pos = 0;
     for (size_t c = 0; c < spec.cols.size(); ++c) {
       const size_t sep = line.find('|', pos);
+      if (sep == std::string_view::npos && c + 1 < spec.cols.size()) {
+        throw std::runtime_error("truncated line " + std::to_string(line_no) +
+                                 " in " + tbl_path.string() + ": expected " +
+                                 std::to_string(spec.cols.size()) +
+                                 " columns, got " + std::to_string(c + 1));
+      }
       const std::string_view field =
           sep == std::string_view::npos
               ? std::string_view(line).substr(pos)
@@ -359,6 +443,7 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
         }
       }
     }
+    ++loaded_rows;
     if (!use_cache) {
       Row row(vals);
       const std::string key = row.EncodeKeyMemcomparableFormat(sc);
@@ -392,6 +477,12 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
                                cache_file.string());
     }
     out.chunk = chunk_or.MoveValue();
+    if (out.chunk.TotalRowCount() != loaded_rows) {
+      throw std::runtime_error("stale PAX cache " + cache_file.string() +
+                               ": row count mismatch (cache=" +
+                               std::to_string(out.chunk.TotalRowCount()) +
+                               ", tbl=" + std::to_string(loaded_rows) + ")");
+    }
     out.encode_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     out.from_cache = true;
@@ -420,19 +511,25 @@ LoadedTable LoadAndEncodeTable(const fs::path& tbl_path, const TableSpec& spec,
   return out;
 }
 
-template <class Fn>
-double MeasureMedianMs(Fn fn, size_t reps, uint64_t& sink) {
+template <class Fn, class Expected>
+double MeasureMedianMs(Fn fn, size_t reps, Expected expected, uint64_t& sink) {
   constexpr size_t kSamples = 7;
   std::vector<double> times;
   times.reserve(kSamples);
+  const auto check_val = [&](auto got) {
+    if (got != expected) {
+      throw std::runtime_error("timed benchmark iteration result mismatch");
+    }
+    return static_cast<uint64_t>(got);
+  };
   // Warmup (also compiles/caches JIT kernels before timing steady-state).
-  sink += static_cast<uint64_t>(fn());
+  sink += check_val(fn());
   for (size_t s = 0; s < kSamples; ++s) {
     const auto t0 = Clock::now();
     uint64_t acc = 0;
     for (size_t r = 0; r < reps; ++r) {
       asm volatile("" ::: "memory");
-      acc += static_cast<uint64_t>(fn());
+      acc += check_val(fn());
     }
     const double ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t0).count() /
@@ -845,7 +942,7 @@ int main(int argc, char** argv) try {
                            disc_hi, qty_lt)
               .second;
         },
-        10, sink);
+        10, raw_sum, sink);
     const double aot_ms = MeasureMedianMs(
         [&] {
           return PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1,
@@ -853,14 +950,14 @@ int main(int argc, char** argv) try {
               .MoveValue()
               .sum;
         },
-        5, sink);
+        5, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
           return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
                                                         terms)
               .sum;
         },
-        10, sink);
+        10, raw_sum, sink);
     PrintBenchRow("TPC-H Q6 (Revenue)", "BW+BW+Dict -> ForBp*BW",
                   li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
                   jit_first.stats.compile_ms, jit_first.stats);
@@ -907,24 +1004,34 @@ int main(int argc, char** argv) try {
                         li.raw_strs[9].data(), li.raw_ints[4].data(),
                         li.raw_ints[5].data(), li.raw_ints[6].data(),
                         li.raw_ints[7].data(), li.chunk.TotalRowCount(), sd_le);
-          return m.begin()->second.count_order;
+          uint64_t hits = 0;
+          for (const auto& [k, v] : m) {
+            hits += v.count_order;
+          }
+          return hits;
         },
-        3, sink);
+        3, total_hits, sink);
     const double aot_ms = MeasureMedianMs(
         [&] {
-          return AotPaxTpchQ1(li.chunk, li.schema, sd_le)
-              .begin()
-              ->second.count_order;
+          auto m = AotPaxTpchQ1(li.chunk, li.schema, sd_le);
+          uint64_t hits = 0;
+          for (const auto& [k, v] : m) {
+            hits += v.count_order;
+          }
+          return hits;
         },
-        2, sink);
+        2, total_hits, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
-          return PaxCompressedJit::FusedTpchQ1(li.chunk, 10, sd_le, 8, 9, 4, 5,
-                                               6, 7)
-              .groups.front()
-              .count_order;
+          auto res = PaxCompressedJit::FusedTpchQ1(li.chunk, 10, sd_le, 8, 9, 4,
+                                                   5, 6, 7);
+          uint64_t hits = 0;
+          for (const auto& g : res.groups) {
+            hits += g.count_order;
+          }
+          return hits;
         },
-        5, sink);
+        5, total_hits, sink);
     PrintBenchRow("TPC-H Q1 (Pricing GrpBy)", "BW+OpDict*2+Dict+ForBp",
                   li.chunk.TotalRowCount(), total_hits, raw_ms, aot_ms, jit_ms,
                   jit_first.stats.compile_ms, jit_first.stats);
@@ -972,7 +1079,7 @@ int main(int argc, char** argv) try {
                                 d_lo, d_hi)
               .second;
         },
-        10, sink);
+        10, raw_sum, sink);
     const double aot_ms = MeasureMedianMs(
         [&] {
           return PaxChunk::ScanAggregate(li.chunk, aot_plan, false, 0, 1,
@@ -980,14 +1087,14 @@ int main(int argc, char** argv) try {
               .MoveValue()
               .sum;
         },
-        5, sink);
+        5, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
           return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds, {},
                                                         terms)
               .sum;
         },
-        10, sink);
+        10, raw_sum, sink);
     PrintBenchRow("TPC-H Q14-scan (Promo)", "BW -> ForBp*(100-BW)",
                   li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
                   jit_first.stats.compile_ms, jit_first.stats);
@@ -1029,7 +1136,7 @@ int main(int argc, char** argv) try {
                                 d_lo, d_hi)
               .second;
         },
-        10, sink);
+        10, raw_sum, sink);
     // AOT baseline using VarcharFilterSelection + DecodeInt64ColumnRg
     auto run_aot_q12 = [&]() -> __int128 {
       auto sv1 = tinylamb::VarcharFilterSelection(li.chunk, 14, StrScanOp::kEq,
@@ -1063,14 +1170,14 @@ int main(int argc, char** argv) try {
       std::cerr << "TPC-H Q12-scan AOT MISMATCH!\n";
       return 2;
     }
-    const double aot_ms = MeasureMedianMs(run_aot_q12, 3, sink);
+    const double aot_ms = MeasureMedianMs(run_aot_q12, 3, raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
           return PaxCompressedJit::FusedFilterAggregate(li.chunk, jit_preds,
                                                         str_preds, terms)
               .sum;
         },
-        10, sink);
+        10, raw_sum, sink);
     PrintBenchRow("TPC-H Q12-scan (Shipmode)", "OpDict(str)+BW -> ForBp",
                   li.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
                   jit_first.stats.compile_ms, jit_first.stats);
@@ -1111,7 +1218,7 @@ int main(int argc, char** argv) try {
                                    tbl.chunk.TotalRowCount(), lo, hi)
               .second;
         },
-        reps, sink);
+        reps, raw_sum, sink);
     const double aot_ms = MeasureMedianMs(
         [&] {
           return PaxChunk::ScanAggregate(tbl.chunk, aot_plan, false, 0, 1,
@@ -1119,12 +1226,12 @@ int main(int argc, char** argv) try {
               .MoveValue()
               .sum;
         },
-        std::max<size_t>(3, reps / 3), sink);
+        std::max<size_t>(3, reps / 3), raw_sum, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
           return PaxCompressedJit::FilterCountSumColumn(tbl.chunk, pred).sum;
         },
-        reps, sink);
+        reps, raw_sum, sink);
     PrintBenchRow(label, scheme_str, tbl.chunk.TotalRowCount(), raw_cnt, raw_ms,
                   aot_ms, jit_ms, jit_first.stats.compile_ms, jit_first.stats);
     return true;
@@ -1170,18 +1277,18 @@ int main(int argc, char** argv) try {
           }
           return c;
         },
-        15, sink);
+        15, raw_cnt, sink);
     const double aot_ms = MeasureMedianMs(
         [&] {
           return tinylamb::VarcharFilterCount(ord.chunk, 5, StrScanOp::kEq,
                                               "1-URGENT", &ord.schema);
         },
-        15, sink);
+        15, raw_cnt, sink);
     const double jit_ms = MeasureMedianMs(
         [&] {
           return PaxCompressedJit::FilterCountVarcharIn(ord.chunk, pred).count;
         },
-        15, sink);
+        15, raw_cnt, sink);
     PrintBenchRow("orders.o_orderpriority", "OpDict (VARCHAR)",
                   ord.chunk.TotalRowCount(), raw_cnt, raw_ms, aot_ms, jit_ms,
                   jit_first.stats.compile_ms, jit_first.stats);

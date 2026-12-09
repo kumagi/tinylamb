@@ -29,7 +29,40 @@ for spec in "5000 1" "20000 100"; do
         exit 1
       fi
       end=$(date +%s.%N)
-      wal=$(shopt -s nullglob; files=("$db"*.log "$db"*.log.* "$db"*.wal); if [ "${#files[@]}" -gt 0 ]; then stat -c%s "${files[@]}" | awk '{s+=$1} END{print s+0}'; else echo 0; fi)
+      wal=$(python3 - "$db" <<'PY'
+import glob, os, struct, sys
+
+prefix = sys.argv[1]
+paths = sorted(set(
+    glob.glob(prefix + "*.log")
+    + glob.glob(prefix + "*.log.*")
+    + glob.glob(prefix + "*.wal")
+))
+TAIL_MAGIC = 0x544C4632
+SLOT_BYTES = 32
+TAIL_BYTES = 2 * SLOT_BYTES
+total = 0
+for p in paths:
+    if p.endswith(".meta") or not os.path.isfile(p):
+        continue
+    sz = os.path.getsize(p)
+    logical = sz
+    if sz >= TAIL_BYTES:
+        with open(p, "rb") as f:
+            f.seek(sz - TAIL_BYTES)
+            tail = f.read(TAIL_BYTES)
+        best = None
+        for off in (0, SLOT_BYTES):
+            magic, _idx, gen, end, _crc = struct.unpack(">IQQQI", tail[off:off + SLOT_BYTES])
+            if magic == TAIL_MAGIC and end <= sz - TAIL_BYTES:
+                if best is None or gen >= best[0]:
+                    best = (gen, end)
+        if best is not None:
+            logical = best[1]
+    total += logical
+print(total)
+PY
+)
       sec=$(echo "$end - $start" | bc)
       printf "%-8s %-6s %-7s %8.2f %10.0f %12s\n" "$mode" "$ROWS" "$PER" "$sec" "$(echo "$ROWS / $sec" | bc -l)" "$wal"
       rm -rf "$db"*

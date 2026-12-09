@@ -4,9 +4,15 @@
 // bounds, inversion clamps) and the distinct-rows group estimate.
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
@@ -14,11 +20,13 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "table/table_statistics.hpp"
+#include "table/vector_statistics.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -134,6 +142,109 @@ TEST(ColumnStatsRenderTest, RendersSymbolicTypeAndOptimizerFields) {
   EXPECT_NE(text.find("Lowest: ["), std::string::npos) << text;
   EXPECT_NE(text.find("Highest: ["), std::string::npos) << text;
   EXPECT_NE(text.find("MostCommon: ["), std::string::npos) << text;
+}
+
+TEST(VectorColumnStatisticsTest,
+     DeserializeRejectsCorruptCountsNegativeRadiusAndOverflow) {
+  std::string v1;
+  std::string v2;
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0f, 0.0f}, &v1));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 1.0f}, &v2));
+  std::vector<std::optional<std::string_view>> payloads = {v1, v2};
+  ASSIGN_OR_ASSERT_FAIL(VectorColumnStatistics, stats,
+                        VectorColumnStatistics::Build(2, payloads));
+  std::string blob;
+  ASSERT_SUCCESS(stats.Serialize(&blob));
+  ASSERT_GT(blob.size(), VectorColumnStatistics::kHeaderBytes);
+
+  // Patch max_euclid_dist of centroid 0 to -100.0.
+  std::string neg_radius_blob = blob;
+  const size_t radius_off = VectorColumnStatistics::kHeaderBytes +
+                            (2 * sizeof(uint32_t)) + sizeof(uint64_t);
+  const double neg_radius = -100.0;
+  std::memcpy(neg_radius_blob.data() + radius_off, &neg_radius, sizeof(double));
+
+  auto neg_res = VectorColumnStatistics::Deserialize(neg_radius_blob);
+
+  EXPECT_FALSE(neg_res.HasValue());
+  EXPECT_EQ(neg_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Patch null_count = UINT64_MAX and zero_count = 2 so null+zero wraps to 1.
+  std::string wrap_counts_blob = blob;
+  const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+  const uint64_t two = 2;
+  std::memcpy(wrap_counts_blob.data() + 18, &max_u64, sizeof(uint64_t));
+  std::memcpy(wrap_counts_blob.data() + 26, &two, sizeof(uint64_t));
+
+  auto wrap_res = VectorColumnStatistics::Deserialize(wrap_counts_blob);
+
+  EXPECT_FALSE(wrap_res.HasValue());
+  EXPECT_EQ(wrap_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Direct in-memory EstimateCosineRangeSelectivity must also guard overflow.
+  VectorColumnStatistics poisoned = stats;
+  poisoned.total_rows = 10;
+  poisoned.null_count = max_u64;
+  poisoned.zero_count = 2;
+  const std::vector<float> q = {1.0f, 0.0f};
+  EXPECT_EQ(poisoned.EstimateCosineRangeSelectivity(q, 2.0), 0.0);
+
+  // Forged 32-bit wrap payload: dim=2 (88B/centroid), ncentroids=(1<<29)+1,
+  // 88B payload.
+  std::string overflow_blob(VectorColumnStatistics::kHeaderBytes + 88, '\0');
+  const uint32_t magic = VectorColumnStatistics::kFormatMagic;
+  const uint32_t version = VectorColumnStatistics::kFormatVersion;
+  const uint16_t dim = 2;
+  const uint32_t forged_ncentroids = (uint32_t{1} << 29) + 1U;
+  std::memcpy(overflow_blob.data() + 0, &magic, 4);
+  std::memcpy(overflow_blob.data() + 4, &version, 4);
+  std::memcpy(overflow_blob.data() + 8, &dim, 2);
+  std::memcpy(overflow_blob.data() + 42, &forged_ncentroids, 4);
+
+  auto overflow_res = VectorColumnStatistics::Deserialize(overflow_blob);
+
+  EXPECT_FALSE(overflow_res.HasValue());
+  EXPECT_EQ(overflow_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST(VectorColumnStatisticsTest, BuildStreamsWithBoundedSampleAndExactCounts) {
+  std::vector<std::string> encoded;
+  encoded.reserve(60);
+  for (int i = 0; i < 60; ++i) {
+    std::string s;
+    ASSERT_SUCCESS(EncodeVectorPayload(
+        std::vector<float>{static_cast<float>(i + 1), 1.0f}, &s));
+    encoded.push_back(std::move(s));
+  }
+  std::string zero_v;
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 0.0f}, &zero_v));
+  std::vector<std::optional<std::string_view>> payloads;
+  payloads.push_back(std::nullopt);
+  payloads.push_back(zero_v);
+  for (const std::string& s : encoded) {
+    payloads.push_back(s);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(
+      VectorColumnStatistics, stats,
+      VectorColumnStatistics::Build(2, payloads,
+                                    VectorColumnStatistics::kDefaultByteBudget,
+                                    /*seed=*/7, /*max_sample_rows=*/10));
+
+  EXPECT_EQ(stats.total_rows, 62U);
+  EXPECT_EQ(stats.null_count, 1U);
+  EXPECT_EQ(stats.zero_count, 1U);
+  EXPECT_EQ(stats.sample_count, 10U);
+  uint64_t total_assigned = 0;
+  for (const auto& cs : stats.centroids) {
+    total_assigned += cs.count;
+    uint64_t hist_sum = 0;
+    for (uint64_t b : cs.hist_bins) {
+      hist_sum += b;
+    }
+    EXPECT_EQ(hist_sum, cs.count);
+  }
+  EXPECT_EQ(total_assigned, 60U);
 }
 
 }  // namespace tinylamb

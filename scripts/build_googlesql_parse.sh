@@ -22,43 +22,76 @@ set -euo pipefail
 
 GOOGLESQL_VERSION="${TINYLAMB_GOOGLESQL_VERSION:-2026.7.2}"
 OUT_BIN="${1:-/tmp/execute_query_native}"
+if [[ "${OUT_BIN}" != /* ]]; then
+  OUT_BIN="${PWD}/${OUT_BIN}"
+fi
 SRC_DIR="${TINYLAMB_GOOGLESQL_SRC_DIR:-/tmp/googlesql-${GOOGLESQL_VERSION}}"
-BAZEL_BIN="${BAZEL_BIN:-/tmp/bazel}"
+if [[ "${SRC_DIR}" != /* ]]; then
+  SRC_DIR="${PWD}/${SRC_DIR}"
+fi
+BAZEL_BIN_OVERRIDE="${BAZEL_BIN:-}"
+if [[ -n "${BAZEL_BIN_OVERRIDE}" && "${BAZEL_BIN_OVERRIDE}" == */* && "${BAZEL_BIN_OVERRIDE}" != /* ]]; then
+  BAZEL_BIN_OVERRIDE="${PWD}/${BAZEL_BIN_OVERRIDE}"
+fi
+
+BAZELISK_TMP=""
+cleanup_tmp() {
+  if [[ -n "${BAZELISK_TMP:-}" ]]; then
+    rm -f -- "${BAZELISK_TMP}"
+  fi
+}
+trap cleanup_tmp EXIT
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-if [[ ! -x "${BAZEL_BIN}" ]]; then
-  if command -v bazelisk >/dev/null 2>&1; then
-    BAZEL_BIN="$(command -v bazelisk)"
-  elif command -v bazel >/dev/null 2>&1; then
-    BAZEL_BIN="$(command -v bazel)"
+if [[ -n "${BAZEL_BIN_OVERRIDE}" ]]; then
+  if [[ ! -f "${BAZEL_BIN_OVERRIDE}" || ! -x "${BAZEL_BIN_OVERRIDE}" ]]; then
+    echo "[build_googlesql_parse] ERROR: BAZEL_BIN='${BAZEL_BIN_OVERRIDE}' is not an executable file" >&2
+    exit 1
+  fi
+  BAZEL_BIN="${BAZEL_BIN_OVERRIDE}"
+elif command -v bazelisk >/dev/null 2>&1; then
+  BAZEL_BIN="$(command -v bazelisk)"
+elif command -v bazel >/dev/null 2>&1; then
+  BAZEL_BIN="$(command -v bazel)"
+else
+  BAZEL_BIN="${XDG_CACHE_HOME:-${HOME}/.cache}/tinylamb/bazelisk-v1.25.0"
+  case "${OS}-${ARCH}" in
+    Linux-aarch64|Linux-arm64)   BAZELISK_ASSET="bazelisk-linux-arm64" ;;
+    Linux-x86_64|Linux-amd64)    BAZELISK_ASSET="bazelisk-linux-amd64" ;;
+    Darwin-arm64|Darwin-aarch64) BAZELISK_ASSET="bazelisk-darwin-arm64" ;;
+    Darwin-x86_64|Darwin-amd64)  BAZELISK_ASSET="bazelisk-darwin-amd64" ;;
+    *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
+  esac
+  # T2909: every other fetched artifact in this repo is hash- or commit-
+  # pinned (GoogleTest, GoogleSQL binaries, TPC-H dbgen).  Pin bazelisk
+  # the same way: both cached and freshly downloaded binaries are
+  # SHA256-verified before execution (v1.25.0 release assets, re-fetched 2026-11).
+  case "${BAZELISK_ASSET}" in
+    bazelisk-linux-amd64)  BAZELISK_SHA256="fd8fdff418a1758887520fa42da7e6ae39aefc788cf5e7f7bb8db6934d279fc4" ;;
+    bazelisk-linux-arm64)  BAZELISK_SHA256="4c8d966e40ac2c4efcc7f1a5a5cceef2c0a2f16b957e791fa7a867cce31e8fcb" ;;
+    bazelisk-darwin-amd64) BAZELISK_SHA256="0af019eeb642fa70744419d02aa32df55e6e7a084105d49fb26801a660aa56d3" ;;
+    bazelisk-darwin-arm64) BAZELISK_SHA256="b13dd89c6ecd90944ca3539f5a2c715a18f69b7458878c471a902a8e482ceb4b" ;;
+    *) echo "No pinned SHA256 for ${BAZELISK_ASSET}" >&2; exit 1 ;;
+  esac
+  if command -v sha256sum >/dev/null 2>&1; then
+    BAZELISK_HASHER=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    BAZELISK_HASHER=(shasum -a 256)
   else
-    case "${OS}-${ARCH}" in
-      Linux-aarch64|Linux-arm64)   BAZELISK_ASSET="bazelisk-linux-arm64" ;;
-      Linux-x86_64|Linux-amd64)    BAZELISK_ASSET="bazelisk-linux-amd64" ;;
-      Darwin-arm64|Darwin-aarch64) BAZELISK_ASSET="bazelisk-darwin-arm64" ;;
-      Darwin-x86_64|Darwin-amd64)  BAZELISK_ASSET="bazelisk-darwin-amd64" ;;
-      *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
-    esac
-    # T2909: every other fetched artifact in this repo is hash- or commit-
-    # pinned (GoogleTest, GoogleSQL binaries, TPC-H dbgen).  Pin bazelisk
-    # the same way: the self-downloaded binary is SHA256-verified before it
-    # is chmod'ed and executed (v1.25.0 release assets, re-fetched 2026-11).
-    case "${BAZELISK_ASSET}" in
-      bazelisk-linux-amd64)  BAZELISK_SHA256="fd8fdff418a1758887520fa42da7e6ae39aefc788cf5e7f7bb8db6934d279fc4" ;;
-      bazelisk-linux-arm64)  BAZELISK_SHA256="4c8d966e40ac2c4efcc7f1a5a5cceef2c0a2f16b957e791fa7a867cce31e8fcb" ;;
-      bazelisk-darwin-amd64) BAZELISK_SHA256="0af019eeb642fa70744419d02aa32df55e6e7a084105d49fb26801a660aa56d3" ;;
-      bazelisk-darwin-arm64) BAZELISK_SHA256="b13dd89c6ecd90944ca3539f5a2c715a18f69b7458878c471a902a8e482ceb4b" ;;
-      *) echo "No pinned SHA256 for ${BAZELISK_ASSET}" >&2; exit 1 ;;
-    esac
-    if command -v sha256sum >/dev/null 2>&1; then
-      BAZELISK_HASHER=(sha256sum)
-    elif command -v shasum >/dev/null 2>&1; then
-      BAZELISK_HASHER=(shasum -a 256)
+    echo "[build_googlesql_parse] need sha256sum or shasum to verify bazelisk" >&2
+    exit 1
+  fi
+  need_download=1
+  if [[ -f "${BAZEL_BIN}" && ! -L "${BAZEL_BIN}" && -x "${BAZEL_BIN}" ]]; then
+    CACHED_SHA256="$("${BAZELISK_HASHER[@]}" "${BAZEL_BIN}" | cut -d' ' -f1)"
+    if [[ "${CACHED_SHA256}" == "${BAZELISK_SHA256}" ]]; then
+      need_download=0
     else
-      echo "[build_googlesql_parse] need sha256sum or shasum to verify bazelisk" >&2
-      exit 1
+      echo "[build_googlesql_parse] Cached ${BAZEL_BIN} SHA256 mismatch (got ${CACHED_SHA256}); re-downloading." >&2
     fi
+  fi
+  if [[ "${need_download}" -eq 1 ]]; then
     echo "[build_googlesql_parse] Downloading ${BAZELISK_ASSET} to ${BAZEL_BIN} ..."
     mkdir -p -- "$(dirname -- "${BAZEL_BIN}")"
     BAZELISK_TMP="${BAZEL_BIN}.download.$$"
@@ -66,24 +99,31 @@ if [[ ! -x "${BAZEL_BIN}" ]]; then
     ACTUAL_SHA256="$("${BAZELISK_HASHER[@]}" "${BAZELISK_TMP}" | cut -d' ' -f1)"
     if [[ "${ACTUAL_SHA256}" != "${BAZELISK_SHA256}" ]]; then
       echo "[build_googlesql_parse] bazelisk SHA256 mismatch: got ${ACTUAL_SHA256}, expected ${BAZELISK_SHA256}" >&2
-      rm -f "${BAZELISK_TMP}"
       exit 1
     fi
+    chmod +x "${BAZELISK_TMP}"
     mv -f "${BAZELISK_TMP}" "${BAZEL_BIN}"
-    chmod +x "${BAZEL_BIN}"
+    BAZELISK_TMP=""
   fi
 fi
 
 # A failed clone can leave an empty/partial directory behind; require a real
-# checkout before skipping the clone.
-if [[ ! -d "${SRC_DIR}/.git" ]]; then
+# checkout (supporting both regular .git directories and worktree/submodule
+# .git files) before skipping the clone.
+if [[ ! -e "${SRC_DIR}/.git" ]]; then
   echo "[build_googlesql_parse] Cloning google/googlesql@${GOOGLESQL_VERSION} into ${SRC_DIR} ..."
   git clone --depth 1 --branch "${GOOGLESQL_VERSION}" https://github.com/google/googlesql.git "${SRC_DIR}"
 fi
 
+if ! git -C "${SRC_DIR}" rev-parse --verify HEAD >/dev/null 2>&1 ||
+   [[ ! -f "${SRC_DIR}/MODULE.bazel" || ! -f "${SRC_DIR}/googlesql/tools/execute_query/BUILD" ]]; then
+  echo "[build_googlesql_parse] ERROR: ${SRC_DIR} appears to be a partial or corrupted git checkout (missing HEAD or expected build files). Remove ${SRC_DIR} and re-run." >&2
+  exit 1
+fi
+
 # The script declares a pinned version, so verify a pre-existing / externally
 # supplied checkout actually matches it before overwriting and building it.
-if [[ -d "${SRC_DIR}/.git" ]]; then
+if [[ -e "${SRC_DIR}/.git" ]]; then
   # Only a tag name is comparable to GOOGLESQL_VERSION. A shallow checkout
   # often lacks the tag object, so `git describe --tags --exact-match` fails;
   # feeding `rev-parse HEAD`'s commit hash into the comparison below rejected
@@ -752,13 +792,43 @@ rule = '''cc_binary(
 )
 
 '''
-with path.open("a") as build:
-    build.write("\n" + rule)
+import os, tempfile
+fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".BUILD.tmp.")
+try:
+    with os.fdopen(fd, "w") as build:
+        build.write(txt + "\n" + rule)
+        build.flush()
+        os.fsync(build.fileno())
+    os.replace(tmp_name, path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 PY
 
 # Strip Maven/Java and remote LLVM toolchain fetches so Bazel uses system clang.
 python3 - "${SRC_DIR}/MODULE.bazel" "${SRC_DIR}/.bazelrc" <<'PY'
-import re, sys
+import os, re, sys, tempfile
+from pathlib import Path
+
+def atomic_write(target: str, content: str) -> None:
+    p = Path(target)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.tmp.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
 mod_path, rc_path = sys.argv[1], sys.argv[2]
 mod = open(mod_path).read()
 mod, n_maven = re.subn(r'maven = use_extension\("@rules_jvm_external.*?\nuse_repo\(maven, "maven"\)', '# maven omitted', mod, flags=re.S)
@@ -767,14 +837,14 @@ if n_maven == 0 and '# maven omitted' not in mod:
 mod, n_llvm = re.subn(r'llvm = use_extension\("@toolchains_llvm.*?\nregister_toolchains\(\s*"@llvm_toolchain//:all",\s*dev_dependency = True,\s*\)', '# llvm_toolchain omitted', mod, flags=re.S)
 if n_llvm == 0 and '# llvm_toolchain omitted' not in mod:
     sys.exit(f"ERROR: llvm use_extension pattern did not match in {mod_path}")
-open(mod_path, "w").write(mod)
+atomic_write(mod_path, mod)
 
 rc = open(rc_path).read()
 rc, n_java = re.subn(r"--java_runtime_version=remotejdk_[^\s]+",
                      "--repo_env=CC=clang --repo_env=CXX=clang++", rc)
 if n_java == 0 and "--repo_env=CC=clang --repo_env=CXX=clang++" not in rc:
     sys.exit(f"ERROR: --java_runtime_version pattern did not match in {rc_path}")
-open(rc_path, "w").write(rc)
+atomic_write(rc_path, rc)
 PY
 
 EXTRA_COPTS=()
@@ -784,8 +854,9 @@ elif [[ "${OS}" == "Darwin" && ( "${ARCH}" == "aarch64" || "${ARCH}" == "arm64" 
   EXTRA_COPTS+=(--copt=-mcpu=native)
 fi
 
+mkdir -p -- "$(dirname -- "${OUT_BIN}")"
 cd "${SRC_DIR}"
-"${BAZEL_BIN}" build -c opt "${EXTRA_COPTS[@]}" //googlesql/tools/execute_query:execute_query_parse
+"${BAZEL_BIN}" build -c opt ${EXTRA_COPTS[@]+"${EXTRA_COPTS[@]}"} //googlesql/tools/execute_query:execute_query_parse
 cp -f bazel-bin/googlesql/tools/execute_query/execute_query_parse "${OUT_BIN}"
 chmod 755 "${OUT_BIN}"
 if [[ "${OS}" == "Darwin" ]]; then

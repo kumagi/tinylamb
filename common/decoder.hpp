@@ -21,9 +21,12 @@
 #include <ios>
 #include <istream>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <streambuf>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -64,14 +67,27 @@ class Decoder {
     }
     try {
       vec.resize(static_cast<size_t>(size));
+      if constexpr (std::is_same_v<T, bool>) {
+        for (uint64_t i = 0; i < size; ++i) {
+          bool elem = false;
+          *this >> elem;
+          vec[i] = elem;
+        }
+      } else {
+        for (uint64_t i = 0; i < size; ++i) {
+          *this >> vec[i];
+        }
+      }
     } catch (const std::bad_alloc&) {
-      // A corrupt length (or a large element type) can make even the bounded
-      // resize fail; surface it as a stream failure at the Status boundary.
+      // A corrupt length (or a large element type/nested allocation) can make
+      // decode fail; surface it as a stream failure at the Status boundary.
+      vec.clear();
       is_->setstate(std::ios::failbit);
       return *this;
-    }
-    for (uint64_t i = 0; i < size; ++i) {
-      *this >> vec[i];
+    } catch (const std::length_error&) {
+      vec.clear();
+      is_->setstate(std::ios::failbit);
+      return *this;
     }
     return *this;
   }

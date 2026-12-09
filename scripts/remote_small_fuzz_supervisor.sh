@@ -27,12 +27,17 @@ if [[ -z "${CAMPAIGN_DIR}" || "${CAMPAIGN_DIR}" == "/" ]]; then
   exit 1
 fi
 NUM_WORKERS="${TINYLAMB_SMALL_FUZZ_WORKERS:-$(nproc 2>/dev/null || echo 2)}"
-if [[ "${NUM_WORKERS}" -lt 1 ]]; then
-  NUM_WORKERS=2
+if [[ ! "${NUM_WORKERS}" =~ ^[1-9][0-9]*$ ]] || (( NUM_WORKERS > 64 )); then
+  echo "[supervisor] error: TINYLAMB_SMALL_FUZZ_WORKERS must be an integer in 1..64 (got '${NUM_WORKERS}')" >&2
+  exit 2
 fi
 # One constant for the live worker, the replay/backup path and the status
 # report, so a systemd Restart cannot silently drop the low-memory constraint.
 RSS_LIMIT_MB="${TINYLAMB_SMALL_FUZZ_RSS_MB:-192}"
+if [[ ! "${RSS_LIMIT_MB}" =~ ^[1-9][0-9]*$ ]] || (( RSS_LIMIT_MB < 32 || RSS_LIMIT_MB > 65536 )); then
+  echo "[supervisor] error: TINYLAMB_SMALL_FUZZ_RSS_MB must be an integer in 32..65536 (got '${RSS_LIMIT_MB}')" >&2
+  exit 2
+fi
 if [[ -n "${TINYLAMB_SMALL_FUZZ_TMP_ROOT:-}" ]]; then
   TMP_ROOT="${TINYLAMB_SMALL_FUZZ_TMP_ROOT}"
 elif [[ "$(df -T /tmp 2>/dev/null | awk 'NR==2 {print $2}')" == "tmpfs" ]]; then
@@ -148,9 +153,11 @@ sync_tmpfs_to_campaign() {
 }
 
 update_summary() {
-  (
+  local summary="${CAMPAIGN_DIR}/findings/SUMMARY.md"
+  local tmp_summary="${summary}.tmp.$$"
+  if ! (
+    exec 9>"${TMP_ROOT}/summary.lock"
     flock -x 9 || exit 0
-    local summary="${CAMPAIGN_DIR}/findings/SUMMARY.md"
     local now
     now="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     local count=0
@@ -180,9 +187,13 @@ update_summary() {
           echo ""
         done
       fi
-    } > "${summary}.tmp.$$"
-    mv "${summary}.tmp.$$" "${summary}"
-  ) 9>"${TMP_ROOT}/summary.lock"
+    } > "${tmp_summary}"
+    mv "${tmp_summary}" "${summary}"
+  ); then
+    rm -f -- "${tmp_summary}" 2>/dev/null || true
+    echo "[supervisor] warning: update_summary failed (continuing)" >&2
+  fi
+  return 0
 }
 
 harvest_artifacts() {
@@ -479,8 +490,10 @@ cleanup_supervisor() {
   done
   pkill -P $$ 2>/dev/null || true
   wait 2>/dev/null || echo "[supervisor] warning: wait during shutdown returned non-zero" >&2
-  harvest_inflight_artifacts
-  sync_tmpfs_to_campaign
+  harvest_inflight_artifacts || \
+    echo "[supervisor] warning: harvest_inflight_artifacts failed during shutdown" >&2
+  sync_tmpfs_to_campaign || \
+    echo "[supervisor] warning: sync_tmpfs_to_campaign failed during shutdown" >&2
   exit 0
 }
 trap cleanup_supervisor SIGINT SIGTERM

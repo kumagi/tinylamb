@@ -740,4 +740,21 @@ TEST(MemoryBudgetTest, SpillStoreGlobalTempLimitIsAggregateAcrossInstances) {
   b.ResetTestKnobs();
 }
 
+TEST(MemoryBudgetTest, ParseTempLimitBytesFallsBackToFiniteCapOnMalformed) {
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes(nullptr), 0U);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes(""), 0U);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("0"), 0U);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("4096"), 4096U);
+
+  const size_t fallback = ProcessMemoryBudget::kMalformedTempLimitFallbackBytes;
+  EXPECT_GT(fallback, 0U);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("1GB"), fallback);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("-5"), fallback);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("+100"), fallback);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes("abc"), fallback);
+  EXPECT_EQ(ProcessMemoryBudget::ParseTempLimitBytes(
+                "99999999999999999999999999999999"),
+            fallback);
+}
+
 }  // namespace tinylamb

@@ -282,7 +282,6 @@ TEST(FunctionCallAstTest, RegexpReplacementViewsPreserveValuesAndNulls) {
        Value(std::string("\xff"
                          "A\0",
                          3))},
-      {{Value(123), Value(2), Value(9)}, Value("193")},
       {{Value("b"), Value("(a)?b"), Value(R"(\1X)")}, Value("X")},
       {{Value(""), Value(""), Value("x")}, Value("x")},
       {{Value(), Value("["), Value(R"(\9)")}, Value()},
@@ -1856,10 +1855,9 @@ TEST(FunctionCallTest, ErrorAndSafeConvertBytesToStringInAst) {
       FunctionCallExp("error", {ConstantValueExp(Value("boom"))});
   const auto err_null_expr =
       FunctionCallExp("error", {ConstantValueExp(Value())});
-  const auto safe_conv_expr =
-      FunctionCallExp("safe_convert_bytes_to_string",
-                      {ConstantValueExp(Value(std::string("a\xff"
-                                                          "b")))});
+  const auto safe_conv_expr = FunctionCallExp(
+      "safe_convert_bytes_to_string", {ConstantValueExp(Value::Bytes("a\xff"
+                                                                     "b"))});
   const auto safe_conv_null_expr = FunctionCallExp(
       "safe_convert_bytes_to_string", {ConstantValueExp(Value())});
 
@@ -1969,7 +1967,8 @@ TEST(FunctionCallTest, RegexpStringFunctionsMatchDotAsUtf8CodePoint) {
           ->TryEvaluate(dummy_row, dummy_schema);
   const auto byte_extract_all =
       FunctionCallExp("byte_regexp_extract_all",
-                      {ConstantValueExp(text), ConstantValueExp(pat)})
+                      {ConstantValueExp(Value::Bytes(text.value.varchar_value)),
+                       ConstantValueExp(Value::Bytes(pat.value.varchar_value))})
           ->TryEvaluate(dummy_row, dummy_schema);
   const auto replace =
       FunctionCallExp("regexp_replace",
@@ -2838,6 +2837,76 @@ TEST_F(ScalarFunctionSqlTest, ToJsonStringNullAndFormatCivilTimeZoneParity) {
                    "TIMESTAMP '2001-02-03 12:05:06.789+00', "
                    "'America/New_York')"),
             Value("2001-02-03 07:05"));
+}
+
+TEST(FunctionCallTest, CollateNullSpecPropagatesNull) {
+  const auto res = ExecuteFunction("collate", {Value("abc"), Value()});
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_TRUE(res.Value().IsNull());
+}
+
+TEST(FunctionCallTest, ExtractWithNullTimezoneReturnsNullBeforeParsingInput) {
+  const auto res =
+      ExecuteFunction("extract_year", {Value("not-a-date"), Value()});
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  EXPECT_TRUE(res.Value().IsNull());
+}
+
+TEST(FunctionCallTest, BytePrefixedFunctionsRejectNonBytesArguments) {
+  const auto byte_rev_str = ExecuteFunction("byte_reverse", {Value("abc")});
+  const auto byte_left_str =
+      ExecuteFunction("byte_left", {Value("abc"), Value(int64_t{2})});
+  const auto byte_right_str =
+      ExecuteFunction("byte_right", {Value("abc"), Value(int64_t{2})});
+  const auto byte_substr_str = ExecuteFunction(
+      "byte_substr", {Value("abc"), Value(int64_t{1}), Value(int64_t{2})});
+  const auto byte_strpos_str =
+      ExecuteFunction("byte_strpos", {Value("€a"), Value("a")});
+  const auto byte_regexp_str =
+      ExecuteFunction("byte_regexp_match", {Value("abc"), Value("a.*")});
+
+  const auto left_int =
+      ExecuteFunction("left", {Value(int64_t{123}), Value(int64_t{2})});
+  const auto left_bytes =
+      ExecuteFunction("left", {Value::Bytes("abc"), Value(int64_t{2})});
+  const auto byte_rev_bytes =
+      ExecuteFunction("byte_reverse", {Value::Bytes("abc")});
+
+  EXPECT_FALSE(byte_rev_str.HasValue());
+  EXPECT_FALSE(byte_left_str.HasValue());
+  EXPECT_FALSE(byte_right_str.HasValue());
+  EXPECT_FALSE(byte_substr_str.HasValue());
+  EXPECT_FALSE(byte_strpos_str.HasValue());
+  EXPECT_FALSE(byte_regexp_str.HasValue());
+  EXPECT_FALSE(left_int.HasValue());
+  ASSERT_TRUE(left_bytes.HasValue()) << left_bytes.GetStatus();
+  EXPECT_EQ(left_bytes.Value(), Value::Bytes("ab"));
+  ASSERT_TRUE(byte_rev_bytes.HasValue()) << byte_rev_bytes.GetStatus();
+  EXPECT_EQ(byte_rev_bytes.Value(), Value::Bytes("cba"));
+}
+
+TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
+  const auto md5_int = ExecuteFunction("md5", {Value(int64_t{123})});
+  const auto sha256_dbl = ExecuteFunction("sha256", {Value(1.5)});
+  const auto fp_dbl = ExecuteFunction("farm_fingerprint", {Value(1.5)});
+  const auto safe_conv_int =
+      ExecuteFunction("safe_convert_bytes_to_string", {Value(int64_t{123})});
+  const auto safe_conv_str =
+      ExecuteFunction("safe_convert_bytes_to_string", {Value("abc")});
+  const auto md5_str = ExecuteFunction("md5", {Value("abc")});
+  const auto safe_conv_bytes =
+      ExecuteFunction("safe_convert_bytes_to_string", {Value::Bytes("abc")});
+
+  EXPECT_FALSE(md5_int.HasValue());
+  EXPECT_FALSE(sha256_dbl.HasValue());
+  EXPECT_FALSE(fp_dbl.HasValue());
+  EXPECT_FALSE(safe_conv_int.HasValue());
+  EXPECT_FALSE(safe_conv_str.HasValue());
+  ASSERT_TRUE(md5_str.HasValue()) << md5_str.GetStatus();
+  ASSERT_TRUE(safe_conv_bytes.HasValue()) << safe_conv_bytes.GetStatus();
+  EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
 }  // namespace

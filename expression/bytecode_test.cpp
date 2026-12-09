@@ -2867,4 +2867,109 @@ TEST(BytecodeTest, CaseDateVarcharCoercionMatchesAstInBytecode) {
   EXPECT_FALSE(compiled.has_value());
 }
 
+TEST(BytecodeTest, LengthOnOutOfRangeDatePropagatesErrorLikeAst) {
+  const Schema schema("t", {Column("d", ValueType::kDate)});
+  const Value bad_date = Value::DateFromDays(-719528);
+  const Row row({bad_date});
+  DataChunk chunk(schema, 1);
+  chunk.Append(row, RowPosition());
+
+  for (const std::string& fn : {"length", "char_length", "byte_length"}) {
+    const Expression expr = FunctionCallExp(fn, {ColumnValueExp("d")});
+    const auto ast_res = expr->TryEvaluate(row, schema);
+    const auto prog = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(prog.has_value()) << fn;
+
+    const auto vm_row = prog->TryEvaluateRow(row);
+    const auto vm_batch = prog->TryEvaluateBatch(chunk);
+
+    ASSERT_FALSE(ast_res.HasValue()) << fn;
+    EXPECT_EQ(ast_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_FALSE(vm_row.HasValue()) << fn;
+    EXPECT_EQ(vm_row.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_FALSE(vm_batch.HasValue()) << fn;
+    EXPECT_EQ(vm_batch.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
+TEST(BytecodeTest, StringSetInAllNullListMatchesAstForIntervalOperand) {
+  const Schema varchar_schema("t", {Column("s", ValueType::kVarChar)});
+  Column interval_col("s", ValueType::kVarChar);
+  interval_col.SetInterval(true);
+  const Schema interval_schema("t", {interval_col});
+  // Include an optimizer-resident NULL ParameterSlot so rewriter keeps the
+  // 2-element all-NULL IN list intact and bytecode lowers varchar_schema to
+  // kInStringSet with an empty table and has_null == true.
+  const Expression null_slot = std::make_shared<ParameterSlot>(0, Value());
+  const Expression expr = InExpressionExp(
+      ColumnValueExp("s"), {ConstantValueExp(Value()), null_slot});
+  const Row row({Value("0-0 1 0:0:0").WithInterval()});
+
+  const auto ast_varchar = expr->TryEvaluate(row, varchar_schema);
+  const auto prog_varchar = BytecodeCompiler::Compile(expr, varchar_schema);
+  ASSERT_TRUE(prog_varchar.has_value());
+  ASSERT_TRUE(std::ranges::any_of(
+      prog_varchar->Instructions(),
+      [](const auto& op) { return op.opcode == BytecodeOp::kInStringSet; }));
+  const auto vm_varchar = prog_varchar->TryEvaluateRow(row);
+
+  const auto ast_interval = expr->TryEvaluate(row, interval_schema);
+  const auto prog_interval = BytecodeCompiler::Compile(expr, interval_schema);
+
+  ASSERT_TRUE(ast_varchar.HasValue());
+  EXPECT_TRUE(ast_varchar.Value().IsNull());
+  ASSERT_TRUE(vm_varchar.HasValue());
+  EXPECT_TRUE(vm_varchar.Value().IsNull());
+  ASSERT_TRUE(ast_interval.HasValue());
+  EXPECT_TRUE(ast_interval.Value().IsNull());
+  if (prog_interval.has_value()) {
+    const auto vm_interval = prog_interval->TryEvaluateRow(row);
+    ASSERT_TRUE(vm_interval.HasValue());
+    EXPECT_TRUE(vm_interval.Value().IsNull());
+  }
+}
+
+TEST(BytecodeTest, PreparedValuesParameterSlotLoadsBoundValueInBytecode) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto prepared =
+      std::make_shared<PreparedValues>(std::vector<Value>{Value(int64_t{9})});
+  Expression slot =
+      std::make_shared<ParameterSlot>(0, ValueType::kInt64, prepared);
+  const Expression expr = BinaryExpressionExp(
+      ColumnValueExp("k"), BinaryOperation::kGreaterThan, slot);
+  const Row row({Value(int64_t{10})});
+
+  const auto ast_res = expr->TryEvaluate(row, schema);
+  const auto prog = BytecodeCompiler::Compile(expr, schema);
+  ASSERT_TRUE(prog.has_value());
+  const auto vm_res = prog->TryEvaluateRow(row);
+  const Expression frozen = FreezeScalarBindings(expr);
+  const auto frozen_res = frozen->TryEvaluate(row, schema);
+
+  ASSERT_TRUE(ast_res.HasValue());
+  EXPECT_EQ(ast_res.Value(), Value(true));
+  ASSERT_TRUE(vm_res.HasValue());
+  EXPECT_EQ(vm_res.Value(), Value(true));
+  ASSERT_TRUE(frozen_res.HasValue());
+  EXPECT_EQ(frozen_res.Value(), Value(true));
+}
+
+TEST(BytecodeTest, SubstrHandlesRuntimeBytesCellUnderStaticVarcharSchema) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const Expression expr = FunctionCallExp(
+      "substr", {ColumnValueExp("s"), ConstantValueExp(Value(int64_t{1})),
+                 ConstantValueExp(Value(int64_t{2}))});
+  const Row row({Value::Bytes("\xE2\x82\xACx")});
+
+  const auto ast_res = expr->TryEvaluate(row, schema);
+  const auto prog = BytecodeCompiler::Compile(expr, schema);
+  ASSERT_TRUE(prog.has_value());
+  const auto vm_res = prog->TryEvaluateRow(row);
+
+  ASSERT_TRUE(ast_res.HasValue());
+  EXPECT_EQ(ast_res.Value(), Value::Bytes("\xE2\x82"));
+  ASSERT_TRUE(vm_res.HasValue());
+  EXPECT_EQ(vm_res.Value(), ast_res.Value());
+}
+
 }  // namespace tinylamb

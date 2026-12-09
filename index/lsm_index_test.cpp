@@ -16,7 +16,9 @@
 
 #include "index/lsm_index.hpp"
 
+#include <bit>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <sstream>
@@ -31,6 +33,7 @@
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "gtest/gtest.h"
+#include "index/hnsw_index.hpp"
 #include "index/index.hpp"
 #include "index/index_schema.hpp"
 #include "page/page_manager.hpp"
@@ -40,6 +43,7 @@
 #include "transaction/transaction_manager.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -375,6 +379,123 @@ TEST_F(LsmIndexTest, IndexAndIndexSchemaMetadataOperations) {
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   oss_bad_mode << static_cast<IndexMode>(99);
   EXPECT_EQ(oss_bad_mode.str(), "Invalid(99)");
+}
+
+TEST_F(LsmIndexTest,
+       ScanPartitionBoundariesHandlesHugeLeavesPerPartitionWithoutTrap) {
+  auto txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(LsmIndex, index, LsmIndex::Open(txn));
+
+  const size_t wrap_leaves = size_t{1} << 57;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<std::string>, empty_bounds,
+      index.ScanPartitionBoundaries(txn, "", "", wrap_leaves));
+  EXPECT_TRUE(empty_bounds.empty());
+
+  ASSERT_SUCCESS(index.Insert(txn, "a", "1"));
+  ASSERT_SUCCESS(index.Insert(txn, "b", "2"));
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<std::string>, nonempty_bounds,
+      index.ScanPartitionBoundaries(txn, "", "", wrap_leaves));
+  EXPECT_TRUE(nonempty_bounds.empty());
+
+  ASSERT_SUCCESS(txn.PreCommit());
+}
+
+TEST_F(LsmIndexTest, MovedFromLsmIndexIteratorIsInvalid) {
+  auto txn = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(LsmIndex, index, LsmIndex::Open(txn));
+  ASSERT_SUCCESS(index.Insert(txn, "k1", "v1"));
+  ASSERT_SUCCESS(index.Insert(txn, "k2", "v2"));
+
+  LsmIndexIterator src = index.Begin(txn, "k0", "k9", /*ascending=*/false);
+  ASSERT_TRUE(src.IsValid());
+
+  LsmIndexIterator dst(std::move(src));
+
+  EXPECT_FALSE(src.IsValid());
+  EXPECT_EQ(src.GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(src.Key().empty());
+  EXPECT_TRUE(src.Value().empty());
+  EXPECT_TRUE(dst.IsValid());
+  EXPECT_EQ(dst.Key(), "k2");
+
+  LsmIndexIterator dst2;
+  dst2 = std::move(dst);
+
+  EXPECT_FALSE(dst.IsValid());
+  EXPECT_EQ(dst.GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(dst.Key().empty());
+  EXPECT_TRUE(dst.Value().empty());
+  EXPECT_TRUE(dst2.IsValid());
+  EXPECT_EQ(dst2.Key(), "k2");
+
+  ASSERT_SUCCESS(txn.PreCommit());
+}
+
+TEST(HnswIndexTest, RejectsZeroNormAndDuplicatePositionsOnBuildAndDeserialize) {
+  std::string v1;
+  std::string v2;
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1.0f, 0.0f}, &v1));
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{0.0f, 1.0f}, &v2));
+  const std::vector<std::pair<RowPosition, std::string>> dup_rows = {
+      {RowPosition(1, 0), v1},
+      {RowPosition(1, 0), v2},
+  };
+
+  auto dup_built = HnswIndex::Build(2, dup_rows);
+
+  EXPECT_FALSE(dup_built.HasValue());
+  EXPECT_EQ(dup_built.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+
+  const std::vector<std::pair<RowPosition, std::string>> good_rows = {
+      {RowPosition(1, 0), v1},
+      {RowPosition(1, 1), v2},
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, graph,
+                        HnswIndex::Build(2, good_rows));
+  std::string blob;
+  ASSERT_SUCCESS(graph->Serialize(&blob));
+
+  // Header size: magic(4) + version(4) + dim(2) + m(2) + ef_c(2) + ef_s(2) +
+  // seed(8) + entry(4) + max_lvl(4) + count(4) = 36 bytes.
+  // Node 0 starts at offset 36: page_id(8) + slot(2) + vec[0](4) + vec[1](4).
+  constexpr size_t kHeaderSize = 36;
+  constexpr size_t kNode0VecOff =
+      kHeaderSize + sizeof(page_id_t) + sizeof(slot_t);
+
+  std::string zero_blob = blob;
+  const uint32_t tiny_bits = std::bit_cast<uint32_t>(1e-30f);
+  const uint32_t zero_bits = std::bit_cast<uint32_t>(0.0f);
+  std::memcpy(zero_blob.data() + kNode0VecOff, &tiny_bits, sizeof(uint32_t));
+  std::memcpy(zero_blob.data() + kNode0VecOff + sizeof(uint32_t), &zero_bits,
+              sizeof(uint32_t));
+
+  auto zero_res = HnswIndex::Deserialize(zero_blob);
+
+  EXPECT_FALSE(zero_res.HasValue());
+  EXPECT_EQ(zero_res.GetStatus().GetCode(), StatusCode::kCorrupt);
+
+  // Locate node 1 header right after node 0's neighbor list and patch its
+  // RowPosition to duplicate node 0's (1, 0).
+  size_t off = kNode0VecOff + (2 * sizeof(uint32_t));
+  uint32_t nlayers = 0;
+  std::memcpy(&nlayers, blob.data() + off, sizeof(uint32_t));
+  off += sizeof(uint32_t);
+  for (uint32_t l = 0; l < nlayers; ++l) {
+    uint32_t deg = 0;
+    std::memcpy(&deg, blob.data() + off, sizeof(uint32_t));
+    off += sizeof(uint32_t) + (static_cast<size_t>(deg) * sizeof(uint32_t));
+  }
+  std::string dup_pos_blob = blob;
+  std::memcpy(dup_pos_blob.data() + off, blob.data() + kHeaderSize,
+              sizeof(page_id_t) + sizeof(slot_t));
+
+  auto dup_res = HnswIndex::Deserialize(dup_pos_blob);
+
+  EXPECT_FALSE(dup_res.HasValue());
+  EXPECT_EQ(dup_res.GetStatus().GetCode(), StatusCode::kCorrupt);
 }
 
 }  // namespace

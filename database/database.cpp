@@ -1157,6 +1157,35 @@ FileIdentity CaptureFileIdentity(const std::string& path) {
   return id;
 }
 
+struct TlcsSidecarTarget {
+  std::string path;
+  FileIdentity id;
+};
+
+std::vector<TlcsSidecarTarget> CollectTlcsSidecars(
+    const std::string& tlcs_path) {
+  std::vector<TlcsSidecarTarget> sidecars;
+  if (tlcs_path.empty()) {
+    return sidecars;
+  }
+  const std::filesystem::path p(tlcs_path);
+  const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : ".";
+  const std::string base = p.filename().string();
+  const std::string bak_prefix = base + ".bak.";
+  const std::string tmp_prefix = base + ".tmp.";
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const std::string fname = it->path().filename().string();
+    if (fname.starts_with(bak_prefix) || fname.starts_with(tmp_prefix)) {
+      std::string full_path = it->path().string();
+      FileIdentity id = CaptureFileIdentity(full_path);
+      sidecars.push_back(TlcsSidecarTarget{std::move(full_path), id});
+    }
+  }
+  return sidecars;
+}
+
 class TableDropFinishHook final : public TransactionFinishHook {
  public:
   TableDropFinishHook(std::shared_ptr<TableIncarnation> incarnation,
@@ -1164,7 +1193,8 @@ class TableDropFinishHook final : public TransactionFinishHook {
                       FileIdentity tlcs_id, Logger* logger,
                       std::function<void()> on_commit_erase = nullptr,
                       std::string vsplit_prefix = {},
-                      std::vector<slot_t> vsplit_cols = {})
+                      std::vector<slot_t> vsplit_cols = {},
+                      std::vector<TlcsSidecarTarget> tlcs_sidecars = {})
       : incarnation_(std::move(incarnation)),
         state_(std::move(state)),
         tlcs_path_(std::move(tlcs_path)),
@@ -1172,7 +1202,8 @@ class TableDropFinishHook final : public TransactionFinishHook {
         logger_(logger),
         on_commit_erase_(std::move(on_commit_erase)),
         vsplit_prefix_(std::move(vsplit_prefix)),
-        vsplit_cols_(std::move(vsplit_cols)) {}
+        vsplit_cols_(std::move(vsplit_cols)),
+        tlcs_sidecars_(std::move(tlcs_sidecars)) {}
 
   void OnTransactionFinished(TransactionStatus status) noexcept override {
     if (incarnation_ == nullptr ||
@@ -1208,10 +1239,11 @@ class TableDropFinishHook final : public TransactionFinishHook {
         } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
         }
       }
-      if (!tlcs_path_.empty()) {
-        // Never unlink the backing TLCS file until the DROP commit is durable
-        // in the WAL; otherwise a crash before fsync (or under async commit)
-        // would leave the recovered pre-DROP table pointing at a missing file.
+      if (!tlcs_path_.empty() || !tlcs_sidecars_.empty()) {
+        // Never unlink the backing TLCS file (or its .bak/.tmp sidecars) until
+        // the DROP commit is durable in the WAL; otherwise a crash before fsync
+        // (or under async commit) would leave the recovered pre-DROP table
+        // pointing at a missing file.
         bool durable = true;
         if (logger_ != nullptr) {
           try {
@@ -1224,21 +1256,29 @@ class TableDropFinishHook final : public TransactionFinishHook {
           }
         }
         if (durable) {
-          // Verify the inode matches the file that existed when DROP ran so
-          // a recycled first_pid cannot delete a newly compacted table's file.
-          bool same_file = false;
+          const auto unlink_if_same = [](const std::string& path,
+                                         const FileIdentity& expected_id) {
+            bool same_file = false;
 #ifdef _WIN32
-          same_file = true;
+            (void)expected_id;
+            same_file = !path.empty();
 #else
-          if (tlcs_id_.valid) {
-            const FileIdentity cur = CaptureFileIdentity(tlcs_path_);
-            same_file =
-                cur.valid && cur.dev == tlcs_id_.dev && cur.ino == tlcs_id_.ino;
-          }
+            if (expected_id.valid) {
+              const FileIdentity cur = CaptureFileIdentity(path);
+              same_file = cur.valid && cur.dev == expected_id.dev &&
+                          cur.ino == expected_id.ino;
+            }
 #endif
-          if (same_file) {
-            std::error_code ec;
-            std::filesystem::remove(tlcs_path_, ec);
+            if (same_file) {
+              std::error_code ec;
+              std::filesystem::remove(path, ec);
+            }
+          };
+          if (!tlcs_path_.empty()) {
+            unlink_if_same(tlcs_path_, tlcs_id_);
+          }
+          for (const auto& sidecar : tlcs_sidecars_) {
+            unlink_if_same(sidecar.path, sidecar.id);
           }
         }
       }
@@ -1256,24 +1296,7 @@ class TableDropFinishHook final : public TransactionFinishHook {
   std::function<void()> on_commit_erase_;
   std::string vsplit_prefix_;
   std::vector<slot_t> vsplit_cols_;
-};
-
-class CreateTableFinishHook final : public TransactionFinishHook {
- public:
-  CreateTableFinishHook(std::function<void()> on_abort)
-      : on_abort_(std::move(on_abort)) {}
-
-  void OnTransactionFinished(TransactionStatus status) noexcept override {
-    if (status == TransactionStatus::kAborted && on_abort_) {
-      try {
-        on_abort_();
-      } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
-      }
-    }
-  }
-
- private:
-  std::function<void()> on_abort_;
+  std::vector<TlcsSidecarTarget> tlcs_sidecars_;
 };
 
 class TableDropRollback {
@@ -1322,8 +1345,9 @@ bool Deserialize(std::string_view from, Deserializable* dst) {
     return false;
   }
   // eofbit alone is fine (payload fully consumed); failbit/badbit mean a
-  // short read or an oversized length field.
-  return !ss.fail();
+  // short read or an oversized length field, and trailing bytes mean corrupt
+  // or mismatched payload boundaries.
+  return !ss.fail() && ext.AtEnd();
 }
 
 bool Deserialize(std::string_view from, Table* dst) {
@@ -1415,10 +1439,14 @@ Status UpsertStatistics(BPlusTree& tree, Transaction& txn, std::string_view key,
 
 Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
                             std::string_view table_name,
-                            const TableStatistics& stats) {
+                            const TableStatistics& stats,
+                            bool* any_written = nullptr) {
   RETURN_IF_FAIL(UpsertStatistics(
       tree, txn, table_name,
       EncodeStatisticsMeta(stats.Rows(), stats.LayoutGeneration())));
+  if (any_written != nullptr) {
+    *any_written = true;
+  }
   for (size_t column = 0; column < stats.Columns(); ++column) {
     ASSIGN_OR_RETURN(std::string, encoded, TryEncode(stats.Column(column)));
     RETURN_IF_FAIL(UpsertStatistics(
@@ -1429,6 +1457,75 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
 }
 
 }  // namespace
+
+void Database::BindPendingIncarnation(
+    Transaction& txn, std::string_view name,
+    std::shared_ptr<TableIncarnation> incarnation) {
+  const txn_id_t txn_id = txn.ID();
+  bool register_hook = false;
+  {
+    std::scoped_lock incarnation_lock(table_incarnations_mu_);
+    auto [txn_it, inserted_txn] =
+        pending_incarnation_restores_.try_emplace(txn_id);
+    register_hook = inserted_txn;
+    auto& restores = txn_it->second;
+    const std::string name_str(name);
+    auto restore_it = restores.find(name_str);
+    if (restore_it == restores.end()) {
+      std::optional<std::shared_ptr<TableIncarnation>> original;
+      const auto existing_it = table_incarnations_.find(name);
+      if (existing_it != table_incarnations_.end()) {
+        original = existing_it->second;
+      }
+      restores.emplace(name_str, PendingIncarnationRestore{std::move(original),
+                                                           incarnation});
+    } else {
+      restore_it->second.latest = incarnation;
+    }
+    table_incarnations_[name_str] = std::move(incarnation);
+  }
+  if (register_hook) {
+    class IncarnationRestoreFinishHook final : public TransactionFinishHook {
+     public:
+      IncarnationRestoreFinishHook(Database* db, txn_id_t txn_id)
+          : db_(db), txn_id_(txn_id) {}
+
+      void OnTransactionFinished(TransactionStatus status) noexcept override {
+        if (db_ == nullptr) {
+          return;
+        }
+        try {
+          std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
+          auto txn_it = db_->pending_incarnation_restores_.find(txn_id_);
+          if (txn_it == db_->pending_incarnation_restores_.end()) {
+            return;
+          }
+          if (status == TransactionStatus::kAborted) {
+            for (const auto& [tbl_name, restore] : txn_it->second) {
+              auto it = db_->table_incarnations_.find(tbl_name);
+              if (it != db_->table_incarnations_.end() &&
+                  it->second == restore.latest) {
+                if (restore.original.has_value()) {
+                  it->second = *restore.original;
+                } else {
+                  db_->table_incarnations_.erase(it);
+                }
+              }
+            }
+          }
+          db_->pending_incarnation_restores_.erase(txn_it);
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
+        }
+      }
+
+     private:
+      Database* db_;
+      txn_id_t txn_id_;
+    };
+    txn.AddFinishHook(
+        std::make_shared<IncarnationRestoreFinishHook>(this, txn_id));
+  }
+}
 
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 void Database::MarkCatalogMutated(TransactionContext& ctx) {
@@ -1559,6 +1656,15 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
         return parent_result.GetStatus();
       }
       parent_table_obj = parent_result.MoveValue();
+      if (!IsTempTablePhysicalName(AsciiToLower(schema.Name())) &&
+          IsTempTablePhysicalName(
+              AsciiToLower(parent_table_obj.GetSchema().Name()))) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "FOREIGN KEY on column " + child_name +
+                " of persistent table cannot reference temporary table " +
+                parent_table);
+      }
       // DROP has already checked for referencing tables when it changes
       // the incarnation to drop-pending and releases catalog_mu_ to wait.
       // Do not register a new reference during that wait.
@@ -1569,6 +1675,10 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
             "FOREIGN KEY references a table being dropped: " + parent_table);
       }
       parent_leases.push_back(std::move(lease).MoveValue());
+      // Keep the parent live through PreCommit so a concurrent DROP that
+      // began after this CreateTable returned (releasing parent_leases) cannot
+      // delete the parent while this child commits a dangling FK.
+      ctx.txn_.AddLiveIncarnationCheck(parent_table_obj.incarnation_state_);
       parent_schema = &parent_table_obj.GetSchema();
     }
     const int parent_offset =
@@ -1695,38 +1805,14 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
     // Lock order: CreateTable holds catalog_mu_, and the incarnation registry
     // is always taken below it (docs/lock_order.md rule 1a). No path acquires
     // these two in the reverse order.
-    std::optional<std::shared_ptr<TableIncarnation>> previous_incarnation;
-    {
-      std::scoped_lock incarnation_lock(table_incarnations_mu_);
-      const auto existing_it = table_incarnations_.find(schema.Name());
-      if (existing_it != table_incarnations_.end()) {
-        previous_incarnation = existing_it->second;
-      }
-      if (storage_ != nullptr && new_table.incarnation_state_ != nullptr) {
-        new_table.incarnation_state_->SetSplitVectorPrefix(
-            storage_->DBName() + ".vsplit." + std::string(schema.Name()) + ".");
-        new_table.incarnation_state_->SetSplitVectorBuiltGen(
-            std::numeric_limits<uint64_t>::max());
-      }
-      table_incarnations_[std::string(schema.Name())] =
-          new_table.incarnation_state_;
+    if (storage_ != nullptr && new_table.incarnation_state_ != nullptr) {
+      new_table.incarnation_state_->SetSplitVectorPrefix(
+          storage_->DBName() + ".vsplit." + std::string(schema.Name()) + ".");
+      new_table.incarnation_state_->SetSplitVectorBuiltGen(
+          std::numeric_limits<uint64_t>::max());
     }
-    const std::string created_name(schema.Name());
-    const std::shared_ptr<TableIncarnation> created_incarnation =
-        new_table.incarnation_state_;
-    ctx.txn_.AddFinishHook(std::make_shared<CreateTableFinishHook>(
-        [this, created_name, created_incarnation, previous_incarnation]() {
-          std::scoped_lock incarnation_lock(table_incarnations_mu_);
-          auto it = table_incarnations_.find(created_name);
-          if (it != table_incarnations_.end() &&
-              it->second == created_incarnation) {
-            if (previous_incarnation.has_value()) {
-              it->second = *previous_incarnation;
-            } else {
-              table_incarnations_.erase(it);
-            }
-          }
-        }));
+    BindPendingIncarnation(ctx.txn_, schema.Name(),
+                           new_table.incarnation_state_);
   }
   // Compiled plans may reference the previous catalog shape; defer the
   // SchemaEpoch() advance until commit so clean concurrent readers cannot
@@ -1785,6 +1871,8 @@ Status Database::DropTable(TransactionContext& ctx,
             ? TlcsPathForTable(storage_->DBName(), tbl.FirstPageId())
             : std::string();
     const FileIdentity tlcs_id = CaptureFileIdentity(tlcs_path);
+    std::vector<TlcsSidecarTarget> tlcs_sidecars =
+        CollectTlcsSidecars(tlcs_path);
     auto hook_state = std::make_shared<std::atomic<bool>>(true);
     rollback =
         std::make_unique<TableDropRollback>(&ctx.txn_, incarnation, hook_state);
@@ -1808,7 +1896,7 @@ Status Database::DropTable(TransactionContext& ctx,
             table_incarnations_.erase(it);
           }
         },
-        vsplit_prefix, std::move(vsplit_cols)));
+        vsplit_prefix, std::move(vsplit_cols), std::move(tlcs_sidecars)));
     // T485: defer the SchemaEpoch() advance until commit (and invalidate on
     // abort) so clean concurrent readers cannot cache pre-DROP state under the
     // new epoch.
@@ -1825,6 +1913,52 @@ Status Database::DropTable(TransactionContext& ctx,
   ASSIGN_OR_RETURN(Table, current, GetTable(ctx, canonical));
   if (current.incarnation_state_ != incarnation) {
     return Status::kConflicts;
+  }
+  // Phase-2 FK re-scan under a fresh snapshot: a child table that committed
+  // after ctx.txn_'s snapshot (before BeginDrop blocked new FK children via
+  // AddLiveIncarnationCheck) was invisible in phase-1 and must block this DROP.
+  {
+    Transaction fresh_ro = storage_->BeginReadOnly();
+    BPlusTreeIterator iter = catalog_.Begin(fresh_ro);
+    for (; iter.IsValid(); ++iter) {
+      if (EqualsIgnoreCase(iter.Key(), canonical)) {
+        continue;
+      }
+      StatusOr<std::string> visible =
+          catalog_.ReadVisible(fresh_ro, iter.Key());
+      if (!visible.HasValue()) {
+        if (visible.GetStatus() == Status::kNotExists) {
+          continue;
+        }
+        return visible.GetStatus();
+      }
+      Table other;
+      if (!Deserialize(visible.Value(), &other)) {
+        return Status::kCorrupt;
+      }
+      const Schema& other_schema = other.GetSchema();
+      for (slot_t i = 0; i < other_schema.ColumnCount(); ++i) {
+        const Constraint& constraint =
+            other_schema.GetColumn(i).GetConstraint();
+        if (constraint.ctype != Constraint::kForeign) {
+          continue;
+        }
+        std::string parent_table;
+        std::vector<std::string> parent_columns;
+        if (!ParseForeignKeyReference(constraint, &parent_table,
+                                      &parent_columns)) {
+          continue;
+        }
+        if (EqualsIgnoreCase(parent_table, canonical)) {
+          return StatusError(StatusCode::kConflicts,
+                             "cannot drop table " + canonical +
+                                 " because table " +
+                                 std::string(other_schema.Name()) +
+                                 " has a FOREIGN KEY referencing it");
+        }
+      }
+    }
+    RETURN_IF_FAIL(iter.GetStatus());
   }
   const Schema& schema = current.GetSchema();
   std::vector<page_id_t> index_roots;
@@ -1914,6 +2048,14 @@ Status Database::PutMaterializedViewDefinition(TransactionContext& ctx,
                                                std::string_view name,
                                                std::string_view query_text) {
   std::scoped_lock lock(catalog_mu_);
+  const auto view = GetViewDefinition(ctx, name);
+  if (view.HasValue()) {
+    return StatusError(StatusCode::kAlreadyExists,
+                       "view " + std::string(name) + " already exists");
+  }
+  if (view.GetStatus() != Status::kNotExists) {
+    return view.GetStatus();
+  }
   const std::string key = MaterializedViewKey(name);
   // Re-putting an identical definition leaves every compiled plan valid, so
   // skip the catalog write (and the global plan-cache invalidation) for it.
@@ -1921,6 +2063,22 @@ Status Database::PutMaterializedViewDefinition(TransactionContext& ctx,
   if (previous.GetStatus() != Status::kSuccess &&
       previous.GetStatus() != Status::kNotExists) {
     return previous.GetStatus();
+  }
+  if (previous.GetStatus() == Status::kNotExists) {
+    // Reject attaching a new materialized view definition to an already-
+    // committed plain table. SQL CREATE MATERIALIZED VIEW creates its backing
+    // table in the same (uncommitted) transaction before calling here, so
+    // checking a fresh read-only snapshot allows that protocol while blocking
+    // direct-API hijacking of pre-existing committed tables.
+    TransactionContext fresh_ro = BeginReadOnlyContext();
+    const StatusOr<bool> committed_table = TableExists(fresh_ro, name);
+    if (!committed_table.HasValue()) {
+      return committed_table.GetStatus();
+    }
+    if (committed_table.Value()) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "table " + std::string(name) + " already exists");
+    }
   }
   if (previous.GetStatus() == Status::kSuccess &&
       previous.Value() == query_text) {
@@ -2519,25 +2677,18 @@ Status Database::RenameTable(TransactionContext& ctx,
   // incarnation instead of forging a split one (and avoiding iterator
   // invalidation from erasing after rehash).
   std::shared_ptr<TableIncarnation> renamed_incarnation;
-  std::optional<std::shared_ptr<TableIncarnation>> previous_target_incarnation;
   {
     // RenameTable holds catalog_mu_ for its whole body; the incarnation
     // registry is always taken below it (docs/lock_order.md rule 1a), never
     // in the reverse order.
-    std::scoped_lock incarnation_lock(table_incarnations_mu_);
+    std::shared_lock incarnation_lock(table_incarnations_mu_);
     auto state = table_incarnations_.find(canonical);
     if (state != table_incarnations_.end()) {
       renamed_incarnation = state->second;
-      if (target != canonical) {
-        auto target_it = table_incarnations_.find(target);
-        if (target_it != table_incarnations_.end()) {
-          previous_target_incarnation = target_it->second;
-        }
-        table_incarnations_[target] = renamed_incarnation;
-      }
     }
   }
   if (renamed_incarnation != nullptr && target != canonical) {
+    BindPendingIncarnation(ctx.txn_, target, renamed_incarnation);
     std::vector<slot_t> vsplit_cols;
     const Schema& rename_schema = tbl.GetSchema();
     for (slot_t c = 0; c < rename_schema.ColumnCount(); ++c) {
@@ -2550,15 +2701,11 @@ Status Database::RenameTable(TransactionContext& ctx,
       TableRenameFinishHook(Database* db, std::string old_name,
                             std::string new_name,
                             std::shared_ptr<TableIncarnation> incarnation,
-                            std::optional<std::shared_ptr<TableIncarnation>>
-                                previous_target_incarnation,
                             std::vector<slot_t> vsplit_cols)
           : db_(db),
             old_name_(std::move(old_name)),
             new_name_(std::move(new_name)),
             incarnation_(std::move(incarnation)),
-            previous_target_incarnation_(
-                std::move(previous_target_incarnation)),
             vsplit_cols_(std::move(vsplit_cols)) {}
 
       void OnTransactionFinished(TransactionStatus status) noexcept override {
@@ -2566,47 +2713,38 @@ Status Database::RenameTable(TransactionContext& ctx,
             old_name_ == new_name_) {
           return;
         }
+        if (status != TransactionStatus::kCommitted) {
+          // Target incarnation restoration on abort is handled by
+          // BindPendingIncarnation's transaction-scoped finish hook.
+          return;
+        }
         try {
-          if (status == TransactionStatus::kCommitted) {
-            {
-              std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
-              auto old_it = db_->table_incarnations_.find(old_name_);
-              if (old_it != db_->table_incarnations_.end() &&
-                  old_it->second == incarnation_) {
-                db_->table_incarnations_.erase(old_it);
-              }
-              incarnation_->SetSplitVectorBuiltGen(
-                  std::numeric_limits<uint64_t>::max());
-              for (const slot_t col_idx : vsplit_cols_) {
-                incarnation_->SetSplitVectorReaderRaw(
-                    static_cast<uint32_t>(col_idx), nullptr);
-              }
-              if (db_->storage_ != nullptr) {
-                incarnation_->SetSplitVectorPrefix(
-                    db_->storage_->DBName() + ".vsplit." + new_name_ + ".");
-              }
-            }
-            if (db_->storage_ != nullptr && !vsplit_cols_.empty()) {
-              const std::string old_prefix =
-                  db_->storage_->DBName() + ".vsplit." + old_name_ + ".";
-              for (const slot_t col_idx : vsplit_cols_) {
-                const std::string old_path =
-                    old_prefix + std::to_string(col_idx);
-                std::error_code ec;
-                std::filesystem::remove(old_path, ec);
-                std::filesystem::remove(old_path + ".tmp", ec);
-              }
-            }
-          } else {
+          {
             std::scoped_lock incarnation_lock(db_->table_incarnations_mu_);
-            auto new_it = db_->table_incarnations_.find(new_name_);
-            if (new_it != db_->table_incarnations_.end() &&
-                new_it->second == incarnation_) {
-              if (previous_target_incarnation_.has_value()) {
-                new_it->second = *previous_target_incarnation_;
-              } else {
-                db_->table_incarnations_.erase(new_it);
-              }
+            auto old_it = db_->table_incarnations_.find(old_name_);
+            if (old_it != db_->table_incarnations_.end() &&
+                old_it->second == incarnation_) {
+              db_->table_incarnations_.erase(old_it);
+            }
+            incarnation_->SetSplitVectorBuiltGen(
+                std::numeric_limits<uint64_t>::max());
+            for (const slot_t col_idx : vsplit_cols_) {
+              incarnation_->SetSplitVectorReaderRaw(
+                  static_cast<uint32_t>(col_idx), nullptr);
+            }
+            if (db_->storage_ != nullptr) {
+              incarnation_->SetSplitVectorPrefix(db_->storage_->DBName() +
+                                                 ".vsplit." + new_name_ + ".");
+            }
+          }
+          if (db_->storage_ != nullptr && !vsplit_cols_.empty()) {
+            const std::string old_prefix =
+                db_->storage_->DBName() + ".vsplit." + old_name_ + ".";
+            for (const slot_t col_idx : vsplit_cols_) {
+              const std::string old_path = old_prefix + std::to_string(col_idx);
+              std::error_code ec;
+              std::filesystem::remove(old_path, ec);
+              std::filesystem::remove(old_path + ".tmp", ec);
             }
           }
         } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept finish hook
@@ -2618,13 +2756,11 @@ Status Database::RenameTable(TransactionContext& ctx,
       std::string old_name_;
       std::string new_name_;
       std::shared_ptr<TableIncarnation> incarnation_;
-      std::optional<std::shared_ptr<TableIncarnation>>
-          previous_target_incarnation_;
       std::vector<slot_t> vsplit_cols_;
     };
     ctx.txn_.AddFinishHook(std::make_shared<TableRenameFinishHook>(
         this, canonical, target, std::move(renamed_incarnation),
-        std::move(previous_target_incarnation), std::move(vsplit_cols)));
+        std::move(vsplit_cols)));
   }
   ctx.EraseCachedRelation(canonical);
   ctx.EraseCachedRelation(target);
@@ -3101,32 +3237,86 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
     return StatusError(StatusCode::kInvalidArgument,
                        "function argument count must not be negative");
   }
+  // Decode a serialized Function and extract its stored arity so overloads
+  // (different argument_count for the same function name) are distinguished
+  // without silently returning a mismatched arity.
+  const auto decode_function_arity = [](std::string_view payload,
+                                        int* arity_out) -> bool {
+    std::stringstream ss;
+    ss.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ss.seekg(0);
+    Decoder ext(ss);
+    std::string decoded_name;
+    std::vector<Type> decoded_args;
+    Type decoded_ret;
+    int64_t decoded_arity = 0;
+    try {
+      ext >> decoded_name >> decoded_args >> decoded_ret >> decoded_arity;
+    } catch (const std::exception&) {
+      return false;
+    }
+    if (ss.fail() || !ext.AtEnd() || decoded_arity < 0 ||
+        decoded_arity > std::numeric_limits<int>::max() ||
+        (!decoded_args.empty() &&
+         static_cast<size_t>(decoded_arity) != decoded_args.size())) {
+      return false;
+    }
+    *arity_out = static_cast<int>(decoded_arity);
+    return true;
+  };
   // Same TOCTOU shape as CreateTable: hold the catalog mutex across the
   // Read→Insert pair so concurrent registrations cannot both take the
   // insert path. GoogleSQL function identifiers are case-insensitive, so
-  // normalize new keys and recognize any legacy mixed-case key as the same
-  // function.
+  // normalize new keys and key overloads by (canonical_name, argument_count)
+  // while recognizing any legacy single-arity key whose arity matches.
   std::scoped_lock lock(catalog_mu_);
   std::string canonical_name(function_name);
   std::transform(
       canonical_name.begin(), canonical_name.end(), canonical_name.begin(),
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  StatusOr<std::string> val = functions_.ReadVisible(ctx.txn_, canonical_name);
+  constexpr std::string_view kFunctionOverloadPrefix = "__tinylamb_fn__:";
+  const std::string overload_key = std::string(kFunctionOverloadPrefix) +
+                                   std::to_string(canonical_name.size()) + ":" +
+                                   canonical_name + ":" +
+                                   std::to_string(argument_count);
+  StatusOr<std::string> val = functions_.ReadVisible(ctx.txn_, overload_key);
   if (val.GetStatus() == Status::kNotExists) {
-    BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
-    for (; iter.IsValid(); ++iter) {
-      const std::string& key = iter.Key();
-      if (key.size() == canonical_name.size() &&
-          std::equal(key.begin(), key.end(), canonical_name.begin(),
-                     [](unsigned char a, unsigned char b) {
-                       return std::tolower(a) == std::tolower(b);
-                     })) {
-        val = functions_.ReadVisible(ctx.txn_, key);
-        break;
+    StatusOr<std::string> legacy_val =
+        functions_.ReadVisible(ctx.txn_, canonical_name);
+    if (legacy_val.GetStatus() == Status::kNotExists) {
+      BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+      for (; iter.IsValid(); ++iter) {
+        const std::string& key = iter.Key();
+        if (key.starts_with(kFunctionOverloadPrefix) ||
+            key.starts_with(kMaterializedViewKeyPrefix) ||
+            key.starts_with(kViewKeyPrefix) || key == kViewIndexKey) {
+          continue;
+        }
+        if (key.size() == canonical_name.size() &&
+            std::equal(key.begin(), key.end(), canonical_name.begin(),
+                       [](unsigned char a, unsigned char b) {
+                         return std::tolower(a) == std::tolower(b);
+                       })) {
+          legacy_val = functions_.ReadVisible(ctx.txn_, key);
+          break;
+        }
+      }
+      if (legacy_val.GetStatus() == Status::kNotExists) {
+        RETURN_IF_FAIL(iter.GetStatus());
       }
     }
-    if (val.GetStatus() == Status::kNotExists) {
-      RETURN_IF_FAIL(iter.GetStatus());
+    if (legacy_val.GetStatus() != Status::kSuccess &&
+        legacy_val.GetStatus() != Status::kNotExists) {
+      return legacy_val.GetStatus();
+    }
+    if (legacy_val.GetStatus() == Status::kSuccess) {
+      int stored_arity = -1;
+      if (!decode_function_arity(legacy_val.Value(), &stored_arity)) {
+        return Status::kCorrupt;
+      }
+      if (stored_arity == argument_count) {
+        val = std::move(legacy_val);
+      }
     }
   }
   if (val.GetStatus() != Status::kSuccess &&
@@ -3136,11 +3326,16 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
   if (val.GetStatus() == Status::kNotExists) {
     Function new_func{canonical_name, argument_count};
     ASSIGN_OR_RETURN(std::string, encoded, TryEncode(new_func));
-    RETURN_IF_FAIL(functions_.Insert(ctx.txn_, canonical_name, encoded));
+    RETURN_IF_FAIL(functions_.Insert(ctx.txn_, overload_key, encoded));
     // A new signature can change plan validity and the thread-local UDF
     // registry; invalidate caches on commit (and on abort).
     MarkCatalogMutated(ctx);
     return new_func;
+  }
+  int stored_arity = -1;
+  if (!decode_function_arity(val.Value(), &stored_arity) ||
+      stored_arity != argument_count) {
+    return Status::kCorrupt;
   }
   Function func;
   if (!Deserialize(val.Value(), &func)) {
@@ -3186,6 +3381,10 @@ StatusOr<bool> Database::TableExists(TransactionContext& ctx,
 StatusOr<Table> Database::GetTable(TransactionContext& ctx,
                                    std::string_view schema_name) {
   const auto bind_incarnation = [&](Table& table) -> Status {
+    std::shared_ptr<TableIncarnation> state;
+    bool need_vsplit_probe = false;
+    std::string vsplit_prefix;
+    uint64_t initial_gen = 0;
     {
       std::scoped_lock incarnation_lock(table_incarnations_mu_);
       auto it = table_incarnations_.find(table.GetSchema().Name());
@@ -3194,64 +3393,74 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
                  .emplace(std::string(table.GetSchema().Name()), nullptr)
                  .first;
       }
-      auto& state = it->second;
-      const bool newly_created_incarnation = (state == nullptr);
+      auto& entry = it->second;
+      const bool newly_created_incarnation = (entry == nullptr);
       if (newly_created_incarnation) {
-        state = std::make_shared<TableIncarnation>();
-        state->SetSplitVectorBuiltGen(std::numeric_limits<uint64_t>::max());
+        entry = std::make_shared<TableIncarnation>();
+        entry->SetSplitVectorBuiltGen(std::numeric_limits<uint64_t>::max());
       }
-      if (storage_ != nullptr && state->SplitVectorPrefix().empty()) {
-        state->SetSplitVectorPrefix(storage_->DBName() + ".vsplit." +
+      if (storage_ != nullptr && entry->SplitVectorPrefix().empty()) {
+        entry->SetSplitVectorPrefix(storage_->DBName() + ".vsplit." +
                                     std::string(table.GetSchema().Name()) +
                                     ".");
       }
+      state = entry;
       if (newly_created_incarnation && storage_ != nullptr &&
           (storage_->rm_ == nullptr ||
            !storage_->rm_->RecoveryTornTailTruncated()) &&
           storage_->RecoveredWalEndLSN() > 0 &&
           !state->SplitVectorPrefix().empty()) {
-        const Schema& schema = table.GetSchema();
-        const std::string prefix = state->SplitVectorPrefix();
-        const uint64_t expected_lsn =
-            static_cast<uint64_t>(storage_->RecoveredWalEndLSN());
-        bool has_vector_col = false;
-        bool all_vsplit_fresh = true;
-        bool any_vsplit_present = false;
-        uint64_t mismatch_lsn = 0;
-        for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
-          if (!schema.GetColumn(c).IsVector()) {
-            continue;
-          }
-          has_vector_col = true;
-          const std::string path = prefix + std::to_string(c);
-          StatusOr<uint64_t> file_lsn =
-              SplitVectorFileReader::ReadCheckpointLSN(path);
-          if (file_lsn.HasValue()) {
-            any_vsplit_present = true;
-            if (file_lsn.Value() != expected_lsn) {
-              mismatch_lsn = file_lsn.Value();
-              all_vsplit_fresh = false;
-              break;
-            }
-          } else {
-            if (file_lsn.GetStatus() != Status::kNotExists) {
-              any_vsplit_present = true;
-            }
+        need_vsplit_probe = true;
+        vsplit_prefix = state->SplitVectorPrefix();
+        initial_gen = state->LayoutGeneration();
+      }
+      table.SetIncarnationState(state);
+    }
+    // Probe split-vector sidecar headers outside table_incarnations_mu_ so
+    // filesystem I/O cannot block concurrent GetTable / IsCurrentIncarnation
+    // callers.
+    if (need_vsplit_probe) {
+      const Schema& schema = table.GetSchema();
+      const uint64_t expected_lsn =
+          static_cast<uint64_t>(storage_->RecoveredWalEndLSN());
+      bool has_vector_col = false;
+      bool all_vsplit_fresh = true;
+      bool any_vsplit_present = false;
+      uint64_t mismatch_lsn = 0;
+      for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+        if (!schema.GetColumn(c).IsVector()) {
+          continue;
+        }
+        has_vector_col = true;
+        const std::string path = vsplit_prefix + std::to_string(c);
+        StatusOr<uint64_t> file_lsn =
+            SplitVectorFileReader::ReadCheckpointLSN(path);
+        if (file_lsn.HasValue()) {
+          any_vsplit_present = true;
+          if (file_lsn.Value() != expected_lsn) {
+            mismatch_lsn = file_lsn.Value();
             all_vsplit_fresh = false;
             break;
           }
-        }
-        if (has_vector_col && all_vsplit_fresh) {
-          state->SetSplitVectorBuiltGen(state->LayoutGeneration());
-        } else if (has_vector_col && any_vsplit_present) {
-          LOG(INFO) << "GetTable: split-vector sidecar for table "
-                    << schema.Name()
-                    << " not adopted on reopen (file_lsn=" << mismatch_lsn
-                    << ", expected_lsn=" << expected_lsn
-                    << "); vector fast path disabled until next checkpoint";
+        } else {
+          if (file_lsn.GetStatus() != Status::kNotExists) {
+            any_vsplit_present = true;
+          }
+          all_vsplit_fresh = false;
+          break;
         }
       }
-      table.SetIncarnationState(state);
+      if (has_vector_col && all_vsplit_fresh) {
+        if (state->IsLive() && state->LayoutGeneration() == initial_gen) {
+          state->SetSplitVectorBuiltGen(initial_gen);
+        }
+      } else if (has_vector_col && any_vsplit_present) {
+        LOG(INFO) << "GetTable: split-vector sidecar for table "
+                  << schema.Name()
+                  << " not adopted on reopen (file_lsn=" << mismatch_lsn
+                  << ", expected_lsn=" << expected_lsn
+                  << "); vector fast path disabled until next checkpoint";
+      }
     }
     return MaybeAttachBackingTlcs(table);
   };
@@ -3354,10 +3563,19 @@ StatusOr<TableStatistics> Database::GetStatistics(
   const std::string canonical(tbl.GetSchema().Name());
   ASSIGN_OR_RETURN(std::string, meta,
                    statistics_.ReadVisible(ctx.txn_, canonical));
-  TableStatistics ts(tbl.GetSchema());
+  const Schema& schema = tbl.GetSchema();
+  TableStatistics ts(schema);
   if (PeekUint64(meta) != kStatisticsMetaMagic) {
     if (!Deserialize(meta, &ts)) {
       return Status::kCorrupt;
+    }
+    if (ts.Columns() != schema.ColumnCount()) {
+      return Status::kCorrupt;
+    }
+    for (slot_t column = 0; column < schema.ColumnCount(); ++column) {
+      if (ts.Column(column).Type() != schema.GetColumn(column).Type()) {
+        return Status::kCorrupt;
+      }
     }
     if (!catalog_dirty) {
       cache.entries.emplace(schema_name, ts);
@@ -3377,12 +3595,11 @@ StatusOr<TableStatistics> Database::GetStatistics(
     // Pre-v3 records stop after `rows`: they certify no physical order.
     if (!decoder.AtEnd()) {
       decoder >> layout_generation;
-      if (stream.fail()) {
+      if (stream.fail() || !decoder.AtEnd()) {
         return Status::kCorrupt;
       }
     }
   }
-  const Schema& schema = tbl.GetSchema();
   std::vector<ColumnStats> columns;
   columns.reserve(schema.ColumnCount());
   for (slot_t column = 0; column < schema.ColumnCount(); ++column) {
@@ -3401,7 +3618,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
       return payload.GetStatus();
     }
     ColumnStats stats;
-    if (!Deserialize(payload.Value(), &stats)) {
+    if (!Deserialize(payload.Value(), &stats) ||
+        stats.Type() != schema.GetColumn(column).Type()) {
       return Status::kCorrupt;
     }
     columns.push_back(std::move(stats));
@@ -3422,8 +3640,9 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
   // raw spelling left the refresh invisible for differently-cased references.
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
+  bool any_written = false;
   const Status updated =
-      WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts);
+      WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts, &any_written);
   if (updated == Status::kSuccess) {
     // ANALYZE (and any other refresh) changes cost inputs for compiled plans.
     // Defer the SchemaEpoch() advance until commit (and invalidate on abort)
@@ -3434,6 +3653,13 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
+  } else if (any_written) {
+    // WriteSplitStatistics writes meta first and column stats sequentially;
+    // a mid-loop failure leaves partial statistics staged in ctx.txn_.
+    // Prevent commit so a caller ignoring the status cannot persist mixed
+    // old/new statistics without an epoch bump.
+    ctx.txn_.MarkFailed();
+    MarkCatalogMutated(ctx);
   }
   return updated;
 }

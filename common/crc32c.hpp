@@ -246,6 +246,7 @@ struct AdvanceByteTable {
   uint32_t r5 = 0;
   uint32_t r6 = 0;
   uint32_t r7 = 0;
+#ifdef __x86_64__
   for (size_t i = 0; i < lane; i += 8) {
     uint64_t v0 = 0;
     uint64_t v1 = 0;
@@ -272,6 +273,34 @@ struct AdvanceByteTable {
     r6 = static_cast<uint32_t>(_mm_crc32_u64(r6, v6));
     r7 = static_cast<uint32_t>(_mm_crc32_u64(r7, v7));
   }
+#else
+  for (size_t i = 0; i < lane; i += 4) {
+    uint32_t v0 = 0;
+    uint32_t v1 = 0;
+    uint32_t v2 = 0;
+    uint32_t v3 = 0;
+    uint32_t v4 = 0;
+    uint32_t v5 = 0;
+    uint32_t v6 = 0;
+    uint32_t v7 = 0;
+    std::memcpy(&v0, p0 + i, 4);
+    std::memcpy(&v1, p1 + i, 4);
+    std::memcpy(&v2, p2 + i, 4);
+    std::memcpy(&v3, p3 + i, 4);
+    std::memcpy(&v4, p4 + i, 4);
+    std::memcpy(&v5, p5 + i, 4);
+    std::memcpy(&v6, p6 + i, 4);
+    std::memcpy(&v7, p7 + i, 4);
+    r0 = _mm_crc32_u32(r0, v0);
+    r1 = _mm_crc32_u32(r1, v1);
+    r2 = _mm_crc32_u32(r2, v2);
+    r3 = _mm_crc32_u32(r3, v3);
+    r4 = _mm_crc32_u32(r4, v4);
+    r5 = _mm_crc32_u32(r5, v5);
+    r6 = _mm_crc32_u32(r6, v6);
+    r7 = _mm_crc32_u32(r7, v7);
+  }
+#endif
   // Fold all 8 equal-length lanes sequentially using one advance table for
   // `lane` bytes, so 64 consecutive sizes share a single cache entry instead of
   // thrashing 8 slots per distinct buffer length.
@@ -307,6 +336,7 @@ struct AdvanceByteTable {
   }
   const uint8_t* p = data.data();
   const uint8_t* const end = data.data() + data.size();
+#ifdef __x86_64__
   // Process 8-byte chunks first (unaligned is fine; crc32 doesn't require
   // alignment).
   while (reinterpret_cast<uintptr_t>(p) + 8 <=
@@ -316,6 +346,7 @@ struct AdvanceByteTable {
     crc = static_cast<uint32_t>(_mm_crc32_u64(crc, chunk));
     p += 8;
   }
+#endif
   // Tail: 4-byte then 1-byte steps.
   while (reinterpret_cast<uintptr_t>(p) + 4 <=
          reinterpret_cast<uintptr_t>(end)) {
