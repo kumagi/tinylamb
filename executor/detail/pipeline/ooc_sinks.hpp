@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -750,6 +751,85 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   // Spilled Grace Hash state:
   std::vector<PendingJoinPair> pending_pairs_;
   std::unique_ptr<GracePartitionCursor> active_pair_cursor_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  friend class OocFusedHashProbeAggSink;
+};
+
+// Stage 1 fused hash-join probe + group/scalar aggregation sink:
+// - Consumes the probe stream directly after `OocHashBuildSink` completes.
+// - When `!join_ctx->spilled`, probes `join_ctx->hash_index` directly (lock-
+//   free across parallel workers for INT64 keys, shared-lock protected for
+//   VARCHAR CI promotion), applies any post-join filter/projection operators,
+//   and feeds per-worker scratch chunks straight into `OocGroupAggSink`.
+// - When `join_ctx->spilled`, runs at dop=1, radix-partitions incoming probe
+//   rows into Grace buckets during `Consume`, and in `Finalize` runs the exact
+//   OOC Grace partition/skew cursor into `OocGroupAggSink`.
+class OocFusedHashProbeAggSink final : public PipelineSink {
+ public:
+  OocFusedHashProbeAggSink(
+      std::shared_ptr<OocHashJoinContext> join_ctx,
+      std::vector<std::shared_ptr<PipelineOperator>> post_join_ops,
+      std::shared_ptr<OocGroupAggSink> agg_sink,
+      std::string label = "FusedHashProbeAgg");
+  OocFusedHashProbeAggSink(const OocFusedHashProbeAggSink&) = delete;
+  OocFusedHashProbeAggSink& operator=(const OocFusedHashProbeAggSink&) = delete;
+  OocFusedHashProbeAggSink(OocFusedHashProbeAggSink&&) = delete;
+  OocFusedHashProbeAggSink& operator=(OocFusedHashProbeAggSink&&) = delete;
+  ~OocFusedHashProbeAggSink() override;
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  [[nodiscard]] OocGroupAggSink* AggSink() noexcept { return agg_sink_.get(); }
+  [[nodiscard]] const OocGroupAggSink* AggSink() const noexcept {
+    return agg_sink_.get();
+  }
+
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status Consume(PipelineContext* ctx, size_t worker_id,
+                 const DataChunk& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct WorkerState {
+    DataChunk joined_scratch;
+    DataChunk post_scratch;
+    std::vector<std::shared_ptr<PipelineOperator>> post_ops;
+    std::string key_scratch;
+    OocAdaptiveHashProbeSource::ActiveProbeRowState probe_state;
+    size_t actual_probe_rows{0};
+    size_t join_matches{0};
+    size_t dynamic_filter_probe_rows{0};
+    size_t dynamic_filter_rejected{0};
+    size_t dynamic_filter_null_rejected{0};
+  };
+
+  struct SpilledGraceState;
+
+  [[nodiscard]] Status FlushJoinedChunk(PipelineContext* ctx, size_t worker_id,
+                                        WorkerState* w);
+  [[nodiscard]] Status ConsumeInMemory(PipelineContext* ctx, size_t worker_id,
+                                       const DataChunk& input);
+  [[nodiscard]] Status ConsumeSpilled(PipelineContext* ctx,
+                                      const DataChunk& input);
+  void RenderTree(std::ostream& out, int indent, bool is_dump) const;
+
+  std::shared_ptr<OocHashJoinContext> join_ctx_;
+  std::vector<std::shared_ptr<PipelineOperator>> post_join_ops_;
+  std::shared_ptr<OocGroupAggSink> agg_sink_;
+  std::string label_;
+
+  size_t worker_count_{1};
+  bool spilled_build_{false};
+  bool skip_empty_build_{false};
+  std::vector<WorkerState> workers_;
+  std::shared_mutex ci_index_mu_;
+  std::unique_ptr<SpilledGraceState> spilled_state_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };

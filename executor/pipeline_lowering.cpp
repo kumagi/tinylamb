@@ -1273,9 +1273,15 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
         if (const auto stage_id = deferred->UpstreamStageId();
             stage_id.has_value() && *stage_id < graph->stages.size()) {
-          if (auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
-                  graph->stages[*stage_id].sink.get());
-              agg_sink != nullptr && !agg_sink->OutputLimit().has_value()) {
+          OocGroupAggSink* agg_sink = dynamic_cast<OocGroupAggSink*>(
+              graph->stages[*stage_id].sink.get());
+          if (agg_sink == nullptr) {
+            if (auto* fused_sink = dynamic_cast<OocFusedHashProbeAggSink*>(
+                    graph->stages[*stage_id].sink.get())) {
+              agg_sink = fused_sink->AggSink();
+            }
+          }
+          if (agg_sink != nullptr && !agg_sink->OutputLimit().has_value()) {
             const Schema& src_schema = sel->Src()->GetSchema();
             const Schema& agg_schema = agg_sink->OutputSchema();
             bool schema_matches =
@@ -1380,8 +1386,15 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               dynamic_cast<const DeferredPipelineSource*>(out->source.get())) {
         if (const auto stage_id = deferred->UpstreamStageId();
             stage_id.has_value() && *stage_id < graph->stages.size()) {
-          if (auto* agg_sink = dynamic_cast<OocGroupAggSink*>(
-                  graph->stages[*stage_id].sink.get())) {
+          OocGroupAggSink* agg_sink = dynamic_cast<OocGroupAggSink*>(
+              graph->stages[*stage_id].sink.get());
+          if (agg_sink == nullptr) {
+            if (auto* fused_sink = dynamic_cast<OocFusedHashProbeAggSink*>(
+                    graph->stages[*stage_id].sink.get())) {
+              agg_sink = fused_sink->AggSink();
+            }
+          }
+          if (agg_sink != nullptr) {
             const size_t effective_limit =
                 agg_sink->OutputLimit().has_value()
                     ? std::min(*agg_sink->OutputLimit(), lim->LimitCount())
@@ -1539,6 +1552,231 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
 
     if (supported) {
+      // Option A (#38390): fuse equi-join probe + group/scalar aggregation
+      // directly into a single `OocFusedHashProbeAggSink` stage when the child
+      // (directly or through safe Rename/Filter/Project ops) is an eligible
+      // equi-join `ProductPlan`.
+      if (::tinylamb::platform::GetEnv(
+              "TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG") == nullptr) {
+        const PlanBase* cur = agg->Child().get();
+        std::vector<std::shared_ptr<PipelineOperator>> rev_post_ops;
+        bool chain_ok = true;
+        while (cur != nullptr) {
+          if (const auto* rename =
+                  dynamic_cast<const RelationRenamePlan*>(cur)) {
+            if (!rename->RelationName().empty() ||
+                !rename->PhysicalName().empty()) {
+              rev_post_ops.push_back(std::make_shared<RenameOp>(
+                  rename->PhysicalName(), rename->RelationName()));
+            }
+            cur = rename->GetSource().get();
+          } else if (const auto* sel =
+                         dynamic_cast<const SelectionPlan*>(cur)) {
+            if (!sel->Predicate() ||
+                relational_detail::ContainsQuery(sel->Predicate())) {
+              chain_ok = false;
+              break;
+            }
+            rev_post_ops.push_back(std::make_shared<FilterOp>(
+                sel->Predicate(), sel->Src()->GetSchema()));
+            cur = sel->Src().get();
+          } else if (const auto* proj =
+                         dynamic_cast<const ProjectionPlan*>(cur)) {
+            bool proj_ok = true;
+            for (const NamedExpression& ne : proj->Columns()) {
+              if (ne.expression &&
+                  relational_detail::ContainsQuery(ne.expression)) {
+                proj_ok = false;
+                break;
+              }
+            }
+            if (!proj_ok) {
+              chain_ok = false;
+              break;
+            }
+            rev_post_ops.push_back(std::make_shared<ProjectOp>(
+                proj->Columns(), proj->GetSource()->GetSchema()));
+            cur = proj->GetSource().get();
+          } else {
+            break;
+          }
+        }
+        const auto* prod =
+            chain_ok ? dynamic_cast<const ProductPlan*>(cur) : nullptr;
+        std::vector<slot_t> left_slots;
+        std::vector<slot_t> right_slots;
+        const bool eligible_kind =
+            prod != nullptr && (prod->Kind() == JoinKind::kInner ||
+                                prod->Kind() == JoinKind::kLeftOuter ||
+                                prod->Kind() == JoinKind::kSemi ||
+                                prod->Kind() == JoinKind::kAnti);
+        const bool is_fusable_join =
+            eligible_kind && prod->Right() != nullptr &&
+            !prod->Lookup().has_value() && !prod->LeftKeys().empty() &&
+            !prod->RightKeys().empty() &&
+            ResolveKeyOffsets(prod->Left()->GetSchema(), prod->LeftKeys(),
+                              &left_slots) &&
+            ResolveKeyOffsets(prod->Right()->GetSchema(), prod->RightKeys(),
+                              &right_slots);
+        if (is_fusable_join) {
+          const JoinKind jk = prod->Kind();
+          const bool use_semi_reduction =
+              prod->PrefersSemiReduction() &&
+              (jk == JoinKind::kSemi || jk == JoinKind::kAnti);
+          bool build_left = false;
+          if (jk == JoinKind::kSemi || jk == JoinKind::kAnti) {
+            build_left = false;
+          } else if (prod->PrefersDynamicFilter()) {
+            build_left = prod->DynamicFilterBuildsLeft();
+          } else {
+            const size_t left_est =
+                std::max<size_t>(1, prod->Left()->EmitRowCount()) *
+                std::max<size_t>(1, prod->Left()->GetSchema().ColumnCount());
+            const size_t right_est =
+                std::max<size_t>(1, prod->Right()->EmitRowCount()) *
+                std::max<size_t>(1, prod->Right()->GetSchema().ColumnCount());
+            build_left = left_est < right_est;
+          }
+          const bool residual_ok =
+              !prod->ResidualNote() ||
+              !relational_detail::ContainsQuery(prod->ResidualNote());
+          if (!use_semi_reduction && residual_ok &&
+              (jk == JoinKind::kInner || !build_left)) {
+            OocHashJoinSpec spec;
+            spec.left_cols = std::move(left_slots);
+            spec.right_cols = std::move(right_slots);
+            spec.left_schema = prod->Left()->GetSchema();
+            spec.right_schema = prod->Right()->GetSchema();
+            spec.kind = jk;
+            spec.key_null_safe = prod->KeyNullSafe();
+            spec.semi_reduction = false;
+            spec.build_left = build_left;
+            const bool any_null_safe = std::ranges::any_of(
+                spec.key_null_safe, [](bool s) { return s; });
+            spec.dynamic_filter =
+                prod->PrefersDynamicFilter() && spec.kind == JoinKind::kInner &&
+                !any_null_safe && !spec.left_cols.empty() &&
+                spec.left_cols.size() == spec.right_cols.size();
+            if (prod->ResidualNote() && (spec.kind == JoinKind::kLeftOuter ||
+                                         spec.kind == JoinKind::kInner)) {
+              spec.residual_predicate = prod->ResidualNote();
+              spec.residual_schema = spec.left_schema + spec.right_schema;
+            }
+
+            const Plan& build_plan =
+                spec.build_left ? prod->Left() : prod->Right();
+            const Plan& probe_plan =
+                spec.build_left ? prod->Right() : prod->Left();
+
+            LoweredStream build_stream;
+            RETURN_IF_FAIL(
+                LowerNode(build_plan, ctx, custom_hook, graph, &build_stream));
+
+            auto join_ctx =
+                std::make_shared<OocHashJoinContext>(std::move(spec));
+            join_ctx->build_source_weak = build_stream.source;
+            join_ctx->build_ops_explain = build_stream.operators;
+
+            auto build_sink = std::make_shared<OocHashBuildSink>(
+                join_ctx,
+                join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild");
+            const size_t build_stage_id = graph->stages.size();
+            graph->stages.push_back(PipelineStage{
+                .id = build_stage_id,
+                .name = build_sink->Describe(),
+                .source = std::move(build_stream.source),
+                .operators = std::move(build_stream.operators),
+                .sink = std::move(build_sink),
+                .output_binding = nullptr,
+            });
+
+            LoweredStream probe_stream;
+            RETURN_IF_FAIL(
+                LowerNode(probe_plan, ctx, custom_hook, graph, &probe_stream));
+
+            const std::vector<slot_t>& probe_cols =
+                join_ctx->spec.build_left ? join_ctx->spec.right_cols
+                                          : join_ctx->spec.left_cols;
+            AttachJoinDynamicFilter(*prod, probe_cols, probe_stream,
+                                    &join_ctx->spec);
+
+            std::vector<Expression> group_key_exprs;
+            group_key_exprs.reserve(agg->GroupKeys().size());
+            for (const NamedExpression& gk : agg->GroupKeys()) {
+              group_key_exprs.push_back(gk.expression);
+            }
+            const Schema agg_schema = agg->GetSchema();
+            auto agg_sink = std::make_shared<OocGroupAggSink>(
+                agg->Child()->GetSchema(), std::move(group_key_exprs),
+                std::move(agg_owners), agg_schema, agg->StrategyName());
+            agg_sink->SetExplainHeader(agg->ToString());
+            if (agg->Having()) {
+              agg_sink->SetHavingPredicate(agg->Having());
+            }
+
+            std::vector<std::shared_ptr<PipelineOperator>> post_join_ops;
+            post_join_ops.reserve(rev_post_ops.size());
+            for (size_t i = rev_post_ops.size(); i > 0; --i) {
+              post_join_ops.push_back(std::move(rev_post_ops[i - 1]));
+            }
+            if (::tinylamb::platform::GetEnv(
+                    "TINYLAMB_DISABLE_FUSED_FILTER_AGG") == nullptr &&
+                !post_join_ops.empty()) {
+              if (const auto* filter_op =
+                      dynamic_cast<const FilterOp*>(post_join_ops.back().get());
+                  filter_op != nullptr && filter_op->Predicate() != nullptr &&
+                  !relational_detail::ContainsQuery(filter_op->Predicate())) {
+                const Schema& f_schema = filter_op->InputSchema();
+                const Schema& child_schema = agg->Child()->GetSchema();
+                bool schema_matches =
+                    (f_schema.ColumnCount() == child_schema.ColumnCount());
+                for (size_t i = 0; schema_matches && i < f_schema.ColumnCount();
+                     ++i) {
+                  if (f_schema.GetColumn(i).Name() !=
+                      child_schema.GetColumn(i).Name()) {
+                    schema_matches = false;
+                  }
+                }
+                if (schema_matches) {
+                  agg_sink->SetInputFilter(filter_op->Predicate());
+                  post_join_ops.pop_back();
+                }
+              }
+            }
+
+            auto fused_sink = std::make_shared<OocFusedHashProbeAggSink>(
+                std::move(join_ctx), std::move(post_join_ops),
+                std::move(agg_sink), "FusedHashProbeAgg");
+            *out = std::move(probe_stream);
+            RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(fused_sink),
+                                         "FusedHashProbeAgg", agg_schema));
+
+            if (!agg->GroupKeys().empty() &&
+                agg->Strategy() != AggregationStrategy::kHash) {
+              std::vector<OocSortSink::KeySpec> order_keys;
+              order_keys.reserve(agg->GroupKeys().size());
+              for (size_t i = 0; i < agg->GroupKeys().size(); ++i) {
+                order_keys.push_back(OocSortSink::KeySpec{
+                    .expression =
+                        ColumnValueExp(agg_schema.GetColumn(i).Name()),
+                    .ascending = true,
+                    .nulls_first = true,
+                    .collation = Collation::kNone,
+                    .column_slot = i,
+                });
+              }
+              auto sort_sink = std::make_shared<OocSortSink>(
+                  std::move(order_keys), agg_schema, std::nullopt, 0,
+                  "AggregateOrder");
+              RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sort_sink),
+                                           "AggregateOrder", agg_schema));
+            }
+            out->schema = agg_schema;
+            return Status::kSuccess;
+          }
+        }
+      }
+
       RETURN_IF_FAIL(LowerNode(agg->Child(), ctx, custom_hook, graph, out));
       if (auto fused = TryFuseFilterProjectSum(*agg, out)) {
         return BreakWithSink(graph, out, std::move(fused),
