@@ -36,7 +36,9 @@
 #include "expression/jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "type/row_block_codec.hpp"
@@ -713,6 +715,376 @@ TEST(PipelineP3aTest, NonCombinableGroupAggFinalizeChargesFinishedOutput) {
   EXPECT_GT(pctx.grant.UsedBytes(), 0U);
   src_or.Value().reset();
   EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
+  auto db_or = Database::Create("fused_probe_agg_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  auto txn = db->BeginContext();
+
+  const Schema left_s(
+      "", {Column("lk", ValueType::kInt64), Column("grp", ValueType::kInt64),
+           Column("lv", ValueType::kInt64)});
+  const Schema right_s(
+      "", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+
+  const std::vector<Row> left_rows{
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{5})}),
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{7})}),
+      Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{3})}),
+      Row({Value(int64_t{3}), Value(int64_t{20}), Value(int64_t{9})}),
+      Row({Value(int64_t{99}), Value(int64_t{30}), Value(int64_t{11})}),
+      Row({Value(), Value(int64_t{40}), Value(int64_t{13})}),
+  };
+  const std::vector<Row> right_rows{
+      Row({Value(int64_t{1}), Value(int64_t{100})}),
+      Row({Value(int64_t{1}), Value(int64_t{200})}),
+      Row({Value(int64_t{2}), Value(int64_t{50})}),
+      Row({Value(), Value(int64_t{999})}),
+  };
+
+  auto normalize = [](std::vector<Row> rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream oss;
+      oss << r;
+      out.push_back(oss.str());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  auto verify_plan = [&](const Plan& plan, bool expect_fused) {
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, txn);
+    ASSERT_TRUE(exec_or.HasValue()) << exec_or.GetStatus();
+    auto exec = exec_or.MoveValue();
+
+    std::ostringstream explain_out;
+    exec->Explain(explain_out, 0);
+    if (expect_fused) {
+      EXPECT_NE(explain_out.str().find("FusedHashProbeAgg"), std::string::npos)
+          << explain_out.str();
+    }
+
+    auto fused_rows = DrainExecutor(exec.get());
+    ASSERT_EQ(exec->GetStatus(), Status::kSuccess) << exec->GetStatus();
+
+    auto legacy_exec = plan->EmitExecutor(txn);
+    auto legacy_rows = DrainExecutor(legacy_exec.get());
+    ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess)
+        << legacy_exec->GetStatus();
+
+    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows))
+        << explain_out.str();
+  };
+
+  for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+                        JoinKind::kAnti}) {
+    auto lplan = std::make_shared<ValuesPlan>(left_s, left_rows);
+    auto rplan = std::make_shared<ValuesPlan>(right_s, right_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("lk")}, rplan,
+        std::vector<ColumnName>{ColumnName("rk")}, kind);
+
+    std::vector<NamedExpression> aggs{
+        NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+        NamedExpression("sum_lv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("lv"))),
+    };
+    if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+      aggs.emplace_back("sum_rv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("rv")));
+    }
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        join, AggregatePayload{
+                  .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+                  .aggregates = aggs,
+              });
+    verify_plan(grouped, /*expect_fused=*/true);
+
+    auto scalar = std::make_shared<HashAggregatePlan>(
+        join, AggregatePayload{.group_keys = {}, .aggregates = aggs});
+    verify_plan(scalar, /*expect_fused=*/true);
+  }
+
+  // INNER with build_left = true (left smaller than right).
+  {
+    const std::vector<Row> small_left{
+        Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{5})}),
+        Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{3})}),
+    };
+    std::vector<Row> big_right = right_rows;
+    for (int64_t i = 0; i < 10; ++i) {
+      big_right.push_back(Row({Value(int64_t{1}), Value(i * 10)}));
+    }
+    auto lplan = std::make_shared<ValuesPlan>(left_s, small_left);
+    auto rplan = std::make_shared<ValuesPlan>(right_s, big_right);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("lk")}, rplan,
+        std::vector<ColumnName>{ColumnName("rk")}, JoinKind::kInner);
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        join, AggregatePayload{
+                  .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+                  .aggregates =
+                      {
+                          NamedExpression("sum_rv", AggregateExpressionExp(
+                                                        AggregationType::kSum,
+                                                        ColumnValueExp("rv"))),
+                      },
+              });
+    verify_plan(grouped, /*expect_fused=*/true);
+  }
+
+  // Residual predicate + rename + pre-agg filter + projection + HAVING.
+  {
+    auto lplan = std::make_shared<ValuesPlan>(left_s, left_rows);
+    auto rplan = std::make_shared<ValuesPlan>(right_s, right_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("lk")}, rplan,
+        std::vector<ColumnName>{ColumnName("rk")}, JoinKind::kLeftOuter);
+    join->SetJoinNotes(
+        {false},
+        BinaryExpressionExp(ColumnValueExp("rv"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{60}))));
+    auto renamed = std::make_shared<RelationRenamePlan>(join, "j", "l");
+    auto filtered = std::make_shared<SelectionPlan>(
+        renamed,
+        BinaryExpressionExp(ColumnValueExp("lv"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{5}))),
+        renamed->GetStats());
+    auto projected = std::make_shared<ProjectionPlan>(
+        filtered, std::vector<NamedExpression>{
+                      NamedExpression("grp", ColumnValueExp("grp")),
+                      NamedExpression("lv", ColumnValueExp("lv")),
+                      NamedExpression("rv", ColumnValueExp("rv")),
+                  });
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        projected,
+        AggregatePayload{
+            .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+            .aggregates =
+                {
+                    NamedExpression(
+                        "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+                    NamedExpression(
+                        "sum_rv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("rv"))),
+                },
+            .having = BinaryExpressionExp(ColumnValueExp("cnt"),
+                                          BinaryOperation::kGreaterThanEquals,
+                                          ConstantValueExp(Value(int64_t{1}))),
+        });
+    verify_plan(grouped, /*expect_fused=*/true);
+  }
+
+  // Empty build and empty probe.
+  {
+    auto empty_l = std::make_shared<ValuesPlan>(left_s, std::vector<Row>{});
+    auto empty_r = std::make_shared<ValuesPlan>(right_s, std::vector<Row>{});
+    auto full_l = std::make_shared<ValuesPlan>(left_s, left_rows);
+    auto full_r = std::make_shared<ValuesPlan>(right_s, right_rows);
+    for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter,
+                          JoinKind::kSemi, JoinKind::kAnti}) {
+      auto j_empty_build = std::make_shared<ProductPlan>(
+          full_l, std::vector<ColumnName>{ColumnName("lk")}, empty_r,
+          std::vector<ColumnName>{ColumnName("rk")}, kind);
+      auto j_empty_probe = std::make_shared<ProductPlan>(
+          empty_l, std::vector<ColumnName>{ColumnName("lk")}, full_r,
+          std::vector<ColumnName>{ColumnName("rk")}, kind);
+      for (const auto& [j, expect_fused] : std::vector<std::pair<Plan, bool>>{
+               {Plan(j_empty_build), true},
+               {Plan(j_empty_probe), kind != JoinKind::kLeftOuter},
+           }) {
+        auto scalar = std::make_shared<HashAggregatePlan>(
+            j, AggregatePayload{
+                   .group_keys = {},
+                   .aggregates = {NamedExpression(
+                       "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                     ColumnValueExp("lv")))},
+               });
+        verify_plan(scalar, expect_fused);
+        auto grouped = std::make_shared<HashAggregatePlan>(
+            j,
+            AggregatePayload{
+                .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+                .aggregates = {NamedExpression(
+                    "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                  ColumnValueExp("lv")))},
+            });
+        verify_plan(grouped, expect_fused);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3aTest, FusedHashProbeAggParallelDop4Parity) {
+  auto db_or = Database::Create("fused_probe_agg_dop4_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  auto txn = db->BeginContext();
+
+  const Schema left_s(
+      "", {Column("lk", ValueType::kInt64), Column("grp", ValueType::kInt64),
+           Column("lv", ValueType::kInt64)});
+  const Schema right_s(
+      "", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+
+  std::vector<Row> left_rows;
+  left_rows.reserve(4000);
+  for (int64_t i = 0; i < 4000; ++i) {
+    Value key = (i % 17 == 0) ? Value() : Value(i % 80);
+    left_rows.push_back(Row({std::move(key), Value(i % 16), Value(i)}));
+  }
+  std::vector<Row> right_rows;
+  right_rows.reserve(100);
+  for (int64_t i = 0; i < 60; ++i) {
+    right_rows.push_back(Row({Value(i), Value(i * 3)}));
+  }
+  right_rows.push_back(Row({Value(), Value(int64_t{777})}));
+
+  auto normalize = [](std::vector<Row> rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream oss;
+      oss << r;
+      out.push_back(oss.str());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+                        JoinKind::kAnti}) {
+    auto lplan = std::make_shared<ValuesPlan>(left_s, left_rows);
+    auto rplan = std::make_shared<ValuesPlan>(right_s, right_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("lk")}, rplan,
+        std::vector<ColumnName>{ColumnName("rk")}, kind);
+    std::vector<NamedExpression> aggs{
+        NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+        NamedExpression("sum_lv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("lv"))),
+    };
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        join, AggregatePayload{
+                  .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+                  .aggregates = aggs,
+              });
+
+    auto graph_or = PipelineLowering::Lower(grouped, txn);
+    ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+    PipelineGraph graph = graph_or.MoveValue();
+    graph.requested_dop = 4;
+    PipelineExecutor exec(&txn, std::move(graph));
+    auto fused_rows = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+    EXPECT_GT(exec.Metrics().effective_dop, 1U);
+
+    auto legacy_exec = grouped->EmitExecutor(txn);
+    auto legacy_rows = DrainExecutor(legacy_exec.get());
+    ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows));
+  }
+}
+
+TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
+  auto db_or = Database::Create("fused_probe_agg_spill_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  auto db = db_or.MoveValue();
+  auto txn = db->BeginContext();
+
+  auto& mb = ProcessMemoryBudget::Global();
+  struct ResetSpillGuard {
+    ProcessMemoryBudget* budget;
+    ~ResetSpillGuard() { budget->SetTestAlwaysSpill(false); }
+  } guard{&mb};
+  mb.SetTestAlwaysSpill(true);
+  OpBudgetOverrideGuard op_guard(64ULL << 10);
+
+  const Schema left_s(
+      "", {Column("lk", ValueType::kInt64), Column("grp", ValueType::kInt64),
+           Column("lv", ValueType::kInt64)});
+  const Schema right_s(
+      "", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+
+  std::vector<Row> left_rows;
+  left_rows.reserve(600);
+  for (int64_t i = 0; i < 600; ++i) {
+    Value key = (i % 19 == 0) ? Value() : Value(i % 50);
+    left_rows.push_back(Row({std::move(key), Value(i % 10), Value(i + 1)}));
+  }
+  std::vector<Row> right_rows;
+  right_rows.reserve(200);
+  for (int64_t i = 0; i < 40; ++i) {
+    right_rows.push_back(Row({Value(i), Value(i * 5)}));
+    if (i % 4 == 0) {
+      right_rows.push_back(Row({Value(i), Value(i * 7)}));
+    }
+  }
+  right_rows.push_back(Row({Value(), Value(int64_t{42})}));
+
+  auto normalize = [](std::vector<Row> rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream oss;
+      oss << r;
+      out.push_back(oss.str());
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+
+  for (JoinKind kind : {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+                        JoinKind::kAnti}) {
+    auto lplan = std::make_shared<ValuesPlan>(left_s, left_rows);
+    auto rplan = std::make_shared<ValuesPlan>(right_s, right_rows);
+    auto join = std::make_shared<ProductPlan>(
+        lplan, std::vector<ColumnName>{ColumnName("lk")}, rplan,
+        std::vector<ColumnName>{ColumnName("rk")}, kind);
+    std::vector<NamedExpression> aggs{
+        NamedExpression("cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+        NamedExpression("sum_lv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("lv"))),
+    };
+    if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+      aggs.emplace_back("sum_rv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("rv")));
+    }
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        join, AggregatePayload{
+                  .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
+                  .aggregates = aggs,
+              });
+
+    auto graph_or = PipelineLowering::Lower(grouped, txn);
+    ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
+    PipelineGraph graph = graph_or.MoveValue();
+    graph.requested_dop = 4;
+    PipelineExecutor exec(&txn, std::move(graph));
+    auto fused_rows = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+    EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
+    std::ostringstream dump_out;
+    exec.Dump(dump_out, 0);
+    EXPECT_NE(dump_out.str().find("FusedHashProbeAgg"), std::string::npos)
+        << dump_out.str();
+    EXPECT_NE(dump_out.str().find("spilled_build=true"), std::string::npos)
+        << dump_out.str();
+
+    auto legacy_exec = grouped->EmitExecutor(txn);
+    auto legacy_rows = DrainExecutor(legacy_exec.get());
+    ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows));
+  }
 }
 
 }  // namespace
