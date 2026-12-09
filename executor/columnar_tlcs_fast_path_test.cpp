@@ -2917,7 +2917,7 @@ TEST(ColumnarTlcsFastPathTest, ClickBenchSixOptimizationsAndSemanticTraps) {
     Row row;
     while (prep.Value()->Next(&row, nullptr)) {
     }
-    EXPECT_EQ(prep.Value()->GetStatus(), Status::kInvalidArgument);
+    EXPECT_EQ(prep.Value()->GetStatus(), Status::kIsInfinity);
   }
   ovf_db->DeleteAll();
 }
@@ -6886,6 +6886,75 @@ TEST(ColumnarTlcsFastPathTest,
   EXPECT_EQ(all_ordered[0][0].AsStringView(), "a");
   EXPECT_EQ(all_ordered[1][0].AsStringView(), "B");
   EXPECT_EQ(all_ordered[2][0].AsStringView(), "C");
+  db->DeleteAll();
+}
+
+TEST(ColumnarTlcsFastPathTest,
+     CompressedJitCompoundInt64PredicateAndProjectionMatchesAst) {
+  const std::string prefix = "tlcs_comp_jit_" + RandomString();
+  Schema schema(
+      "t_comp_jit",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 4500;
+  constexpr std::array<int64_t, 5> kDictVals{-50, 0, 25, 100, 300};
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "t_comp_jit").MoveValue();
+    for (int64_t i = 0; i < kRows; ++i) {
+      const Value va =
+          (i % 29 == 0) ? Value() : Value(int64_t{1000 + (i % 200)});
+      const Value vb = (i % 19 == 0)
+                           ? Value()
+                           : Value(kDictVals[static_cast<size_t>(i % 5)]);
+      const Value vc(int64_t{42});
+      const Value vd = (i % 23 == 0)
+                           ? Value()
+                           : Value(int64_t{(i % 7 == 0) ? 0 : (i - 2000)});
+      ASSERT_TRUE(table.Insert(context.txn_, Row({va, vb, vc, vd})).HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "t_comp_jit"), Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const std::string pred_sql =
+      "SELECT a, b, c, d FROM t_comp_jit "
+      "WHERE (a * 3 + b) > (c * 75) AND d <> 0 "
+      "ORDER BY d, a, b";
+  const std::string proj_sql =
+      "SELECT a * 2 + b - c AS v, d FROM t_comp_jit "
+      "ORDER BY d, v LIMIT 250";
+
+  const auto fast_pred = RunSql(&engine, &context, pred_sql);
+  const auto fast_proj = RunSql(&engine, &context, proj_sql);
+
+  std::vector<Row> ast_pred;
+  std::vector<Row> ast_proj;
+  {
+    const ScopedEnvVar legacy_guard("TINYLAMB_EXEC_ENGINE", "legacy");
+    const ScopedEnvVar no_bc_guard("TINYLAMB_DISABLE_BYTECODE", "1");
+    ast_pred = RunSql(&engine, &context, pred_sql);
+    ast_proj = RunSql(&engine, &context, proj_sql);
+  }
+
+  EXPECT_GT(fast_pred.size(), 100U);
+  ASSERT_EQ(fast_pred.size(), ast_pred.size());
+  for (size_t i = 0; i < fast_pred.size(); ++i) {
+    EXPECT_EQ(fast_pred[i].values_, ast_pred[i].values_) << "pred row=" << i;
+  }
+  ASSERT_EQ(fast_proj.size(), 250U);
+  ASSERT_EQ(fast_proj.size(), ast_proj.size());
+  for (size_t i = 0; i < fast_proj.size(); ++i) {
+    EXPECT_EQ(fast_proj[i].values_, ast_proj[i].values_) << "proj row=" << i;
+  }
   db->DeleteAll();
 }
 

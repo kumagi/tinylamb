@@ -13,6 +13,7 @@
 
 #include "common/constants.hpp"
 #include "common/platform/int128_conversion.hpp"
+#include "expression/expression.hpp"
 
 namespace tinylamb {
 
@@ -20,11 +21,30 @@ class BytecodeProgram;
 class Schema;
 struct DelimitedRegexCapture;
 
-// Contiguous unit-stride column view for branchless JIT kernels.
+// Physical column encoding consumed directly in-register by
+// `JitBranchlessProgram` without flat int64 materialization.
+enum class JitColumnEncoding : uint8_t {
+  kFlat = 0,
+  kConstant = 1,
+  kForBitPack = 2,
+  kDictInt64 = 3,
+};
+
+// Compile-time column specialization descriptor for `JitBranchlessProgram`.
+struct JitColumnEncodingSpec {
+  JitColumnEncoding encoding{JitColumnEncoding::kFlat};
+  uint8_t bit_width{64};
+  bool has_nulls{true};
+
+  [[nodiscard]] bool operator==(const JitColumnEncodingSpec&) const noexcept =
+      default;
+};
+
+// Contiguous unit-stride or compressed column view for branchless JIT kernels.
 // When `has_nulls` is true, `nulls` points to `count` 0/1 bytes (1 = IS NULL);
 // when `has_nulls` is false, `nulls` may be nullptr and the kernel skips all
 // null-flag memory loads. When `has_bounds` is true, every non-null cell in
-// `values[0..count)` lies in `[min_value, max_value]` (e.g. from ZoneMap).
+// the column lies in `[min_value, max_value]` (e.g. from ZoneMap).
 struct JitColumnInput {
   const int64_t* values{nullptr};
   const uint8_t* nulls{nullptr};
@@ -32,6 +52,12 @@ struct JitColumnInput {
   bool has_bounds{false};
   int64_t min_value{0};
   int64_t max_value{0};
+  JitColumnEncoding encoding{JitColumnEncoding::kFlat};
+  uint8_t bit_width{64};
+  int64_t base_value{0};
+  const uint8_t* packed_codes{nullptr};
+  const int64_t* dict_values{nullptr};
+  uint64_t dict_size{0};
 };
 
 // Unpacks a bit-packed `ColumnVector::NullBitmap()` (`1ULL << (i % 64)` at
@@ -255,11 +281,27 @@ class JitBranchlessProgram {
 
   [[nodiscard]] static std::optional<JitBranchlessProgram> Compile(
       const BytecodeProgram& program, const Schema& schema);
+  // Compiles a specialized kernel whose referenced columns are consumed
+  // directly in-register according to `column_encodings` (empty => all `kFlat`;
+  // otherwise indexed by schema column index, i.e., size ==
+  // `schema.ColumnCount()`).
+  [[nodiscard]] static std::optional<JitBranchlessProgram> Compile(
+      const BytecodeProgram& program, const Schema& schema,
+      std::span<const JitColumnEncodingSpec> column_encodings);
+
+  [[nodiscard]] static std::optional<JitBranchlessProgram> TryCompile(
+      const Expression& expr, const Schema& schema);
+  [[nodiscard]] static std::optional<JitBranchlessProgram> TryCompile(
+      const Expression& expr, const Schema& schema,
+      std::span<const JitColumnEncodingSpec> column_encodings);
 
   // Ordered, deduplicated schema column indices read by this program.
   // Callers pass `columns` of exact length `ReferencedColumns().size()` in
   // this order to `ProveOverflowFree` / `Evaluate` / `Filter`.
   [[nodiscard]] const std::vector<uint16_t>& ReferencedColumns() const noexcept;
+  // Compile-time column encoding specs in `ReferencedColumns()` order.
+  [[nodiscard]] const std::vector<JitColumnEncodingSpec>& ColumnEncodings()
+      const noexcept;
 
   // Batch-level O(1) interval range check (ZoneMap -> pure `nsw` SIMD upgrade).
   [[nodiscard]] bool ProveOverflowFree(
