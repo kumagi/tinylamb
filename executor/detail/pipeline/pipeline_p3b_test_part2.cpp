@@ -6542,5 +6542,238 @@ TEST(PipelineP3bTest,
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(RandomString()));
+  SqlEngine eng(*db);
+
+  {
+    auto ctx = db->BeginContext();
+    for (const char* stmt : {
+             "CREATE TABLE sfp_t (a INT64, b INT64);",
+             "INSERT INTO sfp_t VALUES "
+             "(0, 10), (5, 20), (11, 0), (12, 30), (15, NULL), "
+             "(NULL, 7), (20, -4), (25, 50);",
+         }) {
+      auto res = eng.Execute(ctx, stmt);
+      ASSERT_TRUE(res.HasValue()) << stmt << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
+    if (legacy) {
+      ::setenv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
+    } else {
+      ::unsetenv("TINYLAMB_EXEC_ENGINE");
+    }
+    auto ctx = db->BeginReadOnlyContext();
+    auto res = eng.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (!res.HasValue()) {
+      (void)ctx.Abort();
+      return {};
+    }
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    (void)ctx.Abort();
+    return rows;
+  };
+
+  const char* kMainSql =
+      "SELECT a * 2 + 1, b - a FROM sfp_t WHERE a > 10 AND b != 0 "
+      "ORDER BY 1, 2;";
+  const std::vector<Row> pipe_rows = run_query(kMainSql, /*legacy=*/false);
+  const std::vector<Row> legacy_rows = run_query(kMainSql, /*legacy=*/true);
+  ::unsetenv("TINYLAMB_EXEC_ENGINE");
+
+  ASSERT_EQ(pipe_rows.size(), 3U);
+  EXPECT_EQ(pipe_rows, legacy_rows);
+
+  const char* kSafeDivSql =
+      "SELECT 10 / a, a + 1 FROM sfp_t WHERE a != 0 ORDER BY 2;";
+  const std::vector<Row> pipe_div = run_query(kSafeDivSql, /*legacy=*/false);
+  const std::vector<Row> legacy_div = run_query(kSafeDivSql, /*legacy=*/true);
+  ::unsetenv("TINYLAMB_EXEC_ENGINE");
+  EXPECT_EQ(pipe_div, legacy_div);
+
+  const char* kSafeModSql =
+      "SELECT MOD(10, a), a * 3 FROM sfp_t WHERE a != 0 ORDER BY 2;";
+  const std::vector<Row> pipe_mod = run_query(kSafeModSql, /*legacy=*/false);
+  const std::vector<Row> legacy_mod = run_query(kSafeModSql, /*legacy=*/true);
+  ::unsetenv("TINYLAMB_EXEC_ENGINE");
+  EXPECT_EQ(pipe_mod, legacy_mod);
+
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest,
+     StageJitFusedFilterScalarAggEndToEndEmptyOverflowAndParallel) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(RandomString()));
+  SqlEngine eng(*db);
+
+  {
+    auto ctx = db->BeginContext();
+    for (const char* stmt : {
+             "CREATE TABLE sfa_t (x INT64, y INT64);",
+             "CREATE TABLE sfa_ovf (x INT64);",
+         }) {
+      auto res = eng.Execute(ctx, stmt);
+      ASSERT_TRUE(res.HasValue()) << stmt << ": " << eng.LastError();
+      (void)res.Value().Collect();
+      ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "sfa_t"));
+    for (int64_t i = 0; i < 300; ++i) {
+      Value xv = (i % 13 == 0) ? Value() : Value(i - 20);
+      Value yv = (i % 11 == 0) ? Value() : Value((i % 17) - 5);
+      ASSERT_EQ(tbl.Insert(ctx.txn_, Row({xv, yv})).GetStatus(),
+                Status::kSuccess);
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, ovf_tbl, db->GetTable(ctx, "sfa_ovf"));
+    ASSERT_EQ(
+        ovf_tbl
+            .Insert(ctx.txn_,
+                    Row({Value(std::numeric_limits<int64_t>::max() - 10)}))
+            .GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(ovf_tbl.Insert(ctx.txn_, Row({Value(int64_t{50})})).GetStatus(),
+              Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
+    if (legacy) {
+      ::setenv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
+    } else {
+      ::unsetenv("TINYLAMB_EXEC_ENGINE");
+    }
+    auto ctx = db->BeginReadOnlyContext();
+    auto res = eng.Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
+    if (!res.HasValue()) {
+      (void)ctx.Abort();
+      return {};
+    }
+    auto rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    (void)ctx.Abort();
+    return rows;
+  };
+
+  const char* kAggSql =
+      "SELECT COUNT(*), COUNT(x), SUM(x * 3 + y), MIN(x - y), MAX(x + y) "
+      "FROM sfa_t WHERE x > 5;";
+  const std::vector<Row> pipe_rows = run_query(kAggSql, /*legacy=*/false);
+  const std::vector<Row> legacy_rows = run_query(kAggSql, /*legacy=*/true);
+  ::unsetenv("TINYLAMB_EXEC_ENGINE");
+
+  ASSERT_EQ(pipe_rows.size(), 1U);
+  EXPECT_EQ(pipe_rows, legacy_rows);
+
+  const char* kEmptySql =
+      "SELECT COUNT(*), COUNT(x), SUM(x * 3 + y), MIN(x - y), MAX(x + y) "
+      "FROM sfa_t WHERE x > 999999;";
+  const std::vector<Row> empty_rows = run_query(kEmptySql, /*legacy=*/false);
+  ASSERT_EQ(empty_rows.size(), 1U);
+  EXPECT_EQ(empty_rows[0][0], Value(int64_t{0}));
+  EXPECT_EQ(empty_rows[0][1], Value(int64_t{0}));
+  EXPECT_TRUE(empty_rows[0][2].IsNull());
+  EXPECT_TRUE(empty_rows[0][3].IsNull());
+  EXPECT_TRUE(empty_rows[0][4].IsNull());
+
+  {
+    auto ctx = db->BeginReadOnlyContext();
+    auto ovf_res = eng.Execute(ctx, "SELECT SUM(x) FROM sfa_ovf WHERE x > 0;");
+    if (ovf_res.HasValue()) {
+      (void)ovf_res.Value().Collect();
+      EXPECT_EQ(ovf_res.Value().GetStatus(), Status::kIsInfinity);
+    } else {
+      EXPECT_EQ(ovf_res.GetStatus(), Status::kIsInfinity);
+    }
+    (void)ctx.Abort();
+  }
+
+  // Multi-worker parallel execution test on OocFusedFilterAggSink directly.
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto pred_expr =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5})));
+  auto sum_arg = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
+                                     ColumnValueExp("y"));
+  auto pred_bc = BytecodeCompiler::Compile(pred_expr, schema);
+  auto sum_bc = BytecodeCompiler::Compile(sum_arg, schema);
+  ASSERT_TRUE(pred_bc && sum_bc);
+  const std::array<JitStageAggSpec, 4> agg_specs{{
+      {.kind = JitStageAggKind::kCountStar, .expr = nullptr},
+      {.kind = JitStageAggKind::kSumInt64, .expr = &*sum_bc},
+      {.kind = JitStageAggKind::kMinInt64, .expr = &*sum_bc},
+      {.kind = JitStageAggKind::kMaxInt64, .expr = &*sum_bc},
+  }};
+  auto compiled =
+      JitStageProgram::CompileFilterAggregate(&*pred_bc, agg_specs, schema);
+  if (compiled) {
+    const Schema out_schema(
+        "out",
+        {Column("c", ValueType::kInt64), Column("s", ValueType::kInt64),
+         Column("mn", ValueType::kInt64), Column("mx", ValueType::kInt64)});
+    std::vector<Expression> agg_owners{
+        AggregateExpressionExp(AggregationType::kCount, nullptr),
+        AggregateExpressionExp(AggregationType::kSum, sum_arg),
+        AggregateExpressionExp(AggregationType::kMin, sum_arg),
+        AggregateExpressionExp(AggregationType::kMax, sum_arg),
+    };
+    OocFusedFilterAggSink sink(
+        std::move(*compiled),
+        {JitStageAggKind::kCountStar, JitStageAggKind::kSumInt64,
+         JitStageAggKind::kMinInt64, JitStageAggKind::kMaxInt64},
+        std::make_shared<FilterOp>(pred_expr, schema), nullptr, schema, schema,
+        std::move(agg_owners), nullptr, out_schema);
+    EXPECT_TRUE(sink.SupportsParallelConsume());
+
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    ASSERT_EQ(sink.Init(&pctx, /*worker_count=*/4), Status::kSuccess);
+
+    int64_t exp_cnt = 0;
+    int64_t exp_sum = 0;
+    int64_t exp_min = std::numeric_limits<int64_t>::max();
+    int64_t exp_max = std::numeric_limits<int64_t>::min();
+    for (size_t w = 0; w < 4; ++w) {
+      DataChunk chunk(schema, 32);
+      for (int64_t i = 0; i < 32; ++i) {
+        const int64_t x = static_cast<int64_t>(w * 10) + i;
+        const int64_t y = i * 2 - 5;
+        chunk.Append(Row({Value(x), Value(y)}));
+        if (x > 5) {
+          ++exp_cnt;
+          const int64_t v = x + y;
+          exp_sum += v;
+          exp_min = std::min(exp_min, v);
+          exp_max = std::max(exp_max, v);
+        }
+      }
+      ASSERT_EQ(sink.Consume(&pctx, w, chunk), Status::kSuccess);
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&pctx));
+    ASSERT_EQ(src->Open(&pctx), Status::kSuccess);
+    DataChunk out_chunk;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextBatch(&pctx, &out_chunk, 16));
+    ASSERT_TRUE(got);
+    ASSERT_EQ(out_chunk.Size(), 1U);
+    EXPECT_EQ(out_chunk.RowAt(0), Row({Value(exp_cnt), Value(exp_sum),
+                                       Value(exp_min), Value(exp_max)}));
+    EXPECT_EQ(sink.JitBatches(), 4U);
+    EXPECT_EQ(sink.FallbackBatches(), 0U);
+  }
+
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

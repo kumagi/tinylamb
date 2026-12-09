@@ -2,8 +2,10 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
+#include "common/platform/process.hpp"
 #include "expression/constant_value.hpp"
 
 namespace tinylamb {
@@ -311,7 +313,135 @@ FusedFilterProjectOp::FusedFilterProjectOp(
           std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
       projection_(std::make_unique<Projection>(
           expressions_, evaluate_expressions_ ? narrow_schema_ : input_schema_,
-          nullptr)) {}
+          nullptr)) {
+  if (BytecodeEnabled() &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") == nullptr &&
+      !expressions_.empty()) {
+    bool output_types_ok = true;
+    if (output_schema_.ColumnCount() == expressions_.size()) {
+      for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
+        const Column& col = output_schema_.GetColumn(i);
+        if (col.Type() != ValueType::kInt64 || col.IsUnsigned()) {
+          output_types_ok = false;
+          break;
+        }
+      }
+    } else if (output_schema_.ColumnCount() != 0) {
+      output_types_ok = false;
+    }
+    if (output_types_ok) {
+      std::vector<Expression> proj_exprs;
+      proj_exprs.reserve(expressions_.size());
+      bool all_nonnull = true;
+      for (const NamedExpression& named : expressions_) {
+        if (!named.expression) {
+          all_nonnull = false;
+          break;
+        }
+        proj_exprs.push_back(named.expression);
+      }
+      if (all_nonnull) {
+        stage_jit_ = JitStageProgram::TryCompileFilterProject(
+            predicate_, proj_exprs, input_schema_);
+        if (stage_jit_.has_value()) {
+          if (output_schema_.ColumnCount() == expressions_.size()) {
+            jit_output_schema_ = output_schema_;
+          } else {
+            std::vector<Column> cols;
+            cols.reserve(expressions_.size());
+            for (size_t i = 0; i < expressions_.size(); ++i) {
+              std::string col_name = expressions_[i].name.empty()
+                                         ? ("col_" + std::to_string(i))
+                                         : expressions_[i].name;
+              cols.emplace_back(std::move(col_name), ValueType::kInt64);
+            }
+            jit_output_schema_ = Schema("", std::move(cols));
+          }
+        }
+      }
+    }
+  }
+}
+
+bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
+                                         DataChunk* output) {
+  if (!stage_jit_.has_value() ||
+      input.ColumnCount() < input_schema_.ColumnCount()) {
+    return false;
+  }
+  const size_t n = input.Size();
+  const auto& refs = stage_jit_->ReferencedColumns();
+  const size_t k = refs.size();
+  const size_t m = stage_jit_->OutputCount();
+
+  if (jit_in_nulls_.size() < k) {
+    jit_in_nulls_.resize(k);
+  }
+  std::vector<JitColumnInput> col_inputs(k);
+  for (size_t u = 0; u < k; ++u) {
+    const uint16_t col_idx = refs[u];
+    if (col_idx >= input.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& cv = input.ColumnAt(col_idx);
+    if (cv.Type() != ValueType::kInt64 || cv.IsUnsigned() ||
+        cv.IsHeterogeneous() || cv.IntegerData().size() != n) {
+      return false;
+    }
+    JitColumnInput ci{};
+    ci.values = cv.IntegerData().data();
+    ci.encoding = JitColumnEncoding::kFlat;
+    if (!cv.NullBitmap().empty()) {
+      jit_in_nulls_[u].resize(n);
+      UnpackNullBitmapToBytes(cv.NullBitmap(), n, jit_in_nulls_[u].data());
+      ci.nulls = jit_in_nulls_[u].data();
+      ci.has_nulls = true;
+    } else {
+      ci.nulls = nullptr;
+      ci.has_nulls = false;
+    }
+    col_inputs[u] = ci;
+  }
+
+  if (jit_out_values_.size() < m) {
+    jit_out_values_.resize(m);
+    jit_out_nulls_.resize(m);
+  }
+  jit_any_nulls_.assign(m, 0);
+  std::vector<int64_t*> out_val_ptrs(m);
+  std::vector<uint8_t*> out_null_ptrs(m);
+  for (size_t j = 0; j < m; ++j) {
+    if (jit_out_values_[j].size() < n) {
+      jit_out_values_[j].resize(n);
+    }
+    if (jit_out_nulls_[j].size() < n) {
+      jit_out_nulls_[j].resize(n);
+    }
+    out_val_ptrs[j] = jit_out_values_[j].data();
+    out_null_ptrs[j] = jit_out_nulls_[j].data();
+  }
+
+  size_t out_count = 0;
+  if (!stage_jit_->ExecuteFilterProject(col_inputs, n, out_val_ptrs,
+                                        out_null_ptrs, &out_count,
+                                        jit_any_nulls_)) {
+    return false;
+  }
+  output->Reset(jit_output_schema_, out_count);
+  if (out_count > 0) {
+    for (size_t j = 0; j < m; ++j) {
+      const uint8_t* nulls =
+          jit_any_nulls_[j] != 0 ? jit_out_nulls_[j].data() : nullptr;
+      output->ColumnAt(j).AppendIntBatch(
+          ValueType::kInt64,
+          /*is_unsigned=*/false, jit_out_values_[j].data(), nulls, out_count,
+          output->MutableZoneMapAt(j));
+    }
+    output->CommitBatchAppend(out_count);
+  }
+  ++jit_batches_;
+  return true;
+}
 
 Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
                                      const DataChunk& input, DataChunk* output,
@@ -321,6 +451,10 @@ Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  if (stage_jit_.has_value() && TryProcessJit(input, output)) {
+    return Status::kSuccess;
+  }
+  output->Reset();
   if (!evaluate_expressions_) {
     output->Reset(output_schema_, input.Size());
     selection_->AppendSelectedProjected(input, projected_cols_, output);

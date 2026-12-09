@@ -333,12 +333,22 @@ not a substituted native timing.
 | 10,000,000 | 6.881780 | 6.790140 | 0.763064 |
 
 At ten million elements the fused reference is 8.90 times faster than the
-split JIT path. Materializing the mask and projected column is consequently a
-major remaining design issue. Separate ORC functions cannot be fused by
-running O3 independently on each function. Pipeline generation must emit
-filter, expression, and reduction in the same module/loop, while preserving
-NULL handling, selected-row evaluation, intermediate overflow, and aggregation
-boundaries. This ratio is a microbenchmark result, not a ClickBench speedup.
+split JIT path. Materializing the mask and projected column was consequently a
+major design issue. Separate ORC functions cannot be fused by running O3
+independently on each function.
+
+`JitStageProgram` (`expression/jit.{hpp,cpp}`) now provides stage-wide
+single-module ORC fusion for signed INT64 `Filter + Multi-Expression Project`
+(`FusedFilterProjectOp`) and `Filter + [Project] + Scalar Aggregate`
+(`COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`, `MAX(expr)` via
+`OocFusedFilterAggSink`) inside the pipeline execution engine, emitting
+predicate evaluation, late column loading (including compressed
+`kFlat`/`kConstant`/`kForBitPack`/`kDictInt64` inputs), expression evaluation,
+and scalar reduction inside one fused LLVM IR loop optimized by a single O3
+pass while preserving NULL handling, selected-row error semantics, checked
+intermediate/SUM overflow, and exact fallback. Grouped hash-exchange
+boundaries, non-INT64 types, and the historical microbenchmark table above
+(which predates `JitStageProgram`) remain outside that scope.
 
 ClickBench Q29 currently runs through native dictionary aggregation, not these
 integer JIT kernels. Its owner partitions and borrowed regex capture views
@@ -402,19 +412,22 @@ LIMIT/OFFSET, checked overflow and memory-budget fallback.
 
 ## Inlining is not full pipeline fusion
 
-The integer JIT kernels are still separate functions. A ten-million-element
-diagnostic takes 6.790 ms through split JIT/native kernels and 0.763 ms through
-a fused **AOT** reference, an 8.90x difference. There is **no fused JIT** in that
-diagnostic. It identifies intermediate-array overhead, not an achieved SQL
-speedup. The ClickBench dictionary improvements above are native C++ paths.
+The standalone `JitInt64Kernels` above remain separate functions (and the
+historical 10M-element diagnostic above had no fused JIT column, taking
+6.790 ms through split JIT/native kernels vs 0.763 ms through a fused **AOT**
+reference). For pipeline execution, `JitStageProgram` now fuses signed INT64
+`Filter + Multi-Expression Project` and `Filter + [Project] + Scalar Aggregate`
+(`COUNT`/`SUM`/`MIN`/`MAX`) into a single ORC module and single loop with one
+O3 pass, preserving NULL handling, selected-row evaluation, checked
+intermediate/SUM overflow, and exact fallback.
 
 See `build/benchmarks/clickbench-jit-20261113/report/jit-fusion.png`.
 
-SQL-wide fused JIT/WASM and TODO S0–S10 remain incomplete. Pipeline generation
-must preserve selected-row evaluation, NULL, checked intermediate overflow,
-collation, memory fallback and MVCC. Hash exchange remains a real boundary.
-Q19 averages about 7.49 active cores in the diagnostic profile, so that path's
-remaining work is not explained by idle workers alone.
+Broader SQL-wide fused JIT/WASM (non-INT64 types, collation, and cross-stage
+compilation across hash-exchange boundaries) and TODO S0–S10 remain
+incomplete. Hash exchange remains a real boundary. Q19 averages about 7.49
+active cores in the diagnostic profile, so that path's remaining work is not
+explained by idle workers alone.
 
 ## Measurement boundaries and memory
 

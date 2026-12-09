@@ -348,6 +348,115 @@ class JitBranchlessProgram {
   std::vector<uint16_t> referenced_columns_;
 };
 
+// Scalar aggregate operation lowered into a fused stage-wide ORC JIT loop.
+enum class JitStageAggKind : uint8_t {
+  kCountStar = 0,
+  kCountExpr = 1,
+  kSumInt64 = 2,
+  kMinInt64 = 3,
+  kMaxInt64 = 4,
+};
+
+// Compile-time specification of one scalar aggregate inside `JitStageProgram`.
+struct JitStageAggSpec {
+  JitStageAggKind kind{JitStageAggKind::kCountStar};
+  // Required when `kind != JitStageAggKind::kCountStar`; ignored for
+  // `kCountStar`.
+  const BytecodeProgram* expr{nullptr};
+};
+
+// Per-aggregate accumulator state passed across chunks and merged across
+// parallel workers for `JitStageProgram` scalar aggregate stages.
+struct JitStageAggState {
+  int64_t value{0};     // count, sum, min, or max
+  uint64_t count{0};    // non-null count (0 => NULL result for SUM/MIN/MAX)
+  uint8_t overflow{0};  // set to 1 on checked int64 SUM overflow
+};
+
+// Stage-wide fused LLVM ORC JIT module compiling a whole pipeline stage into a
+// single LLVM Module / ORC function with a single fused inner loop optimized
+// together by O3, supporting compressed `JitColumnInput` (`kFlat`, `kConstant`,
+// `kForBitPack`, `kDictInt64`) seamlessly:
+//   - Mode 1 (`CompileFilterProject`): optional predicate + 1..N INT64 output
+//     expressions evaluated strictly on surviving rows (preserving SQL
+//     selected-row error semantics).
+//   - Mode 2 (`CompileFilterAggregate`): optional predicate + 1..N scalar
+//     aggregates (`COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`,
+//     `MAX(expr)`) updated in SSA registers with checked INT64 SUM overflow.
+class JitStageProgram {
+ public:
+  struct Impl;
+  JitStageProgram(const JitStageProgram&) = default;
+  JitStageProgram& operator=(const JitStageProgram&) = default;
+  JitStageProgram(JitStageProgram&&) noexcept;
+  JitStageProgram& operator=(JitStageProgram&&) noexcept;
+  ~JitStageProgram();
+
+  // Compiles Mode 1: optional `predicate` (nullable) + 1..N INT64 `outputs`.
+  [[nodiscard]] static std::optional<JitStageProgram> CompileFilterProject(
+      const BytecodeProgram* predicate,
+      std::span<const BytecodeProgram> outputs, const Schema& schema,
+      std::span<const JitColumnEncodingSpec> column_encodings = {});
+
+  // Convenience wrapper compiling `Expression`s via `BytecodeCompiler`.
+  [[nodiscard]] static std::optional<JitStageProgram> TryCompileFilterProject(
+      const Expression& predicate, std::span<const Expression> outputs,
+      const Schema& schema,
+      std::span<const JitColumnEncodingSpec> column_encodings = {});
+
+  // Compiles Mode 2: optional `predicate` (nullable) + 1..N scalar aggregates.
+  [[nodiscard]] static std::optional<JitStageProgram> CompileFilterAggregate(
+      const BytecodeProgram* predicate,
+      std::span<const JitStageAggSpec> aggregates, const Schema& schema,
+      std::span<const JitColumnEncodingSpec> column_encodings = {});
+
+  // Merges `src` into `dst` for parallel worker finalization. Returns `false`
+  // (and sets `dst->overflow = 1`) iff `kind == kSumInt64` overflows signed
+  // INT64 or `src.overflow != 0` / `dst->overflow != 0`.
+  [[nodiscard]] static bool MergeAggState(JitStageAggKind kind,
+                                          JitStageAggState* dst,
+                                          const JitStageAggState& src) noexcept;
+
+  // Ordered, deduplicated schema column indices read across the whole stage.
+  [[nodiscard]] const std::vector<uint16_t>& ReferencedColumns() const noexcept;
+  // Compile-time column encoding specs in `ReferencedColumns()` order.
+  [[nodiscard]] const std::vector<JitColumnEncodingSpec>& ColumnEncodings()
+      const noexcept;
+  [[nodiscard]] size_t OutputCount() const noexcept;
+  [[nodiscard]] bool HasPredicate() const noexcept;
+  [[nodiscard]] double CompileMilliseconds() const noexcept;
+
+  // Runs Mode 1 (Filter + Multi-Expression Project) over `count` rows.
+  // `out_values` and `out_nulls` must each have size `OutputCount()`, with
+  // each buffer holding at least `count` slots. `out_any_nulls` (if non-empty,
+  // size `OutputCount()`) receives 0/1 flags indicating whether any surviving
+  // row wrote NULL to that output column.
+  // Returns `true` and writes surviving row count to `*out_count` on success;
+  // returns `false` if any predicate/surviving-row expression error or dict
+  // OOB occurred (caller should fall back to report exact SQL Status).
+  [[nodiscard]] bool ExecuteFilterProject(
+      std::span<const JitColumnInput> columns, size_t count,
+      std::span<int64_t* const> out_values, std::span<uint8_t* const> out_nulls,
+      size_t* out_count, std::span<uint8_t> out_any_nulls = {}) const;
+
+  // Runs Mode 2 (Filter + Scalar Aggregate) over `count` rows, updating
+  // `states` (size `OutputCount()`) in place.
+  // Returns `true` on success. Returns `false` if any predicate error,
+  // surviving-row expression error, dict OOB, or checked INT64 SUM overflow
+  // occurred; on error `states[a].value`/`count` are left unchanged (while
+  // `states[a].overflow` is set to 1 if SUM overflowed).
+  [[nodiscard]] bool ExecuteFilterAggregate(
+      std::span<const JitColumnInput> columns, size_t count,
+      std::span<JitStageAggState> states,
+      uint64_t* out_selected_rows = nullptr) const;
+
+ private:
+  JitStageProgram(std::shared_ptr<Impl> impl,
+                  std::vector<uint16_t> referenced_columns);
+  std::shared_ptr<Impl> impl_;
+  std::vector<uint16_t> referenced_columns_;
+};
+
 // Shared SplitMix64 finalizer for packed 2x32 keys so C++ hash-table/radix
 // builders and LLVM ORC JIT kernels always agree on slot and bloom bits.
 [[nodiscard]] inline uint64_t HashPacked2x32Key(uint64_t k) noexcept {

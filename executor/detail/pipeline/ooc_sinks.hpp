@@ -326,6 +326,78 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::unique_ptr<OocGroupAggSink>> workers_;
 };
 
+// Stage-wide fused LLVM ORC JIT sink for ungrouped scalar aggregates
+// (`COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`, `MAX(expr)`) optionally
+// preceded by `FilterOp` and/or `ProjectOp` / `FusedFilterProjectOp`.
+// Supports parallel per-worker accumulation and checked cross-worker merging,
+// with exact per-chunk fallback to the standard `Filter` + `Project` +
+// `AggregateAccumulator` path on runtime mismatch or error/overflow.
+class OocFusedFilterAggSink final : public PipelineSink {
+ public:
+  OocFusedFilterAggSink(JitStageProgram stage_jit,
+                        std::vector<JitStageAggKind> agg_kinds,
+                        std::shared_ptr<PipelineOperator> fallback_filter,
+                        std::shared_ptr<PipelineOperator> fallback_project,
+                        Schema raw_input_schema, Schema agg_input_schema,
+                        std::vector<Expression> agg_expressions,
+                        Expression having_predicate, Schema output_schema,
+                        std::string label = "FusedFilterAgg",
+                        std::string explain_header = "");
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
+  [[nodiscard]] uint64_t FallbackBatches() const noexcept {
+    return fallback_batches_;
+  }
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status Consume(PipelineContext* ctx, size_t worker_id,
+                 const DataChunk& input) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
+  TryConsumeExactRowCount(PipelineContext* ctx, uint64_t row_count) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct WorkerState {
+    std::vector<JitStageAggState> jit_states;
+    std::vector<relational_detail::AggregateAccumulator> fallback_accs;
+    bool has_fallback_data{false};
+    std::shared_ptr<PipelineOperator> filter_op;
+    std::shared_ptr<PipelineOperator> project_op;
+    DataChunk selected_chunk;
+    DataChunk projected_chunk;
+    std::vector<std::vector<uint8_t>> unpacked_nulls;
+    uint64_t jit_batches{0};
+    uint64_t fallback_batches{0};
+  };
+
+  [[nodiscard]] bool TryConsumeJit(WorkerState* w, const DataChunk& input);
+  [[nodiscard]] Status ConsumeFallback(PipelineContext* ctx, WorkerState* w,
+                                       const DataChunk& input);
+
+  JitStageProgram stage_jit_;
+  std::vector<JitStageAggKind> agg_kinds_;
+  std::shared_ptr<PipelineOperator> fallback_filter_;
+  std::shared_ptr<PipelineOperator> fallback_project_;
+  Schema raw_input_schema_;
+  Schema agg_input_schema_;
+  std::vector<Expression> aggregate_owners_;
+  std::vector<const AggregateExpression*> aggregates_;
+  Expression having_predicate_;
+  std::vector<Expression> having_conjuncts_;
+  Schema output_schema_;
+  std::string label_;
+  std::string explain_header_;
+  size_t worker_count_{1};
+  std::vector<WorkerState> workers_;
+  uint64_t jit_batches_{0};
+  uint64_t fallback_batches_{0};
+};
+
 // Streaming ordered-input grouped aggregation source (`StreamAggregatePlan`):
 // holds at most one active group in O(1) memory and emits completed groups on
 // key boundaries without a full hash table or re-sort pass.

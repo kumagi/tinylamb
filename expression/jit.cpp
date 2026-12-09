@@ -2613,6 +2613,594 @@ llvm::Value* EmitBitUnpackCode(llvm::Module* module, llvm::IRBuilder<>& builder,
   return builder.CreateAnd(shifted, builder.getInt64(mask));
 }
 
+// Loads/decodes one column `u` at `index` in-register according to `es`,
+// ORing any `kDictInt64` out-of-bounds error into `*row_err_io`.
+SsaLane EmitLoadCompressedColumn(llvm::Module* module,
+                                 llvm::IRBuilder<>& builder,
+                                 const JitColumnEncodingSpec& es,
+                                 llvm::Value* data_ptr, llvm::Value* dict_ptr,
+                                 llvm::Value* scalar, llvm::Value* null_ptr,
+                                 llvm::Value* total_bytes,
+                                 llvm::Value* last_valid_byte,
+                                 llvm::Value* index, llvm::Value** row_err_io) {
+  llvm::Type* i64 = builder.getInt64Ty();
+  llvm::Type* i8 = builder.getInt8Ty();
+  llvm::Value* is_n = builder.getFalse();
+  if (null_ptr != nullptr) {
+    llvm::Value* nb =
+        builder.CreateLoad(i8, builder.CreateGEP(i8, null_ptr, index));
+    is_n = builder.CreateICmpNE(nb, builder.getInt8(0));
+  }
+  llvm::Value* v = nullptr;
+  switch (es.encoding) {
+    case JitColumnEncoding::kFlat:
+      v = builder.CreateLoad(i64, builder.CreateGEP(i64, data_ptr, index));
+      break;
+    case JitColumnEncoding::kConstant:
+      v = scalar;
+      break;
+    case JitColumnEncoding::kForBitPack: {
+      llvm::Value* code =
+          EmitBitUnpackCode(module, builder, data_ptr, index, total_bytes,
+                            last_valid_byte, es.bit_width);
+      v = es.bit_width == 0 ? scalar : builder.CreateAdd(scalar, code);
+      break;
+    }
+    case JitColumnEncoding::kDictInt64: {
+      llvm::Value* code =
+          EmitBitUnpackCode(module, builder, data_ptr, index, total_bytes,
+                            last_valid_byte, es.bit_width);
+      llvm::Value* in_bounds = builder.CreateICmpULT(code, scalar);
+      llvm::Value* oob = builder.CreateAnd(builder.CreateNot(is_n),
+                                           builder.CreateNot(in_bounds));
+      *row_err_io = builder.CreateOr(*row_err_io, oob);
+      llvm::Value* safe_code =
+          builder.CreateSelect(in_bounds, code, builder.getInt64(0));
+      v = builder.CreateLoad(i64, builder.CreateGEP(i64, dict_ptr, safe_code));
+      break;
+    }
+  }
+  return {.bits = v, .is_null = is_n};
+}
+
+// Lowers a `ValidatedProgram` into straight-line branchless SSA over
+// `loaded_cols` (indexed by `spec.inst_dense_col[pc]`), returning
+// `{final_lane, expr_err}`.
+std::optional<std::pair<SsaLane, llvm::Value*>> EmitValidatedBytecodeExpr(
+    llvm::Module* module, llvm::IRBuilder<>& builder,
+    const ValidatedProgram& spec, std::span<const SsaLane> loaded_cols,
+    bool checked_arith, llvm::Function* sadd, llvm::Function* ssub,
+    llvm::Function* smul) {
+  llvm::Type* i64 = builder.getInt64Ty();
+  llvm::Value* row_err = builder.getFalse();
+  const size_t num_insts = spec.instructions.size();
+
+  // Lean proof:
+  //   lean/TinylambOpt/ResearchProofs/JitFrontiers/DemandSSA_All.lean
+  //     (IdenticalArms.Projection, IdenticalArms.ReuseBudget)
+  auto select_stack = [&](llvm::Value* cond, const std::vector<SsaLane>& on_t,
+                          const std::vector<SsaLane>& on_f) {
+    const size_t depth = on_t.size() > on_f.size() ? on_t.size() : on_f.size();
+    const SsaLane missing{.bits = builder.getInt64(0),
+                          .is_null = builder.getTrue()};
+    std::vector<SsaLane> merged(depth);
+    for (size_t s = 0; s < depth; ++s) {
+      const SsaLane& t = s < on_t.size() ? on_t[s] : missing;
+      const SsaLane& f = s < on_f.size() ? on_f[s] : missing;
+      llvm::Value* bits = (t.bits == f.bits)
+                              ? t.bits
+                              : builder.CreateSelect(cond, t.bits, f.bits);
+      llvm::Value* is_null =
+          (t.is_null == f.is_null)
+              ? t.is_null
+              : builder.CreateSelect(cond, t.is_null, f.is_null);
+      merged[s] = {.bits = bits, .is_null = is_null};
+    }
+    return merged;
+  };
+
+  auto merge_incoming =
+      [&](size_t pc, size_t default_depth, std::vector<SsaCutEdge>* edges,
+          llvm::Value** out_active, std::vector<SsaLane>* out_stk) {
+        llvm::Value* acc_act = builder.getFalse();
+        std::vector<SsaLane> acc_stk(
+            default_depth,
+            SsaLane{.bits = builder.getInt64(0), .is_null = builder.getTrue()});
+        bool first_hit = true;
+        std::vector<SsaCutEdge> rem;
+        rem.reserve(edges->size());
+        for (size_t idx = edges->size(); idx-- > 0;) {
+          SsaCutEdge& e = (*edges)[idx];
+          if (e.target == pc) {
+            if (e.cond == builder.getFalse()) {
+              continue;
+            }
+            if (first_hit) {
+              acc_act = e.cond;
+              acc_stk = std::move(e.stk);
+              first_hit = false;
+            } else {
+              acc_act = builder.CreateOr(e.cond, acc_act);
+              acc_stk = select_stack(e.cond, e.stk, acc_stk);
+            }
+          } else {
+            rem.push_back(std::move(e));
+          }
+        }
+        std::reverse(rem.begin(), rem.end());
+        *edges = std::move(rem);
+        *out_active = acc_act;
+        *out_stk = std::move(acc_stk);
+      };
+
+  std::vector<SsaCutEdge> cut_edges;
+  cut_edges.reserve(num_insts);
+  cut_edges.push_back(
+      SsaCutEdge{.target = 0, .cond = builder.getTrue(), .stk = {}});
+
+  const llvm::Value* const i64_zero = builder.getInt64(0);
+  const llvm::Value* const i64_one = builder.getInt64(1);
+  const llvm::Value* const i64_neg_one = builder.getInt64(-1);
+  const llvm::Value* const i64_min =
+      builder.getInt64(std::numeric_limits<int64_t>::min());
+
+  for (size_t pc = 0; pc < num_insts; ++pc) {
+    const size_t depth = spec.depths[pc];
+    if (depth == ValidatedProgram::kUnreached) {
+      continue;
+    }
+    llvm::Value* active = nullptr;
+    std::vector<SsaLane> stk;
+    merge_incoming(pc, depth, &cut_edges, &active, &stk);
+    if (stk.size() != depth) {
+      return std::nullopt;
+    }
+
+    const BytecodeInstruction& inst = spec.instructions[pc];
+    llvm::Value* local_err = builder.getFalse();
+
+    switch (inst.opcode) {
+      case BytecodeOp::kLoadColumn: {
+        stk.push_back(loaded_cols[spec.inst_dense_col[pc]]);
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kLoadConstant: {
+        const Value& c = spec.constants[inst.operand];
+        if (c.IsNull()) {
+          stk.push_back(
+              {.bits = builder.getInt64(0), .is_null = builder.getTrue()});
+        } else {
+          stk.push_back({.bits = builder.getInt64(c.value.int_value),
+                         .is_null = builder.getFalse()});
+        }
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kPop: {
+        stk.erase(stk.end() - 1 - static_cast<std::ptrdiff_t>(inst.operand));
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kDup: {
+        stk.push_back(stk[stk.size() - 1 - inst.operand]);
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kJump: {
+        const size_t target = pc + static_cast<size_t>(inst.jump_target);
+        cut_edges.push_back(
+            {.target = target, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kJumpIfFalse:
+      case BytecodeOp::kJumpIfTrue: {
+        const SsaLane& top = stk.back();
+        llvm::Value* truthy =
+            builder.CreateICmpNE(top.bits, const_cast<llvm::Value*>(i64_zero));
+        llvm::Value* not_null = builder.CreateNot(top.is_null);
+        if (inst.operand != 0) {
+          llvm::Value* is_bool = builder.CreateICmpULE(
+              top.bits, const_cast<llvm::Value*>(i64_one));
+          llvm::Value* non_bool =
+              builder.CreateAnd(not_null, builder.CreateNot(is_bool));
+          row_err =
+              builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
+        }
+        llvm::Value* decides =
+            inst.opcode == BytecodeOp::kJumpIfFalse
+                ? builder.CreateAnd(not_null, builder.CreateNot(truthy))
+                : builder.CreateAnd(not_null, truthy);
+        std::vector<SsaLane> taken_stk = stk;
+        taken_stk.back() = {.bits = inst.opcode == BytecodeOp::kJumpIfTrue
+                                        ? const_cast<llvm::Value*>(i64_one)
+                                        : const_cast<llvm::Value*>(i64_zero),
+                            .is_null = builder.getFalse()};
+        const size_t target = pc + static_cast<size_t>(inst.jump_target);
+        cut_edges.push_back({.target = target,
+                             .cond = builder.CreateAnd(active, decides),
+                             .stk = std::move(taken_stk)});
+        cut_edges.push_back(
+            {.target = pc + 1,
+             .cond = builder.CreateAnd(active, builder.CreateNot(decides)),
+             .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kJumpIfNotNull: {
+        const SsaLane& top = stk.back();
+        llvm::Value* decides = builder.CreateNot(top.is_null);
+        std::vector<SsaLane> taken_stk = stk;
+        const size_t target = pc + static_cast<size_t>(inst.jump_target);
+        cut_edges.push_back({.target = target,
+                             .cond = builder.CreateAnd(active, decides),
+                             .stk = std::move(taken_stk)});
+        cut_edges.push_back(
+            {.target = pc + 1,
+             .cond = builder.CreateAnd(active, builder.CreateNot(decides)),
+             .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kAbs: {
+        SsaLane child = stk.back();
+        llvm::Value* mask = builder.CreateAShr(child.bits, 63);
+        llvm::Value* abs_val =
+            builder.CreateXor(builder.CreateAdd(child.bits, mask), mask);
+        if (checked_arith) {
+          llvm::Value* is_min = builder.CreateICmpEQ(
+              child.bits, const_cast<llvm::Value*>(i64_min));
+          local_err =
+              builder.CreateAnd(builder.CreateNot(child.is_null), is_min);
+        }
+        stk.back() = {.bits = abs_val, .is_null = child.is_null};
+        row_err =
+            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kUnaryInt64: {
+        SsaLane child = stk.back();
+        SsaLane out_lane{};
+        llvm::Value* truthy = builder.CreateICmpNE(
+            child.bits, const_cast<llvm::Value*>(i64_zero));
+        const bool bool_test = inst.unary == UnaryOperation::kIsTrue ||
+                               inst.unary == UnaryOperation::kIsNotTrue ||
+                               inst.unary == UnaryOperation::kIsFalse ||
+                               inst.unary == UnaryOperation::kIsNotFalse ||
+                               inst.unary == UnaryOperation::kNot;
+        llvm::Value* is_bool = builder.CreateICmpULE(
+            child.bits, const_cast<llvm::Value*>(i64_one));
+        llvm::Value* bool_truthy = builder.CreateAnd(truthy, is_bool);
+        if (bool_test) {
+          local_err = builder.CreateAnd(builder.CreateNot(child.is_null),
+                                        builder.CreateNot(is_bool));
+        }
+        switch (inst.unary) {
+          case UnaryOperation::kIsNull:
+            out_lane = {.bits = builder.CreateZExt(child.is_null, i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kIsNotNull:
+            out_lane = {.bits = builder.CreateZExt(
+                            builder.CreateNot(child.is_null), i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kIsTrue:
+            out_lane = {.bits = builder.CreateZExt(
+                            builder.CreateAnd(builder.CreateNot(child.is_null),
+                                              bool_truthy),
+                            i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kIsNotTrue:
+            out_lane = {.bits = builder.CreateZExt(
+                            builder.CreateOr(child.is_null,
+                                             builder.CreateNot(bool_truthy)),
+                            i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kIsFalse:
+            out_lane = {.bits = builder.CreateZExt(
+                            builder.CreateAnd(builder.CreateNot(child.is_null),
+                                              builder.CreateNot(bool_truthy)),
+                            i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kIsNotFalse:
+            out_lane = {.bits = builder.CreateZExt(
+                            builder.CreateOr(child.is_null, bool_truthy), i64),
+                        .is_null = builder.getFalse()};
+            break;
+          case UnaryOperation::kNot:
+            out_lane = {
+                .bits = builder.CreateZExt(builder.CreateNot(bool_truthy), i64),
+                .is_null = child.is_null};
+            break;
+          case UnaryOperation::kBitwiseNot:
+            out_lane = {.bits = builder.CreateNot(child.bits),
+                        .is_null = child.is_null};
+            break;
+          case UnaryOperation::kMinus:
+            if (checked_arith) {
+              auto* pair = builder.CreateCall(
+                  ssub, {const_cast<llvm::Value*>(i64_zero), child.bits});
+              out_lane = {.bits = builder.CreateExtractValue(pair, 0),
+                          .is_null = child.is_null};
+              local_err =
+                  builder.CreateAnd(builder.CreateNot(child.is_null),
+                                    builder.CreateExtractValue(pair, 1));
+            } else {
+              out_lane = {.bits = builder.CreateNeg(child.bits),
+                          .is_null = child.is_null};
+            }
+            break;
+        }
+        stk.back() = out_lane;
+        row_err =
+            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kBinaryInt64: {
+        SsaLane right = stk.back();
+        stk.pop_back();
+        SsaLane left = stk.back();
+        stk.pop_back();
+        SsaLane res{};
+        llvm::Value* either_null =
+            builder.CreateOr(left.is_null, right.is_null);
+        llvm::Value* neither_null = builder.CreateNot(either_null);
+
+        switch (inst.binary) {
+          case BinaryOperation::kAnd: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
+            llvm::Value* l_nz = builder.CreateICmpNE(
+                left.bits, const_cast<llvm::Value*>(i64_zero));
+            llvm::Value* r_nz = builder.CreateICmpNE(
+                right.bits, const_cast<llvm::Value*>(i64_zero));
+            if (left.is_null == builder.getFalse() &&
+                right.is_null == builder.getFalse()) {
+              res = {.bits =
+                         builder.CreateZExt(builder.CreateAnd(l_nz, r_nz), i64),
+                     .is_null = builder.getFalse()};
+            } else {
+              llvm::Value* lt =
+                  builder.CreateAnd(builder.CreateNot(left.is_null), l_nz);
+              llvm::Value* rt =
+                  builder.CreateAnd(builder.CreateNot(right.is_null), r_nz);
+              llvm::Value* r_null_or_t = builder.CreateOr(right.is_null, r_nz);
+              llvm::Value* res_null =
+                  builder.CreateOr(builder.CreateAnd(left.is_null, r_null_or_t),
+                                   builder.CreateAnd(lt, right.is_null));
+              res = {.bits = builder.CreateZExt(builder.CreateAnd(lt, rt), i64),
+                     .is_null = res_null};
+            }
+            break;
+          }
+          case BinaryOperation::kOr: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
+            llvm::Value* l_nz = builder.CreateICmpNE(
+                left.bits, const_cast<llvm::Value*>(i64_zero));
+            llvm::Value* r_nz = builder.CreateICmpNE(
+                right.bits, const_cast<llvm::Value*>(i64_zero));
+            if (left.is_null == builder.getFalse() &&
+                right.is_null == builder.getFalse()) {
+              res = {
+                  .bits = builder.CreateZExt(builder.CreateOr(l_nz, r_nz), i64),
+                  .is_null = builder.getFalse()};
+            } else {
+              llvm::Value* lt =
+                  builder.CreateAnd(builder.CreateNot(left.is_null), l_nz);
+              llvm::Value* rt =
+                  builder.CreateAnd(builder.CreateNot(right.is_null), r_nz);
+              llvm::Value* res_true = builder.CreateOr(lt, rt);
+              res = {.bits = builder.CreateZExt(res_true, i64),
+                     .is_null = builder.CreateAnd(builder.CreateNot(res_true),
+                                                  either_null)};
+            }
+            break;
+          }
+          case BinaryOperation::kXor: {
+            llvm::Value* l_is_bool = builder.CreateICmpULE(
+                left.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* r_is_bool = builder.CreateICmpULE(
+                right.bits, const_cast<llvm::Value*>(i64_one));
+            llvm::Value* non_bool = builder.CreateOr(
+                builder.CreateAnd(builder.CreateNot(left.is_null),
+                                  builder.CreateNot(l_is_bool)),
+                builder.CreateAnd(builder.CreateNot(right.is_null),
+                                  builder.CreateNot(r_is_bool)));
+            row_err =
+                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
+            llvm::Value* lt = builder.CreateICmpNE(
+                left.bits, const_cast<llvm::Value*>(i64_zero));
+            llvm::Value* rt = builder.CreateICmpNE(
+                right.bits, const_cast<llvm::Value*>(i64_zero));
+            res = {.bits = builder.CreateZExt(builder.CreateXor(lt, rt), i64),
+                   .is_null = either_null};
+            break;
+          }
+          case BinaryOperation::kIsDistinctFrom:
+          case BinaryOperation::kIsNotDistinctFrom: {
+            llvm::Value* both_null =
+                builder.CreateAnd(left.is_null, right.is_null);
+            llvm::Value* eq_vals = builder.CreateICmpEQ(left.bits, right.bits);
+            llvm::Value* not_distinct = builder.CreateOr(
+                both_null, builder.CreateAnd(neither_null, eq_vals));
+            llvm::Value* flag =
+                inst.binary == BinaryOperation::kIsNotDistinctFrom
+                    ? not_distinct
+                    : builder.CreateNot(not_distinct);
+            res = {.bits = builder.CreateZExt(flag, i64),
+                   .is_null = builder.getFalse()};
+            break;
+          }
+          case BinaryOperation::kEquals:
+          case BinaryOperation::kNotEquals:
+          case BinaryOperation::kLessThan:
+          case BinaryOperation::kLessThanEquals:
+          case BinaryOperation::kGreaterThan:
+          case BinaryOperation::kGreaterThanEquals: {
+            llvm::Value* cmp =
+                Comparison(builder, inst.binary, left.bits, right.bits);
+            if (cmp == nullptr) {
+              res = {.bits = builder.getInt64(0), .is_null = builder.getTrue()};
+              local_err = builder.getTrue();
+              break;
+            }
+            res = {.bits = builder.CreateZExt(cmp, i64),
+                   .is_null = either_null};
+            break;
+          }
+          case BinaryOperation::kAdd:
+          case BinaryOperation::kSubtract:
+          case BinaryOperation::kMultiply: {
+            if (checked_arith) {
+              llvm::Function* fn = inst.binary == BinaryOperation::kAdd ? sadd
+                                   : inst.binary == BinaryOperation::kSubtract
+                                       ? ssub
+                                       : smul;
+              auto* pair = builder.CreateCall(fn, {left.bits, right.bits});
+              res = {.bits = builder.CreateExtractValue(pair, 0),
+                     .is_null = either_null};
+              local_err = builder.CreateAnd(
+                  neither_null, builder.CreateExtractValue(pair, 1));
+            } else {
+              llvm::Value* v = inst.binary == BinaryOperation::kAdd
+                                   ? builder.CreateAdd(left.bits, right.bits)
+                               : inst.binary == BinaryOperation::kSubtract
+                                   ? builder.CreateSub(left.bits, right.bits)
+                                   : builder.CreateMul(left.bits, right.bits);
+              res = {.bits = v, .is_null = either_null};
+            }
+            break;
+          }
+          case BinaryOperation::kModulo: {
+            llvm::Value* r_is_zero = builder.CreateICmpEQ(
+                right.bits, const_cast<llvm::Value*>(i64_zero));
+            llvm::Value* min_div_neg1 = builder.CreateAnd(
+                builder.CreateICmpEQ(left.bits,
+                                     const_cast<llvm::Value*>(i64_min)),
+                builder.CreateICmpEQ(right.bits,
+                                     const_cast<llvm::Value*>(i64_neg_one)));
+            llvm::Value* bad_div = builder.CreateOr(r_is_zero, min_div_neg1);
+            llvm::Value* must_sanitize = builder.CreateOr(either_null, bad_div);
+            llvm::Value* safe_divisor = builder.CreateSelect(
+                must_sanitize, const_cast<llvm::Value*>(i64_one), right.bits);
+            llvm::Value* rem_val = builder.CreateSRem(left.bits, safe_divisor);
+            if (checked_arith) {
+              local_err = builder.CreateAnd(neither_null, bad_div);
+            }
+            res = {.bits = rem_val, .is_null = either_null};
+            break;
+          }
+          default:
+            res = {.bits = builder.getInt64(0), .is_null = builder.getTrue()};
+            local_err = builder.getTrue();
+            break;
+        }
+
+        stk.push_back(res);
+        row_err =
+            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kInt64InRange: {
+        const Int64RangeSpec& rspec = spec.int64_ranges[inst.operand];
+        SsaLane child = stk.back();
+        const auto ulo = static_cast<uint64_t>(rspec.lo);
+        const uint64_t uwidth = static_cast<uint64_t>(rspec.hi) - ulo;
+        llvm::Value* diff =
+            builder.CreateSub(child.bits, builder.getInt64(ulo));
+        llvm::Value* in_range =
+            builder.CreateICmpULE(diff, builder.getInt64(uwidth));
+        stk.back() = {.bits = builder.CreateZExt(in_range, i64),
+                      .is_null = child.is_null};
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      case BytecodeOp::kDivInt64Const:
+      case BytecodeOp::kModInt64Const: {
+        const ReciprocalDivModSpec& rspec = spec.reciprocals[inst.operand];
+        SsaLane child = stk.back();
+        llvm::Type* i128 = builder.getInt128Ty();
+        llvm::Value* x_neg = builder.CreateICmpSLT(
+            child.bits, const_cast<llvm::Value*>(i64_zero));
+        llvm::Value* neg_x =
+            builder.CreateSub(const_cast<llvm::Value*>(i64_zero), child.bits);
+        llvm::Value* ax = builder.CreateSelect(x_neg, neg_x, child.bits);
+        llvm::Value* ax128 = builder.CreateZExt(ax, i128);
+        llvm::Value* recip128 = llvm::ConstantInt::get(i128, rspec.recip);
+        llvm::Value* prod = builder.CreateMul(ax128, recip128);
+        llvm::Value* q_est =
+            builder.CreateTrunc(builder.CreateLShr(prod, 64), i64);
+        llvm::Value* abs_d128 = llvm::ConstantInt::get(i128, rspec.abs_d);
+        llvm::Value* over = builder.CreateICmpUGT(
+            builder.CreateMul(builder.CreateZExt(q_est, i128), abs_d128),
+            ax128);
+        llvm::Value* q =
+            builder.CreateSub(q_est, builder.CreateZExt(over, i64));
+        llvm::Value* result = nullptr;
+        if (inst.opcode == BytecodeOp::kDivInt64Const) {
+          llvm::Value* res_neg =
+              rspec.divisor < 0 ? builder.CreateNot(x_neg) : x_neg;
+          llvm::Value* neg_q =
+              builder.CreateSub(const_cast<llvm::Value*>(i64_zero), q);
+          result = builder.CreateSelect(res_neg, neg_q, q);
+        } else {
+          llvm::Value* qd = builder.CreateMul(q, builder.getInt64(rspec.abs_d));
+          llvm::Value* rem = builder.CreateSub(ax, qd);
+          llvm::Value* neg_r =
+              builder.CreateSub(const_cast<llvm::Value*>(i64_zero), rem);
+          result = builder.CreateSelect(x_neg, neg_r, rem);
+        }
+        stk.back() = {.bits = result, .is_null = child.is_null};
+        cut_edges.push_back(
+            {.target = pc + 1, .cond = active, .stk = std::move(stk)});
+        break;
+      }
+      default:
+        return std::nullopt;
+    }
+  }
+
+  llvm::Value* end_active = nullptr;
+  std::vector<SsaLane> end_stk;
+  merge_incoming(num_insts, 1, &cut_edges, &end_active, &end_stk);
+  if (end_stk.size() != 1) {
+    return std::nullopt;
+  }
+  return std::pair<SsaLane, llvm::Value*>{end_stk[0], row_err};
+}
+
 // Emits an `internal noinline` inner loop with direct `NoAlias` output pointer
 // arguments (so LLVM BasicAA + LoopVectorize sees zero memory aliasing) plus
 // an external C-callable wrapper accepting a `CompiledColDesc` array.
@@ -4235,14 +4823,15 @@ bool ByteSpansOverlap(const void* a, size_t a_bytes, const void* b,
   return a0 < b1 && b0 < a1;
 }
 
-bool ValidateRuntimeColumns(const ValidatedProgram& spec,
-                            std::span<const JitColumnInput> columns) noexcept {
-  if (columns.size() != spec.referenced_columns.size()) {
+bool ValidateRuntimeColumns(
+    std::span<const JitColumnEncodingSpec> expected_encodings,
+    std::span<const JitColumnInput> columns) noexcept {
+  if (columns.size() != expected_encodings.size()) {
     return false;
   }
   for (size_t u = 0; u < columns.size(); ++u) {
     const JitColumnInput& col = columns[u];
-    const JitColumnEncodingSpec& expected = spec.column_encodings[u];
+    const JitColumnEncodingSpec& expected = expected_encodings[u];
     if (col.encoding != expected.encoding) {
       return false;
     }
@@ -4284,6 +4873,11 @@ bool ValidateRuntimeColumns(const ValidatedProgram& spec,
   return true;
 }
 
+bool ValidateRuntimeColumns(const ValidatedProgram& spec,
+                            std::span<const JitColumnInput> columns) noexcept {
+  return ValidateRuntimeColumns(spec.column_encodings, columns);
+}
+
 bool InputColumnOverlaps(const JitColumnInput& col, size_t count,
                          const void* out_ptr, size_t out_bytes) noexcept {
   if (col.has_nulls && ByteSpansOverlap(col.nulls, count, out_ptr, out_bytes)) {
@@ -4323,7 +4917,7 @@ bool InputColumnOverlaps(const JitColumnInput& col, size_t count,
   return false;
 }
 
-void FillColDescs(const ValidatedProgram& spec,
+void FillColDescs(std::span<const JitColumnEncodingSpec> expected_encodings,
                   std::span<const JitColumnInput> columns, size_t row_offset,
                   bool any_input_nulls,
                   JitBranchlessProgram::Impl::CompiledColDesc* out) noexcept {
@@ -4356,11 +4950,19 @@ void FillColDescs(const ValidatedProgram& spec,
         desc.base_or_dict_size = static_cast<int64_t>(col.dict_size);
         break;
     }
-    if (any_input_nulls && spec.column_encodings[u].has_nulls) {
+    if (any_input_nulls && expected_encodings[u].has_nulls) {
       desc.nulls_ptr =
           col.has_nulls ? (col.nulls + row_offset) : kZeroNullSlice.data();
     }
   }
+}
+
+void FillColDescs(const ValidatedProgram& spec,
+                  std::span<const JitColumnInput> columns, size_t row_offset,
+                  bool any_input_nulls,
+                  JitBranchlessProgram::Impl::CompiledColDesc* out) noexcept {
+  FillColDescs(spec.column_encodings, columns, row_offset, any_input_nulls,
+               out);
 }
 
 }  // namespace
@@ -4571,6 +5173,1523 @@ bool JitBranchlessProgram::FilterFirstMatch(
     offset += slice;
   }
   *out_match_row = count;
+  return true;
+}
+
+// ============================================================================
+// Stage-Wide Fused LLVM ORC JIT Module (`JitStageProgram`)
+// ============================================================================
+
+static_assert(sizeof(JitStageAggState) == 24);
+static_assert(offsetof(JitStageAggState, value) == 0);
+static_assert(offsetof(JitStageAggState, count) == 8);
+static_assert(offsetof(JitStageAggState, overflow) == 16);
+
+namespace {
+
+constexpr size_t kMaxStageOutputs = 32;
+constexpr size_t kMaxStageCacheEntries = 128;
+
+enum class StageMode : uint8_t {
+  kFilterProject = 0,
+  kFilterAggregate = 1,
+};
+
+struct ValidatedStage {
+  StageMode mode{StageMode::kFilterProject};
+  std::optional<ValidatedProgram> predicate;
+  std::vector<ValidatedProgram> exprs;
+  std::vector<JitStageAggKind> agg_kinds;
+  std::vector<uint16_t> referenced_columns;
+  std::vector<JitColumnEncodingSpec> column_encodings;
+  std::vector<bool> col_used_in_pred;
+  std::vector<uint16_t> pred_col_map;
+  std::vector<std::vector<uint16_t>> expr_col_maps;
+  std::string cache_key;
+};
+
+void AppendExprCacheKey(const ValidatedProgram& prog,
+                        std::span<const uint16_t> col_map, std::string* key) {
+  const size_t n = prog.instructions.size();
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (prog.depths[pc] == ValidatedProgram::kUnreached) {
+      continue;
+    }
+    const BytecodeInstruction& inst = prog.instructions[pc];
+    key->append(std::to_string(pc));
+    key->push_back('@');
+    key->append(std::to_string(static_cast<uint32_t>(inst.opcode)));
+    key->push_back(':');
+    if (inst.opcode == BytecodeOp::kLoadColumn) {
+      key->append(std::to_string(col_map[prog.inst_dense_col[pc]]));
+    } else if (inst.opcode == BytecodeOp::kLoadConstant) {
+      const Value& c = prog.constants[inst.operand];
+      if (c.IsNull()) {
+        key->append("N");
+      } else {
+        key->push_back('I');
+        key->append(std::to_string(c.value.int_value));
+      }
+    } else if (inst.opcode == BytecodeOp::kInt64InRange) {
+      const Int64RangeSpec& rspec = prog.int64_ranges[inst.operand];
+      key->push_back('R');
+      key->append(std::to_string(rspec.lo));
+      key->push_back(',');
+      key->append(std::to_string(rspec.hi));
+    } else if (inst.opcode == BytecodeOp::kDivInt64Const ||
+               inst.opcode == BytecodeOp::kModInt64Const) {
+      const ReciprocalDivModSpec& rspec = prog.reciprocals[inst.operand];
+      key->push_back(inst.opcode == BytecodeOp::kDivInt64Const ? 'D' : 'M');
+      key->append(std::to_string(rspec.divisor));
+    } else if (inst.opcode == BytecodeOp::kBinaryInt64) {
+      key->append(std::to_string(static_cast<uint32_t>(inst.binary)));
+    } else if (inst.opcode == BytecodeOp::kUnaryInt64) {
+      key->append(std::to_string(static_cast<uint32_t>(inst.unary)));
+    } else if (inst.opcode == BytecodeOp::kJump ||
+               inst.opcode == BytecodeOp::kJumpIfFalse ||
+               inst.opcode == BytecodeOp::kJumpIfTrue ||
+               inst.opcode == BytecodeOp::kJumpIfNotNull) {
+      key->append(std::to_string(inst.jump_target));
+    } else if (inst.opcode == BytecodeOp::kPop ||
+               inst.opcode == BytecodeOp::kDup) {
+      key->append(std::to_string(inst.operand));
+    }
+    key->push_back(';');
+  }
+}
+
+bool FinalizeStageColumnsAndKey(
+    ValidatedStage* stage, const Schema& schema,
+    std::span<const JitColumnEncodingSpec> schema_encodings) {
+  if (!schema_encodings.empty() &&
+      schema_encodings.size() != schema.ColumnCount()) {
+    return false;
+  }
+  std::unordered_map<uint16_t, uint16_t> schema_to_stage;
+  auto register_cols = [&](const ValidatedProgram& prog, bool in_pred,
+                           std::vector<uint16_t>* out_map) -> bool {
+    out_map->clear();
+    out_map->reserve(prog.referenced_columns.size());
+    for (uint16_t col_idx : prog.referenced_columns) {
+      auto [it, inserted] = schema_to_stage.try_emplace(
+          col_idx, static_cast<uint16_t>(stage->referenced_columns.size()));
+      if (inserted) {
+        if (stage->referenced_columns.size() >= kMaxJitReferencedColumns) {
+          return false;
+        }
+        stage->referenced_columns.push_back(col_idx);
+        stage->col_used_in_pred.push_back(in_pred);
+      } else if (in_pred) {
+        stage->col_used_in_pred[it->second] = true;
+      }
+      out_map->push_back(it->second);
+    }
+    return true;
+  };
+
+  if (stage->predicate.has_value()) {
+    if (!register_cols(*stage->predicate, /*in_pred=*/true,
+                       &stage->pred_col_map)) {
+      return false;
+    }
+  }
+  stage->expr_col_maps.resize(stage->exprs.size());
+  for (size_t j = 0; j < stage->exprs.size(); ++j) {
+    if (!stage->exprs[j].instructions.empty()) {
+      if (!register_cols(stage->exprs[j], /*in_pred=*/false,
+                         &stage->expr_col_maps[j])) {
+        return false;
+      }
+    }
+  }
+
+  stage->column_encodings.reserve(stage->referenced_columns.size());
+  for (uint16_t col_idx : stage->referenced_columns) {
+    JitColumnEncodingSpec spec{};
+    if (!schema_encodings.empty()) {
+      spec = schema_encodings[col_idx];
+    }
+    switch (spec.encoding) {
+      case JitColumnEncoding::kFlat:
+      case JitColumnEncoding::kConstant:
+        spec.bit_width = 64;
+        break;
+      case JitColumnEncoding::kForBitPack:
+      case JitColumnEncoding::kDictInt64:
+        if (spec.bit_width > 64) {
+          return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    stage->column_encodings.push_back(spec);
+  }
+
+  std::string key;
+  key.reserve(256);
+  key.append(stage->mode == StageMode::kFilterProject ? "FP;" : "FA;");
+  key.append("cols=");
+  key.append(std::to_string(stage->referenced_columns.size()));
+  key.append(";enc=");
+  for (size_t u = 0; u < stage->column_encodings.size(); ++u) {
+    if (u > 0) {
+      key.push_back(',');
+    }
+    const JitColumnEncodingSpec& es = stage->column_encodings[u];
+    key.append(std::to_string(static_cast<uint32_t>(es.encoding)));
+    key.push_back(':');
+    key.append(std::to_string(static_cast<uint32_t>(es.bit_width)));
+    key.push_back(':');
+    key.push_back(es.has_nulls ? '1' : '0');
+  }
+  key.append(stage->predicate.has_value() ? ";P=1;" : ";P=0;");
+  if (stage->predicate.has_value()) {
+    AppendExprCacheKey(*stage->predicate, stage->pred_col_map, &key);
+  }
+  if (stage->mode == StageMode::kFilterProject) {
+    key.append("|O=");
+    key.append(std::to_string(stage->exprs.size()));
+    key.push_back(';');
+    for (size_t j = 0; j < stage->exprs.size(); ++j) {
+      key.append("#");
+      key.append(std::to_string(j));
+      key.push_back(':');
+      AppendExprCacheKey(stage->exprs[j], stage->expr_col_maps[j], &key);
+    }
+  } else {
+    key.append("|A=");
+    key.append(std::to_string(stage->agg_kinds.size()));
+    key.push_back(';');
+    for (size_t a = 0; a < stage->agg_kinds.size(); ++a) {
+      key.append("#");
+      key.append(std::to_string(static_cast<uint32_t>(stage->agg_kinds[a])));
+      key.push_back(':');
+      if (stage->agg_kinds[a] != JitStageAggKind::kCountStar) {
+        AppendExprCacheKey(stage->exprs[a], stage->expr_col_maps[a], &key);
+      }
+    }
+  }
+  stage->cache_key = std::move(key);
+  return true;
+}
+
+}  // namespace
+
+struct JitStageProgram::Impl {
+  using CompiledColDesc = JitBranchlessProgram::Impl::CompiledColDesc;
+  using FilterProjectFn = uint8_t (*)(
+      const CompiledColDesc* cols, uint64_t count, int64_t* const* out_values,
+      uint8_t* const* out_nulls, uint8_t* out_any_nulls, uint64_t* out_count);
+  using FilterAggFn = uint8_t (*)(const CompiledColDesc* cols, uint64_t count,
+                                  JitStageAggState* states,
+                                  uint64_t* out_selected_rows);
+
+#ifdef TINYLAMB_HAS_LLVM
+  std::unique_ptr<llvm::orc::LLJIT> jit;
+#endif
+  ValidatedStage spec;
+  FilterProjectFn fp_nonnull{nullptr};
+  FilterProjectFn fp_nullable{nullptr};
+  FilterAggFn fa_nonnull{nullptr};
+  FilterAggFn fa_nullable{nullptr};
+  double compile_ms{0.0};
+};
+
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+
+using StageImplPtr = std::shared_ptr<JitStageProgram::Impl>;
+// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+std::unordered_map<std::string, StageImplPtr>& stage_program_cache =
+    *new std::unordered_map<std::string, StageImplPtr>;
+
+llvm::MDNode* StageUnlikelyWeights(llvm::LLVMContext& ctx) {
+  auto* i32 = llvm::Type::getInt32Ty(ctx);
+  const std::array<llvm::Metadata*, 3> md = {
+      llvm::MDString::get(ctx, "branch_weights"),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 1)),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 100000)),
+  };
+  return llvm::MDNode::get(ctx, md);
+}
+
+void AppendStageInputParamTypes(const ValidatedStage& stage, bool nullable_cols,
+                                llvm::Type* ptr_ty, llvm::Type* i64,
+                                std::vector<llvm::Type*>* inner_params,
+                                std::vector<unsigned>* readonly_indices) {
+  const size_t k = stage.referenced_columns.size();
+  for (size_t u = 0; u < k; ++u) {
+    const JitColumnEncodingSpec& es = stage.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        readonly_indices->push_back(
+            static_cast<unsigned>(inner_params->size()));
+        inner_params->push_back(ptr_ty);
+        break;
+      case JitColumnEncoding::kConstant:
+        inner_params->push_back(i64);
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          readonly_indices->push_back(
+              static_cast<unsigned>(inner_params->size()));
+          inner_params->push_back(ptr_ty);
+        }
+        inner_params->push_back(i64);
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          readonly_indices->push_back(
+              static_cast<unsigned>(inner_params->size()));
+          inner_params->push_back(ptr_ty);
+        }
+        readonly_indices->push_back(
+            static_cast<unsigned>(inner_params->size()));
+        inner_params->push_back(ptr_ty);
+        inner_params->push_back(i64);
+        break;
+    }
+  }
+  if (nullable_cols) {
+    for (size_t u = 0; u < k; ++u) {
+      if (stage.column_encodings[u].has_nulls) {
+        readonly_indices->push_back(
+            static_cast<unsigned>(inner_params->size()));
+        inner_params->push_back(ptr_ty);
+      }
+    }
+  }
+}
+
+struct StageInputArgs {
+  std::vector<llvm::Value*> data_ptrs;
+  std::vector<llvm::Value*> dict_ptrs;
+  std::vector<llvm::Value*> scalars;
+  std::vector<llvm::Value*> null_ptrs;
+  std::vector<llvm::Value*> total_bytes;
+  std::vector<llvm::Value*> last_valid_byte;
+};
+
+StageInputArgs ExtractStageInputArgs(const ValidatedStage& stage,
+                                     bool nullable_cols,
+                                     llvm::Function::arg_iterator* arg_it) {
+  const size_t k = stage.referenced_columns.size();
+  StageInputArgs out;
+  out.data_ptrs.assign(k, nullptr);
+  out.dict_ptrs.assign(k, nullptr);
+  out.scalars.assign(k, nullptr);
+  out.null_ptrs.assign(k, nullptr);
+  out.total_bytes.assign(k, nullptr);
+  out.last_valid_byte.assign(k, nullptr);
+  for (size_t u = 0; u < k; ++u) {
+    const JitColumnEncodingSpec& es = stage.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        out.data_ptrs[u] = (*arg_it)++;
+        break;
+      case JitColumnEncoding::kConstant:
+        out.scalars[u] = (*arg_it)++;
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          out.data_ptrs[u] = (*arg_it)++;
+        }
+        out.scalars[u] = (*arg_it)++;
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          out.data_ptrs[u] = (*arg_it)++;
+        }
+        out.dict_ptrs[u] = (*arg_it)++;
+        out.scalars[u] = (*arg_it)++;
+        break;
+    }
+  }
+  if (nullable_cols) {
+    for (size_t u = 0; u < k; ++u) {
+      if (stage.column_encodings[u].has_nulls) {
+        out.null_ptrs[u] = (*arg_it)++;
+      }
+    }
+  }
+  return out;
+}
+
+void EmitStageBitpackBounds(llvm::IRBuilder<>& builder,
+                            const ValidatedStage& stage, llvm::Value* count,
+                            StageInputArgs* args) {
+  const size_t k = stage.referenced_columns.size();
+  for (size_t u = 0; u < k; ++u) {
+    const JitColumnEncodingSpec& es = stage.column_encodings[u];
+    const bool needs_bounds = (es.encoding == JitColumnEncoding::kForBitPack ||
+                               es.encoding == JitColumnEncoding::kDictInt64) &&
+                              es.bit_width > 0 && es.bit_width != 8 &&
+                              es.bit_width != 16 && es.bit_width != 32 &&
+                              es.bit_width != 64;
+    if (needs_bounds) {
+      llvm::Value* total_bits =
+          builder.CreateMul(count, builder.getInt64(es.bit_width));
+      llvm::Value* tb =
+          builder.CreateLShr(builder.CreateAdd(total_bits, builder.getInt64(7)),
+                             builder.getInt64(3));
+      args->total_bytes[u] = tb;
+      args->last_valid_byte[u] = builder.CreateSub(tb, builder.getInt64(1));
+    }
+  }
+}
+
+void AppendOuterColDescArgs(llvm::IRBuilder<>& builder,
+                            const ValidatedStage& stage, bool nullable_cols,
+                            llvm::StructType* col_desc_ty,
+                            llvm::Value* arr_cols, llvm::Type* ptr_ty,
+                            llvm::Type* i64,
+                            std::vector<llvm::Value*>* call_args) {
+  auto load_desc_field = [&](size_t u, unsigned field,
+                             llvm::Type* ty) -> llvm::Value* {
+    llvm::Value* gep = builder.CreateGEP(
+        col_desc_ty, arr_cols, {builder.getInt64(u), builder.getInt32(field)});
+    return builder.CreateLoad(ty, gep);
+  };
+  const size_t k = stage.referenced_columns.size();
+  for (size_t u = 0; u < k; ++u) {
+    const JitColumnEncodingSpec& es = stage.column_encodings[u];
+    switch (es.encoding) {
+      case JitColumnEncoding::kFlat:
+        call_args->push_back(load_desc_field(u, 0, ptr_ty));
+        break;
+      case JitColumnEncoding::kConstant:
+        call_args->push_back(load_desc_field(u, 3, i64));
+        break;
+      case JitColumnEncoding::kForBitPack:
+        if (es.bit_width > 0) {
+          call_args->push_back(load_desc_field(u, 0, ptr_ty));
+        }
+        call_args->push_back(load_desc_field(u, 3, i64));
+        break;
+      case JitColumnEncoding::kDictInt64:
+        if (es.bit_width > 0) {
+          call_args->push_back(load_desc_field(u, 0, ptr_ty));
+        }
+        call_args->push_back(load_desc_field(u, 2, ptr_ty));
+        call_args->push_back(load_desc_field(u, 3, i64));
+        break;
+    }
+  }
+  if (nullable_cols) {
+    for (size_t u = 0; u < k; ++u) {
+      if (stage.column_encodings[u].has_nulls) {
+        call_args->push_back(load_desc_field(u, 1, ptr_ty));
+      }
+    }
+  }
+}
+
+std::vector<SsaLane> GatherExprLanes(std::span<const SsaLane> stage_lanes,
+                                     std::span<const uint16_t> col_map) {
+  std::vector<SsaLane> out;
+  out.reserve(col_map.size());
+  for (uint16_t idx : col_map) {
+    out.push_back(stage_lanes[idx]);
+  }
+  return out;
+}
+
+bool EmitStageFilterProjectKernelPair(llvm::Module* module,
+                                      const ValidatedStage& stage,
+                                      bool nullable_cols,
+                                      std::string_view outer_name) {
+  llvm::LLVMContext& ctx = module->getContext();
+  llvm::IRBuilder<> builder(ctx);
+  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
+  llvm::Type* i64 = builder.getInt64Ty();
+  llvm::Type* i8 = builder.getInt8Ty();
+  llvm::Type* i1 = builder.getInt1Ty();
+
+  const size_t k = stage.referenced_columns.size();
+  const size_t m = stage.exprs.size();
+  const bool has_pred = stage.predicate.has_value();
+
+  std::vector<llvm::Type*> inner_params;
+  std::vector<unsigned> readonly_indices;
+  inner_params.reserve((k * 4) + (m * 2) + 4);
+  AppendStageInputParamTypes(stage, nullable_cols, ptr_ty, i64, &inner_params,
+                             &readonly_indices);
+  inner_params.push_back(i64);  // count
+  const size_t first_out_param = inner_params.size();
+  for (size_t j = 0; j < m; ++j) {
+    inner_params.push_back(ptr_ty);  // out_val[j]
+  }
+  for (size_t j = 0; j < m; ++j) {
+    inner_params.push_back(ptr_ty);  // out_null[j]
+  }
+  inner_params.push_back(ptr_ty);  // out_any_nulls
+  inner_params.push_back(ptr_ty);  // out_count
+
+  auto* inner_fn_ty = llvm::FunctionType::get(i8, inner_params, false);
+  auto* inner_fn =
+      llvm::Function::Create(inner_fn_ty, llvm::Function::InternalLinkage,
+                             std::string(outer_name) + "_inner", *module);
+  inner_fn->addFnAttr(llvm::Attribute::NoInline);
+  for (unsigned p : readonly_indices) {
+    inner_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
+  }
+  for (size_t p = first_out_param; p < inner_params.size(); ++p) {
+    inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
+  }
+
+  auto arg_it = inner_fn->arg_begin();
+  StageInputArgs in_args = ExtractStageInputArgs(stage, nullable_cols, &arg_it);
+  llvm::Value* count = arg_it++;
+  std::vector<llvm::Value*> out_val_ptrs(m);
+  for (size_t j = 0; j < m; ++j) {
+    out_val_ptrs[j] = arg_it++;
+  }
+  std::vector<llvm::Value*> out_null_ptrs(m);
+  for (size_t j = 0; j < m; ++j) {
+    out_null_ptrs[j] = arg_it++;
+  }
+  llvm::Value* out_any_nulls = arg_it++;
+  llvm::Value* out_count = arg_it++;
+
+  llvm::Function* sadd =
+      IntrinsicDecl(module, llvm::Intrinsic::sadd_with_overflow, {i64});
+  llvm::Function* ssub =
+      IntrinsicDecl(module, llvm::Intrinsic::ssub_with_overflow, {i64});
+  llvm::Function* smul =
+      IntrinsicDecl(module, llvm::Intrinsic::smul_with_overflow, {i64});
+  llvm::MDNode* unlikely = StageUnlikelyWeights(ctx);
+
+  auto* entry = llvm::BasicBlock::Create(ctx, "entry", inner_fn);
+  auto* loop = llvm::BasicBlock::Create(ctx, "loop", inner_fn);
+  auto* pred_bb = llvm::BasicBlock::Create(ctx, "pred", inner_fn);
+  llvm::BasicBlock* pred_check_bb =
+      has_pred ? llvm::BasicBlock::Create(ctx, "pred_check", inner_fn)
+               : nullptr;
+  auto* survive_bb = llvm::BasicBlock::Create(ctx, "survive", inner_fn);
+  auto* store_bb = llvm::BasicBlock::Create(ctx, "store", inner_fn);
+  auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", inner_fn);
+  auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
+  auto* err_bb = llvm::BasicBlock::Create(ctx, "err", inner_fn);
+
+  builder.SetInsertPoint(entry);
+  EmitStageBitpackBounds(builder, stage, count, &in_args);
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  auto* index = builder.CreatePHI(i64, 2, "index");
+  auto* out_idx = builder.CreatePHI(i64, 2, "out_idx");
+  std::vector<llvm::PHINode*> any_null_phis(m);
+  index->addIncoming(builder.getInt64(0), entry);
+  out_idx->addIncoming(builder.getInt64(0), entry);
+  for (size_t j = 0; j < m; ++j) {
+    any_null_phis[j] = builder.CreatePHI(i1, 2, "any_null");
+    any_null_phis[j]->addIncoming(builder.getFalse(), entry);
+  }
+  builder.CreateCondBr(builder.CreateICmpULT(index, count), pred_bb, exit_bb);
+
+  // Predicate & early-loaded columns.
+  builder.SetInsertPoint(pred_bb);
+  llvm::Value* pred_err = builder.getFalse();
+  std::vector<SsaLane> loaded_cols(k);
+  for (size_t u = 0; u < k; ++u) {
+    if (!has_pred || stage.col_used_in_pred[u]) {
+      loaded_cols[u] = EmitLoadCompressedColumn(
+          module, builder, stage.column_encodings[u], in_args.data_ptrs[u],
+          in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
+          in_args.total_bytes[u], in_args.last_valid_byte[u], index, &pred_err);
+    }
+  }
+  if (has_pred) {
+    auto pred_lanes = GatherExprLanes(loaded_cols, stage.pred_col_map);
+    auto pred_res =
+        EmitValidatedBytecodeExpr(module, builder, *stage.predicate, pred_lanes,
+                                  /*checked_arith=*/true, sadd, ssub, smul);
+    if (!pred_res) {
+      return false;
+    }
+    pred_err = builder.CreateOr(pred_err, pred_res->second);
+    builder.CreateCondBr(pred_err, err_bb, pred_check_bb, unlikely);
+
+    builder.SetInsertPoint(pred_check_bb);
+    llvm::Value* keep = builder.CreateAnd(
+        builder.CreateNot(pred_res->first.is_null),
+        builder.CreateICmpNE(pred_res->first.bits, builder.getInt64(0)));
+    builder.CreateCondBr(keep, survive_bb, latch_bb);
+  } else {
+    builder.CreateCondBr(pred_err, err_bb, survive_bb, unlikely);
+  }
+
+  // Surviving-row column loads & multi-expression evaluation.
+  builder.SetInsertPoint(survive_bb);
+  llvm::Value* survive_err = builder.getFalse();
+  for (size_t u = 0; u < k; ++u) {
+    if (has_pred && !stage.col_used_in_pred[u]) {
+      loaded_cols[u] = EmitLoadCompressedColumn(
+          module, builder, stage.column_encodings[u], in_args.data_ptrs[u],
+          in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
+          in_args.total_bytes[u], in_args.last_valid_byte[u], index,
+          &survive_err);
+    }
+  }
+  std::vector<SsaLane> out_lanes(m);
+  for (size_t j = 0; j < m; ++j) {
+    auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[j]);
+    auto res =
+        EmitValidatedBytecodeExpr(module, builder, stage.exprs[j], expr_lanes,
+                                  /*checked_arith=*/true, sadd, ssub, smul);
+    if (!res) {
+      return false;
+    }
+    out_lanes[j] = res->first;
+    survive_err = builder.CreateOr(survive_err, res->second);
+  }
+  builder.CreateCondBr(survive_err, err_bb, store_bb, unlikely);
+
+  // Store surviving-row outputs directly at `out_idx`.
+  builder.SetInsertPoint(store_bb);
+  std::vector<llvm::Value*> next_any_nulls(m);
+  for (size_t j = 0; j < m; ++j) {
+    builder.CreateStore(out_lanes[j].bits,
+                        builder.CreateGEP(i64, out_val_ptrs[j], out_idx));
+    builder.CreateStore(builder.CreateZExt(out_lanes[j].is_null, i8),
+                        builder.CreateGEP(i8, out_null_ptrs[j], out_idx));
+    next_any_nulls[j] =
+        builder.CreateOr(any_null_phis[j], out_lanes[j].is_null);
+  }
+  llvm::Value* next_out_idx = builder.CreateAdd(out_idx, builder.getInt64(1));
+  builder.CreateBr(latch_bb);
+
+  // Loop latch.
+  builder.SetInsertPoint(latch_bb);
+  llvm::Value* latch_out_idx = next_out_idx;
+  std::vector<llvm::Value*> latch_any_nulls = next_any_nulls;
+  if (has_pred) {
+    auto* out_phi = builder.CreatePHI(i64, 2, "latch_out_idx");
+    out_phi->addIncoming(out_idx, pred_check_bb);
+    out_phi->addIncoming(next_out_idx, store_bb);
+    latch_out_idx = out_phi;
+    for (size_t j = 0; j < m; ++j) {
+      auto* null_phi = builder.CreatePHI(i1, 2, "latch_any_null");
+      null_phi->addIncoming(any_null_phis[j], pred_check_bb);
+      null_phi->addIncoming(next_any_nulls[j], store_bb);
+      latch_any_nulls[j] = null_phi;
+    }
+  }
+  llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
+  builder.CreateBr(loop);
+  index->addIncoming(next_index, latch_bb);
+  out_idx->addIncoming(latch_out_idx, latch_bb);
+  for (size_t j = 0; j < m; ++j) {
+    any_null_phis[j]->addIncoming(latch_any_nulls[j], latch_bb);
+  }
+
+  builder.SetInsertPoint(exit_bb);
+  builder.CreateStore(out_idx, out_count);
+  for (size_t j = 0; j < m; ++j) {
+    builder.CreateStore(
+        builder.CreateZExt(any_null_phis[j], i8),
+        builder.CreateGEP(i8, out_any_nulls, builder.getInt64(j)));
+  }
+  builder.CreateRet(builder.getInt8(0));
+
+  builder.SetInsertPoint(err_bb);
+  builder.CreateRet(builder.getInt8(1));
+
+  // Outer C-ABI trampoline unpacking `CompiledColDesc` and output pointer
+  // arrays into direct `ReadOnly` / `NoAlias` arguments.
+  auto* col_desc_ty = llvm::StructType::get(ctx, {ptr_ty, ptr_ty, ptr_ty, i64});
+  auto* outer_fn_ty = llvm::FunctionType::get(
+      i8, {ptr_ty, i64, ptr_ty, ptr_ty, ptr_ty, ptr_ty}, false);
+  auto* outer_fn = llvm::Function::Create(
+      outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
+  auto oarg = outer_fn->arg_begin();
+  llvm::Value* arr_cols = oarg++;
+  llvm::Value* o_count = oarg++;
+  llvm::Value* arr_out_vals = oarg++;
+  llvm::Value* arr_out_nulls = oarg++;
+  llvm::Value* o_any_nulls = oarg++;
+  llvm::Value* o_out_count = oarg++;
+
+  auto* outer_entry = llvm::BasicBlock::Create(ctx, "entry", outer_fn);
+  builder.SetInsertPoint(outer_entry);
+  std::vector<llvm::Value*> call_args;
+  call_args.reserve(inner_params.size());
+  AppendOuterColDescArgs(builder, stage, nullable_cols, col_desc_ty, arr_cols,
+                         ptr_ty, i64, &call_args);
+  call_args.push_back(o_count);
+  for (size_t j = 0; j < m; ++j) {
+    call_args.push_back(builder.CreateLoad(
+        ptr_ty, builder.CreateGEP(ptr_ty, arr_out_vals, builder.getInt64(j))));
+  }
+  for (size_t j = 0; j < m; ++j) {
+    call_args.push_back(builder.CreateLoad(
+        ptr_ty, builder.CreateGEP(ptr_ty, arr_out_nulls, builder.getInt64(j))));
+  }
+  call_args.push_back(o_any_nulls);
+  call_args.push_back(o_out_count);
+  llvm::Value* rc = builder.CreateCall(inner_fn, call_args);
+  builder.CreateRet(rc);
+  return true;
+}
+
+bool EmitStageFilterAggKernelPair(llvm::Module* module,
+                                  const ValidatedStage& stage,
+                                  bool nullable_cols,
+                                  std::string_view outer_name) {
+  llvm::LLVMContext& ctx = module->getContext();
+  llvm::IRBuilder<> builder(ctx);
+  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
+  llvm::Type* i64 = builder.getInt64Ty();
+  llvm::Type* i8 = builder.getInt8Ty();
+  auto* pad7_ty = llvm::ArrayType::get(i8, 7);
+  auto* agg_state_ty = llvm::StructType::get(ctx, {i64, i64, i8, pad7_ty});
+
+  const size_t k = stage.referenced_columns.size();
+  const size_t a_cnt = stage.agg_kinds.size();
+  const bool has_pred = stage.predicate.has_value();
+  const bool has_sum = std::ranges::any_of(
+      stage.agg_kinds,
+      [](JitStageAggKind kind) { return kind == JitStageAggKind::kSumInt64; });
+
+  std::vector<llvm::Type*> inner_params;
+  std::vector<unsigned> readonly_indices;
+  inner_params.reserve((k * 4) + 4);
+  AppendStageInputParamTypes(stage, nullable_cols, ptr_ty, i64, &inner_params,
+                             &readonly_indices);
+  inner_params.push_back(i64);  // count
+  const size_t first_out_param = inner_params.size();
+  inner_params.push_back(ptr_ty);  // states
+  inner_params.push_back(ptr_ty);  // out_selected_rows
+
+  auto* inner_fn_ty = llvm::FunctionType::get(i8, inner_params, false);
+  auto* inner_fn =
+      llvm::Function::Create(inner_fn_ty, llvm::Function::InternalLinkage,
+                             std::string(outer_name) + "_inner", *module);
+  inner_fn->addFnAttr(llvm::Attribute::NoInline);
+  for (unsigned p : readonly_indices) {
+    inner_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
+  }
+  for (size_t p = first_out_param; p < inner_params.size(); ++p) {
+    inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
+  }
+
+  auto arg_it = inner_fn->arg_begin();
+  StageInputArgs in_args = ExtractStageInputArgs(stage, nullable_cols, &arg_it);
+  llvm::Value* count = arg_it++;
+  llvm::Value* states_ptr = arg_it++;
+  llvm::Value* out_sel_ptr = arg_it++;
+
+  llvm::Function* sadd =
+      IntrinsicDecl(module, llvm::Intrinsic::sadd_with_overflow, {i64});
+  llvm::Function* ssub =
+      IntrinsicDecl(module, llvm::Intrinsic::ssub_with_overflow, {i64});
+  llvm::Function* smul =
+      IntrinsicDecl(module, llvm::Intrinsic::smul_with_overflow, {i64});
+  llvm::MDNode* unlikely = StageUnlikelyWeights(ctx);
+
+  auto* entry = llvm::BasicBlock::Create(ctx, "entry", inner_fn);
+  auto* loop = llvm::BasicBlock::Create(ctx, "loop", inner_fn);
+  auto* pred_bb = llvm::BasicBlock::Create(ctx, "pred", inner_fn);
+  llvm::BasicBlock* pred_check_bb =
+      has_pred ? llvm::BasicBlock::Create(ctx, "pred_check", inner_fn)
+               : nullptr;
+  auto* survive_bb = llvm::BasicBlock::Create(ctx, "survive", inner_fn);
+  llvm::BasicBlock* sum_check_bb =
+      has_sum ? llvm::BasicBlock::Create(ctx, "sum_check", inner_fn) : nullptr;
+  llvm::BasicBlock* sum_ovf_bb =
+      has_sum ? llvm::BasicBlock::Create(ctx, "sum_ovf", inner_fn) : nullptr;
+  auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", inner_fn);
+  auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
+  auto* err_bb = llvm::BasicBlock::Create(ctx, "err", inner_fn);
+
+  builder.SetInsertPoint(entry);
+  EmitStageBitpackBounds(builder, stage, count, &in_args);
+  std::vector<llvm::Value*> init_vals(a_cnt);
+  std::vector<llvm::Value*> init_cnts(a_cnt);
+  for (size_t a = 0; a < a_cnt; ++a) {
+    llvm::Value* v_ptr = builder.CreateGEP(
+        agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(0)});
+    llvm::Value* c_ptr = builder.CreateGEP(
+        agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(1)});
+    init_vals[a] = builder.CreateLoad(i64, v_ptr);
+    init_cnts[a] = builder.CreateLoad(i64, c_ptr);
+  }
+  builder.CreateBr(loop);
+
+  builder.SetInsertPoint(loop);
+  auto* index = builder.CreatePHI(i64, 2, "index");
+  auto* sel_rows = builder.CreatePHI(i64, 2, "sel_rows");
+  std::vector<llvm::PHINode*> acc_val_phis(a_cnt);
+  std::vector<llvm::PHINode*> acc_cnt_phis(a_cnt);
+  index->addIncoming(builder.getInt64(0), entry);
+  sel_rows->addIncoming(builder.getInt64(0), entry);
+  for (size_t a = 0; a < a_cnt; ++a) {
+    acc_val_phis[a] = builder.CreatePHI(i64, 2, "acc_val");
+    acc_cnt_phis[a] = builder.CreatePHI(i64, 2, "acc_cnt");
+    acc_val_phis[a]->addIncoming(init_vals[a], entry);
+    acc_cnt_phis[a]->addIncoming(init_cnts[a], entry);
+  }
+  builder.CreateCondBr(builder.CreateICmpULT(index, count), pred_bb, exit_bb);
+
+  builder.SetInsertPoint(pred_bb);
+  llvm::Value* pred_err = builder.getFalse();
+  std::vector<SsaLane> loaded_cols(k);
+  for (size_t u = 0; u < k; ++u) {
+    if (!has_pred || stage.col_used_in_pred[u]) {
+      loaded_cols[u] = EmitLoadCompressedColumn(
+          module, builder, stage.column_encodings[u], in_args.data_ptrs[u],
+          in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
+          in_args.total_bytes[u], in_args.last_valid_byte[u], index, &pred_err);
+    }
+  }
+  if (has_pred) {
+    auto pred_lanes = GatherExprLanes(loaded_cols, stage.pred_col_map);
+    auto pred_res =
+        EmitValidatedBytecodeExpr(module, builder, *stage.predicate, pred_lanes,
+                                  /*checked_arith=*/true, sadd, ssub, smul);
+    if (!pred_res) {
+      return false;
+    }
+    pred_err = builder.CreateOr(pred_err, pred_res->second);
+    builder.CreateCondBr(pred_err, err_bb, pred_check_bb, unlikely);
+
+    builder.SetInsertPoint(pred_check_bb);
+    llvm::Value* keep = builder.CreateAnd(
+        builder.CreateNot(pred_res->first.is_null),
+        builder.CreateICmpNE(pred_res->first.bits, builder.getInt64(0)));
+    builder.CreateCondBr(keep, survive_bb, latch_bb);
+  } else {
+    builder.CreateCondBr(pred_err, err_bb, survive_bb, unlikely);
+  }
+
+  builder.SetInsertPoint(survive_bb);
+  llvm::Value* survive_err = builder.getFalse();
+  for (size_t u = 0; u < k; ++u) {
+    if (has_pred && !stage.col_used_in_pred[u]) {
+      loaded_cols[u] = EmitLoadCompressedColumn(
+          module, builder, stage.column_encodings[u], in_args.data_ptrs[u],
+          in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
+          in_args.total_bytes[u], in_args.last_valid_byte[u], index,
+          &survive_err);
+    }
+  }
+
+  std::vector<llvm::Value*> next_acc_vals(a_cnt);
+  std::vector<llvm::Value*> next_acc_cnts(a_cnt);
+  std::vector<llvm::Value*> sum_ovf_flags(a_cnt, nullptr);
+  llvm::Value* any_sum_ovf = builder.getFalse();
+
+  for (size_t a = 0; a < a_cnt; ++a) {
+    const JitStageAggKind kind = stage.agg_kinds[a];
+    if (kind == JitStageAggKind::kCountStar) {
+      next_acc_vals[a] =
+          builder.CreateAdd(acc_val_phis[a], builder.getInt64(1));
+      next_acc_cnts[a] =
+          builder.CreateAdd(acc_cnt_phis[a], builder.getInt64(1));
+      continue;
+    }
+    auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[a]);
+    auto res =
+        EmitValidatedBytecodeExpr(module, builder, stage.exprs[a], expr_lanes,
+                                  /*checked_arith=*/true, sadd, ssub, smul);
+    if (!res) {
+      return false;
+    }
+    survive_err = builder.CreateOr(survive_err, res->second);
+    const SsaLane& lane = res->first;
+    llvm::Value* not_null = builder.CreateNot(lane.is_null);
+    llvm::Value* inc = builder.CreateZExt(not_null, i64);
+    next_acc_cnts[a] = builder.CreateAdd(acc_cnt_phis[a], inc);
+
+    switch (kind) {
+      case JitStageAggKind::kCountStar:
+        break;
+      case JitStageAggKind::kCountExpr:
+        next_acc_vals[a] = builder.CreateAdd(acc_val_phis[a], inc);
+        break;
+      case JitStageAggKind::kSumInt64: {
+        auto* pair = builder.CreateCall(sadd, {acc_val_phis[a], lane.bits});
+        llvm::Value* sum_next = builder.CreateExtractValue(pair, 0);
+        llvm::Value* ovf =
+            builder.CreateAnd(not_null, builder.CreateExtractValue(pair, 1));
+        sum_ovf_flags[a] = ovf;
+        any_sum_ovf = builder.CreateOr(any_sum_ovf, ovf);
+        next_acc_vals[a] =
+            builder.CreateSelect(not_null, sum_next, acc_val_phis[a]);
+        break;
+      }
+      case JitStageAggKind::kMinInt64: {
+        llvm::Value* is_first =
+            builder.CreateICmpEQ(acc_cnt_phis[a], builder.getInt64(0));
+        llvm::Value* lt = builder.CreateICmpSLT(lane.bits, acc_val_phis[a]);
+        llvm::Value* take =
+            builder.CreateAnd(not_null, builder.CreateOr(is_first, lt));
+        next_acc_vals[a] =
+            builder.CreateSelect(take, lane.bits, acc_val_phis[a]);
+        break;
+      }
+      case JitStageAggKind::kMaxInt64: {
+        llvm::Value* is_first =
+            builder.CreateICmpEQ(acc_cnt_phis[a], builder.getInt64(0));
+        llvm::Value* gt = builder.CreateICmpSGT(lane.bits, acc_val_phis[a]);
+        llvm::Value* take =
+            builder.CreateAnd(not_null, builder.CreateOr(is_first, gt));
+        next_acc_vals[a] =
+            builder.CreateSelect(take, lane.bits, acc_val_phis[a]);
+        break;
+      }
+    }
+  }
+  llvm::Value* next_sel_rows = builder.CreateAdd(sel_rows, builder.getInt64(1));
+  if (has_sum) {
+    builder.CreateCondBr(survive_err, err_bb, sum_check_bb, unlikely);
+    builder.SetInsertPoint(sum_check_bb);
+    builder.CreateCondBr(any_sum_ovf, sum_ovf_bb, latch_bb, unlikely);
+
+    builder.SetInsertPoint(sum_ovf_bb);
+    for (size_t a = 0; a < a_cnt; ++a) {
+      if (sum_ovf_flags[a] != nullptr) {
+        llvm::Value* ovf_ptr =
+            builder.CreateGEP(agg_state_ty, states_ptr,
+                              {builder.getInt64(a), builder.getInt32(2)});
+        builder.CreateStore(builder.CreateZExt(sum_ovf_flags[a], i8), ovf_ptr);
+      }
+    }
+    builder.CreateRet(builder.getInt8(1));
+  } else {
+    builder.CreateCondBr(survive_err, err_bb, latch_bb, unlikely);
+  }
+
+  llvm::BasicBlock* survive_pred_bb = has_sum ? sum_check_bb : survive_bb;
+  builder.SetInsertPoint(latch_bb);
+  llvm::Value* latch_sel_rows = next_sel_rows;
+  std::vector<llvm::Value*> latch_acc_vals = next_acc_vals;
+  std::vector<llvm::Value*> latch_acc_cnts = next_acc_cnts;
+  if (has_pred) {
+    auto* sel_phi = builder.CreatePHI(i64, 2, "latch_sel");
+    sel_phi->addIncoming(sel_rows, pred_check_bb);
+    sel_phi->addIncoming(next_sel_rows, survive_pred_bb);
+    latch_sel_rows = sel_phi;
+    for (size_t a = 0; a < a_cnt; ++a) {
+      auto* v_phi = builder.CreatePHI(i64, 2, "latch_val");
+      v_phi->addIncoming(acc_val_phis[a], pred_check_bb);
+      v_phi->addIncoming(next_acc_vals[a], survive_pred_bb);
+      latch_acc_vals[a] = v_phi;
+
+      auto* c_phi = builder.CreatePHI(i64, 2, "latch_cnt");
+      c_phi->addIncoming(acc_cnt_phis[a], pred_check_bb);
+      c_phi->addIncoming(next_acc_cnts[a], survive_pred_bb);
+      latch_acc_cnts[a] = c_phi;
+    }
+  }
+  llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
+  builder.CreateBr(loop);
+  index->addIncoming(next_index, latch_bb);
+  sel_rows->addIncoming(latch_sel_rows, latch_bb);
+  for (size_t a = 0; a < a_cnt; ++a) {
+    acc_val_phis[a]->addIncoming(latch_acc_vals[a], latch_bb);
+    acc_cnt_phis[a]->addIncoming(latch_acc_cnts[a], latch_bb);
+  }
+
+  builder.SetInsertPoint(exit_bb);
+  for (size_t a = 0; a < a_cnt; ++a) {
+    llvm::Value* v_ptr = builder.CreateGEP(
+        agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(0)});
+    llvm::Value* c_ptr = builder.CreateGEP(
+        agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(1)});
+    builder.CreateStore(acc_val_phis[a], v_ptr);
+    builder.CreateStore(acc_cnt_phis[a], c_ptr);
+  }
+  builder.CreateStore(sel_rows, out_sel_ptr);
+  builder.CreateRet(builder.getInt8(0));
+
+  builder.SetInsertPoint(err_bb);
+  builder.CreateRet(builder.getInt8(1));
+
+  // Outer C-ABI trampoline.
+  auto* col_desc_ty = llvm::StructType::get(ctx, {ptr_ty, ptr_ty, ptr_ty, i64});
+  auto* outer_fn_ty =
+      llvm::FunctionType::get(i8, {ptr_ty, i64, ptr_ty, ptr_ty}, false);
+  auto* outer_fn = llvm::Function::Create(
+      outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
+  auto oarg = outer_fn->arg_begin();
+  llvm::Value* arr_cols = oarg++;
+  llvm::Value* o_count = oarg++;
+  llvm::Value* o_states = oarg++;
+  llvm::Value* o_sel = oarg++;
+
+  auto* outer_entry = llvm::BasicBlock::Create(ctx, "entry", outer_fn);
+  builder.SetInsertPoint(outer_entry);
+  std::vector<llvm::Value*> call_args;
+  call_args.reserve(inner_params.size());
+  AppendOuterColDescArgs(builder, stage, nullable_cols, col_desc_ty, arr_cols,
+                         ptr_ty, i64, &call_args);
+  call_args.push_back(o_count);
+  call_args.push_back(o_states);
+  call_args.push_back(o_sel);
+  llvm::Value* rc = builder.CreateCall(inner_fn, call_args);
+  builder.CreateRet(rc);
+  return true;
+}
+
+}  // namespace
+#endif  // TINYLAMB_HAS_LLVM
+
+JitStageProgram::JitStageProgram(std::shared_ptr<Impl> impl,
+                                 std::vector<uint16_t> referenced_columns)
+    : impl_(std::move(impl)),
+      referenced_columns_(std::move(referenced_columns)) {}
+JitStageProgram::JitStageProgram(JitStageProgram&&) noexcept = default;
+JitStageProgram& JitStageProgram::operator=(JitStageProgram&&) noexcept =
+    default;
+JitStageProgram::~JitStageProgram() = default;
+
+std::optional<JitStageProgram> JitStageProgram::CompileFilterProject(
+    const BytecodeProgram* predicate, std::span<const BytecodeProgram> outputs,
+    const Schema& schema,
+    std::span<const JitColumnEncodingSpec> column_encodings) {
+#ifndef TINYLAMB_HAS_LLVM
+  (void)predicate;
+  (void)outputs;
+  (void)schema;
+  (void)column_encodings;
+  return std::nullopt;
+#else
+  if (outputs.empty() || outputs.size() > kMaxStageOutputs) {
+    return std::nullopt;
+  }
+  ValidatedStage stage;
+  stage.mode = StageMode::kFilterProject;
+  if (predicate != nullptr) {
+    auto validated_pred =
+        ValidateForBranchlessJit(*predicate, schema, column_encodings);
+    if (!validated_pred) {
+      return std::nullopt;
+    }
+    stage.predicate = std::move(*validated_pred);
+  }
+  stage.exprs.reserve(outputs.size());
+  for (const BytecodeProgram& out_prog : outputs) {
+    auto validated_out =
+        ValidateForBranchlessJit(out_prog, schema, column_encodings);
+    if (!validated_out) {
+      return std::nullopt;
+    }
+    stage.exprs.push_back(std::move(*validated_out));
+  }
+  if (!FinalizeStageColumnsAndKey(&stage, schema, column_encodings)) {
+    return std::nullopt;
+  }
+
+  const auto find_compiled = [&]() -> StageImplPtr {
+    std::scoped_lock lock(jit_cache_mutex);
+    const auto it = stage_program_cache.find(stage.cache_key);
+    return it == stage_program_cache.end() ? nullptr : it->second;
+  };
+  if (auto cached = find_compiled()) {
+    return JitStageProgram(std::move(cached),
+                           std::move(stage.referenced_columns));
+  }
+
+  static std::array<std::mutex, 16> stage_compile_mutexes;
+  const size_t stripe =
+      std::hash<std::string>{}(stage.cache_key) % stage_compile_mutexes.size();
+  std::unique_lock compile_lock(stage_compile_mutexes[stripe]);
+  if (auto cached = find_compiled()) {
+    return JitStageProgram(std::move(cached),
+                           std::move(stage.referenced_columns));
+  }
+
+  InitializeLlvm();
+  const auto begin = std::chrono::steady_clock::now();
+  auto context = std::make_unique<llvm::LLVMContext>();
+  auto module = std::make_unique<llvm::Module>("tinylamb_stage_fp", *context);
+  if (!EmitStageFilterProjectKernelPair(module.get(), stage,
+                                        /*nullable_cols=*/false,
+                                        "tinylamb_stage_fp_nonnull") ||
+      !EmitStageFilterProjectKernelPair(module.get(), stage,
+                                        /*nullable_cols=*/true,
+                                        "tinylamb_stage_fp_nullable")) {
+    return std::nullopt;
+  }
+  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
+                                      "tinylamb_stage_fp");
+  if (!jit) {
+    return std::nullopt;
+  }
+
+  auto impl = std::make_shared<Impl>();
+  impl->jit = std::move(jit);
+  auto lookup_fp = [&](const char* name) -> Impl::FilterProjectFn {
+    auto sym = impl->jit->lookup(name);
+    if (!sym) {
+      llvm::consumeError(sym.takeError());
+      return nullptr;
+    }
+    return sym->toPtr<Impl::FilterProjectFn>();
+  };
+  impl->fp_nonnull = lookup_fp("tinylamb_stage_fp_nonnull");
+  impl->fp_nullable = lookup_fp("tinylamb_stage_fp_nullable");
+  if (impl->fp_nonnull == nullptr || impl->fp_nullable == nullptr) {
+    return std::nullopt;
+  }
+
+  std::vector<uint16_t> refs = stage.referenced_columns;
+  impl->spec = std::move(stage);
+  impl->compile_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - begin)
+                         .count();
+
+  StageImplPtr evicted;
+  {
+    std::scoped_lock lock(jit_cache_mutex);
+    if (stage_program_cache.size() >= kMaxStageCacheEntries) {
+      auto victim = stage_program_cache.begin();
+      evicted = std::move(victim->second);
+      stage_program_cache.erase(victim);
+    }
+    stage_program_cache.emplace(impl->spec.cache_key, impl);
+  }
+  compile_lock.unlock();
+  return JitStageProgram(std::move(impl), std::move(refs));
+#endif
+}
+
+std::optional<JitStageProgram> JitStageProgram::TryCompileFilterProject(
+    const Expression& predicate, std::span<const Expression> outputs,
+    const Schema& schema,
+    std::span<const JitColumnEncodingSpec> column_encodings) {
+  if (outputs.empty() || outputs.size() > kMaxStageOutputs) {
+    return std::nullopt;
+  }
+  std::optional<BytecodeProgram> pred_bc;
+  if (predicate) {
+    pred_bc = BytecodeCompiler::Compile(predicate, schema);
+    if (!pred_bc) {
+      return std::nullopt;
+    }
+  }
+  std::vector<BytecodeProgram> out_bcs;
+  out_bcs.reserve(outputs.size());
+  for (const Expression& expr : outputs) {
+    if (!expr) {
+      return std::nullopt;
+    }
+    auto bc = BytecodeCompiler::Compile(expr, schema);
+    if (!bc) {
+      return std::nullopt;
+    }
+    out_bcs.push_back(std::move(*bc));
+  }
+  return CompileFilterProject(pred_bc ? &*pred_bc : nullptr, out_bcs, schema,
+                              column_encodings);
+}
+
+std::optional<JitStageProgram> JitStageProgram::CompileFilterAggregate(
+    const BytecodeProgram* predicate,
+    std::span<const JitStageAggSpec> aggregates, const Schema& schema,
+    std::span<const JitColumnEncodingSpec> column_encodings) {
+#ifndef TINYLAMB_HAS_LLVM
+  (void)predicate;
+  (void)aggregates;
+  (void)schema;
+  (void)column_encodings;
+  return std::nullopt;
+#else
+  if (aggregates.empty() || aggregates.size() > kMaxStageOutputs) {
+    return std::nullopt;
+  }
+  ValidatedStage stage;
+  stage.mode = StageMode::kFilterAggregate;
+  if (predicate != nullptr) {
+    auto validated_pred =
+        ValidateForBranchlessJit(*predicate, schema, column_encodings);
+    if (!validated_pred) {
+      return std::nullopt;
+    }
+    stage.predicate = std::move(*validated_pred);
+  }
+  stage.agg_kinds.reserve(aggregates.size());
+  stage.exprs.reserve(aggregates.size());
+  for (const JitStageAggSpec& agg : aggregates) {
+    stage.agg_kinds.push_back(agg.kind);
+    if (agg.kind == JitStageAggKind::kCountStar) {
+      stage.exprs.emplace_back();
+    } else {
+      if (agg.expr == nullptr) {
+        return std::nullopt;
+      }
+      auto validated_expr =
+          ValidateForBranchlessJit(*agg.expr, schema, column_encodings);
+      if (!validated_expr) {
+        return std::nullopt;
+      }
+      stage.exprs.push_back(std::move(*validated_expr));
+    }
+  }
+  if (!FinalizeStageColumnsAndKey(&stage, schema, column_encodings)) {
+    return std::nullopt;
+  }
+
+  const auto find_compiled = [&]() -> StageImplPtr {
+    std::scoped_lock lock(jit_cache_mutex);
+    const auto it = stage_program_cache.find(stage.cache_key);
+    return it == stage_program_cache.end() ? nullptr : it->second;
+  };
+  if (auto cached = find_compiled()) {
+    return JitStageProgram(std::move(cached),
+                           std::move(stage.referenced_columns));
+  }
+
+  static std::array<std::mutex, 16> stage_compile_mutexes;
+  const size_t stripe =
+      std::hash<std::string>{}(stage.cache_key) % stage_compile_mutexes.size();
+  std::unique_lock compile_lock(stage_compile_mutexes[stripe]);
+  if (auto cached = find_compiled()) {
+    return JitStageProgram(std::move(cached),
+                           std::move(stage.referenced_columns));
+  }
+
+  InitializeLlvm();
+  const auto begin = std::chrono::steady_clock::now();
+  auto context = std::make_unique<llvm::LLVMContext>();
+  auto module = std::make_unique<llvm::Module>("tinylamb_stage_fa", *context);
+  if (!EmitStageFilterAggKernelPair(module.get(), stage,
+                                    /*nullable_cols=*/false,
+                                    "tinylamb_stage_fa_nonnull") ||
+      !EmitStageFilterAggKernelPair(module.get(), stage,
+                                    /*nullable_cols=*/true,
+                                    "tinylamb_stage_fa_nullable")) {
+    return std::nullopt;
+  }
+  auto jit = OptimizeAndCompileModule(std::move(module), std::move(context),
+                                      "tinylamb_stage_fa");
+  if (!jit) {
+    return std::nullopt;
+  }
+
+  auto impl = std::make_shared<Impl>();
+  impl->jit = std::move(jit);
+  auto lookup_fa = [&](const char* name) -> Impl::FilterAggFn {
+    auto sym = impl->jit->lookup(name);
+    if (!sym) {
+      llvm::consumeError(sym.takeError());
+      return nullptr;
+    }
+    return sym->toPtr<Impl::FilterAggFn>();
+  };
+  impl->fa_nonnull = lookup_fa("tinylamb_stage_fa_nonnull");
+  impl->fa_nullable = lookup_fa("tinylamb_stage_fa_nullable");
+  if (impl->fa_nonnull == nullptr || impl->fa_nullable == nullptr) {
+    return std::nullopt;
+  }
+
+  std::vector<uint16_t> refs = stage.referenced_columns;
+  impl->spec = std::move(stage);
+  impl->compile_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - begin)
+                         .count();
+
+  StageImplPtr evicted;
+  {
+    std::scoped_lock lock(jit_cache_mutex);
+    if (stage_program_cache.size() >= kMaxStageCacheEntries) {
+      auto victim = stage_program_cache.begin();
+      evicted = std::move(victim->second);
+      stage_program_cache.erase(victim);
+    }
+    stage_program_cache.emplace(impl->spec.cache_key, impl);
+  }
+  compile_lock.unlock();
+  return JitStageProgram(std::move(impl), std::move(refs));
+#endif
+}
+
+bool JitStageProgram::MergeAggState(JitStageAggKind kind, JitStageAggState* dst,
+                                    const JitStageAggState& src) noexcept {
+  if (dst == nullptr) {
+    return false;
+  }
+  if (dst->overflow != 0 || src.overflow != 0) {
+    dst->overflow = 1;
+    return false;
+  }
+  switch (kind) {
+    case JitStageAggKind::kCountStar:
+    case JitStageAggKind::kCountExpr: {
+      int64_t next = 0;
+      if (__builtin_add_overflow(dst->value, src.value, &next)) {
+        dst->overflow = 1;
+        return false;
+      }
+      dst->value = next;
+      dst->count += src.count;
+      return true;
+    }
+    case JitStageAggKind::kSumInt64: {
+      if (src.count == 0) {
+        return true;
+      }
+      if (dst->count == 0) {
+        dst->value = src.value;
+        dst->count = src.count;
+        return true;
+      }
+      int64_t next = 0;
+      if (__builtin_add_overflow(dst->value, src.value, &next)) {
+        dst->overflow = 1;
+        return false;
+      }
+      dst->value = next;
+      dst->count += src.count;
+      return true;
+    }
+    case JitStageAggKind::kMinInt64: {
+      if (src.count == 0) {
+        return true;
+      }
+      if (dst->count == 0 || src.value < dst->value) {
+        dst->value = src.value;
+      }
+      dst->count += src.count;
+      return true;
+    }
+    case JitStageAggKind::kMaxInt64: {
+      if (src.count == 0) {
+        return true;
+      }
+      if (dst->count == 0 || src.value > dst->value) {
+        dst->value = src.value;
+      }
+      dst->count += src.count;
+      return true;
+    }
+  }
+  return false;
+}
+
+const std::vector<uint16_t>& JitStageProgram::ReferencedColumns()
+    const noexcept {
+  return referenced_columns_;
+}
+
+const std::vector<JitColumnEncodingSpec>& JitStageProgram::ColumnEncodings()
+    const noexcept {
+  static const std::vector<JitColumnEncodingSpec> kEmpty;
+  return impl_ ? impl_->spec.column_encodings : kEmpty;
+}
+
+size_t JitStageProgram::OutputCount() const noexcept {
+  if (!impl_) {
+    return 0;
+  }
+  return impl_->spec.mode == StageMode::kFilterProject
+             ? impl_->spec.exprs.size()
+             : impl_->spec.agg_kinds.size();
+}
+
+bool JitStageProgram::HasPredicate() const noexcept {
+  return impl_ != nullptr && impl_->spec.predicate.has_value();
+}
+
+double JitStageProgram::CompileMilliseconds() const noexcept {
+  return impl_ ? impl_->compile_ms : 0.0;
+}
+
+TINYLAMB_JIT_CALL_BOUNDARY
+bool JitStageProgram::ExecuteFilterProject(
+    std::span<const JitColumnInput> columns, size_t count,
+    std::span<int64_t* const> out_values, std::span<uint8_t* const> out_nulls,
+    size_t* out_count, std::span<uint8_t> out_any_nulls) const {
+  if (!impl_ || impl_->spec.mode != StageMode::kFilterProject ||
+      out_count == nullptr) {
+    return false;
+  }
+  const size_t m = impl_->spec.exprs.size();
+  if (columns.size() != impl_->spec.referenced_columns.size() ||
+      out_values.size() != m || out_nulls.size() != m ||
+      (!out_any_nulls.empty() && out_any_nulls.size() != m)) {
+    return false;
+  }
+  if (count == 0) {
+    *out_count = 0;
+    for (uint8_t& flag : out_any_nulls) {
+      flag = 0;
+    }
+    return true;
+  }
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns)) {
+    return false;
+  }
+  const size_t val_bytes = count * sizeof(int64_t);
+  for (size_t j = 0; j < m; ++j) {
+    if (out_values[j] == nullptr || out_nulls[j] == nullptr) {
+      return false;
+    }
+    for (const JitColumnInput& col : columns) {
+      if (InputColumnOverlaps(col, count, out_values[j], val_bytes) ||
+          InputColumnOverlaps(col, count, out_nulls[j], count)) {
+        return false;
+      }
+    }
+    if (ByteSpansOverlap(out_values[j], val_bytes, out_nulls[j], count)) {
+      return false;
+    }
+    for (size_t j2 = j + 1; j2 < m; ++j2) {
+      if (ByteSpansOverlap(out_values[j], val_bytes, out_values[j2],
+                           val_bytes) ||
+          ByteSpansOverlap(out_values[j], val_bytes, out_nulls[j2], count) ||
+          ByteSpansOverlap(out_nulls[j], count, out_values[j2], val_bytes) ||
+          ByteSpansOverlap(out_nulls[j], count, out_nulls[j2], count)) {
+        return false;
+      }
+    }
+  }
+
+  bool any_input_nulls = false;
+  for (const JitColumnInput& col : columns) {
+    if (col.has_nulls) {
+      any_input_nulls = true;
+      break;
+    }
+  }
+  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
+  std::array<uint8_t, kMaxStageOutputs> any_null_acc{};
+
+  if (!any_input_nulls || count <= kZeroNullSliceRows) {
+    FillColDescs(impl_->spec.column_encodings, columns, /*row_offset=*/0,
+                 any_input_nulls, descs.data());
+    uint64_t written = 0;
+    auto fn = any_input_nulls ? impl_->fp_nullable : impl_->fp_nonnull;
+    const uint8_t err =
+        fn(descs.data(), static_cast<uint64_t>(count), out_values.data(),
+           out_nulls.data(), any_null_acc.data(), &written);
+    if (err != 0) {
+      return false;
+    }
+    *out_count = static_cast<size_t>(written);
+    for (size_t j = 0; j < out_any_nulls.size(); ++j) {
+      out_any_nulls[j] = any_null_acc[j];
+    }
+    return true;
+  }
+
+  // Nullable slice loop bounded by `kZeroNullSliceRows` (4096, a multiple of
+  // 8 so bit-packed byte offsets remain exact).
+  size_t total_out = 0;
+  std::array<int64_t*, kMaxStageOutputs> slice_vals{};
+  std::array<uint8_t*, kMaxStageOutputs> slice_nulls{};
+  std::array<uint8_t, kMaxStageOutputs> slice_any_nulls{};
+  for (size_t offset = 0; offset < count; offset += kZeroNullSliceRows) {
+    const size_t slice = std::min(kZeroNullSliceRows, count - offset);
+    FillColDescs(impl_->spec.column_encodings, columns, offset,
+                 /*any_input_nulls=*/true, descs.data());
+    for (size_t j = 0; j < m; ++j) {
+      slice_vals[j] = out_values[j] + total_out;
+      slice_nulls[j] = out_nulls[j] + total_out;
+    }
+    uint64_t slice_written = 0;
+    const uint8_t err = impl_->fp_nullable(
+        descs.data(), static_cast<uint64_t>(slice), slice_vals.data(),
+        slice_nulls.data(), slice_any_nulls.data(), &slice_written);
+    if (err != 0) {
+      return false;
+    }
+    total_out += static_cast<size_t>(slice_written);
+    for (size_t j = 0; j < m; ++j) {
+      any_null_acc[j] |= slice_any_nulls[j];
+    }
+  }
+  *out_count = total_out;
+  for (size_t j = 0; j < out_any_nulls.size(); ++j) {
+    out_any_nulls[j] = any_null_acc[j];
+  }
+  return true;
+}
+
+TINYLAMB_JIT_CALL_BOUNDARY
+bool JitStageProgram::ExecuteFilterAggregate(
+    std::span<const JitColumnInput> columns, size_t count,
+    std::span<JitStageAggState> states, uint64_t* out_selected_rows) const {
+  if (!impl_ || impl_->spec.mode != StageMode::kFilterAggregate) {
+    return false;
+  }
+  const size_t a_cnt = impl_->spec.agg_kinds.size();
+  if (columns.size() != impl_->spec.referenced_columns.size() ||
+      states.size() != a_cnt) {
+    return false;
+  }
+  if (count == 0) {
+    if (out_selected_rows != nullptr) {
+      *out_selected_rows = 0;
+    }
+    return true;
+  }
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns)) {
+    return false;
+  }
+  for (size_t a = 0; a < a_cnt; ++a) {
+    if (states[a].overflow != 0) {
+      return false;
+    }
+  }
+
+  bool any_input_nulls = false;
+  for (const JitColumnInput& col : columns) {
+    if (col.has_nulls) {
+      any_input_nulls = true;
+      break;
+    }
+  }
+  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
+
+  if (!any_input_nulls || count <= kZeroNullSliceRows) {
+    FillColDescs(impl_->spec.column_encodings, columns, /*row_offset=*/0,
+                 any_input_nulls, descs.data());
+    uint64_t sel_rows = 0;
+    auto fn = any_input_nulls ? impl_->fa_nullable : impl_->fa_nonnull;
+    const uint8_t err = fn(descs.data(), static_cast<uint64_t>(count),
+                           states.data(), &sel_rows);
+    if (err != 0) {
+      return false;
+    }
+    if (out_selected_rows != nullptr) {
+      *out_selected_rows = sel_rows;
+    }
+    return true;
+  }
+
+  // Run over a stack copy across 4096-row slices so `states[a].value`/`count`
+  // remain untouched if a later slice fails.
+  std::array<JitStageAggState, kMaxStageOutputs> working{};
+  for (size_t a = 0; a < a_cnt; ++a) {
+    working[a] = states[a];
+  }
+  uint64_t total_sel = 0;
+  for (size_t offset = 0; offset < count; offset += kZeroNullSliceRows) {
+    const size_t slice = std::min(kZeroNullSliceRows, count - offset);
+    FillColDescs(impl_->spec.column_encodings, columns, offset,
+                 /*any_input_nulls=*/true, descs.data());
+    uint64_t slice_sel = 0;
+    const uint8_t err = impl_->fa_nullable(
+        descs.data(), static_cast<uint64_t>(slice), working.data(), &slice_sel);
+    if (err != 0) {
+      for (size_t a = 0; a < a_cnt; ++a) {
+        if (working[a].overflow != 0) {
+          states[a].overflow = 1;
+        }
+      }
+      return false;
+    }
+    total_sel += slice_sel;
+  }
+  for (size_t a = 0; a < a_cnt; ++a) {
+    states[a] = working[a];
+  }
+  if (out_selected_rows != nullptr) {
+    *out_selected_rows = total_sel;
+  }
   return true;
 }
 
