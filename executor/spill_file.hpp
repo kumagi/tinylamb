@@ -35,7 +35,9 @@ class SpillFile {
     RowReader(RowReader&& other) noexcept
         : path_(std::move(other.path_)),
           io_buffer_(std::move(other.io_buffer_)),
+          decode_buffer_(std::move(other.decode_buffer_)),
           stream_(std::move(other.stream_)),
+          file_bytes_(std::exchange(other.file_bytes_, 0)),
           remaining_(std::exchange(other.remaining_, 0)) {}
     RowReader& operator=(RowReader&& other) noexcept {
       if (this != &other) {
@@ -44,7 +46,9 @@ class SpillFile {
         stream_.reset();
         path_ = std::move(other.path_);
         io_buffer_ = std::move(other.io_buffer_);
+        decode_buffer_ = std::move(other.decode_buffer_);
         stream_ = std::move(other.stream_);
+        file_bytes_ = std::exchange(other.file_bytes_, 0);
         remaining_ = std::exchange(other.remaining_, 0);
       }
       return *this;
@@ -60,7 +64,9 @@ class SpillFile {
     static constexpr size_t kReadBufferBytes = size_t{64} << 10;
     std::filesystem::path path_;
     std::vector<char> io_buffer_;
+    std::string decode_buffer_;
     std::unique_ptr<std::ifstream> stream_;
+    uint64_t file_bytes_{0};
     uint64_t remaining_{0};
   };
 
@@ -99,15 +105,13 @@ class SpillFile {
     }
     RETURN_IF_FAIL(EnsureReader());
     ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-    Decoder dec(stream_);
+    std::string decode_buf;
     for (uint64_t i = 0; i < stored; ++i) {
       Row row;
-      dec >> row;
-      if (!stream_) {
+      const Status st = ReadNextRow(&row, &decode_buf);
+      if (st != Status::kSuccess) {
         stream_.close();
-        return StatusError(
-            StatusCode::kCorrupt,
-            "truncated spill file: " + path_.string());  // NOLINT(readability)
+        return st;
       }
       RETURN_IF_FAIL(VisitRow(fn, row));
     }
@@ -125,16 +129,14 @@ class SpillFile {
     }
     RETURN_IF_FAIL(EnsureReader());
     ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-    Decoder dec(stream_);
+    std::string decode_buf;
     for (uint64_t i = 0; i < stored; ++i) {
       Row row;
       RowPosition position;
-      dec >> row >> position;
-      if (!stream_) {
+      const Status st = ReadNextPositionedRow(&row, &position, &decode_buf);
+      if (st != Status::kSuccess) {
         stream_.close();
-        return StatusError(
-            StatusCode::kCorrupt,
-            "truncated spill file: " + path_.string());  // NOLINT(readability)
+        return st;
       }
       RETURN_IF_FAIL(VisitRow(fn, row, position));
     }
@@ -169,6 +171,9 @@ class SpillFile {
   Status EnsureReader();
   // Reads and validates the row-count header at the start of the file.
   [[nodiscard]] StatusOr<uint64_t> ReadStoredCount();
+  [[nodiscard]] Status ReadNextRow(Row* out, std::string* decode_buf);
+  [[nodiscard]] Status ReadNextPositionedRow(Row* out, RowPosition* position,
+                                             std::string* decode_buf);
 
   std::filesystem::path path_;
   std::fstream stream_;

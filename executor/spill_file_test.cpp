@@ -55,40 +55,62 @@ TEST(SpillFileTest, Append_MultipleRows_ReadsAllRowsCorrectly) {
   EXPECT_EQ(rows[1], Row({Value(2), Value("b")}));
 }
 
-TEST(SpillFileTest, AppendRejectsOversizedStringsWithoutChangingTheFile) {
-  constexpr size_t limit = std::numeric_limits<bin_size_t>::max();
-  constexpr size_t kMaxOversizedTestAllocation = 1U << 20;
-  if (limit >= kMaxOversizedTestAllocation) {
-    GTEST_SKIP()
-        << "bin_size_t limit is too large for an oversized-string test";
-  }
-  const Value oversized(std::string(limit + 1, 'a'));
-  const Row invalid({oversized});
-  const Row nested_invalid({Value::Array({oversized}, "STRING")});
-  const Row supported({Value(std::string(limit, 'b'))});
+TEST(SpillFileTest, AppendSpillsValuesAbove64KiBAndRejectsAboveLogicalLimit) {
+  const Value large_val(std::string(size_t{128} << 10, 'x'));
+  const Value large_bin = Value::Bytes(std::string(size_t{96} << 10, '\x5a'));
+  const Row large_row(
+      {large_val, large_bin, Value::Array({large_val}, "STRING"),
+       Value::Struct({{"body", large_val}, {"raw", large_bin}})});
 
   SpillFile plain;
-  ASSERT_SUCCESS(plain.Append(supported));
+  ASSERT_SUCCESS(plain.Append(large_row));
   const uint64_t plain_bytes_before_rejection = plain.FileBytes();
-  EXPECT_EQ(plain.Append(invalid).GetCode(), StatusCode::kTooBigData);
+
+  // Values above kMaxOutOfLineValueBytes (64 MiB) or exceeding nesting depth
+  // must still be rejected with kTooBigData without corrupting the file.
+  Value deeply_nested(int64_t{1});
+  for (size_t d = 0; d <= Value::kMaxArrayNestingDepth; ++d) {
+    deeply_nested = Value::Array({std::move(deeply_nested)}, "INT64");
+  }
+  EXPECT_EQ(plain.Append(Row({deeply_nested})).GetCode(),
+            StatusCode::kTooBigData);
   EXPECT_EQ(plain.FileBytes(), plain_bytes_before_rejection);
-  ASSERT_SUCCESS(plain.Append(supported));
+
+  const Row oversized({Value(std::string(kMaxOutOfLineValueBytes + 1, 'a'))});
+  EXPECT_EQ(plain.Append(oversized).GetCode(), StatusCode::kTooBigData);
+  EXPECT_EQ(plain.FileBytes(), plain_bytes_before_rejection);
+
+  ASSERT_SUCCESS(plain.Append(large_row));
   ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows, plain.ReadAllRows());
-  EXPECT_EQ(rows, (std::vector<Row>{supported, supported}));
+  EXPECT_EQ(rows, (std::vector<Row>{large_row, large_row}));
+
+  ASSIGN_OR_ASSERT_FAIL(SpillFile::RowReader, reader, plain.OpenRowReader());
+  Row streamed;
+  bool has_row = false;
+  ASSERT_SUCCESS(reader.Next(&streamed, &has_row));
+  ASSERT_TRUE(has_row);
+  EXPECT_EQ(streamed, large_row);
+
+  size_t foreach_count = 0;
+  ASSERT_SUCCESS(plain.ForEachRow([&](const Row& r) {
+    EXPECT_EQ(r, large_row);
+    ++foreach_count;
+  }));
+  EXPECT_EQ(foreach_count, 2U);
 
   SpillFile positioned;
   const RowPosition location(1, 2);
-  ASSERT_SUCCESS(positioned.Append(supported, location));
+  ASSERT_SUCCESS(positioned.Append(large_row, location));
   const uint64_t positioned_bytes_before_rejection = positioned.FileBytes();
-  EXPECT_EQ(positioned.Append(nested_invalid, location).GetCode(),
+  EXPECT_EQ(positioned.Append(Row({deeply_nested}), location).GetCode(),
             StatusCode::kTooBigData);
   EXPECT_EQ(positioned.FileBytes(), positioned_bytes_before_rejection);
-  ASSERT_SUCCESS(positioned.Append(supported, location));
+  ASSERT_SUCCESS(positioned.Append(large_row, location));
   const auto result = positioned.ReadAllPositioned();
   ASSERT_TRUE(result.HasValue());
   ASSERT_EQ(result.Value().size(), 2U);
-  EXPECT_EQ(result.Value()[0], std::make_pair(supported, location));
-  EXPECT_EQ(result.Value()[1], std::make_pair(supported, location));
+  EXPECT_EQ(result.Value()[0], std::make_pair(large_row, location));
+  EXPECT_EQ(result.Value()[1], std::make_pair(large_row, location));
 }
 
 TEST(SpillFileTest, RowReaderRejectsMissingOutputsWithoutConsumingRow) {

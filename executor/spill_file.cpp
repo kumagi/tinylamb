@@ -9,20 +9,24 @@
 #include <cstring>
 #include <filesystem>
 #include <ios>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
+#include "type/row_block_codec.hpp"
 
 namespace tinylamb {
 namespace {
@@ -145,6 +149,120 @@ Status SpillWriteStatus(const char* context,
   }
   return StatusError(StatusCode::kIOError, std::move(msg));
 }
+
+// SpillFile uses row_block_codec (32-bit length prefixes), so resolved values
+// up to kMaxOutOfLineValueBytes (64 MiB) — both top-level and nested inside
+// ARRAY/STRUCT — can be spilled without hitting the legacy 16-bit bin_size_t
+// page-serialization gate (#38861).
+Status CheckSpillValueSerializable(const Value& val, size_t depth) {
+  if ((val.type == ValueType::kArray || val.type == ValueType::kStruct) &&
+      depth >= Value::kMaxArrayNestingDepth) {
+    return StatusError(StatusCode::kTooBigData,
+                       "array nesting depth exceeds spill limit");
+  }
+  switch (val.type) {
+    case ValueType::kNull:
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kDouble:
+    case ValueType::kNumeric:
+      return Status::kSuccess;
+    case ValueType::kVarChar:
+    case ValueType::kBytes:
+      if (val.value.varchar_value.size() > kMaxOutOfLineValueBytes) {
+        return StatusError(StatusCode::kTooBigData,
+                           "value exceeds maximum spill byte length");
+      }
+      return Status::kSuccess;
+    case ValueType::kArray:
+      if (val.ArrayElementSqlType().size() > kMaxOutOfLineValueBytes) {
+        return StatusError(StatusCode::kTooBigData,
+                           "array element type exceeds maximum spill length");
+      }
+      for (const Value& elem : val.ArrayElements()) {
+        RETURN_IF_FAIL(CheckSpillValueSerializable(elem, depth + 1));
+      }
+      return Status::kSuccess;
+    case ValueType::kStruct:
+      for (const auto& [field_name, field_val] : val.StructFields()) {
+        if (field_name.size() > kMaxOutOfLineValueBytes) {
+          return StatusError(StatusCode::kTooBigData,
+                             "struct field name exceeds maximum spill length");
+        }
+        RETURN_IF_FAIL(CheckSpillValueSerializable(field_val, depth + 1));
+      }
+      return Status::kSuccess;
+  }
+  return StatusError(StatusCode::kInvalidArgument,
+                     "unknown value type in spill row");
+}
+
+Status CheckSpillRowSerializable(const Row& row) {
+  for (const Value& val : row.values_) {
+    RETURN_IF_FAIL(CheckSpillValueSerializable(val, 0));
+  }
+  return Status::kSuccess;
+}
+
+Status EncodeFramedSpillRow(const Row& row, std::string* encoded_out) {
+  encoded_out->clear();
+  RETURN_IF_FAIL(EncodeSpillRow(row, encoded_out));
+  if (encoded_out->size() > std::numeric_limits<uint32_t>::max()) {
+    return StatusError(StatusCode::kTooBigData,
+                       "encoded spill row exceeds 4 GiB frame limit");
+  }
+  return Status::kSuccess;
+}
+
+Status ReadFramedSpillRow(std::istream& stream,
+                          const std::filesystem::path& path,
+                          uint64_t file_bytes, uint64_t remaining_hint,
+                          std::string* decode_buf, Row* out) {
+  auto truncated_error = [&]() -> Status {
+    if (remaining_hint > 0) {
+      return StatusError(StatusCode::kCorrupt,
+                         "truncated spill file: " + path.string() + " (" +
+                             std::to_string(remaining_hint) +
+                             " row(s) still expected by the count header)");
+    }
+    return StatusError(StatusCode::kCorrupt,
+                       "truncated spill file: " + path.string());
+  };
+
+  std::array<char, sizeof(uint32_t)> len_bytes{};
+  stream.read(len_bytes.data(), static_cast<std::streamsize>(len_bytes.size()));
+  if (stream.gcount() != static_cast<std::streamsize>(len_bytes.size())) {
+    return truncated_error();
+  }
+  uint32_t frame_len = 0;
+  std::memcpy(&frame_len, len_bytes.data(), sizeof(frame_len));
+  if (file_bytes > 0 && static_cast<uint64_t>(frame_len) > file_bytes) {
+    return truncated_error();
+  }
+  try {
+    decode_buf->resize(frame_len);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "spill row decode buffer allocation failed");
+  }
+  if (frame_len > 0) {
+    stream.read(decode_buf->data(), static_cast<std::streamsize>(frame_len));
+    if (stream.gcount() != static_cast<std::streamsize>(frame_len)) {
+      return truncated_error();
+    }
+  }
+  std::string_view view(decode_buf->data(), frame_len);
+  StatusOr<Row> decoded = DecodeSpillRow(&view);
+  if (!decoded.HasValue()) {
+    return decoded.GetStatus();
+  }
+  if (!view.empty()) {
+    return StatusError(StatusCode::kCorrupt,
+                       "trailing bytes in spill row frame: " + path.string());
+  }
+  *out = decoded.MoveValue();
+  return Status::kSuccess;
+}
 }  // namespace
 
 Status SpillFile::OpenForWrite() {
@@ -191,9 +309,11 @@ Status SpillFile::Append(const Row& row) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SpillFile position mode mismatch");
   }
-  // Validate before changing the file so a rejected row can be skipped and
-  // the rows already in the file remain readable.
-  RETURN_IF_FAIL(row.CheckSerializable());
+  // Validate and encode before changing the file so a rejected row can be
+  // skipped and the rows already in the file remain readable.
+  RETURN_IF_FAIL(CheckSpillRowSerializable(row));
+  std::string encoded;
+  RETURN_IF_FAIL(EncodeFramedSpillRow(row, &encoded));
   RETURN_IF_FAIL(OpenForWrite());
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
     finished_ = true;
@@ -201,13 +321,13 @@ Status SpillFile::Append(const Row& row) {
                                 "injected spill I/O failure during write");
     return finish_error_;
   }
-  Encoder enc(stream_);
-  enc << row;
-  Status encode_status = enc.GetStatus();
-  if (encode_status != Status::kSuccess) {
-    finished_ = true;
-    finish_error_ = encode_status;
-    return encode_status;
+  const auto frame_len = static_cast<uint32_t>(encoded.size());
+  std::array<char, sizeof(frame_len)> len_bytes{};
+  std::memcpy(len_bytes.data(), &frame_len, sizeof(frame_len));
+  stream_.write(len_bytes.data(),
+                static_cast<std::streamsize>(len_bytes.size()));
+  if (!encoded.empty()) {
+    stream_.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
   }
   if (!stream_) {
     finished_ = true;
@@ -232,7 +352,9 @@ Status SpillFile::Append(const Row& row, const RowPosition& position) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SpillFile position mode mismatch");
   }
-  RETURN_IF_FAIL(row.CheckSerializable());
+  RETURN_IF_FAIL(CheckSpillRowSerializable(row));
+  std::string encoded;
+  RETURN_IF_FAIL(EncodeFramedSpillRow(row, &encoded));
   RETURN_IF_FAIL(OpenForWrite());
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
     finished_ = true;
@@ -240,8 +362,16 @@ Status SpillFile::Append(const Row& row, const RowPosition& position) {
                                 "injected spill I/O failure during write");
     return finish_error_;
   }
+  const auto frame_len = static_cast<uint32_t>(encoded.size());
+  std::array<char, sizeof(frame_len)> len_bytes{};
+  std::memcpy(len_bytes.data(), &frame_len, sizeof(frame_len));
+  stream_.write(len_bytes.data(),
+                static_cast<std::streamsize>(len_bytes.size()));
+  if (!encoded.empty()) {
+    stream_.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+  }
   Encoder enc(stream_);
-  enc << row << position;
+  enc << position;
   Status encode_status = enc.GetStatus();
   if (encode_status != Status::kSuccess) {
     finished_ = true;
@@ -375,6 +505,7 @@ StatusOr<SpillFile::RowReader> SpillFile::OpenRowReader() {
     return StatusError(StatusCode::kCorrupt,
                        "spill file header mismatch: " + path_.string());
   }
+  reader.file_bytes_ = bytes_source;
   reader.remaining_ = stored;
   return reader;
 }
@@ -388,6 +519,7 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
     *has_row = false;
     stream_.reset();
     decltype(io_buffer_){}.swap(io_buffer_);
+    decltype(decode_buffer_){}.swap(decode_buffer_);
     return Status::kSuccess;
   }
   if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
@@ -398,22 +530,34 @@ Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
   // partially decoded (wrong) row behind on failure, which a caller reusing
   // that Row could then observe. Keep the count diagnostic so a truncated body
   // is distinguishable from a header/body count mismatch.
-  Decoder dec(*stream_);
   Row decoded;
-  dec >> decoded;
-  if (!*stream_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file: " + path_.string() + " (" +
-                           std::to_string(remaining_) +
-                           " row(s) still expected by the count header)");
-  }
+  RETURN_IF_FAIL(ReadFramedSpillRow(*stream_, path_, file_bytes_, remaining_,
+                                    &decode_buffer_, &decoded));
   *out = std::move(decoded);
   --remaining_;
   if (remaining_ == 0) {
     stream_.reset();
     decltype(io_buffer_){}.swap(io_buffer_);
+    decltype(decode_buffer_){}.swap(decode_buffer_);
   }
   *has_row = true;
+  return Status::kSuccess;
+}
+
+Status SpillFile::ReadNextRow(Row* out, std::string* decode_buf) {
+  return ReadFramedSpillRow(stream_, path_, file_bytes_, 0, decode_buf, out);
+}
+
+Status SpillFile::ReadNextPositionedRow(Row* out, RowPosition* position,
+                                        std::string* decode_buf) {
+  RETURN_IF_FAIL(
+      ReadFramedSpillRow(stream_, path_, file_bytes_, 0, decode_buf, out));
+  Decoder dec(stream_);
+  dec >> *position;
+  if (!stream_) {
+    return StatusError(StatusCode::kCorrupt,
+                       "truncated spill file: " + path_.string());
+  }
   return Status::kSuccess;
 }
 
@@ -466,16 +610,12 @@ StatusOr<std::vector<Row>> SpillFile::ReadAllRows() {
   }
   RETURN_IF_FAIL(EnsureReader());
   ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-  Decoder dec(stream_);
   std::vector<Row> rows;
   rows.reserve(static_cast<size_t>(stored));
+  std::string decode_buf;
   for (uint64_t i = 0; i < stored; ++i) {
     Row row;
-    dec >> row;
-    if (!stream_) {
-      return StatusError(StatusCode::kCorrupt,
-                         "truncated spill file: " + path_.string());
-    }
+    RETURN_IF_FAIL(ReadNextRow(&row, &decode_buf));
     rows.push_back(std::move(row));
   }
   return rows;
@@ -492,17 +632,13 @@ SpillFile::ReadAllPositioned() {
   }
   RETURN_IF_FAIL(EnsureReader());
   ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-  Decoder dec(stream_);
   std::vector<std::pair<Row, RowPosition>> rows;
   rows.reserve(static_cast<size_t>(stored));
+  std::string decode_buf;
   for (uint64_t i = 0; i < stored; ++i) {
     Row row;
     RowPosition position;
-    dec >> row >> position;
-    if (!stream_) {
-      return StatusError(StatusCode::kCorrupt,
-                         "truncated spill file: " + path_.string());
-    }
+    RETURN_IF_FAIL(ReadNextPositionedRow(&row, &position, &decode_buf));
     rows.emplace_back(std::move(row), position);
   }
   return rows;
