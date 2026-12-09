@@ -480,7 +480,29 @@ bool TryFuseFilterProjectIntoRange(
   needed_cols.erase(std::unique(needed_cols.begin(), needed_cols.end()),
                     needed_cols.end());
   if (needed_cols.size() >= src_schema.ColumnCount()) {
-    return false;
+    bool can_stage_jit =
+        BytecodeEnabled() &&
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") == nullptr &&
+        !projections.empty();
+    if (can_stage_jit) {
+      std::vector<Expression> proj_exprs;
+      proj_exprs.reserve(projections.size());
+      for (const auto& named : projections) {
+        if (!named.expression) {
+          can_stage_jit = false;
+          break;
+        }
+        proj_exprs.push_back(named.expression);
+      }
+      if (can_stage_jit) {
+        can_stage_jit = JitStageProgram::TryCompileFilterProject(
+                            filter_op->Predicate(), proj_exprs, src_schema)
+                            .has_value();
+      }
+    }
+    if (!can_stage_jit) {
+      return false;
+    }
   }
   std::vector<Column> narrow_cols;
   narrow_cols.reserve(needed_cols.size());
@@ -1052,6 +1074,242 @@ std::shared_ptr<PipelineSink> TryFuseFilterProjectSum(
       input->GetSchema(), plan.GetSchema(), owner, *predicate, *affine);
   stream->operators.resize(first);
   return sink;
+}
+
+Expression SubstituteProjectColumns(
+    const Expression& expr, const Schema& proj_schema,
+    const std::vector<NamedExpression>& proj_cols) {
+  if (!expr) {
+    return nullptr;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+      return expr;
+    case TypeTag::kColumnValue: {
+      const int off = proj_schema.Offset(expr->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= proj_cols.size() ||
+          !proj_cols[static_cast<size_t>(off)].expression) {
+        return nullptr;
+      }
+      return proj_cols[static_cast<size_t>(off)].expression;
+    }
+    case TypeTag::kBinaryExp: {
+      const auto& bin = expr->AsBinaryExpression();
+      Expression lhs =
+          SubstituteProjectColumns(bin.Left(), proj_schema, proj_cols);
+      Expression rhs =
+          SubstituteProjectColumns(bin.Right(), proj_schema, proj_cols);
+      if (!lhs || !rhs) {
+        return nullptr;
+      }
+      return BinaryExpressionExp(std::move(lhs), bin.Op(), std::move(rhs));
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& un = expr->AsUnaryExpression();
+      Expression child =
+          SubstituteProjectColumns(un.Child(), proj_schema, proj_cols);
+      if (!child) {
+        return nullptr;
+      }
+      return UnaryExpressionExp(std::move(child), un.Op());
+    }
+    default:
+      return nullptr;
+  }
+}
+
+bool SchemasMatchColumns(const Schema& a, const Schema& b) {
+  if (a.ColumnCount() != b.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.ColumnCount(); ++i) {
+    if (a.GetColumn(i).Name() != b.GetColumn(i).Name() ||
+        a.GetColumn(i).Type() != b.GetColumn(i).Type() ||
+        a.GetColumn(i).IsUnsigned() != b.GetColumn(i).IsUnsigned()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::shared_ptr<PipelineSink> TryFuseFilterStageAggregate(
+    const AggregationPlan& plan, const std::vector<Expression>& agg_owners,
+    LoweredStream* stream) {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_STAGE_JIT") != nullptr ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FUSED_FILTER_AGG") !=
+          nullptr ||
+      !BytecodeEnabled() || !plan.GroupKeys().empty() ||
+      plan.Aggregates().empty() || plan.Aggregates().size() > 32 ||
+      plan.Child() == nullptr) {
+    return nullptr;
+  }
+
+  const Schema agg_input_schema = plan.Child()->GetSchema();
+  const Schema out_schema = plan.GetSchema();
+  if (out_schema.ColumnCount() != plan.Aggregates().size()) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < out_schema.ColumnCount(); ++i) {
+    const Column& col = out_schema.GetColumn(i);
+    if (col.Type() != ValueType::kInt64 || col.IsUnsigned()) {
+      return nullptr;
+    }
+  }
+
+  size_t tail = 0;
+  Expression predicate;
+  const std::vector<NamedExpression>* proj_exprs = nullptr;
+  Schema raw_schema = agg_input_schema;
+  std::shared_ptr<PipelineOperator> fallback_filter;
+  std::shared_ptr<PipelineOperator> fallback_project;
+
+  if (!stream->operators.empty()) {
+    if (const auto* fused_fp = dynamic_cast<const FusedFilterProjectOp*>(
+            stream->operators.back().get());
+        fused_fp != nullptr) {
+      tail = 1;
+      predicate = fused_fp->Predicate();
+      proj_exprs = &fused_fp->Expressions();
+      raw_schema = fused_fp->InputSchema();
+      fallback_filter = std::make_shared<FilterOp>(predicate, raw_schema);
+      fallback_project = std::make_shared<ProjectOp>(*proj_exprs, raw_schema);
+    } else if (const auto* proj_op = dynamic_cast<const ProjectOp*>(
+                   stream->operators.back().get());
+               proj_op != nullptr) {
+      if (stream->operators.size() >= 2) {
+        if (const auto* filter_op = dynamic_cast<const FilterOp*>(
+                stream->operators[stream->operators.size() - 2].get());
+            filter_op != nullptr &&
+            SchemasMatchColumns(filter_op->InputSchema(),
+                                proj_op->InputSchema())) {
+          tail = 2;
+          predicate = filter_op->Predicate();
+          proj_exprs = &proj_op->Expressions();
+          raw_schema = filter_op->InputSchema();
+          fallback_filter = stream->operators[stream->operators.size() - 2];
+          fallback_project = stream->operators.back();
+        }
+      }
+      if (tail == 0) {
+        tail = 1;
+        proj_exprs = &proj_op->Expressions();
+        raw_schema = proj_op->InputSchema();
+        fallback_project = stream->operators.back();
+      }
+    } else if (const auto* filter_op = dynamic_cast<const FilterOp*>(
+                   stream->operators.back().get());
+               filter_op != nullptr &&
+               SchemasMatchColumns(filter_op->InputSchema(),
+                                   agg_input_schema)) {
+      tail = 1;
+      predicate = filter_op->Predicate();
+      raw_schema = filter_op->InputSchema();
+      fallback_filter = stream->operators.back();
+    }
+  }
+
+  if (predicate && relational_detail::ContainsQuery(predicate)) {
+    return nullptr;
+  }
+  std::optional<BytecodeProgram> pred_bc;
+  if (predicate) {
+    pred_bc = BytecodeCompiler::Compile(predicate, raw_schema);
+    if (!pred_bc || pred_bc->ResultType() != ValueType::kInt64) {
+      return nullptr;
+    }
+  }
+
+  std::vector<JitStageAggKind> agg_kinds;
+  std::vector<std::optional<BytecodeProgram>> agg_bcs;
+  agg_kinds.reserve(plan.Aggregates().size());
+  agg_bcs.reserve(plan.Aggregates().size());
+  bool all_count_star = true;
+
+  for (const NamedExpression& named : plan.Aggregates()) {
+    if (!named.expression ||
+        named.expression->Type() != TypeTag::kAggregateExp) {
+      return nullptr;
+    }
+    const auto& ae = named.expression->AsAggregateExpression();
+    if (ae.Distinct() || ae.HasWhereFilter() || ae.NeedsGroupContext() ||
+        ae.HasInnerGroupBy() || ae.Having() != AggregateHavingModifier::kNone ||
+        ae.InnerLimit() || !ae.InnerOrderBy().empty() || ae.SecondaryArg() ||
+        !ae.ExtraArgs().empty() || !ae.TrailingArgs().empty()) {
+      return nullptr;
+    }
+    JitStageAggKind kind = JitStageAggKind::kCountStar;
+    switch (ae.GetType()) {
+      case AggregationType::kCount:
+        kind = ae.Child() ? JitStageAggKind::kCountExpr
+                          : JitStageAggKind::kCountStar;
+        break;
+      case AggregationType::kSum:
+        if (!ae.Child()) {
+          return nullptr;
+        }
+        kind = JitStageAggKind::kSumInt64;
+        break;
+      case AggregationType::kMin:
+        if (!ae.Child()) {
+          return nullptr;
+        }
+        kind = JitStageAggKind::kMinInt64;
+        break;
+      case AggregationType::kMax:
+        if (!ae.Child()) {
+          return nullptr;
+        }
+        kind = JitStageAggKind::kMaxInt64;
+        break;
+      default:
+        return nullptr;
+    }
+    agg_kinds.push_back(kind);
+    if (kind == JitStageAggKind::kCountStar) {
+      agg_bcs.emplace_back(std::nullopt);
+      continue;
+    }
+    all_count_star = false;
+    Expression arg = ae.Child();
+    if (proj_exprs != nullptr) {
+      arg = SubstituteProjectColumns(arg, agg_input_schema, *proj_exprs);
+      if (!arg) {
+        return nullptr;
+      }
+    }
+    auto bc = BytecodeCompiler::Compile(arg, raw_schema);
+    if (!bc || bc->ResultType() != ValueType::kInt64) {
+      return nullptr;
+    }
+    agg_bcs.emplace_back(std::move(*bc));
+  }
+
+  // Avoid unnecessary JIT compilation for trivial unfiltered `COUNT(*)` which
+  // already hits `OocGroupAggSink::TryConsumeExactRowCount` in O(1).
+  if (tail == 0 && all_count_star) {
+    return nullptr;
+  }
+
+  std::vector<JitStageAggSpec> specs;
+  specs.reserve(agg_kinds.size());
+  for (size_t i = 0; i < agg_kinds.size(); ++i) {
+    specs.push_back(JitStageAggSpec{
+        .kind = agg_kinds[i],
+        .expr = agg_bcs[i].has_value() ? &*agg_bcs[i] : nullptr,
+    });
+  }
+
+  auto compiled = JitStageProgram::CompileFilterAggregate(
+      pred_bc ? &*pred_bc : nullptr, specs, raw_schema);
+  if (!compiled) {
+    return nullptr;
+  }
+
+  stream->operators.resize(stream->operators.size() - tail);
+  return std::make_shared<OocFusedFilterAggSink>(
+      std::move(*compiled), std::move(agg_kinds), std::move(fallback_filter),
+      std::move(fallback_project), std::move(raw_schema), agg_input_schema,
+      agg_owners, plan.Having(), out_schema, "FusedFilterAgg", plan.ToString());
 }
 
 }  // namespace
@@ -1781,6 +2039,11 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       if (auto fused = TryFuseFilterProjectSum(*agg, out)) {
         return BreakWithSink(graph, out, std::move(fused),
                              "FusedFilterProjectSum", agg->GetSchema());
+      }
+      if (auto fused_stage =
+              TryFuseFilterStageAggregate(*agg, agg_owners, out)) {
+        return BreakWithSink(graph, out, std::move(fused_stage),
+                             "FusedFilterAgg", agg->GetSchema());
       }
       if (agg->GroupKeys().empty() && agg->Aggregates().size() == 1 &&
           agg->Child()->GetSchema().ColumnCount() == 1 &&

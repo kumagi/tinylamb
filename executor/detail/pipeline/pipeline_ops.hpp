@@ -16,6 +16,7 @@
 #include "executor/selection.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
+#include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -221,6 +222,10 @@ class FusedFilterProjectOp final : public PipelineOperator {
   [[nodiscard]] bool EvaluatesExpressions() const noexcept {
     return evaluate_expressions_;
   }
+  [[nodiscard]] bool HasStageJit() const noexcept {
+    return stage_jit_.has_value();
+  }
+  [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
@@ -231,6 +236,8 @@ class FusedFilterProjectOp final : public PipelineOperator {
   }
 
  private:
+  [[nodiscard]] bool TryProcessJit(const DataChunk& input, DataChunk* output);
+
   Expression predicate_;
   std::vector<NamedExpression> expressions_;
   std::vector<size_t> projected_cols_;
@@ -240,6 +247,13 @@ class FusedFilterProjectOp final : public PipelineOperator {
   bool evaluate_expressions_{false};
   std::unique_ptr<Selection> selection_;
   std::unique_ptr<Projection> projection_;
+  std::optional<JitStageProgram> stage_jit_;
+  Schema jit_output_schema_;
+  std::vector<std::vector<uint8_t>> jit_in_nulls_;
+  std::vector<std::vector<int64_t>> jit_out_values_;
+  std::vector<std::vector<uint8_t>> jit_out_nulls_;
+  std::vector<uint8_t> jit_any_nulls_;
+  uint64_t jit_batches_{0};
 };
 
 // Metadata-only pass-through preserving alias boundaries in EXPLAIN trees.

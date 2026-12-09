@@ -3265,6 +3265,329 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
   }
 }
 
+// --- OocFusedFilterAggSink ---
+
+OocFusedFilterAggSink::OocFusedFilterAggSink(
+    JitStageProgram stage_jit, std::vector<JitStageAggKind> agg_kinds,
+    std::shared_ptr<PipelineOperator> fallback_filter,
+    std::shared_ptr<PipelineOperator> fallback_project, Schema raw_input_schema,
+    Schema agg_input_schema, std::vector<Expression> agg_expressions,
+    Expression having_predicate, Schema output_schema, std::string label,
+    std::string explain_header)
+    : stage_jit_(std::move(stage_jit)),
+      agg_kinds_(std::move(agg_kinds)),
+      fallback_filter_(std::move(fallback_filter)),
+      fallback_project_(std::move(fallback_project)),
+      raw_input_schema_(std::move(raw_input_schema)),
+      agg_input_schema_(std::move(agg_input_schema)),
+      aggregate_owners_(std::move(agg_expressions)),
+      having_predicate_(std::move(having_predicate)),
+      output_schema_(std::move(output_schema)),
+      label_(std::move(label)),
+      explain_header_(std::move(explain_header)) {
+  aggregates_.reserve(aggregate_owners_.size());
+  for (const Expression& expr : aggregate_owners_) {
+    aggregates_.push_back(expr ? &expr->AsAggregateExpression() : nullptr);
+  }
+  if (having_predicate_) {
+    having_conjuncts_ = SplitConjuncts(having_predicate_);
+  }
+}
+
+bool OocFusedFilterAggSink::SupportsParallelConsume() const noexcept {
+  if (fallback_filter_ != nullptr && !fallback_filter_->IsParallelSafe()) {
+    return false;
+  }
+  if (fallback_project_ != nullptr && !fallback_project_->IsParallelSafe()) {
+    return false;
+  }
+  return true;
+}
+
+Status OocFusedFilterAggSink::Init(PipelineContext* ctx, size_t worker_count) {
+  worker_count_ = std::max<size_t>(1, worker_count);
+  workers_.clear();
+  workers_.resize(worker_count_);
+  for (size_t i = 0; i < worker_count_; ++i) {
+    WorkerState& w = workers_[i];
+    w.jit_states.assign(agg_kinds_.size(), JitStageAggState{});
+    if (fallback_filter_ != nullptr) {
+      w.filter_op = worker_count_ == 1
+                        ? fallback_filter_
+                        : std::shared_ptr<PipelineOperator>(
+                              fallback_filter_->CloneForWorker());
+      RETURN_IF_FAIL(w.filter_op->Open(ctx));
+    }
+    if (fallback_project_ != nullptr) {
+      w.project_op = worker_count_ == 1
+                         ? fallback_project_
+                         : std::shared_ptr<PipelineOperator>(
+                               fallback_project_->CloneForWorker());
+      RETURN_IF_FAIL(w.project_op->Open(ctx));
+    }
+  }
+  return Status::kSuccess;
+}
+
+bool OocFusedFilterAggSink::TryConsumeJit(WorkerState* w,
+                                          const DataChunk& input) {
+  if (input.ColumnCount() < raw_input_schema_.ColumnCount()) {
+    return false;
+  }
+  const size_t n = input.Size();
+  const auto& refs = stage_jit_.ReferencedColumns();
+  const size_t k = refs.size();
+  if (w->unpacked_nulls.size() < k) {
+    w->unpacked_nulls.resize(k);
+  }
+  std::vector<JitColumnInput> col_inputs(k);
+  for (size_t u = 0; u < k; ++u) {
+    const uint16_t col_idx = refs[u];
+    if (col_idx >= input.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& cv = input.ColumnAt(col_idx);
+    if (cv.Type() != ValueType::kInt64 || cv.IsUnsigned() ||
+        cv.IsHeterogeneous() || cv.IntegerData().size() != n) {
+      return false;
+    }
+    JitColumnInput ci{};
+    ci.values = cv.IntegerData().data();
+    ci.encoding = JitColumnEncoding::kFlat;
+    if (!cv.NullBitmap().empty()) {
+      w->unpacked_nulls[u].resize(n);
+      UnpackNullBitmapToBytes(cv.NullBitmap(), n, w->unpacked_nulls[u].data());
+      ci.nulls = w->unpacked_nulls[u].data();
+      ci.has_nulls = true;
+    } else {
+      ci.nulls = nullptr;
+      ci.has_nulls = false;
+    }
+    col_inputs[u] = ci;
+  }
+  uint64_t selected = 0;
+  if (!stage_jit_.ExecuteFilterAggregate(col_inputs, n, w->jit_states,
+                                         &selected)) {
+    return false;
+  }
+  ++w->jit_batches;
+  return true;
+}
+
+Status OocFusedFilterAggSink::ConsumeFallback(PipelineContext* ctx,
+                                              WorkerState* w,
+                                              const DataChunk& input) {
+  for (const JitStageAggState& st : w->jit_states) {
+    if (st.overflow != 0) {
+      return StatusError(StatusCode::kIsInfinity, "integer overflow on SUM");
+    }
+  }
+  const DataChunk* batch = &input;
+  bool exhausted = false;
+  if (w->filter_op != nullptr) {
+    RETURN_IF_FAIL(
+        w->filter_op->Process(ctx, *batch, &w->selected_chunk, &exhausted));
+    batch = &w->selected_chunk;
+  }
+  if (w->project_op != nullptr) {
+    RETURN_IF_FAIL(
+        w->project_op->Process(ctx, *batch, &w->projected_chunk, &exhausted));
+    batch = &w->projected_chunk;
+  }
+  if (batch->Empty()) {
+    ++w->fallback_batches;
+    return Status::kSuccess;
+  }
+  if (w->fallback_accs.empty()) {
+    w->fallback_accs.reserve(aggregates_.size());
+    for (const AggregateExpression* ae : aggregates_) {
+      w->fallback_accs.emplace_back(ae, &agg_input_schema_);
+    }
+  }
+  for (size_t r = 0; r < batch->Size(); ++r) {
+    const Row row = batch->RowAt(r);
+    for (size_t a = 0; a < aggregates_.size(); ++a) {
+      const AggregateExpression* ae = aggregates_[a];
+      if (ae == nullptr) {
+        continue;
+      }
+      if (agg_kinds_[a] == JitStageAggKind::kCountStar) {
+        RETURN_IF_FAIL(w->fallback_accs[a].Add(Value(int64_t{1})));
+      } else {
+        ASSIGN_OR_RETURN(Value, v,
+                         ae->Child()->TryEvaluate(row, agg_input_schema_));
+        RETURN_IF_FAIL(w->fallback_accs[a].Add(v));
+      }
+    }
+  }
+  w->has_fallback_data = true;
+  ++w->fallback_batches;
+  return Status::kSuccess;
+}
+
+Status OocFusedFilterAggSink::Consume(PipelineContext* ctx, size_t worker_id,
+                                      const DataChunk& input) {
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "fused filter agg worker_id out of range");
+  }
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
+  WorkerState& w = workers_[worker_id];
+  if (TryConsumeJit(&w, input)) {
+    return Status::kSuccess;
+  }
+  return ConsumeFallback(ctx, &w, input);
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocFusedFilterAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
+                                               uint64_t row_count) {
+  if (stage_jit_.HasPredicate() || fallback_filter_ != nullptr ||
+      fallback_project_ != nullptr || agg_kinds_.empty()) {
+    return std::shared_ptr<PipelineSource>(nullptr);
+  }
+  for (JitStageAggKind kind : agg_kinds_) {
+    if (kind != JitStageAggKind::kCountStar) {
+      return std::shared_ptr<PipelineSource>(nullptr);
+    }
+  }
+  if (row_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::shared_ptr<PipelineSource>(nullptr);
+  }
+  std::vector<Value> vals(agg_kinds_.size(),
+                          Value(static_cast<int64_t>(row_count)));
+  Row finished(std::move(vals));
+  if (having_predicate_) {
+    ASSIGN_OR_RETURN(bool, keep,
+                     EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
+                                         output_schema_, finished));
+    if (!keep) {
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
+                                              label_ + "Output"));
+    }
+  }
+  std::vector<Row> out_rows;
+  out_rows.push_back(std::move(finished));
+  return std::shared_ptr<PipelineSource>(std::make_shared<RowVectorSource>(
+      std::move(out_rows), label_ + "Output"));
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> OocFusedFilterAggSink::Finalize(
+    PipelineContext* /*ctx*/) {
+  const size_t a_cnt = agg_kinds_.size();
+  std::vector<JitStageAggState> merged(a_cnt);
+  bool any_fallback = false;
+  jit_batches_ = 0;
+  fallback_batches_ = 0;
+
+  for (const WorkerState& w : workers_) {
+    jit_batches_ += w.jit_batches;
+    fallback_batches_ += w.fallback_batches;
+    any_fallback |= w.has_fallback_data;
+    for (size_t a = 0; a < a_cnt; ++a) {
+      if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged[a],
+                                          w.jit_states[a])) {
+        return StatusError(StatusCode::kIsInfinity, "integer overflow on SUM");
+      }
+    }
+  }
+
+  if (any_fallback) {
+    for (WorkerState& w : workers_) {
+      if (!w.has_fallback_data) {
+        continue;
+      }
+      for (size_t a = 0; a < a_cnt; ++a) {
+        ASSIGN_OR_RETURN(Value, fv, w.fallback_accs[a].TryFinish());
+        JitStageAggState fb_st{};
+        switch (agg_kinds_[a]) {
+          case JitStageAggKind::kCountStar:
+          case JitStageAggKind::kCountExpr: {
+            const int64_t cnt = fv.IsNull() ? 0 : fv.AsInt64();
+            fb_st.value = cnt;
+            fb_st.count = static_cast<uint64_t>(cnt);
+            break;
+          }
+          case JitStageAggKind::kSumInt64:
+          case JitStageAggKind::kMinInt64:
+          case JitStageAggKind::kMaxInt64:
+            if (!fv.IsNull()) {
+              if (fv.type != ValueType::kInt64 || fv.IsUnsigned()) {
+                return StatusError(StatusCode::kInvalidArgument,
+                                   "unexpected non-int64 fallback aggregate");
+              }
+              fb_st.value = fv.AsInt64();
+              fb_st.count = 1;
+            }
+            break;
+        }
+        if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged[a], fb_st)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on SUM");
+        }
+      }
+    }
+  }
+
+  std::vector<Value> values;
+  values.reserve(a_cnt);
+  for (size_t a = 0; a < a_cnt; ++a) {
+    switch (agg_kinds_[a]) {
+      case JitStageAggKind::kCountStar:
+      case JitStageAggKind::kCountExpr:
+        values.emplace_back(merged[a].value);
+        break;
+      case JitStageAggKind::kSumInt64:
+      case JitStageAggKind::kMinInt64:
+      case JitStageAggKind::kMaxInt64:
+        if (merged[a].count == 0) {
+          values.emplace_back();
+        } else {
+          values.emplace_back(merged[a].value);
+        }
+        break;
+    }
+  }
+  workers_.clear();
+
+  Row finished(std::move(values));
+  if (having_predicate_) {
+    ASSIGN_OR_RETURN(bool, keep,
+                     EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
+                                         output_schema_, finished));
+    if (!keep) {
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
+                                              label_ + "Output"));
+    }
+  }
+  std::vector<Row> out_rows;
+  out_rows.push_back(std::move(finished));
+  return std::shared_ptr<PipelineSource>(std::make_shared<RowVectorSource>(
+      std::move(out_rows), label_ + "Output"));
+}
+
+void OocFusedFilterAggSink::Explain(std::ostream& out, int indent) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  out << pad << (explain_header_.empty() ? label_ : explain_header_)
+      << " Aggregate strategy=fused-jit-scalar";
+  if (having_predicate_) {
+    out << " having=" << having_predicate_->ToString();
+  }
+  out << "\n";
+}
+
+void OocFusedFilterAggSink::DumpExplain(std::ostream& out, int indent) const {
+  Explain(out, indent);
+  out << std::string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
+      << " (jit_batches=" << jit_batches_
+      << ", fallback_batches=" << fallback_batches_
+      << ", workers=" << worker_count_ << ")\n";
+}
+
 // --- OocStreamGroupAggSource ---
 
 OocStreamGroupAggSource::OocStreamGroupAggSource(
