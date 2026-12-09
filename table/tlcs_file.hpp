@@ -53,15 +53,14 @@ struct VarcharPeekCompare;
 // On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
 // Default writer reachability (with PaxNative enabled, the default):
 //   - Active default writer tags: kNarrowDict (1), kFor (2, all-NULL /
-//   fallback),
-//     kPaxNativeNumeric (12), kPaxNativeVarChar (13).
-//   - Legacy / fallback writer tags (emitted when
+//     fallback), kPaxNativeNumeric (12), and for VARCHAR/BYTES columns the
+//     strictly smallest among kTemporalText (5), kVarCharFrontDict (6),
+//     kZstdVarChar (10), kPaxNativeVarChar (13), kVarCharPhraseTable (9,
+//     non-Zstd builds), and raw kVarChar (4).
+//   - Legacy / fallback numeric writer tags (emitted when
 //     TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1,
-//     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails;
-//     kVarCharPhraseTable also requires a non-Zstd build): kRawDouble (3),
-//     kVarChar (4), kTemporalText (5), kVarCharFrontDict (6), kBitPackedFor
-//     (7), kXorDouble (8), kVarCharPhraseTable (9), kZstdVarChar (10),
-//     kZstdNumeric (11).
+//     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails):
+//     kRawDouble (3), kBitPackedFor (7), kXorDouble (8), kZstdNumeric (11).
 //   - kConstNull (0): legacy v3 reader-compatible tag and default ColumnMeta
 //     sentinel; the writer encodes all-NULL INT64/DATE blocks as kFor with
 //     for_width=0, while the v3 reader retains full kConstNull decoding.

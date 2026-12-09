@@ -1348,6 +1348,26 @@ bool GroupedPipelineDisabled() noexcept {
   return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
 }
 
+bool GroupedPipelineForced() noexcept {
+  const char* env =
+      ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_GROUPED_PIPELINE");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+bool OocGroupedPipelinePressureActive(
+    bool force_cascades_grouped_route) noexcept {
+  if (force_cascades_grouped_route) {
+    return true;
+  }
+  const char* route = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
+  if (route != nullptr && std::string_view(route) == "cascades") {
+    return true;
+  }
+  const auto& budget = ProcessMemoryBudget::Global();
+  return budget.OpMemoryOverrideBytes() > 0 || budget.AlwaysSpillEnabled() ||
+         budget.Limit() < ProcessMemoryBudget::kDefaultLimitBytes;
+}
+
 bool SingleTableSupportsDefaultGroupedPipeline(const SelectStatement& select,
                                                TransactionContext& ctx,
                                                bool check_order_by) {
@@ -4436,7 +4456,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
            ProcessMemoryBudget::kDefaultLimitBytes);
   const bool single_table_non_tlcs_default =
       PipelineEngineEnabled() && !force_relational_fallback_ &&
-      !GroupedPipelineDisabled() &&
+      !GroupedPipelineDisabled() && GroupedPipelineForced() &&
       SingleTableSupportsDefaultGroupedPipeline(select, ctx,
                                                 /*check_order_by=*/false);
   const bool grouped_pipeline_enabled =
@@ -7111,6 +7131,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         Optimizer::SupportsGrouping(select->GroupBy(), select->SelectList());
     const bool single_table_grouped_pipeline =
         PipelineEngineEnabled() && !GroupedPipelineDisabled() &&
+        (OocGroupedPipelinePressureActive(force_cascades_grouped_route_) ||
+         GroupedPipelineForced()) &&
         select->Sources().size() == 1 && !select->GroupBy().empty() &&
         !select->AsStruct() && !select->IsGroupByAll() &&
         SingleTableSupportsDefaultGroupedPipeline(*select, ctx,

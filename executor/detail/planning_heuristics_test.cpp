@@ -19,6 +19,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "gtest/gtest.h"
 #include "type/column.hpp"
@@ -109,6 +110,56 @@ TEST(PlanningHeuristicsTest, SynthesizeDisjunctEqualityPredicates) {
   std::vector<PredicateInfo> analyzed = AnalyzePredicates(disj, relations);
   std::vector<PredicateInfo> synth =
       SynthesizeDisjunctEqualityPredicates(analyzed, relations);
+  ASSERT_EQ(synth.size(), 1U);
+  EXPECT_EQ(synth[0].sources.size(), 2U);
+}
+
+TEST(PlanningHeuristicsTest, SynthesizeDisjunctEqualityPredicatesWithInClause) {
+  Relation ss;
+  ss.schema = Schema(
+      "store_sales",
+      {Column(ColumnName("store_sales", "ss_addr_sk"), ValueType::kInt64),
+       Column(ColumnName("store_sales", "ss_net_profit"), ValueType::kDouble)});
+  Relation ca;
+  ca.schema = Schema("customer_address",
+                     {Column(ColumnName("customer_address", "ca_address_sk"),
+                             ValueType::kInt64),
+                      Column(ColumnName("customer_address", "ca_country"),
+                             ValueType::kVarChar),
+                      Column(ColumnName("customer_address", "ca_state"),
+                             ValueType::kVarChar)});
+  std::vector<Relation> relations;
+  relations.push_back(std::move(ss));
+  relations.push_back(std::move(ca));
+
+  const Expression eq_addr = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("store_sales", "ss_addr_sk")),
+      BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("customer_address", "ca_address_sk")));
+  const Expression country_us = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("customer_address", "ca_country")),
+      BinaryOperation::kEquals, ConstantValueExp(Value("United States")));
+  const Expression b1 = BinaryExpressionExp(
+      BinaryExpressionExp(eq_addr, BinaryOperation::kAnd, country_us),
+      BinaryOperation::kAnd,
+      InExpressionExp(
+          ColumnValueExp(ColumnName("customer_address", "ca_state")),
+          {ConstantValueExp(Value("TN")), ConstantValueExp(Value("TX")),
+           ConstantValueExp(Value("CA"))}));
+  const Expression b2 = BinaryExpressionExp(
+      BinaryExpressionExp(eq_addr, BinaryOperation::kAnd, country_us),
+      BinaryOperation::kAnd,
+      InExpressionExp(
+          ColumnValueExp(ColumnName("customer_address", "ca_state")),
+          {ConstantValueExp(Value("OH")), ConstantValueExp(Value("MI")),
+           ConstantValueExp(Value("GA"))}));
+  const Expression disj = BinaryExpressionExp(b1, BinaryOperation::kOr, b2);
+
+  const std::vector<PredicateInfo> analyzed =
+      AnalyzePredicates(disj, relations);
+  const std::vector<PredicateInfo> synth =
+      SynthesizeDisjunctEqualityPredicates(analyzed, relations);
+
   ASSERT_EQ(synth.size(), 1U);
   EXPECT_EQ(synth[0].sources.size(), 2U);
 }

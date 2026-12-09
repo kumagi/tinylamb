@@ -410,6 +410,13 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
               return false;
           }
         }
+        if (node->Type() == TypeTag::kInExp) {
+          return true;
+        }
+        if (node->Type() == TypeTag::kFunctionCallExp &&
+            node->AsFunctionCallExpression().FuncName() == "regexp_contains") {
+          return true;
+        }
         return false;
       };
       if (unary.Op() == UnaryOperation::kNot) {
@@ -525,6 +532,14 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
                 default:
                   return false;
               }
+            }
+            if (node->Type() == TypeTag::kInExp) {
+              return true;
+            }
+            if (node->Type() == TypeTag::kFunctionCallExp &&
+                node->AsFunctionCallExpression().FuncName() ==
+                    "regexp_contains") {
+              return true;
             }
             return false;
           };

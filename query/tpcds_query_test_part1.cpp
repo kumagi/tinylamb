@@ -488,4 +488,22 @@ TEST_F(TpcdsQueryTest, Q13OrBranchesInferAllEquijoins) {
   }
 }
 
+TEST_F(TpcdsQueryTest, Q48AndQ13AvoidNestedLoopJoins) {
+  for (const std::string_view name : {"q48", "q13"}) {
+    const auto* const found = std::ranges::find_if(
+        tpcds::kQueries,
+        [name](const tpcds::TpcdsQuery& query) { return query.name == name; });
+    ASSERT_NE(found, tpcds::kQueries.end()) << name;
+
+    const std::string plan =
+        ExplainSql("EXPLAIN ANALYZE " + std::string(found->sql));
+
+    SCOPED_TRACE(name);
+    EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
+    if (plan.find("nested_loop_joins=") != std::string::npos) {
+      EXPECT_NE(plan.find("nested_loop_joins=0"), std::string::npos) << plan;
+    }
+  }
+}
+
 }  // namespace tinylamb
