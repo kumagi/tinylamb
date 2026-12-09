@@ -115,7 +115,7 @@ struct FusedRightCellReader {
       right_locator.WriteValue(rcol, r_idx, scratch);
       return *scratch;
     }
-    return right_ptr->rows[r_idx].values_[rcol];
+    return right_ptr->InMemoryRows()[r_idx].values_[rcol];
   }
 };
 struct PreparedPkCellReader {

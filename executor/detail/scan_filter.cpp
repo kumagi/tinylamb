@@ -3280,11 +3280,12 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
     }
     if (!columnar_filled) {
       bool reserved_dense = false;
-      if (!members->HasSpill() && !members->rows.empty()) {
+      const auto member_rows = members->InMemoryRows();
+      if (!members->HasSpill() && !member_rows.empty()) {
         int64_t min_k = std::numeric_limits<int64_t>::max();
         int64_t max_k = std::numeric_limits<int64_t>::min();
         bool any_k = false;
-        for (const Row& row : members->rows) {
+        for (const Row& row : member_rows) {
           if (!row.values_.empty() && !row.values_[0].IsNull() &&
               (row.values_[0].type == ValueType::kInt64 ||
                row.values_[0].type == ValueType::kDate)) {
@@ -3901,7 +3902,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
         }
       }
     } else {
-      for (const Row& r : cte_rel->rows) {
+      for (const Row& r : cte_rel->InMemoryRows()) {
         record_pair_row(r);
         if (!pair_ok) {
           break;
@@ -3995,7 +3996,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
         }
       }
     } else {
-      for (const Row& r : env.input_relation->rows) {
+      for (const Row& r : env.input_relation->InMemoryRows()) {
         if (probe_idx >= r.values_.size()) {
           domain_ok = false;
           break;
@@ -4159,7 +4160,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
               }
             }
           } else {
-            for (const Row& row : rel.rows) {
+            for (const Row& row : rel.InMemoryRows()) {
               if (proj_key >= row.values_.size() ||
                   proj_wit >= row.values_.size()) {
                 fast_ok = false;
@@ -4257,8 +4258,9 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
     }
     auto minmax_map =
         std::make_shared<FlatIntKeyMap<std::pair<int64_t, int64_t>>>();
-    minmax_map->Reserve(members.rows.size());
-    for (const Row& row : members.rows) {
+    const auto member_rows = members.InMemoryRows();
+    minmax_map->Reserve(member_rows.size());
+    for (const Row& row : member_rows) {
       if (row.values_.size() < 3 || row.values_[0].IsNull() ||
           row.values_[1].IsNull() || row.values_[2].IsNull()) {
         continue;
@@ -4368,7 +4370,7 @@ std::optional<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
             }
           }
         } else {
-          for (const Row& row : members.rows) {
+          for (const Row& row : members.InMemoryRows()) {
             if (row.values_.empty() || row.values_[0].IsNull()) {
               continue;
             }

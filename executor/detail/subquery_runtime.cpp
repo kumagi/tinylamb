@@ -831,10 +831,11 @@ std::shared_ptr<SelectStatement> PushGroupedCteJoinDomains(
               auto loaded = LoadSource(context, part.Sources()[dimension],
                                        nullptr, {}, &projection, &local);
               if (!loaded.HasValue() || loaded.Value().HasSpill() ||
-                  loaded.Value().rows.size() > 100000) {
+                  loaded.Value().HasColumnarOnly() ||
+                  loaded.Value().InMemoryRows().size() > 100000) {
                 return false;
               }
-              for (const auto& row : loaded.Value().rows) {
+              for (const auto& row : loaded.Value().InMemoryRows()) {
                 const auto& value = row[projected];
                 if (value.IsNull()) {
                   continue;
@@ -2904,7 +2905,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
               }
             }
           } else {
-            for (const auto& row : domain->rows) {
+            for (const auto& row : domain->InMemoryRows()) {
               if (!observe_key(row[*offset])) {
                 break;
               }
@@ -3575,7 +3576,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
                         : WorkerScanFilterPrograms{};
         if (workers > 1 && worker_programs.complete) {
           // T4539: nullopt = take the generic path (builder contract).
-          if (!source.EnsureRowsMaterialized().ok()) {
+          if (source.HasColumnarOnly() &&
+              !source.EnsureRowsMaterialized().ok()) {
             return std::nullopt;
           }
           std::vector<BuildWorker> build_workers(workers);
@@ -3588,7 +3590,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           const size_t chunk_count = (build_rows + chunk_rows - 1) / chunk_rows;
           std::mutex build_error_mu;
           std::exception_ptr build_error_ex;
-          const std::vector<Row>& build_vector = source.rows;
+          const std::span<const Row> build_vector = source.InMemoryRows();
           const CompiledScanFilter& shared_filter = local_filter;
           {
             std::vector<std::jthread> threads;
@@ -3958,6 +3960,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         Relation finished;
         finished.schema = Schema("", std::move(columns));
         finished.AddRow(Row(std::move(values)));
+        finished.FreezeSharedRows();
         created->cached_results.emplace(
             key, std::make_shared<Relation>(std::move(finished)));
       };
@@ -4868,15 +4871,14 @@ probe_cached_index:
       const Relation* cached_rel = cached_result->second.get();
       if (cached_rel != nullptr && !cached_rel->HasSpill() &&
           !cached_rel->HasColumnarOnly()) {
+        const std::span<const Row> cached_rows = cached_rel->InMemoryRows();
         if (exists_only && exists_answer != nullptr) {
-          *exists_answer = !cached_rel->rows.empty();
+          *exists_answer = !cached_rows.empty();
           return Relation{};
         }
         if (scalar_answer != nullptr && !statement.AsStruct() &&
-            cached_rel->schema.ColumnCount() == 1 &&
-            cached_rel->rows.size() <= 1) {
-          *scalar_answer =
-              cached_rel->rows.empty() ? Value() : cached_rel->rows[0][0];
+            cached_rel->schema.ColumnCount() == 1 && cached_rows.size() <= 1) {
+          *scalar_answer = cached_rows.empty() ? Value() : cached_rows[0][0];
           return Relation{};
         }
       }
@@ -4962,6 +4964,7 @@ probe_cached_index:
         cached_relation->AddRow(
             Row(std::vector<Value>(index->schema.ColumnCount())));
       }
+      cached_relation->FreezeSharedRows();
       index->cached_results.emplace(*cache_key, std::move(cached_relation));
     }
     return make_result(matched);
@@ -5044,6 +5047,7 @@ probe_cached_index:
     }
     return copied.MoveValue();
   }
+  result.FreezeSharedRows();
   auto result_ptr = std::make_shared<Relation>(std::move(result));
   // A nested FinishQuery may have inserted this key while we were computing;
   // make the freshly computed result authoritative rather than silently
@@ -5742,6 +5746,7 @@ const Relation* ExecuteCachedUncorrelated(TransactionContext& context,
     return nullptr;
   }
   auto result = std::make_shared<Relation>(executed.MoveValue());
+  result->FreezeSharedRows();
   if (!ctes.empty()) {
     const auto [iter, inserted] = runtime.cte_subquery_results.try_emplace(
         structural_key,

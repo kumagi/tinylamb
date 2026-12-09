@@ -702,7 +702,8 @@ StatusOr<std::optional<Relation>> TryExecutePostingBandJoinScalarAgg(
           }
         }
       } else {
-        *rows_out = rel.rows;
+        const auto rel_rows = rel.InMemoryRows();
+        rows_out->assign(rel_rows.begin(), rel_rows.end());
       }
       return true;
     }

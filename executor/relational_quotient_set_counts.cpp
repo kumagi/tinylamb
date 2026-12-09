@@ -696,7 +696,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
     const int64_t max_allowed_pk =
         Relation::HasAmpleMemoryBudget() ? 4000000LL : 1000000LL;
     int64_t max_pk = -1;
-    for (const Row& row : dim_rel.rows) {
+    for (const Row& row : dim_rel.InMemoryRows()) {
       if (row.Size() < 1 + uniq_dim_slots.size() || row[0].IsNull() ||
           row[0].type != ValueType::kInt64) {
         return std::optional<Relation>{};
@@ -710,7 +710,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
     if (max_pk >= 0) {
       pk_to_gid.assign(static_cast<size_t>(max_pk) + 1, 0);
       std::vector<Value> key_vals(uniq_dim_slots.size());
-      for (const Row& row : dim_rel.rows) {
+      for (const Row& row : dim_rel.InMemoryRows()) {
         const auto pk = static_cast<size_t>(row[0].value.int_value);
         if (pk_to_gid[pk] != 0) {
           return std::optional<Relation>{};
@@ -949,7 +949,7 @@ StatusOr<std::optional<Relation>> TryExecuteQuotientGidDistinctSetOpCount(
         }
       }
     } else {
-      for (const Row& row : rel.rows) {
+      for (const Row& row : rel.InMemoryRows()) {
         if (fk_slot >= row.Size() || row[fk_slot].IsNull()) {
           continue;
         }

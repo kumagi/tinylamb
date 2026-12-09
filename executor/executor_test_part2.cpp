@@ -538,16 +538,20 @@ TEST_F(ExecutorTest, SequentialMergeJoinEmittedForSmallInputs) {
 }
 
 TEST_F(ExecutorTest, RelationalTruthinessOfBareColumns) {
-  // name (varchar), score (double) and key (int64) are tested for truthiness
-  // directly inside the relational predicate evaluator (relational.cpp Truthy).
-  const auto rows = RelationalRun(
-      *rs_,
+  // #39553: binary AND/OR require BOOL operands per GoogleSQL semantics.
+  TransactionContext ctx = rs_->BeginContext();
+  SqlEngine eng(*rs_);
+  auto prepared = eng.Prepare(
+      ctx,
       "SELECT key FROM SampleTable WHERE (name AND score AND key) OR "
       "key = 5 ORDER BY key;");
-  ASSERT_EQ(rows.size(), 3U);
-  EXPECT_EQ(rows[0][0], Value(1));
-  EXPECT_EQ(rows[1][0], Value(2));
-  EXPECT_EQ(rows[2][0], Value(3));
+  ASSERT_TRUE(prepared.HasValue()) << eng.LastError();
+  Row row;
+  while (prepared.Value()->Next(&row, nullptr)) {
+  }
+  EXPECT_EQ(prepared.Value()->GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 TEST_F(ExecutorTest, RelationalNotEqualsAndLikePredicates) {

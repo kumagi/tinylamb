@@ -1122,7 +1122,8 @@ bool InspectSetTableSide(const std::shared_ptr<const ColumnarTable>& tbl,
 bool InspectColumnarSetInputs(const Relation& left, const Relation& right,
                               SetColumnMetadata* meta) {
   if (left.HasSpill() || right.HasSpill() || !left.rows.empty() ||
-      !right.rows.empty()) {
+      !right.rows.empty() || left.HasSharedRowsOnly() ||
+      right.HasSharedRowsOnly()) {
     return false;
   }
   const size_t ncols = left.schema.ColumnCount();
@@ -2536,7 +2537,7 @@ bool TryColumnarMultiUnion(std::span<Relation*> inputs) {
 
   for (size_t idx = 0; idx < inputs.size(); ++idx) {
     const Relation* rel = inputs[idx];
-    if (rel->HasSpill() || !rel->rows.empty() ||
+    if (rel->HasSpill() || !rel->rows.empty() || rel->HasSharedRowsOnly() ||
         rel->schema.ColumnCount() != ncols) {
       return false;
     }

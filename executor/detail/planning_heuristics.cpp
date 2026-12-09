@@ -633,7 +633,7 @@ StatusOr<bool> HasCollatedJoinColumn(const Relation& relation, size_t column) {
             LooksLikeTimestampText(row[column]));
   };
   if (!relation.HasSpill()) {
-    return std::ranges::any_of(relation.rows, collated);
+    return std::ranges::any_of(relation.InMemoryRows(), collated);
   }
   bool found = false;
   RETURN_IF_FAIL(relation.ForEachRow(
@@ -684,7 +684,7 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
     }
     const bool is_col = rel.HasColumnarOnly();
     const size_t total_rows =
-        is_col ? rel.columnar->total_rows : rel.rows.size();
+        is_col ? rel.columnar->total_rows : rel.InMemoryRows().size();
     if (total_rows == 0) {
       return false;
     }
@@ -746,7 +746,7 @@ bool HasMixedKeySignednessOrType(const Relation& left, const Relation& right,
         return true;
       }
       const Column& expected = rel.schema.GetColumn(col);
-      for (const Row& row : rel.rows) {
+      for (const Row& row : rel.InMemoryRows()) {
         if (col >= row.values_.size()) {
           return true;
         }
@@ -1074,15 +1074,16 @@ void BuildJoinKeyFrequencyMaps(const Relation& right,
       return;
     }
   } else if (maps->build_stride == 1) {
-    for (const Row& row : right.rows) {
+    for (const Row& row : right.InMemoryRows()) {
       add_row(row);
       if (hash_failed) {
         break;
       }
     }
   } else {
-    for (size_t i = 0; i < right.rows.size(); i += maps->build_stride) {
-      add_row(right.rows[i]);
+    const std::span<const Row> right_rows = right.InMemoryRows();
+    for (size_t i = 0; i < right_rows.size(); i += maps->build_stride) {
+      add_row(right_rows[i]);
       if (hash_failed) {
         break;
       }
@@ -1200,12 +1201,13 @@ size_t ProbeJoinEstimate(const Relation& left,
       return std::numeric_limits<size_t>::max();
     }
   } else if (stride == 1) {
-    for (const Row& row : left.rows) {
+    for (const Row& row : left.InMemoryRows()) {
       probe_row(row);
     }
   } else {
-    for (size_t i = 0; i < left.rows.size(); i += stride) {
-      probe_row(left.rows[i]);
+    const std::span<const Row> left_rows = left.InMemoryRows();
+    for (size_t i = 0; i < left_rows.size(); i += stride) {
+      probe_row(left_rows[i]);
     }
   }
   return stride > 1 ? estimate * stride : estimate;
@@ -1412,7 +1414,7 @@ StatusOr<Relation> HybridHashJoin(
     build_estimate =
         std::max(right.EstimatedMemoryBytes(), right.TotalRows() * 128);
   } else {
-    for (const Row& row : right.rows) {
+    for (const Row& row : right.InMemoryRows()) {
       build_estimate += EstimateRowBytes(row) + 64;
     }
   }
@@ -1997,6 +1999,15 @@ bool ShouldHybridJoin(const Relation& left, const Relation& right) {
   if (right.HasColumnarOnly()) {
     estimate =
         right.columnar->total_rows * (right.schema.ColumnCount() * 8 + 64);
+  } else if (right.HasSharedRowsOnly()) {
+    const size_t n = right.shared_rows->rows.size();
+    if (right.shared_rows->reserved_bytes >= n * 16) {
+      estimate = right.shared_rows->reserved_bytes + (n * 64);
+    } else {
+      for (const Row& row : right.shared_rows->rows) {
+        estimate += EstimateRowBytes(row) + 64;
+      }
+    }
   } else if (right.ChargedBytes() >= right.rows.size() * 16) {
     // AddRow already maintains the per-row byte total; avoid re-walking every
     // cell of the build side for each join.  Relations whose rows were

@@ -651,7 +651,7 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
       build_is_identity_1_to_n
           ? identity_dimension_rows
           : (typed_dimension ? dimension_cells.size() / dimension_stride
-                             : dimension.rows.size());
+                             : dimension.InMemoryRows().size());
   struct IntegerCell {
     int64_t value;
     bool null;
@@ -665,7 +665,7 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
       return {.value = dimension_cells[cell],
               .null = dimension_nulls[cell] != 0};
     }
-    const Value& cell = dimension.rows[row][column];
+    const Value& cell = dimension.InMemoryRows()[row][column];
     return {.value = cell.IsNull() ? 0 : cell.value.int_value,
             .null = cell.IsNull()};
   };
@@ -961,7 +961,7 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
   }
   if (!has_dense_rows && !key_counts) {
     buckets.reserve(dimension_rows);
-    for (const Row& row : dimension.rows) {
+    for (const Row& row : dimension.InMemoryRows()) {
       if (!row[keys[0].right].IsNull()) {
         buckets.emplace(row[keys[0].right].value.int_value, &row);
       }
@@ -1619,8 +1619,8 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
             } else {
               const auto [first, last] = buckets.equal_range(key);
               for (auto found = first; found != last; ++found) {
-                accumulate(
-                    static_cast<size_t>(found->second - dimension.rows.data()));
+                accumulate(static_cast<size_t>(
+                    found->second - dimension.InMemoryRows().data()));
               }
             }
           }
@@ -1969,7 +1969,7 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
   const size_t scan_workers = ctx.worker_count;
   const bool debug_fusion = ctx.debug_fusion;
 
-  const size_t total_left = left.rows.size();
+  const size_t total_left = left.InMemoryRows().size();
   const size_t chunk_rows = 8192;
   const size_t chunk_count = (total_left + chunk_rows - 1) / chunk_rows;
 
@@ -4140,7 +4140,7 @@ StatusOr<DistinctLSTableProbeOutcome> TryDistinctLSTableProbe(
         const size_t begin = chunk * chunk_rows;
         const size_t end = std::min(total_left, begin + chunk_rows);
         for (size_t ri = begin; ri < end; ++ri) {
-          const Row& lrow = left.rows[ri];
+          const Row& lrow = left.InMemoryRows()[ri];
           if (!singleton_probe) {
             const Value& jcell = lrow.values_[jk0];
             if (jcell.IsNull() || jcell.IsUnsigned()) {

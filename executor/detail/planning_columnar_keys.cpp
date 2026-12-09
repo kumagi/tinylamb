@@ -52,7 +52,8 @@ int64_t PackedJoinRanges::Encode(const Row& row,
 std::optional<PackedJoinRanges> BuildPackedJoinRanges(
     const Relation& build, const std::vector<slot_t>& columns,
     const std::vector<int64_t>& offsets) {
-  if (build.rows.size() < 1024) {
+  const std::span<const Row> build_rows = build.InMemoryRows();
+  if (build_rows.size() < 1024) {
     return std::nullopt;
   }
   PackedJoinRanges ranges;
@@ -60,7 +61,7 @@ std::optional<PackedJoinRanges> BuildPackedJoinRanges(
   std::array<int64_t, CompositeIntKey::kMaxParts> maxima{};
   maxima.fill(std::numeric_limits<int64_t>::min());
   bool any = false;
-  const size_t n = build.rows.size();
+  const size_t n = build_rows.size();
   const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 8192) : 1;
   if (workers > 1) {
     struct State {
@@ -79,7 +80,7 @@ std::optional<PackedJoinRanges> BuildPackedJoinRanges(
            const size_t end = (n * (w + 1)) / workers;
            State& s = states[w];
            for (size_t i = begin; i < end; ++i) {
-             const Row& row = build.rows[i];
+             const Row& row = build_rows[i];
              if (HasNullKey(row, columns)) {
                continue;
              }
@@ -114,7 +115,7 @@ std::optional<PackedJoinRanges> BuildPackedJoinRanges(
       }
     }
   } else {
-    for (const Row& row : build.rows) {
+    for (const Row& row : build_rows) {
       if (HasNullKey(row, columns)) {
         continue;
       }
@@ -272,10 +273,11 @@ bool CanBorrowJoinKeys(const Relation& a, const Relation& b,
       }
       return true;
     };
-    const size_t n = input.rows.size();
+    const std::span<const Row> in_rows = input.InMemoryRows();
+    const size_t n = in_rows.size();
     const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 8192) : 1;
     if (workers <= 1) {
-      return std::ranges::all_of(input.rows, check_row);
+      return std::ranges::all_of(in_rows, check_row);
     }
     std::atomic<bool> ok{true};
     if (!RunParallelTasks(workers, [&](size_t w) {
@@ -285,7 +287,7 @@ bool CanBorrowJoinKeys(const Relation& a, const Relation& b,
              if ((i & 63) == 0 && !ok.load(std::memory_order_relaxed)) {
                return;
              }
-             if (!check_row(input.rows[i])) {
+             if (!check_row(in_rows[i])) {
                ok.store(false, std::memory_order_relaxed);
                return;
              }

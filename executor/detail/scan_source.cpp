@@ -1745,7 +1745,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
       // Without a row arena this is not a materialized empty relation: rescan
       // the table, independent of its backing format or current row count.
       if (cached_entry && cached_entry->rows.empty() &&
-          !cached_entry->HasSpill() && !cached_entry->HasColumnarOnly()) {
+          !cached_entry->HasSpill() && !cached_entry->HasColumnarOnly() &&
+          !cached_entry->HasSharedRowsOnly()) {
         const auto arena_it =
             context.execution_runtime()->base_relation_arenas.find(cache_key);
         const bool has_arena =
@@ -1777,6 +1778,7 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
       RETURN_IF_FAIL(cached_relation.GetStatus());
       const BaseRelationArena* unboxed_arena = nullptr;
       if (cached_relation.rows.empty() && !cached_relation.HasSpill() &&
+          !cached_relation.HasSharedRowsOnly() &&
           context.execution_runtime() != nullptr) {
         const auto arena_it =
             context.execution_runtime()->base_relation_arenas.find(cache_key);
@@ -1794,6 +1796,11 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             (int_runtime_filter == nullptr || !int_runtime_filter->enabled())) {
           result.SetColumnarTable(cached_relation.columnar,
                                   cached_relation.uniform_cell_types);
+        } else if (cached_relation.HasSharedRowsOnly() &&
+                   (int_runtime_filter == nullptr ||
+                    !int_runtime_filter->enabled())) {
+          result.SetSharedRows(cached_relation.shared_rows,
+                               cached_relation.uniform_cell_types);
         } else if (unboxed_arena != nullptr &&
                    (int_runtime_filter != nullptr &&
                     int_runtime_filter->enabled()) &&
@@ -2108,9 +2115,10 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             col_map.push_back(*found_ci);
           }
           if (all_found) {
-            result.rows.reserve(cached_k.rows.size());
+            const std::span<const Row> cached_rows = cached_k.InMemoryRows();
+            result.rows.reserve(cached_rows.size());
             const size_t ncols = col_map.size();
-            for (const Row& src_row : cached_k.rows) {
+            for (const Row& src_row : cached_rows) {
               Row dst_row;
               dst_row.values_.resize(ncols);
               for (size_t ci = 0; ci < ncols; ++ci) {
@@ -2410,6 +2418,7 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
               shared_base_guard.active = false;
             }
           } else {
+            result.FreezeSharedRows();
             auto cached = std::make_shared<Relation>(std::move(result));
             context.execution_runtime()->base_relations.emplace(cache_key,
                                                                 cached);
@@ -2457,15 +2466,20 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
             }
           }
         } else if (!keyed_cache_key.empty() && !result.HasSpill() &&
-                   !result.HasColumnarOnly() && result.rows.size() <= 65536) {
+                   !result.HasColumnarOnly() &&
+                   result.InMemoryRows().size() <= 65536) {
           auto& slot =
               context.execution_runtime()->base_relations[keyed_cache_key];
           if (slot == nullptr ||
               slot->schema.ColumnCount() < result.schema.ColumnCount()) {
+            result.FreezeSharedRows();
             auto cached =
                 std::make_shared<Relation>(context.execution_runtime());
             cached->schema = result.schema;
-            cached->rows = result.rows;
+            if (result.HasSharedRowsOnly()) {
+              cached->SetSharedRows(result.shared_rows,
+                                    result.uniform_cell_types);
+            }
             slot = std::move(cached);
           }
         }

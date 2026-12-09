@@ -58,6 +58,8 @@ class SpillFile {
     [[nodiscard]] bool IsOpen() const noexcept { return stream_ != nullptr; }
     [[nodiscard]] uint64_t Remaining() const noexcept { return remaining_; }
     [[nodiscard]] Status Next(Row* out, bool* has_row);
+    [[nodiscard]] Status NextPositioned(Row* out, RowPosition* position,
+                                        bool* has_row);
 
    private:
     friend class SpillFile;
@@ -87,6 +89,7 @@ class SpillFile {
   [[nodiscard]] const std::filesystem::path& Path() const { return path_; }
 
   [[nodiscard]] StatusOr<RowReader> OpenRowReader();
+  [[nodiscard]] StatusOr<RowReader> OpenPositionedReader() const;
 
   // Sequential read of all rows (positions ignored if written without them).
   StatusOr<std::vector<Row>> ReadAllRows();

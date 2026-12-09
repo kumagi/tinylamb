@@ -436,9 +436,10 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
     double sum{0.0};
     uint64_t cnt{0};
   };
+  const auto sc_rows = sc_rel.InMemoryRows();
   FlatIntKeyMap<SumCnt> grp_sc;
-  grp_sc.Reserve(std::max<size_t>(16, sc_rel.rows.size() / 4));
-  for (const Row& r : sc_rel.rows) {
+  grp_sc.Reserve(std::max<size_t>(16, sc_rows.size() / 4));
+  for (const Row& r : sc_rows) {
     const Value& kv = r[*key_o];
     const Value& vv = r[*val_o];
     if (kv.IsNull() || vv.IsNull()) {
@@ -458,8 +459,8 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
   // Pass 2: filter sc_rel rows where v <op> ratio * (sum / cnt).
   auto filtered = std::make_shared<Relation>(context.execution_runtime());
   filtered->schema = sc_rel.schema;
-  filtered->rows.reserve(sc_rel.rows.size() / 4);
-  for (Row& r : sc_rel.rows) {
+  filtered->rows.reserve(sc_rows.size() / 4);
+  for (const Row& r : sc_rows) {
     const Value& kv = r[*key_o];
     const Value& vv = r[*val_o];
     if (kv.IsNull() || vv.IsNull()) {
@@ -489,10 +490,11 @@ StatusOr<std::optional<Relation>> TryExecuteTwoPassGroupAvgThreshold(
         break;
     }
     if (keep) {
-      filtered->AddRow(std::move(r));
+      filtered->AddRow(r);
     }
   }
   RETURN_IF_FAIL(filtered->GetStatus());
+  filtered->FreezeSharedRows();
 
   // Bind filtered `sc` into a precomputed CTE and simplify the outer query.
   const std::string cte_name = "__two_pass_avg_sc";

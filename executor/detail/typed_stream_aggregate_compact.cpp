@@ -349,8 +349,8 @@ struct CompactColDict {
     }
   }
 
-  static void FillSlot(Slot& s, size_t h, const std::vector<Row>& rows,
-                       uint32_t r, slot_t col, uint32_t code) noexcept {
+  static void FillSlot(Slot& s, size_t h, std::span<const Row> rows, uint32_t r,
+                       slot_t col, uint32_t code) noexcept {
     FillSlotFromValue(s, h, rows[r][col], code);
   }
 
@@ -381,8 +381,8 @@ struct CompactColDict {
     mask = new_mask;
   }
 
-  uint32_t FindOrInsertCell(const std::vector<Row>& rows, uint32_t r,
-                            slot_t col, const Value& cell) {
+  uint32_t FindOrInsertCell(std::span<const Row> rows, uint32_t r, slot_t col,
+                            const Value& cell) {
     if (cell.IsCaseInsensitive()) {
       saw_ci = true;
     }
@@ -617,7 +617,7 @@ struct CompactColDict {
     return FindOrInsertStableValueImpl<false>(r, tmp, h);
   }
 
-  uint32_t FindOrInsertPrehashed(const std::vector<Row>& rows, uint32_t r,
+  uint32_t FindOrInsertPrehashed(std::span<const Row> rows, uint32_t r,
                                  slot_t col, size_t h, const Value& cell) {
     if (slots.empty()) {
       Init();
@@ -650,7 +650,7 @@ void PopulateLocalOrderedPks(std::vector<size_t>& active_w, size_t active_n,
                              std::vector<std::vector<size_t>>* global_ids,
                              std::vector<const Row*>* borrowed_key_rows,
                              std::vector<uint32_t>* borrowed_key_row_ids,
-                             const std::vector<Row>* input_rows,
+                             std::span<const Row> input_rows,
                              const std::vector<const Row*>* parent_key_rows,
                              const std::vector<uint32_t>* parent_key_row_ids,
                              std::vector<GlobalSourceSlot>* out_src,
@@ -693,7 +693,7 @@ void PopulateLocalOrderedPks(std::vector<size_t>& active_w, size_t active_n,
                                     ? borrowed_key_row_ids->data()
                                     : nullptr;
     GlobalSourceSlot* src_ptr = out_src != nullptr ? out_src->data() : nullptr;
-    const Row* input_ptr = input_rows != nullptr ? input_rows->data() : nullptr;
+    const Row* input_ptr = !input_rows.empty() ? input_rows.data() : nullptr;
     const Row* const* parent_ptr =
         parent_key_rows != nullptr ? parent_key_rows->data() : nullptr;
     const uint32_t* parent_id_ptr =
@@ -798,8 +798,8 @@ void PopulateLocalOrderedPks(std::vector<size_t>& active_w, size_t active_n,
                            .local = static_cast<uint32_t>(local)};
     }
     if (borrowed_key_rows != nullptr) {
-      (*borrowed_key_rows)[global] = input_rows != nullptr
-                                         ? &(*input_rows)[best_r]
+      (*borrowed_key_rows)[global] = !input_rows.empty()
+                                         ? &input_rows[best_r]
                                          : (*parent_key_rows)[best_r];
     }
     if (borrowed_key_row_ids != nullptr) {
@@ -1422,8 +1422,8 @@ StatusOr<bool> TryBuildPackedGroupingSets(
         uint32_t* const out_codes = worker_codes[w][k].data();
         for (size_t lr = tile; lr < tile_end; ++lr) {
           const auto r = static_cast<uint32_t>(begin + lr);
-          out_codes[lr] =
-              dict.FindOrInsertCell(input.rows, r, col, input.rows[r][col]);
+          out_codes[lr] = dict.FindOrInsertCell(input.InMemoryRows(), r, col,
+                                                input.InMemoryRows()[r][col]);
         }
       }
     }
@@ -1479,11 +1479,12 @@ StatusOr<bool> TryBuildPackedGroupingSets(
         for (size_t i = 0; i < ld.reps.size(); ++i) {
           const uint32_t rep = ld.reps[i];
           const size_t h = ld.hashes[i];
-          remap[i] = any_ci
-                         ? global.FindOrInsertCell(input.rows, rep, col,
-                                                   input.rows[rep][col])
-                         : global.FindOrInsertPrehashed(input.rows, rep, col, h,
-                                                        input.rows[rep][col]);
+          remap[i] =
+              any_ci ? global.FindOrInsertCell(input.InMemoryRows(), rep, col,
+                                               input.InMemoryRows()[rep][col])
+                     : global.FindOrInsertPrehashed(
+                           input.InMemoryRows(), rep, col, h,
+                           input.InMemoryRows()[rep][col]);
         }
       }
     }
@@ -1557,7 +1558,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
       }
       columnar->chunks[ci].columns[*item.column].WriteValueInto(lr, &cell);
     } else {
-      cell = input.rows[r][*item.column];
+      cell = input.InMemoryRows()[r][*item.column];
     }
     if (plans[0].slim_kinds[a] == SlimAggKind::kCount) {
       return cell.IsNull() ? Value() : Value(1);
@@ -1598,7 +1599,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
     if (is_columnar) {
       groups[0].borrowed_key_row_ids.push_back(0);
     } else {
-      groups[0].borrowed_key_rows.push_back(input.rows.data());
+      groups[0].borrowed_key_rows.push_back(input.InMemoryRows().data());
     }
     if (exact_partial_merge) {
       std::vector<TypedWorkerGroups> partials(finest_workers);
@@ -1684,7 +1685,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
           }
         } else {
           for (size_t r = 0; r < nrows; ++r) {
-            total += input.rows[r][col].value.double_value;
+            total += input.InMemoryRows()[r][col].value.double_value;
           }
         }
       } else if (use_flat_args) {
@@ -1754,7 +1755,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
       if (is_columnar) {
         groups[s].borrowed_key_row_ids.push_back(0);
       } else {
-        groups[s].borrowed_key_rows.push_back(input.rows.data());
+        groups[s].borrowed_key_rows.push_back(input.InMemoryRows().data());
       }
       coarse_maps[s].assign(1, 0);
     }
@@ -1944,8 +1945,8 @@ StatusOr<bool> TryBuildPackedGroupingSets(
           need_row_groups ? &global_ids : nullptr,
           is_columnar ? nullptr : &finest.borrowed_key_rows,
           is_columnar ? &finest.borrowed_key_row_ids : nullptr,
-          is_columnar ? nullptr : &input.rows, nullptr, nullptr, &global_src,
-          group_pks[0]);
+          is_columnar ? std::span<const Row>{} : input.InMemoryRows(), nullptr,
+          nullptr, &global_src, group_pks[0]);
     }
     std::vector<uint64_t>().swap(packed_all);
     if (total_groups > 0) {
@@ -2009,7 +2010,7 @@ StatusOr<bool> TryBuildPackedGroupingSets(
         if (is_columnar) {
           finest.borrowed_key_row_ids[r] = static_cast<uint32_t>(r);
         } else {
-          finest.borrowed_key_rows[r] = &input.rows[r];
+          finest.borrowed_key_rows[r] = &input.InMemoryRows()[r];
         }
         add_finite_sum(finest, r, direct_arg_at(r, 0, &chunk_hint));
         if (need_row_groups) {
@@ -2161,7 +2162,8 @@ StatusOr<bool> TryBuildPackedGroupingSets(
         PopulateLocalOrderedPks(
             c_active_w, c_active_w.size(), c_first, c_pks, &c_global_ids,
             is_columnar ? nullptr : &groups[s].borrowed_key_rows,
-            is_columnar ? &groups[s].borrowed_key_row_ids : nullptr, nullptr,
+            is_columnar ? &groups[s].borrowed_key_row_ids : nullptr,
+            std::span<const Row>{},
             is_columnar ? nullptr : &groups[parent].borrowed_key_rows,
             is_columnar ? &groups[parent].borrowed_key_row_ids : nullptr,
             nullptr, group_pks[s]);
@@ -4672,8 +4674,8 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
     const Relation& input,
     const std::vector<const AggregateExpression*>& aggregates,
     const CteMap& ctes) {
-  if (input.HasSpill() || input.rows.empty() || aggregates.empty() ||
-      input.rows.size() > static_cast<size_t>(INT64_MAX) ||
+  if (input.HasSpill() || input.InMemoryRows().empty() || aggregates.empty() ||
+      input.InMemoryRows().size() > static_cast<size_t>(INT64_MAX) ||
       !statement.OrderBy().empty() || statement.Distinct() ||
       HasWindowFunctions(statement) ||
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_STATISTICS") !=
@@ -4748,7 +4750,8 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
     }
     add_argument(kind, static_cast<slot_t>(*column), statistical);
   }
-  if (!has_statistics || !std::ranges::all_of(input.rows, [&](const Row& row) {
+  if (!has_statistics ||
+      !std::ranges::all_of(input.InMemoryRows(), [&](const Row& row) {
         return std::ranges::all_of(keys,
                                    [&](slot_t key) {
                                      const auto& value = row[key];
@@ -4781,34 +4784,37 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
     int64_t count{0};
   };
   const size_t bytes_per_row = 192 + (inputs.size() * sizeof(Moments) * 2);
-  if (input.rows.size() > SIZE_MAX / bytes_per_row) {
+  if (input.InMemoryRows().size() > SIZE_MAX / bytes_per_row) {
     return std::optional<Relation>{};
   }
-  auto charge = TryReserveQueryMemory(input.rows.size() * bytes_per_row);
+  auto charge =
+      TryReserveQueryMemory(input.InMemoryRows().size() * bytes_per_row);
   if (!charge) {
     return std::optional<Relation>{};
   }
   const size_t workers =
-      keys.empty() ? 1 : ParallelWorkerCount(input.rows.size() / 8192);
-  std::vector<size_t> hashes(input.rows.size());
+      keys.empty() ? 1
+                   : ParallelWorkerCount(input.InMemoryRows().size() / 8192);
+  std::vector<size_t> hashes(input.InMemoryRows().size());
   std::vector<std::vector<size_t>> partitions(workers);
   if (workers == 1) {
-    for (size_t r = 0; r < input.rows.size(); ++r) {
-      hashes[r] = TypedWorkerGroups::HashRowKey(input.rows[r], keys);
+    for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
+      hashes[r] = TypedWorkerGroups::HashRowKey(input.InMemoryRows()[r], keys);
     }
-    partitions[0].resize(input.rows.size());
+    partitions[0].resize(input.InMemoryRows().size());
     std::iota(partitions[0].begin(), partitions[0].end(), size_t{0});
   } else {
     std::vector<std::vector<std::vector<size_t>>> chunk_buckets(
         workers, std::vector<std::vector<size_t>>(workers));
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-      const size_t begin = (input.rows.size() * w) / workers;
-      const size_t end = (input.rows.size() * (w + 1)) / workers;
+      const size_t begin = (input.InMemoryRows().size() * w) / workers;
+      const size_t end = (input.InMemoryRows().size() * (w + 1)) / workers;
       for (auto& bucket : chunk_buckets[w]) {
         bucket.reserve(((end - begin) / workers) + 16);
       }
       for (size_t r = begin; r < end; ++r) {
-        const size_t h = TypedWorkerGroups::HashRowKey(input.rows[r], keys);
+        const size_t h =
+            TypedWorkerGroups::HashRowKey(input.InMemoryRows()[r], keys);
         hashes[r] = h;
         chunk_buckets[w][h % workers].push_back(r);
       }
@@ -4827,7 +4833,7 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
   }
   std::vector<TypedWorkerGroups> groups(workers);
   std::vector<std::vector<Moments>> moments(workers);
-  std::vector<size_t> first(input.rows.size(), SIZE_MAX);
+  std::vector<size_t> first(input.InMemoryRows().size(), SIZE_MAX);
   for (auto& group : groups) {
     group.Configure(true, keys.size(), 0);
     group.borrowed_key_offsets = &keys;
@@ -4836,7 +4842,7 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
     std::vector<Value> scratch;
     for (const size_t r : partitions[w]) {
       bool inserted = false;
-      const auto& row = input.rows[r];
+      const auto& row = input.InMemoryRows()[r];
       const size_t group = groups[w].FindOrInsertRow(row, keys, {}, &scratch,
                                                      &inserted, hashes[r]);
       if (inserted) {
@@ -4916,7 +4922,7 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
       }
       *agg_slots[a] = std::move(value);
     }
-    Scope scope{.row = &input.rows[r], .schema = &input.schema};
+    Scope scope{.row = &input.InMemoryRows()[r], .schema = &input.schema};
     if (statement.Having()) {
       ASSIGN_OR_RETURN(
           Value, accepted,
@@ -5009,10 +5015,11 @@ StatusOr<std::optional<Relation>> TryCompactStatisticalAggregate(
   RETURN_IF_FAIL(output.GetStatus());
   if (auto* runtime = context.execution_runtime()) {
     runtime->typed_parallel_aggregations += workers > 1 ? 1 : 0;
-    runtime->aggregate_input_rows += input.rows.size();
+    runtime->aggregate_input_rows += input.InMemoryRows().size();
     runtime->aggregate_groups += static_cast<size_t>(std::ranges::count_if(
         first, [](size_t group) { return group != SIZE_MAX; }));
-    runtime->aggregate_updates += input.rows.size() * arguments.size();
+    runtime->aggregate_updates +=
+        input.InMemoryRows().size() * arguments.size();
   }
   return std::optional<Relation>(std::move(output));
 }
@@ -5023,7 +5030,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     const std::vector<const AggregateExpression*>& aggregates) {
   const bool columnar_only = input.HasColumnarOnly();
   if (input.HasSpill() ||
-      (!columnar_only && input.rows.size() != input.TotalRows()) ||
+      (!columnar_only && input.InMemoryRows().size() != input.TotalRows()) ||
       !statement.OrderBy().empty() || HasWindowFunctions(statement)) {
     return std::optional<Relation>{};
   }
@@ -5210,8 +5217,8 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     }
     if (all_fast_cc) {
       const auto started = std::chrono::steady_clock::now();
-      const size_t total_rows =
-          columnar_only ? input.columnar->total_rows : input.rows.size();
+      const size_t total_rows = columnar_only ? input.columnar->total_rows
+                                              : input.InMemoryRows().size();
       std::array<int64_t, 16> totals{};
       totals.fill(0);
       auto eval_op = [](int64_t v, BinaryOperation op,
@@ -5306,7 +5313,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
             const size_t end = (total_rows * (w + 1)) / workers;
             auto& cnts = wcounts[w];
             for (size_t r = begin; r < end; ++r) {
-              const Row& row = input.rows[r];
+              const Row& row = input.InMemoryRows()[r];
               for (size_t a = 0; a < agg_count; ++a) {
                 bool ok = true;
                 for (const auto& cmp : fcases[a]) {
@@ -5418,8 +5425,8 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
        input.schema.GetColumn(plan.key_offsets[0]).Type() == ValueType::kDate);
   groups.Configure(true, plan.key_offsets.size(), plan.aggregates.size());
   const bool borrow_keys =
-      !input.rows.empty() &&
-      std::ranges::all_of(input.rows, [&](const Row& row) {
+      !input.InMemoryRows().empty() &&
+      std::ranges::all_of(input.InMemoryRows(), [&](const Row& row) {
         return std::ranges::all_of(plan.key_offsets, [&](slot_t slot) {
           const auto& value = row[slot];
           return !value.IsCaseInsensitive() && !value.IsUnsigned() &&
@@ -5444,7 +5451,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
   // A scalar aggregate has exactly one state. It does not need to hash the
   // empty key again for each row (notably an AVG over UNION ALL inputs).
   const bool scalar = plan.key_offsets.empty();
-  if (scalar && !input.rows.empty()) {
+  if (scalar && !input.InMemoryRows().empty()) {
     bool inserted = false;
     static_cast<void>(
         groups.FindOrInsert({}, 0, aggregates.size(), aggregates, &inserted));
@@ -5489,10 +5496,11 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
   static const bool partition_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COMPACT_PARTITION_AGG") !=
       nullptr;
-  const size_t partitions = ParallelWorkerCount(input.rows.size() / 8192);
+  const size_t partitions =
+      ParallelWorkerCount(input.InMemoryRows().size() / 8192);
   const bool allow_scalar_parallel =
       scalar && !partition_disabled && plan.slim && partitions > 1 &&
-      input.rows.size() >= 32768 &&
+      input.InMemoryRows().size() >= 32768 &&
       std::ranges::none_of(plan.slim_kinds, [](SlimAggKind kind) {
         return kind == SlimAggKind::kSumInt64 || IsSlimDistinctKind(kind);
       });
@@ -5509,10 +5517,10 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
     std::vector<Status> errors(partitions, Status::kSuccess);
     std::vector<size_t> error_rows(partitions, SIZE_MAX);
     RETURN_IF_FAIL(RunParallelTasks(partitions, [&](size_t p) {
-      const size_t begin = (input.rows.size() * p) / partitions;
-      const size_t end = (input.rows.size() * (p + 1)) / partitions;
+      const size_t begin = (input.InMemoryRows().size() * p) / partitions;
+      const size_t end = (input.InMemoryRows().size() * (p + 1)) / partitions;
       for (size_t r = begin; r < end; ++r) {
-        const Status status = accumulate(local[p], 0, input.rows[r]);
+        const Status status = accumulate(local[p], 0, input.InMemoryRows()[r]);
         if (status != Status::kSuccess) {
           errors[p] = status;
           error_rows[p] = r;
@@ -5555,28 +5563,30 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
   const size_t padding = partitions * 4096 * plan.aggregates.size() * 64;
   auto partition_charge =
       !scalar_parallel_done && !partition_disabled && borrow_keys && !scalar &&
-              plan.slim && partitions > 1 && input.rows.size() >= 32768 &&
-              input.rows.size() <= (SIZE_MAX - padding) / staging_per_row
-          ? TryReserveQueryMemory((input.rows.size() * staging_per_row) +
-                                  padding)
+              plan.slim && partitions > 1 &&
+              input.InMemoryRows().size() >= 32768 &&
+              input.InMemoryRows().size() <=
+                  (SIZE_MAX - padding) / staging_per_row
+          ? TryReserveQueryMemory(
+                (input.InMemoryRows().size() * staging_per_row) + padding)
           : nullptr;
   if (partition_charge) {
     // Each key has one owner; its original row order is retained. This also
     // avoids reassociating floating sums or hiding intermediate overflows.
-    std::vector<size_t> hashes(input.rows.size());
+    std::vector<size_t> hashes(input.InMemoryRows().size());
     RETURN_IF_FAIL(RunParallelTasks(partitions, [&](size_t p) {
-      const size_t begin = input.rows.size() * p / partitions;
-      const size_t end = input.rows.size() * (p + 1) / partitions;
+      const size_t begin = input.InMemoryRows().size() * p / partitions;
+      const size_t end = input.InMemoryRows().size() * (p + 1) / partitions;
       for (size_t r = begin; r < end; ++r) {
-        hashes[r] =
-            TypedWorkerGroups::HashRowKey(input.rows[r], plan.key_offsets);
+        hashes[r] = TypedWorkerGroups::HashRowKey(input.InMemoryRows()[r],
+                                                  plan.key_offsets);
       }
     }));
     std::vector<std::vector<size_t>> rows(partitions);
     for (auto& bucket : rows) {
-      bucket.reserve(input.rows.size() / partitions);
+      bucket.reserve(input.InMemoryRows().size() / partitions);
     }
-    for (size_t r = 0; r < input.rows.size(); ++r) {
+    for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
       rows[hashes[r] % partitions].push_back(r);
     }
     std::vector<TypedWorkerGroups> local(partitions);
@@ -5586,7 +5596,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
       part.int_key = groups.int_key;
       part.borrowed_key_offsets = &plan.key_offsets;
     }
-    std::vector<size_t> first(input.rows.size(), SIZE_MAX);
+    std::vector<size_t> first(input.InMemoryRows().size(), SIZE_MAX);
     std::vector<Status> errors(partitions, Status::kSuccess);
     std::vector<size_t> error_rows(partitions, SIZE_MAX);
     RETURN_IF_FAIL(RunParallelTasks(partitions, [&](size_t p) {
@@ -5594,12 +5604,13 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
       for (const size_t r : rows[p]) {
         bool inserted = false;
         const size_t group =
-            local[p].FindOrInsertRow(input.rows[r], plan.key_offsets,
+            local[p].FindOrInsertRow(input.InMemoryRows()[r], plan.key_offsets,
                                      aggregates, &keys, &inserted, hashes[r]);
         if (inserted) {
           first[r] = group;
         }
-        const Status status = accumulate(local[p], group, input.rows[r]);
+        const Status status =
+            accumulate(local[p], group, input.InMemoryRows()[r]);
         if (status != Status::kSuccess) {
           errors[p] = status;
           error_rows[p] = r;
@@ -5625,7 +5636,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
       auto& part = local[hashes[r] % partitions];
       const size_t source = first[r];
       const size_t group = groups.group_count++;
-      groups.borrowed_key_rows.push_back(&input.rows[r]);
+      groups.borrowed_key_rows.push_back(&input.InMemoryRows()[r]);
       for (size_t a = 0; a < aggregates.size(); ++a) {
         groups.SlimCount(group, a) = part.SlimCount(source, a);
         groups.SlimIntTotal(group, a) = part.SlimIntTotal(source, a);
@@ -5639,7 +5650,7 @@ StatusOr<std::optional<Relation>> TryCompactRelationAggregate(
   } else if (!scalar_parallel_done) {
     std::vector<Value> keys;
     keys.reserve(plan.key_offsets.size());
-    for (const auto& row : input.rows) {
+    for (const auto& row : input.InMemoryRows()) {
       bool inserted = false;
       const size_t group =
           scalar ? 0
@@ -5835,10 +5846,11 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         }
       }
     } else {
-      can_use_slim = std::ranges::all_of(input.rows, [&](const Row& row) {
-        return row[column].IsNull() ||
-               (row[column].type == type && !row[column].IsUnsigned());
-      });
+      can_use_slim =
+          std::ranges::all_of(input.InMemoryRows(), [&](const Row& row) {
+            return row[column].IsNull() ||
+                   (row[column].type == type && !row[column].IsUnsigned());
+          });
     }
   }
   if (can_use_slim && needs_dynamic_sum) {
@@ -5943,7 +5955,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         const size_t begin = (total_rows * w) / check_workers;
         const size_t end = (total_rows * (w + 1)) / check_workers;
         for (size_t r = begin; r < end; ++r) {
-          const Row& row = input.rows[r];
+          const Row& row = input.InMemoryRows()[r];
           for (const slot_t slot : plans[0].key_offsets) {
             const auto& value = row[slot];
             if (value.IsCaseInsensitive() ||
@@ -6106,7 +6118,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       input.columnar->chunks[ci].columns[*item.column].WriteValueInto(lr,
                                                                       &cell);
     } else {
-      cell = input.rows[r][*item.column];
+      cell = input.InMemoryRows()[r][*item.column];
     }
     if (plans[0].slim_kinds[a] == SlimAggKind::kCount) {
       return cell.IsNull() ? Value() : Value(1);
@@ -6450,7 +6462,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }
         } else {
           for (size_t r = begin; r < end; ++r) {
-            const Row& row = input.rows[r];
+            const Row& row = input.InMemoryRows()[r];
             for (size_t a = 0; a < argument_count; ++a) {
               const auto& item = plans[0].aggregates[a];
               const FlatArgMeta& m = metas[a];
@@ -6600,7 +6612,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }
         } else {
           for (size_t r = begin; r < end; ++r) {
-            const Row& row = input.rows[r];
+            const Row& row = input.InMemoryRows()[r];
             for (size_t a = 0; a < argument_count; ++a) {
               const auto& item = plans[0].aggregates[a];
               const Value& cell = row[*item.column];
@@ -6674,7 +6686,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }
         } else {
           for (size_t r = begin; r < end; ++r) {
-            const Row& row = input.rows[r];
+            const Row& row = input.InMemoryRows()[r];
             for (size_t a = 0; a < argument_count; ++a) {
               const auto& item = plans[0].aggregates[a];
               Value value;
@@ -6823,29 +6835,31 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           finest_workers > 1) {
         const size_t bytes_per_row = 256 + (argument_count * 64);
         const size_t padding = finest_workers * 4096 * argument_count * 64;
-        if (input.rows.size() <= (SIZE_MAX - padding) / bytes_per_row) {
+        if (input.InMemoryRows().size() <=
+            (SIZE_MAX - padding) / bytes_per_row) {
           partition_charge = TryReserveQueryMemory(
-              (input.rows.size() * bytes_per_row) + padding);
+              (input.InMemoryRows().size() * bytes_per_row) + padding);
         }
       }
       if (partition_charge) {
         // Assign every key to exactly one worker. Each worker visits its rows
         // in input order, so SUM retains the original per-group operation
         // sequence. Global IDs are rebuilt in first-encounter order afterward.
-        std::vector<size_t> hashes(input.rows.size());
+        std::vector<size_t> hashes(input.InMemoryRows().size());
         std::vector<std::vector<std::vector<size_t>>> chunk_buckets(
             finest_workers, std::vector<std::vector<size_t>>(finest_workers));
         RETURN_IF_FAIL(RunParallelTasks(finest_workers, [&](size_t w) {
-          const size_t chunk = input.rows.size() / finest_workers;
+          const size_t chunk = input.InMemoryRows().size() / finest_workers;
           const size_t begin = w * chunk;
-          const size_t end =
-              w + 1 == finest_workers ? input.rows.size() : begin + chunk;
+          const size_t end = w + 1 == finest_workers
+                                 ? input.InMemoryRows().size()
+                                 : begin + chunk;
           for (auto& bucket : chunk_buckets[w]) {
             bucket.reserve(((end - begin) / finest_workers) + 16);
           }
           for (size_t r = begin; r < end; ++r) {
             const size_t h = TypedWorkerGroups::HashRowKey(
-                input.rows[r], plans[0].key_offsets);
+                input.InMemoryRows()[r], plans[0].key_offsets);
             hashes[r] = h;
             chunk_buckets[w][h % finest_workers].push_back(r);
           }
@@ -6858,8 +6872,9 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }
           max_dest_rows = std::max(max_dest_rows, dest_rows);
         }
-        const bool skewed_finest = max_dest_rows * 4 >= input.rows.size() * 3 &&
-                                   input.rows.size() >= finest_workers * 1024;
+        const bool skewed_finest =
+            max_dest_rows * 4 >= input.InMemoryRows().size() * 3 &&
+            input.InMemoryRows().size() >= finest_workers * 1024;
         std::vector<TypedWorkerGroups> partials(finest_workers);
         for (auto& partial : partials) {
           partial.Configure(true, plans[0].key_offsets.size(), argument_count);
@@ -6870,23 +6885,24 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         }
         std::vector<Status> errors(finest_workers, Status::kSuccess);
         std::vector<size_t> error_rows(finest_workers, SIZE_MAX);
-        std::vector<size_t> local_groups(input.rows.size());
+        std::vector<size_t> local_groups(input.InMemoryRows().size());
         std::vector<std::vector<size_t>> first_rows(finest_workers);
         if (skewed_finest) {
           std::vector<std::vector<std::vector<size_t>>>().swap(chunk_buckets);
           RETURN_IF_FAIL(RunParallelTasks(finest_workers, [&](size_t w) {
-            const size_t chunk = input.rows.size() / finest_workers;
+            const size_t chunk = input.InMemoryRows().size() / finest_workers;
             const size_t begin = w * chunk;
-            const size_t end =
-                w + 1 == finest_workers ? input.rows.size() : begin + chunk;
+            const size_t end = w + 1 == finest_workers
+                                   ? input.InMemoryRows().size()
+                                   : begin + chunk;
             auto& partial = partials[w];
             auto& first = first_rows[w];
             std::vector<Value> keys;
             for (size_t r = begin; r < end; ++r) {
               bool inserted = false;
               const size_t group = partial.FindOrInsertRow(
-                  input.rows[r], plans[0].key_offsets, aggregates[0], &keys,
-                  &inserted, hashes[r]);
+                  input.InMemoryRows()[r], plans[0].key_offsets, aggregates[0],
+                  &keys, &inserted, hashes[r]);
               local_groups[r] = group;
               if (inserted) {
                 first.push_back(r);
@@ -6931,7 +6947,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
               const size_t r = first_rows[w][local];
               bool inserted = false;
               const size_t global = finest.FindOrInsertRow(
-                  input.rows[r], plans[0].key_offsets, aggregates[0],
+                  input.InMemoryRows()[r], plans[0].key_offsets, aggregates[0],
                   &fine_keys, &inserted, hashes[r]);
               global_ids[w][local] = global;
               if (can_fold_partials) {
@@ -6951,10 +6967,11 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }
           if (!can_fold_partials) {
             RETURN_IF_FAIL(RunParallelTasks(finest_workers, [&](size_t w) {
-              const size_t chunk = input.rows.size() / finest_workers;
+              const size_t chunk = input.InMemoryRows().size() / finest_workers;
               const size_t begin = w * chunk;
-              const size_t end =
-                  w + 1 == finest_workers ? input.rows.size() : begin + chunk;
+              const size_t end = w + 1 == finest_workers
+                                     ? input.InMemoryRows().size()
+                                     : begin + chunk;
               for (size_t r = begin; r < end; ++r) {
                 row_groups[r] = global_ids[w][local_groups[r]];
               }
@@ -6966,11 +6983,12 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
               if (all_direct_args &&
                   plans[0].aggregates[0].column.has_value()) {
                 const slot_t col = *plans[0].aggregates[0].column;
-                for (size_t r = 0; r < input.rows.size(); ++r) {
-                  totals[rgs[r]] += input.rows[r][col].value.double_value;
+                for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
+                  totals[rgs[r]] +=
+                      input.InMemoryRows()[r][col].value.double_value;
                 }
               } else if (use_flat) {
-                for (size_t r = 0; r < input.rows.size(); ++r) {
+                for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
                   totals[rgs[r]] += flat_double_args[r];
                 }
               } else {
@@ -6985,11 +7003,11 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
             } else if (finite_sum) {
               if (all_direct_args &&
                   plans[0].aggregates[0].column.has_value()) {
-                for (size_t r = 0; r < input.rows.size(); ++r) {
+                for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
                   add_finite_sum(finest, row_groups[r], direct_arg_at(r, 0));
                 }
               } else if (use_flat) {
-                for (size_t r = 0; r < input.rows.size(); ++r) {
+                for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
                   add_finite_sum(
                       finest, row_groups[r],
                       FlatArgToValue(flat_double_args[r], flat_arg_kinds[r]));
@@ -7004,7 +7022,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
                 }
               }
             } else {
-              for (size_t r = 0; r < input.rows.size(); ++r) {
+              for (size_t r = 0; r < input.InMemoryRows().size(); ++r) {
                 for (size_t a = 0; a < argument_count; ++a) {
                   if (use_flat) {
                     const size_t idx = (r * argument_count) + a;
@@ -7041,8 +7059,8 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
               for (const size_t r : chunk_buckets[src][w]) {
                 bool inserted = false;
                 const size_t group = partial.FindOrInsertRow(
-                    input.rows[r], plans[0].key_offsets, aggregates[0], &keys,
-                    &inserted, hashes[r]);
+                    input.InMemoryRows()[r], plans[0].key_offsets,
+                    aggregates[0], &keys, &inserted, hashes[r]);
                 local_groups[r] = group;
                 if (inserted) {
                   first.push_back(r);
@@ -7115,7 +7133,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
               active_w[best_idx] = active_w[--active_n];
             }
             global_ids[best_w][local] = global;
-            finest.borrowed_key_rows[global] = &input.rows[best_r];
+            finest.borrowed_key_rows[global] = &input.InMemoryRows()[best_r];
           }
           RETURN_IF_FAIL(RunParallelTasks(finest_workers, [&](size_t w) {
             auto& partial = partials[w];
@@ -7134,8 +7152,10 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
           }));
           if (!can_fold_partials) {
             RETURN_IF_FAIL(RunParallelTasks(finest_workers, [&](size_t w) {
-              const size_t begin = std::min(input.rows.size(), w * arg_chunk);
-              const size_t end = std::min(input.rows.size(), begin + arg_chunk);
+              const size_t begin =
+                  std::min(input.InMemoryRows().size(), w * arg_chunk);
+              const size_t end =
+                  std::min(input.InMemoryRows().size(), begin + arg_chunk);
               for (size_t r = begin; r < end; ++r) {
                 row_groups[r] =
                     global_ids[hashes[r] % finest_workers][local_groups[r]];
@@ -7145,12 +7165,12 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
         }
       } else {
         std::vector<Value> fine_keys;
-        const size_t nrows = input.rows.size();
+        const size_t nrows = input.InMemoryRows().size();
         for (size_t r = 0; r < nrows; ++r) {
           bool inserted = false;
-          const size_t group =
-              groups[0].FindOrInsertRow(input.rows[r], plans[0].key_offsets,
-                                        aggregates[0], &fine_keys, &inserted);
+          const size_t group = groups[0].FindOrInsertRow(
+              input.InMemoryRows()[r], plans[0].key_offsets, aggregates[0],
+              &fine_keys, &inserted);
           if (!can_fold_partials) {
             row_groups[r] = group;
           }
@@ -7460,7 +7480,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
                 } else {
                   for (size_t r = 0; r < total_rows; ++r) {
                     totals[cgs[rgs[r]]] +=
-                        input.rows[r][col].value.double_value;
+                        input.InMemoryRows()[r][col].value.double_value;
                   }
                 }
               } else if (!flat_double_args.empty()) {
@@ -7624,12 +7644,12 @@ StatusOr<std::optional<std::vector<Relation>>> TryCompactGroupingSets(
       RETURN_IF_FAIL(input.EnsureRowsMaterialized());
     }
     std::vector<size_t> mapping;
-    mapping.reserve(input.rows.size());
+    mapping.reserve(input.InMemoryRows().size());
     std::vector<Value> keys, coarse, values;
     keys.reserve(plans[0].key_offsets.size());
     coarse.reserve(plans[0].key_offsets.size());
     values.reserve(aggregates[0].size());
-    for (const auto& row : input.rows) {
+    for (const auto& row : input.InMemoryRows()) {
       bool inserted = false;
       const size_t finest = groups[0].FindOrInsertRow(
           row, plans[0].key_offsets, aggregates[0], &keys, &inserted);

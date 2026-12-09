@@ -1984,7 +1984,8 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
                                   match_schema, outer, ctes, runtime_filter,
                                   result, error, parallel_filter_disabled);
   }
-  if (parallel_filter_disabled || source.rows.size() < kMinParallelFilterRows) {
+  const std::span<const Row> src_rows = source.InMemoryRows();
+  if (parallel_filter_disabled || src_rows.size() < kMinParallelFilterRows) {
     return false;
   }
   const WorkerScanFilterPrograms programs =
@@ -1995,10 +1996,12 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
   const size_t workers =
       std::min({kMaxParallelFilterWorkers,
                 QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
-                source.rows.size() / 4096});
+                src_rows.size() / 4096});
   if (workers <= 1) {
     return false;
   }
+  const bool can_move =
+      movable_source != nullptr && !movable_source->HasSharedRowsOnly();
   std::vector<Relation> shards(workers);
   struct DeferredRow {
     size_t preceding_rows;
@@ -2009,7 +2012,7 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
   std::atomic<size_t> key_null_rejected{0};
   std::mutex error_mu;
   Status error_ex{Status::kSuccess};
-  const size_t chunk_rows = (source.rows.size() + workers - 1) / workers;
+  const size_t chunk_rows = (src_rows.size() + workers - 1) / workers;
   {
     std::vector<std::jthread> threads;
     threads.reserve(workers);
@@ -2022,9 +2025,9 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
             // order, including rows that need contextual evaluation.
             size_t accepted_rows = 0;
             const size_t begin = w * chunk_rows;
-            const size_t end = std::min(source.rows.size(), begin + chunk_rows);
+            const size_t end = std::min(src_rows.size(), begin + chunk_rows);
             for (size_t i = begin; i < end; ++i) {
-              const Row& row = source.rows[i];
+              const Row& row = src_rows[i];
               if (runtime_filter != nullptr && runtime_filter->enabled() &&
                   runtime_filter->column < row.Count()) {
                 const Value& key = row[runtime_filter->column];
@@ -2043,14 +2046,14 @@ bool TryParallelFilterRows(TransactionContext& context, const Relation& source,
                   break;
                 case 1:
                   ++accepted_rows;
-                  if (movable_source != nullptr) {
+                  if (can_move) {
                     local.AddRow(std::move(movable_source->rows[i]));
                   } else {
                     local.AddRow(row);
                   }
                   break;
                 default:
-                  if (movable_source != nullptr) {
+                  if (can_move) {
                     deferred[w].push_back(
                         {accepted_rows, std::move(movable_source->rows[i])});
                   } else {

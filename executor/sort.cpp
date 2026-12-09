@@ -653,46 +653,38 @@ class KeyOrdering {
 
 class RunReader {
  public:
-  explicit RunReader(const SpillFile& run)
-      : stream_(run.Path(), std::ios::binary | std::ios::in),
-        remaining_(run.Count()) {
-    if (!stream_) {
-      status_ = StatusError(StatusCode::kIOError,
-                            "failed to open spill run: " + run.Path().string());
+  explicit RunReader(const SpillFile& run) {
+    StatusOr<SpillFile::RowReader> opened = run.OpenPositionedReader();
+    if (!opened.HasValue()) {
+      status_ = opened.GetStatus();
       return;
     }
-    uint64_t stored = 0;
-    stream_.read(reinterpret_cast<char*>(&stored), sizeof(stored));
-    if (stream_.gcount() != static_cast<std::streamsize>(sizeof(stored)) ||
-        stored != remaining_) {
-      status_ =
-          StatusError(StatusCode::kCorrupt,
-                      "spill run header mismatch: " + run.Path().string());
-    }
+    reader_ = opened.MoveValue();
   }
 
   [[nodiscard]] Status GetStatus() const { return status_; }
 
   bool Next(PositionedRow* dst) {
-    if (remaining_ == 0 || status_ != Status::kSuccess) {
+    if (status_ != Status::kSuccess) {
       return false;
     }
     Row row;
     RowPosition position;
-    Decoder dec(stream_);
-    dec >> row >> position;
-    if (!stream_) {
-      status_ = StatusError(StatusCode::kCorrupt, "truncated spill run");
+    bool has_row = false;
+    const Status st = reader_.NextPositioned(&row, &position, &has_row);
+    if (st != Status::kSuccess) {
+      status_ = st;
       return false;
     }
-    --remaining_;
+    if (!has_row) {
+      return false;
+    }
     *dst = PositionedRow(std::move(row), position);
     return true;
   }
 
  private:
-  std::ifstream stream_;
-  uint64_t remaining_{0};
+  SpillFile::RowReader reader_;
   Status status_{Status::kSuccess};
 };
 
