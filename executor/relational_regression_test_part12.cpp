@@ -1892,5 +1892,53 @@ TEST_F(RelationalRegressionTest,
   ASSERT_SUCCESS(ctx1.txn_.Abort());
 }
 
+TEST_F(RelationalRegressionTest, SpillJoinAndSortWithValuesLargerThan64KiB) {
+  RelationalRun(*rs_, "CREATE TABLE t_big_l (k INT64, body STRING);");
+  RelationalRun(*rs_, "CREATE TABLE t_big_r (k INT64, body STRING);");
+  const std::string big_a(100 * 1024, 'a');
+  const std::string big_b(100 * 1024, 'b');
+  {
+    auto ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, ctx.GetTable("t_big_l"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, ctx.GetTable("t_big_r"));
+    for (int64_t i = 0; i < 6; ++i) {
+      ASSERT_SUCCESS(
+          tl->Insert(
+                ctx.txn_,
+                Row({Value(i), Value(std::string(i % 2 == 0 ? big_a : big_b))}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          tr->Insert(
+                ctx.txn_,
+                Row({Value(i), Value(std::string(i % 2 == 0 ? big_b : big_a))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Force relational spill path with a tiny memory budget so both partitioned
+  // hash join and sort spill rows containing 100 KiB resolved values (#38861).
+  auto& qmb = QueryMemoryBudget::Global();
+  const size_t prev_limit = qmb.Limit();
+  struct RestoreQmb {
+    QueryMemoryBudget* budget;
+    size_t prev;
+    ~RestoreQmb() { budget->ResetForTest(prev); }
+  } restore_qmb{&qmb, prev_limit};
+  qmb.ResetForTest(256ULL << 10, /*isolate_from_process=*/true);
+  const auto rows = RelationalRun(*rs_,
+                                  "SELECT l.k, LENGTH(l.body), LENGTH(r.body) "
+                                  "FROM t_big_l l JOIN t_big_r r ON l.k = r.k "
+                                  "ORDER BY l.k DESC;",
+                                  /*force_relational=*/true);
+
+  ASSERT_EQ(rows.size(), 6U);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(5 - i)));
+    EXPECT_EQ(rows[i][1], Value(int64_t{100 * 1024}));
+    EXPECT_EQ(rows[i][2], Value(int64_t{100 * 1024}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
