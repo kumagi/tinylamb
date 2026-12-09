@@ -101,19 +101,15 @@ include される瞬間に `check_layering.py` が赤くなる。
 全ソースの `#include "..."` を抽出し、上記 DAG に対する上向き依存を列挙する。
 
 ```console
-$ python3 scripts/check_layering.py        # 違反があれば VIOLATION を列挙し exit 1
-0 ... ; allowlisted=N                     # 全部許容済みなら exit 0
+$ python3 scripts/check_layering.py        # 違反・無条件禁止・陳腐化 allowlist があれば exit 1
+0 ... ; allowlisted=N                     # 違反・禁止・STALE ALLOWLIST が無ければ exit 0
 $ python3 scripts/check_layering.py --allowlist my_edges.txt
 ```
 
 - `--root DIR`: リポジトリルート指定 (既定: スクリプト位置から自動判定)
 - `--allowlist FILE`: 追加許容エッジ (`src -> include` 行, `#` コメント, fnmatch)
-- 判定ルール: 上位→下位のみ OK。同一バンド (page/recovery/transaction) 内は自由
-- 対象外: `build*`, テスト/ファズ/ベンチ
-  (ファイル名に `_test.`, `_fuzzer`, `_benchmark.` を含むもの — ただし
-  `tinylamb_sql` に組み込まれる 9 本の `query/*_fuzzer.cpp` は
-  `scripts/check_layering.py` の `PRODUCTION_FUZZERS` に登録されており
-  例外として通常ソース同様に検査される), `main.cpp`
+- 判定ルール: 上位→下位のみ OK。同一バンド (page/recovery/transaction) 内は自由。ただし `FORBIDDEN_PATTERNS`（現行は `expression/* -> database/*`）は層の順位にかかわらず無条件禁止であり、`DEFAULT_ALLOWLIST` や `--allowlist` でも抑止できない。また、実コードに一致しなくなった陳腐化 allowlist エントリが残っているだけでも `STALE ALLOWLIST` として exit 1 で失敗する
+- 対象外: `build*`（`build`, `build-*`, `build_*`, `build.*`, `cmake-build-*`）, `benchmark/` ツリー全体（ファイル名によらず）, `scripts/`, `docs/`, `.git/`, テスト/ファズ/ベンチ（ファイル名に `_test.`, `_test_`, `_fuzzer`, `_benchmark.` を含むもの — ただし `tinylamb_sql` に組み込まれる 9 本の `query/*_fuzzer.cpp` は `scripts/check_layering.py` の `PRODUCTION_FUZZERS` に登録されており例外として通常ソース同様に検査される）, `main.cpp`
 - **運用**: 既知の負債エッジはスクリプト内 `DEFAULT_ALLOWLIST` にコメント付きで
   許容している。修正が完了したらその行を削る (潰すごとにリストが減る)。
   新規に赤くなったら、allowlist 追加ではなく層の配置を見直すのが原則。
@@ -134,4 +130,4 @@ $ python3 scripts/check_layering.py --allowlist my_edges.txt
   - `relational->executor=45`, `relational->sql=27`, `executor->sql=6` (V3': statement IR / relational helper 境界)
   - `plan->sql=14`, `plan->executor=2` (`plan/product_plan.cpp`, `plan/implementation_rules.cpp` → `executor/hash_join_mode.hpp`, V4)
   - `common->type=6`, `type->storage=1`, `index->table=4`, `table->expression=7`, `expression->executor=2`
-- **不変条件 lint:** out-of-core 契約（強制予約・全行一括回収・一括読込の許可リスト監視）は `python3 scripts/check_ooc_invariants.py` で併せて検査する（詳細は `scripts/check_layering.py` / `scripts/check_ooc_invariants.py` 参照）。
+- **不変条件 lint:** out-of-core 契約は `python3 scripts/check_ooc_invariants.py` で併せて検査する（強制予約 `forced_reserve`・全行一括回収 `collect`・一括読込 `read_all_rows` の許可リスト監視に加え、`executor/detail/ooc/` および `executor/detail/pipeline/` 配下で予算語彙を持たずに `std::vector<Row>` / `std::vector<DataChunk>` / `DataChunk` 等をメンバ蓄積するファイルを検出する第 4 カテゴリ `grant_blind_rows` を検査。詳細は `scripts/check_ooc_invariants.py` 参照）。

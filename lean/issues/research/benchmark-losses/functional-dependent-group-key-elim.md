@@ -1,6 +1,6 @@
 # 関数従属グループキー `f_j(k)` 除去＋`LIMIT K` 後遅延評価（オーバーフロー安全境界）
 
-**未証明。** `GROUP BY k, k-1, k-2, k-3 ORDER BY COUNT(*) DESC LIMIT K` のように後続キーがすべて先頭キー `k` の決定的純粋関数 `f_j(k)` であるとき、全入力行が符号付き 64-bit 安全域（`int64Min + 3 ≤ k ≤ int64Max`）を満たすなら、`k` だけで集約・Top-K 抽出した後に最終 `≤ K` 件へ `(k-1, k-2, k-3)` を付与しても完全同値であることを検証する（範囲外データを含む場合に無検査遅延するとエラー隠蔽バグが起きる反例付き）。
+**反証済み（[`ResearchProofs/FunctionalDependentGroupKeyElim.lean`](../../../TinylambOpt/ResearchProofs/FunctionalDependentGroupKeyElim.lean) の `theorem disproof : ¬ Goal`）。** `GROUP BY k, k-1, k-2, k-3 ORDER BY COUNT(*) DESC LIMIT K` のように後続キーがすべて先頭キー `k` の決定的純粋関数 `f_j(k)` であるとき、全入力行が符号付き 64-bit 安全域（`int64Min + 3 ≤ k ≤ int64Max`）を満たすなら、`k` だけで集約・Top-K 抽出した後に最終 `≤ K` 件へ `(k-1, k-2, k-3)` を付与しても完全同値であることを検証する（範囲外データを含む場合に無検査遅延するとエラー隠蔽バグが起きる反例付き）。なお提出型 `Goal` の第 1 連言は `Int` 全域を許すため `lim = 1, rows = [int64Max + 1]` で反証されている（`refGroupedTopK` は `some` を返す一方、`optKeyOnlyTopK` は `k ≤ int64Max` ガードで `none` を返す）。
 
 ## 対象敗北クエリとボトルネック
 
@@ -8,7 +8,7 @@
 
 ## 提出型
 
-[`FunctionalDependentGroupKeyElim.Goal`](../../../TinylambOpt/ResearchGoals/FunctionalDependentGroupKeyElim.lean) を import し、`theorem sound : TinylambOpt.ResearchGoals.FunctionalDependentGroupKeyElim.Goal` を提出する。
+[`FunctionalDependentGroupKeyElim.Goal`](../../../TinylambOpt/ResearchGoals/FunctionalDependentGroupKeyElim.lean) は反証済みのため `theorem sound : Goal` は存在せず、[`ResearchProofs/FunctionalDependentGroupKeyElim.lean`](../../../TinylambOpt/ResearchProofs/FunctionalDependentGroupKeyElim.lean) に `theorem disproof : ¬ TinylambOpt.ResearchGoals.FunctionalDependentGroupKeyElim.Goal` が登録されている。
 
 `optKeyOnlyTopK lim rows = refGroupedTopK lim rows` の完全一致（オーバーフロー発生時はどちらも `none`）、および安全域検査を外した `badUncheckedDeferTopK` が `int64Min` でオーバーフローを握り潰す存在反例を要求する。
 

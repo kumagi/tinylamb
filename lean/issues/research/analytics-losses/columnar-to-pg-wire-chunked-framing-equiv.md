@@ -1,6 +1,6 @@
 # 列指向結果から PostgreSQL `DataRow` チャンク直列化（Direct Columnar-to-PG-Wire Chunked Framing）
 
-**未証明（実装済み・過去計測メモ）。** 大量行返却クエリ（`H2` 37,709 行・`H4` 29,057 行・`L2` 25,779 行・`B1` 19,646 行）では、PostgreSQL v3 サーバ（Simple Query + Extended Query）の旧 `PullSelectWireChunk` が結果を 1 行ずつ汎用 `Row`（`std::vector<Value>`）へコピーして `DataRow(const Row&)` でテキスト整形していたため、実測時間の **48%〜70%**（`H2` / `H4` / `B1` で +12.8 ms〜+17.5 ms、`L2` で +11.7 ms [28%]）がワイヤ整形＋行変換に費やされていた（現行実装は `AppendDataRowsFromChunk` によるチャンク直接整形および `result_formats` に応じた Text/Binary 両対応を持つ）。列ベクトル（`intCol`, `strCol`）から `Row` を経由せず直接 `DataRow` バイナリフレーム（`'D'` + BE32 フレーム長 + BE16 列数 + BE32 列長/NULL`-1` + バイト列）を `kClientStreamChunkBytes` チャンクに書き出しても、連結されたワイヤバイト列が行実体化版と 1 バイトの狂いもなく完全一致することを検証する。
+**証明済み（実装済み・過去計測メモ；[`ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean`](../../../TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean) の `theorem sound : Goal`）。** 大量行返却クエリ（`H2` 37,709 行・`H4` 29,057 行・`L2` 25,779 行・`B1` 19,646 行）では、PostgreSQL v3 サーバ（Simple Query + Extended Query）の旧 `PullSelectWireChunk` が結果を 1 行ずつ汎用 `Row`（`std::vector<Value>`）へコピーして `DataRow(const Row&)` でテキスト整形していたため、実測時間の **48%〜70%**（`H2` / `H4` / `B1` で +12.8 ms〜+17.5 ms、`L2` で +11.7 ms [28%]）がワイヤ整形＋行変換に費やされていた（現行実装は `AppendDataRowsFromChunk` によるチャンク直接整形および `result_formats` に応じた Text/Binary 両対応を持つ）。列ベクトル（`intCol`, `strCol`）から `Row` を経由せず直接 `DataRow` バイナリフレーム（`'D'` + BE32 フレーム長 + BE16 列数 + BE32 列長/NULL`-1` + バイト列）を `kClientStreamChunkBytes` チャンクに書き出しても、連結されたワイヤバイト列が行実体化版と 1 バイトの狂いもなく完全一致することを検証する。
 
 ## 対象敗北クエリとボトルネック
 

@@ -1,6 +1,6 @@
 # `is_identity_1_to_n` 左表に対する片側ヒストグラム直計算
 
-**未証明。** 左表が `1..N` の連続一意キー（`ColumnSynopsis::is_identity_1_to_n`）である `L LEFT OUTER JOIN (filter R)` 上の 2 段集約 `GROUP BY L.id → COUNT(val) → GROUP BY cnt` は、左表 `L` を一切スキャンせず右表 `R` のみを 1 回走査して `[1..N]` 内の一意キーごとの非 NULL 件数を集計し、`hist(0) = N - nonzeroKeys` を補間するだけで完全同値になることを検証する。
+**証明済み。** 左表が `1..N` の連続一意キー（`ColumnSynopsis::is_identity_1_to_n`）である `L LEFT OUTER JOIN (filter R)` 上の 2 段集約 `GROUP BY L.id → COUNT(val) → GROUP BY cnt` は、左表 `L` を一切スキャンせず右表 `R` のみを 1 回走査して `[1..N]` 内の一意キーごとの非 NULL 件数を集計し、`hist(0) = N - nonzeroKeys` を補間するだけで完全同値になることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

@@ -2,7 +2,7 @@
 
 各提案の証明・反例・実装検証の結果を記録します。全 8 件について sorry なしの
 `theorem sound : Goal` が [`ProposedProofs/`](../../TinylambOpt/ProposedProofs/) に揃っており、
-[`TinylambOpt.lean`](../../TinylambOpt.lean)（Lines 954–961）から import されています。
+[`TinylambOpt.lean`](../../TinylambOpt.lean)（Lines 958–965）から import されています。
 
 | 提案 | 状態 | 証明モジュール |
 | --- | --- | --- |

@@ -23,4 +23,4 @@
 ## 実装との照合先
 
 - `executor/sort.cpp` / `executor/detail/relational_sort_limit.cpp` (`ORDER BY` 実行経路)
-- `lean/TinylambOpt/StableRadix.lean`（既存の部分範囲符号付き安定基数ソートモデル）
+- `lean/TinylambOpt/ResearchGoals/StableRadix.lean`（既存の部分範囲符号付き安定基数ソートモデル、`Goal` 定義）および `lean/TinylambOpt/ResearchProofs/StableRadix.lean`（`theorem sound`）

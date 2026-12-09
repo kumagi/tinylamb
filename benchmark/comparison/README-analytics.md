@@ -91,8 +91,8 @@ python3 benchmark/comparison/analytics_bench.py --report /var/tmp/analytics-sf1
 | `per_query.png` / `.svg` | クエリ単位の内訳 |
 | `dataset/<family>/*.csv` | 合成データ（`\N` がNULL、空文字列は `""`） |
 
-3DBすべてで応答が取れた場合、多重集合比較（整数厳密・浮動小数は
-相対1e-7／絶対0.01の許容）で結果が一致するかも検証します。
+2つ以上のDBで応答が取れた場合（`len(ok) > 1`）、多重集合比較（整数厳密・浮動小数は
+相対1e-7／絶対0.01の許容）で成功エンジン間の結果が一致するかも検証します。
 不一致は `status=mismatch` として保存され、グラフの対象から外れます。
 
 ## 限界
@@ -100,7 +100,7 @@ python3 benchmark/comparison/analytics_bench.py --report /var/tmp/analytics-sf1
 - 実データではないため、真のJOB/CEBの選択率や実世界の相関をそのまま
   再現したものではありません。相関・偏り・NULL・多段結合の「形」を
   再現したエンジニアリング probe です。
-- 主キー／二次索引は張りません。索引選択の比較ではなく、結合順序・
+- TinyLamb・DuckDBでは主キー／二次索引を張らない素の `CREATE TABLE` を使います。ClickHouseはテーブル作成にソートキー指定が必須のため `ENGINE = MergeTree ORDER BY <先頭列>` で作成します（二次索引は張りません）。索引選択の比較ではなく、結合順序・
   基数推定・GROUP BY/JOIN カーネルとメモリ圧力の比較に焦点を当てます。
 - ClickHouse は HTTP経由、tinylamb は PostgreSQL Simple Query（psycopg2）経由、
   DuckDB は組込みAPI経由なので、通信・ドライバ費用は同一ではありません。

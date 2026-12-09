@@ -85,6 +85,50 @@ DistinctPlan::DistinctPlan(Plan child, std::vector<Expression> distinct_on)
       distinct_on_(std::move(distinct_on)),
       stats_(EstimateDistinctPlanStats(child_, distinct_on_)) {}
 
+namespace {
+
+// Pipeline lowering's OocDistinctSink only preserves input sequence across
+// spills when `ChildHasAnyOrder(child)` detects a single-column ordering on an
+// output column. Mirror that probe so DistinctPlan never claims an ordering
+// (such as a computed expression `a + b` or non-default NULLS placement) that
+// a spilled hash-distinct would scramble.
+bool ChildOrderSurvivesSpill(const Plan& child) {
+  if (!child) {
+    return false;
+  }
+  const Schema& schema = child->GetSchema();
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    Expression col = ColumnValueExp(schema.GetColumn(i).Name());
+    if (child->IsOrderedBy({col}, {true}) ||
+        child->IsOrderedBy({col}, {false})) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool DistinctPlan::IsOrderedBy(const std::vector<Expression>& expressions,
+                               const std::vector<bool>& ascending) const {
+  if (expressions.empty()) {
+    return true;
+  }
+  return ChildOrderSurvivesSpill(child_) &&
+         child_->IsOrderedBy(expressions, ascending);
+}
+
+bool DistinctPlan::IsOrderedBy(
+    const std::vector<Expression>& expressions,
+    const std::vector<bool>& ascending,
+    const std::vector<std::optional<bool>>& nulls_first) const {
+  if (expressions.empty()) {
+    return true;
+  }
+  return ChildOrderSurvivesSpill(child_) &&
+         child_->IsOrderedBy(expressions, ascending, nulls_first);
+}
+
 void DistinctPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent)) << "HashDistinct";
   if (!distinct_on_.empty()) {

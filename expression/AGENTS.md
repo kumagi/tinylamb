@@ -5,9 +5,9 @@ JIT are fast paths only — never introduce divergent behavior.
 `differential_test.cpp` pins parity over operators × NULL combinations ×
 edge cases (div-by-zero, `INT64_MIN/-1`, overflow, type mismatch).
 
-Value-context nuance: `bytecode.cpp` deliberately drops 16 rules in `MakeValueRules`
-(`inner_join_not_null_inference` plus 15 boolean-identity / truthiness /
-neutral-constant rules) from the bytecode rewrite set. Those rules are sound only in predicate context; applying
+Value-context nuance: `bytecode.cpp` deliberately drops 18 rules in `MakeValueRules`
+(`inner_join_not_null_inference` plus 17 boolean-identity / truthiness /
+neutral-constant rules, including `de_morgan` and `xor_to_or_and_not`) from the bytecode rewrite set. Those rules are sound only in predicate context; applying
 them to a value-producing expression would return a normalized boolean where
 the AST returns the original value. Excluding them is what keeps bytecode
 values identical to AST values — it is not a divergence from the reference.

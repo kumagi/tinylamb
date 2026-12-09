@@ -21,7 +21,7 @@ cd lean
 ~/.elan/bin/lake build
 ```
 
-- 既定ターゲットの `CheckProofs` は、インポートされたプロジェクトの定理（`theorem`）および `Prop` 型定義（`def`）を全件走査し、`sorryAx` を含む `{propext, Classical.choice, Quot.sound}` および Lean 標準決定手続き由来の `_native.native_decide.ax_*` / `_native.bv_decide.ax_*` 以外の公理に依存する宣言があれば失敗します。また走査件数が 0 件の場合（空のアンブレラ import 等）も失敗します。各定理の保証範囲はその型と仮定で決まります。
+- 既定ターゲット群（`TinylambOpt`, `demo`, `CheckProofs`, `CheckAllGoals`, `flock`）に含まれる `CheckProofs` は、インポートされた `TinylambOpt.*` モジュールの定理（`theorem`）および `Prop` 型定義（`def`）を全件走査し、`sorryAx` を含む `{propext, Classical.choice, Quot.sound}` および Lean 標準決定手続き由来の `_native.native_decide.ax_*` / `_native.bv_decide.ax_*` 以外の公理に依存する宣言があれば失敗します。また走査件数が 0 件の場合（空のアンブレラ import 等）も失敗します。未 import の `TinylambOpt/` 配下モジュールの `sorry` 監査は `lean/scripts/verify_lean_goals.sh`（ステップ `[5/5]` の `lean/scripts/check_unimported_proofs.py`）が行います（なお `flock.*` モジュールは `CheckProofs`・`check_unimported_proofs.py` のいずれの対象にも含まれません）。各定理の保証範囲はその型と仮定で決まります。
 - `CheckStorageExecutionProofs.lean`（`lean/scripts/verify_lean_goals.sh` が `lake env lean CheckStorageExecutionProofs.lean` として実行）は、圧縮・SQL 実行の固定 1,000 件の `Goal` すべてが証明または反証定理で覆われ、余分な公理に依存しないことを検査します。個別結果は [storage-execution-results](issues/research/storage-execution-results/README.md) にあります。
 - わざと誤った書き換えルールを `theorem` として書くと、コンパイルが通らず止まります。
 - **Elaborator 上限オプション方針（`maxHeartbeats` / `maxRecDepth`）**: 新規の証明では `set_option maxHeartbeats 0` や極端な `maxRecDepth` を付けず既定値を使い、追加の予算が必要な宣言に限って有限値を `set_option maxHeartbeats <N> in` 等で局所指定し理由を明記します。既存の生成・調査用モジュールに残るモジュール単位の `maxHeartbeats 0` / `maxRecDepth 10000` は後方互換のため許容しています（これらはエラボレータの計算上限でありカーネルの健全性や `CheckProofs` の公理検査は弱めませんが、非停止タクティクの早期検出のためリファクタリング時に段階的に引き締めます）。

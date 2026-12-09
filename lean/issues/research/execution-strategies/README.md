@@ -1,4 +1,6 @@
-# SQL 実行の高速化に向けた未証明命題（第七波）
+# SQL 実行の高速化に向けた命題（第七波・証明済み）
+
+**更新: 全 100 件の `Goal` について `ResearchProofs/ExecutionStrategies/` 配下に sorry なしの証明が登録され、`TinylambOpt.lean` から import 済み。**
 
 12 分野、100 件の提出型を登録した。以下の各表の左列に `.Goal` を付けると、リンク先の Lean 名前空間内の宣言名になる。たとえば並列マージの提出型は `TinylambOpt.ResearchGoals.OrderedStreams.MergeDiagonal.Goal`。証明を提出するときは従来どおり別モジュールから import できる。各ファイル末尾の `#guard` は小さい入力でモデルの境界動作を検査する。
 

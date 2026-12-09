@@ -1,4 +1,4 @@
-# 敗北クエリ全 66 件の最適化命題（第5波・未証明課題 27 件）
+# 敗北クエリ全 66 件の最適化命題（第5波・27 件：26 件証明済み・1 件反証済み）
 
 **更新: 27 件中 26 件を `theorem sound : Goal` で証明、1 件（functional-dependent-group-key-elim）は反例により `¬ Goal` を登録済み**（[../RESULTS.md](../RESULTS.md) の第五波の項）。
 

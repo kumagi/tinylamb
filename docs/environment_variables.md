@@ -20,7 +20,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_AUTO_TLCS` | Automatic TLCS enablement (`database/database.cpp`, `AutoTlcsEnabled`): on by default when unset/empty; values `0`, `false`, `FALSE`, `off`, `OFF`, `no`, `NO` turn it off. |
 | `TINYLAMB_ANALYZE_AUTO_TLCS` | Allow `ANALYZE` to auto-compact a table to TLCS when nonempty and not starting with `0`; `TINYLAMB_AUTO_TLCS` must also be enabled. |
 | `TINYLAMB_LOG_SEGMENT_BYTES` | WAL segment size override in bytes; values below the 32 KiB page size or invalid values use the 16 MiB default. |
-| `TINYLAMB_CHECKPOINT_SECONDS` | Periodic checkpoint timer interval in seconds passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer; `0` disables the periodic timer, leaving checkpoints driven by LSM compaction / committed-mutation thresholds). |
+| `TINYLAMB_CHECKPOINT_SECONDS` | Periodic checkpoint timer interval in seconds passed from `PageStorage` to `CheckpointManager` (default `10`, parsed integer; `0` disables background checkpointing altogether — `CheckpointManager` returns before starting its worker thread or registering the LSM compaction callback, and `PageStorage::Create` skips `Start()`, leaving only explicit `WriteCheckpoint()` calls and end-of-recovery checkpoints). |
 | `TINYLAMB_WAL_RETENTION_WARN_BYTES` | Warn threshold (bytes; default `64 MiB`; `0` disables the retention warning) for WAL segments pinned by long-running active transactions (`recovery/checkpoint_manager.cpp`). Also sets the background watchdog's WAL-lag checkpoint threshold to half this value (`warn_bytes >= 2 ? warn_bytes / 2 : warn_bytes`, `CheckpointManager::WalLagCheckpointBytes()`); setting `0` therefore does not disable lag checkpointing — it lowers the lag threshold to `0` so the watchdog triggers a checkpoint on every periodic tick while WAL is non-empty. |
 | `TINYLAMB_DISABLE_EOR_CHECKPOINT` | Skip the end-of-recovery checkpoint. |
 | `TINYLAMB_DISABLE_CRC_LANES` | Disable the 8-lane CRC32C kernel. |
@@ -354,7 +354,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_FUZZ_WORK_ROOT` | Working root directory for remote fuzzing (`scripts/remote_fuzz_supervisor.sh`). |
 | `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED` | Allow building unpinned GoogleSQL source revision (`scripts/build_googlesql_parse.sh`). |
 | `TINYLAMB_GOOGLESQL_SRC_DIR` | Override GoogleSQL checkout path (`scripts/build_googlesql_parse.sh`). |
-| `TINYLAMB_GOOGLESQL_VERSION` | Override GoogleSQL git tag/commit (`scripts/build_googlesql_parse.sh`). |
+| `TINYLAMB_GOOGLESQL_VERSION` | Override GoogleSQL git tag/branch (`scripts/build_googlesql_parse.sh`). On a full checkout, the script compares `git describe --tags --exact-match` against this value and fails unless they match or `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED=1` is set (so passing a raw commit hash on a full checkout requires `TINYLAMB_GOOGLESQL_ALLOW_UNPINNED=1`; shallow clones without tag objects skip the comparison). |
 | `TINYLAMB_OCI_DIR` | Remote working directory on OCI fuzz host (`scripts/oci_fuzz.sh`). |
 | `TINYLAMB_OCI_HOST` | SSH target host for OCI fuzzing (`scripts/oci_fuzz.sh`). |
 | `TINYLAMB_OCI_SMALL_DIR` | Remote working directory on small-VM OCI fuzz hosts (`scripts/oci_small_fuzz.sh`). |

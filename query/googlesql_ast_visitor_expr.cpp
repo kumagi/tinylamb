@@ -1437,9 +1437,12 @@ StatusOr<Expression> VisitFunction(
   std::string name = Lower(std::move(hv61807_0));
   if (name == "ucase") {
     name = "upper";
-  }
-  if (name == "lcase") {
+  } else if (name == "safe.ucase") {
+    name = "safe.upper";
+  } else if (name == "lcase") {
     name = "lower";
+  } else if (name == "safe.lcase") {
+    name = "safe.lower";
   }
   // MEDIAN(x) [OVER (...)] ≡ PERCENTILE_CONT(x, 0.5): one alias here makes
   // both the aggregate and window routes reuse the exact interpolation
@@ -1494,29 +1497,36 @@ StatusOr<Expression> VisitFunction(
   const bool first_arg_bytes =
       node.children.size() > 1 && IsBytesAstNode(*node.children[1]);
   if (first_arg_bytes) {
-    if (name == "substr" || name == "substring") {
-      name = "byte_substr";
-    } else if (name == "length" || name == "char_length" ||
-               name == "character_length") {
-      name = "byte_length";
-    } else if (name == "reverse") {
-      name = "byte_reverse";
-    } else if (name == "left") {
-      name = "byte_left";
-    } else if (name == "right") {
-      name = "byte_right";
-    } else if (name == "regexp_instr") {
-      name = "byte_regexp_instr";
-    } else if (name == "regexp_extract_all") {
-      name = "byte_regexp_extract_all";
-    } else if (name == "regexp_match") {
-      name = "byte_regexp_match";
-    } else if (name == "regexp_extract") {
-      name = "byte_regexp_extract";
-    } else if (name == "regexp_replace") {
-      name = "byte_regexp_replace";
-    } else if (name == "strpos") {
-      name = "byte_strpos";
+    const bool is_safe = name.starts_with("safe.") && name.size() > 5;
+    const std::string_view bare =
+        is_safe ? std::string_view(name).substr(5) : std::string_view(name);
+    std::string_view rewritten;
+    if (bare == "substr" || bare == "substring") {
+      rewritten = "byte_substr";
+    } else if (bare == "length" || bare == "char_length" ||
+               bare == "character_length") {
+      rewritten = "byte_length";
+    } else if (bare == "reverse") {
+      rewritten = "byte_reverse";
+    } else if (bare == "left") {
+      rewritten = "byte_left";
+    } else if (bare == "right") {
+      rewritten = "byte_right";
+    } else if (bare == "regexp_instr") {
+      rewritten = "byte_regexp_instr";
+    } else if (bare == "regexp_extract_all") {
+      rewritten = "byte_regexp_extract_all";
+    } else if (bare == "regexp_match") {
+      rewritten = "byte_regexp_match";
+    } else if (bare == "regexp_extract") {
+      rewritten = "byte_regexp_extract";
+    } else if (bare == "regexp_replace") {
+      rewritten = "byte_regexp_replace";
+    } else if (bare == "strpos") {
+      rewritten = "byte_strpos";
+    }
+    if (!rewritten.empty()) {
+      name = (is_safe ? "safe." : "") + std::string(rewritten);
     }
   }
   // BigQuery exposes the DATE parts as plain one-argument functions
@@ -1538,7 +1548,10 @@ StatusOr<Expression> VisitFunction(
           {"weekday", "weekday"},
       };
   {
-    const auto alias = kDatePartFunctionAliases.find(name);
+    const bool is_safe = name.starts_with("safe.") && name.size() > 5;
+    const std::string_view bare =
+        is_safe ? std::string_view(name).substr(5) : std::string_view(name);
+    const auto alias = kDatePartFunctionAliases.find(bare);
     if (alias != kDatePartFunctionAliases.end()) {
       size_t argument_count = 0;
       for (size_t i = 1; i < node.children.size(); ++i) {
@@ -1552,13 +1565,14 @@ StatusOr<Expression> VisitFunction(
         // FROM d)); it must reach its consumer as the "week(<weekday>)"
         // token, not as the one-argument week-number function, whose
         // rewrite resolved the bare weekday as a column.
-        if (alias->first == "week") {
+        if (!is_safe && alias->first == "week") {
           if (auto token = WeekdayDatePartToken(node)) {
             return {ConstantValueExp(Value(std::move(*token)))};
           }
         }
-        if (FindUdf(name) == nullptr) {
-          name = std::string("extract_") + std::string(alias->second);
+        if (FindUdf(std::string(bare)) == nullptr) {
+          name = (is_safe ? "safe.extract_" : "extract_") +
+                 std::string(alias->second);
         }
       }
     }
@@ -3643,6 +3657,40 @@ Value ApplyStructFieldSchemaToValue(  // NOLINT(misc-no-recursion)
 }
 
 Expression ApplyStructFieldSchemaToExpression(  // NOLINT(misc-no-recursion)
+    Expression expr, const std::vector<StructFieldSchema>& schema);
+
+Expression
+ApplyArrayElementStructSchemaToExpression(  // NOLINT(misc-no-recursion)
+    Expression expr, const std::vector<StructFieldSchema>& elem_schema) {
+  if (!expr || elem_schema.empty()) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    const Value& val = expr->AsConstantValue().GetValue();
+    if (val.IsArray()) {
+      std::vector<Value> elems;
+      elems.reserve(val.ArrayElements().size());
+      for (const Value& elem : val.ArrayElements()) {
+        elems.push_back(ApplyStructFieldSchemaToValue(elem, elem_schema));
+      }
+      return ConstantValueExp(
+          Value::Array(std::move(elems), val.ArrayElementSqlType()));
+    }
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kArrayExp) {
+    const auto& arr = expr->AsArrayExpression();
+    std::vector<Expression> elems;
+    elems.reserve(arr.Elements().size());
+    for (const Expression& elem : arr.Elements()) {
+      elems.push_back(ApplyStructFieldSchemaToExpression(elem, elem_schema));
+    }
+    return ArrayExpressionExp(std::move(elems), arr.ElementSqlType());
+  }
+  return expr;
+}
+
+Expression ApplyStructFieldSchemaToExpression(  // NOLINT(misc-no-recursion)
     Expression expr, const std::vector<StructFieldSchema>& schema) {
   if (!expr || schema.empty()) {
     return expr;
@@ -3666,6 +3714,9 @@ Expression ApplyStructFieldSchemaToExpression(  // NOLINT(misc-no-recursion)
         if (!schema[i].subfields.empty()) {
           args[(i * 3) + 1] = ApplyStructFieldSchemaToExpression(
               std::move(args[(i * 3) + 1]), schema[i].subfields);
+        } else if (!schema[i].array_element_subfields.empty()) {
+          args[(i * 3) + 1] = ApplyArrayElementStructSchemaToExpression(
+              std::move(args[(i * 3) + 1]), schema[i].array_element_subfields);
         }
       }
       return FunctionCallExp("__struct_json__", std::move(args));
@@ -3726,12 +3777,17 @@ void AlignAnonymousStructFieldNames(
         head_names.push_back(k);
       }
     }
-    // The head must carry explicit names: anonymous fN keys have nothing to
-    // propagate.
+    // The head must carry at least one explicit name: all-anonymous fN keys
+    // have nothing to propagate.
+    bool any_explicit = false;
     for (size_t i = 0; i < head_names.size(); ++i) {
-      if (head_names[i] == "f" + std::to_string(i + 1)) {
-        return;
+      if (head_names[i] != "f" + std::to_string(i + 1)) {
+        any_explicit = true;
+        break;
       }
+    }
+    if (!any_explicit) {
+      return;
     }
   } else {
     return;
@@ -3790,6 +3846,20 @@ void AlignAnonymousStructFieldNames(
     rebuilt += "}";
     (*elements)[idx] = ConstantValueExp(Value(std::move(rebuilt)));
   }
+}
+
+bool ContainsNonImmutableCall(  // NOLINT(misc-no-recursion)
+    const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kFunctionCallExp &&
+      GetFunctionVolatility(expr->AsFunctionCallExpression().FuncName()) !=
+          Volatility::kImmutable) {
+    return true;
+  }
+  return std::ranges::any_of(ExpressionChildren(expr),
+                             ContainsNonImmutableCall);
 }
 
 }  // namespace
@@ -4964,15 +5034,22 @@ StatusOr<Expression> VisitExpression(
       // unary +/- wrapping them) before strtod loses precision or double-rounds
       // ties (#39082, #39083).
       std::optional<std::string> raw_decimal_literal;
+      auto is_hex_int_literal = [](std::string_view detail) {
+        return detail.size() >= 2 && detail[0] == '0' &&
+               (detail[1] == 'x' || detail[1] == 'X');
+      };
       if (node.children[0]->kind == "FloatLiteral" ||
-          node.children[0]->kind == "IntLiteral") {
+          (node.children[0]->kind == "IntLiteral" &&
+           !is_hex_int_literal(node.children[0]->detail))) {
         raw_decimal_literal = node.children[0]->detail;
       } else if (node.children[0]->kind == "UnaryExpression" &&
                  (node.children[0]->detail == "-" ||
                   node.children[0]->detail == "+") &&
                  node.children[0]->children.size() == 1 &&
                  (node.children[0]->children[0]->kind == "FloatLiteral" ||
-                  node.children[0]->children[0]->kind == "IntLiteral")) {
+                  (node.children[0]->children[0]->kind == "IntLiteral" &&
+                   !is_hex_int_literal(
+                       node.children[0]->children[0]->detail)))) {
         raw_decimal_literal =
             node.children[0]->detail + node.children[0]->children[0]->detail;
       }
@@ -5116,11 +5193,11 @@ StatusOr<Expression> VisitExpression(
         field.folded = Value();
       } else {
         ASSIGN_OR_RETURN(Expression, val_expr, (VisitExpression(*arg_node)));
-        if (val_expr && ContainsVolatileCall(val_expr)) {
-          // A volatile field (RAND(), UUID(), ...) must be drawn per row.
-          // Folding it at visit time would freeze one value for every row and
-          // for every template replay; defer it to runtime like an
-          // unevaluable aggregate/subquery instead.
+        if (val_expr && ContainsNonImmutableCall(val_expr)) {
+          // Volatile (RAND(), UUID(), ...) and stable (CURRENT_TIMESTAMP(),
+          // ...) fields must not be frozen at visit time: volatile calls must
+          // draw per row, and stable calls must pin per statement rather than
+          // freezing across template/plan cache replays.
           field.deferred = WrapIfBooleanForJson(std::move(val_expr), *arg_node);
         } else if (val_expr) {
           StatusOr<Value> v_or = val_expr->TryEvaluate(Row(), Schema());

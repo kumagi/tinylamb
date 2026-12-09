@@ -1,6 +1,6 @@
 # Fubini 総和保存＋誤差帯分類によるスケール閾値 HAVING の厳密再集計絞り込み
 
-**未証明。** 1 回のパスで並列・近似集約したグループ和 `gHat` と全体和 `tHat`（`∑_{g} groupSum(g) = totalSum` による 1 パス計算）に対し、丸め誤差上界 `epsG, epsT` の下で `den * gHat - num * tHat` を誤差帯 `margin = den * epsG + num * epsT` と比較し、帯外（確実通過／確実棄却）のグループについては厳密再計算や全グループソートを省けることを検証する。
+**証明済み。** 1 回のパスで並列・近似集約したグループ和 `gHat` と全体和 `tHat`（`∑_{g} groupSum(g) = totalSum` による 1 パス計算）に対し、丸め誤差上界 `epsG, epsT` の下で `den * gHat - num * tHat` を誤差帯 `margin = den * epsG + num * epsT` と比較し、帯外（確実通過／確実棄却）のグループについては厳密再計算や全グループソートを省けることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

@@ -849,6 +849,11 @@ class SearchEngine {
   [[nodiscard]] bool ExploreLimitReached() const {
     return explore_limit_reached_;
   }
+  // Caps recursive OptimizeGroupImpl evaluations (0 = use default cap).
+  void SetOptimizeStepLimit(size_t limit) { optimize_step_limit_ = limit; }
+  [[nodiscard]] bool OptimizeLimitReached() const {
+    return optimize_limit_reached_;
+  }
   // Number of transformation rules that threw and were contained during the
   // last Explore(); a non-zero value means some alternatives were skipped.
   [[nodiscard]] size_t RuleFailureCount() const { return rule_failure_count_; }
@@ -904,6 +909,9 @@ class SearchEngine {
   size_t steps_{0};
   bool budget_exhausted_{false};
   bool explore_limit_reached_{false};
+  size_t optimize_step_limit_{0};
+  size_t optimize_steps_{0};
+  bool optimize_limit_reached_{false};
   size_t rule_failure_count_{0};
 };
 

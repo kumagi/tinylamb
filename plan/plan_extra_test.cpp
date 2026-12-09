@@ -1303,4 +1303,33 @@ TEST(PlanExtraTest, PlanExtraCoverageBoost) {
   EXPECT_NE(inc_multi.ToString().find("NULLS LAST,<null>"), std::string::npos);
 }
 
+TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
+  Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  Plan leaf = std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
+
+  Expression expr_key = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ColumnValueExp("b"));
+  Plan expr_sorted = MakeSortPlan(leaf,
+                                  {SortKey{.expression = expr_key,
+                                           .ascending = true,
+                                           .nulls_first = std::nullopt,
+                                           .collation = Collation::kNone}},
+                                  10.0);
+  DistinctPlan distinct_over_expr(expr_sorted);
+
+  Expression col_a = ColumnValueExp(schema.GetColumn(0).Name());
+  Plan col_sorted = MakeSortPlan(leaf,
+                                 {SortKey{.expression = col_a,
+                                          .ascending = true,
+                                          .nulls_first = std::nullopt,
+                                          .collation = Collation::kNone}},
+                                 10.0);
+  DistinctPlan distinct_over_col(col_sorted);
+
+  EXPECT_TRUE(expr_sorted->IsOrderedBy({expr_key}, {true}));
+  EXPECT_FALSE(distinct_over_expr.IsOrderedBy({expr_key}, {true}));
+  EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
+}
+
 }  // namespace tinylamb

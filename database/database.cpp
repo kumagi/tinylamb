@@ -1950,6 +1950,24 @@ Status Database::DropTable(TransactionContext& ctx,
           continue;
         }
         if (EqualsIgnoreCase(parent_table, canonical)) {
+          // A child table that ctx.txn_ already dropped earlier in the same
+          // transaction is still committed in fresh_ro, but its incarnation is
+          // drop-pending under ctx.txn_.ID(). Skip it so dropping child then
+          // parent in one transaction (including orphaned temp cleanup on open)
+          // succeeds while concurrent committed FK children still conflict.
+          bool dropped_by_self = false;
+          {
+            std::shared_lock incarnation_lock(table_incarnations_mu_);
+            auto inc_it = table_incarnations_.find(other_schema.Name());
+            if (inc_it != table_incarnations_.end() &&
+                inc_it->second != nullptr && !inc_it->second->IsLive() &&
+                inc_it->second->IsLiveOrDroppedBy(ctx.txn_.ID())) {
+              dropped_by_self = true;
+            }
+          }
+          if (dropped_by_self) {
+            break;
+          }
           return StatusError(StatusCode::kConflicts,
                              "cannot drop table " + canonical +
                                  " because table " +

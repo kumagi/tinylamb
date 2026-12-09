@@ -1,6 +1,6 @@
 # 右辺一意キー `LEFT JOIN` 除去・1-bit マーク化・非等値上界プッシュダウン
 
-**未証明。** 右側の非 NULL 結合キー集合に重複が無いとき (`NonNullKeysNodup R`)、(1) 右側列を参照しない `LEFT OUTER JOIN` は左表そのものに完全除去でき、(2) 右キーの非 NULL 判定 (`r.key IS NOT NULL`) は右ペイロードを読まない 1-bit マーク集合帰属検査に落ち、(3) `l.val < r.val` 型非等値結合は右側最大値 `maxR` による左側事前フィルタ `l.val < maxR` を許すことを検証する。
+**証明済み。** 右側の非 NULL 結合キー集合に重複が無いとき (`NonNullKeysNodup R`)、(1) 右側列を参照しない `LEFT OUTER JOIN` は左表そのものに完全除去でき、(2) 右キーの非 NULL 判定 (`r.key IS NOT NULL`) は右ペイロードを読まない 1-bit マーク集合帰属検査に落ち、(3) `l.val < r.val` 型非等値結合は右側最大値 `maxR` による左側事前フィルタ `l.val < maxR` を許すことを検証する。
 
 ## 対象敗北クエリとボトルネック
 

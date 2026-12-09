@@ -2186,6 +2186,16 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   if (statement.GetSetOperationTree() != nullptr &&
       statement.GetSetOperationTree()->grouped) {
     const SetOperationTree& tree = *statement.GetSetOperationTree();
+    if (tree.first == nullptr) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "grouped set operation tree has null first term");
+    }
+    for (const auto& branch_ptr : tree.branches) {
+      if (branch_ptr == nullptr) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "grouped set operation tree has null branch");
+      }
+    }
     auto apply_pair = [&](Relation left, Relation right,
                           SetOperationKind operation) -> StatusOr<Relation> {
       if (operation == SetOperationKind::kUnionAll &&

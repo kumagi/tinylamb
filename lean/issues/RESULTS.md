@@ -5,7 +5,7 @@
 `issues/README.md` の 30 件について、証明または反例（素朴な lowering が壊れる具体例）を Lean で登録した。
 個々の issue 記述は対応する Lean モジュールの doc コメントへ統合され、個別 `.md` ファイルは削除済み（[README.md](README.md) が一覧）。
 
-パッケージ全体の `sorryAx` 非依存性は `lake build`（既定ターゲット `CheckProofs`）および `lean/scripts/verify_lean_goals.sh` で検査される。`ResearchProofs/FirstKeyBlock.lean` と `ResearchProofs/PackedRadix2x32BatchAgg.lean` も含め `sorry` なしで証明済みである。
+import 済み `TinylambOpt.*` モジュールの `sorryAx` 非依存性は `lake build`（既定ターゲット群に含まれる `CheckProofs`）で検査され、`TinylambOpt/` 配下の未 import モジュール監査は `lean/scripts/verify_lean_goals.sh` のステップ `[5/5]`（`lean/scripts/check_unimported_proofs.py`）で行われる（`flock.*` モジュールはいずれの検査対象にも含まれない）。`ResearchProofs/FirstKeyBlock.lean` と `ResearchProofs/PackedRadix2x32BatchAgg.lean` も含め `sorry` なしで証明済みである。
 
 ```bash
 cd lean && ~/.elan/bin/lake build

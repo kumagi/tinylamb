@@ -8,7 +8,7 @@
   - **P2**: `OpenUnlinkedTempFile` (`common/platform/file_io.*`)、`SpillStore` (`common/spill/spill_store.*`)、`RowBlockCodec` (`type/row_block_codec.*`)、OOC プリミティブ (`executor/detail/ooc/{chunk_codec,spillable_store,external_sorter,recursive_partitioner}.*`)。
   - **P3a / P3b**: パイプライン低下と OOC シンク/ソース（`executor/pipeline_lowering.*`, `query/grouped_pipeline_lowering.*`, `executor/detail/pipeline/ooc_*.cpp`, `executor/foreign_key.*`）。`SqlEngine` は既定で `PipelineLowering`（`TINYLAMB_EXEC_ENGINE != legacy`）を使用。
   - **P4**: `TlcsFile` (`table/tlcs_file.*`) `kFormatVersion = 3`（ディレクトリグループ + paged `Pread` + LRU + per-column synopsis トレーラ。記述時点は v2 だったが現行は v3）、`LSTableStore` (`table/lstable_bridge.*`) の `kColumnar` 予約・回収。
-  - **P5**: `page/page_lsm_store.*` (`EvictedPageTable` 16B、`BoundedFreeIdSet`、`LsmBlockCache`、ストリーミング merge) とチェックポイント `kFuzzyCheckpointVersion = 4` (`page/page_manager.*`)。
+  - **P5**: `page/page_lsm_store.*` (`EvictedPageTable` 16B、`BoundedFreeIdSet`、`LsmBlockCache`、ストリーミング merge) とチェックポイント `kFuzzyCheckpointVersion = 5`（記述時点は v4 だったが現行は v5、`page/page_manager.*`）。
   - **P6a / P6b**: `WalRereadMode`（既定 4 MiB）、`WriteSetSpill`（既定 4096 エントリ）、`VersionSpill`（既定 4 MiB）（`transaction/transaction*.{hpp,cpp}`）、未コミットオーバーレイ `'TUPO'`（`page/page_manager.cpp`）。
   - **検証**: `sql_ooc_fuzzer` (`query/sql_ooc_fuzzer*`, `query/testdata/ooc_regressions/`) および各層単体テスト・規模テスト。
 - 以下 §0〜§8 および付録 A は計画策定時点（2026-11-16）の設計記録として保持する（旧草案へのリンクは整理済み）。

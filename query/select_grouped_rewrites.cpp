@@ -3641,7 +3641,9 @@ bool CollapseSharedUniqueDimAcrossJoinedSubqueries(SelectStatement* outer,
     }
 
     // Abort if any outer expression references an unqualified column that could
-    // have come from a collapsed site's stripped dimension outputs.
+    // have come from a collapsed site's stripped dimension outputs, or contains
+    // a subquery (`kQueryExp`) whose body ReplaceSubExpressions cannot inspect
+    // or rewrite.
     bool unqualified_conflict = false;
     auto rewrite_expr = [&](const Expression& e) -> Expression {
       if (!e) {
@@ -3649,7 +3651,14 @@ bool CollapseSharedUniqueDimAcrossJoinedSubqueries(SelectStatement* outer,
       }
       return ReplaceSubExpressions(
           e, [&](const Expression& node) -> std::optional<Expression> {
-            if (!node || node->Type() != TypeTag::kColumnValue) {
+            if (!node) {
+              return std::nullopt;
+            }
+            if (node->Type() == TypeTag::kQueryExp) {
+              unqualified_conflict = true;
+              return std::nullopt;
+            }
+            if (node->Type() != TypeTag::kColumnValue) {
               return std::nullopt;
             }
             const ColumnName& cn = node->AsColumnValue().GetColumnName();

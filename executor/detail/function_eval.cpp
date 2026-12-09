@@ -2104,7 +2104,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return StatusError(StatusCode::kInvalidArgument,
                          "EXTRACT requires 1 or 2 arguments");
     }
-    if (arguments[0].IsNull()) {
+    if (arguments[0].IsNull() ||
+        (arguments.size() == 2 && arguments[1].IsNull())) {
       return Value();
     }
     if (arguments[0].IsInterval()) {
@@ -2112,9 +2113,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(arguments[0])));
     if (arguments.size() == 2) {
-      if (arguments[1].IsNull()) {
-        return Value();
-      }
       std::string tz_str = raw_str(arguments[1]);
       const bool has_explicit_zone =
           arguments[0].type == ValueType::kVarChar &&
@@ -3250,7 +3248,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     for (size_t i = 1; i < arguments.size(); i += 2) {
       fields.emplace_back(raw_str(arguments[i + 1]), arguments[i]);
     }
-    return Value(ConstructProtoText(type_name, fields));
+    ASSIGN_OR_RETURN(std::string, built,
+                     TryConstructProtoText(type_name, fields));
+    return Value(std::move(built));
   }
   if (name_view == "__value_table_value") {
     if (arguments.size() != 1) {
@@ -3273,13 +3273,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     std::vector<std::pair<std::string, Value>> fields;
     fields.reserve(3);
+    const std::string payload = raw_str(arguments[1]);
     for (const char* field : {"int32_val1", "int32_val2", "str_value"}) {
       Value value;
-      if (TryProtoTextGetField(raw_str(arguments[1]), field, &value)) {
+      ASSIGN_OR_RETURN(bool, found,
+                       TryReadProtoTextField(payload, field, &value));
+      if (found) {
         fields.emplace_back(field, std::move(value));
       }
     }
-    return Value(ConstructProtoText(type_name, fields));
+    ASSIGN_OR_RETURN(std::string, built,
+                     TryConstructProtoText(type_name, fields));
+    return Value(std::move(built));
   }
   if (name_view == "__value_table_proto_existing") {
     if (arguments.size() != 2) {
@@ -3301,11 +3306,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         continue;
       }
       Value value;
-      if (TryProtoTextGetField(payload, field, &value)) {
+      ASSIGN_OR_RETURN(bool, found,
+                       TryReadProtoTextField(payload, field, &value));
+      if (found) {
         fields.emplace_back(field, std::move(value));
       }
     }
-    return Value(ConstructProtoText(type_name, fields));
+    ASSIGN_OR_RETURN(std::string, built,
+                     TryConstructProtoText(type_name, fields));
+    return Value(std::move(built));
   }
   if (name_view == "__proto_set") {
     // Dotted SET targets over proto TEXT columns: (payload, path, new_value).
@@ -3368,7 +3377,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     key_storage.append(extension_name);
     key_storage.push_back(']');
     Value out;
-    if (!TryProtoTextGetField(base, key_storage, &out)) {
+    ASSIGN_OR_RETURN(bool, found,
+                     TryReadProtoTextField(base, key_storage, &out));
+    if (!found) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "extension " + std::string(extension_name) + " not found");
@@ -3470,15 +3481,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           if (!JsonTextToValue(text, &parsed)) {
             return Value();
           }
-          constexpr std::string_view kDateMarker = "__tinylamb_date__:";
-          if (parsed.type == ValueType::kVarChar &&
-              parsed.value.varchar_value.starts_with(kDateMarker)) {
-            ASSIGN_OR_RETURN(
-                Value, date_decoded,
-                (Value::TryDate(std::string(parsed.value.varchar_value)
-                                    .substr(kDateMarker.size()))));
-            parsed = std::move(date_decoded);
-          }
           return parsed;
         }
       }
@@ -3489,15 +3491,6 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         Value parsed;
         if (!JsonTextToValue(members.front().second, &parsed)) {
           return Value();
-        }
-        constexpr std::string_view kDateMarker = "__tinylamb_date__:";
-        if (parsed.type == ValueType::kVarChar &&
-            parsed.value.varchar_value.starts_with(kDateMarker)) {
-          ASSIGN_OR_RETURN(
-              Value, date_decoded,
-              (Value::TryDate(std::string(parsed.value.varchar_value)
-                                  .substr(kDateMarker.size()))));
-          parsed = std::move(date_decoded);
         }
         return parsed;
       }
@@ -3516,7 +3509,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
     }
     // Proto text-format cells (`value: 1`) carry the same field semantics.
-    if (ProtoTextExtractField(object, field_name, &proto_field)) {
+    ASSIGN_OR_RETURN(
+        bool, proto_found,
+        TryProtoTextExtractField(object, field_name, &proto_field));
+    if (proto_found) {
       return proto_field;
     }
     return Value();
@@ -3613,16 +3609,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "field not found: " + field_name);
     }
     std::string s0 = raw_str(arguments[0]);
-    if (s0.find("\x18\x00") != std::string::npos ||
-        (s0.size() >= 2 && s0[0] == '\x18')) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "invalid datetime_micros in proto");
-    }
     std::string field_name = raw_str(arguments[1]);
     // Proto TEXT payloads (non-JSON) resolve through the shared extractor,
     // which also supplies scalar defaults / has_ bits for absent fields.
     Value proto_value;
-    if (TryProtoTextGetField(s0, field_name, &proto_value)) {
+    ASSIGN_OR_RETURN(bool, proto_found,
+                     TryReadProtoTextField(s0, field_name, &proto_value));
+    if (proto_found) {
       return proto_value;
     }
     if (s0.starts_with("{") && s0.ends_with("}")) {
@@ -5275,6 +5268,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_strpos") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_STRPOS requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "STRPOS requires STRING or BYTES arguments");
+    }
     const StringArgView text(arguments[0]);
     const StringArgView needle(arguments[1]);
     if (needle.view.empty()) {
@@ -5569,8 +5576,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 3 && arguments[2].IsNull())) {
       return Value();
     }
-    if ((arguments[0].type != ValueType::kVarChar &&
-         arguments[0].type != ValueType::kBytes) ||
+    if (arguments[0].type != ValueType::kBytes ||
         arguments[1].type != ValueType::kInt64 ||
         (arguments.size() == 3 && arguments[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -5622,6 +5628,10 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "BYTE_REVERSE requires a BYTES argument");
+    }
     std::string s = raw_str(arguments[0]);
     std::reverse(s.begin(), s.end());
     return Value::Bytes(std::move(s));
@@ -5639,6 +5649,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_left") {
+      if (arguments[0].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_LEFT requires a BYTES argument");
+      }
+    } else if (name_view == "utf8_left") {
+      if (arguments[0].type != ValueType::kVarChar) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "UTF8_LEFT requires a STRING argument");
+      }
+    } else if (arguments[0].type != ValueType::kVarChar &&
+               arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LEFT requires a STRING or BYTES argument");
     }
     const std::string s = raw_str(arguments[0]);
     auto to_i64 = [](const Value& v, int64_t def) -> int64_t {
@@ -5674,6 +5699,21 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_right") {
+      if (arguments[0].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_RIGHT requires a BYTES argument");
+      }
+    } else if (name_view == "utf8_right") {
+      if (arguments[0].type != ValueType::kVarChar) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "UTF8_RIGHT requires a STRING argument");
+      }
+    } else if (arguments[0].type != ValueType::kVarChar &&
+               arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RIGHT requires a STRING or BYTES argument");
     }
     const std::string s = raw_str(arguments[0]);
     auto to_i64 = [](const Value& v, int64_t def) -> int64_t {
@@ -6135,11 +6175,26 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_regexp_match") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_MATCH requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_MATCH requires STRING or BYTES arguments");
+    }
     const std::string s = raw_str(arguments[0]);
     const std::string pat = raw_str(arguments[1]);
     try {
       ASSIGN_OR_RETURN(std::regex, re,
-                       name_view == "byte_regexp_match"
+                       (name_view == "byte_regexp_match" ||
+                        arguments[0].type == ValueType::kBytes)
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
       return Value(std::regex_match(s, re));
@@ -6160,6 +6215,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() == 5 && arguments[4].IsNull())) {
       return Value();
     }
+    if (name_view == "byte_regexp_instr") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_INSTR requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_INSTR requires STRING or BYTES arguments");
+    }
     const int64_t position =
         arguments.size() >= 3 ? ToInt64WithText(arguments[2], 1) : 1;
     const int64_t occurrence =
@@ -6170,7 +6239,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         int64_t, match,
         CheckedRegexPosition(raw_str(arguments[0]), raw_str(arguments[1]),
                              position, occurrence, occurrence_position,
-                             name_view == "byte_regexp_instr"));
+                             name_view == "byte_regexp_instr" ||
+                                 arguments[0].type == ValueType::kBytes));
     return Value(match);
   }
 
@@ -6183,11 +6253,27 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_regexp_extract_all") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_EXTRACT_ALL requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "REGEXP_EXTRACT_ALL requires STRING or BYTES arguments");
+    }
     const std::string s = raw_str(arguments[0]);
     const std::string pat = raw_str(arguments[1]);
     try {
       ASSIGN_OR_RETURN(std::regex, re,
-                       name_view == "byte_regexp_extract_all"
+                       (name_view == "byte_regexp_extract_all" ||
+                        arguments[0].type == ValueType::kBytes)
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
       if (re.mark_count() > 1) {
@@ -6237,6 +6323,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         (arguments.size() >= 3 && arguments[2].IsNull()) ||
         (arguments.size() == 4 && arguments[3].IsNull())) {
       return Value();
+    }
+    if (name_view == "byte_regexp_extract") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_EXTRACT requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_EXTRACT requires STRING or BYTES arguments");
     }
     const std::string s = raw_str(arguments[0]);
     const std::string pat = raw_str(arguments[1]);
@@ -6308,6 +6408,24 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() || arguments[1].IsNull() ||
         arguments[2].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_regexp_replace") {
+      if (arguments[0].type != ValueType::kBytes ||
+          (arguments[1].type != ValueType::kBytes &&
+           arguments[1].type != ValueType::kVarChar) ||
+          (arguments[2].type != ValueType::kBytes &&
+           arguments[2].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_REPLACE requires a BYTES argument");
+      }
+    } else if ((arguments[0].type != ValueType::kVarChar &&
+                arguments[0].type != ValueType::kBytes) ||
+               (arguments[1].type != ValueType::kVarChar &&
+                arguments[1].type != ValueType::kBytes) ||
+               (arguments[2].type != ValueType::kVarChar &&
+                arguments[2].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_REPLACE requires STRING or BYTES arguments");
     }
     std::array<std::string, 3> owned;
     std::array<std::string_view, 3> views;
@@ -7886,7 +8004,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "COLLATE requires 2 arguments");
     }
     const Value& v = arguments[0];
-    if (v.IsNull()) {
+    if (v.IsNull() || arguments[1].IsNull()) {
       return Value();
     }
     const std::optional<Collation> spec =
@@ -8604,6 +8722,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull()) {
       return Value();
     }
+    if (arguments[0].type != ValueType::kVarChar &&
+        arguments[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " requires a STRING or BYTES argument");
+    }
     const std::string input = raw_str(arguments[0]);
     if (name_view == "md5") {
       return Value::Bytes(digest::Md5Digest(input));
@@ -8931,6 +9054,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     if (arguments[0].IsNull()) {
       return Value();
+    }
+    if (arguments[0].type != ValueType::kBytes) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "SAFE_CONVERT_BYTES_TO_STRING requires a BYTES argument");
     }
     // The payload is raw bytes: a `\xHH`-shaped byte run is data, not an
     // escape to decode (string-literal escapes are the visitor's job —

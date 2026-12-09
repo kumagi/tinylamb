@@ -4572,10 +4572,14 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           }
           Plan plan = std::make_shared<RelationalPlan>(
               logical.relational_statement, logical.output_schema);
-          return std::vector<PlanAlternative>{
-              PlanAlternative{.plan = std::move(plan),
-                              .local_cost = 1.0,
-                              .estimated_rows = 1.0}};
+          // Opaque undecomposed relational IR leaf: avoid poisoning parent
+          // join/sort/aggregate costing with a 1-row / 1-cost placeholder.
+          constexpr double kOpaqueRelationalEstimatedRows = 1000.0;
+          constexpr double kOpaqueRelationalLocalCost = 10000.0;
+          return std::vector<PlanAlternative>{PlanAlternative{
+              .plan = std::move(plan),
+              .local_cost = kOpaqueRelationalLocalCost,
+              .estimated_rows = kOpaqueRelationalEstimatedRows}};
         },
         c::LogicalOperator::kRelational));
     built.Add(c::ImplementationRule(
@@ -5719,19 +5723,26 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                 ascending = context.query->order_ascending_;
               }
             }
+            const Collation required_collation =
+                CollationFromName(required.collation);
             order_keys.reserve(order_expressions.size());
             for (size_t i = 0; i < order_expressions.size(); ++i) {
+              const std::optional<bool> nulls_first =
+                  i < required.sort_nulls_first.size()
+                      ? required.sort_nulls_first[i]
+                      : std::nullopt;
               order_keys.push_back(SortKey{.expression = order_expressions[i],
                                            .ascending = ascending[i],
-                                           .nulls_first = std::nullopt});
+                                           .nulls_first = nulls_first,
+                                           .collation = required_collation});
             }
           }
-          const cascades::PhysicalProperties binary_order{};
           for (const BestPlan& child : children) {
             Plan plan = child.plan;
             if (!order_expressions.empty() &&
-                (!cascades::SatisfiesOrderingCollation(plan, binary_order) ||
-                 !plan->IsOrderedBy(order_expressions, ascending))) {
+                (!cascades::SatisfiesOrderingCollation(plan, required) ||
+                 !plan->IsOrderedBy(order_expressions, ascending,
+                                    required.sort_nulls_first))) {
               std::vector<SortKey> child_keys;
               child_keys.reserve(order_keys.size());
               for (const SortKey& key : order_keys) {

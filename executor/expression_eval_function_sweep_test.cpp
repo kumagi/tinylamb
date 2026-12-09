@@ -460,8 +460,11 @@ TEST_F(RelationalFunctionSweepTest, RegexpReplacementViewsKeepConversions) {
     EXPECT_EQ(Evaluate("regexp_replace", {Value(std::string("a\0b", 3)),
                                           Value("(a)"), Value(R"(\1$)")}),
               std::make_optional(Value(std::string("a$\0b", 4))));
-    EXPECT_EQ(Evaluate("regexp_replace", {Value(123), Value(2), Value(9)}),
-              std::make_optional(Value("193")));
+    EXPECT_EQ(
+        Evaluate("regexp_replace", {Value("123"), Value("2"), Value("9")}),
+        std::make_optional(Value("193")));
+    EXPECT_FALSE(Evaluate("regexp_replace", {Value(123), Value(2), Value(9)})
+                     .has_value());
     EXPECT_EQ(Evaluate("regexp_replace",
                        {Value("b"), Value("(a)?b"), Value(R"(\1X)")}),
               std::make_optional(Value("X")));
@@ -483,19 +486,17 @@ TEST_F(RelationalFunctionSweepTest, RegexpReplacementViewsKeepConversions) {
 TEST_F(RelationalFunctionSweepTest, SafeConvertBytesToStringKeepsRawBytes) {
   // "\x41\x41\x42" as data is twelve ASCII characters, not "AAB".
   const std::string escaped = R"(\x41\x41\x42)";
-  EXPECT_EQ(
-      Evaluate("safe_convert_bytes_to_string", {Value(std::string(escaped))}),
-      std::make_optional(Value(std::string(escaped))));
+  EXPECT_EQ(Evaluate("safe_convert_bytes_to_string", {Value::Bytes(escaped)}),
+            std::make_optional(Value(std::string(escaped))));
   // Valid multibyte UTF-8 round-trips untouched (all seven bytes: the
   // four-byte astral sequence plus the complete three-byte one).
   const std::string valid = std::string("\xF0\x90\x8C\xBC\xE2\x82\xA1");
-  EXPECT_EQ(
-      Evaluate("safe_convert_bytes_to_string", {Value(std::string(valid))}),
-      std::make_optional(Value(std::string(valid))));
+  EXPECT_EQ(Evaluate("safe_convert_bytes_to_string", {Value::Bytes(valid)}),
+            std::make_optional(Value(std::string(valid))));
   // Invalid sequences (compliance golden b'\xe2\x28\xa1') replace per byte.
   const std::string invalid = std::string("\xE2\x28\xA1", 3);
   const std::optional<Value> replaced =
-      Evaluate("safe_convert_bytes_to_string", {Value(std::string(invalid))});
+      Evaluate("safe_convert_bytes_to_string", {Value::Bytes(invalid)});
   ASSERT_TRUE(replaced.has_value());
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access) harness assumes success
   EXPECT_EQ(replaced->AsStringView(),
@@ -515,31 +516,30 @@ TEST_F(RelationalFunctionSweepTest,
   const std::string surrogate =
       std::string("\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", 9);
   EXPECT_EQ(Evaluate("safe_convert_bytes_to_string",
-                     {Value(std::string("\xED\xA0\x80", 3))}),
+                     {Value::Bytes(std::string("\xED\xA0\x80", 3))}),
             std::make_optional(Value(std::string(surrogate))));
   EXPECT_EQ(Evaluate("safe_convert_bytes_to_string",
-                     {Value(std::string("\xED\xBF\xBF", 3))}),
+                     {Value::Bytes(std::string("\xED\xBF\xBF", 3))}),
             std::make_optional(Value(std::string(surrogate))));
   // Above U+10FFFF: four bytes -> four replacements.
   EXPECT_EQ(Evaluate("safe_convert_bytes_to_string",
-                     {Value(std::string("\xF4\x90\x80\x80", 4))}),
+                     {Value::Bytes(std::string("\xF4\x90\x80\x80", 4))}),
             std::make_optional(Value(std::string(
                 "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", 12))));
   // The new ceilings must not over-reject: U+D7FF is the last code point
   // below the surrogate range and U+10FFFF the last there is, so both still
   // round-trip untouched.
   const std::string last_bmp = std::string("\xED\x9F\xBF", 3);
-  EXPECT_EQ(
-      Evaluate("safe_convert_bytes_to_string", {Value(std::string(last_bmp))}),
-      std::make_optional(Value(std::string(last_bmp))));
+  EXPECT_EQ(Evaluate("safe_convert_bytes_to_string", {Value::Bytes(last_bmp)}),
+            std::make_optional(Value(std::string(last_bmp))));
   const std::string last_code_point = std::string("\xF4\x8F\xBF\xBF", 4);
-  EXPECT_EQ(Evaluate("safe_convert_bytes_to_string",
-                     {Value(std::string(last_code_point))}),
-            std::make_optional(Value(std::string(last_code_point))));
-  // A truncated four-byte sequence still degrades per byte.
   EXPECT_EQ(
-      Evaluate("safe_convert_bytes_to_string", {Value(std::string("\xF4", 1))}),
-      std::make_optional(Value(std::string("\xEF\xBF\xBD", 3))));
+      Evaluate("safe_convert_bytes_to_string", {Value::Bytes(last_code_point)}),
+      std::make_optional(Value(std::string(last_code_point))));
+  // A truncated four-byte sequence still degrades per byte.
+  EXPECT_EQ(Evaluate("safe_convert_bytes_to_string",
+                     {Value::Bytes(std::string("\xF4", 1))}),
+            std::make_optional(Value(std::string("\xEF\xBF\xBD", 3))));
 }
 
 TEST_F(RelationalFunctionSweepTest, CanonicalPins) {
@@ -1038,10 +1038,12 @@ TEST_F(RelationalFunctionSweepTest, StringFunctionsUseLargeUnsignedArguments) {
   };
   for (const auto& call : std::vector<ExpectedCall>{
            {"left", {text, huge}, text},
-           // The BYTE_* family returns BYTES even for a STRING argument.
-           {"byte_right", {text, huge}, Value::Bytes("abc")},
-           {"byte_substr", {text, huge}, Value::Bytes("")},
-           {"byte_substr", {text, Value(2), huge}, Value::Bytes("bc")},
+           // The BYTE_* family requires and returns BYTES.
+           {"byte_right", {Value::Bytes("abc"), huge}, Value::Bytes("abc")},
+           {"byte_substr", {Value::Bytes("abc"), huge}, Value::Bytes("")},
+           {"byte_substr",
+            {Value::Bytes("abc"), Value(2), huge},
+            Value::Bytes("bc")},
            {"substr", {text, Value(2), huge}, Value("bc")},
            {"instr", {text, Value("b"), huge}, Value(0)},
            {"split_substr",
@@ -1770,6 +1772,89 @@ TEST_F(RelationalFunctionSweepTest, PipeConcatProtoTextElementsMatchAst) {
       << "batch must accept the AST's lenient element contract (P454)";
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access) harness assumes success
   EXPECT_EQ(*batch, ast.Value());
+}
+
+TEST_F(RelationalFunctionSweepTest, BatchMatchesAstOnProtoDateMarkerAndGates) {
+  // #39582: get_field matches AST on JSON strings with \x18\x00 (raw control
+  // bytes are invalid JSON and rejected by both; escaped \u0018\u0000 is
+  // accepted with identical output by both).
+  {
+    const std::string raw_payload =
+        std::string(R"({"x":"a)") + std::string("\x18\x00", 2) + R"(b"})";
+    const std::vector<Value> raw_args = {Value(std::string(raw_payload)),
+                                         Value("x")};
+    const Expression raw_call = FunctionCallExp(
+        "get_field",
+        {ConstantValueExp(raw_args[0]), ConstantValueExp(raw_args[1])});
+    const auto raw_ast = raw_call->TryEvaluate(Row(), Schema("t", {}));
+    const auto raw_batch = Evaluate("get_field", raw_args);
+    EXPECT_EQ(raw_batch.has_value(), raw_ast.HasValue());
+
+    const std::vector<Value> escaped_args = {
+        Value(std::string(R"({"x":"a\u0018\u0000b"})")), Value("x")};
+    const Expression escaped_call = FunctionCallExp(
+        "get_field",
+        {ConstantValueExp(escaped_args[0]), ConstantValueExp(escaped_args[1])});
+    const auto escaped_ast = escaped_call->TryEvaluate(Row(), Schema("t", {}));
+    const auto escaped_batch = Evaluate("get_field", escaped_args);
+    ASSERT_TRUE(escaped_ast.HasValue()) << escaped_ast.GetStatus().GetMessage();
+    ASSERT_TRUE(escaped_batch.has_value());
+    EXPECT_EQ(*escaped_batch, escaped_ast.Value());
+  }
+
+  // #39583: __get_field_safe on repeated has_ returns clean Status error
+  // instead of throwing an uncaught std::runtime_error.
+  {
+    const std::vector<Value> args = {Value("foo: 1"),
+                                     Value("has_repeated_int64_val")};
+    const Expression call =
+        FunctionCallExp("__get_field_safe",
+                        {ConstantValueExp(args[0]), ConstantValueExp(args[1])});
+    const auto ast = call->TryEvaluate(Row(), Schema("t", {}));
+    EXPECT_FALSE(ast.HasValue());
+    EXPECT_NO_THROW({
+      const auto batch = Evaluate("__get_field_safe", args);
+      EXPECT_FALSE(batch.has_value());
+    });
+  }
+
+  // #39584: __get_field_safe falls back to plain string on malformed date
+  // marker, matching AST.
+  {
+    const std::vector<Value> args = {
+        Value(R"({"d":"__tinylamb_date__:garbage"})"), Value("d")};
+    const Expression call =
+        FunctionCallExp("__get_field_safe",
+                        {ConstantValueExp(args[0]), ConstantValueExp(args[1])});
+    const auto ast = call->TryEvaluate(Row(), Schema("t", {}));
+    const auto batch = Evaluate("__get_field_safe", args);
+    ASSERT_TRUE(ast.HasValue());
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(*batch, ast.Value());
+  }
+
+  // Wave 1 mirrors (#39532, #39534, #39535, #39537):
+  // COLLATE(value, NULL) -> NULL
+  {
+    const auto batch = Evaluate("collate", {Value("abc"), Value()});
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_TRUE(batch->IsNull());
+  }
+  // EXTRACT(YEAR FROM 'garbage', NULL) -> NULL
+  {
+    const auto batch = Evaluate("extract_year", {Value("garbage"), Value()});
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_TRUE(batch->IsNull());
+  }
+  // BYTE_REVERSE('abc') / BYTE_LEFT('abc', 2) / MD5(123) /
+  // SAFE_CONVERT_BYTES_TO_STRING('abc') -> type errors
+  EXPECT_FALSE(Evaluate("byte_reverse", {Value("abc")}).has_value());
+  EXPECT_FALSE(
+      Evaluate("byte_left", {Value("abc"), Value(int64_t{2})}).has_value());
+  EXPECT_FALSE(Evaluate("md5", {Value(int64_t{123})}).has_value());
+  EXPECT_FALSE(Evaluate("farm_fingerprint", {Value(1.5)}).has_value());
+  EXPECT_FALSE(
+      Evaluate("safe_convert_bytes_to_string", {Value("abc")}).has_value());
 }
 
 }  // namespace tinylamb

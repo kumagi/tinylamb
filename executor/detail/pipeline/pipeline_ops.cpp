@@ -62,7 +62,8 @@ StatusOr<bool> SpillableStoreSource::NextBatch(PipelineContext* /*ctx*/,
                                                size_t max_rows) {
   out->Reset();
   if (!store_) {
-    return false;
+    return StatusError(StatusCode::kRuntimeError,
+                       "SpillableStoreSource has null store");
   }
   // As with ChunkVectorSource, a zero-row request is "no rows this call", not
   // end of input: do not consume or clear the store, so a later positive-limit
@@ -364,6 +365,14 @@ void RenameOp::DumpExplain(std::ostream& out, int indent) const {
   out << relation_ << "\n";
 }
 
+Status LimitOp::Open(PipelineContext* /*ctx*/) {
+  skipped_ = 0;
+  emitted_ = 0;
+  consumed_rows_ = 0;
+  early_stop_ = false;
+  return Status::kSuccess;
+}
+
 Status LimitOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
                         DataChunk* output, bool* exhausted) {
   output->Reset();
@@ -428,6 +437,12 @@ void LimitOp::DumpExplain(std::ostream& out, int indent) const {
     out << pad << "Limit early_stop=true consumed_rows=" << consumed_rows_
         << "\n";
   }
+}
+
+Status AdjacentDistinctOp::Open(PipelineContext* /*ctx*/) {
+  have_prev_ = false;
+  prev_ = Row();
+  return Status::kSuccess;
 }
 
 Status AdjacentDistinctOp::Process(PipelineContext* /*ctx*/,

@@ -1,6 +1,6 @@
 # 不変 TLCS v3 ゾーンマップ行数上界による `exact_integer_total` 復帰
 
-**未証明。** 不変な TLCS v3 ブロック（`ValidBlockHeader` を満たす）に対して実行時フィルタ `[rfLo, rfHi]` を適用する際、ゾーンマップ一致ブロック（`!b.allNull ∧ b.minKey ≤ rfHi ∧ rfLo ≤ b.maxKey`）の行数和 `zmRowUpperBound` が実生存行数 `survivingRowCount` の健全な上界になり、`zmRowUpperBound * buildFanout * maxAbs ≤ exactLimit` から無検査 1 パス並列和の安全条件を導けることを検証する。
+**証明済み。** 不変な TLCS v3 ブロック（`ValidBlockHeader` を満たす）に対して実行時フィルタ `[rfLo, rfHi]` を適用する際、ゾーンマップ一致ブロック（`!b.allNull ∧ b.minKey ≤ rfHi ∧ rfLo ≤ b.maxKey`）の行数和 `zmRowUpperBound` が実生存行数 `survivingRowCount` の健全な上界になり、`zmRowUpperBound * buildFanout * maxAbs ≤ exactLimit` から無検査 1 パス並列和の安全条件を導けることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

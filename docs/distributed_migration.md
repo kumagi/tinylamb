@@ -57,7 +57,7 @@ WAL 互換性により新バイナリの単一ノードモードへはいつで�
 
 ## 2. 互換性とバージョニングポリシー
 
-- **WAL レコード**: 現行の `LogRecord` は version 8 のみを受け入れる。
+- **WAL レコード**: 現行の `LogRecord` は version 9（`LogType` 20 列挙子、`kLsmPutBatch` / `kValueChunk` / `kValueSeal` を含む）のみを受け入れ、v8 以前のレコードは拒否する。
   magic/version/長さ/CRC は native-endian を含むため、異種 endian 間の配送形式
   としてそのまま使えない。以下の compat / epoch モードは未実装の提案であり、
   新レコード種の導入には新バージョンと移行・ダウングレード方針が必要になる。
@@ -120,7 +120,7 @@ WAL 互換性により新バイナリの単一ノードモードへはいつで�
 - **手順**(n2 で説明。n3 は並行実行可):
 
 ```
-1. [n1] checkpoint 要求(admin 経由)。完了を master record 更新で確認
+1. [n1] checkpoint 要求(admin 経由)。完了を `<dbname>.db` の fuzzy checkpoint replay anchor 更新で確認（旧 `.last_checkpoint` master record は退役済み）
 2. [n2] base backup: n1 の <dbname>.db / wal/ 全 stream と各 WAL metadata を
    通常のファイルコピーで取得(下記の安全性根拠参照)
 3. [n2] 起動: RecoveryManager が全 stream を走査し REDO/UNDO。

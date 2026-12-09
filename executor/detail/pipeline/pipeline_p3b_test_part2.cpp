@@ -5885,5 +5885,121 @@ TEST(PipelineP3bTest, OocApplySourceInnerLoadFailureRetriesSameOuterRow) {
   EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, NullWiringFailsLoudly) {
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk out;
+
+  StreamingExecutorSource null_streaming(nullptr, "NullStreaming");
+  EXPECT_EQ(null_streaming.NextBatch(&ctx, &out, 4).GetStatus().GetCode(),
+            StatusCode::kRuntimeError);
+
+  LegacySource null_legacy(nullptr, "NullLegacy");
+  EXPECT_EQ(null_legacy.NextBatch(&ctx, &out, 4).GetStatus().GetCode(),
+            StatusCode::kRuntimeError);
+
+  SpillableStoreSource null_store(nullptr);
+  EXPECT_EQ(null_store.NextBatch(&ctx, &out, 4).GetStatus().GetCode(),
+            StatusCode::kRuntimeError);
+
+  PipelineGraph empty_graph;
+  PipelineExecutor empty_exec(nullptr, std::move(empty_graph));
+  EXPECT_EQ(empty_exec.NextBatch(&out, 4), 0U);
+  EXPECT_EQ(empty_exec.GetStatus().GetCode(), StatusCode::kRuntimeError);
+
+  PipelineGraph null_root_graph;
+  null_root_graph.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "NullRoot",
+      .source = nullptr,
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  PipelineExecutor null_root_exec(nullptr, std::move(null_root_graph));
+  EXPECT_EQ(null_root_exec.NextBatch(&out, 4), 0U);
+  EXPECT_EQ(null_root_exec.GetStatus().GetCode(), StatusCode::kRuntimeError);
+}
+
+TEST(PipelineP3bTest, LimitAndAdjacentDistinctResetOnReopen) {
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input;
+  input.Append(Row({Value(int64_t{1})}));
+  input.Append(Row({Value(int64_t{1})}));
+  input.Append(Row({Value(int64_t{2})}));
+
+  LimitOp limit_op(/*limit=*/1, /*offset=*/1);
+  DataChunk out;
+  bool exhausted = false;
+  ASSERT_EQ(limit_op.Open(&ctx), Status::kSuccess);
+  ASSERT_EQ(limit_op.Process(&ctx, input, &out, &exhausted), Status::kSuccess);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_TRUE(exhausted);
+
+  exhausted = false;
+  ASSERT_EQ(limit_op.Open(&ctx), Status::kSuccess);
+  ASSERT_EQ(limit_op.Process(&ctx, input, &out, &exhausted), Status::kSuccess);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{1})}));
+  EXPECT_TRUE(exhausted);
+
+  AdjacentDistinctOp distinct_op;
+  DataChunk single;
+  single.Append(Row({Value(int64_t{7})}));
+  exhausted = false;
+  ASSERT_EQ(distinct_op.Open(&ctx), Status::kSuccess);
+  ASSERT_EQ(distinct_op.Process(&ctx, single, &out, &exhausted),
+            Status::kSuccess);
+  ASSERT_EQ(out.Size(), 1U);
+
+  ASSERT_EQ(distinct_op.Open(&ctx), Status::kSuccess);
+  ASSERT_EQ(distinct_op.Process(&ctx, single, &out, &exhausted),
+            Status::kSuccess);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{7})}));
+}
+
+TEST(PipelineP3bTest, SemiProbeIntakeRetainsGrantUntilBuildFinalize) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = schema;
+  spec.right_schema = schema;
+  spec.kind = JoinKind::kSemi;
+  spec.semi_reduction = true;
+  auto join_ctx = std::make_shared<OocHashJoinContext>(spec);
+  join_ctx->semi_probe_rescan = true;
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{4} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant));
+
+  OocSemiProbeIntakeSink intake(join_ctx);
+  ASSERT_EQ(intake.Init(&ctx, 1), Status::kSuccess);
+  DataChunk probe_chunk;
+  for (int64_t i = 0; i < 64; ++i) {
+    probe_chunk.Append(Row({Value(i)}));
+  }
+  ASSERT_EQ(intake.Consume(&ctx, 0, probe_chunk), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, intake_out,
+                        intake.Finalize(&ctx));
+  EXPECT_NE(intake_out, nullptr);
+
+  EXPECT_NE(join_ctx->semi_probe_domain, nullptr);
+  EXPECT_TRUE(join_ctx->semi_domain_grant_cache.has_value());
+  EXPECT_GT(ctx.grant.UsedBytes(), 0U);
+
+  OocHashBuildSink build(join_ctx);
+  ASSERT_EQ(build.Init(&ctx, 1), Status::kSuccess);
+  ASSERT_EQ(build.Consume(&ctx, 0, probe_chunk), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, build_out,
+                        build.Finalize(&ctx));
+  EXPECT_NE(build_out, nullptr);
+  EXPECT_EQ(join_ctx->semi_probe_domain, nullptr);
+  EXPECT_FALSE(join_ctx->semi_domain_grant_cache.has_value());
+  join_ctx->ReleaseResidentMemory();
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -150,6 +150,12 @@ bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
         multiplier == 0) {
       return false;
     }
+    // Integer multiplication (`k * c` for c != 1, including `k * -1` on
+    // INT64_MIN) can raise an overflow error at evaluation time; eliding the
+    // sort would suppress that error.
+    if (col_type == ValueType::kInt64 && multiplier != 1) {
+      return false;
+    }
     const bool expression_ascending =
         multiplier > 0 ? scan_ascending : !scan_ascending;
     if (ascending[i] != expression_ascending) {
@@ -493,37 +499,80 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
 
 bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                 const std::vector<bool>& ascending) const {
-  // Point ranges are sorted and disjoint before construction, so scanning
-  // them in sequence preserves the advertised global key order.
-  if (!OrderMatches(provided_order_, ascending_, expressions, ascending, {},
-                    table_.GetSchema()) ||
-      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(expressions.size())) {
-    return false;
-  }
-  // ARRAY/STRUCT memcomparable keys are count-first whereas ORDER BY is
-  // lexicographic.
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0) {
-      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
-      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return IsOrderedBy(expressions, ascending, {});
 }
 
 bool IndexScanPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (!OrderMatches(provided_order_, ascending_, expressions, ascending,
-                    nulls_first, table_.GetSchema()) ||
-      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(expressions.size())) {
+  if (expressions.empty() || expressions.size() != ascending.size()) {
     return false;
   }
-  for (size_t i = 0; i < expressions.size(); ++i) {
+  size_t skip = 0;
+  if (point_ranges_.empty() && !begin_key_.empty() && !end_key_.empty()) {
+    const Schema& table_schema = table_.GetSchema();
+    const std::string_view scan_relation = table_schema.Name();
+    std::vector<ColumnName> pinned_prefix;
+    const size_t max_prefix =
+        std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
+    for (size_t k = 0; k < max_prefix; ++k) {
+      if (begin_key_[k].IsNull() || end_key_[k].IsNull() ||
+          begin_key_[k] != end_key_[k] ||
+          (begin_key_[k].type == ValueType::kDouble &&
+           std::isnan(begin_key_[k].value.double_value))) {
+        break;
+      }
+      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive) {
+        break;
+      }
+      const Column& col = table_schema.GetColumn(index_.sc_.key_[k]);
+      if (col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct ||
+          col.GetCollation() ==
+              static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+        break;
+      }
+      pinned_prefix.push_back(col.Name());
+    }
+    while (skip < expressions.size() && !pinned_prefix.empty()) {
+      const Expression& expr = expressions[skip];
+      if (!expr || expr->Type() != TypeTag::kColumnValue) {
+        break;
+      }
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      const bool matched =
+          std::ranges::any_of(pinned_prefix, [&](const ColumnName& pinned) {
+            const std::string_view pinned_rel =
+                pinned.schema.empty() ? scan_relation
+                                      : std::string_view(pinned.schema);
+            return col.name == pinned.name &&
+                   (col.schema.empty() || col.schema == pinned_rel);
+          });
+      if (!matched) {
+        break;
+      }
+      ++skip;
+    }
+    if (skip == expressions.size()) {
+      return true;
+    }
+  }
+  const std::vector<Expression> rem_exprs(
+      expressions.begin() + static_cast<std::ptrdiff_t>(skip),
+      expressions.end());
+  const std::vector<bool> rem_asc(
+      ascending.begin() + static_cast<std::ptrdiff_t>(skip), ascending.end());
+  std::vector<std::optional<bool>> rem_nf;
+  if (skip < nulls_first.size()) {
+    rem_nf.assign(nulls_first.begin() + static_cast<std::ptrdiff_t>(skip),
+                  nulls_first.end());
+  }
+  if (!OrderMatches(provided_order_, ascending_, rem_exprs, rem_asc, rem_nf,
+                    table_.GetSchema()) ||
+      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(rem_exprs.size())) {
+    return false;
+  }
+  for (size_t i = 0; i < rem_exprs.size(); ++i) {
     const int off = table_.GetSchema().Offset(provided_order_[i]);
     if (off >= 0) {
       const ValueType col_type = table_.GetSchema().GetColumn(off).Type();

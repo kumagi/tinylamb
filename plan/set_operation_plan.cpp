@@ -169,11 +169,21 @@ bool SetOperationPlan::IsOrderedBy(
       ascending.size() != expressions.size()) {
     return false;
   }
+  const auto unwrap_collate =
+      [](const Expression& expr) -> const ExpressionBase* {
+    if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
+      const auto& fn = expr->AsFunctionCallExpression();
+      if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
+        return fn.Args()[0].get();
+      }
+    }
+    return expr.get();
+  };
   for (size_t i = 0; i < expressions.size(); ++i) {
     if (!order_keys_[i].expression || !expressions[i] ||
         order_keys_[i].ascending != ascending[i] ||
-        order_keys_[i].collation != CollationOfExpression(expressions[i]) ||
-        order_keys_[i].expression->ToString() != expressions[i]->ToString()) {
+        unwrap_collate(order_keys_[i].expression)->ToString() !=
+            unwrap_collate(expressions[i])->ToString()) {
       return false;
     }
     const bool provided =

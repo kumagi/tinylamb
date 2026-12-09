@@ -242,6 +242,15 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
     return true;
   };
 
+  if (kind_ != JoinKind::kInner && kind_ != JoinKind::kLeftOuter &&
+      kind_ != JoinKind::kRightOuter && kind_ != JoinKind::kFullOuter &&
+      kind_ != JoinKind::kSemi && kind_ != JoinKind::kAnti) {
+    FailWith(
+        StatusError(StatusCode::kNotImplemented,
+                    std::string("BatchNestedLoopJoin: unsupported join kind ") +
+                        std::string(JoinKindName(kind_))));
+    return;
+  }
   // Materialize right side rows under query memory accounting.
   std::vector<std::pair<Row, RowPosition>> right_rows;
   QueryMemoryCharge right_charge;
@@ -385,9 +394,13 @@ void BatchNestedLoopJoin::ExecuteBlockJoin() {
         }
       }
     } else if (kind_ != JoinKind::kInner && kind_ != JoinKind::kRightOuter) {
-      CHECK_MSG(false,
-                std::string("BatchNestedLoopJoin: unsupported join kind ") +
-                    std::string(JoinKindName(kind_)));
+      output_.clear();
+      charge_.ReleaseAll();
+      FailWith(StatusError(
+          StatusCode::kNotImplemented,
+          std::string("BatchNestedLoopJoin: unsupported join kind ") +
+              std::string(JoinKindName(kind_))));
+      return;
     }
   }
   if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {

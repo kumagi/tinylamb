@@ -4,6 +4,8 @@
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/values_plan.hpp"
+#include "query/statement.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -2957,6 +2959,316 @@ TEST(CascadesTest, EquivalenceClassDoesNotMergeMismatchedCollations) {
     }
   }
   EXPECT_FALSE(inferred_on_b);
+}
+
+TEST(CascadesTest, RecursiveCteFingerprintIncludesStatement) {
+  auto stmt_a = std::make_shared<SelectStatement>();
+  stmt_a->SetLimit(1);
+  auto stmt_b = std::make_shared<SelectStatement>();
+  stmt_b->SetLimit(2);
+
+  Memo memo;
+  const GroupId anchor = memo.Build({"t"});
+  const GroupId rcte = memo.EnsureDerivedGroup({"t"}, "rcte_fp");
+  LogicalExpression first{.operation = LogicalOperator::kRecursiveCte,
+                          .children = {anchor},
+                          .relational_statement = stmt_a,
+                          .cte_name = "r"};
+  LogicalExpression second = first;
+  second.relational_statement = stmt_b;
+
+  EXPECT_NE(first.Fingerprint(), second.Fingerprint());
+  EXPECT_TRUE(memo.AddExpression(rcte, first));
+  EXPECT_TRUE(memo.AddExpression(rcte, second));
+  EXPECT_EQ(memo.ExpressionCount(rcte), 2U);
+}
+
+TEST(CascadesTest, OptimizeStepLimitBoundsCyclicMemo) {
+  Memo memo;
+  const GroupId leaf = memo.Build({"t"});
+  const GroupId a = memo.EnsureDerivedGroup({"t"}, "cyc_a");
+  const GroupId b = memo.EnsureDerivedGroup({"t"}, "cyc_b");
+  ASSERT_TRUE(memo.AddExpression(
+      a, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                           .children = {b}}));
+  ASSERT_TRUE(memo.AddExpression(
+      b, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                           .children = {a}}));
+  ASSERT_TRUE(memo.AddExpression(
+      b, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                           .children = {leaf}}));
+
+  RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+  search.SetOptimizeStepLimit(1);
+  auto result = search.Optimize(
+      a, PhysicalProperties{},
+      [](GroupId, const Memo&, const LogicalExpression&,
+         const std::vector<BestPlan>&, const PhysicalProperties&,
+         const RuleContext&) { return std::vector<PlanAlternative>{}; },
+      RuleContext{});
+
+  EXPECT_FALSE(result.has_value());
+  EXPECT_TRUE(search.OptimizeLimitReached());
+}
+
+TEST(CascadesTest, NegativeLocalCostCustomAlternativeIsNotPruned) {
+  Memo memo;
+  const GroupId leaf = memo.Build({"t"});
+  const GroupId root = memo.EnsureDerivedGroup({"t"}, "neg_cost_root");
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                              .children = {leaf}}));
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{.operation = LogicalOperator::kSort,
+                              .children = {leaf},
+                              .target_list = {NamedExpression(
+                                  "x", ColumnValueExp(ColumnName("t", "x")))},
+                              .sort_ascending = {true}}));
+
+  Plan cheap_leaf = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("x", ValueType::kInt64)}), std::vector<Row>{});
+  Plan win_plan = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("x", ValueType::kInt64)}), std::vector<Row>{});
+  RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+  auto best = search.Optimize(
+      root, PhysicalProperties{},
+      [&](GroupId, const Memo&, const LogicalExpression& expr,
+          const std::vector<BestPlan>&, const PhysicalProperties&,
+          const RuleContext&) -> std::vector<PlanAlternative> {
+        if (expr.operation == LogicalOperator::kScan) {
+          return {PlanAlternative{
+              .plan = cheap_leaf, .local_cost = 150.0, .estimated_rows = 10.0}};
+        }
+        if (expr.operation == LogicalOperator::kDistinct) {
+          return {PlanAlternative{
+              .plan = cheap_leaf, .local_cost = -50.0, .estimated_rows = 10.0}};
+        }
+        if (expr.operation == LogicalOperator::kSort) {
+          return {PlanAlternative{
+              .plan = win_plan, .local_cost = -60.0, .estimated_rows = 10.0}};
+        }
+        return {};
+      },
+      RuleContext{});
+
+  ASSERT_TRUE(best.has_value());
+  EXPECT_EQ(best->plan.get(), win_plan.get());
+  EXPECT_DOUBLE_EQ(best->cost, 90.0);
+}
+
+TEST(CascadesTest, LimitOneWithTiesDoesNotClaimMaxOneRow) {
+  Memo memo;
+  const GroupId scan = memo.Build({"t"});
+  const GroupId tied = memo.EnsureDerivedGroup({"t"}, "limit1_ties");
+  const GroupId untied = memo.EnsureDerivedGroup({"t"}, "limit1_untied");
+  ASSERT_TRUE(memo.AddExpression(
+      tied, LogicalExpression{.operation = LogicalOperator::kLimit,
+                              .children = {scan},
+                              .limit_count = 1,
+                              .with_ties = true}));
+  ASSERT_TRUE(memo.AddExpression(
+      untied, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                .children = {scan},
+                                .limit_count = 1,
+                                .with_ties = false}));
+
+  EXPECT_FALSE(memo.Get(tied).logical_properties.max_1_row);
+  EXPECT_TRUE(memo.Get(untied).logical_properties.max_1_row);
+}
+
+TEST(CascadesTest, TopNLimitHintPreservesOffsetUnderOuterCap) {
+  LogicalExpression topn{.operation = LogicalOperator::kTopN,
+                         .children = {0},
+                         .limit_count = 100,
+                         .limit_offset = 10};
+  PhysicalProperties required;
+  required.limit_hint = 3;
+
+  const auto child_props =
+      SearchEngine::RequiredChildProperties(topn, required);
+
+  ASSERT_EQ(child_props.size(), 1U);
+  EXPECT_EQ(child_props[0].limit_hint, 13U);
+}
+
+TEST(CascadesTest, DeriveLogicalPropertiesPropagatesSortTopNWindowEmptyAndEc) {
+  Memo memo;
+  const Schema schema(
+      "t", {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey),
+                   false),
+            Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  memo.SetTableSchemas({{"t", schema}});
+  const GroupId scan = memo.Build({"t"});
+
+  const GroupId sel = memo.EnsureDerivedGroup({"t"}, "sel_eq");
+  ASSERT_TRUE(memo.AddExpression(
+      sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                             .children = {scan},
+                             .predicate = BinaryExpressionExp(
+                                 ColumnValueExp(ColumnName("t", "x")),
+                                 BinaryOperation::kEquals,
+                                 ColumnValueExp(ColumnName("t", "y")))}));
+
+  const GroupId proj = memo.EnsureDerivedGroup({"t"}, "proj_ec");
+  ASSERT_TRUE(memo.AddExpression(
+      proj,
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {sel},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "x"))),
+              NamedExpression("b", ColumnValueExp(ColumnName("t", "y"))),
+              NamedExpression("p", ColumnValueExp(ColumnName("t", "pk")))}}));
+
+  const GroupId sort_g = memo.EnsureDerivedGroup({"t"}, "sort_props");
+  ASSERT_TRUE(memo.AddExpression(
+      sort_g, LogicalExpression{
+                  .operation = LogicalOperator::kSort,
+                  .children = {proj},
+                  .target_list = {NamedExpression("a", ColumnValueExp("a"))},
+                  .sort_ascending = {true}}));
+
+  const GroupId topn_g = memo.EnsureDerivedGroup({"t"}, "topn1_props");
+  ASSERT_TRUE(memo.AddExpression(
+      topn_g, LogicalExpression{.operation = LogicalOperator::kTopN,
+                                .children = {scan},
+                                .target_list = {NamedExpression(
+                                    "x", ColumnValueExp(ColumnName("t", "x")))},
+                                .sort_ascending = {true},
+                                .limit_count = 1,
+                                .with_ties = false}));
+
+  const GroupId empty_g = memo.EnsureDerivedGroup({"t"}, "empty_props");
+  ASSERT_TRUE(memo.AddExpression(
+      empty_g, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                 .children = {scan}}));
+
+  EXPECT_TRUE(memo.Get(proj).logical_properties.AreEqual("a", "b"));
+  EXPECT_TRUE(memo.Get(sort_g).logical_properties.HasKey("p"));
+  EXPECT_TRUE(memo.Get(sort_g).logical_properties.AreEqual("a", "b"));
+  EXPECT_TRUE(memo.Get(topn_g).logical_properties.max_1_row);
+  EXPECT_TRUE(memo.Get(empty_g).logical_properties.max_1_row);
+}
+
+TEST(CascadesTest, ScanGroupFilterContributesNotNullAndEquivalence) {
+  Memo memo;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  memo.SetTableSchemas({{"t", schema}});
+  const GroupId scan = memo.Build({"t"});
+  ASSERT_TRUE(memo.MergeScanFilter(
+      scan, BinaryExpressionExp(
+                UnaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
+                                   UnaryOperation::kIsNotNull),
+                BinaryOperation::kAnd,
+                BinaryExpressionExp(ColumnValueExp(ColumnName("t", "a")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("t", "b"))))));
+
+  EXPECT_TRUE(memo.Get(scan).logical_properties.IsNotNull("t.a"));
+  EXPECT_TRUE(memo.Get(scan).logical_properties.AreEqual("t.a", "t.b"));
+}
+
+TEST(CascadesTest, ProjectionRequiredOrderingAllowsDuplicateSameSource) {
+  LogicalExpression proj{
+      .operation = LogicalOperator::kProjection,
+      .children = {0},
+      .target_list = {
+          NamedExpression("a", ColumnValueExp(ColumnName("t", "x"))),
+          NamedExpression("b", ColumnValueExp(ColumnName("t", "x")))}};
+  PhysicalProperties required;
+  required.ordering = {ColumnName("t", "x")};
+  required.sort_ascending = {true};
+
+  const auto child_props =
+      SearchEngine::RequiredChildProperties(proj, required);
+
+  ASSERT_EQ(child_props.size(), 1U);
+  ASSERT_EQ(child_props[0].ordering.size(), 1U);
+  EXPECT_EQ(child_props[0].ordering[0], ColumnName("t", "x"));
+}
+
+TEST(CascadesTest, ValuesFoldIntoUnionRejectsUnsignedAndCollationMismatch) {
+  Memo memo;
+  (void)memo.Build({"b1", "b2"});
+  Column signed_col("v", ValueType::kInt64);
+  Column unsigned_col("v", ValueType::kInt64);
+  unsigned_col.SetUnsigned(true);
+  const Schema s1("b1", {signed_col});
+  const Schema s2("b2", {unsigned_col});
+  const GroupId g1 = memo.EnsureDerivedGroup({"b1"}, "val_signed");
+  const GroupId g2 = memo.EnsureDerivedGroup({"b2"}, "val_unsigned");
+  ASSERT_TRUE(memo.AddExpression(
+      g1, LogicalExpression{.operation = LogicalOperator::kValues,
+                            .values = {Row({Value(int64_t{1})})},
+                            .output_schema = s1}));
+  ASSERT_TRUE(memo.AddExpression(
+      g2,
+      LogicalExpression{.operation = LogicalOperator::kValues,
+                        .values = {Row({Value(int64_t{-1}).WithUnsigned()})},
+                        .output_schema = s2}));
+  const GroupId u = memo.EnsureDerivedGroup({"b1", "b2"}, "union_vals");
+  ASSERT_TRUE(memo.AddExpression(
+      u, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                           .children = {g1, g2}}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(u);
+
+  const bool folded = std::ranges::any_of(
+      search.GetMemo().Get(u).expressions, [](const LogicalExpression& e) {
+        return e.operation == LogicalOperator::kValues;
+      });
+  EXPECT_FALSE(folded);
+}
+
+TEST(CascadesTest, UnionAggregateTransposeSkipsVolatileBranchProjection) {
+  Memo memo;
+  (void)memo.Build({"t1", "t2"});
+  const GroupId s1 = memo.EnsureGroup({"t1"});
+  const GroupId s2 = memo.EnsureGroup({"t2"});
+  const GroupId p1 = memo.EnsureDerivedGroup({"t1"}, "p1_rand");
+  const GroupId p2 = memo.EnsureDerivedGroup({"t2"}, "p2_rand");
+  ASSERT_TRUE(memo.AddExpression(
+      p1, LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s1},
+              .target_list = {
+                  NamedExpression("tag", ConstantValueExp(Value(int64_t{1}))),
+                  NamedExpression("v", FunctionCallExp("rand", {}))}}));
+  ASSERT_TRUE(memo.AddExpression(
+      p2, LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s2},
+              .target_list = {
+                  NamedExpression("tag", ConstantValueExp(Value(int64_t{2}))),
+                  NamedExpression("v", FunctionCallExp("rand", {}))}}));
+  const GroupId u = memo.EnsureDerivedGroup({"t1", "t2"}, "u_rand");
+  ASSERT_TRUE(memo.AddExpression(
+      u, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                           .children = {p1, p2}}));
+  const GroupId agg = memo.EnsureDerivedGroup({"t1", "t2"}, "agg_rand");
+  ASSERT_TRUE(memo.AddExpression(
+      agg, LogicalExpression{
+               .operation = LogicalOperator::kAggregation,
+               .children = {u},
+               .target_list = {NamedExpression("tag", ColumnValueExp("tag")),
+                               NamedExpression("v", ColumnValueExp("v")),
+                               NamedExpression("s", AggregateExpressionExp(
+                                                        AggregationType::kSum,
+                                                        ColumnValueExp("v")))},
+               .grouping_sets = {ColumnValueExp("tag"), ColumnValueExp("v")}}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(agg);
+
+  const bool pushed_union = std::ranges::any_of(
+      search.GetMemo().Get(agg).expressions, [](const LogicalExpression& e) {
+        return e.operation == LogicalOperator::kUnionAll;
+      });
+  EXPECT_FALSE(pushed_union);
 }
 
 }  // namespace tinylamb::cascades

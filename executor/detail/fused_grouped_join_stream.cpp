@@ -1891,6 +1891,33 @@ StatusOr<std::optional<Relation>> TryStreamGroupedBaseJoin(
     }
   }
   result.schema = Schema("", std::move(output_columns));
+  if (fusion->output_sink != nullptr && !result.HasSpill()) {
+    const size_t total_out = result.rows.size();
+    const size_t ncols = result.schema.ColumnCount();
+    auto begun = fusion->output_sink->begin(result.schema, total_out, 1);
+    RETURN_IF_FAIL(begun.GetStatus());
+    if (begun.Value()) {
+      fusion->output_sink->used = true;
+      std::vector<Value> batch;
+      batch.reserve(std::min(total_out, GroupedOutputSink::kBatchRows) * ncols);
+      for (size_t first = 0; first < total_out;
+           first += GroupedOutputSink::kBatchRows) {
+        const size_t count =
+            std::min(GroupedOutputSink::kBatchRows, total_out - first);
+        batch.clear();
+        for (size_t r = 0; r < count; ++r) {
+          const Row& row = result.rows[first + r];
+          for (size_t c = 0; c < ncols; ++c) {
+            batch.push_back(row[c]);
+          }
+        }
+        RETURN_IF_FAIL(fusion->output_sink->push(
+            0, first, std::span<const Value>(batch.data(), count * ncols)));
+      }
+      result.rows.clear();
+      result.uniform_cell_types = false;
+    }
+  }
   result.hash_joins = result.in_memory_hash_joins = 1;
   for (size_t count : comparisons) {
     result.join_comparisons += count;

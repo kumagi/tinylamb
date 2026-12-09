@@ -589,8 +589,8 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
     order.reserve(select.OrderBy().size());
     for (const SelectStatement::OrderByTerm& term : select.OrderBy()) {
       order.push_back({SubstituteParameters(term.expression, bindings),
-                       term.ascending, term.nulls_first,
-                       term.ordinal_resolved});
+                       term.ascending, term.nulls_first, term.ordinal_resolved,
+                       term.resolved_ordinal});
     }
     result->SetOrderBy(std::move(order));
   }
@@ -621,6 +621,7 @@ std::shared_ptr<SelectStatement> SubstituteInSelect(
       source_tree != nullptr) {
     auto tree = std::make_shared<SetOperationTree>();
     tree->kinds = source_tree->kinds;
+    tree->matches = source_tree->matches;
     tree->grouped = source_tree->grouped;
     bool shares_branches =
         source_tree->first != nullptr && !select.UnionAll().empty() &&
@@ -4371,12 +4372,14 @@ StatusOr<std::unique_ptr<Statement>> VisitCreateFunction(
       udf.table_function_source = *t_visit_source;
     }
     const GoogleSqlAstNode* body = root.Child("Query");
-    if (body != nullptr) {
-      auto cloned = CloneAstNode(root);
-      udf.root = std::move(cloned);
-      udf.body = udf.root->Child("Query");
-      udf.parameter_counts.assign(udf.parameters.size(), 0);
+    if (body == nullptr) {
+      return AstError<std::unique_ptr<Statement>>(
+          "GoogleSQL AST: CREATE TABLE FUNCTION requires a query body");
     }
+    auto cloned = CloneAstNode(root);
+    udf.root = std::move(cloned);
+    udf.body = udf.root->Child("Query");
+    udf.parameter_counts.assign(udf.parameters.size(), 0);
     pending_udf = std::move(udf);
     has_pending_udf = true;
   }

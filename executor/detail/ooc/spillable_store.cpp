@@ -420,7 +420,7 @@ Status SpillableStore::ResetCursor() {
   return Status::kSuccess;
 }
 
-StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
+StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) try {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
@@ -439,7 +439,8 @@ StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
     // Copy, not move: ResetCursor() explicitly supports repeated sequential
     // scans over the in-memory chunks, so the store must retain its own copy
     // of every batch. The spilled path can reuse a decode buffer instead.
-    *chunk_out = mem_chunks_[mem_cursor_idx_++];
+    *chunk_out = mem_chunks_[mem_cursor_idx_];
+    ++mem_cursor_idx_;
     return true;
   }
   if (reader_ == nullptr) {
@@ -453,9 +454,13 @@ StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
                    ReadDataChunk(reader_.get(), chunk_out, &scratch_codec_));
   TrimCodecScratch();
   return got;
+} catch (const std::length_error&) {
+  return Status::kTooBigData;
+} catch (const std::bad_alloc&) {
+  return Status::kMemoryLimitExceeded;
 }
 
-StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) {
+StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) try {
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
@@ -476,6 +481,10 @@ StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) {
   }
   ++active_read_row_;
   return true;
+} catch (const std::length_error&) {
+  return Status::kTooBigData;
+} catch (const std::bad_alloc&) {
+  return Status::kMemoryLimitExceeded;
 }
 
 void SpillableStore::Reset() noexcept {

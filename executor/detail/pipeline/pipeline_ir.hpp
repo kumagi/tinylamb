@@ -149,6 +149,8 @@ class PipelineOperator {
   PipelineOperator& operator=(PipelineOperator&&) = delete;
   virtual ~PipelineOperator() = default;
 
+  // Prepares the operator for a fresh execution pass. Stateful operators must
+  // reset their per-execution state here so re-opening starts cleanly.
   [[nodiscard]] virtual Status Open(PipelineContext* ctx) {
     (void)ctx;
     return Status::kSuccess;

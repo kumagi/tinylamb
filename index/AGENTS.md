@@ -17,5 +17,8 @@ Persistent unbounded `{string => string}` LSM-Tree index structures over
 - `index_scan_iterator.{hpp,cpp}` — unified scan bound to `Table+Index+Txn`:
   fwd/rev, composite `vector<Value>` keys, non-unique offsets, `IndexOnly`
   key/include access (`TryReadIndexOnly`).
+- `hnsw_index.{hpp,cpp}` — in-memory HNSW approximate nearest-neighbor graph
+  (`HnswIndex`: `Build`, `Search`, `Serialize`/`Deserialize`) backing
+  `CREATE VECTOR INDEX`, compiled into `tinylamb_index`.
 
 Test: `./build/lsm_index_test`, `index_scan_iterator_test`.

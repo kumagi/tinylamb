@@ -260,14 +260,15 @@ API と画面は、時点 `at` として次のどれかを受け付ける。
 
 ### 7.6 区画ごとの適用（v1 の後、条件付き）
 
-第 2 パスの適用を区画に分け、区画ごとに自分のレコードを LSN の順に適用する方式である。K 個のワーカーで並列に流せば並列の適用、触れられた順に流せば、ブランチを開くときの必要時の再生（§7.8）と、primary-s3.md §11.5 の必要時の再生（instant restart）になる。どれも条件は同じである。区画は WAL 版 7 のレコード種別（`recovery/log_record.hpp`）から次のように決める。
+第 2 パスの適用を区画に分け、区画ごとに自分のレコードを LSN の順に適用する方式である。K 個のワーカーで並列に流せば並列の適用、触れられた順に流せば、ブランチを開くときの必要時の再生（§7.8）と、primary-s3.md §11.5 の必要時の再生（instant restart）になる。どれも条件は同じである。区画は WAL 版 9 のレコード種別（`recovery/log_record.hpp`）から次のように決める。
 
 | レコード | 区画 |
 |---|---|
 | `kInsertRow`、`kUpdateRow`、`kDeleteRow`、`kCompensateUpdate` | ページ（`page_id`） |
 | `kSetRowPageNext`、`kSetRowPagePrev` | 変更するページ（`page_id`） |
-| `kLsmPut`、`kLsmDelete` | LSM の木と、キーのハッシュ |
-| `kSystemAllocPage`、`kSystemDestroyPage`、`kLsmDestroy`、`kInstallColumnar`（版 8）、カタログの変更 | 障壁 |
+| `kLsmPut`、`kLsmDelete`、`kLsmPutBatch`（展開後の各キー） | LSM の木と、キーのハッシュ |
+| `kValueChunk`、`kValueSeal` | 障壁（順序付き `chunk → seal → row` 連鎖を保つ。行外ストア単位の区画化は今後の課題） |
+| `kSystemAllocPage`、`kSystemDestroyPage`、`kLsmDestroy`、`kInstallColumnar`（版 10）、カタログの変更 | 障壁 |
 | `kBegin`、`kCommit`、`kAbort`、`kBeginCheckpoint`、`kEndCheckpoint` | 適用しない（第 1 パスで使う） |
 
 障壁のレコードでは、全ワーカーがその LSN の手前まで適用し終えるのを待ち、障壁を単独で適用してから再開する。区画が分からないレコードは障壁として扱う。

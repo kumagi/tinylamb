@@ -256,6 +256,7 @@ class LimitOp final : public PipelineOperator {
   LimitOp(size_t limit, size_t offset = 0, bool has_limit = true)
       : limit_(limit), offset_(offset), has_limit_(has_limit) {}
 
+  Status Open(PipelineContext* ctx) override;
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override;
@@ -289,6 +290,7 @@ class LimitOp final : public PipelineOperator {
 // Streaming adjacent duplicate suppressor for `SortDistinctPlan`.
 class AdjacentDistinctOp final : public PipelineOperator {
  public:
+  Status Open(PipelineContext* ctx) override;
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] std::string Describe() const override { return "SortDistinct"; }

@@ -374,6 +374,39 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
             first->GetCollation() != second->GetCollation());
   };
 
+  const auto apply_filter_predicate = [&](const Expression& pred) {
+    if (!pred) {
+      return;
+    }
+    for (const auto& c : SplitConjuncts(pred)) {
+      if (!c) {
+        continue;
+      }
+      if (c->Type() == TypeTag::kBinaryExp) {
+        const auto& bin = c->AsBinaryExpression();
+        if (bin.Op() == BinaryOperation::kEquals && bin.Left() && bin.Right() &&
+            bin.Left()->Type() == TypeTag::kColumnValue &&
+            bin.Right()->Type() == TypeTag::kColumnValue) {
+          const auto& c1 = bin.Left()->AsColumnValue().GetColumnName();
+          const auto& c2 = bin.Right()->AsColumnValue().GetColumnName();
+          if (!columns_proven_mismatched_type(c1, c2)) {
+            push_ec({c1.ToString(), c2.ToString()});
+          }
+        }
+      } else if (c->Type() == TypeTag::kUnaryExp) {
+        const auto& unary = c->AsUnaryExpression();
+        if (unary.Op() == UnaryOperation::kIsNotNull && unary.Child() &&
+            unary.Child()->Type() == TypeTag::kColumnValue) {
+          props.not_null_columns.insert(
+              unary.Child()->AsColumnValue().GetColumnName().ToString());
+        }
+      }
+    }
+  };
+  if (rebuild && group.filter) {
+    apply_filter_predicate(group.filter);
+  }
+
   if (group.expressions.empty()) {
     group.logical_properties_expression_count = 0;
     group.logical_properties_stale = false;
@@ -460,6 +493,29 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
             push_ck(std::move(mapped));
           }
         }
+        // Translate child equivalence classes (and duplicate projections of the
+        // same source column) into output-name space.
+        std::vector<bool> grouped(columns.size(), false);
+        for (size_t i = 0; i < columns.size(); ++i) {
+          if (grouped[i]) {
+            continue;
+          }
+          std::unordered_set<std::string> mapped_ec;
+          mapped_ec.insert(columns[i].second);
+          grouped[i] = true;
+          for (size_t j = i + 1; j < columns.size(); ++j) {
+            if (grouped[j]) {
+              continue;
+            }
+            if (child.AreEqual(columns[i].first, columns[j].first)) {
+              mapped_ec.insert(columns[j].second);
+              grouped[j] = true;
+            }
+          }
+          if (mapped_ec.size() >= 2) {
+            push_ec(std::move(mapped_ec));
+          }
+        }
         break;
       }
       case LogicalOperator::kAggregation: {
@@ -482,7 +538,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
         break;
       }
       case LogicalOperator::kLimit: {
-        if (expr.limit_count == 1) {
+        if (expr.limit_count == 1 && !expr.with_ties) {
           props.max_1_row = true;
         }
         if (!expr.children.empty() && expr.children[0] < groups_.size()) {
@@ -527,30 +583,7 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
           }
         }
         if (expr.predicate && *expr.predicate) {
-          for (const auto& c : SplitConjuncts(*expr.predicate)) {
-            if (!c) {
-              continue;
-            }
-            if (c->Type() == TypeTag::kBinaryExp) {
-              const auto& bin = c->AsBinaryExpression();
-              if (bin.Op() == BinaryOperation::kEquals &&
-                  bin.Left()->Type() == TypeTag::kColumnValue &&
-                  bin.Right()->Type() == TypeTag::kColumnValue) {
-                const auto& c1 = bin.Left()->AsColumnValue().GetColumnName();
-                const auto& c2 = bin.Right()->AsColumnValue().GetColumnName();
-                if (!columns_proven_mismatched_type(c1, c2)) {
-                  push_ec({c1.ToString(), c2.ToString()});
-                }
-              }
-            } else if (c->Type() == TypeTag::kUnaryExp) {
-              const auto& unary = c->AsUnaryExpression();
-              if (unary.Op() == UnaryOperation::kIsNotNull &&
-                  unary.Child()->Type() == TypeTag::kColumnValue) {
-                props.not_null_columns.insert(
-                    unary.Child()->AsColumnValue().GetColumnName().ToString());
-              }
-            }
-          }
+          apply_filter_predicate(*expr.predicate);
         }
         break;
       }
@@ -746,7 +779,15 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
         }
         break;
       }
-      case LogicalOperator::kDistinct: {
+      case LogicalOperator::kDistinct:
+      case LogicalOperator::kSort:
+      case LogicalOperator::kTopN:
+      case LogicalOperator::kWindow:
+      case LogicalOperator::kSample: {
+        if (expr.operation == LogicalOperator::kTopN && expr.limit_count == 1 &&
+            !expr.with_ties) {
+          props.max_1_row = true;
+        }
         if (!expr.children.empty() && expr.children[0] < groups_.size()) {
           const auto& child_props =
               groups_[expr.children[0]].logical_properties;
@@ -763,6 +804,10 @@ void Memo::DeriveLogicalProperties(GroupId group_id) {
             props.max_1_row = true;
           }
         }
+        break;
+      }
+      case LogicalOperator::kEmpty: {
+        props.max_1_row = true;
         break;
       }
       default:
@@ -1526,6 +1571,10 @@ std::optional<BestPlan> SearchEngine::Optimize(
   // plan -- but a cheaper alternative may be unexplored. Surface the cutoff
   // instead of silently degrading plan quality (callers can also query
   // ExploreLimitReached() directly).
+  if (BudgetExhausted()) {
+    LOG(WARN) << "Cascades search step budget exhausted (" << step_budget_
+              << " steps); returning best plan from the explored subset";
+  }
   if (ExploreLimitReached()) {
     LOG(WARN) << "Cascades exploration limit reached; returning best plan "
                  "from the explored subset";
@@ -1538,6 +1587,10 @@ std::optional<BestPlan> SearchEngine::Optimize(
   const auto lower_begin = std::chrono::steady_clock::now();
   std::optional<BestPlan> result =
       OptimizeGroup(root, properties, implement, context);
+  if (OptimizeLimitReached()) {
+    LOG(WARN) << "Cascades optimization step limit reached; returning best "
+                 "plan from the explored subset";
+  }
   if (profile) {
     LOG(INFO) << "plan-profile: explore=" << explore_ms
               << "ms lower=" << PlanProfileMillisSince(lower_begin)
@@ -1717,8 +1770,12 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
                 continue;
               }
               if (match != nullptr) {
-                ambiguous = true;
-                break;
+                if (match->expression->AsColumnValue().GetColumnName() !=
+                    source) {
+                  ambiguous = true;
+                  break;
+                }
+                continue;
               }
               match = &output;
             }
@@ -1809,12 +1866,13 @@ std::vector<PhysicalProperties> SearchEngine::RequiredChildProperties(
           child.collation.clear();
         }
       }
-      const size_t needed =
+      const size_t effective_count =
+          std::min(expression.limit_count, required.limit_hint);
+      child.limit_hint =
           expression.limit_offset >
-                  std::numeric_limits<size_t>::max() - expression.limit_count
+                  std::numeric_limits<size_t>::max() - effective_count
               ? std::numeric_limits<size_t>::max()
-              : expression.limit_count + expression.limit_offset;
-      child.limit_hint = std::min(required.limit_hint, needed);
+              : expression.limit_offset + effective_count;
       return {child};
     }
   }
@@ -1862,6 +1920,8 @@ Collation CollationOfColumnsInMemo(const Memo& memo, GroupId child_group,
 std::optional<BestPlan> SearchEngine::OptimizeGroup(
     GroupId group, const PhysicalProperties& properties,
     const Implement& implement, const RuleContext& context) {
+  optimize_steps_ = 0;
+  optimize_limit_reached_ = false;
   bool hit_cycle = false;
   return OptimizeGroupImpl(group, properties, implement, context, &hit_cycle);
 }
@@ -1873,6 +1933,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
                                   // the finite query.
     GroupId group, const PhysicalProperties& properties,
     const Implement& implement, const RuleContext& context, bool* hit_cycle) {
+  constexpr size_t kDefaultMaxOptimizeSteps = 200000;
   const std::string cache_key = IntegerToString(group) + '/' + properties.Key();
   if (const auto found = best_.find(cache_key); found != best_.end()) {
     return found->second;
@@ -1886,6 +1947,15 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
     }
     return std::nullopt;
   }
+  const size_t step_limit = optimize_step_limit_ != 0
+                                ? optimize_step_limit_
+                                : kDefaultMaxOptimizeSteps;
+  if (optimize_steps_ >= step_limit) {
+    optimize_limit_reached_ = true;
+    optimizing_.erase(cache_key);
+    return std::nullopt;
+  }
+  ++optimize_steps_;
 
   const bool needs_ordering = !properties.ordering.empty();
   std::vector<Expression> required_order;
@@ -2011,13 +2081,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion) // Cascades
       if (expression.operation == LogicalOperator::kEmpty) {
         child_cost = 0;
       }
-      // Branch-and-bound: every alternative adds a non-negative local cost
-      // (plus a non-negative sort penalty below), so an expression whose
-      // children alone already reach the incumbent cannot improve it.
       if (!std::isfinite(child_cost)) {
-        continue;
-      }
-      if (best && child_cost > best_score) {
         continue;
       }
 

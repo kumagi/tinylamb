@@ -2166,7 +2166,8 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                         pos = ui;
                       }
                     }
-                    if (!pos.has_value() || !(*bo)[*pos].expression) {
+                    if (!pos.has_value() || !(*bo)[*pos].expression ||
+                        !SafeToReduceEvaluationCount((*bo)[*pos].expression)) {
                       remap_ok = false;
                       return node;
                     }
@@ -3877,11 +3878,26 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
               return;
             }
             for (size_t col = 0; col < width; ++col) {
-              if (branch.output_schema.GetColumn(col).Type() !=
-                  folded_schema.GetColumn(col).Type()) {
-                // Set-op type promotion would coerce this branch; folding
+              const Column& branch_col = branch.output_schema.GetColumn(col);
+              const Column& folded_col = folded_schema.GetColumn(col);
+              if (branch_col.Type() != folded_col.Type() ||
+                  branch_col.IsUnsigned() != folded_col.IsUnsigned() ||
+                  branch_col.IsInterval() != folded_col.IsInterval() ||
+                  branch_col.GetTextDomain() != folded_col.GetTextDomain() ||
+                  branch_col.GetCollation() != folded_col.GetCollation()) {
+                // Set-op type/tag promotion would coerce this branch; folding
                 // it verbatim under the first branch's schema would not.
                 return;
+              }
+              if (col < branch.values[0].Count()) {
+                const Value& val = branch.values[0][col];
+                if (!val.IsNull() &&
+                    (val.type != folded_col.Type() ||
+                     val.IsUnsigned() != folded_col.IsUnsigned() ||
+                     val.IsInterval() != folded_col.IsInterval() ||
+                     val.Collation() != folded_col.GetCollation())) {
+                  return;
+                }
               }
             }
             found_values = true;

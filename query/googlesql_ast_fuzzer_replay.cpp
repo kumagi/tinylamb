@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
-#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -76,7 +76,19 @@ int main(int argc, char** argv) {
     }
   }
   std::sort(inputs.begin(), inputs.end());
+  constexpr uintmax_t kMaxReplayFileBytes = 16ULL << 20;
   for (const auto& file : inputs) {
+    std::error_code size_ec;
+    const uintmax_t expected_size = std::filesystem::file_size(file, size_ec);
+    if (size_ec) {
+      LOG(ERROR) << "cannot stat size of " << file << ": " << size_ec.message();
+      return 1;
+    }
+    if (expected_size > kMaxReplayFileBytes) {
+      LOG(ERROR) << "replay file exceeds size limit (" << expected_size << " > "
+                 << kMaxReplayFileBytes << "): " << file;
+      return 1;
+    }
     std::ifstream case_data(file, std::ios::in | std::ios::binary);
     if (!case_data) {
       // Skipping an unreadable regression would still let main() return 0 and
@@ -85,9 +97,26 @@ int main(int argc, char** argv) {
       return 1;
     }
     // Formatted extraction stops at the first whitespace; fuzz inputs are
-    // binary and must be replayed verbatim.
-    std::string file_content((std::istreambuf_iterator<char>(case_data)),
-                             std::istreambuf_iterator<char>());
+    // binary and must be replayed verbatim. Read bounded chunks and verify
+    // EOF/stream state so I/O failures or silent truncation never pass green.
+    std::string file_content;
+    file_content.reserve(static_cast<size_t>(expected_size));
+    char buf[8192];
+    while (case_data.read(buf, sizeof(buf)) || case_data.gcount() > 0) {
+      const auto n = static_cast<size_t>(case_data.gcount());
+      if (file_content.size() + n > kMaxReplayFileBytes) {
+        LOG(ERROR) << "replay file grew past size limit: " << file;
+        return 1;
+      }
+      file_content.append(buf, n);
+      if (case_data.eof()) {
+        break;
+      }
+    }
+    if (case_data.bad() || (!case_data.eof() && case_data.fail())) {
+      LOG(ERROR) << "read error while reading: " << file;
+      return 1;
+    }
     LOG(ERROR) << "test: " << file;
     TestCase(file_content);
   }

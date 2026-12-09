@@ -791,7 +791,7 @@ BENCH_AFTER=~/develop/tpchopt-1009/build/tinylamb_tpch_benchmark \
   membership-build execution (~orders scan + flat set) inside the filter
   phase; Q18/Q21's fused paths are within noise of their 10-07 state.
 
-Reproduce:
+Historical session command (note: `harness.sh`, the session-local binaries, and `/tmp` fixtures are not committed in this repository; to run the current binary standalone, build `tinylamb_tpch_benchmark` and invoke `./build/tinylamb_tpch_benchmark <db-prefix> --scale-factor 1 --data-dir <dir>`):
 
 ```bash
 BENCH_BASE=.../tpch-perf-1008/bin-base/tinylamb_tpch_benchmark \
@@ -891,7 +891,7 @@ was built, measured net-negative for Q2 as shipped, and left opt-in)
   designated-initializer order warning in transaction_manager.cpp was fixed
   in the snapshot only (clang does not flag it; left for the owning lane).
 
-Reproduce:
+Historical session command (note: `harness.sh` and the session-local binaries are not committed in this repository):
 
 ```bash
 BENCH_BASE=.../pre-session/tinylamb_tpch_benchmark \
@@ -993,7 +993,7 @@ auditor, no 2-hour TPC-C window, no TPC-H power/throughput mix).
   - **Q9 (~490 ms)**: unchanged diagnosis — 4-hop materializing join
     chain ahead of the fused grouped join.
 
-Reproduce (base = the same binary with both hatches set):
+Historical session command (base = the same binary with both hatches set; note: `harness.sh` is not committed in this repository):
 
 ```bash
 BENCH_BASE=.../build/tinylamb_tpch_benchmark \
@@ -1109,7 +1109,7 @@ BASE_DISABLE="TINYLAMB_DISABLE_SUBQUERY_FOLD=1 TINYLAMB_DISABLE_PREFIX_IN=1" \
   page/txn lane; this session's page_pool.cpp hunk is confined to the
   read path and predates no conflict).
 
-Reproduce (gold fixture + harness as in the 2026-10-02 entry):
+Historical session command (note: `harness.sh` and the session-local binaries are not committed in this repository):
 
 ```bash
 BENCH_BASE=.../bin-base2/tinylamb_tpch_benchmark \
@@ -1140,7 +1140,7 @@ BENCH_AFTER=.../bin-after2/tinylamb_tpch_benchmark \
   metadata and machine-readable results are saved locally under
   `build/benchmarks/tpch-20261002-2045/` (ignored build output).
 
-Reproduce after loading `/tmp/tinylamb-tpch-20261002-2045`:
+Reproduce by first loading a fresh SF=1 database at `<db-prefix>` (omit `--reuse-database` on the initial load; the original session used DBGEN data in `/tmp/tltpch.tpch-data`, DB prefix `/tmp/tinylamb-tpch-20261002-2045`, and local ignored logs under `build/benchmarks/tpch-20261002-2045/`):
 
 ```bash
 cmake --build build -j8 --target tinylamb_tpch_benchmark

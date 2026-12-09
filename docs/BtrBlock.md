@@ -26,7 +26,7 @@
 | 経路 | 現状 | 実装判断 |
 |---|---|---|
 | PAX チャンク | 行グループは1,024行。`EncodeColumnAdaptive`、`EncodeInnerI64`、`kFreq`、`kRleX`、`kDictX`、`kFsst`、`kFastPfor`、DOUBLE の `kAlp` 等がすでにある。整数内部列の選択は限定された葉のサイズ比較 | 圧縮プリミティブと比較ベースラインの供給元。新しい TLCS デコーダーからベンチ専用 API を呼ばず、共有できるビットパック等だけを table 内の共通実装に切り出す。PAX の scheme 番号、BE のフィールド、行数上限を TLCS に流用しない。[方式定義](../table/pax_chunk/pax_chunk.hpp)・[選択器](../table/pax_chunk/pax_chunk_encode.cpp) |
-| TLCS の書き込み | `WriteTlcsTempFile` → `BlockStaging` → `FlushStagedBlock`。列ごとに nullmap、データ、補助ストリームを置く。テーブル共有の narrow 辞書を先に試し、FOR、XOR、文字列の front dictionary / phrase table、Zstd 等の候補がある | `FlushStagedBlock` の「選択前に書く」処理を分離し、列候補を確定してからファイルへ1回だけ書く。共有辞書の割当・凍結・集計は本番ブロックで一度だけ進め、サンプル試走から変更しない。[TLCS writer](../table/tlcs_file.cpp)・[既存コーデック](../table/tlcs_compression.hpp) |
+| TLCS の書き込み | `WriteTlcsTempFile` → `BlockStaging` → `FlushStagedBlock`。列ごとに nullmap、データ、補助ストリームを置く。既定ライタのアクティブな符号化はテーブル共有の narrow 辞書（`kNarrowDict`）・`kFor`（フォールバック）と `kPaxNativeNumeric` (12) / `kPaxNativeVarChar` (13) であり、FOR / XOR / front dictionary / phrase table / Zstd 等は PaxNative 無効時・圧縮無効時・失敗時のレガシーフォールバックとして残っている | `FlushStagedBlock` の「選択前に書く」処理を分離し、列候補を確定してからファイルへ1回だけ書く。共有辞書の割当・凍結・集計は本番ブロックで一度だけ進め、サンプル試走から変更しない。[TLCS writer](../table/tlcs_file.cpp)・[既存コーデック](../table/tlcs_compression.hpp) |
 | TLCS の読み取り | `ColumnMeta` と DirGroup、mmap / paged I/O、resident cache、点取得、lengths-only、選択行読みが共存する。ファイル内の辞書と `dict_mask` は複数ブロックから参照される | 新しい木は1ブロック内で閉じる。木のローカル辞書を他ブロックと同じ code だと仮定しない。初期実装は既存 `DecodedColumnChunk` に値を渡す。[読み取り API](../table/tlcs_file.hpp)・[TLCS 実行経路](../executor/detail/columnar_tlcs_fast_path.cpp) |
 | 行位置・永続化 | TLCS の各ブロックは stub のページIDと行番号に対応し、上限は `RowPage::kMaxColumnarRows = 32768`。コンパクションは仮ファイル、ディレクトリ確定、公開の順序を持つ | 論文の既定64,000行に合わせてページを束ねない。同じ PID、slot、レイアウト世代、MVCC 可視性で読めることを優先する。[行数上限](../page/row_page.hpp)・[コンパクション](../database/database.cpp)・[復旧契約](recovery_invariants.md) |
 
@@ -100,7 +100,7 @@ node        = scheme:u8 | type:u8 | children:u8 | reserved_zero:u8
 
 次の経路を同じ検証済みデコーダーに接続する。1本だけ対応すると、全走査は正しくても stub の hydration や再コンパクションで異なる行を作る。
 
-- `ParseDirGroupBody` の既知タグ上限とストリーム範囲検証、`Open` / `OpenWithStoredSchema` のバージョン検証。
+- `ParseDirGroupBody` の既知タグ上限チェック、`ColumnPayloadSpansValid`（`LoadDirGroupFromFd` から呼ばれる encoding 別スイッチで `default` は `false` を返すストリーム範囲検証ゲート）、`Open` / `OpenWithStoredSchema` のバージョン検証。
 - `DecodeBlockColumnsWithOptions` の paged / mmap の両方、`PlanColumnDecode` と `DecodeSingleColumnBlockForCache` の resident 化、`DecodeColumnBlockFromFile`（`BuildResidentStoreInternal` および `BuildColumnCacheEntries` から呼ばれる常駐ストア／列キャッシュ用の読み口。未対応の encoding タグを素通りさせて未初期化バッファや生バイトとして扱わないよう明示的に検証・拒否する）、`DecodeSingleRowByBlockIndex` からの点読み。初版の点読みは1列ブロックの検証付き展開で正しさを確保する。
 - `TryGatherMmapFixedColumns` は対応していない木を通常デコードに返す。VARCHAR の `varchar_rows` は既存の厳密昇順 ordinals、lengths-only は末尾オフセットの契約を保つ。ローカル辞書を返す最適化を入れるまでは `dict_encoded=false` とし、通常の bytes + ends を埋める。[各読み口](../table/tlcs_file.hpp)
 - 必要なバッファは列・呼出し元ごとの scratch に持ち、ピークは子列、出力、保持中の従来候補も含めて計上する。選択中の候補を全件保持しない。キャッシュに残す辞書と展開済みデータは既存の columnar pool に計上し、reclaim 中の既存のロック順を守る。[メモリ管理](../common/memory_budget.hpp)・[ロック順](lock_order.md)

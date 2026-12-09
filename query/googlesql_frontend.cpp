@@ -88,7 +88,7 @@ std::string_view ParserErrorLine(std::string_view output) {
     std::string_view line = output.substr(line_start, line_end - line_start);
     const size_t first = line.find_first_not_of(" \t\r");
     line.remove_prefix(first == std::string_view::npos ? line.size() : first);
-    if (line.starts_with("ERROR:")) {
+    if (line.starts_with("ERROR:") || line.starts_with("Syntax error:")) {
       return line;
     }
     if (!line.empty() && !line.starts_with("WARNING:") &&
@@ -156,6 +156,29 @@ std::string SanitizeParserError(std::string_view output) {
     line_start = newline + 1;
   }
   return "GoogleSQL parser failed";
+}
+
+// Returns true when `output` contains at least one non-empty, non-diagnostic
+// line (i.e. an actual AST node line rather than whitespace/WARNING/INFO only).
+bool HasAstContent(std::string_view output) {
+  size_t line_start = 0;
+  while (line_start < output.size()) {
+    const size_t newline = output.find('\n', line_start);
+    const size_t line_end =
+        newline == std::string_view::npos ? output.size() : newline;
+    std::string_view line = output.substr(line_start, line_end - line_start);
+    const size_t first = line.find_first_not_of(" \t\r");
+    line.remove_prefix(first == std::string_view::npos ? line.size() : first);
+    if (!line.empty() && !line.starts_with("WARNING:") &&
+        !line.starts_with("INFO:")) {
+      return true;
+    }
+    if (newline == std::string_view::npos) {
+      break;
+    }
+    line_start = newline + 1;
+  }
+  return false;
 }
 
 constexpr size_t kParseCacheShards = 16;
@@ -515,7 +538,7 @@ GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
   // wrong --mode) was indistinguishable from a successful empty parse: all
   // statements became "ok, empty AST" no-ops downstream.  Only whitespace
   // input legitimately parses to nothing; real SQL must produce an AST.
-  if (output.empty() &&
+  if (!HasAstContent(output) &&
       std::any_of(sql.begin(), sql.end(),
                   [](unsigned char c) { return std::isspace(c) == 0; })) {
     return {.ok = false,
@@ -706,12 +729,30 @@ class
           ::rmdir(dir.c_str());
           return {};
         }
-        const int probe_fd = platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {});
+        const int probe_fd = platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0,
+                                                  {.nonblocking = true});
         if (probe_fd >= 0) {
-          if (::connect(probe_fd,
-                        reinterpret_cast<const struct sockaddr*>(&probe_addr),
-                        sizeof(probe_addr)) == 0) {
-            ::close(probe_fd);
+          bool connected = false;
+          const int rc = ::connect(
+              probe_fd, reinterpret_cast<const struct sockaddr*>(&probe_addr),
+              sizeof(probe_addr));
+          if (rc == 0) {
+            connected = true;
+          } else if (errno == EINPROGRESS || errno == EAGAIN ||
+                     errno == EWOULDBLOCK) {
+            pollfd pfd{.fd = probe_fd, .events = POLLOUT, .revents = 0};
+            if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLOUT) != 0) {
+              int so_err = 0;
+              socklen_t so_len = sizeof(so_err);
+              if (::getsockopt(probe_fd, SOL_SOCKET, SO_ERROR, &so_err,
+                               &so_len) == 0 &&
+                  so_err == 0) {
+                connected = true;
+              }
+            }
+          }
+          ::close(probe_fd);
+          if (connected) {
             pid_ = child;
             owner_pid_ = self;
             sock_path_ = std::move(sock);
@@ -725,7 +766,6 @@ class
             });
             return sock_path_;
           }
-          ::close(probe_fd);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
@@ -831,7 +871,8 @@ class
 // (stdin_fd, stdout_fd) via SCM_RIGHTS and returns the connected socket fd
 // (which will yield a 1-byte exit status when the parse finishes), or -1 to
 // fall back to posix_spawn.
-int TryConnectZygote(int stdin_fd, int stdout_fd) {
+int TryConnectZygote(int stdin_fd, int stdout_fd,
+                     std::chrono::steady_clock::time_point deadline) {
   const auto retry_after = zygote_retry_after.load(std::memory_order_relaxed);
   if (retry_after != std::chrono::steady_clock::time_point::min() &&
       std::chrono::steady_clock::now() < retry_after) {
@@ -849,7 +890,8 @@ int TryConnectZygote(int stdin_fd, int stdout_fd) {
     sock_path = auto_sock.c_str();
     using_auto = true;
   }
-  const int sock = platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {});
+  const int sock =
+      platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {.nonblocking = true});
   if (sock < 0) {
     return -1;
   }
@@ -860,8 +902,41 @@ int TryConnectZygote(int stdin_fd, int stdout_fd) {
     return -1;
   }
   std::strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+  bool connected = false;
   if (::connect(sock, reinterpret_cast<const struct sockaddr*>(&addr),
-                sizeof(addr)) != 0) {
+                sizeof(addr)) == 0) {
+    connected = true;
+  } else if (errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK) {
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      const int timeout_ms = std::max(
+          1, static_cast<int>(
+                 std::min<std::chrono::milliseconds>(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         remaining),
+                     std::chrono::milliseconds(100))
+                     .count()));
+      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+      const int r = ::poll(&pfd, 1, timeout_ms);
+      if (r < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (r == 0) {
+        continue;
+      }
+      int so_err = 0;
+      socklen_t so_len = sizeof(so_err);
+      if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 &&
+          so_err == 0) {
+        connected = true;
+      }
+      break;
+    }
+  }
+  if (!connected) {
     ::close(sock);
     if (using_auto) {
       AutoZygoteManager::Instance().OnConnectFailure();
@@ -886,9 +961,32 @@ int TryConnectZygote(int stdin_fd, int stdout_fd) {
   cmsg->cmsg_len = CMSG_LEN(sizeof(pass_fds));
   std::memcpy(CMSG_DATA(cmsg), pass_fds.data(), sizeof(pass_fds));
   ssize_t sent = -1;
-  do {
+  while (std::chrono::steady_clock::now() < deadline) {
     sent = platform::SendMsgNoSignal(sock, &msg);
-  } while (sent < 0 && errno == EINTR);
+    if (sent >= 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      const int timeout_ms = std::max(
+          1, static_cast<int>(
+                 std::min<std::chrono::milliseconds>(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         remaining),
+                     std::chrono::milliseconds(100))
+                     .count()));
+      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+      const int r = ::poll(&pfd, 1, timeout_ms);
+      if (r < 0 && errno != EINTR) {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
   if (sent <= 0) {
     ::close(sock);
     if (using_auto) {
@@ -929,7 +1027,8 @@ GoogleSqlParseResult ParseRawSubprocess(
 
   BlockedSigPipe blocked_sigpipe;
   const int zygote_sock =
-      allow_zygote ? TryConnectZygote(input_pipe[0], output_pipe[1]) : -1;
+      allow_zygote ? TryConnectZygote(input_pipe[0], output_pipe[1], deadline)
+                   : -1;
   pid_t child = -1;
   if (zygote_sock < 0) {
     if (input_pipe[0] > STDERR_FILENO && output_pipe[1] > STDERR_FILENO) {
@@ -1202,7 +1301,7 @@ GoogleSqlParseResult ParseRawSubprocess(
               .source_sql = {},
               .error = SanitizeParserError(output)};
     }
-    if (output.empty() &&
+    if (!HasAstContent(output) &&
         std::any_of(sql.begin(), sql.end(),
                     [](unsigned char c) { return std::isspace(c) == 0; })) {
       return {.ok = false,
@@ -1278,7 +1377,7 @@ GoogleSqlParseResult ParseRawSubprocess(
   // T1811: same guard as the Windows implementation above -- exit 0 with no
   // output is only a valid "empty SQL" result for whitespace input; a broken
   // binary that says nothing and succeeds must not masquerade as an empty AST.
-  if (output.empty() &&
+  if (!HasAstContent(output) &&
       std::any_of(sql.begin(), sql.end(),
                   [](unsigned char c) { return std::isspace(c) == 0; })) {
     return {.ok = false,
@@ -1956,6 +2055,27 @@ bool BoundaryKeywordBeforeOperand(std::string_view word) {
 // detected through the position-preserving mask (blanked).
 size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
                         std::string_view comment_mask, size_t pos) {
+  auto scan_backward_balanced = [&](size_t close_pos, char open,
+                                    char close) -> size_t {
+    size_t depth = 0;
+    size_t k = close_pos;
+    while (true) {
+      if (mask[k] == sql[k]) {
+        if (sql[k] == close) {
+          ++depth;
+        } else if (sql[k] == open) {
+          --depth;
+          if (depth == 0) {
+            return k;
+          }
+        }
+      }
+      if (k == 0) {
+        return std::string::npos;
+      }
+      --k;
+    }
+  };
   size_t j = pos;
   while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
     --j;
@@ -1963,113 +2083,192 @@ size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
   if (j == 0) {
     return std::string::npos;
   }
-  const size_t atom_end = j;  // exclusive
   size_t atom_begin = 0;
   bool literal_atom = false;
-  if (sql[j - 1] == '\'' || sql[j - 1] == '"' || sql[j - 1] == '`') {
-    // Scan backward over the quoted literal itself rather than comparing
-    // against `mask`: MaskLiteralsAndComments blanks interior spaces too, so
-    // `mask[k] != sql[k]` would stop at the first space inside `'a b'`.
-    literal_atom = true;
-    const char quote = sql[j - 1];
-    const bool triple =
-        quote != '`' && j >= 3 && sql[j - 2] == quote && sql[j - 3] == quote;
-    size_t k = triple ? j - 3 : j - 1;
-    bool found_open = false;
-    while (k > 0) {
-      --k;
-      if (triple) {
-        if (k >= 2 && sql[k] == quote && sql[k - 1] == quote &&
-            sql[k - 2] == quote) {
-          atom_begin = k - 2;
-          found_open = true;
-          break;
-        }
-      } else if (sql[k] == quote) {
-        size_t backslashes = 0;
-        size_t b = k;
-        while (b > 0 && sql[b - 1] == '\\') {
-          ++backslashes;
-          --b;
-        }
-        if (quote == '`' || (backslashes % 2) == 0) {
-          atom_begin = k;
-          found_open = true;
-          break;
-        }
-      }
-    }
-    if (!found_open) {
+  bool compound_atom = false;
+  while (true) {
+    if (j == 0) {
       return std::string::npos;
     }
-    if (sql[j - 1] != '`') {
-      auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
-      auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
-      if (atom_begin >= 2 &&
-          ((is_r(sql[atom_begin - 2]) && is_b(sql[atom_begin - 1])) ||
-           (is_b(sql[atom_begin - 2]) && is_r(sql[atom_begin - 1]))) &&
-          (atom_begin == 2 || !IsIdentChar(sql[atom_begin - 3]))) {
-        atom_begin -= 2;
-      } else if (atom_begin >= 1 &&
-                 (is_r(sql[atom_begin - 1]) || is_b(sql[atom_begin - 1])) &&
-                 (atom_begin == 1 || !IsIdentChar(sql[atom_begin - 2]))) {
-        atom_begin -= 1;
+    if (sql[j - 1] == ']' && mask[j - 1] == ']') {
+      const size_t open = scan_backward_balanced(j - 1, '[', ']');
+      if (open == std::string::npos) {
+        return std::string::npos;
       }
+      compound_atom = true;
+      j = open;
+      while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
+        --j;
+      }
+      continue;
     }
-  } else if (sql[j - 1] == ')') {
-    // Parenthesized expression (or call tail): match backward.
-    size_t depth = 0;
-    atom_begin = j - 1;
-    while (true) {
-      if (mask[atom_begin] == sql[atom_begin]) {  // outside literals
-        if (sql[atom_begin] == ')') {
-          ++depth;
-        } else if (sql[atom_begin] == '(') {
-          --depth;
-          if (depth == 0) {
+    if (sql[j - 1] == '\'' || sql[j - 1] == '"' || sql[j - 1] == '`') {
+      // Scan backward over the quoted literal itself rather than comparing
+      // against `mask`: MaskLiteralsAndComments blanks interior spaces too, so
+      // `mask[k] != sql[k]` would stop at the first space inside `'a b'`.
+      const char quote = sql[j - 1];
+      const bool triple =
+          quote != '`' && j >= 3 && sql[j - 2] == quote && sql[j - 3] == quote;
+      size_t k = triple ? j - 3 : j - 1;
+      bool found_open = false;
+      while (k > 0) {
+        --k;
+        if (triple) {
+          if (k >= 2 && sql[k] == quote && sql[k - 1] == quote &&
+              sql[k - 2] == quote) {
+            atom_begin = k - 2;
+            found_open = true;
+            break;
+          }
+        } else if (sql[k] == quote) {
+          size_t backslashes = 0;
+          size_t b = k;
+          while (b > 0 && sql[b - 1] == '\\') {
+            ++backslashes;
+            --b;
+          }
+          if (quote == '`' || (backslashes % 2) == 0) {
+            atom_begin = k;
+            found_open = true;
             break;
           }
         }
       }
-      if (atom_begin == 0) {
+      if (!found_open) {
         return std::string::npos;
       }
-      --atom_begin;
+      if (quote != '`') {
+        auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
+        auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
+        if (atom_begin >= 2 &&
+            ((is_r(sql[atom_begin - 2]) && is_b(sql[atom_begin - 1])) ||
+             (is_b(sql[atom_begin - 2]) && is_r(sql[atom_begin - 1]))) &&
+            (atom_begin == 2 || !IsIdentChar(sql[atom_begin - 3]))) {
+          atom_begin -= 2;
+        } else if (atom_begin >= 1 &&
+                   (is_r(sql[atom_begin - 1]) || is_b(sql[atom_begin - 1])) &&
+                   (atom_begin == 1 || !IsIdentChar(sql[atom_begin - 2]))) {
+          atom_begin -= 1;
+        }
+        literal_atom = true;
+        break;
+      }
+      size_t dot_probe = atom_begin;
+      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
+        --dot_probe;
+      }
+      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
+          mask[dot_probe - 1] == '.') {
+        compound_atom = true;
+        j = dot_probe - 1;
+        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
+          --j;
+        }
+        continue;
+      }
+      literal_atom = true;
+      break;
     }
-    // Function-call tail: absorb the callee name and its dotted path.
-    while (atom_begin > 0 &&
-           (IsIdentChar(sql[atom_begin - 1]) || sql[atom_begin - 1] == '.')) {
-      --atom_begin;
+    if (sql[j - 1] == ')' && mask[j - 1] == ')') {
+      // Parenthesized expression (or call tail): match backward.
+      const size_t open = scan_backward_balanced(j - 1, '(', ')');
+      if (open == std::string::npos) {
+        return std::string::npos;
+      }
+      compound_atom = true;
+      atom_begin = open;
+      // Function-call tail: absorb the callee name and its dotted path.
+      while (atom_begin > 0 &&
+             (IsIdentChar(sql[atom_begin - 1]) || sql[atom_begin - 1] == '.')) {
+        --atom_begin;
+      }
+      size_t dot_probe = atom_begin;
+      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
+        --dot_probe;
+      }
+      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
+          mask[dot_probe - 1] == '.') {
+        j = dot_probe - 1;
+        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
+          --j;
+        }
+        continue;
+      }
+      break;
     }
-  } else if (IsIdentChar(sql[j - 1])) {
-    atom_begin = j - 1;
-    while (atom_begin > 0 && IsIdentChar(sql[atom_begin - 1])) {
-      --atom_begin;
-    }
-    // Dotted path segments to the left (t.col).
-    while (atom_begin > 1 && sql[atom_begin - 1] == '.' &&
-           IsIdentChar(sql[atom_begin - 2])) {
-      atom_begin -= 2;
+    if (IsIdentChar(sql[j - 1])) {
+      atom_begin = j - 1;
       while (atom_begin > 0 && IsIdentChar(sql[atom_begin - 1])) {
         --atom_begin;
       }
+      size_t dot_probe = atom_begin;
+      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
+        --dot_probe;
+      }
+      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
+          mask[dot_probe - 1] == '.') {
+        compound_atom = true;
+        j = dot_probe - 1;
+        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
+          --j;
+        }
+        continue;
+      }
+      std::string_view word(sql.data() + atom_begin, j - atom_begin);
+      std::string upper;
+      upper.reserve(word.size());
+      for (const char c : word) {
+        upper.push_back(
+            static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+      }
+      if (upper == "END") {
+        // CASE ... END expression ending at `END`: scan backward for the
+        // matching CASE keyword outside literals and comments.
+        size_t depth = 1;
+        size_t k = atom_begin;
+        size_t found_case = std::string::npos;
+        while (k > 0) {
+          --k;
+          if (!IsIdentChar(mask[k])) {
+            continue;
+          }
+          const size_t w_end = k + 1;
+          while (k > 0 && IsIdentChar(mask[k - 1])) {
+            --k;
+          }
+          std::string kw(sql.substr(k, w_end - k));
+          for (char& ch : kw) {
+            ch =
+                static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+          }
+          if (kw == "END") {
+            ++depth;
+          } else if (kw == "CASE") {
+            --depth;
+            if (depth == 0) {
+              found_case = k;
+              break;
+            }
+          }
+        }
+        if (found_case == std::string::npos) {
+          return std::string::npos;
+        }
+        atom_begin = found_case;
+        compound_atom = true;
+        break;
+      }
+      // The atom must not be a bare keyword (SELECT ilike ... would otherwise
+      // rewrite "SELECT"); literal and compound atoms are exempt.
+      if (!compound_atom && BoundaryKeywordBeforeOperand(upper)) {
+        return std::string::npos;
+      }
+      break;
     }
-  } else {
     return std::string::npos;
   }
-  // The atom must not be a bare keyword (SELECT ilike ... would otherwise
-  // rewrite "SELECT"); literal atoms are exempt.
-  if (!literal_atom) {
-    std::string_view word(sql.data() + atom_begin, atom_end - atom_begin);
-    std::string upper;
-    upper.reserve(word.size());
-    for (const char c : word) {
-      upper.push_back(
-          static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-    }
-    if (!IsIdentChar(sql[atom_begin]) || BoundaryKeywordBeforeOperand(upper)) {
-      return std::string::npos;
-    }
+  if (!literal_atom && !compound_atom && !IsIdentChar(sql[atom_begin])) {
+    return std::string::npos;
   }
   return atom_begin;
 }
@@ -2122,18 +2321,40 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
   };
   auto consume_postfix = [&](size_t end) -> size_t {
     // Postfix chain: array/JSON subscript (`[...]`), dotted field access
-    // (`.field`), and function-call argument list (`(...)`).
+    // (`.field`), and function-call argument list (`(...)`). Whitespace and
+    // comments are allowed before `[` and around `.` (as the pinned parser
+    // allows `t . col` and `arr [1]`).
     while (end < size) {
-      if (sql[end] == '[' && mask[end] == '[') {
-        end = scan_balanced(end, '[', ']');
+      size_t next = end;
+      while (next < size && IsSqlSpace(comment_mask[next])) {
+        ++next;
+      }
+      if (next < size && sql[next] == '[' && mask[next] == '[') {
+        end = scan_balanced(next, '[', ']');
         if (end == std::string::npos) {
           return std::string::npos;
         }
-      } else if (end + 1 < size && sql[end] == '.' && mask[end] == '.' &&
-                 IsIdentChar(sql[end + 1])) {
-        end += 2;
-        while (end < size && IsIdentChar(sql[end])) {
+      } else if (next < size && sql[next] == '.' && mask[next] == '.') {
+        size_t field = next + 1;
+        while (field < size && IsSqlSpace(comment_mask[field])) {
+          ++field;
+        }
+        if (field < size && IsIdentChar(sql[field])) {
+          end = field + 1;
+          while (end < size && IsIdentChar(sql[end])) {
+            ++end;
+          }
+        } else if (field < size && sql[field] == '`') {
+          end = field + 1;
+          while (end < size && sql[end] != '`') {
+            ++end;
+          }
+          if (end >= size) {
+            return std::string::npos;
+          }
           ++end;
+        } else {
+          break;
         }
       } else if (sql[end] == '(' && mask[end] == '(') {
         end = scan_balanced(end, '(', ')');
@@ -2177,8 +2398,41 @@ size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
     return end == std::string::npos ? std::string::npos : consume_postfix(end);
   }
   if (IsIdentChar(c)) {
+    const size_t word_start = j;
     while (j < size && IsIdentChar(sql[j])) {
       ++j;
+    }
+    std::string upper(sql.substr(word_start, j - word_start));
+    for (char& ch : upper) {
+      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    if (upper == "CASE") {
+      // Scan forward for the matching END keyword outside literals/comments.
+      size_t depth = 1;
+      size_t k = j;
+      while (k < size) {
+        if (!IsIdentChar(mask[k])) {
+          ++k;
+          continue;
+        }
+        const size_t w_start = k;
+        while (k < size && IsIdentChar(mask[k])) {
+          ++k;
+        }
+        std::string kw(sql.substr(w_start, k - w_start));
+        for (char& ch : kw) {
+          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        if (kw == "CASE") {
+          ++depth;
+        } else if (kw == "END") {
+          --depth;
+          if (depth == 0) {
+            return consume_postfix(k);
+          }
+        }
+      }
+      return std::string::npos;
     }
     return consume_postfix(j);
   }
@@ -2246,8 +2500,22 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
         }
       }
     }
-    const size_t left_begin =
+    size_t left_begin =
         LikeOperandBegin(result, mask, comment_mask, operand_end);
+    // `||` (string concatenation) binds tighter than LIKE/ILIKE, so absorb any
+    // preceding `|| <operand>` chain into the left operand.
+    while (left_begin != std::string::npos) {
+      size_t probe = left_begin;
+      while (probe > 0 && IsSqlSpace(comment_mask[probe - 1])) {
+        --probe;
+      }
+      if (probe >= 2 && result[probe - 1] == '|' && result[probe - 2] == '|' &&
+          mask[probe - 1] == '|' && mask[probe - 2] == '|') {
+        left_begin = LikeOperandBegin(result, mask, comment_mask, probe - 2);
+        continue;
+      }
+      break;
+    }
     if (left_begin == std::string::npos) {
       search_limit = ilike_pos;
       continue;
@@ -2281,8 +2549,20 @@ std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
       }
     }
     const size_t right_begin = ilike_pos + 5;
-    const size_t right_end =
-        LikeOperandEnd(result, mask, comment_mask, right_begin);
+    size_t right_end = LikeOperandEnd(result, mask, comment_mask, right_begin);
+    while (right_end != std::string::npos) {
+      size_t probe = right_end;
+      while (probe < result.size() && IsSqlSpace(comment_mask[probe])) {
+        ++probe;
+      }
+      if (probe + 1 < result.size() && result[probe] == '|' &&
+          result[probe + 1] == '|' && mask[probe] == '|' &&
+          mask[probe + 1] == '|') {
+        right_end = LikeOperandEnd(result, mask, comment_mask, probe + 2);
+        continue;
+      }
+      break;
+    }
     if (right_end == std::string::npos) {
       search_limit = ilike_pos;
       continue;
@@ -2451,7 +2731,7 @@ std::string NormalizeAtTimeZone(std::string_view sql) {
   };
 
   size_t search_from = 0;
-  for (int iter = 0; iter < 64; ++iter) {
+  while (search_from < result.size()) {
     size_t at_pos = 0;
     size_t zone_end = 0;
     if (!find_next_at_time_zone(search_from, &at_pos, &zone_end)) {
@@ -2662,7 +2942,7 @@ std::string NormalizeCreateTableEngine(std::string_view sql) {
 
   auto extract_token_value = [&](size_t p, std::string* out_val,
                                  size_t* out_end) -> bool {
-    while (p < n && IsSqlSpace(sql[p])) {
+    while (p < n && IsSqlSpace(comment_mask[p])) {
       ++p;
     }
     if (p >= n) {
@@ -3403,7 +3683,8 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
     const std::string_view diagnostic = ParserErrorLine(parsed.error);
     if (!parsed.retryable &&
         (diagnostic.starts_with("ERROR: INVALID_ARGUMENT: Syntax error:") ||
-         diagnostic.starts_with("ERROR: Syntax error:"))) {
+         diagnostic.starts_with("ERROR: Syntax error:") ||
+         diagnostic.starts_with("Syntax error:"))) {
       const size_t spare = kMaxParseCacheKeyBytesPerShard - cache_key.size();
       while (!shard.negative_cache.empty() &&
              (shard.negative_cache.size() >= max_per_shard ||
