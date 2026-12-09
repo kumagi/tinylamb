@@ -68,6 +68,9 @@ class OocSortSink final : public PipelineSink {
               std::optional<size_t> limit = std::nullopt, size_t offset = 0,
               std::string label = "Sort");
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return true;
+  }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
@@ -78,8 +81,14 @@ class OocSortSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
   [[nodiscard]] bool Spilled() const noexcept {
-    return sorter_ && sorter_->Spilled();
+    if (spilled_) {
+      return true;
+    }
+    return std::ranges::any_of(workers_, [](const WorkerState& w) {
+      return w.sorter != nullptr && w.sorter->Spilled();
+    });
   }
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
 
   void SetOutputProjection(std::vector<slot_t> output_slots,
                            Schema output_schema);
@@ -95,7 +104,17 @@ class OocSortSink final : public PipelineSink {
   }
 
  private:
-  [[nodiscard]] Status EnsureSorter(PipelineContext* ctx, size_t payload_cols);
+  struct WorkerState {
+    std::unique_ptr<ExternalSorter> sorter;
+    std::vector<OocSortKey> sorter_keys;
+    size_t payload_cols{0};
+    int64_t seq{0};
+    size_t input_rows{0};
+  };
+
+  [[nodiscard]] Status EnsureWorkerSorter(PipelineContext* ctx,
+                                          size_t worker_id,
+                                          size_t payload_cols);
 
   std::vector<KeySpec> keys_;
   Schema input_schema_;
@@ -108,11 +127,13 @@ class OocSortSink final : public PipelineSink {
   std::vector<std::optional<slot_t>> direct_slots_;
   std::vector<size_t> computed_key_indices_;
   size_t payload_cols_{0};
-  int64_t seq_{0};
   size_t input_rows_{0};
   size_t output_rows_{0};
+  size_t worker_count_{1};
+  size_t per_worker_budget_{0};
+  bool spilled_{false};
   bool finalized_{false};
-  std::unique_ptr<ExternalSorter> sorter_;
+  std::vector<WorkerState> workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
 };
 
@@ -130,6 +151,10 @@ class OocDistinctSink final : public PipelineSink {
   OocDistinctSink& operator=(OocDistinctSink&&) = delete;
   ~OocDistinctSink() override;
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return distinct_on_exprs_.empty() && !preserve_input_order_;
+  }
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
@@ -139,7 +164,23 @@ class OocDistinctSink final : public PipelineSink {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
-  [[nodiscard]] Status TransitionToSpill(PipelineContext* ctx);
+  struct WorkerState {
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    relational_detail::GroupKeyMap index_map;
+    std::vector<Row> unique_rows;
+    size_t mem_bytes{0};
+    size_t budget_bytes{0};
+    bool spilled{false};
+    uint64_t next_seq{0};
+    std::unique_ptr<RecursivePartitioner> partitioner;
+    // Sticky error from the partitioner's hash functor: its uint64_t-only
+    // signature cannot return Status, so ExtractKey failures are recorded here
+    // and surfaced at Finalize instead of silently bucketing every row to 0.
+    Status partition_key_status{Status::kSuccess};
+  };
+
+  [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
+                                               WorkerState* w);
   [[nodiscard]] StatusOr<Row> ExtractKey(const Row& row) const;
   Status SpillRow(RecursivePartitioner& partitioner, Row row, uint64_t seq);
 
@@ -150,18 +191,9 @@ class OocDistinctSink final : public PipelineSink {
   bool preserve_input_order_{false};
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  relational_detail::GroupKeyMap index_map_;
-  std::vector<Row> unique_rows_;
-  size_t mem_bytes_{0};
   size_t budget_bytes_{0};
-  bool spilled_{false};
-  uint64_t next_seq_{0};
-  std::unique_ptr<RecursivePartitioner> partitioner_;
-  // Sticky error from the partitioner's hash functor: its uint64_t-only
-  // signature cannot return Status, so ExtractKey failures are recorded here
-  // and surfaced at Finalize instead of silently bucketing every row to 0.
-  Status partition_key_status_{Status::kSuccess};
+  size_t worker_count_{1};
+  std::vector<WorkerState> workers_;
 };
 
 // --- 3. OOC Grouped Aggregation Sink ---
@@ -181,6 +213,8 @@ class OocGroupAggSink final : public PipelineSink {
   OocGroupAggSink& operator=(OocGroupAggSink&&) = delete;
   ~OocGroupAggSink() override;
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
@@ -226,7 +260,11 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] StatusOr<bool> KeepsGroupRow(const Row& group_row) const;
   void ResetInt64KeyIndex() noexcept;
   [[nodiscard]] Status FlushPartialTableToPartitioner();
+  [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
+  [[nodiscard]] Status InitSingleWorker(PipelineContext* ctx,
+                                        size_t budget_bytes,
+                                        bool register_consumer_guard);
 
   Schema input_schema_;
   std::vector<Expression> group_keys_;
@@ -283,6 +321,8 @@ class OocGroupAggSink final : public PipelineSink {
   // ExtractCanonicalGroupKeys failures must reach Finalize instead of being
   // swallowed into bucket 0 and producing a wrong grouping.
   Status partition_key_status_{Status::kSuccess};
+  size_t worker_count_{1};
+  std::vector<std::unique_ptr<OocGroupAggSink>> workers_;
 };
 
 // Streaming ordered-input grouped aggregation source (`StreamAggregatePlan`):
@@ -505,6 +545,10 @@ class OocHashBuildSink final : public PipelineSink {
   OocHashBuildSink& operator=(OocHashBuildSink&&) = delete;
   ~OocHashBuildSink() override;
 
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return join_ctx_ != nullptr && !join_ctx_->semi_intake_completed;
+  }
+  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
@@ -513,14 +557,42 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  struct WorkerState {
+    std::vector<Row> build_rows;
+    std::vector<RowPosition> build_positions;
+    std::vector<uint8_t> build_key_ci;
+    uint64_t build_total_rows{0};
+    uint64_t total_build_bytes{0};
+    bool build_has_null_key{false};
+    size_t budget_bytes{0};
+    size_t mem_bytes{0};
+    bool spilled{false};
+    std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
+    std::vector<DataChunk> bucket_chunks;
+    std::vector<size_t> bucket_batch_bytes;
+    std::vector<uint64_t> bucket_row_counts;
+    std::vector<uint64_t> bucket_est_bytes;
+    size_t bucket_total_batch_bytes{0};
+    std::string key_scratch;
+    std::string codec_scratch;
+  };
+
   [[nodiscard]] Status TransitionToSpill(PipelineContext* ctx);
+  [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
+                                               WorkerState* w);
+  [[nodiscard]] Status ConsumeWorker(PipelineContext* ctx, WorkerState* w,
+                                     const DataChunk& input);
+  [[nodiscard]] Status MergeWorkersIntoContext(PipelineContext* ctx);
 
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   size_t budget_bytes_{0};
+  size_t worker_count_{1};
   size_t mem_bytes_{0};
   bool spilled_{false};
+  std::vector<WorkerState> workers_;
   std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers_;
   std::vector<DataChunk> bucket_chunks_;
   std::vector<size_t> bucket_batch_bytes_;

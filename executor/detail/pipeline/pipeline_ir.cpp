@@ -5,6 +5,7 @@
 #include <chrono>
 #include <sstream>
 
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 
@@ -344,32 +345,166 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       }
     }
   }
-  RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), 1));
-  RETURN_IF_FAIL(stage->source->Open(ctx_.get()));
-  for (const auto& op : stage->operators) {
-    RETURN_IF_FAIL(op->Open(ctx_.get()));
-  }
+  const bool all_ops_parallel_safe = std::ranges::all_of(
+      stage->operators,
+      [](const auto& op) { return op != nullptr && op->IsParallelSafe(); });
+  const size_t dop =
+      (ctx_->permitted_dop > 1 && stage->sink->SupportsParallelConsume() &&
+       all_ops_parallel_safe)
+          ? ctx_->permitted_dop
+          : 1;
+  ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
 
-  DataChunk batch;
-  bool exhausted = false;
-  while (!exhausted) {
-    if (ctx_->txn != nullptr) {
-      RETURN_IF_FAIL(ctx_->txn->txn_.CheckStatementTimeout());
+  RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
+  RETURN_IF_FAIL(stage->source->Open(ctx_.get()));
+  if (dop == 1) {
+    for (const auto& op : stage->operators) {
+      RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    batch.Reset();
-    ASSIGN_OR_RETURN(bool, has_batch,
-                     stage->source->NextBatch(ctx_.get(), &batch));
-    if (!has_batch) {
-      break;
-    }
-    RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
-    if (!batch.Empty()) {
-      RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, batch));
-      if (ctx_->grant.SpillRequested()) {
-        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+
+    DataChunk batch;
+    bool exhausted = false;
+    while (!exhausted) {
+      if (ctx_->txn != nullptr) {
+        RETURN_IF_FAIL(ctx_->txn->txn_.CheckStatementTimeout());
       }
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      batch.Reset();
+      ASSIGN_OR_RETURN(bool, has_batch,
+                       stage->source->NextBatch(ctx_.get(), &batch));
+      if (!has_batch) {
+        break;
+      }
+      RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
+      if (!batch.Empty()) {
+        RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, batch));
+        if (ctx_->grant.SpillRequested()) {
+          RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
+          (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+        }
+      }
+    }
+  } else {
+    // Prepare per-worker operator chains deterministically before spawning
+    // workers so any Open() failure surfaces cleanly and stateful scratch
+    // buffers (e.g. Selection/Projection) are never shared across threads.
+    std::vector<std::vector<std::shared_ptr<PipelineOperator>>> worker_ops(dop);
+    for (const auto& op : stage->operators) {
+      bool opened_shared = false;
+      for (size_t w = 0; w < dop; ++w) {
+        if (std::unique_ptr<PipelineOperator> cloned = op->CloneForWorker();
+            cloned != nullptr) {
+          std::shared_ptr<PipelineOperator> shared_clone(std::move(cloned));
+          RETURN_IF_FAIL(shared_clone->Open(ctx_.get()));
+          worker_ops[w].push_back(std::move(shared_clone));
+        } else {
+          if (!opened_shared) {
+            RETURN_IF_FAIL(op->Open(ctx_.get()));
+            opened_shared = true;
+          }
+          worker_ops[w].push_back(op);
+        }
+      }
+    }
+
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+    std::mutex source_mu;
+    std::atomic<bool> stop{false};
+    std::vector<Status> worker_statuses(dop, Status::kSuccess);
+
+    const Status parallel_status = RunParallelTasks(dop, [&](size_t worker_id) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+      OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+      DataChunk batch;
+      DataChunk scratch;
+      auto apply_local_ops = [&](DataChunk* chunk, bool* exhausted) -> Status {
+        for (const auto& op : worker_ops[worker_id]) {
+          if (chunk->Empty()) {
+            break;
+          }
+          if (op->IsPassThrough()) {
+            continue;
+          }
+          scratch.Reset();
+          RETURN_IF_FAIL(op->Process(ctx_.get(), *chunk, &scratch, exhausted));
+          std::swap(*chunk, scratch);
+          scratch.Reset();
+        }
+        return Status::kSuccess;
+      };
+      try {
+        while (!stop.load(std::memory_order_acquire)) {
+          if (ctx_->txn != nullptr) {
+            const Status timeout_st = ctx_->txn->txn_.CheckStatementTimeout();
+            if (!timeout_st.ok()) {
+              worker_statuses[worker_id] = timeout_st;
+              stop.store(true, std::memory_order_release);
+              break;
+            }
+          }
+          if (const Status thread_timeout_st =
+                  Transaction::CheckThreadStatementTimeout();
+              !thread_timeout_st.ok()) {
+            worker_statuses[worker_id] = thread_timeout_st;
+            stop.store(true, std::memory_order_release);
+            break;
+          }
+          bool has_batch = false;
+          {
+            std::lock_guard<std::mutex> lock(source_mu);
+            if (stop.load(std::memory_order_acquire)) {
+              break;
+            }
+            batch.Reset();
+            StatusOr<bool> next_or =
+                stage->source->NextBatch(ctx_.get(), &batch);
+            if (!next_or.HasValue()) {
+              worker_statuses[worker_id] = next_or.GetStatus();
+              stop.store(true, std::memory_order_release);
+              break;
+            }
+            has_batch = next_or.Value();
+            if (!has_batch) {
+              stop.store(true, std::memory_order_release);
+              break;
+            }
+          }
+          bool exhausted = false;
+          const Status op_st = apply_local_ops(&batch, &exhausted);
+          if (!op_st.ok()) {
+            worker_statuses[worker_id] = op_st;
+            stop.store(true, std::memory_order_release);
+            break;
+          }
+          if (exhausted) {
+            stop.store(true, std::memory_order_release);
+          }
+          if (!batch.Empty()) {
+            const Status consume_st =
+                stage->sink->Consume(ctx_.get(), worker_id, batch);
+            if (!consume_st.ok()) {
+              worker_statuses[worker_id] = consume_st;
+              stop.store(true, std::memory_order_release);
+              break;
+            }
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        worker_statuses[worker_id] = Status::kMemoryLimitExceeded;
+        stop.store(true, std::memory_order_release);
+      } catch (const std::exception& e) {
+        worker_statuses[worker_id] =
+            StatusError(StatusCode::kRuntimeError, e.what());
+        stop.store(true, std::memory_order_release);
+      }
+    });
+    RETURN_IF_FAIL(parallel_status);
+    for (const Status& st : worker_statuses) {
+      RETURN_IF_FAIL(st);
+    }
+    if (ctx_->grant.SpillRequested()) {
+      RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
+      (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
     }
   }
 

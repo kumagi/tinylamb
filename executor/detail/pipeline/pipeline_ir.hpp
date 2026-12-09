@@ -61,12 +61,11 @@ class PipelineContext {
   TransactionContext* txn{nullptr};
   SpillStore spill_store;
   QueryMemoryGrant grant;
-  // Workers actually used: ExecuteBlockingStage drives every sink with
-  // Init(ctx, 1) / Consume(ctx, 0, ...), so this stays 1 until per-worker
-  // sink scheduling exists.  EXPLAIN reports this value so `dop=` is honest.
+  // Maximum worker count actually used by blocking stages in this execution
+  // (starts at 1; updated by ExecuteBlockingStage when a parallel-capable
+  // stage runs with dop > 1). EXPLAIN reports this value so `dop=` is honest.
   size_t effective_dop{1};
-  // Upper bound the memory grant would allow (ComputeEffectiveDop); not yet
-  // connected to execution.
+  // Upper bound the memory grant permits (ComputeEffectiveDop).
   size_t permitted_dop{1};
   OocQueryMetrics ooc_metrics;
   std::atomic<uint64_t> legacy_source_ns{0};
@@ -169,6 +168,16 @@ class PipelineOperator {
   // True when this operator is a metadata-only pass-through (e.g. RenameOp)
   // that leaves chunk contents unchanged and can be skipped without copying.
   [[nodiscard]] virtual bool IsPassThrough() const noexcept { return false; }
+  // True when this operator can be executed concurrently across parallel
+  // worker threads (either stateless or via per-worker CloneForWorker()).
+  [[nodiscard]] virtual bool IsParallelSafe() const noexcept { return false; }
+  // Optional per-worker clone for parallel-safe operators that hold mutable
+  // scratch buffers (e.g. Selection/Projection evaluators). Returning nullptr
+  // indicates the operator instance itself is re-entrant across threads.
+  [[nodiscard]] virtual std::unique_ptr<PipelineOperator> CloneForWorker()
+      const {
+    return nullptr;
+  }
   // Optional upper bound on remaining input rows needed by this operator.
   [[nodiscard]] virtual std::optional<size_t> MaxInputDemand() const noexcept {
     return std::nullopt;
@@ -193,6 +202,12 @@ class PipelineSink {
   PipelineSink& operator=(PipelineSink&&) = delete;
   virtual ~PipelineSink() = default;
 
+  // True when this sink accepts concurrent Consume(ctx, worker_id, input) calls
+  // from `worker_count` distinct worker threads (each with its own `worker_id`
+  // in `[0, worker_count)`).
+  [[nodiscard]] virtual bool SupportsParallelConsume() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual Status Init(PipelineContext* ctx,
                                     size_t worker_count = 1) = 0;
   [[nodiscard]] virtual Status Consume(PipelineContext* ctx, size_t worker_id,
