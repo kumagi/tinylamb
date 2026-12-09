@@ -68,7 +68,8 @@ def extract_issue_sigs(body):
             if acc and (PROOF_START.match(ls) or ls.startswith(('--','/-','·'))):
                 break
             acc.append(ls)
-            if len(acc) >= 8: break
+            if ':=' in ls or len(acc) >= 40:
+                break
         t = ' '.join(acc).strip()
         if looks_like_sig(t):
             out.append(clean_sig(t))
@@ -289,10 +290,12 @@ def build_coverage(issues: list[dict]) -> tuple[dict, dict, int]:
                     except Exception:
                         pass
 
-    # convert sets -> sorted lists for stable json
-    pi_out = {k: sorted(v) for k, v in pair_index.items()}
-    ci_out = {k: sorted(v) for k, v in canon_issue.items()}
-    return pi_out, {'canon_issue': ci_out, 'trunc': trunc, 'btoks': btoks}, n_issues
+    # convert sets -> sorted lists and sort keys for deterministic json
+    pi_out = {k: sorted(pair_index[k]) for k in sorted(pair_index)}
+    ci_out = {k: sorted(canon_issue[k]) for k in sorted(canon_issue)}
+    btoks_out = {k: dict(sorted(btoks[k].items())) for k in sorted(btoks)}
+    trunc_out = sorted(trunc)
+    return pi_out, {'canon_issue': ci_out, 'trunc': trunc_out, 'btoks': btoks_out}, n_issues
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -309,9 +312,9 @@ def main(argv: list[str] | None = None) -> None:
     pi_out, canon_payload, n_issues = build_coverage(issues)
 
     with open(pair_out, 'w') as f:
-        json.dump(pi_out, f)
+        json.dump(pi_out, f, sort_keys=True)
     with open(canon_out, 'w') as f:
-        json.dump(canon_payload, f, ensure_ascii=False)
+        json.dump(canon_payload, f, ensure_ascii=False, sort_keys=True)
     print(
         f"lean-dup issues: {n_issues} | pairs: {len(pi_out)} | "
         f"canon sigs: {len(canon_payload['canon_issue'])} | trunc: {len(canon_payload['trunc'])}",

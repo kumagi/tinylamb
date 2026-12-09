@@ -172,16 +172,20 @@ def nominate_having_groups(plan, schema, partial, term, field):
         or (isinstance(key, exp.RegexpReplace) and field(key.this) in schema.get("shuffle_key_columns", []))
     ):
         return
+    marker = "__tlflock_local_floor__"
     probe = (
         partial.select(key, exp.Count(this=exp.Star()), append=False)
-        .having("COUNT(*) > __tlflock_local_floor__")
+        .having(f"COUNT(*) > {marker}")
         .limit(1025)
     )
+    probe_sql = probe.sql("bigquery")
+    if probe_sql.count(marker) != 1:
+        return
     slot = next((i for i, item in enumerate(partial.expressions) if item.unalias() == key), None)
     if slot is None:
         return
     plan["count_candidates"] = dict(
-        sql=probe.sql("bigquery"), having_floor=int(term.expression.this), map_key_slot=slot
+        sql=probe_sql, having_floor=int(term.expression.this), map_key_slot=slot
     )
     plan["candidate_fallback"] = {k: plan[k] for k in ("map", "fields", "reduce", "strategy")}
 

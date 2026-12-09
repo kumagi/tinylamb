@@ -1368,5 +1368,46 @@ TEST_F(RecoveryManagerTest,
   RemoveLogAndSegments(log_path);
 }
 
+TEST_F(RecoveryManagerTest, ZeroByteMiddleFixedSegmentRejectedAsCorrupt) {
+  const std::string prefix = "zero_mid_fixed_" + RandomString();
+  const std::string log_path = prefix + ".log";
+  constexpr size_t kSeg = 128;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(log_path, 4096, 1, kSeg, true));
+    // Fill segment 0, segment 1, and segment 2 with valid records.
+    for (int i = 1; i <= 12; ++i) {
+      const auto owner = static_cast<txn_id_t>(i);
+      ASSERT_TRUE(
+          logger->AddLog(LogRecord::BeginLogRecord(0, owner).Serialize())
+              .HasValue());
+      ASSERT_TRUE(
+          logger->AddLog(LogRecord::CommitLogRecord(0, owner).Serialize())
+              .HasValue());
+    }
+    ASSERT_SUCCESS(logger->Finish());
+  }
+
+  ASSERT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_path, 0)));
+  ASSERT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_path, 1)));
+  ASSERT_TRUE(std::filesystem::exists(Logger::SegmentPath(log_path, 2)));
+
+  // Truncate middle segment 1 to 0 bytes (external corruption).
+  {
+    std::ofstream trunc(Logger::SegmentPath(log_path, 1),
+                        std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(trunc.good());
+  }
+
+  RecoveryManager rm(log_path, nullptr, kSeg);
+  const Status st = rm.RecoverFrom(0, nullptr);
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+
+  std::ignore = std::remove((prefix + ".db").c_str());
+  RemoveLogAndSegments(log_path);
+}
+
 }  // namespace
 }  // namespace tinylamb

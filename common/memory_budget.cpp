@@ -180,6 +180,34 @@ InheritedOocQueryScope::~InheritedOocQueryScope() {
   tl_ooc_query_scope = prev_scope_;
 }
 
+size_t ProcessMemoryBudget::ParseTempLimitBytes(const char* raw) noexcept {
+  if (raw == nullptr || raw[0] == '\0') {
+    return 0;
+  }
+  const char* first = raw;
+  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
+         *first == '\f' || *first == '\v') {
+    ++first;
+  }
+  if (*first == '-' || *first == '+') {
+    LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
+                         << "\"; falling back to "
+                         << kMalformedTempLimitFallbackBytes << " bytes";
+    return kMalformedTempLimitFallbackBytes;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(raw, &end, 10);
+  if (errno == ERANGE || end == raw || *end != '\0' ||
+      parsed > std::numeric_limits<size_t>::max()) {
+    LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
+                         << "\"; falling back to "
+                         << kMalformedTempLimitFallbackBytes << " bytes";
+    return kMalformedTempLimitFallbackBytes;
+  }
+  return static_cast<size_t>(parsed);
+}
+
 ProcessMemoryBudget::ProcessMemoryBudget() {
   // `TINYLAMB_MEMORY_LIMIT_BYTES=auto` opts into scaling with the host: half
   // of physical memory (never below the 16 GiB default).  The storage and
@@ -245,7 +273,8 @@ ProcessMemoryBudget::ProcessMemoryBudget() {
                                   std::memory_order_relaxed);
   always_spill_enabled_.store(ReadEnvBool("TINYLAMB_ALWAYS_SPILL"),
                               std::memory_order_relaxed);
-  temp_limit_bytes_.store(ReadEnvBytes("TINYLAMB_TEMP_LIMIT_BYTES", 0),
+  temp_limit_bytes_.store(ParseTempLimitBytes(::tinylamb::platform::GetEnv(
+                              "TINYLAMB_TEMP_LIMIT_BYTES")),
                           std::memory_order_relaxed);
   inject_memory_fail_countdown_.store(
       ReadEnvBytes("TINYLAMB_INJECT_MEMORY_FAIL", 0),

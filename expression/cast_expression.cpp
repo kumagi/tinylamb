@@ -74,7 +74,7 @@ std::string_view TrimCivilWhitespace(std::string_view s) {
 }
 
 bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
-                    bool allow_time_only) {
+                    bool allow_time_only, bool require_clock = false) {
   s = TrimCivilWhitespace(s);
   const auto number = [&s](int* out, size_t max_digits) {
     size_t digits = 0;
@@ -138,6 +138,10 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct, std::string_view* zone,
     }
     ct->hour = first;
     has_clock = true;
+  }
+
+  if (require_clock && !has_clock) {
+    return false;
   }
 
   if (has_clock) {
@@ -304,7 +308,8 @@ StatusOr<Value> CastCivilTime(std::string_view text, std::string_view target) {
   // accepts e.g. CAST('00:00:00.2+00' AS TIMESTAMP), so only a DATE target
   // (which has no clock component) refuses a time-only string.
   const bool allow_time_only = target != "DATE";
-  if (!ParseCivilTime(text, &ct, &zone, allow_time_only)) {
+  const bool require_clock = target == "TIME";
+  if (!ParseCivilTime(text, &ct, &zone, allow_time_only, require_clock)) {
     return invalid();
   }
   if (target == "TIMESTAMP" || !zone.empty()) {
@@ -2186,9 +2191,6 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
           return finish_double(parsed);
         }
 
-        if (val.type == ValueType::kDate) {
-          return finish_double(static_cast<double>(val.DateDays()));
-        }
         break;
       }
       case ValueType::kVarChar: {
@@ -2298,10 +2300,14 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
       case ValueType::kBytes: {
         std::optional<uint64_t> max_length;
         RETURN_IF_FAIL(ParseLengthParam(upper, &max_length));
-        Value out_bytes = val.type == ValueType::kBytes ? val
-                          : val.type == ValueType::kVarChar
-                              ? Value::Bytes(val.value.varchar_value)
-                              : Value::Bytes(val.AsString());
+        if ((val.type != ValueType::kBytes &&
+             val.type != ValueType::kVarChar) ||
+            val.IsInterval()) {
+          break;
+        }
+        Value out_bytes = val.type == ValueType::kBytes
+                              ? val
+                              : Value::Bytes(val.value.varchar_value);
         if (max_length.has_value() &&
             out_bytes.value.varchar_value.size() > *max_length) {
           return StatusError(

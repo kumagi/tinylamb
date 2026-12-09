@@ -919,64 +919,15 @@ const RowDecodePlan* FullScanIterator::RowPlan() {
   if (row_plan_.has_value()) {
     return &*row_plan_;
   }
-  const Schema& schema = table_->schema_;
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (schema.GetColumn(i).IsInterval() ||
-        schema.GetColumn(i).GetCollation() != 0) {
-      row_plan_failed_ = true;
-      return nullptr;
-    }
+  StatusOr<RowDecodePlan> built =
+      RowDecodePlan::Build(table_->schema_, *projection_);
+  if (!built.HasValue()) {
+    // Same malformed-projection contract as TryDeserializeProjected: fall
+    // back to the legacy per-row path for every row of this scan.
+    row_plan_failed_ = true;
+    return nullptr;
   }
-  const std::vector<slot_t>& kept = *projection_;
-  // Every kept column must be in range and strictly ascending; the single-
-  // element case in particular used to skip the range check and let
-  // stored_slot[kept[0]] = 0 write out of bounds.
-  for (size_t k = 0; k < kept.size(); ++k) {
-    if (kept[k] >= schema.ColumnCount() || (k > 0 && kept[k - 1] >= kept[k])) {
-      // Same malformed-projection contract as TryDeserializeProjected: fall
-      // back to the legacy per-row path for every row of this scan.
-      row_plan_failed_ = true;
-      return nullptr;
-    }
-  }
-  RowDecodePlan plan;
-  plan.stored_count = schema.ColumnCount();
-  plan.stored_types.reserve(schema.ColumnCount());
-  plan.stored_slot.assign(schema.ColumnCount(), RowDecodePlan::kNoSlot);
-  bool all_fixed = true;
-  for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
-    plan.stored_types.push_back(schema.GetColumn(i).Type());
-    if (FixedSerializedSize(schema.GetColumn(i).Type()) == 0) {
-      all_fixed = false;
-    }
-  }
-  plan.all_fixed = all_fixed;
-  plan.kept_count = kept.size();
-  plan.slot_unsigned.resize(kept.size());
-  plan.slot_interval.resize(kept.size());
-  plan.slot_vector.resize(kept.size());
-  bool has_unsigned = false;
-  bool has_interval = false;
-  bool has_vector = false;
-  for (size_t k = 0; k < kept.size(); ++k) {
-    plan.stored_slot[kept[k]] = k;
-    plan.slot_unsigned[k] =
-        schema.GetColumn(kept[k]).IsUnsigned() &&
-                plan.stored_types[kept[k]] == ValueType::kInt64
-            ? uint8_t{1}
-            : uint8_t{0};
-    has_unsigned = has_unsigned || plan.slot_unsigned[k] != 0;
-    plan.slot_interval[k] =
-        schema.GetColumn(kept[k]).IsInterval() ? uint8_t{1} : uint8_t{0};
-    has_interval = has_interval || plan.slot_interval[k] != 0;
-    plan.slot_vector[k] =
-        schema.GetColumn(kept[k]).IsVector() ? uint8_t{1} : uint8_t{0};
-    has_vector = has_vector || plan.slot_vector[k] != 0;
-  }
-  plan.has_unsigned = has_unsigned;
-  plan.has_interval = has_interval;
-  plan.has_vector = has_vector;
-  row_plan_.emplace(std::move(plan));
+  row_plan_.emplace(built.MoveValue());
   return &*row_plan_;
 }
 

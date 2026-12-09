@@ -266,16 +266,38 @@ Collation StaticCollationOf(const Expression& expr) {
   return CollationOf(expr->AsConstantValue().GetValue().Collation());
 }
 
+std::optional<Value> TryReadConstantValue(const Expression& expression) {
+  if (!expression || expression->Type() != TypeTag::kConstantValue) {
+    return std::nullopt;
+  }
+  const ExpressionBase& expr_base = *expression;
+  if (typeid(expr_base) == typeid(ConstantValue)) {
+    return expression->AsConstantValue().GetValue();
+  }
+  const auto evaluated = expression->TryEvaluate(Row(), Schema());
+  if (!evaluated.HasValue()) {
+    return std::nullopt;
+  }
+  return evaluated.Value();
+}
+
 bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
-    const Expression& expr) {
+    const Expression& expr, const Schema& schema) {
   if (!expr) {
     return false;
   }
   switch (expr->Type()) {
     case TypeTag::kIntervalExp:
       return true;
-    case TypeTag::kConstantValue:
-      return expr->AsConstantValue().GetValue().IsInterval();
+    case TypeTag::kColumnValue: {
+      const int offset = schema.Offset(expr->AsColumnValue().GetColumnName());
+      return offset >= 0 &&
+             schema.GetColumn(static_cast<size_t>(offset)).IsInterval();
+    }
+    case TypeTag::kConstantValue: {
+      const auto value = TryReadConstantValue(expr);
+      return !value.has_value() || value->IsInterval();
+    }
     case TypeTag::kCastExp: {
       const std::string& target = expr->AsCastExpression().TargetTypeName();
       if (target.size() == 8) {
@@ -303,13 +325,18 @@ bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
       }
       if (name == "coalesce" || name == "ifnull" || name == "if" ||
           name == "iferror" || name == "nullif") {
-        return std::ranges::any_of(call.Args(), StaticMayBeInterval);
+        return std::ranges::any_of(call.Args(), [&](const Expression& arg) {
+          return StaticMayBeInterval(arg, schema);
+        });
       }
       return false;
     }
     case TypeTag::kBinaryExp:
     case TypeTag::kCaseExp:
-      return std::ranges::any_of(ExpressionChildren(expr), StaticMayBeInterval);
+      return std::ranges::any_of(ExpressionChildren(expr),
+                                 [&](const Expression& child) {
+                                   return StaticMayBeInterval(child, schema);
+                                 });
     default:
       return false;
   }
@@ -431,8 +458,8 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
           if (lt == ValueType::kVarChar && rt == ValueType::kVarChar) {
             // Interval values share kVarChar storage, and comparing an
             // interval against a non-interval string raises an error.
-            if (StaticMayBeInterval(bin.Left()) ||
-                StaticMayBeInterval(bin.Right())) {
+            if (StaticMayBeInterval(bin.Left(), schema) ||
+                StaticMayBeInterval(bin.Right(), schema)) {
               return false;
             }
             // Row values may carry runtime collation tags that are not
@@ -582,8 +609,10 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
       if (ct == ValueType::kVarChar) {
         // Interval values share kVarChar storage, and comparing an interval
         // against a non-interval string raises an error.
-        if (StaticMayBeInterval(in.child_) ||
-            std::ranges::any_of(in.list_, StaticMayBeInterval)) {
+        if (StaticMayBeInterval(in.child_, schema) ||
+            std::ranges::any_of(in.list_, [&](const Expression& item) {
+              return StaticMayBeInterval(item, schema);
+            })) {
           return false;
         }
         // Column values can carry collation tags that are absent from Schema.
@@ -1112,13 +1141,12 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       return true;
     }
     case TypeTag::kConstantValue: {
-      if (expression->AsConstantValue().GetValue().type ==
-          ValueType::kNumeric) {
+      const std::optional<Value> constant = TryReadConstantValue(expression);
+      if (!constant.has_value() || constant->type == ValueType::kNumeric) {
         return false;
       }
       uint16_t offset = 0;
-      if (!program->AddConstant(expression->AsConstantValue().GetValue(),
-                                &offset)) {
+      if (!program->AddConstant(*constant, &offset)) {
         return false;
       }
       program->AddInstruction(
@@ -1424,7 +1452,7 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       // stay on the general IN path.
       if (ValueTypeFor(child_decl_type) == ValueType::kVarChar &&
           StaticCollationOf(in.child_) == Collation::kNone &&
-          !StaticMayBeInterval(in.child_)) {
+          !StaticMayBeInterval(in.child_, schema)) {
         auto safe_plain_const_string = [](std::string_view text) noexcept {
           if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
             return false;
@@ -2143,13 +2171,47 @@ StatusOr<std::string_view> TryEvalSubstrView(std::string_view input,
   return input.substr(byte_begin, byte_end - byte_begin);
 }
 
+StatusOr<Value> TryEvalByteLength(const Value& child) {
+  if (child.IsNull()) {
+    return Value();
+  }
+  if (child.type == ValueType::kVarChar || child.type == ValueType::kBytes) {
+    return Value(static_cast<int64_t>(child.value.varchar_value.size()));
+  }
+  if (child.type == ValueType::kDate) {
+    ASSIGN_OR_RETURN(std::string, formatted,
+                     TryFormatDateDays(child.DateDays()));
+    return Value(static_cast<int64_t>(formatted.size()));
+  }
+  return Value(static_cast<int64_t>(child.AsString().size()));
+}
+
+StatusOr<Value> TryEvalCharLength(const Value& child) {
+  if (child.IsNull()) {
+    return Value();
+  }
+  if (child.type == ValueType::kBytes) {
+    return Value(static_cast<int64_t>(child.value.varchar_value.size()));
+  }
+  if (child.type == ValueType::kVarChar) {
+    return Value(Utf8CodePointCount(child.value.varchar_value));
+  }
+  if (child.type == ValueType::kDate) {
+    ASSIGN_OR_RETURN(std::string, formatted,
+                     TryFormatDateDays(child.DateDays()));
+    return Value(Utf8CodePointCount(formatted));
+  }
+  return Value(Utf8CodePointCount(child.AsString()));
+}
+
 StatusOr<Value> TryEvalSubstrCanonical(const Value& str_v, const Value& start_v,
                                        const Value* len_v) {
   if (str_v.IsNull() || start_v.IsNull() ||
       (len_v != nullptr && len_v->IsNull())) {
     return Value();
   }
-  if (str_v.type != ValueType::kVarChar || start_v.type != ValueType::kInt64 ||
+  if ((str_v.type != ValueType::kVarChar && str_v.type != ValueType::kBytes) ||
+      start_v.type != ValueType::kInt64 ||
       (len_v != nullptr && len_v->type != ValueType::kInt64)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SUBSTR argument type mismatch");
@@ -2166,6 +2228,39 @@ StatusOr<Value> TryEvalSubstrCanonical(const Value& str_v, const Value& start_v,
                           static_cast<uint64_t>(len_v->value.int_value))
                     : len_v->value.int_value)
           : std::nullopt;
+  if (str_v.type == ValueType::kBytes) {
+    if (opt_len.has_value()) {
+      if (*opt_len < 0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "SUBSTR length cannot be negative");
+      }
+      if (*opt_len == 0) {
+        return Value::Bytes(std::string());
+      }
+    }
+    const std::string_view input = str_v.value.varchar_value;
+    const size_t total_units = input.size();
+    const int64_t start = start_v.value.int_value;
+    int64_t actual_start = 0;
+    if (start > 0) {
+      actual_start = start - 1;
+    } else if (start < 0) {
+      const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
+      actual_start = neg_mag >= total_units
+                         ? 0
+                         : static_cast<int64_t>(total_units - neg_mag);
+    } else {
+      actual_start = 0;
+    }
+    actual_start = std::max<int64_t>(actual_start, 0);
+    if (std::cmp_greater_equal(actual_start, total_units)) {
+      return Value::Bytes(std::string());
+    }
+    const size_t length =
+        opt_len.has_value() ? static_cast<size_t>(*opt_len) : total_units;
+    return Value::Bytes(
+        std::string(input.substr(static_cast<size_t>(actual_start), length)));
+  }
   ASSIGN_OR_RETURN(std::string_view, sliced,
                    TryEvalSubstrView(str_v.value.varchar_value,
                                      start_v.value.int_value, opt_len));
@@ -2181,6 +2276,9 @@ StatusOr<Value> TryEvalInStringSetCanonical(const Value& child,
   }
   if (child.IsNull()) {
     return Value();
+  }
+  if (spec.table.empty()) {
+    return spec.has_null ? Value() : Value(false);
   }
   if (child.type != ValueType::kVarChar || child.IsInterval()) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -2597,7 +2695,11 @@ Expression FreezeScalarBindings(const Expression& expression) {
     return nullptr;
   }
   if (expression->Type() == TypeTag::kConstantValue) {
-    return ConstantValueExp(expression->AsConstantValue().GetValue());
+    if (const std::optional<Value> constant = TryReadConstantValue(expression);
+        constant.has_value()) {
+      return ConstantValueExp(*constant);
+    }
+    return expression;
   }
   auto children = ExpressionChildren(expression);
   if (children.empty()) {
@@ -4080,15 +4182,9 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
             return StatusError(StatusCode::kCorrupt,
                                "bytecode stack underflow");
           }
-          const auto& child = stack.back();
-          const Value result_value =
-              child.IsNull() ? Value()
-                             : Value(static_cast<int64_t>(
-                                   (child.type == ValueType::kVarChar ||
-                                    child.type == ValueType::kBytes)
-                                       ? child.value.varchar_value.size()
-                                       : child.AsString().size()));
-          stack.back() = result_value;
+          ASSIGN_OR_RETURN(Value, result_value,
+                           TryEvalByteLength(stack.back()));
+          stack.back() = std::move(result_value);
           break;
         }
         case BytecodeOp::kCharLength: {
@@ -4096,18 +4192,9 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
             return StatusError(StatusCode::kCorrupt,
                                "bytecode stack underflow");
           }
-          const auto& child = stack.back();
-          const Value result_value =
-              child.IsNull()
-                  ? Value()
-                  : (child.type == ValueType::kBytes
-                         ? Value(static_cast<int64_t>(
-                               child.value.varchar_value.size()))
-                         : Value(Utf8CodePointCount(
-                               child.type == ValueType::kVarChar
-                                   ? child.value.varchar_value
-                                   : std::string_view(child.AsString()))));
-          stack.back() = result_value;
+          ASSIGN_OR_RETURN(Value, result_value,
+                           TryEvalCharLength(stack.back()));
+          stack.back() = std::move(result_value);
           break;
         }
         case BytecodeOp::kAbs: {
@@ -4399,33 +4486,16 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         if (stack.empty()) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
-        const auto& child = stack.back();
-        const Value result_value =
-            child.IsNull() ? Value()
-                           : Value(static_cast<int64_t>(
-                                 (child.type == ValueType::kVarChar ||
-                                  child.type == ValueType::kBytes)
-                                     ? child.value.varchar_value.size()
-                                     : child.AsString().size()));
-        stack.back() = result_value;
+        ASSIGN_OR_RETURN(Value, result_value, TryEvalByteLength(stack.back()));
+        stack.back() = std::move(result_value);
         break;
       }
       case BytecodeOp::kCharLength: {
         if (stack.empty()) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
-        const auto& child = stack.back();
-        const Value result_value =
-            child.IsNull()
-                ? Value()
-                : (child.type == ValueType::kBytes
-                       ? Value(static_cast<int64_t>(
-                             child.value.varchar_value.size()))
-                       : Value(Utf8CodePointCount(
-                             child.type == ValueType::kVarChar
-                                 ? child.value.varchar_value
-                                 : std::string_view(child.AsString()))));
-        stack.back() = result_value;
+        ASSIGN_OR_RETURN(Value, result_value, TryEvalCharLength(stack.back()));
+        stack.back() = std::move(result_value);
         break;
       }
       case BytecodeOp::kAbs: {

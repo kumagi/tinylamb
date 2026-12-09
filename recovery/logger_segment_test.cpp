@@ -499,4 +499,41 @@ TEST_F(LoggerSegmentTest, RejectsSegmentSizeAboveOneTiB) {
   EXPECT_FALSE(std::filesystem::exists(Logger::SegmentMetadataPath(base_)));
 }
 
+TEST_F(LoggerSegmentTest, LegacyCreateRejectsOversizedHighestSegment) {
+  constexpr size_t kSegmentSize = 64;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                          Logger::Create(base_, 4096, 1, kSegmentSize, false));
+    ASSERT_TRUE(logger->AddLog(std::string(40, 'a')).HasValue());
+    ASSERT_TRUE(logger->AddLog(std::string(40, 'b')).HasValue());
+    ASSERT_SUCCESS(logger->Finish());
+  }
+  const std::filesystem::path seg1 = Logger::SegmentPath(base_, 1);
+  ASSERT_TRUE(std::filesystem::exists(seg1));
+  WriteFile(seg1, std::string(kSegmentSize + 16, 'x'));
+
+  const auto reopened = Logger::Create(base_, 4096, 1, kSegmentSize, false);
+
+  EXPECT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus().GetCode(), StatusCode::kCorrupt);
+}
+
+TEST_F(LoggerSegmentTest, LegacyRollRejectsExistingNonEmptyFutureSegment) {
+  constexpr size_t kSegmentSize = 64;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Logger>, logger,
+                        Logger::Create(base_, 4096, 1, kSegmentSize, false));
+  ASSERT_TRUE(logger->AddLog(std::string(40, 'a')).HasValue());
+  ASSERT_SUCCESS(logger->WaitForDurable(logger->BufferedLSN()));
+
+  const std::filesystem::path seg1 = Logger::SegmentPath(base_, 1);
+  WriteFile(seg1, std::string(16, 'z'));
+
+  const auto next_or = logger->AddLog(std::string(40, 'b'));
+  if (next_or.HasValue()) {
+    const Status durable = logger->WaitForDurable(next_or.Value());
+    EXPECT_NE(durable, Status::kSuccess);
+  }
+  (void)logger->Finish();
+}
+
 }  // namespace tinylamb

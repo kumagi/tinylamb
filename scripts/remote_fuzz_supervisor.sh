@@ -46,6 +46,7 @@ OOC_SESSION_SECONDS="${TINYLAMB_FUZZ_OOC_SESSION_SECONDS:-20}"
 OOC_MAX_TRACES="${TINYLAMB_FUZZ_OOC_MAX_TRACES:-5}"
 OOC_MINIMIZE_SECONDS="${TINYLAMB_FUZZ_OOC_MINIMIZE_SECONDS:-300}"
 OOC_OP_TIMEOUT="${TINYLAMB_FUZZ_OOC_OP_TIMEOUT:-180}"
+MAX_CRASHES_PER_SLICE="${TINYLAMB_FUZZ_MAX_CRASHES_PER_SLICE:-2}"
 
 if [[ ! "${OOC_JOBS}" =~ ^[0-9]+$ ]]; then
   echo "TINYLAMB_FUZZ_OOC_JOBS must be a non-negative integer" >&2
@@ -55,7 +56,7 @@ if [[ ! "${SLICE_SECONDS}" =~ ^[1-9][0-9]*$ ]] || (( SLICE_SECONDS < 10 )); then
   echo "TINYLAMB_FUZZ_SLICE_SECONDS must be an integer >= 10 (got '${SLICE_SECONDS}')" >&2
   exit 2
 fi
-for _var in OOC_SLICE_SECONDS OOC_SESSION_SECONDS OOC_MAX_TRACES OOC_MINIMIZE_SECONDS OOC_OP_TIMEOUT; do
+for _var in OOC_SLICE_SECONDS OOC_SESSION_SECONDS OOC_MAX_TRACES OOC_MINIMIZE_SECONDS OOC_OP_TIMEOUT MAX_CRASHES_PER_SLICE; do
   if [[ ! "${!_var}" =~ ^[1-9][0-9]*$ ]]; then
     echo "${_var} must be a positive integer (got '${!_var}')" >&2
     exit 2
@@ -337,7 +338,7 @@ EOF
   start_epoch="$(date +%s)"
   local deadline=$((start_epoch + slice_sec))
   local slice_crashes=0
-  local max_crashes_per_slice="${TINYLAMB_FUZZ_MAX_CRASHES_PER_SLICE:-2}"
+  local max_crashes_per_slice="${MAX_CRASHES_PER_SLICE}"
 
   while true; do
     local now_epoch

@@ -229,10 +229,13 @@ class FullScanIterator : public IteratorBase {
            page_index_ == rhs.page_index_ && key_filter_ == rhs.key_filter_ &&
            key_column_ == rhs.key_column_ &&
            peek_compares_ == rhs.peek_compares_ &&
+           varchar_peek_compares_ == rhs.varchar_peek_compares_ &&
            runtime_filter_ == rhs.runtime_filter_ &&
            runtime_filter_column_ == rhs.runtime_filter_column_ &&
            runtime_filter_type_ == rhs.runtime_filter_type_ &&
            extra_runtime_filters_ == rhs.extra_runtime_filters_ &&
+           varchar_runtime_filters_ == rhs.varchar_runtime_filters_ &&
+           composite_runtime_filters_ == rhs.composite_runtime_filters_ &&
            status_ == rhs.status_ && lock_rows_ == rhs.lock_rows_ &&
            wait_for_write_intent_ == rhs.wait_for_write_intent_;
   }
@@ -281,6 +284,8 @@ class FullScanIterator : public IteratorBase {
  private:
   friend class Table;
   friend class FullScan;
+  friend class
+      FullScanIteratorTest_EqualityComparesVarcharAndCompositeRuntimeFilters_Test;
   FullScanIterator(
       const Table* table, Transaction* txn,
       std::optional<std::vector<slot_t>> projection = std::nullopt,
@@ -424,6 +429,7 @@ class FullScanIterator : public IteratorBase {
     const RuntimeFilterGroup* group{nullptr};
     std::vector<slot_t> columns;
     std::vector<uint8_t> case_insensitive;
+    bool operator==(const CompositeRuntimeFilter&) const = default;
   };
   std::vector<CompositeRuntimeFilter> composite_runtime_filters_;
   mutable std::string composite_tuple_scratch_;

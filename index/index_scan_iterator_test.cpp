@@ -1582,4 +1582,55 @@ TEST_F(IndexScanIteratorTest, EqualityDumpProjectionOverlapAndReverseStepping) {
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(IndexScanIteratorTest,
+       SetProjectionEmptyAndAfterClearAndVersionedUniqueIsUnique) {
+  auto writer = db_->BeginContext();
+  Schema sc("ProjAndUniqueTbl",
+            {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  ASSERT_SUCCESS(db_->CreateTable(writer, sc).GetStatus());
+  ASSERT_SUCCESS(db_->CreateIndex(
+      writer, "ProjAndUniqueTbl",
+      IndexSchema("idx_vuniq", {0}, {}, IndexMode::kVersionedUnique)));
+  ASSERT_SUCCESS(db_->CreateIndex(
+      writer, "ProjAndUniqueTbl",
+      IndexSchema("idx_nonuniq", {0}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(writer, "ProjAndUniqueTbl"));
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(1), Value("a")})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl, db_->GetTable(reader, "ProjAndUniqueTbl"));
+  const Index& vuniq_idx = rtbl.GetIndex(0);
+  const Index& nonuniq_idx = rtbl.GetIndex(1);
+
+  IndexScanIterator vuniq_it(rtbl, vuniq_idx, reader.txn_,
+                             std::vector<Value>{Value(1)},
+                             std::vector<Value>{Value(1)}, /*ascending=*/true);
+  EXPECT_TRUE(vuniq_idx.IsUnique());
+  EXPECT_TRUE(vuniq_it.IsUnique());
+
+  IndexScanIterator nonuniq_it(rtbl, nonuniq_idx, reader.txn_,
+                               std::vector<Value>{Value(1)},
+                               std::vector<Value>{Value(1)},
+                               /*ascending=*/true);
+  EXPECT_FALSE(nonuniq_it.IsUnique());
+  EXPECT_EQ(nonuniq_it.SetProjection({}), Status::kInvalidArgument);
+  EXPECT_EQ(nonuniq_it.SetSparseProjection({}), Status::kSuccess);
+
+  nonuniq_it.Clear();
+  EXPECT_FALSE(nonuniq_it.IsValid());
+  ASSERT_EQ(nonuniq_it.SetProjection({0}), Status::kSuccess);
+  const Row& cleared_row = *nonuniq_it;
+  EXPECT_FALSE(cleared_row.IsValid());
+  EXPECT_EQ(nonuniq_it.GetStatus(), Status::kSuccess);
+
+  ASSERT_EQ(nonuniq_it.SetSparseProjection({0}), Status::kSuccess);
+  const Row& cleared_sparse = *nonuniq_it;
+  EXPECT_FALSE(cleared_sparse.IsValid());
+  EXPECT_EQ(nonuniq_it.GetStatus(), Status::kSuccess);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
 }  // namespace tinylamb

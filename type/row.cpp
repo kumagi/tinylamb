@@ -42,6 +42,7 @@
 #include "common/encoder.hpp"
 #include "common/exc_shim.hpp"
 #include "common/serdes.hpp"
+#include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
@@ -1141,7 +1142,13 @@ StatusOr<size_t> Row::TryDeserializeProjected(
         if (type == ValueType::kDouble) {
           value.value.double_value = std::bit_cast<double>(bits);
         } else {
-          value.value.int_value = static_cast<int64_t>(bits);
+          const auto int_val = static_cast<int64_t>(bits);
+          if (type == ValueType::kDate &&
+              (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+            return StatusError(StatusCode::kCorrupt,
+                               "corrupt date: day count out of range");
+          }
+          value.value.int_value = int_val;
         }
         value.type = type;
         value.SetCollation(0);
@@ -1192,7 +1199,13 @@ StatusOr<size_t> Row::TryDeserializeProjected(
         if (type == ValueType::kDouble) {
           value.value.double_value = std::bit_cast<double>(bits);
         } else {
-          value.value.int_value = static_cast<int64_t>(bits);
+          const auto int_val = static_cast<int64_t>(bits);
+          if (type == ValueType::kDate &&
+              (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+            return StatusError(StatusCode::kCorrupt,
+                               "corrupt date: day count out of range");
+          }
+          value.value.int_value = int_val;
         }
         value.type = type;
         value.SetCollation(0);
@@ -1306,7 +1319,13 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
           [[likely]] {
         uint64_t bits = 0;
         src += DeserializeU64(src, &bits);
-        value.value.int_value = static_cast<int64_t>(bits);
+        const auto int_val = static_cast<int64_t>(bits);
+        if (type == ValueType::kDate &&
+            (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt date: day count out of range");
+        }
+        value.value.int_value = int_val;
         value.type = type;
         value.SetCollation(0);
         src += fixed - sizeof(int64_t);
@@ -1356,7 +1375,13 @@ StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
           [[likely]] {
         uint64_t bits = 0;
         src += DeserializeU64(src, &bits);
-        value.value.int_value = static_cast<int64_t>(bits);
+        const auto int_val = static_cast<int64_t>(bits);
+        if (type == ValueType::kDate &&
+            (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt date: day count out of range");
+        }
+        value.value.int_value = int_val;
         value.type = type;
         value.SetCollation(0);
         src += fixed - sizeof(int64_t);
@@ -1559,7 +1584,13 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
         [[likely]] {
       uint64_t bits = 0;
       src += DeserializeU64(src, &bits);
-      value.value.int_value = static_cast<int64_t>(bits);
+      const auto int_val = static_cast<int64_t>(bits);
+      if (types[i] == ValueType::kDate &&
+          (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt date: day count out of range");
+      }
+      value.value.int_value = int_val;
       value.type = types[i];
       value.SetCollation(0);
       src += fixed - sizeof(int64_t);
@@ -1613,7 +1644,13 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
         [[likely]] {
       uint64_t bits = 0;
       src += DeserializeU64(src, &bits);
-      value.value.int_value = static_cast<int64_t>(bits);
+      const auto int_val = static_cast<int64_t>(bits);
+      if (types[i] == ValueType::kDate &&
+          (int_val < kDateMinDays || int_val > kDateMaxDays)) [[unlikely]] {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt date: day count out of range");
+      }
+      value.value.int_value = int_val;
       value.type = types[i];
       value.SetCollation(0);
       src += fixed - sizeof(int64_t);
@@ -1720,6 +1757,11 @@ StatusOr<std::optional<int64_t>> Row::TryPeekInteger(const char* src,
       // the peek without constructing a Value (row decode ran this per row).
       int64_t key = 0;
       DeserializeInteger(src, &key);
+      if (type == ValueType::kDate &&
+          (key < kDateMinDays || key > kDateMaxDays)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt date: day count out of range");
+      }
       // UINT64 images are stored as raw int64 bits. Peeking returns those raw
       // bits as int64 so the value compares equal to the original Value's
       // int_value (RuntimeFilter matches the bit pattern); a 2^63+ value

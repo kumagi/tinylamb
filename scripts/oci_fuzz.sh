@@ -67,6 +67,8 @@ FUZZ_TARGETS=(
   sql_ooc_fuzz
 )
 
+RSYNC_RSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+
 ssh_oci() {
   ssh -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
@@ -75,7 +77,7 @@ ssh_oci() {
 
 cmd_sync() {
   echo "[oci_fuzz] Syncing local source tree to ${SSH_HOST}:${REMOTE_ROOT} ..."
-  rsync -az --delete \
+  rsync -az --delete -e "${RSYNC_RSH}" \
     --exclude '.git/' \
     --exclude 'build*/' \
     --exclude '.fuzz*/' \
@@ -86,7 +88,7 @@ cmd_sync() {
     --exclude 'tlaplus/out/' \
     --exclude '*.db' \
     --exclude '*.log' \
-    "${LOCAL_ROOT}/" "${SSH_HOST}:${REMOTE_ROOT_Q}/"
+    "${LOCAL_ROOT}/" "${SSH_HOST}:${REMOTE_ROOT}/"
   ssh_oci "chmod +x ${REMOTE_ROOT_Q}/scripts/*.sh ${REMOTE_ROOT_Q}/scripts/*.py"
 }
 
@@ -300,7 +302,7 @@ cmd_collect() (
   # stage comes from mktemp -d and -- stops option parsing, so this only
   # removes the temporary staging directory created just above.
   trap 'rm -rf -- "${stage}"' EXIT
-  rsync -az --exclude 'raw/' "${SSH_HOST}:${REMOTE_CAMPAIGN_Q}/findings/" "${stage}/"
+  rsync -az -e "${RSYNC_RSH}" --exclude 'raw/' "${SSH_HOST}:${REMOTE_CAMPAIGN}/findings/" "${stage}/"
   python3 "${LOCAL_ROOT}/scripts/fuzz_collector.py" \
     --merge-from "${stage}" --findings-dir "${LOCAL_FINDINGS_DIR}"
   if [[ "${mode}" == "--drain" || "${mode}" == "--clear" ]]; then

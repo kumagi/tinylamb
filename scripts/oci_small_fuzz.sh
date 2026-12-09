@@ -82,10 +82,14 @@ SMALL_FUZZ_TARGETS=(
   table_fuzzer
 )
 
+RSYNC_RSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+
 ssh_host() {
   local host="$1"
   shift
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "${host}" "$@"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    "${host}" "$@"
 }
 
 remote_has_rsync() {
@@ -120,11 +124,11 @@ sync_one_host() {
     for t in "${SMALL_FUZZ_TARGETS[@]}"; do
       bins+=("${LOCAL_BUILD_DIR}/${t}")
     done
-    rsync -az "${bins[@]}" "${host}:${REMOTE_ROOT_Q}/bin/"
+    rsync -az -e "${RSYNC_RSH}" "${bins[@]}" "${host}:${REMOTE_ROOT}/bin/"
     # Sync only the supervisor program; never carry campaign state (a stale
     # supervisor.pid or status/current.json would be shown as a live session).
-    rsync -az --exclude 'supervisor.pid' --exclude 'status/*' \
-      "${LOCAL_ROOT}/scripts/remote_small_fuzz_supervisor.sh" "${host}:${REMOTE_ROOT_Q}/scripts/"
+    rsync -az -e "${RSYNC_RSH}" --exclude 'supervisor.pid' --exclude 'status/*' \
+      "${LOCAL_ROOT}/scripts/remote_small_fuzz_supervisor.sh" "${host}:${REMOTE_ROOT}/scripts/"
   else
     tar -C "${LOCAL_BUILD_DIR}" -czf - "${SMALL_FUZZ_TARGETS[@]}" \
       | ssh_host "${host}" "tar -xzf - -C ${REMOTE_ROOT_Q}/bin"
@@ -219,15 +223,18 @@ stop_one_host() {
         kill -TERM \"\${pid}\" 2>/dev/null || true
       fi
     fi
-    pkill -f \"[r]emote_small_fuzz_supervisor.sh\" 2>/dev/null || true
-    # Resolve ~/ on the remote side before matching executable paths. Match
-    # the first argv token instead of the shell command line so this cleanup
-    # command cannot match itself.
+    # Resolve ~/ on the remote side before matching executable paths so we
+    # never kill supervisors or fuzzers belonging to another TINYLAMB_OCI_SMALL_DIR
+    # (or an editor/pager viewing the script).
     if remote_root=\$(cd ${REMOTE_ROOT_Q} 2>/dev/null && pwd -P); then
       while IFS= read -r process; do
         read -r process_pid process_command <<< \"\${process}\"
         case \"\${process_command}\" in
-          \"\${remote_root}/bin/\"*) kill -TERM \"\${process_pid}\" 2>/dev/null || true ;;
+          \"\${remote_root}/bin/\"*|\
+          \"\${remote_root}/scripts/remote_small_fuzz_supervisor.sh\"*|\
+          \"bash \${remote_root}/scripts/remote_small_fuzz_supervisor.sh\"*|\
+          *\"/bash \${remote_root}/scripts/remote_small_fuzz_supervisor.sh\"*)
+            kill -TERM \"\${process_pid}\" 2>/dev/null || true ;;
         esac
       done < <(ps -eo pid=,args=)
     fi
@@ -305,9 +312,19 @@ status_one_host() {
 }
 
 cmd_status() {
+  local succeeded=0
+  local failed=0
   for host in "${SSH_HOSTS[@]}"; do
-    status_one_host "${host}"
+    if status_one_host "${host}"; then
+      succeeded=$((succeeded + 1))
+    else
+      echo "[oci_small_fuzz] warning: failed to query status from ${host}" >&2
+      failed=$((failed + 1))
+    fi
   done
+  if (( succeeded == 0 && failed > 0 )); then
+    return 1
+  fi
 }
 
 collect_one_host() (
@@ -328,7 +345,7 @@ collect_one_host() (
   # unexpected value can never turn this into a dangerous recursive removal.
   trap 'if [[ -n "${stage}" && "${stage}" == "${stage_prefix}"* ]]; then rm -rf -- "${stage}"; fi' EXIT
   if remote_has_rsync "${host}"; then
-    rsync -az "${host}:${REMOTE_CAMPAIGN_Q}/findings/" "${stage}/"
+    rsync -az -e "${RSYNC_RSH}" "${host}:${REMOTE_CAMPAIGN}/findings/" "${stage}/"
   else
     ssh_host "${host}" "tar -C ${REMOTE_CAMPAIGN_Q}/findings -czf - ." \
       | tar -xzf - -C "${stage}"
@@ -348,33 +365,73 @@ collect_one_host() (
 )
 
 cmd_collect() {
+  if (( $# > 1 )); then
+    echo "[oci_small_fuzz] Error: unexpected extra arguments to collect: $*" >&2
+    echo "Usage: $0 collect [--drain|--clear]" >&2
+    exit 2
+  fi
   local mode="${1:-}"
+  case "${mode}" in
+    ""|--drain|--clear)
+      ;;
+    *)
+      echo "[oci_small_fuzz] Error: unknown collect mode: ${mode}" >&2
+      echo "Usage: $0 collect [--drain|--clear]" >&2
+      exit 2
+      ;;
+  esac
   for host in "${SSH_HOSTS[@]}"; do
     collect_one_host "${host}" "${mode}"
   done
 }
 
 cmd_logs() {
+  local raw_pattern="${1:-*}"
+  if [[ "${raw_pattern}" == */* ]]; then
+    echo "[oci_small_fuzz] Error: log pattern must not contain /" >&2
+    exit 2
+  fi
   local campaign_arg pattern_arg
   printf -v campaign_arg '%q' "${REMOTE_CAMPAIGN}"
-  printf -v pattern_arg '%q' "${1:-*}"
+  printf -v pattern_arg '%q' "${raw_pattern}"
+  local succeeded=0
+  local failed=0
   for host in "${SSH_HOSTS[@]}"; do
-    echo "=== ${host} logs (${1:-*}) ==="
-    ssh_host "${host}" "bash -s -- ${campaign_arg} ${pattern_arg}" <<'REMOTE'
+    echo "=== ${host} logs (${raw_pattern}) ==="
+    if ssh_host "${host}" "bash -s -- ${campaign_arg} ${pattern_arg}" <<'REMOTE'
 campaign=$1
 if [[ $campaign == '~/'* ]]; then
   campaign="$HOME/${campaign:2}"
 fi
 shopt -s nullglob
 IFS=
-logs=("$campaign"/logs/*$2*.log)
+pattern="*$2*.log"
+if [[ $pattern == */* ]]; then
+  echo 'log pattern must not contain /' >&2
+  exit 2
+fi
+logs=()
+for log in "$campaign"/logs/*.log; do
+  [[ -f $log ]] || continue
+  name=${log##*/}
+  [[ $name == $pattern ]] && logs+=("$log")
+done
 if (( ${#logs[@]} )); then
   tail -n 25 -- "${logs[@]}"
 else
   echo "No matching logs."
 fi
 REMOTE
+    then
+      succeeded=$((succeeded + 1))
+    else
+      echo "[oci_small_fuzz] warning: failed to fetch logs from ${host}" >&2
+      failed=$((failed + 1))
+    fi
   done
+  if (( succeeded == 0 && failed > 0 )); then
+    return 1
+  fi
 }
 
 cmd_deploy() {
@@ -412,7 +469,8 @@ case "${1:-status}" in
     cmd_status
     ;;
   collect)
-    cmd_collect "${2:-}"
+    shift
+    cmd_collect "$@"
     ;;
   logs)
     cmd_logs "${2:-*}"

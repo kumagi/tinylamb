@@ -3025,5 +3025,24 @@ TEST_F(PageManagerTest, LsmStalePutCommittedAfterDestroyDoesNotResurrectTree) {
   ASSERT_SUCCESS(breader.PreCommit());
 }
 
+TEST_F(PageManagerTest,
+       ReplaceTableChainWithColumnarStubsRestoresCallerExclusiveOwner) {
+  Transaction t = tm_->Begin();
+  ASSIGN_OR_ASSERT_FAIL(PageRef, ref,
+                        pm_->AllocateNewPage(t, PageType::kRowPage));
+  const page_id_t pid = ref->PageID();
+  ASSERT_TRUE(ref->IsExclusivelyOwnedByCurrentThread());
+
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<page_id_t>, new_pids,
+      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {10}, 1));
+
+  ASSERT_EQ(new_pids.size(), 1U);
+  EXPECT_EQ(new_pids[0], pid);
+  EXPECT_TRUE(ref->IsExclusivelyOwnedByCurrentThread());
+  ref.PageUnlock();
+  ASSERT_SUCCESS(tm_->Abort(t));
+}
+
 }  // namespace
 }  // namespace tinylamb

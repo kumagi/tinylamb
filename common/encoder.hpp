@@ -19,8 +19,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -107,11 +109,19 @@ class Encoder {
 
 template <typename T>
 StatusOr<std::string> TryEncode(const T& src) {
-  std::string bytes;
-  Encoder enc(bytes);
-  enc << src;
-  RETURN_IF_FAIL(enc.GetStatus());
-  return bytes;
+  try {
+    std::string bytes;
+    Encoder enc(bytes);
+    enc << src;
+    RETURN_IF_FAIL(enc.GetStatus());
+    return bytes;
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "TryEncode allocation failed");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kTooBigData,
+                       "TryEncode output exceeds maximum string length");
+  }
 }
 
 // For values that are known to fit, e.g. values already checked on insert.

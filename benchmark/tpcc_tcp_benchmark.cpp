@@ -316,6 +316,7 @@ class Session final : public TpccSqlSession {
 
 struct Metrics {
   uint64_t attempted{0}, committed{0}, user_rollback{0}, sql{0};
+  std::vector<double> all_ms;
   std::vector<double> success_ms;
   std::string error;
 };
@@ -537,13 +538,14 @@ int main(int argc, char** argv) {
           break;
         }
         auto& m = metrics[static_cast<size_t>(i)][static_cast<size_t>(t)];
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(after - before).count();
         ++m.attempted;
         m.sql += r.sql_statements;
+        m.all_ms.push_back(elapsed_ms);
         if (r.committed) {
           ++m.committed;
-          m.success_ms.push_back(
-              std::chrono::duration<double, std::milli>(after - before)
-                  .count());
+          m.success_ms.push_back(elapsed_ms);
         }
         m.user_rollback += r.user_rollback ? 1 : 0;
         if (!r.committed && !r.user_rollback && m.error.empty()) {
@@ -577,20 +579,23 @@ int main(int argc, char** argv) {
       merged.committed += m.committed;
       merged.user_rollback += m.user_rollback;
       merged.sql += m.sql;
+      merged.all_ms.insert(merged.all_ms.end(), m.all_ms.begin(),
+                           m.all_ms.end());
       merged.success_ms.insert(merged.success_ms.end(), m.success_ms.begin(),
                                m.success_ms.end());
       if (merged.error.empty()) {
         merged.error = m.error;
       }
     }
+    std::sort(merged.all_ms.begin(), merged.all_ms.end());
     std::sort(merged.success_ms.begin(), merged.success_ms.end());
-    const auto quantile = [&](double p) {
-      return merged.success_ms.empty()
+    const auto quantile = [](const std::vector<double>& samples, double p) {
+      return samples.empty()
                  ? 0.0
-                 : merged.success_ms[std::min(
-                       merged.success_ms.size() - 1,
-                       static_cast<size_t>(std::ceil(
-                           p * static_cast<double>(merged.success_ms.size()))) -
+                 : samples[std::min(
+                       samples.size() - 1,
+                       static_cast<size_t>(
+                           std::ceil(p * static_cast<double>(samples.size()))) -
                            1)];
     };
     const std::string prefix =
@@ -612,9 +617,16 @@ int main(int argc, char** argv) {
               << prefix
               << "tps=" << static_cast<double>(merged.committed) / seconds
               << '\n'
-              << prefix << "p50_ms=" << quantile(.5) << '\n'
-              << prefix << "p95_ms=" << quantile(.95) << '\n'
-              << prefix << "p99_ms=" << quantile(.99) << '\n';
+              << prefix << "p50_ms=" << quantile(merged.all_ms, .5) << '\n'
+              << prefix << "p95_ms=" << quantile(merged.all_ms, .95) << '\n'
+              << prefix << "p99_ms=" << quantile(merged.all_ms, .99) << '\n'
+              << prefix
+              << "committed_p50_ms=" << quantile(merged.success_ms, .5) << '\n'
+              << prefix
+              << "committed_p95_ms=" << quantile(merged.success_ms, .95) << '\n'
+              << prefix
+              << "committed_p99_ms=" << quantile(merged.success_ms, .99)
+              << '\n';
     if (!merged.error.empty()) {
       std::cout << prefix << "first_error=" << merged.error << '\n';
     }

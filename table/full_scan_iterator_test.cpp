@@ -2360,4 +2360,85 @@ TEST_F(FullScanIteratorTest, LSTableTypedBatchPollsStatementTimeout) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST_F(FullScanIteratorTest,
+       EqualityComparesVarcharAndCompositeRuntimeFilters) {
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema("EqFilterTbl", {Column("id", ValueType::kInt64),
+                                        Column("s", ValueType::kVarChar)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "EqFilterTbl"));
+    ASSERT_SUCCESS(
+        table.Insert(setup.txn_, Row({Value(1), Value("alpha")})).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "EqFilterTbl"));
+
+  StringRuntimeFilterBuilder vbuilder;
+  vbuilder.Observe("alpha");
+  const std::shared_ptr<const RuntimeFilterGroup> vrf = vbuilder.Build();
+
+  FullScanIterator it1(&table, &reader.txn_);
+  FullScanIterator it2(&table, &reader.txn_);
+  EXPECT_EQ(it1, it2);
+
+  it1.AddVarcharRuntimeFilter(vrf.get(), 1);
+  EXPECT_NE(it1, it2);
+
+  it2.AddVarcharRuntimeFilter(vrf.get(), 1);
+  EXPECT_EQ(it1, it2);
+
+  it1.AddCompositeRuntimeFilter(vrf.get(), {0, 1}, {0, 0});
+  EXPECT_NE(it1, it2);
+
+  it2.AddCompositeRuntimeFilter(vrf.get(), {0, 1}, {0, 0});
+  EXPECT_EQ(it1, it2);
+
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(FullScanIteratorTest,
+       ProjectedScanWithUnprojectedCollatedColumnUsesRowPlanAndMatches) {
+  {
+    auto setup = db_->BeginContext();
+    Column ci_col("label", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema schema("CollatedProjTbl",
+                        {Column("id", ValueType::kInt64), std::move(ci_col)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          db_->GetTable(setup, "CollatedProjTbl"));
+    for (int64_t i = 0; i < 32; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(setup.txn_,
+                      Row({Value(i), Value("Val" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "CollatedProjTbl"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, table), nullptr);
+
+  TableScanOptions opts;
+  opts.projection = std::vector<slot_t>{0};
+  Iterator iter = table.BeginFullScan(reader.txn_, opts);
+  std::vector<int64_t> ids;
+  while (iter.IsValid()) {
+    ASSERT_EQ((*iter).Count(), 1U);
+    ids.push_back((*iter)[0].AsInt64());
+    ++iter;
+  }
+
+  EXPECT_EQ(iter.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(ids.size(), 32U);
+  EXPECT_EQ(ids.front(), 0);
+  EXPECT_EQ(ids.back(), 31);
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
 }  // namespace tinylamb

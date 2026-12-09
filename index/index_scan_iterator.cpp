@@ -163,8 +163,10 @@ StatusOr<std::vector<IndexValueType>> DecodeIndexValues(
 
 }  // namespace
 
+bool IndexScanIterator::IsUnique() const { return index_.IsUnique(); }
+
 bool IndexScanIterator::StoredAsSingleValue() const {
-  return is_unique_ && !KeyImageHasNull(keys_);
+  return stores_single_value_ && !KeyImageHasNull(keys_);
 }
 
 IndexScanIterator::IndexScanIterator(
@@ -189,7 +191,7 @@ IndexScanIterator::IndexScanIterator(
       end_key_(end_key),
       ascending_(ascending),
       resolve_head_(resolve_head),
-      is_unique_(index.StoresSingleValue()),
+      stores_single_value_(index.StoresSingleValue()),
       table_lease_(AcquireTableLease(table, txn, &status_)),
       index_read_lock_(AcquireIteratorIndexReadGuard(txn, index, resolve_head,
                                                      index_read_guard)),
@@ -320,7 +322,7 @@ bool IndexScanIterator::EncodedKeyMayOverlap(
 }
 
 Status IndexScanIterator::SetProjection(const std::vector<slot_t>& columns) {
-  if (resolve_head_ || index_.RetainsDeletedEntries()) {
+  if (resolve_head_ || index_.RetainsDeletedEntries() || columns.empty()) {
     return Status::kInvalidArgument;
   }
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -333,7 +335,9 @@ Status IndexScanIterator::SetProjection(const std::vector<slot_t>& columns) {
   }
   projection_ = columns;
   sparse_projection_.reset();
-  current_row_resolved_ = false;
+  if (IsValid()) {
+    current_row_resolved_ = false;
+  }
   current_row_.Clear();
   return Status::kSuccess;
 }
@@ -360,7 +364,9 @@ Status IndexScanIterator::SetSparseProjection(
   }
   sparse_projection_ = columns;
   projection_.reset();
-  current_row_resolved_ = false;
+  if (IsValid()) {
+    current_row_resolved_ = false;
+  }
   current_row_.Clear();
   return Status::kSuccess;
 }
@@ -906,14 +912,14 @@ IteratorBase& IndexScanIterator::operator--() {
 }
 
 const Row& IndexScanIterator::operator*() const {
-  if (!current_row_resolved_) {
+  if (!current_row_resolved_ && IsValid()) {
     ResolveRow();
   }
   return current_row_;
 }
 
 Row& IndexScanIterator::operator*() {
-  if (!current_row_resolved_) {
+  if (!current_row_resolved_ && IsValid()) {
     ResolveRow();
   }
   return current_row_;

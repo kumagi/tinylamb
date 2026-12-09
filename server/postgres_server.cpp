@@ -2932,15 +2932,17 @@ class PostgresServer::
     constexpr size_t kMaxCachedPacketsPerRead = 32;
     size_t cached_packets = 0;
     while (true) {
-      const size_t receive_limit =
-          client.startup_complete
-              ? buffer.size()
-              : std::min(buffer.size(),
-                         kMaxPreAuthInputBytes - client.input.size());
-      if (receive_limit == 0) {
-        // Parse startup at its cap before receiving any pipelined query.
+      const size_t input_limit = client.startup_complete
+                                     ? options_.max_message_bytes + 5
+                                     : kMaxPreAuthInputBytes;
+      if (client.input.size() >= input_limit) {
+        // Parse/drain buffered frames at the cap before reading more bytes so
+        // valid pipelined bursts exceeding input_limit in aggregate are
+        // processed frame-by-frame instead of tripping a spurious 54000.
         break;
       }
+      const size_t receive_limit =
+          std::min(buffer.size(), input_limit - client.input.size());
       const ssize_t size =
           platform::RecvSocket(fd, buffer.data(), receive_limit, 0);
       if (size > 0) {
@@ -2960,9 +2962,6 @@ class PostgresServer::
           continue;
         }
         client.input.append(buffer.data(), static_cast<size_t>(size));
-        const size_t input_limit = client.startup_complete
-                                       ? options_.max_message_bytes + 5
-                                       : kMaxPreAuthInputBytes;
         if (client.input.size() > input_limit) {
           // Queue() latches output_overflow once the 4 MiB queued-output
           // cap is exceeded -- a pipelining client that never reads can fill
@@ -3198,9 +3197,15 @@ class PostgresServer::
         break;
       }
       const uint32_t length = length_field.Value();
-      if (length < 4 || length > options_.max_message_bytes) {
+      if (length < 4) {
         Queue(client, pgwire::ErrorResponse("invalid frontend message length",
                                             "08P01", "FATAL"));
+        client.close_after_write = true;
+        break;
+      }
+      if (length > options_.max_message_bytes) {
+        Queue(client, pgwire::ErrorResponse("message exceeds server limit",
+                                            "54000", "FATAL"));
         client.close_after_write = true;
         break;
       }
@@ -3466,8 +3471,12 @@ class PostgresServer::
         return false;
       }
       const std::string_view payload(client.input.data() + 5, pw_length - 4);
-      const bool valid_format =
-          msg_type == 'p' && !payload.empty() && payload.back() == '\0';
+      // PasswordMessage carries a single NUL-terminated C string; reject an
+      // embedded NUL as a protocol format error (08P01) rather than counting
+      // it as an authentication failure toward per-IP lockout.
+      const bool valid_format = msg_type == 'p' && !payload.empty() &&
+                                payload.back() == '\0' &&
+                                payload.find('\0') == payload.size() - 1;
       if (!valid_format) {
         client.input.erase(0, total);
         Queue(client, pgwire::ErrorResponse("invalid password message", "08P01",
@@ -6503,15 +6512,10 @@ class PostgresServer::
         if (target.reply_socket) {
           target.reply_socket->Cancel();
         }
-      } else {
-        for (auto& [portal_name, portal] : target.portals) {
-          (void)portal_name;
-          if (portal.stream != nullptr) {
-            AbortStream(target, portal.stream);
-            portal.cancelled = true;
-          }
-        }
       }
+      // Per PostgreSQL §54.2.8, CancelRequest only cancels a currently
+      // executing query; when the backend is idle (including between bounded
+      // Execute fetches on a suspended portal), it has no effect.
       return;
     }
   }

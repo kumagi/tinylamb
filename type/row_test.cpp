@@ -742,4 +742,174 @@ TEST(RowTest, DeserializeBoundedRejectsDeeplyNestedStruct) {
                std::runtime_error);
 }
 
+TEST(RowTest, SplitVectorOpenRejectsSpoofedLoAllZeroAndTruncatedLoStream) {
+  const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                     ("split_vec_lo_size_" + RandomString());
+  const std::array<float, 2> vec = {1.0f, 0.1f};
+  std::string payload;
+  ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(
+      SplitVectorBlock, block,
+      SplitVectorBlock::Build(2, {std::string_view(payload)}));
+  ASSERT_FALSE(block.lo_all_zero);
+  ASSERT_EQ(block.WriteToFile(path.string(), {{1, 0}}, 1), Status::kSuccess);
+
+  std::string valid_raw;
+  {
+    std::ifstream in(path, std::ios::binary);
+    ASSERT_TRUE(in.good());
+    valid_raw.assign(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
+  }
+
+  // Spoofing lo_all_zero from 0 to 1 while leaving lo_stream bytes present.
+  {
+    std::string spoofed = valid_raw;
+    // SplitFileHeader: magic(4)+version(4)+dim(2)+lo_all_zero(1) -> offset 10.
+    ASSERT_EQ(static_cast<uint8_t>(spoofed[10]), 0U);
+    spoofed[10] = 1;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(spoofed.data(), static_cast<std::streamsize>(spoofed.size()));
+    out.close();
+    const auto opened = SplitVectorFileReader::Open(path.string());
+    EXPECT_FALSE(opened.HasValue());
+    EXPECT_EQ(opened.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
+
+  // Truncating inside lo_stream.
+  {
+    std::string truncated = valid_raw.substr(0, valid_raw.size() - 2);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(truncated.data(), static_cast<std::streamsize>(truncated.size()));
+    out.close();
+    const auto opened = SplitVectorFileReader::Open(path.string());
+    EXPECT_FALSE(opened.HasValue());
+    EXPECT_EQ(opened.GetStatus().GetCode(), StatusCode::kCorrupt);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST(RowTest, SplitVectorFileReaderMovedFromResetsBlockDimensions) {
+  const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                     ("split_vec_move_" + RandomString());
+  const std::array<float, 2> vec = {1.0f, 0.1f};
+  std::string payload;
+  ASSERT_EQ(EncodeVectorPayload(vec, &payload), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(
+      SplitVectorBlock, block,
+      SplitVectorBlock::Build(2, {std::string_view(payload)}));
+  ASSERT_EQ(block.WriteToFile(path.string(), {{1, 0}}, 7), Status::kSuccess);
+
+  ASSIGN_OR_ASSERT_FAIL(SplitVectorFileReader, reader,
+                        SplitVectorFileReader::Open(path.string()));
+  SplitVectorFileReader moved(std::move(reader));
+
+  EXPECT_EQ(moved.Dimension(), 2U);
+  EXPECT_EQ(moved.RowCount(), 1U);
+  EXPECT_EQ(moved.CheckpointLSN(), 7U);
+  EXPECT_EQ(reader.Dimension(), 0U);
+  EXPECT_EQ(reader.RowCount(), 0U);
+  EXPECT_EQ(reader.CheckpointLSN(), 0U);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST(RowTest, DateRowDecodeRejectsOutOfRangeDays) {
+  Schema sc("t", {Column("d", ValueType::kDate)});
+  std::string raw;
+  raw.push_back(0);  // no null bitmap
+  char days_buf[8];
+  SerializeInteger(days_buf, std::numeric_limits<int64_t>::max());
+  raw.append(days_buf, 8);
+
+  Value v;
+  EXPECT_EQ(v.TryDeserialize(days_buf, ValueType::kDate).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+
+  Row row;
+  EXPECT_EQ(row.TryDeserialize(raw.data(), sc).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+
+  EXPECT_EQ(Row::TryPeekInteger(raw.data(), sc, 0).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+}
+
+TEST(RowTest, MixedArrayStructNestingSharesUnifiedDepthLimit) {
+  // Build 17 alternating ARRAY<STRUCT<...>> layers (total depth 34 > 32).
+  Value cur(int64_t{42});
+  for (int i = 0; i < 17; ++i) {
+    cur = Value::Struct({{"f", std::move(cur)}});
+    cur = Value::Array({std::move(cur)}, "STRUCT");
+  }
+
+  EXPECT_EQ(cur.CheckSerializable().GetCode(), StatusCode::kTooBigData);
+
+  // Manually encode the alternating ARRAY/STRUCT payload for row format and
+  // verify TryDeserialize rejects it as kCorrupt.
+  std::string raw;
+  const uint8_t kArrayTag = static_cast<uint8_t>(
+      (static_cast<uint8_t>(ValueType::kArray) & 0x07U) |
+      ((static_cast<uint8_t>(ValueType::kArray) & 0x08U) << 3U));
+  const uint8_t kStructTag = static_cast<uint8_t>(
+      (static_cast<uint8_t>(ValueType::kStruct) & 0x07U) |
+      ((static_cast<uint8_t>(ValueType::kStruct) & 0x08U) << 3U));
+  const uint8_t kInt64Tag = static_cast<uint8_t>(ValueType::kInt64);
+  for (int i = 0; i < 17; ++i) {
+    char c4[4];
+    SerializeU32(c4, 1U);
+    raw.append(c4, 4);
+    char sl[2];
+    SerializeSlot(sl, 0U);
+    raw.append(sl, 2);
+    raw.push_back(1);  // present
+    raw.push_back(static_cast<char>(kStructTag));
+
+    raw.append(c4, 4);
+    raw.append(sl, 2);
+    raw.push_back(1);  // present
+    raw.push_back(static_cast<char>(i + 1 < 17 ? kArrayTag : kInt64Tag));
+  }
+  char leaf[8]{};
+  raw.append(leaf, 8);
+
+  Value decoded;
+  EXPECT_EQ(decoded.TryDeserialize(raw.data(), ValueType::kArray)
+                .GetStatus()
+                .GetCode(),
+            StatusCode::kCorrupt);
+}
+
+TEST(RowTest, StructMixedIntDoubleTryLessAndTryGreaterAreExact) {
+  const uint64_t exact_plus_one = (uint64_t{1} << 53) + 1;
+  Value u_val(static_cast<int64_t>(exact_plus_one));
+  u_val.SetUnsigned();
+  const Value s_uint = Value::Struct({{"x", std::move(u_val)}});
+  const Value s_dbl =
+      Value::Struct({{"x", Value(static_cast<double>(uint64_t{1} << 53))}});
+
+  ASSIGN_OR_ASSERT_FAIL(bool, lt_ud, s_uint.TryLess(s_dbl));
+  ASSIGN_OR_ASSERT_FAIL(bool, gt_ud, s_uint.TryGreater(s_dbl));
+  ASSIGN_OR_ASSERT_FAIL(bool, lt_du, s_dbl.TryLess(s_uint));
+  ASSIGN_OR_ASSERT_FAIL(bool, gt_du, s_dbl.TryGreater(s_uint));
+  EXPECT_FALSE(lt_ud);
+  EXPECT_TRUE(gt_ud);
+  EXPECT_TRUE(lt_du);
+  EXPECT_FALSE(gt_du);
+
+  const Value s_nan =
+      Value::Struct({{"x", Value(std::numeric_limits<double>::quiet_NaN())}});
+  const Value s_int = Value::Struct({{"x", Value(int64_t{5})}});
+  ASSIGN_OR_ASSERT_FAIL(bool, nan_lt, s_nan.TryLess(s_int));
+  ASSIGN_OR_ASSERT_FAIL(bool, nan_gt, s_nan.TryGreater(s_int));
+  ASSIGN_OR_ASSERT_FAIL(bool, int_lt, s_int.TryLess(s_nan));
+  ASSIGN_OR_ASSERT_FAIL(bool, int_gt, s_int.TryGreater(s_nan));
+  EXPECT_TRUE(nan_lt);
+  EXPECT_FALSE(nan_gt);
+  EXPECT_FALSE(int_lt);
+  EXPECT_TRUE(int_gt);
+}
+
 }  // namespace tinylamb

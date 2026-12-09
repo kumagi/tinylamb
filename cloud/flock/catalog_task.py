@@ -118,7 +118,10 @@ def candidate_map(exchange, attempt, q, plan, binary, root, work):
     spec = plan["count_candidates"]
     sql = spec["sql"]
     if "having_floor" in spec:
-        sql = sql.replace("__tlflock_local_floor__", str(spec["having_floor"] // exchange.size))
+        marker = "__tlflock_local_floor__"
+        if sql.count(marker) != 1:
+            raise ValueError("expected a single having_floor marker in candidate SQL")
+        sql = sql.replace(marker, str(spec["having_floor"] // exchange.size), 1)
     (work / "1.sql").write_text(sql)
     with subprocess.Popen([binary, root / "data", work, "--batch", "1"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:

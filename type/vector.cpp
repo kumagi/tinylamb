@@ -776,6 +776,8 @@ SplitVectorFileReader::SplitVectorFileReader(
   other.fd_ = -1;
   other.lo_offset_ = 0;
   other.checkpoint_lsn_ = 0;
+  other.block_ = SplitVectorBlock{};
+  other.row_keys_.clear();
 }
 
 SplitVectorFileReader& SplitVectorFileReader::operator=(
@@ -792,6 +794,8 @@ SplitVectorFileReader& SplitVectorFileReader::operator=(
     other.fd_ = -1;
     other.lo_offset_ = 0;
     other.checkpoint_lsn_ = 0;
+    other.block_ = SplitVectorBlock{};
+    other.row_keys_.clear();
   }
   return *this;
 }
@@ -827,7 +831,7 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
   SplitFileHeader hdr{};
   RETURN_IF_FAIL(PreadAllFd(fd, &hdr, sizeof(hdr), 0));
   if (hdr.magic != kFormatMagic || hdr.version != kFormatVersion ||
-      hdr.dim == 0 || hdr.dim > kMaxVectorDimension) {
+      hdr.dim == 0 || hdr.dim > kMaxVectorDimension || hdr.lo_all_zero > 1) {
     return StatusError(StatusCode::kCorrupt, "invalid split vector header");
   }
   const uint64_t per_row_bytes =
@@ -842,11 +846,22 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
     return StatusError(StatusCode::kCorrupt,
                        "split vector file lo_offset mismatch");
   }
+  const uint64_t expected_lo_bytes =
+      hdr.lo_all_zero != 0
+          ? 0ULL
+          : (static_cast<uint64_t>(hdr.row_count) *
+             static_cast<uint64_t>(hdr.dim) * sizeof(uint16_t));
+  if (expected_lo_bytes >
+      std::numeric_limits<uint64_t>::max() - hdr.lo_offset) {
+    return StatusError(StatusCode::kCorrupt,
+                       "split vector file expected size overflow");
+  }
+  const uint64_t expected_file_size = hdr.lo_offset + expected_lo_bytes;
   int64_t file_size = 0;
   if (platform::FileSize(fd, &file_size) != 0 || file_size < 0 ||
-      static_cast<uint64_t>(file_size) < hdr.lo_offset) {
+      static_cast<uint64_t>(file_size) != expected_file_size) {
     return StatusError(StatusCode::kCorrupt,
-                       "split vector file truncated before lo_offset");
+                       "split vector file size does not match header");
   }
   reader.lo_offset_ = hdr.lo_offset;
   reader.checkpoint_lsn_ = hdr.checkpoint_lsn;

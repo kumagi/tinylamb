@@ -179,6 +179,111 @@ class BuildTrackerCoverageTest(unittest.TestCase):
         self.assertEqual(n_issues, 1)
         self.assertEqual(pair_index.get("TinylambOpt/A.lean|zipIdx_add"), [0])
 
+    def test_extract_issue_sigs_keeps_long_multiline_signature(self):
+        lines = [f"  (x{i} : Nat)" for i in range(12)]
+        body = "```lean\ntheorem long_sig\n" + "\n".join(lines) + "\n  : x0 = x0 := by\n  rfl\n```\n"
+
+        sigs = btc.extract_issue_sigs(body)
+
+        self.assertEqual(len(sigs), 1)
+        self.assertIn("x11 : Nat", sigs[0])
+        self.assertIn("x0 = x0", sigs[0])
+
+    def test_build_coverage_outputs_sorted_keys(self):
+        issues = [
+            {
+                "id": 1,
+                "title": "[lean][重複] `z_lem` and `a_lem`",
+                "body": "See TinylambOpt/Z.lean:1 — `z_lem` and TinylambOpt/A.lean:2 — `a_lem`.",
+            }
+        ]
+
+        pi_out, canon_payload, _ = btc.build_coverage(issues)
+
+        self.assertEqual(list(pi_out.keys()), sorted(pi_out.keys()))
+        self.assertEqual(list(canon_payload["canon_issue"].keys()), sorted(canon_payload["canon_issue"].keys()))
+
+    def test_kernel_dup_scan_pair_and_trunc_and_freshness(self):
+        import os
+        import tempfile
+        import kernel_dup_scan as kds
+
+        # #39308: 2-member group with only 1 covered must NOT be suppressed.
+        pair_base = {("A.lean", "foo"): {"A.lean|foo"}}
+        self.assertFalse(kds.is_pair_covered([("A.lean", "foo"), ("B.lean", "bar")], pair_base))
+        pair_base[("B.lean", "bar")] = {"B.lean|bar"}
+        self.assertTrue(kds.is_pair_covered([("A.lean", "foo"), ("B.lean", "bar")], pair_base))
+
+        # #39309: binder-only prefix and reverse prefix must NOT suppress.
+        binder_tp = "∀ (b0 : List Nat) (b1 : List Nat) (b2 : List Nat),"
+        self.assertFalse(kds.trunc_covered(binder_tp + " b0.length = b1.length", [binder_tp]))
+        long_tp = "∀ (b0 : List Nat), b0.length + 1 = 1 + b0.length ∧ True"
+        self.assertFalse(kds.trunc_covered("∀ (b0 : List Nat), b0.length", [long_tp]))
+        self.assertTrue(kds.trunc_covered(long_tp + " ∧ True", [long_tp]))
+
+        # #39310: skewed pair/canon inputs raise ValueError.
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "pair.json"
+            p2 = Path(td) / "canon.json"
+            p3 = Path(td) / "decls.json"
+            for p in (p1, p2, p3):
+                p.write_text("{}")
+            now = 1_700_000_000.0
+            os.utime(p1, (now, now))
+            os.utime(p2, (now - 1000, now - 1000))
+            os.utime(p3, (now, now))
+            with self.assertRaises(ValueError):
+                kds.validate_coverage_inputs(p1, p2, p3, now=now)
+            kds.validate_coverage_inputs(p1, p2, p3, allow_stale=True, now=now)
+
+    def test_dump_source_decls_matches_anonymous_instance_and_partial_def(self):
+        import dump_source_decls as dsd
+
+        src = (
+            "instance : DecidableEq Nat := inferInstance\n"
+            "private instance (z : Int) : ToString Int := inferInstance\n"
+            "partial def loop (n : Nat) : Nat := loop n\n"
+        )
+        matches = list(dsd.DECL_RE.finditer(src))
+
+        self.assertEqual(len(matches), 3)
+        self.assertEqual(matches[0].group("anon_kind"), "instance")
+        self.assertEqual(matches[1].group("anon_kind"), "instance")
+        self.assertEqual(matches[2].group("kind"), "def")
+        self.assertEqual(matches[2].group("name"), "loop")
+
+    def test_check_unimported_proofs_rejects_axioms_and_checks_opaque_induct(self):
+        import check_unimported_proofs as cup
+
+        src = cup.build_audit_lean_source(["ModA"], ["ModA"])
+
+        self.assertIn(".axiomInfo", src)
+        self.assertIn(".opaqueInfo", src)
+        self.assertIn(".inductInfo", src)
+
+    def test_storage_execution_multiline_goal_and_section(self):
+        import tempfile
+        import check_storage_execution_results as cser
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            (tmp_dir / "Boundaries.lean").write_text(
+                "namespace TinylambOpt.ResearchGoals.StorageExecution\n"
+                "section Helper\n"
+                "def Foo.Goal :\n"
+                "  Prop := True\n"
+                "end Helper\n"
+                "end\n"
+            )
+            orig = cser.GOAL_DIR
+            try:
+                cser.GOAL_DIR = tmp_dir
+                goals = cser.goal_inventory()
+            finally:
+                cser.GOAL_DIR = orig
+
+        self.assertEqual(goals, {"TinylambOpt.ResearchGoals.StorageExecution.Foo.Goal"})
+
 
 if __name__ == "__main__":
     unittest.main()

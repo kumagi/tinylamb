@@ -1197,8 +1197,9 @@ bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
                      needle.data(), nlen);
   }
   if (!any_dict_match) {
+    const bool ok = validate_all_codes();
     dict_bytes.TrimIfLarge();
-    return true;
+    return ok;
   }
 
   BitReader reader(encoded, pos);

@@ -505,7 +505,16 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     const auto is_nan = [](const Value& v) {
       return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
     };
+    const auto is_numeric = [](const Value& v) {
+      return v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
+             v.type == ValueType::kNumeric;
+    };
     if (is_nan(left) || is_nan(right)) {
+      if (!is_numeric(left) || !is_numeric(right)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Cannot compare incompatible types with "
+                           "IS [NOT] DISTINCT FROM");
+      }
       const bool equal = is_nan(left) && is_nan(right);
       return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
     }

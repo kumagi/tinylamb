@@ -685,5 +685,32 @@ TEST(TlcsCompressionTest,
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
 }
 
+TEST(TlcsCompressionTest,
+     MatchVarCharFrontDictContainsValidatesCodesOnCrossBoundaryHit) {
+  std::vector<char> raw_bytes;
+  std::vector<uint32_t> ends;
+  const std::array<std::string_view, 3> vocab = {"ab", "cd", "ef"};
+  constexpr uint32_t kRows = 24;
+  for (uint32_t i = 0; i < kRows; ++i) {
+    const std::string_view s = vocab[i % 3];
+    raw_bytes.insert(raw_bytes.end(), s.begin(), s.end());
+    ends.push_back(static_cast<uint32_t>(raw_bytes.size()));
+  }
+  std::vector<uint8_t> encoded;
+  ASSERT_TRUE(
+      TryEncodeVarCharFrontDict(raw_bytes, ends, nullptr, kRows, &encoded));
+
+  std::vector<uint32_t> matches;
+  ASSERT_TRUE(
+      MatchVarCharFrontDictContains(encoded, nullptr, kRows, "bc", &matches));
+  EXPECT_TRUE(matches.empty());
+
+  ASSERT_FALSE(encoded.empty());
+  encoded.back() = 0xFFU;
+
+  EXPECT_FALSE(
+      MatchVarCharFrontDictContains(encoded, nullptr, kRows, "bc", &matches));
+}
+
 }  // namespace
 }  // namespace tinylamb::tlcs_compression

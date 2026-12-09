@@ -241,11 +241,12 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
     pos += n;
   }
 
+  auto entry_sp = std::make_shared<MemValueEntry>(std::move(entry));
   OutOfLineValueId id;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
     id = GenerateUniqueIdLocked();
-    pending_by_txn_[txn_id].emplace(id, std::move(entry));
+    pending_by_txn_[txn_id].emplace(id, std::move(entry_sp));
   }
   logical_bytes_written_.fetch_add(payload.size(), std::memory_order_relaxed);
   if (out_chunk_count != nullptr) {
@@ -266,7 +267,7 @@ void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
   if (!it->second.empty()) {
     const uint64_t epoch = ++commit_epoch_;
     for (auto& [id, entry] : it->second) {
-      entry.commit_epoch = epoch;
+      entry->commit_epoch = epoch;
       committed_mem_.emplace(id, std::move(entry));
     }
   }
@@ -305,12 +306,12 @@ StatusOr<uint64_t> OutOfLineStore::LogicalLength(
     if (const auto tit = pending_by_txn_.find(txn_id);
         tit != pending_by_txn_.end()) {
       if (const auto vit = tit->second.find(id); vit != tit->second.end()) {
-        return vit->second.total_length;
+        return vit->second->total_length;
       }
     }
   }
   if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
-    return mit->second.total_length;
+    return mit->second->total_length;
   }
   if (const auto dit = committed_disk_.find(id); dit != committed_disk_.end()) {
     return dit->second.total_length;
@@ -382,92 +383,95 @@ StatusOr<std::string> OutOfLineStore::ReadRange(txn_id_t txn_id,
                                                 const OutOfLineValueId& id,
                                                 uint64_t offset,
                                                 uint64_t count) const {
-  // Snapshot either an in-memory slice directly under dir_mu_, or copy the
-  // needed ChunkLoc descriptors so disk I/O runs completely outside dir_mu_.
+  // Snapshot either an immutable MemValueEntry handle or the needed ChunkLoc
+  // descriptors under dir_mu_ so payload copy, CRC32C, and disk I/O all run
+  // completely outside dir_mu_.
   uint64_t total_length = 0;
   uint32_t chunk_size = 0;
+  std::shared_ptr<const MemValueEntry> mem_snap;
   std::vector<std::pair<uint32_t, ChunkLoc>> disk_chunks;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
-    const MemValueEntry* mem = nullptr;
     if (txn_id != 0) {
       if (const auto tit = pending_by_txn_.find(txn_id);
           tit != pending_by_txn_.end()) {
         if (const auto vit = tit->second.find(id); vit != tit->second.end()) {
-          mem = &vit->second;
+          mem_snap = vit->second;
         }
       }
     }
-    if (mem == nullptr) {
+    if (mem_snap == nullptr) {
       if (const auto mit = committed_mem_.find(id);
           mit != committed_mem_.end()) {
-        mem = &mit->second;
+        mem_snap = mit->second;
       }
     }
-    if (mem != nullptr) {
-      if (offset > mem->total_length || count > mem->total_length - offset) {
+    if (mem_snap == nullptr) {
+      const auto dit = committed_disk_.find(id);
+      if (dit == committed_disk_.end()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "out-of-line value id not found: " + id.ToHex());
+      }
+      const DiskValueEntry& disk = dit->second;
+      if (offset > disk.total_length || count > disk.total_length - offset) {
         return StatusError(StatusCode::kInvalidArgument,
                            "out-of-line read range out of bounds");
       }
       if (count == 0) {
         return std::string();
       }
-      const uint32_t first_chunk =
-          static_cast<uint32_t>(offset / mem->chunk_size);
+      total_length = disk.total_length;
+      chunk_size = disk.chunk_size;
+      const uint32_t first_chunk = static_cast<uint32_t>(offset / chunk_size);
       const uint32_t last_chunk =
-          static_cast<uint32_t>((offset + count - 1) / mem->chunk_size);
-      if (last_chunk >= mem->chunks.size()) {
+          static_cast<uint32_t>((offset + count - 1) / chunk_size);
+      if (last_chunk >= disk.chunks.size()) {
         return StatusError(StatusCode::kCorrupt,
-                           "out-of-line chunk index out of range");
+                           "out-of-line disk chunk table truncated");
       }
-      std::string out;
-      out.reserve(count);
-      uint64_t cur = offset;
-      uint64_t rem = count;
-      for (uint32_t c = first_chunk; c <= last_chunk && rem > 0; ++c) {
-        const MemChunk& mc = mem->chunks[c];
-        const uint32_t crc = Crc32cOf(mc.data.data(), mc.data.size());
-        if (crc != mc.crc32c) {
-          return StatusError(StatusCode::kCorrupt,
-                             "in-memory out-of-line chunk CRC32C mismatch");
-        }
-        const size_t in_chunk = static_cast<size_t>(cur % mem->chunk_size);
-        const size_t take = std::min<size_t>(rem, mc.data.size() - in_chunk);
-        out.append(mc.data.data() + in_chunk, take);
-        chunks_read_.fetch_add(1, std::memory_order_relaxed);
-        bytes_read_.fetch_add(take, std::memory_order_relaxed);
-        cur += take;
-        rem -= take;
+      disk_chunks.reserve(last_chunk - first_chunk + 1);
+      for (uint32_t c = first_chunk; c <= last_chunk; ++c) {
+        disk_chunks.emplace_back(c, disk.chunks[c]);
       }
-      return out;
     }
-
-    const auto dit = committed_disk_.find(id);
-    if (dit == committed_disk_.end()) {
-      return StatusError(StatusCode::kCorrupt,
-                         "out-of-line value id not found: " + id.ToHex());
-    }
-    const DiskValueEntry& disk = dit->second;
-    if (offset > disk.total_length || count > disk.total_length - offset) {
+  }
+  if (mem_snap != nullptr) {
+    if (offset > mem_snap->total_length ||
+        count > mem_snap->total_length - offset) {
       return StatusError(StatusCode::kInvalidArgument,
                          "out-of-line read range out of bounds");
     }
     if (count == 0) {
       return std::string();
     }
-    total_length = disk.total_length;
-    chunk_size = disk.chunk_size;
-    const uint32_t first_chunk = static_cast<uint32_t>(offset / chunk_size);
+    const uint32_t first_chunk =
+        static_cast<uint32_t>(offset / mem_snap->chunk_size);
     const uint32_t last_chunk =
-        static_cast<uint32_t>((offset + count - 1) / chunk_size);
-    if (last_chunk >= disk.chunks.size()) {
+        static_cast<uint32_t>((offset + count - 1) / mem_snap->chunk_size);
+    if (last_chunk >= mem_snap->chunks.size()) {
       return StatusError(StatusCode::kCorrupt,
-                         "out-of-line disk chunk table truncated");
+                         "out-of-line chunk index out of range");
     }
-    disk_chunks.reserve(last_chunk - first_chunk + 1);
-    for (uint32_t c = first_chunk; c <= last_chunk; ++c) {
-      disk_chunks.emplace_back(c, disk.chunks[c]);
+    std::string out;
+    out.reserve(count);
+    uint64_t cur = offset;
+    uint64_t rem = count;
+    for (uint32_t c = first_chunk; c <= last_chunk && rem > 0; ++c) {
+      const MemChunk& mc = mem_snap->chunks[c];
+      const uint32_t crc = Crc32cOf(mc.data.data(), mc.data.size());
+      if (crc != mc.crc32c) {
+        return StatusError(StatusCode::kCorrupt,
+                           "in-memory out-of-line chunk CRC32C mismatch");
+      }
+      const size_t in_chunk = static_cast<size_t>(cur % mem_snap->chunk_size);
+      const size_t take = std::min<size_t>(rem, mc.data.size() - in_chunk);
+      out.append(mc.data.data() + in_chunk, take);
+      chunks_read_.fetch_add(1, std::memory_order_relaxed);
+      bytes_read_.fetch_add(take, std::memory_order_relaxed);
+      cur += take;
+      rem -= take;
     }
+    return out;
   }
 
   (void)total_length;
@@ -506,7 +510,7 @@ bool OutOfLineStore::HasCommittedValue(const OutOfLineValueId& id,
                                        uint64_t expected_length) const {
   std::lock_guard<std::mutex> lock(dir_mu_);
   if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
-    return mit->second.total_length == expected_length;
+    return mit->second->total_length == expected_length;
   }
   if (const auto dit = committed_disk_.find(id); dit != committed_disk_.end()) {
     return dit->second.total_length == expected_length;
@@ -520,7 +524,7 @@ Status OutOfLineStore::VerifyAll() const {
     std::lock_guard<std::mutex> lock(dir_mu_);
     items.reserve(committed_mem_.size() + committed_disk_.size());
     for (const auto& [id, e] : committed_mem_) {
-      items.emplace_back(id, std::make_pair(e.total_length, e.whole_crc32c));
+      items.emplace_back(id, std::make_pair(e->total_length, e->whole_crc32c));
     }
     for (const auto& [id, e] : committed_disk_) {
       items.emplace_back(id, std::make_pair(e.total_length, e.whole_crc32c));
@@ -583,7 +587,7 @@ Status OutOfLineStore::SealRecoveryValue(
       return Status::kSuccess;
     }
     if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
-      const MemValueEntry& existing = mit->second;
+      const MemValueEntry& existing = *mit->second;
       if (existing.total_length != total_length ||
           existing.chunk_size != chunk_size ||
           existing.chunk_count != chunk_count ||
@@ -653,7 +657,8 @@ Status OutOfLineStore::SealRecoveryValue(
                        "WAL ValueSeal whole CRC32C mismatch");
   }
   entry.commit_epoch = ++commit_epoch_;
-  committed_mem_.emplace(id, std::move(entry));
+  committed_mem_.emplace(
+      id, std::make_shared<const MemValueEntry>(std::move(entry)));
   oit->second.erase(vit);
   return Status::kSuccess;
 }
@@ -693,7 +698,8 @@ Status OutOfLineStore::AppendFrameToSegment(
 
 Status OutOfLineStore::PackCommittedToSegments() {
   std::lock_guard<std::mutex> pack_lock(pack_mu_);
-  std::vector<std::pair<OutOfLineValueId, MemValueEntry>> to_pack;
+  std::vector<std::pair<OutOfLineValueId, std::shared_ptr<const MemValueEntry>>>
+      to_pack;
   uint64_t cur_seg = 0;
   uint64_t cur_offset = 0;
   uint64_t next_seg = 1;
@@ -741,7 +747,8 @@ Status OutOfLineStore::PackCommittedToSegments() {
   };
 
   uint64_t packed_bytes = 0;
-  for (const auto& [id, mem] : to_pack) {
+  for (const auto& [id, mem_sp] : to_pack) {
+    const MemValueEntry& mem = *mem_sp;
     DiskValueEntry disk;
     disk.total_length = mem.total_length;
     disk.chunk_size = mem.chunk_size;
@@ -814,17 +821,29 @@ Status OutOfLineStore::PackCommittedToSegments() {
 
 Status OutOfLineStore::SerializeDirectory(std::string* out) const {
   out->clear();
-  std::lock_guard<std::mutex> lock(dir_mu_);
+  uint64_t next_seg = 1;
+  uint64_t active_seg = 0;
+  std::vector<SegmentMeta> segs;
+  std::vector<std::pair<OutOfLineValueId, DiskValueEntry>> disk_entries;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    next_seg = next_segment_id_;
+    active_seg = active_segment_id_;
+    segs.reserve(segments_.size());
+    for (const auto& [sid, meta] : segments_) {
+      segs.push_back(meta);
+    }
+    disk_entries.reserve(committed_disk_.size());
+    for (const auto& [id, entry] : committed_disk_) {
+      disk_entries.emplace_back(id, entry);
+    }
+  }
+
   AppendU32(out, kDirectoryMagic);
   AppendU32(out, kDirectoryVersion);
-  AppendU64(out, next_segment_id_);
-  AppendU64(out, active_segment_id_);
+  AppendU64(out, next_seg);
+  AppendU64(out, active_seg);
 
-  std::vector<SegmentMeta> segs;
-  segs.reserve(segments_.size());
-  for (const auto& [sid, meta] : segments_) {
-    segs.push_back(meta);
-  }
   std::ranges::sort(segs, {}, &SegmentMeta::segment_id);
   AppendU32(out, static_cast<uint32_t>(segs.size()));
   for (const SegmentMeta& m : segs) {
@@ -834,8 +853,8 @@ Status OutOfLineStore::SerializeDirectory(std::string* out) const {
     out->push_back(m.sealed ? 1 : 0);
   }
 
-  AppendU32(out, static_cast<uint32_t>(committed_disk_.size()));
-  for (const auto& [id, entry] : committed_disk_) {
+  AppendU32(out, static_cast<uint32_t>(disk_entries.size()));
+  for (const auto& [id, entry] : disk_entries) {
     out->append(reinterpret_cast<const char*>(id.bytes.data()),
                 OutOfLineValueId::kByteSize);
     AppendU64(out, entry.total_length);
@@ -909,7 +928,7 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
                          "missing referenced blob segment: " + path);
     }
     int64_t file_size = 0;
-    if (platform::FileSize(sfd.fd, &file_size) != 0 ||
+    if (platform::FileSize(sfd.fd, &file_size) != 0 || file_size < 0 ||
         file_size < static_cast<int64_t>(m.committed_end)) {
       return StatusError(StatusCode::kCorrupt,
                          "truncated blob segment file: " + path);
@@ -1218,19 +1237,23 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
     if (live_b == 0) {
       dropped_segments.insert(sid);
       ++result.segments_dropped_empty;
-    } else if (stored_b > 0 && live_b * 4 <= stored_b) {
+    } else if (stored_b > 0 && live_b <= stored_b / 4) {
       candidates.push_back({sid, live_b, stored_b});
     } else {
       ++result.segments_inherited;
     }
   }
 
-  // Sort candidates by ascending L / (S - L).
+  // Sort candidates by ascending L / (S - L) using exact 128-bit integer
+  // cross-multiplication so strict weak ordering holds for arbitrary 64-bit
+  // byte counts (IEEE double loses precision above 2^53).
   std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
-    const double lhs = static_cast<double>(a.live_bytes) *
-                       static_cast<double>(b.stored_bytes - b.live_bytes);
-    const double rhs = static_cast<double>(b.live_bytes) *
-                       static_cast<double>(a.stored_bytes - a.live_bytes);
+    const unsigned __int128 lhs =
+        static_cast<unsigned __int128>(a.live_bytes) *
+        static_cast<unsigned __int128>(b.stored_bytes - b.live_bytes);
+    const unsigned __int128 rhs =
+        static_cast<unsigned __int128>(b.live_bytes) *
+        static_cast<unsigned __int128>(a.stored_bytes - a.live_bytes);
     if (lhs != rhs) {
       return lhs < rhs;
     }

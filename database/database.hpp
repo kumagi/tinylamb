@@ -23,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <shared_mutex>
 #include <string>
@@ -369,6 +370,20 @@ class Database final : public CatalogReader {
   mutable std::unordered_map<std::string, std::shared_ptr<TableIncarnation>,
                              StringViewNameHash, std::equal_to<>>
       table_incarnations_;
+  // Tracks the true pre-transaction incarnation binding per (txn_id, name) for
+  // CreateTable / RenameTable so multi-DDL sequences in one transaction (e.g.
+  // CREATE -> DROP -> CREATE -> Abort) restore the pre-transaction state
+  // instead of an intermediate uncommitted incarnation. Guarded by
+  // `table_incarnations_mu_`.
+  struct PendingIncarnationRestore {
+    std::optional<std::shared_ptr<TableIncarnation>> original;
+    std::shared_ptr<TableIncarnation> latest;
+  };
+  std::unordered_map<txn_id_t,
+                     std::unordered_map<std::string, PendingIncarnationRestore>>
+      pending_incarnation_restores_;
+  void BindPendingIncarnation(Transaction& txn, std::string_view name,
+                              std::shared_ptr<TableIncarnation> incarnation);
   mutable std::mutex tlcs_attach_mu_;
   std::unordered_set<page_id_t> tlcs_probed_pids_;
 

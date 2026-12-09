@@ -34,6 +34,18 @@ void AppendCString(std::string* output, std::string_view value) {
   output->push_back('\0');
 }
 
+void AppendSanitizedCString(std::string* output, std::string_view value) {
+  if (value.find('\0') == std::string_view::npos) {
+    AppendCString(output, value);
+    return;
+  }
+  const size_t pos = output->size();
+  output->append(value);
+  std::replace(output->begin() + static_cast<std::ptrdiff_t>(pos),
+               output->end(), '\0', ' ');
+  output->push_back('\0');
+}
+
 // A run of 4 or 5 consecutive quotes (e.g. `''''` or `""""`) is a
 // doubled-quote single-quoted literal / identifier, not a triple-quoted
 // opener; 3 or 6+ starts a triple-quoted literal (matching sql_template.cpp).
@@ -45,7 +57,13 @@ bool IsTripleQuoteStart(std::string_view sql, size_t pos, char quote) {
   return run == 3 || run >= 6;
 }
 
+constexpr size_t kMaxPgMessagePayloadBytes =
+    static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 4U;
+
 std::string Message(char type, const std::string& payload) {
+  if (payload.size() > kMaxPgMessagePayloadBytes) {
+    CHECK_MSG(false, "PostgreSQL wire message payload exceeds uint32 length");
+  }
   std::string result;
   result.reserve(payload.size() + 5);
   result.push_back(type);
@@ -100,6 +118,25 @@ std::string ValueText(const Value& value, uint32_t pg_type_oid = 0) {
       // always printed 17 digits.  Non-finite values use PostgreSQL's wire
       // spelling (NaN / Infinity / -Infinity): strict clients (JDBC's
       // Double.parseDouble) reject the C++ ostream "nan"/"inf" forms.
+      if (pg_type_oid == 700) {
+        const auto f = static_cast<float>(value.value.double_value);
+        if (std::isnan(f)) {
+          return "NaN";
+        }
+        if (f == std::numeric_limits<float>::infinity()) {
+          return "Infinity";
+        }
+        if (f == -std::numeric_limits<float>::infinity()) {
+          return "-Infinity";
+        }
+        std::array<char, 32> buf{};
+        const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), f);
+        if (res.ec == std::errc{}) {
+          return std::string(buf.data(),
+                             static_cast<size_t>(res.ptr - buf.data()));
+        }
+        return FormatDoubleShortest(static_cast<double>(f));
+      }
       if (std::isnan(value.value.double_value)) {
         return "NaN";
       }
@@ -580,7 +617,7 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
         "invalid input syntax for type boolean: \"" + bytes + "\"");
   }
   if (format_code == 0 && param_oid == 1082) {  // date
-    const StatusOr<int64_t> days = TryParseDateDays(bytes);
+    const StatusOr<int64_t> days = TryParseDateDays(TrimAsciiWhitespace(bytes));
     if (!days.HasValue()) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -649,6 +686,44 @@ Status TryAppendBinaryValue(std::string* wire_out, const Value& value,
         const std::string encoded = num.ToPgBinary();
         AppendUint32(wire_out, static_cast<uint32_t>(encoded.size()));
         wire_out->append(encoded);
+        return Status::kSuccess;
+      }
+      if (pg_type_oid == 21) {  // int2
+        if (value.IsUnsigned()) {
+          if (static_cast<uint64_t>(value.value.int_value) >
+              static_cast<uint64_t>(std::numeric_limits<int16_t>::max())) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer exceeds PostgreSQL binary int2 range");
+          }
+        } else if (value.value.int_value <
+                       std::numeric_limits<int16_t>::min() ||
+                   value.value.int_value >
+                       std::numeric_limits<int16_t>::max()) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer exceeds PostgreSQL binary int2 range");
+        }
+        AppendUint32(wire_out, 2);
+        AppendUint16(wire_out, std::bit_cast<uint16_t>(static_cast<int16_t>(
+                                   value.value.int_value)));
+        return Status::kSuccess;
+      }
+      if (pg_type_oid == 23) {  // int4
+        if (value.IsUnsigned()) {
+          if (static_cast<uint64_t>(value.value.int_value) >
+              static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return StatusError(StatusCode::kIsInfinity,
+                               "integer exceeds PostgreSQL binary int4 range");
+          }
+        } else if (value.value.int_value <
+                       std::numeric_limits<int32_t>::min() ||
+                   value.value.int_value >
+                       std::numeric_limits<int32_t>::max()) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer exceeds PostgreSQL binary int4 range");
+        }
+        AppendUint32(wire_out, 4);
+        AppendUint32(wire_out, std::bit_cast<uint32_t>(static_cast<int32_t>(
+                                   value.value.int_value)));
         return Status::kSuccess;
       }
       if (value.IsUnsigned() && value.value.int_value < 0) {
@@ -2286,16 +2361,21 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
 
 std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
                                                 std::string* error) {
+  const auto set_error = [&](std::string_view msg) {
+    if (error != nullptr) {
+      *error = std::string(msg);
+    }
+  };
   const StatusOr<uint32_t> declared = ReadUint32(packet, 0);
   if (packet.size() < 8 || !declared.HasValue() ||
       declared.Value() != packet.size()) {
-    *error = "malformed PostgreSQL startup packet";
+    set_error("malformed PostgreSQL startup packet");
     return std::nullopt;
   }
   StartupPacket result;
   const StatusOr<uint32_t> version = ReadUint32(packet, 4);
   if (!version.HasValue()) {
-    *error = "malformed PostgreSQL startup packet";
+    set_error("malformed PostgreSQL startup packet");
     return std::nullopt;
   }
   result.protocol_version = version.Value();
@@ -2303,12 +2383,12 @@ std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
   while (cursor < packet.size()) {
     const size_t name_end = packet.find('\0', cursor);
     if (name_end == std::string_view::npos) {
-      *error = "unterminated startup parameter name";
+      set_error("unterminated startup parameter name");
       return std::nullopt;
     }
     if (name_end == cursor) {
       if (name_end + 1 != packet.size()) {
-        *error = "data after startup packet terminator";
+        set_error("data after startup packet terminator");
         return std::nullopt;
       }
       return result;
@@ -2316,7 +2396,7 @@ std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
     const size_t value_begin = name_end + 1;
     const size_t value_end = packet.find('\0', value_begin);
     if (value_end == std::string_view::npos) {
-      *error = "unterminated startup parameter value";
+      set_error("unterminated startup parameter value");
       return std::nullopt;
     }
     result.parameters.insert_or_assign(
@@ -2324,7 +2404,7 @@ std::optional<StartupPacket> ParseStartupPacket(std::string_view packet,
         std::string(packet.substr(value_begin, value_end - value_begin)));
     cursor = value_end + 1;
   }
-  *error = "startup packet has no terminator";
+  set_error("startup packet has no terminator");
   return std::nullopt;
 }
 
@@ -2355,8 +2435,8 @@ std::string AuthenticationCleartextPassword() {
 
 std::string ParameterStatus(std::string_view name, std::string_view value) {
   std::string payload;
-  AppendCString(&payload, name);
-  AppendCString(&payload, value);
+  AppendSanitizedCString(&payload, name);
+  AppendSanitizedCString(&payload, value);
   return Message('S', payload);
 }
 
@@ -2367,10 +2447,14 @@ void AppendParameterStatus(std::string* output, std::string_view name,
   const size_t start = output->size();
   output->push_back('S');
   AppendUint32(output, 0);  // length placeholder, patched below
-  AppendCString(output, name);
-  AppendCString(output, value);
-  const uint32_t length =  // NOLINT(modernize-use-auto)
-      static_cast<uint32_t>(output->size() - start - 1);  // = payload + 4
+  AppendSanitizedCString(output, name);
+  AppendSanitizedCString(output, value);
+  const size_t frame_len = output->size() - start - 1;  // = payload + 4
+  if (frame_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    output->resize(start);
+    CHECK_MSG(false, "PostgreSQL wire message payload exceeds uint32 length");
+  }
+  const auto length = static_cast<uint32_t>(frame_len);
   (*output)[start + 1] = static_cast<char>((length >> 24U) & 0xffU);
   (*output)[start + 2] = static_cast<char>((length >> 16U) & 0xffU);
   (*output)[start + 3] = static_cast<char>((length >> 8U) & 0xffU);
@@ -2448,11 +2532,11 @@ std::string ErrorResponse(std::string_view message, std::string_view sqlstate,
                           std::optional<size_t> position) {
   std::string payload;
   payload.push_back('S');
-  AppendCString(&payload, severity);
+  AppendSanitizedCString(&payload, severity);
   payload.push_back('V');
-  AppendCString(&payload, severity);
+  AppendSanitizedCString(&payload, severity);
   payload.push_back('C');
-  AppendCString(&payload, SanitizeField(sqlstate));
+  AppendSanitizedCString(&payload, sqlstate);
   payload.push_back('M');
   AppendCString(&payload, SanitizeClientErrorMessage(message));
   if (position.has_value()) {
@@ -2531,13 +2615,13 @@ std::string NoticeResponse(std::string_view message, std::string_view sqlstate,
                            std::string_view severity) {
   std::string payload;
   payload.push_back('S');
-  AppendCString(&payload, severity);
+  AppendSanitizedCString(&payload, severity);
   payload.push_back('V');
-  AppendCString(&payload, severity);
+  AppendSanitizedCString(&payload, severity);
   payload.push_back('C');
-  AppendCString(&payload, SanitizeField(sqlstate));
+  AppendSanitizedCString(&payload, sqlstate);
   payload.push_back('M');
-  AppendCString(&payload, SanitizeField(message));
+  AppendSanitizedCString(&payload, message);
   payload.push_back('\0');
   return Message('N', payload);
 }
@@ -2564,6 +2648,39 @@ std::string ParameterDescription(const std::vector<uint32_t>& param_oids) {
   return Message('t', payload);
 }
 
+namespace {
+
+int16_t DefaultPgTypeLength(uint32_t oid, int16_t fallback_len) {
+  switch (oid) {
+    case 16:  // bool
+      return 1;
+    case 21:  // int2
+      return 2;
+    case 23:    // int4
+    case 700:   // float4
+    case 1082:  // date
+      return 4;
+    case 20:    // int8
+    case 701:   // float8
+    case 1114:  // timestamp
+    case 1184:  // timestamptz
+      return 8;
+    case 17:    // bytea
+    case 25:    // text
+    case 114:   // json
+    case 1042:  // bpchar
+    case 1043:  // varchar
+    case 1700:  // numeric
+    case 3802:  // jsonb
+    case kPgVectorTypeOid:
+      return -1;
+    default:
+      return fallback_len;
+  }
+}
+
+}  // namespace
+
 std::string RowDescription(const std::vector<ColumnDescription>& columns,
                            const std::vector<uint16_t>& result_formats) {
   if (columns.size() > std::numeric_limits<uint16_t>::max()) {
@@ -2586,7 +2703,11 @@ std::string RowDescription(const std::vector<ColumnDescription>& columns,
     const uint32_t oid =
         column.pg_type_oid != 0 ? column.pg_type_oid : fallback.oid;
     const int16_t len =
-        column.pg_type_oid != 0 ? column.pg_type_length : fallback.length;
+        column.pg_type_length != 0
+            ? column.pg_type_length
+            : (column.pg_type_oid != 0
+                   ? DefaultPgTypeLength(column.pg_type_oid, fallback.length)
+                   : fallback.length);
     const int32_t typmod =
         column.pg_type_oid != 0 ? column.pg_type_modifier : -1;
     AppendUint32(&payload, oid);
@@ -2603,6 +2724,19 @@ StatusOr<std::string> TryRowDescription(
   if (columns.size() > std::numeric_limits<uint16_t>::max()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "too many columns for PostgreSQL protocol");
+  }
+  size_t payload_bytes = 2;  // uint16 column count
+  for (const ColumnDescription& column : columns) {
+    const size_t name_len =
+        column.name.find('\0') == std::string::npos && !column.name.empty()
+            ? column.name.size()
+            : std::string_view("?column?").size();
+    const size_t col_bytes = name_len + 1 + 18;  // name + NUL + 18 fixed bytes
+    if (col_bytes > kMaxPgMessagePayloadBytes - payload_bytes) {
+      return StatusError(StatusCode::kTooBigData,
+                         "PostgreSQL RowDescription exceeds uint32 length");
+    }
+    payload_bytes += col_bytes;
   }
   return RowDescription(columns, result_formats);
 }
@@ -2719,8 +2853,9 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
       if (!col.IsHeterogeneous()) {
         switch (col.Type()) {
           case ValueType::kInt64: {
-            if (col_oid == kPgNumericTypeOid) {
-              break;  // Route NUMERIC OID payloads through
+            if (col_oid == kPgNumericTypeOid || col_oid == 21 ||
+                col_oid == 23) {
+              break;  // Route NUMERIC / int2 / int4 OID payloads through
                       // TryAppendBinaryValue.
             }
             if (col_oid == kPgBoolTypeOid) {
@@ -2863,6 +2998,33 @@ Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
         }
         case ValueType::kDouble: {
           const double d = col.DoubleData()[row_idx];
+          if (col_oid == 700) {
+            const auto f = static_cast<float>(d);
+            if (std::isnan(f)) {
+              AppendUint32(wire_out, 3);
+              wire_out->append("NaN", 3);
+              continue;
+            }
+            if (f == std::numeric_limits<float>::infinity()) {
+              AppendUint32(wire_out, 8);
+              wire_out->append("Infinity", 8);
+              continue;
+            }
+            if (f == -std::numeric_limits<float>::infinity()) {
+              AppendUint32(wire_out, 9);
+              wire_out->append("-Infinity", 9);
+              continue;
+            }
+            const auto res = std::to_chars(num_buf.data(),
+                                           num_buf.data() + num_buf.size(), f);
+            if (res.ec == std::errc{}) {
+              const auto len = static_cast<uint32_t>(res.ptr - num_buf.data());
+              AppendUint32(wire_out, len);
+              wire_out->append(num_buf.data(), len);
+              continue;
+            }
+            break;
+          }
           if (std::isnan(d)) {
             AppendUint32(wire_out, 3);
             wire_out->append("NaN", 3);
@@ -2986,7 +3148,8 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
         if (col.IsUnsigned() ||
             (c < columns.size() &&
              (columns[c].pg_type_oid == kPgBoolTypeOid ||
-              columns[c].pg_type_oid == kPgNumericTypeOid))) {
+              columns[c].pg_type_oid == kPgNumericTypeOid ||
+              columns[c].pg_type_oid == 21 || columns[c].pg_type_oid == 23))) {
           all_fixed_binary = false;
           break;
         }
@@ -3073,7 +3236,7 @@ Status AppendDataRowsFromChunk(std::string* wire_out, const DataChunk& chunk,
 
 std::string CommandComplete(std::string_view tag) {
   std::string payload;
-  AppendCString(&payload, tag);
+  AppendSanitizedCString(&payload, tag);
   return Message('C', payload);
 }
 
@@ -3084,7 +3247,7 @@ std::string NegotiateProtocolVersion(
   AppendUint32(&payload, newest_minor);
   AppendUint32(&payload, static_cast<uint32_t>(unsupported_parameters.size()));
   for (const std::string& parameter : unsupported_parameters) {
-    AppendCString(&payload, parameter);
+    AppendSanitizedCString(&payload, parameter);
   }
   return Message('v', payload);
 }

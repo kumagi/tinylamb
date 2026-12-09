@@ -295,5 +295,62 @@ TEST_F(MemTableSyncTest, SkipListClearIsNoexceptAndReusesLazily) {
   EXPECT_EQ(list.Find("k3")->row[0], Value(int64_t{3}));
 }
 
+TEST_F(MemTableSyncTest, PutAcceptsTopLevelStructAndNumericCells) {
+  std::vector<Column> cols;
+  cols.emplace_back(ColumnName{"", "id"}, ValueType::kInt64,
+                    Constraint{Constraint::kPrimaryKey});
+  cols.emplace_back(ColumnName{"", "st"}, ValueType::kStruct);
+  cols.emplace_back(ColumnName{"", "num"}, ValueType::kNumeric);
+  Schema sc("struct_num_tbl", std::move(cols), 0, 1);
+  MemTable mt(sc);
+
+  const Value st_val = Value::Struct({{"a", Value(int64_t{7})}});
+  const Value num_val = Value::Numeric(Numeric128::FromInt64(123));
+
+  ASSERT_SUCCESS(mt.Put(Row{Value(int64_t{1}), st_val, num_val},
+                        /*sync=*/false));
+  std::vector<char> blob;
+  std::vector<uint32_t> key_run;
+  std::vector<uint32_t> row_run;
+  size_t generation = 0;
+
+  ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &generation));
+  EXPECT_EQ(key_run.size(), 1U);
+  EXPECT_EQ(row_run.size(), 1U);
+}
+
+TEST_F(MemTableSyncTest,
+       DurabilityCallbackReconfiguresAndRejectsReentrantSyncWithoutDeadlock) {
+  MemTable mt(MakeSyncSchema());
+  struct ReentrantCtx {
+    MemTable* mt;
+    Status nested_status{Status::kSuccess};
+    int calls{0};
+  } ctx{&mt};
+
+  auto hook = [](const char*, size_t, void* raw) {
+    auto* c = static_cast<ReentrantCtx*>(raw);
+    ++c->calls;
+    c->mt->SetDurabilityCallback(nullptr, nullptr);
+    std::vector<char> b;
+    std::vector<uint32_t> kr;
+    std::vector<uint32_t> rr;
+    size_t gen = 0;
+    c->nested_status = c->mt->Sync(&b, &kr, &rr, &gen);
+  };
+  mt.SetDurabilityCallback(hook, &ctx);
+  ASSERT_SUCCESS(mt.Put(Row{Value(int64_t{1}), Value("hello")},
+                        /*sync=*/false));
+
+  std::vector<char> blob;
+  std::vector<uint32_t> key_run;
+  std::vector<uint32_t> row_run;
+  size_t generation = 0;
+  ASSERT_SUCCESS(mt.Sync(&blob, &key_run, &row_run, &generation));
+
+  EXPECT_EQ(ctx.calls, 1);
+  EXPECT_EQ(ctx.nested_status.GetCode(), StatusCode::kConflicts);
+}
+
 }  // namespace
 }  // namespace tinylamb

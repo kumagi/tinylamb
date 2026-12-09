@@ -2509,9 +2509,21 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
             }
             continue;
           }
-          rp.disk_dirty_ = true;
-          rp.disk_offset_ = RowPage::kInvalidDiskOffset;
-          rp.disk_file_gen_ = 0;
+          {
+            std::unique_lock<std::mutex> lk(blocks_mu_, std::defer_lock);
+            if (try_locks_only) {
+              if (!lk.try_lock()) {
+                retry_later.push_back(std::move(page_sp));
+                ++batch_idx;
+                break;
+              }
+            } else {
+              lk.lock();
+            }
+            rp.disk_dirty_ = true;
+            rp.disk_offset_ = RowPage::kInvalidDiskOffset;
+            rp.disk_file_gen_ = 0;
+          }
         }
         if (try_locks_only) {
           retry_later.push_back(std::move(page_sp));
@@ -3352,7 +3364,11 @@ PageManager::ReplaceTableChainWithColumnarStubs(
           slot->SetEvicted(false);
         }
         slot->in_eviction_queue_ = false;
+        const bool caller_owned = slot->IsExclusivelyOwnedByCurrentThread();
         slot->PageInit(pid, PageType::kRowPage);
+        if (caller_owned) {
+          slot->SetExclusiveOwner(std::this_thread::get_id());
+        }
       } else {
         if (const auto [erased, dir_delta] = evicted_pages_.Erase(pid);
             erased) {
@@ -4890,7 +4906,12 @@ Status PageManager::ApplyTransactionCommit(
     txn_id_t txn_id, lsn_t commit_lsn, const std::vector<LogRecord>& records) {
   TransactionCommitState state;
   for (const LogRecord& r : records) {
-    RETURN_IF_FAIL(ApplyTransactionCommitRecord(txn_id, commit_lsn, r, &state));
+    const Status s =
+        ApplyTransactionCommitRecord(txn_id, commit_lsn, r, &state);
+    if (s != Status::kSuccess) {
+      FinishTransactionCommit(txn_id, state);
+      return s;
+    }
   }
   // max_committed_txn_id_ is the seed for the next transaction id (and for
   // recovery). Publish it only after every record applied: advancing it
@@ -5207,7 +5228,20 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   // ReplaceTableChainWithColumnarStubs cannot interleave between pid batches
   // and split a table chain into mixed row pages and columnar stubs.
   std::shared_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
-  unpersisted_committed_ops_.store(0, std::memory_order_relaxed);
+  const size_t prior_unpersisted_ops =
+      unpersisted_committed_ops_.exchange(0, std::memory_order_relaxed);
+  bool checkpoint_succeeded = false;
+  struct RestoreUnpersistedOps {
+    std::atomic<size_t>& counter;
+    size_t prior;
+    bool& succeeded;
+    ~RestoreUnpersistedOps() {
+      if (!succeeded && prior > 0) {
+        counter.fetch_add(prior, std::memory_order_relaxed);
+      }
+    }
+  } restore_unpersisted_ops{unpersisted_committed_ops_, prior_unpersisted_ops,
+                            checkpoint_succeeded};
   const txn_id_t persisted_max_txn =
       max_committed_txn_id_.load(std::memory_order_acquire);
 
@@ -6858,6 +6892,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
         "directory fsync failed after checkpoint rename: " +
             std::string(::tinylamb::platform::StrError(dir_sync_errno)));
   }
+  checkpoint_succeeded = true;
   return Status::kSuccess;
 }
 

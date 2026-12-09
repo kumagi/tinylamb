@@ -19,6 +19,8 @@
 #include <array>
 #include <cstdint>
 #include <ios>
+#include <new>
+#include <stdexcept>
 #include <string>
 
 #include "common/constants.hpp"
@@ -37,7 +39,17 @@ Decoder& Decoder::operator>>(std::string& str) {
     str.clear();
     return *this;
   }
-  str.resize(size);
+  try {
+    str.resize(size);
+  } catch (const std::bad_alloc&) {
+    str.clear();
+    is_->setstate(std::ios::failbit);
+    return *this;
+  } catch (const std::length_error&) {
+    str.clear();
+    is_->setstate(std::ios::failbit);
+    return *this;
+  }
   if (size > 0) {
     is_->read(str.data(), size);
     // A truncated stream must not silently yield a zero-padded string.

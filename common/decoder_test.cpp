@@ -221,6 +221,24 @@ struct TrailingField final {
   }
 };
 
+struct ThrowingBadAlloc {
+  friend Encoder& operator<<(Encoder& /*enc*/, const ThrowingBadAlloc&) {
+    throw std::bad_alloc();
+  }
+};
+
+struct ThrowingLengthError {
+  friend Encoder& operator<<(Encoder& /*enc*/, const ThrowingLengthError&) {
+    throw std::length_error("too long");
+  }
+};
+
+struct ThrowingElement {
+  friend Decoder& operator>>(Decoder& /*dec*/, ThrowingElement&) {
+    throw std::bad_alloc();
+  }
+};
+
 }  // namespace
 
 TEST(DecoderTest, DecodeRejectsTrailingBytes) {
@@ -364,6 +382,39 @@ TEST(DecoderTest, DecodeOfPlainPayloadPerformsNoHeapAllocation) {
   EXPECT_EQ(measured, 0U) << "Decode of a 16-byte POD payload allocated "
                           << measured
                           << " times (copy + stringstream regression?)";
+}
+
+TEST(DecoderTest, VectorBoolRoundTripsThroughEncodeAndDecode) {
+  const std::vector<bool> input = {true, false, true, true, false, false, true};
+
+  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, TryEncode(input));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<bool>, decoded,
+                        Decode<std::vector<bool>>(encoded));
+
+  EXPECT_EQ(decoded, input);
+}
+
+TEST(DecoderTest, TryEncodeCatchesAllocationAndLengthErrors) {
+  EXPECT_EQ(TryEncode(ThrowingBadAlloc{}).GetStatus().GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(TryEncode(ThrowingLengthError{}).GetStatus().GetCode(),
+            StatusCode::kTooBigData);
+}
+
+TEST(DecoderTest, DecoderVectorElementBadAllocSetsFailbitWithoutThrowing) {
+  std::string payload;
+  {
+    Encoder enc(payload);
+    enc << uint64_t{2};
+  }
+  std::istringstream iss(payload);
+  Decoder dec(iss);
+  std::vector<ThrowingElement> out;
+
+  EXPECT_NO_THROW(dec >> out);
+
+  EXPECT_TRUE(dec.Failed());
+  EXPECT_TRUE(out.empty());
 }
 
 }  // namespace tinylamb

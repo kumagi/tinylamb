@@ -3054,7 +3054,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "COLLATE requires 2 arguments");
     }
-    if (values[0].IsNull()) {
+    if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
     }
     const std::optional<Collation> spec = CollationOfSpec(raw_str(values[1]));
@@ -3989,8 +3989,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         (values.size() == 3 && values[2].IsNull())) {
       return Value();
     }
-    if ((values[0].type != ValueType::kVarChar &&
-         values[0].type != ValueType::kBytes) ||
+    if (values[0].type != ValueType::kBytes ||
         values[1].type != ValueType::kInt64 ||
         (values.size() == 3 && values[2].type != ValueType::kInt64)) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4082,6 +4081,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_strpos") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_STRPOS requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "STRPOS requires STRING or BYTES arguments");
     }
     const std::string hay = raw_str(values[0]);
     const std::string needle = raw_str(values[1]);
@@ -4563,6 +4576,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
+    if (values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "BYTE_REVERSE requires a BYTES argument");
+    }
     std::string s = raw_str(values[0]);
     std::reverse(s.begin(), s.end());
     return Value::Bytes(std::move(s));
@@ -4705,6 +4722,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_left") {
+      if (values[0].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_LEFT requires a BYTES argument");
+      }
+    } else if (name_view == "utf8_left") {
+      if (values[0].type != ValueType::kVarChar) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "UTF8_LEFT requires a STRING argument");
+      }
+    } else if (values[0].type != ValueType::kVarChar &&
+               values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "LEFT requires a STRING or BYTES argument");
+    }
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
     if (len < 0) {
@@ -4736,6 +4768,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_right") {
+      if (values[0].type != ValueType::kBytes) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_RIGHT requires a BYTES argument");
+      }
+    } else if (name_view == "utf8_right") {
+      if (values[0].type != ValueType::kVarChar) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "UTF8_RIGHT requires a STRING argument");
+      }
+    } else if (values[0].type != ValueType::kVarChar &&
+               values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "RIGHT requires a STRING or BYTES argument");
     }
     const std::string s = raw_str(values[0]);
     const int64_t len = to_i64(values[1], 0);
@@ -5393,11 +5440,26 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_regexp_match") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_MATCH requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_MATCH requires STRING or BYTES arguments");
+    }
     const std::string s = raw_str(values[0]);
     const std::string pat = raw_str(values[1]);
     try {
       ASSIGN_OR_RETURN(std::regex, re,
-                       name_view == "byte_regexp_match"
+                       (name_view == "byte_regexp_match" ||
+                        values[0].type == ValueType::kBytes)
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
       return Value(std::regex_match(s, re));
@@ -5418,6 +5480,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         (values.size() == 5 && values[4].IsNull())) {
       return Value();
     }
+    if (name_view == "byte_regexp_instr") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_INSTR requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_INSTR requires STRING or BYTES arguments");
+    }
     const int64_t position = values.size() >= 3 ? to_i64(values[2], 1) : 1;
     const int64_t occurrence = values.size() >= 4 ? to_i64(values[3], 1) : 1;
     const int64_t occurrence_position =
@@ -5426,7 +5502,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         int64_t, match,
         CheckedRegexPosition(raw_str(values[0]), raw_str(values[1]), position,
                              occurrence, occurrence_position,
-                             name_view == "byte_regexp_instr"));
+                             name_view == "byte_regexp_instr" ||
+                                 values[0].type == ValueType::kBytes));
     return Value(match);
   }
 
@@ -5439,11 +5516,27 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull() || values[1].IsNull()) {
       return Value();
     }
+    if (name_view == "byte_regexp_extract_all") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_EXTRACT_ALL requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "REGEXP_EXTRACT_ALL requires STRING or BYTES arguments");
+    }
     const std::string s = raw_str(values[0]);
     const std::string pat = raw_str(values[1]);
     try {
       ASSIGN_OR_RETURN(std::regex, re,
-                       name_view == "byte_regexp_extract_all"
+                       (name_view == "byte_regexp_extract_all" ||
+                        values[0].type == ValueType::kBytes)
                            ? CompileCheckedRegex(pat)
                            : CompileCheckedUtf8Regex(pat));
       if (re.mark_count() > 1) {
@@ -5489,6 +5582,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         (values.size() >= 3 && values[2].IsNull()) ||
         (values.size() == 4 && values[3].IsNull())) {
       return Value();
+    }
+    if (name_view == "byte_regexp_extract") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_EXTRACT requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_EXTRACT requires STRING or BYTES arguments");
     }
     const std::string s = raw_str(values[0]);
     const std::string pat = raw_str(values[1]);
@@ -5683,6 +5790,24 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull() || values[1].IsNull() || values[2].IsNull()) {
       return Value();
+    }
+    if (name_view == "byte_regexp_replace") {
+      if (values[0].type != ValueType::kBytes ||
+          (values[1].type != ValueType::kBytes &&
+           values[1].type != ValueType::kVarChar) ||
+          (values[2].type != ValueType::kBytes &&
+           values[2].type != ValueType::kVarChar)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "BYTE_REGEXP_REPLACE requires a BYTES argument");
+      }
+    } else if ((values[0].type != ValueType::kVarChar &&
+                values[0].type != ValueType::kBytes) ||
+               (values[1].type != ValueType::kVarChar &&
+                values[1].type != ValueType::kBytes) ||
+               (values[2].type != ValueType::kVarChar &&
+                values[2].type != ValueType::kBytes)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "REGEXP_REPLACE requires STRING or BYTES arguments");
     }
     std::array<std::string, 3> owned;
     std::array<std::string_view, 3> views;
@@ -6040,14 +6165,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return StatusError(StatusCode::kInvalidArgument,
                          "EXTRACT requires 1 or 2 arguments");
     }
-    if (values[0].IsNull()) {
+    if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
       return Value();
     }
     ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
     if (values.size() == 2) {
-      if (values[1].IsNull()) {
-        return Value();
-      }
       const std::string tz_str = raw_str(values[1]);
       const bool has_explicit_zone =
           values[0].type == ValueType::kVarChar &&
@@ -7178,6 +7300,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     if (values[0].IsNull()) {
       return Value();
     }
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " requires a STRING or BYTES argument");
+    }
     const std::string input = raw_str(values[0]);
     if (name_view == "md5") {
       return Value::Bytes(digest::Md5Digest(input));
@@ -7198,6 +7325,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull()) {
       return Value();
+    }
+    if (values[0].type != ValueType::kVarChar &&
+        values[0].type != ValueType::kBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         name + " requires a STRING or BYTES argument");
     }
     return Value(
         static_cast<int64_t>(digest::FarmFingerprint64(raw_str(values[0]))));
@@ -7957,6 +8089,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     if (values[0].IsNull()) {
       return Value();
+    }
+    if (values[0].type != ValueType::kBytes) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "SAFE_CONVERT_BYTES_TO_STRING requires a BYTES argument");
     }
     const std::string input = raw_str(values[0]);
     std::string out;

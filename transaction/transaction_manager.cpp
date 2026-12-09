@@ -238,16 +238,24 @@ void TransactionManager::AddWaitForEdge(txn_id_t waiter, txn_id_t holder,
     // so CycleInstant can certify simultaneous wait-cycle existence.
     const uint64_t next_gen =
         wait_for_generation_.fetch_add(1, std::memory_order_release) + 1;
-    const auto [it, inserted] = wait_for_edges_.try_emplace(
-        waiter,
-        WaitForEdge{.row = row, .holder = holder, .since_gen = next_gen});
-    // A waiter may move to a different row/holder while already in the graph.
-    // Refresh the fields in place rather than constructing a second edge.
-    it->second.row = row;
-    it->second.holder = holder;
-    it->second.since_gen = next_gen;
-    if (inserted) {
-      wait_for_edge_count_.fetch_add(1, std::memory_order_relaxed);
+    try {
+      const auto [it, inserted] = wait_for_edges_.try_emplace(
+          waiter,
+          WaitForEdge{.row = row, .holder = holder, .since_gen = next_gen});
+      // A waiter may move to a different row/holder while already in the graph.
+      // Refresh the fields in place rather than constructing a second edge.
+      it->second.row = row;
+      it->second.holder = holder;
+      it->second.since_gen = next_gen;
+      if (inserted) {
+        wait_for_edge_count_.fetch_add(1, std::memory_order_relaxed);
+      }
+    } catch (const std::bad_alloc&) {
+      // Wait-for tracking is best-effort under memory pressure: never let
+      // bad_alloc escape bool/Status/void wait APIs while holding a shard
+      // mutex. Statement timeout and the write-intent escape hatch still bound
+      // waits if an edge could not be recorded.
+      return;
     }
   }
   // Notify with the cv mutex held so the wake cannot slip between the
@@ -967,12 +975,15 @@ Status TransactionManager::PreCommit(Transaction& txn,
     txn.DebugSetPhase("ro-dependency-durable-wait");
     const Status durable = WaitForWalDurable(dependence);
     if (durable != Status::kSuccess) {
-      // Nothing was published, but the registry slot and snapshot entry
-      // must not outlive this stack-allocated transaction: a later
-      // checkpoint, wounding, or deadlock scan would dereference freed
-      // memory, and the orphaned snapshot would pin MVCC GC forever.
+      // Release the registry slot and snapshot entry before returning so they
+      // cannot outlive this stack-allocated transaction. If catalog state was
+      // already published above (PublishCommit + NotifyCatalogCommitted), keep
+      // kCommitted mirroring the commit-record branch: a published commit
+      // cannot be retroactively retracted on a durability-wait failure.
       RemoveWaitForEdgesOf(txn.ID());
-      txn.SetStatus(TransactionStatus::kAborted);
+      if (!txn.IsCatalogDirty()) {
+        txn.SetStatus(TransactionStatus::kAborted);
+      }
       ForgetTransaction(txn);
       txn.DebugSetPhase(nullptr);
       return durable;
@@ -1852,18 +1863,50 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
       return Status::kDuplicates;
     }
   }
-  {
+  auto wound_holder = [&](txn_id_t target_holder) {
+    if (target_holder == 0 || target_holder == txn.ID() ||
+        txn.ID() >= target_holder) {
+      return;
+    }
+    std::scoped_lock registry_lock(transaction_table_lock);
+    auto found = active_transactions_.find(target_holder);
+    if (found != active_transactions_.end() && found->second != nullptr) {
+      found->second->Wound();
+    }
+    for (VersionShard& other : version_shards_) {
+      other.write_intent_released.notify_all();
+    }
+  };
+  auto evaluate_holder_policy_and_cycle = [&](txn_id_t holder) -> Status {
+    if (holder == 0 || holder == txn.ID()) {
+      return Status::kSuccess;
+    }
+    const DeadlockPolicy policy = GetDeadlockPolicy();
+    if (policy == DeadlockPolicy::kNoWait) {
+      return Status::kConflicts;
+    }
+    if (policy == DeadlockPolicy::kWaitDie && txn.ID() > holder) {
+      return Status::kConflicts;
+    }
+    if (policy == DeadlockPolicy::kWoundWait && txn.ID() < holder) {
+      wound_holder(holder);
+    }
     std::scoped_lock graph_lock(wait_for_mu_);
-    txn_id_t cursor = initial_holder;
+    txn_id_t cursor = holder;
     for (size_t hops = 0; hops <= wait_for_edges_.size() && cursor != 0;
          ++hops) {
       if (cursor == txn.ID()) {
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
         return Status::kConflicts;
       }
       const auto edge = wait_for_edges_.find(cursor);
       cursor = edge == wait_for_edges_.end() ? 0 : edge->second.holder;
     }
+    return Status::kSuccess;
+  };
+  if (const Status st = evaluate_holder_policy_and_cycle(initial_holder);
+      st != Status::kSuccess) {
+    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
+    return st;
   }
   AddWaitForEdge(txn.ID(), initial_holder, rp);
   const auto entry_wait_begin = std::chrono::steady_clock::now();
@@ -1894,6 +1937,14 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     if (current != observed_holder) {
       observed_holder = current;
       if (current != 0 && current != txn.ID()) {
+        if (const Status st = evaluate_holder_policy_and_cycle(current);
+            st != Status::kSuccess) {
+          RemoveWaitForEdge(txn.ID());
+          txn.RecordIntentWaitFailure(
+              Transaction::IntentWaitFailure::kConflict);
+          txn.DebugSetPhase(nullptr);
+          return st;
+        }
         AddWaitForEdge(txn.ID(), current, rp);
       }
       if (!progress_reset_disabled) {
@@ -3236,43 +3287,41 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
     // commits were to share an LSN. Each shard is locked while sweeping, so
     // no concurrent publication can interleave with the undo.
     for (VersionShard& shard : version_shards_) {
-      std::vector<RowPosition> empty_chains;
-      {
-        std::scoped_lock lock(shard.mutex);
-        for (auto& [rp, chain] : shard.versions) {
-          bool changed = false;
-          for (auto it = chain.committed.begin();
-               it != chain.committed.end();) {
-            if (it->begin_ts == commit_ts && it->commit_lsn == commit_lsn) {
-              ReleaseVersionPayloadBytes(it->payload.InlineBytes());
-              it = chain.committed.erase(it);
-              changed = true;
-            } else {
-              ++it;
-            }
-          }
-          if (changed && !chain.committed.empty()) {
-            // Restore the predecessor's visibility (CommitVersions closed it
-            // at commit_ts before appending our version). Do not assume it is
-            // still `back()`: the per-entry locks are released as each row is
-            // published, so a later transaction may have appended a newer
-            // version to this chain before the undo sweep acquired the shard.
-            // commit_ts is unique per transaction, so an end_ts equal to it
-            // identifies exactly the predecessor we closed.
-            auto predecessor = std::ranges::find_if(
-                chain.committed,
-                [commit_ts](const auto& v) { return v.end_ts == commit_ts; });
-            if (predecessor != chain.committed.end()) {
-              predecessor->end_ts = std::numeric_limits<uint64_t>::max();
-            }
-          }
-          if (changed && chain.committed.empty() && !chain.pending) {
-            empty_chains.push_back(rp);
+      std::scoped_lock lock(shard.mutex);
+      for (auto map_it = shard.versions.begin();
+           map_it != shard.versions.end();) {
+        const RowPosition rp = map_it->first;
+        auto& chain = map_it->second;
+        bool changed = false;
+        for (auto it = chain.committed.begin(); it != chain.committed.end();) {
+          if (it->begin_ts == commit_ts && it->commit_lsn == commit_lsn) {
+            ReleaseVersionPayloadBytes(it->payload.InlineBytes());
+            it = chain.committed.erase(it);
+            changed = true;
+          } else {
+            ++it;
           }
         }
-        for (const RowPosition& rp : empty_chains) {
-          shard.versions.erase(rp);
+        if (changed && !chain.committed.empty()) {
+          // Restore the predecessor's visibility (CommitVersions closed it
+          // at commit_ts before appending our version). Do not assume it is
+          // still `back()`: the per-entry locks are released as each row is
+          // published, so a later transaction may have appended a newer
+          // version to this chain before the undo sweep acquired the shard.
+          // commit_ts is unique per transaction, so an end_ts equal to it
+          // identifies exactly the predecessor we closed.
+          auto predecessor = std::ranges::find_if(
+              chain.committed,
+              [commit_ts](const auto& v) { return v.end_ts == commit_ts; });
+          if (predecessor != chain.committed.end()) {
+            predecessor->end_ts = std::numeric_limits<uint64_t>::max();
+          }
+        }
+        if (changed && chain.committed.empty() && !chain.pending) {
+          map_it = shard.versions.erase(map_it);
           ForgetVersionChain(rp);
+        } else {
+          ++map_it;
         }
       }
     }

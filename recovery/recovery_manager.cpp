@@ -506,7 +506,8 @@ std::optional<lsn_t> RecoveryManager::PreRollPaddingEnd(
             ? logger_->ReadSegmentLogicalSize(segment, allow_torn)
             : Logger::SegmentLogicalSize(log_name_, segment, segment_size_,
                                          allow_torn);
-    if (!logical.HasValue() || lsn % segment_size_ != logical.Value()) {
+    if (!logical.HasValue() || logical.Value() == 0 ||
+        lsn % segment_size_ != logical.Value()) {
       return std::nullopt;
     }
     // NOLINTNEXTLINE(modernize-use-auto) explicit type aids readability
@@ -1041,128 +1042,172 @@ Status RecoveryManager::RecoverFrom(lsn_t checkpoint_lsn,
       const size_t first_seg = Logger::SegmentIndex(scan_start, segment_size_);
       const size_t last_seg = Logger::SegmentIndex(filesize - 1, segment_size_);
       const size_t num_segs = last_seg - first_seg + 1;
-      summaries.resize(num_segs);
-
-      auto scan_segment_from = [&](size_t idx, lsn_t seg_begin) {
-        Pass1SegmentSummary& out = summaries[idx];
-        out = Pass1SegmentSummary{};
-        const size_t seg = first_seg + idx;
-        const lsn_t seg_end =
-            std::min(filesize, static_cast<lsn_t>(seg + 1) * segment_size_);
-        lsn_t offset = seg_begin;
+      constexpr size_t kMaxParallelPass1Segments = 4096;
+      if (num_segs > kMaxParallelPass1Segments) {
+        // Bounded-memory streaming Pass 1: avoid allocating num_segs summary
+        // slots when a small segment_size spans a large LSN range (e.g. a
+        // multi-GiB single-file legacy WAL opened with a 4 KiB segment size).
+        summaries.resize(1);
+        Pass1SegmentSummary& out = summaries[0];
+        lsn_t offset = scan_start;
         LogRecord log;
-        try {
-          while (offset < seg_end) {
-            const LogReadResult read = ReadLogDetailed(offset, &log);
-            if (read.status != LogReadStatus::kComplete) {
-              if (const auto next = PreRollPaddingEnd(offset);
-                  next.has_value()) {
-                offset = *next;
-                continue;
-              }
-              break;
+        while (offset < filesize) {
+          const LogReadResult read = ReadLogDetailed(offset, &log);
+          if (read.status != LogReadStatus::kComplete) {
+            if (const auto next = PreRollPaddingEnd(offset); next.has_value()) {
+              offset = *next;
+              continue;
             }
-            // owner==0 is the default of a LogRecord whose decode failed; it is
-            // not a real transaction id (TransactionManager starts at 1).
-            // Ignoring it prevents a corrupt record from seeding id 1, which
-            // could alias an old committed transaction after a crash.
-            if (log.type != LogType::kBeginCheckpoint &&
-                log.type != LogType::kEndCheckpoint && log.owner != 0) {
-              out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
-            }
-            if (log.type == LogType::kCommit && log.owner != 0) {
-              out.committed_owners.push_back(log.owner);
-            } else if (log.type == LogType::kSystemDestroyPage &&
-                       pm_ != nullptr) {
-              const DestroyOwnerPageKey key{.owner = log.owner, .pid = log.pid};
-              auto [it, inserted] = out.destroy_max.emplace(key, offset);
-              if (!inserted && offset > it->second) {
-                it->second = offset;
-              }
-            }
-            offset += log.Size();
-          }
-          out.end_offset = offset;
-        } catch (...) {
-          out.error =
-              StatusFromCurrentException("recovery pass-1 segment scan");
-        }
-      };
-
-      auto scan_segment = [&](size_t idx) {
-        const size_t seg = first_seg + idx;
-        const lsn_t seg_begin =
-            (idx == 0) ? scan_start : (static_cast<lsn_t>(seg) * segment_size_);
-        scan_segment_from(idx, seg_begin);
-      };
-
-      if (num_segs > 1) {
-        const size_t workers = std::min(
-            num_segs,
-            QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
-        if (workers > 1) {
-          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            for (size_t i = w; i < num_segs; i += workers) {
-              scan_segment(i);
-            }
-          }));
-        } else {
-          for (size_t i = 0; i < num_segs; ++i) {
-            scan_segment(i);
-          }
-        }
-        // Migrated legacy WALs may contain a record that straddles one or more
-        // segment boundaries. When segment `i` finishes past the start of
-        // segment `i+1`, every segment completely spanned by that record
-        // started mid-record and must be cleared, and the segment containing
-        // `end_offset` (if still within `filesize`) is re-scanned from the true
-        // continuation offset so trailing commits are never lost.
-        for (size_t i = 0; i + 1 < num_segs; ++i) {
-          if (summaries[i].error != Status::kSuccess) {
             break;
           }
-          const lsn_t end_offset = summaries[i].end_offset;
-          const lsn_t next_seg_start =
-              static_cast<lsn_t>(first_seg + i + 1) * segment_size_;
-          if (end_offset <= next_seg_start) {
-            continue;
+          if (log.type != LogType::kBeginCheckpoint &&
+              log.type != LogType::kEndCheckpoint && log.owner != 0) {
+            max_seen_txn = std::max(max_seen_txn, log.owner);
           }
-          const size_t target_idx =
-              end_offset < filesize
-                  ? (Logger::SegmentIndex(end_offset, segment_size_) -
-                     first_seg)
-                  : num_segs;
-          for (size_t skip = i + 1; skip < std::min(target_idx, num_segs);
-               ++skip) {
-            summaries[skip] = Pass1SegmentSummary{};
-            summaries[skip].end_offset = end_offset;
-          }
-          if (target_idx < num_segs) {
-            const lsn_t target_seg_start =
-                static_cast<lsn_t>(first_seg + target_idx) * segment_size_;
-            if (end_offset > target_seg_start) {
-              scan_segment_from(target_idx, end_offset);
+          if (log.type == LogType::kCommit && log.owner != 0) {
+            RETURN_IF_FAIL(committed_txns.Insert(log.owner));
+          } else if (log.type == LogType::kSystemDestroyPage &&
+                     pm_ != nullptr) {
+            const DestroyOwnerPageKey key{.owner = log.owner, .pid = log.pid};
+            auto [it, inserted] = out.destroy_max.emplace(key, offset);
+            if (!inserted && offset > it->second) {
+              it->second = offset;
             }
-            i = target_idx - 1;
-          } else {
-            break;
           }
+          offset += log.Size();
+        }
+        constexpr size_t kDestroySummaryEntryBytes =
+            sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
+            (2 * sizeof(void*));
+        if (!out.destroy_max.empty()) {
+          destroy_meta.Add(out.destroy_max.size() * kDestroySummaryEntryBytes);
         }
       } else {
-        scan_segment(0);
-      }
+        summaries.resize(num_segs);
 
-      constexpr size_t kDestroySummaryEntryBytes =
-          sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
-          (2 * sizeof(void*));
-      for (const Pass1SegmentSummary& s : summaries) {
-        RETURN_IF_FAIL(s.error);
-        max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
-        for (const txn_id_t owner : s.committed_owners) {
-          RETURN_IF_FAIL(committed_txns.Insert(owner));
+        auto scan_segment_from = [&](size_t idx, lsn_t seg_begin) {
+          Pass1SegmentSummary& out = summaries[idx];
+          out = Pass1SegmentSummary{};
+          const size_t seg = first_seg + idx;
+          const lsn_t seg_end =
+              std::min(filesize, static_cast<lsn_t>(seg + 1) * segment_size_);
+          lsn_t offset = seg_begin;
+          LogRecord log;
+          try {
+            while (offset < seg_end) {
+              const LogReadResult read = ReadLogDetailed(offset, &log);
+              if (read.status != LogReadStatus::kComplete) {
+                if (const auto next = PreRollPaddingEnd(offset);
+                    next.has_value()) {
+                  offset = *next;
+                  continue;
+                }
+                break;
+              }
+              // owner==0 is the default of a LogRecord whose decode failed; it
+              // is not a real transaction id (TransactionManager starts at 1).
+              // Ignoring it prevents a corrupt record from seeding id 1, which
+              // could alias an old committed transaction after a crash.
+              if (log.type != LogType::kBeginCheckpoint &&
+                  log.type != LogType::kEndCheckpoint && log.owner != 0) {
+                out.max_seen_txn = std::max(out.max_seen_txn, log.owner);
+              }
+              if (log.type == LogType::kCommit && log.owner != 0) {
+                out.committed_owners.push_back(log.owner);
+              } else if (log.type == LogType::kSystemDestroyPage &&
+                         pm_ != nullptr) {
+                const DestroyOwnerPageKey key{.owner = log.owner,
+                                              .pid = log.pid};
+                auto [it, inserted] = out.destroy_max.emplace(key, offset);
+                if (!inserted && offset > it->second) {
+                  it->second = offset;
+                }
+              }
+              offset += log.Size();
+            }
+            out.end_offset = offset;
+          } catch (...) {
+            out.error =
+                StatusFromCurrentException("recovery pass-1 segment scan");
+          }
+        };
+
+        auto scan_segment = [&](size_t idx) {
+          const size_t seg = first_seg + idx;
+          const lsn_t seg_begin =
+              (idx == 0) ? scan_start
+                         : (static_cast<lsn_t>(seg) * segment_size_);
+          scan_segment_from(idx, seg_begin);
+        };
+
+        if (num_segs > 1) {
+          const size_t workers = std::min(
+              num_segs,
+              QueryParallelWorkerLimit(std::thread::hardware_concurrency()));
+          if (workers > 1) {
+            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+              for (size_t i = w; i < num_segs; i += workers) {
+                scan_segment(i);
+              }
+            }));
+          } else {
+            for (size_t i = 0; i < num_segs; ++i) {
+              scan_segment(i);
+            }
+          }
+          // Migrated legacy WALs may contain a record that straddles one or
+          // more segment boundaries. When segment `i` finishes past the start
+          // of segment `i+1`, every segment completely spanned by that record
+          // started mid-record and must be cleared, and the segment containing
+          // `end_offset` (if still within `filesize`) is re-scanned from the
+          // true continuation offset so trailing commits are never lost.
+          for (size_t i = 0; i + 1 < num_segs; ++i) {
+            if (summaries[i].error != Status::kSuccess) {
+              break;
+            }
+            const lsn_t end_offset = summaries[i].end_offset;
+            const lsn_t next_seg_start =
+                static_cast<lsn_t>(first_seg + i + 1) * segment_size_;
+            if (end_offset <= next_seg_start) {
+              continue;
+            }
+            const size_t target_idx =
+                end_offset < filesize
+                    ? (Logger::SegmentIndex(end_offset, segment_size_) -
+                       first_seg)
+                    : num_segs;
+            for (size_t skip = i + 1; skip < std::min(target_idx, num_segs);
+                 ++skip) {
+              summaries[skip] = Pass1SegmentSummary{};
+              summaries[skip].end_offset = end_offset;
+            }
+            if (target_idx < num_segs) {
+              const lsn_t target_seg_start =
+                  static_cast<lsn_t>(first_seg + target_idx) * segment_size_;
+              if (end_offset > target_seg_start) {
+                scan_segment_from(target_idx, end_offset);
+              }
+              i = target_idx - 1;
+            } else {
+              break;
+            }
+          }
+        } else {
+          scan_segment(0);
         }
-        if (!s.destroy_max.empty()) {
-          destroy_meta.Add(s.destroy_max.size() * kDestroySummaryEntryBytes);
+
+        constexpr size_t kDestroySummaryEntryBytes =
+            sizeof(std::pair<const DestroyOwnerPageKey, lsn_t>) +
+            (2 * sizeof(void*));
+        for (const Pass1SegmentSummary& s : summaries) {
+          RETURN_IF_FAIL(s.error);
+          max_seen_txn = std::max(max_seen_txn, s.max_seen_txn);
+          for (const txn_id_t owner : s.committed_owners) {
+            RETURN_IF_FAIL(committed_txns.Insert(owner));
+          }
+          if (!s.destroy_max.empty()) {
+            destroy_meta.Add(s.destroy_max.size() * kDestroySummaryEntryBytes);
+          }
         }
       }
     }

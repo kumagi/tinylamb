@@ -758,6 +758,19 @@ int main(int argc, char** argv) {
     const uint64_t commit_wait_ns =
         delta(txn_after.commit_shard_mutex_wait_ns,
               txn_stats_before.commit_shard_mutex_wait_ns);
+    const uint64_t index_gate_contended =
+        delta(txn_after.index_gate_contended_acquires,
+              txn_stats_before.index_gate_contended_acquires);
+    const uint64_t index_gate_wait_ns = delta(
+        txn_after.index_gate_wait_ns, txn_stats_before.index_gate_wait_ns);
+    const uint64_t index_gate_long_waits =
+        delta(txn_after.index_gate_long_waits,
+              txn_stats_before.index_gate_long_waits);
+    const uint64_t table_tail_wait_count =
+        delta(txn_after.table_tail_wait_count,
+              txn_stats_before.table_tail_wait_count);
+    const uint64_t table_tail_wait_ns = delta(
+        txn_after.table_tail_wait_ns, txn_stats_before.table_tail_wait_ns);
     const bool wait_counter_delta_valid =
         txn_after.wal_wait_count >= txn_stats_before.wal_wait_count &&
         txn_after.wal_wait_ns >= txn_stats_before.wal_wait_ns &&
@@ -772,56 +785,61 @@ int main(int argc, char** argv) {
         txn_after.write_intent_mutex_wait_ns >=
             txn_stats_before.write_intent_mutex_wait_ns &&
         txn_after.commit_shard_mutex_wait_ns >=
-            txn_stats_before.commit_shard_mutex_wait_ns;
-    std::cout
-        << "wait.counter_deltas_valid="
-        << (wait_counter_delta_valid ? "true" : "false") << '\n'
-        << "wait.wal.count=" << wal_waits << '\n'
-        << "wait.wal.total_ms="
-        << static_cast<double>(wal_wait_ns) / 1'000'000.0 << '\n'
-        << "wait.wal.average_us="
-        << (wal_waits == 0 ? 0.0
-                           : static_cast<double>(wal_wait_ns) / 1000.0 /
-                                 static_cast<double>(wal_waits))
-        << '\n'
-        << "mvcc.write_intent.attempts=" << intent_attempts << '\n'
-        << "mvcc.write_intent.conflicts=" << intent_conflicts << '\n'
-        << "mvcc.write_intent.wait_timeouts=" << intent_timeouts << '\n'
-        << "mvcc.write_intent.holder_abort_giveups="
-        << intent_holder_abort_giveups << '\n'
-        << "mvcc.write_intent.conflict_percent="
-        << (intent_attempts == 0
-                ? 0.0
-                : 100.0 * static_cast<double>(intent_conflicts) /
-                      static_cast<double>(intent_attempts))
-        << '\n'
-        << "wait.mvcc_intent_mutex.total_ms="
-        << static_cast<double>(intent_wait_ns) / 1'000'000.0 << '\n'
-        << "wait.mvcc_commit_shards.total_ms="
-        << static_cast<double>(commit_wait_ns) / 1'000'000.0 << '\n'
-        << "tm.active_transactions=" << txn_after.active_transactions << '\n'
-        << "tm.version_chains=" << txn_after.version_chains << '\n'
-        << "tm.index_undo_reserved_pages="
-        << txn_after.index_undo_reserved_pages << '\n'
-        << "wait.index_gate.contended="
-        << txn_after.index_gate_contended_acquires << '\n'
-        << "wait.index_gate.total_ms="
-        << static_cast<double>(txn_after.index_gate_wait_ns) / 1'000'000.0
-        << '\n'
-        << "wait.index_gate.long_waits=" << txn_after.index_gate_long_waits
-        << '\n'
-        << "wait.table_tail.count=" << txn_after.table_tail_wait_count << '\n'
-        << "wait.table_tail.total_ms="
-        << static_cast<double>(txn_after.table_tail_wait_ns) / 1'000'000.0
-        << '\n'
-        << "tm.oldest_snapshot_lag="
-        << (txn_after.oldest_snapshot_ts == 0
-                ? 0  // No live snapshot: zero lag, not commit_ts - 0.
-                : (txn_after.oldest_snapshot_ts <= txn_after.current_commit_ts
-                       ? txn_after.current_commit_ts -
-                             txn_after.oldest_snapshot_ts
-                       : 0))
-        << '\n';
+            txn_stats_before.commit_shard_mutex_wait_ns &&
+        txn_after.index_gate_contended_acquires >=
+            txn_stats_before.index_gate_contended_acquires &&
+        txn_after.index_gate_wait_ns >= txn_stats_before.index_gate_wait_ns &&
+        txn_after.index_gate_long_waits >=
+            txn_stats_before.index_gate_long_waits &&
+        txn_after.table_tail_wait_count >=
+            txn_stats_before.table_tail_wait_count &&
+        txn_after.table_tail_wait_ns >= txn_stats_before.table_tail_wait_ns;
+    std::cout << "wait.counter_deltas_valid="
+              << (wait_counter_delta_valid ? "true" : "false") << '\n'
+              << "wait.wal.count=" << wal_waits << '\n'
+              << "wait.wal.total_ms="
+              << static_cast<double>(wal_wait_ns) / 1'000'000.0 << '\n'
+              << "wait.wal.average_us="
+              << (wal_waits == 0 ? 0.0
+                                 : static_cast<double>(wal_wait_ns) / 1000.0 /
+                                       static_cast<double>(wal_waits))
+              << '\n'
+              << "mvcc.write_intent.attempts=" << intent_attempts << '\n'
+              << "mvcc.write_intent.conflicts=" << intent_conflicts << '\n'
+              << "mvcc.write_intent.wait_timeouts=" << intent_timeouts << '\n'
+              << "mvcc.write_intent.holder_abort_giveups="
+              << intent_holder_abort_giveups << '\n'
+              << "mvcc.write_intent.conflict_percent="
+              << (intent_attempts == 0
+                      ? 0.0
+                      : 100.0 * static_cast<double>(intent_conflicts) /
+                            static_cast<double>(intent_attempts))
+              << '\n'
+              << "wait.mvcc_intent_mutex.total_ms="
+              << static_cast<double>(intent_wait_ns) / 1'000'000.0 << '\n'
+              << "wait.mvcc_commit_shards.total_ms="
+              << static_cast<double>(commit_wait_ns) / 1'000'000.0 << '\n'
+              << "tm.active_transactions=" << txn_after.active_transactions
+              << '\n'
+              << "tm.version_chains=" << txn_after.version_chains << '\n'
+              << "tm.index_undo_reserved_pages="
+              << txn_after.index_undo_reserved_pages << '\n'
+              << "wait.index_gate.contended=" << index_gate_contended << '\n'
+              << "wait.index_gate.total_ms="
+              << static_cast<double>(index_gate_wait_ns) / 1'000'000.0 << '\n'
+              << "wait.index_gate.long_waits=" << index_gate_long_waits << '\n'
+              << "wait.table_tail.count=" << table_tail_wait_count << '\n'
+              << "wait.table_tail.total_ms="
+              << static_cast<double>(table_tail_wait_ns) / 1'000'000.0 << '\n'
+              << "tm.oldest_snapshot_lag="
+              << (txn_after.oldest_snapshot_ts == 0
+                      ? 0  // No live snapshot: zero lag, not commit_ts - 0.
+                      : (txn_after.oldest_snapshot_ts <=
+                                 txn_after.current_commit_ts
+                             ? txn_after.current_commit_ts -
+                                   txn_after.oldest_snapshot_ts
+                             : 0))
+              << '\n';
   }
   if (!sql_path_gate_ok) {
     std::cerr << "TPC-C SQL path gate failed: measured transactions did not "

@@ -3806,4 +3806,64 @@ TEST(ExpressionTest, StructComparisonRejectsArityMismatchAndStaysPositional) {
   EXPECT_EQ(df_arity.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(ExpressionTest, CastRejectsDateToFloat64DateOnlyToTimeAndScalarToBytes) {
+  const Value d = Value::DateFromDays(ParseDateDays("1970-01-02"));
+
+  const auto date_to_f64 =
+      TryCastValue(d, "FLOAT64", ValueType::kDouble, /*safe=*/false);
+  const auto date_str_to_time = TryCastValue(
+      Value("2024-01-01"), "TIME", ValueType::kVarChar, /*safe=*/false);
+  const auto date_to_time =
+      TryCastValue(d, "TIME", ValueType::kVarChar, /*safe=*/false);
+  const auto datetime_to_time =
+      TryCastValue(Value("2024-01-01 12:34:56"), "TIME", ValueType::kVarChar,
+                   /*safe=*/false);
+  const auto dbl_to_bytes =
+      TryCastValue(Value(1.5), "BYTES", ValueType::kBytes, /*safe=*/false);
+  const auto date_to_bytes =
+      TryCastValue(d, "BYTES", ValueType::kBytes, /*safe=*/false);
+  const auto int_to_bytes = TryCastValue(Value(int64_t{1}), "BYTES",
+                                         ValueType::kBytes, /*safe=*/false);
+  const auto str_to_bytes =
+      TryCastValue(Value("abc"), "BYTES", ValueType::kBytes, /*safe=*/false);
+
+  EXPECT_FALSE(date_to_f64.HasValue());
+  EXPECT_FALSE(date_str_to_time.HasValue());
+  EXPECT_FALSE(date_to_time.HasValue());
+  ASSERT_TRUE(datetime_to_time.HasValue()) << datetime_to_time.GetStatus();
+  EXPECT_EQ(datetime_to_time.Value(), Value("12:34:56"));
+  EXPECT_FALSE(dbl_to_bytes.HasValue());
+  EXPECT_FALSE(date_to_bytes.HasValue());
+  EXPECT_FALSE(int_to_bytes.HasValue());
+  ASSERT_TRUE(str_to_bytes.HasValue()) << str_to_bytes.GetStatus();
+  EXPECT_EQ(str_to_bytes.Value(), Value::Bytes("abc"));
+}
+
+TEST(ExpressionTest, IsDistinctFromNanRejectsIncompatibleTypes) {
+  const Value nan_v(std::numeric_limits<double>::quiet_NaN());
+
+  const auto nan_vs_str_ndf =
+      TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, nan_v, Value("a"));
+  const auto nan_vs_str_df =
+      TryEvaluateBinary(BinaryOperation::kIsDistinctFrom, nan_v, Value("a"));
+  const auto nan_vs_date_df =
+      TryEvaluateBinary(BinaryOperation::kIsDistinctFrom, nan_v,
+                        Value::DateFromDays(ParseDateDays("2024-01-01")));
+  const auto nan_vs_nan =
+      TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, nan_v, nan_v);
+  const auto nan_vs_int = TryEvaluateBinary(BinaryOperation::kIsDistinctFrom,
+                                            nan_v, Value(int64_t{1}));
+
+  ASSERT_FALSE(nan_vs_str_ndf.HasValue());
+  EXPECT_EQ(nan_vs_str_ndf.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(nan_vs_str_df.HasValue());
+  EXPECT_EQ(nan_vs_str_df.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(nan_vs_date_df.HasValue());
+  EXPECT_EQ(nan_vs_date_df.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(nan_vs_nan.HasValue());
+  EXPECT_EQ(nan_vs_nan.Value(), Value(true));
+  ASSERT_TRUE(nan_vs_int.HasValue());
+  EXPECT_EQ(nan_vs_int.Value(), Value(true));
+}
+
 }  // namespace tinylamb

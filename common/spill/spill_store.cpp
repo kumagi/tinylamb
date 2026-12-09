@@ -204,12 +204,22 @@ StatusOr<SpillSegmentId> SpillStore::AllocateSegment() {
     return StatusError(StatusCode::kNoSpace,
                        "spill segment id space exhausted");
   }
-  const SpillSegmentId id = next_segment_id_++;
-  const auto [it, inserted] = segments_.emplace(id, SegmentState{});
-  if (!inserted) {
-    // The id is still live; never hand an existing segment to a new owner.
-    return StatusError(StatusCode::kCorrupt, "spill segment id already in use");
+  const SpillSegmentId id = next_segment_id_;
+  try {
+    const auto [it, inserted] = segments_.emplace(id, SegmentState{});
+    if (!inserted) {
+      // The id is still live; never hand an existing segment to a new owner.
+      return StatusError(StatusCode::kCorrupt,
+                         "spill segment id already in use");
+    }
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "spill segment metadata allocation failed");
+  } catch (const std::length_error&) {
+    return StatusError(StatusCode::kNoSpace,
+                       "spill segment table exceeded maximum capacity");
   }
+  ++next_segment_id_;
   ++segments_created_;
   return id;
 }
@@ -1094,6 +1104,10 @@ Status SpillSegmentReader::ReadExact(void* dst, size_t len) {
   if (len == 0) {
     return Status::kSuccess;
   }
+  if (dst == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SpillSegmentReader::ReadExact null destination");
+  }
   if (len > total_size_ - cursor_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SpillSegmentReader::ReadExact past EOF");
@@ -1137,6 +1151,10 @@ Status SpillSegmentReader::ReadExact(void* dst, size_t len) {
 
 StatusOr<size_t> SpillSegmentReader::ReadUpTo(void* dst, size_t len) {
   RETURN_IF_FAIL(Open());
+  if (len > 0 && dst == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SpillSegmentReader::ReadUpTo null destination");
+  }
   const size_t to_read =
       static_cast<size_t>(std::min<uint64_t>(len, total_size_ - cursor_));
   if (to_read == 0) {
