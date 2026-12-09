@@ -250,8 +250,12 @@ class OutOfLineStore {
     std::vector<ChunkLoc> chunks;
   };
 
+  struct PendingSpillFile;
+
   struct MemChunk {
     std::string data;
+    uint64_t spill_offset{0};
+    uint32_t length{0};
     uint32_t crc32c{0};
   };
 
@@ -262,6 +266,8 @@ class OutOfLineStore {
     uint32_t whole_crc32c{0};
     uint64_t commit_epoch{0};
     std::vector<MemChunk> chunks;
+    std::shared_ptr<PendingSpillFile> spill_file;
+    ProcessMemoryCharge tx_charge{MemoryPoolKind::kTx};
   };
 
   struct SegmentMeta {
@@ -271,10 +277,22 @@ class OutOfLineStore {
     bool sealed{false};
   };
 
-  struct RecoveryPending {
-    std::unordered_map<uint32_t, std::string> chunks;
+  struct RecoveryChunk {
+    std::string data;
+    uint64_t spill_offset{0};
+    uint32_t length{0};
+    uint32_t crc32c{0};
+    bool spilled{false};
+    ProcessMemoryCharge tx_charge{MemoryPoolKind::kTx};
   };
 
+  struct RecoveryPending {
+    std::unordered_map<uint32_t, RecoveryChunk> chunks;
+    std::shared_ptr<PendingSpillFile> spill_file;
+  };
+
+  [[nodiscard]] StatusOr<std::shared_ptr<PendingSpillFile>>
+  OpenPendingSpillFile() const;
   [[nodiscard]] OutOfLineValueId GenerateUniqueIdLocked();
   [[nodiscard]] Status ReadChunkFromDisk(const OutOfLineValueId& id,
                                          uint32_t chunk_no, const ChunkLoc& loc,
@@ -282,6 +300,11 @@ class OutOfLineStore {
   [[nodiscard]] Status AppendFrameToSegment(
       uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
       uint32_t chunk_no, std::string_view payload, uint32_t* out_crc,
+      uint32_t* out_frame_len) const;
+  [[nodiscard]] Status AppendSpilledFrameToSegment(
+      uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
+      uint32_t chunk_no, int spill_fd, uint64_t spill_offset,
+      uint32_t payload_len, uint32_t expected_payload_crc, uint32_t* out_crc,
       uint32_t* out_frame_len) const;
   [[nodiscard]] std::unordered_set<uint64_t> CollectPinnedSegmentsLocked()
       const;
@@ -320,7 +343,8 @@ class OutOfLineStore {
   // I/O accounting counters.
   std::atomic<uint64_t> logical_bytes_written_{0};
   std::atomic<uint64_t> wal_payload_bytes_{0};
-  std::atomic<uint64_t> pending_spill_bytes_{0};
+  std::shared_ptr<std::atomic<uint64_t>> pending_spill_bytes_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
   std::atomic<uint64_t> initial_pack_bytes_{0};
   std::atomic<uint64_t> gc_relocated_bytes_{0};
   std::atomic<uint64_t> directory_bytes_written_{0};
