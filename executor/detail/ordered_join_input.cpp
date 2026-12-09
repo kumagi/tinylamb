@@ -361,7 +361,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
           }
         }
       } else {
-        for (const auto& row : relations[other].rows) {
+        for (const auto& row : relations[other].InMemoryRows()) {
           const auto& key = row[right_col];
           if (!key.IsNull()) {
             builder.Observe(key.value.int_value);
@@ -852,9 +852,10 @@ StatusOr<Relation> BuildOrderedJoinInput(
           }
         }
       } else {
-        const size_t limit = std::min(relations[cand].rows.size(), kMaxSample);
+        const std::span<const Row> cand_rows = relations[cand].InMemoryRows();
+        const size_t limit = std::min(cand_rows.size(), kMaxSample);
         for (size_t r = 0; r < limit; ++r) {
-          const Value& v = relations[cand].rows[r][kc];
+          const Value& v = cand_rows[r][kc];
           if (!v.IsNull()) {
             vals.push_back(v.value.int_value);
           }
@@ -1069,6 +1070,9 @@ StatusOr<Relation> BuildOrderedJoinInput(
       result.schema = ProjectSchema(result.schema, columns);
       return Status::kSuccess;
     }
+    if (result.HasSharedRowsOnly()) {
+      RETURN_IF_FAIL(result.EnsureRowsMaterialized());
+    }
     const size_t workers = ParallelWorkerCount(result.rows.size() / 8192);
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
       const size_t begin = result.rows.size() * w / workers;
@@ -1261,8 +1265,9 @@ StatusOr<Relation> BuildOrderedJoinInput(
       RETURN_IF_FAIL(MaterializeColumnarTableToRows(
           *result.columnar, result.schema, &mat_left_rows, nullptr));
     }
-    const std::vector<Row>& left_rows =
-        columnar_left ? mat_left_rows : result.rows;
+    const std::span<const Row> left_rows =
+        columnar_left ? std::span<const Row>(mat_left_rows)
+                      : result.InMemoryRows();
     const size_t total_left_rows =
         columnar_left ? result.columnar->total_rows : left_rows.size();
     if (total_left_rows == 0) {
@@ -3958,7 +3963,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
               }
             }
           } else {
-            for (const Row& r : relations[i].rows) {
+            for (const Row& r : relations[i].InMemoryRows()) {
               const Value& v0 = r[eq_keys[0].right];
               if (v0.IsNull()) {
                 continue;
@@ -4073,7 +4078,7 @@ StatusOr<Relation> BuildOrderedJoinInput(
               }
             }
           } else {
-            for (const auto& row : result.rows) {
+            for (const auto& row : result.InMemoryRows()) {
               const auto& key = row[eq.left];
               if (!key.IsNull()) {
                 builder.Observe(key.value.int_value);

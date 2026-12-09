@@ -709,7 +709,7 @@ std::shared_ptr<SelectStatement> RestrictUnionInput(
       continue;
     }
     std::optional<int64_t> minimum, maximum;
-    for (const auto& row : selected.Value().rows) {
+    for (const auto& row : selected.Value().InMemoryRows()) {
       if (!row[0].IsNull()) {
         const auto value = row[0].value.int_value;
         minimum = minimum ? std::min(*minimum, value) : value;
@@ -754,7 +754,7 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   if (source.join_type != JoinType::kLeft || left.HasSpill() ||
       right.HasSpill() || left.HasColumnarOnly() || right.HasColumnarOnly() ||
       left.using_columns || right.using_columns ||
-      !source.using_columns.empty() || right.rows.size() > 1048576) {
+      !source.using_columns.empty() || right.InMemoryRows().size() > 1048576) {
     return std::optional<Relation>();
   }
   const auto predicates = SplitConjuncts(source.join_condition);
@@ -787,7 +787,7 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   bool packed_pair = keys.size() == 2;
   const auto uniform = [&](const Relation& relation,
                            const std::vector<slot_t>& columns) {
-    return std::ranges::all_of(relation.rows, [&](const Row& row) {
+    return std::ranges::all_of(relation.InMemoryRows(), [&](const Row& row) {
       return std::ranges::all_of(columns, [&](slot_t column) {
         if (column >= row.Count()) {
           return false;
@@ -811,7 +811,9 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   if (!uniform(left, left_columns) || !uniform(right, right_columns)) {
     return std::optional<Relation>();
   }
-  auto charge = TryReserveQueryMemory((right.rows.size() * 96) + 1024);
+  const std::span<const Row> left_rows = left.InMemoryRows();
+  const std::span<const Row> right_rows = right.InMemoryRows();
+  auto charge = TryReserveQueryMemory((right_rows.size() * 96) + 1024);
   if (!charge) {
     return std::optional<Relation>();
   }
@@ -834,11 +836,11 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   FlatIntKeyMap<uint8_t> present;
   FlatJoinBuckets<CompositeIntKey, CompositeIntKeyHash> buckets;
   if (compact_key) {
-    present.Reserve(right.rows.size());
+    present.Reserve(right_rows.size());
   } else {
-    buckets.reserve(right.rows.size());
+    buckets.reserve(right_rows.size());
   }
-  for (const Row& row : right.rows) {
+  for (const Row& row : right_rows) {
     if (!HasNullKey(row, right_columns)) {
       if (compact_key) {
         *present.TryEmplace(encode_compact(row, right_columns)) = 1;
@@ -858,9 +860,10 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
   result.hybrid_hash_joins += right.hybrid_hash_joins;
   result.nested_loop_joins += right.nested_loop_joins;
   result.join_comparisons += right.join_comparisons;
+  const bool can_move_left = !left.HasSharedRowsOnly();
   const auto probe = [&](Relation& output, size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
-      Row& row = left.rows[i];
+      const Row& row = left_rows[i];
       if (!HasNullKey(row, left_columns)) {
         ++output.join_comparisons;
         if (compact_key) {
@@ -875,18 +878,27 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
           }
         }
       }
-      if (emit_right_columns) {
-        row.values_.resize(result.schema.ColumnCount());
+      if (can_move_left) {
+        Row& mut_row = left.rows[i];
+        if (emit_right_columns) {
+          mut_row.values_.resize(result.schema.ColumnCount());
+        }
+        output.AddRow(std::move(mut_row));
+      } else {
+        Row out_row = row;
+        if (emit_right_columns) {
+          out_row.values_.resize(result.schema.ColumnCount());
+        }
+        output.AddRow(std::move(out_row));
       }
-      output.AddRow(std::move(row));
     }
   };
   const size_t workers = ::tinylamb::platform::GetEnv(
                              "TINYLAMB_DISABLE_PARALLEL_ANTI_PROBE") != nullptr
                              ? 1
-                             : ParallelWorkerCount(left.rows.size() / 16384);
+                             : ParallelWorkerCount(left_rows.size() / 16384);
   if (workers == 1) {
-    probe(result, 0, left.rows.size());
+    probe(result, 0, left_rows.size());
   } else {
     // Disjoint contiguous ranges preserve both left multiplicity and encounter
     // order. Spill counters are worker-local, just like their output relations.
@@ -897,9 +909,9 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
       shards[w].schema = result.schema;
     }
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-      const size_t chunk = left.rows.size() / workers;
+      const size_t chunk = left_rows.size() / workers;
       const size_t begin = w * chunk;
-      const size_t end = w + 1 == workers ? left.rows.size() : begin + chunk;
+      const size_t end = w + 1 == workers ? left_rows.size() : begin + chunk;
       shards[w].rows.reserve(end - begin);
       probe(shards[w], begin, end);
     }));
@@ -921,9 +933,9 @@ StatusOr<std::optional<Relation>> TryUnmatchedLeftJoin(
     runtime->join_ms += ElapsedMs(started);
   }
   if (::tinylamb::platform::GetEnv("TINYLAMB_GROUP_PHASES") != nullptr &&
-      left.rows.size() >= 100000) {
-    std::cerr << "[anti] left=" << left.rows.size()
-              << " right=" << right.rows.size() << " out=" << result.TotalRows()
+      left_rows.size() >= 100000) {
+    std::cerr << "[anti] left=" << left_rows.size()
+              << " right=" << right_rows.size() << " out=" << result.TotalRows()
               << " ms=" << ElapsedMs(started) << "\n";
   }
   return std::optional<Relation>(std::move(result));
@@ -1180,7 +1192,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
       }
       continue;
     }
-    const auto& rows = dim_rel.rows;
+    const std::span<const Row> rows = dim_rel.InMemoryRows();
     dim.keys.Reserve(rows.size());
     bool any_key = false;
     int64_t min_key = 0;
@@ -1267,7 +1279,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
       }
     }
   } else {
-    const auto& fact_rows = relations[fact].rows;
+    const std::span<const Row> fact_rows = relations[fact].InMemoryRows();
     if (workers == 1) {
       for (const Dimension& dim : dimensions) {
         const size_t fact_column = *dim.fact_column;
@@ -1493,7 +1505,8 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           src.col_has_null[oi] = has_null ? 1 : 0;
         }
       } else {
-        const size_t drows = dim_rel.rows.size();
+        const std::span<const Row> dim_rows = dim_rel.InMemoryRows();
+        const size_t drows = dim_rows.size();
         bool need_arena = !dim_rel.uniform_cell_types;
         for (size_t oi = 0; oi < nout && !need_arena; ++oi) {
           const ValueType vt =
@@ -1521,7 +1534,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           cc.Init(sch_col.Type(), sch_col.IsUnsigned(), sch_col.IsInterval(),
                   drows);
           for (size_t r = 0; r < drows; ++r) {
-            cc.AppendValue(dim_rel.rows[r][src_c], arena, r);
+            cc.AppendValue(dim_rows[r][src_c], arena, r);
           }
           src.col_indices[oi] = oi;
           src.col_types[oi] = cc.type;
@@ -1981,8 +1994,9 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           dst.Init(sch_col.Type(), sch_col.IsUnsigned(), sch_col.IsInterval(),
                    hit);
           for (size_t i = 0; i < hit; ++i) {
-            dst.AppendValue(relations[fact].rows[matched_fact[i]][fc_idx],
-                            fact_arena, i);
+            dst.AppendValue(
+                relations[fact].InMemoryRows()[matched_fact[i]][fc_idx],
+                fact_arena, i);
           }
           ++out_c;
         }
@@ -2035,7 +2049,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
       };
       std::array<uint32_t, 8> tmp_match{};
       for (size_t ri = begin; ri < end; ++ri) {
-        const Row& frow = relations[fact].rows[ri];
+        const Row& frow = relations[fact].InMemoryRows()[ri];
         bool matched = true;
         for (size_t d = 0; d < ndims; ++d) {
           ++out_cmp;
@@ -2120,6 +2134,9 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
   const size_t fixed_row_bytes =
       all_fixed_scalar ? (64 + (result.schema.ColumnCount() * 40)) : 0;
   const size_t flush_granularity = Relation::ChargeFlushGranularity();
+  if (relations[fact].HasSharedRowsOnly()) {
+    RETURN_IF_FAIL(relations[fact].EnsureRowsMaterialized());
+  }
   const auto probe_range = [&](Relation& output, size_t begin, size_t end) {
     std::array<const Row*, 8> matches{};
     for (size_t row_index = begin; row_index < end; ++row_index) {
@@ -2136,7 +2153,7 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           matched = false;
           break;
         }
-        matches[d] = &relations[dim.relation].rows[slot];
+        matches[d] = &relations[dim.relation].InMemoryRows()[slot];
       }
       if (!matched) {
         continue;
@@ -2213,7 +2230,8 @@ void ReduceUnmatchedOuterProbes(TransactionContext& context,
                                 const std::vector<PredicateInfo>& predicates,
                                 const CteMap& ctes) {
   if (relations.size() < 3 || relations.size() > 5 ||
-      relations[0].HasColumnarOnly() || relations[0].TotalRows() < 4096 ||
+      relations[0].HasColumnarOnly() || relations[0].HasSharedRowsOnly() ||
+      relations[0].TotalRows() < 4096 ||
       std::ranges::any_of(relations, [](const Relation& relation) {
         return relation.HasSpill() || relation.HasColumnarOnly();
       })) {
@@ -2254,10 +2272,10 @@ void ReduceUnmatchedOuterProbes(TransactionContext& context,
       return;
     }
     probe_columns = std::move(candidate_columns);
-    if (relations[i].rows.size() > 1048576 - build_rows) {
+    if (relations[i].InMemoryRows().size() > 1048576 - build_rows) {
       return;
     }
-    build_rows += relations[i].rows.size();
+    build_rows += relations[i].InMemoryRows().size();
     combined = combined + relations[i].schema;
   }
   const Row nulls(std::vector<Value>(combined.ColumnCount()));
@@ -2283,7 +2301,7 @@ void ReduceUnmatchedOuterProbes(TransactionContext& context,
   }
   const auto keys_have_declared_type = [](const Relation& relation,
                                           const std::vector<slot_t>& columns) {
-    return std::ranges::all_of(relation.rows, [&](const Row& row) {
+    return std::ranges::all_of(relation.InMemoryRows(), [&](const Row& row) {
       return std::ranges::all_of(columns, [&](slot_t column) {
         return column < row.Count() &&
                (row[column].IsNull() ||
@@ -2320,7 +2338,7 @@ void ReduceUnmatchedOuterProbes(TransactionContext& context,
   };
   std::vector<uint64_t> bits(bit_count / 64, 0);
   for (size_t i = 1; i < relations.size(); ++i) {
-    for (const auto& row : relations[i].rows) {
+    for (const auto& row : relations[i].InMemoryRows()) {
       if (HasNullKey(row, build_columns[i])) {
         continue;
       }

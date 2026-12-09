@@ -571,7 +571,7 @@ Status FusedGroupEmitter::Emit() const {
                 }
               }
             } else {
-              *out = left.rows[layout.left_pack_dict_rep_rows[d_id]]
+              *out = left.InMemoryRows()[layout.left_pack_dict_rep_rows[d_id]]
                          .values_[col_idx];
             }
             return true;
@@ -2016,7 +2016,7 @@ Status FusedGroupEmitter::Emit() const {
               }
               const uint32_t r_idx = get_right_idx(grp);
               if (r_idx != kInvalidRightIdx) {
-                return &right_ptr->rows[r_idx].values_[rc];
+                return &right_ptr->InMemoryRows()[r_idx].values_[rc];
               }
               return nullptr;
             };

@@ -28,9 +28,24 @@ std::shared_ptr<QueryMemoryCharge> TryReserveQueryMemory(size_t bytes);
 constexpr size_t kSpillPartitions = 32;
 struct ExecutionRuntime;
 
+struct SharedRowBuffer {
+  std::vector<Row> rows;
+  size_t reserved_bytes{0};
+
+  SharedRowBuffer(std::vector<Row> rows_in, size_t reserved_bytes_in) noexcept
+      : rows(std::move(rows_in)), reserved_bytes(reserved_bytes_in) {}
+  SharedRowBuffer(const SharedRowBuffer&) = delete;
+  SharedRowBuffer& operator=(const SharedRowBuffer&) = delete;
+  ~SharedRowBuffer() noexcept;
+};
+
 struct Relation {
   Schema schema;
   std::vector<Row> rows;
+  // Immutable shared row buffer for zero-copy MaterializeRelation / CTE / cache
+  // replay. Detached via Copy-on-Write in EnsureRowsMaterializedChecked() on
+  // mutation.
+  std::shared_ptr<const SharedRowBuffer> shared_rows;
   // Structure-of-Arrays columnar batches. Producers may leave `rows` empty and
   // populate `columnar` instead; legacy consumers materialize `rows` via
   // EnsureRowsMaterialized() when needed, while columnar operators consume
@@ -64,6 +79,26 @@ struct Relation {
   Relation& operator=(Relation&& other) noexcept;
   ~Relation();
 
+  [[nodiscard]] bool HasSharedRows() const noexcept {
+    return !HasSpill() && shared_rows != nullptr;
+  }
+
+  [[nodiscard]] bool HasSharedRowsOnly() const noexcept {
+    return !HasSpill() && rows.empty() && shared_rows != nullptr &&
+           !shared_rows->rows.empty();
+  }
+
+  [[nodiscard]] std::span<const Row> InMemoryRows() const noexcept {
+    if (HasSharedRowsOnly()) {
+      return shared_rows->rows;
+    }
+    return rows;
+  }
+
+  void FreezeSharedRows();
+  void SetSharedRows(std::shared_ptr<const SharedRowBuffer> buf,
+                     bool uniform_types);
+
   [[nodiscard]] bool HasColumnar() const noexcept {
     return !HasSpill() && columnar != nullptr;
   }
@@ -94,7 +129,8 @@ struct Relation {
 
   void AddRow(Row row);
   void AddRowWithKnownBytes(Row row, size_t bytes, size_t flush_granularity) {
-    if (columnar == nullptr && !spill && !spill_tail_ && extra_spills.empty() &&
+    if (columnar == nullptr && shared_rows == nullptr && !spill &&
+        !spill_tail_ && extra_spills.empty() &&
         (charged_bytes_ + bytes <= kMaxResidentRelationBytes ||
          charged_bytes_ + bytes <= MaxResidentRelationBytes()) &&
         QueryMemoryBudget::Global().CanReserve(bytes + pending_charge_) &&
@@ -134,8 +170,8 @@ struct Relation {
   // read-only ForEachRow path there).
   template <typename Fn>
   bool ForEachMutableRow(Fn&& fn) {
-    if ((columnar != nullptr && columnar->total_rows > 0) || spill ||
-        spill_tail_ || !extra_spills.empty()) {
+    if ((columnar != nullptr && columnar->total_rows > 0) ||
+        HasSharedRowsOnly() || spill || spill_tail_ || !extra_spills.empty()) {
       return false;
     }
     for (Row& row : rows) {
@@ -154,6 +190,15 @@ struct Relation {
           chunk.MaterializeRowInto(r, &scratch);
           fn(scratch);
         }
+      }
+      if (spill_error_ != Status::kSuccess) {
+        first = spill_error_;
+      }
+      return first;
+    }
+    if (HasSharedRowsOnly()) {
+      for (const Row& row : shared_rows->rows) {
+        fn(row);
       }
       if (spill_error_ != Status::kSuccess) {
         first = spill_error_;
@@ -210,6 +255,15 @@ struct Relation {
           chunk.MaterializeRowInto(r, &scratch);
           fn(scratch);
         }
+      }
+      if (spill_error_ != Status::kSuccess) {
+        first = spill_error_;
+      }
+      return first;
+    }
+    if (HasSharedRowsOnly()) {
+      for (const Row& row : shared_rows->rows) {
+        fn(row);
       }
       if (spill_error_ != Status::kSuccess) {
         first = spill_error_;
@@ -301,6 +355,18 @@ struct Relation {
       }
       return first;
     }
+    if (HasSharedRowsOnly()) {
+      for (const Row& row : shared_rows->rows) {
+        if (seen >= max_rows) {
+          break;
+        }
+        visit(row);
+      }
+      if (spill_error_ != Status::kSuccess) {
+        first = spill_error_;
+      }
+      return first;
+    }
     if (const Status st = drain(spill); st != Status::kSuccess) {
       first = st;
     }
@@ -350,15 +416,23 @@ struct Relation {
     if (HasColumnarOnly()) {
       return columnar->EstimatedBytes();
     }
+    if (HasSharedRowsOnly()) {
+      return std::max(shared_rows->reserved_bytes,
+                      shared_rows->rows.size() * 64);
+    }
     return std::max(charged_bytes_, rows.size() * 64);
   }
 
   [[nodiscard]] size_t TotalRows() const {
-    // Row and columnar storage are disjoint: SetColumnarTable clears rows and
-    // a full materialization resets columnar. During a partial materialization
-    // both can hold rows, so count both instead of skipping columnar whenever
-    // HasColumnarOnly() is false (which would under-report the row count).
+    // Row, shared-row, and columnar storage are disjoint: SetColumnarTable /
+    // SetSharedRows / FreezeSharedRows clear rows and a full materialization
+    // resets columnar / shared_rows. During a partial materialization both can
+    // hold rows, so count all instead of skipping whenever HasColumnarOnly() is
+    // false (which would under-report the row count).
     size_t total = rows.size();
+    if (shared_rows) {
+      total += shared_rows->rows.size();
+    }
     if (columnar) {
       total += columnar->total_rows;
     }

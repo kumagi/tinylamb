@@ -82,8 +82,9 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                                 std::ref(eq_rows), out_subgid, out_count,
                                 row_active, out_rep_rows);
   };
-  right_row_count = input.right_col_only ? input.total_right_rows
-                                         : input.right_ptr->rows.size();
+  right_row_count = input.right_col_only
+                        ? input.total_right_rows
+                        : input.right_ptr->InMemoryRows().size();
   const auto build_or_reuse_split_right_dict =
       [&](const std::vector<size_t>& col_indices, uint32_t* out_card) -> bool {
     *out_card = 0;
@@ -1505,7 +1506,7 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
           }
         } else {
           for (const size_t dc : lp_dict_cols) {
-            const Value& v = input.left.rows[ri].values_[dc];
+            const Value& v = input.left.InMemoryRows()[ri].values_[dc];
             h = std::rotl(h, 7) ^ std::hash<Value>{}(v);
             h *= 0x100000001b3ULL;
           }
@@ -1836,11 +1837,13 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                 }
               }
             } else {
-              const size_t b = (input.left.rows.size() * worker) / scan_workers;
+              const size_t b =
+                  (input.left.InMemoryRows().size() * worker) / scan_workers;
               const size_t e =
-                  (input.left.rows.size() * (worker + 1)) / scan_workers;
+                  (input.left.InMemoryRows().size() * (worker + 1)) /
+                  scan_workers;
               for (size_t ri = b; ri < e; ++ri) {
-                const Row& row = input.left.rows[ri];
+                const Row& row = input.left.InMemoryRows()[ri];
                 for (size_t ji = 0; ji < n_ints; ++ji) {
                   const Value& v = row.values_[lp_ints[ji].col];
                   if (v.IsNull()) {
@@ -1933,8 +1936,8 @@ Status FusedGroupKeyLayout::Prepare(const FusedKeyInputs& input) {
                     }
                     return true;
                   }
-                  const Row& ra = input.left.rows[a];
-                  const Row& rb = input.left.rows[b];
+                  const Row& ra = input.left.InMemoryRows()[a];
+                  const Row& rb = input.left.InMemoryRows()[b];
                   return std::ranges::all_of(lp_dict_cols, [&](size_t dc) {
                     return DistinctValueEqual{}(ra.values_[dc], rb.values_[dc]);
                   });

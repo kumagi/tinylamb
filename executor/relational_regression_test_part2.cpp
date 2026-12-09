@@ -1459,6 +1459,7 @@ TEST_F(RelationalRegressionTest, GroupAverageThresholdHonorsMixedBounds) {
     if (!result.has_value()) {
       FAIL();
     }
+    ASSERT_SUCCESS(result->EnsureRowsMaterialized());
     std::ranges::sort(result->rows, [](const Row& lhs, const Row& rhs) {
       return lhs[0] == rhs[0] ? lhs[1] < rhs[1] : lhs[0] < rhs[0];
     });

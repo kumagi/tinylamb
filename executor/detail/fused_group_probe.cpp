@@ -4525,7 +4525,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
       const size_t end =
           std::min(source.total_left, begin + source.probe_chunk_rows);
       for (size_t ri = begin; ri < end; ++ri) {
-        const Row& left_row = source.left.rows[ri];
+        const Row& left_row = source.left.InMemoryRows()[ri];
         ++local.comparisons;
         if (keys.use_preassigned_build_groups) {
           RETURN_IF_FAIL(callbacks.accumulate_preassigned_pair(
@@ -4562,7 +4562,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
         const size_t end =
             std::min(source.total_left, begin + source.probe_chunk_rows);
         for (size_t ri = begin; ri < end; ++ri) {
-          const Value& cell = source.left.rows[ri].values_[key_col];
+          const Value& cell = source.left.InMemoryRows()[ri].values_[key_col];
           if (cell.IsNull()) {
             continue;
           }
@@ -4606,7 +4606,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
         const size_t end =
             std::min(source.total_left, begin + source.probe_chunk_rows);
         for (size_t ri = begin; ri < end; ++ri) {
-          const Row& left_row = source.left.rows[ri];
+          const Row& left_row = source.left.InMemoryRows()[ri];
           const Value& cell = left_row.values_[key_col];
           if (cell.IsNull()) {
             continue;
@@ -4654,7 +4654,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
       const size_t end =
           std::min(source.total_left, begin + source.probe_chunk_rows);
       for (size_t ri = begin; ri < end; ++ri) {
-        const Row& left_row = source.left.rows[ri];
+        const Row& left_row = source.left.InMemoryRows()[ri];
         if (HasNullKey(left_row, source.left_columns)) {
           if (source.join_type == JoinType::kLeft) {
             RETURN_IF_FAIL(callbacks.unmatched_left(local, scratch, left_row));
@@ -4784,7 +4784,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
         }
         if (keys.use_unique_int_table) {
           if (ri + 8 < end) {
-            const Row& next_row = source.left.rows[ri + 8];
+            const Row& next_row = source.left.InMemoryRows()[ri + 8];
             if (!HasNullKey(next_row, source.left_columns)) [[likely]] {
               if (source.integer_key) {
                 const int64_t nk = AddJoinKeyBias(
@@ -4844,7 +4844,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
           continue;
         }
         if (ri + 4 < end) {
-          const Row& next_row = source.left.rows[ri + 4];
+          const Row& next_row = source.left.InMemoryRows()[ri + 4];
           if (!HasNullKey(next_row, source.left_columns)) [[likely]] {
             if (source.integer_key) {
               keys.int_buckets->PrefetchBucket(AddJoinKeyBias(
@@ -4895,7 +4895,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
       const size_t end =
           std::min(source.total_left, begin + source.probe_chunk_rows);
       for (size_t ri = begin; ri < end; ++ri) {
-        const Row& left_row = source.left.rows[ri];
+        const Row& left_row = source.left.InMemoryRows()[ri];
         if (HasNullKey(left_row, source.left_columns)) {
           if (source.join_type == JoinType::kLeft) {
             RETURN_IF_FAIL(callbacks.unmatched_left(local, scratch, left_row));
@@ -4930,7 +4930,7 @@ Status FusedGroupProbe::Run(size_t w, FusedWorkerLocal& local,
   const FlatJoinIdxBuckets<std::string>& buckets = *keys.key_buckets;
   const auto probe_key_bucket_range = [&](size_t begin, size_t end) -> Status {
     for (size_t ri = begin; ri < end; ++ri) {
-      const Row& left_row = source.left.rows[ri];
+      const Row& left_row = source.left.InMemoryRows()[ri];
       if (HasNullKey(left_row, source.left_columns)) {
         if (source.join_type == JoinType::kLeft) {
           RETURN_IF_FAIL(callbacks.unmatched_left(local, scratch, left_row));

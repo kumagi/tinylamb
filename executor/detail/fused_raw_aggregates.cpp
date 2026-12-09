@@ -152,7 +152,7 @@ const char* FusedRawAggregates::Classify(const FusedAggregateInputs& input) {
         may = ColumnarColMayBeDouble(*input.left.columnar,
                                      static_cast<slot_t>(offset));
       } else {
-        for (const Row& r : input.left.rows) {
+        for (const Row& r : input.left.InMemoryRows()) {
           if (offset < r.Count() && r[offset].type == ValueType::kDouble) {
             may = true;
             break;
@@ -163,7 +163,7 @@ const char* FusedRawAggregates::Classify(const FusedAggregateInputs& input) {
       may = ColumnarColMayBeDouble(*input.right_arg.columnar,
                                    static_cast<slot_t>(offset));
     } else {
-      for (const Row& r : input.right_ptr->rows) {
+      for (const Row& r : input.right_ptr->InMemoryRows()) {
         if (offset < r.Count() && r[offset].type == ValueType::kDouble) {
           may = true;
           break;
@@ -215,11 +215,12 @@ const char* FusedRawAggregates::Classify(const FusedAggregateInputs& input) {
                   std::signbit(first_val.value.double_value) ==
                       std::signbit(other.value.double_value));
         };
-        if (!side.HasSpill() && !side.HasColumnarOnly() && !side.rows.empty() &&
-            side.rows.size() <= 500000) {
-          const Value& value = side.rows.front()[offset];
+        if (!side.HasSpill() && !side.HasColumnarOnly() &&
+            !side.InMemoryRows().empty() &&
+            side.InMemoryRows().size() <= 500000) {
+          const Value& value = side.InMemoryRows().front()[offset];
           if (valid_const_type(value) &&
-              std::ranges::all_of(side.rows, [&](const Row& row) {
+              std::ranges::all_of(side.InMemoryRows(), [&](const Row& row) {
                 return matches_first(value, row[offset]);
               })) {
             raw_agg_kinds[i] = RawAggKind::kConstantExtremum;
@@ -652,7 +653,7 @@ const char* FusedRawAggregates::Classify(const FusedAggregateInputs& input) {
         }
       }
     } else {
-      for (const Row& row : side.rows) {
+      for (const Row& row : side.InMemoryRows()) {
         const Value& value = row[column];
         if (value.IsNull()) {
           continue;

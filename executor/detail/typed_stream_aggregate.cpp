@@ -157,6 +157,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       cached_relation = found->second;
       ++runtime->base_scan_cache_hits;
       if (cached_relation != nullptr && cached_relation->rows.empty() &&
+          !cached_relation->HasSharedRowsOnly() &&
           !cached_relation->HasSpill() &&
           !runtime->base_relation_arenas.contains(fold_cache_key) &&
           (!cached_relation->HasColumnarOnly() || lstable_skip_cache_copy)) {
@@ -1439,7 +1440,8 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
     }
     if (!fold_can_stream_arena && cached_relation->rows.empty() &&
-        !cached_relation->HasColumnarOnly()) {
+        !cached_relation->HasColumnarOnly() &&
+        !cached_relation->HasSharedRowsOnly()) {
       RETURN_IF_FAIL(MaterializeCacheRowsParallel(
           fold_cache_key, cached_relation.get(), runtime));
     }
@@ -2335,7 +2337,7 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
         // typed fill publishes the arena WITHOUT Rows (resized-but-unboxed
         // once a presize ran); the arena lookup therefore cannot key on
         // rows.empty().
-        const std::vector<Row>& rows = cached_relation->rows;
+        const std::span<const Row> rows = cached_relation->InMemoryRows();
         std::shared_ptr<const BaseRelationArena> hit_arena;
         if (runtime != nullptr) {
           auto found_arena = runtime->base_relation_arenas.find(fold_cache_key);

@@ -4928,14 +4928,17 @@ void PushDomainIntoUnionDerivedIfSafe(SelectStatement* outer_with,
       return;
     }
   }
-  if (!brel.HasValue() || brel.Value().HasSpill() ||
-      brel.Value().rows.size() != 1 || brel.Value().rows[0].Count() != 2 ||
-      brel.Value().rows[0][0].IsNull() || brel.Value().rows[0][1].IsNull()) {
+  if (!brel.HasValue() || brel.Value().HasSpill()) {
     return;
   }
-  PushPredicateIntoUnionQueryIfSafe(
-      u_target, union_fk_col, {},
-      std::pair{brel.Value().rows[0][0], brel.Value().rows[0][1]}, ctx);
+  const auto brel_rows = brel.Value().InMemoryRows();
+  if (brel_rows.size() != 1 || brel_rows[0].Count() != 2 ||
+      brel_rows[0][0].IsNull() || brel_rows[0][1].IsNull()) {
+    return;
+  }
+  PushPredicateIntoUnionQueryIfSafe(u_target, union_fk_col, {},
+                                    std::pair{brel_rows[0][0], brel_rows[0][1]},
+                                    ctx);
 }
 }  // namespace
 
@@ -5343,7 +5346,7 @@ bool PushSharedGroupedCteKeyRestrictions(SelectStatement* outer,
                     drel_or.Value().TotalRows() <= 128) {
                   std::vector<Value> extracted;
                   bool ext_ok = true;
-                  for (const Row& r : drel_or.Value().rows) {
+                  for (const Row& r : drel_or.Value().InMemoryRows()) {
                     if (r.Count() != 1 || r[0].IsNull()) {
                       continue;
                     }

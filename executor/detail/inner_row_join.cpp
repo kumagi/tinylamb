@@ -156,7 +156,9 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       if (right.HasColumnarOnly()) {
         RETURN_IF_FAIL(right.EnsureRowsMaterialized());
       }
-      const size_t nleft = left.rows.size();
+      const std::span<const Row> lrows = left.InMemoryRows();
+      const std::span<const Row> rrows = right.InMemoryRows();
+      const size_t nleft = lrows.size();
       const auto nw = std::min<size_t>(
           {size_t{8},
            QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
@@ -169,8 +171,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         };
         std::vector<NljWorker> workers(nw);
         const auto& programs = *compiled_residuals;
-        const auto& lrows = left.rows;
-        const auto& rrows = right.rows;
         RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) -> Status {
           NljWorker& wl = workers[w];
           const size_t lo = (nleft * w) / nw;
@@ -414,7 +414,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     const bool can_parallelize =
         (residual.empty() || compiled_residuals.has_value()) &&
         !has_null_safe_key && !probe_side.HasSpill() &&
-        probe_side.rows.size() >= kParallelProbeMinLeftRows;
+        probe_side.InMemoryRows().size() >= kParallelProbeMinLeftRows;
     const size_t probe_workers =
         can_parallelize
             ? std::min<size_t>(
@@ -464,7 +464,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       };
       bool can_pack_2x32 = (build_columns.size() == 2);
       if (can_pack_2x32) {
-        for (const Row& row : build_side.rows) {
+        for (const Row& row : build_side.InMemoryRows()) {
           if (HasNullKey(row, build_columns)) {
             continue;
           }
@@ -532,7 +532,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       const bool parallel =
           can_parallelize ||
           (exact_keys && !probe_side.HasSpill() &&
-           probe_side.rows.size() >= kParallelProbeMinLeftRows);
+           probe_side.InMemoryRows().size() >= kParallelProbeMinLeftRows);
       const size_t borrowed_workers =
           can_parallelize
               ? probe_workers

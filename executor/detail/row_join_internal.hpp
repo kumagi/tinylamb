@@ -158,7 +158,9 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
     const std::vector<BytecodeProgram>* residuals = nullptr,
     std::vector<uint64_t>* build_matched_bits = nullptr,
     size_t fixed_row_bytes = 0) {
-  const size_t total = left.rows.size();
+  const std::span<const Row> left_rows = left.InMemoryRows();
+  const bool can_move_left = !left.HasSharedRowsOnly();
+  const size_t total = left_rows.size();
   static const bool release_disabled =
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE") !=
       nullptr;
@@ -209,7 +211,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
   Status first_error{Status::kSuccess};
 
   constexpr bool kHasHashedLookup =
-      requires(const Buckets& b, const decltype(key_of_row(left.rows[0]))& k) {
+      requires(const Buckets& b, const decltype(key_of_row(left_rows[0]))& k) {
         b.HashKey(k);
         b.equal_range_hashed(k, uint64_t{0});
         b.PrefetchBucketHashed(uint64_t{0});
@@ -243,7 +245,26 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       return;
     }
     try {
-      const auto emit_unmatched_probe = [&](Row& probe_row) {
+      const auto emit_unmatched_probe = [&](size_t row_idx) {
+        if (!can_move_left) {
+          const Row& probe_row = left_rows[row_idx];
+          if (stream_is_left) {
+            std::vector<Value> padded;
+            padded.reserve(probe_row.Count() + right_width);
+            padded.insert(padded.end(), probe_row.values_.begin(),
+                          probe_row.values_.end());
+            padded.resize(probe_row.Count() + right_width);
+            emit_local_row(local, Row(std::move(padded)));
+          } else {
+            std::vector<Value> padded(right_width + probe_row.Count());
+            std::copy(
+                probe_row.values_.begin(), probe_row.values_.end(),
+                padded.begin() + static_cast<std::ptrdiff_t>(right_width));
+            emit_local_row(local, Row(std::move(padded)));
+          }
+          return;
+        }
+        Row& probe_row = left.rows[row_idx];
         if (stream_is_left) {
           probe_row.values_.resize(probe_row.Count() + right_width);
           emit_local_row(local, std::move(probe_row));
@@ -266,7 +287,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
         }
       };
       constexpr size_t kBatch = 16;
-      using KeyType = std::decay_t<decltype(key_of_row(left.rows[begin]))>;
+      using KeyType = std::decay_t<decltype(key_of_row(left_rows[begin]))>;
       struct ProbeSlot {
         KeyType key{};
         uint64_t hash{0};
@@ -276,7 +297,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       for (size_t chunk = begin; chunk < end; chunk += kBatch) {
         const size_t count = std::min(kBatch, end - chunk);
         for (size_t j = 0; j < count; ++j) {
-          Row& probe_row = left.rows[chunk + j];
+          const Row& probe_row = left_rows[chunk + j];
           const bool null_key = HasNullKey(probe_row, left_columns);
           batch[j].has_null = null_key;
           if (!null_key) {
@@ -290,10 +311,10 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
           }
         }
         for (size_t j = 0; j < count; ++j) {
-          Row& left_row = left.rows[chunk + j];
+          const Row& left_row = left_rows[chunk + j];
           if (batch[j].has_null) {
             if (left_outer_emit) {
-              emit_unmatched_probe(left_row);
+              emit_unmatched_probe(chunk + j);
             }
             continue;
           }
@@ -306,7 +327,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
           }();
           if (eq_begin == eq_end) {
             if (left_outer_emit) {
-              emit_unmatched_probe(left_row);
+              emit_unmatched_probe(chunk + j);
             }
             continue;
           }
@@ -340,7 +361,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
               emit_local_row(local, std::move(combined));
             }
             if (!matched && left_outer_emit) {
-              emit_unmatched_probe(left_row);
+              emit_unmatched_probe(chunk + j);
             }
             continue;
           }
@@ -351,13 +372,14 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
             ++iter;
             ++comparisons[worker_id].value;
             mark_build_match(build_row);
-            if (iter == eq_end) {
-              auto& values = left_row.values_;
+            if (iter == eq_end && can_move_left) {
+              Row& mut_left = left.rows[chunk + j];
+              auto& values = mut_left.values_;
               if (stream_is_left) {
                 values.reserve(values.size() + build_row->values_.size());
                 values.insert(values.end(), build_row->values_.begin(),
                               build_row->values_.end());
-                emit_local_row(local, std::move(left_row));
+                emit_local_row(local, std::move(mut_left));
               } else if (values.capacity() >=
                          build_row->values_.size() + values.size()) {
                 const size_t probe_width = values.size();
@@ -369,7 +391,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
                     values.end());
                 std::copy(build_row->values_.begin(), build_row->values_.end(),
                           values.begin());
-                emit_local_row(local, std::move(left_row));
+                emit_local_row(local, std::move(mut_left));
               } else {
                 std::vector<Value> combined;
                 combined.reserve(build_row->values_.size() + values.size());
@@ -389,7 +411,7 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
           }
         }
       }
-      if (!release_disabled) {
+      if (!release_disabled && can_move_left) {
         // Every probe key in this chunk has been consumed. Accepted rows
         // own their cells; rejected/copy-only rows no longer feed a probe.
         // Release those buffers on their current workers while still hot,
@@ -522,19 +544,20 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
       }
     });
   };
+  const std::span<const Row> build_rows = build_side.InMemoryRows();
   const size_t build_workers =
-      !build_side.HasSpill() && build_side.rows.size() >= 8192
-          ? ParallelWorkerCount(build_side.rows.size() / 4096)
+      !build_side.HasSpill() && build_rows.size() >= 8192
+          ? ParallelWorkerCount(build_rows.size() / 4096)
           : 1;
   if (build_workers > 1) {
     ShardedFlatJoinBuckets<Key, Hash> buckets;
-    RETURN_IF_FAIL(buckets.BuildParallel(build_side.rows, build_key, skip_build,
+    RETURN_IF_FAIL(buckets.BuildParallel(build_rows, build_key, skip_build,
                                          build_workers));
     return probe_with(buckets);
   }
   FlatJoinBuckets<Key, Hash> buckets;
-  buckets.reserve(build_side.rows.size());
-  for (const Row& row : build_side.rows) {
+  buckets.reserve(build_rows.size());
+  for (const Row& row : build_rows) {
     if (!skip_build(row)) {
       buckets.emplace(build_key(row), &row);
     }

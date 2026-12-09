@@ -475,8 +475,9 @@ bool ForEachRelationEntry(const Relation& rel, Fn&& fn) {
     return false;
   }
   if (!rel.HasColumnarOnly()) {
-    for (size_t i = 0; i < rel.rows.size(); ++i) {
-      if (!fn(nullptr, &rel.rows[i], i)) {
+    const std::span<const Row> in_rows = rel.InMemoryRows();
+    for (size_t i = 0; i < in_rows.size(); ++i) {
+      if (!fn(nullptr, &in_rows[i], i)) {
         return false;
       }
     }
@@ -500,12 +501,13 @@ Status ParallelForEachRelationEntryRange(const Relation& rel, size_t workers,
     return Status::kSuccess;
   }
   if (!rel.HasColumnarOnly()) {
+    const std::span<const Row> in_rows = rel.InMemoryRows();
     const auto run_w = [&](size_t w) {
       const size_t begin = (total * w) / workers;
       const size_t end = (total * (w + 1)) / workers;
       worker_fn(w, [&](auto&& entry_cb) {
         for (size_t ri = begin; ri < end; ++ri) {
-          if (!entry_cb(nullptr, &rel.rows[ri], ri)) {
+          if (!entry_cb(nullptr, &in_rows[ri], ri)) {
             return;
           }
         }
@@ -3197,7 +3199,7 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
           }
         }
       } else {
-        for (const Row& row : rel.rows) {
+        for (const Row& row : rel.InMemoryRows()) {
           const Value& v = row[col];
           if (!v.IsNull() && (v.IsCaseInsensitive() || v.IsInterval())) {
             bad = true;

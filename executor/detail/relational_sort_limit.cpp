@@ -744,8 +744,9 @@ StatusOr<bool> TryDistinctOnOrderedWinners(TransactionContext& context,
   if (output->HasSpill()) {
     return false;
   }
-  if (output->HasColumnarOnly()) {
-    if (!QueryMemoryBudget::Global().CanReserve(output->TotalRows() * 160)) {
+  if (output->HasColumnarOnly() || output->HasSharedRowsOnly()) {
+    if (output->HasColumnarOnly() &&
+        !QueryMemoryBudget::Global().CanReserve(output->TotalRows() * 160)) {
       return false;
     }
     RETURN_IF_FAIL(output->EnsureRowsMaterializedChecked());
@@ -1440,6 +1441,17 @@ StatusOr<Relation> LimitedRows(const SelectStatement& statement,
         limited.SetColumnarTable(relational_detail::SliceColumnarTable(
                                      *input.columnar, begin, count),
                                  input.uniform_cell_types);
+        return limited;
+      }
+      if (input.HasSharedRowsOnly()) {
+        if (begin == 0 && count >= total) {
+          return std::move(input);
+        }
+        const std::span<const Row> in_rows = input.InMemoryRows();
+        for (size_t i = 0; i < count; ++i) {
+          limited.AddRow(in_rows[begin + i]);
+        }
+        RETURN_IF_FAIL(limited.FinishSpill());
         return limited;
       }
       if (begin == 0) {

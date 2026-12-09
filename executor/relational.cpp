@@ -695,6 +695,7 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       break;
     }
     CteMap loop_ctes = inherited_ctes;
+    delta.FreezeSharedRows();
     ASSIGN_OR_RETURN(Relation, materialized_delta, MaterializeRelation(delta));
     loop_ctes[name] = std::make_shared<Relation>(std::move(materialized_delta));
     if (auto* runtime = context.execution_runtime()) {
@@ -1436,7 +1437,7 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
         }
       }
     } else {
-      for (const Row& row : best_peer_rel->rows) {
+      for (const Row& row : best_peer_rel->InMemoryRows()) {
         if (best_peer_slot < row.Size() && !row[best_peer_slot].IsNull()) {
           if (row[best_peer_slot].type != ValueType::kVarChar ||
               row[best_peer_slot].Collation() != 0) {
@@ -1498,7 +1499,7 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
         }
       }
     } else {
-      for (const Row& row : best_peer_rel->rows) {
+      for (const Row& row : best_peer_rel->InMemoryRows()) {
         if (best_peer_slot < row.Size() && !row[best_peer_slot].IsNull()) {
           if (row[best_peer_slot].type != pvt ||
               row[best_peer_slot].IsUnsigned() ||
@@ -2099,6 +2100,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
             (TryExecuteBranchesParallel(context, branch_ptrs, ctes, true)));
         if (executed.has_value()) {
           for (size_t i = 0; i < parallel_batch.size(); ++i) {
+            (*executed)[i].FreezeSharedRows();
             ctes[parallel_batch[i].name] =
                 std::make_shared<Relation>(std::move((*executed)[i]));
             pending.erase(parallel_batch[i].name);
@@ -2140,6 +2142,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         ASSIGN_OR_RETURN(
             Relation, cte_relation,
             (ExecuteQuery(context, *item.body, outer, ctes, nullptr, true)));
+        cte_relation.FreezeSharedRows();
         ctes[item.name] = std::make_shared<Relation>(std::move(cte_relation));
         pending.erase(item.name);
       }
@@ -2172,7 +2175,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         if (!cte_relation.HasValue()) {
           return cte_relation.GetStatus();
         }
-        ctes[name] = std::make_shared<Relation>(cte_relation.MoveValue());
+        Relation cte_rel = cte_relation.MoveValue();
+        cte_rel.FreezeSharedRows();
+        ctes[name] = std::make_shared<Relation>(std::move(cte_rel));
         pending.erase(name);
       }
     }
@@ -2685,6 +2690,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           return std::move(*compact);
         }
       }
+      shared_input->FreezeSharedRows();
       ASSIGN_OR_RETURN(Relation, input, MaterializeRelation(*shared_input));
       if (HasWindowFunctions(effective)) {
         return ExecuteWindowOverAggregate(context, effective, std::move(input),
@@ -4217,13 +4223,14 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         // the shared cache, or every later cache hit reports the partial rows
         // as the complete answer.
         RETURN_IF_FAIL(cache_rel.FinishSpill());
+        cache_rel.FreezeSharedRows();
         cached = context.execution_runtime()
                      ->base_relations
                      .emplace(cache_key,
                               std::make_shared<Relation>(std::move(cache_rel)))
                      .first;
         if (generic_arena != nullptr &&
-            generic_arena->rows == cached->second->rows.size()) {
+            generic_arena->rows == cached->second->InMemoryRows().size()) {
           context.execution_runtime()->base_relation_arenas.emplace(
               cache_key, std::move(generic_arena));
         }

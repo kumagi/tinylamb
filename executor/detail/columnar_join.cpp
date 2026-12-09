@@ -547,8 +547,9 @@ StatusOr<std::optional<Relation>> TryColumnarCrossOrNullJoin(
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }
-    ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
-                     BuildColumnarTableFromRows(rel.schema, rel.rows));
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<ColumnarTable>, built,
+        BuildColumnarTableFromRows(rel.schema, rel.InMemoryRows()));
     return std::shared_ptr<const ColumnarTable>(std::move(built));
   };
   auto out = std::make_shared<ColumnarTable>();
@@ -1144,8 +1145,9 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     if (rel.HasColumnarOnly()) {
       return rel.columnar;
     }
-    ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
-                     BuildColumnarTableFromRows(rel.schema, rel.rows));
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<ColumnarTable>, built,
+        BuildColumnarTableFromRows(rel.schema, rel.InMemoryRows()));
     // The columnar copy fully replaces the buffered rows; drop them so the
     // input is not held twice for the rest of the join.
     rel.ResetContents();

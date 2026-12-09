@@ -334,7 +334,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         if (!early_predicates.empty() ||
             (!cte->second->HasSpill() && !cte->second->HasColumnarOnly() &&
              (kept.size() < view.ColumnCount() ||
-              cte->second->rows.size() >= 16384))) {
+              (!cte->second->HasSharedRowsOnly() &&
+               cte->second->rows.size() >= 16384)))) {
           const FilterCompileEnv env{.context = &context,
                                      .outer = outer,
                                      .ctes = &ctes,
@@ -369,11 +370,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           RETURN_IF_FAIL(cte->second->GetStatus());
           const bool no_filter =
               early_predicates.empty() && !filter.compile_decided_reject;
+          const std::span<const Row> cte_rows = cte->second->InMemoryRows();
           const size_t workers =
               !cte->second->HasSpill() && !cte->second->HasColumnarOnly() &&
                       !filter.needs_unsigned_tagging &&
                       filter.simple.size() == early_predicates.size()
-                  ? ParallelWorkerCount(cte->second->rows.size() / 4096)
+                  ? ParallelWorkerCount(cte_rows.size() / 4096)
                   : 1;
           if (workers > 1) {
             // Shared CTE storage remains immutable. Each worker copies only
@@ -388,7 +390,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
               if (filter.compile_decided_reject) {
                 return;
               }
-              const auto& rows = cte->second->rows;
+              const std::span<const Row> rows = cte_rows;
               const size_t begin = rows.size() * w / workers;
               const size_t end = rows.size() * (w + 1) / workers;
               if (no_filter) {
@@ -421,7 +423,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             }
           } else {
             if (no_filter && !cte->second->HasSpill()) {
-              filtered.rows.reserve(cte->second->rows.size());
+              filtered.rows.reserve(cte_rows.size());
             }
             Status error{Status::kSuccess};
             ColumnLookupCache lookup;
@@ -1431,7 +1433,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       if (membership->HasColumnarOnly() || membership->HasSpill()) {
         RETURN_IF_FAIL(membership->ForEachRow(consume_row));
       } else {
-        for (const Row& row : membership->rows) {
+        for (const Row& row : membership->InMemoryRows()) {
           consume_row(row);
         }
       }
@@ -2174,7 +2176,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       }
       return;
     }
-    for (const Row& row : rel.rows) {
+    for (const Row& row : rel.InMemoryRows()) {
       const Value& key = row[col];
       // T3872: same union-misread guard as the columnar path above.
       if (!key.IsNull() &&
@@ -2245,7 +2247,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       *out_max = max_v;
       return min_v <= max_v;
     }
-    for (const Row& r : rel.rows) {
+    for (const Row& r : rel.InMemoryRows()) {
       const Value& kv = r[col];
       if (!kv.IsNull() &&
           (kv.type == ValueType::kInt64 || kv.type == ValueType::kDate)) {
@@ -2878,7 +2880,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
             std::max(loaded_rel.peak_intermediate_rows, new_total);
         loaded_rel.schema = std::move(saved_schema);
       } else {
-        if (loaded_rel.HasColumnarOnly()) {
+        if (loaded_rel.HasColumnarOnly() || loaded_rel.HasSharedRowsOnly()) {
           RETURN_IF_FAIL(loaded_rel.EnsureRowsMaterializedChecked());
         }
         if (loaded_rel.HasSpill()) {
@@ -3244,13 +3246,14 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         rel_i.schema = schema_i;
         Relation rel_j(context.execution_runtime());
         rel_j.schema = schema_j;
-        rel_i.rows.reserve((raw_scan.rows.size() / 2) + 16);
-        rel_j.rows.reserve((raw_scan.rows.size() / 2) + 16);
+        const std::span<const Row> raw_rows = raw_scan.InMemoryRows();
+        rel_i.rows.reserve((raw_rows.size() / 2) + 16);
+        rel_j.rows.reserve((raw_rows.size() / 2) + 16);
         const size_t wi = projections[i].size();
         const size_t wj = projections[j].size();
         Row cand_i(std::vector<Value>(wi, Value()));
         Row cand_j(std::vector<Value>(wj, Value()));
-        for (const Row& raw : raw_scan.rows) {
+        for (const Row& raw : raw_rows) {
           auto copy_owned_cell = [](const Value& src, Value* dst) {
             *dst = src;
             if (dst->type == ValueType::kVarChar && dst->owned_data.empty() &&
@@ -4019,6 +4022,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                     }
                     mutable_tbl->total_rows = new_total;
                   } else {
+                    if (tgt.HasSharedRowsOnly()) {
+                      RETURN_IF_FAIL(tgt.EnsureRowsMaterialized());
+                    }
                     const size_t nworkers = std::max<size_t>(
                         size_t{1},
                         std::min<size_t>(
@@ -5560,8 +5566,9 @@ deferred_multi_payload_phase:
           sampled_payloads.emplace(Row(std::move(values)), 0);
         }
       } else {
+        const std::span<const Row> d_in_rows = relations[d].InMemoryRows();
         for (size_t sample = 0; sample < samples; ++sample) {
-          const auto& row = relations[d].rows[(sample * d_rows) / samples];
+          const auto& row = d_in_rows[(sample * d_rows) / samples];
           std::vector<Value> values;
           values.reserve(payloads.size());
           for (const slot_t column : payloads) {
@@ -5661,9 +5668,9 @@ deferred_multi_payload_phase:
               }
               return false;
             }
-            return std::ranges::any_of(relations[d].rows, [&](const Row& row) {
-              return value_mismatch(row[column]);
-            });
+            return std::ranges::any_of(
+                relations[d].InMemoryRows(),
+                [&](const Row& row) { return value_mismatch(row[column]); });
           });
       if (!valid || payload_mismatch) {
         continue;
@@ -5842,7 +5849,8 @@ run_zero_payload_first:
         if (exact_it == neighbours.end() &&
             deferred_probe_rel != neighbours[0].rel &&
             !relations[neighbours[0].rel].HasSpill() &&
-            !relations[neighbours[0].rel].HasColumnarOnly()) {
+            !relations[neighbours[0].rel].HasColumnarOnly() &&
+            !relations[neighbours[0].rel].HasSharedRowsOnly()) {
           const CachedDriverFilter& d_built = get_driver_filter(d, *d_pk_col);
           if (d_built.valid && d_built.cand_exact && !d_built.saw_null &&
               d_built.distinct_keys == relations[d].TotalRows() &&
@@ -6256,7 +6264,8 @@ run_zero_payload_first:
               relations[d].schema.GetColumn(*d_payload_col);
           Relation& tgt = relations[*target_rel];
           if (deferred_probe_rel != *target_rel &&
-              (tgt.HasSpill() || tgt.HasColumnarOnly() || tgt.rows.empty())) {
+              (tgt.HasSpill() || tgt.HasColumnarOnly() ||
+               tgt.HasSharedRowsOnly() || tgt.rows.empty())) {
             continue;
           }
           bool name_collision = false;
@@ -6373,7 +6382,7 @@ run_zero_payload_first:
             }
             std::vector<const Value*> dense_val_ptrs(static_cast<size_t>(span),
                                                      nullptr);
-            for (const Row& r : relations[d].rows) {
+            for (const Row& r : relations[d].InMemoryRows()) {
               const Value& kv = r[*d_pk_col];
               if (kv.IsNull()) {
                 continue;
@@ -6518,9 +6527,10 @@ run_zero_payload_first:
             }
             constexpr int32_t kNullPayloadI32 =
                 std::numeric_limits<int32_t>::min();
+            const std::span<const Row> dim_rows = relations[d].InMemoryRows();
             if (p_type == ValueType::kInt64) {
               bool fits_i32 = true;
-              for (const Row& r : relations[d].rows) {
+              for (const Row& r : dim_rows) {
                 const Value& pv = r[*d_payload_col];
                 if (pv.IsNull()) {
                   continue;
@@ -6542,12 +6552,12 @@ run_zero_payload_first:
                                   QueryParallelWorkerLimit(
                                       std::thread::hardware_concurrency()),
                                   tgt.rows.size() / 16384}));
-            const size_t d_rows = relations[d].rows.size();
+            const size_t d_rows = dim_rows.size();
             bool d_monotonic =
                 d_rows >= 64 && span > 1048576ULL && span > d_rows * 8;
             if (d_monotonic) {
               int64_t prev_k = std::numeric_limits<int64_t>::min();
-              for (const Row& r : relations[d].rows) {
+              for (const Row& r : dim_rows) {
                 const Value& kv = r[*d_pk_col];
                 if (kv.IsNull() || kv.value.int_value <= prev_k) {
                   d_monotonic = false;
@@ -6571,7 +6581,7 @@ run_zero_payload_first:
                     span);
               };
               for (size_t di = 0; di < d_rows; ++di) {
-                const Row& r = relations[d].rows[di];
+                const Row& r = dim_rows[di];
                 const int64_t k = r[*d_pk_col].value.int_value;
                 mono_keys[di] = k;
                 const Value& pv = r[*d_payload_col];
@@ -6729,7 +6739,7 @@ run_zero_payload_first:
                     const size_t d_begin = (d_rows * w) / nworkers;
                     const size_t d_end = (d_rows * (w + 1)) / nworkers;
                     for (size_t di = d_begin; di < d_end; ++di) {
-                      const Row& r = relations[d].rows[di];
+                      const Row& r = dim_rows[di];
                       const Value& kv = r[*d_pk_col];
                       if (kv.IsNull()) {
                         continue;
@@ -7886,7 +7896,7 @@ run_zero_payload_first:
             }
           }
         } else {
-          for (const Row& r : result.rows) {
+          for (const Row& r : result.InMemoryRows()) {
             const Value& kv = r[eq.left];
             if (!kv.IsNull()) {
               rfb.Observe(kv.value.int_value);
@@ -8073,6 +8083,9 @@ run_zero_payload_first:
             result.uniform_cell_types = all_uniform;
             result.schema = ProjectSchema(result.schema, live_cols);
           } else {
+            if (result.HasSharedRowsOnly()) {
+              RETURN_IF_FAIL(result.EnsureRowsMaterialized());
+            }
             const size_t n_rows = result.rows.size();
             const size_t workers = ParallelWorkerCount(n_rows / 8192);
             RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
@@ -8162,7 +8175,7 @@ run_zero_payload_first:
           }
         }
       } else {
-        if (result.HasColumnarOnly()) {
+        if (result.HasColumnarOnly() || result.HasSharedRowsOnly()) {
           RETURN_IF_FAIL(result.EnsureRowsMaterialized());
         }
         for (Row& r : result.rows) {

@@ -6184,8 +6184,9 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
       }
     }
 
-    const size_t total_n = input.HasColumnarOnly() ? input.columnar->total_rows
-                                                   : input.rows.size();
+    const size_t total_n = input.HasColumnarOnly()
+                               ? input.columnar->total_rows
+                               : input.InMemoryRows().size();
     if (order_ok && total_n > 0 && statement.Offset() < total_n) {
       const size_t halo_lo = statement.Offset() > max_preceding
                                  ? (statement.Offset() - max_preceding)
@@ -6270,10 +6271,11 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
             halo_input.AddRow(std::move(row));
           }
         } else {
+          const std::span<const Row> in_rows = input.InMemoryRows();
           auto cmp_row = [&](size_t a, size_t b) {
             for (size_t j = 0; j < order_specs.size(); ++j) {
-              const int c = order_specs[j].Compare(
-                  input.rows[a][order_slots[j]], input.rows[b][order_slots[j]]);
+              const int c = order_specs[j].Compare(in_rows[a][order_slots[j]],
+                                                   in_rows[b][order_slots[j]]);
               if (c != 0) {
                 return c < 0;
               }
@@ -6282,8 +6284,14 @@ StatusOr<WindowedInput> ApplyWindows(TransactionContext& context,
           };
           order_halo_indices(cmp_row);
           halo_input.rows.reserve(halo_hi - halo_lo);
-          for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
-            halo_input.AddRow(std::move(input.rows[idx[pos]]));
+          if (input.HasSharedRowsOnly()) {
+            for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
+              halo_input.AddRow(in_rows[idx[pos]]);
+            }
+          } else {
+            for (size_t pos = halo_lo; pos < halo_hi; ++pos) {
+              halo_input.AddRow(std::move(input.rows[idx[pos]]));
+            }
           }
         }
         RETURN_IF_FAIL(halo_input.FinishSpill());

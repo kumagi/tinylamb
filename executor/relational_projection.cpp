@@ -192,7 +192,8 @@ void RefineProjectionTypes(const Relation& output,
     }
     return;
   }
-  if (output.rows.empty()) {
+  const std::span<const Row> out_rows = output.InMemoryRows();
+  if (out_rows.empty()) {
     return;
   }
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -201,7 +202,7 @@ void RefineProjectionTypes(const Relation& output,
     // the NULL-head path and the columnar branch resolve them.
     const Value* sample = nullptr;
     bool uniform = true;
-    for (const Row& row : output.rows) {
+    for (const Row& row : out_rows) {
       const Value& value = row[i];
       if (value.IsNull()) {
         continue;
@@ -2382,8 +2383,9 @@ StatusOr<Relation> Project(TransactionContext& context,
                       const size_t begin = chunk * chunk_rows;
                       const size_t end =
                           std::min(total_rows, begin + chunk_rows);
+                      const std::span<const Row> in_rows = input.InMemoryRows();
                       for (size_t ri = begin; ri < end; ++ri) {
-                        if (!process_row(input.rows[ri])) {
+                        if (!process_row(in_rows[ri])) {
                           return;
                         }
                       }
@@ -3739,62 +3741,76 @@ StatusOr<Relation> Project(TransactionContext& context,
       output_columns.resize(visible_columns);
       RETURN_IF_FAIL(input.GetStatus());
       const bool ordered = std::ranges::is_sorted(transfer);
-      const size_t n = input.rows.size();
-      const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 8192) : 1;
-      if (workers > 1) {
-        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-          const size_t begin = (n * w) / workers;
-          const size_t end = (n * (w + 1)) / workers;
-          if (ordered) {
-            for (size_t r = begin; r < end; ++r) {
-              Row& row = input.rows[r];
-              for (size_t i = 0; i < transfer.size(); ++i) {
-                if (i != transfer[i]) {
-                  row.values_[i] = std::move(row.values_[transfer[i]]);
-                }
-              }
-              row.values_.resize(transfer.size());
-            }
-          } else {
-            std::vector<Value> values;
-            values.reserve(transfer.size());
-            for (size_t r = begin; r < end; ++r) {
-              Row& row = input.rows[r];
-              values.clear();
-              for (const size_t offset : transfer) {
-                values.push_back(std::move(row.values_[offset]));
-              }
-              row.values_.swap(values);
-            }
+      const bool is_identity =
+          ordered && transfer.size() == input.schema.ColumnCount();
+      if (input.HasSharedRowsOnly()) {
+        if (is_identity) {
+          RefineProjectionTypes(input, output_columns);
+          input.schema = Schema("", std::move(output_columns));
+          input.using_columns.reset();
+          if (context.execution_runtime() != nullptr) {
+            context.execution_runtime()->project_ms += ElapsedMs(project_begin);
           }
-        }));
-      } else if (ordered) {
-        for (Row& row : input.rows) {
-          for (size_t i = 0; i < transfer.size(); ++i) {
-            if (i != transfer[i]) {
-              row.values_[i] = std::move(row.values_[transfer[i]]);
-            }
-          }
-          row.values_.resize(transfer.size());
+          return input;
         }
       } else {
-        std::vector<Value> values;
-        values.reserve(transfer.size());
-        for (Row& row : input.rows) {
-          values.clear();
-          for (const size_t offset : transfer) {
-            values.push_back(std::move(row.values_[offset]));
+        const size_t n = input.rows.size();
+        const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 8192) : 1;
+        if (workers > 1) {
+          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+            const size_t begin = (n * w) / workers;
+            const size_t end = (n * (w + 1)) / workers;
+            if (ordered) {
+              for (size_t r = begin; r < end; ++r) {
+                Row& row = input.rows[r];
+                for (size_t i = 0; i < transfer.size(); ++i) {
+                  if (i != transfer[i]) {
+                    row.values_[i] = std::move(row.values_[transfer[i]]);
+                  }
+                }
+                row.values_.resize(transfer.size());
+              }
+            } else {
+              std::vector<Value> values;
+              values.reserve(transfer.size());
+              for (size_t r = begin; r < end; ++r) {
+                Row& row = input.rows[r];
+                values.clear();
+                for (const size_t offset : transfer) {
+                  values.push_back(std::move(row.values_[offset]));
+                }
+                row.values_.swap(values);
+              }
+            }
+          }));
+        } else if (ordered) {
+          for (Row& row : input.rows) {
+            for (size_t i = 0; i < transfer.size(); ++i) {
+              if (i != transfer[i]) {
+                row.values_[i] = std::move(row.values_[transfer[i]]);
+              }
+            }
+            row.values_.resize(transfer.size());
           }
-          row.values_.swap(values);
+        } else {
+          std::vector<Value> values;
+          values.reserve(transfer.size());
+          for (Row& row : input.rows) {
+            values.clear();
+            for (const size_t offset : transfer) {
+              values.push_back(std::move(row.values_[offset]));
+            }
+            row.values_.swap(values);
+          }
         }
+        RefineProjectionTypes(input, output_columns);
+        input.schema = Schema("", std::move(output_columns));
+        input.using_columns.reset();
+        if (context.execution_runtime() != nullptr) {
+          context.execution_runtime()->project_ms += ElapsedMs(project_begin);
+        }
+        return input;
       }
-      RefineProjectionTypes(input, output_columns);
-      input.schema = Schema("", std::move(output_columns));
-      input.using_columns.reset();
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->project_ms += ElapsedMs(project_begin);
-      }
-      return input;
     }
   }
 
@@ -3804,7 +3820,8 @@ StatusOr<Relation> Project(TransactionContext& context,
   // slot still see the original row. AddRow retains normal spill accounting.
   if (!grouped && !having_expr && !has_order_by && hidden_columns == 0 &&
       outer == nullptr && lowered_using.empty() && !input.HasSpill() &&
-      !input.HasColumnarOnly() && !output_columns.empty() &&
+      !input.HasColumnarOnly() && !input.HasSharedRowsOnly() &&
+      !output_columns.empty() &&
       output_columns.size() == statement.SelectList().size() &&
       output_columns.size() <= input.schema.ColumnCount()) {
     bool bound = true;
@@ -4591,7 +4608,7 @@ StatusOr<Relation> Project(TransactionContext& context,
     // PRODUCTION FIX: rows spilled under a memory budget are not in
     // output.rows; stream spilled outputs into a fresh Relation instead of
     // reloading them all into memory.
-    if (!output.HasSpill()) {
+    if (!output.HasSpill() && !output.HasSharedRowsOnly()) {
       for (Row& row : output.rows) {
         row.values_.resize(std::min(visible_width, row.values_.size()));
       }

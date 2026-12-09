@@ -4760,7 +4760,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
     } else {
       relational_detail::FlatIntKeyMap<uint8_t> seen;
       seen.Reserve(total);
-      for (const Row& row : rel.rows) {
+      for (const Row& row : rel.InMemoryRows()) {
         if (row.Size() == 0 || row[0].IsNull() || row[0].IsUnsigned()) {
           return remember_and_return(info);
         }
@@ -4838,7 +4838,7 @@ RuntimeUniqueColInfo InspectRuntimeUniqueNonNullColumn(
       }
     }
   } else {
-    for (const Row& row : rel.rows) {
+    for (const Row& row : rel.InMemoryRows()) {
       if (row.Size() == 0 || row[0].IsNull() ||
           row[0].type != ValueType::kVarChar || row[0].Collation() != 0) {
         return remember_and_return(info);

@@ -396,8 +396,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     // join emits about one row per input side; an inner join emits at least
     // the build matches. This only reserves the shell, not the cell storage.
     if (!left.HasSpill() && !right.HasSpill()) {
-      const size_t hint =
-          left.rows.size() + (want_right_nulls ? right.rows.size() : 0);
+      const size_t hint = left.InMemoryRows().size() +
+                          (want_right_nulls ? right.InMemoryRows().size() : 0);
       if (hint > result.rows.capacity() && hint <= (size_t{1} << 20)) {
         result.rows.reserve(hint);
       }
@@ -528,8 +528,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         flip ? left_key_offsets : right_key_offsets;
     const std::vector<int64_t>& probe_key_offsets =
         flip ? right_key_offsets : left_key_offsets;
-    const Row* build_base =
-        build_side.rows.empty() ? nullptr : build_side.rows.data();
+    const std::span<const Row> build_rows = build_side.InMemoryRows();
+    const Row* build_base = build_rows.empty() ? nullptr : build_rows.data();
     std::vector<char> build_matched(
         want_build_nulls ? build_side.TotalRows() : 0, 0);
     auto mark_build = [&](const Row& build_row) {
@@ -565,7 +565,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         (residual.empty() || compiled_residuals.has_value()) &&
         using_residuals.empty() && !has_null_safe_key &&
         !probe_side.HasSpill() &&
-        probe_side.rows.size() >= kParallelProbeMinLeftRows;
+        probe_side.InMemoryRows().size() >= kParallelProbeMinLeftRows;
     const size_t probe_workers =
         can_parallelize
             ? std::min<size_t>(
@@ -574,7 +574,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
             : 1;
     std::shared_ptr<QueryMemoryCharge> matched_charge;
     if (can_parallelize && want_build_nulls) {
-      matched_charge = TryReserveQueryMemory(build_side.rows.size());
+      matched_charge = TryReserveQueryMemory(build_rows.size());
       can_parallelize = matched_charge != nullptr;
     }
     auto* matched_ptr = want_build_nulls ? &build_matched : nullptr;
@@ -639,7 +639,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       } else {
         bool can_pack_2x32 = (build_columns.size() == 2);
         if (can_pack_2x32) {
-          for (const Row& row : build_side.rows) {
+          for (const Row& row : build_rows) {
             if (HasNullKey(row, build_columns)) {
               continue;
             }
@@ -760,7 +760,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     if (want_build_nulls) {
       const size_t pad_cols =
           flip ? right.schema.ColumnCount() : left.schema.ColumnCount();
-      if (!build_side.HasSpill() && build_side.rows.size() >= 8192) {
+      if (!build_side.HasSpill() && !build_side.HasSharedRowsOnly() &&
+          build_side.rows.size() >= 8192) {
         const size_t total_build = build_side.rows.size();
         const size_t workers = std::min<size_t>(
             ParallelWorkerCount(total_build / 4096), total_build);

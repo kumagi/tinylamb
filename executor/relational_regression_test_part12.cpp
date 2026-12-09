@@ -123,8 +123,9 @@ TEST_F(RelationalRegressionTest, CorrelatedCteIndexTracksBindingAndNullKeys) {
     auto result = relational_detail::ExecuteCorrelatedSingleSource(
         context, statement, scope, ctes);
     ASSERT_TRUE(result.has_value());
-    ASSERT_EQ(result->rows.size(), 1U);
-    EXPECT_EQ(result->rows[0], Row({std::move(expected)}));
+    const auto res_rows = result->InMemoryRows();
+    ASSERT_EQ(res_rows.size(), 1U);
+    EXPECT_EQ(res_rows[0], Row({std::move(expected)}));
     ASSERT_TRUE(runtime.correlated_indexes.contains(&statement));
     EXPECT_EQ(runtime.correlated_indexes.at(&statement)->source_cte,
               ctes.at("materialized"));
@@ -171,8 +172,9 @@ TEST_F(RelationalRegressionTest, StringCorrelationDomainTracksGeneration) {
     auto result = relational_detail::ExecuteCorrelatedSingleSource(
         context, statement, scope, ctes);
     ASSERT_TRUE(result.has_value());
-    ASSERT_EQ(result->rows.size(), 1U);
-    EXPECT_EQ(result->rows[0], Row({Value(expected)}));
+    const auto res_rows = result->InMemoryRows();
+    ASSERT_EQ(res_rows.size(), 1U);
+    EXPECT_EQ(res_rows[0], Row({Value(expected)}));
   };
   domain.AddRow(Row({Value("alpha group")}));
   runtime.correlated_outer_relation = &domain;
@@ -1938,6 +1940,166 @@ TEST_F(RelationalRegressionTest, SpillJoinAndSortWithValuesLargerThan64KiB) {
     EXPECT_EQ(rows[i][1], Value(int64_t{100 * 1024}));
     EXPECT_EQ(rows[i][2], Value(int64_t{100 * 1024}));
   }
+}
+
+TEST_F(RelationalRegressionTest,
+       SharedRowBufferZeroCopyCloneAndSingleBudgetRelease) {
+  auto& qmb = QueryMemoryBudget::Global();
+  const size_t prev_limit = qmb.Limit();
+  struct RestoreQmb {
+    QueryMemoryBudget* budget;
+    size_t prev;
+    ~RestoreQmb() { budget->ResetForTest(prev); }
+  } restore_qmb{&qmb, prev_limit};
+  qmb.ResetForTest(size_t{64} << 20, /*isolate_from_process=*/true);
+  const size_t baseline_used = qmb.Used();
+
+  constexpr size_t kRowCount = 256;
+  const relational_detail::SharedRowBuffer* shared_ptr_addr = nullptr;
+  size_t frozen_used = 0;
+  std::optional<relational_detail::Relation> survivor;
+
+  {
+    relational_detail::Relation src;
+    src.schema = Schema("shared_src", {Column("k", ValueType::kInt64),
+                                       Column("s", ValueType::kVarChar)});
+    for (size_t i = 0; i < kRowCount; ++i) {
+      src.AddRow(Row({Value(static_cast<int64_t>(i)),
+                      Value("payload-" + std::to_string(i))}));
+    }
+    src.FreezeSharedRows();
+
+    ASSERT_TRUE(src.HasSharedRows());
+    ASSERT_TRUE(src.HasSharedRowsOnly());
+    EXPECT_TRUE(src.rows.empty());
+    EXPECT_EQ(src.TotalRows(), kRowCount);
+    EXPECT_EQ(src.InMemoryRows().size(), kRowCount);
+    EXPECT_EQ(src.ChargedBytes(), 0U);
+    shared_ptr_addr = src.shared_rows.get();
+    ASSERT_NE(shared_ptr_addr, nullptr);
+    frozen_used = qmb.Used();
+    EXPECT_GT(frozen_used, baseline_used);
+
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, clone1,
+                          relational_detail::MaterializeRelation(src));
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, clone2,
+                          relational_detail::MaterializeRelation(src));
+
+    EXPECT_TRUE(clone1.HasSharedRowsOnly());
+    EXPECT_TRUE(clone2.HasSharedRowsOnly());
+    EXPECT_EQ(clone1.shared_rows.get(), shared_ptr_addr);
+    EXPECT_EQ(clone2.shared_rows.get(), shared_ptr_addr);
+    EXPECT_EQ(qmb.Used(), frozen_used);
+    EXPECT_EQ(clone1.TotalRows(), kRowCount);
+    EXPECT_EQ(clone2.InMemoryRows()[42][0], Value(int64_t{42}));
+
+    survivor.emplace(std::move(clone2));
+  }
+
+  EXPECT_EQ(qmb.Used(), frozen_used);
+  ASSERT_TRUE(survivor.has_value());
+  EXPECT_EQ(survivor->shared_rows.get(), shared_ptr_addr);
+
+  survivor.reset();
+
+  EXPECT_EQ(qmb.Used(), baseline_used);
+}
+
+TEST_F(RelationalRegressionTest,
+       SharedRowBufferCopyOnWriteDetachPreservesOriginal) {
+  relational_detail::Relation src;
+  src.schema = Schema("cow_src", {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kVarChar)});
+  src.AddRow(Row({Value(int64_t{1}), Value("one")}));
+  src.AddRow(Row({Value(int64_t{2}), Value("two")}));
+  src.FreezeSharedRows();
+  const auto* original_buf = src.shared_rows.get();
+
+  ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, clone_add,
+                        relational_detail::MaterializeRelation(src));
+  ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, clone_mat,
+                        relational_detail::MaterializeRelation(src));
+  ASSERT_EQ(clone_add.shared_rows.get(), original_buf);
+  ASSERT_EQ(clone_mat.shared_rows.get(), original_buf);
+
+  EXPECT_FALSE(clone_add.ForEachMutableRow([](Row&) {}));
+  clone_add.AddRow(Row({Value(int64_t{3}), Value("three")}));
+  ASSERT_SUCCESS(clone_mat.EnsureRowsMaterialized());
+  clone_mat.rows[0][1] = Value("mutated");
+
+  EXPECT_FALSE(clone_add.HasSharedRowsOnly());
+  EXPECT_EQ(clone_add.shared_rows, nullptr);
+  ASSERT_EQ(clone_add.rows.size(), 3U);
+  EXPECT_EQ(clone_add.rows[2][0], Value(int64_t{3}));
+
+  EXPECT_FALSE(clone_mat.HasSharedRowsOnly());
+  EXPECT_EQ(clone_mat.shared_rows, nullptr);
+  ASSERT_EQ(clone_mat.rows.size(), 2U);
+  EXPECT_EQ(clone_mat.rows[0][1], Value("mutated"));
+
+  EXPECT_TRUE(src.HasSharedRowsOnly());
+  EXPECT_EQ(src.shared_rows.get(), original_buf);
+  ASSERT_EQ(src.InMemoryRows().size(), 2U);
+  EXPECT_EQ(src.InMemoryRows()[0], Row({Value(int64_t{1}), Value("one")}));
+  EXPECT_EQ(src.InMemoryRows()[1], Row({Value(int64_t{2}), Value("two")}));
+}
+
+TEST_F(RelationalRegressionTest,
+       SharedRowBufferEndToEndCteRecursiveAndCorrelatedReplay) {
+  RelationalRun(*rs_,
+                "CREATE TABLE srb_items (id INT64, grp INT64, label STRING);");
+  RelationalRun(*rs_,
+                "INSERT INTO srb_items VALUES "
+                "(1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c'), "
+                "(4, 20, 'd'), (5, 30, 'e');");
+
+  const auto cte_join = RelationalRun(
+      *rs_,
+      "WITH base AS (SELECT id, grp, label FROM srb_items WHERE id <= 4) "
+      "SELECT l.id, r.id, l.label "
+      "FROM base l JOIN base r ON l.grp = r.grp AND l.id < r.id "
+      "ORDER BY l.id, r.id;",
+      /*force_relational=*/true);
+  EXPECT_EQ(cte_join,
+            std::vector<Row>({Row({Value(1), Value(2), Value("a")}),
+                              Row({Value(3), Value(4), Value("c")})}));
+
+  const auto cte_limit =
+      RelationalRun(*rs_,
+                    "WITH base AS (SELECT id, grp FROM srb_items) "
+                    "SELECT id FROM base ORDER BY id DESC LIMIT 2 OFFSET 1;",
+                    /*force_relational=*/true);
+  EXPECT_EQ(cte_limit, std::vector<Row>({Row({Value(4)}), Row({Value(3)})}));
+
+  const auto recursive = RelationalRun(
+      *rs_,
+      "WITH RECURSIVE seq AS ("
+      "  SELECT 1 AS n "
+      "  UNION ALL "
+      "  SELECT n + 1 FROM seq WHERE n < 5"
+      ") "
+      "SELECT a.n, b.n FROM seq a JOIN seq b ON a.n = b.n ORDER BY a.n;",
+      /*force_relational=*/true);
+  EXPECT_EQ(
+      recursive,
+      std::vector<Row>({Row({Value(1), Value(1)}), Row({Value(2), Value(2)}),
+                        Row({Value(3), Value(3)}), Row({Value(4), Value(4)}),
+                        Row({Value(5), Value(5)})}));
+
+  const auto correlated = RelationalRun(
+      *rs_,
+      "SELECT o.id, "
+      "  (SELECT COUNT(*) FROM srb_items i WHERE i.grp = o.grp) AS cnt "
+      "FROM srb_items o "
+      "WHERE EXISTS (SELECT 1 FROM srb_items i WHERE i.grp = o.grp AND i.id > "
+      "1) "
+      "ORDER BY o.id;",
+      /*force_relational=*/true);
+  EXPECT_EQ(
+      correlated,
+      std::vector<Row>({Row({Value(1), Value(2)}), Row({Value(2), Value(2)}),
+                        Row({Value(3), Value(2)}), Row({Value(4), Value(2)}),
+                        Row({Value(5), Value(1)})}));
 }
 
 }  // namespace

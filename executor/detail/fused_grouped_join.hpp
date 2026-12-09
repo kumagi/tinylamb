@@ -224,7 +224,7 @@ class ShardedFlatJoinValueBuckets {
   using const_iterator = typename BucketType::const_iterator;
 
   template <typename KeyOfRow, typename SkipRow>
-  Status BuildParallel(const std::vector<Row>& rows, KeyOfRow key_of_row,
+  Status BuildParallel(std::span<const Row> rows, KeyOfRow key_of_row,
                        SkipRow skip_row, size_t workers) {
     return BuildParallelRange(
         rows.size(),

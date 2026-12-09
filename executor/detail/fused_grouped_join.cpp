@@ -231,8 +231,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       right_ptr = rmat;
       right_col_only = false;
       right_col_owner.reset();
-      build_rows.reserve(right_ptr->rows.size());
-      for (const Row& row : right_ptr->rows) {
+      build_rows.reserve(right_ptr->InMemoryRows().size());
+      for (const Row& row : right_ptr->InMemoryRows()) {
         build_rows.push_back(&row);
       }
     }
@@ -245,8 +245,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   }
   const Relation& right = right_arg;
   if (!right_col_only) {
-    build_rows.reserve(right_ptr->rows.size());
-    for (const Row& row : right_ptr->rows) {
+    build_rows.reserve(right_ptr->InMemoryRows().size());
+    for (const Row& row : right_ptr->InMemoryRows()) {
       build_rows.push_back(&row);
     }
   }
@@ -1154,7 +1154,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   static const Value kNullCell{};
   const auto right_row_ptr = [&](uint32_t r_idx) noexcept -> const Row* {
     return (!right_col_only && r_idx != kInvalidRightIdx)
-               ? &right_ptr->rows[r_idx]
+               ? &right_ptr->InMemoryRows()[r_idx]
                : nullptr;
   };
   const FusedRightCellReader read_right_cell{.right_locator = right_locator,
@@ -1169,7 +1169,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     if (right_col_only) {
       return right_locator.IsNull(rcol, r_idx);
     }
-    return right_ptr->rows[r_idx].values_[rcol].IsNull();
+    return right_ptr->InMemoryRows()[r_idx].values_[rcol].IsNull();
   };
   const auto get_pair_cell = [&](const Row* left_row, const Row* right_row,
                                  slot_t col) -> const Value& {
@@ -1277,7 +1277,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::array<std::vector<uint8_t>, kRawAggregateCapacity> right_case_conditions;
   std::array<bool, kRawAggregateCapacity> right_case_complete{};
   const size_t right_case_rows =
-      right_col_only ? total_right_rows : right_ptr->rows.size();
+      right_col_only ? total_right_rows : right_ptr->InMemoryRows().size();
   if (raw_aggregates.raw_sum_fusion && effective_left_rows >= 1024 &&
       effective_left_rows >= right_case_rows && right_case_rows > 0 &&
       !right_ptr->HasSpill() &&
@@ -1323,7 +1323,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             }
           }
         } else {
-          for (const auto& row : right_ptr->rows) {
+          for (const auto& row : right_ptr->InMemoryRows()) {
             bool value = false;
             const uint8_t cond = eval_case_cond(shape, nullptr, &row, &value)
                                      ? static_cast<uint8_t>(value)
@@ -1341,7 +1341,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     const auto& conditions = right_case_conditions[aggregate];
     if (!right_col_only && right_row != nullptr && !conditions.empty()) {
       const auto index =
-          static_cast<size_t>(right_row - right_ptr->rows.data());
+          static_cast<size_t>(right_row - right_ptr->InMemoryRows().data());
       if (conditions[index] < 2) {
         *value = conditions[index] != 0;
         return true;
@@ -1353,8 +1353,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     const auto& conditions = right_case_conditions[aggregate];
     return !right_col_only && child_shapes[aggregate].case_else_null &&
            right_row != nullptr && !conditions.empty() &&
-           conditions[static_cast<size_t>(right_row -
-                                          right_ptr->rows.data())] == 0;
+           conditions[static_cast<size_t>(
+               right_row - right_ptr->InMemoryRows().data())] == 0;
   };
   static const auto kFastYearLut = [] {
     std::array<int16_t, 25568> lut{};
@@ -1552,8 +1552,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   };
   std::vector<std::vector<double>> right_profit_doubles(child_shapes.size());
   if (!right_col_only && raw_aggregates.raw_sum_fusion &&
-      !right_ptr->HasSpill() && !right_ptr->rows.empty() &&
-      right_ptr->rows.size() <= 262144) {
+      !right_ptr->HasSpill() && !right_ptr->InMemoryRows().empty() &&
+      right_ptr->InMemoryRows().size() <= 262144) {
     for (size_t i = 0; i < child_shapes.size(); ++i) {
       const ProgramShape& sh = child_shapes[i];
       if (sh.profit_col0 < 0 ||
@@ -1576,10 +1576,10 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       if (rcol >= right.schema.ColumnCount()) {
         continue;
       }
-      std::vector<double> vals(right_ptr->rows.size());
+      std::vector<double> vals(right_ptr->InMemoryRows().size());
       bool all_ok = true;
-      for (size_t ri = 0; ri < right_ptr->rows.size(); ++ri) {
-        const Value& rv = right_ptr->rows[ri].values_[rcol];
+      for (size_t ri = 0; ri < right_ptr->InMemoryRows().size(); ++ri) {
+        const Value& rv = right_ptr->InMemoryRows()[ri].values_[rcol];
         double dv = 0.0;
         if (rv.IsNull() || !ReadFusedDouble(rv, &dv)) {
           all_ok = false;
@@ -1695,7 +1695,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       if (!right_col_only && !right_profit_doubles[agg_idx].empty() &&
           left_row != nullptr && right_row != nullptr) [[likely]] {
         const auto r_idx =
-            static_cast<size_t>(right_row - right_ptr->rows.data());
+            static_cast<size_t>(right_row - right_ptr->InMemoryRows().data());
         const Value& c0 =
             left_row->values_[static_cast<size_t>(shape.profit_col0)];
         const Value& c1 =
@@ -2317,7 +2317,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     });
   };
   if (debug_fusion && compact_counts) {
-    std::cerr << "[fusion] compact counts rows=" << left.rows.size() << '\n';
+    std::cerr << "[fusion] compact counts rows=" << left.InMemoryRows().size()
+              << '\n';
   }
 
   const auto read_pair_cell = [&](const Row* left_row, uint32_t r_idx,
@@ -2524,8 +2525,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       } else if (layout.use_left_packed_key && left_row != nullptr &&
                  (!layout.left_pack_uses_right || r_idx != kInvalidRightIdx) &&
                  (!layout.left_pack_uses_dict ||
-                  (left_row >= left.rows.data() &&
-                   left_row < left.rows.data() + left.rows.size()))) {
+                  (left_row >= left.InMemoryRows().data() &&
+                   left_row < left.InMemoryRows().data() +
+                                  left.InMemoryRows().size()))) {
         uint64_t packed_u64 = 0;
         if (layout.left_pack_uses_right) {
           const uint32_t r_subgid = layout.split_right_subgid_ptr[r_idx];
@@ -2533,7 +2535,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                         << layout.split_right_shift;
         }
         if (layout.left_pack_uses_dict) {
-          const auto li = static_cast<size_t>(left_row - left.rows.data());
+          const auto li =
+              static_cast<size_t>(left_row - left.InMemoryRows().data());
           packed_u64 |= static_cast<uint64_t>(layout.left_pack_dict_subgid[li])
                         << layout.left_pack_dict_shift;
         }
@@ -3391,8 +3394,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           const ProgramShape rshape = ClassifyProgram(*rprog);
           std::vector<slot_t> rcells;
           CollectLoadCells(*rprog, &rcells);
-          const size_t r_space =
-              right_col_only ? total_right_rows : right_ptr->rows.size();
+          const size_t r_space = right_col_only
+                                     ? total_right_rows
+                                     : right_ptr->InMemoryRows().size();
           if (r_space > 0 && r_space <= 524288) {
             precomputed_right_disj.assign(r_space, 0);
             Row rscratch;
@@ -3422,7 +3426,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             } else {
               for (const Row* br : build_rows) {
                 const auto ri =
-                    static_cast<size_t>(br - right_ptr->rows.data());
+                    static_cast<size_t>(br - right_ptr->InMemoryRows().data());
                 if (ri >= r_space || !eval_right_idx(ri)) {
                   r_ok = false;
                   break;
@@ -3521,7 +3525,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   if (deferred_left_probe == nullptr && !left.HasSpill() &&
       !right_arg.HasSpill() && total_left > 0 && total_left < 96000 &&
       !singleton_right_relation && right_build_count() >= 256 &&
-      (left.HasColumnarOnly() || left.rows.size() == total_left) &&
+      (left.HasColumnarOnly() || left.InMemoryRows().size() == total_left) &&
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FANOUT_WORK_SPLIT") ==
           nullptr) {
     const size_t n_samples = std::min<size_t>(total_left, 64);
@@ -3540,7 +3544,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       const auto sample_left_at = [&](size_t target_idx,
                                       int64_t* out_k) -> bool {
         if (!left.HasColumnarOnly()) {
-          const Value& v = left.rows[target_idx][left_columns[0]];
+          const Value& v = left.InMemoryRows()[target_idx][left_columns[0]];
           if (v.IsNull()) {
             return false;
           }
@@ -3608,7 +3612,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       col_right_row.values_.resize(right_width);
       const auto sample_left_row = [&](size_t target_idx) -> const Row* {
         if (!left.HasColumnarOnly()) {
-          return &left.rows[target_idx];
+          return &left.InMemoryRows()[target_idx];
         }
         size_t rem = target_idx;
         for (const auto& ch : left.columnar->chunks) {
@@ -3689,13 +3693,15 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   std::shared_ptr<QueryMemoryCharge> group_capacity_charge;
   if (all_direct_group_keys && !right_only_group_keys &&
       deferred_left_probe == nullptr && !left.HasSpill() &&
-      !left.HasColumnarOnly() && left.rows.size() >= 32768) {
+      !left.HasColumnarOnly() && left.InMemoryRows().size() >= 32768) {
     // Estimate high-cardinality probe keys from a small, distributed sample.
     // Only capacity depends on this estimate: collisions, repeated keys and
     // build-side multiplicity still go through the normal equality checks.
     std::array<uint64_t, 1024> hashes{};
     for (size_t sample = 0; sample < hashes.size(); ++sample) {
-      const auto& row = left.rows[(sample * left.rows.size()) / hashes.size()];
+      const auto& row =
+          left.InMemoryRows()[(sample * left.InMemoryRows().size()) /
+                              hashes.size()];
       uint64_t hash = 0x9e3779b97f4a7c15ULL;
       for (const auto& shape : key_shapes) {
         const auto column = static_cast<size_t>(shape.direct_column);
@@ -3711,7 +3717,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         std::unique(hashes.begin(), hashes.end()) - hashes.begin());
     if (distinct >= (hashes.size() * 4) / 5) {
       const size_t capacity =
-          std::min<size_t>(262144, (left.rows.size() / workers) + 1);
+          std::min<size_t>(262144, (left.InMemoryRows().size() / workers) + 1);
       // Include open-addressing slack and the group-vector storage. Raw
       // aggregate blocks retain their existing incremental allocation path.
       const size_t bytes = workers * capacity *
@@ -3832,8 +3838,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       }
       const int64_t bkey = AddJoinKeyBias(
           IntegerJoinKey(*row_ptr, right_columns[0]), right_key_offsets[0]);
-      if (!on_row(static_cast<uint32_t>(row_ptr - right_ptr->rows.data()),
-                  bkey)) {
+      if (!on_row(
+              static_cast<uint32_t>(row_ptr - right_ptr->InMemoryRows().data()),
+              bkey)) {
         return;
       }
     }
@@ -3890,8 +3897,9 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                                         right_key_offsets[0]);
       const int64_t k1 = AddJoinKeyBias(IntegerJoinKey(row, right_columns[1]),
                                         right_key_offsets[1]);
-      if (!on_row(static_cast<uint32_t>(row_ptr - right_ptr->rows.data()),
-                  PackFusedInt32Pair(k0, k1))) {
+      if (!on_row(
+              static_cast<uint32_t>(row_ptr - right_ptr->InMemoryRows().data()),
+              PackFusedInt32Pair(k0, k1))) {
         return;
       }
     }
@@ -3939,14 +3947,16 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                !row.values_[*raw_aggregates.count_right_column].IsNull())
                   ? 1
                   : 0;
-          on_bulk(static_cast<uint32_t>(row_ptr - right_ptr->rows.data()), bkey,
-                  add);
+          on_bulk(
+              static_cast<uint32_t>(row_ptr - right_ptr->InMemoryRows().data()),
+              bkey, add);
         }
       };
-      if (!left.HasSpill() && !left.HasColumnarOnly() && !left.rows.empty()) {
+      if (!left.HasSpill() && !left.HasColumnarOnly() &&
+          !left.InMemoryRows().empty()) {
         int64_t min_k = std::numeric_limits<int64_t>::max();
         int64_t max_k = std::numeric_limits<int64_t>::min();
-        for (const Row& lrow : left.rows) {
+        for (const Row& lrow : left.InMemoryRows()) {
           if (HasNullKey(lrow, left_columns)) {
             continue;
           }
@@ -3960,7 +3970,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
                                 static_cast<uint64_t>(min_k) + 1ULL;
           if (span <= 2'000'000ULL &&
               span <=
-                  (static_cast<uint64_t>(left.rows.size()) * 8ULL) + 1024ULL) {
+                  (static_cast<uint64_t>(left.InMemoryRows().size()) * 8ULL) +
+                      1024ULL) {
             dense_bulk_min = min_k;
             dense_bulk_counts.resize(static_cast<size_t>(span));
             use_dense_bulk = true;
@@ -4345,7 +4356,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
             }
             composite_buckets->emplace(
                 EncodeCompositeIntKey(row, right_columns, &right_key_offsets),
-                static_cast<uint32_t>(row_ptr - right_ptr->rows.data()));
+                static_cast<uint32_t>(row_ptr -
+                                      right_ptr->InMemoryRows().data()));
           }
         }
       }
@@ -4359,7 +4371,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         }
         key_buckets->emplace(
             EncodeJoinKey(row, right_columns, &right_key_offsets),
-            static_cast<uint32_t>(row_ptr - right_ptr->rows.data()));
+            static_cast<uint32_t>(row_ptr - right_ptr->InMemoryRows().data()));
       }
     }
   };
@@ -4379,7 +4391,7 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
           nullptr) {
     std::vector<uint64_t> prefix_weight(total_left + 1, 0);
     for (size_t ri = 0; ri < total_left; ++ri) {
-      const Row& lr = left.rows[ri];
+      const Row& lr = left.InMemoryRows()[ri];
       uint64_t w = 1;
       if (!HasNullKey(lr, left_columns)) {
         const auto [first, last] = key_buckets->equal_range(
@@ -4574,8 +4586,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     }
     for (const Row* row_ptr : build_rows) {
       if (!HasNullKey(*row_ptr, right_columns)) {
-        RETURN_IF_FAIL(
-            on_idx(static_cast<uint32_t>(row_ptr - right_ptr->rows.data())));
+        RETURN_IF_FAIL(on_idx(
+            static_cast<uint32_t>(row_ptr - right_ptr->InMemoryRows().data())));
       }
     }
     return Status::kSuccess;
@@ -4585,13 +4597,14 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
       right_row_gid.assign(layout.right_row_count, kInvalidGid);
       FusedGroup g;
       g.rep_left = (deferred_left_probe != nullptr || left.HasColumnarOnly() ||
-                    left.rows.empty())
+                    left.InMemoryRows().empty())
                        ? nullptr
-                       : left.rows.data();
+                       : left.InMemoryRows().data();
       g.rep_right_idx =
           right_col_only
               ? 0U
-              : static_cast<uint32_t>(build_rows[0] - right_ptr->rows.data());
+              : static_cast<uint32_t>(build_rows[0] -
+                                      right_ptr->InMemoryRows().data());
       pre_groups.push_back(std::move(g));
       RETURN_IF_FAIL(for_each_build_nonnull_idx([&](uint32_t r_idx) -> Status {
         right_row_gid[r_idx] = 0;
@@ -5013,11 +5026,11 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
   if (use_shared_direct_gid && single_double_sum && integer_key &&
       build_int_keys_unique && deferred_left_probe == nullptr &&
       !left.HasColumnarOnly() &&
-      left.rows.size() <= SIZE_MAX / sizeof(OrderedSumInput)) {
-    ordered_sum_charge =
-        TryReserveQueryMemory(left.rows.size() * sizeof(OrderedSumInput));
+      left.InMemoryRows().size() <= SIZE_MAX / sizeof(OrderedSumInput)) {
+    ordered_sum_charge = TryReserveQueryMemory(left.InMemoryRows().size() *
+                                               sizeof(OrderedSumInput));
     if (ordered_sum_charge) {
-      ordered_sum_inputs.resize(left.rows.size());
+      ordered_sum_inputs.resize(left.InMemoryRows().size());
     }
   }
   const auto accumulate_preassigned_pair = [&](size_t w, Row& scratch,
@@ -5072,8 +5085,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
     if (ordered_sum_charge) {
       // Unique build keys produce at most one entry for this input row.
       // Publish by input position, independently of morsel scheduling.
-      auto& item =
-          ordered_sum_inputs[static_cast<size_t>(&left_row - left.rows.data())];
+      auto& item = ordered_sum_inputs[static_cast<size_t>(
+          &left_row - left.InMemoryRows().data())];
       bool is_null = false;
       RETURN_IF_FAIL(eval_pair_double(raw_aggregates.raw_slot_origin[0],
                                       scratch, &left_row, right_row,
