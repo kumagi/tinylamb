@@ -1907,10 +1907,8 @@ TEST(BytecodeTest, FilterContextXorDoesNotIntroduceNotOnNonBoolInt64) {
   if (!compiled.has_value()) {
     FAIL() << "expected compiled bytecode";
   }
-  ASSIGN_OR_ASSERT_FAIL(Value, ast_val, expr->TryEvaluate(row, schema));
-  ASSIGN_OR_ASSERT_FAIL(Value, vm_val, compiled->TryEvaluateRow(row));
-  EXPECT_EQ(vm_val, ast_val);
-  EXPECT_EQ(vm_val, Value(int64_t{0}));
+  EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
+  EXPECT_FALSE(compiled->TryEvaluateRow(row).HasValue());
 }
 
 TEST(BytecodeTest, FilterOrderingDoesNotReorderThrowingNotBehindFalse) {
@@ -2455,14 +2453,25 @@ TEST(BytecodeTest, ColumnarBatchFallbackCoversXorDistinctAndRowFastOps) {
 
   // Multi-op expressions exercise the per-row columnar interpreter loop.
   for (BinaryOperation bop :
-       {BinaryOperation::kXor, BinaryOperation::kIsDistinctFrom,
-        BinaryOperation::kIsNotDistinctFrom, BinaryOperation::kEquals,
-        BinaryOperation::kLessThan, BinaryOperation::kModulo}) {
+       {BinaryOperation::kIsDistinctFrom, BinaryOperation::kIsNotDistinctFrom,
+        BinaryOperation::kEquals, BinaryOperation::kLessThan,
+        BinaryOperation::kModulo}) {
     const Expression lhs =
         BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAdd,
                             ConstantValueExp(Value(int64_t{0})));
     EXPECT_NE(run_batch(BinaryExpressionExp(lhs, bop, ColumnValueExp("d")), 2),
               BytecodeProgram::FastEval::kError);
+  }
+  {
+    const Expression lhs =
+        BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{7})));
+    const Expression rhs =
+        BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(1.5)));
+    EXPECT_NE(
+        run_batch(BinaryExpressionExp(lhs, BinaryOperation::kXor, rhs), 2),
+        BytecodeProgram::FastEval::kError);
   }
   for (UnaryOperation uop :
        {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue,
@@ -2796,6 +2805,66 @@ TEST(BytecodeTest, BytesLengthAndCharLengthMatchAst) {
     EXPECT_EQ(batch_out.ValueAt(1), Value(int64_t{3})) << fn;
     EXPECT_TRUE(batch_out.ValueAt(2).IsNull()) << fn;
   }
+}
+
+TEST(BytecodeTest, LogicalBinaryOpsRejectNonBoolInBytecodeAndBatch) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  DataChunk chunk(schema, 2);
+  chunk.Append(Row({Value(int64_t{1})}), RowPosition());
+  chunk.Append(Row({Value(int64_t{2})}), RowPosition());
+
+  for (BinaryOperation op :
+       {BinaryOperation::kAnd, BinaryOperation::kOr, BinaryOperation::kXor}) {
+    const Expression expr = BinaryExpressionExp(ColumnValueExp("a"), op,
+                                                ConstantValueExp(Value(true)));
+    const auto prog = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(prog.has_value());
+
+    const auto ast_bad = expr->TryEvaluate(Row({Value(int64_t{2})}), schema);
+    const auto vm_bad = prog->TryEvaluateRow(Row({Value(int64_t{2})}));
+    const auto batch_bad = prog->TryEvaluateBatch(chunk);
+
+    EXPECT_FALSE(ast_bad.HasValue());
+    EXPECT_FALSE(vm_bad.HasValue());
+    EXPECT_FALSE(batch_bad.HasValue());
+  }
+}
+
+TEST(BytecodeTest, DoubleArithmeticFiniteOverflowMatchesAstInBytecode) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kDouble), Column("y", ValueType::kDouble)});
+  DataChunk chunk(schema, 2);
+  chunk.Append(Row({Value(1.0), Value(2.0)}), RowPosition());
+  chunk.Append(Row({Value(1e308), Value(1e308)}), RowPosition());
+
+  const Expression add_expr = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ColumnValueExp("y"));
+  const auto prog = BytecodeCompiler::Compile(add_expr, schema);
+  ASSERT_TRUE(prog.has_value());
+
+  const auto ast_ovf =
+      add_expr->TryEvaluate(Row({Value(1e308), Value(1e308)}), schema);
+  const auto vm_ovf = prog->TryEvaluateRow(Row({Value(1e308), Value(1e308)}));
+  const auto batch_ovf = prog->TryEvaluateBatch(chunk);
+
+  ASSERT_FALSE(ast_ovf.HasValue());
+  EXPECT_EQ(ast_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(vm_ovf.HasValue());
+  EXPECT_EQ(vm_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(batch_ovf.HasValue());
+  EXPECT_EQ(batch_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST(BytecodeTest, CaseDateVarcharCoercionMatchesAstInBytecode) {
+  const Schema schema("t", {Column("flag", ValueType::kInt64)});
+  const Value d1 = Value::DateFromDays(ParseDateDays("2024-01-01"));
+  const Expression case_expr =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(d1)}},
+                        ConstantValueExp(Value("2024-06-01")));
+
+  const auto compiled = BytecodeCompiler::Compile(case_expr, schema);
+
+  EXPECT_FALSE(compiled.has_value());
 }
 
 }  // namespace tinylamb

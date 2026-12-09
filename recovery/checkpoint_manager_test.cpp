@@ -814,5 +814,51 @@ TEST_F(CheckpointManagerTest,
   EXPECT_EQ(cm_->WriteCheckpoint().GetStatus(), Status::kIOError);
 }
 
+TEST_F(CheckpointManagerTest,
+       WatchdogDoesNotRepeatCheckpointsWhenPinnedAndIdle) {
+  Transaction pinner = tm_->Begin();
+  ASSERT_TRUE(pinner.AddWriteSet(RowPosition(7, 0), "before"));
+  ASSERT_SUCCESS(
+      pinner.UpdateLog(7, 0, std::string(64, 'a'), std::string(64, 'b'))
+          .GetStatus());
+
+  for (int i = 0; i < 8; ++i) {
+    Transaction t = tm_->Begin();
+    const RowPosition rp(8, static_cast<slot_t>(i));
+    ASSERT_TRUE(t.AddWriteSet(rp, "old"));
+    ASSERT_SUCCESS(
+        t.UpdateLog(8, static_cast<slot_t>(i), "old", std::string(128, 'x'))
+            .GetStatus());
+    ASSERT_EQ(t.RegisterVersionWrite(rp, "old", "new"), Status::kSuccess);
+    ASSERT_SUCCESS(t.PreCommit());
+  }
+  ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
+
+  CheckpointManager watchdog(prefix_ + "_pinned_idle.db.last_checkpoint",
+                             tm_.get(), pm_->GetPool(), 1);
+  watchdog.SetWalLagCheckpointBytesForTest(256);
+  watchdog.Start();
+
+  for (int wait_ms = 0;
+       wait_ms < 5000 && watchdog.WorkerCheckpointsForTest() == 0;
+       wait_ms += 50) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_EQ(watchdog.WorkerCheckpointsForTest(), 1U);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+  EXPECT_EQ(watchdog.WorkerCheckpointsForTest(), 1U);
+
+  ASSERT_SUCCESS(pinner.Abort());
+  ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
+  for (int wait_ms = 0;
+       wait_ms < 5000 && watchdog.WorkerCheckpointsForTest() < 2U;
+       wait_ms += 50) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_GE(watchdog.WorkerCheckpointsForTest(), 2U);
+  watchdog.Stop();
+}
+
 }  // namespace
 }  // namespace tinylamb

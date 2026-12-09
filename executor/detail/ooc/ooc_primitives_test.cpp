@@ -1835,5 +1835,52 @@ TEST(OocPrimitivesTest, SpillableStoreSpillsOnArbiterReclaimRequest) {
   budget.ResetForTest(0);
 }
 
+TEST(OocPrimitivesSorterTest,
+     FinalMergeAdvanceFailureRestoresStreamCursorForRetry) {
+  TempDirGuard dir("ooc_sorter_advance_retry");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetTestKnobs();
+
+  ExternalSorter sorter(ExternalSorter::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 24ULL << 10,
+      .keys = {OocSortKey{.column_index = 0, .ascending = true}},
+      .force_spill = true,
+  });
+  constexpr int64_t kRows = 160;
+  for (int64_t i = kRows - 1; i >= 0; --i) {
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+  ASSERT_TRUE(sorter.Spilled());
+
+  std::vector<int64_t> emitted;
+  bool injected_hit = false;
+  budget.SetTestSpillIoFailCountdown(1);
+  while (true) {
+    Row row;
+    StatusOr<bool> st = sorter.NextRow(&row);
+    if (!st.HasValue()) {
+      ASSERT_EQ(st.GetStatus().GetCode(), StatusCode::kIOError);
+      injected_hit = true;
+      budget.SetTestSpillIoFailCountdown(0);
+      continue;
+    }
+    if (!st.Value()) {
+      break;
+    }
+    emitted.push_back(row[0].AsInt64());
+  }
+  budget.SetTestSpillIoFailCountdown(0);
+
+  EXPECT_TRUE(injected_hit);
+  ASSERT_EQ(emitted.size(), static_cast<size_t>(kRows));
+  for (int64_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(emitted[static_cast<size_t>(i)], i);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

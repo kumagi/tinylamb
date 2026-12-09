@@ -1130,8 +1130,25 @@ Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
   if (!stream->row_stream.has_value()) {
     stream->row_stream.emplace(stream->reader.get());
   }
+  RETURN_IF_FAIL(stream->reader->Open());
+  const uint64_t saved_offset = stream->reader->Offset();
+  const RowBlockStreamReader saved_row_stream = *stream->row_stream;
+  bool committed = false;
+  struct RollbackGuard {
+    MergeStream* s;
+    uint64_t offset;
+    const RowBlockStreamReader* row_stream;
+    bool* committed;
+    ~RollbackGuard() {
+      if (!*committed) {
+        s->row_stream = *row_stream;
+        (void)s->reader->Seek(offset);
+      }
+    }
+  } rollback_guard{stream, saved_offset, &saved_row_stream, &committed};
   Row next;
   ASSIGN_OR_RETURN(bool, has_more, stream->row_stream->NextRow(&next));
+  committed = true;
   if (!has_more) {
     stream->current_row = Row();
     stream->has_row = false;

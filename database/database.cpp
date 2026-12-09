@@ -156,28 +156,90 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
   };
   std::vector<ViewSqlTok> toks;
   size_t i = 0;
+  const auto scan_triple_quoted = [&](char q, bool is_raw) {
+    i += 3;
+    while (i < sql.size()) {
+      if (!is_raw && sql[i] == '\\' && i + 1 < sql.size()) {
+        i += 2;
+        continue;
+      }
+      if (sql[i] == q) {
+        size_t run = 0;
+        while (i + run < sql.size() && sql[i + run] == q) {
+          ++run;
+        }
+        if (run >= 3) {
+          i += (run <= 5) ? run : 3;
+          break;
+        }
+        i += run;
+        continue;
+      }
+      ++i;
+    }
+    toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kLiteral, .text = {}});
+  };
+  const auto scan_quoted_string = [&](char q, bool is_raw) {
+    ++i;
+    while (i < sql.size()) {
+      if (!is_raw && sql[i] == '\\' && i + 1 < sql.size()) {
+        i += 2;
+        continue;
+      }
+      if (sql[i++] == q) {
+        if (!is_raw && i < sql.size() && sql[i] == q) {
+          ++i;
+        } else {
+          break;
+        }
+      }
+    }
+    toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kLiteral, .text = {}});
+  };
   while (i < sql.size()) {
     const char c = sql[i];
     if (std::isspace(static_cast<unsigned char>(c)) != 0) {
       ++i;
       continue;
     }
-    if (c == '\'') {
-      ++i;
-      while (i < sql.size()) {
-        if (sql[i] == '\\' && i + 1 < sql.size()) {
-          i += 2;
-          continue;
-        }
-        if (sql[i++] == '\'') {
-          if (i < sql.size() && sql[i] == '\'') {
-            ++i;
-          } else {
-            break;
-          }
+    if (c == 'r' || c == 'R' || c == 'b' || c == 'B') {
+      size_t p = i;
+      bool has_r = false;
+      bool has_b = false;
+      while (p < sql.size() && p - i < 2) {
+        const char ch = sql[p];
+        if ((ch == 'r' || ch == 'R') && !has_r) {
+          has_r = true;
+          ++p;
+        } else if ((ch == 'b' || ch == 'B') && !has_b) {
+          has_b = true;
+          ++p;
+        } else {
+          break;
         }
       }
-      toks.push_back(ViewSqlTok{.kind = ViewSqlTokKind::kLiteral, .text = {}});
+      if (p < sql.size() && (sql[p] == '\'' || sql[p] == '"')) {
+        const char q = sql[p];
+        i = p;
+        if (i + 2 < sql.size() && sql[i + 1] == q && sql[i + 2] == q) {
+          scan_triple_quoted(q, has_r);
+        } else {
+          scan_quoted_string(q, has_r);
+        }
+        continue;
+      }
+    }
+    if (c == '\'') {
+      if (i + 2 < sql.size() && sql[i + 1] == '\'' && sql[i + 2] == '\'') {
+        scan_triple_quoted('\'', /*is_raw=*/false);
+      } else {
+        scan_quoted_string('\'', /*is_raw=*/false);
+      }
+      continue;
+    }
+    if (c == '"' && i + 2 < sql.size() && sql[i + 1] == '"' &&
+        sql[i + 2] == '"') {
+      scan_triple_quoted('"', /*is_raw=*/false);
       continue;
     }
     if (c == '"' || c == '`') {

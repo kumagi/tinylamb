@@ -21,6 +21,7 @@ TL_OUT = OUT_ROOT / "tinylamb"
 DD_OUT = OUT_ROOT / "duckdb"
 
 PY_BIN = Path(sys.executable)
+COMPARISON_DIR = Path(os.environ.get("COMPARISON_DIR", str(Path(__file__).resolve().parents[2])))
 TL_CMP = Path(os.environ.get("TINYLAMB_TPCDS_COMPARE", str(BASE / "bin/v4/tinylamb_tpcds_compare")))
 TL_SRV = Path(os.environ.get("TINYLAMB_SERVER", str(BASE / "bin/v4/tinylamb_server")))
 TMP_DIR = BASE / "sf_scaling_12/tmp"
@@ -53,16 +54,15 @@ def _init_runtime(threads: int):
     os.environ["LD_LIBRARY_PATH"] = str(BASE / "bin") + (
         ":" + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""
     )
-    os.environ["TINYLAMB_GOOGLESQL_BIN"] = str(BASE / "bin/execute_query")
+    os.environ.setdefault("TINYLAMB_GOOGLESQL_BIN", str(BASE / "bin/execute_query"))
     os.environ["TINYLAMB_MEMORY_LIMIT_BYTES"] = "25769803776"
     os.environ["TINYLAMB_COLUMNAR_CACHE_BYTES"] = "25769803776"
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     os.environ["TINYLAMB_TEMP"] = str(TMP_DIR)
     os.environ["TMPDIR"] = str(TMP_DIR)
-    if str(BASE) not in sys.path:
-        sys.path.insert(0, str(BASE))
-    if str(BASE / "comparison") not in sys.path:
-        sys.path.insert(0, str(BASE / "comparison"))
+    for p in (COMPARISON_DIR, BASE, BASE / "comparison"):
+        if str(p) not in sys.path:
+            sys.path.insert(0, str(p))
     import duckdb as _duckdb
     import tpcds as _tpcds
     import analytics_bench as _ab
@@ -370,7 +370,7 @@ def main():
                 if tmp_out.exists():
                     shutil.rmtree(tmp_out)
                 cmd = [
-                    str(PY_BIN), str(BASE / "comparison/analytics_bench.py"),
+                    str(PY_BIN), str(COMPARISON_DIR / "analytics_bench.py"),
                     "--output", str(tmp_out), "--scale", str(sf),
                     "--engines", eng,
                     "--threads", str(THREADS), "--read-workers", str(THREADS),
@@ -404,7 +404,7 @@ def main():
             shutil.rmtree(cbi_dir)
         print(f"[{THREADS}T:cloud_bi] Running 4 Cloud/BI suites TL+DD...", flush=True)
         subprocess.run(
-            [str(PY_BIN), str(BASE / "comparison/cloud_bi_bench.py"),
+            [str(PY_BIN), str(COMPARISON_DIR / "cloud_bi_bench.py"),
              "--output", str(cbi_dir), "--engines", "tinylamb", "duckdb",
              "--threads", str(THREADS), "--repeats", "3", "--server", str(TL_SRV)],
             check=True, env=os.environ,

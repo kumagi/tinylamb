@@ -633,5 +633,57 @@ TEST(TlcsCompressionTest, FrontDictRejectsLcpChainExpansionBomb) {
                                              kDictSize, "a", &matches));
 }
 
+TEST(TlcsCompressionTest,
+     ZstdLargeFrameScopedChargesAndReleasesColumnarBudget) {
+  if (!HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is disabled";
+  }
+  const size_t large_len = kMaxRetainedZstdScratchBytes * 2U;
+  std::vector<uint8_t> payload(large_len);
+  for (size_t i = 0; i < large_len; ++i) {
+    payload[i] = static_cast<uint8_t>((i / 64U) & 0xFFU);
+  }
+  std::vector<uint8_t> frame_bytes;
+  ASSERT_TRUE(TryCompressZstdFrame(payload, /*inner_tag=*/7, /*inner_subtag=*/3,
+                                   /*level=*/1, &frame_bytes));
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t prev_col_limit = budget.ColumnarPoolLimit();
+  struct RestoreLimit {
+    ProcessMemoryBudget* b;
+    size_t prev;
+    ~RestoreLimit() { b->SetColumnarPoolLimitForTest(prev); }
+  } restore{&budget, prev_col_limit};
+
+  const size_t baseline = budget.ColumnarUsed();
+  {
+    uint8_t tag = 0;
+    uint8_t subtag = 0;
+    ZstdDecodedFrame decoded;
+    ASSERT_TRUE(
+        DecompressZstdFrameScoped(frame_bytes, &tag, &subtag, &decoded));
+    EXPECT_EQ(tag, 7U);
+    EXPECT_EQ(subtag, 3U);
+    EXPECT_NE(decoded.owned_buf, nullptr);
+    EXPECT_EQ(decoded.payload.size(), large_len);
+    EXPECT_EQ(std::memcmp(decoded.payload.data(), payload.data(), large_len),
+              0);
+    EXPECT_GE(budget.ColumnarUsed(), baseline + large_len);
+  }
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+
+  budget.SetColumnarPoolLimitForTest(baseline + 1024U);
+  {
+    uint8_t tag = 0;
+    uint8_t subtag = 0;
+    ZstdDecodedFrame decoded;
+    EXPECT_FALSE(
+        DecompressZstdFrameScoped(frame_bytes, &tag, &subtag, &decoded));
+    EXPECT_EQ(decoded.owned_buf, nullptr);
+    EXPECT_TRUE(decoded.payload.empty());
+  }
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+}
+
 }  // namespace
 }  // namespace tinylamb::tlcs_compression

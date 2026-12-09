@@ -183,14 +183,24 @@ Expression BindColumnQualifiedFieldReads(
       return expr;
     }
     std::vector<std::string> segments;
-    {
-      std::string remainder = name.schema.substr(
-          first_dot == std::string::npos ? name.schema.size() : first_dot + 1);
-      if (!remainder.empty()) {
-        segments.push_back(std::move(remainder));
+    auto push_dot_segments = [&segments](std::string_view text) {
+      while (!text.empty()) {
+        const size_t dot = text.find('.');
+        std::string_view part =
+            dot == std::string_view::npos ? text : text.substr(0, dot);
+        if (!part.empty()) {
+          segments.emplace_back(part);
+        }
+        if (dot == std::string_view::npos) {
+          break;
+        }
+        text.remove_prefix(dot + 1);
       }
-      segments.push_back(name.name);
+    };
+    if (first_dot != std::string::npos) {
+      push_dot_segments(std::string_view(name.schema).substr(first_dot + 1));
     }
+    push_dot_segments(name.name);
     Expression current = ColumnValueExp(ColumnName(it->second, head));
     for (const std::string& segment : segments) {
       current = FunctionCallExp(
@@ -198,6 +208,71 @@ Expression BindColumnQualifiedFieldReads(
           {std::move(current), ConstantValueExp(Value(std::string(segment)))});
     }
     return current;
+  }
+  if (expr->Type() == TypeTag::kAggregateExp) {
+    const auto& agg = expr->AsAggregateExpression();
+    bool changed = false;
+    auto map_sub = [&](const Expression& sub) -> Expression {
+      if (!sub) {
+        return sub;
+      }
+      Expression mapped = BindColumnQualifiedFieldReads(
+          sub, col_table_map, ambiguous_column_name, col_types, relations,
+          proto_value_relations);
+      if (mapped && sub->ToString() != mapped->ToString()) {
+        changed = true;
+      }
+      return mapped;
+    };
+    Expression child = map_sub(agg.Child());
+    Expression where_filter = map_sub(agg.WhereFilter());
+    Expression having_cond = map_sub(agg.HavingCondition());
+    Expression secondary = map_sub(agg.SecondaryArg());
+    std::vector<WindowOrderTerm> inner_order = agg.InnerOrderBy();
+    for (WindowOrderTerm& term : inner_order) {
+      term.expression = map_sub(term.expression);
+    }
+    std::vector<Expression> trailing;
+    trailing.reserve(agg.TrailingArgs().size());
+    for (const Expression& arg : agg.TrailingArgs()) {
+      trailing.push_back(map_sub(arg));
+    }
+    std::vector<Expression> inner_group;
+    inner_group.reserve(agg.InnerGroupBy().size());
+    for (const Expression& g : agg.InnerGroupBy()) {
+      inner_group.push_back(map_sub(g));
+    }
+    if (!changed) {
+      return expr;
+    }
+    auto fresh = std::make_shared<AggregateExpression>(
+        agg.GetType(), std::move(child), agg.Distinct());
+    fresh->SetNullHandling(agg.GetNullHandling());
+    if (agg.Having() != AggregateHavingModifier::kNone) {
+      fresh->SetHaving(agg.Having(), std::move(having_cond));
+    }
+    if (!inner_order.empty()) {
+      fresh->SetInnerOrderBy(std::move(inner_order));
+    }
+    if (agg.InnerLimit().has_value()) {
+      fresh->SetInnerLimit(agg.InnerLimit());
+    }
+    if (secondary) {
+      fresh->SetSecondaryArg(std::move(secondary));
+    }
+    if (!trailing.empty()) {
+      fresh->SetTrailingArgs(std::move(trailing));
+    }
+    if (where_filter) {
+      fresh->SetWhereFilter(std::move(where_filter));
+    }
+    if (!agg.ArrayElementSqlType().empty()) {
+      fresh->SetArrayElementSqlType(agg.ArrayElementSqlType());
+    }
+    if (!inner_group.empty()) {
+      fresh->SetInnerGroupBy(std::move(inner_group));
+    }
+    return fresh;
   }
   std::vector<Expression> children = ExpressionChildren(expr);
   bool changed = false;
@@ -257,6 +332,71 @@ Expression BindFieldPaths(
       remaining = remaining.substr(dot + 1);
     }
     return current;
+  }
+  if (exp->Type() == TypeTag::kAggregateExp) {
+    const auto& agg = exp->AsAggregateExpression();
+    bool changed = false;
+    auto map_sub = [&](const Expression& sub) -> Expression {
+      if (!sub) {
+        return sub;
+      }
+      Expression mapped = BindFieldPaths(
+          sub, col_table_map, ambiguous_column_name, col_types, relations);
+      if (mapped) {
+        changed = true;
+        return mapped;
+      }
+      return sub;
+    };
+    Expression child = map_sub(agg.Child());
+    Expression where_filter = map_sub(agg.WhereFilter());
+    Expression having_cond = map_sub(agg.HavingCondition());
+    Expression secondary = map_sub(agg.SecondaryArg());
+    std::vector<WindowOrderTerm> inner_order = agg.InnerOrderBy();
+    for (WindowOrderTerm& term : inner_order) {
+      term.expression = map_sub(term.expression);
+    }
+    std::vector<Expression> trailing;
+    trailing.reserve(agg.TrailingArgs().size());
+    for (const Expression& arg : agg.TrailingArgs()) {
+      trailing.push_back(map_sub(arg));
+    }
+    std::vector<Expression> inner_group;
+    inner_group.reserve(agg.InnerGroupBy().size());
+    for (const Expression& g : agg.InnerGroupBy()) {
+      inner_group.push_back(map_sub(g));
+    }
+    if (!changed) {
+      return nullptr;
+    }
+    auto fresh = std::make_shared<AggregateExpression>(
+        agg.GetType(), std::move(child), agg.Distinct());
+    fresh->SetNullHandling(agg.GetNullHandling());
+    if (agg.Having() != AggregateHavingModifier::kNone) {
+      fresh->SetHaving(agg.Having(), std::move(having_cond));
+    }
+    if (!inner_order.empty()) {
+      fresh->SetInnerOrderBy(std::move(inner_order));
+    }
+    if (agg.InnerLimit().has_value()) {
+      fresh->SetInnerLimit(agg.InnerLimit());
+    }
+    if (secondary) {
+      fresh->SetSecondaryArg(std::move(secondary));
+    }
+    if (!trailing.empty()) {
+      fresh->SetTrailingArgs(std::move(trailing));
+    }
+    if (where_filter) {
+      fresh->SetWhereFilter(std::move(where_filter));
+    }
+    if (!agg.ArrayElementSqlType().empty()) {
+      fresh->SetArrayElementSqlType(agg.ArrayElementSqlType());
+    }
+    if (!inner_group.empty()) {
+      fresh->SetInnerGroupBy(std::move(inner_group));
+    }
+    return fresh;
   }
   std::vector<Expression> children = ExpressionChildren(exp);
   bool changed = false;
@@ -765,6 +905,13 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
       where_ = std::move(mapped);
     }
   }
+  {
+    Expression mapped = BindFieldPaths(
+        qualify_, col_table_map, ambiguous_column_name, col_types, relations);
+    if (mapped) {
+      qualify_ = std::move(mapped);
+    }
+  }
   for (OuterJoinEdge& edge : outer_joins_) {
     Expression mapped =
         BindFieldPaths(edge.on_condition, col_table_map, ambiguous_column_name,
@@ -855,6 +1002,16 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
           }
         }
       }
+    }
+    if (order) {
+      if (Expression mapped =
+              BindFieldPaths(order, col_table_map, ambiguous_column_name,
+                             col_types, relations)) {
+        order = std::move(mapped);
+      }
+      order = BindColumnQualifiedFieldReads(order, col_table_map,
+                                            ambiguous_column_name, col_types,
+                                            relations, proto_value_relations);
     }
     const Status order_status = ResolveExpression(
         order, col_table_map, ambiguous_column_name, relations, all_cols,

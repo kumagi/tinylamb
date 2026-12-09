@@ -247,10 +247,15 @@ bool IsKeyOnlyHavingConjunct(const Expression& conjunct,
   if (!conjunct) {
     return false;
   }
-  if (ContainsAggregate(conjunct) || ContainsQuery(conjunct)) {
+  if (ContainsAggregate(conjunct) || ContainsQuery(conjunct) ||
+      ContainsVolatileCall(conjunct)) {
     return false;
   }
-  for (const ColumnName& column : conjunct->TouchedColumns()) {
+  const auto touched = conjunct->TouchedColumns();
+  if (touched.empty()) {
+    return false;
+  }
+  for (const ColumnName& column : touched) {
     bool is_key = false;
     for (const Expression& key : resolved.GroupBy()) {
       if (!key || key->Type() != TypeTag::kColumnValue) {

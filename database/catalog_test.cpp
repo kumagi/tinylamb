@@ -1549,6 +1549,39 @@ TEST_F(CatalogTest, RenameColumnAllowsDerivedTableOutputAliasInView) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(CatalogTest, RenameGuardHandlesTripleQuotedStringLiteralsInView) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema sq_schema("tq_single_tbl", {Column("a", ValueType::kInt64),
+                                     Column("b", ValueType::kInt64)});
+  Schema dq_schema("tq_double_tbl", {Column("c", ValueType::kInt64)});
+  Schema raw_schema("tq_raw_tbl", {Column("d", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, sq_schema).GetStatus());
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, dq_schema).GetStatus());
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, raw_schema).GetStatus());
+
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_tq_single",
+      "SELECT '''it's complicated''' AS s, a FROM tq_single_tbl"));
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_tq_double",
+      R"(SELECT """say "hi" here""" AS s, c FROM tq_double_tbl)"));
+  ASSERT_SUCCESS(rs_->PutViewDefinition(
+      ctx, "v_tq_raw", R"(SELECT r'''C:\''' AS s, d FROM tq_raw_tbl)"));
+
+  EXPECT_EQ(rs_->RenameTable(ctx, "tq_single_tbl", "tq_single_tbl2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameColumn(ctx, "tq_single_tbl", "a", "a2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameTable(ctx, "tq_double_tbl", "tq_double_tbl2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameColumn(ctx, "tq_double_tbl", "c", "c2"),
+            Status::kConflicts);
+  EXPECT_EQ(rs_->RenameTable(ctx, "tq_raw_tbl", "tq_raw_tbl2"),
+            Status::kConflicts);
+  ASSERT_SUCCESS(rs_->RenameColumn(ctx, "tq_single_tbl", "b", "b2"));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 TEST_F(CatalogTest, ViewNameDoesNotCollideWithViewIndexKey) {
   TransactionContext ctx = rs_->BeginContext();
   const std::string tricky_name("\x01__index", 8);

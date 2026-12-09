@@ -104,7 +104,8 @@ bool KeywordAt(std::string_view sql, size_t pos, std::string_view keyword) {
 bool SkipBindConstant(const Value& value) {
   return value.IsNull() || value.type == ValueType::kNull ||
          (value.type != ValueType::kInt64 && value.type != ValueType::kDouble &&
-          value.type != ValueType::kVarChar && value.type != ValueType::kDate);
+          value.type != ValueType::kVarChar && value.type != ValueType::kDate &&
+          !value.IsBytes());
 }
 
 // Visitor-synthesized function calls carry structural constant arguments
@@ -189,6 +190,10 @@ StatusOr<Expression> BindExpressionImpl(
                       "SQL template literal type mismatch: date "
                       "literal bound into a string slot");
       }
+      if (current.IsBytes() != parameter.IsBytes()) {
+        return Status(Status::kInvalidArgument,
+                      "SQL template literal type mismatch: bytes/non-bytes");
+      }
       // Only a VARCHAR literal can carry a text domain.  The cached
       // constant's domain must not be inherited by a rebound INT64/DOUBLE/
       // DATE value (e.g. after the DATE repair above), which would stamp a
@@ -199,6 +204,16 @@ StatusOr<Expression> BindExpressionImpl(
           parameter.type == ValueType::kVarChar
               ? expression->AsConstantValue().GetTextDomain()
               : TextDomain::kUnspecified;
+      if (domain == TextDomain::kTimestamp &&
+          parameter.type == ValueType::kVarChar) {
+        std::optional<std::string> normalized =
+            NormalizeTimestampText(std::string(parameter.value.varchar_value));
+        if (!normalized.has_value()) {
+          return Status(Status::kInvalidArgument,
+                        "SQL template invalid TIMESTAMP literal");
+        }
+        parameter = Value(std::move(*normalized));
+      }
       return std::make_shared<ConstantValue>(std::move(parameter), domain);
     }
     case TypeTag::kColumnValue:
@@ -950,9 +965,18 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
   result.fingerprint.reserve(sql.size());
   result.templatable = true;
   size_t i = 0;
+  // End offset in `sql` of the most recent non-whitespace, non-comment token,
+  // so typed string prefixes like `TIMESTAMP /*c*/ '...'` or `DATETIME --c\n
+  // '...'` are recognized across arbitrary comments.
+  size_t last_non_trivia_end = 0;
   while (i < sql.size()) {
     const auto c = static_cast<unsigned char>(sql[i]);
     const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
+    if (std::isspace(c) != 0) {
+      result.fingerprint.push_back(sql[i]);
+      ++i;
+      continue;
+    }
     if (c == '-' && next == '-') {
       while (i < sql.size() && sql[i] != '\n') {
         result.fingerprint.push_back(sql[i]);
@@ -1086,19 +1110,25 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
       // different value the second time.  Normalize at extraction so every
       // consumer observes the same value.  The normalization is idempotent,
       // so re-binding a cached constant stays correct.
-      // `quote_pos` is the opening quote; walk back over whitespace to the end
-      // of the preceding token, then inspect the 9-char keyword window.
-      size_t kw_end = quote_pos;
-      while (0 < kw_end &&
-             std::isspace(static_cast<unsigned char>(sql[kw_end - 1])) != 0) {
-        --kw_end;
-      }
+      // `last_non_trivia_end` points past the token immediately preceding the
+      // opening quote (skipping whitespace and comments).
+      const size_t kw_end =
+          (is_raw_prefix || is_bytes_prefix) ? 0 : last_non_trivia_end;
       // Case-insensitive: the visitor normalizes typed literals regardless
       // of keyword case (`timestamp '...'` included).  KeywordAt checks both
       // token boundaries, so `MY_TIMESTAMP '...'` / `1TIMESTAMP '...'` are not
       // mistaken for the bare keyword.
       const bool is_timestamp_kw =
           9 <= kw_end && KeywordAt(sql, kw_end - 9, "TIMESTAMP");
+      const bool is_datetime_kw =
+          8 <= kw_end && KeywordAt(sql, kw_end - 8, "DATETIME");
+      const bool is_time_kw = 4 <= kw_end && KeywordAt(sql, kw_end - 4, "TIME");
+      if (is_datetime_kw || is_time_kw) {
+        // DATETIME/TIME literals undergo leap-second folding and civil-time
+        // validation in the AST visitor; decline templating so every execution
+        // validates and normalizes verbatim.
+        result.templatable = false;
+      }
       if (is_timestamp_kw) {
         std::optional<std::string> normalized = NormalizeTimestampText(literal);
         if (!normalized.has_value()) {
@@ -1110,20 +1140,28 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           result.templatable = false;
           result.parameters.emplace_back(std::move(literal));
           result.fingerprint += "'?'";
+          last_non_trivia_end = i;
           continue;
         }
         literal = std::move(*normalized);
       }
-      result.parameters.emplace_back(std::move(literal));
+      if (is_bytes_prefix) {
+        result.parameters.push_back(Value::Bytes(std::move(literal)));
+      } else {
+        result.parameters.emplace_back(std::move(literal));
+      }
       result.fingerprint += "'?'";
+      last_non_trivia_end = i;
       continue;
     }
     if (c == '"') {
       AppendQuotedIdentifier(sql, i, result.fingerprint, '"');
+      last_non_trivia_end = i;
       continue;
     }
     if (c == '`') {
       AppendQuotedIdentifier(sql, i, result.fingerprint, '`');
+      last_non_trivia_end = i;
       continue;
     }
     if (c == '$') {
@@ -1138,10 +1176,51 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         result.fingerprint += "'?'";
         i = close == std::string_view::npos ? sql.size()
                                             : close + delimiter.size();
+        last_non_trivia_end = i;
         continue;
       }
     }
     const char upper_c = AsciiToUpper(static_cast<char>(c));
+    if (upper_c == 'F' && KeywordAt(sql, i, "FETCH")) {
+      // FETCH [FIRST|NEXT] n ROWS is rewritten to LIMIT n metadata by the
+      // frontend and not bound through expression parameters; keep the count
+      // verbatim in the fingerprint just like LIMIT/OFFSET.
+      result.fingerprint.append(sql.substr(i, 5));
+      i += 5;
+      while (i < sql.size() &&
+             std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
+        result.fingerprint.push_back(sql[i]);
+        ++i;
+      }
+      if (KeywordAt(sql, i, "FIRST")) {
+        result.fingerprint.append(sql.substr(i, 5));
+        i += 5;
+      } else if (KeywordAt(sql, i, "NEXT")) {
+        result.fingerprint.append(sql.substr(i, 4));
+        i += 4;
+      }
+      while (i < sql.size() &&
+             std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
+        result.fingerprint.push_back(sql[i]);
+        ++i;
+      }
+      while (i < sql.size() &&
+             (std::isdigit(static_cast<unsigned char>(sql[i])) != 0 ||
+              sql[i] == '.' || sql[i] == '-' || sql[i] == '+')) {
+        result.fingerprint.push_back(sql[i]);
+        ++i;
+      }
+      last_non_trivia_end = i;
+      continue;
+    }
+    if ((upper_c == 'T' && KeywordAt(sql, i, "TRUE")) ||
+        (upper_c == 'F' && KeywordAt(sql, i, "FALSE"))) {
+      // Boolean literals lower to Int64 constants (1/0) in the AST visitor,
+      // which the binder would consume as parameter slots even though the
+      // extractor emits no parameter for them. Decline templating so boolean
+      // literals cannot shift or consume unrelated parameters.
+      result.templatable = false;
+    }
     if ((upper_c == 'L' || upper_c == 'O' || upper_c == 'I') &&
         (KeywordAt(sql, i, "LIMIT") || KeywordAt(sql, i, "OFFSET") ||
          KeywordAt(sql, i, "INTERVAL"))) {
@@ -1193,6 +1272,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           ++i;
         }
       }
+      last_non_trivia_end = i;
       continue;
     }
     if (upper_c == 'A' && KeywordAt(sql, i, "ASSERT_ROWS_MODIFIED")) {
@@ -1213,6 +1293,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
         result.fingerprint.push_back(sql[i]);
         ++i;
       }
+      last_non_trivia_end = i;
       continue;
     }
     if ((upper_c == 'N' && KeywordAt(sql, i, "NUMERIC")) ||
@@ -1288,6 +1369,7 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           result.templatable = false;
           result.fingerprint.append(sql.substr(i, hex_end - i));
           i = hex_end;
+          last_non_trivia_end = i;
           continue;
         }
       }
@@ -1340,10 +1422,12 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
           result.fingerprint.append(token);
         }
       }
+      last_non_trivia_end = i;
       continue;
     }
     result.fingerprint.push_back(sql[i]);
     ++i;
+    last_non_trivia_end = i;
   }
   if (result.parameters.empty()) {
     result.templatable = false;

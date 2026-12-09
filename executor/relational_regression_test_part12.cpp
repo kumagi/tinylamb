@@ -16,6 +16,8 @@
 
 #include "common/test_util.hpp"
 #include "executor/relational_regression_test.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/selection_plan.hpp"
 
 namespace tinylamb {
 namespace {
@@ -1701,6 +1703,193 @@ TEST_F(RelationalRegressionTest,
             Row({Value(int64_t{1}), Value(int64_t{5}), Value(int64_t{200})}));
   EXPECT_EQ(rows[1],
             Row({Value(int64_t{1}), Value(int64_t{100}), Value(int64_t{150})}));
+}
+
+TEST_F(RelationalRegressionTest,
+       DateIntervalRangeWindowIncludesNullCandidates) {
+  RelationalRun(*rs_, "CREATE TABLE w_date_null (d DATE, v INT64);");
+  RelationalRun(*rs_,
+                "INSERT INTO w_date_null VALUES "
+                "(NULL, 100), (DATE '2024-01-10', 1), (DATE '2024-01-20', 2);");
+
+  const auto rows = RelationalRun(
+      *rs_,
+      "SELECT v, "
+      "       COUNT(*) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING "
+      "                      AND INTERVAL 1 DAY PRECEDING) AS cnt, "
+      "       SUM(v) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING "
+      "                    AND INTERVAL 1 DAY PRECEDING) AS sm "
+      "FROM w_date_null "
+      "ORDER BY d NULLS FIRST;");
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{100}), Value(int64_t{1}), Value(int64_t{100})}));
+  EXPECT_EQ(rows[1],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{100})}));
+  EXPECT_EQ(rows[2],
+            Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{101})}));
+}
+
+TEST_F(RelationalRegressionTest,
+       GroupedCteJoinDomainsDoesNotPushPastDistinctOn) {
+  RelationalRun(*rs_, "CREATE TABLE cte_fact_do (a INT64, k INT64, v INT64);");
+  RelationalRun(*rs_, "CREATE TABLE cte_dim_do (k INT64);");
+  RelationalRun(*rs_,
+                "INSERT INTO cte_fact_do VALUES (1, 100, 10), (1, 1, 1);");
+  RelationalRun(*rs_, "INSERT INTO cte_dim_do VALUES (1);");
+  RelationalRun(*rs_, "ANALYZE TABLE cte_dim_do;");
+
+  const auto rows =
+      RelationalRun(*rs_,
+                    "WITH g AS ("
+                    "  SELECT DISTINCT ON (a) a, k, SUM(v) AS s "
+                    "  FROM cte_fact_do GROUP BY a, k ORDER BY a, k DESC"
+                    ") "
+                    "SELECT g1.a, g1.k, g1.s "
+                    "FROM g g1 "
+                    "JOIN cte_dim_do d1 ON g1.k = d1.k "
+                    "JOIN g g2 ON g2.a = g1.a "
+                    "JOIN cte_dim_do d2 ON g2.k = d2.k "
+                    "WHERE d1.k > 0 AND d2.k > 0;");
+
+  EXPECT_TRUE(rows.empty());
+}
+
+TEST_F(RelationalRegressionTest,
+       SharedGroupedCteSubPushDoesNotPushPastDerivedDistinctOn) {
+  RelationalRun(*rs_, "CREATE TABLE cte_sub_do (a INT64, k INT64, y INT64);");
+  RelationalRun(*rs_,
+                "INSERT INTO cte_sub_do VALUES "
+                "(1, 100, 10), (1, 1, 111), (2, 200, 20), (2, 2, 222);");
+
+  const auto rows =
+      RelationalRun(*rs_,
+                    "WITH g AS ("
+                    "  SELECT d.k, SUM(d.y) AS sy "
+                    "  FROM (SELECT DISTINCT ON (a) a, k, y "
+                    "        FROM cte_sub_do ORDER BY a, k DESC) d "
+                    "  GROUP BY d.k"
+                    ") "
+                    "SELECT g1.k, g2.k "
+                    "FROM g g1, g g2 "
+                    "WHERE g1.k = 1 AND g2.k = 2;");
+
+  EXPECT_TRUE(rows.empty());
+}
+
+TEST_F(RelationalRegressionTest, HavingTransposeDoesNotLiftVolatileConjunct) {
+  RelationalRun(*rs_, "CREATE TABLE t_hav_vol (k INT64, v INT64);");
+  std::string ins = "INSERT INTO t_hav_vol VALUES ";
+  for (int i = 0; i < 120; ++i) {
+    if (i > 0) {
+      ins += ", ";
+    }
+    ins += "(1, 1)";
+  }
+  ins += ";";
+  RelationalRun(*rs_, ins);
+
+  for (int trial = 0; trial < 10; ++trial) {
+    const auto rows =
+        RelationalRun(*rs_,
+                      "SELECT k, COUNT(*) AS n, SUM(v) AS s "
+                      "FROM t_hav_vol GROUP BY k HAVING RAND() > 0.5;");
+    ASSERT_LE(rows.size(), 1U);
+    if (!rows.empty()) {
+      EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{120}),
+                              Value(int64_t{120})}));
+    }
+  }
+}
+
+TEST_F(RelationalRegressionTest, RecursiveCteShadowedByInnerWithTerminates) {
+  const auto rows =
+      RelationalRun(*rs_,
+                    "WITH RECURSIVE q1 AS ("
+                    "  SELECT 1 AS x "
+                    "  UNION ALL "
+                    "  (WITH q1 AS (SELECT 2 AS x), a AS (SELECT x FROM q1) "
+                    "   SELECT x FROM a)"
+                    ") "
+                    "SELECT x FROM q1 ORDER BY x;");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{2})}));
+}
+
+TEST_F(RelationalRegressionTest,
+       ParallelScanDeferredRowErrorSurfacesUnderLimit) {
+  RelationalRun(*rs_, "CREATE TABLE t_pscan_div0 (x INT64);");
+  RelationalRun(*rs_, "INSERT INTO t_pscan_div0 VALUES (0);");
+  std::string batch = "INSERT INTO t_pscan_div0 VALUES ";
+  for (int i = 0; i < 1024; ++i) {
+    if (i > 0) {
+      batch += ',';
+    }
+    batch += "(1)";
+  }
+  batch += ';';
+  for (int b = 0; b < 9; ++b) {
+    RelationalRun(*rs_, batch);
+  }
+
+  auto ctx = rs_->BeginContext();
+  SqlEngine eng(*rs_);
+  auto prepared =
+      eng.Prepare(ctx, "SELECT x FROM t_pscan_div0 WHERE 10 / x > 2 LIMIT 1;");
+  ASSERT_TRUE(prepared.HasValue()) << prepared.GetStatus().GetMessage();
+  Row row;
+  EXPECT_FALSE(prepared.Value()->Next(&row, nullptr));
+  EXPECT_NE(prepared.Value()->GetStatus(), Status::kSuccess)
+      << "plan:\n"
+      << *prepared.Value();
+  ASSERT_SUCCESS(ctx.txn_.Abort());
+}
+
+TEST_F(RelationalRegressionTest,
+       SelectionPlanCosineFastPathRespectsLockRowsForUpdate) {
+  RelationalRun(*rs_,
+                "CREATE TABLE t_cos_lock (id INT64 PRIMARY KEY, v VECTOR(2));");
+  RelationalRun(*rs_,
+                "INSERT INTO t_cos_lock VALUES (1, '[1.0, 0.0]'), "
+                "(2, '[0.0, 1.0]');");
+
+  const Value q_vec =
+      RelationalRun(*rs_, "SELECT v FROM t_cos_lock WHERE id = 1;")[0][0];
+
+  auto ctx1 = rs_->BeginContext();
+  SqlEngine eng(*rs_);
+  auto held =
+      eng.Prepare(ctx1, "SELECT id FROM t_cos_lock WHERE id = 1 FOR UPDATE;");
+  ASSERT_TRUE(held.HasValue()) << eng.LastError();
+  {
+    Row r;
+    while (held.Value()->Next(&r, nullptr)) {
+    }
+    ASSERT_TRUE(held.Value()->ok()) << held.Value()->GetStatus().GetMessage();
+  }
+
+  auto ctx2 = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        ctx2.GetTable("t_cos_lock"));
+  TableStatistics stats(tbl->GetSchema());
+  const Plan scan = std::make_shared<FullScanPlan>(
+      *tbl, stats, std::numeric_limits<size_t>::max(), /*lock_rows=*/true,
+      /*wait_for_write_intent=*/false);
+  const Expression pred = BinaryExpressionExp(
+      FunctionCallExp("cosine_distance",
+                      {ColumnValueExp("v"), ConstantValueExp(q_vec)}),
+      BinaryOperation::kLessThanEquals, ConstantValueExp(Value(0.2)));
+  const Plan sel = std::make_shared<SelectionPlan>(scan, pred, stats);
+  Executor exec = sel->EmitExecutor(ctx2);
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+  }
+  EXPECT_EQ(exec->GetStatus().GetCode(), StatusCode::kConflicts);
+  ASSERT_SUCCESS(ctx2.txn_.Abort());
+  ASSERT_SUCCESS(ctx1.txn_.Abort());
 }
 
 }  // namespace

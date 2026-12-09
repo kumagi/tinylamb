@@ -269,7 +269,7 @@ def _fun_atoms(s, j):
     atoms = []
     n = len(s)
     while j < n:
-        while j < n and s[j] == ' ':
+        while j < n and s[j].isspace():
             j += 1
         if j >= n:
             return atoms, -1
@@ -310,12 +310,12 @@ def split_fun_binders(s):
                 i = end
                 continue
         if (s.startswith('fun', i) and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] in "_'»"))
-                and i + 3 < n and s[i + 3] in ' ('):
+                and i + 3 < n and (s[i + 3].isspace() or s[i + 3] in '([{')):
             atoms, arrow = _fun_atoms(s, i + 3)
-            if arrow > 0 and len(atoms) >= 2:
+            if arrow > 0 and len(atoms) >= 1:
                 pieces = []
                 for a in atoms:
-                    if a[0] == '(':
+                    if a[0] in '([{':
                         inner = a[1:-1]
                         kk = split_top(inner, ':')
                         if kk > 0:
@@ -323,7 +323,7 @@ def split_fun_binders(s):
                             if len(names) > 1:
                                 tail = inner[kk:]
                                 for nm in names:
-                                    pieces.append(f'({nm} {tail.strip()})')
+                                    pieces.append(f'{a[0]}{nm} {tail.strip()}{a[-1]}')
                                 continue
                     pieces.append(a)
                 if len(pieces) >= 2:
@@ -465,11 +465,16 @@ def _walk_canon(s, scopes, state, collect_free):
                     for nm, cn in zip(toks, cns):
                         bind(nm, cn)
                     if not collect_free:
-                        out.append(c)
-                        out.append(rename_names_span(names_part, cns))
-                        out.append(':')
-                        out.append(walked_type)
-                        out.append(s[j])
+                        if len(cns) > 1:
+                            # Split grouped binders `(x y : T)` -> `(b0 : T) (b1 : T)`
+                            # so grouped and ungrouped binder spellings canonicalize identically.
+                            out.append(' '.join(f'{c}{cn} :{walked_type}{s[j]}' for cn in cns))
+                        else:
+                            out.append(c)
+                            out.append(rename_names_span(names_part, cns))
+                            out.append(':')
+                            out.append(walked_type)
+                            out.append(s[j])
                     i = j + 1
                     continue
                 if in_binder_head and binder_kw == 'fun' and c == '(' and _is_fun_pattern(inner):

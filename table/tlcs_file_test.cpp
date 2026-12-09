@@ -3333,6 +3333,113 @@ TEST(TlcsFileTest, FullPaxRebuildTelemetryTracksColdVsWarmReuse) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, FullPaxChunkChargesColumnarBudgetAndRespectsLimit) {
+  TlcsBudgetResetGuard budget_guard;
+  const std::string prefix = "full_pax_budget_" + RandomString();
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("x", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 128;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(static_cast<double>(i)),
+                                    Value("row_" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "t"));
+  const std::vector<slot_t> proj = {0, 1};
+  std::shared_ptr<const LSTableStore> store =
+      BuildLSTableStore(rctx.txn_, tbl, &proj);
+  ASSERT_NE(store, nullptr);
+
+  const size_t before_declined = budget.ColumnarUsed();
+  budget.SetColumnarPoolLimitForTest(before_declined + 64);
+  EXPECT_EQ(store->GetOrBuildFullPaxChunk(schema), nullptr);
+  EXPECT_EQ(budget.ColumnarUsed(), before_declined);
+
+  budget.SetColumnarPoolLimitForTest(size_t{256} << 20);
+  const size_t before_build = budget.ColumnarUsed();
+  auto built = store->GetOrBuildFullPaxChunk(schema);
+  ASSERT_NE(built, nullptr);
+  const size_t after_build = budget.ColumnarUsed();
+  EXPECT_GE(after_build, before_build + built->Data().size());
+
+  built.reset();
+  store.reset();
+  ASSERT_SUCCESS(rctx.Abort());
+  db->DeleteAll();
+  db.reset();
+  EXPECT_LT(budget.ColumnarUsed(), after_build);
+}
+
+TEST(TlcsFileTest, PaxNativeParallelBuildRespectsBudgetAndDegradesGracefully) {
+  TlcsBudgetResetGuard budget_guard;
+  const std::string prefix = "pax_native_budget_" + RandomString();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema schema2(
+      "t2", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kRows = 4096;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl2, db->CreateTable(ctx, schema2));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Row r({Value(i), Value(i * 3 + 7)});
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, r).GetStatus());
+      ASSERT_SUCCESS(tbl2.Insert(ctx.txn_, r).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "t"));
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl2, db->GetTable(rctx, "t2"));
+
+  size_t raw_store_bytes = 0;
+  std::shared_ptr<const LSTableStore> raw;
+  {
+    ScopedEnvVar no_pax("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING", "1");
+    const size_t base = budget.ColumnarUsed();
+    raw = BuildLSTableStore(rctx.txn_, tbl, nullptr);
+    ASSERT_NE(raw, nullptr);
+    ASSERT_EQ(raw->total_rows, static_cast<uint64_t>(kRows));
+    raw_store_bytes = budget.ColumnarUsed() - base;
+  }
+
+  const size_t baseline = budget.ColumnarUsed();
+  budget.SetColumnarPoolLimitForTest(baseline + raw_store_bytes + 16);
+  std::shared_ptr<const LSTableStore> degraded =
+      BuildLSTableStore(rctx.txn_, tbl2, nullptr);
+  ASSERT_NE(degraded, nullptr);
+  EXPECT_EQ(degraded->total_rows, static_cast<uint64_t>(kRows));
+  const auto scheme_counts = degraded->PaxNativeSchemeCounts();
+  uint64_t total_pax_blocks = 0;
+  for (uint64_t cnt : scheme_counts) {
+    total_pax_blocks += cnt;
+  }
+  EXPECT_EQ(total_pax_blocks, 0U);
+  EXPECT_LE(budget.ColumnarUsed(), baseline + raw_store_bytes + 16);
+
+  degraded.reset();
+  raw.reset();
+  ASSERT_SUCCESS(rctx.Abort());
+  db->DeleteAll();
+  db.reset();
+  EXPECT_LE(budget.ColumnarUsed(), baseline);
+}
+
 TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
   const std::string prefix = "tlcs_all68_sql_" + RandomString();
   constexpr uint32_t kN = 256;

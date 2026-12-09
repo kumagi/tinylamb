@@ -4,11 +4,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "common/memory_budget.hpp"
 
 namespace tinylamb::tlcs_compression {
 
@@ -195,6 +198,29 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
                                        uint8_t* inner_tag_out,
                                        uint8_t* inner_subtag_out,
                                        std::vector<uint8_t>* payload_out);
+
+// Threshold above which Zstd frame decompression allocates a scoped,
+// kColumnar-budgeted buffer instead of retaining a thread-local scratch.
+inline constexpr size_t kMaxRetainedZstdScratchBytes = 1U << 20U;
+
+// Owns the backing buffer (and its kColumnar memory charge) when a decoded
+// Zstd frame exceeds kMaxRetainedZstdScratchBytes, or borrows a bounded
+// thread-local scratch for smaller frames.
+struct ZstdDecodedFrame {
+  std::span<const uint8_t> payload;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized uninitialized buf.
+  std::unique_ptr<uint8_t[]> owned_buf;
+  ProcessMemoryCharge memory_charge{MemoryPoolKind::kColumnar};
+};
+
+// Scoped zero-copy variant: small frames (<= kMaxRetainedZstdScratchBytes)
+// reuse a bounded thread-local scratch, while larger frames reserve from
+// kColumnar and free their buffer and charge as soon as `frame_out` is
+// destroyed.
+[[nodiscard]] bool DecompressZstdFrameScoped(std::span<const uint8_t> encoded,
+                                             uint8_t* inner_tag_out,
+                                             uint8_t* inner_subtag_out,
+                                             ZstdDecodedFrame* frame_out);
 
 // Zero-copy variant backed by a thread-local uninitialized scratch buffer
 // (avoids per-call allocation and zero-initialization; bytes are overwritten by

@@ -768,5 +768,37 @@ TEST(SpillStoreTest, PositiveSubBlockTempLimitRoundsUpToWholeBlocks) {
       Status::kSuccess);
 }
 
+TEST(SpillStoreTest, RefillFailureInvalidatesBufferBeforeSubsequentSeek) {
+  TempDirGuard dir("spill_store_refill_fail_seek");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto seg_or = store.AllocateSegment();
+  ASSERT_TRUE(seg_or.HasValue());
+  const SpillSegmentId seg = seg_or.Value();
+  std::vector<uint8_t> payload(9000);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>((i * 31 + 7) & 0xffU);
+  }
+  ASSERT_EQ(store.Append(seg, payload.data(), payload.size()),
+            Status::kSuccess);
+  SpillSegmentReader reader(&store, seg, /*buffer_bytes=*/8192);
+  std::vector<uint8_t> head(8192);
+  ASSERT_EQ(reader.ReadExact(head.data(), head.size()), Status::kSuccess);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.SetTestSpillIoFailCountdown(1);
+  std::vector<uint8_t> tail(808);
+  const Status refill_st = reader.ReadExact(tail.data(), tail.size());
+  budget.SetTestSpillIoFailCountdown(0);
+  ASSERT_EQ(refill_st.GetCode(), StatusCode::kIOError);
+  ASSERT_EQ(reader.Seek(8000), Status::kSuccess);
+  std::vector<uint8_t> after_seek(1000);
+  const Status read_st = reader.ReadExact(after_seek.data(), after_seek.size());
+
+  ASSERT_EQ(read_st, Status::kSuccess);
+  EXPECT_EQ(after_seek,
+            std::vector<uint8_t>(payload.begin() + 8000, payload.end()));
+  store.DropSegment(seg);
+}
+
 }  // namespace
 }  // namespace tinylamb

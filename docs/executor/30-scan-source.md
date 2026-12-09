@@ -36,7 +36,7 @@
 
 ### 保存順の報告（clustered index order）
 
-`FullScanPlan` が保存順を証明できたときだけ、`FullScan` はそのキー列の昇順で並ぶことを上位に報告し、`EXPLAIN` に `FullScan: t (clustered order: id ASC)` と出る。証明はカタログ（UNIQUE 単一キー + NOT NULL）、測定（ANALYZE の相関 1.0）、鮮度（`Table::LayoutGeneration()` が未変化、かつ in-place 書き換えの latch が立っていない）の3条件がすべて揃ったときだけで、判定は `plan/full_scan_plan.hpp` の `ClusteredOrderColumn()` にある。この場合 `FullScanPlan::EmitExecutor` は `ParallelScan` を使わず、本節の逐次走査（チェーン順・slot 昇順）を保つ。`ParallelScan` はモーセル完了順にチャンクを取り出すため保存順ではない閾値（`kParallelScanMinRows`）以上では、意図的に順序を報告しない。
+`FullScanPlan` が保存順を証明できたときだけ、`FullScan` はそのキー列の昇順で並ぶことを上位に報告し、`EXPLAIN` に `FullScan: t (clustered order: id ASC)` と出る。証明はカタログ（UNIQUE 単一キー + NOT NULL）、測定（ANALYZE の相関 1.0）、鮮度（`Table::LayoutGeneration()` が未変化、かつ in-place 書き換えの latch が立っていない）の3条件がすべて揃ったときだけで、判定は `plan/full_scan_plan.hpp` の `ClusteredOrderColumn()` にある。`ParallelScan` も静的ローテーションで割り当てたモーゼルを消費者側でモーゼル順にドレイン（morsel-ordered handoff）するため、閾値（`kParallelScanMinRows`）以上でも表の物理チェーン順（clustered order）を保存して順序を報告できる（`lock_rows_` を使う DML ソース走査のみ逐次 `FullScan` に留まる）。
 
 ## 3. `ChunkedScan`：モーセル単位の走査
 

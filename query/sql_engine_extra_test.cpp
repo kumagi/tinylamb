@@ -2322,4 +2322,192 @@ TEST_F(SqlEngineExtraTest, ForeignKeyReferencedByCheckUsesAsciiLowering) {
   }
 }
 
+TEST_F(SqlEngineExtraTest, DeferUniqueDimJoinPreservesStringAggDelimiter) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dim_39373 (id INT64 PRIMARY KEY, c1 STRING, c2 STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE fact_39373 (dim_id INT64, v STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dim_39373 VALUES (1, 'alpha', 'beta')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO fact_39373 VALUES (1, 'x'), (1, 'y')");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT d.c1, d.c2, STRING_AGG(f.v, ';') "
+             "FROM fact_39373 f JOIN dim_39373 d ON f.dim_id = d.id "
+             "GROUP BY d.id, d.c1, d.c2");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value("alpha"));
+  EXPECT_EQ(rows[0][1], Value("beta"));
+  const std::string agg(rows[0][2].value.varchar_value);
+  EXPECT_TRUE(agg == "x;y" || agg == "y;x") << agg;
+}
+
+TEST_F(SqlEngineExtraTest, SplitScalarAvgOverUnionAllRespectsLateralQualifier) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE o_39374 (id INT64, z INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t1_39374 (x INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t2_39374 (x INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO o_39374 VALUES (1, 10)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t1_39374 VALUES (1)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t2_39374 VALUES (1)");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT o.id, s.a "
+             "FROM o_39374 o, "
+             "LATERAL (SELECT AVG(o.z + u.v) AS a "
+             "         FROM (SELECT 1 AS v, 100 AS z FROM t1_39374 "
+             "               UNION ALL "
+             "               SELECT 2 AS v, 200 AS z FROM t2_39374) u) s");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_NEAR(rows[0][1].value.double_value, 11.5, 1e-9);
+}
+
+TEST_F(SqlEngineExtraTest,
+       GroupedHavingAndGroupByPreferBaseColumnsOverAliases) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39423 (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39423 VALUES (1, 100), (2, 1)");
+
+  const auto having_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT b AS a, COUNT(*) AS c FROM t_39423 GROUP BY t_39423.a, t_39423.b "
+      "HAVING a > 1");
+
+  ASSERT_EQ(having_rows.size(), 1U);
+  EXPECT_EQ(having_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(having_rows[0][1], Value(int64_t{1}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39424 (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39424 VALUES (1, 10), (1, 20), (2, 10)");
+
+  const auto gb_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT MAX(b) AS a, COUNT(*) AS c FROM t_39424 GROUP BY a ORDER BY c");
+
+  ASSERT_EQ(gb_rows.size(), 2U);
+  EXPECT_EQ(gb_rows[0][0], Value(int64_t{10}));
+  EXPECT_EQ(gb_rows[0][1], Value(int64_t{1}));
+  EXPECT_EQ(gb_rows[1][0], Value(int64_t{20}));
+  EXPECT_EQ(gb_rows[1][1], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, SimpleCaseBetweenSubqueryAndLikeAnyEvaluateOnce) {
+  const auto case_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT CASE (SELECT 2) WHEN 1 THEN 'one' WHEN 2 THEN 'two' "
+             "ELSE 'other' END");
+  const auto between_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT (SELECT RAND()) BETWEEN 0.0 AND 1.0");
+  const auto like_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT (SELECT 'alpha') LIKE ANY ('a%', 'b%')");
+
+  ASSERT_EQ(case_rows.size(), 1U);
+  EXPECT_EQ(case_rows[0][0], Value("two"));
+  ASSERT_EQ(between_rows.size(), 1U);
+  EXPECT_EQ(between_rows[0][0], Value(true));
+  ASSERT_EQ(like_rows.size(), 1U);
+  EXPECT_EQ(like_rows[0][0], Value(true));
+}
+
+TEST_F(SqlEngineExtraTest,
+       FieldPathPrePassCoversAggregateExtrasQualifyAndOrderBy) {
+  const std::string cte =
+      "WITH t_39455 AS ("
+      "  SELECT 1 AS id, STRUCT(20 AS ts, STRUCT(2 AS b) AS a) AS v "
+      "  UNION ALL "
+      "  SELECT 2 AS id, STRUCT(10 AS ts, STRUCT(1 AS b) AS a) AS v"
+      ") ";
+
+  const auto agg_rows =
+      RunSql(engine_.get(), context_.get(),
+             cte + "SELECT ARRAY_AGG(id ORDER BY v.ts) FROM t_39455");
+  const auto qualify_rows =
+      RunSql(engine_.get(), context_.get(),
+             cte +
+                 "SELECT v.a.b FROM t_39455 QUALIFY "
+                 "ROW_NUMBER() OVER (ORDER BY v.a.b) = 1");
+  const auto order_rows =
+      RunSql(engine_.get(), context_.get(),
+             cte + "SELECT v.ts FROM t_39455 ORDER BY v.ts");
+
+  ASSERT_EQ(agg_rows.size(), 1U);
+  EXPECT_EQ(agg_rows[0][0].AsString(), "ARRAY<INT64>[2, 1]");
+  ASSERT_EQ(qualify_rows.size(), 1U);
+  EXPECT_EQ(qualify_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(order_rows.size(), 2U);
+  EXPECT_EQ(order_rows[0][0], Value(int64_t{10}));
+  EXPECT_EQ(order_rows[1][0], Value(int64_t{20}));
+}
+
+TEST_F(SqlEngineExtraTest, PivotOnViewAndDmlSourcesIsNotDropped) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE src_39469 (id INT64, k STRING, x INT64)");
+  RunSql(
+      engine_.get(), context_.get(),
+      "INSERT INTO src_39469 VALUES (1, 'a', 10), (1, 'a', 5), (1, 'b', 99)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VIEW v_39469 AS SELECT id, k, x FROM src_39469");
+
+  const auto view_pivot =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT id, s_a FROM v_39469 PIVOT (SUM(x) AS s FOR k IN ('a'))");
+
+  ASSERT_EQ(view_pivot.size(), 1U);
+  EXPECT_EQ(view_pivot[0][0], Value(int64_t{1}));
+  EXPECT_EQ(view_pivot[0][1], Value(int64_t{15}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE tgt_39470 (id INT64, val INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO tgt_39470 VALUES (1, 0)");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO tgt_39470 USING "
+         "(SELECT id, k, x FROM src_39469) PIVOT (SUM(x) AS s FOR k IN ('a')) "
+         "AS p "
+         "ON tgt_39470.id = p.id "
+         "WHEN MATCHED THEN UPDATE SET val = p.s_a");
+  const auto merged =
+      RunSql(engine_.get(), context_.get(), "SELECT id, val FROM tgt_39470");
+
+  ASSERT_EQ(merged.size(), 1U);
+  EXPECT_EQ(merged[0][0], Value(int64_t{1}));
+  EXPECT_EQ(merged[0][1], Value(int64_t{15}));
+
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE tgt_39470 SET val = p.s_a + 1 "
+         "FROM (SELECT id, k, x FROM src_39469) "
+         "PIVOT (SUM(x) AS s FOR k IN ('a')) AS p "
+         "WHERE tgt_39470.id = p.id");
+  const auto updated =
+      RunSql(engine_.get(), context_.get(), "SELECT id, val FROM tgt_39470");
+
+  ASSERT_EQ(updated.size(), 1U);
+  EXPECT_EQ(updated[0][0], Value(int64_t{1}));
+  EXPECT_EQ(updated[0][1], Value(int64_t{16}));
+}
+
+TEST_F(SqlEngineExtraTest, SingleColumnUpdateRebindsValueTableAliasInSetExpr) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t_39499 (x INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_39499 VALUES (1)");
+
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE t_39499 AS v SET v = v + 1 WHERE v > 0");
+  const auto rows =
+      RunSql(engine_.get(), context_.get(), "SELECT x FROM t_39499");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{2}));
+}
+
 }  // namespace tinylamb

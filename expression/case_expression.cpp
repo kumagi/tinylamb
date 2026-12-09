@@ -28,6 +28,7 @@
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -95,10 +96,17 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
   bool has_bigint = false;
   bool has_numeric = false;
   bool has_double = false;
+  bool has_date = false;
+  bool all_date_or_varchar = true;
   for (const Type& type : branch_types) {
     const TypeTag tag = type.GetType();
     if (tag != first.GetType()) {
       all_same = false;
+    }
+    if (tag == TypeTag::kDate) {
+      has_date = true;
+    } else if (tag != TypeTag::kVarChar) {
+      all_date_or_varchar = false;
     }
     if (tag == TypeTag::kInteger || tag == TypeTag::kBigInt) {
       has_bigint = has_bigint || tag == TypeTag::kBigInt;
@@ -106,15 +114,13 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
       has_numeric = true;
     } else if (tag == TypeTag::kDouble) {
       has_double = true;
-    } else {
-      // Non-numeric branches must still agree exactly.
-      if (tag != first.GetType()) {
-        return {TypeTag::kInvalid};
-      }
     }
   }
   if (all_same) {
     return first;
+  }
+  if (all_date_or_varchar && has_date) {
+    return Type(TypeTag::kDate);
   }
   const bool all_numeric =
       std::ranges::all_of(branch_types, [](const Type& type) {
@@ -158,6 +164,11 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
             ? Numeric128::FromUint64(
                   static_cast<uint64_t>(value.value.int_value), 0)
             : Numeric128::FromInt64(value.value.int_value, 0));
+  } else if (result_type.GetType() == TypeTag::kDate &&
+             value.type == ValueType::kVarChar) {
+    ASSIGN_OR_RETURN(int64_t, days,
+                     TryParseDateDays(value.value.varchar_value));
+    return Value::DateFromDays(days);
   }
   return value;
 }
@@ -170,7 +181,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema);
   if (!picked.HasValue() || picked.Value().IsNull() ||
       (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric)) {
+       picked.Value().type != ValueType::kNumeric &&
+       picked.Value().type != ValueType::kVarChar)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
@@ -191,7 +203,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
                     right_schema);
   if (!picked.HasValue() || picked.Value().IsNull() ||
       (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric)) {
+       picked.Value().type != ValueType::kNumeric &&
+       picked.Value().type != ValueType::kVarChar)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);
@@ -212,7 +225,8 @@ StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
       TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context);
   if (!picked.HasValue() || picked.Value().IsNull() ||
       (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric)) {
+       picked.Value().type != ValueType::kNumeric &&
+       picked.Value().type != ValueType::kVarChar)) {
     return picked;
   }
   tinylamb::Type result_type(TypeTag::kInvalid);

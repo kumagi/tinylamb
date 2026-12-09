@@ -210,6 +210,13 @@ namespace {
   if (v.type == ValueType::kDouble) {
     return SaturatingDoubleToInt64(v.value.double_value);
   }
+  if (v.type == ValueType::kNumeric) {
+    auto iv = v.AsNumeric().TryToInt64();
+    if (iv.HasValue()) {
+      return iv.Value();
+    }
+    return SaturatingDoubleToInt64(v.AsNumeric().ToDouble());
+  }
   if (v.type == ValueType::kVarChar) {
     // from_chars parses the string_view in place (no per-row heap copy)
     // and requiring end-of-token keeps '2junk' from reading as 2.
@@ -5819,35 +5826,47 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
                          "UNICODE requires a STRING argument");
     }
     const std::string s = raw_str(arguments[0]);
-    if (s.empty()) {
+    const std::string_view sv(s);
+    size_t i = 0;
+    while (i < sv.size() &&
+           (static_cast<unsigned char>(sv[i]) & 0xC0) == 0x80) {
+      ++i;
+    }
+    if (i >= sv.size()) {
       return Value(int64_t{0});
     }
-    const auto offsets = utf8_offsets(s);
-    // utf8_offsets records every non-continuation byte (`(c & 0xC0) != 0x80`),
-    // so an input containing only continuation bytes yields < 2 offsets.
-    if (offsets.size() < 2) {
-      return Value(int64_t{0});
+    const auto lead = static_cast<unsigned char>(sv[i]);
+    size_t seq_len = 1;
+    if ((lead & 0x80) == 0) {
+      seq_len = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+      seq_len = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      seq_len = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      seq_len = 4;
     }
-    const size_t char_start = offsets[0];
-    const size_t first_len = offsets[1] - char_start;
+    if (i + seq_len > sv.size()) {
+      seq_len = 1;
+    }
     uint32_t code = 0;
-    if (first_len == 1) {
-      code = static_cast<unsigned char>(s[char_start]);
-    } else if (first_len == 2) {
+    if (seq_len == 1) {
+      code = lead;
+    } else if (seq_len == 2) {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x1F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 1]) & 0x3F));
-    } else if (first_len == 3) {
+          ((lead & 0x1FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 1]) & 0x3FU));
+    } else if (seq_len == 3) {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x0F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 2]) & 0x3F));
-    } else if (first_len == 4) {
+          ((lead & 0x0FU) << 12U) |
+          ((static_cast<unsigned char>(sv[i + 1]) & 0x3FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 2]) & 0x3FU));
+    } else {
       code = static_cast<uint32_t>(
-          ((static_cast<unsigned char>(s[char_start]) & 0x07) << 18) |
-          ((static_cast<unsigned char>(s[char_start + 1]) & 0x3F) << 12) |
-          ((static_cast<unsigned char>(s[char_start + 2]) & 0x3F) << 6) |
-          (static_cast<unsigned char>(s[char_start + 3]) & 0x3F));
+          ((lead & 0x07U) << 18U) |
+          ((static_cast<unsigned char>(sv[i + 1]) & 0x3FU) << 12U) |
+          ((static_cast<unsigned char>(sv[i + 2]) & 0x3FU) << 6U) |
+          (static_cast<unsigned char>(sv[i + 3]) & 0x3FU));
     }
     return Value(static_cast<int64_t>(code));
   }
@@ -7006,12 +7025,13 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     if (arguments[0].IsNull() || arguments[1].IsNull()) {
       return Value();
     }
-    // Guard the int-or-double assumption: any other type would be read out
+    // Guard the numeric-type assumption: any other type would be read out
     // of the Value union (a std::string_view reinterpreted as a double and
     // pow'd into silent garbage) instead of raising.
     for (const Value& argument : arguments) {
       if (argument.type != ValueType::kInt64 &&
-          argument.type != ValueType::kDouble) {
+          argument.type != ValueType::kDouble &&
+          argument.type != ValueType::kNumeric) {
         return StatusError(StatusCode::kInvalidArgument,
                            "unsupported argument type for " + name);
       }
@@ -7089,15 +7109,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         return Value(std::numeric_limits<double>::quiet_NaN());
       }
     }
-    Value best = arguments[0];
-    // Mixed INT64/DOUBLE arguments promote to DOUBLE (GoogleSQL); the raw
-    // Value::operator< throws across types, so compare numerically.
+    const Value* best = arguments.data();
+    // Mixed INT64/NUMERIC/DOUBLE arguments promote to NUMERIC/DOUBLE
+    // (GoogleSQL); the raw Value::operator< throws across types, so compare
+    // numerically and promote the winner to match the AST reference.
     const auto numeric = [](const Value& v) {
-      return v.type == ValueType::kInt64 || v.type == ValueType::kDouble;
+      return v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
+             v.type == ValueType::kNumeric;
     };
     const auto as_double = [](const Value& v) {
       if (v.type == ValueType::kDouble) {
         return v.value.double_value;
+      }
+      if (v.type == ValueType::kNumeric) {
+        return v.AsNumeric().ToDouble();
       }
       if (v.IsUnsigned()) {
         return static_cast<double>(static_cast<uint64_t>(v.value.int_value));
@@ -7105,43 +7130,63 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       return static_cast<double>(v.value.int_value);
     };
     for (size_t i = 1; i < arguments.size(); ++i) {
-      if (best.type == ValueType::kInt64 &&
-          arguments[i].type == ValueType::kInt64) {
-        const bool takes =
-            name_view == "greatest" ? arguments[i] > best : arguments[i] < best;
-        if (takes) {
-          best = arguments[i];
+      if (best->type == ValueType::kNumeric ||
+          arguments[i].type == ValueType::kNumeric) {
+        ASSIGN_OR_RETURN(Value, cmp_val,
+                         TryEvaluateBinary(name_view == "greatest"
+                                               ? BinaryOperation::kGreaterThan
+                                               : BinaryOperation::kLessThan,
+                                           arguments[i], *best));
+        if (!cmp_val.IsNull() && cmp_val.Truthy()) {
+          best = &arguments[i];
         }
-      } else if (numeric(best) && numeric(arguments[i])) {
-        const bool takes = name_view == "greatest"
-                               ? as_double(arguments[i]) > as_double(best)
-                               : as_double(arguments[i]) < as_double(best);
+      } else if (best->type == ValueType::kInt64 &&
+                 arguments[i].type == ValueType::kInt64) {
+        const bool takes = name_view == "greatest" ? arguments[i] > *best
+                                                   : arguments[i] < *best;
         if (takes) {
-          best = arguments[i];
+          best = &arguments[i];
+        }
+      } else if (numeric(*best) && numeric(arguments[i])) {
+        const bool takes = name_view == "greatest"
+                               ? as_double(arguments[i]) > as_double(*best)
+                               : as_double(arguments[i]) < as_double(*best);
+        if (takes) {
+          best = &arguments[i];
         }
       } else if (name_view == "greatest") {
-        ASSIGN_OR_RETURN(bool, takes, arguments[i].TryGreater(best));
+        ASSIGN_OR_RETURN(bool, takes, arguments[i].TryGreater(*best));
         if (takes) {
-          best = arguments[i];
+          best = &arguments[i];
         }
       } else {
-        ASSIGN_OR_RETURN(bool, takes, arguments[i].TryLess(best));
+        ASSIGN_OR_RETURN(bool, takes, arguments[i].TryLess(*best));
         if (takes) {
-          best = arguments[i];
+          best = &arguments[i];
         }
       }
     }
     bool has_double = false;
+    bool has_numeric = false;
     for (const auto& v : arguments) {
       if (v.type == ValueType::kDouble) {
         has_double = true;
-        break;
+      } else if (v.type == ValueType::kNumeric) {
+        has_numeric = true;
       }
     }
-    if (has_double && best.type == ValueType::kInt64) {
-      best = Value(as_double(best));
+    if (has_double && (best->type == ValueType::kInt64 ||
+                       best->type == ValueType::kNumeric)) {
+      return Value(as_double(*best));
     }
-    return best;
+    if (has_numeric && best->type == ValueType::kInt64) {
+      return Value::Numeric(
+          best->IsUnsigned()
+              ? Numeric128::FromUint64(
+                    static_cast<uint64_t>(best->value.int_value), 0)
+              : Numeric128::FromInt64(best->value.int_value, 0));
+    }
+    return *best;
   }
   if (name_view == "ln") {
     if (arguments.size() != 1) {
@@ -7418,16 +7463,20 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     ASSIGN_OR_RETURN(double, v,
                      to_numeric_double(arguments[0], std::string(name_view)));
-    const double h = name_view == "sech" ? std::cosh(v) : std::sinh(v);
-    if (std::isinf(h) && !std::isinf(v)) {
-      return StatusError(
-          StatusCode::kIsInfinity,
-          "Floating point overflow in function: " + std::string(name_view));
+    if (name_view == "coth") {
+      if (v == 0.0) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero");
+      }
+      return Value(1.0 / std::tanh(v));
     }
+    const double h = name_view == "sech" ? std::cosh(v) : std::sinh(v);
     if (h == 0.0) {
       return StatusError(StatusCode::kIsInfinity, "division by zero");
     }
-    return Value(name_view == "coth" ? std::cosh(v) / h : 1.0 / h);
+    if (std::isinf(h)) {
+      return Value(name_view == "csch" && std::signbit(v) ? -0.0 : 0.0);
+    }
+    return Value(1.0 / h);
   }
   if (name_view == "tanh") {
     if (arguments.size() != 1) {

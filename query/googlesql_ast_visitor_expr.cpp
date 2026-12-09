@@ -1296,6 +1296,45 @@ Expression LambdaArrayColumn() {
   return ColumnValueExp(ColumnName("", std::string(kLambdaArrayColumn)));
 }
 
+bool ContainsSubqueryExp(const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    return true;
+  }
+  return std::ranges::any_of(ExpressionChildren(expr), ContainsSubqueryExp);
+}
+
+bool NeedsSingleEvaluation(const Expression& expr) {
+  return ContainsVolatileCall(expr) || ContainsSubqueryExp(expr);
+}
+
+// Bind a volatile or subquery expression once in a one-row LATERAL derived
+// table so multi-branch rewrites (simple CASE, LIKE ANY/ALL) do not evaluate
+// it once per branch.
+Expression WrapSingleEval(
+    Expression bound_expr,
+    const std::function<Expression(Expression)>& body_fn) {
+  constexpr const char* kColName = "__eval_once_v";
+  auto arg_query = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression(kColName, std::move(bound_expr))},
+      std::vector<std::string>{}, Expression{});
+  SelectSource source;
+  source.query = std::move(arg_query);
+  source.alias = "__eval_once_src";
+  source.is_lateral = true;
+
+  Expression body = body_fn(ColumnValueExp(ColumnName("", kColName)));
+  auto outer = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("", std::move(body))},
+      std::vector<std::string>{}, Expression{});
+  outer->SetSources({std::move(source)});
+  outer->MarkComplex();
+  return QueryExpressionExp(std::move(outer));
+}
+
 StatusOr<Expression> RewriteLambdaArrayFunction(
     const GoogleSqlAstNode& array_node, const GoogleSqlAstNode& lambda,
     bool as_filter) {
@@ -4005,8 +4044,8 @@ StatusOr<Expression> VisitExpression(
           return AstError<Expression>(
               "GoogleSQL AST: invalid TIMESTAMP array element");
         }
-        elements.push_back(
-            ConstantValueExp(Value(std::move(*normalized_element))));
+        elements.push_back(std::make_shared<ConstantValue>(
+            Value(std::move(*normalized_element)), TextDomain::kTimestamp));
         continue;
       }
       ASSIGN_OR_RETURN(Expression, hv111075_0, (VisitExpression(*child)));
@@ -4034,6 +4073,26 @@ StatusOr<Expression> VisitExpression(
         element_type = std::move(h_tmp_3111);
         if (!element_type.empty()) {
           break;
+        }
+      }
+    }
+    if (UpperCopy(element_type) == "TIMESTAMP") {
+      for (Expression& elem : elements) {
+        if (!elem || elem->Type() != TypeTag::kConstantValue) {
+          continue;
+        }
+        const auto& cv = elem->AsConstantValue();
+        if (cv.GetValue().type == ValueType::kVarChar &&
+            cv.GetTextDomain() != TextDomain::kTimestamp) {
+          std::optional<std::string> normalized_element =
+              NormalizeTimestampTextImpl(
+                  std::string(cv.GetValue().value.varchar_value));
+          if (!normalized_element.has_value()) {
+            return AstError<Expression>(
+                "GoogleSQL AST: invalid TIMESTAMP array element");
+          }
+          elem = std::make_shared<ConstantValue>(
+              Value(std::move(*normalized_element)), TextDomain::kTimestamp);
         }
       }
     }
@@ -4380,8 +4439,8 @@ StatusOr<Expression> VisitExpression(
     ASSIGN_OR_RETURN(Expression, hv122631_0,
                      (VisitExpression(*node.children[0])));
     Expression value_expr = std::move(hv122631_0);
-    std::vector<std::pair<Expression, Expression>> clauses;
-    clauses.reserve(node.children.size());
+    std::vector<std::pair<Expression, Expression>> raw_branches;
+    raw_branches.reserve(node.children.size() / 2);
     size_t pair_end = node.children.size();
     Expression otherwise = ConstantValueExp(Value());
     if ((pair_end - 1) % 2 == 1) {
@@ -4393,14 +4452,24 @@ StatusOr<Expression> VisitExpression(
     for (size_t i = 1; i < pair_end; i += 2) {
       ASSIGN_OR_RETURN(Expression, hv123017_0,
                        (VisitExpression(*node.children[i])));
-      Expression when_val = std::move(hv123017_0);
-      Expression cond = BinaryExpressionExp(
-          value_expr, BinaryOperation::kEquals, std::move(when_val));
       ASSIGN_OR_RETURN(Expression, hv123196_0,
                        (VisitExpression(*node.children[i + 1])));
-      clauses.emplace_back(std::move(cond), std::move(hv123196_0));
+      raw_branches.emplace_back(std::move(hv123017_0), std::move(hv123196_0));
     }
-    return CaseExpressionExp(std::move(clauses), std::move(otherwise));
+    auto build_case = [&](const Expression& lhs_val) -> Expression {
+      std::vector<std::pair<Expression, Expression>> clauses;
+      clauses.reserve(raw_branches.size());
+      for (auto& [when_val, then_val] : raw_branches) {
+        Expression cond = BinaryExpressionExp(lhs_val, BinaryOperation::kEquals,
+                                              std::move(when_val));
+        clauses.emplace_back(std::move(cond), std::move(then_val));
+      }
+      return CaseExpressionExp(std::move(clauses), std::move(otherwise));
+    };
+    if (raw_branches.size() >= 2 && NeedsSingleEvaluation(value_expr)) {
+      return WrapSingleEval(std::move(value_expr), build_case);
+    }
+    return build_case(value_expr);
   }
   if (node.kind == "CaseNoValueExpression") {
     if (node.children.empty()) {
@@ -4437,12 +4506,12 @@ StatusOr<Expression> VisitExpression(
       return AstError<Expression>("GoogleSQL AST: BETWEEN arity");
     }
     // GoogleSQL evaluates X only once. The `X >= lo AND X <= hi` expansion
-    // below duplicates X, which changes the result when X is volatile
-    // (RAND() BETWEEN 0.3 AND 0.4 drew twice); route that case through
-    // __between(X, lo, hi), which evaluates each operand exactly once.
+    // below duplicates X, which changes the result when X is volatile or a
+    // subquery (e.g. `(SELECT RAND()) BETWEEN 0.3 AND 0.4`); route that case
+    // through __between(X, lo, hi), which evaluates each operand exactly once.
     {
       ASSIGN_OR_RETURN(Expression, probe, (VisitExpression(*operands[0])));
-      if (ContainsVolatileCall(probe)) {
+      if (NeedsSingleEvaluation(probe)) {
         ASSIGN_OR_RETURN(Expression, lo, (VisitExpression(*operands[1])));
         ASSIGN_OR_RETURN(Expression, hi, (VisitExpression(*operands[2])));
         Expression between = FunctionCallExp(
@@ -5328,24 +5397,30 @@ StatusOr<Expression> VisitExpression(
     // as OR when negated used to make `x NOT LIKE ANY (p1, p2)` true whenever
     // either pattern failed to match -- nearly always the wrong answer.
     const bool combine_with_or = negated ? !is_any : is_any;
-    Expression chain;
-    for (Expression& pattern : patterns) {
-      Expression term =
-          BinaryExpressionExp(lhs, BinaryOperation::kLike, pattern);
-      if (negated) {
-        term = UnaryExpressionExp(std::move(term), UnaryOperation::kNot);
+    auto build_like_chain = [&](const Expression& lhs_val) -> Expression {
+      Expression chain;
+      for (Expression& pattern : patterns) {
+        Expression term =
+            BinaryExpressionExp(lhs_val, BinaryOperation::kLike, pattern);
+        if (negated) {
+          term = UnaryExpressionExp(std::move(term), UnaryOperation::kNot);
+        }
+        if (chain == nullptr) {
+          chain = std::move(term);
+        } else if (combine_with_or) {
+          chain = BinaryExpressionExp(std::move(chain), BinaryOperation::kOr,
+                                      std::move(term));
+        } else {
+          chain = BinaryExpressionExp(std::move(chain), BinaryOperation::kAnd,
+                                      std::move(term));
+        }
       }
-      if (chain == nullptr) {
-        chain = std::move(term);
-      } else if (combine_with_or) {
-        chain = BinaryExpressionExp(std::move(chain), BinaryOperation::kOr,
-                                    std::move(term));
-      } else {
-        chain = BinaryExpressionExp(std::move(chain), BinaryOperation::kAnd,
-                                    std::move(term));
-      }
+      return chain;
+    };
+    if (patterns.size() >= 2 && NeedsSingleEvaluation(lhs)) {
+      return WrapSingleEval(std::move(lhs), build_like_chain);
     }
-    return chain;
+    return build_like_chain(lhs);
   }
 
   if (node.kind == "DotGeneralizedField" && node.children.size() >= 2) {

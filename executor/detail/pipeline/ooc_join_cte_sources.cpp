@@ -99,17 +99,38 @@ bool SetOpNodeReferencesCte(  // NOLINT(misc-no-recursion)
 
 bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
     const SelectStatement& stmt, std::string_view cte_name) {
-  bool shadowed = false;
-  for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+  const auto check_with_entry =
+      [&](const std::string& with_name,
+          const std::shared_ptr<SelectStatement>& with_body)
+      -> std::optional<bool> {
+    const bool shadows_here = IdentifierEquals(with_name, cte_name);
+    if (shadows_here && stmt.IsRecursiveWith(with_name)) {
+      return false;
+    }
     if (with_body != nullptr && StatementReferencesCte(*with_body, cte_name)) {
       return true;
     }
-    if (IdentifierEquals(with_name, cte_name)) {
-      shadowed = true;
+    if (shadows_here) {
+      return false;
     }
-  }
-  if (shadowed) {
-    return false;
+    return std::nullopt;
+  };
+  if (!stmt.WithQueryOrder().empty()) {
+    for (const std::string& with_name : stmt.WithQueryOrder()) {
+      auto it = stmt.WithQueries().find(with_name);
+      if (it == stmt.WithQueries().end()) {
+        continue;
+      }
+      if (auto decided = check_with_entry(it->first, it->second)) {
+        return *decided;
+      }
+    }
+  } else {
+    for (const auto& [with_name, with_body] : stmt.WithQueries()) {
+      if (auto decided = check_with_entry(with_name, with_body)) {
+        return *decided;
+      }
+    }
   }
   for (const SelectSource& src : stmt.Sources()) {
     if (src.query != nullptr) {
@@ -1046,11 +1067,12 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
           ASSIGN_OR_RETURN(bool, got,
                            right_store_->NextChunk(&cur_right_chunk_));
           if (!got) {
-            right_pass_active_ = false;
             if (pair_sorter_ != nullptr) {
               RETURN_IF_FAIL(pair_sorter_->Finish());
+              right_pass_active_ = false;
               emitting_pairs_ = true;
             } else {
+              right_pass_active_ = false;
               flushing_left_outer_ = true;
               left_outer_idx_ = 0;
             }
@@ -1108,20 +1130,16 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
             continue;  // empty band; next iteration advances the row
           }
         }
-        const size_t le_idx = left_key_index_[cur_cand_idx_++].second;
+        const size_t le_idx = left_key_index_[cur_cand_idx_].second;
         LeftEntry& le = left_block_[le_idx];
         ASSIGN_OR_RETURN(bool, passes, PairPasses(le.row, rr));
         if (!passes) {
+          ++cur_cand_idx_;
           continue;
         }
-        le.matched = true;
-        ++le.matches;
-        if (kind_ == JoinKind::kSingle && le.matches > 1) {
+        if (kind_ == JoinKind::kSingle && le.matches >= 1) {
           return StatusError(StatusCode::kInvalidArgument,
                              "BandJoin single join matched more than once");
-        }
-        if (right_outer) {
-          SetBit(&right_matched_bits_, cur_right_global_idx_);
         }
         if (emits_pairs) {
           // The pair stream arrives right-major; the contract emits it
@@ -1133,6 +1151,12 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
               Row({Value(static_cast<int64_t>(le_idx)),
                    Value(static_cast<int64_t>(cur_right_global_idx_))}) +
               le.row + rr));
+        }
+        ++cur_cand_idx_;
+        le.matched = true;
+        ++le.matches;
+        if (right_outer) {
+          SetBit(&right_matched_bits_, cur_right_global_idx_);
         }
       }
       continue;
@@ -2922,8 +2946,6 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       }
       cur_outer_row_ = outer_chunk_.RowAt(outer_idx_);
       cur_outer_pos_ = outer_chunk_.PositionAt(outer_idx_);
-      ++outer_idx_;
-      has_outer_row_ = true;
       matched_any_ = false;
       active_inner_rows_.clear();
       active_inner_view_.reset();
@@ -3014,8 +3036,16 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
               return Status::kSuccess;
             }();
           });
-          RETURN_IF_FAIL(inner_st);
-          RETURN_IF_FAIL(inner_iter_st);
+          if (inner_st != Status::kSuccess ||
+              inner_iter_st != Status::kSuccess) {
+            if (grant_cache_.has_value() && res_bytes > 0) {
+              grant_cache_->Release(res_bytes);
+            }
+            active_inner_rows_.clear();
+            active_inner_spill_.reset();
+            RETURN_IF_FAIL(inner_st);
+            RETURN_IF_FAIL(inner_iter_st);
+          }
 
           if (active_inner_spill_ != nullptr) {
             RETURN_IF_FAIL(active_inner_spill_->Seal());
@@ -3075,6 +3105,12 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
         RETURN_IF_FAIL(static_inner_store_->ResetCursor());
         reading_inner_spill_ = true;
       }
+      // Publish the outer row only after the inner side is completely loaded
+      // so a transient inner-load/spill/Seal error leaves `has_outer_row_`
+      // false and retries the same outer row instead of looking like an
+      // exhausted inner stream (#39488).
+      ++outer_idx_;
+      has_outer_row_ = true;
     }
 
     auto consume_inner_row = [&](const Row& ir) -> StatusOr<bool> {

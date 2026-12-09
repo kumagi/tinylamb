@@ -516,7 +516,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
       const auto& lf = left.StructFields();
       const auto& rf = right.StructFields();
-      bool equal = (lf.size() == rf.size());
+      if (lf.size() != rf.size()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "cannot compare STRUCT values of different arity");
+      }
+      bool equal = true;
       for (size_t i = 0; equal && i < lf.size(); ++i) {
         ASSIGN_OR_RETURN(Value, elem_eq,
                          TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom,
@@ -570,7 +574,15 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     const bool equal = !eq_val.IsNull() && eq_val.Truthy();
     return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
   }
+  auto is_valid_bool_operand = [](const Value& v) {
+    return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                          (v.value.int_value == 0 || v.value.int_value == 1));
+  };
   if (op == BinaryOperation::kAnd) {
+    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "AND requires BOOL operands");
+    }
     if ((!left.IsNull() && !left.Truthy()) ||
         (!right.IsNull() && !right.Truthy())) {
       return Value(false);
@@ -581,6 +593,10 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     return Value(true);
   }
   if (op == BinaryOperation::kOr) {
+    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "OR requires BOOL operands");
+    }
     if ((!left.IsNull() && left.Truthy()) ||
         (!right.IsNull() && right.Truthy())) {
       return Value(true);
@@ -591,6 +607,10 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     return Value(false);
   }
   if (op == BinaryOperation::kXor) {
+    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "XOR requires BOOL operands");
+    }
     if (left.IsNull() || right.IsNull()) {
       return Value();
     }
@@ -1083,12 +1103,27 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       const double lhs = left_is_double ? d : num.ToDouble();
       const double rhs = left_is_double ? num.ToDouble() : d;
       switch (op) {
-        case BinaryOperation::kAdd:
-          return Value(lhs + rhs);
-        case BinaryOperation::kSubtract:
-          return Value(lhs - rhs);
-        case BinaryOperation::kMultiply:
-          return Value(lhs * rhs);
+        case BinaryOperation::kAdd: {
+          const double res = lhs + rhs;
+          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+            return StatusError(StatusCode::kIsInfinity, "double overflow");
+          }
+          return Value(res);
+        }
+        case BinaryOperation::kSubtract: {
+          const double res = lhs - rhs;
+          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+            return StatusError(StatusCode::kIsInfinity, "double overflow");
+          }
+          return Value(res);
+        }
+        case BinaryOperation::kMultiply: {
+          const double res = lhs * rhs;
+          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+            return StatusError(StatusCode::kIsInfinity, "double overflow");
+          }
+          return Value(res);
+        }
         case BinaryOperation::kDivide: {
           if (rhs == 0.0) {
             return StatusError(StatusCode::kIsInfinity, "division by zero");
@@ -1343,17 +1378,37 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
     }
     switch (op) {
-      case BinaryOperation::kAdd:
-        return Value(lhs + rhs);
-      case BinaryOperation::kSubtract:
-        return Value(lhs - rhs);
-      case BinaryOperation::kMultiply:
-        return Value(lhs * rhs);
-      case BinaryOperation::kDivide:
+      case BinaryOperation::kAdd: {
+        const double res = lhs + rhs;
+        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
+      }
+      case BinaryOperation::kSubtract: {
+        const double res = lhs - rhs;
+        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
+      }
+      case BinaryOperation::kMultiply: {
+        const double res = lhs * rhs;
+        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
+      }
+      case BinaryOperation::kDivide: {
         if (rhs == 0.0) {
           return StatusError(StatusCode::kIsInfinity, "division by zero");
         }
-        return Value(lhs / rhs);
+        const double res = lhs / rhs;
+        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
+      }
       case BinaryOperation::kModulo:
         if (rhs == 0.0) {
           return StatusError(StatusCode::kIsInfinity, "division by zero");
@@ -1625,7 +1680,8 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     const auto& rf = folded_right->StructFields();
     if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
       if (lf.size() != rf.size()) {
-        return Value(op == BinaryOperation::kNotEquals);
+        return StatusError(StatusCode::kInvalidArgument,
+                           "cannot compare STRUCT values of different arity");
       }
       bool saw_null = false;
       for (size_t i = 0; i < lf.size(); ++i) {
@@ -1651,7 +1707,11 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         op == BinaryOperation::kLessThanEquals ||
         op == BinaryOperation::kGreaterThan ||
         op == BinaryOperation::kGreaterThanEquals) {
-      const size_t n = std::min(lf.size(), rf.size());
+      if (lf.size() != rf.size()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "cannot compare STRUCT values of different arity");
+      }
+      const size_t n = lf.size();
       int cmp = 0;
       for (size_t i = 0; i < n; ++i) {
         if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
@@ -1806,6 +1866,14 @@ StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
                                             Args&&... args) {
   if (op == BinaryOperation::kAnd || op == BinaryOperation::kOr) {
     ASSIGN_OR_RETURN(Value, left_value, left.TryEvaluate(args...));
+    if (!left_value.IsNull() &&
+        (left_value.type != ValueType::kInt64 || left_value.IsUnsigned() ||
+         left_value.value.int_value < 0 || left_value.value.int_value > 1)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         op == BinaryOperation::kAnd
+                             ? "AND requires BOOL operands"
+                             : "OR requires BOOL operands");
+    }
     if (!left_value.IsNull() &&
         left_value.Truthy() != (op == BinaryOperation::kAnd)) {
       return Value(op == BinaryOperation::kOr);

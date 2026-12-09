@@ -282,6 +282,34 @@ class FlockTest(unittest.TestCase):
             self.assertFalse((root / "download.tar").exists())
             self.assertEqual(list(root.glob(".restore-*")), [])
 
+    def test_restore_rejects_sparse_tar_bomb(self):
+        # Craft a tiny GNU sparse tar header claiming a 100 MiB data.db file.
+        header = bytearray(512)
+        header[0:7] = b"data.db"
+        header[100:108] = b"0000644\0"
+        header[108:116] = b"0000000\0"
+        header[116:124] = b"0000000\0"
+        header[124:136] = b"00000000000\0"  # 0 stored data bytes
+        header[136:148] = b"00000000000\0"
+        header[148:156] = b"        "
+        header[156:157] = tarfile.GNUTYPE_SPARSE
+        header[257:263] = b"ustar "
+        header[263:265] = b" \0"
+        # realsize field at offset 483..495 (octal 100 MiB)
+        header[483:495] = f"{100 * 1024 * 1024:011o}\0".encode("ascii")
+        chksum = sum(header)
+        header[148:156] = f"{chksum:06o}\0 ".encode("ascii")
+        sparse_tar = bytes(header) + b"\0" * 1024
+        desc = dict(bytes=len(sparse_tar), sha256=hashlib.sha256(sparse_tar).hexdigest())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(node.ssl, "create_default_context", return_value=None):
+                with patch.object(node, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(sparse_tar)):
+                    with self.assertRaisesRegex(ValueError, "unexpected database archive member|oversized extracted image"):
+                        restore(root, "https://example.invalid/sparse.tar", None, desc)
+            self.assertFalse((root / "data.db").exists())
+
     def test_catalog_coordinator_rejects_unknown_and_ambiguous_sql(self):
         def make_cap(entries):
             manifest = json.dumps(dict(

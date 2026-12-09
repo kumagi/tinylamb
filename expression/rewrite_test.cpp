@@ -3793,10 +3793,12 @@ TEST(ExpressionRewriteTest, XorFalseDoesNotDropCastToInt64) {
   const Expression rewritten =
       ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expr);
 
-  ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(Row(), Schema()));
-  ASSIGN_OR_ASSERT_FAIL(Value, actual, rewritten->TryEvaluate(Row(), Schema()));
-  EXPECT_EQ(actual, expected);
-  EXPECT_EQ(actual, Value(int64_t{1}));
+  const StatusOr<Value> expected = expr->TryEvaluate(Row(), Schema());
+  const StatusOr<Value> actual = rewritten->TryEvaluate(Row(), Schema());
+  EXPECT_FALSE(expected.HasValue());
+  EXPECT_FALSE(actual.HasValue());
+  EXPECT_EQ(actual.GetStatus().GetCode(), expected.GetStatus().GetCode());
+  EXPECT_EQ(actual.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
 TEST(ExpressionRewriteTest,
@@ -3849,7 +3851,7 @@ TEST(ExpressionRewriteTest, SimplifyCasePreservesMixedInvalidType) {
   const Schema schema("s", {Column("col_t", ValueType::kDate)});
   const Expression inner = CaseExpressionExp(
       {{ConstantValueExp(Value(true)), ColumnValueExp("col_t")}},
-      ConstantValueExp(Value(std::string("abc"))));
+      ConstantValueExp(Value(int64_t{42})));
 
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   rewriter.set_schema(&schema);
@@ -4173,6 +4175,22 @@ TEST(ExpressionRewriteTest, FoldFunctionFoldsCastVectorFromTextAndArray) {
   EXPECT_EQ(folded_text->AsConstantValue().GetValue(),
             folded_array->AsConstantValue().GetValue());
   EXPECT_EQ(unfolded_invalid->Type(), TypeTag::kFunctionCallExp);
+}
+
+TEST(ExpressionRewriteTest, SchemaBoundMatchingUsesAsciiCaseFolding) {
+  const Schema schema("LIMIT", {Column("INSERT", ValueType::kInt64)});
+  const Expression cmp = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("limit", "insert")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression expr = BinaryExpressionExp(cmp, BinaryOperation::kAnd,
+                                              ConstantValueExp(Value(false)));
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  const Expression rewritten = rewriter.Rewrite(expr);
+
+  ASSERT_EQ(rewritten->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(rewritten->AsConstantValue().GetValue(), Value(false));
 }
 
 }  // namespace tinylamb

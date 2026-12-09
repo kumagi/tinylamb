@@ -146,6 +146,10 @@ class FullScanPlan : public PlanBase {
   // under a write intent through the single-threaded path and the parallel
   // executor has no such hook.
   [[nodiscard]] bool EmitsChainOrderedScan() const { return !lock_rows_; }
+  [[nodiscard]] bool LockRows() const { return lock_rows_; }
+  [[nodiscard]] bool WaitForWriteIntent() const {
+    return wait_for_write_intent_;
+  }
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending) const override;

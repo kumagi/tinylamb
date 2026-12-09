@@ -353,12 +353,14 @@ class OocSetOpOutputSource final : public PipelineSource {
         break;
       }
 
-      const PartitionLeaf& leaf = leaves_->leaves[leaf_idx_++];
+      const size_t current_leaf = leaf_idx_;
+      const PartitionLeaf& leaf = leaves_->leaves[current_leaf];
       bool use_skew = leaf.skew_fallback;
       if (!use_skew) {
         RETURN_IF_FAIL(LoadHashLeaf(ctx, leaf, &use_skew));
         if (!use_skew) {
-          leaves_->DropLeaf(leaf_idx_ - 1);
+          leaves_->DropLeaf(current_leaf);
+          ++leaf_idx_;
           continue;
         }
       }
@@ -385,7 +387,10 @@ class OocSetOpOutputSource final : public PipelineSource {
         opts.memory_budget_bytes = budget_bytes_;
         opts.grant = ctx != nullptr ? &ctx->grant : nullptr;
         opts.keys = std::move(keys);
-        skew_sorter_ = std::make_unique<ExternalSorter>(std::move(opts));
+        // Build into a local sorter and commit only after ReadLeafRows and
+        // Finish succeed so a mid-build failure leaves neither a partial
+        // skew_sorter_ nor an advanced leaf_idx_ (#39349).
+        auto local_sorter = std::make_unique<ExternalSorter>(std::move(opts));
         RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
             store_, leaf, [&](Row&& tagged) -> Status {
               if (!common_types_.empty() && tagged.Count() >= width_) {
@@ -398,13 +403,15 @@ class OocSetOpOutputSource final : public PipelineSource {
                   tagged.values_[c] = std::move(prefix.values_[c]);
                 }
               }
-              return skew_sorter_->AddRow(std::move(tagged));
+              return local_sorter->AddRow(std::move(tagged));
             }));
-        RETURN_IF_FAIL(skew_sorter_->Finish());
+        RETURN_IF_FAIL(local_sorter->Finish());
+        skew_sorter_ = std::move(local_sorter);
         skew_counts_.assign(num_sources_, 0);
         skew_has_row_ = false;
         skew_eof_ = false;
-        leaves_->DropLeaf(leaf_idx_ - 1);
+        leaves_->DropLeaf(current_leaf);
+        ++leaf_idx_;
       }
     }
     return !out->Empty();
@@ -788,9 +795,8 @@ StatusOr<bool> OocConcatSource::NextBatch(PipelineContext* ctx, DataChunk* out,
         return true;
       }
     }
-    // Exhausted current child: release its resources before advancing.
-    cur.operators.clear();
-    cur.source.reset();
+    // Exhausted current child: keep its source/operators intact so a later
+    // Open() on this OocConcatSource can replay all children (#39487).
     cur_child_eof_ = false;
     ++active_idx_;
     if (active_idx_ < inputs_.size()) {
@@ -1321,6 +1327,15 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   consumer_guard_.emplace(&ctx->grant);
   budget_bytes_ = ctx->OperatorBudgetBytes();
   txn_ = ctx->txn;
+  in_chunk_.Reset();
+  in_idx_ = 0;
+  upstream_eof_ = false;
+  has_lookahead_ = false;
+  lookahead_row_ = Row();
+  lookahead_prefix_ = Row();
+  group_sorter_.reset();
+  singleton_row_.reset();
+  singleton_runs_ = 0;
   if (upstream_source_ != nullptr) {
     RETURN_IF_FAIL(upstream_source_->Open(ctx));
   }

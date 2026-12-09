@@ -2988,7 +2988,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         return Value(result);
       }
       if (type == ValueType::kDouble) {
-        return Value(value.double_value + rhs.value.double_value);
+        const double res = value.double_value + rhs.value.double_value;
+        if (std::isfinite(value.double_value) &&
+            std::isfinite(rhs.value.double_value) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
       }
       if (type == ValueType::kNumeric) {
         ASSIGN_OR_RETURN(
@@ -3026,7 +3031,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         return Value(result);
       }
       if (type == ValueType::kDouble) {
-        return Value(value.double_value - rhs.value.double_value);
+        const double res = value.double_value - rhs.value.double_value;
+        if (std::isfinite(value.double_value) &&
+            std::isfinite(rhs.value.double_value) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
       }
       if (type == ValueType::kNumeric) {
         ASSIGN_OR_RETURN(
@@ -3059,7 +3069,12 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         return Value(result);
       }
       if (type == ValueType::kDouble) {
-        return Value(value.double_value * rhs.value.double_value);
+        const double res = value.double_value * rhs.value.double_value;
+        if (std::isfinite(value.double_value) &&
+            std::isfinite(rhs.value.double_value) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
       }
       if (type == ValueType::kNumeric) {
         ASSIGN_OR_RETURN(
@@ -3093,7 +3108,15 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
         return Value(value.int_value / rhs.value.int_value);
       }
       if (type == ValueType::kDouble) {
-        return Value(value.double_value / rhs.value.double_value);
+        if (rhs.value.double_value == 0.0) {
+          return StatusError(StatusCode::kIsInfinity, "division by zero");
+        }
+        const double res = value.double_value / rhs.value.double_value;
+        if (std::isfinite(value.double_value) &&
+            std::isfinite(rhs.value.double_value) && std::isinf(res)) {
+          return StatusError(StatusCode::kIsInfinity, "double overflow");
+        }
+        return Value(res);
       }
       if (type == ValueType::kNumeric) {
         ASSIGN_OR_RETURN(
@@ -3179,11 +3202,13 @@ StatusOr<Value> Value::TryArithmetic(const Value& rhs,
 }
 
 int CompareForOrderBy(const Value& a, const Value& b) {
-  // Type rank keeps cross-type keys in a deterministic total order; matching
-  // types compare by value.
+  // Type rank keeps cross-type keys in a deterministic total order. Numeric
+  // types (INT64, DOUBLE, NUMERIC) share rank 1 so cross-type equal values
+  // (e.g. INT64(5) == NUMERIC(5)) compare 0 under the exact extended real
+  // order NULL < NaN < -Inf < finite reals < +Inf.
   static constexpr std::array<int, 9> kRank = {
-      0, 1, 4, 3, 5,
-      6, 7, 8, 2};  // null,int,string,double,date,array,bytes,struct,numeric
+      0, 1, 4, 1, 5,
+      6, 7, 8, 1};  // null,int,string,double,date,array,bytes,struct,numeric
   auto rank_of = [](const Value& v) {
     return v.type == ValueType::kNull
                ? 0
@@ -3202,6 +3227,48 @@ int CompareForOrderBy(const Value& a, const Value& b) {
   const int rb = rank_of(b);
   if (ra != rb) {
     return ra < rb ? -1 : 1;
+  }
+  if (a.type != b.type) {
+    auto compare_numeric_double = [](const Numeric128& num, double d) -> int {
+      if (std::isnan(d)) {
+        return 1;  // NaN < all non-NaN numbers.
+      }
+      return num.CompareWithDouble(d);
+    };
+    auto compare_int_numeric = [](const Value& iv,
+                                  const Numeric128& num) -> int {
+      return iv.IsUnsigned() ? -num.CompareWithUint64(
+                                   static_cast<uint64_t>(iv.value.int_value))
+                             : -num.CompareWithInt64(iv.value.int_value);
+    };
+    auto compare_int_double = [&compare_numeric_double](const Value& iv,
+                                                        double d) -> int {
+      const Numeric128 iv_num =
+          iv.IsUnsigned() ? Numeric128::FromUint64(
+                                static_cast<uint64_t>(iv.value.int_value), 0)
+                          : Numeric128::FromInt64(iv.value.int_value, 0);
+      return compare_numeric_double(iv_num, d);
+    };
+    if (a.type == ValueType::kInt64 && b.type == ValueType::kNumeric) {
+      return compare_int_numeric(a, b.value.numeric_value);
+    }
+    if (a.type == ValueType::kNumeric && b.type == ValueType::kInt64) {
+      return -compare_int_numeric(b, a.value.numeric_value);
+    }
+    if (a.type == ValueType::kNumeric && b.type == ValueType::kDouble) {
+      return compare_numeric_double(a.value.numeric_value,
+                                    b.value.double_value);
+    }
+    if (a.type == ValueType::kDouble && b.type == ValueType::kNumeric) {
+      return -compare_numeric_double(b.value.numeric_value,
+                                     a.value.double_value);
+    }
+    if (a.type == ValueType::kInt64 && b.type == ValueType::kDouble) {
+      return compare_int_double(a, b.value.double_value);
+    }
+    if (a.type == ValueType::kDouble && b.type == ValueType::kInt64) {
+      return -compare_int_double(b, a.value.double_value);
+    }
   }
   switch (a.type) {
     case ValueType::kInt64: {
@@ -3514,6 +3581,33 @@ Decoder& operator>>(Decoder& e, Value& v) {
 }
 }  // namespace tinylamb
 
+namespace {
+constexpr uint64_t HashInt64Bits(uint64_t bits) noexcept {
+  bits ^= bits >> 33;
+  bits *= 0xff51afd7ed558ccdULL;
+  bits ^= bits >> 33;
+  return bits;
+}
+
+uint64_t HashDoubleCanonical(double d) noexcept {
+  if (std::isnan(d)) {
+    return std::hash<int64_t>()(0x7ff8000000000000LL);
+  }
+  if (d == 0.0) {
+    return HashInt64Bits(0);
+  }
+  if (std::isfinite(d) && std::trunc(d) == d) {
+    if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+      return HashInt64Bits(static_cast<uint64_t>(static_cast<int64_t>(d)));
+    }
+    if (d >= 9223372036854775808.0 && d < 18446744073709551616.0) {
+      return HashInt64Bits(static_cast<uint64_t>(d));
+    }
+  }
+  return std::hash<double>()(d);
+}
+}  // namespace
+
 uint64_t std::hash<tinylamb::Value>::operator()(
     const tinylamb::Value& v) const {
   switch (v.type) {
@@ -3523,11 +3617,7 @@ uint64_t std::hash<tinylamb::Value>::operator()(
     case tinylamb::ValueType::kDate: {
       // Mix integer keys so power-of-2 hash tables do not suffer from
       // libstdc++'s identity std::hash<int64_t> on strided keys.
-      auto h = static_cast<uint64_t>(v.value.int_value);
-      h ^= h >> 33;
-      h *= 0xff51afd7ed558ccdULL;
-      h ^= h >> 33;
-      return h;
+      return HashInt64Bits(static_cast<uint64_t>(v.value.int_value));
     }
     case tinylamb::ValueType::kVarChar:
       if (v.IsInterval()) {
@@ -3551,15 +3641,25 @@ uint64_t std::hash<tinylamb::Value>::operator()(
     }
     case tinylamb::ValueType::kDouble: {
       // Canonicalize before hashing so group-key buckets agree with SQL
-      // equality: every NaN folds to one pattern and -0/+0 share a bucket.
-      const double d = v.value.double_value;
-      if (std::isnan(d)) {
-        return std::hash<int64_t>()(0x7ff8000000000000LL);
-      }
-      return std::hash<double>()(d == 0.0 ? 0.0 : d);
+      // equality: every NaN folds to one pattern, -0/+0 share a bucket, and
+      // exact integer/double values match kInt64/kNumeric hashes.
+      return HashDoubleCanonical(v.value.double_value);
     }
-    case tinylamb::ValueType::kNumeric:
-      return v.value.numeric_value.Hash();
+    case tinylamb::ValueType::kNumeric: {
+      const tinylamb::Numeric128& num = v.value.numeric_value;
+      if (const auto exact_i64 = num.TryToExactInt64(); exact_i64.has_value()) {
+        return HashInt64Bits(static_cast<uint64_t>(*exact_i64));
+      }
+      if (const auto exact_u64 = num.TryToExactUint64();
+          exact_u64.has_value()) {
+        return HashInt64Bits(*exact_u64);
+      }
+      const double d = num.ToDouble();
+      if (std::isfinite(d) && num.CompareWithDouble(d) == 0) {
+        return HashDoubleCanonical(d);
+      }
+      return num.Hash();
+    }
     case tinylamb::ValueType::kArray: {
       // Hash the canonical element-type spelling so group-key buckets agree
       // with operator== across synonym spellings (DOUBLE vs FLOAT64, ...).

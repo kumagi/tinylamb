@@ -1275,8 +1275,27 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
                           0, 1);
 
   try {
+    if (total_rows > std::numeric_limits<size_t>::max() /
+                         std::max<size_t>(32, sizeof(SortedRun::Entry)) ||
+        total_rows * 32 >
+            std::numeric_limits<size_t>::max() -
+                (static_cast<size_t>(total_rows) * sizeof(SortedRun::Entry))) {
+      full_pax_ready_.store(true, std::memory_order_release);
+      return nullptr;
+    }
+    const size_t initial_blob_bytes = static_cast<size_t>(total_rows) * 32;
+    const size_t initial_index_bytes =
+        static_cast<size_t>(total_rows) * sizeof(SortedRun::Entry);
+    ProcessMemoryCharge build_charge(MemoryPoolKind::kColumnar);
+    if (!build_charge.TryAddWithReclaim(initial_blob_bytes +
+                                        initial_index_bytes)) {
+      LOG(WARN) << "Full PaxChunk build skipped: memory budget declined "
+                << (initial_blob_bytes + initial_index_bytes) << " bytes";
+      return nullptr;
+    }
+    size_t charged_blob_bytes = initial_blob_bytes;
     std::vector<char> blob;
-    blob.reserve(static_cast<size_t>(total_rows) * 32);
+    blob.reserve(initial_blob_bytes);
     std::vector<SortedRun::Entry> index;
     index.reserve(static_cast<size_t>(total_rows));
     std::vector<Value> vals;
@@ -1349,6 +1368,17 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
         const auto key_off = static_cast<uint32_t>(blob.size());
         const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
         const size_t old_sz = blob.size();
+        const size_t needed_blob_bytes =
+            old_sz + sizeof(be_len) + key.size() + row_size;
+        if (needed_blob_bytes > charged_blob_bytes) {
+          const size_t delta = needed_blob_bytes - charged_blob_bytes;
+          if (!build_charge.TryAddWithReclaim(delta)) {
+            LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
+                      << delta << " additional bytes";
+            return nullptr;
+          }
+          charged_blob_bytes = needed_blob_bytes;
+        }
         blob.resize(old_sz + sizeof(be_len) + key.size());
         std::memcpy(blob.data() + old_sz, &be_len, sizeof(be_len));
         std::memcpy(blob.data() + old_sz + sizeof(be_len), key.data(),
@@ -1362,11 +1392,28 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
     }
     if (std::cmp_equal(row_id, total_rows)) {
       const uint64_t serialized_bytes = blob.size();
+      if (serialized_bytes > 0 && !build_charge.TryAddWithReclaim(
+                                      static_cast<size_t>(serialized_bytes))) {
+        LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
+                  << serialized_bytes << " bytes for PaxChunk output";
+        return nullptr;
+      }
       SortedRun run(std::move(blob), std::move(index),
                     layout_generation.load(std::memory_order_relaxed));
       auto chunk = PaxChunk::BuildFromSortedRun(run, lst_schema, false);
       if (chunk.HasValue()) {
+        const size_t pax_bytes = chunk.Value().Data().size() + sizeof(PaxChunk);
+        auto keep_charge =
+            std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
+        const size_t xferred = build_charge.TransferTo(*keep_charge, pax_bytes);
+        if (xferred < pax_bytes &&
+            !keep_charge->TryAddWithReclaim(pax_bytes - xferred)) {
+          LOG(WARN) << "Full PaxChunk cache skipped: memory budget declined "
+                    << pax_bytes << " bytes";
+          return nullptr;
+        }
         full_pax_chunk_ = std::make_shared<const PaxChunk>(chunk.MoveValue());
+        full_pax_memory_charge_ = std::move(keep_charge);
         auto& s = FullPaxRebuildStats();
         s.rebuild_count.fetch_add(1, std::memory_order_relaxed);
         s.rebuilt_rows.fetch_add(total_rows, std::memory_order_relaxed);
@@ -1375,6 +1422,7 @@ std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
     }
   } catch (...) {
     full_pax_chunk_.reset();
+    full_pax_memory_charge_.reset();
   }
   full_pax_ready_.store(true, std::memory_order_release);
   return full_pax_chunk_;
@@ -2466,58 +2514,120 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       const size_t num_blocks = store->blocks.size();
       std::vector<std::vector<std::shared_ptr<const PaxNativeBlock>>>
           encoded_by_col(active_cols.size());
-      std::atomic<size_t> total_pax_bytes{0};
+      std::vector<ProcessMemoryCharge> col_charges;
+      col_charges.reserve(active_cols.size());
+      for (size_t i = 0; i < active_cols.size(); ++i) {
+        col_charges.emplace_back(MemoryPoolKind::kColumnar);
+      }
+      std::atomic<bool> pax_aborted{false};
+      std::atomic<bool> pax_exception_logged{false};
 
       auto encode_one_col = [&](size_t idx) {
-        const slot_t c = active_cols[idx];
         auto& col_blocks = encoded_by_col[idx];
-        col_blocks.resize(num_blocks);
-        std::vector<uint8_t> tmp_bytes;
-        std::vector<uint32_t> tmp_ends;
-        PaxColumnSchemeHint pax_hint;
-        size_t col_bytes = 0;
-        for (size_t bi = 0; bi < num_blocks; ++bi) {
-          const LSTablePageBlock& blk = store->blocks[bi];
-          const uint32_t n = blk.row_count;
-          if (n == 0 || !blk.columns.Contains(c)) {
-            continue;
+        ProcessMemoryCharge& col_charge = col_charges[idx];
+        try {
+          if (pax_aborted.load(std::memory_order_relaxed)) {
+            return;
           }
-          const LSTableColumnBlock& col = blk.columns[c];
-          const auto nulls = col.Nulls();
-          PaxNativeBlock pax_blk;
-          if (IsByteStringType(col.type)) {
-            const auto vb = col.VarcharBytes();
-            const auto ve = col.VarcharEnds();
-            if (ve.size() == n) {
-              pax_blk =
-                  EncodePaxNativeVarcharBlock(vb, ve, nulls, n, &pax_hint);
-            } else {
-              tmp_bytes.clear();
-              tmp_ends.resize(n);
-              for (uint32_t r = 0; r < n; ++r) {
-                if (!col.IsNull(r)) {
-                  const std::string_view sv = col.VarcharAt(r);
-                  if (!sv.empty()) {
-                    const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
-                    tmp_bytes.insert(tmp_bytes.end(), p, p + sv.size());
-                  }
-                }
-                tmp_ends[r] = static_cast<uint32_t>(tmp_bytes.size());
-              }
-              pax_blk = EncodePaxNativeVarcharBlock(tmp_bytes, tmp_ends, nulls,
-                                                    n, &pax_hint);
+          const slot_t c = active_cols[idx];
+          col_blocks.resize(num_blocks);
+          std::vector<uint8_t> tmp_bytes;
+          std::vector<uint32_t> tmp_ends;
+          PaxColumnSchemeHint pax_hint;
+          for (size_t bi = 0; bi < num_blocks; ++bi) {
+            if (pax_aborted.load(std::memory_order_relaxed)) {
+              col_blocks.clear();
+              col_charge.ReleaseAll();
+              return;
             }
-          } else if (col.int_cells.size() == n) {
-            pax_blk = EncodePaxNativeNumericBlock(
-                col.type, col.is_unsigned, col.int_cells, nulls, &pax_hint);
-          } else {
-            continue;
+            const LSTablePageBlock& blk = store->blocks[bi];
+            const uint32_t n = blk.row_count;
+            if (n == 0 || !blk.columns.Contains(c)) {
+              continue;
+            }
+            const LSTableColumnBlock& col = blk.columns[c];
+            const auto nulls = col.Nulls();
+            size_t est_bytes = 0;
+            if (IsByteStringType(col.type)) {
+              const auto ve = col.VarcharEnds();
+              if (ve.size() == n) {
+                est_bytes = col.VarcharBytes().size() +
+                            (static_cast<size_t>(n) * sizeof(uint32_t)) +
+                            nulls.size() + sizeof(PaxNativeBlock);
+              } else {
+                est_bytes = (static_cast<size_t>(n) * (16 + sizeof(uint32_t))) +
+                            nulls.size() + sizeof(PaxNativeBlock);
+              }
+            } else if (col.int_cells.size() == n) {
+              est_bytes = (static_cast<size_t>(n) * sizeof(int64_t)) +
+                          nulls.size() + sizeof(PaxNativeBlock);
+            } else {
+              continue;
+            }
+            if (!col_charge.TryAddWithReclaim(est_bytes)) {
+              pax_aborted.store(true, std::memory_order_relaxed);
+              col_blocks.clear();
+              col_charge.ReleaseAll();
+              return;
+            }
+
+            PaxNativeBlock pax_blk;
+            if (IsByteStringType(col.type)) {
+              const auto vb = col.VarcharBytes();
+              const auto ve = col.VarcharEnds();
+              if (ve.size() == n) {
+                pax_blk =
+                    EncodePaxNativeVarcharBlock(vb, ve, nulls, n, &pax_hint);
+              } else {
+                tmp_bytes.clear();
+                tmp_ends.resize(n);
+                for (uint32_t r = 0; r < n; ++r) {
+                  if (!col.IsNull(r)) {
+                    const std::string_view sv = col.VarcharAt(r);
+                    if (!sv.empty()) {
+                      const auto* p =
+                          reinterpret_cast<const uint8_t*>(sv.data());
+                      tmp_bytes.insert(tmp_bytes.end(), p, p + sv.size());
+                    }
+                  }
+                  tmp_ends[r] = static_cast<uint32_t>(tmp_bytes.size());
+                }
+                pax_blk = EncodePaxNativeVarcharBlock(tmp_bytes, tmp_ends,
+                                                      nulls, n, &pax_hint);
+              }
+            } else {
+              pax_blk = EncodePaxNativeNumericBlock(
+                  col.type, col.is_unsigned, col.int_cells, nulls, &pax_hint);
+            }
+            const size_t actual_bytes = pax_blk.EncodedBytes();
+            if (actual_bytes > est_bytes) {
+              if (!col_charge.TryAddWithReclaim(actual_bytes - est_bytes)) {
+                pax_aborted.store(true, std::memory_order_relaxed);
+                col_blocks.clear();
+                col_charge.ReleaseAll();
+                return;
+              }
+            } else if (est_bytes > actual_bytes) {
+              col_charge.Release(est_bytes - actual_bytes);
+            }
+            col_blocks[bi] =
+                std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
           }
-          col_bytes += pax_blk.EncodedBytes();
-          col_blocks[bi] =
-              std::make_shared<const PaxNativeBlock>(std::move(pax_blk));
+        } catch (const std::exception& e) {
+          pax_aborted.store(true, std::memory_order_relaxed);
+          col_blocks.clear();
+          col_charge.ReleaseAll();
+          if (!pax_exception_logged.exchange(true, std::memory_order_relaxed)) {
+            LOG(WARN) << "PaxNative encoding skipped: " << e.what();
+          }
+        } catch (...) {
+          pax_aborted.store(true, std::memory_order_relaxed);
+          col_blocks.clear();
+          col_charge.ReleaseAll();
+          if (!pax_exception_logged.exchange(true, std::memory_order_relaxed)) {
+            LOG(WARN) << "PaxNative encoding skipped: unknown exception";
+          }
         }
-        total_pax_bytes.fetch_add(col_bytes, std::memory_order_relaxed);
       };
 
       const size_t max_threads =
@@ -2528,34 +2638,47 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
               : 1;
       if (max_threads <= 1) {
         for (size_t idx = 0; idx < active_cols.size(); ++idx) {
+          if (pax_aborted.load(std::memory_order_relaxed)) {
+            break;
+          }
           encode_one_col(idx);
         }
       } else {
         std::atomic<size_t> next_idx{0};
         std::vector<std::thread> workers;
         workers.reserve(max_threads);
-        for (size_t t = 0; t < max_threads; ++t) {
-          workers.emplace_back([&]() {
-            while (true) {
-              const size_t idx =
-                  next_idx.fetch_add(1, std::memory_order_relaxed);
-              if (idx >= active_cols.size()) {
-                break;
+        try {
+          for (size_t t = 0; t < max_threads; ++t) {
+            workers.emplace_back([&]() {
+              while (!pax_aborted.load(std::memory_order_relaxed)) {
+                const size_t idx =
+                    next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= active_cols.size()) {
+                  break;
+                }
+                encode_one_col(idx);
               }
-              encode_one_col(idx);
-            }
-          });
+            });
+          }
+        } catch (const std::exception& e) {
+          pax_aborted.store(true, std::memory_order_relaxed);
+          LOG(WARN) << "PaxNative worker launch aborted: " << e.what();
+        } catch (...) {
+          pax_aborted.store(true, std::memory_order_relaxed);
+          LOG(WARN) << "PaxNative worker launch aborted: unknown exception";
         }
         for (auto& w : workers) {
-          w.join();
+          if (w.joinable()) {
+            w.join();
+          }
         }
       }
 
-      const size_t charge_bytes =
-          total_pax_bytes.load(std::memory_order_relaxed);
-      if (charge_bytes == 0 ||
-          store->memory_charge->TryAddWithReclaim(charge_bytes)) {
+      if (!pax_aborted.load(std::memory_order_relaxed) &&
+          store->memory_charge != nullptr) {
         for (size_t idx = 0; idx < active_cols.size(); ++idx) {
+          col_charges[idx].TransferTo(*store->memory_charge,
+                                      col_charges[idx].Bytes());
           const slot_t c = active_cols[idx];
           for (size_t bi = 0; bi < num_blocks; ++bi) {
             if (encoded_by_col[idx][bi] != nullptr &&

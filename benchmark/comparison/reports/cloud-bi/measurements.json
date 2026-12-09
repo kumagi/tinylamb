@@ -2915,5 +2915,16 @@
     "ice_pos": 480,
     "ice_eq": 11
   },
-  "server_sha256": "6f1a3ea45a10c17277da8a7f49ba4c1e9a7db05ee7266afd789e2cf5e2ac054f"
+  "server_sha256": "6f1a3ea45a10c17277da8a7f49ba4c1e9a7db05ee7266afd789e2cf5e2ac054f",
+  "complete": true,
+  "engines_requested": [
+    "tinylamb",
+    "duckdb",
+    "clickhouse"
+  ],
+  "engines_completed": [
+    "tinylamb",
+    "duckdb",
+    "clickhouse"
+  ]
 }

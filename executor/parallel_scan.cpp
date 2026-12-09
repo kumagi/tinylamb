@@ -287,6 +287,16 @@ bool ParallelScan::RejectedByIntegerMembership() const {
          });
 }
 
+Status ParallelScan::CheckScanTimeout() const noexcept {
+  if (txn_ != nullptr && txn_->HasStatementTimeout()) {
+    if (const Status ts = txn_->CheckStatementTimeout();
+        ts != Status::kSuccess) {
+      return ts;
+    }
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
 StatusOr<bool> ParallelScan::TryFoldTypedMorsels(
     const std::function<Status(size_t, const TypedCellBatch&)>& consume,
     bool capture_positions) {
@@ -318,11 +328,16 @@ StatusOr<bool> ParallelScan::TryFoldTypedMorsels(
   if (worker_status_ != Status::kSuccess) {
     return worker_status_;
   }
+  if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return ts;
+  }
   started_ = true;
   typed_folded_ = true;
   if (RejectedByIntegerMembership()) {
     return true;
   }
+  const int64_t thread_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   std::atomic<size_t> next{0};
   std::atomic<bool> failed{false};
   Status error = Status::kSuccess;
@@ -335,10 +350,16 @@ StatusOr<bool> ParallelScan::TryFoldTypedMorsels(
     }
   };
   const auto run = [&] {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        thread_deadline_ns);
     try {
       TypedCellBatch batch;
       batch.capture_positions = capture_positions;
       while (!failed.load(std::memory_order_acquire)) {
+        if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+          fail(ts);
+          break;
+        }
         const size_t index = next.fetch_add(1, std::memory_order_relaxed);
         if (index >= morsels_.size()) {
           break;
@@ -355,8 +376,14 @@ StatusOr<bool> ParallelScan::TryFoldTypedMorsels(
                                            rf.type);
           }
         }
-        while (!failed.load(std::memory_order_acquire) &&
-               iterator.DecodeNextTypedBatch(&batch, kDefaultVectorSize) != 0) {
+        while (!failed.load(std::memory_order_acquire)) {
+          if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+            fail(ts);
+            break;
+          }
+          if (iterator.DecodeNextTypedBatch(&batch, kDefaultVectorSize) == 0) {
+            break;
+          }
           // Batches own all decoded bytes; do not hold a page latch across a
           // consumer callback, which may need other pages or shared state.
           iterator.DropPageLatch();
@@ -418,6 +445,10 @@ StatusOr<bool> ParallelScan::TryFoldLSTableStore(
   if (worker_status_ != Status::kSuccess) {
     return worker_status_;
   }
+  if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return ts;
+  }
   if (projection_ && std::ranges::any_of(*projection_, [&](slot_t slot) {
         return slot >= table_->GetSchema().ColumnCount();
       })) {
@@ -453,6 +484,10 @@ StatusOr<std::optional<int64_t>> ParallelScan::TryCountDictionaryMatches() try {
   }
   if (worker_status_ != Status::kSuccess) {
     return worker_status_;
+  }
+  if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return ts;
   }
   const auto slot = row_filter_->simple.front().column;
   if (slot >= table_->GetSchema().ColumnCount() ||
@@ -504,12 +539,35 @@ StatusOr<std::optional<int64_t>> ParallelScan::TryCountDictionaryMatches() try {
     }
   }
   std::vector<int64_t> counts(workers, 0);
+  const int64_t thread_deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> failed{false};
+  Status error = Status::kSuccess;
+  std::mutex error_mutex;
+  const auto fail = [&](Status status) {
+    std::scoped_lock lock(error_mutex);
+    if (!failed.load(std::memory_order_relaxed)) {
+      error = std::move(status);
+      failed.store(true, std::memory_order_release);
+    }
+  };
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t worker) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        thread_deadline_ns);
     int64_t selected_count = 0;
     Row row(std::vector<Value>(1));
     row.values_[0].type = ValueType::kVarChar;
+    size_t steps = 0;
     for (size_t code = domain * worker / workers;
          code < domain * (worker + 1) / workers; ++code) {
+      if ((steps++ & 255U) == 0) {
+        if (failed.load(std::memory_order_acquire)) {
+          return;
+        }
+        if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+          fail(ts);
+          return;
+        }
+      }
       row.values_[0].value.varchar_value = dictionary.entries[code];
       if (std::ranges::all_of(predicates, [&](const auto& predicate) {
             const auto& pattern =
@@ -523,6 +581,10 @@ StatusOr<std::optional<int64_t>> ParallelScan::TryCountDictionaryMatches() try {
     }
     counts[worker] = selected_count;
   }));
+  if (failed.load(std::memory_order_acquire)) {
+    FailWith(error);
+    return error;
+  }
   int64_t count = 0;
   for (const auto partial : counts) {
     count += partial;
@@ -615,6 +677,10 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
   if (worker_status_ != Status::kSuccess) {
     return worker_status_;
   }
+  if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+    FailWith(ts);
+    return ts;
+  }
   if (projection_) {
     for (slot_t slot : *projection_) {
       if (slot >= table_->GetSchema().ColumnCount()) {
@@ -684,6 +750,17 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
   const size_t fold_workers =
       std::min({std::max<size_t>(1, worker_count), worker_count_,
                 ParallelWorkerCount(total_blocks)});
+  const int64_t thread_deadline_ns = Transaction::ThreadStatementDeadlineNs();
+  std::atomic<bool> failed{false};
+  Status error = Status::kSuccess;
+  std::mutex error_mutex;
+  const auto fail = [&](Status status) {
+    std::scoped_lock lock(error_mutex);
+    if (!failed.load(std::memory_order_relaxed)) {
+      error = std::move(status);
+      failed.store(true, std::memory_order_release);
+    }
+  };
   QueryMemoryCharge predicate_charge;
   std::vector<std::optional<LiteralLikePattern>> literal_patterns(
       can_inline_simple ? row_filter_->simple.size() : 0);
@@ -709,8 +786,20 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
     auto& matches = dictionary_matches[p];
     matches.resize(domain);
     RETURN_IF_FAIL(RunParallelTasks(fold_workers, [&](size_t worker) {
+      Transaction::ScopedThreadStatementDeadline deadline_guard(
+          thread_deadline_ns);
+      size_t steps = 0;
       for (size_t code = domain * worker / fold_workers;
            code < domain * (worker + 1) / fold_workers; ++code) {
+        if ((steps++ & 255U) == 0) {
+          if (failed.load(std::memory_order_acquire)) {
+            return;
+          }
+          if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+            fail(ts);
+            return;
+          }
+        }
         const auto text = dictionary.StringEntryAt(code);
         const bool match = literal_patterns[p]
                                ? literal_patterns[p]->Matches(text)
@@ -719,20 +808,16 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
         matches[code] = match == (predicate.op == BinaryOperation::kLike);
       }
     }));
+    if (failed.load(std::memory_order_acquire)) {
+      FailWith(error);
+      return error;
+    }
   }
   const std::vector<IntegerPeekCompare>* peek_ptr =
       peek_compares_.empty() ? nullptr : &peek_compares_;
-  std::atomic<bool> failed{false};
-  Status error = Status::kSuccess;
-  std::mutex error_mutex;
-  const auto fail = [&](Status status) {
-    std::scoped_lock lock(error_mutex);
-    if (!failed.load(std::memory_order_relaxed)) {
-      error = std::move(status);
-      failed.store(true, std::memory_order_release);
-    }
-  };
   const auto run_worker = [&](size_t w) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(
+        thread_deadline_ns);
     try {
       const size_t b_begin = (total_blocks * w) / fold_workers;
       const size_t b_end = (total_blocks * (w + 1)) / fold_workers;
@@ -751,6 +836,10 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
           disable_kleene == nullptr || disable_kleene[0] != '1';
       for (size_t b = b_begin; b < b_end; ++b) {
         if (failed.load(std::memory_order_acquire)) {
+          return;
+        }
+        if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+          fail(ts);
           return;
         }
         const LSTablePageBlock& blk = lstable_store_->blocks[b];
@@ -1313,11 +1402,15 @@ void ParallelScan::Start(size_t batch_size) {
       }
     }
   }
+  const int64_t thread_deadline_ns = Transaction::ThreadStatementDeadlineNs();
   workers_.reserve(worker_count_);
   for (size_t worker = 0; worker < worker_count_; ++worker) {
     try {
-      workers_.emplace_back(
-          [this, batch_size, worker] { RunWorker(batch_size, worker); });
+      workers_.emplace_back([this, batch_size, worker, thread_deadline_ns] {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(
+            thread_deadline_ns);
+        RunWorker(batch_size, worker);
+      });
     } catch (...) {
       // Thread creation can fail (e.g. resource_unavailable). Static
       // rotation gives worker w sole ownership of morsels w, w+W, ...; a
@@ -1338,17 +1431,20 @@ void ParallelScan::Start(size_t batch_size) {
 }
 
 void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
-  const auto report_missing_column = [this] {
+  const auto report_error = [this](Status st) {
     {
       std::scoped_lock lock(mutex_);
       if (worker_error_ == Status::kSuccess) {
-        worker_error_ = StatusError(StatusCode::kCorrupt,
-                                    "LSTable block lacks a filter column");
+        worker_error_ = std::move(st);
       }
       cancelled_.store(true, std::memory_order_release);
     }
     ready_cv_.notify_all();
     space_cv_.notify_all();
+  };
+  const auto report_missing_column = [&report_error] {
+    report_error(StatusError(StatusCode::kCorrupt,
+                             "LSTable block lacks a filter column"));
   };
   try {
     // The projection layout never changes during the scan, so build the type
@@ -1392,6 +1488,10 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
     for (size_t morsel_index = worker_index; morsel_index < morsels_.size();
          morsel_index += worker_count_) {
       if (cancelled_.load(std::memory_order_relaxed)) {
+        return;
+      }
+      if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+        report_error(ts);
         return;
       }
       const std::vector<IntegerPeekCompare>* peek_ptr =
@@ -1445,6 +1545,10 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
 
         for (const page_id_t pid : morsels_[morsel_index]) {
           if (cancelled_.load(std::memory_order_relaxed)) {
+            return;
+          }
+          if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
+            report_error(ts);
             return;
           }
           if (row_filter_ != nullptr && row_filter_->compile_decided_reject) {
@@ -1843,8 +1947,25 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
                 continue;
               }
               if (decision == 2) {
-                std::scoped_lock deferred_lock(deferred_mutex_);
-                deferred_.emplace_back(row_scratch, position);
+                if (!chunk.Empty()) {
+                  if (!Enqueue(morsel_index, std::move(chunk))) {
+                    return;
+                  }
+                  chunk = DataChunk{};
+                  if (projection_) {
+                    chunk.Initialize(projection_types, batch_size);
+                  } else {
+                    chunk.Initialize(table_->GetSchema(), batch_size);
+                  }
+                }
+                DataChunk deferred_chunk;
+                deferred_chunk.Initialize(table_->GetSchema(), 1);
+                deferred_chunk.Append(static_cast<const Row&>(row_scratch),
+                                      position);
+                if (!Enqueue(morsel_index, std::move(deferred_chunk),
+                             /*needs_recheck=*/true)) {
+                  return;
+                }
                 continue;
               }
             }
@@ -1978,12 +2099,31 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
             continue;
           }
           if (decision == 2) {
-            // The program raised; park the row for the context-free AST
-            // re-check on the consumer thread (error semantics must match
-            // the serial Selection, and AST evaluation is not worker-safe).
-            std::scoped_lock deferred_lock(deferred_mutex_);
-            deferred_.emplace_back(*iterator, position);
+            // The program raised; enqueue the row in-order for context-free
+            // AST re-check on the consumer thread so early-stopping consumers
+            // like LIMIT observe the exact same errors and rows as serial
+            // Selection (#39406).
+            Row deferred_row = *iterator;
             ++iterator;
+            iterator.DropPageLatch();
+            if (!chunk.Empty()) {
+              if (!Enqueue(morsel_index, std::move(chunk))) {
+                return;
+              }
+              chunk = DataChunk{};
+              if (projection_) {
+                chunk.Initialize(projection_types, batch_size);
+              } else {
+                chunk.Initialize(table_->GetSchema(), batch_size);
+              }
+            }
+            DataChunk deferred_chunk;
+            deferred_chunk.Initialize(table_->GetSchema(), 1);
+            deferred_chunk.Append(std::move(deferred_row), position);
+            if (!Enqueue(morsel_index, std::move(deferred_chunk),
+                         /*needs_recheck=*/true)) {
+              return;
+            }
             continue;
           }
         }
@@ -2050,7 +2190,8 @@ void ParallelScan::RunWorker(size_t batch_size, size_t worker_index) {
   space_cv_.notify_all();
 }
 
-bool ParallelScan::Enqueue(size_t morsel_index, DataChunk chunk) {
+bool ParallelScan::Enqueue(size_t morsel_index, DataChunk chunk,
+                           bool needs_recheck) {
   std::unique_lock lock(mutex_);
   // Backpressure with an escape hatch: the queue cap applies to chunks of
   // morsels ahead of the consumer, but a chunk the consumer is currently
@@ -2067,7 +2208,8 @@ bool ParallelScan::Enqueue(size_t morsel_index, DataChunk chunk) {
     return false;
   }
   ++inflight_chunks_;
-  inflight_[morsel_index].push_back(std::move(chunk));
+  inflight_[morsel_index].push_back(
+      InflightChunk{.chunk = std::move(chunk), .needs_recheck = needs_recheck});
   lock.unlock();
   ready_cv_.notify_one();
   return true;
@@ -2144,7 +2286,7 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       return destination->Size();
     }
-    std::deque<DataChunk>& queue = inflight_[next_out_morsel_];
+    std::deque<InflightChunk>& queue = inflight_[next_out_morsel_];
     if (queue.empty()) {
       // The morsel finished with nothing queued (all rows filtered out):
       // advance past it instead of reporting a false end-of-scan.
@@ -2161,7 +2303,7 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
       space_cv_.notify_all();
       continue;
     }
-    DataChunk chunk = std::move(queue.front());
+    InflightChunk entry = std::move(queue.front());
     queue.pop_front();
     --inflight_chunks_;
     lock.unlock();
@@ -2169,6 +2311,33 @@ size_t ParallelScan::NextBatch(DataChunk* destination, size_t max_rows) {
     // freed slot or the admission hatch) must actually observe the state
     // change, and one random wakeup cannot guarantee that.
     space_cv_.notify_all();
+
+    DataChunk chunk;
+    if (entry.needs_recheck && row_filter_ != nullptr) {
+      chunk.Reset(table_->GetSchema(), entry.chunk.Size());
+      for (size_t index = 0; index < entry.chunk.Size(); ++index) {
+        const Row row = entry.chunk.RowAt(index);
+        StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
+            row_filter_conjuncts_, [&](const Expression& conjunct) {
+              return conjunct->TryEvaluate(row, table_->GetSchema());
+            });
+        if (!pass.HasValue()) {
+          FailWith(pass.GetStatus());
+          cancelled_.store(true, std::memory_order_release);
+          space_cv_.notify_all();
+          destination->Reset();
+          return 0;
+        }
+        if (pass.Value()) {
+          chunk.Append(row, entry.chunk.PositionAt(index));
+        }
+      }
+      if (chunk.Empty()) {
+        continue;
+      }
+    } else {
+      chunk = std::move(entry.chunk);
+    }
 
     if (destination->Size() == 0 && chunk.Size() <= max_rows) {
       // Whole-chunk handover keeps the chunk's zone maps intact (move

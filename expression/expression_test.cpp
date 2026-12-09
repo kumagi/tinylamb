@@ -3677,4 +3677,133 @@ TEST(ExpressionTest, SubNanosecondTimestampStringsDoNotCollapseInComparison) {
   EXPECT_EQ(eq_trailing_dot.Value(), Value(false));
 }
 
+TEST(ExpressionTest, LogicalBinaryOpsRequireBoolOperands) {
+  const Row row;
+  const Schema schema;
+  const Expression div_zero = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide,
+      ConstantValueExp(Value(int64_t{0})));
+
+  const auto str_and =
+      BinaryExpressionExp(ConstantValueExp(Value("abc")), BinaryOperation::kAnd,
+                          ConstantValueExp(Value(true)))
+          ->TryEvaluate(row, schema);
+  const auto int_or =
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{2})),
+                          BinaryOperation::kOr, ConstantValueExp(Value(false)))
+          ->TryEvaluate(row, schema);
+  const auto str_xor =
+      BinaryExpressionExp(ConstantValueExp(Value("a")), BinaryOperation::kXor,
+                          ConstantValueExp(Value("b")))
+          ->TryEvaluate(row, schema);
+  const auto date_and =
+      BinaryExpressionExp(ConstantValueExp(Value::DateFromDays(0)),
+                          BinaryOperation::kAnd, ConstantValueExp(Value(true)))
+          ->TryEvaluate(row, schema);
+  const auto str_or_err = BinaryExpressionExp(ConstantValueExp(Value("abc")),
+                                              BinaryOperation::kOr, div_zero)
+                              ->TryEvaluate(row, schema);
+  const auto false_and_err =
+      BinaryExpressionExp(ConstantValueExp(Value(false)), BinaryOperation::kAnd,
+                          div_zero)
+          ->TryEvaluate(row, schema);
+
+  ASSERT_FALSE(str_and.HasValue());
+  EXPECT_EQ(str_and.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(int_or.HasValue());
+  EXPECT_EQ(int_or.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(str_xor.HasValue());
+  EXPECT_EQ(str_xor.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(date_and.HasValue());
+  EXPECT_EQ(date_and.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(str_or_err.HasValue());
+  EXPECT_EQ(str_or_err.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_TRUE(false_and_err.HasValue());
+  EXPECT_EQ(false_and_err.Value(), Value(false));
+}
+
+TEST(ExpressionTest, DoubleBinaryArithmeticFiniteOverflowMatchesGoogleSql) {
+  const Value big(1e308);
+  const Value neg_big(-1e308);
+  const Value ten(10.0);
+  const Value tiny(1e-308);
+  const Value inf(std::numeric_limits<double>::infinity());
+
+  const auto add_ovf = TryEvaluateBinary(BinaryOperation::kAdd, big, big);
+  const auto sub_ovf =
+      TryEvaluateBinary(BinaryOperation::kSubtract, big, neg_big);
+  const auto mul_ovf = TryEvaluateBinary(BinaryOperation::kMultiply, big, ten);
+  const auto div_ovf = TryEvaluateBinary(BinaryOperation::kDivide, big, tiny);
+  const auto mixed_mul_ovf =
+      TryEvaluateBinary(BinaryOperation::kMultiply, big, Value(int64_t{10}));
+  const auto inf_add = TryEvaluateBinary(BinaryOperation::kAdd, inf, ten);
+  const auto inf_div = TryEvaluateBinary(BinaryOperation::kDivide, inf, ten);
+
+  ASSERT_FALSE(add_ovf.HasValue());
+  EXPECT_EQ(add_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(sub_ovf.HasValue());
+  EXPECT_EQ(sub_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(mul_ovf.HasValue());
+  EXPECT_EQ(mul_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(div_ovf.HasValue());
+  EXPECT_EQ(div_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(mixed_mul_ovf.HasValue());
+  EXPECT_EQ(mixed_mul_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_TRUE(inf_add.HasValue());
+  EXPECT_TRUE(std::isinf(inf_add.Value().value.double_value));
+  ASSERT_TRUE(inf_div.HasValue());
+  EXPECT_TRUE(std::isinf(inf_div.Value().value.double_value));
+}
+
+TEST(ExpressionTest, CaseExpressionCoercesVarcharToDate) {
+  const Schema schema("t", {Column("flag", ValueType::kInt64)});
+  const Value d1 = Value::DateFromDays(ParseDateDays("2024-01-01"));
+  const Value d2 = Value::DateFromDays(ParseDateDays("2024-06-01"));
+  const Expression case_expr =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(d1)}},
+                        ConstantValueExp(Value("2024-06-01")));
+  const Expression bad_case =
+      CaseExpressionExp({{ColumnValueExp("flag"), ConstantValueExp(d1)}},
+                        ConstantValueExp(Value("not-a-date")));
+
+  const auto res_true =
+      case_expr->TryEvaluate(Row({Value(int64_t{1})}), schema);
+  const auto res_false =
+      case_expr->TryEvaluate(Row({Value(int64_t{0})}), schema);
+  const auto res_bad = bad_case->TryEvaluate(Row({Value(int64_t{0})}), schema);
+
+  EXPECT_EQ(case_expr->ResultType(schema).GetType(), TypeTag::kDate);
+  ASSERT_TRUE(res_true.HasValue());
+  EXPECT_EQ(res_true.Value(), d1);
+  ASSERT_TRUE(res_false.HasValue());
+  EXPECT_EQ(res_false.Value().type, ValueType::kDate);
+  EXPECT_EQ(res_false.Value(), d2);
+  EXPECT_FALSE(res_bad.HasValue());
+}
+
+TEST(ExpressionTest, StructComparisonRejectsArityMismatchAndStaysPositional) {
+  const Value s1a = Value::Struct({{"a", Value(int64_t{1})}});
+  const Value s1b = Value::Struct({{"b", Value(int64_t{1})}});
+  const Value s2 =
+      Value::Struct({{"a", Value(int64_t{1})}, {"b", Value(int64_t{2})}});
+
+  const auto eq_renamed = TryEvaluateBinary(BinaryOperation::kEquals, s1a, s1b);
+  const auto eq_arity = TryEvaluateBinary(BinaryOperation::kEquals, s1a, s2);
+  const auto ne_arity = TryEvaluateBinary(BinaryOperation::kNotEquals, s1a, s2);
+  const auto lt_arity = TryEvaluateBinary(BinaryOperation::kLessThan, s1a, s2);
+  const auto df_arity =
+      TryEvaluateBinary(BinaryOperation::kIsDistinctFrom, s1a, s2);
+
+  ASSERT_TRUE(eq_renamed.HasValue());
+  EXPECT_EQ(eq_renamed.Value(), Value(true));
+  ASSERT_FALSE(eq_arity.HasValue());
+  EXPECT_EQ(eq_arity.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(ne_arity.HasValue());
+  EXPECT_EQ(ne_arity.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(lt_arity.HasValue());
+  EXPECT_EQ(lt_arity.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(df_arity.HasValue());
+  EXPECT_EQ(df_arity.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb

@@ -162,9 +162,11 @@ constexpr size_t kParseCacheShards = 16;
 constexpr size_t kMaxCachedStatements = 1024;
 constexpr size_t kMaxCachedStatementsPerShard =
     kMaxCachedStatements / kParseCacheShards;
-// Bound cache memory as well as entry count: keys are the full SQL text, so
-// a stream of near-maximum-size queries with unique suffixes can otherwise
-// pin gigabytes while staying under the count limit.
+// Bound cache memory as well as entry count: keys hold the full SQL text and
+// values hold the AST dump (up to kMaxChildOutputBytes) plus rewritten SQL, so
+// a stream of large queries or large ASTs could otherwise pin gigabytes while
+// staying under the count limit.
+constexpr size_t kMaxParseCacheBytesPerShard = 4ULL << 20;
 constexpr size_t kMaxParseCacheKeyBytesPerShard = 4ULL << 20;
 // Failed parses are remembered briefly so retries of the same broken SQL do
 // not fork one parser process per attempt.
@@ -242,12 +244,16 @@ struct CachedParseEntry {
   std::string source_sql;
 };
 
+size_t CachedEntryBytes(const std::string& key, const CachedParseEntry& entry) {
+  return key.size() + entry.ast.size() + entry.source_sql.size();
+}
+
 struct ParseShard {
   std::mutex mutex;
   std::condition_variable parse_finished;
   std::unordered_set<std::string> pending;
   std::unordered_map<std::string, CachedParseEntry> cache;
-  size_t cached_key_bytes{0};
+  size_t cached_bytes{0};
   std::unordered_map<std::string, std::chrono::steady_clock::time_point>
       negative_cache;
   size_t negative_key_bytes{0};
@@ -315,6 +321,49 @@ std::filesystem::path ResolveGoogleSqlExecutable() {
     }
   }
   return configured;
+}
+
+std::string ParserBinaryIdentity() {
+  const std::filesystem::path exe_path = ResolveGoogleSqlExecutable();
+  std::string id = exe_path.string();
+#ifdef TINYLAMB_OS_POSIX
+  struct stat st{};
+  if (::stat(id.c_str(), &st) == 0) {
+    id.push_back('\0');
+    id.append(std::to_string(static_cast<uint64_t>(st.st_dev)));
+    id.push_back(':');
+    id.append(std::to_string(static_cast<uint64_t>(st.st_ino)));
+    id.push_back(':');
+    id.append(std::to_string(static_cast<uint64_t>(st.st_size)));
+    id.push_back(':');
+    id.append(std::to_string(static_cast<int64_t>(st.st_mtime)));
+#if defined(__linux__)
+    id.push_back('.');
+    id.append(std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec)));
+#endif
+  }
+#elif defined(TINYLAMB_OS_WINDOWS)
+  std::error_code ec;
+  const auto sz = std::filesystem::file_size(exe_path, ec);
+  if (!ec) {
+    id.push_back('\0');
+    id.append(std::to_string(sz));
+  }
+  ec.clear();
+  const auto mtime = std::filesystem::last_write_time(exe_path, ec);
+  if (!ec) {
+    id.push_back(':');
+    id.append(std::to_string(mtime.time_since_epoch().count()));
+  }
+#endif
+  return id;
+}
+
+std::string MakeParseCacheKey(std::string_view sql) {
+  std::string key = ParserBinaryIdentity();
+  key.push_back('\0');
+  key.append(sql);
+  return key;
 }
 
 #ifdef TINYLAMB_OS_WINDOWS
@@ -3272,7 +3321,7 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
             .retryable = false,
             .not_implemented = true};
   }
-  const std::string cache_key(sql);
+  const std::string cache_key = MakeParseCacheKey(sql);
   ParseShard& shard = ShardFor(cache_key);
   std::unique_lock cache_lock(shard.mutex);
   shard.parse_finished.wait(cache_lock,
@@ -3319,28 +3368,35 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
     std::scoped_lock process_slot(parse_process_slots);
     parsed = ParseViaSubprocess(sql);
   }
-  if (cache_key.size() > kMaxParseCacheKeyBytesPerShard) {
-    return parsed;
-  }
-  cache_lock.lock();
   if (parsed.ok) {
+    const size_t entry_bytes =
+        cache_key.size() + parsed.ast.size() + parsed.source_sql.size();
+    if (entry_bytes > kMaxParseCacheBytesPerShard) {
+      return parsed;
+    }
+    cache_lock.lock();
     // unordered_map iteration order is unspecified, so evict an ARBITRARY
-    // entry until both the count and key-byte bounds hold.
-    const size_t spare = kMaxParseCacheKeyBytesPerShard - cache_key.size();
+    // entry until both the count and total-byte bounds hold.
+    const size_t spare = kMaxParseCacheBytesPerShard - entry_bytes;
     while (!shard.cache.empty() && (shard.cache.size() >= max_per_shard ||
-                                    shard.cached_key_bytes > spare)) {
+                                    shard.cached_bytes > spare)) {
       auto victim = shard.cache.begin();
-      shard.cached_key_bytes -=
-          std::min(shard.cached_key_bytes, victim->first.size());
+      const size_t victim_bytes =
+          CachedEntryBytes(victim->first, victim->second);
+      shard.cached_bytes -= std::min(shard.cached_bytes, victim_bytes);
       shard.cache.erase(victim);
     }
     const auto [_, inserted] = shard.cache.emplace(
         cache_key,
         CachedParseEntry{.ast = parsed.ast, .source_sql = parsed.source_sql});
     if (inserted) {
-      shard.cached_key_bytes += cache_key.size();
+      shard.cached_bytes += entry_bytes;
     }
   } else {
+    if (cache_key.size() > kMaxParseCacheKeyBytesPerShard) {
+      return parsed;
+    }
+    cache_lock.lock();
     // Negative-cache the parser's explicit syntax verdict. A diagnostic about
     // a resource failure may also start with "ERROR:" and need an immediate
     // retry after the resource becomes available.

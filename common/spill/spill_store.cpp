@@ -1060,6 +1060,12 @@ Status SpillSegmentReader::Refill() {
   }
   const size_t to_read = static_cast<size_t>(
       std::min<uint64_t>(buffer_capacity_, total_size_ - cursor_));
+  // Invalidate any previously buffered slice before resizing/overwriting
+  // `buffer_` so a failed `Read` cannot leave stale `buf_len_ > buffer_.size()`
+  // or partially overwritten bytes visible to a subsequent `Seek` (#39351).
+  buf_pos_ = 0;
+  buf_len_ = 0;
+  buf_start_ = cursor_;
   try {
     buffer_.resize(to_read);
   } catch (const std::bad_alloc&) {

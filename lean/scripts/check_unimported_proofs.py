@@ -36,9 +36,64 @@ def collect_modules(lean_root: Path) -> dict[str, Path]:
     return mod_to_path
 
 
+def mask_code(text: str) -> str:
+    """Replace Lean comments (-- and nested /- ... -/) and string/char literals with spaces."""
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("--", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+        elif text.startswith("/-", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/-", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("-/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            for k in range(i, min(j, n)):
+                if text[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            for k in range(i, min(j, n)):
+                if text[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif text[i] == "'":
+            m = re.match(r"'(?:\\.|[^\\'\n])'", text[i:])
+            if m:
+                for k in range(i, i + m.end()):
+                    if text[k] != "\n":
+                        out[k] = " "
+                i += m.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
 def get_imports(path: Path, cache: dict[Path, list[str]]) -> list[str]:
     if path not in cache:
-        cache[path] = IMPORT_RE.findall(path.read_text(encoding="utf-8", errors="replace"))
+        masked = mask_code(path.read_text(encoding="utf-8", errors="replace"))
+        cache[path] = IMPORT_RE.findall(masked)
     return cache[path]
 
 

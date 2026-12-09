@@ -44,12 +44,23 @@ def restore(root, url, ca, desc):
         if size != desc["bytes"] or h.hexdigest() != desc["sha256"]:
             raise ValueError("image integrity check failed")
         extracted = []
+        total_extracted = 0
+        max_extracted = desc["bytes"]
         with tarfile.open(archive, "r:") as tar:
             for member in tar:
-                if not member.isfile() or not DATA_FILE.fullmatch(member.name):
+                if member.issparse() or not member.isfile() or not DATA_FILE.fullmatch(member.name):
                     raise ValueError("unexpected database archive member")
-                with (stage/member.name).open("xb") as file:
-                    shutil.copyfileobj(tar.extractfile(member), file)
+                if member.size < 0 or member.size > max_extracted or total_extracted + member.size > max_extracted:
+                    raise ValueError("oversized extracted image")
+                src_member = tar.extractfile(member)
+                if src_member is None:
+                    raise ValueError("unexpected database archive member")
+                with src_member, (stage/member.name).open("xb") as file:
+                    while chunk := src_member.read(1 << 20):
+                        total_extracted += len(chunk)
+                        if total_extracted > max_extracted:
+                            raise ValueError("oversized extracted image")
+                        file.write(chunk)
                 extracted.append(member.name)
         if "data.db" not in extracted:
             raise ValueError("image has no checkpoint")

@@ -2275,4 +2275,99 @@ TEST_F(PlanTest, BatchInsertChunking) {
   ASSERT_SUCCESS(ctx.txn_.Abort());
 }
 
+TEST_F(PlanTest, IndexPlansRejectUnboundedBinaryVarCharOrderForEnumBand) {
+  auto ctx = rs_->BeginContext();
+  const Schema schema("EnumBandTbl", {Column("k", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, rs_->CreateTable(ctx, schema));
+  for (const char* s : {"TESTENUMNEGATIVE", "TESTENUM0", "TESTENUM1"}) {
+    ASSERT_SUCCESS(table.Insert(ctx.txn_, Row({Value(s)})).GetStatus());
+  }
+  ASSERT_SUCCESS(
+      rs_->CreateIndex(ctx, "EnumBandTbl",
+                       IndexSchema("k_idx", {0}, {}, IndexMode::kNonUnique)));
+
+  Column ci_col("k", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_schema("EnumBandCiTbl", {ci_col});
+  ASSIGN_OR_ASSERT_FAIL(Table, ci_table, rs_->CreateTable(ctx, ci_schema));
+  IndexSchema ci_idx("ci_k_idx", {0}, {}, IndexMode::kNonUnique);
+  ci_idx.PopulateKeyCollations(ci_schema);
+  ASSERT_SUCCESS(rs_->CreateIndex(ctx, "EnumBandCiTbl", ci_idx));
+
+  TableStatistics stats(schema);
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+  TableStatistics ci_stats(ci_schema);
+  ASSERT_SUCCESS(ci_stats.Update(ctx.txn_, ci_table));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  auto read_ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        read_ctx.GetTable("EnumBandTbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ci_tbl,
+                        read_ctx.GetTable("EnumBandCiTbl"));
+  const Index& idx = tbl->GetIndex(0);
+  const ColumnName key("EnumBandTbl", "k");
+  const Expression order_key = ColumnValueExp(key);
+
+  IndexScanPlan unbounded_scan(*tbl, idx, stats, {}, {}, true, nullptr, {key});
+  IndexOnlyScanPlan unbounded_only(*tbl, idx, stats, {}, {}, true, nullptr,
+                                   {key});
+  SkipScanDistinctPlan skip_scan(*tbl, idx, stats, true,
+                                 {NamedExpression("k", order_key)}, schema);
+  IndexScanPlan below_band(*tbl, idx, stats, {}, {Value("TESTENUL")}, true,
+                           nullptr, {key});
+  IndexOnlyScanPlan above_band(*tbl, idx, stats, {Value("TESTENUN")}, {}, true,
+                               nullptr, {key});
+  const ColumnName ci_key("EnumBandCiTbl", "k");
+  IndexOnlyScanPlan ci_only(*ci_tbl, ci_tbl->GetIndex(0), ci_stats, {}, {},
+                            true, nullptr, {ci_key});
+
+  EXPECT_FALSE(unbounded_scan.IsOrderedBy({order_key}, {true}));
+  EXPECT_FALSE(unbounded_scan.IsOrderedBy({order_key}, {true},
+                                          {std::optional<bool>(true)}));
+  EXPECT_FALSE(unbounded_only.IsOrderedBy({order_key}, {true}));
+  EXPECT_FALSE(unbounded_only.IsOrderedBy({order_key}, {true},
+                                          {std::optional<bool>(true)}));
+  EXPECT_FALSE(skip_scan.IsOrderedBy({order_key}, {true}));
+  EXPECT_TRUE(below_band.IsOrderedBy({order_key}, {true}));
+  EXPECT_TRUE(above_band.IsOrderedBy({order_key}, {true}));
+  EXPECT_TRUE(ci_only.IsOrderedBy({ColumnValueExp(ci_key)}, {true}));
+
+  // Because unbounded binary VARCHAR index scans no longer claim ORDER BY
+  // compatibility, SortPlan stays above IndexOnlyScanPlan and both fresh and
+  // stale index states produce the exact same ENUM-rank order.
+  const Plan fresh_scan = std::make_shared<IndexOnlyScanPlan>(
+      *tbl, idx, stats, std::vector<Value>{}, std::vector<Value>{}, true,
+      nullptr, std::vector<ColumnName>{key});
+  const Plan sorted_plan = std::make_shared<SortPlan>(
+      fresh_scan,
+      std::vector<SortKey>{{.expression = order_key, .ascending = true}});
+  auto collect_keys = [](Executor exec) {
+    std::vector<std::string> out;
+    Row r;
+    while (exec->Next(&r, nullptr)) {
+      out.emplace_back(r[0].value.varchar_value);
+    }
+    return out;
+  };
+  const std::vector<std::string> fresh_out =
+      collect_keys(sorted_plan->EmitExecutor(read_ctx));
+
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wtbl,
+                          writer.GetTable("EnumBandTbl"));
+    ASSERT_SUCCESS(
+        wtbl->Insert(writer.txn_, Row({Value("TESTENUM2")})).GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  const std::vector<std::string> stale_out =
+      collect_keys(sorted_plan->EmitExecutor(read_ctx));
+
+  EXPECT_EQ(fresh_out.size(), 3U);
+  EXPECT_EQ(fresh_out, stale_out);
+
+  ASSERT_SUCCESS(read_ctx.Abort());
+}
+
 }  // namespace tinylamb

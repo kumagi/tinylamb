@@ -151,12 +151,15 @@ def build_index(
                 toks = ' '.join(sorted(sig_tokens(cs)))
                 gen = 1 if (GENERATED_RE.search(name) or d['kind'] == 'axiom') else 0
                 # Group key for duplicate detection: theorems group by canonical
-                # type only (proofs are irrelevant); defs/abbrevs/instances also
-                # embed the body. ppExpr output is already alpha-canonical (kernel
-                # Exprs are de Bruijn), so bodies need only whitespace folding —
-                # running full canon() on huge generated bodies would be O(n^2).
+                # type only (proofs are irrelevant); defs also embed the body.
+                # ppExpr preserves binder names, so alpha-normalize non-huge
+                # def bodies with canon() so binder-only renames group together.
                 if d['kind'] == 'def':
-                    body = re.sub(r'\s+', ' ', d.get('value') or '').strip()
+                    raw_body = d.get('value') or ''
+                    if not gen and len(raw_body) <= 16384:
+                        body = canon(raw_body)
+                    else:
+                        body = re.sub(r'\s+', ' ', raw_body).strip()
                     gk = cs + '\n:=\n' + body
                 else:
                     gk = cs

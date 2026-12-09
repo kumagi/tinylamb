@@ -450,19 +450,8 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       .agg_by_str = {},
       .valid = true,
   };
-  rewriter.agg_exprs.reserve(select.SelectList().size());
-  if (!select.IsGroupAll()) {
-    rewriter.group_keys.reserve(select.GroupBy().size());
-    for (const Expression& g : select.GroupBy()) {
-      rewriter.RegisterGroupKey(sub_alias(g));
-      if (!rewriter.valid) {
-        return std::optional<PipelineGraph>(std::nullopt);
-      }
-    }
-  }
-
-  // Expand SELECT-list output aliases in HAVING / ORDER BY before rewriting,
-  // unless an alias name shadows a grouped column already registered.
+  // Expand SELECT-list output aliases in GROUP BY / HAVING / ORDER BY before
+  // rewriting, unless an alias name shadows an input column or grouped column.
   auto lower_name = [](const std::string& name) {
     std::string lowered = name;
     for (char& c : lowered) {
@@ -476,7 +465,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       // Aliases are case-insensitive, just like identifier resolution in the
       // legacy lane. Duplicate aliases are invalid SQL; the general path
       // reports the error, so decline the pipeline rather than silently
-      // picking one of the two expressions for HAVING/ORDER BY.
+      // picking one of the two expressions for GROUP BY/HAVING/ORDER BY.
       if (!select_aliases.emplace(lower_name(item.name), item.expression)
                .second) {
         return std::optional<PipelineGraph>(std::nullopt);
@@ -525,6 +514,21 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     return changed ? WithExpressionChildren(e, std::move(children)) : e;
   };
 
+  rewriter.agg_exprs.reserve(select.SelectList().size());
+  if (!select.IsGroupAll()) {
+    rewriter.group_keys.reserve(select.GroupBy().size());
+    for (const Expression& g : select.GroupBy()) {
+      Expression g_resolved = expand_aliases(expand_aliases, g, 0);
+      if (alias_expand_overflow) {
+        return std::optional<PipelineGraph>(std::nullopt);
+      }
+      rewriter.RegisterGroupKey(g_resolved);
+      if (!rewriter.valid) {
+        return std::optional<PipelineGraph>(std::nullopt);
+      }
+    }
+  }
+
   std::vector<NamedExpression> proj_items;
   proj_items.reserve(select.SelectList().size() + select.OrderBy().size());
   for (size_t i = 0; i < select.SelectList().size(); ++i) {
@@ -540,8 +544,8 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
 
   Expression having_rewritten;
   if (select.Having()) {
-    having_rewritten = rewriter.Rewrite(
-        expand_aliases(expand_aliases, sub_alias(select.Having()), 0));
+    having_rewritten =
+        rewriter.Rewrite(expand_aliases(expand_aliases, select.Having(), 0));
     if (alias_expand_overflow || !rewriter.valid) {
       return std::optional<PipelineGraph>(std::nullopt);
     }

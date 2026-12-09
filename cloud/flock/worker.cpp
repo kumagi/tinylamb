@@ -35,7 +35,11 @@ void WriteCell(std::ostream& out, const Value& cell,
   if (cell.IsNull()) {
     out << "null";
   } else if (cell.type == ValueType::kInt64) {
-    out << cell.AsInt64();
+    if (cell.IsUnsigned()) {
+      out << static_cast<uint64_t>(cell.AsInt64());
+    } else {
+      out << cell.AsInt64();
+    }
   } else if (cell.type == ValueType::kDouble) {
     const double v = cell.AsDouble();
     if (!std::isfinite(v)) {

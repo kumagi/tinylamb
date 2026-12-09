@@ -2156,6 +2156,77 @@ TEST(FullScanIteratorStubReseekTest,
   db->DeleteAll();
 }
 
+TEST(FullScanIteratorStubReseekTest,
+     ClearingOrRejectingRuntimeFilterReseeksStubBlock) {
+  const std::string prefix = "stub_clear_rf_test-" + RandomString();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  const Schema schema("StubClearRfTbl",
+                      {Column("id", ValueType::kInt64),
+                       Column("payload", ValueType::kVarChar)});
+  constexpr int64_t kRows = 16;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "StubClearRfTbl"));
+    for (int64_t i = 0; i < kRows; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_,
+                             Row({Value(i), Value("val_" + std::to_string(i))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "StubClearRfTbl"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+
+  const std::vector<int64_t> filter_keys = {2};
+  std::vector<std::unique_ptr<RuntimeFilter>> parts;
+  parts.push_back(std::make_unique<ExactSetRuntimeFilter>(filter_keys, true));
+  RuntimeFilterGroup rf(std::move(parts), &filter_keys);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "StubClearRfTbl"));
+
+  std::vector<int64_t> after_clear_ids;
+  {
+    Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+    it.SetRuntimeFilter(&rf, 0, ValueType::kInt64);
+    ASSERT_TRUE(it.IsValid());
+    ASSERT_EQ((*it)[0].AsInt64(), 2);
+    it.SetRuntimeFilter(nullptr, 0, ValueType::kInt64);
+    while (it.IsValid()) {
+      after_clear_ids.push_back((*it)[0].AsInt64());
+      ++it;
+    }
+  }
+
+  std::vector<int64_t> after_reject_ids;
+  {
+    Iterator it = tbl.BeginFullScan(ro.txn_, TableScanOptions{});
+    it.SetRuntimeFilter(&rf, 0, ValueType::kInt64);
+    ASSERT_TRUE(it.IsValid());
+    ASSERT_EQ((*it)[0].AsInt64(), 2);
+    it.SetRuntimeFilter(&rf, 0, ValueType::kDate);
+    while (it.IsValid()) {
+      after_reject_ids.push_back((*it)[0].AsInt64());
+      ++it;
+    }
+  }
+  ASSERT_SUCCESS(ro.Abort());
+
+  std::vector<int64_t> expected;
+  for (int64_t i = 2; i < kRows; ++i) {
+    expected.push_back(i);
+  }
+  EXPECT_EQ(after_clear_ids, expected);
+  EXPECT_EQ(after_reject_ids, expected);
+
+  db->DeleteAll();
+}
+
 TEST(FullScanIteratorTypedBatchTest, DecodesBytesColumnAndClearsRejectedPlan) {
   const std::string prefix = "typed_bytes_test-" + RandomString();
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
@@ -2261,6 +2332,32 @@ TEST(FullScanIteratorTypedBatchTest,
   EXPECT_EQ(typed_rows, 16U);
 
   db->DeleteAll();
+}
+
+TEST_F(FullScanIteratorTest, LSTableTypedBatchPollsStatementTimeout) {
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema("TimeoutLSTable", {Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "TimeoutLSTable"));
+    for (int64_t i = 0; i < 600; ++i) {
+      ASSERT_SUCCESS(table.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "TimeoutLSTable"));
+  ASSERT_NE(BuildLSTableStore(reader.txn_, table), nullptr);
+
+  Iterator iter = table.BeginFullScan(reader.txn_, TableScanOptions{});
+  const Transaction::ScopedThreadStatementDeadline expired(-1);
+  TypedCellBatch batch;
+  const size_t n = iter.DecodeNextTypedBatch(&batch, 128);
+
+  EXPECT_EQ(n, 0U);
+  EXPECT_EQ(iter.GetStatus(), StatusCode::kQueryCanceled);
+  ASSERT_SUCCESS(reader.Abort());
 }
 
 }  // namespace tinylamb

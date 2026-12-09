@@ -2556,4 +2556,96 @@ TEST(ValueTest, NumericModuloTryArithmeticAvoidsRounding) {
   EXPECT_EQ(res.Value(), lhs);
 }
 
+TEST(ValueTest, CrossTypeNumericHashAndOrderByAgreeWithEquality) {
+  const Value i5(int64_t{5});
+  const Value u5 = Value(int64_t{5}).WithUnsigned();
+  const Value d5(5.0);
+  const Value n5 = Value::Numeric(Numeric128::Parse("5.00").Value());
+  const Value d15(1.5);
+  const Value n15 = Value::Numeric(Numeric128::Parse("1.500").Value());
+  const Value d_neg0(-0.0);
+  const Value i0(int64_t{0});
+  const Value n0 = Value::Numeric(Numeric128::Zero(3));
+  const Value i_min(std::numeric_limits<int64_t>::min());
+  const Value n_min = Value::Numeric(
+      Numeric128::FromInt64(std::numeric_limits<int64_t>::min(), 0));
+  const Value u_max =
+      Value(static_cast<int64_t>(std::numeric_limits<uint64_t>::max()))
+          .WithUnsigned();
+  const Value n_umax = Value::Numeric(
+      Numeric128::FromUint64(std::numeric_limits<uint64_t>::max(), 0));
+  const Value d_big(1e20);
+  const Value n_big =
+      Value::Numeric(Numeric128::Parse("100000000000000000000").Value());
+
+  std::unordered_set<Value> set;
+  set.insert(n5);
+  set.insert(n15);
+  set.insert(n0);
+  set.insert(n_min);
+  set.insert(n_umax);
+  set.insert(n_big);
+
+  EXPECT_EQ(i5, n5);
+  EXPECT_EQ(std::hash<Value>{}(i5), std::hash<Value>{}(n5));
+  EXPECT_EQ(std::hash<Value>{}(u5), std::hash<Value>{}(n5));
+  EXPECT_EQ(std::hash<Value>{}(d5), std::hash<Value>{}(n5));
+  EXPECT_EQ(std::hash<Value>{}(d15), std::hash<Value>{}(n15));
+  EXPECT_EQ(std::hash<Value>{}(d_neg0), std::hash<Value>{}(n0));
+  EXPECT_EQ(std::hash<Value>{}(i0), std::hash<Value>{}(n0));
+  EXPECT_EQ(std::hash<Value>{}(i_min), std::hash<Value>{}(n_min));
+  EXPECT_EQ(std::hash<Value>{}(u_max), std::hash<Value>{}(n_umax));
+  EXPECT_EQ(std::hash<Value>{}(d_big), std::hash<Value>{}(n_big));
+  EXPECT_TRUE(set.contains(i5));
+  EXPECT_TRUE(set.contains(u5));
+  EXPECT_TRUE(set.contains(d5));
+  EXPECT_TRUE(set.contains(d15));
+  EXPECT_TRUE(set.contains(i0));
+  EXPECT_TRUE(set.contains(d_neg0));
+  EXPECT_TRUE(set.contains(i_min));
+  EXPECT_TRUE(set.contains(u_max));
+  EXPECT_TRUE(set.contains(d_big));
+  EXPECT_EQ(CompareForOrderBy(i5, n5), 0);
+  EXPECT_EQ(CompareForOrderBy(n5, d5), 0);
+  EXPECT_EQ(CompareForOrderBy(i5, d5), 0);
+  EXPECT_EQ(CompareForOrderBy(d15, n15), 0);
+  EXPECT_LT(
+      CompareForOrderBy(Value(std::numeric_limits<double>::quiet_NaN()), n_min),
+      0);
+  EXPECT_LT(
+      CompareForOrderBy(Value(-std::numeric_limits<double>::infinity()), n_min),
+      0);
+  EXPECT_GT(
+      CompareForOrderBy(Value(std::numeric_limits<double>::infinity()), n_umax),
+      0);
+}
+
+TEST(ValueTest, DoubleTryArithmeticChecksFiniteOverflow) {
+  const Value big(1e308);
+  const Value neg_big(-1e308);
+  const Value ten(10.0);
+  const Value tiny(1e-308);
+  const Value inf(std::numeric_limits<double>::infinity());
+
+  const auto add_ovf = big.TryArithmetic(big, BinaryOperation::kAdd);
+  const auto sub_ovf = big.TryArithmetic(neg_big, BinaryOperation::kSubtract);
+  const auto mul_ovf = big.TryArithmetic(ten, BinaryOperation::kMultiply);
+  const auto div_ovf = big.TryArithmetic(tiny, BinaryOperation::kDivide);
+  const auto inf_add = inf.TryArithmetic(ten, BinaryOperation::kAdd);
+  const auto inf_mul = inf.TryArithmetic(ten, BinaryOperation::kMultiply);
+
+  ASSERT_FALSE(add_ovf.HasValue());
+  EXPECT_EQ(add_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(sub_ovf.HasValue());
+  EXPECT_EQ(sub_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(mul_ovf.HasValue());
+  EXPECT_EQ(mul_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_FALSE(div_ovf.HasValue());
+  EXPECT_EQ(div_ovf.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  ASSERT_TRUE(inf_add.HasValue());
+  EXPECT_TRUE(std::isinf(inf_add.Value().value.double_value));
+  ASSERT_TRUE(inf_mul.HasValue());
+  EXPECT_TRUE(std::isinf(inf_mul.Value().value.double_value));
+}
+
 }  // namespace tinylamb

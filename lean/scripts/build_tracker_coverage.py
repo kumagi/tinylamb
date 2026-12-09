@@ -130,7 +130,11 @@ KIND_PREFIX_STRIP = re.compile(
 
 def norm_path(p):
     p = p.strip().strip('`')
-    p = re.sub(r'^\./', '', p); p = re.sub(r'^lean/', '', p)
+    # Strip absolute / home prefixes up to a `/lean/` directory or `TinylambOpt/`.
+    m = re.search(r'(?:^|/)((?:lean/)+TinylambOpt/.*|TinylambOpt/.*)$', p)
+    if m:
+        p = m.group(1)
+    p = re.sub(r'^(?:\./|lean/)+', '', p)
     return p
 
 
@@ -193,8 +197,12 @@ def extract_body_names(body):
             backtick_cands.append(tok)
     return _filter_names(backtick_cands, stopwords=BODY_EXTRA_STOPWORDS)
 
-LEAN_DUP_TITLE = re.compile(r'\[lean\].*(重複|duplicat\w*|dedup\w*)', re.I)
-DUP_TERM = re.compile(r'(重複|duplicat\w*|dedup\w*)', re.I)
+DUP_TERM = re.compile(
+    r'(重複|duplicat\w*|dedup\w*|repeatedly\s+re-?prov\w*|re-?prov\w*\s+privately|'
+    r'\bidentical\b|同一.{0,12}(?:整理|統合|補題|定理|定義|証明)|再証明|二重定義)',
+    re.I,
+)
+LEAN_DUP_TITLE = re.compile(r'\[lean\].*' + DUP_TERM.pattern, re.I)
 LEAN_TITLE_HINT = re.compile(r'(\[lean\]|\.lean\b|\bTinylambOpt\b|\bLean\b)', re.I)
 LEAN_BODY_EVIDENCE = re.compile(r'(\.lean\b|\bTinylambOpt\b)')
 TRUNC_END = re.compile(r'(\.\.\.|…|[:(,→∀]|\(\s*$)')

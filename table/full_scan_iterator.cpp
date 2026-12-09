@@ -238,9 +238,14 @@ IteratorBase& FullScanIterator::operator++() {
   if (!pos_.IsValid()) {
     return *this;
   }
-  if ((++advance_steps_ & 255U) == 0 && txn_ != nullptr &&
-      txn_->HasStatementTimeout()) {
-    const Status ts = txn_->CheckStatementTimeout();
+  if ((++advance_steps_ & 255U) == 0) {
+    Status ts = Status::kSuccess;
+    if (txn_ != nullptr && txn_->HasStatementTimeout()) {
+      ts = txn_->CheckStatementTimeout();
+    }
+    if (ts == Status::kSuccess) {
+      ts = Transaction::CheckThreadStatementTimeout();
+    }
     if (ts != Status::kSuccess) {
       status_ = ts;
       pos_.page_id = ~0ULL;
@@ -1171,9 +1176,14 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     // The typed-batch path advances pos_ itself and never calls operator++,
     // so it must check the statement budget on its own cadence (same 256-step
     // rule) instead of letting a large batch run without a timeout check.
-    if ((++advance_steps_ & 255U) == 0 && txn_ != nullptr &&
-        txn_->HasStatementTimeout()) {
-      const Status ts = txn_->CheckStatementTimeout();
+    if ((++advance_steps_ & 255U) == 0) {
+      Status ts = Status::kSuccess;
+      if (txn_ != nullptr && txn_->HasStatementTimeout()) {
+        ts = txn_->CheckStatementTimeout();
+      }
+      if (ts == Status::kSuccess) {
+        ts = Transaction::CheckThreadStatementTimeout();
+      }
       if (ts != Status::kSuccess) {
         status_ = ts;
         pos_.page_id = ~0ULL;
@@ -1778,6 +1788,7 @@ bool FullScanIterator::EnforcesCompositeRuntimeFilters() const noexcept {
 
 void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
                                         slot_t column, ValueType type) {
+  const RuntimeFilterGroup* prev_filter = runtime_filter_;
   const RuntimeFilterGroup* accepted =
       AcceptsColumn(group, std::optional<slot_t>(column), type);
   runtime_filter_ = accepted;
@@ -1792,15 +1803,18 @@ void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
     key_filter_ = nullptr;
     key_peek_built_ = false;
   }
-  if (runtime_filter_ != nullptr) {
+  if (runtime_filter_ != nullptr || prev_filter != nullptr) {
     ReseekWithRuntimeFilters();
   }
 }
 
 void FullScanIterator::SetVarcharPeekCompares(
     const std::vector<VarcharPeekCompare>* peeks) {
+  const bool had_peeks =
+      varchar_peek_compares_ != nullptr && !varchar_peek_compares_->empty();
   varchar_peek_compares_ = peeks;
-  if (varchar_peek_compares_ != nullptr && !varchar_peek_compares_->empty()) {
+  if ((varchar_peek_compares_ != nullptr && !varchar_peek_compares_->empty()) ||
+      had_peeks) {
     ReseekWithRuntimeFilters();
   }
 }
@@ -1823,6 +1837,7 @@ void FullScanIterator::ReseekWithRuntimeFilters() {
     stub_all_rows_match_ = -1;
     stub_matches_computed_ = false;
     stub_match_cursor_ = 0;
+    stub_match_rows_.clear();
     stub_row_materialized_ = false;
     SeekVisibleRow();
     return;
@@ -2195,6 +2210,21 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
   const size_t kept_count = typed_keep_slots_.size();
   size_t count = 0;
   while (count < max_rows && lstable_page_cursor_ < total_pages) {
+    Status ts = Status::kSuccess;
+    if (txn_ != nullptr && txn_->HasStatementTimeout()) {
+      ts = txn_->CheckStatementTimeout();
+    }
+    if (ts == Status::kSuccess) {
+      ts = Transaction::CheckThreadStatementTimeout();
+    }
+    if (ts != Status::kSuccess) {
+      status_ = ts;
+      lstable_page_cursor_ = total_pages;
+      pos_.page_id = ~0ULL;
+      current_row_.Clear();
+      batch->rows = count;
+      return count;
+    }
     const LSTablePageBlock* blk = CurrentLSTableBlock();
     if (blk == nullptr || blk->row_count == 0) {
       ++lstable_page_cursor_;

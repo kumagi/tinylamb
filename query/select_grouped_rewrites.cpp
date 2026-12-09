@@ -607,6 +607,7 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
               kAggregateExp) {  // NOLINT(readability-simplify-boolean-expr)
         const auto& agg = e->AsAggregateExpression();
         if (agg.Distinct() || agg.NeedsGroupContext() || agg.HasWhereFilter() ||
+            agg.SecondaryArg() != nullptr || !agg.TrailingArgs().empty() ||
             !agg.InnerGroupBy().empty() || !agg.InnerOrderBy().empty() ||
             agg.InnerLimit().has_value() ||
             agg.Having() != AggregateHavingModifier::kNone) {
@@ -744,6 +745,17 @@ bool DeferOneUniqueDimJoinPastGroupBy(SelectStatement* stmt,
       fresh->SetNullHandling(a.GetNullHandling());
       if (!a.ArrayElementSqlType().empty()) {
         fresh->SetArrayElementSqlType(a.ArrayElementSqlType());
+      }
+      if (a.SecondaryArg()) {
+        fresh->SetSecondaryArg(qualify_core_expr(a.SecondaryArg()));
+      }
+      if (!a.TrailingArgs().empty()) {
+        std::vector<Expression> trailing;
+        trailing.reserve(a.TrailingArgs().size());
+        for (const Expression& arg : a.TrailingArgs()) {
+          trailing.push_back(qualify_core_expr(arg));
+        }
+        fresh->SetTrailingArgs(std::move(trailing));
       }
       pre_select.emplace_back("__agg" + std::to_string(ai), std::move(fresh));
     }
@@ -6357,7 +6369,7 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
     }
   }
   for (const auto& src : select->Sources()) {
-    if (src.query) {
+    if (src.query && !src.is_lateral) {
       changed |= SplitScalarAvgOverUnionAll(src.query.get());
     }
   }
@@ -6400,7 +6412,7 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
   const Expression& avg_arg = agg.Child();
   if (relational_detail::ContainsQuery(avg_arg) ||
       relational_detail::ContainsAggregate(avg_arg) ||
-      ContainsParameterSlot(avg_arg)) {
+      ContainsVolatileCall(avg_arg) || ContainsParameterSlot(avg_arg)) {
     return changed;
   }
 
@@ -6453,6 +6465,12 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
       }
       if (e->Type() == TypeTag::kColumnValue) {
         const ColumnName& cn = e->AsColumnValue().GetColumnName();
+        if (!cn.schema.empty() &&
+            (top_src.alias.empty() ||
+             LoweredStarName(cn.schema) != LoweredStarName(top_src.alias))) {
+          ok = false;
+          return e;
+        }
         auto it = col_map.find(LoweredStarName(cn.name));
         if (it == col_map.end() || !it->second) {
           ok = false;
@@ -6470,7 +6488,7 @@ bool SplitScalarAvgOverUnionAll(SelectStatement* select) {
       return WithExpressionChildren(e, std::move(children));
     };
     Expression expr_i = subst(avg_arg);
-    if (!ok || !expr_i) {
+    if (!ok || !expr_i || ContainsVolatileCall(expr_i)) {
       return changed;
     }
     auto sum_agg = std::make_shared<AggregateExpression>(
