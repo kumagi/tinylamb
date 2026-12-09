@@ -39,7 +39,19 @@ namespace tinylamb {
 inline constexpr std::string_view kTempTablePhysicalPrefix = "__tinylamb_temp_";
 
 inline bool IsTempTablePhysicalName(std::string_view name) noexcept {
-  return name.starts_with(kTempTablePhysicalPrefix);
+  if (name.size() < kTempTablePhysicalPrefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kTempTablePhysicalPrefix.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(name[i]);
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<unsigned char>(c - 'A' + 'a');
+    }
+    if (static_cast<char>(c) != kTempTablePhysicalPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 using TempTableRegistryMap = std::unordered_map<std::string, std::string>;

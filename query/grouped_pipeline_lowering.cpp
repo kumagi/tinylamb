@@ -552,16 +552,25 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
 
   // Reserve synthetic ORDER BY names against every user-visible projection
-  // name and GROUP BY expression text. A collision would make the name-based
-  // KeySpec resolve to a grouped value instead of the synthesized sort value,
-  // silently sorting by the wrong key (the legacy slot-based route cannot
-  // collide).
+  // name and GROUP BY expression text, case-insensitively because
+  // OocSortSink::Init resolves names through Schema::Offset (case-insensitive
+  // first match). A collision would make the KeySpec resolve to a grouped value
+  // instead of the synthesized sort value, silently sorting by the wrong key.
+  auto ascii_lower = [](std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    return out;
+  };
   std::unordered_set<std::string> reserved_names;
   for (const auto& item : proj_items) {
-    reserved_names.insert(item.name);
+    reserved_names.insert(ascii_lower(item.name));
   }
   for (const auto& name : select.GroupBy()) {
-    reserved_names.insert(name->ToString());
+    reserved_names.insert(ascii_lower(name->ToString()));
   }
   std::vector<OocSortSink::KeySpec> order_keys;
   order_keys.reserve(select.OrderBy().size());
@@ -613,10 +622,10 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       ord_collation = CollationOfExpression(ord_source);
     }
     std::string col_name = "__tinylamb_ord_" + std::to_string(i);
-    while (reserved_names.contains(col_name)) {
+    while (reserved_names.contains(ascii_lower(col_name))) {
       col_name.push_back('_');
     }
-    reserved_names.insert(col_name);
+    reserved_names.insert(ascii_lower(col_name));
     proj_items.emplace_back(col_name, std::move(ord_rewritten));
     order_keys.push_back(OocSortSink::KeySpec{
         .expression = MakeSynthCol(col_name),
@@ -683,7 +692,7 @@ StatusOr<std::optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   if (!order_keys.empty() || select.Distinct()) {
     std::unordered_map<std::string, size_t> seen_names;
     for (size_t i = 0; i < select.SelectList().size(); ++i) {
-      if (!seen_names.emplace(proj_items[i].name, i).second) {
+      if (!seen_names.emplace(ascii_lower(proj_items[i].name), i).second) {
         has_dup_sel_names = true;
         break;
       }

@@ -15,7 +15,8 @@ commit-filtered fuzzy crash recovery.
   `kAbort`, `kBeginCheckpoint`, `kEndCheckpoint`, `kInsertRow`, `kUpdateRow`,
   `kDeleteRow`, `kCompensateUpdate`, `kSetRowPageNext`, `kSetRowPagePrev`,
   `kSystemAllocPage`, `kSystemDestroyPage`, `kLsmPut`, `kLsmDelete`,
-  `kLsmDestroy`) protected by trailing CRC32C.
+  `kLsmDestroy`, `kLsmPutBatch`, `kValueChunk`, `kValueSeal`; WAL v9) protected
+  by trailing CRC32C.
 - `recovery_manager.{hpp,cpp}` — `RecoverFrom(checkpoint_lsn)`: loads the
   latest fuzzy checkpoint via `PageManager::LoadFuzzyCheckpoint` and runs a
   2-pass WAL scan (using a memory-bounded `CompactTxnBitmap` in Pass 1) from

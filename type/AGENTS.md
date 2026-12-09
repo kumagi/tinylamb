@@ -7,7 +7,7 @@ serializes through here; depends only on `common/`.
 
 - `value.hpp`/`value.cpp` (+ `value_type.hpp`, zero-dependency enum header
   also included from `common/`) — `ValueType{kNull/kInt64/kVarChar/kDouble/
-  kDate/kArray}`, type-safe operators, `Serialize` / memcomparable encoding
+  kDate/kArray/kBytes/kStruct/kNumeric}`, type-safe operators, `Serialize` / memcomparable encoding
   (index-key ordering), `CompareForOrderBy` (the ORDER BY total order).
 - `collation.{hpp,cpp}` — **the comparison contract for ordering**:
   `Collation{kNone/kBinary/kCaseInsensitive}` decoded from `Value`'s tag

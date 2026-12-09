@@ -1982,6 +1982,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     // the pair), over the frame rows that survive EXCLUDE and the WHERE
     // filter.  The pair count is exact even below 2; REGR_COUNT uses it.
     std::vector<std::pair<double, double>> pairs;
+    std::vector<Value> seen_distinct;
     StatusOr<std::vector<size_t>> survivors_or =
         FrameSurvivors(window, rows, ordered, order_values, current, lo, hi);
     if (!survivors_or.HasValue()) {
@@ -1989,6 +1990,9 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
       return std::nullopt;
     }
     pairs.reserve(survivors_or.Value().size());
+    if (window.distinct) {
+      seen_distinct.reserve(survivors_or.Value().size());
+    }
     for (const size_t r : survivors_or.Value()) {
       const size_t row = ordered[r];
       const Scope pair_scope{
@@ -2027,6 +2031,20 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
           return std::nullopt;
         }
         yv = y_numeric.Value();
+      }
+      if (window.distinct) {
+        Value canonical = CanonicalDistinctValue(x);
+        bool duplicate = false;
+        for (const Value& kept : seen_distinct) {
+          if (DistinctValueEqual{}(kept, canonical)) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (duplicate) {
+          continue;
+        }
+        seen_distinct.push_back(std::move(canonical));
       }
       pairs.emplace_back(xv, yv);
     }
@@ -5730,7 +5748,9 @@ StatusOr<Value> ComputeWindowSingleRowFrame(
       for (size_t t = 0; t < window.order_by.size(); ++t) {
         ASSIGN_OR_RETURN(
             Value, kv, runtime.EvalAt(window.order_by[t].expression, rows, i));
-        order_values[i][t] = std::move(kv);
+        order_values[i][t] = ApplyKeyCollation(
+            std::move(kv),
+            CollationOfExpression(window.order_by[t].expression));
       }
     }
   }

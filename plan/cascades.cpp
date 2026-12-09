@@ -2057,6 +2057,15 @@ std::string LogicalExpression::Fingerprint() const {
     out << "#ds:" << depth_spec->column << ':' << depth_spec->lower << ':'
         << depth_spec->upper;
   }
+  if (operation == LogicalOperator::kRecursiveCte) {
+    out << "#rcte:";
+    if (relational_statement) {
+      const std::string fp = relational_statement->Fingerprint();
+      out << fp.size() << ':' << fp;
+    } else {
+      out << "<null>";
+    }
+  }
   if (operation == LogicalOperator::kApply) {
     // Same content-based identity as kRelational: a pointer would vary per
     // process/allocation and defeat memo dedup and plan caching.

@@ -471,25 +471,27 @@ size_t FullScan::NextBatch(DataChunk* destination, size_t max_rows) {
 }
 
 StatusOr<bool> FullScan::TryFoldTypedBatches(
-    const std::function<Status(size_t, const TypedCellBatch&)>& consume) {
-  std::scoped_lock lock(state_mutex_);
-  if (started_ || vector_range_filter_.has_value() ||
-      !varchar_runtime_filters_.empty() ||
-      !composite_runtime_filters_.empty()) {
-    return false;
-  }
-  for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
-    const ValueType type = output_schema_.GetColumn(i).Type();
-    if (type != ValueType::kInt64 && type != ValueType::kDate &&
-        type != ValueType::kDouble) {
+    const std::function<Status(size_t, const TypedCellBatch&)>& consume) try {
+  {
+    std::scoped_lock lock(state_mutex_);
+    if (started_ || vector_range_filter_.has_value() ||
+        !varchar_runtime_filters_.empty() ||
+        !composite_runtime_filters_.empty()) {
       return false;
     }
+    for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
+      const ValueType type = output_schema_.GetColumn(i).Type();
+      if (type != ValueType::kInt64 && type != ValueType::kDate &&
+          type != ValueType::kDouble) {
+        return false;
+      }
+    }
+    if (output_schema_.ColumnCount() == 0) {
+      return false;
+    }
+    started_ = true;
+    typed_folded_ = true;
   }
-  if (output_schema_.ColumnCount() == 0) {
-    return false;
-  }
-  started_ = true;
-  typed_folded_ = true;
   TypedCellBatch batch;
   while (emitted_ < max_rows_) {
     const size_t limit = std::min(kDefaultVectorSize, max_rows_ - emitted_);
@@ -520,6 +522,17 @@ StatusOr<bool> FullScan::TryFoldTypedBatches(
     }
   }
   return true;
+} catch (const std::bad_alloc&) {
+  const auto error = StatusError(StatusCode::kMemoryLimitExceeded,
+                                 "out of memory during typed scan fold");
+  FailWith(error);
+  return error;
+} catch (const std::exception& e) {
+  const auto error = StatusError(
+      StatusCode::kRuntimeError,
+      std::string("FullScan::TryFoldTypedBatches failed: ") + e.what());
+  FailWith(error);
+  return error;
 }
 
 // NOTE: this is currently a test-only path. It delegates to the store

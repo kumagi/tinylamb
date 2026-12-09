@@ -1,6 +1,6 @@
 # 非等値自己 `EXISTS` のグループ `(min, max)` Witness O(1) 判定
 
-**未証明。** 相関自己非等値結合 `EXISTS (SELECT * FROM T r2 WHERE r2.oid = r1.oid AND r2.wh <> r1.wh)` について、ハッシュ自己結合を行う代わりに `oid` 毎の非 NULL `(minWh, maxWh)` 要約だけを 1 回構築し、`r1.wh = some a` に対し `minWh < maxWh ∨ a ≠ minWh` を検査する `O(1)` 判定（`r1.wh = none` 時は常に `false`）が全入力で厳密同値であることを検証する。
+**証明済み。** 相関自己非等値結合 `EXISTS (SELECT * FROM T r2 WHERE r2.oid = r1.oid AND r2.wh <> r1.wh)` について、ハッシュ自己結合を行う代わりに `oid` 毎の非 NULL `(minWh, maxWh)` 要約だけを 1 回構築し、`r1.wh = some a` に対し `minWh < maxWh ∨ a ≠ minWh` を検査する `O(1)` 判定（`r1.wh = none` 時は常に `false`）が全入力で厳密同値であることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

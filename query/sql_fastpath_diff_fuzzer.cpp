@@ -121,15 +121,18 @@ ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
   ScopedEnv e1("TINYLAMB_EXEC_ENGINE", legacy_fallback ? "legacy" : nullptr);
   ScopedEnv e2("TINYLAMB_DISABLE_BYTECODE", legacy_fallback ? "1" : nullptr);
   TransactionContext ctx = db.BeginReadOnlyContext();
-  SqlEngine engine(db);
-  engine.SetForceRelationalFallback(legacy_fallback);
-  auto res = engine.Execute(ctx, sql);
-  if (!res.HasValue()) {
-    out.err = engine.LastError();
-    std::ignore = ctx.Abort();
-    return out;
-  }
   try {
+    SqlEngine engine(db);
+    engine.SetForceRelationalFallback(legacy_fallback);
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      out.err = engine.LastError();
+      if (out.err.empty()) {
+        out.err = res.GetStatus().GetMessage();
+      }
+      std::ignore = ctx.Abort();
+      return out;
+    }
     Row row;
     while (res.Value().Next(&row)) {
       out.rows.push_back(CanonicalRow(row));
@@ -139,12 +142,20 @@ ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
       std::ignore = ctx.Abort();
       return out;
     }
+    if (const Status st = ctx.PreCommit(); st != Status::kSuccess) {
+      out.err = st.GetMessage();
+      std::ignore = ctx.Abort();
+      return out;
+    }
   } catch (const std::exception& e) {
     out.err = e.what();
     std::ignore = ctx.Abort();
     return out;
+  } catch (...) {
+    out.err = "unknown exception";
+    std::ignore = ctx.Abort();
+    return out;
   }
-  std::ignore = ctx.PreCommit();
   if (sort_rows) {
     std::sort(out.rows.begin(), out.rows.end());
   }
@@ -154,20 +165,33 @@ ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
 
 bool ExecDdlOrDml(Database& db, const std::string& sql) {
   TransactionContext ctx = db.BeginContext();
-  SqlEngine engine(db);
-  auto res = engine.Execute(ctx, sql);
-  if (!res.HasValue()) {
+  try {
+    SqlEngine engine(db);
+    auto res = engine.Execute(ctx, sql);
+    if (!res.HasValue()) {
+      std::ignore = ctx.Abort();
+      return false;
+    }
+    Row row;
+    while (res.Value().Next(&row)) {
+    }
+    if (res.Value().GetStatus() != Status::kSuccess) {
+      std::ignore = ctx.Abort();
+      return false;
+    }
+    return ctx.PreCommit() == Status::kSuccess;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[SQL-FASTPATH-DIFF SETUP EXCEPTION] %s\nSQL: %s\n",
+                 e.what(), sql.c_str());
+    std::ignore = ctx.Abort();
+    return false;
+  } catch (...) {
+    std::fprintf(stderr,
+                 "[SQL-FASTPATH-DIFF SETUP EXCEPTION] unknown\nSQL: %s\n",
+                 sql.c_str());
     std::ignore = ctx.Abort();
     return false;
   }
-  Row row;
-  while (res.Value().Next(&row)) {
-  }
-  if (res.Value().GetStatus() != Status::kSuccess) {
-    std::ignore = ctx.Abort();
-    return false;
-  }
-  return ctx.PreCommit() == Status::kSuccess;
 }
 
 std::string RandPred(FuzzedDataProvider& fdp, const std::string& alias,
@@ -290,8 +314,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   ScopedDb db_fast("fastpath_diff_fast");
   ScopedDb db_ref("fastpath_diff_ref");
+  auto fail_setup = [&](const char* stage, const std::string& detail) {
+    std::fprintf(stderr, "[SQL-FASTPATH-DIFF SETUP FAILURE] %s: %s\n", stage,
+                 detail.c_str());
+    db_fast.Cleanup();
+    db_ref.Cleanup();
+    std::abort();
+  };
   if (!db_fast || !db_ref) {
-    return 0;
+    fail_setup("ScopedDb", "failed to create test database");
   }
   db_fast->SetSynchronousCommit(true);
   db_ref->SetSynchronousCommit(false);
@@ -303,7 +334,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   };
   for (const auto& ddl : ddls) {
     if (!ExecDdlOrDml(*db_fast, ddl) || !ExecDdlOrDml(*db_ref, ddl)) {
-      return 0;
+      fail_setup("DDL", ddl);
     }
   }
 
@@ -351,14 +382,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
            ", " + kTags[fdp.ConsumeIntegralInRange<size_t>(0, 5)] + ")";
   });
   if (!ok_fact || !ok_dim1 || !ok_dim2) {
-    return 0;
+    fail_setup("INSERT", "failed to populate seed tables");
   }
 
   // Compact db_fast to TLCS so columnar_tlcs_fast_path + fused_grouped_join
   // engage!
   if (const Status compact_st = db_fast->CompactAllTablesToTlcs();
       compact_st != Status::kSuccess) {
-    return 0;
+    fail_setup("CompactAllTablesToTlcs", compact_st.GetMessage());
   }
 
   const int nqueries = fdp.ConsumeIntegralInRange<int>(1, 4);
@@ -369,8 +400,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                                 /*sort_rows=*/!ordered);
     ExecOut ref_out = RunQuery(*db_ref, sql, /*legacy_fallback=*/true,
                                /*sort_rows=*/!ordered);
-    if (fast_out.ok != ref_out.ok ||
-        (fast_out.ok && fast_out.rows != ref_out.rows)) {
+    if (!fast_out.ok || !ref_out.ok || fast_out.rows != ref_out.rows) {
       std::fprintf(
           stderr,
           "[SQL-FASTPATH-DIFF MISMATCH]\nSQL: %s\n"

@@ -1225,7 +1225,8 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
                   remap_ok = false;
                   return node;
                 }
-                if (!bt[*pos].expression) {
+                if (!bt[*pos].expression ||
+                    !SafeToReduceEvaluationCount(bt[*pos].expression)) {
                   remap_ok = false;
                   return node;
                 }

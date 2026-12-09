@@ -38,9 +38,9 @@
 
 [クラウド・BI ワークロードの未証明命題 42 件](research/cloud-bi.md)を、4 系統の実測と対応づけました。
 
-[第八波の未証明命題 33 件](research/analytics-workloads/README.md) を、JOB・STATS-CEB・H2O・LDBC-SNB・BigBench の全 26 クエリに対応づけました。
+[第八波の命題 33 件（証明済み）](research/analytics-workloads/README.md) を、JOB・STATS-CEB・H2O・LDBC-SNB・BigBench の全 26 クエリに対応づけました。
 
-[第七波の未証明命題 100 件](research/execution-strategies/README.md) には、提出型と各最適化の狙いを分野別にまとめています。
+[第七波の命題 100 件（証明済み）](research/execution-strategies/README.md) には、提出型と各最適化の狙いを分野別にまとめています。
 
 ## 初回 30 件の検証結果
 
@@ -49,7 +49,8 @@ Lean 4 で登録しました。対応する結果とモデル前提は [RESULTS.
 
 以前未完了の `sorry` を含んでいた `ResearchProofs/FirstKeyBlock.lean` と
 `ResearchProofs/PackedRadix2x32BatchAgg.lean` も証明が完了し、現在 `lake build`
-（CheckProofs によるパッケージ全体の `sorryAx` 検査）は成功する。
+（`CheckProofs` による import 済み `TinylambOpt.*` モジュールの `sorryAx` 検査を含む既定ターゲット群）
+および `lean/scripts/verify_lean_goals.sh`（ステップ `[5/5]` の `lean/scripts/check_unimported_proofs.py` による `TinylambOpt/` 配下の未 import モジュール監査を含む；`flock.*` は対象外）は成功する。
 
 各定理の達成範囲と適用条件は [仕様監査](AUDIT.md)、追加研究の課題一覧は [研究 Issue](research/README.md)、新規提案 8 件は [提案 Issue](proposals/README.md) にまとめています。
 

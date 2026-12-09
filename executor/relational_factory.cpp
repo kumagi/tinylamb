@@ -244,9 +244,10 @@ Executor FullScanPlan::EmitExecutor(TransactionContext& txn) const {
       MaxRows() == std::numeric_limits<size_t>::max() &&
       stats_.Rows() >= kParallelScanMinRows) {
     constexpr size_t kMaxParallelScanWorkers = 16;
-    const size_t workers =
-        std::min(kMaxParallelScanWorkers,
-                 std::max<size_t>(1, std::thread::hardware_concurrency()));
+    const size_t workers = std::max<size_t>(
+        1, std::min<size_t>(kMaxParallelScanWorkers,
+                            QueryParallelWorkerLimit(static_cast<size_t>(
+                                std::thread::hardware_concurrency()))));
     return std::make_shared<ParallelScan>(txn.txn_, table_, workers, 8,
                                           projection_, peek_compares_,
                                           ReportsClusteredOrder());
@@ -630,13 +631,13 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
                             std::vector<ColumnStats>(tbl_schema.ColumnCount()),
                             tbl.LayoutGeneration());
           Plan rebuilt = std::make_shared<FullScanPlan>(tbl, full_stats);
-          Expression pred = outer_sel != nullptr ? outer_sel->Predicate()
-                                                 : idx_only->ScanPredicate();
-          if (outer_sel != nullptr && outer_sel->Predicate() &&
-              idx_only->ScanPredicate()) {
-            pred = BinaryExpressionExp(outer_sel->Predicate(),
-                                       BinaryOperation::kAnd,
-                                       idx_only->ScanPredicate());
+          const Expression outer_pred =
+              outer_sel != nullptr ? outer_sel->Predicate() : nullptr;
+          const Expression scan_pred = idx_only->ScanPredicate();
+          Expression pred = outer_pred ? outer_pred : scan_pred;
+          if (outer_pred && scan_pred) {
+            pred = BinaryExpressionExp(outer_pred, BinaryOperation::kAnd,
+                                       scan_pred);
           }
           const bool is_const_true =
               pred && pred->Type() == TypeTag::kConstantValue &&
@@ -1082,12 +1083,7 @@ Executor SetOperationPlan::EmitExecutor(TransactionContext& ctx) const {
   for (const Plan& child : Children()) {
     children.push_back(child->EmitExecutor(ctx));
   }
-  if (Operation() == SetOperationKind::kUnionAll && !OrderKeys().empty()) {
-    std::vector<Schema> schemas;
-    schemas.reserve(Children().size());
-    for (const Plan& child : Children()) {
-      schemas.push_back(child->GetSchema());
-    }
+  if (!OrderKeys().empty()) {
     std::vector<SortExecutor::Key> keys;
     keys.reserve(OrderKeys().size());
     for (const SortKey& key : OrderKeys()) {
@@ -1096,8 +1092,36 @@ Executor SetOperationPlan::EmitExecutor(TransactionContext& ctx) const {
                                        .nulls_first = key.nulls_first,
                                        .collation = key.collation});
     }
-    return std::make_shared<MergeAppendExecutor>(
-        std::move(children), std::move(schemas), GetSchema(), std::move(keys));
+    if (Operation() == SetOperationKind::kUnionAll) {
+      std::vector<Expression> order_exprs;
+      std::vector<bool> order_asc;
+      std::vector<std::optional<bool>> order_nulls;
+      order_exprs.reserve(OrderKeys().size());
+      order_asc.reserve(OrderKeys().size());
+      order_nulls.reserve(OrderKeys().size());
+      for (const SortKey& key : OrderKeys()) {
+        order_exprs.push_back(key.expression);
+        order_asc.push_back(key.ascending);
+        order_nulls.push_back(key.nulls_first);
+      }
+      std::vector<Schema> schemas;
+      schemas.reserve(Children().size());
+      for (size_t i = 0; i < Children().size(); ++i) {
+        const Plan& child = Children()[i];
+        schemas.push_back(child->GetSchema());
+        if (!child->IsOrderedBy(order_exprs, order_asc, order_nulls)) {
+          children[i] = std::make_shared<SortExecutor>(
+              std::move(children[i]), child->GetSchema(), keys);
+        }
+      }
+      return std::make_shared<MergeAppendExecutor>(
+          std::move(children), std::move(schemas), GetSchema(),
+          std::move(keys));
+    }
+    auto set_op = std::make_shared<SetOperationExecutor>(std::move(children),
+                                                         Operation());
+    return std::make_shared<SortExecutor>(std::move(set_op), GetSchema(),
+                                          std::move(keys));
   }
   return std::make_shared<SetOperationExecutor>(std::move(children),
                                                 Operation());
@@ -1746,50 +1770,19 @@ Executor ZigZagJoinPlan::EmitExecutor(TransactionContext& ctx) const {
 
 Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
   if (left_cols_.empty() && right_cols_.empty()) {
-    // A cross product filtered by the full join predicate is a nested-loop
-    // join; lower it to the blocked BatchNestedLoopJoin executor.
-    // LeftOuter carries the kind through so unmatched outer rows are
-    // null-padded by the executor; RIGHT is normalized to LEFT by the
-    // optimizer and FULL has hash/merge implementations.
-    if (residual_note_ && !IsSemiJoinKind(kind_) && !IsAntiJoinKind(kind_)) {
-      if (kind_ != JoinKind::kInner && !IsLeftOuterJoinKind(kind_)) {
-        if (IsFullOuterJoinKind(kind_) || IsRightOuterJoinKind(kind_)) {
-          return std::make_shared<BatchNestedLoopJoin>(
-              left_src_->EmitExecutor(ctx), left_src_->GetSchema(),
-              right_src_->EmitExecutor(ctx), right_src_->GetSchema(),
-              residual_note_, kind_);
-        }
-        // Falling through to CrossJoin would silently DROP the residual and
-        // emit an unfiltered product; no current rule constructs this shape,
-        // so a residual with an unsupported kind is a planner bug. Fail
-        // loudly (programmer-error category) instead of returning wrong rows.
-        CHECK_MSG(false,
-                  "ProductPlan: residual predicate on unsupported "
-                  "join kind (expected INNER/LEFT OUTER)");
-      }
-      return std::make_shared<BatchNestedLoopJoin>(
-          left_src_->EmitExecutor(ctx), left_src_->GetSchema(),
-          right_src_->EmitExecutor(ctx), right_src_->GetSchema(),
-          residual_note_, kind_);
+    if (kind_ == JoinKind::kInner && !residual_note_) {
+      // Unfiltered inner cross product.
+      return std::make_shared<CrossJoin>(left_src_->EmitExecutor(ctx),
+                                         right_src_->EmitExecutor(ctx));
     }
-    // Semi/anti residuals have no tuple nested-loop implementation either:
-    // falling through to CrossJoin would drop the predicate and emit an
-    // unfiltered product. The blocked executor evaluates the predicate per
-    // pair with match tracking. Null-aware anti carries three-valued
-    // short-circuit semantics the blocked executor does not implement; no
-    // rule constructs that shape (the batch rule only fires without an
-    // equi pair, and null-aware arises from single-key equi NOT IN).
-    if (residual_note_ && (IsSemiJoinKind(kind_) || IsAntiJoinKind(kind_))) {
-      CHECK_MSG(!IsNullAwareAntiJoinKind(kind_),
-                "ProductPlan: residual predicate on null-aware anti join");
-      return std::make_shared<BatchNestedLoopJoin>(
-          left_src_->EmitExecutor(ctx), left_src_->GetSchema(),
-          right_src_->EmitExecutor(ctx), right_src_->GetSchema(),
-          residual_note_, kind_);
-    }
-    // Cross Join
-    return std::make_shared<CrossJoin>(left_src_->EmitExecutor(ctx),
-                                       right_src_->EmitExecutor(ctx));
+    // Non-inner kinds (outer/semi/anti) and filtered products lower to
+    // BatchNestedLoopJoin, which preserves join-kind semantics and reports
+    // unsupported kinds (e.g. Mark/Single/NullAwareAnti) via Status rather
+    // than silently dropping semantics or aborting.
+    return std::make_shared<BatchNestedLoopJoin>(
+        left_src_->EmitExecutor(ctx), left_src_->GetSchema(),
+        right_src_->EmitExecutor(ctx), right_src_->GetSchema(), residual_note_,
+        kind_);
   }
   std::vector<slot_t> left;
   std::vector<slot_t> right;
@@ -1820,18 +1813,16 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     // is a join key, so there is no point lookup to perform in the first
     // place).
     const auto hash_over_full_scan = [&] {
+      const size_t workers = std::max<size_t>(
+          1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
+                                      std::thread::hardware_concurrency()))));
       auto join = std::make_shared<HashJoin>(
           std::move(left_executor), left,
           std::make_shared<FullScan>(ctx.txn_, *right_tbl_), right, hash_mode_,
-          kind_,
-          std::min<size_t>(
-              16, std::max<size_t>(1, std::thread::hardware_concurrency())),
-          right_schema.ColumnCount(), left_src_->GetSchema().ColumnCount(),
-          hybrid_partitions);
+          kind_, workers, right_schema.ColumnCount(),
+          left_src_->GetSchema().ColumnCount(), hybrid_partitions);
       join->SetJoinAnnotations(key_null_safe_, residual_note_);
-      if (residual_note_ &&
-          (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kRightOuter ||
-           kind_ == JoinKind::kFullOuter)) {
+      if (residual_note_) {
         join->SetJoinResidual(residual_note_,
                               left_src_->GetSchema() + right_schema);
       }
@@ -1866,23 +1857,29 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
                       &offset);
       second_range_column = offset.front();
     }
-    return std::make_shared<LookupJoin>(
+    Executor lookup = std::make_shared<LookupJoin>(
         ctx.txn_, std::move(left_executor), std::move(probe_left), *right_tbl_,
         *right_idx_, std::move(probe_right), seek.range_position,
         seek.range_operation, second_range_column, seek.second_range_operation,
         std::move(index_read_guard));
+    if (residual_note_) {
+      return std::make_shared<Selection>(residual_note_,
+                                         left_src_->GetSchema() + right_schema,
+                                         std::move(lookup));
+    }
+    return lookup;
   }
   if (kind_ != JoinKind::kInner) {
     // Semi/anti and outer hash joins retain the logical join kind.  Widths
     // are explicit because one side may be empty, in which case the executor
     // cannot infer the number of NULL padding columns from a row.
+    const size_t workers = std::max<size_t>(
+        1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
+                                    std::thread::hardware_concurrency()))));
     auto join = std::make_shared<HashJoin>(
         left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
-        right, hash_mode_, kind_,
-        std::min<size_t>(
-            16, std::max<size_t>(1, std::thread::hardware_concurrency())),
-        right_schema.ColumnCount(), left_src_->GetSchema().ColumnCount(),
-        hybrid_partitions);
+        right, hash_mode_, kind_, workers, right_schema.ColumnCount(),
+        left_src_->GetSchema().ColumnCount(), hybrid_partitions);
     join->SetJoinAnnotations(key_null_safe_, residual_note_);
     if (semi_reduction_) {
       // Phase 2 "Hash Semi Reduction": a semi/anti join emits only the probe
@@ -1950,9 +1947,12 @@ Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
     }
     return join;
   }
+  const size_t seq_workers = std::max<size_t>(
+      1, std::min<size_t>(16, QueryParallelWorkerLimit(static_cast<size_t>(
+                                  std::thread::hardware_concurrency()))));
   auto join = std::make_shared<HashJoin>(
       left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx), right,
-      hash_mode_, std::thread::hardware_concurrency(), hybrid_partitions);
+      hash_mode_, seq_workers, hybrid_partitions);
   join->SetJoinAnnotations(key_null_safe_, residual_note_);
   if (residual_note_) {
     join->SetJoinResidual(residual_note_,

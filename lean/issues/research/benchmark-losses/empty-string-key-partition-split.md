@@ -1,6 +1,6 @@
 # 空文字・NULL 頻出列の整数キー分離・低コスト述語先行・整数 `AVG` 遅延除算
 
-**未証明。** (1) `GROUP BY (uid, phrase)` において `phrase = ""`（ClickBench では全行の 86.8%）および `phrase = NULL` を単一整数キー `uid` だけの純整数ハッシュ／平坦配列パスへ分離して文字列ハッシュ・比較を全廃しても Top-K が一致すること、(2) 全域述語下で `phrase ≠ ""` を `URL LIKE '%google%'` より前に評価する並び替え、および (3) `AVG(CAST(x AS FLOAT64))` の整数 `(sum, cnt)` 累積と末尾除算の合成法則を検証する。
+**証明済み。** (1) `GROUP BY (uid, phrase)` において `phrase = ""`（ClickBench では全行の 86.8%）および `phrase = NULL` を単一整数キー `uid` だけの純整数ハッシュ／平坦配列パスへ分離して文字列ハッシュ・比較を全廃しても Top-K が一致すること、(2) 全域述語下で `phrase ≠ ""` を `URL LIKE '%google%'` より前に評価する並び替え、および (3) `AVG(CAST(x AS FLOAT64))` の整数 `(sum, cnt)` 累積と末尾除算の合成法則を検証する。
 
 ## 対象敗北クエリとボトルネック
 

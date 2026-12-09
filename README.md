@@ -9,8 +9,11 @@ A simple implementation of an RDBMS.
 SQL frontend
 ============
 
-The `tinylamb` executable reads a SQL script from standard input and executes
-every statement as one implicit transaction. The pinned GoogleSQL parser
+The `tinylamb` executable reads a SQL script from standard input. Statements
+outside explicit transaction blocks run in one implicit transaction; scripts
+that use explicit `BEGIN`/`COMMIT`/`ROLLBACK` run multiple transactions,
+`ROLLBACK` discards buffered output from the rolled-back block, and an unclosed
+`BEGIN` at EOF is rolled back with exit status 1. The pinned GoogleSQL parser
 produces its parser AST, a visitor converts that tree directly to tinylamb
 expressions and relational query nodes, and the resulting plan is executed by
 tinylamb.
@@ -24,10 +27,19 @@ printf 'CREATE TABLE t (k INT64, v VARCHAR); INSERT INTO t VALUES (1, %s);\nSELE
 `tinylamb` creates the database file on first use; it bootstraps only the
 catalog, so create your tables with DDL before querying.
 
-CMake prefers a locally staged GoogleSQL `execute_query` (via
-`~/.local/share/googlesql-zygote/` or `/google/bin/releases/`) without checksum
-verification; otherwise it downloads a pinned release and verifies its SHA-256
-checksum. Bazel is not required. GoogleSQL AST mode is required by the
+CMake resolves the GoogleSQL `execute_query` parser in this order:
+1. An explicit `-DTINYLAMB_GOOGLESQL_EXECUTABLE_PATH=<path>`.
+2. On Windows or cross-compiling builds (without an explicit path), the frontend
+   is disabled with a warning (`TINYLAMB_ENABLE_GOOGLESQL=OFF`).
+3. A locally staged `~/.local/share/googlesql-zygote/execute_query_parse`
+   (copied without checksum verification).
+4. On Linux x86_64 or macOS, a pinned release download verified against its
+   SHA-256 checksum (skipped if an existing binary is present alongside
+   `/google/bin/releases/googlesql-devtools/execute_query/execute_query`).
+5. On other Unix platforms (e.g., Linux aarch64), a locally staged
+   `~/.local/share/googlesql-zygote/execute_query.real` if present; otherwise
+   CMake warns and sets `TINYLAMB_ENABLE_GOOGLESQL=OFF` (no download).
+Bazel is not required. GoogleSQL AST mode is required by the
 SQL executable; configuring with `-DTINYLAMB_ENABLE_GOOGLESQL=OFF` still
 builds every library, executable and test binary, but the SQL frontend
 becomes unavailable at runtime (statements fail to parse). The frontend-driven
@@ -99,9 +111,11 @@ cmake --build build -j --target tinylamb_tpch_benchmark
 `--reuse-database` skips schema creation and loading for a previously loaded
 database, and `--query N` runs one query while investigating a plan. `--force`
 removes the tinylamb database artifacts at the supplied path prefix (`<db>.db`,
-`<db>.db.tmp`, `<db>.log`, `<db>.log.meta`, `<db>.log.meta.tmp`,
-`.last_checkpoint`, plus numbered WAL segments `<db>.log.<index>`, LSM/blocks
-companion generations `<db>.lsm.*` / `<db>.blocks.*`, and `.tlcs` files).
+`<db>.db.tmp`, `<db>.db.lsm`, `<db>.db.blocks`, `<db>.db.tlcs`, `<db>.log`,
+`<db>.log.meta`, `<db>.log.meta.tmp`, `<db>.last_checkpoint`, plus numbered WAL
+segments `<db>.log.<index>` and companion generations `<db>.lsm.*`,
+`<db>.blocks.*`, `<db>.tlcs.*`, `<db>.db.lsm.*`, `<db>.db.blocks.*`, and
+`<db>.db.tlcs.*`).
 Scale factors outside the official TPC-H set are accepted for quick engineering
 smoke tests but are reported as non-official.
 
@@ -124,20 +138,26 @@ psql -X "host=127.0.0.1 port=54321 user=tinylamb dbname=warehouse sslmode=prefer
 
 The server supports PostgreSQL startup negotiation, trust authentication
 (default on loopback) or cleartext password authentication when
-`TINYLAMB_SERVER_PASSWORD` is set,
+`TINYLAMB_SERVER_PASSWORD` is set to a non-empty value (an empty value is
+treated the same as unset, falling back to trust on loopback or failing closed
+on non-loopback),
 simple queries and extended-query messages (`Parse`/`Bind`/`Describe`/`Execute`/
 `Close`/`Sync`/`Flush`), text and binary result rows and NULLs, command tags,
 error responses, and `BEGIN`/`COMMIT`/`ROLLBACK`. Read-only `SELECT` messages and ordinary
 session statements (`INSERT`/`UPDATE`/`DELETE`/`MERGE`, transaction control,
 and `SET`) run on a shared worker pool, with one in-flight task per session,
-so independent clients do not block the I/O event loop. `WITH`/`EXPLAIN`
+so independent clients do not block the I/O event loop (except standalone
+`BEGIN`/`START`/`ROLLBACK`/`ABORT` when no transaction is active, which run
+inline on the event loop). `WITH`/`EXPLAIN`
 that can wrap writes, DDL/catalog changes, and sessions that created TEMP
 objects stay on the event-loop path. The pool is configured with the
 historical `--read-workers` flag (also called `read_worker_threads`): the
 default is the detected hardware concurrency capped at 16. The flag accepts
 0..1024 (0 runs inline on the event loop); values above the server cap of 16
 are clamped to 16 with a warning at startup. Idle clients are disconnected after
-`--idle-timeout` seconds (default `3600`, `0` disables). TLS/GSS encryption
+`--idle-timeout` seconds (default `3600`, `0` disables the idle timeout;
+unauthenticated connections still time out after the fixed 60-second
+`authentication_timeout`). TLS/GSS encryption
 requests are declined and
 clients continue over plain TCP. The default bind address is
 `127.0.0.1`; listening on a non-loopback address requires
@@ -239,11 +259,14 @@ not audited TPC scores.
 Remote SQL Fuzzing (`ssh oci`)
 ==============================
 
-Continuous SQL pattern fuzzing (`sql_oracle`, `sql_session`, `sql_join`,
-`sql_aggregate`, `sql_plancache`, `griffin`, `expr_oracle`) runs on the remote
-server (`ssh oci`) via `scripts/oci_fuzz.sh` and `scripts/remote_fuzz_supervisor.sh`,
-using `tmpfs` (`/tmp/tinylamb-fuzz`) for DB/WAL/corpus/log I/O and collecting
-deduplicated failing queries and reproduction `.test` files.
+Continuous SQL pattern fuzzing (13 deployed targets in `scripts/oci_fuzz.sh`:
+`sql_oracle`, `sql_session`, `sql_join`, `sql_aggregate`, `sql_plan_cache`,
+`griffin`, `expr_oracle`, `sql_diff_oracle`, `sql_fastpath_diff`,
+`googlesql_ast`, `postgres_protocol`, `postgres_session`, and `sql_ooc`) runs on
+the remote server (`ssh oci`) via `scripts/oci_fuzz.sh` and
+`scripts/remote_fuzz_supervisor.sh`, using `tmpfs` (`/tmp/tinylamb-fuzz`) for
+DB/WAL/corpus/log I/O and collecting deduplicated failing queries and
+reproduction `.test` files.
 
 ```bash
 # 稼働状況・各ワーカーの進捗・リモート上の失敗クエリサマリを表示

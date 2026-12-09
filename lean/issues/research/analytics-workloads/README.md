@@ -1,4 +1,6 @@
-# 派生分析ベンチマークの実行計画と物理演算（第八波・未証明）
+# 派生分析ベンチマークの実行計画と物理演算（第八波・証明済み）
+
+**更新: 全 33 件の `Goal` について `ResearchProofs/AnalyticsWorkloads/` 配下に sorry なしの証明が登録され、`TinylambOpt.lean` から import 済み。**
 
 リポジトリの JOB、STATS-CEB、H2O、LDBC-SNB、BigBench に含まれる **全 26 クエリに対する 33 件**の提出型。各表の宣言名に `.Goal` を付けると、リンク先モジュールの命題になる。たとえば `TinylambOpt.ResearchGoals.AnalyticsWorkloads.SocialGraphJoinWeights.ActiveFriends.Goal` は L1 の国別件数と隣接リストの読取り数を同時に問う。[実際の SQL と生成器](../../../../benchmark/comparison/analytics_bench.py)
 

@@ -29,6 +29,12 @@ not fetched for normal builds).
   `tinylamb_lean_opt_benchmark` (**`EXCLUDE_FROM_ALL`**): comparative OFF-vs-ON
   benchmark spanning the integrated Lean optimization workloads under
   `lean/TinylambOpt/`.
+- `fts_benchmark.cpp` → `tinylamb_fts_benchmark` (**`EXCLUDE_FROM_ALL`**):
+  full-text search index benchmark (build explicitly with `--target tinylamb_fts_benchmark`).
+- `tpcc_tcp_benchmark.cpp` → `tinylamb_tpcc_three_benchmark`
+  (**`EXCLUDE_FROM_ALL`**): external-client three-engine TPC-C TCP benchmark
+  driver (`TINYLAMB_TPCC_EXTERNAL_ONLY=1`; build explicitly with
+  `--target tinylamb_tpcc_three_benchmark`).
 - `tpcds_benchmark.cpp`, `tpcds_compare.cpp`, `tpcc_tcp_benchmark.cpp`,
   `spsc_aggregation_benchmark.cpp`, `wasm_spike/` — TPC-DS, external-client
   TPC-C, SPSC aggregation, and WASM execution spike runners/benchmarks.

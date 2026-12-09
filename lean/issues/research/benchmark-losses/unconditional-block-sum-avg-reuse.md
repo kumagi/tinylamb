@@ -1,6 +1,6 @@
 # ブロック単位全件肯定での無条件走査＋`(SUM, COUNT)` 及び中間乗算共有
 
-**未証明。** ブロックヘッダの `(minDate, maxDate, hasNullDate)` が述語範囲を完全に包含する（`hasNullDate = false ∧ maxDate ≤ cutoff`）ブロックでは行毎の日付比較をゼロにし、`SUM(qty)` と `AVG(qty)` で非 NULL 件数と総和を共有しつつ、`disc_price = price * (100 - disc)` を `SUM(disc_price)` と `SUM(disc_price * (100 + tax))` で一回計算にまとめる融合の健全性を検証する。
+**証明済み。** ブロックヘッダの `(minDate, maxDate, hasNullDate)` が述語範囲を完全に包含する（`hasNullDate = false ∧ maxDate ≤ cutoff`）ブロックでは行毎の日付比較をゼロにし、`SUM(qty)` と `AVG(qty)` で非 NULL 件数と総和を共有しつつ、`disc_price = price * (100 - disc)` を `SUM(disc_price)` と `SUM(disc_price * (100 + tax))` で一回計算にまとめる融合の健全性を検証する。
 
 ## 対象敗北クエリとボトルネック
 

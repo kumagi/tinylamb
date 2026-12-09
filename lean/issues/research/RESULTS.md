@@ -115,7 +115,7 @@ cd lean && ~/.elan/bin/lake build
   自己比較・NULL・同一座標の複数出現を fold の可換性 (`step_comm`) で処理した。
 - **distributed-page-fence**: `fetch` を「カットオフ行 `cutoff` を使い `take n` 上の
   `filter (¬ltb cutoff) ++ [cutoff]`」と特徴づける補題 (`page_eq_filter`) と、ディレクトリ先頭キーの
-  単調性（`kLe_trans`/`kLt_kLe_trans`）を軸に、block リスト帰納 (`sound_aux`) で
+  単調性（`kLe_trans`/`kLt_kLe_trans`）を軸に、block リスト帰納（`fence`、`claim_a`/`claim_b` へ分割）で
   `ordered spec seen` が `ordered spec allRows` の先頭 `off+k+1` 行と一致することを示した。
   これによりページ選択 `page spec off k` が scan 前後で同一であり、かつ `opened` は
   「`k != 0` かつ全体行に対する `eligible` を満たすブロック列」と一致する。`k = 0` は
@@ -345,6 +345,14 @@ tie 共有順位計算で `incPage` をページ SQL と一致させた。`k = 0
 | multi-block-local-dict-two-stage-aggregate | `ResearchProofs/MultiBlockLocalDictTwoStageAggregate.lean` | `theorem sound : Goal` 証明 |
 | bilateral-eager-agg-join-pushdown | `ResearchProofs/BilateralEagerAggJoinPushdown.lean` | `theorem sound : Goal` 証明 |
 
+## 第七波（SQL 実行の高速化候補 100 件・完了）
+
+[execution-strategies/README.md](execution-strategies/README.md) の 12 分野・100 件すべての `Goal` について、`ResearchProofs/ExecutionStrategies/` 配下の対応モジュールに sorry なしの証明定理を構成し、`TinylambOpt.lean` から import 済み。
+
+## 第八波（派生分析ベンチマークの実行計画と物理演算 33 件・完了）
+
+[analytics-workloads/README.md](analytics-workloads/README.md) の全 26 クエリ・33 件すべての `Goal` について、`ResearchProofs/AnalyticsWorkloads/` 配下の対応モジュールに sorry なしの証明定理を構成し、`TinylambOpt.lean` から import 済み。
+
 ## 第九波（クラウド・BI の命題 42 件・完了）
 
 [cloud-bi.md](cloud-bi.md) の 42 件（Quotes 10 / NestedBI 10 / DeleteFiles 11 / PublicBI 11）
@@ -413,7 +421,7 @@ tie 共有順位計算で `incPage` をページ SQL と一致させた。`k = 0
 - **GroupSignature**: GROUP BY キー列の重複位置を落としても NULL を含む同値類の写像が
   保存されることを、キー比較の決定性と snoc 帰納で証明した。
 - **CanonicalFilters**: 正準化キー列のヒストグラムが `mergeSort` で不変であることと
-  多重度保存を示した（`histogram_foldl_add` の橋渡し経由）。
+  多重度保存を示した（`histogram_foldl_add'` の橋渡し経由）。
 - **SharedProjection**: 合成後位置表が同一の消費者を統合しても、異なる射影から同じ値が
   出る場合を含め出現数（`filterMap` 列）が変わらないことを示した。
 

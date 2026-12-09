@@ -726,6 +726,10 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   hash_index = JoinHashIndex();
   resident_grant_cache.reset();
   resident_guard.reset();
+  semi_probe_domain.reset();
+  std::vector<uint8_t>().swap(semi_kept_ordinals);
+  semi_domain_grant_cache.reset();
+  semi_domain_guard.reset();
 }
 
 OocHashJoinContext::~OocHashJoinContext() {
@@ -787,6 +791,8 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
         std::make_unique<SpillableStore>(store_opts);
   }
 
+  join_ctx_->semi_domain_grant_cache.reset();
+  join_ctx_->semi_domain_guard.reset();
   domain_ = std::make_unique<JoinHashIndex>();
   domain_->Init(JoinHashIndex::KeyMode::kBytes, 0);
   domain_bytes_ = 0;
@@ -864,12 +870,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
     join_ctx_->semi_kept_ordinals.clear();
     join_ctx_->semi_reduction_probe_keys = 0;
     join_ctx_->semi_reduction_description = "fallback=domain_cap";
+    join_ctx_->semi_domain_grant_cache.reset();
+    join_ctx_->semi_domain_guard.reset();
   } else {
     join_ctx_->semi_probe_domain = std::move(domain_);
     join_ctx_->semi_kept_ordinals.assign(domain_keys_, 0);
     join_ctx_->semi_reduction_probe_keys = domain_keys_;
     join_ctx_->semi_reduction_description =
         domain_keys_ == 0 ? "empty_probe_domain" : "probe_key_domain";
+    if (domain_bytes_ > 0) {
+      join_ctx_->semi_domain_grant_cache = std::move(grant_cache_);
+      join_ctx_->semi_domain_guard = std::move(consumer_guard_);
+    } else {
+      join_ctx_->semi_domain_grant_cache.reset();
+      join_ctx_->semi_domain_guard.reset();
+    }
   }
   join_ctx_->semi_intake_completed = true;
   grant_cache_.reset();
@@ -1134,6 +1149,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   if (join_ctx_->semi_intake_completed) {
     join_ctx_->semi_probe_domain.reset();
     join_ctx_->semi_kept_ordinals.clear();
+    join_ctx_->semi_domain_grant_cache.reset();
+    join_ctx_->semi_domain_guard.reset();
     if (join_ctx_->resident_grant_cache != nullptr && semi_seen_bytes_ > 0) {
       join_ctx_->resident_grant_cache->Release(semi_seen_bytes_);
       semi_seen_bytes_ = 0;

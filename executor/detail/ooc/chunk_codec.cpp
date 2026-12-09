@@ -358,8 +358,17 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
     total += col.NullBitmap().size() * sizeof(uint64_t);
     if (col.IsHeterogeneous() || col.Type() == ValueType::kArray ||
         col.Type() == ValueType::kStruct || col.Type() == ValueType::kNumeric) {
-      for (size_t r = 0; r < col.Size(); ++r) {
-        total += EstimateValueMemoryBytes(col.ValueAt(r));
+      const auto& nested = col.NestedData();
+      const size_t n = std::min(col.Size(), nested.size());
+      for (size_t r = 0; r < n; ++r) {
+        if (col.IsNull(r)) {
+          total += sizeof(Value);
+        } else {
+          total += EstimateValueMemoryBytes(nested[r]);
+        }
+      }
+      if (col.Size() > n) {
+        total += (col.Size() - n) * sizeof(Value);
       }
       continue;
     }

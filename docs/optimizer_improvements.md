@@ -111,11 +111,15 @@ that path.
 
 **Phases 1–7: complete.** Summary of what exists:
 
-- Logical operators `kScan`, `kJoin`, `kSelection`, `kProjection`,
-  `kAggregation`, `kLimit` with payload storage (`plan/cascades.hpp`);
-  payload-aware `Fingerprint()`; arity validation in `Memo::AddExpression`;
+- Logical operators in `plan/cascades.hpp`: 28 `LogicalOperator` kinds (`kScan`,
+  `kJoin`, `kOuterJoin`, `kCrossJoin`, `kSemiJoin`, `kAntiJoin`, `kSelection`,
+  `kProjection`, `kAggregation`, `kSort`, `kTopN`, `kDistinct`, set operations
+  `kUnion`/`kUnionAll`/`kIntersect`/`kIntersectAll`/`kExcept`/`kExceptAll`,
+  `kLimit`, `kEmpty`, `kValues`, `kDummyScan`, `kWindow`, `kUnnest`,
+  `kRecursiveCte`, `kApply`, `kSample`, `kRelational`) with payload storage,
+  payload-aware `Fingerprint()`, arity validation in `Memo::AddExpression`, and
   derived root-layer groups (`EnsureDerivedGroup`) tagged
-  selection/aggregation/projection/limit.
+  selection/aggregation/projection/limit/distinct/sort/topn/window.
 - Predicate pushdown: WHERE decomposition into `ConjunctInfo` at memo build;
   rules `push_selection_through_join`, `split_selection_over_join`,
   `push_selection_into_scan` (scan-group filters), `merge_selections`.
@@ -125,9 +129,11 @@ that path.
   `RuleContext::scan_projections` (global touched-set approximation, adequate
   for conjunctive queries); multi-table `SELECT *` expansion works.
 - Implementation rules moved out of the optimizer core into
-  `plan/implementation_rules.cpp`: `index_scan`, `full_scan`, `selection`,
-  `projection`, `aggregation`, `limit`, `hash_join` (in-memory/hybrid),
-  `index_join`, `nested_loop_join`. No thread-local context; explicit
+  `plan/implementation_rules.cpp` (46 registered rules covering scans,
+  selection, projection, aggregation, sort/topn/distinct/limit, set operations,
+  in-memory/hybrid hash join, outer/semi/anti/cross joins, index join, nested
+  loop join, window, unnest, values/empty/dummy/recursive-cte/sample, and
+  opaque relational). No thread-local context; explicit
   immutable `RuleContext` instead.
 - Physical properties: `RequiredChildProperties` derivation (joins and
   aggregation drop ordering/row-position requirements), ordering modeled as a
@@ -142,14 +148,19 @@ that path.
   back to the cross product. Hybrid hash-spill penalty and estimated rows are
   threaded through `PlanAlternative`/`BestPlan`.
 - Exploration: worklist-based (`DrainTouchedGroups`, expression cursors — no
-  pass cap), per-rule operator hints (`Rule::MayApply`), disconnected-cut
+  fixed pass cap, but bounded by hard step caps `kMaxExploreSteps = 20000`,
+  `kMaxExploreRuleSteps = 50000`, and `search_step_budget`, setting
+  `explore_limit_reached_` when hit), per-rule operator hints (`Rule::MayApply`), disconnected-cut
   pruning in `join_enumeration` (`Memo::CutConnected`), graceful degradation
   via per-group expression caps (`Memo::Degraded()`).
 - Diagnostics: `OptimizerOptions::dump_memo` logs Memo contents plus chosen
   plan.
 
-`plan/optimizer.cpp` is now a thin QueryData→Memo translation plus options
-plumbing; the DP-era search logic is gone.
+`plan/optimizer.cpp` no longer contains the DP-era search logic; it serves as
+the QueryData→Memo façade and also hosts statement-level rewrites and lowering
+helpers including `TryEliminateUnusedOuterJoin`, `TryDecorrelate` (semi/anti
+wrapping), `ExtractWindowCalls`, `SupportsGrouping`/`OptimizeGrouping`, and
+`OptimizeRelational`.
 
 ## Optimizer-local Design Decisions (O1–O6; separate from docs/design.md D1–D11)
 
@@ -176,7 +187,8 @@ plumbing; the DP-era search logic is gone.
 Completed 2026-08 unless noted. Routing contract after this phase:
 
 - **Optimizer path (cost-based)**: single-relation queries; multi-relation
-  queries whose sources carry table aliases — including self-joins of one
+  queries with or without explicit table aliases (unaliased sources use their
+  table name as relation identity) — including self-joins of one
   physical table; plain INNER/CROSS `JOIN ... ON` (the engine folds the ON
   conjunction into WHERE before planning); plain single LEFT JOIN over two
   base tables with an explicit ON (M6 slice: ON rides the `kOuterJoin`
@@ -185,9 +197,11 @@ Completed 2026-08 unless noted. Routing contract after this phase:
   lower to nested `kOuterJoin` nodes so the outer hash and nested-loop
   executors run, with WHERE rechecked above the chain and only
   preserved-prefix conjuncts pushed into scan filters; single-table
-  uncorrelated FROM-subqueries without stars/grouping (M5 slice: flattened
-  by `FlattenDerivedSources` before routing, inner WHERE merged into WHERE
-  or — for a null-supplying outer side — into ON); singly-referenced
+  uncorrelated FROM-subqueries without outer stars/grouping (M5 slice: flattened
+  by `FlattenDerivedSources` / `FlattenOneDerivedSource` before routing — inner
+  `SELECT *`, including `EXCEPT`/`REPLACE`, is expanded against the base schema
+  and flattened, with inner WHERE merged into WHERE or — for a null-supplying
+  outer side — into ON); singly-referenced
   non-recursive single-table CTEs (M4 slice: inlined by
   `InlineSingleUseCtes` into derived sources, then flattened by M5);
   multiply-referenced small CTEs (M4 slice: lifted by `MaterializeCtes`
@@ -197,16 +211,22 @@ Completed 2026-08 unless noted. Routing contract after this phase:
   functions over flat queries without grouping (M-window slice: hoisted by
   `ExtractWindowCalls` into kWindow nodes with a `WindowExecutor`
   delegating to the canonical evaluator; QUALIFY lowers to a Selection
-  above the nodes).
-- **Relational path (heuristic)**: unaliased multi-table joins, RIGHT/FULL
+  above the nodes); single-table non-TLCS grouped queries by default via
+  `TryLowerGroupedStatementToPipeline` over `Optimizer::Optimize(core)` (with
+  `OptimizeGrouping` available under `TINYLAMB_GROUPED_ROUTE=cascades`); and
+  unqualified unique column references across multiple relations (ambiguity
+  diagnostics are enforced in `QueryData::Rewrite`).
+- **Relational path (heuristic)**: RIGHT/FULL
   JOIN chains (single RIGHT/FULL edges route through Cascades since M6+1),
   mixed outer+inner graphs / USING / nested joins / outer joins with grouping,
-  FROM-subqueries with aggregation, stars, correlation or multiple tables,
+  FROM-subqueries with aggregation, outer stars, correlation or multiple tables,
   multiply-referenced or recursive CTEs that miss the M4 gates (over-budget,
-  CTE-dependent, nested placements), GROUP BY/HAVING, subquery expressions
-  (`NeedsRelationalEvaluation`; OR is no longer a routing boundary),
-  and unqualified column references across several relations (precise
-  ambiguity diagnostics live there).
+  CTE-dependent, nested placements), multi-table GROUP BY/HAVING (and
+  single-table grouped shapes that fall back from the grouped pipeline), and
+  non-decorrelated subquery expressions
+  (`NeedsRelationalEvaluation`; OR is no longer a routing boundary, and
+  canonical WHERE `IN`/`EXISTS`/`NOT EXISTS` shapes that pass
+  `CanUseDecorrelatedSubqueryOptimizer` route through `TryDecorrelate`).
 
 Implemented in this phase:
 
@@ -231,8 +251,9 @@ Implemented in this phase:
 - [x] LEFT JOIN end-to-end correctness guarded by a dedicated test
       (`SqlEngineLeftJoinStaysCorrect`): the aliased join plans through
       Cascades and the outer executor null-pads unmatched rows.
-- [x] Ambiguity diagnostics preserved: unqualified columns across aliased
-      relations keep the relational resolver's "ambiguous column" error.
+- [x] Ambiguity diagnostics preserved: unqualified unique columns across
+      multiple relations plan directly through Cascades, while ambiguous
+      unqualified names are diagnosed and rejected in `QueryData::Rewrite`.
 
 Deliberately not migrated to cost-based planning (functional via the
 relational executor; each needs its own design note):
@@ -249,14 +270,20 @@ relational executor; each needs its own design note):
   pushdown rule and commutativity restriction.
 - Subquery decorrelation into SemiJoin/AntiJoin: `in_list_to_semi_join` and
   `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join`
-  are registered and gated (see `docs/cascades_optimizer.md`), while IN/EXISTS
-  still evaluate via `subquery_runtime`. Further decorrelation shapes change
-  cardinality estimation and need their own implementation rules.
-- Projection pushdown as true rewrite rules (`push_projection_through_join`
-  etc.): the global touched-set approximation remains sound for the shapes
-  that reach the optimizer. Disjunctive shapes now reach it too (OR is no
-  longer a routing boundary); subquery shapes still route to the relational
-  engine. Revisit if those move over as well.
+  are registered and gated (see `docs/cascades_optimizer.md`), and
+  statement-level `TryDecorrelate` (`plan/optimizer.cpp`) wraps canonical
+  WHERE `IN`/`EXISTS`/`NOT EXISTS` conjuncts into semi/anti `ProductPlan`
+  nodes (bypassing the relational route via
+  `CanUseDecorrelatedSubqueryOptimizer`). Remaining non-canonical or nested
+  IN/EXISTS shapes still evaluate via `subquery_runtime`. Further decorrelation
+  shapes change cardinality estimation and need their own implementation rules.
+- General projection pushdown across all operators: `push_projection_through_join`
+  (plus `push_selection_through_projection` and `merge_projections`) is
+  registered in `RuleSet::Default()` (`plan/cascades.cpp`, pruning inner-join
+  children for qualified columns), alongside the `RuleContext::scan_projections`
+  touched-set projection into scans. Extending rule-based projection pushdown
+  to outer/semi/anti joins and remaining relational subquery shapes is still
+  outstanding.
 - RIGHT/FULL OUTER joins: single edges lower through the M6+1 slice; chains,
   USING and grouped shapes stay on the syntactic relational path and need
   null-rejection-aware rewrites.

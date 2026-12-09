@@ -1,6 +1,6 @@
 # 重複除去済み 2 ストリーム `FULL OUTER JOIN` 指標の単一表 2-bit タグ計数
 
-**未証明。** 2 本の `(key1, key2)` 重複除去ストリームを結合して `(store_only, catalog_only, store_and_catalog)` の 3 件数だけを求める際、2 つの独立ハッシュ表を構築して `FULL OUTER JOIN` する代わりに、非 NULL ペア `(k1, k2)` を 1 つの 2-bit タグ付き集合へ統合登録（`bit 1` = `A`, `bit 2` = `B`, `bit 3` = 両方）し、部分 NULL `(some k1, none)` だけを別カウントして加算すれば、完全 NULL 結合不成立や `key1 IS NULL` の 3 値分岐まで厳密一致することを検証する。
+**証明済み。** 2 本の `(key1, key2)` 重複除去ストリームを結合して `(store_only, catalog_only, store_and_catalog)` の 3 件数だけを求める際、2 つの独立ハッシュ表を構築して `FULL OUTER JOIN` する代わりに、非 NULL ペア `(k1, k2)` を 1 つの 2-bit タグ付き集合へ統合登録（`bit 1` = `A`, `bit 2` = `B`, `bit 3` = 両方）し、部分 NULL `(some k1, none)` だけを別カウントして加算すれば、完全 NULL 結合不成立や `key1 IS NULL` の 3 値分岐まで厳密一致することを検証する。
 
 ## 対象敗北クエリとボトルネック
 

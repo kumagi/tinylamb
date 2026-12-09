@@ -449,6 +449,11 @@ struct OocHashJoinContext {
   // operators see accurate ActiveConsumerCount and resident hash/row charges.
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> resident_guard;
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> resident_grant_cache;
+  // Held from SemiProbeIntake Finalize until HashBuild Finalize frees
+  // `semi_probe_domain` so the resident domain index stays accounted in the
+  // query grant throughout the build stage.
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
+  std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
 
   void ReleaseResidentMemory() noexcept;
 };

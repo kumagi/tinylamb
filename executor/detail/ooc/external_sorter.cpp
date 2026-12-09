@@ -704,7 +704,7 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
     }
     int cmp = 0;
     if (col.IsHeterogeneous() || col.Type() != rhs.type) {
-      cmp = order.Compare(col.ValueAt(row_idx), rhs);
+      return false;
     } else {
       switch (col.Type()) {
         case ValueType::kInt64: {
@@ -754,7 +754,7 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
         }
         case ValueType::kVarChar: {
           if (col.HasMixedCollation() || rhs.IsInterval()) {
-            cmp = order.Compare(col.ValueAt(row_idx), rhs);
+            return false;
           } else {
             const Collation resolved = ResolveCollation(
                 order.KeyCollation(),
@@ -768,8 +768,7 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
           break;
         }
         default:
-          cmp = order.Compare(col.ValueAt(row_idx), rhs);
-          break;
+          return false;
       }
     }
     if (cmp != 0) {
@@ -800,6 +799,9 @@ void ExternalSorter::Reset() noexcept {
   }
   final_merge_.reset();
   final_streams_.clear();
+  next_chunk_pushback_.clear();
+  std::vector<Row>().swap(next_chunk_pushback_);
+  next_chunk_pushback_idx_ = 0;
   DropRunSegments();
   run_rows_.clear();
   // T3462: Reset is noexcept; shrink_to_fit's realloc could throw (and
@@ -1110,11 +1112,15 @@ Status ExternalSorter::AddRow(Row&& row) {
   return Status::kSuccess;
 }
 
-Status ExternalSorter::AddChunk(const DataChunk& chunk) {
+Status ExternalSorter::AddChunk(const DataChunk& chunk) try {
   for (size_t r = 0; r < chunk.Size(); ++r) {
     RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
   }
   return Status::kSuccess;
+} catch (const std::length_error&) {
+  return Status::kTooBigData;
+} catch (const std::bad_alloc&) {
+  return Status::kMemoryLimitExceeded;
 }
 
 Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) try {
@@ -1318,6 +1324,7 @@ Status ExternalSorter::Finish() {
     return StatusError(StatusCode::kInvalidArgument,
                        "spill store is no longer alive");
   }
+
   if (!spilled_) {
     try {
       in_mem_order_.clear();
@@ -1419,6 +1426,17 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
     return false;
   }
 
+  if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
+    *row_out = std::move(next_chunk_pushback_[next_chunk_pushback_idx_++]);
+    ++emitted_rows_;
+    if (next_chunk_pushback_idx_ == next_chunk_pushback_.size()) {
+      next_chunk_pushback_.clear();
+      std::vector<Row>().swap(next_chunk_pushback_);
+      next_chunk_pushback_idx_ = 0;
+    }
+    return true;
+  }
+
   if (!spilled_) {
     if (!in_mem_order_.empty()) {
       if (in_mem_cursor_ >= in_mem_order_.size()) {
@@ -1509,21 +1527,78 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
 }
 
 StatusOr<bool> ExternalSorter::NextChunk(DataChunk* chunk_out,
-                                         size_t max_rows) {
+                                         size_t max_rows) try {
   if (chunk_out == nullptr || max_rows == 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid arguments in ExternalSorter::NextChunk");
   }
   chunk_out->Reset();
+  std::vector<Row> staged;
   Row row;
-  while (chunk_out->Size() < max_rows) {
-    ASSIGN_OR_RETURN(bool, has_row, NextRow(&row));
-    if (!has_row) {
+  while (staged.size() < max_rows) {
+    StatusOr<bool> next = NextRow(&row);
+    if (!next.HasValue()) {
+      if (!staged.empty()) {
+        // Restore already-pulled rows so a retry after a transient read error
+        // does not drop them.
+        const size_t restored = staged.size();
+        if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
+          for (size_t i = next_chunk_pushback_idx_;
+               i < next_chunk_pushback_.size(); ++i) {
+            staged.push_back(std::move(next_chunk_pushback_[i]));
+          }
+        }
+        next_chunk_pushback_ = std::move(staged);
+        next_chunk_pushback_idx_ = 0;
+        emitted_rows_ -= restored;
+      }
+      chunk_out->Reset();
+      return next.GetStatus();
+    }
+    if (!next.Value()) {
       break;
     }
-    chunk_out->Append(std::move(row));
+    staged.push_back(std::move(row));
+  }
+  for (size_t i = 0; i < staged.size(); ++i) {
+    try {
+      chunk_out->Append(staged[i]);
+    } catch (const std::length_error&) {
+      // Preserve all un-returned rows for retry.
+      const size_t restored = staged.size();
+      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
+        for (size_t j = next_chunk_pushback_idx_;
+             j < next_chunk_pushback_.size(); ++j) {
+          staged.push_back(std::move(next_chunk_pushback_[j]));
+        }
+      }
+      next_chunk_pushback_ = std::move(staged);
+      next_chunk_pushback_idx_ = 0;
+      emitted_rows_ -= restored;
+      chunk_out->Reset();
+      return Status::kTooBigData;
+    } catch (const std::bad_alloc&) {
+      const size_t restored = staged.size();
+      if (next_chunk_pushback_idx_ < next_chunk_pushback_.size()) {
+        for (size_t j = next_chunk_pushback_idx_;
+             j < next_chunk_pushback_.size(); ++j) {
+          staged.push_back(std::move(next_chunk_pushback_[j]));
+        }
+      }
+      next_chunk_pushback_ = std::move(staged);
+      next_chunk_pushback_idx_ = 0;
+      emitted_rows_ -= restored;
+      chunk_out->Reset();
+      return Status::kMemoryLimitExceeded;
+    }
   }
   return !chunk_out->Empty();
+} catch (const std::length_error&) {
+  chunk_out->Reset();
+  return Status::kTooBigData;
+} catch (const std::bad_alloc&) {
+  chunk_out->Reset();
+  return Status::kMemoryLimitExceeded;
 }
 
 }  // namespace tinylamb

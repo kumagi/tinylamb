@@ -1050,6 +1050,142 @@ TEST(GoogleSqlFrontendTest, ParseCacheSkipsOversizedAstOutput) {
   std::getline(in, marks);
   EXPECT_EQ(marks.size(), 2U);
 }
+
+TEST(GoogleSqlFrontendTest,
+     RejectsDiagnosticOnlyExitZeroAndNegativeCachesBareSyntaxError) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tinylamb_fe_diag_" + RandomString(12));
+  std::filesystem::create_directories(dir);
+  const UnwindGuard cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  const auto diag_stub = dir / "warn_only";
+  {
+    std::ofstream script(diag_stub);
+    script << "#!/bin/sh\ncat >/dev/null\nprintf 'WARNING: hi\\n'\nexit 0\n";
+    ASSERT_TRUE(script.good());
+  }
+  std::filesystem::permissions(diag_stub, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+
+  const auto counter = dir / "lex_count";
+  const auto lex_stub = dir / "bare_syntax_err";
+  {
+    std::ofstream script(lex_stub);
+    script << "#!/bin/sh\ncat >/dev/null\n"
+              "printf 'x' >> \""
+           << counter.string()
+           << "\"\n"
+              "printf 'Syntax error: Unclosed string literal\\n'\n"
+              "exit 1\n";
+    ASSERT_TRUE(script.good());
+  }
+  std::filesystem::permissions(lex_stub, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+
+  const char* old_bin = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
+  const std::optional<std::string> previous_bin =
+      old_bin != nullptr ? std::optional<std::string>(old_bin) : std::nullopt;
+  const char* old_sock =
+      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  const std::optional<std::string> previous_sock =
+      old_sock != nullptr ? std::optional<std::string>(old_sock) : std::nullopt;
+  const UnwindGuard restore_env([&] {
+    if (previous_bin) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                   previous_bin->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_BIN");
+    }
+    if (previous_sock) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK",
+                                   previous_sock->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+    }
+  });
+  ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK"),
+            0);
+
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                         diag_stub.c_str(), 1),
+            0);
+  const GoogleSqlParseResult warn_res =
+      GoogleSqlFrontend::Parse("SELECT 39483");
+
+  EXPECT_FALSE(warn_res.ok);
+
+  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_GOOGLESQL_BIN",
+                                         lex_stub.c_str(), 1),
+            0);
+  const std::string bad_sql = "SELECT 'unclosed_39482";
+  const GoogleSqlParseResult first = GoogleSqlFrontend::Parse(bad_sql);
+  const GoogleSqlParseResult second = GoogleSqlFrontend::Parse(bad_sql);
+
+  EXPECT_FALSE(first.ok);
+  EXPECT_FALSE(second.ok);
+  std::ifstream in(counter);
+  std::string marks;
+  std::getline(in, marks);
+  EXPECT_EQ(marks.size(), 1U);
+}
 #endif
+
+TEST(GoogleSqlFrontendTest, IlikeCompoundOperandsAndWhitespacePostfix) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> queries = {
+      "SELECT * FROM t WHERE arr[1] ILIKE 'x%'",
+      "SELECT * FROM t WHERE CASE WHEN c THEN a ELSE b END ILIKE 'x%'",
+      "SELECT * FROM t WHERE a || b ILIKE 'x%'",
+      "SELECT * FROM t WHERE x ILIKE CASE WHEN c THEN 'a%' ELSE 'b%' END",
+      "SELECT * FROM t WHERE t . col ILIKE 'x%'",
+      "SELECT * FROM t WHERE x ILIKE arr [1]",
+  };
+
+  for (const std::string& sql : queries) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+    EXPECT_TRUE(res.ok) << "SQL failed: " << sql << "\nError: " << res.error;
+  }
+}
+
+TEST(GoogleSqlFrontendTest, NormalizeAtTimeZoneHandlesMoreThan64Occurrences) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  std::string sql = "SELECT ";
+  for (int i = 0; i < 70; ++i) {
+    if (i > 0) {
+      sql += ", ";
+    }
+    sql += "TIMESTAMP '2024-01-01 00:00:00+00' AT TIME ZONE 'UTC'";
+  }
+
+  const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(sql);
+
+  EXPECT_TRUE(res.ok) << res.error;
+}
+
+TEST(GoogleSqlFrontendTest, NormalizeCreateTableEngineWithLeadingComment) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL executable unavailable";
+  }
+
+  const std::vector<std::string> ddls = {
+      "CREATE TABLE t_39481a (x INT64) USING /*c*/ lstable",
+      "CREATE TABLE t_39481b (x INT64) ENGINE = /*c*/ 'innodb'",
+      "CREATE TABLE t_39481c (x INT64) WITH (engine = /*c*/ 'innodb')",
+  };
+
+  for (const std::string& ddl : ddls) {
+    const GoogleSqlParseResult res = GoogleSqlFrontend::Parse(ddl);
+    EXPECT_TRUE(res.ok) << "DDL failed: " << ddl << "\nError: " << res.error;
+  }
+}
 
 }  // namespace tinylamb

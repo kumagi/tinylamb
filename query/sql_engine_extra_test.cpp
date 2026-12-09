@@ -2510,4 +2510,190 @@ TEST_F(SqlEngineExtraTest, SingleColumnUpdateRebindsValueTableAliasInSetExpr) {
   EXPECT_EQ(rows[0][0], Value(int64_t{2}));
 }
 
+TEST_F(SqlEngineExtraTest, SafePrefixWorksWithDatePartAndCaseAliases) {
+  const auto day_rows = RunSql(engine_.get(), context_.get(),
+                               "SELECT SAFE.DAY(DATE '2024-02-29')");
+  const auto month_rows = RunSql(engine_.get(), context_.get(),
+                                 "SELECT SAFE.MONTH(DATE '2024-02-29')");
+  const auto ucase_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT SAFE.UCASE('ab')");
+  const auto lcase_rows =
+      RunSql(engine_.get(), context_.get(), "SELECT SAFE.LCASE('AB')");
+
+  ASSERT_EQ(day_rows.size(), 1U);
+  EXPECT_EQ(day_rows[0][0], Value(int64_t{29}));
+  ASSERT_EQ(month_rows.size(), 1U);
+  EXPECT_EQ(month_rows[0][0], Value(int64_t{2}));
+  ASSERT_EQ(ucase_rows.size(), 1U);
+  EXPECT_EQ(ucase_rows[0][0], Value("AB"));
+  ASSERT_EQ(lcase_rows.size(), 1U);
+  EXPECT_EQ(lcase_rows[0][0], Value("ab"));
+}
+
+TEST_F(SqlEngineExtraTest, DeferredStructArrayFieldSchemaAndMixedAlign) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t_39448 (col INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_39448 VALUES (7)");
+
+  const auto deferred_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT (ARRAY<STRUCT<arr ARRAY<STRUCT<b INT64>>, c INT64>>"
+      "[STRUCT([STRUCT(1)], col)])[OFFSET(0)].arr[OFFSET(0)].b FROM t_39448");
+  const auto mixed_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT [STRUCT(1 AS a, 2), STRUCT(3, 4)][OFFSET(1)].a");
+
+  ASSERT_EQ(deferred_rows.size(), 1U);
+  EXPECT_EQ(deferred_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(mixed_rows.size(), 1U);
+  EXPECT_EQ(mixed_rows[0][0], Value(int64_t{3}));
+}
+
+TEST_F(SqlEngineExtraTest, CastHexIntLiteralToNumericAndBigNumeric) {
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT CAST(0x10 AS NUMERIC(10, 2)), CAST(-0x10 AS BIGNUMERIC)");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsString(), "16");
+  EXPECT_EQ(rows[0][1].AsString(), "-16");
+}
+
+TEST_F(SqlEngineExtraTest, AnalyzeRejectsTrailingCommaAndAcceptsBacktickTable) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE `my-table` (id INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO `my-table` VALUES (1)");
+
+  auto trailing = engine_->Prepare(*context_, "ANALYZE `my-table`,");
+  auto backtick = engine_->Prepare(*context_, "ANALYZE `my-table`");
+
+  EXPECT_FALSE(trailing.HasValue());
+  EXPECT_TRUE(backtick.HasValue()) << engine_->LastError();
+}
+
+TEST_F(SqlEngineExtraTest,
+       InsertThenReturnPreservesAliasAndExpressionResultTypes) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39472 (x INT64, y INT64)");
+
+  auto res = engine_->Execute(
+      *context_,
+      "INSERT INTO t_39472 VALUES (1, 2) THEN RETURN x AS renamed, "
+      "CAST(y + 1 AS INT64) AS total");
+
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  EXPECT_EQ(engine_->ResultColumnNames(),
+            (std::vector<std::string>{"renamed", "total"}));
+  EXPECT_EQ(res.Value().ColumnTypes(),
+            (std::vector<ValueType>{ValueType::kInt64, ValueType::kInt64}));
+  Row row;
+  ASSERT_TRUE(res.Value().Next(&row));
+  EXPECT_EQ(row[0], Value(int64_t{1}));
+  EXPECT_EQ(row[1], Value(int64_t{3}));
+}
+
+TEST_F(SqlEngineExtraTest, MultiplePrimaryKeysAndBodylessTvfRejected) {
+  auto multi_pk = engine_->Prepare(*context_,
+                                   "CREATE TABLE t_39473 (a INT64, b INT64, "
+                                   "PRIMARY KEY(a), PRIMARY KEY(b))");
+  auto bodyless_tvf = engine_->Prepare(
+      *context_, "CREATE TEMP TABLE FUNCTION tvf_39475(x INT64)");
+
+  EXPECT_FALSE(multi_pk.HasValue());
+  EXPECT_FALSE(bodyless_tvf.HasValue());
+}
+
+TEST_F(SqlEngineExtraTest, CtasAndMatViewRejectDuplicateColumnNames) {
+  auto ctas = engine_->Prepare(*context_,
+                               "CREATE TABLE t_39500 AS SELECT 1 AS a, 2 AS a");
+  auto mv = engine_->Prepare(
+      *context_, "CREATE MATERIALIZED VIEW mv_39500 AS SELECT 1 AS a, 2 AS a");
+
+  EXPECT_FALSE(ctas.HasValue());
+  EXPECT_FALSE(mv.HasValue());
+}
+
+TEST_F(SqlEngineExtraTest, CreateIndexSetsLastDmlTableAndLastError) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t_39415 (k INT64)");
+
+  auto ok =
+      engine_->Execute(*context_, "CREATE INDEX idx_39415 ON t_39415 (k)");
+
+  ASSERT_TRUE(ok.HasValue()) << engine_->LastError();
+  EXPECT_EQ(engine_->LastDmlTable(), "t_39415");
+
+  auto dup =
+      engine_->Execute(*context_, "CREATE INDEX idx_39415 ON t_39415 (k)");
+
+  EXPECT_FALSE(dup.HasValue());
+  EXPECT_FALSE(engine_->LastError().empty());
+
+  auto missing =
+      engine_->Execute(*context_, "CREATE INDEX idx_ghost ON ghost_39502 (k)");
+
+  EXPECT_FALSE(missing.HasValue());
+  EXPECT_FALSE(engine_->LastError().empty());
+}
+
+TEST_F(SqlEngineExtraTest, DropIndexRejectsInternalPkAndIgnoresTempConflict) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39504 (a INT64, b INT64, PRIMARY KEY(a, b))");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_39504 VALUES (1, 1)");
+
+  auto drop_pk = engine_->Execute(*context_, "DROP INDEX __pk_t_39504");
+
+  EXPECT_FALSE(drop_pk.HasValue());
+  EXPECT_FALSE(engine_->LastError().empty());
+
+  auto dup_pk =
+      engine_->Execute(*context_, "INSERT INTO t_39504 VALUES (1, 1)");
+  ASSERT_TRUE(dup_pk.HasValue());
+  dup_pk.Value().Drain();
+  EXPECT_NE(dup_pk.Value().GetStatus(), Status::kSuccess);
+
+  RunSql(engine_.get(), context_.get(), "CREATE TEMP TABLE tt_39505 (k INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE INDEX idx_39505 ON tt_39505 (k)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE p_39505 (k INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE INDEX idx_39505 ON p_39505 (k)");
+
+  auto drop_idx = engine_->Execute(*context_, "DROP INDEX idx_39505");
+
+  EXPECT_TRUE(drop_idx.HasValue()) << engine_->LastError();
+}
+
+TEST_F(SqlEngineExtraTest,
+       GroupedPipelineLoweringCaseInsensitiveSynthCollision) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39425 (g INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39425 VALUES (1, 100), (2, 1)");
+
+  const auto ord_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT g AS __TINYLAMB_ORD_0, SUM(v) AS s FROM t_39425 GROUP BY g "
+      "ORDER BY s DESC");
+
+  ASSERT_EQ(ord_rows.size(), 2U);
+  EXPECT_EQ(ord_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(ord_rows[0][1], Value(int64_t{100}));
+  EXPECT_EQ(ord_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(ord_rows[1][1], Value(int64_t{1}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39426 (a INT64, b INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39426 VALUES (1, 10), (2, 20)");
+
+  const auto sel_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a AS __TINYLAMB_SEL_1, b, COUNT(*) AS c FROM t_39426 "
+             "GROUP BY a, b ORDER BY c, a");
+
+  ASSERT_EQ(sel_rows.size(), 2U);
+  EXPECT_EQ(sel_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(sel_rows[0][1], Value(int64_t{10}));
+  EXPECT_EQ(sel_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(sel_rows[1][1], Value(int64_t{20}));
+}
+
 }  // namespace tinylamb

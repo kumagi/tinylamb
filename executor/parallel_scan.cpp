@@ -39,6 +39,19 @@ void ParallelScan::SetRowFilter(
     std::vector<Expression> conjuncts,
     relational_detail::CompiledScanFilter filter,
     relational_detail::WorkerScanFilterPrograms programs) {
+  std::scoped_lock lock(mutex_);
+  if (started_ || typed_folded_) {
+    FailWith(
+        StatusError(StatusCode::kInvalidArgument,
+                    "SetRowFilter must be called before ParallelScan starts"));
+    return;
+  }
+  if (ordered_) {
+    FailWith(StatusError(
+        StatusCode::kInvalidArgument,
+        "SetRowFilter is not supported on an ordered ParallelScan"));
+    return;
+  }
   if (projection_.has_value()) {
     FailWith(StatusError(StatusCode::kInvalidArgument,
                          "SetRowFilter requires an unprojected ParallelScan"));
@@ -785,29 +798,36 @@ StatusOr<bool> ParallelScan::TryFoldLSTableBlocks(
     predicate_charge.Add(domain);
     auto& matches = dictionary_matches[p];
     matches.resize(domain);
-    RETURN_IF_FAIL(RunParallelTasks(fold_workers, [&](size_t worker) {
-      Transaction::ScopedThreadStatementDeadline deadline_guard(
-          thread_deadline_ns);
-      size_t steps = 0;
-      for (size_t code = domain * worker / fold_workers;
-           code < domain * (worker + 1) / fold_workers; ++code) {
-        if ((steps++ & 255U) == 0) {
-          if (failed.load(std::memory_order_acquire)) {
-            return;
+    const Status precompute_status =
+        RunParallelTasks(fold_workers, [&](size_t worker) {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              thread_deadline_ns);
+          size_t steps = 0;
+          for (size_t code = domain * worker / fold_workers;
+               code < domain * (worker + 1) / fold_workers; ++code) {
+            if ((steps++ & 255U) == 0) {
+              if (failed.load(std::memory_order_acquire)) {
+                return;
+              }
+              if (const Status ts = CheckScanTimeout();
+                  ts != Status::kSuccess) {
+                fail(ts);
+                return;
+              }
+            }
+            const auto text = dictionary.StringEntryAt(code);
+            const bool match =
+                literal_patterns[p]
+                    ? literal_patterns[p]->Matches(text)
+                    : relational_detail::FastLikeMatch(
+                          text, predicate.constant.AsStringView());
+            matches[code] = match == (predicate.op == BinaryOperation::kLike);
           }
-          if (const Status ts = CheckScanTimeout(); ts != Status::kSuccess) {
-            fail(ts);
-            return;
-          }
-        }
-        const auto text = dictionary.StringEntryAt(code);
-        const bool match = literal_patterns[p]
-                               ? literal_patterns[p]->Matches(text)
-                               : relational_detail::FastLikeMatch(
-                                     text, predicate.constant.AsStringView());
-        matches[code] = match == (predicate.op == BinaryOperation::kLike);
-      }
-    }));
+        });
+    if (precompute_status != Status::kSuccess) {
+      FailWith(precompute_status);
+      return precompute_status;
+    }
     if (failed.load(std::memory_order_acquire)) {
       FailWith(error);
       return error;

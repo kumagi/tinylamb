@@ -1,6 +1,6 @@
 # `VarChar` オフセット終端配列 `O(1)` 総バイト長算出と payload 非参照非空カウント
 
-**未証明。** 累積終端オフセット列 `ends` とゼロ長 NULL スパン不変条件（`ValidVarcharBlock`: `none` 行は `ends[i] = prevEnd(i)`、`some s` 行は `ends[i] - prevEnd(i) = s.length`）を満たす TLCS VarChar ブロックに対し、全非空文字列の総バイト長が文字列本体にもループにも一切触れず **`ends.getLast!`** の `O(1)` 参照で求まり、かつ `URL <> ''` の件数判定もオフセット配列だけ（`prevEnd < end ∧ !null`）で完結することを検証する。
+**証明済み。** 累積終端オフセット列 `ends` とゼロ長 NULL スパン不変条件（`ValidVarcharBlock`: `none` 行は `ends[i] = prevEnd(i)`、`some s` 行は `ends[i] - prevEnd(i) = s.length`）を満たす TLCS VarChar ブロックに対し、全非空文字列の総バイト長が文字列本体にもループにも一切触れず **`ends.getLast!`** の `O(1)` 参照で求まり、かつ `URL <> ''` の件数判定もオフセット配列だけ（`prevEnd < end ∧ !null`）で完結することを検証する。
 
 ## 対象敗北クエリとボトルネック
 

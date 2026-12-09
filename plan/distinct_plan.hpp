@@ -36,15 +36,11 @@ class DistinctPlan final : public PlanBase {
   [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
-      const std::vector<bool>& ascending) const override {
-    return child_->IsOrderedBy(expressions, ascending);
-  }
+      const std::vector<bool>& ascending) const override;
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
-      const std::vector<std::optional<bool>>& nulls_first) const override {
-    return child_->IsOrderedBy(expressions, ascending, nulls_first);
-  }
+      const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] Collation OrderCollation() const override {
     return child_->OrderCollation();

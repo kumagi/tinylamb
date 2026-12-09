@@ -122,6 +122,16 @@ Expression BindColumnQualifiedFieldReads(
   if (!expr) {
     return expr;
   }
+  if (expr->Type() == TypeTag::kFunctionCallExp &&
+      expr->AsFunctionCallExpression().FuncName() == "__get_field_safe") {
+    const auto& args = expr->AsFunctionCallExpression().Args();
+    if (!args.empty() && args[0] && args[0]->Type() == TypeTag::kColumnValue &&
+        FindRelation(proto_value_relations,
+                     args[0]->AsColumnValue().GetColumnName().schema) !=
+            proto_value_relations.end()) {
+      return expr;
+    }
+  }
   if (expr->Type() == TypeTag::kColumnValue) {
     const ColumnName& name = expr->AsColumnValue().GetColumnName();
     if (name.schema.empty() || name.name.empty() || name.name == "*") {
@@ -147,8 +157,7 @@ Expression BindColumnQualifiedFieldReads(
           only_column = column;
         }
       }
-      if (!only_column.empty() &&
-          ToLowerCopy(only_column) != ToLowerCopy(name.name)) {
+      if (!only_column.empty()) {
         Expression current =
             ColumnValueExp(ColumnName(*proto_rel, only_column));
         std::string remaining = name.name;

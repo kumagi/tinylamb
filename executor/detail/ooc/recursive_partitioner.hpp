@@ -136,6 +136,7 @@ class RecursivePartitioner {
     uint64_t row_count{0};
     uint64_t estimated_bytes{0};
     std::string scratch;
+    Status failed_status{Status::kSuccess};
   };
 
   struct PendingPartition {

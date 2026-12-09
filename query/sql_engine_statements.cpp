@@ -1115,20 +1115,47 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
   while (!remainder.empty()) {
     remainder = trim(remainder);
     if (remainder.empty()) {
-      break;
-    }
-    if (std::isalpha(static_cast<unsigned char>(remainder.front())) == 0 &&
-        remainder.front() != '_') {
       return std::nullopt;
     }
-    size_t length = 1;
-    while (length < remainder.size() &&
-           (std::isalnum(static_cast<unsigned char>(remainder[length])) != 0 ||
-            remainder[length] == '_')) {
-      ++length;
+    if (remainder.front() == '`') {
+      size_t pos = 1;
+      std::string unquoted;
+      bool closed = false;
+      while (pos < remainder.size()) {
+        const char ch = remainder[pos];
+        if (ch == '\\' && pos + 1 < remainder.size()) {
+          unquoted.push_back(remainder[pos + 1]);
+          pos += 2;
+          continue;
+        }
+        if (ch == '`') {
+          ++pos;
+          closed = true;
+          break;
+        }
+        unquoted.push_back(ch);
+        ++pos;
+      }
+      if (!closed || unquoted.empty()) {
+        return std::nullopt;
+      }
+      request.tables.push_back(std::move(unquoted));
+      remainder.remove_prefix(pos);
+    } else {
+      if (std::isalpha(static_cast<unsigned char>(remainder.front())) == 0 &&
+          remainder.front() != '_') {
+        return std::nullopt;
+      }
+      size_t length = 1;
+      while (
+          length < remainder.size() &&
+          (std::isalnum(static_cast<unsigned char>(remainder[length])) != 0 ||
+           remainder[length] == '_')) {
+        ++length;
+      }
+      request.tables.emplace_back(remainder.substr(0, length));
+      remainder.remove_prefix(length);
     }
-    request.tables.emplace_back(remainder.substr(0, length));
-    remainder.remove_prefix(length);
     remainder = trim(remainder);
     if (remainder.empty()) {
       break;
@@ -1137,6 +1164,10 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
       return std::nullopt;
     }
     remainder.remove_prefix(1);
+    remainder = trim(remainder);
+    if (remainder.empty()) {
+      return std::nullopt;
+    }
   }
   return request;
 }
@@ -3748,11 +3779,16 @@ StatusOr<Executor> SqlEngine::ExecuteCreateTable(
       }
     } else {
       columns.reserve(materialized.schema.ColumnCount());
+      std::unordered_set<std::string> seen_cols;
       for (size_t i = 0; i < materialized.schema.ColumnCount(); ++i) {
         const Column& schema_column = materialized.schema.GetColumn(i);
         std::string col_name = schema_column.Name().name;
         if (col_name.empty() || col_name == "*") {
           col_name = "col_" + std::to_string(i);
+        }
+        if (!seen_cols.insert(AsciiToLower(col_name)).second) {
+          last_error_ = "duplicate column name: " + col_name;
+          return StatusError(StatusCode::kInvalidArgument, last_error_);
         }
         ValueType vtype = schema_column.Type();
         if (vtype == ValueType::kNull) {
@@ -4331,6 +4367,39 @@ StatusOr<Executor> SqlEngine::ExecuteInsert(TransactionContext& ctx,
           out_type = col.Type();
           out_col = col;
         }
+      } else if (folded) {
+        try {
+          switch (folded->ResultType(target_schema).GetType()) {
+            case TypeTag::kInteger:
+            case TypeTag::kBigInt:
+              out_type = ValueType::kInt64;
+              break;
+            case TypeTag::kDouble:
+              out_type = ValueType::kDouble;
+              break;
+            case TypeTag::kNumeric:
+              out_type = ValueType::kNumeric;
+              break;
+            case TypeTag::kVarChar:
+              out_type = ValueType::kVarChar;
+              break;
+            case TypeTag::kBytes:
+              out_type = ValueType::kBytes;
+              break;
+            case TypeTag::kDate:
+              out_type = ValueType::kDate;
+              break;
+            case TypeTag::kArray:
+              out_type = ValueType::kArray;
+              break;
+            default:
+              out_type = ValueType::kNull;
+              break;
+          }
+        } catch (const std::exception&) {
+          out_type = ValueType::kNull;
+        }
+        out_col = Column(ColumnName(out_name), out_type);
       }
       result_column_names_.push_back(out_name);
       result_column_types_.push_back(out_type);
@@ -5190,12 +5259,19 @@ Status CheckNoDependentViewsForDrop(Database& database, TransactionContext& ctx,
     }
     const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(def.Value());
     if (!parsed.ok) {
-      continue;
+      *last_error = "cannot verify view dependencies for " + view_name + ": " +
+                    parsed.error;
+      return StatusError(StatusCode::kRuntimeError, *last_error);
     }
     const StatusOr<std::unique_ptr<GoogleSqlAstNode>> ast =
         GoogleSqlAstParser::Parse(parsed.ast);
     if (!ast.HasValue() || ast.Value() == nullptr) {
-      continue;
+      *last_error = "cannot parse AST for view " + view_name + ": " +
+                    (ast.HasValue() ? std::string("empty AST")
+                                    : ast.GetStatus().GetMessage());
+      return StatusError(
+          ast.HasValue() ? StatusCode::kCorrupt : ast.GetStatus().GetCode(),
+          *last_error);
     }
     const GoogleSqlAstNode* query_node = ast.Value()->Child("Query");
     if (query_node != nullptr &&
@@ -5295,7 +5371,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
   // projection expressions per row and would otherwise accept unknown columns.
   if (!create.QueryText().empty()) {
     SqlEngine validator(*database_);
-    StatusOr<Executor> validated = validator.Prepare(ctx, create.QueryText());
+    StatusOr<Executor> validated =
+        validator.PrepareImpl(ctx, create.QueryText(), /*begin_timer=*/false);
     if (!validated.HasValue()) {
       last_error_ = validator.LastError();
       if (last_error_.empty()) {
@@ -5317,11 +5394,16 @@ StatusOr<Executor> SqlEngine::ExecuteCreateMaterializedView(
       [&rows](const Row& row) { rows.push_back(row); }));
   std::vector<Column> columns;
   columns.reserve(materialized.schema.ColumnCount());
+  std::unordered_set<std::string> seen_cols;
   for (size_t i = 0; i < materialized.schema.ColumnCount(); ++i) {
     const Column& schema_column = materialized.schema.GetColumn(i);
     std::string col_name = schema_column.Name().name;
     if (col_name.empty() || col_name == "*") {
       col_name = "col_" + std::to_string(i);
+    }
+    if (!seen_cols.insert(AsciiToLower(col_name)).second) {
+      last_error_ = "duplicate column name: " + col_name;
+      return StatusError(StatusCode::kInvalidArgument, last_error_);
     }
     ValueType vtype = schema_column.Type();
     if (vtype == ValueType::kNull) {
@@ -5604,7 +5686,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
   // instead of persisting a broken view definition.
   {
     SqlEngine validator(*database_);
-    StatusOr<Executor> validated = validator.Prepare(ctx, create.QueryText());
+    StatusOr<Executor> validated =
+        validator.PrepareImpl(ctx, create.QueryText(), /*begin_timer=*/false);
     if (!validated.HasValue()) {
       last_error_ = validator.LastError();
       if (last_error_.empty()) {
@@ -5651,10 +5734,7 @@ StatusOr<Executor> SqlEngine::ExecuteCreateView(
       last_error_ = "table " + create.ViewName() + " already exists";
       return StatusError(StatusCode::kAlreadyExists, last_error_);
     }
-    std::string lowered_name = create.ViewName();
-    for (char& c : lowered_name) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
+    const std::string lowered_name = AsciiToLower(create.ViewName());
     auto& registry = ViewRegistry();
     std::optional<StoredViewDefinition> prev_entry;
     if (auto it = registry.find(lowered_name); it != registry.end()) {
@@ -5714,10 +5794,7 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
   last_dml_table_ = drop.ViewName();
   plan_cache_fingerprint_.clear();
   plan_cache_parameters_.clear();
-  std::string dropped_name = drop.ViewName();
-  for (char& c : dropped_name) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
+  const std::string dropped_name = AsciiToLower(drop.ViewName());
   auto& registry = ViewRegistry();
   if (auto it = registry.find(dropped_name);
       it != registry.end() && it->second.is_temp) {
@@ -5755,29 +5832,34 @@ StatusOr<Executor> SqlEngine::ExecuteDropView(TransactionContext& ctx,
 
 StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
     TransactionContext& ctx, const CreateIndexStatement& create) {
-  ASSIGN_OR_RETURN(std::shared_ptr<Table>, table,
-                   ctx.GetTable(create.TableName()));
-  const auto lowercase = [](std::string text) {
-    for (char& c : text) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  last_dml_table_ = create.TableName();
+  plan_cache_fingerprint_.clear();
+  plan_cache_parameters_.clear();
+  StatusOr<std::shared_ptr<Table>> table_or = ctx.GetTable(create.TableName());
+  if (!table_or.HasValue()) {
+    last_error_ = table_or.GetStatus().GetMessage();
+    if (last_error_.empty() && table_or.GetStatus() == Status::kNotExists) {
+      last_error_ = "table " + create.TableName() + " not found";
     }
-    return text;
-  };
+    return table_or.GetStatus();
+  }
+  std::shared_ptr<Table> table = table_or.MoveValue();
+  const std::string lowered_index_name = AsciiToLower(create.Name());
   const auto name_taken = [&] {
     for (size_t i = 0; i < table->IndexCount(); ++i) {
-      if (lowercase(table->GetIndex(i).sc_.name_) == lowercase(create.Name())) {
+      if (AsciiToLower(table->GetIndex(i).sc_.name_) == lowered_index_name) {
         return true;
       }
     }
     for (size_t i = 0; i < table->SearchIndexCount(); ++i) {
-      if (lowercase(table->GetSearchIndex(i).sc_.name_) ==
-          lowercase(create.Name())) {
+      if (AsciiToLower(table->GetSearchIndex(i).sc_.name_) ==
+          lowered_index_name) {
         return true;
       }
     }
     for (size_t i = 0; i < table->VectorIndexCount(); ++i) {
-      if (lowercase(table->GetVectorIndex(i).sc.name_) ==
-          lowercase(create.Name())) {
+      if (AsciiToLower(table->GetVectorIndex(i).sc.name_) ==
+          lowered_index_name) {
         return true;
       }
     }
@@ -5789,8 +5871,8 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   {
     if (name_taken()) {
       if (!create.IfNotExists()) {
-        return StatusError(StatusCode::kAlreadyExists,
-                           "index already exists: " + create.Name());
+        last_error_ = "index already exists: " + create.Name();
+        return StatusError(StatusCode::kAlreadyExists, last_error_);
       }
       return Executor(std::make_shared<ConstantExecutor>(
           Row({Value(std::string(tag)), Value(0)})));
@@ -5804,12 +5886,12 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
     for (const auto& name : names) {
       const int offset = table->GetSchema().Offset(ColumnName("", name));
       if (offset < 0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "unknown index column: " + name);
+        last_error_ = "unknown index column: " + name;
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
       }
       if (!used.insert(static_cast<slot_t>(offset)).second) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "repeated index column: " + name);
+        last_error_ = "repeated index column: " + name;
+        return StatusError(StatusCode::kInvalidArgument, last_error_);
       }
       slots->push_back(static_cast<slot_t>(offset));
     }
@@ -5818,18 +5900,23 @@ StatusOr<Executor> SqlEngine::ExecuteCreateIndex(
   RETURN_IF_FAIL(resolve(create.Keys(), &keys, used_keys));
   RETURN_IF_FAIL(resolve(create.Storing(), &storing, used_storing));
   const std::string physical_table(table->GetSchema().Name());
+  Status created = Status::kSuccess;
   if (create.Vector()) {
-    RETURN_IF_FAIL(database_->CreateVectorIndex(
+    created = database_->CreateVectorIndex(
         ctx, physical_table,
         IndexSchema(create.Name(), std::move(keys), std::move(storing),
-                    IndexMode::kNonUnique)));
+                    IndexMode::kNonUnique));
   } else {
     const IndexMode mode = create.Search()   ? IndexMode::kSearchBigram
                            : create.Unique() ? IndexMode::kUnique
                                              : IndexMode::kNonUnique;
-    RETURN_IF_FAIL(database_->CreateIndex(
+    created = database_->CreateIndex(
         ctx, physical_table,
-        IndexSchema(create.Name(), std::move(keys), std::move(storing), mode)));
+        IndexSchema(create.Name(), std::move(keys), std::move(storing), mode));
+  }
+  if (!created.ok()) {
+    last_error_ = created.GetMessage();
+    return created;
   }
   ctx.EraseCachedRelation(create.TableName());
   return Executor(std::make_shared<ConstantExecutor>(
@@ -5842,13 +5929,74 @@ StatusOr<Executor> SqlEngine::ExecuteDropIndex(TransactionContext& ctx,
       drop.TableName().empty() ? drop.IndexName() : drop.TableName();
   plan_cache_fingerprint_.clear();
   plan_cache_parameters_.clear();
+  const std::string lowered_index = AsciiToLower(drop.IndexName());
+  if (lowered_index.starts_with("__pk_")) {
+    last_error_ = "cannot drop internal primary key index: " + drop.IndexName();
+    return StatusError(StatusCode::kInvalidArgument, last_error_);
+  }
   std::string target_table = drop.TableName();
+  const uint64_t db_id = database_->CatalogInstanceId();
   if (!target_table.empty()) {
-    if (const std::optional<std::string> temp_phys = ResolveSessionTempTable(
-            database_->CatalogInstanceId(), target_table);
+    if (const std::optional<std::string> temp_phys =
+            ResolveSessionTempTable(db_id, target_table);
         temp_phys.has_value()) {
       target_table = *temp_phys;
     }
+  } else {
+    // Unqualified DROP INDEX: resolve only against visible persistent tables
+    // first (excluding all sessions' internal TEMP tables), then fall back to
+    // this session's TEMP tables if no persistent match exists. Passing an
+    // empty table name to Database::DropIndex would scan raw catalog entries
+    // including other sessions' TEMP tables.
+    auto table_has_index = [&](const Table& tbl) {
+      for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+        if (AsciiToLower(tbl.GetIndex(i).sc_.name_) == lowered_index) {
+          return true;
+        }
+      }
+      for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
+        if (AsciiToLower(tbl.GetSearchIndex(i).sc_.name_) == lowered_index) {
+          return true;
+        }
+      }
+      for (size_t i = 0; i < tbl.VectorIndexCount(); ++i) {
+        if (AsciiToLower(tbl.GetVectorIndex(i).sc.name_) == lowered_index) {
+          return true;
+        }
+      }
+      return false;
+    };
+    ASSIGN_OR_RETURN(std::vector<std::string>, persistent_tables,
+                     database_->TryListTables(ctx));
+    std::vector<std::string> matched_tables;
+    for (const std::string& tname : persistent_tables) {
+      const StatusOr<Table> tbl_or = database_->GetTable(ctx, tname);
+      if (tbl_or.HasValue() && table_has_index(tbl_or.Value())) {
+        matched_tables.push_back(tname);
+      }
+    }
+    if (matched_tables.empty()) {
+      for (const auto& [logical_lower, phys_name] : TempTableRegistry(db_id)) {
+        (void)logical_lower;
+        const StatusOr<Table> tbl_or = database_->GetTable(ctx, phys_name);
+        if (tbl_or.HasValue() && table_has_index(tbl_or.Value())) {
+          matched_tables.push_back(phys_name);
+        }
+      }
+    }
+    if (matched_tables.empty()) {
+      if (drop.IfExists()) {
+        return Executor(std::make_shared<ConstantExecutor>(
+            Row({Value("DROP INDEX"), Value(0)})));
+      }
+      last_error_ = "index " + drop.IndexName() + " does not exist";
+      return StatusError(StatusCode::kNotExists, last_error_);
+    }
+    if (matched_tables.size() > 1) {
+      last_error_ = "index " + drop.IndexName() + " exists on multiple tables";
+      return StatusError(StatusCode::kConflicts, last_error_);
+    }
+    target_table = std::move(matched_tables[0]);
   }
   const Status dropped =
       database_->DropIndex(ctx, drop.IndexName(), target_table);
@@ -5862,6 +6010,8 @@ StatusOr<Executor> SqlEngine::ExecuteDropIndex(TransactionContext& ctx,
   }
   if (!drop.TableName().empty()) {
     ctx.EraseCachedRelation(drop.TableName());
+  } else {
+    ctx.EraseCachedRelation(target_table);
   }
   return Executor(
       std::make_shared<ConstantExecutor>(Row({Value("DROP INDEX"), Value(0)})));

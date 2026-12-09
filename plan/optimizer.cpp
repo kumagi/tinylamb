@@ -140,6 +140,41 @@ StatusOr<std::vector<NamedExpression>> ExpandSelect(
           requested.schema != physical) {
         continue;
       }
+      const Schema* lifted_schema = nullptr;
+      bool is_lifted = false;
+      if (const auto cell = query.lifted_ctes_.cells.find(relation);
+          cell != query.lifted_ctes_.cells.end()) {
+        is_lifted = true;
+        if (cell->second != nullptr && cell->second->schema.ColumnCount() > 0) {
+          lifted_schema = &cell->second->schema;
+        }
+      } else if (const auto rec = query.lifted_ctes_.recursive.find(relation);
+                 rec != query.lifted_ctes_.recursive.end()) {
+        is_lifted = true;
+        if (rec->second.output_schema.ColumnCount() > 0) {
+          lifted_schema = &rec->second.output_schema;
+        }
+      }
+      if (is_lifted) {
+        if (lifted_schema == nullptr) {
+          return StatusError(
+              StatusCode::kNotImplemented,
+              "cannot expand '*' over lifted CTE relation without schema: " +
+                  relation);
+        }
+        matched_relation = true;
+        for (size_t i = 0; i < lifted_schema->ColumnCount(); ++i) {
+          expanded.emplace_back(
+              ColumnName(relation, lifted_schema->GetColumn(i).Name().name));
+        }
+        const auto sample = query.samples_.find(relation);
+        if (sample != query.samples_.end() && sample->second.with_weight) {
+          const ColumnName weight_name(relation, sample->second.weight_alias);
+          expanded.emplace_back(weight_name.ToString(),
+                                ColumnValueExp(weight_name));
+        }
+        continue;
+      }
       const StatusOr<std::shared_ptr<Table>> found = context.GetTable(physical);
       if (UNLIKELY(!found.HasValue())) {
         // A table dropped between parsing and star expansion is a user-level
@@ -1166,6 +1201,112 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
     tables.emplace(relation, found.Value());
   }
 
+  // Both the multiplicity-insensitive arm and the unique-key arm drop
+  // `edge.on_condition` (`outer_joins_.clear()`), so ON must be provably
+  // non-throwing (matching types and compatible collations) before either arm
+  // may eliminate the join.
+  const auto resolve_col_meta =
+      [&](const Expression& e) -> std::optional<std::pair<ValueType, uint8_t>> {
+    if (!e) {
+      return std::nullopt;
+    }
+    if (e->Type() == TypeTag::kConstantValue) {
+      const Value& v = e->AsConstantValue().GetValue();
+      return std::make_pair(v.type, v.Collation());
+    }
+    if (e->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = e->AsColumnValue().GetColumnName();
+      const auto rels = ColumnRelations(col, tables);
+      if (rels.size() != 1) {
+        return std::nullopt;
+      }
+      const auto tbl_it = tables.find(*rels.begin());
+      if (tbl_it == tables.end() || !tbl_it->second) {
+        return std::nullopt;
+      }
+      const int off =
+          tbl_it->second->GetSchema().Offset(ColumnName("", col.name));
+      if (off < 0) {
+        return std::nullopt;
+      }
+      const Column& c =
+          tbl_it->second->GetSchema().GetColumn(static_cast<size_t>(off));
+      return std::make_pair(c.Type(), c.GetCollation());
+    }
+    return std::nullopt;
+  };
+  const std::function<bool(const Expression&)> on_cannot_throw =
+      [&](const Expression& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (ExpressionCannotThrowForPlanner(e)) {
+      return true;
+    }
+    if (e->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = e->AsBinaryExpression();
+      if (!on_cannot_throw(bin.Left()) || !on_cannot_throw(bin.Right())) {
+        return false;
+      }
+      switch (bin.Op()) {
+        case BinaryOperation::kAnd:
+        case BinaryOperation::kOr:
+        case BinaryOperation::kXor:
+          return true;
+        case BinaryOperation::kEquals:
+        case BinaryOperation::kNotEquals:
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+        case BinaryOperation::kIsDistinctFrom:
+        case BinaryOperation::kIsNotDistinctFrom: {
+          const auto lm = resolve_col_meta(bin.Left());
+          const auto rm = resolve_col_meta(bin.Right());
+          if (!lm || !rm || lm->first == ValueType::kArray ||
+              rm->first == ValueType::kArray) {
+            return false;
+          }
+          if (lm->first == ValueType::kNull || rm->first == ValueType::kNull) {
+            return true;
+          }
+          if (lm->first == rm->first) {
+            if (lm->first == ValueType::kVarChar && lm->second != 0 &&
+                rm->second != 0 && lm->second != rm->second) {
+              return false;
+            }
+            return true;
+          }
+          return (lm->first == ValueType::kInt64 ||
+                  lm->first == ValueType::kDouble) &&
+                 (rm->first == ValueType::kInt64 ||
+                  rm->first == ValueType::kDouble);
+        }
+        default:
+          return false;
+      }
+    }
+    if (e->Type() == TypeTag::kUnaryExp) {
+      const auto& u = e->AsUnaryExpression();
+      switch (u.Op()) {
+        case UnaryOperation::kNot:
+        case UnaryOperation::kIsNull:
+        case UnaryOperation::kIsNotNull:
+        case UnaryOperation::kIsTrue:
+        case UnaryOperation::kIsFalse:
+        case UnaryOperation::kIsNotTrue:
+        case UnaryOperation::kIsNotFalse:
+          return on_cannot_throw(u.Child());
+        default:
+          return false;
+      }
+    }
+    return false;
+  };
+  if (!on_cannot_throw(edge.on_condition)) {
+    return std::nullopt;
+  }
+
   // Lean Theorem 3-4 (AvgMinMaxHavingDistinct.lean): Under SELECT DISTINCT (no
   // aggregates/windows) or when every aggregate in the query is multiplicity-
   // insensitive (MIN, MAX, LOGICAL_AND, LOGICAL_OR, BIT_AND, BIT_OR, or
@@ -1178,98 +1319,6 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
     }
     const RelationRef on_ref = TouchedRelations(edge.on_condition, tables);
     if (!on_ref.ok) {
-      return false;
-    }
-    const auto resolve_col_type =
-        [&](const Expression& e) -> std::optional<ValueType> {
-      if (!e) {
-        return std::nullopt;
-      }
-      if (e->Type() == TypeTag::kConstantValue) {
-        return e->AsConstantValue().GetValue().type;
-      }
-      if (e->Type() == TypeTag::kColumnValue) {
-        const ColumnName& col = e->AsColumnValue().GetColumnName();
-        const auto rels = ColumnRelations(col, tables);
-        if (rels.size() != 1) {
-          return std::nullopt;
-        }
-        const auto tbl_it = tables.find(*rels.begin());
-        if (tbl_it == tables.end() || !tbl_it->second) {
-          return std::nullopt;
-        }
-        const int off =
-            tbl_it->second->GetSchema().Offset(ColumnName("", col.name));
-        if (off < 0) {
-          return std::nullopt;
-        }
-        return tbl_it->second->GetSchema()
-            .GetColumn(static_cast<size_t>(off))
-            .Type();
-      }
-      return std::nullopt;
-    };
-    const std::function<bool(const Expression&)> on_cannot_throw =
-        [&](const Expression& e) -> bool {
-      if (!e) {
-        return false;
-      }
-      if (ExpressionCannotThrowForPlanner(e)) {
-        return true;
-      }
-      if (e->Type() == TypeTag::kBinaryExp) {
-        const auto& bin = e->AsBinaryExpression();
-        if (!on_cannot_throw(bin.Left()) || !on_cannot_throw(bin.Right())) {
-          return false;
-        }
-        switch (bin.Op()) {
-          case BinaryOperation::kAnd:
-          case BinaryOperation::kOr:
-          case BinaryOperation::kXor:
-            return true;
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals:
-          case BinaryOperation::kIsDistinctFrom:
-          case BinaryOperation::kIsNotDistinctFrom: {
-            const auto lt = resolve_col_type(bin.Left());
-            const auto rt = resolve_col_type(bin.Right());
-            if (!lt || !rt || *lt == ValueType::kArray ||
-                *rt == ValueType::kArray) {
-              return false;
-            }
-            if (*lt == ValueType::kNull || *rt == ValueType::kNull ||
-                *lt == *rt) {
-              return true;
-            }
-            return (*lt == ValueType::kInt64 || *lt == ValueType::kDouble) &&
-                   (*rt == ValueType::kInt64 || *rt == ValueType::kDouble);
-          }
-          default:
-            return false;
-        }
-      }
-      if (e->Type() == TypeTag::kUnaryExp) {
-        const auto& u = e->AsUnaryExpression();
-        switch (u.Op()) {
-          case UnaryOperation::kNot:
-          case UnaryOperation::kIsNull:
-          case UnaryOperation::kIsNotNull:
-          case UnaryOperation::kIsTrue:
-          case UnaryOperation::kIsFalse:
-          case UnaryOperation::kIsNotTrue:
-          case UnaryOperation::kIsNotFalse:
-            return on_cannot_throw(u.Child());
-          default:
-            return false;
-        }
-      }
-      return false;
-    };
-    if (!on_cannot_throw(edge.on_condition)) {
       return false;
     }
     bool ok = true;
@@ -3640,6 +3689,60 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   // projection_items: DISTINCT must then run above the final trim (over the
   // caller-visible columns only), not over the hidden-key superset.
   bool hidden_semi_keys_added = false;
+  // True when a hidden `$opt_orderN` carrier was appended to projection_items
+  // for a direct Optimizer::Optimize call whose ORDER BY references a column
+  // outside the SELECT list; trimmed positionally after the sort/topn.
+  bool hidden_order_keys_added = false;
+  if (!has_aggregate && !query.distinct_ && !effective_order.empty() &&
+      effective_order.size() == query.order_ascending_.size()) {
+    const auto is_covered_by_projection = [&](const Expression& order) -> bool {
+      if (!order) {
+        return true;
+      }
+      const auto touched_cols = order->TouchedColumns();
+      if (touched_cols.empty()) {
+        return true;
+      }
+      for (const NamedExpression& item : projection_items) {
+        if (!item.name.empty() && item.expression &&
+            item.expression->ToString() == order->ToString()) {
+          return true;
+        }
+      }
+      return std::ranges::all_of(touched_cols, [&](const ColumnName& col) {
+        return std::ranges::any_of(
+            projection_items, [&](const NamedExpression& item) {
+              if (!item.name.empty()) {
+                const ColumnName out_name(item.name);
+                if (col.schema.empty() &&
+                    IdentifierEquals(out_name.name, col.name)) {
+                  return true;
+                }
+                if (out_name == col) {
+                  return true;
+                }
+              }
+              if (item.name.empty() && item.expression &&
+                  item.expression->Type() == TypeTag::kColumnValue) {
+                const ColumnName& src =
+                    item.expression->AsColumnValue().GetColumnName();
+                return IdentifierEquals(src.name, col.name) &&
+                       (col.schema.empty() || src.schema.empty() ||
+                        IdentifierEquals(src.schema, col.schema));
+              }
+              return false;
+            });
+      });
+    };
+    size_t hidden_order_index = 0;
+    for (const Expression& order : effective_order) {
+      if (!is_covered_by_projection(order)) {
+        projection_items.emplace_back(
+            "$opt_order" + std::to_string(hidden_order_index++), order);
+        hidden_order_keys_added = true;
+      }
+    }
+  }
   const Expression effective_predicate = [&] {
     std::vector<Expression> kept;
     // No decorrelation above an outer join in this slice: semi/anti wraps
@@ -3752,14 +3855,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     for (const ExtractedWindow& spec : window_specs) {
       touched.merge(spec.call->TouchedColumns());
     }
-    for (const Expression& order : effective_order) {
-      if (order) {
-        touched.merge(order->TouchedColumns());
-      }
+  }
+  // ORDER BY and QUALIFY columns must survive scan projection even when the
+  // query has no window specifications (e.g. direct Optimizer::Optimize calls
+  // without concealed `$orderN` select items, or window-free QUALIFY).
+  for (const Expression& order : effective_order) {
+    if (order) {
+      touched.merge(order->TouchedColumns());
     }
-    if (window_qualify) {
-      touched.merge(window_qualify->TouchedColumns());
-    }
+  }
+  if (window_qualify) {
+    touched.merge(window_qualify->TouchedColumns());
   }
 
   // Required-column computation: every touched column is needed on
@@ -4573,10 +4679,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
     best->plan = std::move(joined);
   }
 
-  // Correlation keys added only for the semi/anti join are implementation
-  // columns.  Restore the caller-visible projection after all joins so a
-  // decorrelated predicate never leaks hidden key columns into the result.
-  if (!has_aggregate && !decorrelations.empty()) {
+  // Correlation keys added only for the semi/anti join and hidden ORDER BY
+  // carriers are implementation columns. Restore the caller-visible projection
+  // after all joins/sorts so they never leak into the result.
+  if (!has_aggregate && (!decorrelations.empty() || hidden_order_keys_added)) {
     // Trim POSITIONALLY, not by re-evaluating expanded_select: the core's top
     // projection already evaluated each select item, and hidden key columns
     // are appended after them.  Re-evaluating expressions here would apply

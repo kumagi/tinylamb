@@ -76,6 +76,9 @@ class ColumnVector {
   [[nodiscard]] const std::vector<std::string>& StringData() const {
     return strings_;
   }
+  [[nodiscard]] const std::vector<Value>& NestedData() const noexcept {
+    return nested_;
+  }
 
   [[nodiscard]] bool IsUnsigned() const { return unsigned_; }
   void SetUnsigned(bool value) { unsigned_ = value; }

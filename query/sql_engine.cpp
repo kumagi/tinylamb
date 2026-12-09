@@ -2237,10 +2237,14 @@ class StatementClockFolder {
             } else if (args[0]) {
               *changed = true;
               folded_any_ = true;
-              return FunctionCallExp(
-                  is_safe ? ("safe." + extract_fn) : extract_fn,
+              Expression call = FunctionCallExp(
+                  extract_fn,
                   {ConstantValueExp(Value(std::string(pinned_utc_ts_))),
                    std::move(args[0])});
+              if (is_safe) {
+                return FunctionCallExp("nulliferror", {std::move(call)});
+              }
+              return call;
             }
           }
         }
@@ -2631,6 +2635,12 @@ class StatementClockFolder {
 
 StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
                                       std::string_view sql) {
+  return PrepareImpl(ctx, sql, /*begin_timer=*/true);
+}
+
+StatusOr<Executor> SqlEngine::PrepareImpl(TransactionContext& ctx,
+                                          std::string_view sql,
+                                          bool begin_timer) {
   last_error_.clear();
   last_dml_table_.clear();
   last_parse_input_offset_.reset();
@@ -2645,7 +2655,9 @@ StatusOr<Executor> SqlEngine::Prepare(TransactionContext& ctx,
   cte_restriction_pushdowns_ = 0;
   inner_prefix_pullups_ = 0;
   cte_materialization_attempts_ = 0;
-  ctx.txn_.BeginStatementTimer();
+  if (begin_timer) {
+    ctx.txn_.BeginStatementTimer();
+  }
   const uint64_t write_epoch = ctx.txn_.WriteEpoch();
   const lsn_t log_end = ctx.txn_.PrevRecordEndLSN();
   const bool catalog_was_dirty = ctx.txn_.IsCatalogDirty();

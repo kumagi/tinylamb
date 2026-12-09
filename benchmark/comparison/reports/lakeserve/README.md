@@ -1,6 +1,6 @@
 # Single-Node 12-Suite Benchmark: TinyLamb vs DuckDB 2.0.0 vs Lakeserve 0.2.0
 
-This directory contains the exact runner scripts, configuration, summary JSONs, per-query SF=100 timings, and plots used to compare **TinyLamb**, **DuckDB 2.0.0**, and **Contrast Lakeserve 0.2.0** on a single local machine across 12 analytical / BI suites (8 scalable suites from `SF=0.1` to `SF=100` plus 4 fixed Cloud/BI suites).
+This directory contains the exact runner scripts, summary JSONs, per-query SF=100 timings, and plots used to compare **TinyLamb**, **DuckDB 2.0.0**, and **Contrast Lakeserve 0.2.0** on a single local machine across 12 analytical / BI suites (8 scalable suites from `SF=0.1` to `SF=100` plus 4 fixed Cloud/BI suites). The Lakeserve `lakeserve.toml` settings shown below are generated dynamically per suite by `run_lakeserve_12suites.py` inside its temporary `data_dir` rather than checked in as a standalone file.
 
 > **Scope note:** This is strictly a **single-node** benchmark on a 30 GiB RAM local workstation. It does not measure multi-node MPP scale-out or cloud object-storage caching, which are core design goals of Lakeserve.
 
@@ -23,7 +23,9 @@ This directory contains the exact runner scripts, configuration, summary JSONs, 
 | **DuckDB** | `2.0.0` | Official Python wheel (`duckdb==2.0.0`), `SET threads=N; SET memory_limit='24GB'` | Single-file `.duckdb` |
 | **Lakeserve** | `0.2.0` (`contrastdata/lakeserve` @ `598b4aa6f64d7a0a35b08901b87c02390057b1a3`) | `cargo build --release -p lakeserve` (`rustc 1.99.0`), local coordinator (`lakeserve start`), queried via HTTP `POST /v1/query` with persistent session ID | Local Iceberg warehouse (`CREATE TABLE t AS SELECT * FROM 't.parquet'`, unpartitioned) |
 
-### Lakeserve Configuration (`lakeserve.toml`)
+### Lakeserve Configuration (generated as `lakeserve.toml` by `run_lakeserve_12suites.py`)
+
+No standalone `lakeserve.toml` file is checked into this directory; `run_lakeserve_12suites.py` writes the following TOML into each suite's temporary `data_dir` and removes that directory after the suite finishes:
 
 ```toml
 [execution]
@@ -97,7 +99,7 @@ enabled = false
 - `run_tl_dd_32t.py` — TinyLamb + DuckDB 32T benchmark runner
 - `plot_tl_dd_ls_32t.py` / `plot_tl_dd_ls.py` — Plot generators for 32T and 8T runs
 - `summary_12suites_tl_dd_ls_32t.json` / `summary_12suites_tl_dd_ls_8t.json` — Aggregated speed & on-disk size across all 12 suites and all SFs
-- `per_query_sf100_32t.json` — Per-query SF=100 median latencies (ms) for TinyLamb, DuckDB, and Lakeserve at 32T across TPC-H, TPC-DS, ClickBench, and Analytics 5
+- `per_query_sf100_32t.json` — Checked-in snapshot of per-query SF=100 median latencies (ms) for TinyLamb, DuckDB, and Lakeserve at 32T across TPC-H, TPC-DS, ClickBench, and Analytics 5 (assembled offline from the per-suite `results_32t` JSONs; the reproduction scripts below emit the per-suite JSONs and `summary_12suites_tl_dd_ls_32t.json`, not this combined file)
 - `evo_x2_12suites_tl_dd_ls_32t_{speed,size}.png` & `evo_x2_12suites_tl_dd_ls_{speed,size}.png` — Rendered plots
 
 ## Reproducing

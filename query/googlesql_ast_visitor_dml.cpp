@@ -1627,6 +1627,7 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
     }
     std::vector<Column> columns;
     std::vector<ForeignKeyDef> foreign_keys;
+    bool has_primary_key = false;
     for (const GoogleSqlAstNode* definition :
          elements->Children("ColumnDefinition")) {
       const GoogleSqlAstNode* name = definition->Child("Identifier");
@@ -1749,6 +1750,11 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
             pk_attr != nullptr &&
             pk_attr->detail.find("NOT ENFORCED") == std::string::npos &&
             attrs->detail.find("NOT ENFORCED") == std::string::npos) {
+          if (has_primary_key) {
+            return AstError<std::unique_ptr<Statement>>(
+                "GoogleSQL AST: multiple PRIMARY KEY constraints");
+          }
+          has_primary_key = true;
           columns.back() = columns.back().WithNotNull(true).WithConstraint(
               Constraint(Constraint::kPrimaryKey));
         }
@@ -1808,11 +1814,12 @@ StatusOr<std::unique_ptr<Statement>> VisitCreate(const GoogleSqlAstNode& root) {
         return AstError<std::unique_ptr<Statement>>(
             "GoogleSQL AST: empty PRIMARY KEY");
       }
+      if (has_primary_key) {
+        return AstError<std::unique_ptr<Statement>>(
+            "GoogleSQL AST: multiple PRIMARY KEY constraints");
+      }
+      has_primary_key = true;
       if (key_columns.size() > 1) {
-        if (!composite_primary_key.empty()) {
-          return AstError<std::unique_ptr<Statement>>(
-              "GoogleSQL AST: multiple PRIMARY KEY constraints");
-        }
         for (const std::string& kc : key_columns) {
           auto target =
               std::ranges::find_if(columns, [&](const Column& column) {
@@ -2097,11 +2104,7 @@ StatusOr<std::vector<NamedExpression>> ParseReturningClause(
   }
   std::vector<NamedExpression> items;
   for (const GoogleSqlAstNode* col : select_list->Children("SelectColumn")) {
-    std::string alias;
-    if (const GoogleSqlAstNode* alias_node = col->Child("Alias")) {
-      ASSIGN_OR_RETURN(std::string, parsed_alias, (Alias(*alias_node)));
-      alias = std::move(parsed_alias);
-    }
+    ASSIGN_OR_RETURN(std::string, alias, (Alias(*col)));
     const GoogleSqlAstNode* expr_node = nullptr;
     for (const auto& child : col->children) {
       if (child->kind == "Alias" || child->kind == "Location" ||

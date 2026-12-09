@@ -6955,7 +6955,7 @@ run_zero_payload_first:
        (all_inner_equi_sources &&
         (non_absorbed_count >= 6 || fusion->group_keys.size() <= 2))) &&
       (!deferred_probe_rel.has_value() ||
-       estimated_rows[*deferred_probe_rel] <= 4000000) &&
+       estimated_rows[*deferred_probe_rel] <= 8000000) &&
       !selects_star && *where_fully_applied && outer == nullptr &&
       ctes.empty() && non_absorbed_count >= 3 && non_absorbed_count <= 16 &&
       !fusion->aggregates.empty() && fusion->aggregates.size() <= 8 &&
@@ -7006,7 +7006,6 @@ run_zero_payload_first:
           return gk && gk->Type() == TypeTag::kColumnValue;
         });
     bool all_small_enough = true;
-    size_t max_active_rows = 0;
     const size_t deferred_row_cap =
         (non_absorbed_count >= 4 && fusion->group_keys.size() <= 3 &&
          fusion->aggregates.size() <= 3 && !fusion->having &&
@@ -7016,9 +7015,12 @@ run_zero_payload_first:
     for (size_t i = 0; i < relations.size(); ++i) {
       if (i < absorbed.size() && absorbed[i] == 0U) {
         const bool is_deferred = (deferred_probe_rel == i);
+        if (!is_deferred && relations[i].HasSpill()) {
+          all_small_enough = false;
+          break;
+        }
         const size_t r =
             is_deferred ? estimated_rows[i] : relations[i].TotalRows();
-        max_active_rows = std::max(max_active_rows, r);
         const size_t cap = is_deferred ? deferred_row_cap : size_t{64000000};
         if (r > cap) {
           all_small_enough = false;

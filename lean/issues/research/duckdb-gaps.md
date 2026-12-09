@@ -1,4 +1,6 @@
-# DuckDB より遅かったクエリから追加した未証明命題 50 件
+# DuckDB より遅かったクエリから追加した命題 50 件（証明済み）
+
+**更新: 全 50 件の `theorem sound_* : *.Goal` は `ResearchProofs/AnalyticalOperators/` 配下の 7 モジュールで証明済み（[RESULTS.md](RESULTS.md) 参照）。**
 
 11 月 24 日の保存済み結果から、同じ問いで tinylamb の中央値が DuckDB を上回ったものを抽出した。Cloud/BI は比較可能な系列のうち 6 件。3 スイートの after-wave8 測定は結果検証を通った両者の組に限ると、TPC-DS が 98 問中 44 件、ClickBench が 43 問中 17 件、TPC-H が 22 問中 8 件だった。下表には今回の提出型の起点にしたクエリを記す。速度差は候補を選ぶ材料で、個々の演算の寄与は別途プロファイルで確かめる。[Cloud/BI 生データ](../../../benchmark/comparison/reports/cloud-bi/measurements.json)・[3 スイートのローカル測定集計](../../../build/benchmarks/three-db-sf10-20261122/after-wave8-20261124/summary.json)（本文書内の `build/` 配下リンクは `.gitignore` 対象のローカル測定成果物であり、fresh clone には含まれない）。
 

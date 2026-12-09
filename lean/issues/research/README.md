@@ -57,13 +57,13 @@ TPC-H 7 件、Slices/FileMasks/Refresh/BridgeStates の派生 21 件。全 50 �
 
 [42 件の Issue と提出型](cloud-bi.md)。CostBench（Quotes 10 件）、Snowset/PBench 派生（NestedBI 10 件）、Iceberg Merge-on-Read（DeleteFiles 11 件）、Public BI MLB_11（PublicBI 11 件）。全 42 件 `theorem sound_* : *.Goal` 証明済み（反例なし）。共通補題ライブラリ `ResearchProofs/CloudBI/Common.lean` を併設。
 
-## 派生分析ベンチマークの実行計画と物理演算（第八波・未証明）
+## 派生分析ベンチマークの実行計画と物理演算（第八波・証明済み）
 
-[全 26 クエリに対する 33 件の提出型](analytics-workloads/README.md)。同一 seed のデータで結合件数・キー頻度を調べ、適用条件と演算ごとの削減対象を記した。
+[全 26 クエリに対する 33 件の提出型](analytics-workloads/README.md)。同一 seed のデータで結合件数・キー頻度を調べ、適用条件と演算ごとの削減対象を記した。全 33 件について `ResearchProofs/AnalyticsWorkloads/` 配下に sorry なしの証明があり、`TinylambOpt.lean` から import 済み。
 
-## SQL 実行の高速化候補（第七波・未証明）
+## SQL 実行の高速化候補（第七波・証明済み）
 
-[12 分野・100 件の提出型と適用条件](execution-strategies/README.md)。各命題は独立した `def Goal : Prop` として登録し、既存証明との対応を一覧の冒頭に記した。
+[12 分野・100 件の提出型と適用条件](execution-strategies/README.md)。各命題は独立した `def Goal : Prop` として登録し、既存証明との対応を一覧の冒頭に記した。全 100 件について `ResearchProofs/ExecutionStrategies/` 配下に sorry なしの証明があり、`TinylambOpt.lean` から import 済み。
 
 ## JIT とブロック読み飛ばしの課題（第四波・証明済み）
 

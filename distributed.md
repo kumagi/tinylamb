@@ -29,9 +29,9 @@
     `WaitForDurable(lsn)`(group commit 待ち)、
     `DurableLSN()/BufferedLSN()`。group commit の初期間隔は 1ms。
     idle 時は worker の待ち時間が段階的に延び、最大 100ms になる。
-  - `recovery/log_record.hpp` — `LogType` 17 種。txn 毎の `prev_lsn` 逆連鎖。
-    レコードは `kCurrentVersion`(=8)と CRC32C チェックサム・長さ枠を持つ
-    (D9、docs/wal_format.md 参照)。複製では §5.2 のヘッダ拡張を再利用する。
+  - `recovery/log_record.hpp` — `LogType` 20 列挙子（`kUnknown` 含む; `kLsmPutBatch` / `kValueChunk` / `kValueSeal` を含む）。txn 毎の `prev_lsn` 逆連鎖。
+    レコードは `kCurrentVersion`(=9)と CRC32C チェックサム・長さ枠を持つ
+    (D9、docs/wal_format.md 参照; v8 以前のレコードは拒否される)。複製では §5.2 のヘッダ拡張を再利用する。
   - `recovery/recovery_manager.hpp` — `RecoverFrom(checkpoint_lsn, tm)`。
     page_lsn ガードで REDO 冪等
     (`recovery/recovery_manager.cpp` の `RecoveryManager::RecoverFrom` と
@@ -44,8 +44,9 @@
     checkpoint 起点の WAL セグメント回収は既存機能(§8)。任意バイト位置での
     切り詰めや分散 epoch 境界での回収は未実装。
   - `transaction/transaction_manager.cpp` の `TransactionManager::PreCommit` —
-    ①kCommit 記録(`logger_->AddLog`)→ ②`CommitVersions`(MVCC 可視化)
-    → ③同期 WAL 待ち(`WaitForWalDurable`) の順(D4、docs/commit_durability.md 参照)。
+    ①kCommit 記録(`logger_->AddLog`)→ リサイクル割当確定・行外値(OOL)昇格・`ApplyTransactionCommitRecords`
+    → ②`CommitVersions`(MVCC 可視化と `pending` 解除)
+    → ③同期 WAL 待ち(`WaitForWalDurable`; ただし外部の durability target が指定された場合は `PreCommit` 内では待たず呼出側の deferred-wait 経路が待つ) の順(D4、docs/commit_durability.md 参照)。
     **可視化はログ追記の後**である点は §5.4 でも維持する。
     また `TransactionManager::Abort` は、recovery/logger があり、txn にログレコードがある場合に終端 `kAbort` **型**のレコードを追記する(`docs/wal_format.md` 参照)。
     undo は online CLR 完了済みのため物理的には無害だが、
@@ -280,9 +281,10 @@ class EpochManager {
 ### 5.4 コミットプロトコル(最重要)
 
 現行 `TransactionManager::PreCommit`(`transaction/transaction_manager.cpp`)は ①kCommit 記録(`logger_->AddLog`)
-→ ②`CommitVersions`(MVCC 可視化)→ ③同期 WAL 待ち(`WaitForWalDurable`) の順である
+→ リサイクル割当確定・OOL 昇格・`ApplyTransactionCommitRecords`
+→ ②`CommitVersions`(MVCC 可視化と `pending` 解除)→ ③同期 WAL 待ち(`WaitForWalDurable`; 外部 durability target 指定時は呼出側の deferred-wait 経路が待機) の順である
 (D4、docs/commit_durability.md 参照)。**分散版はこの順序を変えず、
-ログ追記と可視化を 3 段階に分割する**:
+ログ追記と適用・可視化を分割する**:
 
 ```
 // Phase 0 で導入する分割 API(§9 変更表)
@@ -331,7 +333,7 @@ void FinalizeCommit(Transaction&);  // seal 待ち解放後に呼ぶ:
 
 ### 5.6 可視化とロック
 
-- ロック解放は LogCommit 直後(現行の Strict 2PL から変えない)。
+- 現行の書込意図ロック解放は `CommitVersions` の可視化中（`pending.reset()` + `notify_all`）で行われており、`kCommit` の `AddLog` および `ApplyTransactionCommitRecords` の後である。分散版で `LogCommit` 直後の早期解放を採る場合はこの現行位置からの変更になるため、`FinalizeCommit` 配置との整合を慎重に確認する。
 - MVCC 可視化(`CommitVersions`)のみ FinalizeCommit、すなわち seal 後とする。
   未 seal txn の更新は `VersionChain::pending` のまま残り、他 txn からは見えない。
 - snapshot 値の取得は `TransactionManager::Begin`(`transaction/transaction_manager.cpp`)が `stable_timestamp_.load(acquire)` で行う。一方、
@@ -434,8 +436,7 @@ REDO (committed-only):
   現行実装に WAL 上の DPT は存在せず（§7）、チェックポイントスナップショットが
   単一の replay anchor LSN を保持する。分散版では各ストリームの sealed watermark /
   replay anchor（`(stream_id, lsn)` 集合）を記録するよう拡張する。
-- checkpoint 中も書き込みは止めない(既存設計)。fuzzy checkpoint の境界は
-  kBeginCheckpoint/kEndCheckpoint レコードで従来通り決まる。
+- checkpoint 中も書き込みは止めない(既存設計)。現行本番コードは `kBeginCheckpoint` / `kEndCheckpoint` WAL レコードを書かず、fuzzy checkpoint の境界は `transaction_table_lock` 下で捕捉した `snap_lsn` と最古アクティブ txn の先頭 LSN の最小値（replay anchor LSN）として `<db>.db` スナップショットに永続化される。
 - 現行版には `Logger::RecycleUpTo()` によるセグメント・リサイクルが既に存在し、
   checkpoint が replay anchor 以下のセグメントを回収する。Phase 5 ではこれを
   分散 epoch の sealed 境界へ接続する(新規の「切り詰め」機構ではない)。
@@ -450,7 +451,7 @@ REDO (committed-only):
 | `common/crc32c.hpp` | そのまま配送バッチ・Raft フレームの CRC に使用 |
 | `recovery/logger.hpp/.cpp` | `SyncUntil(lsn)`(seal 用 group flush barrier)追加。既存バックグラウンドフラッシュは温存 |
 | `recovery/log_record.hpp/.cpp` | kEpochBegin/kShardHeader 追加、Serialize/Decode。`prev_lsn` の (stream, lsn) 組化は `LogRecord` の外側(txn 側)で保持する |
-| `recovery/recovery_manager.*` | マルチストリーム Analysis/REDO/UNDO(§7)。コンストラクタは stream パス集合を受ける形へ。master record 参照 |
+| `recovery/recovery_manager.*` | マルチストリーム Analysis/REDO/UNDO(§7)。コンストラクタは stream パス集合を受ける形へ。`.db` の fuzzy checkpoint replay anchor 参照 |
 | `recovery/checkpoint_manager.*` | ストリーム別 replay anchor / sealed watermark の記録対応 |
 | `transaction/transaction_manager.*` | PreCommit の 3 分割(LogCommit / FinalizeCommit、§5.4)。CommitVersions は FinalizeCommit 側へ移動(transaction_table_lock の規律は保持)。Abort は現状維持 |
 | `database/page_storage.*` | ストリーム集合の保持、page→stream 写像、durability モードの伝播 |
@@ -486,7 +487,7 @@ CMake: add_library(tinylamb_distributed ...) + tinylamb::distributed ALIAS、
 作業 packages(WP)は並行実行を想定。依存は → で示す。
 
 ### Phase 0: 単一ノード基盤(compat 完全互換)
-- WP-0a master record 参照による走査開始点の短縮(§8)
+- WP-0a `.db` の fuzzy checkpoint replay anchor 参照による走査開始点の短縮(§8; 旧 `.last_checkpoint` master record は退役済み)
 - WP-0b 型追加 + `wire` フレームユーティリティ
 - WP-0c StreamLogger 複数化 + kEpochBegin/kShardHeader + EpochManager
   (ローカル即時 seal)。compat モードでは新レコード 0 本

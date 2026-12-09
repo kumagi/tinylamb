@@ -8,9 +8,12 @@
 | Programmer bugs (impossible states) | `CHECK` / `CHECK_MSG` (`common/log_message.hpp`: logs `FATAL` + aborts) and `assert` in debug |
 | User SQL errors | Surface through `SqlEngine::LastError()` / PostgreSQL error responses |
 
-**Do not add new C++ exceptions** to engine code paths. Existing test-only or
-boundary adapters (`common/exc_shim.hpp` / `Execution` helpers outside library
-paths) should not spread into storage, expression, or executor layers.
+**Do not add new C++ exceptions** to engine code paths. `common/exc_shim.hpp`
+is a deprecated transitional shim (`ExcShimCheck` / `ExcShimUnwrap`) — the one
+sanctioned place where library code may still throw while unconverted callers
+across `type/`, `expression/`, `plan/`, and `executor/` are migrated to
+`Status`/`StatusOr`. Prefer `Try*` / `StatusOr` APIs for all new code and do
+not introduce new `exc_shim.hpp` usages.
 
 ## Logging
 
@@ -19,7 +22,8 @@ new bare `FATAL`/`ERROR` integer constants outside `log_message.hpp`.
 
 ## Tests & Lint
 
-Run `cmake --build build -j && ctest --test-dir build -j$(nproc) --output-on-failure -LE scale`,
+Configure first if `build/` does not exist yet (`cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo`), then run
+`cmake --build build -j && ctest --test-dir build -j$(nproc) --output-on-failure -LE scale`,
 `python3 scripts/check_layering.py`, and `python3 scripts/check_ooc_invariants.py`
 before opening a PR. Concurrency-sensitive changes should pass under TSAN when
 available (`TINYLAMB_ENABLE_TSAN=ON`).

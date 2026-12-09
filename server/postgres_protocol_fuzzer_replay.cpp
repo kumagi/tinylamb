@@ -36,7 +36,19 @@ int main(int argc, char** argv) {
                << dir_ec.message();
     return 1;
   }
+  constexpr std::uintmax_t kMaxReplayFileBytes = 16ULL * 1024 * 1024;
   for (const auto& file : dir) {
+    std::error_code size_ec;
+    const std::uintmax_t sz = std::filesystem::file_size(file.path(), size_ec);
+    if (size_ec) {
+      LOG(ERROR) << "cannot stat: " << file.path() << ": " << size_ec.message();
+      return 1;
+    }
+    if (sz > kMaxReplayFileBytes) {
+      LOG(ERROR) << "replay file too large (" << sz << " > "
+                 << kMaxReplayFileBytes << "): " << file.path();
+      return 1;
+    }
     std::ifstream case_data(file.path(), std::ios::in | std::ios::binary);
     if (!case_data) {
       // Skipping an unreadable regression file would let main() return 0 and
@@ -44,10 +56,25 @@ int main(int argc, char** argv) {
       LOG(ERROR) << "cannot open: " << file.path();
       return 1;
     }
-    // Formatted extraction stops at the first whitespace; fuzz inputs are
-    // binary and must be replayed verbatim.
-    std::string file_content((std::istreambuf_iterator<char>(case_data)),
-                             std::istreambuf_iterator<char>());
+    std::string file_content;
+    file_content.reserve(static_cast<size_t>(sz));
+    char buf[65536];
+    while (case_data) {
+      case_data.read(buf, sizeof(buf));
+      const std::streamsize got = case_data.gcount();
+      if (got > 0) {
+        if (file_content.size() + static_cast<size_t>(got) >
+            kMaxReplayFileBytes) {
+          LOG(ERROR) << "replay file grew past limit: " << file.path();
+          return 1;
+        }
+        file_content.append(buf, static_cast<size_t>(got));
+      }
+    }
+    if (case_data.bad() || !case_data.eof()) {
+      LOG(ERROR) << "read failed: " << file.path();
+      return 1;
+    }
     // Keep the current file in stderr: a batch replay aborting on one of many
     // .test files must still say which input caused the failure.
     LOG(INFO) << "test: " << file.path();

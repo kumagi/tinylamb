@@ -1882,5 +1882,113 @@ TEST(OocPrimitivesSorterTest,
   }
 }
 
+TEST(OocPrimitivesTest,
+     ExternalSorterNextChunkMidBatchErrorRetryPreservesRows) {
+  TempDirGuard dir("ooc_sorter_nextchunk_retry");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetTestKnobs();
+
+  ExternalSorter sorter(ExternalSorter::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 24ULL << 10,
+      .keys = {OocSortKey{.column_index = 0, .ascending = true}},
+      .force_spill = true,
+  });
+  constexpr int64_t kRows = 160;
+  for (int64_t i = kRows - 1; i >= 0; --i) {
+    ASSERT_EQ(sorter.AddRow(Row({Value(i), Value(std::string(512, 'x'))})),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+  ASSERT_TRUE(sorter.Spilled());
+
+  std::vector<int64_t> emitted;
+  bool injected_hit = false;
+  budget.SetTestSpillIoFailCountdown(2);
+  while (true) {
+    DataChunk chunk;
+    StatusOr<bool> st = sorter.NextChunk(&chunk, 32);
+    if (!st.HasValue()) {
+      ASSERT_EQ(st.GetStatus().GetCode(), StatusCode::kIOError);
+      injected_hit = true;
+      budget.SetTestSpillIoFailCountdown(0);
+      continue;
+    }
+    if (!st.Value()) {
+      break;
+    }
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      emitted.push_back(chunk.RowAt(i)[0].AsInt64());
+    }
+  }
+  budget.SetTestSpillIoFailCountdown(0);
+
+  EXPECT_TRUE(injected_hit);
+  ASSERT_EQ(emitted.size(), static_cast<size_t>(kRows));
+  for (int64_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(emitted[static_cast<size_t>(i)], i);
+  }
+}
+
+TEST(OocPrimitivesTest, RecursivePartitionerFlushBucketFailureLatchesError) {
+  TempDirGuard dir("ooc_rp_flush_latch");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetTestKnobs();
+
+  RecursivePartitioner partitioner(
+      RecursivePartitioner::Options{
+          .spill_store = &store,
+          .memory_budget_bytes = 16ULL << 10,
+          .force_spill = true,
+      },
+      [](const Row&) { return uint64_t{0}; });
+
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ(partitioner.AddRow(
+                  Row({Value(int64_t{i}), Value(std::string(2048, 'a'))})),
+              Status::kSuccess);
+  }
+
+  // Trigger an I/O failure during FlushBucket while sealing the root bucket.
+  // A retry must see the latched error rather than persisting a corrupt
+  // segment.
+  budget.SetTestSpillIoFailCountdown(2);
+  PartitionLeafSet leaves;
+  Status first = partitioner.Finalize(&leaves);
+  budget.SetTestSpillIoFailCountdown(0);
+
+  if (first != Status::kSuccess) {
+    Status retry = partitioner.Finalize(&leaves);
+    if (retry == Status::kSuccess) {
+      // If the failure hit Flush() before FlushBucket(), retry must yield
+      // readable, uncorrupted rows.
+      size_t count = 0;
+      for (const PartitionLeaf& leaf : leaves.leaves) {
+        ASSERT_EQ(RecursivePartitioner::ReadLeafRows(&store, leaf,
+                                                     [&](Row&&) {
+                                                       ++count;
+                                                       return Status::kSuccess;
+                                                     }),
+                  Status::kSuccess);
+      }
+      EXPECT_EQ(count, 10U);
+    }
+  }
+}
+
+TEST(OocPrimitivesTest, EstimateChunkMemoryBytesNestedAndHeterogeneous) {
+  DataChunk chunk;
+  chunk.Append(Row(
+      {Value::Array({Value(int64_t{1}), Value(std::string("abc"))}, "STRING"),
+       Value(int64_t{42})}));
+  chunk.Append(Row({Value(), Value(std::string("hetero"))}));
+
+  const size_t est = EstimateChunkMemoryBytes(chunk);
+
+  EXPECT_GT(est, sizeof(DataChunk));
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -163,11 +163,26 @@ void RecursivePartitioner::Reset() noexcept {
 }
 
 Status RecursivePartitioner::FlushBucket(BucketWriter* bucket) {
+  if (bucket->failed_status != Status::kSuccess) {
+    return bucket->failed_status;
+  }
   if (bucket->batch.empty()) {
     return Status::kSuccess;
   }
-  RETURN_IF_FAIL(
-      WriteRowBlock(bucket->writer.get(), bucket->batch, &bucket->scratch));
+  const Status status =
+      WriteRowBlock(bucket->writer.get(), bucket->batch, &bucket->scratch);
+  if (status != Status::kSuccess) {
+    // SpillSegmentWriter::Write may leave a partial frame inside its internal
+    // buffer on Append failure. Abort the poisoned writer and latch the error
+    // so a subsequent Flush/retry cannot persist a corrupt partial-block
+    // followed by a rewritten full block.
+    if (bucket->writer != nullptr) {
+      bucket->writer->Abort();
+      bucket->writer.reset();
+    }
+    bucket->failed_status = status;
+    return status;
+  }
   bucket->batch.clear();
   bucket->batch_bytes = 0;
   return Status::kSuccess;
@@ -175,6 +190,9 @@ Status RecursivePartitioner::FlushBucket(BucketWriter* bucket) {
 
 Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
                                               size_t est_bytes) {
+  if (bucket->failed_status != Status::kSuccess) {
+    return bucket->failed_status;
+  }
   try {
     bucket->batch.push_back(std::move(row));
     bucket->estimated_bytes += est_bytes;
@@ -323,11 +341,15 @@ Status RecursivePartitioner::AddRow(Row&& row) {
   return Status::kSuccess;
 }
 
-Status RecursivePartitioner::AddChunk(const DataChunk& chunk) {
+Status RecursivePartitioner::AddChunk(const DataChunk& chunk) try {
   for (size_t r = 0; r < chunk.Size(); ++r) {
     RETURN_IF_FAIL(AddRow(chunk.RowAt(r)));
   }
   return Status::kSuccess;
+} catch (const std::length_error&) {
+  return Status::kTooBigData;
+} catch (const std::bad_alloc&) {
+  return Status::kMemoryLimitExceeded;
 }
 
 Status RecursivePartitioner::SplitOversizedPartition(
@@ -433,6 +455,9 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
 
   pending_partitions_.reserve(root_writers_.size());
   for (BucketWriter& bw : root_writers_) {
+    if (bw.failed_status != Status::kSuccess) {
+      return bw.failed_status;
+    }
     if (bw.writer == nullptr) {
       continue;  // Already transferred by an earlier attempt.
     }

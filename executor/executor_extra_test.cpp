@@ -13,6 +13,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/hash_join.hpp"
@@ -63,6 +66,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -2684,6 +2688,125 @@ TEST(ParallelScanLSTableTimeoutTest, FoldAndWorkerPathsPollStatementDeadline) {
 
   ASSERT_SUCCESS(reader.Abort());
   db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest, ParallelScanSetRowFilterGuardsOrderedAndStarted) {
+  const std::string name = "ps_rowfilter_guard_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema schema("t", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
+    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext reader = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "t"));
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+
+  {
+    ParallelScan ordered_scan(reader.txn_, tbl, 2, 8, std::nullopt, {},
+                              /*ordered=*/true);
+    std::vector<Expression> conjuncts{pred};
+    auto filter =
+        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
+    auto programs =
+        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
+    ordered_scan.SetRowFilter(std::move(conjuncts), std::move(filter),
+                              std::move(programs));
+    EXPECT_EQ(ordered_scan.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  {
+    ParallelScan started_scan(reader.txn_, tbl, 2);
+    DataChunk chunk;
+    (void)started_scan.NextBatch(&chunk, 16);
+    std::vector<Expression> conjuncts{pred};
+    auto filter =
+        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
+    auto programs =
+        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
+    started_scan.SetRowFilter(std::move(conjuncts), std::move(filter),
+                              std::move(programs));
+    EXPECT_EQ(started_scan.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  ASSERT_SUCCESS(reader.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest, FullScanTryFoldTypedBatchesReleasesLockDuringCallback) {
+  const std::string name = "fs_fold_reentrant_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema schema("t", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(tx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
+    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{10})})).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext reader = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "t"));
+  FullScan scan(reader.txn_, tbl);
+
+  size_t seen = 0;
+  auto folded = scan.TryFoldTypedBatches([&](size_t, const TypedCellBatch& b) {
+    seen += b.rows;
+    // Re-entering a state_mutex_-guarded method must not self-deadlock.
+    EXPECT_FALSE(scan.AttachRuntimeFilter(nullptr, 0, ValueType::kInt64));
+    return Status::kSuccess;
+  });
+
+  ASSERT_TRUE(folded.HasValue());
+  EXPECT_TRUE(folded.Value());
+  EXPECT_EQ(seen, 1U);
+  ASSERT_SUCCESS(reader.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest,
+     CollectAndCountTableRefsVisitSampleVectorSearchDistinctOn) {
+  SelectStatement stmt;
+  SelectSource src;
+  src.table = "base_t";
+  TableSampleSpec sample;
+  auto sample_sub = std::make_shared<SelectStatement>();
+  sample_sub->SetSources({SelectSource("sample_dim", "")});
+  sample.size =
+      std::make_shared<QueryExpression>(sample_sub, nullptr, false, false);
+  src.sample = std::move(sample);
+
+  VectorSearchSpec vs;
+  vs.table = "base_t";
+  vs.column = "emb";
+  auto vs_sub = std::make_shared<SelectStatement>();
+  vs_sub->SetSources({SelectSource("vs_dim", "")});
+  vs.query = std::make_shared<QueryExpression>(vs_sub, nullptr, false, false);
+  src.vector_search = std::move(vs);
+  stmt.SetSources({std::move(src)});
+
+  auto dist_sub = std::make_shared<SelectStatement>();
+  dist_sub->SetSources({SelectSource("distinct_dim", "")});
+  stmt.SetDistinctOn(
+      {std::make_shared<QueryExpression>(dist_sub, nullptr, false, false)});
+
+  std::unordered_set<std::string> refs;
+  relational_detail::CollectStatementTableRefs(stmt, {}, &refs);
+  std::unordered_map<std::string, size_t> counts;
+  relational_detail::CountStatementTables(stmt, &counts);
+
+  EXPECT_TRUE(refs.contains("base_t"));
+  EXPECT_TRUE(refs.contains("sample_dim"));
+  EXPECT_TRUE(refs.contains("vs_dim"));
+  EXPECT_TRUE(refs.contains("distinct_dim"));
+  EXPECT_EQ(counts["base_t"], 1U);
+  EXPECT_EQ(counts["sample_dim"], 1U);
+  EXPECT_EQ(counts["vs_dim"], 1U);
+  EXPECT_EQ(counts["distinct_dim"], 1U);
 }
 
 }  // namespace tinylamb

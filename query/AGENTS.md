@@ -23,7 +23,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   cache. Literal/comment-masked prepasses rewrite GROUP BY DISTINCT,
   ILIKE / NOT ILIKE (`LOWER() LIKE LOWER()`), CREATE TABLE
   `USING`/`ENGINE=`/`WITH(engine=...)` (`OPTIONS(engine=...)`),
-  DISTINCT ON, and FETCH WITH TIES syntax.
+  DISTINCT ON, FETCH WITH TIES, `AT TIME ZONE` (`NormalizeAtTimeZone`),
+  and window-frame `EXCLUDE` (`ExtractWindowFrameExclusions` /
+  `InjectWindowFrameExclusions`) syntax.
 - `googlesql_ast.{hpp,cpp}` + `googlesql_ast_visitor.{hpp,cpp}` — AST dump to
   Statement IR. Missing set-operation text is recovered from source byte ranges.
 - `statement.hpp` — statement types and `SelectStatement`, `SelectSource`,
@@ -209,11 +211,12 @@ Test: `./build/query_test` (`query_test_part*.cpp`),
 TPC-H/TPC-C suites (`sql_engine_tpch_test`, `sql_engine_tpcc_test`),
 `sql_extra_test`.
 
-CREATE INDEX SQL now routes through `CreateIndexStatement` to
+CREATE INDEX SQL routes through `CreateIndexStatement` to
 `Database::CreateIndex`: plain ascending column keys, UNIQUE, IF NOT EXISTS,
-and GoogleSQL STORING are supported. Names are checked within the target
-table. Expression/DESC/SEARCH/VECTOR/OPTIONS/OR REPLACE spellings are rejected
-explicitly. The pinned AST dump omits IF NOT EXISTS / OR REPLACE, so the
+GoogleSQL STORING, `CREATE SEARCH INDEX`, and `CREATE VECTOR INDEX` are
+supported. Names are checked within the target table. Expression/DESC/OPTIONS/
+OR REPLACE spellings are rejected explicitly (outside the supported
+SEARCH/VECTOR options). The pinned AST dump omits IF NOT EXISTS / OR REPLACE, so the
 visitor validates the source keyword prefix (including comments); source-less
 CREATE INDEX dumps are refused. DDL never enters the literal template cache.
 Regressions: `GoogleSqlAstTest.CreateIndex*`, `SqlEngineExtraTest.SqlCreateIndex*`.

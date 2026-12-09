@@ -16,7 +16,8 @@ option(TINYLAMB_ENABLE_CONVERSION_WARNINGS
 option(TINYLAMB_ENABLE_SANITIZERS "Build with AddressSanitizer and UBSan" OFF)
 option(TINYLAMB_ENABLE_COVERAGE "Build with coverage instrumentation" OFF)
 option(TINYLAMB_ENABLE_GOOGLESQL
-       "Build the direct GoogleSQL AST frontend" ON)
+       "Download/bundle the GoogleSQL execute_query parser binary (tinylamb_sql always compiles; runtime gated by GoogleSqlFrontend::Available())"
+       ON)
 option(TINYLAMB_ENABLE_LLVM_JIT "Build LLVM ORC expression kernels" ON)
 option(TINYLAMB_ENABLE_FUZZ "Build libFuzzer targets" OFF)
 option(TINYLAMB_ENABLE_TSAN "Build with ThreadSanitizer" OFF)

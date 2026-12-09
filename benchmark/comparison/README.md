@@ -114,13 +114,15 @@ python -m pip install -r benchmark/comparison/requirements-oracle.txt
 python benchmark/comparison/run.py \
   --output benchmark/comparison/results/my-oracle-run \
   --scratch "$PWD/build/benchmarks" --include-oracle \
+  --postgres-image postgres@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4 \
+  --mysql-image mysql@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7 \
   --oracle-image container-registry.oracle.com/database/free@sha256:f988b0c04c4c386cd306a2a914c0d7a9702d83acc31b064a28ad8eb6278a8fba \
   --server-cpus 0,1 --read-workers 2 --data-cache-mib 1088 --secondary-indexes \
   --sizes 10000 100000 1000000 --clients 1 4 16 \
   --repeats 9 --warmup 2 --seconds 5 --trials 3 --tpch-scale .01
 ```
 
-上記digestは26ai Free 23.26.3.0.0 Full。PG／MySQLも測定時はdigestを指定する。
+上記Oracleのdigestは26ai Free 23.26.3.0.0 Full。`run.py`の既定値はPostgreSQLのみdigest固定でMySQLはフローティングタグ（`mysql:8.4`）のため、再現測定時は上記のように`--mysql-image`にもdigestを明示指定する（PGも必要に応じて`--postgres-image`で明示）。
 取得したコンテナはFree Use Terms配布で、ホストへのOracleインストールや
 クラウド契約は不要。専用コンテナ・一時領域とランダムな使い捨てパスワードを使い、
 ポートはlocalhostだけへ公開し、終了時に当該コンテナと一時DBを削除する。
@@ -216,7 +218,7 @@ python3 scripts/check_layering.py
 
 accountsは最大10,000行、各行の初期残高100,000、64文字ペイロード。salesは`--sizes`の行数で、データ生成は固定式。salesのcategoryは100種類、account_idは最大10,000種類。主キーはaccounts.idとchurn.idだけで、sales／TPC-Hには索引を追加しない。SQL経由の`CREATE INDEX`は別途機能検査し、共通条件の測定に成功した製品だけの追加索引を混ぜない。
 
-OLTPは最後に指定したsalesスケールで実施する。既定の全スケールでaccountsは同じ10,000行であるため、OLTPの重複実行を避ける。accountsを10,000行より大きくする設定は現実装にはない。HTAPの読み取り側はこのsalesスケールを使う。
+OLTPは指定した`--sizes`のうち最大のsalesスケール（`max(args.sizes)`）で実施する。既定の全スケールでaccountsは同じ10,000行であるため、OLTPの重複実行を避ける。accountsを10,000行より大きくする設定は現実装にはない。HTAPの読み取り側はこの最大salesスケールを使う。
 
 TPC-Hのデータ生成器はCMakeで固定したコミットを利用する。スキーマと全クエリは既存C++ソースから読み取る。価格等は全製品でbinary64（tinylambはFLOAT64、それ以外はDOUBLE PRECISION）に揃える。日付演算はリテラルに限り等価なDATE値へ事前変換する。Q11の係数はSFに追従する。列型と計算精度が公式定義と異なり、小数SF、固定パラメータ、更新関数なしの測定なので、公式TPC-H／TPC-Cのスコアとして扱わない。
 
@@ -438,7 +440,7 @@ smokeの性能値は最終比較に混ぜていない。
 全体のフル測定の更新ではなく、この2種類の読み取りと周辺7 OLAPの追測である。
 
 `run.py`のserverパスとoutput名を新しいものへ変えると再実行できる。
-`analyze.py`は3試行のp50／p95／p99／query毎秒を集計する。
+`analyze.py`は3試行の中央値TPS（query毎秒）とp95／p99レイテンシを集計する（p50レイテンシは生試行レコード／`summary.csv`または`gaps.py`を参照）。
 計時ハーネスはrange_readのSUMを毎回は照合しないため、SQLオラクル
 (`sql_oracle_fuzzer`) のPQS/DQE検査で全始点とNULL・値更新後の結果を
 計時外に検証する。

@@ -356,6 +356,13 @@ class SqlEngine {
     Plan plan;
   };
 
+  // Internal entry point for Prepare(): when `begin_timer` is false (used by
+  // nested DDL validators such as CREATE VIEW / CREATE MATERIALIZED VIEW),
+  // the outer statement's shared transaction deadline is preserved rather than
+  // reset.
+  StatusOr<Executor> PrepareImpl(TransactionContext& ctx, std::string_view sql,
+                                 bool begin_timer);
+
   // Re-registers persisted view definitions into the session ViewRegistry
   // when the catalog's schema epoch or session scope moved (CREATE/DROP VIEW
   // bump the epoch). The registry is thread_local, so the "registered at

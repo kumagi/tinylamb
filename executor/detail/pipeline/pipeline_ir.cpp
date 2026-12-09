@@ -89,7 +89,8 @@ StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
                                                   size_t max_rows) {
   if (!exec_) {
     out->Reset();
-    return false;
+    return StatusError(StatusCode::kRuntimeError,
+                       "StreamingExecutorSource has null executor");
   }
   const size_t n = exec_->NextBatch(out, max_rows);
   if (exec_->GetStatus() != Status::kSuccess) {
@@ -198,7 +199,8 @@ StatusOr<bool> LegacySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                        size_t max_rows) {
   if (!exec_) {
     out->Reset();
-    return false;
+    return StatusError(StatusCode::kRuntimeError,
+                       "LegacySource has null executor");
   }
   const auto t0 = ctx != nullptr ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
@@ -423,9 +425,8 @@ Status PipelineExecutor::Initialize() {
   OocQueryScope ooc_scope(&ctx_->ooc_metrics);
 
   if (graph_.stages.empty()) {
-    root_exhausted_ = true;
-    initialized_ = true;
-    return Status::kSuccess;
+    return StatusError(StatusCode::kRuntimeError,
+                       "pipeline graph has no stages");
   }
 
   const auto ensure_init = [&]() {
@@ -450,11 +451,11 @@ Status PipelineExecutor::Initialize() {
     root_ops_ = root.operators;
   }
 
-  if (root_source_) {
-    RETURN_IF_FAIL(root_source_->Open(ctx_.get()));
-  } else {
-    root_exhausted_ = true;
+  if (!root_source_) {
+    return StatusError(StatusCode::kRuntimeError,
+                       "pipeline root stage has null source");
   }
+  RETURN_IF_FAIL(root_source_->Open(ctx_.get()));
   for (const auto& op : root_ops_) {
     RETURN_IF_FAIL(op->Open(ctx_.get()));
   }

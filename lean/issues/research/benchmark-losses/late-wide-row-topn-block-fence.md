@@ -1,6 +1,6 @@
 # ビット演算 AND/OR ブロック除外とソート境界 Fence＋遅延ワイド行フェッチ
 
-**未証明。** (1) ブロック単位に保持した 64-bit `andMask` / `orMask` サマリにより点検索 `col = target` で不要ブロックを `O(1)` ビットテスト `(target &&& ~~~orMask) = 0 ∧ (~~~target &&& andMask) = 0` で弾けること（ハッシュ／非ソート列でも効く）、(2) ワイド行 `SELECT * ... ORDER BY sortKey NULLS LAST LIMIT K` でソート列ヘッダ `minNonNullSort` とヒープ第 K 位上界を用いたブロック全体スキップおよび最終勝者 `≤ K` 件へのワイド列遅延フェッチの正当性を検証する。
+**証明済み。** (1) ブロック単位に保持した 64-bit `andMask` / `orMask` サマリにより点検索 `col = target` で不要ブロックを `O(1)` ビットテスト `(target &&& ~~~orMask) = 0 ∧ (~~~target &&& andMask) = 0` で弾けること（ハッシュ／非ソート列でも効く）、(2) ワイド行 `SELECT * ... ORDER BY sortKey NULLS LAST LIMIT K` でソート列ヘッダ `minNonNullSort` とヒープ第 K 位上界を用いたブロック全体スキップおよび最終勝者 `≤ K` 件へのワイド列遅延フェッチの正当性を検証する。
 
 ## 対象敗北クエリとボトルネック
 

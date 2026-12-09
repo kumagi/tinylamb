@@ -18,6 +18,9 @@
 
 #include "expression/window_function_expression.hpp"
 #include "plan/optimizer_test.hpp"
+#include "plan/set_operation_plan.hpp"
+#include "plan/values_plan.hpp"
+#include "query/statement.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -2117,6 +2120,239 @@ TEST_F(OptimizerTest, BandJoinClampsOverflowingEstimatedRows) {
   ASSERT_EQ(alternatives.size(), 1U);
   EXPECT_EQ(alternatives.front().estimated_rows,
             static_cast<double>(std::numeric_limits<size_t>::max()));
+}
+
+TEST_F(OptimizerTest, DirectOptimizeKeepsOrderByColumnsInScanProjection) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(
+          setup, Schema("OrderProjT", {Column("c1", ValueType::kInt64),
+                                       Column("c2", ValueType::kInt64),
+                                       Column("c3", ValueType::kInt64)})));
+  ASSERT_SUCCESS(
+      tbl.Insert(setup.txn_, Row({Value(1), Value(2), Value(30)})).GetStatus());
+  ASSERT_SUCCESS(
+      tbl.Insert(setup.txn_, Row({Value(2), Value(4), Value(10)})).GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  QueryData q;
+  q.from_ = {"OrderProjT"};
+  q.select_ = {
+      NamedExpression("c1", ColumnValueExp(ColumnName("OrderProjT", "c1")))};
+  q.order_expressions_ = {ColumnValueExp(ColumnName("OrderProjT", "c3"))};
+  q.order_ascending_ = {true};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  Executor exec = plan->EmitExecutor(ctx);
+  Row row;
+  std::vector<int64_t> out;
+  while (exec->Next(&row)) {
+    out.push_back(row[0].value.int_value);
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_EQ(out, (std::vector<int64_t>{2, 1}));
+}
+
+TEST_F(OptimizerTest, UnusedOuterJoinUniqueArmRejectsThrowingOnCondition) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, left_tbl,
+      rs_->CreateTable(setup,
+                       Schema("OJL", {Column("s", ValueType::kVarChar)})));
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      rs_->CreateTable(
+          setup,
+          Schema("OJR", {Column("id", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey), false)})));
+  ASSERT_SUCCESS(left_tbl.Insert(setup.txn_, Row({Value("abc")})).GetStatus());
+  ASSERT_SUCCESS(right_tbl.Insert(setup.txn_, Row({Value(1)})).GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  QueryData q;
+  q.from_ = {"OJL", "OJR"};
+  q.select_ = {NamedExpression("s", ColumnValueExp(ColumnName("OJL", "s")))};
+  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
+      .right_index = 1,
+      .join_kind = 0,
+      .on_condition = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("OJL", "s")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("OJR", "id")))});
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream dumped;
+  plan->Dump(dumped, 0);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_NE(dumped.str().find("OJR"), std::string::npos);
+}
+
+TEST_F(OptimizerTest, ExpandSelectLiftedCteWithoutSchemaReturnsNotImplemented) {
+  QueryData q;
+  q.from_ = {"cte_leaf"};
+  q.select_ = {NamedExpression("*", ColumnValueExp(ColumnName("", "*")))};
+  q.lifted_ctes_.recursive.emplace("cte_leaf", RecursiveCteRef{});
+
+  TransactionContext ctx = rs_->BeginContext();
+  const StatusOr<Plan> result = Optimizer::Optimize(q, ctx);
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_FALSE(result.HasValue());
+  EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kNotImplemented);
+}
+
+TEST_F(OptimizerTest, OrderedUnionAllPropagatesCollationAndNullsFirst) {
+  const cascades::ImplementationRule* rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "union_all") {
+      rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(rule, nullptr);
+
+  Schema schema("t", {Column("k", ValueType::kVarChar)});
+  Plan leaf = std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
+  SortKey ci_key{.expression = ColumnValueExp(ColumnName("t", "k")),
+                 .ascending = true,
+                 .nulls_first = false,
+                 .collation = Collation::kCaseInsensitive};
+  Plan sorted_branch = MakeSortPlan(leaf, {ci_key}, 10.0, SortMemoryPolicy{});
+
+  cascades::Memo memo;
+  (void)memo.Build({"t1", "t2"});
+  const cascades::GroupId g1 = memo.EnsureGroup({"t1"});
+  const cascades::GroupId g2 = memo.EnsureGroup({"t2"});
+  cascades::LogicalExpression logical{
+      .operation = cascades::LogicalOperator::kUnionAll, .children = {g1, g2}};
+  std::vector<cascades::BestPlan> children{
+      cascades::BestPlan{.plan = sorted_branch, .estimated_rows = 10.0},
+      cascades::BestPlan{.plan = sorted_branch, .estimated_rows = 10.0}};
+  cascades::PhysicalProperties required;
+  required.ordering = {ColumnName("t", "k")};
+  required.sort_ascending = {true};
+  required.sort_nulls_first = {false};
+  required.collation = std::string(CollationName(Collation::kCaseInsensitive));
+
+  const auto alts = rule->Apply(memo, g1, logical, children, required,
+                                cascades::RuleContext{});
+
+  ASSERT_EQ(alts.size(), 1U);
+  auto set_op = std::dynamic_pointer_cast<SetOperationPlan>(alts.front().plan);
+  ASSERT_NE(set_op, nullptr);
+  ASSERT_EQ(set_op->OrderKeys().size(), 1U);
+  EXPECT_EQ(set_op->OrderKeys()[0].collation, Collation::kCaseInsensitive);
+  ASSERT_TRUE(set_op->OrderKeys()[0].nulls_first.has_value());
+  EXPECT_FALSE(*set_op->OrderKeys()[0].nulls_first);
+  EXPECT_EQ(set_op->OrderCollation(), Collation::kCaseInsensitive);
+  EXPECT_TRUE(set_op->IsOrderedBy({ColumnValueExp(ColumnName("t", "k"))},
+                                  {true}, {false}));
+}
+
+TEST_F(OptimizerTest, RelationalIrUsesNonTrivialFallbackEstimate) {
+  const cascades::ImplementationRule* rule = nullptr;
+  for (const auto& candidate : DefaultImplementationRules().Rules()) {
+    if (candidate.Name() == "relational_ir") {
+      rule = &candidate;
+      break;
+    }
+  }
+  ASSERT_NE(rule, nullptr);
+
+  cascades::Memo memo;
+  (void)memo.Build({"sub"});
+  const cascades::GroupId g = memo.EnsureDerivedGroup({"sub"}, "rel_leaf");
+  cascades::LogicalExpression logical{
+      .operation = cascades::LogicalOperator::kRelational,
+      .relational_statement = std::make_shared<SelectStatement>(),
+      .output_schema = Schema("sub", {Column("x", ValueType::kInt64)})};
+
+  const auto alts =
+      rule->Apply(memo, g, logical, {}, cascades::PhysicalProperties{},
+                  cascades::RuleContext{});
+
+  ASSERT_EQ(alts.size(), 1U);
+  EXPECT_GT(alts.front().estimated_rows, 1.0);
+  EXPECT_GT(alts.front().local_cost, 1.0);
+}
+
+TEST_F(OptimizerTest, EqualityPrefixIndexScanElidesOrderByIncludingPinnedKey) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(setup,
+                       Schema("EqPrefT", {Column("a", ValueType::kInt64),
+                                          Column("b", ValueType::kInt64)})));
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      setup, "EqPrefT",
+      IndexSchema("idx_ab", {0, 1}, {}, IndexMode::kNonUnique)));
+  for (int64_t i = 0; i < 20; ++i) {
+    ASSERT_SUCCESS(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{5}), Value(i)})).GetStatus());
+  }
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+  TransactionContext stat_ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->RefreshStatistics(stat_ctx, "EqPrefT"));
+  ASSERT_SUCCESS(stat_ctx.PreCommit());
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t, ctx.GetTable("EqPrefT"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        ctx.GetStats("EqPrefT"));
+  const Index& idx = t->GetIndex(0);
+  IndexScanPlan scan(*t, idx, *st, {Value(int64_t{5}), Value(int64_t{0})},
+                     {Value(int64_t{5})}, true, nullptr,
+                     {ColumnName("EqPrefT", "b")});
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  EXPECT_TRUE(
+      scan.IsOrderedBy({ColumnValueExp(ColumnName("EqPrefT", "b"))}, {true}));
+  EXPECT_TRUE(scan.IsOrderedBy({ColumnValueExp(ColumnName("EqPrefT", "a")),
+                                ColumnValueExp(ColumnName("EqPrefT", "b"))},
+                               {true, true}));
+  EXPECT_TRUE(
+      scan.IsOrderedBy({ColumnValueExp(ColumnName("EqPrefT", "a"))}, {true}));
+}
+
+TEST_F(OptimizerTest, IndexScanRejectsOverflowingInt64AffineMultiply) {
+  TransactionContext setup = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(setup,
+                       Schema("AffMulT", {Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      setup, "AffMulT", IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(
+      tbl.Insert(setup.txn_, Row({Value(int64_t{5000000000000000000LL})}))
+          .GetStatus());
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t, ctx.GetTable("AffMulT"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        ctx.GetStats("AffMulT"));
+  const Index& idx = t->GetIndex(0);
+  IndexScanPlan scan(*t, idx, *st, {}, {}, true, nullptr,
+                     {ColumnName("AffMulT", "k")});
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  Expression k_mul_2 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("AffMulT", "k")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(int64_t{2})));
+  Expression k_mul_neg1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("AffMulT", "k")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(int64_t{-1})));
+  Expression k_mul_1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("AffMulT", "k")), BinaryOperation::kMultiply,
+      ConstantValueExp(Value(int64_t{1})));
+
+  EXPECT_FALSE(scan.IsOrderedBy({k_mul_2}, {true}));
+  EXPECT_FALSE(scan.IsOrderedBy({k_mul_neg1}, {false}));
+  EXPECT_TRUE(scan.IsOrderedBy({k_mul_1}, {true}));
 }
 
 }  // namespace tinylamb

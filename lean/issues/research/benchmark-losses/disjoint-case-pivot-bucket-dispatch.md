@@ -1,6 +1,6 @@
 # 排他的 `CASE` バケット分類の 1 パス単一スロット更新（`ELSE 0`/`ELSE NULL`）
 
-**未証明。** 同一キー／日付／期間列に対する `K` 個の相互排他的な `SUM(CASE WHEN bucket = j THEN val ELSE 0/NULL END)` を、行毎に `K` 回独立評価する代わりに `bucket(r)` を 1 回だけ評価して高々 1 スロットを更新し、空入力や `val = NULL` ヒットを含む `ELSE 0` vs `ELSE NULL` の極限境界まで厳密一致させることを検証する。
+**証明済み。** 同一キー／日付／期間列に対する `K` 個の相互排他的な `SUM(CASE WHEN bucket = j THEN val ELSE 0/NULL END)` を、行毎に `K` 回独立評価する代わりに `bucket(r)` を 1 回だけ評価して高々 1 スロットを更新し、空入力や `val = NULL` ヒットを含む `ELSE 0` vs `ELSE NULL` の極限境界まで厳密一致させることを検証する。
 
 ## 対象敗北クエリとボトルネック
 

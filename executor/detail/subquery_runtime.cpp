@@ -405,12 +405,35 @@ void CountStatementTablesImpl(  // NOLINT(misc-no-recursion)
 
     CountExpressionTables(source.join_condition, counts, visible_ctes);
     CountExpressionTables(source.unnest, counts, visible_ctes);
+    if (source.sample.has_value()) {
+      CountExpressionTables(source.sample->size, counts, visible_ctes);
+      if (source.sample->repeatable_seed.has_value()) {
+        CountExpressionTables(*source.sample->repeatable_seed, counts,
+                              visible_ctes);
+      }
+      for (const Expression& part : source.sample->partition_by) {
+        CountExpressionTables(part, counts, visible_ctes);
+      }
+    }
+    if (source.vector_search.has_value()) {
+      if (source.table.empty() && !source.vector_search->table.empty() &&
+          !visible_ctes.contains(source.vector_search->table)) {
+        ++(*counts)[source.vector_search->table];
+      }
+      CountExpressionTables(source.vector_search->query, counts, visible_ctes);
+      CountExpressionTables(source.vector_search->top_k, counts, visible_ctes);
+      CountExpressionTables(source.vector_search->ef_search, counts,
+                            visible_ctes);
+    }
   }
   CountExpressionTables(statement.WhereClause(), counts, visible_ctes);
   for (const NamedExpression& item : statement.SelectList()) {
     CountExpressionTables(item.expression, counts, visible_ctes);
   }
   for (const Expression& expression : statement.GroupBy()) {
+    CountExpressionTables(expression, counts, visible_ctes);
+  }
+  for (const Expression& expression : statement.DistinctOn()) {
     CountExpressionTables(expression, counts, visible_ctes);
   }
   CountExpressionTables(statement.Having(), counts, visible_ctes);
@@ -2158,6 +2181,8 @@ void StashBuildDomainFilter(
   stored.type = filter->type;
   stored.key_count = filter->group->DistinctKeys();
   stored.column = static_cast<slot_t>(*local_offset);
+  stored.exact_in = false;
+  stored.source_expr = nullptr;
   stored.SetOwner(statement);
 }
 
@@ -5872,6 +5897,25 @@ void CollectStatementTableRefs(const SelectStatement& statement,
     }
     CollectExpressionTableRefs(source.join_condition, local, names);
     CollectExpressionTableRefs(source.unnest, local, names);
+    if (source.sample.has_value()) {
+      CollectExpressionTableRefs(source.sample->size, local, names);
+      if (source.sample->repeatable_seed.has_value()) {
+        CollectExpressionTableRefs(*source.sample->repeatable_seed, local,
+                                   names);
+      }
+      for (const Expression& part : source.sample->partition_by) {
+        CollectExpressionTableRefs(part, local, names);
+      }
+    }
+    if (source.vector_search.has_value()) {
+      if (source.table.empty() && !source.vector_search->table.empty() &&
+          !local.contains(source.vector_search->table)) {
+        names->insert(source.vector_search->table);
+      }
+      CollectExpressionTableRefs(source.vector_search->query, local, names);
+      CollectExpressionTableRefs(source.vector_search->top_k, local, names);
+      CollectExpressionTableRefs(source.vector_search->ef_search, local, names);
+    }
   }
   CollectExpressionTableRefs(statement.WhereClause(), local, names);
   for (const NamedExpression& item : statement.SelectList()) {
