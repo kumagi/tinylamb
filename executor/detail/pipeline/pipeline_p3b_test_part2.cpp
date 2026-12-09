@@ -5776,7 +5776,7 @@ TEST(PipelineP3bTest, OocBandJoinSourcePairSorterFinishFailureRetriesBlock) {
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   ASSERT_EQ(join.Open(&ctx), Status::kSuccess);
 
-  size_t emitted = 0;
+  std::vector<std::pair<int64_t, int64_t>> emitted_pairs;
   bool injected_hit = false;
   ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(2);
   while (true) {
@@ -5791,13 +5791,23 @@ TEST(PipelineP3bTest, OocBandJoinSourcePairSorterFinishFailureRetriesBlock) {
     if (!st.Value()) {
       break;
     }
-    emitted += batch.Size();
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      const Row r = batch.RowAt(i);
+      emitted_pairs.emplace_back(r[0].value.int_value, r[2].value.int_value);
+    }
   }
   ProcessMemoryBudget::Global().SetTestSpillIoFailCountdown(0);
 
   EXPECT_TRUE(injected_hit);
-  // lk in [0..11], rk in [1..12], lk < rk => 12 + 11 + ... + 1 = 78 pairs.
-  EXPECT_EQ(emitted, 78U);
+  // lk in [0..11], rk in [1..12], lk < rk => 12 + 11 + ... + 1 = 78 pairs
+  // in exact left-major order.
+  std::vector<std::pair<int64_t, int64_t>> expected_pairs;
+  for (int64_t l = 0; l < 12; ++l) {
+    for (int64_t r = l + 1; r <= 12; ++r) {
+      expected_pairs.emplace_back(l, r);
+    }
+  }
+  EXPECT_EQ(emitted_pairs, expected_pairs);
 }
 
 TEST(PipelineP3bTest, PipelineExecutorRootLoopPollsStatementTimeout) {
@@ -5999,6 +6009,537 @@ TEST(PipelineP3bTest, SemiProbeIntakeRetainsGrantUntilBuildFinalize) {
   EXPECT_EQ(join_ctx->semi_probe_domain, nullptr);
   EXPECT_FALSE(join_ctx->semi_domain_grant_cache.has_value());
   join_ctx->ReleaseResidentMemory();
+}
+
+namespace {
+
+class CountingRowSource final : public PipelineSource {
+ public:
+  CountingRowSource(std::vector<Row> rows, size_t max_batch_rows = 4)
+      : rows_(std::move(rows)), max_batch_rows_(max_batch_rows) {}
+
+  Status Open(PipelineContext* /*ctx*/) override {
+    ++open_count_;
+    cursor_ = 0;
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+                           size_t max_rows) override {
+    out->Reset();
+    if (cursor_ >= rows_.size()) {
+      return false;
+    }
+    const size_t n =
+        std::min({max_rows, max_batch_rows_, rows_.size() - cursor_});
+    out->Reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      out->Append(rows_[cursor_ + i], RowPosition());
+    }
+    cursor_ += n;
+    pulled_rows_ += n;
+    return true;
+  }
+
+  [[nodiscard]] std::string Describe() const override {
+    return "CountingRowSource";
+  }
+
+  [[nodiscard]] size_t OpenCount() const noexcept { return open_count_; }
+  [[nodiscard]] size_t PulledRows() const noexcept { return pulled_rows_; }
+
+ private:
+  std::vector<Row> rows_;
+  size_t max_batch_rows_{4};
+  size_t cursor_{0};
+  size_t open_count_{0};
+  size_t pulled_rows_{0};
+};
+
+}  // namespace
+
+TEST(PipelineP3bTest, OocBandJoinLeftMajorAllComparisonsAndJoinKinds) {
+  const Schema side(
+      "s", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema combined(
+      "c", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64),
+            Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  const std::vector<Row> lrows{
+      Row({Value(), Value(int64_t{10})}),
+      Row({Value(int64_t{1}), Value(int64_t{11})}),
+      Row({Value(int64_t{1}), Value(int64_t{12})}),
+      Row({Value(int64_t{3}), Value(int64_t{13})}),
+      Row({Value(int64_t{6}), Value(int64_t{14})}),
+  };
+  const std::vector<Row> rrows{
+      Row({Value(), Value(int64_t{20})}),
+      Row({Value(int64_t{0}), Value(int64_t{21})}),
+      Row({Value(int64_t{1}), Value(int64_t{22})}),
+      Row({Value(int64_t{3}), Value(int64_t{23})}),
+      Row({Value(int64_t{3}), Value(int64_t{24})}),
+      Row({Value(int64_t{5}), Value(int64_t{25})}),
+  };
+
+  auto matches_op = [](BinaryOperation op, int64_t l, int64_t r) {
+    switch (op) {
+      case BinaryOperation::kLessThan:
+        return l < r;
+      case BinaryOperation::kLessThanEquals:
+        return l <= r;
+      case BinaryOperation::kGreaterThan:
+        return l > r;
+      case BinaryOperation::kGreaterThanEquals:
+        return l >= r;
+      default:
+        return false;
+    }
+  };
+
+  for (const bool always_spill : {false, true}) {
+    const TestKnobsGuard knobs(32ULL << 10, always_spill);
+    for (const BinaryOperation op :
+         {BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+          BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals}) {
+      for (const JoinKind kind :
+           {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+            JoinKind::kFullOuter, JoinKind::kSemi, JoinKind::kAnti}) {
+        const bool left_only =
+            (kind == JoinKind::kSemi || kind == JoinKind::kAnti);
+        const Schema& out_schema = left_only ? side : combined;
+
+        std::vector<Row> expected;
+        std::vector<bool> r_matched(rrows.size(), false);
+        for (const Row& l : lrows) {
+          bool l_matched = false;
+          if (!l[0].IsNull()) {
+            const int64_t lk = l[0].value.int_value;
+            for (size_t ri = 0; ri < rrows.size(); ++ri) {
+              const Row& r = rrows[ri];
+              if (r[0].IsNull()) {
+                continue;
+              }
+              if (!matches_op(op, lk, r[0].value.int_value)) {
+                continue;
+              }
+              l_matched = true;
+              r_matched[ri] = true;
+              if (kind == JoinKind::kSemi) {
+                expected.push_back(l);
+                break;
+              }
+              if (kind == JoinKind::kAnti) {
+                break;
+              }
+              expected.push_back(l + r);
+            }
+          }
+          if (!l_matched) {
+            if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter) {
+              expected.push_back(l + Row({Value(), Value()}));
+            } else if (kind == JoinKind::kAnti) {
+              expected.push_back(l);
+            }
+          }
+        }
+        if (kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter) {
+          for (size_t ri = 0; ri < rrows.size(); ++ri) {
+            if (!r_matched[ri]) {
+              expected.push_back(Row({Value(), Value()}) + rrows[ri]);
+            }
+          }
+        }
+
+        auto bj = std::make_shared<OocBandJoinSource>(
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(lrows),
+                .operators = {},
+                .schema = side},
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(rrows),
+                .operators = {},
+                .schema = side},
+            slot_t{0}, slot_t{0}, op, Expression(), combined, kind, 2, 2,
+            out_schema);
+        PipelineGraph g;
+        g.output_schema = out_schema;
+        g.stages.push_back(PipelineStage{.id = 0,
+                                         .name = "BJ",
+                                         .source = bj,
+                                         .operators = {},
+                                         .sink = nullptr,
+                                         .output_binding = nullptr});
+        PipelineExecutor exec(nullptr, std::move(g));
+        const std::vector<Row> actual = DrainExecutor(&exec);
+
+        ASSERT_EQ(exec.GetStatus(), Status::kSuccess)
+            << "spill=" << always_spill << " op=" << static_cast<int>(op)
+            << " kind=" << static_cast<int>(kind);
+        EXPECT_EQ(actual, expected)
+            << "spill=" << always_spill << " op=" << static_cast<int>(op)
+            << " kind=" << static_cast<int>(kind);
+      }
+
+      // Single join: 0 or 1 match succeeds, >1 match returns InvalidArgument.
+      {
+        const std::vector<Row> single_l{
+            Row({Value(int64_t{1}), Value(int64_t{1})}),
+            Row({Value(int64_t{5}), Value(int64_t{2})})};
+        const std::vector<Row> single_r{
+            Row({Value(int64_t{3}), Value(int64_t{30})})};
+        auto bj = std::make_shared<OocBandJoinSource>(
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(single_l),
+                .operators = {},
+                .schema = side},
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(single_r),
+                .operators = {},
+                .schema = side},
+            slot_t{0}, slot_t{0}, op, Expression(), combined, JoinKind::kSingle,
+            2, 2, combined);
+        PipelineGraph g;
+        g.output_schema = combined;
+        g.stages.push_back(PipelineStage{.id = 0,
+                                         .name = "BJ",
+                                         .source = bj,
+                                         .operators = {},
+                                         .sink = nullptr,
+                                         .output_binding = nullptr});
+        PipelineExecutor exec(nullptr, std::move(g));
+        const std::vector<Row> actual = DrainExecutor(&exec);
+        ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+        ASSERT_EQ(actual.size(), 2U);
+      }
+      {
+        const std::vector<Row> dup_l{
+            Row({Value(int64_t{5}), Value(int64_t{1})})};
+        const std::vector<Row> dup_r =
+            (op == BinaryOperation::kLessThan ||
+             op == BinaryOperation::kLessThanEquals)
+                ? std::vector<Row>{Row({Value(int64_t{6}), Value(int64_t{1})}),
+                                   Row({Value(int64_t{7}), Value(int64_t{2})})}
+                : std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})}),
+                                   Row({Value(int64_t{2}), Value(int64_t{2})})};
+        auto bj = std::make_shared<OocBandJoinSource>(
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(dup_l),
+                .operators = {},
+                .schema = side},
+            OocSetOpInputStream{
+                .source = std::make_shared<RowVectorSource>(dup_r),
+                .operators = {},
+                .schema = side},
+            slot_t{0}, slot_t{0}, op, Expression(), combined, JoinKind::kSingle,
+            2, 2, combined);
+        PipelineGraph g;
+        g.output_schema = combined;
+        g.stages.push_back(PipelineStage{.id = 0,
+                                         .name = "BJ",
+                                         .source = bj,
+                                         .operators = {},
+                                         .sink = nullptr,
+                                         .output_binding = nullptr});
+        PipelineExecutor exec(nullptr, std::move(g));
+        (void)DrainExecutor(&exec);
+        EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+      }
+    }
+  }
+}
+
+TEST(PipelineP3bTest, OocBandJoinMonotonicLazyRightDoesNotDrainPastMaxLeft) {
+  const Schema side("s", {Column("k", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("lk", ValueType::kInt64), Column("rk", ValueType::kInt64)});
+  std::vector<Row> right_rows;
+  right_rows.reserve(100);
+  for (int64_t i = 0; i < 100; ++i) {
+    right_rows.push_back(Row({Value(i)}));
+  }
+
+  for (const bool always_spill : {false, true}) {
+    const TestKnobsGuard knobs(32ULL << 10, always_spill);
+    for (const BinaryOperation op :
+         {BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals}) {
+      auto counting_right = std::make_shared<CountingRowSource>(right_rows, 2);
+      const std::vector<Row> left_rows{Row({Value(int64_t{2})}),
+                                       Row({Value(int64_t{5})})};
+      auto bj = std::make_shared<OocBandJoinSource>(
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(left_rows),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = counting_right, .operators = {}, .schema = side},
+          slot_t{0}, slot_t{0}, op, Expression(), out_schema, JoinKind::kInner,
+          1, 1, out_schema);
+      PipelineGraph g;
+      g.output_schema = out_schema;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "BJ",
+                                       .source = bj,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> actual = DrainExecutor(&exec);
+
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+      const size_t expected_count =
+          (op == BinaryOperation::kGreaterThan) ? (2U + 5U) : (3U + 6U);
+      EXPECT_EQ(actual.size(), expected_count);
+      // Right has 100 rows in 2-row chunks; max(left_key) is 5, so we must stop
+      // well before draining the remaining 90+ right rows.
+      EXPECT_LE(counting_right->PulledRows(), 10U);
+    }
+
+    // Empty left must not touch right at all.
+    auto empty_left_right = std::make_shared<CountingRowSource>(right_rows, 2);
+    auto bj = std::make_shared<OocBandJoinSource>(
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+            .operators = {},
+            .schema = side},
+        OocSetOpInputStream{
+            .source = empty_left_right, .operators = {}, .schema = side},
+        slot_t{0}, slot_t{0}, BinaryOperation::kGreaterThan, Expression(),
+        out_schema, JoinKind::kInner, 1, 1, out_schema);
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.stages.push_back(PipelineStage{.id = 0,
+                                     .name = "BJ",
+                                     .source = bj,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(actual.empty());
+    EXPECT_EQ(empty_left_right->OpenCount(), 0U);
+    EXPECT_EQ(empty_left_right->PulledRows(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest,
+     OocLazyCrossJoinStreamsOnDemandAndHandlesEmptyLeftAndLimit) {
+  const Schema side("s", {Column("k", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("lk", ValueType::kInt64), Column("rk", ValueType::kInt64)});
+  std::vector<Row> right_rows;
+  right_rows.reserve(100);
+  for (int64_t i = 0; i < 100; ++i) {
+    right_rows.push_back(Row({Value(i)}));
+  }
+
+  auto make_ctx = [&](JoinKind kind, Expression residual = nullptr) {
+    auto ctx = std::make_shared<OocCrossJoinContext>();
+    ctx->kind = kind;
+    ctx->left_width = 1;
+    ctx->right_width = 1;
+    ctx->left_schema = side;
+    ctx->right_schema = side;
+    ctx->combined_schema = out_schema;
+    ctx->output_schema = (kind == JoinKind::kSemi || kind == JoinKind::kAnti)
+                             ? side
+                             : out_schema;
+    ctx->residual = std::move(residual);
+    ctx->residual_conjuncts = SplitConjuncts(ctx->residual);
+    return ctx;
+  };
+
+  for (const bool always_spill : {false, true}) {
+    const TestKnobsGuard knobs(32ULL << 10, always_spill);
+
+    // 1. Empty left pulls 0 right rows.
+    {
+      auto counting_right = std::make_shared<CountingRowSource>(right_rows, 2);
+      auto join = std::make_shared<OocLazyCrossJoinSource>(
+          make_ctx(JoinKind::kInner),
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = counting_right, .operators = {}, .schema = side});
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      ASSERT_EQ(join->Open(&pctx), Status::kSuccess);
+      DataChunk batch;
+      ASSIGN_OR_ASSERT_FAIL(bool, got, join->NextBatch(&pctx, &batch, 16));
+      EXPECT_FALSE(got);
+      EXPECT_EQ(counting_right->OpenCount(), 0U);
+      EXPECT_EQ(counting_right->PulledRows(), 0U);
+    }
+
+    // 2. Early stop (LIMIT 5) pulls only the needed right prefix.
+    {
+      auto counting_right = std::make_shared<CountingRowSource>(right_rows, 2);
+      auto join = std::make_shared<OocLazyCrossJoinSource>(
+          make_ctx(JoinKind::kInner),
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(std::vector<Row>{
+                  Row({Value(int64_t{10})}), Row({Value(int64_t{20})})}),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = counting_right, .operators = {}, .schema = side});
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      ASSERT_EQ(join->Open(&pctx), Status::kSuccess);
+      std::vector<Row> got_rows;
+      while (got_rows.size() < 5) {
+        DataChunk batch;
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, join->NextBatch(&pctx, &batch, 5 - got_rows.size()));
+        ASSERT_TRUE(got);
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          got_rows.push_back(batch.RowAt(i));
+        }
+      }
+      ASSERT_EQ(got_rows.size(), 5U);
+      for (int64_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(got_rows[static_cast<size_t>(i)],
+                  Row({Value(int64_t{10}), Value(i)}));
+      }
+      EXPECT_LE(counting_right->PulledRows(), 6U);
+    }
+
+    // 3. Semi/Anti short-circuit on row 0, then replay cache + stream more for
+    //    row 1.
+    {
+      const Expression eq = BinaryExpressionExp(
+          ColumnValueExp("lk"), BinaryOperation::kEquals, ColumnValueExp("rk"));
+      const std::vector<Row> lrows{Row({Value(int64_t{1})}),
+                                   Row({Value(int64_t{7})}),
+                                   Row({Value(int64_t{999})})};
+      auto semi_right = std::make_shared<CountingRowSource>(right_rows, 2);
+      auto semi_join = std::make_shared<OocLazyCrossJoinSource>(
+          make_ctx(JoinKind::kSemi, eq),
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(lrows),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = semi_right, .operators = {}, .schema = side});
+      PipelineGraph g;
+      g.output_schema = side;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "Semi",
+                                       .source = semi_join,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> out = DrainExecutor(&exec);
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(out, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                       Row({Value(int64_t{7})})}));
+
+      auto anti_right = std::make_shared<CountingRowSource>(right_rows, 2);
+      auto anti_join = std::make_shared<OocLazyCrossJoinSource>(
+          make_ctx(JoinKind::kAnti, eq),
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(lrows),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = anti_right, .operators = {}, .schema = side});
+      PipelineGraph ag;
+      ag.output_schema = side;
+      ag.stages.push_back(PipelineStage{.id = 0,
+                                        .name = "Anti",
+                                        .source = anti_join,
+                                        .operators = {},
+                                        .sink = nullptr,
+                                        .output_binding = nullptr});
+      PipelineExecutor aexec(nullptr, std::move(ag));
+      const std::vector<Row> aout = DrainExecutor(&aexec);
+      ASSERT_EQ(aexec.GetStatus(), Status::kSuccess);
+      EXPECT_EQ(aout, (std::vector<Row>{Row({Value(int64_t{999})})}));
+    }
+
+    // 4. Full CrossJoin without LIMIT matches exact Cartesian product in
+    //    left-major order.
+    {
+      const std::vector<Row> small_l{Row({Value(int64_t{1})}),
+                                     Row({Value(int64_t{2})}),
+                                     Row({Value(int64_t{3})})};
+      const std::vector<Row> small_r{
+          Row({Value(int64_t{10})}), Row({Value(int64_t{20})}),
+          Row({Value(int64_t{30})}), Row({Value(int64_t{40})})};
+      auto join = std::make_shared<OocLazyCrossJoinSource>(
+          make_ctx(JoinKind::kInner),
+          OocSetOpInputStream{
+              .source = std::make_shared<RowVectorSource>(small_l),
+              .operators = {},
+              .schema = side},
+          OocSetOpInputStream{
+              .source = std::make_shared<CountingRowSource>(small_r, 2),
+              .operators = {},
+              .schema = side});
+      PipelineGraph g;
+      g.output_schema = out_schema;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "Cross",
+                                       .source = join,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> out = DrainExecutor(&exec);
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+      std::vector<Row> expected;
+      for (const Row& l : small_l) {
+        for (const Row& r : small_r) {
+          expected.push_back(l + r);
+        }
+      }
+      EXPECT_EQ(out, expected);
+    }
+  }
+
+  // 5. SQL end-to-end CROSS JOIN with LIMIT 5 and without LIMIT.
+  const std::string db_name = "p3b_lazy_cross_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  SqlEngine eng(*db);
+  {
+    auto ctx = db->BeginContext();
+    for (const char* stmt : {
+             "CREATE TABLE lc_a (id INT64);",
+             "CREATE TABLE lc_b (id INT64);",
+             "INSERT INTO lc_a VALUES (1), (2), (3);",
+             "INSERT INTO lc_b VALUES (10), (20), (30), (40);",
+         }) {
+      auto res_or = eng.Execute(ctx, stmt);
+      ASSERT_TRUE(res_or.HasValue()) << stmt << ": " << eng.LastError();
+      (void)res_or.Value().Collect();
+      ASSERT_EQ(res_or.Value().GetStatus(), Status::kSuccess) << stmt;
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  for (const bool always_spill : {false, true}) {
+    const TestKnobsGuard knobs(32ULL << 10, always_spill);
+    auto ctx = db->BeginReadOnlyContext();
+    auto lim_or = eng.Execute(
+        ctx, "SELECT a.id, b.id FROM lc_a a CROSS JOIN lc_b b LIMIT 5;");
+    ASSERT_TRUE(lim_or.HasValue()) << eng.LastError();
+    const auto lim_rows = lim_or.Value().Collect();
+    ASSERT_EQ(lim_or.Value().GetStatus(), Status::kSuccess);
+    EXPECT_EQ(lim_rows.size(), 5U);
+
+    auto full_or = eng.Execute(
+        ctx,
+        "SELECT a.id, b.id FROM lc_a a CROSS JOIN lc_b b ORDER BY a.id, b.id;");
+    ASSERT_TRUE(full_or.HasValue()) << eng.LastError();
+    const auto full_rows = full_or.Value().Collect();
+    ASSERT_EQ(full_or.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(full_rows.size(), 12U);
+    EXPECT_EQ(full_rows.front(), Row({Value(int64_t{1}), Value(int64_t{10})}));
+    EXPECT_EQ(full_rows.back(), Row({Value(int64_t{3}), Value(int64_t{40})}));
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  db->DeleteAll();
 }
 
 }  // namespace
