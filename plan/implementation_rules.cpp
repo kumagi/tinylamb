@@ -89,17 +89,30 @@
 namespace tinylamb {
 namespace {
 
-// Decode-floor hatch: narrow full scans to the required columns at the
-// iterator (TINYLAMB_SCAN_PROJECTION; any set value, including 0 or empty,
-// enables). Default OFF: narrowing only pays on
-// plans that execute through Cascades cores (the bridge route) -- the
-// default relational route prunes scan columns itself -- and under plan
-// feedback the narrowed shape flipped TPC-H Q19's cross-join-shaped plan to
-// a 10x slower alternative. Revisit after that interaction is root-caused.
+// Narrow full scans to the required columns at the iterator. Default ON;
+// set TINYLAMB_SCAN_PROJECTION=0 / false / off to disable (A/B hatch).
 bool ScanProjectionEnabled() {
-  static const bool enabled =
-      ::tinylamb::platform::GetEnv("TINYLAMB_SCAN_PROJECTION") != nullptr;
-  return enabled;
+  const char* raw = ::tinylamb::platform::GetEnv("TINYLAMB_SCAN_PROJECTION");
+  if (raw == nullptr) {
+    return true;
+  }
+  const std::string_view value(raw);
+  if (value == "0") {
+    return false;
+  }
+  if (value.size() == 5 && (value[0] == 'f' || value[0] == 'F') &&
+      (value[1] == 'a' || value[1] == 'A') &&
+      (value[2] == 'l' || value[2] == 'L') &&
+      (value[3] == 's' || value[3] == 'S') &&
+      (value[4] == 'e' || value[4] == 'E')) {
+    return false;
+  }
+  if (value.size() == 3 && (value[0] == 'o' || value[0] == 'O') &&
+      (value[1] == 'f' || value[1] == 'F') &&
+      (value[2] == 'f' || value[2] == 'F')) {
+    return false;
+  }
+  return true;
 }
 
 // Diagnostic gate for join-order quality investigations (zero cost when
@@ -1974,12 +1987,8 @@ std::vector<PlanAlternative> ScanAlternatives(
     // peek-compare scans keep the previous shapes.
     std::vector<slot_t> scan_slots;
     scan_slots.reserve(fallback_select.size());
-    // Decode-floor hatch (default OFF): narrowing only pays on plans that
-    // execute through Cascades cores (the bridge route); the default
-    // relational route prunes scan columns itself, and under plan feedback
-    // the narrowed shape flipped TPC-H Q19's cross-join-shaped plan to a
-    // 10x slower alternative. Revisit after the feedback interaction is
-    // root-caused.
+    // Narrow full scans to the required columns at the iterator by default
+    // (disable via TINYLAMB_SCAN_PROJECTION=0 / false / off).
     bool narrow_scan = ScanProjectionEnabled() &&
                        !required.require_row_position && scan_peeks.empty() &&
                        fallback_select.size() < schema.ColumnCount();

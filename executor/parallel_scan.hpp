@@ -111,15 +111,12 @@ class ParallelScan final : public ExecutorBase {
                     relational_detail::CompiledScanFilter filter,
                     relational_detail::WorkerScanFilterPrograms programs);
 
-  // Row-filter pushdown keeps the unprojected table schema (deferred rows
-  // re-materialize into chunks under table_->GetSchema()).
   // An ordered scan (D-9: the consumer relies on the morsel-ordered handoff
   // to deliver stored-chain order) must not take a row filter: rows the
   // worker programs cannot decide are parked and appended at end-of-scan,
-  // which would move them out of chain order.
-  [[nodiscard]] bool CanTakeRowFilter() const {
-    return !ordered_ && !projection_.has_value();
-  }
+  // which would move them out of chain order. Projected scans filter directly
+  // in their projected schema.
+  [[nodiscard]] bool CanTakeRowFilter() const { return !ordered_; }
 
   // True when this scan's consumer relies on stored-chain output order.
   [[nodiscard]] bool IsOrdered() const { return ordered_; }
@@ -139,6 +136,9 @@ class ParallelScan final : public ExecutorBase {
   }
   [[nodiscard]] bool RejectedByIntegerMembership() const;
   [[nodiscard]] Status CheckScanTimeout() const noexcept;
+  [[nodiscard]] const Schema& RowSchema() const {
+    return projected_schema_ ? *projected_schema_ : table_->GetSchema();
+  }
   void Start(size_t batch_size);
   void RunWorker(size_t batch_size, size_t worker_index);
   bool Enqueue(size_t morsel_index, DataChunk chunk,
@@ -152,6 +152,7 @@ class ParallelScan final : public ExecutorBase {
   TableLease table_lease_;
   std::shared_ptr<const LSTableStore> lstable_store_;
   std::optional<std::vector<slot_t>> projection_;
+  std::optional<Schema> projected_schema_;
   std::vector<IntegerPeekCompare> peek_compares_;
   bool ordered_{false};
   std::vector<Table::ScanMorsel> morsels_;

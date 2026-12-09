@@ -96,7 +96,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_ENABLE_PREBUILT_SCALAR` | Opt-in prebuilt scalar apply (compile-time GROUP BY join for per-key applies); off by default because the build only pays for itself when reused. |
 | `TINYLAMB_PREBUILT_SCALAR_DEBUG` | Trace why a scalar apply predicate was not peeled to the prebuilt map. |
 | `TINYLAMB_DISABLE_SHARED_EXISTS_BUILD` | Sibling EXISTS/NOT EXISTS build sharing in the subquery runtime (each correlated EXISTS re-scans its base table when set). |
-| `TINYLAMB_SCAN_PROJECTION` | Opt-in Cascades scan-column narrowing at the iterator (any set value, including `0` or an empty string, enables projected `FullScanPlan`/scan pushdown); default keeps full-width scans because plan feedback flipped TPC-H Q19 to a slower plan. |
+| `TINYLAMB_SCAN_PROJECTION` | Cascades scan-column narrowing at the iterator (projected `FullScanPlan` / scan pushdown). Default ON; set to `0`, `false`, or `off` (case-insensitive) to disable. |
 | `TINYLAMB_DISABLE_TYPED_FILL` | Typed scan fill (arena publish for cache consumers); falls back to Row-shaped cache fills. |
 | `TINYLAMB_DISABLE_DIRECT_TLCS_STREAM` | Presence-based A/B hatch: disable the direct 2-stage streaming TLCS-to-`ColumnarTable` scan fast path in `executor/detail/parallel_table_scan.cpp`. |
 | `TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT` | Presence-based A/B hatch (`executor/relational_grouped_cte_joins.cpp`, `TryExecuteSurrogateChannelPivot`): when set to any value (including `0` or empty string), disables the surrogate-channel pivot fast path and falls back to generic execution. |
