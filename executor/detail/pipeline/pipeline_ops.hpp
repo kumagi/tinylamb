@@ -127,6 +127,11 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] bool IsRowPreserving() const noexcept override {
     return always_true_;
   }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override {
+    return std::make_unique<FilterOp>(predicate_, input_schema_);
+  }
   [[nodiscard]] size_t AllPassBatches() const noexcept {
     return all_pass_batches_;
   }
@@ -163,6 +168,11 @@ class ProjectOp final : public PipelineOperator {
   }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override {
+    return std::make_unique<ProjectOp>(expressions_, input_schema_);
+  }
 
  private:
   std::vector<NamedExpression> expressions_;
@@ -212,6 +222,13 @@ class FusedFilterProjectOp final : public PipelineOperator {
     return evaluate_expressions_;
   }
   void DumpExplain(std::ostream& out, int indent) const override;
+  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+      const override {
+    return std::make_unique<FusedFilterProjectOp>(
+        predicate_, expressions_, projected_cols_, input_schema_,
+        narrow_schema_, output_schema_, evaluate_expressions_);
+  }
 
  private:
   Expression predicate_;
@@ -242,6 +259,7 @@ class RenameOp final : public PipelineOperator {
   [[nodiscard]] std::string Describe() const override { return "Rename"; }
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
   [[nodiscard]] bool IsPassThrough() const noexcept override { return true; }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:

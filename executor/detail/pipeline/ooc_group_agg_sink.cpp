@@ -2149,12 +2149,35 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
 }
 
 OocGroupAggSink::~OocGroupAggSink() {
+  workers_.clear();
   partitioner_.reset();
   agg_table_.reset();
   ResetInt64KeyIndex();
   raw_rows_.clear();
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
+  }
+}
+
+bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
+  try {
+    for (const AggregateExpression* agg : aggregates_) {
+      if (agg == nullptr) {
+        continue;
+      }
+      if (agg->GetType() == AggregationType::kAnyValue) {
+        return false;
+      }
+      const auto shape = relational_detail::AggregateAccumulator::AnalyzeShape(
+          agg, &input_schema_);
+      relational_detail::AggregateAccumulator probe(agg, shape);
+      if (!probe.CanSerializePartial()) {
+        return false;
+      }
+    }
+    return true;
+  } catch (...) {
+    return false;
   }
 }
 
@@ -2201,9 +2224,13 @@ void OocGroupAggSink::ResetInt64KeyIndex() noexcept {
   int64_key_is_unsigned_ = false;
 }
 
-Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
-  consumer_guard_.emplace(&ctx->grant);
-  budget_bytes_ = ctx->OperatorBudgetBytes();
+Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
+                                         size_t budget_bytes,
+                                         bool register_consumer_guard) {
+  if (register_consumer_guard) {
+    consumer_guard_.emplace(&ctx->grant);
+  }
+  budget_bytes_ = budget_bytes;
   partition_key_status_ = Status::kSuccess;
   const size_t refill =
       budget_bytes_ > 0
@@ -2343,6 +2370,33 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t /*worker_count*/) {
   return Status::kSuccess;
 }
 
+Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
+  workers_.clear();
+  worker_count_ = std::max<size_t>(1, worker_count);
+  RETURN_IF_FAIL(InitSingleWorker(ctx, ctx->OperatorBudgetBytes(),
+                                  /*register_consumer_guard=*/true));
+  if (worker_count_ > 1) {
+    if (!all_combinable_) {
+      worker_count_ = 1;
+      return Status::kSuccess;
+    }
+    const size_t per_worker_budget =
+        std::max<size_t>(size_t{16} << 10, budget_bytes_ / worker_count_);
+    workers_.reserve(worker_count_);
+    for (size_t w = 0; w < worker_count_; ++w) {
+      auto child = std::make_unique<OocGroupAggSink>(
+          input_schema_, group_keys_, aggregates_, output_schema_, label_);
+      if (input_filter_) {
+        child->SetInputFilter(input_filter_);
+      }
+      RETURN_IF_FAIL(child->InitSingleWorker(
+          ctx, per_worker_budget, /*register_consumer_guard=*/false));
+      workers_.push_back(std::move(child));
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
                                                   Row* canonical_out) const {
   canonical_out->values_.clear();
@@ -2364,7 +2418,7 @@ Status OocGroupAggSink::ExtractCanonicalGroupKeys(const Row& input_row,
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::FlushPartialTableToPartitioner() {
+Status OocGroupAggSink::FlushPartialTableInto(RecursivePartitioner* target) {
   if (agg_table_ == nullptr || agg_table_->empty()) {
     flushed_groups_ = 0;
     return Status::kSuccess;
@@ -2389,7 +2443,7 @@ Status OocGroupAggSink::FlushPartialTableToPartitioner() {
       RETURN_IF_FAIL(state->SerializePartialState(&blob));
       packed.emplace_back(std::move(blob));
     }
-    RETURN_IF_FAIL(partitioner_->AddRow(Row(std::move(packed))));
+    RETURN_IF_FAIL(target->AddRow(Row(std::move(packed))));
     flushed_groups_ = g + 1;
   }
   agg_table_ =
@@ -2403,6 +2457,10 @@ Status OocGroupAggSink::FlushPartialTableToPartitioner() {
     grant_cache_->ReleaseAll();
   }
   return Status::kSuccess;
+}
+
+Status OocGroupAggSink::FlushPartialTableToPartitioner() {
+  return FlushPartialTableInto(partitioner_.get());
 }
 
 Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
@@ -2448,8 +2506,15 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
+Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                                 const DataChunk& input) {
+  if (!workers_.empty()) {
+    if (worker_id >= workers_.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "group agg worker_id out of range");
+    }
+    return workers_[worker_id]->Consume(ctx, 0, input);
+  }
   if (input.Empty()) {
     return Status::kSuccess;
   }
@@ -2868,6 +2933,117 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t /*worker_id*/,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
+  if (!workers_.empty()) {
+    bool any_spilled = false;
+    for (const auto& w : workers_) {
+      total_input_rows_ += w->total_input_rows_;
+      filtered_input_rows_ += w->filtered_input_rows_;
+      int64_fast_key_rows_ += w->int64_fast_key_rows_;
+      any_spilled |= w->spilled_;
+    }
+    auto ensure_parent_partitioner = [&]() {
+      if (partitioner_ != nullptr) {
+        return;
+      }
+      RecursivePartitioner::Options opts;
+      opts.spill_store = &ctx->spill_store;
+      opts.memory_budget_bytes = budget_bytes_;
+      opts.grant = &ctx->grant;
+      const size_t gcnt = group_keys_.size();
+      partitioner_ = std::make_unique<RecursivePartitioner>(
+          opts, [gcnt](const Row& packed) -> uint64_t {
+            uint64_t h = 0x9e3779b97f4a7c15ULL;
+            for (size_t i = 0; i < gcnt && i < packed.Count(); ++i) {
+              h = (h << 7) | (h >> 57);
+              h ^= std::hash<Value>{}(packed[i]);
+              h *= 0x100000001b3ULL;
+            }
+            return h;
+          });
+      spilled_ = true;
+    };
+
+    if (!any_spilled) {
+      std::string blob;
+      for (auto& w : workers_) {
+        if (w->grant_cache_.has_value()) {
+          w->grant_cache_->ReleaseAll();
+        }
+        if (w->agg_table_ == nullptr || w->agg_table_->empty()) {
+          w.reset();
+          continue;
+        }
+        if (spilled_) {
+          RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+          w.reset();
+          continue;
+        }
+        for (size_t g = 0; g < w->agg_table_->size(); ++g) {
+          if (spilled_) {
+            w->flushed_groups_ = g;
+            RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+            break;
+          }
+          const Row& key = w->agg_table_->Key(g);
+          const size_t old_groups = agg_table_->size();
+          ASSIGN_OR_RETURN(size_t, dst_gid, agg_table_->FindOrCreate(key));
+          const bool inserted = (agg_table_->size() > old_groups);
+          for (size_t a = 0; a < aggregates_.size(); ++a) {
+            if (aggregates_[a] == nullptr) {
+              continue;
+            }
+            blob.clear();
+            ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, src_st,
+                             w->agg_table_->StateFor(g, a));
+            RETURN_IF_FAIL(src_st->SerializePartialState(&blob));
+            ASSIGN_OR_RETURN(relational_detail::AggregateAccumulator*, dst_st,
+                             agg_table_->StateFor(dst_gid, a));
+            std::string_view sv(blob);
+            RETURN_IF_FAIL(
+                dst_st->MergeSerializedPartialState(&sv, shapes_[a]));
+          }
+          if (inserted) {
+            const size_t group_cost =
+                EstimateRowMemoryBytes(key) +
+                (aggregates_.size() *
+                 (sizeof(relational_detail::AggregateAccumulator) + 16)) +
+                64;
+            mem_bytes_ += group_cost;
+            ProcessMemoryBudget::Global().RecordOperatorPeakBytes(mem_bytes_);
+            const bool grant_exhausted =
+                grant_cache_.has_value() && !grant_cache_->Reserve(group_cost);
+            if ((budget_bytes_ > 0 && mem_bytes_ > budget_bytes_ &&
+                 agg_table_->size() >= 2) ||
+                grant_exhausted) {
+              ensure_parent_partitioner();
+              RETURN_IF_FAIL(FlushPartialTableToPartitioner());
+            }
+          }
+        }
+        w.reset();
+      }
+      workers_.clear();
+    } else {
+      ensure_parent_partitioner();
+      for (auto& w : workers_) {
+        RETURN_IF_FAIL(w->FlushPartialTableInto(partitioner_.get()));
+        if (w->partitioner_ != nullptr) {
+          PartitionLeafSet w_leaves;
+          RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
+          w->partitioner_.reset();
+          for (size_t li = 0; li < w_leaves.leaves.size(); ++li) {
+            RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                &ctx->spill_store, w_leaves.leaves[li], [&](Row&& r) -> Status {
+                  return partitioner_->AddRow(std::move(r));
+                }));
+            w_leaves.DropLeaf(li);
+          }
+        }
+        w.reset();
+      }
+      workers_.clear();
+    }
+  }
   if (!spilled_) {
     if (!all_combinable_) {
       // P689: release each buffered row as its fold consumes it.  The

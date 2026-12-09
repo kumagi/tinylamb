@@ -851,5 +851,367 @@ TEST(PipelineP3aTest, SinklessQueryTakesZeroGrantAndRunsWhenPoolExhausted) {
   budget.ResetForTest(0);
 }
 
+TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
+  auto make_rows = [](size_t count) {
+    std::vector<Row> rows;
+    rows.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t k = static_cast<int64_t>((i * 37 + 13) % 97);
+      const int64_t v = static_cast<int64_t>(i % 500);
+      rows.emplace_back(std::vector<Value>{
+          Value(k), Value(v), Value("s_" + std::to_string(k % 19))});
+    }
+    return rows;
+  };
+  auto make_chunks = [&](size_t total_rows, size_t batch_size) {
+    const std::vector<Row> all = make_rows(total_rows);
+    std::vector<DataChunk> chunks;
+    for (size_t i = 0; i < all.size(); i += batch_size) {
+      DataChunk c;
+      const size_t end = std::min(all.size(), i + batch_size);
+      for (size_t j = i; j < end; ++j) {
+        c.Append(all[j]);
+      }
+      chunks.push_back(std::move(c));
+    }
+    return chunks;
+  };
+  auto canonical_rows = [](std::vector<Row> rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const Row& r : rows) {
+      out.push_back(r.ToString());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+
+  struct ResetSpillGuard {
+    ~ResetSpillGuard() {
+      ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+    }
+  } reset_spill;
+
+  for (const bool force_spill : {false, true}) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(force_spill);
+
+    // 1. OocSortSink (with FilterOp + ProjectOp)
+    auto run_sort = [&](size_t requested_dop, size_t* seen_workers,
+                        size_t* seen_dop) {
+      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
+                                                     "SortInput");
+      Expression pred = BinaryExpressionExp(
+          ColumnValueExp("v"), BinaryOperation::kGreaterThanEquals,
+          ConstantValueExp(Value(int64_t{50})));
+      auto filter = std::make_shared<FilterOp>(pred, schema);
+      EXPECT_TRUE(filter->IsParallelSafe());
+      std::vector<NamedExpression> proj_exprs;
+      proj_exprs.emplace_back("k", ColumnValueExp("k"));
+      proj_exprs.emplace_back("v", ColumnValueExp("v"));
+      auto project = std::make_shared<ProjectOp>(std::move(proj_exprs), schema);
+      EXPECT_TRUE(project->IsParallelSafe());
+
+      Schema proj_schema("p", {Column("k", ValueType::kInt64),
+                               Column("v", ValueType::kInt64)});
+      auto sink = std::make_shared<OocSortSink>(
+          std::vector<OocSortSink::KeySpec>{
+              OocSortSink::KeySpec{.expression = ColumnValueExp("k"),
+                                   .ascending = true},
+              OocSortSink::KeySpec{.expression = ColumnValueExp("v"),
+                                   .ascending = false}},
+          proj_schema, std::nullopt, 0, "ParallelSort");
+      EXPECT_TRUE(sink->SupportsParallelConsume());
+
+      PipelineGraph g;
+      g.output_schema = proj_schema;
+      g.requested_dop = requested_dop;
+      g.estimated_grant_bytes = size_t{16} << 20;
+      g.min_grant_bytes = size_t{1} << 20;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "SortStage",
+                                       .source = src,
+                                       .operators = {filter, project},
+                                       .sink = sink,
+                                       .output_binding = nullptr});
+
+      PipelineExecutor exec(nullptr, std::move(g));
+      std::vector<Row> out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      *seen_workers = sink->WorkerCount();
+      *seen_dop = exec.Metrics().effective_dop;
+      return out;
+    };
+
+    size_t sort_w1 = 0, sort_d1 = 0, sort_w4 = 0, sort_d4 = 0;
+    const std::vector<Row> sort_serial = run_sort(1, &sort_w1, &sort_d1);
+    const std::vector<Row> sort_parallel = run_sort(4, &sort_w4, &sort_d4);
+    EXPECT_EQ(sort_w1, 1U);
+    EXPECT_EQ(sort_d1, 1U);
+    EXPECT_GE(sort_w4, 2U);
+    EXPECT_GE(sort_d4, 2U);
+    ASSERT_EQ(sort_serial.size(), sort_parallel.size());
+    for (size_t i = 0; i < sort_serial.size(); ++i) {
+      EXPECT_EQ(sort_serial[i].ToString(), sort_parallel[i].ToString())
+          << "force_spill=" << force_spill << " idx=" << i;
+    }
+
+    // 2. OocDistinctSink
+    auto run_distinct = [&](size_t requested_dop, size_t* seen_workers,
+                            size_t* seen_dop) {
+      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
+                                                     "DistinctInput");
+      auto sink = std::make_shared<OocDistinctSink>(
+          schema, std::vector<slot_t>{0, 2}, "ParallelDistinct");
+      EXPECT_TRUE(sink->SupportsParallelConsume());
+
+      PipelineGraph g;
+      g.output_schema = schema;
+      g.requested_dop = requested_dop;
+      g.estimated_grant_bytes = size_t{16} << 20;
+      g.min_grant_bytes = size_t{1} << 20;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "DistinctStage",
+                                       .source = src,
+                                       .operators = {},
+                                       .sink = sink,
+                                       .output_binding = nullptr});
+
+      PipelineExecutor exec(nullptr, std::move(g));
+      std::vector<Row> out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      *seen_workers = sink->WorkerCount();
+      *seen_dop = exec.Metrics().effective_dop;
+      return out;
+    };
+
+    size_t dist_w1 = 0, dist_d1 = 0, dist_w4 = 0, dist_d4 = 0;
+    const std::vector<Row> dist_serial = run_distinct(1, &dist_w1, &dist_d1);
+    const std::vector<Row> dist_parallel = run_distinct(4, &dist_w4, &dist_d4);
+    EXPECT_GE(dist_w4, 2U);
+    EXPECT_GE(dist_d4, 2U);
+    // Distinct keys (k, s) must match 1-to-1 regardless of worker order.
+    auto extract_ks = [](const std::vector<Row>& rows) {
+      std::vector<std::string> out;
+      out.reserve(rows.size());
+      for (const Row& r : rows) {
+        out.push_back(r[0].AsString() + "|" + r[2].AsString());
+      }
+      std::sort(out.begin(), out.end());
+      return out;
+    };
+    EXPECT_EQ(extract_ks(dist_serial), extract_ks(dist_parallel))
+        << "force_spill=" << force_spill;
+
+    // 3. OocGroupAggSink
+    auto run_group_agg = [&](size_t requested_dop, size_t* seen_workers,
+                             size_t* seen_dop) {
+      auto src = std::make_shared<ChunkVectorSource>(make_chunks(2400, 64),
+                                                     "GroupAggInput");
+      Schema out_schema("g", {Column("k", ValueType::kInt64),
+                              Column("cnt", ValueType::kInt64),
+                              Column("sum_v", ValueType::kInt64)});
+      auto sink = std::make_shared<OocGroupAggSink>(
+          schema, std::vector<Expression>{ColumnValueExp("k")},
+          std::vector<Expression>{
+              AggregateExpressionExp(AggregationType::kCount,
+                                     ColumnValueExp("*")),
+              AggregateExpressionExp(AggregationType::kSum,
+                                     ColumnValueExp("v"))},
+          out_schema, "ParallelGroupAgg");
+      EXPECT_TRUE(sink->SupportsParallelConsume());
+
+      PipelineGraph g;
+      g.output_schema = out_schema;
+      g.requested_dop = requested_dop;
+      g.estimated_grant_bytes = size_t{16} << 20;
+      g.min_grant_bytes = size_t{1} << 20;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "GroupAggStage",
+                                       .source = src,
+                                       .operators = {},
+                                       .sink = sink,
+                                       .output_binding = nullptr});
+
+      PipelineExecutor exec(nullptr, std::move(g));
+      std::vector<Row> out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      *seen_workers = sink->WorkerCount();
+      *seen_dop = exec.Metrics().effective_dop;
+      return out;
+    };
+
+    size_t agg_w1 = 0, agg_d1 = 0, agg_w4 = 0, agg_d4 = 0;
+    const std::vector<Row> agg_serial = run_group_agg(1, &agg_w1, &agg_d1);
+    const std::vector<Row> agg_parallel = run_group_agg(4, &agg_w4, &agg_d4);
+    EXPECT_GE(agg_w4, 2U);
+    EXPECT_GE(agg_d4, 2U);
+    EXPECT_EQ(canonical_rows(agg_serial), canonical_rows(agg_parallel))
+        << "force_spill=" << force_spill;
+
+    // 4. OocHashBuildSink + OocAdaptiveHashProbeSource
+    auto run_hash_join = [&](size_t requested_dop, size_t* seen_workers,
+                             size_t* seen_dop) {
+      Schema left_s("l", {Column("lk", ValueType::kInt64),
+                          Column("lv", ValueType::kInt64)});
+      Schema right_s("r", {Column("rk", ValueType::kInt64),
+                           Column("rv", ValueType::kInt64)});
+      std::vector<DataChunk> build_chunks;
+      for (int64_t base = 0; base < 1600; base += 64) {
+        DataChunk c;
+        for (int64_t i = base; i < base + 64; ++i) {
+          c.Append(Row({Value(i % 200), Value(i)}));
+        }
+        build_chunks.push_back(std::move(c));
+      }
+      std::vector<DataChunk> probe_chunks;
+      for (int64_t base = 0; base < 400; base += 64) {
+        DataChunk c;
+        for (int64_t i = base; i < std::min<int64_t>(400, base + 64); ++i) {
+          c.Append(Row({Value(i % 250), Value(i * 10)}));
+        }
+        probe_chunks.push_back(std::move(c));
+      }
+
+      OocHashJoinSpec spec;
+      spec.left_cols = {0};
+      spec.right_cols = {0};
+      spec.left_schema = left_s;
+      spec.right_schema = right_s;
+      spec.kind = JoinKind::kInner;
+      spec.build_left = false;
+      spec.dynamic_filter = true;
+
+      auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+      auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "Build");
+      EXPECT_TRUE(build_sink->SupportsParallelConsume());
+      auto build_src = std::make_shared<ChunkVectorSource>(
+          std::move(build_chunks), "BuildInput");
+      auto probe_src = std::make_shared<ChunkVectorSource>(
+          std::move(probe_chunks), "ProbeInput");
+      auto join_src = std::make_shared<OocAdaptiveHashProbeSource>(
+          jctx, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "HashJoin");
+
+      PipelineGraph g;
+      g.output_schema = Schema(
+          "j",
+          {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64),
+           Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+      g.requested_dop = requested_dop;
+      g.estimated_grant_bytes = size_t{16} << 20;
+      g.min_grant_bytes = size_t{1} << 20;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "HashBuild",
+                                       .source = build_src,
+                                       .operators = {},
+                                       .sink = build_sink,
+                                       .output_binding = nullptr});
+      g.stages.push_back(PipelineStage{.id = 1,
+                                       .name = "HashProbe",
+                                       .source = join_src,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+
+      PipelineExecutor exec(nullptr, std::move(g));
+      std::vector<Row> out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+      *seen_workers = build_sink->WorkerCount();
+      *seen_dop = exec.Metrics().effective_dop;
+      return out;
+    };
+
+    size_t hj_w1 = 0, hj_d1 = 0, hj_w4 = 0, hj_d4 = 0;
+    const std::vector<Row> hj_serial = run_hash_join(1, &hj_w1, &hj_d1);
+    const std::vector<Row> hj_parallel = run_hash_join(4, &hj_w4, &hj_d4);
+    EXPECT_GE(hj_w4, 2U);
+    EXPECT_GE(hj_d4, 2U);
+    EXPECT_EQ(canonical_rows(hj_serial), canonical_rows(hj_parallel))
+        << "force_spill=" << force_spill;
+  }
+}
+
+TEST(PipelineP3aTest, ParallelBlockingStageStaysSerialForDistinctOnAndLimitOp) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto make_chunks = []() {
+    std::vector<DataChunk> chunks;
+    for (int64_t b = 0; b < 512; b += 64) {
+      DataChunk c;
+      for (int64_t i = b; i < b + 64; ++i) {
+        c.Append(Row({Value(i % 10), Value(i)}));
+      }
+      chunks.push_back(std::move(c));
+    }
+    return chunks;
+  };
+
+  // DISTINCT ON depends on input order -> must stay at dop=1.
+  {
+    auto src = std::make_shared<ChunkVectorSource>(make_chunks(), "Input");
+    auto sink = std::make_shared<OocDistinctSink>(
+        schema, std::vector<slot_t>{}, "DistinctOn",
+        std::vector<Expression>{ColumnValueExp("k")});
+    EXPECT_FALSE(sink->SupportsParallelConsume());
+
+    PipelineGraph g;
+    g.output_schema = schema;
+    g.requested_dop = 4;
+    g.estimated_grant_bytes = size_t{16} << 20;
+    g.min_grant_bytes = size_t{1} << 20;
+    g.stages.push_back(PipelineStage{.id = 0,
+                                     .name = "DistinctOnStage",
+                                     .source = src,
+                                     .operators = {},
+                                     .sink = sink,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> out = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(out.size(), 10U);
+    EXPECT_EQ(sink->WorkerCount(), 1U);
+    EXPECT_EQ(exec.Metrics().effective_dop, 1U);
+  }
+
+  // Stateful LimitOp in stage operators -> must stay at dop=1 even with a
+  // parallel-capable OocSortSink.
+  {
+    auto src = std::make_shared<ChunkVectorSource>(make_chunks(), "Input");
+    auto limit_op = std::make_shared<LimitOp>(25, 5, true);
+    EXPECT_FALSE(limit_op->IsParallelSafe());
+    auto sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{OocSortSink::KeySpec{
+            .expression = ColumnValueExp("v"), .ascending = true}},
+        schema, std::nullopt, 0, "SortAfterLimit");
+    EXPECT_TRUE(sink->SupportsParallelConsume());
+
+    PipelineGraph g;
+    g.output_schema = schema;
+    g.requested_dop = 4;
+    g.estimated_grant_bytes = size_t{16} << 20;
+    g.min_grant_bytes = size_t{1} << 20;
+    g.stages.push_back(PipelineStage{.id = 0,
+                                     .name = "LimitSortStage",
+                                     .source = src,
+                                     .operators = {limit_op},
+                                     .sink = sink,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> out = DrainExecutor(&exec);
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(out.size(), 25U);
+    EXPECT_EQ(out.front()[1].AsInt64(), 5);
+    EXPECT_EQ(out.back()[1].AsInt64(), 29);
+    EXPECT_EQ(sink->WorkerCount(), 1U);
+    EXPECT_EQ(exec.Metrics().effective_dop, 1U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
