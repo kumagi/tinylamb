@@ -36,6 +36,7 @@
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -2616,6 +2617,58 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     out_chunks->push_back(std::move(out_ch));
   };
 
+  // VLDB'26 SplitJoin skew-resilient heavy-bucket CSR compaction:
+  // When a single-int64 build side has duplicate heavy-hitter keys (len >= 16),
+  // compact those chains into a contiguous array so probing avoids pointer
+  // chasing through `next_in_bucket` and bulk-appends match spans.
+  std::vector<uint32_t> heavy_csr_rows;
+  std::vector<uint32_t> heavy_csr_off;
+  std::vector<uint32_t> heavy_csr_len;
+  if (mode == KeyMode::kSingleInt64 && !has_active_residuals &&
+      !want_build_nulls && !probe_outer_emit && n_build >= 64 &&
+      n_probe >= 256 && IsSplitJoinEnabled()) {
+    size_t distinct_keys = 0;
+    if (sharded) {
+      for (const auto& shard : int_shards) {
+        distinct_keys += shard.Size();
+      }
+    } else {
+      distinct_keys = int_map.Size();
+    }
+    if (distinct_keys < n_build && (n_build - distinct_keys) >= 16) {
+      std::vector<uint8_t> is_child(n_build, 0);
+      for (size_t b = 0; b < n_build; ++b) {
+        const uint32_t nxt = next_in_bucket[b];
+        if (nxt != kColumnarEmptyBucket) {
+          is_child[nxt] = 1;
+        }
+      }
+      constexpr uint32_t kHeavyBucketMinLen = 16;
+      for (size_t b = 0; b < n_build; ++b) {
+        if (is_child[b] != 0 || next_in_bucket[b] == kColumnarEmptyBucket) {
+          continue;
+        }
+        uint32_t len = 0;
+        for (uint32_t cur = static_cast<uint32_t>(b);
+             cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+          ++len;
+        }
+        if (len >= kHeavyBucketMinLen) {
+          if (heavy_csr_len.empty()) {
+            heavy_csr_off.assign(n_build, 0);
+            heavy_csr_len.assign(n_build, 0);
+          }
+          heavy_csr_off[b] = static_cast<uint32_t>(heavy_csr_rows.size());
+          heavy_csr_len[b] = len;
+          for (uint32_t cur = static_cast<uint32_t>(b);
+               cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+            heavy_csr_rows.push_back(cur);
+          }
+        }
+      }
+    }
+  }
+
   auto worker_fn = [&](size_t wid) {
     WorkerOutput& wout = worker_outputs[wid];
     SrcIntLeafCache probe_leaf_cache;
@@ -2782,6 +2835,18 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
                    bid = next_in_bucket[bid]) {
                 ++wout.comparisons;
               }
+            }
+          } else if (!has_active_residuals && !want_build_nulls &&
+                     !heavy_csr_len.empty() && heavy_csr_len[head] != 0) {
+            const uint32_t len = heavy_csr_len[head];
+            const uint32_t off = heavy_csr_off[head];
+            wout.comparisons += len;
+            matched = true;
+            match_p_rows.insert(match_p_rows.end(), len, pr);
+            match_b_ids.insert(match_b_ids.end(), heavy_csr_rows.data() + off,
+                               heavy_csr_rows.data() + off + len);
+            if (match_p_rows.size() >= kColumnarChunkRows) {
+              flush_matches();
             }
           } else {
             bool loaded_probe_res = false;

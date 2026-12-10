@@ -49,6 +49,7 @@
 #include "executor/detail/relational_rpt_transfer.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/scan_tuple_filter.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -7588,6 +7589,20 @@ run_zero_payload_first:
           break;
         }
       }
+    }
+  }
+
+  // VLDB'26 SplitJoin: execute cyclic 3-cliques (triangles) with light/heavy
+  // degree splitting over flat CSR indexes to avoid O(N^2) pairwise blowup.
+  if (!star_joined && all_inner_equi_sources && non_absorbed_count >= 3 &&
+      !deferred_probe_rel.has_value() && IsSplitJoinEnabled()) {
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, split_joined,
+        TryCyclicSplitJoin(context, relations, absorbed, predicates,
+                           join_residual, all_inner_equi_sources,
+                           non_absorbed_count));
+    if (split_joined.has_value()) {
+      star_joined = std::move(*split_joined);
     }
   }
 
