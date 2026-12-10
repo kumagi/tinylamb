@@ -2566,6 +2566,594 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     }
   }
 
+  // P4: Fused Collapsed Probe-Side Weight + Low-Cardinality Direct-Array
+  // GROUP BY LLVM-JIT fast path (supports both single shared dictionary and
+  // per-chunk multi-dictionary Insert/Compact VarChar join keys).
+  if (!fast_phase_b_done &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_COLLAPSED_PROBE_JIT") ==
+          nullptr &&
+      probe_rel.HasColumnarOnly() && !probe_rel.columnar->chunks.empty() &&
+      !is_int_join_key && join_type == JoinType::kInner &&
+      !left_outer_unit_weight && n_build_aggs == 0 && n_gkeys == 1 &&
+      direct_group_probe_cols[0].has_value() && !has_non_direct_probe_agg) {
+    using Spec = PaxCompressedJit::CollapsedProbeAggSpec;
+    using Args = PaxCompressedJit::CollapsedProbeAggArgs;
+    using Slot = PaxCompressedJit::CollapsedProbeAggSlot;
+    using CodeEnc = Spec::CodeEncoding;
+    using ValEnc = Spec::ValEncoding;
+
+    constexpr size_t kMaxDirectGroupDict = 4096;
+    const slot_t gk_col = *direct_group_probe_cols[0];
+    const Column& gk_schema_col = probe_rel.schema.GetColumn(gk_col);
+    const ValueType gk_type = gk_schema_col.Type();
+    bool eligible = (gk_type == ValueType::kVarChar) ||
+                    (gk_type == ValueType::kInt64 && !gk_schema_col.IsUnsigned());
+
+    std::vector<slot_t> count_star_ais;
+    std::vector<slot_t> sum_ais;
+    std::vector<slot_t> count_val_ais;
+    std::optional<slot_t> val_col;
+    if (eligible) {
+      for (const slot_t ai : probe_agg_indices) {
+        if (fusion->count_star[ai]) {
+          count_star_ais.push_back(ai);
+          continue;
+        }
+        if (!agg_direct_col[ai] ||
+            (agg_kinds[ai] != SimpleAggKind::kSum &&
+             agg_kinds[ai] != SimpleAggKind::kCount)) {
+          eligible = false;
+          break;
+        }
+        const slot_t vc = agg_local_col[ai];
+        const Column& vc_schema = probe_rel.schema.GetColumn(vc);
+        if (vc_schema.Type() != ValueType::kInt64 || vc_schema.IsUnsigned()) {
+          eligible = false;
+          break;
+        }
+        if (!val_col.has_value()) {
+          val_col = vc;
+        } else if (*val_col != vc) {
+          eligible = false;
+          break;
+        }
+        if (agg_kinds[ai] == SimpleAggKind::kSum) {
+          sum_ais.push_back(ai);
+        } else {
+          count_val_ais.push_back(ai);
+        }
+      }
+    }
+
+    const auto& chunks = probe_rel.columnar->chunks;
+    std::vector<const LSTableColumnDictionary*> unique_join_dicts;
+    std::unordered_map<const LSTableColumnDictionary*, size_t> join_dict_idx;
+    std::vector<const LSTableColumnDictionary*> unique_gk_dicts;
+    std::unordered_map<const LSTableColumnDictionary*, size_t> gk_dict_idx;
+    size_t total_unique_join_entries = 0;
+    bool has_any_non_empty_chunk = false;
+
+    if (eligible) {
+      for (const ColumnarChunk& ch : chunks) {
+        if (ch.rows == 0) {
+          continue;
+        }
+        has_any_non_empty_chunk = true;
+        const ColumnarColumn& jc = ch.columns[probe_key_col];
+        if (jc.type != ValueType::kVarChar) {
+          eligible = false;
+          break;
+        }
+        if (jc.encoding == ColumnarColumn::Encoding::kDictionary) {
+          if (jc.dict == nullptr) {
+            eligible = false;
+            break;
+          }
+          const bool j_u8 =
+              (jc.borrowed_dict_u8 != nullptr && jc.borrowed_count >= ch.rows);
+          const bool j_u32 = (!j_u8 && jc.dict_codes.size() >= ch.rows);
+          if (!j_u8 && !j_u32) {
+            eligible = false;
+            break;
+          }
+          if (join_dict_idx.emplace(jc.dict, unique_join_dicts.size()).second) {
+            unique_join_dicts.push_back(jc.dict);
+            total_unique_join_entries += jc.dict->StringEntryCount();
+          }
+        } else if (jc.encoding == ColumnarColumn::Encoding::kFlat) {
+          if (!jc.is_uniform || jc.strings.size() < ch.rows ||
+              (jc.has_null && jc.nulls.size() < ch.rows)) {
+            eligible = false;
+            break;
+          }
+        } else {
+          eligible = false;
+          break;
+        }
+
+        const ColumnarColumn& gc = ch.columns[gk_col];
+        if (gc.encoding != ColumnarColumn::Encoding::kDictionary ||
+            gc.dict == nullptr || gc.type != gk_type) {
+          eligible = false;
+          break;
+        }
+        const bool g_u8 =
+            (gc.borrowed_dict_u8 != nullptr && gc.borrowed_count >= ch.rows);
+        const bool g_u32 = (!g_u8 && gc.dict_codes.size() >= ch.rows);
+        if (!g_u8 && !g_u32) {
+          eligible = false;
+          break;
+        }
+        const size_t gn = (gk_type == ValueType::kVarChar)
+                              ? gc.dict->StringEntryCount()
+                              : gc.dict->IntEntryCount();
+        if (gn > kMaxDirectGroupDict) {
+          eligible = false;
+          break;
+        }
+        if (gk_dict_idx.emplace(gc.dict, unique_gk_dicts.size()).second) {
+          unique_gk_dicts.push_back(gc.dict);
+        }
+
+        if (val_col.has_value()) {
+          const ColumnarColumn& vc = ch.columns[*val_col];
+          if (vc.type != ValueType::kInt64 || vc.is_unsigned) {
+            eligible = false;
+            break;
+          }
+          switch (vc.encoding) {
+            case ColumnarColumn::Encoding::kFlat:
+              if (!vc.is_uniform || vc.ints.size() < ch.rows ||
+                  (vc.has_null && vc.nulls.size() < ch.rows)) {
+                eligible = false;
+              }
+              break;
+            case ColumnarColumn::Encoding::kFrameOfReference:
+              if ((vc.for_width != 0 && vc.for_width != 1 &&
+                   vc.for_width != 2 && vc.for_width != 4 &&
+                   vc.for_width != 8) ||
+                  (vc.for_width != 0 && vc.for_bytes == nullptr) ||
+                  (vc.has_null && vc.borrowed_nulls == nullptr)) {
+                eligible = false;
+              }
+              break;
+            case ColumnarColumn::Encoding::kDictionary: {
+              if (vc.dict == nullptr) {
+                eligible = false;
+                break;
+              }
+              const bool v_u8 = (vc.borrowed_dict_u8 != nullptr &&
+                                 vc.borrowed_count >= ch.rows);
+              const bool v_u32 = (!v_u8 && vc.dict_codes.size() >= ch.rows);
+              if (!v_u8 && !v_u32) {
+                eligible = false;
+              }
+              break;
+            }
+            case ColumnarColumn::Encoding::kConstant:
+              break;
+            default:
+              eligible = false;
+              break;
+          }
+          if (!eligible) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
+      const ColumnarChunk& ch0 = chunks[0];
+      std::fprintf(
+          stderr,
+          "[fusion] p4_collapsed: eligible=%d chunks=%zu jdicts=%zu gdicts=%zu "
+          "jentries=%zu total_probe=%zu ch0(j_enc=%d j_dict=%d g_enc=%d "
+          "g_dict=%d v_enc=%d)\n",
+          eligible ? 1 : 0, chunks.size(), unique_join_dicts.size(),
+          unique_gk_dicts.size(), total_unique_join_entries, total_probe,
+          static_cast<int>(ch0.columns[probe_key_col].encoding),
+          ch0.columns[probe_key_col].dict != nullptr ? 1 : 0,
+          static_cast<int>(ch0.columns[gk_col].encoding),
+          ch0.columns[gk_col].dict != nullptr ? 1 : 0,
+          val_col.has_value() ? static_cast<int>(ch0.columns[*val_col].encoding)
+                              : -1);
+    }
+
+    if (eligible && has_any_non_empty_chunk && !unique_gk_dicts.empty() &&
+        total_unique_join_entries <= total_probe + 4096) {
+      // Unify group-key dictionaries (zero-remap fast path when single dict).
+      const bool need_group_remap = (unique_gk_dicts.size() > 1);
+      std::vector<Value> global_gk_values;
+      std::vector<std::vector<uint32_t>> gk_remaps;
+      if (!need_group_remap) {
+        const LSTableColumnDictionary* d = unique_gk_dicts[0];
+        if (gk_type == ValueType::kVarChar) {
+          const size_t n = d->StringEntryCount();
+          global_gk_values.reserve(n);
+          for (size_t i = 0; i < n; ++i) {
+            global_gk_values.emplace_back(std::string(d->StringEntryAt(i)));
+          }
+        } else {
+          const auto ints = d->IntEntries();
+          global_gk_values.reserve(ints.size());
+          for (int64_t v : ints) {
+            global_gk_values.emplace_back(v);
+          }
+        }
+      } else {
+        gk_remaps.resize(unique_gk_dicts.size());
+        if (gk_type == ValueType::kVarChar) {
+          TransparentStringSlotMap unify_str;
+          for (size_t di = 0; di < unique_gk_dicts.size(); ++di) {
+            const LSTableColumnDictionary* d = unique_gk_dicts[di];
+            const size_t n = d->StringEntryCount();
+            gk_remaps[di].resize(n);
+            for (size_t c = 0; c < n; ++c) {
+              const std::string_view sv = d->StringEntryAt(c);
+              auto it = unify_str.find(sv);
+              if (it != unify_str.end()) {
+                gk_remaps[di][c] = it->second;
+              } else {
+                const uint32_t gid =
+                    static_cast<uint32_t>(global_gk_values.size());
+                if (gid >= kMaxDirectGroupDict) {
+                  eligible = false;
+                  break;
+                }
+                global_gk_values.emplace_back(std::string(sv));
+                unify_str.emplace(std::string(sv), gid);
+                gk_remaps[di][c] = gid;
+              }
+            }
+            if (!eligible) {
+              break;
+            }
+          }
+        } else {
+          FlatIntKeyMap<uint32_t> unify_int;
+          for (size_t di = 0; di < unique_gk_dicts.size(); ++di) {
+            const auto ints = unique_gk_dicts[di]->IntEntries();
+            gk_remaps[di].resize(ints.size());
+            for (size_t c = 0; c < ints.size(); ++c) {
+              const int64_t v = ints[c];
+              if (const uint32_t* found = unify_int.Find(v)) {
+                gk_remaps[di][c] = *found;
+              } else {
+                const uint32_t gid =
+                    static_cast<uint32_t>(global_gk_values.size());
+                if (gid >= kMaxDirectGroupDict) {
+                  eligible = false;
+                  break;
+                }
+                global_gk_values.emplace_back(v);
+                *unify_int.TryEmplace(v) = gid;
+                gk_remaps[di][c] = gid;
+              }
+            }
+            if (!eligible) {
+              break;
+            }
+          }
+        }
+      }
+
+      const uint32_t null_gid = static_cast<uint32_t>(global_gk_values.size());
+      const size_t total_slots = static_cast<size_t>(null_gid) + 1;
+      std::shared_ptr<QueryMemoryCharge> weights_charge;
+      bool weights_budget_ok = eligible;
+      if (eligible && total_unique_join_entries > 0) {
+        weights_charge = TryReserveQueryMemory(total_unique_join_entries *
+                                               sizeof(uint64_t));
+        weights_budget_ok = static_cast<bool>(weights_charge);
+      }
+      if (eligible && weights_budget_ok) {
+        // Pre-fuse `dict_weights[join_code] = collapsed_cnt[build_slot]` for
+        // every unique join dictionary in parallel.
+        std::vector<std::vector<uint64_t>> join_dict_weights(
+            unique_join_dicts.size());
+        for (size_t di = 0; di < unique_join_dicts.size(); ++di) {
+          const LSTableColumnDictionary* d = unique_join_dicts[di];
+          const size_t dict_n = d->StringEntryCount();
+          join_dict_weights[di].assign(dict_n, 0);
+          uint64_t* wdst = join_dict_weights[di].data();
+          const size_t dworkers =
+              ParallelWorkerCount(std::max<size_t>(1, dict_n / 4096));
+          if (d == probe_shared_dict && probe_dict_to_sid.size() == dict_n) {
+            const uint32_t* sids = probe_dict_to_sid.data();
+            const uint64_t* ccnt = collapsed_cnt.data();
+            RETURN_IF_FAIL(RunParallelTasks(dworkers, [&](size_t w) {
+              const size_t begin = (dict_n * w) / dworkers;
+              const size_t end = (dict_n * (w + 1)) / dworkers;
+              for (size_t code = begin; code < end; ++code) {
+                const uint32_t sid = sids[code];
+                if (sid != kAbsentSlot) {
+                  wdst[code] = ccnt[sid];
+                }
+              }
+            }));
+          } else {
+            const uint64_t* ccnt = collapsed_cnt.data();
+            RETURN_IF_FAIL(RunParallelTasks(dworkers, [&](size_t w) {
+              const size_t begin = (dict_n * w) / dworkers;
+              const size_t end = (dict_n * (w + 1)) / dworkers;
+              for (size_t code = begin; code < end; ++code) {
+                const std::string_view sv = d->StringEntryAt(code);
+                if (!page_url_slots.empty()) {
+                  uint32_t pid = 0;
+                  if (TryParseCanonicalPageUrl(sv, &pid, max_page_url_id)) {
+                    if (pid < page_url_slots.size() &&
+                        page_url_slots[pid] != kAbsentSlot) {
+                      wdst[code] = ccnt[page_url_slots[pid]];
+                    }
+                    continue;
+                  }
+                }
+                if (use_pack7_str) {
+                  if (auto p7 = PackShortString7(sv)) {
+                    auto it = pack7_key_to_slot.find(*p7);
+                    if (it != pack7_key_to_slot.end()) {
+                      wdst[code] = ccnt[it->second];
+                    }
+                  }
+                  continue;
+                }
+                auto it = str_key_to_slot.find(sv);
+                if (it != str_key_to_slot.end()) {
+                  wdst[code] = ccnt[it->second];
+                }
+              }
+            }));
+          }
+        }
+
+        const size_t nchunks = chunks.size();
+        const size_t cw = std::min(workers, std::max<size_t>(1, nchunks));
+        const bool want_sum = !sum_ais.empty();
+        const bool want_val_agg = want_sum || !count_val_ais.empty();
+        std::atomic<bool> jit_b_fallback{false};
+
+        RETURN_IF_FAIL(RunParallelTasks(cw, [&](size_t w) {
+          WorkerLocal& wl = locals[w];
+          std::vector<Slot> local_slots(total_slots);
+          std::vector<uint32_t> flat_sids;
+          const size_t cb = (nchunks * w) / cw;
+          const size_t ce = (nchunks * (w + 1)) / cw;
+          for (size_t ci = cb;
+               ci < ce && !jit_b_fallback.load(std::memory_order_relaxed);
+               ++ci) {
+            const ColumnarChunk& ch = chunks[ci];
+            if (ch.rows == 0) {
+              continue;
+            }
+            const ColumnarColumn& jc = ch.columns[probe_key_col];
+            const ColumnarColumn& gc = ch.columns[gk_col];
+            const size_t gdi = gk_dict_idx.at(gc.dict);
+
+            Spec spec;
+            Args args;
+            args.row_count = ch.rows;
+            args.slots = local_slots.data();
+
+            // Join key column (dictionary or flat VarChar -> L1 sid buffer).
+            if (jc.encoding == ColumnarColumn::Encoding::kDictionary) {
+              const size_t jdi = join_dict_idx.at(jc.dict);
+              if (jc.borrowed_dict_u8 != nullptr &&
+                  jc.borrowed_count >= ch.rows) {
+                spec.join_code_enc = CodeEnc::kU8Borrowed;
+                spec.join_has_null = jc.has_null;
+                spec.join_has_null_bitmap =
+                    (jc.has_null && jc.borrowed_nulls != nullptr);
+                args.join_codes = jc.borrowed_dict_u8;
+                args.join_nulls = jc.borrowed_nulls;
+              } else {
+                spec.join_code_enc = CodeEnc::kU32Vec;
+                spec.join_has_null = jc.has_null;
+                spec.join_has_null_bitmap = false;
+                args.join_codes = jc.dict_codes.data();
+              }
+              args.dict_weights = join_dict_weights[jdi].data();
+              args.join_dict_n =
+                  static_cast<uint32_t>(join_dict_weights[jdi].size());
+            } else {
+              flat_sids.resize(ch.rows);
+              uint32_t* sdst = flat_sids.data();
+              const std::string_view* strs = jc.strings.data();
+              const uint8_t* jnulls = jc.has_null ? jc.nulls.data() : nullptr;
+              const bool has_page_url = !page_url_slots.empty();
+              const uint32_t* page_slots = page_url_slots.data();
+              const size_t page_slots_n = page_url_slots.size();
+              for (size_t ri = 0; ri < ch.rows; ++ri) {
+                if (jnulls != nullptr && jnulls[ri] != 0) {
+                  sdst[ri] = ColumnarColumn::kNullDictCode;
+                  continue;
+                }
+                const std::string_view sv = strs[ri];
+                uint32_t sid = ColumnarColumn::kNullDictCode;
+                if (has_page_url) {
+                  uint32_t pid = 0;
+                  if (TryParseCanonicalPageUrl(sv, &pid, max_page_url_id)) {
+                    if (pid < page_slots_n && page_slots[pid] != kAbsentSlot) {
+                      sid = page_slots[pid];
+                    }
+                    sdst[ri] = sid;
+                    continue;
+                  }
+                }
+                if (use_pack7_str) {
+                  if (auto p7 = PackShortString7(sv)) {
+                    auto it = pack7_key_to_slot.find(*p7);
+                    if (it != pack7_key_to_slot.end()) {
+                      sid = it->second;
+                    }
+                  }
+                  sdst[ri] = sid;
+                  continue;
+                }
+                auto it = str_key_to_slot.find(sv);
+                if (it != str_key_to_slot.end()) {
+                  sid = it->second;
+                }
+                sdst[ri] = sid;
+              }
+              spec.join_code_enc = CodeEnc::kU32Vec;
+              spec.join_has_null = true;
+              spec.join_has_null_bitmap = false;
+              args.join_codes = flat_sids.data();
+              args.dict_weights = collapsed_cnt.data();
+              args.join_dict_n = static_cast<uint32_t>(collapsed_cnt.size());
+            }
+
+            // Group key column.
+            if (gc.borrowed_dict_u8 != nullptr &&
+                gc.borrowed_count >= ch.rows) {
+              spec.group_code_enc = CodeEnc::kU8Borrowed;
+              spec.group_has_null = gc.has_null;
+              spec.group_has_null_bitmap =
+                  (gc.has_null && gc.borrowed_nulls != nullptr);
+              args.group_codes = gc.borrowed_dict_u8;
+              args.group_nulls = gc.borrowed_nulls;
+            } else {
+              spec.group_code_enc = CodeEnc::kU32Vec;
+              spec.group_has_null = gc.has_null;
+              spec.group_has_null_bitmap = false;
+              args.group_codes = gc.dict_codes.data();
+            }
+            spec.group_has_remap = need_group_remap;
+            args.group_remap =
+                need_group_remap ? gk_remaps[gdi].data() : nullptr;
+            args.group_dict_n = static_cast<uint32_t>(
+                (gk_type == ValueType::kVarChar) ? gc.dict->StringEntryCount()
+                                                 : gc.dict->IntEntryCount());
+            args.null_gid = null_gid;
+
+            // Always track count_star so we detect active groups & matched rows.
+            spec.has_count_star = true;
+            spec.has_sum = want_sum;
+            spec.track_agg_count = want_val_agg;
+            spec.prefetch_dist = (ch.rows >= 32) ? 16U : 0U;
+
+            if (want_val_agg && val_col.has_value()) {
+              const ColumnarColumn& vc = ch.columns[*val_col];
+              switch (vc.encoding) {
+                case ColumnarColumn::Encoding::kFlat:
+                  spec.val_enc = ValEnc::kFlatI64;
+                  spec.val_has_null = vc.has_null;
+                  args.val_data = vc.ints.data();
+                  args.val_nulls = vc.has_null ? vc.nulls.data() : nullptr;
+                  break;
+                case ColumnarColumn::Encoding::kFrameOfReference:
+                  spec.val_enc = ValEnc::kForI64;
+                  spec.val_for_width = vc.for_width;
+                  spec.val_has_null = vc.has_null;
+                  args.val_data = vc.for_bytes;
+                  args.val_nulls = vc.has_null ? vc.borrowed_nulls : nullptr;
+                  args.val_for_base_or_const = vc.for_base;
+                  break;
+                case ColumnarColumn::Encoding::kDictionary: {
+                  const auto vints = vc.dict->IntEntries();
+                  if (vc.borrowed_dict_u8 != nullptr &&
+                      vc.borrowed_count >= ch.rows) {
+                    spec.val_enc = ValEnc::kDictI64U8;
+                    spec.val_has_null = vc.has_null;
+                    spec.val_has_null_bitmap =
+                        (vc.has_null && vc.borrowed_nulls != nullptr);
+                    args.val_data = vc.borrowed_dict_u8;
+                    args.val_nulls = vc.borrowed_nulls;
+                  } else {
+                    spec.val_enc = ValEnc::kDictI64U32;
+                    spec.val_has_null = vc.has_null;
+                    spec.val_has_null_bitmap = false;
+                    args.val_data = vc.dict_codes.data();
+                  }
+                  args.val_dict_ints = vints.data();
+                  args.val_dict_n = static_cast<uint32_t>(vints.size());
+                  break;
+                }
+                case ColumnarColumn::Encoding::kConstant:
+                  if (vc.const_is_null) {
+                    spec.val_enc = ValEnc::kNone;
+                    spec.has_sum = false;
+                    spec.track_agg_count = false;
+                  } else {
+                    spec.val_enc = ValEnc::kConstI64;
+                    spec.val_has_null = false;
+                    args.val_for_base_or_const = vc.const_int;
+                  }
+                  break;
+                default:
+                  jit_b_fallback.store(true, std::memory_order_relaxed);
+                  return;
+              }
+            }
+
+            if (!PaxCompressedJit::CollapsedProbeAggChunk(spec, args)) {
+              jit_b_fallback.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+
+          if (jit_b_fallback.load(std::memory_order_relaxed)) {
+            return;
+          }
+
+          // Materialize non-empty direct slots into WorkerLocal for standard
+          // merge + FinishAggSlot + projection emission.
+          for (size_t gid = 0; gid < total_slots; ++gid) {
+            const Slot& sl = local_slots[gid];
+            if (sl.count_star == 0) {
+              continue;
+            }
+            wl.matched_comparisons += sl.count_star;
+            const size_t local_gi = wl.group_keys.size();
+            if (gid == null_gid) {
+              wl.group_keys.push_back({Value()});
+            } else {
+              wl.group_keys.push_back({global_gk_values[gid]});
+            }
+            wl.flat_group_aggs.resize((local_gi + 1) * n_aggs);
+            if (!charge_worker_groups(wl)) {
+              jit_b_fallback.store(true, std::memory_order_relaxed);
+              return;
+            }
+            AggSlotState* dst = wl.flat_group_aggs.data() + (local_gi * n_aggs);
+            for (const slot_t ai : count_star_ais) {
+              dst[ai].count = sl.count_star;
+            }
+            for (const slot_t ai : count_val_ais) {
+              dst[ai].count = sl.agg_count;
+            }
+            for (const slot_t ai : sum_ais) {
+              if (sl.agg_count > 0) {
+                dst[ai].numeric_mode = 1;
+                dst[ai].count = sl.agg_count;
+                dst[ai].sum_i128 = static_cast<platform::Int128>(sl.sum_i128);
+                dst[ai].pos_i128 = static_cast<platform::Int128>(sl.pos_i128);
+                dst[ai].neg_i128 = static_cast<platform::Int128>(sl.neg_i128);
+              }
+            }
+          }
+        }));
+
+        if (!jit_b_fallback.load(std::memory_order_relaxed)) {
+          fast_phase_b_done = true;
+        } else {
+          for (const WorkerLocal& wl : locals) {
+            if (wl.invalid) {
+              return std::optional<Relation>{};
+            }
+          }
+          for (WorkerLocal& wl : locals) {
+            wl.group_keys.clear();
+            wl.flat_group_aggs.clear();
+            wl.null_group_idx = kAbsentSlot;
+            wl.matched_comparisons = 0;
+          }
+        }
+      }
+    }
+  }
+
   if (!fast_phase_b_done) {
     RETURN_IF_FAIL(ParallelForEachRelationEntryRange(
         probe_rel, workers, [&](size_t w, auto&& iter_fn) {
@@ -7340,9 +7928,11 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregate(
   return std::optional<Relation>(result_or.MoveValue());
 }
 
-StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
+namespace {
+
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     TransactionContext& context, const Table& fact_table,
-    const std::shared_ptr<const TlcsFile>& fact_tlcs, size_t fact_idx,
+    const TlcsFile* fact_tlcs, const LSTableStore* fact_store, size_t fact_idx,
     const std::vector<Expression>& fact_local_preds,
     const std::vector<Relation>& relations,
     const std::vector<uint8_t>& absorbed,
@@ -7351,10 +7941,15 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   constexpr size_t kMaxStarAggs = PaxCompressedJit::Star2DimAggSpec::kMaxAggs;
   constexpr size_t kMaxStarDims =
       2 + PaxCompressedJit::Star2DimAggSpec::kMaxExtraDims;
-  if (fact_tlcs == nullptr || fact_tlcs->BlockCount() == 0 ||
-      fact_tlcs->TotalRows() == 0 || fusion == nullptr || !fusion->eligible ||
-      fusion->fired || fusion->aggregates.empty() ||
-      fusion->aggregates.size() > kMaxStarAggs ||
+  const bool use_tlcs = (fact_tlcs != nullptr);
+  const bool use_ls = (!use_tlcs && fact_store != nullptr);
+  if ((!use_tlcs && !use_ls) ||
+      (use_tlcs &&
+       (fact_tlcs->BlockCount() == 0 || fact_tlcs->TotalRows() == 0)) ||
+      (use_ls && (fact_store->blocks.empty() || fact_store->total_rows == 0 ||
+                  fact_store->is_block_lazy)) ||
+      fusion == nullptr || !fusion->eligible || fusion->fired ||
+      fusion->aggregates.empty() || fusion->aggregates.size() > kMaxStarAggs ||
       fusion->rollup_count_distribution || fusion->anti_unmatched_only ||
       outer != nullptr || !ctes.empty()) {
     return std::optional<Relation>{};
@@ -7382,7 +7977,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     active_rels.push_back(i);
   }
   const size_t n_active = active_rels.size();
-  if (n_active < 3 || n_active > 1 + kMaxStarDims) {
+  if (n_active < 2 || n_active > 1 + kMaxStarDims) {
     return std::optional<Relation>{};
   }
   const size_t n_dims = n_active - 1;
@@ -7501,13 +8096,16 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     return std::nullopt;
   };
 
-  // All group keys must come from the dimension tables (any number of keys
-  // per dimension, e.g. (d_year) + (i_brand, i_brand_id), or single dim
-  // (i_item_id) in DS_Q07).
+  // Group keys may come from dimension tables plus at most one dense
+  // INT64/DATE fact column (e.g. BigBench B3 `s.region, i.category, ss.yr` or
+  // B5 `ss.yr`).
   const size_t n_gkeys = fusion->group_keys.size();
   if (n_gkeys == 0) {
     return std::optional<Relation>{};
   }
+  bool has_fact_gkey = false;
+  slot_t fact_gkey_col = 0;
+  ValueType fact_gkey_type = ValueType::kInt64;
   for (size_t k = 0; k < n_gkeys; ++k) {
     if (!fusion->group_keys[k] ||
         fusion->group_keys[k]->Type() != TypeTag::kColumnValue) {
@@ -7515,8 +8113,22 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     }
     auto res = resolve_to_ar_col(
         fusion->group_keys[k]->AsColumnValue().GetColumnName());
-    if (!res.has_value() || res->first == fact_ar) {
+    if (!res.has_value()) {
       return std::optional<Relation>{};
+    }
+    if (res->first == fact_ar) {
+      if (has_fact_gkey) {
+        return std::optional<Relation>{};
+      }
+      const Column& fgc = fact_table.GetSchema().GetColumn(res->second);
+      if (fgc.IsUnsigned() ||
+          (fgc.Type() != ValueType::kInt64 && fgc.Type() != ValueType::kDate)) {
+        return std::optional<Relation>{};
+      }
+      has_fact_gkey = true;
+      fact_gkey_col = res->second;
+      fact_gkey_type = fgc.Type();
+      continue;
     }
     DimEdge& de = dims[ar_to_dim[res->first]];
     de.gkey_indices.push_back(k);
@@ -7631,40 +8243,134 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   }
 
   // Fast block-0 encoding feasibility check BEFORE building dimension LUTs,
-  // RuntimeFilters, ZoneMap scans, or WorkerAgg accumulators: avoids wasting
-  // hundreds of milliseconds when the fact TLCS uses Zstd/Plain encodings that
-  // `TryGetMmapPaxNativeColumn` cannot consume directly (e.g. TPC-DS SF=100
-  // Q7/Q36 on legacy Zstd double columns).
+  // RuntimeFilters, ZoneMap scans, or WorkerAgg accumulators.
   {
-    auto dg0_or = fact_tlcs->GetDirGroup(0);
-    if (!dg0_or.HasValue() || dg0_or.Value()->blocks.empty()) {
-      return std::optional<Relation>{};
-    }
-    const auto& blk0_cols = dg0_or.Value()->blocks[0].columns;
-    auto col_enc_supported = [&](slot_t col) -> bool {
-      if (col >= blk0_cols.size()) {
+    auto check_col_needed = [&](auto&& col_enc_supported) -> bool {
+      for (const DimEdge& de : dims) {
+        if (!col_enc_supported(de.fact_col)) {
+          return false;
+        }
+      }
+      for (size_t ai = 0; ai < n_aggs; ++ai) {
+        if (pax_agg_kind[ai] != 0 && !col_enc_supported(agg_fact_cols[ai])) {
+          return false;
+        }
+      }
+      if (has_local_range && !col_enc_supported(local_range_col)) {
         return false;
       }
-      const auto& cm = blk0_cols[col];
-      if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric ||
-          cm.encoding == TlcsColumnEncoding::kFor) {
-        return true;
+      if (has_fact_gkey && !col_enc_supported(fact_gkey_col)) {
+        return false;
       }
-      return cm.encoding == TlcsColumnEncoding::kNarrowDict &&
-             cm.type != ValueType::kDouble;
+      return true;
     };
-    for (const DimEdge& de : dims) {
-      if (!col_enc_supported(de.fact_col)) {
+    if (use_tlcs) {
+      auto dg0_or = fact_tlcs->GetDirGroup(0);
+      if (!dg0_or.HasValue() || dg0_or.Value()->blocks.empty()) {
+        return std::optional<Relation>{};
+      }
+      const auto& blk0_cols = dg0_or.Value()->blocks[0].columns;
+      auto col_enc_supported = [&](slot_t col) -> bool {
+        if (col >= blk0_cols.size()) {
+          return false;
+        }
+        const auto& cm = blk0_cols[col];
+        if (cm.encoding == TlcsColumnEncoding::kPaxNativeNumeric ||
+            cm.encoding == TlcsColumnEncoding::kFor) {
+          return true;
+        }
+        return cm.encoding == TlcsColumnEncoding::kNarrowDict &&
+               cm.type != ValueType::kDouble;
+      };
+      if (!check_col_needed(col_enc_supported)) {
+        return std::optional<Relation>{};
+      }
+    } else {
+      const auto& blk0 = fact_store->blocks[0];
+      auto col_enc_supported = [&](slot_t col) -> bool {
+        if (!fact_store->HasColumn(col) || col >= blk0.columns.size()) {
+          return false;
+        }
+        const auto& cb = blk0.columns[col];
+        if (cb.HasRawIntCells() || !cb.pax_native_bytes.empty()) {
+          return true;
+        }
+        if (cb.dict != nullptr &&
+            (cb.is_const_code || !cb.dict_codes.empty()) &&
+            cb.type != ValueType::kDouble) {
+          return true;
+        }
+        return cb.for_width == 0 || !cb.for_bytes.empty();
+      };
+      if (!check_col_needed(col_enc_supported)) {
         return std::optional<Relation>{};
       }
     }
-    for (size_t ai = 0; ai < n_aggs; ++ai) {
-      if (pax_agg_kind[ai] != 0 && !col_enc_supported(agg_fact_cols[ai])) {
-        return std::optional<Relation>{};
+  }
+
+  // Determine dense [fact_gkey_min, fact_gkey_min + fact_gkey_span) range for
+  // an optional INT64/DATE fact-column GROUP BY key.
+  constexpr size_t kMaxDenseGroups = 131072;
+  bool fact_gkey_same_as_local_range = false;
+  int64_t fact_gkey_min = 0;
+  uint64_t fact_gkey_span = 0;
+  if (has_fact_gkey) {
+    bool has_syn = false;
+    bool syn_has_null = true;
+    int64_t syn_min = std::numeric_limits<int64_t>::max();
+    int64_t syn_max = std::numeric_limits<int64_t>::min();
+    if (use_tlcs) {
+      if (fact_tlcs->HasColumnSynopses() &&
+          fact_gkey_col < fact_tlcs->ColumnSynopses().size()) {
+        const auto& syn = fact_tlcs->ColumnSynopses()[fact_gkey_col];
+        has_syn = true;
+        syn_has_null = syn.has_null;
+        syn_min = syn.min_int;
+        syn_max = syn.max_int;
+      }
+    } else {
+      if (fact_gkey_col < fact_store->column_min_int.size() &&
+          fact_gkey_col < fact_store->column_max_int.size() &&
+          fact_gkey_col < fact_store->column_has_null.size()) {
+        has_syn = true;
+        syn_has_null = (fact_store->column_has_null[fact_gkey_col] != 0);
+        syn_min = fact_store->column_min_int[fact_gkey_col];
+        syn_max = fact_store->column_max_int[fact_gkey_col];
       }
     }
-    if (has_local_range && !col_enc_supported(local_range_col)) {
-      return std::optional<Relation>{};
+    if (has_local_range && local_range_col == fact_gkey_col) {
+      fact_gkey_same_as_local_range = true;
+      int64_t fgk_lo = local_lo;
+      int64_t fgk_hi = local_hi;
+      if (has_syn && syn_min <= syn_max) {
+        fgk_lo = std::max(fgk_lo, syn_min);
+        fgk_hi = std::min(fgk_hi, syn_max);
+      }
+      if (fgk_lo > fgk_hi) {
+        fact_gkey_min = local_lo;
+        fact_gkey_span = 1;
+      } else {
+        const uint64_t diff =
+            static_cast<uint64_t>(fgk_hi) - static_cast<uint64_t>(fgk_lo);
+        if (diff >= kMaxDenseGroups) {
+          return std::optional<Relation>{};
+        }
+        fact_gkey_min = fgk_lo;
+        fact_gkey_span = diff + 1ULL;
+      }
+    } else {
+      // Without a local range filter on the fact group key, SQL GROUP BY must
+      // preserve NULL groups, so require non-null synopsis and dense bounds.
+      if (!has_syn || syn_has_null || syn_min > syn_max) {
+        return std::optional<Relation>{};
+      }
+      const uint64_t diff =
+          static_cast<uint64_t>(syn_max) - static_cast<uint64_t>(syn_min);
+      if (diff >= kMaxDenseGroups) {
+        return std::optional<Relation>{};
+      }
+      fact_gkey_min = syn_min;
+      fact_gkey_span = diff + 1ULL;
     }
   }
 
@@ -7673,7 +8379,6 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   // contributing group keys).
   constexpr size_t kMaxSmallDimRows = 250000;
   constexpr uint64_t kMaxSmallDimSpan = 4000000;
-  constexpr size_t kMaxDenseGroups = 131072;
   constexpr uint32_t kAbsent = PaxCompressedJit::Star2DimAggSpec::kAbsentSlot;
   for (DimEdge& de : dims) {
     const Relation& drel = relations[active_rels[de.dim_ar]];
@@ -7842,9 +8547,12 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   });
 
   // Compute per-dimension group cardinalities, strides, and total dense groups.
+  // When a dense fact-column GROUP BY key is present, assign it the innermost
+  // stride (`fact_gkey_stride = 1`).
   std::vector<size_t> cards(n_dims, 1);
   std::vector<size_t> strides(n_dims, 1);
-  size_t dense_total_groups = 1;
+  size_t dense_total_groups = has_fact_gkey ? static_cast<size_t>(fact_gkey_span) : 1;
+  constexpr uint32_t kFactGkeyStride = 1;
   for (size_t di = n_dims; di-- > 0;) {
     const size_t c = dims[dim_order[di]].unique_gkey_tuples.size();
     if (c == 0 || dense_total_groups > kMaxDenseGroups / c) {
@@ -7880,17 +8588,50 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   // Pre-filter blocks by ZoneMap so contiguous date-sorted ranges (e.g.
   // DS_Q07 `d_year=2000` ~175 blocks, DS_Q52 `d_moy=11` ~18 blocks) are split
   // evenly across ALL worker threads instead of starving 6-7 idle threads!
-  const uint32_t total_blocks = fact_tlcs->BlockCount();
+  const uint32_t total_blocks =
+      use_tlcs ? fact_tlcs->BlockCount()
+               : static_cast<uint32_t>(fact_store->blocks.size());
   std::vector<uint32_t> active_blocks;
   active_blocks.reserve(total_blocks);
   for (uint32_t b = 0; b < total_blocks; ++b) {
     bool block_ok = true;
-    for (size_t di = 0; di < n_dims; ++di) {
-      if (!fact_tlcs->BlockMatchesZoneMaps(
-              b, (di == 0 && !local_peeks.empty()) ? &local_peeks : nullptr,
-              rf_ptrs[di].get(), dims[dim_order[di]].fact_col)) {
+    if (use_tlcs) {
+      for (size_t di = 0; di < n_dims; ++di) {
+        if (!fact_tlcs->BlockMatchesZoneMaps(
+                b, (di == 0 && !local_peeks.empty()) ? &local_peeks : nullptr,
+                rf_ptrs[di].get(), dims[dim_order[di]].fact_col)) {
+          block_ok = false;
+          break;
+        }
+      }
+    } else {
+      const auto& blk = fact_store->blocks[b];
+      if (blk.row_count == 0) {
         block_ok = false;
-        break;
+      } else {
+        if (has_local_range) {
+          if (local_lo > local_hi) {
+            block_ok = false;
+          } else if (local_range_col < blk.columns.size()) {
+            const auto& cb = blk.columns[local_range_col];
+            if (cb.has_min_max &&
+                (cb.max_int < local_lo || cb.min_int > local_hi)) {
+              block_ok = false;
+            }
+          }
+        }
+        for (size_t di = 0; block_ok && di < n_dims; ++di) {
+          const DimEdge& de = dims[dim_order[di]];
+          if (de.fact_col < blk.columns.size()) {
+            const auto& cb = blk.columns[de.fact_col];
+            const int64_t max_pk =
+                de.min_pk + static_cast<int64_t>(de.span - 1ULL);
+            if (cb.has_min_max &&
+                (cb.max_int < de.min_pk || cb.min_int > max_pk)) {
+              block_ok = false;
+            }
+          }
+        }
       }
     }
     if (block_ok) {
@@ -7983,49 +8724,110 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     }
 
     // Slots: [0..kMaxStarDims) = dims, [kMaxStarDims] = local_range,
-    //        [kMaxStarDims+1 .. kMaxStarDims+kMaxStarAggs] = aggs.
-    constexpr size_t kMaxCols = kMaxStarDims + 1 + kMaxStarAggs;
+    //        [kMaxStarDims+1] = fact_gkey,
+    //        [kMaxStarDims+2 .. kMaxStarDims+1+kMaxStarAggs] = aggs.
+    constexpr size_t kMaxCols = kMaxStarDims + 2 + kMaxStarAggs;
     std::array<TlcsFile::MmapPaxNativeColumn, kMaxCols> mcols;
     std::array<std::vector<uint8_t>, kMaxCols> d_scratch;
     std::array<std::vector<uint8_t>, kMaxCols> n_scratch;
     TlcsFile::MmapReadContext read_ctx;
+
+    auto bind_block_col = [&](uint32_t b, slot_t col, size_t slot_i,
+                              uint32_t expected_rc,
+                              PaxCompressedJit::CompressedColRef* out) -> bool {
+      if (use_tlcs) {
+        if (!fact_tlcs->TryGetMmapPaxNativeColumn(b, col, &mcols[slot_i],
+                                                  &d_scratch[slot_i],
+                                                  &n_scratch[slot_i],
+                                                  &read_ctx)) {
+          return false;
+        }
+        *out = to_col_ref(mcols[slot_i]);
+        return true;
+      }
+      const auto& blk = fact_store->blocks[b];
+      if (col >= blk.columns.size()) {
+        return false;
+      }
+      const auto& cb = blk.columns[col];
+      PaxCompressedJit::CompressedColRef ref;
+      ref.has_null = cb.has_null;
+      ref.nulls_bytes = cb.Nulls();
+      if (cb.HasRawIntCells() && cb.int_cells.size() == expected_rc) {
+        ref.kind = PaxCompressedJit::CompressedColRef::Kind::kFlatI64;
+        ref.raw_bytes = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(cb.int_cells.data()),
+            cb.int_cells.size() * sizeof(int64_t));
+      } else if (!cb.pax_native_bytes.empty()) {
+        ref.kind = PaxCompressedJit::CompressedColRef::Kind::kPaxNative;
+        ref.raw_bytes = cb.pax_native_bytes;
+      } else if (cb.dict != nullptr &&
+                 (cb.is_const_code || cb.dict_codes.size() == expected_rc) &&
+                 cb.type != ValueType::kDouble) {
+        ref.kind = PaxCompressedJit::CompressedColRef::Kind::kNarrowDict;
+        auto ent = cb.dict->IntEntries();
+        ref.dict_entries = ent.data();
+        ref.dict_size = ent.size();
+        ref.raw_bytes = cb.dict_codes;
+        ref.is_const_code = cb.is_const_code;
+        ref.const_code = static_cast<uint8_t>(cb.const_code);
+      } else if (cb.for_width == 0 ||
+                 cb.for_bytes.size() ==
+                     static_cast<size_t>(expected_rc) * cb.for_width) {
+        ref.kind = PaxCompressedJit::CompressedColRef::Kind::kFor;
+        ref.for_width = cb.for_width;
+        ref.for_base = cb.for_base;
+        ref.raw_bytes = cb.for_bytes;
+      } else {
+        return false;
+      }
+      *out = ref;
+      return true;
+    };
 
     for (size_t bi = i_begin; bi < i_end; ++bi) {
       const uint32_t b = active_blocks[bi];
       if (failed.load(std::memory_order_relaxed)) {
         return Status::kSuccess;
       }
+      uint32_t rc = use_tlcs ? 0U : fact_store->blocks[b].row_count;
+      std::array<PaxCompressedJit::CompressedColRef, kMaxStarDims> dim_refs{};
       for (size_t di = 0; di < n_dims; ++di) {
-        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
-                b, dims[dim_order[di]].fact_col, &mcols[di], &d_scratch[di],
-                &n_scratch[di], &read_ctx)) {
+        if (!bind_block_col(b, dims[dim_order[di]].fact_col, di, rc,
+                            &dim_refs[di])) {
           failed.store(true, std::memory_order_relaxed);
           return Status::kSuccess;
         }
       }
-      const uint32_t rc = mcols[0].row_count;
+      if (use_tlcs) {
+        rc = mcols[0].row_count;
+      }
       if (rc == 0) continue;
 
       PaxCompressedJit::Star2DimAggSpec spec;
       const DimEdge& de0 = dims[dim_order[0]];
-      spec.fk0 = to_col_ref(mcols[0]);
+      spec.fk0 = dim_refs[0];
       spec.min0 = de0.min_pk;
       spec.span0 = de0.span;
       spec.lut0 = luts[0].empty() ? nullptr : luts[0].data();
       spec.bits0 = luts[0].empty() ? de0.dense_bits.data() : nullptr;
 
-      const DimEdge& de1 = dims[dim_order[1]];
-      spec.fk1 = to_col_ref(mcols[1]);
-      spec.min1 = de1.min_pk;
-      spec.span1 = de1.span;
-      spec.lut1 = luts[1].empty() ? nullptr : luts[1].data();
-      spec.bits1 = luts[1].empty() ? de1.dense_bits.data() : nullptr;
+      spec.has_dim1 = (n_dims >= 2);
+      if (n_dims >= 2) {
+        const DimEdge& de1 = dims[dim_order[1]];
+        spec.fk1 = dim_refs[1];
+        spec.min1 = de1.min_pk;
+        spec.span1 = de1.span;
+        spec.lut1 = luts[1].empty() ? nullptr : luts[1].data();
+        spec.bits1 = luts[1].empty() ? de1.dense_bits.data() : nullptr;
+      }
 
-      spec.num_extra_dims = static_cast<uint32_t>(n_dims - 2);
+      spec.num_extra_dims =
+          (n_dims > 2) ? static_cast<uint32_t>(n_dims - 2) : 0U;
       for (size_t di = 2; di < n_dims; ++di) {
         const DimEdge& dei = dims[dim_order[di]];
         auto& ed = spec.extra_dims[di - 2];
-        ed.fk = to_col_ref(mcols[di]);
+        ed.fk = dim_refs[di];
         ed.min_pk = dei.min_pk;
         ed.span = dei.span;
         ed.lut = luts[di].empty() ? nullptr : luts[di].data();
@@ -8036,30 +8838,39 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
       spec.local_range_same_as_agg0 = local_same_as_agg0;
       spec.local_lo = local_lo;
       spec.local_hi = local_hi;
+      spec.has_fact_gkey = has_fact_gkey;
+      spec.fact_gkey_same_as_local_range = fact_gkey_same_as_local_range;
+      spec.fact_gkey_min = fact_gkey_min;
+      spec.fact_gkey_span = fact_gkey_span;
+      spec.fact_gkey_stride = kFactGkeyStride;
       spec.num_aggs = static_cast<uint32_t>(n_aggs);
       spec.agg_kind = pax_agg_kind;
       spec.dense_groups = static_cast<uint32_t>(dense_total_groups);
 
       if (has_local_range && !local_same_as_agg0) {
         constexpr size_t kLocSlot = kMaxStarDims;
-        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
-                b, local_range_col, &mcols[kLocSlot], &d_scratch[kLocSlot],
-                &n_scratch[kLocSlot], &read_ctx)) {
+        if (!bind_block_col(b, local_range_col, kLocSlot, rc,
+                            &spec.local_range_col)) {
           failed.store(true, std::memory_order_relaxed);
           return Status::kSuccess;
         }
-        spec.local_range_col = to_col_ref(mcols[kLocSlot]);
+      }
+      if (has_fact_gkey && !fact_gkey_same_as_local_range) {
+        constexpr size_t kFgkSlot = kMaxStarDims + 1;
+        if (!bind_block_col(b, fact_gkey_col, kFgkSlot, rc,
+                            &spec.fact_gkey_col)) {
+          failed.store(true, std::memory_order_relaxed);
+          return Status::kSuccess;
+        }
       }
       for (size_t ai = 0; ai < n_aggs; ++ai) {
         if (pax_agg_kind[ai] == 0) continue;
-        const size_t slot_i = kMaxStarDims + 1 + ai;
-        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
-                b, agg_fact_cols[ai], &mcols[slot_i], &d_scratch[slot_i],
-                &n_scratch[slot_i], &read_ctx)) {
+        const size_t slot_i = kMaxStarDims + 2 + ai;
+        if (!bind_block_col(b, agg_fact_cols[ai], slot_i, rc,
+                            &spec.agg_cols[ai])) {
           failed.store(true, std::memory_order_relaxed);
           return Status::kSuccess;
         }
-        spec.agg_cols[ai] = to_col_ref(mcols[slot_i]);
       }
 
       if (!PaxCompressedJit::FusedStar2DimAggBlock(rc, spec, &st)) {
@@ -8090,6 +8901,17 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
           full_active_schema.GetColumn(ar_schema_offset[de.dim_ar] + dc));
     }
   }
+  size_t fact_gkey_compact_slot = SIZE_MAX;
+  if (has_fact_gkey) {
+    fact_gkey_compact_slot = compact_cols.size();
+    compact_cols.push_back(full_active_schema.GetColumn(
+        ar_schema_offset[fact_ar] + fact_gkey_col));
+  }
+  auto make_fact_gkey_val = [&](size_t fgk_off) -> Value {
+    const int64_t v = fact_gkey_min + static_cast<int64_t>(fgk_off);
+    return (fact_gkey_type == ValueType::kDate) ? Value::DateFromDays(v)
+                                                : Value(v);
+  };
   const Schema compact_gkey_schema("star_gkey", std::move(compact_cols));
   const bool use_compact_rep =
       fusion->having == nullptr &&
@@ -8132,6 +8954,7 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   if (use_compact_rep && fusion->output_sink == nullptr) {
     struct DirectOutItem {
       bool is_agg{false};
+      bool is_fact_gkey{false};
       size_t dim_i{0};
       size_t key_j{0};
       size_t agg_i{0};
@@ -8162,6 +8985,11 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
         if (!off.has_value()) {
           map_ok = false;
           break;
+        }
+        if (has_fact_gkey &&
+            static_cast<size_t>(*off) == fact_gkey_compact_slot) {
+          out_map.push_back(DirectOutItem{.is_fact_gkey = true});
+          continue;
         }
         bool found_slot = false;
         for (size_t di = 0; di < n_dims && !found_slot; ++di) {
@@ -8244,6 +9072,8 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
             if (!FinishAggSlot(merged[ai], agg_kinds[ai], &cell)) {
               return std::optional<Relation>{};
             }
+          } else if (out_map[ci].is_fact_gkey) {
+            cell = make_fact_gkey_val(rem);
           } else {
             const size_t di = out_map[ci].dim_i;
             const DimEdge& de = dims[dim_order[di]];
@@ -8283,9 +9113,10 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
       fusion->fired = true;
       if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
         (void)std::fprintf(stderr,
-                           "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                           "[afj] direct_%s_star_jit fired dims=%zu aggs=%zu "
                            "blocks=%zu/%u groups=%zu matched=%llu\n",
-                           n_dims, n_aggs, active_blocks.size(), total_blocks,
+                           fact_tlcs != nullptr ? "tlcs" : "ls_store", n_dims,
+                           n_aggs, active_blocks.size(), total_blocks,
                            out_groups,
                            static_cast<unsigned long long>(total_matched));
       }
@@ -8342,6 +9173,12 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
         rep.values_[dst_slot] = de.unique_gkey_tuples[code][j];
       }
     }
+    if (has_fact_gkey) {
+      const size_t dst_slot =
+          use_compact_rep ? fact_gkey_compact_slot
+                          : (ar_schema_offset[fact_ar] + fact_gkey_col);
+      rep.values_[dst_slot] = make_fact_gkey_val(rem);
+    }
     EnsureOwnedStringValues(&rep);
     final_rep_rows.push_back(std::move(rep));
     final_group_aggs.push_back(std::move(merged));
@@ -8359,13 +9196,42 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
   fusion->fired = true;
   if (::tinylamb::platform::GetEnv("TINYLAMB_FUSION_DEBUG") != nullptr) {
     (void)std::fprintf(stderr,
-                       "[afj] direct_tlcs_star_jit fired dims=%zu aggs=%zu "
+                       "[afj] direct_%s_star_jit fired dims=%zu aggs=%zu "
                        "blocks=%zu/%u groups=%zu matched=%llu\n",
-                       n_dims, n_aggs, active_blocks.size(), total_blocks,
+                       use_tlcs ? "tlcs" : "ls_store", n_dims, n_aggs,
+                       active_blocks.size(), total_blocks,
                        final_rep_rows.size(),
                        static_cast<unsigned long long>(total_matched));
   }
   return std::optional<Relation>(result_or.MoveValue());
+}
+
+}  // namespace
+
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
+    TransactionContext& context, const Table& fact_table,
+    const std::shared_ptr<const TlcsFile>& fact_tlcs, size_t fact_idx,
+    const std::vector<Expression>& fact_local_preds,
+    const std::vector<Relation>& relations,
+    const std::vector<uint8_t>& absorbed,
+    const std::vector<PredicateInfo>& predicates, const Scope* outer,
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
+  return TrySmallDimStarDirectAggregateImpl(
+      context, fact_table, fact_tlcs.get(), nullptr, fact_idx, fact_local_preds,
+      relations, absorbed, predicates, outer, ctes, fusion);
+}
+
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectLsStoreAggregate(
+    TransactionContext& context, const Table& fact_table,
+    const std::shared_ptr<const LSTableStore>& fact_store, size_t fact_idx,
+    const std::vector<Expression>& fact_local_preds,
+    const std::vector<Relation>& relations,
+    const std::vector<uint8_t>& absorbed,
+    const std::vector<PredicateInfo>& predicates, const Scope* outer,
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion) {
+  return TrySmallDimStarDirectAggregateImpl(
+      context, fact_table, nullptr, fact_store.get(), fact_idx,
+      fact_local_preds, relations, absorbed, predicates, outer, ctes, fusion);
 }
 
 }  // namespace tinylamb::relational_detail
