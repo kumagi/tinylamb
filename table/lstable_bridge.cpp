@@ -2916,10 +2916,20 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
       decoded == nullptr) {
     return nullptr;
   }
+  // Never let permanent lazy-block caching (`lazy_owners`, which cannot be
+  // evicted while active scans hold the `LSTableStore`) exhaust the process
+  // soft limit and starve `transient_out` or query execution operators.
+  const auto& gbudget = ProcessMemoryBudget::Global();
+  const size_t soft_limit = gbudget.SoftLimit();
+  const bool allow_permanent_cache =
+      transient_out == nullptr || soft_limit == 0 ||
+      (decoded->charged_bytes <= soft_limit &&
+       gbudget.TotalUsed() <= soft_limit - decoded->charged_bytes);
   auto charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
-  const bool budgeted = decoded->charged_bytes == 0 ||
-                        charge->TryAddWithReclaim(decoded->charged_bytes);
+  const bool budgeted = allow_permanent_cache &&
+                        (decoded->charged_bytes == 0 ||
+                         charge->TryAddWithReclaim(decoded->charged_bytes));
   if (budgeted) {
     decoded->memory_charge = std::move(charge);
     std::scoped_lock lk(
