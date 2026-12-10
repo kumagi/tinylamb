@@ -283,6 +283,33 @@ StatusOr<Relation> RunTypedParallelStreamAggregate(
       }
     }
     ASSIGN_OR_RETURN(
+        std::optional<Relation>, dict_disj_scalar_result,
+        TryDirectDictDisjScalarAggregate(*direct_lstable_store, plan, stmt,
+                                         projection, qualified_schema,
+                                         runtime));
+    if (dict_disj_scalar_result) {
+      return std::move(*dict_disj_scalar_result);
+    }
+    if (!tried_columnar_tlcs && !plan.filter_disjunctions.empty() &&
+        cached_relation == nullptr && !fill_cache &&
+        stream_runtime_filter == nullptr &&
+        stream_prebuilt_membership == nullptr) {
+      tried_columnar_tlcs = true;
+      ASSIGN_OR_RETURN(
+          std::optional<Relation>, columnar_tlcs_result,
+          TryRunColumnarTlcsAggregate(
+              context, stmt, having_expr, table, projection, qualified_schema,
+              table_schema, &plan, aggregate_expressions, {},
+              direct_lstable_store.get(), runtime, publish_lstable_marker,
+              fold_cache_key, scan_begin));
+      if (columnar_tlcs_result) {
+        phase("columnar-tlcs-agg",
+              QueryParallelWorkerLimit(std::thread::hardware_concurrency()),
+              columnar_tlcs_result->rows.size());
+        return std::move(*columnar_tlcs_result);
+      }
+    }
+    ASSIGN_OR_RETURN(
         std::optional<Relation>, dictionary_result,
         TryDictionaryAggregate(*direct_lstable_store, plan, stmt, projection,
                                qualified_schema, runtime));
