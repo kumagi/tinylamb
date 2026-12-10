@@ -6373,6 +6373,22 @@ bool TryParallelTableScan(
           if (pending_blocks.size() == 1 &&
               pending_blocks[0].sel_begin == pending_blocks[0].sel_end) {
             const PendingSelBlock& ps = pending_blocks[0];
+            bool pending_keep_has_varchar = false;
+            for (const auto& tk : pending_transient_keeps) {
+              if (tk == nullptr) {
+                continue;
+              }
+              for (const auto& dec : *tk) {
+                if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
+                  pending_keep_has_varchar = true;
+                  break;
+                }
+              }
+              if (pending_keep_has_varchar) {
+                break;
+              }
+            }
+            bool chunk_borrows_transient = false;
             for (size_t k = 0; k < ncols; ++k) {
               const slot_t col_idx = projection != nullptr
                                          ? (*projection)[k]
@@ -6380,9 +6396,33 @@ bool TryParallelTableScan(
               AppendLSTableColumnSlice(ps.blk->columns[col_idx], lstable_store,
                                        ps.src_offset, nullptr, ps.count,
                                        &out_chunk.columns[k], 0);
+              ColumnarColumn& dst_col = out_chunk.columns[k];
+              if (!pending_transient_keeps.empty() &&
+                  dst_col.borrowed_dict_u8 != nullptr) {
+                dst_col.MaterializeDictCodes(ps.count);
+              }
+              if (!pending_transient_keeps.empty()) {
+                const bool is_owned_dict =
+                    dst_col.encoding == ColumnarColumn::Encoding::kDictionary &&
+                    dst_col.borrowed_dict_u8 == nullptr;
+                const bool is_constant =
+                    dst_col.encoding == ColumnarColumn::Encoding::kConstant;
+                const bool is_flat =
+                    dst_col.encoding == ColumnarColumn::Encoding::kFlat;
+                if (!is_flat && !is_owned_dict && !is_constant) {
+                  chunk_borrows_transient = true;
+                } else if (pending_keep_has_varchar &&
+                           (dst_col.type == ValueType::kVarChar ||
+                            dst_col.type == ValueType::kBytes) &&
+                           !is_owned_dict) {
+                  chunk_borrows_transient = true;
+                }
+              }
             }
-            for (auto& tk : pending_transient_keeps) {
-              out_chunk.AppendKeepaliveUnique(tk);
+            if (chunk_borrows_transient) {
+              for (auto& tk : pending_transient_keeps) {
+                out_chunk.AppendKeepaliveUnique(tk);
+              }
             }
             worker_columnar[w].AppendChunk(std::move(out_chunk));
             pending_blocks.clear();
@@ -6599,8 +6639,18 @@ bool TryParallelTableScan(
             bool any_non_flat = false;
             bool any_uniform_str = false;
             size_t surviving_str_bytes = 0;
-            for (const ColumnarColumn& col : out_chunk.columns) {
-              if (col.encoding != ColumnarColumn::Encoding::kFlat) {
+            for (ColumnarColumn& col : out_chunk.columns) {
+              if (!pending_transient_keeps.empty() &&
+                  col.borrowed_dict_u8 != nullptr) {
+                col.MaterializeDictCodes(out_chunk.rows);
+              }
+              const bool is_owned_dict =
+                  col.encoding == ColumnarColumn::Encoding::kDictionary &&
+                  col.borrowed_dict_u8 == nullptr;
+              const bool is_constant =
+                  col.encoding == ColumnarColumn::Encoding::kConstant;
+              if (col.encoding != ColumnarColumn::Encoding::kFlat &&
+                  !is_owned_dict && !is_constant) {
                 any_non_flat = true;
                 break;
               }
@@ -6705,11 +6755,49 @@ bool TryParallelTableScan(
                 ColumnarChunk full_chunk;
                 full_chunk.InitFromSchema(columnar_schema, 0);
                 full_chunk.rows = kColumnarChunkRows;
-                full_chunk.AppendKeepaliveUnique(active_transient_keep);
+                bool active_keep_has_varchar = false;
+                if (active_transient_keep != nullptr) {
+                  for (const auto& dec : *active_transient_keep) {
+                    if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
+                      active_keep_has_varchar = true;
+                      break;
+                    }
+                  }
+                }
+                bool chunk_borrows_transient = false;
                 for (size_t k = 0; k < ncols; ++k) {
                   AppendLSTableColumnSlice(resolve_blk_col(k), lstable_store,
                                            offset, nullptr, kColumnarChunkRows,
                                            &full_chunk.columns[k], 0);
+                  ColumnarColumn& dst_col = full_chunk.columns[k];
+                  if (active_transient_keep != nullptr &&
+                      dst_col.borrowed_dict_u8 != nullptr) {
+                    // Copy the compact 32 KiB dict codes so we do not pin the
+                    // multi-MiB transient LSTableLazyDecodedBlock in kQuery.
+                    dst_col.MaterializeDictCodes(kColumnarChunkRows);
+                  }
+                  if (active_transient_keep != nullptr) {
+                    const bool is_owned_dict =
+                        dst_col.encoding ==
+                            ColumnarColumn::Encoding::kDictionary &&
+                        dst_col.borrowed_dict_u8 == nullptr;
+                    const bool is_constant =
+                        dst_col.encoding == ColumnarColumn::Encoding::kConstant;
+                    const bool is_flat =
+                        dst_col.encoding == ColumnarColumn::Encoding::kFlat;
+                    if (!is_flat && !is_owned_dict && !is_constant) {
+                      chunk_borrows_transient = true;
+                    } else if (active_keep_has_varchar &&
+                               (dst_col.type == ValueType::kVarChar ||
+                                dst_col.type == ValueType::kBytes) &&
+                               !is_owned_dict) {
+                      chunk_borrows_transient = true;
+                    }
+                  }
+                }
+                if (chunk_borrows_transient &&
+                    active_transient_keep != nullptr) {
+                  full_chunk.AppendKeepaliveUnique(active_transient_keep);
                 }
                 worker_columnar[w].AppendChunk(std::move(full_chunk));
                 offset += kColumnarChunkRows;
@@ -6741,7 +6829,8 @@ bool TryParallelTableScan(
               }
               pending_rows += n;
               offset += n;
-              if (pending_rows == kColumnarChunkRows) {
+              if (pending_rows == kColumnarChunkRows ||
+                  pending_transient_keeps.size() >= 2) {
                 flush_pending_batch();
               }
             }
@@ -6840,7 +6929,18 @@ bool TryParallelTableScan(
               cur_chunk.keepalives.push_back(lstable_store);
               cur_chunk_init = true;
             }
-            cur_chunk.AppendKeepaliveUnique(active_transient_keep);
+            if (active_transient_keep != nullptr) {
+              bool active_keep_has_varchar = false;
+              for (const auto& dec : *active_transient_keep) {
+                if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
+                  active_keep_has_varchar = true;
+                  break;
+                }
+              }
+              if (active_keep_has_varchar) {
+                cur_chunk.AppendKeepaliveUnique(active_transient_keep);
+              }
+            }
             const size_t space = kColumnarChunkRows - cur_chunk.rows;
             const size_t n = std::min(space, count - offset);
             const size_t prev_rows = cur_chunk.rows;
@@ -7408,14 +7508,25 @@ bool TryParallelTableScan(
                   lstable_store->MaterializeBlockView(bi, active_scratch.get());
               if (mat_blk == nullptr) {
                 abort_columnar_scan.store(true, std::memory_order_relaxed);
+                const auto& gbudget = ProcessMemoryBudget::Global();
+                const std::string detail =
+                    " (total=" + std::to_string(gbudget.TotalUsed()) + "/" +
+                    std::to_string(gbudget.Limit()) +
+                    " query=" + std::to_string(gbudget.QueryUsed()) +
+                    " col=" + std::to_string(gbudget.ColumnarUsed()) +
+                    " bi=" + std::to_string(bi) +
+                    " cols=" + std::to_string(columnar_schema.ColumnCount()) +
+                    ")";
                 const Status mat_err =
-                    ProcessMemoryBudget::Global().UnderMemoryPressure()
+                    gbudget.UnderMemoryPressure()
                         ? StatusError(StatusCode::kMemoryLimitExceeded,
                                       "lazy columnar block materialization "
-                                      "exceeded memory budget")
+                                      "exceeded memory budget" +
+                                          detail)
                         : StatusError(StatusCode::kIOError,
                                       "lazy columnar block materialization "
-                                      "failed");
+                                      "failed" +
+                                          detail);
                 std::scoped_lock lock(error_mu);
                 if (error != nullptr && *error == Status::kSuccess) {
                   *error = mat_err;
