@@ -381,7 +381,12 @@ class PaxCompressedJit {
   // (`kPaxNativeNumeric`, `kFor`, or `kNarrowDict`) for compressed-domain
   // star-join + grouped aggregation without full-table materialization.
   struct CompressedColRef {
-    enum class Kind : uint8_t { kPaxNative = 0, kFor = 1, kNarrowDict = 2 };
+    enum class Kind : uint8_t {
+      kPaxNative = 0,
+      kFor = 1,
+      kNarrowDict = 2,
+      kFlatI64 = 3,
+    };
     Kind kind{Kind::kPaxNative};
     std::span<const uint8_t> raw_bytes;
     std::span<const uint8_t> nulls_bytes;
@@ -417,7 +422,9 @@ class PaxCompressedJit {
     uint64_t span0{0};
     const uint32_t* lut0{nullptr};
     const uint64_t* bits0{nullptr};
-    // Dimension 1: `lut1` or `bits1`.
+    // Dimension 1: `lut1` or `bits1`. When `has_dim1` is false, executes a
+    // 1-dimension star join (`fk0` only; `num_extra_dims` must be 0).
+    bool has_dim1{true};
     CompressedColRef fk1;
     int64_t min1{0};
     uint64_t span1{0};
@@ -432,12 +439,23 @@ class PaxCompressedJit {
     CompressedColRef local_range_col;
     int64_t local_lo{0};
     int64_t local_hi{0};
+    // Optional dense INT64/DATE fact-column GROUP BY key: contributes
+    // `(val - fact_gkey_min) * fact_gkey_stride` to the group ID. When
+    // `fact_gkey_same_as_local_range` is true, `local_range_col` / `[local_lo,
+    // local_hi]` serves as both local range filter and fact group key.
+    bool has_fact_gkey{false};
+    bool fact_gkey_same_as_local_range{false};
+    CompressedColRef fact_gkey_col;
+    int64_t fact_gkey_min{0};
+    uint64_t fact_gkey_span{0};
+    uint32_t fact_gkey_stride{1};
     // 1..4 aggregates: 0=COUNT(*), 1=COUNT(col), 2=SUM/AVG(INT64),
     // 3=SUM/AVG(DOUBLE).
     uint32_t num_aggs{0};
     std::array<uint8_t, kMaxAggs> agg_kind{0, 0, 0, 0};
     std::array<CompressedColRef, kMaxAggs> agg_cols{};
     uint32_t dense_groups{0};
+    bool sum_needs_i128{false};
   };
 
   struct Star2DimAggState {
@@ -584,6 +602,213 @@ class PaxCompressedJit {
   [[nodiscard]] static bool FusedTemplateSingleKeyAggBlock(
       uint32_t row_count, const TemplateSingleKeyAggSpec& spec,
       TemplateSingleKeyAggState* state);
+
+  // Zero-copy descriptor for one OR-branch dictionary predicate evaluated
+  // directly in the dictionary code domain (`uint8_t`, `uint16_t`, or
+  // `uint32_t` codes).
+  //
+  // Row `i` matches this branch iff:
+  //   - not NULL (`nulls == nullptr || nulls[i] == 0`) and
+  //     (`!has_null_code || code != null_code`), AND
+  //   - for `kEqCode`: `code == eq_code`,
+  //   - for `kBitset`: `code < dict_size` and bit `code` of `bits` is 1.
+  // NULL rows evaluate this branch to `false` (SQL 3-valued logic for `=`,
+  // `IN`, `LIKE`, `NOT LIKE`; OR combines branches with logical OR).
+  struct DictDisjBranchRef {
+    enum class MatchKind : uint8_t { kEqCode = 0, kBitset = 1 };
+    MatchKind match_kind{MatchKind::kEqCode};
+    uint8_t code_bytes{1};  // 1, 2, or 4
+    bool has_null_code{false};
+    uint32_t null_code{0};
+    uint32_t eq_code{0};
+    uint32_t dict_size{0};
+    const uint8_t* codes{nullptr};
+    const uint8_t* nulls{nullptr};  // optional byte-per-row (non-zero = NULL)
+    const uint64_t* bits{nullptr};  // for kBitset: ceil(dict_size / 64) words
+  };
+
+  struct DictDisjScalarAggSpec {
+    static constexpr size_t kMaxBranches = 4;
+    enum class ValEncoding : uint8_t {
+      kNone = 0,           // COUNT(*) only
+      kFlatI64 = 1,        // int64_t[row_count]
+      kForU8 = 2,          // val_base + uint8_t[row_count]
+      kForU16 = 3,         // val_base + uint16_t[row_count]
+      kForU32 = 4,         // val_base + uint32_t[row_count]
+      kConstI64 = 5,       // constant val_base for all rows
+      kNarrowDictI64 = 6,  // val_dict[uint8_t[row_count]]
+    };
+
+    uint32_t num_branches{0};
+    std::array<DictDisjBranchRef, kMaxBranches> branches{};
+    ValEncoding val_encoding{ValEncoding::kNone};
+    int64_t val_base{0};
+    const uint8_t* val_ptr{nullptr};    // flat i64, FoR u8/u16/u32, or narrow dict codes
+    const uint8_t* val_nulls{nullptr};  // optional byte-per-row (non-zero = NULL)
+    const int64_t* val_dict{nullptr};   // for kNarrowDictI64
+    uint32_t val_dict_size{0};          // for kNarrowDictI64
+    bool sum_needs_i128{false};         // true if sum may overflow signed int64
+  };
+
+  struct DictDisjScalarAggResult {
+    uint64_t matched_rows{0};       // COUNT(*)
+    uint64_t non_null_values{0};    // COUNT(val); 0 means SUM(val) is NULL
+    __extension__ __int128 sum{0};  // SUM(val)
+  };
+
+  // Evaluates `OR` of 1..4 dictionary-encoded branch predicates fused with
+  // scalar `COUNT(*)` and optional `SUM(INT64)` in a single branchless
+  // LLVM-JIT pass. Returns false if `spec` is invalid or JIT is unavailable.
+  [[nodiscard]] static bool FusedDictDisjScalarAggChunk(
+      uint32_t row_count, const DictDisjScalarAggSpec& spec,
+      DictDisjScalarAggResult* out);
+
+  // Evaluates a VARCHAR predicate directly over a serialized `kPaxNativeVarChar`
+  // block (`kConst`, `kDict`, `kOpDict`, `kPlain`, `kDStream`) without
+  // materializing full-block row strings, writing 0/1 per row into `mask_out`
+  // (sized to `row_count`). If `contains_dfa != nullptr`, `kDStream` sub-regions
+  // use the lifted compressed-domain Shift-And DFA without expanding strings.
+  using VarCharMatchFn = bool (*)(const void* ctx, std::string_view sv);
+  [[nodiscard]] static bool MatchPaxNativeVarCharBlock(
+      std::span<const uint8_t> raw_bytes, uint32_t row_count,
+      const void* match_ctx, VarCharMatchFn match_fn,
+      const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out);
+
+  // AoS 16-byte accumulator slot for dictionary-encoded GROUP BY aggregation
+  // (keeps `sum` and `count` in the same cache line to halve random L3/TLB
+  // misses on large dictionary domains).
+  struct DictGroupAggSlot {
+    int64_t sum{0};
+    uint64_t count{0};
+  };
+  static_assert(sizeof(DictGroupAggSlot) == 16);
+
+  struct DictGroupAggSpec {
+    uint8_t code_bytes{4};        // 1, 2, or 4 bytes per input dictionary code
+    bool has_val{true};           // true = COUNT(*) + SUM(int64), false = COUNT(*) only
+    bool has_allowed{false};      // true = check `allowed[code] != 0`
+    bool emit_prefetch{true};     // true = emit llvm.prefetch 16 rows ahead
+    uint32_t null_code{0};        // codes >= null_code clamp to null_code
+    uint32_t partition_bits{0};   // 0 for direct agg; 1..8 (P = 1 << bits) for radix
+    uint32_t partition_shift{0};  // part = code >> shift; local = code & ((1<<shift)-1)
+    uint8_t local_code_bytes{2};  // 2 (uint16_t) or 4 (uint32_t) for radix scatter/part
+  };
+
+  // Non-atomic AoS LLVM-JIT dictionary GROUP BY aggregation over `row_count`
+  // rows. `slots` must have length >= `spec.null_code + 1`.
+  [[nodiscard]] static bool DictGroupAggDirectChunk(
+      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
+      const int64_t* vals, const uint8_t* allowed, DictGroupAggSlot* slots);
+
+  // Radix Partitioning Pass 1a (Count): counts rows per partition
+  // `p = min(code, null_code) >> spec.partition_shift` into `counts[P]`.
+  [[nodiscard]] static bool DictRadixCountChunk(
+      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
+      const uint8_t* allowed, uint32_t* counts);
+
+  // Radix Partitioning Pass 1b (Scatter): scatters `(local_code, val)` into
+  // partition buffers using `offsets[P]` (incremented in place).
+  [[nodiscard]] static bool DictRadixScatterChunk(
+      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
+      const int64_t* vals, const uint8_t* allowed, uint32_t* offsets,
+      uint8_t* dst_local_codes, int64_t* dst_vals);
+
+  // Radix Partitioning Pass 2 (L2-resident non-atomic partition aggregation):
+  // aggregates `row_count` scattered `(local_code, val)` pairs into
+  // `local_slots` (AoS, non-atomic, with software prefetch).
+  [[nodiscard]] static bool DictGroupAggPartitionChunk(
+      uint32_t row_count, const DictGroupAggSpec& spec,
+      const uint8_t* local_codes, const int64_t* part_vals,
+      DictGroupAggSlot* local_slots);
+
+  // 64-byte cache-line-aligned accumulator slot for P4 collapsed probe-side
+  // factorized join + GROUP BY aggregation (e.g. BigBench B2).
+  // `neg_i128` accumulates signed negative products (<= 0), matching
+  // `AggSlotState` / `FinishAggSlot` overflow-soundness checks.
+  struct alignas(16) CollapsedProbeAggSlot {
+    uint64_t count_star{0};
+    uint64_t agg_count{0};
+    __extension__ __int128 sum_i128{0};
+    __extension__ __int128 pos_i128{0};
+    __extension__ __int128 neg_i128{0};
+  };
+  static_assert(sizeof(CollapsedProbeAggSlot) == 64);
+  static_assert(offsetof(CollapsedProbeAggSlot, count_star) == 0);
+  static_assert(offsetof(CollapsedProbeAggSlot, agg_count) == 8);
+  static_assert(offsetof(CollapsedProbeAggSlot, sum_i128) == 16);
+  static_assert(offsetof(CollapsedProbeAggSlot, pos_i128) == 32);
+  static_assert(offsetof(CollapsedProbeAggSlot, neg_i128) == 48);
+
+  struct CollapsedProbeAggSpec {
+    enum class CodeEncoding : uint8_t {
+      kU8Borrowed = 0,
+      kU32Vec = 1,
+    };
+    enum class ValEncoding : uint8_t {
+      kNone = 0,
+      kFlatI64 = 1,
+      kForI64 = 2,
+      kDictI64U8 = 3,
+      kDictI64U32 = 4,
+      kConstI64 = 5,
+    };
+
+    CodeEncoding join_code_enc{CodeEncoding::kU32Vec};
+    bool join_has_null{false};
+    bool join_has_null_bitmap{false};
+
+    CodeEncoding group_code_enc{CodeEncoding::kU8Borrowed};
+    bool group_has_null{false};
+    bool group_has_null_bitmap{false};
+    bool group_has_remap{false};
+
+    ValEncoding val_enc{ValEncoding::kNone};
+    uint8_t val_for_width{0};  // 0, 1, 2, 4, or 8 when val_enc == kForI64
+    bool val_has_null{false};
+    bool val_has_null_bitmap{false};
+
+    bool has_count_star{true};
+    bool has_sum{false};
+    bool track_agg_count{false};
+
+    uint32_t prefetch_dist{16};  // 0 disables llvm.prefetch
+
+    bool operator==(const CollapsedProbeAggSpec&) const noexcept = default;
+  };
+
+  struct CollapsedProbeAggArgs {
+    const void* join_codes{nullptr};
+    const uint8_t* join_nulls{nullptr};
+    const uint64_t* dict_weights{nullptr};
+    uint32_t join_dict_n{0};
+
+    const void* group_codes{nullptr};
+    const uint8_t* group_nulls{nullptr};
+    const uint32_t* group_remap{nullptr};
+    uint32_t group_dict_n{0};
+    uint32_t null_gid{0};
+
+    const void* val_data{nullptr};
+    const uint8_t* val_nulls{nullptr};
+    const int64_t* val_dict_ints{nullptr};
+    int64_t val_for_base_or_const{0};
+    uint32_t val_dict_n{0};
+
+    size_t row_count{0};
+    CollapsedProbeAggSlot* slots{nullptr};
+  };
+
+  using CollapsedProbeAggFn = void (*)(const CollapsedProbeAggArgs*);
+
+  // Compiles (or returns cached) LLVM ORC JIT kernel for fused collapsed
+  // probe-side weight lookup (`dict_weights[join_code]`), low-cardinality
+  // GROUP BY direct-array indexing, and exact i128 SUM/COUNT accumulation.
+  [[nodiscard]] static CollapsedProbeAggFn GetCollapsedProbeAggKernel(
+      const CollapsedProbeAggSpec& spec);
+
+  // Validates `args` against `spec` and executes `GetCollapsedProbeAggKernel`.
+  [[nodiscard]] static bool CollapsedProbeAggChunk(
+      const CollapsedProbeAggSpec& spec, const CollapsedProbeAggArgs& args);
 
   [[nodiscard]] static PaxJitDecompressionTelemetry
   GetDecompressionTelemetry() noexcept;

@@ -424,6 +424,18 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectTlcsAggregate(
     const std::vector<PredicateInfo>& predicates, const Scope* outer,
     const CteMap& ctes, GroupedJoinFusionSpec* fusion);
 
+// Same zero-materialization 1-pass star-join + grouped aggregate directly over
+// a clean in-memory `LSTableStore` snapshot (for Insert/Heap tables before
+// compaction).
+StatusOr<std::optional<Relation>> TrySmallDimStarDirectLsStoreAggregate(
+    TransactionContext& context, const Table& fact_table,
+    const std::shared_ptr<const LSTableStore>& fact_store, size_t fact_idx,
+    const std::vector<Expression>& fact_local_preds,
+    const std::vector<Relation>& relations,
+    const std::vector<uint8_t>& absorbed,
+    const std::vector<PredicateInfo>& predicates, const Scope* outer,
+    const CteMap& ctes, GroupedJoinFusionSpec* fusion);
+
 }  // namespace tinylamb::relational_detail
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_ANALYTICS_FACTORIZED_JOIN_HPP

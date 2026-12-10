@@ -1599,6 +1599,11 @@ StatusOr<std::optional<Relation>> TryPartitionedNumericTopN(
     const SelectStatement& statement, const std::vector<slot_t>& projection,
     const Schema& schema, ExecutionRuntime* runtime);
 
+StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
+    const LSTableStore& store, const TypedAggregationPlan& plan,
+    const SelectStatement& statement, const std::vector<slot_t>& projection,
+    const Schema& schema, ExecutionRuntime* runtime);
+
 StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     const LSTableStore& store, const TypedAggregationPlan& plan,
     const SelectStatement& statement, const std::vector<slot_t>& projection,
