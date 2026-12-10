@@ -3847,6 +3847,37 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     std::atomic<size_t> next_idx{0};
     std::atomic<uint64_t> total_scanned{0};
     std::atomic<uint64_t> total_matching{0};
+    // High-cardinality guard: when multiple workers build unpartitioned
+    // per-worker hash tables on a high-cardinality GROUP BY (e.g. 2M distinct
+    // VARCHAR keys across 16 workers), each worker duplicates most of the key
+    // space (O(workers * groups) RAM and merge work). Bail out as soon as any
+    // worker exceeds kMaxUnpartitionedWorkerGroups and delegate to the
+    // L2-sharded, spillable partitioned aggregate path.
+    constexpr size_t kMaxUnpartitionedWorkerGroups = 32768;
+    const bool can_bail_to_partitioned =
+        !is_group_all && workers > 1 && !use_direct_int_array &&
+        certificate == nullptr && filter_memo_out == nullptr &&
+        !plan_any_double_arith && !key_specs.empty() && key_specs.size() <= 8 &&
+        !plan_any_distinct && plan_agg_specs.size() <= 8 &&
+        std::ranges::all_of(plan_agg_specs, [](const ColAggSpec& s) {
+          return s.kind == ColAggKind::kCountStar ||
+                 s.kind == ColAggKind::kCountCol ||
+                 s.kind == ColAggKind::kCountByteLen ||
+                 s.kind == ColAggKind::kSumInt64 ||
+                 s.kind == ColAggKind::kSumDouble ||
+                 s.kind == ColAggKind::kSumByteLen ||
+                 s.kind == ColAggKind::kAvgDouble ||
+                 s.kind == ColAggKind::kAvgByteLen ||
+                 s.kind == ColAggKind::kMinInt64 ||
+                 s.kind == ColAggKind::kMinDate ||
+                 s.kind == ColAggKind::kMinDouble ||
+                 s.kind == ColAggKind::kMinByteLen ||
+                 s.kind == ColAggKind::kMaxInt64 ||
+                 s.kind == ColAggKind::kMaxDate ||
+                 s.kind == ColAggKind::kMaxDouble ||
+                 s.kind == ColAggKind::kMaxByteLen;
+        });
+    std::atomic<bool> high_cardinality_bail{false};
 
     auto worker_fn = [&](size_t tid) {
       BlockDecodeScratch decode_scratch;
@@ -3872,6 +3903,10 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       std::vector<uint32_t> dk_stride;
       std::vector<uint32_t> dk_row_gid;
       while (true) {
+        if (can_bail_to_partitioned &&
+            high_cardinality_bail.load(std::memory_order_relaxed)) {
+          break;
+        }
         const size_t bi = next_idx.fetch_add(1, std::memory_order_relaxed);
         if (bi >= candidate_blocks.size()) {
           break;
@@ -4332,6 +4367,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
                 return;
               }
               gid = gid_or.Value();
+              if (can_bail_to_partitioned &&
+                  itable.TotalGroups() > kMaxUnpartitionedWorkerGroups) {
+                high_cardinality_bail.store(true, std::memory_order_relaxed);
+                return;
+              }
               last_key = kval;
               last_gid = gid;
               has_last = true;
@@ -4495,6 +4535,11 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
             worker_status[tid] = gid_or.GetStatus();
             return;
           }
+          if (can_bail_to_partitioned &&
+              wtable.NumGroups() > kMaxUnpartitionedWorkerGroups) {
+            high_cardinality_bail.store(true, std::memory_order_relaxed);
+            return;
+          }
           RuntimeAggState* st_arr = wtable.AggsAt(gid_or.Value());
           for (size_t a = 0; a < plan_agg_specs.size(); ++a) {
             Status fold_st = FoldRowIntoAggState(plan_agg_specs[a], col_ptrs, r,
@@ -4515,12 +4560,31 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
     } else {
       RETURN_IF_FAIL(RunParallelTasks(workers, worker_fn));
     }
+    if (high_cardinality_bail.load(std::memory_order_relaxed)) {
+      worker_tables.clear();
+      single_int_tables.clear();
+      worker_charges.clear();
+      return TryRunPartitionedColumnarTlcsAggregate(part_req);
+    }
+    bool saw_oom = false;
     for (const Status& st : worker_status) {
-      if (st == StatusCode::kInvalidArgument ||
-          st == StatusCode::kMemoryLimitExceeded) {
+      if (st == StatusCode::kMemoryLimitExceeded) {
+        saw_oom = true;
+        continue;
+      }
+      if (st == StatusCode::kInvalidArgument) {
         return std::optional<Relation>{};
       }
       RETURN_IF_FAIL(st);
+    }
+    if (saw_oom) {
+      if (can_bail_to_partitioned) {
+        worker_tables.clear();
+        single_int_tables.clear();
+        worker_charges.clear();
+        return TryRunPartitionedColumnarTlcsAggregate(part_req);
+      }
+      return std::optional<Relation>{};
     }
     if (certificate != nullptr) {
       // Lean: QuotientFusion.untracked_group_fails_count_having.

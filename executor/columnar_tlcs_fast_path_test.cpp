@@ -6958,5 +6958,64 @@ TEST(ColumnarTlcsFastPathTest,
   db->DeleteAll();
 }
 
+TEST(ColumnarTlcsFastPathTest,
+     HighCardinalityVarCharGroupByBailsToPartitionedParallelSum) {
+  const std::string prefix = "tlcs_b1_high_card_" + RandomString();
+  Schema schema("uservisits_b1", {Column("dest_url", ValueType::kVarChar),
+                                  Column("ad_revenue", ValueType::kInt64)});
+  auto db = Database::Create(prefix).MoveValue();
+  constexpr int64_t kDistinct = 40000;
+  constexpr int64_t kRows = 80000;
+  int64_t expected_grand_total = 0;
+  int64_t expected_top_total = 0;
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(context, schema).GetStatus(), Status::kSuccess);
+    auto table = db->GetTable(context, "uservisits_b1").MoveValue();
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t k = i % kDistinct;
+      const int64_t rev = (k == 0) ? 100000 : ((k % 97) + 1);
+      expected_grand_total += rev;
+      if (k == 0) {
+        expected_top_total += rev;
+      }
+      ASSERT_TRUE(
+          table
+              .Insert(context.txn_,
+                      Row({Value("page-" + std::to_string(k)), Value(rev)}))
+              .HasValue());
+    }
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+  {
+    auto context = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(context, "uservisits_b1"),
+              Status::kSuccess);
+    ASSERT_EQ(context.PreCommit(), Status::kSuccess);
+  }
+
+  auto context = db->BeginReadOnlyContext();
+  SqlEngine engine(*db);
+  const auto rows = RunSql(&engine, &context,
+                           "SELECT dest_url, SUM(ad_revenue) AS total "
+                           "FROM uservisits_b1 "
+                           "GROUP BY dest_url "
+                           "ORDER BY total DESC");
+
+  ASSERT_EQ(rows.size(), static_cast<size_t>(kDistinct));
+  EXPECT_EQ(rows[0][0].AsStringView(), "page-0");
+  EXPECT_EQ(rows[0][1].AsInt64(), expected_top_total);
+  int64_t actual_grand_total = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const int64_t total = rows[i][1].AsInt64();
+    actual_grand_total += total;
+    if (i > 0) {
+      EXPECT_GE(rows[i - 1][1].AsInt64(), total) << "row=" << i;
+    }
+  }
+  EXPECT_EQ(actual_grand_total, expected_grand_total);
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

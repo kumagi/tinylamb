@@ -97,6 +97,25 @@ inline bool IsFixedNumericAggKind(ColAggKind kind) noexcept {
          kind == ColAggKind::kMaxDouble || kind == ColAggKind::kMaxByteLen;
 }
 
+bool CanFoldAggsInParallel(
+    const PartitionedColumnarAggRequest& req,
+    const std::vector<std::shared_ptr<const TlcsFile::DirGroup>>& dir_groups);
+
+StatusOr<bool> CanFoldAggsInParallelReq(
+    const PartitionedColumnarAggRequest& req) {
+  if (!HasCheckedIntSum(req.agg_specs)) {
+    return true;
+  }
+  const uint32_t dg_count = req.tlcs->DirGroupCount();
+  std::vector<std::shared_ptr<const TlcsFile::DirGroup>> dir_groups(dg_count);
+  for (uint32_t g = 0; g < dg_count; ++g) {
+    ASSIGN_OR_RETURN(std::shared_ptr<const TlcsFile::DirGroup>, grp,
+                     req.tlcs->GetDirGroup(g));
+    dir_groups[g] = std::move(grp);
+  }
+  return CanFoldAggsInParallel(req, dir_groups);
+}
+
 // Single-owner append chunk stream for one `(worker, shard)` bucket. Chunks
 // grow 4 KB -> 16 KB -> 64 KB lazily and bill exclusively to one
 // `QueryMemoryCharge` per `(shard, worker)` so freeing shard `s` returns all
@@ -604,6 +623,8 @@ Relation FinalizePartitionedRelation(
       for (auto& r : sv) {
         survivors.push_back(std::move(r));
       }
+      sv.clear();
+      sv.shrink_to_fit();
     }
   }
   // The moved rows' `Value` payloads now live in `survivors` and are charged
@@ -901,8 +922,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
   const ColumnarStageSchedule sched = BuildColumnarStageSchedule(
       req.table_schema, req.preds, req.key_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
+  ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
   const size_t workers =
-      HasCheckedIntSum(req.agg_specs)
+      !parallel_aggs_ok
           ? size_t{1}
           : std::max<size_t>(
                 1, std::min<size_t>({QueryParallelWorkerLimit(
@@ -2274,8 +2296,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedFixedKeys(
   const ColumnarStageSchedule sched = BuildColumnarStageSchedule(
       req.table_schema, req.preds, km.phys_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
+  ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
   const size_t workers =
-      HasCheckedIntSum(req.agg_specs)
+      !parallel_aggs_ok
           ? size_t{1}
           : std::max<size_t>(
                 1, std::min<size_t>({QueryParallelWorkerLimit(
@@ -3346,8 +3369,9 @@ StatusOr<std::optional<Relation>> ExecutePartitionedMixedKeysInternal(
   const ColumnarStageSchedule sched = BuildColumnarStageSchedule(
       req.table_schema, req.preds, km.phys_specs, req.agg_specs);
   const size_t ncols = req.table_schema.ColumnCount();
+  ASSIGN_OR_RETURN(bool, parallel_aggs_ok, CanFoldAggsInParallelReq(req));
   const size_t workers =
-      HasCheckedIntSum(req.agg_specs)
+      !parallel_aggs_ok
           ? size_t{1}
           : std::max<size_t>(
                 1, std::min<size_t>({QueryParallelWorkerLimit(
@@ -4395,6 +4419,9 @@ bool CanFoldAggsInParallel(
     platform::Int128 min_neg_sum = 0;
     for (const uint32_t bidx : req.candidate_blocks) {
       const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
+      if (spec.full_col >= blk.columns.size()) {
+        return false;
+      }
       const auto& meta = blk.columns[spec.full_col];
       if (meta.encoding == TlcsColumnEncoding::kConstNull ||
           blk.row_count == 0) {
