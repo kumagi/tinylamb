@@ -801,10 +801,17 @@ std::optional<QueryData> TryEliminateUnusedJoins(
     if (dim_offset < 0 || kept_offset < 0) {
       continue;
     }
-    const Constraint& dim_constraint =
-        dim_table->second->GetSchema()
-            .GetColumn(static_cast<size_t>(dim_offset))
-            .GetConstraint();
+    const Column& dim_column = dim_table->second->GetSchema().GetColumn(
+        static_cast<size_t>(dim_offset));
+    const Column& kept_column = kept_table->second->GetSchema().GetColumn(
+        static_cast<size_t>(kept_offset));
+    if (dim_column.GetCollation() != kept_column.GetCollation() ||
+        CollationOf(dim_column.GetCollation()) == Collation::kCaseInsensitive ||
+        CollationOf(kept_column.GetCollation()) ==
+            Collation::kCaseInsensitive) {
+      continue;
+    }
+    const Constraint& dim_constraint = dim_column.GetConstraint();
     if (dim_constraint.ctype != Constraint::kPrimaryKey &&
         !dim_constraint.IsUnique()) {
       continue;
@@ -1418,16 +1425,29 @@ std::optional<QueryData> TryEliminateUnusedOuterJoin(
       return std::nullopt;
     }
     const ColumnName& dropped_col = first_is_dropped ? first : second;
+    const ColumnName& preserved_col = first_is_dropped ? second : first;
     const auto dropped_table = tables.find(dropped_rel);
+    const auto preserved_table = tables.find(preserved_rel);
     const int dropped_offset = dropped_table->second->GetSchema().Offset(
         ColumnName("", dropped_col.name));
-    if (dropped_offset < 0) {
+    const int preserved_offset = preserved_table->second->GetSchema().Offset(
+        ColumnName("", preserved_col.name));
+    if (dropped_offset < 0 || preserved_offset < 0) {
       return std::nullopt;
     }
-    const Constraint& dropped_constraint =
-        dropped_table->second->GetSchema()
-            .GetColumn(static_cast<size_t>(dropped_offset))
-            .GetConstraint();
+    const Column& dropped_column = dropped_table->second->GetSchema().GetColumn(
+        static_cast<size_t>(dropped_offset));
+    const Column& preserved_column =
+        preserved_table->second->GetSchema().GetColumn(
+            static_cast<size_t>(preserved_offset));
+    if (dropped_column.GetCollation() != preserved_column.GetCollation() ||
+        CollationOf(dropped_column.GetCollation()) ==
+            Collation::kCaseInsensitive ||
+        CollationOf(preserved_column.GetCollation()) ==
+            Collation::kCaseInsensitive) {
+      return std::nullopt;
+    }
+    const Constraint& dropped_constraint = dropped_column.GetConstraint();
     if (dropped_constraint.ctype != Constraint::kPrimaryKey &&
         !dropped_constraint.IsUnique()) {
       return std::nullopt;

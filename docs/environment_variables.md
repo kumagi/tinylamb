@@ -100,6 +100,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_TYPED_FILL` | Typed scan fill (arena publish for cache consumers); falls back to Row-shaped cache fills. |
 | `TINYLAMB_DISABLE_DIRECT_TLCS_STREAM` | Presence-based A/B hatch: disable the direct 2-stage streaming TLCS-to-`ColumnarTable` scan fast path in `executor/detail/parallel_table_scan.cpp`. |
 | `TINYLAMB_DISABLE_SURROGATE_CHANNEL_PIVOT` | Presence-based A/B hatch (`executor/relational_grouped_cte_joins.cpp`, `TryExecuteSurrogateChannelPivot`): when set to any value (including `0` or empty string), disables the surrogate-channel pivot fast path and falls back to generic execution. |
+| `TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG` | Presence-based A/B hatch (`executor/pipeline_lowering.cpp`): when set to any value, disables the fused hash-probe-aggregate pipeline lowering fast path. |
 
 ## Bytecode / expression
 
@@ -116,6 +117,10 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_JIT_DENSE_SPLIT` | Disable the JIT dense-split path for fused grouped joins (`executor/detail/fused_grouped_join.cpp`); falls back to the non-dense grouped-join execution. |
 | `TINYLAMB_DISABLE_JIT_PACKED_DEDUP` | Disable the JIT packed 2x32 radix dedup kernels for streaming grouped joins (`executor/detail/fused_grouped_join_stream.cpp`). |
 | `TINYLAMB_DISABLE_JIT_RADIX_AGG` | Disable the JIT radix-key aggregate kernel in `executor/detail/fused_compact_radix.cpp`. Distinct from `TINYLAMB_DISABLE_RADIX_AGG`, which gates the non-JIT radix aggregation path. |
+| `TINYLAMB_DISABLE_DICT_JIT` | Presence-based A/B hatch (`executor/detail/typed_stream_aggregate_dict.cpp`): when set to any value, disables JIT dictionary-code aggregation kernels. |
+| `TINYLAMB_DICT_PARTITION_MIN_DOMAIN` | Minimum dictionary domain size (integer >= `16`, default `65536`) to trigger 2-pass radix-partitioned JIT dictionary aggregation (`executor/detail/typed_stream_aggregate_dict.cpp`). Values `< 16` or invalid values fall back to the default. |
+| `TINYLAMB_DISABLE_STAGE_JIT` | Presence-based A/B hatch (`executor/pipeline_lowering.cpp`, `executor/detail/pipeline/pipeline_ops.cpp`): when set to any value, disables JIT-compiled pipeline stage kernels. |
+| `TINYLAMB_DISABLE_COLLAPSED_PROBE_JIT` | Presence-based A/B hatch (`executor/detail/analytics_factorized_join.cpp`): when set to any value, disables the JIT collapsed right-join probe-aggregate kernel (`pax_collapsed_probe_agg`). |
 | `TINYLAMB_DISABLE_SHARDED_DUPLICATE_SIEVE` | Keep the shared duplicate bitmap and full-key replay when the ordinal-based sharded path is eligible. |
 | `TINYLAMB_DISABLE_DATE_PART_HASH_JIT` | Use ordinary timestamp extraction and mixed-key hashing for eligible UTC group keys. |
 | `TINYLAMB_DISABLE_STRING_FINGERPRINT_JIT` | Use full-string hashes for eligible TLCS single-string Top-N count sweeps. |
@@ -134,6 +139,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | --- | --- |
 | `TINYLAMB_EXEC_ENGINE` | Select execution engine: default (unset or `!= legacy`) lowers SELECT queries through `PipelineLowering` (`executor/pipeline_lowering.hpp`) with OOC spillable sinks; `=legacy` selects the historical `EmitExecutor` tree. |
 | `TINYLAMB_DISABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineDisabled`): when set to a nonempty value other than `"0"`, disables the default grouped pipeline route (`TryLowerGroupedStatementToPipeline`); unset, empty, or `"0"` keeps it enabled. |
+| `TINYLAMB_ENABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineForced`): when set to a nonempty value other than `"0"`, forces the grouped pipeline route (`TryLowerGroupedStatementToPipeline`) even when it would otherwise not be selected; unset, empty, or `"0"` leaves selection to default heuristics. |
 | `TINYLAMB_LEGACY_PLANNER` | Pre-Cascades planning heuristics. |
 | `TINYLAMB_LEGACY_ESTIMATE` | Pre-blend cardinality estimation. |
 | `TINYLAMB_GROUPED_ROUTE` | Unset/default prefers the relational/grouped pipeline route for grouped statements; `=cascades` selects Cascades first. |

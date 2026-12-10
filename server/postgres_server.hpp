@@ -83,6 +83,8 @@ class PostgresServer {
   // seven-word "CREATE OR REPLACE TEMP AGGREGATE TABLE FUNCTION" spelling) has
   // a direct regression test instead of relying on an end-to-end worker test.
   static bool RegistersTempObject(std::string_view sql);
+  static bool HasBooleanExpressionSqlHintForTest(std::string_view sql);
+  static bool IsCopyFromForTest(std::string_view sql);
 
   bool Listen(std::string* error);
   int Run(std::string* error);

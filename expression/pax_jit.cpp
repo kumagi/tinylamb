@@ -717,12 +717,11 @@ std::unique_ptr<llvm::orc::LLJIT> CompileModuleO3(
     std::filesystem::create_directories(directory, error);
     if (!error) {
       const std::string_view tag =
-          !dump_tag.empty()
-              ? dump_tag
-              : (!module->getName().empty()
-                     ? std::string_view(module->getName().data(),
-                                        module->getName().size())
-                     : std::string_view("pax"));
+          !dump_tag.empty() ? dump_tag
+                            : (!module->getName().empty()
+                                   ? std::string_view(module->getName().data(),
+                                                      module->getName().size())
+                                   : std::string_view("pax"));
       const auto prefix =
           (std::filesystem::path(directory) /
            (std::string(tag) + "-" + std::to_string(sequence.fetch_add(1))))
@@ -3952,24 +3951,43 @@ BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
 
         llvm::Value* final_word = nullptr;
         llvm::BasicBlock* store_pred = nullptr;
+        llvm::BasicBlock* zero_store_bb = nullptr;
 
         if (and_mode) {
           // Sparse AND path: skip zero words entirely; otherwise unpack ONLY
-          // set bits via cttz!
+          // set bits via cttz (bounded to valid rows < arg_n).
           auto* cttz64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-          auto* old_word = b.CreateLoad(i64, wptr);
+          auto* rem = b.CreateSub(arg_n, row_base);
+          auto* is_partial = b.CreateICmpULT(rem, b.getInt64(64));
+          auto* shift_amt = b.CreateSelect(is_partial, rem, b.getInt64(0));
+          auto* valid_mask = b.CreateSelect(
+              is_partial,
+              b.CreateSub(b.CreateShl(b.getInt64(1), shift_amt), b.getInt64(1)),
+              b.getInt64(~uint64_t{0}));
+          auto* raw_word = b.CreateLoad(i64, wptr);
+          auto* old_word = b.CreateAnd(raw_word, valid_mask);
+          auto* mask_check = llvm::BasicBlock::Create(*ctx, "sbit.mchk", fn);
+          zero_store_bb = llvm::BasicBlock::Create(*ctx, "sbit.zst", fn);
           auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "sbit.hdr", fn);
           auto* bit_fast = llvm::BasicBlock::Create(*ctx, "sbit.fast", fn);
           auto* bit_safe = llvm::BasicBlock::Create(*ctx, "sbit.safe", fn);
           auto* bit_eval = llvm::BasicBlock::Create(*ctx, "sbit.eval", fn);
-          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+          b.CreateCondBr(b.CreateICmpEQ(raw_word, b.getInt64(0)), word_next,
+                         mask_check);
+
+          b.SetInsertPoint(mask_check);
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), zero_store_bb,
                          bit_hdr);
+
+          b.SetInsertPoint(zero_store_bb);
+          b.CreateStore(b.getInt64(0), wptr);
+          b.CreateBr(word_next);
 
           b.SetInsertPoint(bit_hdr);
           auto* rem_w = b.CreatePHI(i64, 2);
           auto* acc_w = b.CreatePHI(i64, 2);
-          rem_w->addIncoming(old_word, word_check);
-          acc_w->addIncoming(b.getInt64(0), word_check);
+          rem_w->addIncoming(old_word, mask_check);
+          acc_w->addIncoming(b.getInt64(0), mask_check);
           auto* bi = b.CreateCall(cttz64, {rem_w, b.getInt1(true)});
           auto* row = b.CreateAdd(row_base, bi);
           b.CreateCondBr(b.CreateICmpULT(row, arg_safe_n), bit_fast, bit_safe);
@@ -4087,9 +4105,10 @@ BitWeaveDenseBitsetFn GetBitWeaveDenseBitsetKernel(uint32_t w, bool and_mode,
         b.CreateBr(word_next);
 
         b.SetInsertPoint(word_next);
-        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 3 : 1);
         if (and_mode) {
           add_alive->addIncoming(b.getInt64(0), word_check);
+          add_alive->addIncoming(b.getInt64(0), zero_store_bb);
         }
         add_alive->addIncoming(pop, word_store);
         wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
@@ -4177,19 +4196,38 @@ ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
         auto* wptr = b.CreateInBoundsGEP(i64, arg_mask, wi);
         auto* row_base = b.CreateShl(wi, b.getInt64(6));
         llvm::Value* final_word = nullptr;
+        llvm::BasicBlock* zero_store_bb = nullptr;
 
         if (and_mode) {
           auto* cttz64 = IntrinsicDecl(mod.get(), llvm::Intrinsic::cttz, {i64});
-          auto* old_word = b.CreateLoad(i64, wptr);
+          auto* rem = b.CreateSub(arg_n, row_base);
+          auto* is_partial = b.CreateICmpULT(rem, b.getInt64(64));
+          auto* shift_amt = b.CreateSelect(is_partial, rem, b.getInt64(0));
+          auto* valid_mask = b.CreateSelect(
+              is_partial,
+              b.CreateSub(b.CreateShl(b.getInt64(1), shift_amt), b.getInt64(1)),
+              b.getInt64(~uint64_t{0}));
+          auto* raw_word = b.CreateLoad(i64, wptr);
+          auto* old_word = b.CreateAnd(raw_word, valid_mask);
+          auto* mask_check = llvm::BasicBlock::Create(*ctx, "fbit.mchk", fn);
+          zero_store_bb = llvm::BasicBlock::Create(*ctx, "fbit.zst", fn);
           auto* bit_hdr = llvm::BasicBlock::Create(*ctx, "fbit.hdr", fn);
-          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), word_next,
+          b.CreateCondBr(b.CreateICmpEQ(raw_word, b.getInt64(0)), word_next,
+                         mask_check);
+
+          b.SetInsertPoint(mask_check);
+          b.CreateCondBr(b.CreateICmpEQ(old_word, b.getInt64(0)), zero_store_bb,
                          bit_hdr);
+
+          b.SetInsertPoint(zero_store_bb);
+          b.CreateStore(b.getInt64(0), wptr);
+          b.CreateBr(word_next);
 
           b.SetInsertPoint(bit_hdr);
           auto* rem_w = b.CreatePHI(i64, 2);
           auto* acc_w = b.CreatePHI(i64, 2);
-          rem_w->addIncoming(old_word, word_check);
-          acc_w->addIncoming(b.getInt64(0), word_check);
+          rem_w->addIncoming(old_word, mask_check);
+          acc_w->addIncoming(b.getInt64(0), mask_check);
           auto* bi = b.CreateCall(cttz64, {rem_w, b.getInt1(true)});
           auto* row = b.CreateAdd(row_base, bi);
           auto* u = load_forbp(row);
@@ -4239,9 +4277,10 @@ ForBpDenseBitsetFn GetForBpDenseBitsetKernel(uint32_t bpv, bool and_mode,
         b.CreateBr(word_next);
 
         b.SetInsertPoint(word_next);
-        auto* add_alive = b.CreatePHI(i64, and_mode ? 2 : 1);
+        auto* add_alive = b.CreatePHI(i64, and_mode ? 3 : 1);
         if (and_mode) {
           add_alive->addIncoming(b.getInt64(0), word_check);
+          add_alive->addIncoming(b.getInt64(0), zero_store_bb);
         }
         add_alive->addIncoming(pop, word_store);
         wi->addIncoming(b.CreateAdd(wi, b.getInt64(1)), word_next);
@@ -4766,8 +4805,14 @@ UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
             dec_ty, dec_fn,
             {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, buf});
         auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+        auto* dec_fail = llvm::BasicBlock::Create(*ctx, "dec.fail", fn);
         auto* go = b.CreateAnd(dec_ok, b.CreateICmpNE(nwords, b.getInt32(0)));
-        b.CreateCondBr(go, wloop, exit);
+        b.CreateCondBr(go, wloop, dec_fail);
+
+        b.SetInsertPoint(dec_fail);
+        auto* fail_bytes = b.CreateShl(b.CreateZExt(nwords, i64), 3);
+        b.CreateMemSet(mask_p, b.getInt8(0), fail_bytes, llvm::MaybeAlign(8));
+        b.CreateBr(exit);
 
         b.SetInsertPoint(wloop);
         auto* wi = b.CreatePHI(i32, 2);
@@ -4813,7 +4858,7 @@ UniversalIntMaskFn GetUniversalIntMaskKernel(bool and_mode,
 
         b.SetInsertPoint(exit);
         auto* res = b.CreatePHI(i32, 2);
-        res->addIncoming(b.getInt32(0), entry);
+        res->addIncoming(b.getInt32(0), dec_fail);
         res->addIncoming(next_alive, wstore);
         b.CreateRet(res);
 
@@ -4989,8 +5034,14 @@ UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
             dec_ty, dec_fn,
             {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, buf});
         auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+        auto* dec_fail = llvm::BasicBlock::Create(*ctx, "dec.fail", fn);
         auto* go = b.CreateAnd(dec_ok, b.CreateICmpNE(nwords, b.getInt32(0)));
-        b.CreateCondBr(go, wloop, exit);
+        b.CreateCondBr(go, wloop, dec_fail);
+
+        b.SetInsertPoint(dec_fail);
+        auto* fail_bytes = b.CreateShl(b.CreateZExt(nwords, i64), 3);
+        b.CreateMemSet(mask_p, b.getInt8(0), fail_bytes, llvm::MaybeAlign(8));
+        b.CreateBr(exit);
 
         b.SetInsertPoint(wloop);
         auto* wi = b.CreatePHI(i32, 2);
@@ -5046,7 +5097,7 @@ UniversalDoubleMaskFn GetUniversalDoubleMaskKernel(bool has_lo, bool lo_inc,
 
         b.SetInsertPoint(exit);
         auto* res = b.CreatePHI(i32, 2);
-        res->addIncoming(b.getInt32(0), entry);
+        res->addIncoming(b.getInt32(0), dec_fail);
         res->addIncoming(next_alive, wstore);
         b.CreateRet(res);
 
@@ -5105,8 +5156,19 @@ UniversalVarcharInMaskFn GetUniversalVarcharInMaskKernel(bool and_mode,
             m_ty, m_fn,
             {reg_p, rlen, b.CreateTrunc(sch, i8), prm, n_arg, needles, nneed,
              b.getInt1(and_mode), mask_p, alive_slot, decomp_bytes_p});
+        auto* ok_bb = llvm::BasicBlock::Create(*ctx, "ok", fn);
+        auto* fail_bb = llvm::BasicBlock::Create(*ctx, "fail", fn);
+        b.CreateCondBr(ok, ok_bb, fail_bb);
+
+        b.SetInsertPoint(ok_bb);
         auto* alive_val = b.CreateLoad(i32, alive_slot);
-        b.CreateRet(b.CreateSelect(ok, alive_val, b.getInt32(0)));
+        b.CreateRet(alive_val);
+
+        b.SetInsertPoint(fail_bb);
+        auto* nwords = b.CreateLShr(b.CreateAdd(n_arg, b.getInt32(63)), 6);
+        auto* fail_bytes = b.CreateShl(b.CreateZExt(nwords, i64), 3);
+        b.CreateMemSet(mask_p, b.getInt8(0), fail_bytes, llvm::MaybeAlign(8));
+        b.CreateRet(b.getInt32(0));
 
         auto jit = CompileModuleO3(std::move(mod), std::move(ctx));
         if (!jit) {
@@ -7953,47 +8015,50 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregate(
                 ++acc.stats.rgs_pruned_empty;
                 continue;
               }
-              if (d0_proj == 1) {
-                d0_ulo = 0;
-                d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
-              }
-              if (d1_proj == 1) {
-                d1_ulo = 0;
-                d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
-              }
-              const bool eff_sd_all = (sd_all_in || sd_proj == 1);
-              if (auto fn = GetFusedQ6BitWeaveKernel(
-                      eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
-                      &acc.stats.compile_ms)) {
-                const uint32_t sn_sd =
-                    eff_sd_all ? n
-                               : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
-                const uint32_t sn_d0 =
-                    SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
-                const uint32_t sn_d1 =
-                    SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
-                const uint32_t sn_ext =
-                    SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
-                const auto ext_base =
-                    static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
-                const double inv_denom =
-                    1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
-                uint64_t rg_cnt = 0;
-                acc.sum += fn(
-                    n,
-                    eff_sd_all
-                        ? nullptr
-                        : reinterpret_cast<const uint8_t*>(sd_reg.begin + 9),
-                    sn_sd, sd_ulo, sd_uhi - sd_ulo,
-                    reinterpret_cast<const uint8_t*>(d0_alp.inner.begin + 9),
-                    sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
-                    reinterpret_cast<const uint8_t*>(d1_alp.inner.begin + 9),
-                    sn_d1, d1_ulo, d1_uhi - d1_ulo,
-                    reinterpret_cast<const uint8_t*>(ext_alp.inner.begin + 9),
-                    sn_ext, ext_base, inv_denom, &rg_cnt);
-                acc.count += rg_cnt;
-                ++acc.stats.rgs_jit_executed;
-                continue;
+              if (sd_proj > 0 && d0_proj > 0 && d1_proj > 0) {
+                if (d0_proj == 1) {
+                  d0_ulo = 0;
+                  d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
+                }
+                if (d1_proj == 1) {
+                  d1_ulo = 0;
+                  d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
+                }
+                const bool eff_sd_all = (sd_all_in || sd_proj == 1);
+                if (auto fn = GetFusedQ6BitWeaveKernel(
+                        eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
+                        &acc.stats.compile_ms)) {
+                  const uint32_t sn_sd =
+                      eff_sd_all
+                          ? n
+                          : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
+                  const uint32_t sn_d0 =
+                      SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
+                  const uint32_t sn_d1 =
+                      SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
+                  const uint32_t sn_ext =
+                      SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
+                  const auto ext_base =
+                      static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
+                  const double inv_denom =
+                      1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
+                  uint64_t rg_cnt = 0;
+                  acc.sum += fn(
+                      n,
+                      eff_sd_all
+                          ? nullptr
+                          : reinterpret_cast<const uint8_t*>(sd_reg.begin + 9),
+                      sn_sd, sd_ulo, sd_uhi - sd_ulo,
+                      reinterpret_cast<const uint8_t*>(d0_alp.inner.begin + 9),
+                      sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
+                      reinterpret_cast<const uint8_t*>(d1_alp.inner.begin + 9),
+                      sn_d1, d1_ulo, d1_uhi - d1_ulo,
+                      reinterpret_cast<const uint8_t*>(ext_alp.inner.begin + 9),
+                      sn_ext, ext_base, inv_denom, &rg_cnt);
+                  acc.count += rg_cnt;
+                  ++acc.stats.rgs_jit_executed;
+                  continue;
+                }
               }
             }
           }
@@ -8615,11 +8680,13 @@ uint32_t PaxCompressedJit::FilterMaskSubRegion(const PaxNativeSubRegion& sub,
         }
         return PopcountMaskWords(mask_words, nwords);
       }
-      if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
-        const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
-        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
-                  u_lo, u_hi - u_lo, mask_words);
+      if (proj == 2) {
+        if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
+          const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
+          RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
+          return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
+                    u_lo, u_hi - u_lo, mask_words);
+        }
       }
     }
   }
@@ -8647,10 +8714,12 @@ uint32_t PaxCompressedJit::FilterMaskSubRegion(const PaxNativeSubRegion& sub,
       }
       return PopcountMaskWords(mask_words, nwords);
     }
-    if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
-      RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
-      return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
-                u_hi - u_lo, mask_words);
+    if (proj == 2) {
+      if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
+        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask);
+        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
+                  u_hi - u_lo, mask_words);
+      }
     }
   }
   if (reg.scheme == PaxChunk::Scheme::kDict ||
@@ -9350,10 +9419,16 @@ PaxJitColumnAggResult PaxCompressedJit::FilterCountSumBlock(
       }
       if (auto fn = GetBitmapMaskKernel(/*invert=*/!tok, /*and_mode=*/false,
                                         &res.stats.compile_ms)) {
-        alignas(64) std::array<uint64_t, 16> tmp_mask{};
+        alignas(64) std::array<uint64_t, 16> stack_mask{};
+        std::vector<uint64_t> heap_mask;
+        uint64_t* mask_ptr = stack_mask.data();
+        const size_t nwords = (static_cast<size_t>(n) + 63) / 64;
+        if (nwords > stack_mask.size()) {
+          heap_mask.assign(nwords, 0);
+          mask_ptr = heap_mask.data();
+        }
         const uint32_t tcnt =
-            fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n,
-               tmp_mask.data());
+            fn(reinterpret_cast<const uint8_t*>(reg.begin + 16), n, mask_ptr);
         if (tok && fok) {
           res.count += n;
           res.sum += (static_cast<__int128>(tcnt) * tval) +
@@ -9762,12 +9837,14 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
         }
         return PopcountMaskWords(mask_words, nwords);
       }
-      if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
-        const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
-        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                               /*bump_executed=*/false);
-        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
-                  u_lo, u_hi - u_lo, mask_words);
+      if (proj == 2) {
+        if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
+          const uint32_t safe_n = SafeBitUnpackCount(reg.Size() - 9, n, w);
+          RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
+                                 /*bump_executed=*/false);
+          return fn(reinterpret_cast<const uint8_t*>(reg.begin + 9), n, safe_n,
+                    u_lo, u_hi - u_lo, mask_words);
+        }
       }
     }
   }
@@ -9793,11 +9870,13 @@ uint32_t FilterMaskIntSlice(const RegionSlice& reg, const ClosedRange& r,
       }
       return PopcountMaskWords(mask_words, nwords);
     }
-    if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
-      RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
-                             /*bump_executed=*/false);
-      return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
-                u_hi - u_lo, mask_words);
+    if (proj == 2) {
+      if (auto fn = GetForBpMaskKernel(reg.param, and_mode, &st->compile_ms)) {
+        RecordDirectCompressed(st, reg.scheme, PaxJitOpKind::kFilterIntMask,
+                               /*bump_executed=*/false);
+        return fn(reinterpret_cast<const uint8_t*>(reg.begin + 8), n, u_lo,
+                  u_hi - u_lo, mask_words);
+      }
     }
   }
   if (reg.scheme == PaxChunk::Scheme::kDict ||
@@ -9964,14 +10043,16 @@ uint32_t FilterMaskDoubleSlice(const RegionSlice& reg,
             }
             return PopcountMaskWords(mask_words, nwords);
           }
-          if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
-            const uint32_t safe_n =
-                SafeBitUnpackCount(alp.inner.Size() - 9, n, w);
-            RecordDirectCompressed(st, reg.scheme,
-                                   PaxJitOpKind::kFilterDoubleMask,
-                                   /*bump_executed=*/false);
-            return fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9), n,
-                      safe_n, u_lo, u_hi - u_lo, mask_words);
+          if (proj == 2) {
+            if (auto fn = GetBitWeaveMaskKernel(w, and_mode, &st->compile_ms)) {
+              const uint32_t safe_n =
+                  SafeBitUnpackCount(alp.inner.Size() - 9, n, w);
+              RecordDirectCompressed(st, reg.scheme,
+                                     PaxJitOpKind::kFilterDoubleMask,
+                                     /*bump_executed=*/false);
+              return fn(reinterpret_cast<const uint8_t*>(alp.inner.begin + 9),
+                        n, safe_n, u_lo, u_hi - u_lo, mask_words);
+            }
           }
         }
       }
@@ -10378,49 +10459,53 @@ PaxJitDoubleAggResult PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
                   ++w.stats.rgs_pruned_empty;
                   continue;
                 }
-                if (d0_proj == 1) {
-                  d0_ulo = 0;
-                  d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
-                }
-                if (d1_proj == 1) {
-                  d1_ulo = 0;
-                  d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
-                }
-                const bool eff_sd_all = (sd_all_in || sd_proj == 1);
-                if (auto fn = GetFusedQ6BitWeaveKernel(
-                        eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
-                        &w.stats.compile_ms)) {
-                  const uint32_t sn_sd =
-                      eff_sd_all
-                          ? n
-                          : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
-                  const uint32_t sn_d0 =
-                      SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
-                  const uint32_t sn_d1 =
-                      SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
-                  const uint32_t sn_ext =
-                      SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
-                  const auto ext_base =
-                      static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
-                  const double inv_denom =
-                      1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
-                  uint64_t rg_cnt = 0;
-                  w.sum += fn(
-                      n,
-                      eff_sd_all
-                          ? nullptr
-                          : reinterpret_cast<const uint8_t*>(sd_reg.begin + 9),
-                      sn_sd, sd_ulo, sd_uhi - sd_ulo,
-                      reinterpret_cast<const uint8_t*>(d0_alp.inner.begin + 9),
-                      sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
-                      reinterpret_cast<const uint8_t*>(d1_alp.inner.begin + 9),
-                      sn_d1, d1_ulo, d1_uhi - d1_ulo,
-                      reinterpret_cast<const uint8_t*>(ext_alp.inner.begin + 9),
-                      sn_ext, ext_base, inv_denom, &rg_cnt);
-                  w.count += rg_cnt;
-                  RecordDirectCompressed(&w.stats, agg0_subs[si].scheme,
-                                         PaxJitOpKind::kFusedDoubleAgg);
-                  continue;
+                if (sd_proj > 0 && d0_proj > 0 && d1_proj > 0) {
+                  if (d0_proj == 1) {
+                    d0_ulo = 0;
+                    d0_uhi = (uint64_t{1} << w_d0) - 1ULL;
+                  }
+                  if (d1_proj == 1) {
+                    d1_ulo = 0;
+                    d1_uhi = (uint64_t{1} << w_d1) - 1ULL;
+                  }
+                  const bool eff_sd_all = (sd_all_in || sd_proj == 1);
+                  if (auto fn = GetFusedQ6BitWeaveKernel(
+                          eff_sd_all ? 0 : w_sd, w_d0, w_d1, w_ext, eff_sd_all,
+                          &w.stats.compile_ms)) {
+                    const uint32_t sn_sd =
+                        eff_sd_all
+                            ? n
+                            : SafeBitUnpackCount(sd_reg.Size() - 9, n, w_sd);
+                    const uint32_t sn_d0 =
+                        SafeBitUnpackCount(d0_alp.inner.Size() - 9, n, w_d0);
+                    const uint32_t sn_d1 =
+                        SafeBitUnpackCount(d1_alp.inner.Size() - 9, n, w_d1);
+                    const uint32_t sn_ext =
+                        SafeBitUnpackCount(ext_alp.inner.Size() - 9, n, w_ext);
+                    const auto ext_base =
+                        static_cast<int64_t>(ReadBE64(ext_alp.inner.begin));
+                    const double inv_denom =
+                        1.0 / (kAlpPow10[ext_alp.exp] * kAlpPow10[d0_alp.exp]);
+                    uint64_t rg_cnt = 0;
+                    w.sum += fn(n,
+                                eff_sd_all ? nullptr
+                                           : reinterpret_cast<const uint8_t*>(
+                                                 sd_reg.begin + 9),
+                                sn_sd, sd_ulo, sd_uhi - sd_ulo,
+                                reinterpret_cast<const uint8_t*>(
+                                    d0_alp.inner.begin + 9),
+                                sn_d0, d0_ulo, d0_uhi - d0_ulo, d0_base,
+                                reinterpret_cast<const uint8_t*>(
+                                    d1_alp.inner.begin + 9),
+                                sn_d1, d1_ulo, d1_uhi - d1_ulo,
+                                reinterpret_cast<const uint8_t*>(
+                                    ext_alp.inner.begin + 9),
+                                sn_ext, ext_base, inv_denom, &rg_cnt);
+                    w.count += rg_cnt;
+                    RecordDirectCompressed(&w.stats, agg0_subs[si].scheme,
+                                           PaxJitOpKind::kFusedDoubleAgg);
+                    continue;
+                  }
                 }
               }
             }
@@ -11421,8 +11506,11 @@ uint32_t FilterDenseBitsetSlice(const RegionSlice& reg, uint32_t n,
       const uint32_t wlen = std::min<uint32_t>(64, n - rbase);
       uint64_t wmask = 0;
       if (and_mode) {
-        uint64_t prev = mask_words[wi];
+        const uint64_t valid_mask =
+            (wlen >= 64) ? ~0ULL : ((uint64_t{1} << wlen) - 1ULL);
+        uint64_t prev = mask_words[wi] & valid_mask;
         if (prev == 0) {
+          mask_words[wi] = 0;
           continue;
         }
         while (prev != 0) {
@@ -12582,7 +12670,8 @@ struct StarJitColKey {
 struct StarJoinKernelKey {
   static constexpr size_t kMaxDims =
       2 + PaxCompressedJit::Star2DimAggSpec::kMaxExtraDims;
-  static constexpr size_t kMaxAggs = PaxCompressedJit::Star2DimAggSpec::kMaxAggs;
+  static constexpr size_t kMaxAggs =
+      PaxCompressedJit::Star2DimAggSpec::kMaxAggs;
 
   uint8_t num_dims{0};
   std::array<StarJitColKey, kMaxDims> dim_cols{};
@@ -12710,8 +12799,8 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     const auto enc = static_cast<StarJitColEnc>(ck.enc);
     if (enc == StarJitColEnc::kNone) {
       if (ck.has_null) {
-        pc.nulls = load_field(
-            col_off + offsetof(StarJoinColRuntime, nulls), ptr_ty, "c.nulls");
+        pc.nulls = load_field(col_off + offsetof(StarJoinColRuntime, nulls),
+                              ptr_ty, "c.nulls");
       }
       return pc;
     }
@@ -12753,9 +12842,9 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     p_dim_span[d] = load_field(
         offsetof(StarJoinRuntimeArgs, dim_span) + d * sizeof(uint64_t), i64,
         "d.span");
-    p_dim_tbl[d] = load_field(
-        offsetof(StarJoinRuntimeArgs, dim_table) + d * sizeof(void*), ptr_ty,
-        "d.tbl");
+    p_dim_tbl[d] =
+        load_field(offsetof(StarJoinRuntimeArgs, dim_table) + d * sizeof(void*),
+                   ptr_ty, "d.tbl");
   }
 
   PreloadedCol p_loc{};
@@ -12807,28 +12896,28 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
           key.agg_cols[a]);
     }
     if (key.agg_has_cnt[a]) {
-      p_cnt[a] = load_field(
-          offsetof(StarJoinRuntimeArgs, cnt) + a * sizeof(void*), ptr_ty,
-          "agg.cnt");
+      p_cnt[a] =
+          load_field(offsetof(StarJoinRuntimeArgs, cnt) + a * sizeof(void*),
+                     ptr_ty, "agg.cnt");
     }
     if (key.agg_has_sum[a]) {
       if (key.agg_kind[a] == 2) {
-        p_sum_i[a] = load_field(
-            offsetof(StarJoinRuntimeArgs, sum_i) + a * sizeof(void*), ptr_ty,
-            "agg.sumi");
+        p_sum_i[a] =
+            load_field(offsetof(StarJoinRuntimeArgs, sum_i) + a * sizeof(void*),
+                       ptr_ty, "agg.sumi");
       } else if (key.agg_kind[a] == 3) {
-        p_sum_d[a] = load_field(
-            offsetof(StarJoinRuntimeArgs, sum_d) + a * sizeof(void*), ptr_ty,
-            "agg.sumd");
+        p_sum_d[a] =
+            load_field(offsetof(StarJoinRuntimeArgs, sum_d) + a * sizeof(void*),
+                       ptr_ty, "agg.sumd");
       }
     }
     if (key.agg_has_pos_neg[a]) {
-      p_pos_i[a] = load_field(
-          offsetof(StarJoinRuntimeArgs, pos_i) + a * sizeof(void*), ptr_ty,
-          "agg.posi");
-      p_neg_i[a] = load_field(
-          offsetof(StarJoinRuntimeArgs, neg_i) + a * sizeof(void*), ptr_ty,
-          "agg.negi");
+      p_pos_i[a] =
+          load_field(offsetof(StarJoinRuntimeArgs, pos_i) + a * sizeof(void*),
+                     ptr_ty, "agg.posi");
+      p_neg_i[a] =
+          load_field(offsetof(StarJoinRuntimeArgs, neg_i) + a * sizeof(void*),
+                     ptr_ty, "agg.negi");
     }
   }
 
@@ -12907,7 +12996,8 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
     b.SetInsertPoint(next_bb);
   };
 
-  // Wrapper for emit_load_col when NULL means row miss (branches to loop_latch).
+  // Wrapper for emit_load_col when NULL means row miss (branches to
+  // loop_latch).
   auto emit_load_col_or_miss = [&](const StarJitColKey& ck,
                                    const PreloadedCol& pc,
                                    const char* tag) -> llvm::Value* {
@@ -12943,8 +13033,7 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
                                             (tag + ".fk").c_str());
     llvm::Value* off = b.CreateSub(fk, p_dim_min[d], tag + ".off");
     llvm::Value* inb = b.CreateICmpULT(off, p_dim_span[d], tag + ".inb");
-    llvm::BasicBlock* tbl_bb =
-        llvm::BasicBlock::Create(*ctx, tag + ".tbl", fn);
+    llvm::BasicBlock* tbl_bb = llvm::BasicBlock::Create(*ctx, tag + ".tbl", fn);
     branch_miss(inb, tbl_bb);
 
     if (key.dim_is_bitset[d]) {
@@ -12953,9 +13042,8 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
       llvm::Value* wp = b.CreateInBoundsGEP(i64, p_dim_tbl[d], widx);
       llvm::Value* word = b.CreateLoad(i64, wp, tag + ".word");
       llvm::Value* sh = b.CreateLShr(word, bit);
-      llvm::Value* hit =
-          b.CreateICmpNE(b.CreateAnd(sh, b.getInt64(1)), b.getInt64(0),
-                         tag + ".hit");
+      llvm::Value* hit = b.CreateICmpNE(b.CreateAnd(sh, b.getInt64(1)),
+                                        b.getInt64(0), tag + ".hit");
       llvm::BasicBlock* next_bb =
           llvm::BasicBlock::Create(*ctx, tag + ".ok", fn);
       branch_miss(hit, next_bb);
@@ -13058,9 +13146,8 @@ StarJoinKernelFn GetStarJoinAggKernel(const StarJoinKernelKey& key) {
         b.CreateStore(b.CreateAdd(b.CreateLoad(i128, pp), v128), pp);
         b.CreateBr(after_agg);
         b.SetInsertPoint(neg_bb);
-        llvm::Value* neg_v128 = b.CreateSub(b.getIntN(128, 0), v128);
         llvm::Value* np2 = b.CreateInBoundsGEP(i128, p_neg_i[a], gid64);
-        b.CreateStore(b.CreateAdd(b.CreateLoad(i128, np2), neg_v128), np2);
+        b.CreateStore(b.CreateAdd(b.CreateLoad(i128, np2), v128), np2);
         b.CreateBr(after_agg);
       } else {
         b.CreateBr(after_agg);
@@ -13344,9 +13431,8 @@ bool RunStarJoinAggJit(uint32_t row_count,
     key.dim_is_bitset[d] = (lut == nullptr && bits != nullptr) ? 1U : 0U;
     args.dim_min[d] = static_cast<uint64_t>(min_pk);
     args.dim_span[d] = span;
-    args.dim_table[d] =
-        (lut != nullptr) ? static_cast<const void*>(lut)
-                         : static_cast<const void*>(bits);
+    args.dim_table[d] = (lut != nullptr) ? static_cast<const void*>(lut)
+                                         : static_cast<const void*>(bits);
     return true;
   };
 
@@ -13750,15 +13836,21 @@ bool PaxCompressedJit::FusedStar2DimAggBlock(uint32_t row_count,
               if (proj == 0) {
                 continue;  // Sub-region completely outside range!
               }
-              if (auto fn = GetBitWeaveRangeCollectKernel(w, a_nulls != nullptr,
-                                                          nullptr)) {
-                const uint32_t safe_n =
-                    SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
-                nhit = fn(reinterpret_cast<const uint8_t*>(reg->begin + 9),
-                          sub_n, safe_n, base, u_lo, u_hi - u_lo,
-                          a_nulls != nullptr ? (a_nulls + row_base) : nullptr,
-                          hit_rows.data(), sub_vals.data());
-                collected = true;
+              if (proj == 1) {
+                u_lo = 0;
+                u_hi = max_off;
+              }
+              if (proj > 0) {
+                if (auto fn = GetBitWeaveRangeCollectKernel(
+                        w, a_nulls != nullptr, nullptr)) {
+                  const uint32_t safe_n =
+                      SafeBitUnpackCount(reg->Size() - 9, sub_n, w);
+                  nhit = fn(reinterpret_cast<const uint8_t*>(reg->begin + 9),
+                            sub_n, safe_n, base, u_lo, u_hi - u_lo,
+                            a_nulls != nullptr ? (a_nulls + row_base) : nullptr,
+                            hit_rows.data(), sub_vals.data());
+                  collected = true;
+                }
               }
             }
           }
@@ -14409,10 +14501,10 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
           }
         }
         sym_ops[c] = DStreamSymOp{
-            .and_m = a,
+            .and_m = (slen >= L) ? 0ULL : a,
             .or_m = b,
             .hit_in = hit_in,
-            .slen = static_cast<uint8_t>(slen),
+            .slen = static_cast<uint8_t>(std::min<uint32_t>(slen, 63U)),
             .self_hit = self_hit,
         };
       }
@@ -16529,8 +16621,8 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
   std::array<llvm::Value*, 4> param_vals{};
   std::array<llvm::Value*, 4> null_code_vals{};
   for (uint32_t bi = 0; bi < key.num_branches; ++bi) {
-    llvm::Value* p_gep = b.CreateConstInBoundsGEP1_64(
-        i32, scalars_ptr, static_cast<int64_t>(bi));
+    llvm::Value* p_gep = b.CreateConstInBoundsGEP1_64(i32, scalars_ptr,
+                                                      static_cast<int64_t>(bi));
     param_vals[bi] = b.CreateLoad(i32, p_gep);
     if (key.branches[bi].has_null_code != 0) {
       llvm::Value* nc_gep = b.CreateConstInBoundsGEP1_64(
@@ -16563,10 +16655,10 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
       PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNarrowDictI64) {
     static_assert(offsetof(DictDisjRuntimeScalars, val_dict) == 40);
     static_assert(offsetof(DictDisjRuntimeScalars, val_dict_size) == 48);
-    val_dict_ptr = b.CreateLoad(
-        ptr_ty, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 40));
-    val_dict_size = b.CreateLoad(
-        i32, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 48));
+    val_dict_ptr =
+        b.CreateLoad(ptr_ty, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 40));
+    val_dict_size =
+        b.CreateLoad(i32, b.CreateConstInBoundsGEP1_64(i8, scalars_ptr, 48));
   }
 
   llvm::Type* sum_ty = (key.sum_needs_i128 != 0) ? i128 : i64;
@@ -16579,8 +16671,9 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
   b.SetInsertPoint(loop_bb);
   llvm::PHINode* idx = b.CreatePHI(i64, 2, "i");
   llvm::PHINode* cnt_phi = b.CreatePHI(i64, 2, "cnt");
-  llvm::PHINode* vcnt_phi =
-      (need_val && key.val_has_null != 0) ? b.CreatePHI(i64, 2, "vcnt") : nullptr;
+  llvm::PHINode* vcnt_phi = (need_val && key.val_has_null != 0)
+                                ? b.CreatePHI(i64, 2, "vcnt")
+                                : nullptr;
   llvm::PHINode* sum_phi = need_val ? b.CreatePHI(sum_ty, 2, "sum") : nullptr;
 
   idx->addIncoming(zero_i64, entry);
@@ -16619,8 +16712,7 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
     } else {
       // kBitset: branchless bounds-clamped bit test.
       llvm::Value* in_bounds = b.CreateICmpULT(code32, param_vals[bi]);
-      llvm::Value* safe_code =
-          b.CreateSelect(in_bounds, code32, b.getInt32(0));
+      llvm::Value* safe_code = b.CreateSelect(in_bounds, code32, b.getInt32(0));
       llvm::Value* safe64 = b.CreateZExt(safe_code, i64);
       llvm::Value* w_idx = b.CreateLShr(safe64, b.getInt64(6));
       llvm::Value* word =
@@ -16665,9 +16757,8 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
         v64 = b.CreateLoad(i64, b.CreateInBoundsGEP(i64, val_ptr, idx));
         break;
       case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8: {
-        llvm::Value* d =
-            b.CreateZExt(b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)),
-                         i64);
+        llvm::Value* d = b.CreateZExt(
+            b.CreateLoad(i8, b.CreateInBoundsGEP(i8, val_ptr, idx)), i64);
         v64 = b.CreateAdd(val_base, d);
         break;
       }
@@ -16693,8 +16784,8 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
         llvm::Value* vc_ok = b.CreateICmpULT(vc, val_dict_size);
         llvm::Value* vc_safe = b.CreateSelect(vc_ok, vc, b.getInt32(0));
         v64 = b.CreateLoad(
-            i64, b.CreateInBoundsGEP(i64, val_dict_ptr,
-                                     b.CreateZExt(vc_safe, i64)));
+            i64,
+            b.CreateInBoundsGEP(i64, val_dict_ptr, b.CreateZExt(vc_safe, i64)));
         break;
       }
       case PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone:
@@ -16702,8 +16793,8 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
         break;
     }
 
-    llvm::Value* v_acc = (key.sum_needs_i128 != 0) ? b.CreateSExt(v64, i128)
-                                                   : v64;
+    llvm::Value* v_acc =
+        (key.sum_needs_i128 != 0) ? b.CreateSExt(v64, i128) : v64;
     llvm::Value* addend = b.CreateSelect(val_hit, v_acc, zero_sum);
     next_sum = b.CreateAdd(sum_phi, addend);
   }
@@ -16744,9 +16835,8 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
   }
 
   llvm::Value* sum_lo = b.CreateTrunc(final_sum_128, i64);
-  llvm::Value* sum_hi =
-      b.CreateTrunc(b.CreateLShr(final_sum_128, llvm::ConstantInt::get(i128, 64)),
-                    i64);
+  llvm::Value* sum_hi = b.CreateTrunc(
+      b.CreateLShr(final_sum_128, llvm::ConstantInt::get(i128, 64)), i64);
   b.CreateStore(final_cnt, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 0));
   b.CreateStore(final_vcnt, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 1));
   b.CreateStore(sum_lo, b.CreateConstInBoundsGEP1_64(i64, out_ptr, 2));
@@ -16770,6 +16860,29 @@ DictDisjKernelFn GetDictDisjScalarAggKernel(const DictDisjKernelKey& key) {
 }
 
 #endif  // TINYLAMB_HAS_LLVM
+
+}  // namespace
+
+#ifdef __clang__
+#define TINYLAMB_PAX_JIT_CALL_BOUNDARY __attribute__((no_sanitize("function")))
+#else
+#define TINYLAMB_PAX_JIT_CALL_BOUNDARY
+#endif
+
+namespace {
+
+#ifdef TINYLAMB_HAS_LLVM
+TINYLAMB_PAX_JIT_CALL_BOUNDARY void InvokeDictDisjKernel(
+    DictDisjKernelFn fn, uint32_t row_count, const uint8_t* c0,
+    const uint8_t* n0, const uint64_t* b0, const uint8_t* c1, const uint8_t* n1,
+    const uint64_t* b1, const uint8_t* c2, const uint8_t* n2,
+    const uint64_t* b2, const uint8_t* c3, const uint8_t* n3,
+    const uint64_t* b3, const uint8_t* val_ptr, const uint8_t* val_nulls,
+    const DictDisjRuntimeScalars* scalars, uint64_t* out_words) {
+  fn(row_count, c0, n0, b0, c1, n1, b1, c2, n2, b2, c3, n3, b3, val_ptr,
+     val_nulls, scalars, out_words);
+}
+#endif
 
 }  // namespace
 
@@ -16841,10 +16954,9 @@ bool PaxCompressedJit::FusedDictDisjScalarAggChunk(
         .has_null_bitmap = (br.nulls != nullptr) ? uint8_t{1} : uint8_t{0},
         .has_null_code = br.has_null_code ? uint8_t{1} : uint8_t{0},
     };
-    scalars.param[bi] =
-        (br.match_kind == DictDisjBranchRef::MatchKind::kEqCode)
-            ? br.eq_code
-            : br.dict_size;
+    scalars.param[bi] = (br.match_kind == DictDisjBranchRef::MatchKind::kEqCode)
+                            ? br.eq_code
+                            : br.dict_size;
     scalars.null_code[bi] = br.null_code;
   }
 
@@ -16854,10 +16966,11 @@ bool PaxCompressedJit::FusedDictDisjScalarAggChunk(
   }
 
   uint64_t out_words[4] = {0, 0, 0, 0};
-  fn(row_count, active[0].codes, active[0].nulls, active[0].bits,
-     active[1].codes, active[1].nulls, active[1].bits, active[2].codes,
-     active[2].nulls, active[2].bits, active[3].codes, active[3].nulls,
-     active[3].bits, spec.val_ptr, spec.val_nulls, &scalars, out_words);
+  InvokeDictDisjKernel(
+      fn, row_count, active[0].codes, active[0].nulls, active[0].bits,
+      active[1].codes, active[1].nulls, active[1].bits, active[2].codes,
+      active[2].nulls, active[2].bits, active[3].codes, active[3].nulls,
+      active[3].bits, spec.val_ptr, spec.val_nulls, &scalars, out_words);
 
   out->matched_rows = out_words[0];
   out->non_null_values = out_words[1];
@@ -16966,9 +17079,9 @@ bool PaxCompressedJit::MatchPaxNativeVarCharBlock(
       const char* const send = ds.stream + ds.stream_len;
       const char* ep = ds.exc;
       const bool no_exc = (ds.nexc == 0);
-      bool can_dfa = (contains_dfa != nullptr && contains_dfa->len > 0 &&
-                      contains_dfa->len <= 63 && !contains_dfa->has_wildcard &&
-                      no_exc);
+      bool can_dfa =
+          (contains_dfa != nullptr && contains_dfa->len > 0 &&
+           contains_dfa->len <= 63 && !contains_dfa->has_wildcard && no_exc);
       if (can_dfa) {
         const uint32_t L = contains_dfa->len;
         const uint64_t win_bit = contains_dfa->win_bit;
@@ -17264,10 +17377,10 @@ struct DictGroupAggKernelKeyHash {
   }
 };
 
-using DictGroupAggKernelFn = void (*)(
-    const uint8_t* codes, const int64_t* vals, const uint8_t* allowed,
-    PaxCompressedJit::DictGroupAggSlot* slots, uint32_t row_count,
-    uint32_t null_code);
+using DictGroupAggKernelFn = void (*)(const uint8_t* codes, const int64_t* vals,
+                                      const uint8_t* allowed,
+                                      PaxCompressedJit::DictGroupAggSlot* slots,
+                                      uint32_t row_count, uint32_t null_code);
 
 struct DictGroupAggKernelEntry {
   std::unique_ptr<llvm::orc::LLJIT> jit;
@@ -17359,17 +17472,15 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
                          llvm::BasicBlock* latch_bb, bool do_prefetch) {
     b.SetInsertPoint(cur_bb);
     if (do_prefetch) {
-      llvm::Value* pf_idx =
-          b.CreateAdd(idx64, llvm::ConstantInt::get(i64, 16));
+      llvm::Value* pf_idx = b.CreateAdd(idx64, llvm::ConstantInt::get(i64, 16));
       llvm::Value* pf_raw =
           EmitLoadDictCode64(b, *ctx, codes_ptr, pf_idx, key.code_bytes);
       llvm::Value* pf_code =
           EmitClampCode64(b, pf_raw, null64, key.clamp_null != 0);
       llvm::Value* pf_slot = b.CreateInBoundsGEP(slot_ty, slots_ptr, pf_code);
-      b.CreateCall(prefetch_fn,
-                   {pf_slot, llvm::ConstantInt::get(i32, 1),
-                    llvm::ConstantInt::get(i32, 3),
-                    llvm::ConstantInt::get(i32, 1)});
+      b.CreateCall(prefetch_fn, {pf_slot, llvm::ConstantInt::get(i32, 1),
+                                 llvm::ConstantInt::get(i32, 3),
+                                 llvm::ConstantInt::get(i32, 1)});
     }
     llvm::Value* raw_code =
         EmitLoadDictCode64(b, *ctx, codes_ptr, idx64, key.code_bytes);
@@ -17380,8 +17491,7 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
     if (key.has_allowed != 0) {
       llvm::Value* allow_p = b.CreateInBoundsGEP(i8, allowed_ptr, code);
       llvm::Value* allow_v = b.CreateLoad(i8, allow_p);
-      llvm::Value* ok =
-          b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0));
+      llvm::Value* ok = b.CreateICmpNE(allow_v, llvm::ConstantInt::get(i8, 0));
       accum_bb = llvm::BasicBlock::Create(*ctx, "accum", fn);
       b.CreateCondBr(ok, accum_bb, latch_bb);
       b.SetInsertPoint(accum_bb);
@@ -17408,8 +17518,7 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
     llvm::Value* main_n =
         b.CreateSelect(has_main, b.CreateSub(n64, pf_dist), zero64);
 
-    llvm::BasicBlock* main_hdr =
-        llvm::BasicBlock::Create(*ctx, "main_hdr", fn);
+    llvm::BasicBlock* main_hdr = llvm::BasicBlock::Create(*ctx, "main_hdr", fn);
     llvm::BasicBlock* main_body =
         llvm::BasicBlock::Create(*ctx, "main_body", fn);
     llvm::BasicBlock* main_latch =
@@ -17453,8 +17562,7 @@ DictGroupAggKernelFn GetDictGroupAggKernel(const DictGroupAggKernelKey& key) {
     ti->addIncoming(ti_next, tail_latch);
     b.CreateCondBr(b.CreateICmpULT(ti_next, n64), tail_body, exit_bb);
   } else {
-    llvm::BasicBlock* loop_hdr =
-        llvm::BasicBlock::Create(*ctx, "loop_hdr", fn);
+    llvm::BasicBlock* loop_hdr = llvm::BasicBlock::Create(*ctx, "loop_hdr", fn);
     llvm::BasicBlock* loop_body =
         llvm::BasicBlock::Create(*ctx, "loop_body", fn);
     llvm::BasicBlock* loop_latch =
@@ -17588,8 +17696,8 @@ DictRadixCountFn GetDictRadixCountKernel(const DictRadixCountKey& key) {
   }
 
   llvm::Value* shifted = b.CreateLShr(code, shift64);
-  llvm::Value* part = b.CreateSelect(b.CreateICmpULT(shifted, max_part64),
-                                     shifted, max_part64);
+  llvm::Value* part =
+      b.CreateSelect(b.CreateICmpULT(shifted, max_part64), shifted, max_part64);
   llvm::Value* cnt_p = b.CreateInBoundsGEP(i32, counts_ptr, part);
   b.CreateStore(b.CreateAdd(b.CreateLoad(i32, cnt_p), one32), cnt_p);
   b.CreateBr(latch_bb);
@@ -17735,8 +17843,8 @@ DictRadixScatterFn GetDictRadixScatterKernel(const DictRadixScatterKey& key) {
   }
 
   llvm::Value* shifted = b.CreateLShr(code, shift64);
-  llvm::Value* part = b.CreateSelect(b.CreateICmpULT(shifted, max_part64),
-                                     shifted, max_part64);
+  llvm::Value* part =
+      b.CreateSelect(b.CreateICmpULT(shifted, max_part64), shifted, max_part64);
   llvm::Value* off_p = b.CreateInBoundsGEP(i32, offsets_ptr, part);
   llvm::Value* pos32 = b.CreateLoad(i32, off_p);
   b.CreateStore(b.CreateAdd(pos32, one32), off_p);
@@ -17781,9 +17889,7 @@ DictRadixScatterFn GetDictRadixScatterKernel(const DictRadixScatterKey& key) {
 
 #endif  // TINYLAMB_HAS_LLVM
 
-bool ValidateDictCodeBytes(uint8_t cb) {
-  return cb == 1 || cb == 2 || cb == 4;
-}
+bool ValidateDictCodeBytes(uint8_t cb) { return cb == 1 || cb == 2 || cb == 4; }
 
 bool ValidateRadixSpec(const PaxCompressedJit::DictGroupAggSpec& spec) {
   if (!ValidateDictCodeBytes(spec.code_bytes)) {
@@ -17966,8 +18072,7 @@ bool ValidateCollapsedProbeAggSpec(
   if (spec.prefetch_dist > 256) {
     return false;
   }
-  if (spec.val_enc == ValEnc::kNone &&
-      (spec.has_sum || spec.track_agg_count)) {
+  if (spec.val_enc == ValEnc::kNone && (spec.has_sum || spec.track_agg_count)) {
     return false;
   }
   if (spec.val_enc == ValEnc::kForI64) {
@@ -18058,30 +18163,30 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
 
   // Internal worker with explicit `noalias readonly` inputs and `noalias`
   // output `slots` so LLVM -O3 can hoist invariants and avoid alias stalls.
-  llvm::FunctionType* impl_ty = llvm::FunctionType::get(
-      void_ty,
-      {
-          ptr_ty,  // 0: join_codes
-          ptr_ty,  // 1: join_nulls
-          ptr_ty,  // 2: dict_weights
-          ptr_ty,  // 3: group_codes
-          ptr_ty,  // 4: group_nulls
-          ptr_ty,  // 5: group_remap
-          ptr_ty,  // 6: val_data
-          ptr_ty,  // 7: val_nulls
-          ptr_ty,  // 8: val_dict_ints
-          ptr_ty,  // 9: slots
-          i64,     // 10: row_count
-          i64,     // 11: join_dict_n
-          i64,     // 12: group_dict_n
-          i64,     // 13: null_gid
-          i64,     // 14: val_for_base_or_const
-          i64,     // 15: val_dict_n
-      },
-      false);
-  llvm::Function* impl_fn = llvm::Function::Create(
-      impl_ty, llvm::Function::InternalLinkage, "collapsed_probe_agg_impl",
-      mod.get());
+  llvm::FunctionType* impl_ty =
+      llvm::FunctionType::get(void_ty,
+                              {
+                                  ptr_ty,  // 0: join_codes
+                                  ptr_ty,  // 1: join_nulls
+                                  ptr_ty,  // 2: dict_weights
+                                  ptr_ty,  // 3: group_codes
+                                  ptr_ty,  // 4: group_nulls
+                                  ptr_ty,  // 5: group_remap
+                                  ptr_ty,  // 6: val_data
+                                  ptr_ty,  // 7: val_nulls
+                                  ptr_ty,  // 8: val_dict_ints
+                                  ptr_ty,  // 9: slots
+                                  i64,     // 10: row_count
+                                  i64,     // 11: join_dict_n
+                                  i64,     // 12: group_dict_n
+                                  i64,     // 13: null_gid
+                                  i64,     // 14: val_for_base_or_const
+                                  i64,     // 15: val_dict_n
+                              },
+                              false);
+  llvm::Function* impl_fn =
+      llvm::Function::Create(impl_ty, llvm::Function::InternalLinkage,
+                             "collapsed_probe_agg_impl", mod.get());
   impl_fn->addFnAttr(llvm::Attribute::NoInline);
   for (unsigned p = 0; p < 9; ++p) {
     impl_fn->addParamAttr(p, llvm::Attribute::NoAlias);
@@ -18134,10 +18239,9 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
       llvm::Value* pf_ok = b.CreateICmpULT(pf_raw, join_dict_n);
       llvm::Value* pf_safe = b.CreateSelect(pf_ok, pf_raw, zero64);
       llvm::Value* pf_ptr = b.CreateInBoundsGEP(i64, dict_weights, pf_safe);
-      b.CreateCall(prefetch_fn,
-                   {pf_ptr, llvm::ConstantInt::get(i32, 0),
-                    llvm::ConstantInt::get(i32, 3),
-                    llvm::ConstantInt::get(i32, 1)});
+      b.CreateCall(prefetch_fn, {pf_ptr, llvm::ConstantInt::get(i32, 0),
+                                 llvm::ConstantInt::get(i32, 3),
+                                 llvm::ConstantInt::get(i32, 1)});
     }
 
     // 1. Join key NULL bitmap check (if present).
@@ -18359,9 +18463,8 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
     b.CreateBr(latch_bb);
   };
 
-  llvm::Value* non_empty =
-      b.CreateAnd(b.CreateICmpNE(row_count, zero64),
-                  b.CreateICmpNE(join_dict_n, zero64));
+  llvm::Value* non_empty = b.CreateAnd(b.CreateICmpNE(row_count, zero64),
+                                       b.CreateICmpNE(join_dict_n, zero64));
   llvm::BasicBlock* run_bb = llvm::BasicBlock::Create(*ctx, "run", impl_fn);
   b.CreateCondBr(non_empty, run_bb, exit_bb);
 
@@ -18444,9 +18547,9 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
   // External C-ABI wrapper `void collapsed_probe_agg(const Args* args)`.
   llvm::FunctionType* wrap_ty =
       llvm::FunctionType::get(void_ty, {ptr_ty}, false);
-  llvm::Function* wrap_fn = llvm::Function::Create(
-      wrap_ty, llvm::Function::ExternalLinkage, "collapsed_probe_agg",
-      mod.get());
+  llvm::Function* wrap_fn =
+      llvm::Function::Create(wrap_ty, llvm::Function::ExternalLinkage,
+                             "collapsed_probe_agg", mod.get());
   wrap_fn->addParamAttr(0, llvm::Attribute::ReadOnly);
 
   llvm::BasicBlock* w_entry = llvm::BasicBlock::Create(*ctx, "entry", wrap_fn);
@@ -18486,11 +18589,10 @@ PaxCompressedJit::CollapsedProbeAggFn BuildCollapsedProbeAggKernel(
   llvm::Value* a_slots = load_field(offsetof(Args, slots), ptr_ty);
 
   llvm::CallInst* call = wb.CreateCall(
-      impl_fn,
-      {a_join_codes, a_join_nulls, a_dict_weights, a_group_codes, a_group_nulls,
-       a_group_remap, a_val_data, a_val_nulls, a_val_dict_ints, a_slots,
-       a_row_count, a_join_dict_n, a_group_dict_n, a_null_gid, a_val_base_const,
-       a_val_dict_n});
+      impl_fn, {a_join_codes, a_join_nulls, a_dict_weights, a_group_codes,
+                a_group_nulls, a_group_remap, a_val_data, a_val_nulls,
+                a_val_dict_ints, a_slots, a_row_count, a_join_dict_n,
+                a_group_dict_n, a_null_gid, a_val_base_const, a_val_dict_n});
   call->setTailCall(true);
   wb.CreateRetVoid();
 

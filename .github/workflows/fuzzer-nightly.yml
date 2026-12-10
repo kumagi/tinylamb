@@ -15,7 +15,7 @@ jobs:
       - name: build fuzzers
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang libicu-dev
           # libFuzzer needs clang: GCC 15 dropped -fsanitize=fuzzer, and the
           # runner's default c++ is GCC.
           CC=clang CXX=clang++ cmake -S . -B build-fuzz \

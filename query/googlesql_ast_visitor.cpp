@@ -2970,9 +2970,10 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
       }
     }
     // A parenthesized query can carry its own WITH clause while the outer
-    // query wrapper carries another one.  The parser represents that shape
-    // as Query -> WithClause, Query (without a Select child directly on the
-    // outer node).  Visit the nested query and attach the outer CTE scope.
+    // query wrapper carries another one, or attach outer ORDER BY / LIMIT /
+    // OFFSET / pipe operators.  The parser represents that shape as
+    // Query -> [WithClause], Query, [OrderBy], [LimitOffset] (without a
+    // Select child directly on the outer node).
     for (const auto& child : query.children) {
       if (child->kind != "Query") {
         continue;
@@ -2980,6 +2981,148 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
       ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, hv185102_0,
                        (VisitQuery(*child)));
       auto nested = std::move(hv185102_0);
+      const GoogleSqlAstNode* outer_order = query.Child("OrderBy");
+      const GoogleSqlAstNode* outer_limit_offset = query.Child("LimitOffset");
+      if ((outer_order != nullptr || outer_limit_offset != nullptr) &&
+          (nested->HasLimit() || nested->Offset() > 0 || nested->WithTies())) {
+        // Inner LIMIT/OFFSET/WITH TIES must run before the outer ORDER BY /
+        // LIMIT / OFFSET; wrap the inner query as a derived source so neither
+        // modifier clobbers the other.
+        nested = WrapPipeInput(std::move(nested), "__paren");
+      }
+      if (outer_limit_offset != nullptr) {
+        if (outer_limit_offset->Child("WithTies") != nullptr ||
+            outer_limit_offset->detail.find("with_ties") != std::string::npos ||
+            outer_limit_offset->detail.find("WITH TIES") != std::string::npos) {
+          nested->SetWithTies(true);
+        }
+        if (const GoogleSqlAstNode* limit_node =
+                outer_limit_offset->Child("Limit")) {
+          for (const auto& lchild : limit_node->children) {
+            if (lchild->kind == "Location" || lchild->kind == "Hint") {
+              continue;
+            }
+            if (lchild->kind == "LimitAll") {
+              break;
+            }
+            if (lchild->kind == "IntLiteral") {
+              ASSIGN_OR_RETURN(uint64_t, parsed_limit,
+                               (ParseUnsignedLiteral(*lchild)));
+              if (!std::in_range<size_t>(parsed_limit)) {
+                return AstError<std::shared_ptr<SelectStatement>>(
+                    "LIMIT is outside the supported range");
+              }
+              nested->SetLimit(static_cast<size_t>(parsed_limit));
+              break;
+            }
+            auto folded_or = VisitExpression(*lchild);
+            if (folded_or.HasValue()) {
+              Expression folded = folded_or.MoveValue();
+              if (folded && folded->TouchedColumns().empty() &&
+                  SafeToReduceEvaluationCount(folded)) {
+                ASSIGN_OR_RETURN(Value, constant,
+                                 folded->TryEvaluate(Row(), Schema()));
+                if (constant.type == ValueType::kInt64 && !constant.IsNull() &&
+                    constant.value.int_value >= 0) {
+                  if (!std::in_range<size_t>(constant.value.int_value)) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "LIMIT is outside the supported range");
+                  }
+                  nested->SetLimit(
+                      static_cast<size_t>(constant.value.int_value));
+                  break;
+                }
+              }
+            }
+            return AstError<std::shared_ptr<SelectStatement>>(
+                "LIMIT requires an integer literal in this engine");
+          }
+        }
+        for (const auto& lchild : outer_limit_offset->children) {
+          if (lchild->kind == "Limit" || lchild->kind == "Location" ||
+              lchild->kind == "Hint" || lchild->kind == "WithTies" ||
+              lchild->kind == "Offset") {
+            if (lchild->kind == "Offset") {
+              for (const auto& sub : lchild->children) {
+                if (sub->kind == "IntLiteral") {
+                  ASSIGN_OR_RETURN(uint64_t, parsed_offset,
+                                   (ParseUnsignedLiteral(*sub)));
+                  if (!std::in_range<size_t>(parsed_offset)) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "OFFSET is outside the supported range");
+                  }
+                  nested->SetOffset(static_cast<size_t>(parsed_offset));
+                } else if (!IsAstTrivia(sub->kind)) {
+                  ASSIGN_OR_RETURN(Expression, folded, VisitExpression(*sub));
+                  if (!folded || !folded->TouchedColumns().empty() ||
+                      !SafeToReduceEvaluationCount(folded)) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "OFFSET requires a constant integer");
+                  }
+                  ASSIGN_OR_RETURN(Value, constant,
+                                   folded->TryEvaluate(Row(), Schema()));
+                  if (constant.type != ValueType::kInt64 || constant.IsNull() ||
+                      constant.value.int_value < 0) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "OFFSET requires a non-negative integer");
+                  }
+                  if (!std::in_range<size_t>(constant.value.int_value)) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "OFFSET is outside the supported range");
+                  }
+                  nested->SetOffset(
+                      static_cast<size_t>(constant.value.int_value));
+                }
+              }
+            }
+            continue;
+          }
+          if (lchild->kind == "IntLiteral") {
+            ASSIGN_OR_RETURN(uint64_t, parsed_offset,
+                             (ParseUnsignedLiteral(*lchild)));
+            if (!std::in_range<size_t>(parsed_offset)) {
+              return AstError<std::shared_ptr<SelectStatement>>(
+                  "OFFSET is outside the supported range");
+            }
+            nested->SetOffset(static_cast<size_t>(parsed_offset));
+          } else {
+            if (auto folded_or = VisitExpression(*lchild);
+                folded_or.HasValue()) {
+              Expression folded = folded_or.MoveValue();
+              if (folded && folded->TouchedColumns().empty() &&
+                  SafeToReduceEvaluationCount(folded)) {
+                ASSIGN_OR_RETURN(Value, constant,
+                                 folded->TryEvaluate(Row(), Schema()));
+                if (constant.type == ValueType::kInt64 && !constant.IsNull() &&
+                    constant.value.int_value >= 0) {
+                  if (!std::in_range<size_t>(constant.value.int_value)) {
+                    return AstError<std::shared_ptr<SelectStatement>>(
+                        "OFFSET is outside the supported range");
+                  }
+                  nested->SetOffset(
+                      static_cast<size_t>(constant.value.int_value));
+                  continue;
+                }
+              }
+            }
+            return AstError<std::shared_ptr<SelectStatement>>(
+                "OFFSET requires an integer literal in this engine");
+          }
+        }
+      }
+      if (outer_order != nullptr) {
+        std::vector<SelectStatement::OrderByTerm> order_by;
+        order_by.reserve(outer_order->Children("OrderingExpression").size());
+        for (const GoogleSqlAstNode* term :
+             outer_order->Children("OrderingExpression")) {
+          ASSIGN_OR_RETURN(WindowOrderTerm, parsed, (ParseOrderingTerm(term)));
+          if (parsed.expression) {
+            order_by.push_back({std::move(parsed.expression), parsed.ascending,
+                                parsed.nulls_first});
+          }
+        }
+        nested->SetOrderBy(std::move(order_by));
+      }
       if (const GoogleSqlAstNode* with = query.Child("WithClause")) {
         const bool recursive =
             Lower(with->detail).find("recursive") != std::string::npos;
@@ -3008,6 +3151,9 @@ StatusOr<std::shared_ptr<SelectStatement>> VisitQuery(
             nested->AddWithQuery(cte_name, std::move(h_q));
           }
         }
+      }
+      if (query.kind != "Select") {
+        return FoldPipeOperators(query, std::move(nested));
       }
       return nested;
     }

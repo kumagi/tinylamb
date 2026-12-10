@@ -498,8 +498,92 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
                        FormatVectorText(vec.value.varchar_value));
       return "CAST('" + formatted + "' AS VECTOR(" + std::to_string(dim) + "))";
     }
-    if (param_oid != 0 && param_oid != 25 && param_oid != 1042 &&
-        param_oid != 1043) {
+    if ((param_oid == 1114 || param_oid == 1184) &&
+        bytes.size() == 8) {  // timestamp / timestamptz
+      const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
+      const uint64_t u = (static_cast<uint64_t>(p[0]) << 56U) |
+                         (static_cast<uint64_t>(p[1]) << 48U) |
+                         (static_cast<uint64_t>(p[2]) << 40U) |
+                         (static_cast<uint64_t>(p[3]) << 32U) |
+                         (static_cast<uint64_t>(p[4]) << 24U) |
+                         (static_cast<uint64_t>(p[5]) << 16U) |
+                         (static_cast<uint64_t>(p[6]) << 8U) |
+                         static_cast<uint64_t>(p[7]);
+      const auto pg_usec = std::bit_cast<int64_t>(u);
+      if (pg_usec == std::numeric_limits<int64_t>::max() ||
+          pg_usec == std::numeric_limits<int64_t>::min()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "infinite TIMESTAMP binary parameter is not supported");
+      }
+      constexpr int64_t kUsecPerSec = 1000000LL;
+      constexpr int64_t kSecPerDay = 86400LL;
+      constexpr int64_t kUsecPerDay = kSecPerDay * kUsecPerSec;
+      int64_t pg_days = pg_usec / kUsecPerDay;
+      int64_t rem_usec = pg_usec % kUsecPerDay;
+      if (rem_usec < 0) {
+        rem_usec += kUsecPerDay;
+        --pg_days;
+      }
+      const int64_t unix_days = pg_days + kPgDateEpochOffsetDays;
+      if (unix_days < kDateMinDays || unix_days > kDateMaxDays) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIMESTAMP binary parameter out of range");
+      }
+      const std::string date_str = Value::DateFromDays(unix_days).AsString();
+      if (!TryParseDateDays(date_str).HasValue()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "TIMESTAMP binary parameter out of range");
+      }
+      const int64_t sec_of_day = rem_usec / kUsecPerSec;
+      const int64_t usec = rem_usec % kUsecPerSec;
+      const int hour = static_cast<int>(sec_of_day / 3600);
+      const int minute = static_cast<int>((sec_of_day % 3600) / 60);
+      const int second = static_cast<int>(sec_of_day % 60);
+      char time_buf[32];
+      if (usec != 0) {
+        std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d.%06lld",
+                      hour, minute, second, static_cast<long long>(usec));
+      } else {
+        std::snprintf(time_buf, sizeof(time_buf), " %02d:%02d:%02d", hour,
+                      minute, second);
+      }
+      std::string literal = "'" + date_str + time_buf;
+      if (param_oid == 1184) {
+        literal += "+00";
+      }
+      literal.push_back('\'');
+      return literal;
+    }
+    if (param_oid == 3802) {  // jsonb: 1-byte version (0x01) + UTF-8 JSON text
+      if (bytes.empty() || static_cast<unsigned char>(bytes[0]) != 1U) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "invalid binary jsonb parameter: unsupported version or empty");
+      }
+      const std::string_view json_text(bytes.data() + 1, bytes.size() - 1);
+      if (json_text.find('\0') != std::string_view::npos) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid byte sequence for encoding \"UTF8\": 0x00");
+      }
+      if (!IsValidUtf8Text(json_text)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid byte sequence for encoding \"UTF8\"");
+      }
+      std::string out;
+      out.reserve(json_text.size() + 2);
+      out.push_back('\'');
+      for (const char ch : json_text) {
+        if (ch == '\'' || ch == '\\') {
+          out.push_back('\\');
+        }
+        out.push_back(ch);
+      }
+      out.push_back('\'');
+      return out;
+    }
+    if (param_oid != 0 && param_oid != 25 && param_oid != 114 &&
+        param_oid != 1042 && param_oid != 1043) {
       return StatusError(
           StatusCode::kInvalidArgument,
           "unsupported binary parameter OID " + std::to_string(param_oid) +
@@ -571,10 +655,19 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
          sv[1] == '.')) {
       sv.remove_prefix(1);
     }
+    const char* float_type_name =
+        param_oid == 700 ? "real" : "double precision";
     double parsed = 0.0;
     const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
     if (!sv.empty() && res.ec == std::errc{} &&
         res.ptr == sv.data() + sv.size() && std::isfinite(parsed)) {
+      if (param_oid == 700 &&
+          std::abs(parsed) >
+              static_cast<double>(std::numeric_limits<float>::max())) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "value \"" + bytes + "\" is out of range for type real");
+      }
       std::string literal(sv);
       if (literal.find_first_of(".eE") == std::string::npos) {
         literal.append(".0");
@@ -583,13 +676,14 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
     }
     if (res.ec == std::errc::result_out_of_range &&
         res.ptr == sv.data() + sv.size()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "value \"" + bytes + "\" is out of range for type double precision");
+      return StatusError(StatusCode::kInvalidArgument,
+                         "value \"" + bytes + "\" is out of range for type " +
+                             float_type_name);
     }
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "invalid input syntax for type double precision: \"" + bytes + "\"");
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid input syntax for type " +
+                           std::string(float_type_name) + ": \"" + bytes +
+                           "\"");
   }
   if (format_code == 0 && param_oid == 16) {  // bool
     const std::string_view trimmed = TrimAsciiWhitespace(bytes);
@@ -650,6 +744,10 @@ StatusOr<std::string> RenderParamAsSqlLiteral(
   if (bytes.find('\0') != std::string::npos) {
     return StatusError(StatusCode::kInvalidArgument,
                        "invalid byte sequence for encoding \"UTF8\": 0x00");
+  }
+  if (!IsValidUtf8Text(bytes)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid byte sequence for encoding \"UTF8\"");
   }
   std::string out;
   out.reserve(bytes.size() + 2);

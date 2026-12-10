@@ -141,9 +141,10 @@ def main() -> int:
                 parent = os.path.dirname(parent)
 
     removed = 0
+    failed = 0
 
     def sweep_directory(root: Path, temp_only: bool = False) -> None:
-        nonlocal removed
+        nonlocal removed, failed
         if not root.is_dir():
             print(f"skip (not a directory): {root}", file=sys.stderr)
             return
@@ -171,15 +172,18 @@ def main() -> int:
                     # regular-file branch below).
                     if tracked is None or relative_dir.as_posix() in tracked_dirs:
                         continue  # unknown or versioned findings dir
-                    verb = "would remove" if args.dry_run else "removed"
-                    print(f"{verb}: {entry}/")
-                    if not args.dry_run:
+                    if args.dry_run:
+                        print(f"would remove: {entry}/")
+                    else:
                         try:
                             shutil.rmtree(entry)
                         except OSError as exc:
-                            print(f"could not remove {entry}/: {exc}")
+                            failed += 1
+                            print(f"could not remove {entry}/: {exc}",
+                                  file=sys.stderr)
                         else:
                             removed += 1
+                            print(f"removed: {entry}/")
                 continue
             if temp_only:
                 if not fnmatch.fnmatch(entry.name, "tinylamb-spill-*.bin"):
@@ -219,14 +223,18 @@ def main() -> int:
                 if (resolved_relative is not None
                         and resolved_relative.as_posix() in tracked):
                     continue  # points to a versioned fixture
-            verb = "would remove" if args.dry_run else "removed"
-            print(f"{verb}: {entry}")
-            if not args.dry_run:
+            if args.dry_run:
+                print(f"would remove: {entry}")
+            else:
                 try:
                     os.remove(entry)
-                    removed += 1
                 except OSError as error:
-                    print(f"  failed: {error}", file=sys.stderr)
+                    failed += 1
+                    print(f"failed to remove {entry}: {error}",
+                          file=sys.stderr)
+                else:
+                    removed += 1
+                    print(f"removed: {entry}")
 
     if args.dirs:
         for d in args.dirs:
@@ -236,7 +244,7 @@ def main() -> int:
     if args.include_temp:
         for temp_dir in resolve_temp_dirs(repo_root):
             sweep_directory(temp_dir, temp_only=True)
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

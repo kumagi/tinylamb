@@ -1341,6 +1341,67 @@ Status PipelineLowering::BreakWithSink(PipelineGraph* graph,
   return Status::kSuccess;
 }
 
+namespace {
+
+bool StatsAreUnmeasured(const TableStatistics& stats) {
+  if (stats.Rows() > 0 || stats.LayoutGeneration() != 0) {
+    return false;
+  }
+  for (size_t i = 0; i < stats.Columns(); ++i) {
+    if (!stats.Column(i).Unmeasured()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t EstimateHashJoinBuildWeight(const Plan& side) {
+  const size_t width = std::max<size_t>(1, side->GetSchema().ColumnCount());
+  size_t rows = side->EmitRowCount();
+  if (rows == 0) {
+    const Table* table = side->ScanSource();
+    if (table != nullptr && StatsAreUnmeasured(side->GetStats())) {
+      if (const uint64_t col_rows = table->BackingColumnarRowCount();
+          col_rows > 0) {
+        rows = static_cast<size_t>(col_rows);
+      } else if (const auto dir = table->GetCleanPageDirectory();
+                 dir != nullptr && !dir->page_ids.empty()) {
+        rows = dir->page_ids.size() * 64;
+      } else if (const uint64_t gen = table->LayoutGeneration(); gen > 0) {
+        // Each row mutation bumps LayoutGeneration twice (start + end).
+        rows = static_cast<size_t>(std::max<uint64_t>(1, gen / 2));
+      } else if (table->FirstPageId() != table->LastPageId()) {
+        rows = 128;
+      } else {
+        rows = 1;
+      }
+    } else {
+      // Analyzed empty table (known 0 rows) or zero-row derived plan: keep 0
+      // so it strictly beats any non-empty build candidate.
+      return 0;
+    }
+  }
+  if (rows > std::numeric_limits<size_t>::max() / width) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return rows * width;
+}
+
+bool ShouldBuildLeftForHashJoin(const ProductPlan& prod) {
+  const JoinKind jk = prod.Kind();
+  if (jk == JoinKind::kSemi || jk == JoinKind::kAnti ||
+      jk == JoinKind::kNullAwareAnti) {
+    return false;
+  }
+  if (prod.PrefersDynamicFilter()) {
+    return prod.DynamicFilterBuildsLeft();
+  }
+  return EstimateHashJoinBuildWeight(prod.Left()) <
+         EstimateHashJoinBuildWeight(prod.Right());
+}
+
+}  // namespace
+
 Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                    const CustomPlanLowerer& custom_hook,
                                    PipelineGraph* graph, LoweredStream* out) {
@@ -1881,20 +1942,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           const bool use_semi_reduction =
               prod->PrefersSemiReduction() &&
               (jk == JoinKind::kSemi || jk == JoinKind::kAnti);
-          bool build_left = false;
-          if (jk == JoinKind::kSemi || jk == JoinKind::kAnti) {
-            build_left = false;
-          } else if (prod->PrefersDynamicFilter()) {
-            build_left = prod->DynamicFilterBuildsLeft();
-          } else {
-            const size_t left_est =
-                std::max<size_t>(1, prod->Left()->EmitRowCount()) *
-                std::max<size_t>(1, prod->Left()->GetSchema().ColumnCount());
-            const size_t right_est =
-                std::max<size_t>(1, prod->Right()->EmitRowCount()) *
-                std::max<size_t>(1, prod->Right()->GetSchema().ColumnCount());
-            build_left = left_est < right_est;
-          }
+          const bool build_left = ShouldBuildLeftForHashJoin(*prod);
           const bool residual_ok =
               !prod->ResidualNote() ||
               !relational_detail::ContainsQuery(prod->ResidualNote());
@@ -2202,20 +2250,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         spec.residual_schema = spec.left_schema + spec.right_schema;
       }
 
-      if (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti ||
-          spec.kind == JoinKind::kNullAwareAnti) {
-        spec.build_left = false;
-      } else if (prod->PrefersDynamicFilter()) {
-        spec.build_left = prod->DynamicFilterBuildsLeft();
-      } else {
-        const size_t left_est =
-            std::max<size_t>(1, prod->Left()->EmitRowCount()) *
-            std::max<size_t>(1, prod->Left()->GetSchema().ColumnCount());
-        const size_t right_est =
-            std::max<size_t>(1, prod->Right()->EmitRowCount()) *
-            std::max<size_t>(1, prod->Right()->GetSchema().ColumnCount());
-        spec.build_left = left_est < right_est;
-      }
+      spec.build_left = ShouldBuildLeftForHashJoin(*prod);
 
       const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
       const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();

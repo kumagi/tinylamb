@@ -5090,5 +5090,108 @@ TEST(TlcsFileTest,
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, NarrowDictDoublePreservesNegativeZero) {
+  const std::string db_name = "tlcs_neg_zero_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Schema schema("t_neg_zero", {Column("id", ValueType::kInt64),
+                               Column("d", ValueType::kDouble)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_neg_zero"));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(-0.0)}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(0.0)})).GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{3}), Value(1.5)})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "t_neg_zero"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_neg_zero"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    TlcsFile::DecodedBlock decoded;
+    const std::array<slot_t, 2> proj = {0, 1};
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, proj, schema, &decoded));
+    const auto& cols = decoded.columns;
+    ASSERT_EQ(cols.size(), 2U);
+    ASSERT_EQ(cols[1].int_cells.size(), 3U);
+    double d0 = 0.0;
+    double d1 = 0.0;
+    double d2 = 0.0;
+    std::memcpy(&d0, &cols[1].int_cells[0], sizeof(double));
+    std::memcpy(&d1, &cols[1].int_cells[1], sizeof(double));
+    std::memcpy(&d2, &cols[1].int_cells[2], sizeof(double));
+    EXPECT_EQ(d0, 0.0);
+    EXPECT_TRUE(std::signbit(d0));
+    EXPECT_EQ(d1, 0.0);
+    EXPECT_FALSE(std::signbit(d1));
+    EXPECT_DOUBLE_EQ(d2, 1.5);
+  }
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest, LargeZstdVarCharDecodesUnderTightColumnarBudget) {
+  if (!tlcs_compression::HasZstdSupport()) {
+    GTEST_SKIP() << "Zstd support is disabled";
+  }
+  const std::string db_name = "tlcs_zstd_tight_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  Schema schema("t_zstd_tight", {Column("id", ValueType::kInt64),
+                                 Column("pad", ValueType::kVarChar)});
+  constexpr size_t kRows = 1200;
+  const std::string payload(1200, 'x');
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_zstd_tight"));
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(static_cast<int64_t>(i)),
+                                    Value(std::to_string(i) + ":" + payload)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "t_zstd_tight"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t prev_limit = budget.ColumnarPoolLimit();
+  struct RestoreLimit {
+    ProcessMemoryBudget* b;
+    size_t prev;
+    ~RestoreLimit() { b->SetColumnarPoolLimitForTest(prev); }
+  } restore{&budget, prev_limit};
+  budget.SetColumnarPoolLimitForTest(65536);
+
+  {
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "t_zstd_tight"));
+    std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    TlcsFile::DecodedBlock decoded;
+    const std::array<slot_t, 2> proj = {0, 1};
+    ASSERT_SUCCESS(tlcs->DecodeBlockColumns(0, proj, schema, &decoded));
+    EXPECT_EQ(decoded.row_count, kRows);
+  }
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

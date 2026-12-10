@@ -15,6 +15,9 @@
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX sigset_t APIs
 #include <signal.h>
 #include <spawn.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -674,39 +677,74 @@ class
     std::strncpy(probe_addr.sun_path, sock.c_str(),
                  sizeof(probe_addr.sun_path) - 1);
 
-    posix_spawn_file_actions_t actions{};
-    int spawn_err = posix_spawn_file_actions_init(&actions);
-    if (spawn_err == 0) {
-      spawn_err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
-                                                   "/dev/null", O_RDONLY, 0);
-      if (spawn_err == 0) {
-        spawn_err = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
-                                                     "/dev/null", O_WRONLY, 0);
-      }
-      if (spawn_err == 0) {
-        spawn_err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
-                                                     "/dev/null", O_WRONLY, 0);
-      }
-      pid_t child = -1;
-      if (spawn_err == 0) {
-        std::string arg0 = exe;
-        std::string arg1 = "--zygote_sock=" + sock;
-        std::array<char*, 3> argv = {arg0.data(), arg1.data(), nullptr};
-        posix_spawnattr_t attributes{};
-        spawn_err = platform::InitSpawnAttributes(&attributes);
-        if (spawn_err == 0) {
-          spawn_err = posix_spawn(&child, exe.c_str(), &actions, &attributes,
-                                  argv.data(), platform::Environment());
-          posix_spawnattr_destroy(&attributes);
+    pid_t child = -1;
+    int spawn_err = 0;
+    {
+      std::string arg0 = exe;
+      std::string arg1 = "--zygote_sock=" + sock;
+      std::array<char*, 3> argv = {arg0.data(), arg1.data(), nullptr};
+#ifdef __linux__
+      // Use fork()+prctl(PR_SET_PDEATHSIG, SIGTERM)+execve on Linux so the
+      // kernel terminates the auto-zygote even if the parent dies via abort()
+      // or SIGKILL (and even when running a stale execute_query binary that
+      // does not set PR_SET_PDEATHSIG itself).
+      char* const* envp = platform::Environment();
+      const pid_t pid = ::fork();
+      if (pid < 0) {
+        spawn_err = errno;
+      } else if (pid == 0) {
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != self) {
+          ::_exit(0);
         }
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+          (void)::dup2(devnull, STDIN_FILENO);
+          (void)::dup2(devnull, STDOUT_FILENO);
+          (void)::dup2(devnull, STDERR_FILENO);
+          if (devnull > STDERR_FILENO) {
+            ::close(devnull);
+          }
+        }
+        ::execve(exe.c_str(), argv.data(), envp);
+        ::_exit(127);
+      } else {
+        child = pid;
       }
-      posix_spawn_file_actions_destroy(&actions);
-      if (spawn_err != 0 || child <= 0) {
-        ::rmdir(dir.c_str());
-        disabled_ = true;
-        return {};
+#else
+      posix_spawn_file_actions_t actions{};
+      spawn_err = posix_spawn_file_actions_init(&actions);
+      if (spawn_err == 0) {
+        spawn_err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
+                                                     "/dev/null", O_RDONLY, 0);
+        if (spawn_err == 0) {
+          spawn_err = posix_spawn_file_actions_addopen(
+              &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (spawn_err == 0) {
+          spawn_err = posix_spawn_file_actions_addopen(
+              &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        }
+        if (spawn_err == 0) {
+          posix_spawnattr_t attributes{};
+          spawn_err = platform::InitSpawnAttributes(&attributes);
+          if (spawn_err == 0) {
+            spawn_err = posix_spawn(&child, exe.c_str(), &actions, &attributes,
+                                    argv.data(), platform::Environment());
+            posix_spawnattr_destroy(&attributes);
+          }
+        }
+        posix_spawn_file_actions_destroy(&actions);
       }
+#endif
+    }
+    if (spawn_err != 0 || child <= 0) {
+      ::rmdir(dir.c_str());
+      disabled_ = true;
+      return {};
+    }
 
+    {
       for (int iter = 0; iter < 100; ++iter) {
         int st = 0;
         const pid_t w = ::waitpid(child, &st, WNOHANG);

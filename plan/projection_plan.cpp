@@ -28,6 +28,7 @@
 #include "common/constants.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan.hpp"
@@ -46,6 +47,12 @@ namespace {
 ValueType StaticResultValueType(const Expression& expression,
                                 const Schema& schema) {
   try {
+    if (expression && expression->Type() == TypeTag::kFunctionCallExp) {
+      const auto& fn = expression->AsFunctionCallExpression();
+      if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
+        return StaticResultValueType(fn.Args()[0], schema);
+      }
+    }
     const Type type = expression->ResultType(schema);
     switch (type.GetType()) {
       case TypeTag::kInteger:

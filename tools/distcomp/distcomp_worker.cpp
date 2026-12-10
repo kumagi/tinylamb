@@ -137,25 +137,95 @@ bool ParsePositiveU32(const char* text, uint32_t* out) {
   return true;
 }
 
+// Async-signal-safe stderr helpers for pre-exec child failure diagnostics.
+void WriteAllStderr(const char* data, size_t len) noexcept {
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::write(STDERR_FILENO, data + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (n == 0) {
+      return;
+    }
+    off += static_cast<size_t>(n);
+  }
+}
+
+void WriteStderrCstr(const char* s) noexcept {
+  if (s != nullptr) {
+    WriteAllStderr(s, std::strlen(s));
+  }
+}
+
+void WriteStderrErrno(int err) noexcept {
+  char buf[32];
+  size_t idx = sizeof(buf);
+  unsigned int v = err < 0 ? static_cast<unsigned int>(-err)
+                           : static_cast<unsigned int>(err);
+  do {
+    buf[--idx] = static_cast<char>('0' + (v % 10));
+    v /= 10;
+  } while (v != 0 && idx > 0);
+  if (err < 0 && idx > 0) {
+    buf[--idx] = '-';
+  }
+  WriteAllStderr(buf + idx, sizeof(buf) - idx);
+}
+
 bool ReadFileToString(const std::string& path, size_t max_bytes,
-                      std::string& out, bool* oversized) {
+                      std::chrono::steady_clock::time_point deadline,
+                      std::string& out, bool* oversized, bool* timed_out) {
   *oversized = false;
+  *timed_out = false;
   out.clear();
-  ScopedFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  // O_NONBLOCK prevents blocking indefinitely if a broken/malicious compiler
+  // wrapper replaced the output path with a FIFO.
+  ScopedFd fd(
+      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (fd.fd < 0) {
     return false;
   }
   struct stat st{};
-  if (::fstat(fd.fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-      static_cast<uint64_t>(st.st_size) > max_bytes) {
+  if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) > max_bytes) {
     *oversized = true;
     return false;
   }
   char buf[65536];
   for (;;) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      out.clear();
+      *timed_out = true;
+      return false;
+    }
     ssize_t n = ::read(fd.fd, buf, sizeof(buf));
     if (n < 0) {
       if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          out.clear();
+          *timed_out = true;
+          return false;
+        }
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  now)
+                .count();
+        const int poll_ms = static_cast<int>(
+            std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 200));
+        struct pollfd pfd{};
+        pfd.fd = fd.fd;
+        pfd.events = POLLIN;
+        (void)::poll(&pfd, 1, poll_ms);
         continue;
       }
       out.clear();
@@ -391,9 +461,23 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
     ::dup2(out_write.fd, STDOUT_FILENO);
     ::dup2(err_write.fd, STDERR_FILENO);
     if (::chdir(cwd.c_str()) != 0) {
+      const int err = errno;
+      WriteStderrCstr("distcomp_worker: chdir failed: ");
+      WriteStderrCstr(cwd.c_str());
+      WriteStderrCstr(" (errno=");
+      WriteStderrErrno(err);
+      WriteStderrCstr(")\n");
       ::_exit(127);
     }
     ::execvp(c_args[0], c_args.data());
+    {
+      const int err = errno;
+      WriteStderrCstr("distcomp_worker: execvp failed: ");
+      WriteStderrCstr(c_args[0]);
+      WriteStderrCstr(" (errno=");
+      WriteStderrErrno(err);
+      WriteStderrCstr(")\n");
+    }
     ::_exit(127);
   }
   ::setpgid(pid, pid);
@@ -477,11 +561,20 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
       response_oversized ? 0 : (distcomp::kMaxFrameBytes - base_resp_size);
   if (exit_code == 0 && has_o && !response_oversized) {
     bool oversized = false;
-    if (!ReadFileToString(tmp_o, remaining_budget, o_bytes, &oversized)) {
+    bool read_timed_out = false;
+    if (!ReadFileToString(tmp_o, remaining_budget, deadline, o_bytes,
+                          &oversized, &read_timed_out)) {
       if (oversized) {
         response_oversized = true;
+      } else if (read_timed_out) {
+        exit_code = 124;
+        err_str.append("\n[distcomp: artifact read timed out after " +
+                       std::to_string(job_timeout_sec) + "s]\n");
       } else {
         exit_code = 1;
+        err_str.append(
+            "\n[distcomp: failed to read object artifact (missing or "
+            "non-regular file)]\n");
       }
     } else {
       remaining_budget -= o_bytes.size();
@@ -489,11 +582,20 @@ std::optional<distcomp::JobResult> ExecuteCompileJob(
   }
   if (exit_code == 0 && has_d && !response_oversized) {
     bool oversized = false;
-    if (!ReadFileToString(tmp_d, remaining_budget, d_bytes, &oversized)) {
+    bool read_timed_out = false;
+    if (!ReadFileToString(tmp_d, remaining_budget, deadline, d_bytes,
+                          &oversized, &read_timed_out)) {
       if (oversized) {
         response_oversized = true;
+      } else if (read_timed_out) {
+        exit_code = 124;
+        err_str.append("\n[distcomp: depfile read timed out after " +
+                       std::to_string(job_timeout_sec) + "s]\n");
       } else {
         exit_code = 1;
+        err_str.append(
+            "\n[distcomp: failed to read depfile artifact (missing or "
+            "non-regular file)]\n");
       }
     } else {
       remaining_budget -= d_bytes.size();
@@ -583,7 +685,8 @@ void HandleClient(int client_fd, const std::string& expected_token,
         authenticated ? std::optional<std::chrono::steady_clock::time_point>{}
                       : std::optional<std::chrono::steady_clock::time_point>{
                             auth_deadline};
-    if (!distcomp::RecvFrame(client_fd, req, frame_deadline)) {
+    if (!distcomp::RecvFrame(client_fd, req, frame_deadline,
+                             &g_stop_requested)) {
       break;
     }
     const auto* p = reinterpret_cast<const uint8_t*>(req.data());
@@ -612,9 +715,21 @@ void HandleClient(int client_fd, const std::string& expected_token,
     g_auth_failures.store(0, std::memory_order_relaxed);
 
     uint32_t proto_ver = 0;
+    if (!distcomp::ReadU32(p, end, proto_ver)) {
+      std::cerr << "distcomp_worker: rejecting truncated request on fd "
+                << client_fd << "\n";
+      break;
+    }
+    if (proto_ver == distcomp::kProtocolAuthPing && p == end) {
+      std::string ack;
+      distcomp::AppendU32(ack, distcomp::kProtocolAuthPing);
+      if (!distcomp::SendFrame(client_fd, ack)) {
+        break;
+      }
+      continue;
+    }
     uint64_t job_id = 0;
-    if (!distcomp::ReadU32(p, end, proto_ver) ||
-        proto_ver != distcomp::kProtocolMagicVersion ||
+    if (proto_ver != distcomp::kProtocolMagicVersion ||
         !distcomp::ReadU64(p, end, job_id) || job_id == 0) {
       std::cerr << "distcomp_worker: rejecting request with invalid protocol "
                    "version or job_id on fd "
@@ -807,12 +922,26 @@ int main(int argc, char** argv) {
   while (!g_stop_requested.load(std::memory_order_acquire)) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
-      if (errno == EINTR) {
+      const int err = errno;
+      if (err == EINTR) {
         if (g_stop_requested.load(std::memory_order_acquire)) {
           break;
         }
         continue;
       }
+      if (err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED ||
+          err == EPROTO) {
+        reap_finished();
+        continue;
+      }
+      if (err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS) {
+        errno = err;
+        std::perror("accept (transient, retrying)");
+        reap_finished();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      errno = err;
       std::perror("accept");
       exit_code = 1;
       break;

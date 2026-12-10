@@ -2696,4 +2696,205 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(sel_rows[1][1], Value(int64_t{20}));
 }
 
+TEST_F(SqlEngineExtraTest, ParenthesizedQueryKeepsOuterOrderByLimitOffset) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE u_39641 (a INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO u_39641 VALUES (1), (2), (3)");
+
+  const auto desc_rows = RunSql(engine_.get(), context_.get(),
+                                "(SELECT a FROM u_39641) ORDER BY a DESC");
+  const auto union_limit =
+      RunSql(engine_.get(), context_.get(),
+             "(SELECT a FROM u_39641 UNION ALL SELECT a FROM u_39641) LIMIT 1");
+  const auto inner_order_outer_limit =
+      RunSql(engine_.get(), context_.get(),
+             "(SELECT a FROM u_39641 ORDER BY a DESC) LIMIT 1");
+  const auto inner_limit_outer_order = RunSql(
+      engine_.get(), context_.get(),
+      "(SELECT a FROM u_39641 ORDER BY a DESC LIMIT 2) ORDER BY a ASC LIMIT 1");
+  const auto nested_parens =
+      RunSql(engine_.get(), context_.get(),
+             "((SELECT a FROM u_39641)) ORDER BY a DESC LIMIT 2 OFFSET 1");
+  const auto with_paren = RunSql(
+      engine_.get(), context_.get(),
+      "WITH w AS (SELECT a FROM u_39641) (SELECT a FROM w) ORDER BY a DESC");
+
+  ASSERT_EQ(desc_rows.size(), 3U);
+  EXPECT_EQ(desc_rows[0][0], Value(int64_t{3}));
+  EXPECT_EQ(desc_rows[2][0], Value(int64_t{1}));
+  ASSERT_EQ(union_limit.size(), 1U);
+  ASSERT_EQ(inner_order_outer_limit.size(), 1U);
+  EXPECT_EQ(inner_order_outer_limit[0][0], Value(int64_t{3}));
+  ASSERT_EQ(inner_limit_outer_order.size(), 1U);
+  EXPECT_EQ(inner_limit_outer_order[0][0], Value(int64_t{2}));
+  ASSERT_EQ(nested_parens.size(), 2U);
+  EXPECT_EQ(nested_parens[0][0], Value(int64_t{2}));
+  EXPECT_EQ(nested_parens[1][0], Value(int64_t{1}));
+  ASSERT_EQ(with_paren.size(), 3U);
+  EXPECT_EQ(with_paren[0][0], Value(int64_t{3}));
+}
+
+TEST_F(SqlEngineExtraTest, JoinEliminationRespectsCollationMultiplicity) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE kept_39673 (id INT64, k STRING COLLATE 'und:ci')");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dim_39673 (k STRING PRIMARY KEY, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO kept_39673 VALUES (1, 'a'), (2, 'b')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dim_39673 VALUES ('A', 10), ('a', 20), ('b', 30)");
+
+  const auto inner_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT kept_39673.id FROM kept_39673, dim_39673 "
+             "WHERE kept_39673.k = dim_39673.k ORDER BY kept_39673.id");
+  const auto left_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT kept_39673.id FROM kept_39673 LEFT JOIN dim_39673 "
+             "ON kept_39673.k = dim_39673.k ORDER BY kept_39673.id");
+
+  ASSERT_EQ(inner_rows.size(), 3U);
+  EXPECT_EQ(inner_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(inner_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(inner_rows[2][0], Value(int64_t{2}));
+  ASSERT_EQ(left_rows.size(), 3U);
+  EXPECT_EQ(left_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(left_rows[2][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, TransitiveEquijoinRespectsMixedCollation) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE a_39681 (id INT64 PRIMARY KEY, k STRING)");
+  RunSql(
+      engine_.get(), context_.get(),
+      "CREATE TABLE b_39681 (id INT64 PRIMARY KEY, k STRING COLLATE 'und:ci')");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE c_39681 (id INT64 PRIMARY KEY, k STRING)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO a_39681 VALUES (1, 'A')");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO b_39681 VALUES (1, 'a')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO c_39681 VALUES (1, 'a'), (2, 'A')");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a_39681.id, b_39681.id, c_39681.id "
+             "FROM a_39681, b_39681, c_39681 "
+             "WHERE a_39681.k = b_39681.k AND b_39681.k = c_39681.k "
+             "ORDER BY c_39681.id");
+
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+  EXPECT_EQ(rows[1][2], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, UnnestCollatedDeferredOrderByOrdinal) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39701 (id INT64, arr ARRAY<INT64>, s STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39701 VALUES (1, [30, 10, 20], 'b'), (2, [40], 'a')");
+
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT * FROM t_39701, UNNEST(t_39701.arr) AS n "
+                           "ORDER BY 4 COLLATE 'und:ci'");
+  const auto unnest_only = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT * FROM UNNEST([3, 1, 2]) AS n ORDER BY 1 COLLATE 'und:ci'");
+  auto out_of_range =
+      engine_->Execute(*context_,
+                       "SELECT * FROM t_39701, UNNEST(t_39701.arr) AS n "
+                       "ORDER BY 99 COLLATE 'und:ci'");
+
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(rows[0][3], Value(int64_t{10}));
+  EXPECT_EQ(rows[1][3], Value(int64_t{20}));
+  EXPECT_EQ(rows[2][3], Value(int64_t{30}));
+  EXPECT_EQ(rows[3][3], Value(int64_t{40}));
+  ASSERT_EQ(unnest_only.size(), 3U);
+  EXPECT_EQ(unnest_only[0][0], Value(int64_t{1}));
+  EXPECT_EQ(unnest_only[1][0], Value(int64_t{2}));
+  EXPECT_EQ(unnest_only[2][0], Value(int64_t{3}));
+  EXPECT_FALSE(out_of_range.HasValue());
+}
+
+TEST_F(SqlEngineExtraTest, PlanCacheReplayUpdatesLiteralDependentColumnNames) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t_39645 (a INT64)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t_39645 VALUES (1), (2)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto run_ro = [&](const std::string& sql) {
+    TransactionContext ro = database_->BeginContext();
+    auto res = engine_->Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    if (res.HasValue()) {
+      (void)res.Value().Collect();
+    }
+    return engine_->ResultColumnNames();
+  };
+
+  const auto names_add1 = run_ro("SELECT a + 1 FROM t_39645");
+  const auto names_add2 = run_ro("SELECT a + 2 FROM t_39645");
+  const auto names_str1 = run_ro("SELECT 'x' FROM t_39645");
+  const auto names_str2 = run_ro("SELECT 'y' FROM t_39645");
+  const auto names_num1 = run_ro("SELECT 100 FROM t_39645");
+  const auto names_num2 = run_ro("SELECT 200 FROM t_39645");
+
+  ASSERT_EQ(names_add1.size(), 1U);
+  ASSERT_EQ(names_add2.size(), 1U);
+  EXPECT_EQ(names_add1[0], "(a + 1)");
+  EXPECT_EQ(names_add2[0], "(a + 2)");
+  ASSERT_EQ(names_str1.size(), 1U);
+  ASSERT_EQ(names_str2.size(), 1U);
+  EXPECT_EQ(names_str1[0], "\"x\"");
+  EXPECT_EQ(names_str2[0], "\"y\"");
+  ASSERT_EQ(names_num1.size(), 1U);
+  ASSERT_EQ(names_num2.size(), 1U);
+  EXPECT_EQ(names_num1[0], "100");
+  EXPECT_EQ(names_num2[0], "200");
+}
+
+TEST_F(SqlEngineExtraTest, TableSamplePartitionByFoldsStatementClock) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE t_39712 (id INT64)");
+  RunSql(
+      engine_.get(), context_.get(),
+      "INSERT INTO t_39712 SELECT x FROM UNNEST(GENERATE_ARRAY(1, 50)) AS x");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*) FROM ("
+             "SELECT id FROM t_39712 "
+             "TABLESAMPLE RESERVOIR(1 ROWS PARTITION BY CURRENT_TIMESTAMP))");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+}
+
+TEST_F(SqlEngineExtraTest, UnanalyzedHashJoinBuildsSmallerTable) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE fact_39588 (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dim_39588 (k INT64, weight INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO fact_39588 "
+         "SELECT x, x FROM UNNEST(GENERATE_ARRAY(1, 2000)) AS x");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dim_39588 "
+         "SELECT x, x FROM UNNEST(GENERATE_ARRAY(1, 50)) AS x");
+
+  const auto fwd =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*), SUM(fact_39588.v * dim_39588.weight) "
+             "FROM fact_39588 JOIN dim_39588 ON fact_39588.k = dim_39588.k");
+  const auto rev =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*), SUM(fact_39588.v * dim_39588.weight) "
+             "FROM dim_39588 JOIN fact_39588 ON fact_39588.k = dim_39588.k");
+
+  ASSERT_EQ(fwd.size(), 1U);
+  EXPECT_EQ(fwd[0][0], Value(int64_t{50}));
+  ASSERT_EQ(rev.size(), 1U);
+  EXPECT_EQ(rev[0][0], Value(int64_t{50}));
+  EXPECT_EQ(fwd[0][1], rev[0][1]);
+}
+
 }  // namespace tinylamb

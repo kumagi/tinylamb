@@ -12,7 +12,7 @@ jobs:
       - name: build and test concurrency subset
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang libicu-dev
           CC=clang CXX=clang++ cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \
@@ -48,7 +48,7 @@ jobs:
       - name: build and test with detect_deadlocks=1
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang libicu-dev
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DTINYLAMB_ENABLE_TSAN=ON \

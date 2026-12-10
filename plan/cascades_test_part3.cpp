@@ -3271,4 +3271,71 @@ TEST(CascadesTest, UnionAggregateTransposeSkipsVolatileBranchProjection) {
   EXPECT_FALSE(pushed_union);
 }
 
+TEST(CascadesTest, PushTopNWithTiesThroughLeftJoinDeclinesThrowingOnPredicate) {
+  auto test_predicate = [](Expression pred) {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    const GroupId l_scan = memo.EnsureGroup({"l"});
+    const GroupId r_scan = memo.EnsureGroup({"r"});
+    const GroupId ojoin = memo.EnsureDerivedGroup({"l", "r"}, "left_outer");
+    ASSERT_TRUE(memo.AddExpression(
+        ojoin, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                 .children = {l_scan, r_scan},
+                                 .predicate = std::move(pred),
+                                 .join_type = 0}));
+    const GroupId topn = memo.EnsureDerivedGroup({"l", "r"}, "topn_left_join");
+    ASSERT_TRUE(memo.AddExpression(
+        topn,
+        LogicalExpression{.operation = LogicalOperator::kTopN,
+                          .children = {ojoin},
+                          .target_list = {NamedExpression(
+                              "", ColumnValueExp(ColumnName("l", "score")))},
+                          .sort_ascending = {false},
+                          .limit_count = 1,
+                          .limit_offset = 0,
+                          .with_ties = true}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(topn);
+
+    EXPECT_FALSE(search.AppliedRuleNames().contains(
+        "push_topn_with_ties_through_left_join"));
+  };
+
+  test_predicate(BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "a")),
+                          BinaryOperation::kAdd,
+                          ColumnValueExp(ColumnName("l", "b"))),
+      BinaryOperation::kEquals, ColumnValueExp(ColumnName("r", "id"))));
+  test_predicate(BinaryExpressionExp(
+      FunctionCallExp("abs", {ColumnValueExp(ColumnName("l", "a"))}),
+      BinaryOperation::kEquals, ColumnValueExp(ColumnName("r", "id"))));
+}
+
+TEST(CascadesTest, UniqueSemiToInnerDeclinesMismatchedCollation) {
+  Column ci_key("k", ValueType::kVarChar);
+  ci_key.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column pk_key("k", ValueType::kVarChar, Constraint(Constraint::kPrimaryKey));
+
+  Memo memo;
+  (void)memo.Build({"kept", "dim"});
+  memo.SetTableSchemas(
+      {{"kept", Schema("kept", {ci_key})}, {"dim", Schema("dim", {pk_key})}});
+  const GroupId kept = memo.EnsureGroup({"kept"});
+  const GroupId dim = memo.EnsureGroup({"dim"});
+  const GroupId semi = memo.EnsureDerivedGroup({"kept", "dim"}, "semi_ci");
+  ASSERT_TRUE(memo.AddExpression(
+      semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                              .children = {kept, dim},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("kept", "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("dim", "k")))}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(semi);
+
+  EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+}
+
 }  // namespace tinylamb::cascades

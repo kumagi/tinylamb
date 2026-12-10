@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/check_ooc_invariants.py."""
+
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check_ooc_invariants  # noqa: E402
+
+
+class CheckOocInvariantsTest(unittest.TestCase):
+
+  def test_repo_passes(self):
+    errors = check_ooc_invariants.check_repo(check_ooc_invariants.ROOT)
+    self.assertEqual(errors, [])
+
+  def test_detects_new_forced_reserve_and_collect_and_read_all(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      (root / "executor").mkdir(parents=True)
+      (root / "executor" / "bad.cpp").write_text(
+          'void f() { ReserveForced(10); x.Collect(); s.ReadAllRows(); }\n',
+          encoding="utf-8",
+      )
+      (root / "executor" / "good_test.cpp").write_text(
+          'void t() { ReserveForced(10); x.Collect(); s.ReadAllRows(); }\n',
+          encoding="utf-8",
+      )
+      errors = check_ooc_invariants.check_repo(root, allowlist={})
+      self.assertEqual(len(errors), 3)
+      joined = "\n".join(errors)
+      self.assertIn("forced_reserve", joined)
+      self.assertIn("collect", joined)
+      self.assertIn("read_all_rows", joined)
+      self.assertNotIn("good_test.cpp", joined)
+
+  def test_grant_blind_rows_and_container_shapes(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      pipe = root / "executor" / "detail" / "pipeline"
+      pipe.mkdir(parents=True)
+      (pipe / "blind.cpp").write_text(
+          "void f(int budget);\n"
+          "using RowVec = std::vector<Row>;\n"
+          "RowVec a_;\n"
+          "std::deque<Row> b_;\n"
+          "std::vector<std::vector<Row>> c_;\n"
+          "DataChunk d_[4];\n",
+          encoding="utf-8",
+      )
+      errors = check_ooc_invariants.check_repo(root, allowlist={})
+      self.assertEqual(len(errors), 1)
+      self.assertIn("grant_blind_rows", errors[0])
+      self.assertIn("4", errors[0])
+
+  def test_strip_comments_strings_and_line_splices(self):
+    src = (
+        '// ReserveForced(1)\n'
+        '/* x.Collect() */\n'
+        'const char* s = "ReserveForced(2)";\n'
+        "char q = '\"';\n"
+        'const char* r = R"tag(ReserveForced(3))tag";\n'
+        'int sep = 1\'000;\n'
+        'ReserveFor\\\nced(4);\n'
+    )
+    stripped = check_ooc_invariants.strip_comments_and_strings(src)
+    self.assertNotIn("ReserveForced(1)", stripped)
+    self.assertNotIn("Collect", stripped)
+    self.assertNotIn("ReserveForced(2)", stripped)
+    self.assertNotIn("ReserveForced(3)", stripped)
+    self.assertIn("ReserveForced(4)", stripped)
+
+
+if __name__ == "__main__":
+  unittest.main()

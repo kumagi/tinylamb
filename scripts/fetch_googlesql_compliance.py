@@ -7,6 +7,7 @@ and Graph (GQL) files (see SKIP below). Origin is Apache-2.0.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,43 @@ LOCAL_PREFIXES = ("optimizer_",)
 # Local documentation lives alongside the vendored testdata and is not part of
 # the upstream listing; keep it when pruning stale upstream files.
 LOCAL_FILES = ("README.md",)
+_SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def git_blob_sha1(payload: bytes) -> str:
+    """Compute the Git blob SHA-1 matching GitHub's contents API `sha` field."""
+    header = f"blob {len(payload)}\0".encode("ascii")
+    return hashlib.sha1(header + payload).hexdigest()
+
+
+def resolve_commit_sha(ref: str) -> str:
+    """Resolve a branch/tag ref to an immutable 40-char commit SHA via GitHub API."""
+    if _SHA1_RE.fullmatch(ref):
+        return ref
+    commit_url = (
+        f"https://api.github.com/repos/google/googlesql/commits/{ref}"
+    )
+    req = urllib.request.Request(commit_url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        commit_info = json.load(response)
+    sha = commit_info.get("sha")
+    if not isinstance(sha, str) or not _SHA1_RE.fullmatch(sha):
+        raise SystemExit(
+            f"failed to resolve ref {ref!r} to a valid commit SHA (got {sha!r})"
+        )
+    return sha
+
+
+def verify_blob_sha(name: str, payload: bytes, expected_sha: str) -> None:
+    if not isinstance(expected_sha, str) or not _SHA1_RE.fullmatch(expected_sha):
+        raise ValueError(
+            f"{name}: invalid expected git blob sha {expected_sha!r}"
+        )
+    actual_sha = git_blob_sha1(payload)
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"{name}: git blob sha mismatch (expected {expected_sha}, got {actual_sha})"
+        )
 
 
 def main() -> None:
@@ -42,12 +80,13 @@ def main() -> None:
     if version is None:
         raise SystemExit("TINYLAMB_GOOGLESQL_VERSION is missing from CMakeLists.txt")
     ref = version.group(1)
+    commit_sha = resolve_commit_sha(ref)
     repo = (
         "https://api.github.com/repos/google/googlesql/contents/"
-        f"googlesql/compliance/testdata?ref={ref}"
+        f"googlesql/compliance/testdata?ref={commit_sha}"
     )
     raw = (
-        f"https://raw.githubusercontent.com/google/googlesql/{ref}/"
+        f"https://raw.githubusercontent.com/google/googlesql/{commit_sha}/"
         "googlesql/compliance/testdata/"
     )
     out = root / "query" / "testdata" / "googlesql_compliance"
@@ -73,7 +112,7 @@ def main() -> None:
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         listing = json.load(response)
-    names = []
+    files: list[tuple[str, str]] = []
     for item in listing:
         if item.get("type") != "file":
             continue
@@ -83,23 +122,31 @@ def main() -> None:
         low = name.lower()
         if any(token in low for token in SKIP):
             continue
-        names.append(name)
+        sha = item.get("sha")
+        if not isinstance(sha, str) or not _SHA1_RE.fullmatch(sha):
+            raise SystemExit(
+                f"upstream listing entry {name!r} missing valid blob sha ({sha!r})"
+            )
+        files.append((name, sha))
 
-    if not names:
+    if not files:
         raise SystemExit(
             f"upstream directory {repo} returned no matching *.test files; "
             "refusing to prune local corpus")
 
+    names = [name for name, _ in files]
     wanted = set(names)
 
     stage_root = Path(tempfile.mkdtemp(prefix=".googlesql-fetch-", dir=out))
     try:
-        def fetch(name: str) -> tuple[str, str | None]:
+        def fetch(entry: tuple[str, str]) -> tuple[str, str | None]:
+            name, expected_sha = entry
             dest = stage_root / name
             try:
                 request = urllib.request.Request(raw + name, headers=HEADERS)
                 with urllib.request.urlopen(request, timeout=60) as response:
                     payload = response.read()
+                verify_blob_sha(name, payload, expected_sha)
                 tmp = dest.with_name(
                     dest.name + f".part.{os.getpid()}.{threading.get_ident()}")
                 replaced = False
@@ -116,7 +163,7 @@ def main() -> None:
 
         errors = []
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for name, error in pool.map(fetch, names):
+            for name, error in pool.map(fetch, files):
                 if error:
                     errors.append((name, error))
         if errors:

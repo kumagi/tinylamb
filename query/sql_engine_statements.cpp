@@ -539,7 +539,7 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
 
   const auto split_top_level = [](const std::string& body) {
     std::vector<std::string> parts;
-    parts.reserve(body.size());
+    parts.reserve(std::min<size_t>(body.size(), 16));
     int depth = 0;
     bool in_str = false;
     char quote = '\0';

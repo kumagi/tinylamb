@@ -1801,4 +1801,83 @@ TEST(PostgresProtocolTest, TextDateBindParameterTrimsAsciiWhitespace) {
   EXPECT_EQ(bound.Value(), "SELECT DATE '2020-01-15';");
 }
 
+TEST(PostgresProtocolTest, BinaryTimestampTimestamptzJsonAndJsonbParameters) {
+  auto append_be64 = [](std::string* out, int64_t val) {
+    const auto u = std::bit_cast<uint64_t>(val);
+    AppendUint32(out, static_cast<uint32_t>(u >> 32U));
+    AppendUint32(out, static_cast<uint32_t>(u & 0xFFFFFFFFULL));
+  };
+  std::string ts_bytes;
+  // 2000-01-01 00:00:00 + 1 day + 1.5 seconds = 86401500000 usec.
+  const int64_t pg_usec = 86401500000LL;
+  append_be64(&ts_bytes, pg_usec);
+  std::string inf_bytes;
+  append_be64(&inf_bytes, std::numeric_limits<int64_t>::max());
+  const std::string json_bytes = R"({"k":"v"})";
+  const std::string jsonb_bytes = std::string("\x01", 1) + R"({"a":1})";
+  const std::string bad_jsonb_ver = std::string("\x02", 1) + R"({"a":1})";
+
+  const auto ts = BindSqlParameters("SELECT $1;", {1114U}, {1U}, {ts_bytes});
+  const auto tstz = BindSqlParameters("SELECT $1;", {1184U}, {1U}, {ts_bytes});
+  const auto ts_inf =
+      BindSqlParameters("SELECT $1;", {1114U}, {1U}, {inf_bytes});
+  const auto ts_short =
+      BindSqlParameters("SELECT $1;", {1184U}, {1U}, {std::string("1234")});
+  const auto js = BindSqlParameters("SELECT $1;", {114U}, {1U}, {json_bytes});
+  const auto jsb =
+      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {jsonb_bytes});
+  const auto jsb_bad =
+      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {bad_jsonb_ver});
+
+  ASSERT_TRUE(ts.HasValue()) << ts.GetStatus();
+  EXPECT_EQ(ts.Value(), "SELECT '2000-01-02 00:00:01.500000';");
+  ASSERT_TRUE(tstz.HasValue()) << tstz.GetStatus();
+  EXPECT_EQ(tstz.Value(), "SELECT '2000-01-02 00:00:01.500000+00';");
+  EXPECT_FALSE(ts_inf.HasValue());
+  EXPECT_FALSE(ts_short.HasValue());
+  ASSERT_TRUE(js.HasValue()) << js.GetStatus();
+  EXPECT_EQ(js.Value(), R"(SELECT '{"k":"v"}';)");
+  ASSERT_TRUE(jsb.HasValue()) << jsb.GetStatus();
+  EXPECT_EQ(jsb.Value(), R"(SELECT '{"a":1}';)");
+  EXPECT_FALSE(jsb_bad.HasValue());
+}
+
+TEST(PostgresProtocolTest, RejectsInvalidUtf8InBindParameters) {
+  const std::string bad_ff("\xff", 1);
+  const std::string bad_2b("\xc3\x28", 2);
+  const std::string bad_jsonb("\x01\xff", 2);
+
+  const auto text_fmt0 = BindSqlParameters("SELECT $1;", {25U}, {0U}, {bad_ff});
+  const auto text_fmt1 = BindSqlParameters("SELECT $1;", {25U}, {1U}, {bad_2b});
+  const auto json_fmt1 =
+      BindSqlParameters("SELECT $1;", {114U}, {1U}, {bad_ff});
+  const auto jsonb_fmt1 =
+      BindSqlParameters("SELECT $1;", {3802U}, {1U}, {bad_jsonb});
+
+  EXPECT_FALSE(text_fmt0.HasValue());
+  EXPECT_NE(text_fmt0.GetStatus().GetMessage().find("invalid byte sequence"),
+            std::string::npos);
+  EXPECT_FALSE(text_fmt1.HasValue());
+  EXPECT_NE(text_fmt1.GetStatus().GetMessage().find("invalid byte sequence"),
+            std::string::npos);
+  EXPECT_FALSE(json_fmt1.HasValue());
+  EXPECT_FALSE(jsonb_fmt1.HasValue());
+}
+
+TEST(PostgresProtocolTest, RejectsFloat4TextOverflow) {
+  const auto over1 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"1e40"});
+  const auto over2 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"3.5e38"});
+  const auto ok_f4 = BindSqlParameters("SELECT $1;", {700U}, {0U}, {"-3.4e38"});
+  const auto ok_f8 = BindSqlParameters("SELECT $1;", {701U}, {0U}, {"1e40"});
+
+  EXPECT_FALSE(over1.HasValue());
+  EXPECT_NE(over1.GetStatus().GetMessage().find("out of range for type real"),
+            std::string::npos);
+  EXPECT_FALSE(over2.HasValue());
+  EXPECT_NE(over2.GetStatus().GetMessage().find("out of range for type real"),
+            std::string::npos);
+  ASSERT_TRUE(ok_f4.HasValue()) << ok_f4.GetStatus();
+  ASSERT_TRUE(ok_f8.HasValue()) << ok_f8.GetStatus();
+}
+
 }  // namespace tinylamb::pgwire

@@ -6922,6 +6922,15 @@ bool TryParallelTableScan(
             }
           };
 
+          bool active_keep_has_varchar = false;
+          if (active_transient_keep != nullptr) {
+            for (const auto& dec : *active_transient_keep) {
+              if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
+                active_keep_has_varchar = true;
+                break;
+              }
+            }
+          }
           size_t offset = 0;
           while (offset < count) {
             if (!cur_chunk_init) {
@@ -6929,18 +6938,7 @@ bool TryParallelTableScan(
               cur_chunk.keepalives.push_back(lstable_store);
               cur_chunk_init = true;
             }
-            if (active_transient_keep != nullptr) {
-              bool active_keep_has_varchar = false;
-              for (const auto& dec : *active_transient_keep) {
-                if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
-                  active_keep_has_varchar = true;
-                  break;
-                }
-              }
-              if (active_keep_has_varchar) {
-                cur_chunk.AppendKeepaliveUnique(active_transient_keep);
-              }
-            }
+            bool chunk_borrows_transient = false;
             const size_t space = kColumnarChunkRows - cur_chunk.rows;
             const size_t n = std::min(space, count - offset);
             const size_t prev_rows = cur_chunk.rows;
@@ -7166,6 +7164,29 @@ bool TryParallelTableScan(
                                   "unexpected fallback item in scan"));
                   return false;
               }
+              if (active_transient_keep != nullptr) {
+                if (dst_col.borrowed_dict_u8 != nullptr) {
+                  dst_col.MaterializeDictCodes(prev_rows + n);
+                }
+                const bool is_owned_dict =
+                    dst_col.encoding == ColumnarColumn::Encoding::kDictionary &&
+                    dst_col.borrowed_dict_u8 == nullptr;
+                const bool is_constant =
+                    dst_col.encoding == ColumnarColumn::Encoding::kConstant;
+                const bool is_flat =
+                    dst_col.encoding == ColumnarColumn::Encoding::kFlat;
+                if (!is_flat && !is_owned_dict && !is_constant) {
+                  chunk_borrows_transient = true;
+                } else if (active_keep_has_varchar &&
+                           (dst_col.type == ValueType::kVarChar ||
+                            dst_col.type == ValueType::kBytes) &&
+                           !is_owned_dict) {
+                  chunk_borrows_transient = true;
+                }
+              }
+            }
+            if (chunk_borrows_transient && active_transient_keep != nullptr) {
+              cur_chunk.AppendKeepaliveUnique(active_transient_keep);
             }
             cur_chunk.rows += n;
             offset += n;

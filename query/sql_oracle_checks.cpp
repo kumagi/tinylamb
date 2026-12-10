@@ -701,10 +701,17 @@ bool CheckTlpAgg(Database& db, TransactionContext& ctx,
   }
   std::map<std::string, Group> actual;
   for (const Row& r : parts[0]) {
-    actual[key_of(r)] = {r[1].value.int_value,
-                         r[2].IsNull()
-                             ? std::optional<int64_t>()
-                             : std::optional<int64_t>(r[2].value.int_value)};
+    const std::string key = key_of(r);
+    const Group val = {r[1].value.int_value,
+                       r[2].IsNull()
+                           ? std::optional<int64_t>()
+                           : std::optional<int64_t>(r[2].value.int_value)};
+    if (const auto [it, inserted] = actual.emplace(key, val); !inserted) {
+      *report += "[AGG-TLP DUPLICATE GROUP]\n";
+      *report += "  original: " + tlp_agg[0] + "\n";
+      *report += "  duplicate group key: " + key + "\n";
+      return true;
+    }
   }
   if (expected == actual) {
     return true;
