@@ -421,10 +421,23 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
     out_null_ptrs[j] = jit_out_nulls_[j].data();
   }
 
+  bool has_valid_positions = false;
+  for (size_t i = 0; i < n; ++i) {
+    if (input.PositionAt(i).IsValid()) {
+      has_valid_positions = true;
+      break;
+    }
+  }
+  std::vector<uint32_t> selected_indices;
+  if (has_valid_positions) {
+    selected_indices.resize(n);
+  }
+
   size_t out_count = 0;
-  if (!stage_jit_->ExecuteFilterProject(col_inputs, n, out_val_ptrs,
-                                        out_null_ptrs, &out_count,
-                                        jit_any_nulls_)) {
+  if (!stage_jit_->ExecuteFilterProject(
+          col_inputs, n, out_val_ptrs, out_null_ptrs, &out_count,
+          jit_any_nulls_,
+          has_valid_positions ? selected_indices.data() : nullptr)) {
     return false;
   }
   output->Reset(jit_output_schema_, out_count);
@@ -438,6 +451,11 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
           output->MutableZoneMapAt(j));
     }
     output->CommitBatchAppend(out_count);
+    if (has_valid_positions) {
+      for (size_t i = 0; i < out_count; ++i) {
+        output->SetPositionAt(i, input.PositionAt(selected_indices[i]));
+      }
+    }
   }
   ++jit_batches_;
   return true;

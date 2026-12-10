@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/crc32c.hpp"
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
 #include "database/database.hpp"
@@ -891,4 +892,58 @@ TEST(OutOfLineStorageTest, WalOnlyRecoveryUnderTightTxBudgetSpillsAndRecovers) {
 }
 
 }  // namespace
+TEST(OutOfLineStorageTest, SharedPendingSpillFileAndConcurrentRecoveryStage) {
+  const std::string db_name = "ool_shared_spill_" + RandomString(8);
+  OutOfLineStore store(db_name);
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool prev_spill = budget.AlwaysSpillEnabled();
+  budget.SetTestAlwaysSpill(true);
+
+  const std::string payload(8192, 'x');
+  std::vector<OutOfLineValueId> ids;
+  ids.reserve(32);
+  for (int i = 0; i < 32; ++i) {
+    uint32_t chunks = 0;
+    uint32_t crc = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        OutOfLineValueId, id,
+        store.StagePendingValue(101, payload, 4096, &chunks, &crc));
+    ids.push_back(id);
+  }
+  for (const OutOfLineValueId& id : ids) {
+    ASSIGN_OR_ASSERT_FAIL(std::string, got,
+                          store.ReadFull(101, id, payload.size()));
+    EXPECT_EQ(got, payload);
+  }
+  store.AbortTxn(101);
+
+  // Concurrent StageRecoveryChunk for the same (owner, id) must share one
+  // spill file and seal cleanly.
+  OutOfLineValueId rec_id;
+  rec_id.bytes[0] = 0xAB;
+  const std::string c0(4096, 'a');
+  const std::string c1(4096, 'b');
+  const std::string whole = c0 + c1;
+  Status s0 = Status::kSuccess;
+  Status s1 = Status::kSuccess;
+  std::thread t0([&] { s0 = store.StageRecoveryChunk(202, rec_id, 0, c0); });
+  std::thread t1([&] { s1 = store.StageRecoveryChunk(202, rec_id, 1, c1); });
+  t0.join();
+  t1.join();
+  ASSERT_EQ(s0, Status::kSuccess);
+  ASSERT_EQ(s1, Status::kSuccess);
+  const uint32_t whole_crc = Crc32cOf(whole.data(), whole.size());
+  ASSERT_EQ(
+      store.SealRecoveryValue(202, rec_id, whole.size(), 4096, 2, whole_crc),
+      Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::string, recovered,
+                        store.ReadFull(0, rec_id, whole.size()));
+  EXPECT_EQ(recovered, whole);
+
+  budget.SetTestAlwaysSpill(false);
+  if (prev_spill) {
+    budget.SetTestAlwaysSpill(true);
+  }
+}
+
 }  // namespace tinylamb

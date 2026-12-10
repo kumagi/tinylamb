@@ -146,4 +146,14 @@ TEST(SortedDistinctRunsTest, MultiLevelCarryMergeFailurePreservesLowerLevels) {
   EXPECT_EQ(actual, (std::vector<uint64_t>{1, 2, 3, 5, 6, 7}));
 }
 
+TEST(SortedDistinctRunsTest, SelfMergeRejected) {
+  SortedDistinctRuns runs;
+  const std::array<uint64_t, 3> data = {1, 2, 3};
+  ASSERT_EQ(runs.Add(data), Status::kSuccess);
+
+  const Status st = runs.MergeSelfForTest();
+
+  EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb

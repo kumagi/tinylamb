@@ -45,6 +45,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -376,6 +377,11 @@ Projection::Projection(std::vector<NamedExpression> expressions,
 
 size_t Projection::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
+  if (const Status st = Transaction::CheckThreadStatementTimeout();
+      st != Status::kSuccess) {
+    FailWith(st);
+    return 0;
+  }
   destination->Reserve(max_rows);
   if (src_->NextBatch(&input_batch_, max_rows) == 0) {
     if (src_->GetStatus() != Status::kSuccess) {
@@ -608,6 +614,14 @@ size_t Projection::ProjectChunk(const DataChunk& input,
   }
   for (size_t row_index = 0; row_index < expression_input->Size();
        ++row_index) {
+    if ((row_index & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        destination->Reset();
+        FailWith(st);
+        return 0;
+      }
+    }
     std::vector<Value> result;
     result.reserve(expressions_.size());
     std::optional<Row> row;

@@ -261,11 +261,10 @@ bool LookupJoin::Matches(const Row& left_key, const Row& right_row) const {
         return false;
       }
       if (second_range_operation_) {
-        if (std::optional<Value> bound = SecondRangeBound()) {
-          if (!JoinValueOrdered(right_value, *bound,
-                                *second_range_operation_)) {
-            return false;
-          }
+        std::optional<Value> bound = SecondRangeBound();
+        if (!bound ||
+            !JoinValueOrdered(right_value, *bound, *second_range_operation_)) {
+          return false;
         }
       }
       continue;
@@ -315,8 +314,14 @@ bool LookupJoin::Load() {
     // NULL / NaN bound can never compare TRUE either, so the left row has no
     // matches at all (the same skip the key check above applies).
     if (second_range_operation_) {
-      if (std::optional<Value> bound = SecondRangeBound();
-          bound && (bound->IsNull() || JoinKeyUnmatchable(*bound))) {
+      std::optional<Value> bound = SecondRangeBound();
+      if (!bound) {
+        FailWith(
+            StatusError(StatusCode::kInvalidArgument,
+                        "LookupJoin: second range bound column out of range"));
+        return false;
+      }
+      if (bound->IsNull() || JoinKeyUnmatchable(*bound)) {
         continue;
       }
     }

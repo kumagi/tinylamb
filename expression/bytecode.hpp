@@ -536,9 +536,11 @@ class BytecodeCompiler {
 [[nodiscard]] uint8_t BytecodeOptToggleBits() noexcept;
 
 // Differential-testing hook: false when TINYLAMB_DISABLE_BYTECODE is set in
-// the environment. Compile call sites gate on this so the same query can be
-// executed through the AST evaluation path (the semantic reference) and
-// compared against the bytecode/JIT fast path.
+// the environment or when SetBytecodeDisabledForProcess(true) is active.
+// Compile call sites gate on this so the same query can be executed through
+// the AST evaluation path (the semantic reference) and compared against the
+// bytecode/JIT fast path. Do NOT call setenv/unsetenv concurrently with active
+// queries; use SetBytecodeDisabledForProcess() for thread-safe runtime toggle.
 [[nodiscard]] bool BytecodeEnabled();
 // Thread-safe in-process override for differential harnesses. Prefer this
 // over mutating TINYLAMB_DISABLE_BYTECODE with setenv/unsetenv, which races

@@ -4,7 +4,8 @@
 // type/row_block_codec.{hpp,cpp}:
 //   Oracle 1: Collation & SortKeyOrder algebraic laws (reflexivity,
 //             antisymmetry, transitivity, EqualUnderCollation consistency,
-//             HashFoldedForCollation == FNV-1a(FoldCaseForCollation),
+//             HashFoldedForCollation == HashFoldedForCollation(FoldCase),
+//             ASCII case-variant hash invariance,
 //             CollationOfSpec/CollationFromName/CollationName round-trip).
 //   Oracle 2: RowBlockCodec lossless round-trip for Values (including tags,
 //             collations, unsigned, NaN/-0.0/+-Inf, arrays), Rows, and framed
@@ -172,17 +173,28 @@ bool ValuesBitEqual(const Value& a, const Value& b) {
 }
 
 void FuzzCollationAndSortOrder(Cursor& c) {
-  // HashFoldedForCollation must match FNV-1a of FoldCaseForCollation
+  // HashFoldedForCollation must depend only on FoldCaseForCollation(s) and be
+  // invariant under ASCII case flips.
   const std::string s = c.NextString(48);
   const std::string folded = FoldCaseForCollation(s);
-  uint64_t ref_hash = 14695981039346656037ULL;
-  for (const char ch : folded) {
-    ref_hash ^= static_cast<uint64_t>(static_cast<unsigned char>(ch));
-    ref_hash *= 1099511628211ULL;
-  }
-  if (HashFoldedForCollation(s) != static_cast<size_t>(ref_hash)) {
+  const size_t h_raw = HashFoldedForCollation(s);
+  if (h_raw != HashFoldedForCollation(folded)) {
     Fail("HashFolded",
-         "HashFoldedForCollation disagreed with FoldCaseForCollation");
+         "HashFoldedForCollation(s) disagreed with "
+         "HashFoldedForCollation(FoldCaseForCollation(s))");
+  }
+  std::string flipped = s;
+  for (char& ch : flipped) {
+    if (ch >= 'a' && ch <= 'z') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    } else if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+  }
+  if (FoldCaseForCollation(flipped) != folded ||
+      HashFoldedForCollation(flipped) != h_raw) {
+    Fail("HashFolded",
+         "HashFoldedForCollation disagreed across ASCII case variant");
   }
 
   // CollationName / CollationFromName / CollationOfSpec sanity

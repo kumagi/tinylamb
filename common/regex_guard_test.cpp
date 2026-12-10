@@ -559,4 +559,35 @@ TEST(RegexGuardTest, ConcurrentRegexCompilationIsThreadSafe) {
   EXPECT_EQ(failures.load(), 0);
 }
 
+TEST(RegexGuardTest, Re2InlineFlagGroupsSupported) {
+  ASSIGN_OR_ASSERT_FAIL(bool, m1, CheckedRegexContains("ABC", "(?i)abc"));
+  EXPECT_TRUE(m1);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m2, CheckedRegexContains("ABC", "(?i:abc)"));
+  EXPECT_TRUE(m2);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m3, CheckedRegexContains("aB", "a(?i)b"));
+  EXPECT_TRUE(m3);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m4, CheckedRegexContains("Ab", "a(?i)b"));
+  EXPECT_FALSE(m4);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m5, CheckedRegexContains("a\nb", "(?s)a.b"));
+  EXPECT_TRUE(m5);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m6, CheckedRegexContains("a\nb", "a.b"));
+  EXPECT_FALSE(m6);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, m7,
+                        CheckedRegexContains("foo\nbar\nbaz", "(?m)^bar$"));
+  EXPECT_TRUE(m7);
+
+  ASSIGN_OR_ASSERT_FAIL(std::regex, re,
+                        CompileCheckedUtf8Regex("(?i)abc([0-9]+)"));
+  std::smatch sm;
+  const std::string input = "ABC123";
+  ASSERT_TRUE(std::regex_search(input, sm, re));
+  EXPECT_EQ(sm[1].str(), "123");
+}
+
 }  // namespace tinylamb

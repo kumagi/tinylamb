@@ -18,6 +18,7 @@
 #include "page/row_position.hpp"
 #include "plan/plan.hpp"
 #include "query/statement.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -119,7 +120,14 @@ std::vector<Row> AlignRowsToSchema(const Schema& plan_schema,
 }  // namespace
 
 bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
+  size_t poll_counter = 0;
   while (true) {
+    if ((poll_counter++ & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return FailWith(st);
+      }
+    }
     if (current_row_index_ < current_unnested_rows_.size()) {
       const Row& unnested_row = current_unnested_rows_[current_row_index_++];
       if (current_child_row_.values_.empty()) {
@@ -177,11 +185,27 @@ bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
     source.offset_alias = offset_alias_;
     relational_detail::Relation rel =
         relational_detail::UnnestValueToRelation(source, array_val);
-    if (output_schema_.ColumnCount() > 0) {
-      rel.rows =
-          AlignRowsToSchema(output_schema_, rel.schema, std::move(rel.rows));
+    if (rel.GetStatus() != Status::kSuccess) {
+      return FailWith(rel.GetStatus());
     }
-    current_unnested_rows_ = std::move(rel.rows);
+    std::vector<Row> unnested_rows;
+    if (rel.HasSpill() || rel.HasColumnarOnly() || rel.HasSharedRowsOnly()) {
+      if (const Status st = rel.FinishSpill(); st != Status::kSuccess) {
+        return FailWith(st);
+      }
+      const Status st =
+          rel.ForEachRow([&](const Row& row) { unnested_rows.push_back(row); });
+      if (st != Status::kSuccess) {
+        return FailWith(st);
+      }
+    } else {
+      unnested_rows = std::move(rel.rows);
+    }
+    if (output_schema_.ColumnCount() > 0) {
+      unnested_rows = AlignRowsToSchema(output_schema_, rel.schema,
+                                        std::move(unnested_rows));
+    }
+    current_unnested_rows_ = std::move(unnested_rows);
     if (current_unnested_rows_.empty() && left_outer_) {
       // OUTER unnest: an empty (or NULL) array emits one row of NULLs so the
       // driving row survives with NULL-extended unnest columns.
@@ -209,6 +233,10 @@ size_t UnnestExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   RowPosition rp;
   while (destination->Size() < max_rows && NextRow(&row, &rp)) {
     destination->Append(std::move(row), rp);
+  }
+  if (GetStatus() != Status::kSuccess) {
+    destination->Reset();
+    return 0;
   }
   return destination->Size();
 }

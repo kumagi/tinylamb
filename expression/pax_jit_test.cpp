@@ -3294,6 +3294,50 @@ TEST(PaxCompressedJitTest, GroupedVarCharContainsUtf8UnderscoreWildcard) {
   EXPECT_EQ(got["ab"], kN / 4U);
 }
 
+TEST(PaxCompressedJitTest,
+     GroupedVarCharContainsCountBlockDoesNotPartialEmitOnFailure) {
+  // Subregion 0: valid constant string matching "abc".
+  // Subregion 1: malformed kDict subregion that fails validation.
+  PaxNativeBlock blk;
+  blk.type = ValueType::kVarChar;
+  blk.total_rows = 4;
+
+  PaxNativeSubRegion sub0;
+  sub0.scheme = PaxChunk::Scheme::kConst;
+  sub0.param = 0;
+  sub0.row_count = 2;
+  const std::string s0 = "xxabcxx";
+  sub0.bytes.resize(4 + s0.size());
+  const uint32_t s0_len = static_cast<uint32_t>(s0.size());
+  sub0.bytes[0] = static_cast<char>((s0_len >> 24U) & 0xFFU);
+  sub0.bytes[1] = static_cast<char>((s0_len >> 16U) & 0xFFU);
+  sub0.bytes[2] = static_cast<char>((s0_len >> 8U) & 0xFFU);
+  sub0.bytes[3] = static_cast<char>(s0_len & 0xFFU);
+  std::memcpy(sub0.bytes.data() + 4, s0.data(), s0.size());
+  blk.subs.push_back(std::move(sub0));
+
+  PaxNativeSubRegion sub1;
+  sub1.scheme = PaxChunk::Scheme::kDict;
+  sub1.param = 0;
+  sub1.row_count = 2;
+  sub1.bytes.assign(2, '\0');  // truncated/invalid dictionary payload
+  blk.subs.push_back(std::move(sub1));
+
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
+  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("abc", false);
+  ASSERT_TRUE(dfa.has_value());
+
+  size_t emit_calls = 0;
+  auto emit_cb = [](void* ctx, std::string_view /*key*/, uint64_t /*cnt*/) {
+    ++(*static_cast<size_t*>(ctx));
+  };
+
+  EXPECT_FALSE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
+      raw, {}, false, 4, *dfa, &emit_calls, emit_cb));
+  EXPECT_EQ(emit_calls, 0U);
+}
+
 TEST(PaxCompressedJitTest, EliasFanoMalformedHighMaxOverflowFallsBackSafely) {
   PaxNativeBlock blk;
   blk.type = ValueType::kInt64;

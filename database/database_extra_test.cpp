@@ -1834,4 +1834,106 @@ TEST_F(DatabaseExtraTest,
   ASSERT_SUCCESS(drop_ctx.txn_.Abort());
 }
 
+TEST_F(DatabaseExtraTest,
+       UpdateStatisticsRejectsSchemaMismatchAndRefreshRepairs) {
+  Schema schema("stats_validate_tbl", {Column("a", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, schema).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Wrong column type must be rejected by UpdateStatistics.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    TableStatistics bad_type(
+        Schema("other", {Column("a", ValueType::kVarChar)}));
+    const Status st =
+        db_->UpdateStatistics(ctx, "stats_validate_tbl", bad_type);
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // Wrong column count must be rejected by UpdateStatistics.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    TableStatistics bad_count(Schema(
+        "other",
+        {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)}));
+    const Status st =
+        db_->UpdateStatistics(ctx, "stats_validate_tbl", bad_count);
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // RefreshStatistics succeeds cleanly.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "stats_validate_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, ViewDropGuardIgnoresNestedBlockComments) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("real_tbl",
+                                             {Column("a", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_TRUE(db_->CreateTable(ctx, Schema("comment_tbl",
+                                             {Column("a", ValueType::kInt64)}))
+                    .HasValue());
+    ASSERT_SUCCESS(db_->PutViewDefinition(
+        ctx, "nested_comment_view",
+        "SELECT /* outer /* inner */ a FROM comment_tbl */ a FROM real_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // comment_tbl is only mentioned inside a nested block comment, so DROP TABLE
+  // must NOT be rejected as a view dependency.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(ctx, "comment_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, CollectOutOfLineGarbagePreservesTempTableValues) {
+  const std::string phys =
+      MakeTempTablePhysicalName(TempTableSessionScope(), "temp_ool_gc");
+  const Schema schema(phys, {Column("id", ValueType::kInt64),
+                             Column("payload", ValueType::kVarChar)});
+  const std::string big(40 * 1024, 'Z');
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, schema));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(static_cast<int64_t>(i)),
+                                            Value(std::string(big))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_TRUE(db_->WriteCheckpoint().HasValue());
+
+  ASSIGN_OR_ASSERT_FAIL(OutOfLineGcResult, gc_res,
+                        db_->CollectOutOfLineGarbage());
+  EXPECT_EQ(gc_res.dead_values_removed, 0U);
+  EXPECT_GE(gc_res.live_values, 3U);
+
+  {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
+    Iterator iter = tbl->BeginFullScan(ctx.txn_);
+    int count = 0;
+    while (iter.IsValid()) {
+      EXPECT_EQ((*iter)[1].value.varchar_value, big);
+      ++count;
+      ++iter;
+    }
+    ASSERT_SUCCESS(iter.GetStatus());
+    EXPECT_EQ(count, 3);
+  }
+}
+
 }  // namespace tinylamb

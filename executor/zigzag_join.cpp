@@ -77,6 +77,10 @@ ZigZagJoin::ZigZagJoin(Executor left, const std::vector<slot_t>& left_keys,
 bool ZigZagJoin::LoadLeft() {
   while (true) {
     if (left_batch_pos_ >= left_batch_.Size()) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return FailWith(st);
+      }
       left_batch_.Reset();
       left_batch_pos_ = 0;
       if (left_->NextBatch(&left_batch_) == 0) {
@@ -243,8 +247,15 @@ bool ZigZagJoin::NextRow(Row* destination, RowPosition* position) {
   if (!LoadRight()) {
     return false;
   }
+  size_t candidate_evals = 0;
   for (;;) {
     if (have_left_ && right_cursor_ < right_end_) {
+      if ((++candidate_evals & 1023U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          return FailWith(st);
+        }
+      }
       const PositionedRow& right = right_rows_[right_cursor_++];
       // The residual predicate already needs a concatenated row; build it
       // straight into the output buffer and move it on a match, rather than

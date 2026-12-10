@@ -11,6 +11,7 @@
 #include "executor/sort.hpp"
 #include "expression/column_value.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/type.hpp"
@@ -143,6 +144,11 @@ Status MergeAppendExecutor::Initialize() {
   // heads were already buffered, duplicating rows in heads_.
   initialized_ = true;
   for (size_t source = 0; source < sources_.size(); ++source) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      FailWith(st);
+      return st;
+    }
     Head head;
     head.source = source;
     if (PullNextFromSource(source, &head.row, &head.position)) {
@@ -170,7 +176,15 @@ size_t MergeAppendExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     return 0;
   }
+  size_t emitted_in_batch = 0;
   while (destination->Size() < max_rows && !heads_.empty()) {
+    if ((emitted_in_batch++ & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return destination->Size();
+      }
+    }
     size_t best = 0;
     for (size_t index = 1; index < heads_.size(); ++index) {
       if (Before(heads_[index], heads_[best])) {

@@ -2736,5 +2736,96 @@ TEST(PaxChunkCodecsTest, QppFirstLeHandlesIncreasingSegment) {
   EXPECT_EQ(dec_le_2, 2U);
 }
 
+TEST(PaxChunkCodecsTest, BlockEncodersDeclineOverRowGroupSize) {
+  std::vector<int64_t> mono(2000);
+  for (size_t i = 0; i < mono.size(); ++i) {
+    mono[i] = static_cast<int64_t>(i * 3);
+  }
+  std::vector<int64_t> skew(2000);
+  for (size_t i = 0; i < skew.size(); ++i) {
+    skew[i] = static_cast<int64_t>(i % 5);
+  }
+  EXPECT_FALSE(
+      codec_benchmark::EncodeInt64Block(Scheme::kHuffDict, skew).has_value());
+  EXPECT_FALSE(
+      codec_benchmark::EncodeInt64Block(Scheme::kDeltaPfor, mono).has_value());
+  EXPECT_FALSE(
+      codec_benchmark::EncodeInt64Block(Scheme::kD2Pfor, mono).has_value());
+  EXPECT_FALSE(
+      codec_benchmark::EncodeInt64Block(Scheme::kWaveletR, skew).has_value());
+  EXPECT_FALSE(
+      codec_benchmark::EncodeInt64Block(Scheme::kInterp, mono).has_value());
+
+  std::vector<std::string> owned_strs;
+  owned_strs.reserve(2000);
+  for (size_t i = 0; i < 2000; ++i) {
+    owned_strs.push_back("REC-" + std::to_string(100000 + i) + "-END");
+  }
+  EXPECT_FALSE(
+      codec_benchmark::EncodeVarcharBlock(Scheme::kTemplate, owned_strs)
+          .has_value());
+  EXPECT_FALSE(codec_benchmark::EncodeVarcharBlock(Scheme::kDStream, owned_strs)
+                   .has_value());
+}
+
+TEST(PaxChunkCodecsTest, DeserializeRejectsCorruptedDeltaFpCheckpoint) {
+  const Schema sc("dfp_ckpt", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(260);
+  for (int i = 0; i < 260; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i * 7))});
+  }
+  const auto run = fuzz::MakeRun(rows, sc, 1);
+  ScopedEnvVar force("TINYLAMB_FORCE_SCHEME", "DELTAFP");
+  const auto built = PaxChunk::BuildFromSortedRun(run, sc, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  ASSERT_TRUE(PaxChunk::Deserialize(built.Value().Data()).HasValue());
+
+  std::vector<char> mutated = built.Value().Data();
+  const size_t off = built.Value().GetFooter().column_offsets[0];
+  // Flip a byte in checkpoint[1] (offset + 8 + 8).
+  ASSERT_LT(off + 16, mutated.size());
+  mutated[off + 16] ^= 0x01;
+  fuzz::ResignChunkCrc(mutated);
+
+  EXPECT_FALSE(PaxChunk::Deserialize(mutated).HasValue());
+}
+
+TEST(PaxChunkCodecsTest, DeserializeRejectsCorruptedFooterMetadata) {
+  const Schema sc("zm_pin", {Column("k", ValueType::kInt64),
+                             Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int i = 0; i < 64; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i * 10)),
+                                         Value(static_cast<int64_t>(i + 1))});
+  }
+  const auto run = fuzz::MakeRun(rows, sc, 1);
+  const auto built = PaxChunk::BuildFromSortedRun(run, sc, true);
+  ASSERT_TRUE(built.HasValue()) << built.GetStatus();
+  ASSERT_TRUE(built.Value().GetFooter().zone_map_present);
+
+  std::vector<char> mutated = built.Value().Data();
+  // Locate footer start via the trailing 4-byte footer_size.
+  ASSERT_GE(mutated.size(), 12U);
+  const uint32_t footer_size =
+      (static_cast<uint32_t>(static_cast<uint8_t>(mutated[mutated.size() - 4]))
+       << 24) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(mutated[mutated.size() - 3]))
+       << 16) |
+      (static_cast<uint32_t>(static_cast<uint8_t>(mutated[mutated.size() - 2]))
+       << 8) |
+      static_cast<uint32_t>(static_cast<uint8_t>(mutated[mutated.size() - 1]));
+  const size_t footer_off = mutated.size() - 4 - footer_size;
+  // group_min_keys[0] sits right after header(30) + row_counts(2) +
+  // column_offsets(2*4).
+  const size_t zm_off = footer_off + 30 + 2 + 8;
+  ASSERT_LT(zm_off + 8, mutated.size());
+  mutated[zm_off + 7] ^= 0x01;
+  fuzz::ResignChunkCrc(mutated);
+
+  EXPECT_FALSE(PaxChunk::Deserialize(mutated).HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

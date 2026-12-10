@@ -1809,11 +1809,311 @@ bool ExecuteContainsProgram(const ContainsProgram& prog,
 
 }  // namespace
 
+namespace regex_guard_detail {
+namespace {
+
+struct Re2FlagState {
+  bool ignore_case = false;
+  bool dotall = false;
+  bool multiline = false;
+  bool ungreedy = false;
+};
+
+bool IsRe2FlagChar(char c) {
+  return c == 'i' || c == 's' || c == 'm' || c == 'U';
+}
+
+bool IsAsciiAlpha(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+char ToggleAsciiCase(char c) {
+  if (c >= 'a' && c <= 'z') {
+    return static_cast<char>(c - 'a' + 'A');
+  }
+  if (c >= 'A' && c <= 'Z') {
+    return static_cast<char>(c - 'A' + 'a');
+  }
+  return c;
+}
+
+// Parses an RE2 inline flag prefix starting at `pattern[pos]` (right after
+// "(?"). Returns true if it is a valid `(?flags)` or `(?flags:` header,
+// updating `state`, setting `*scoped` (true for ':', false for ')'), and
+// advancing `*end_pos` to the index of ')' or ':'.
+bool TryParseRe2FlagHeader(std::string_view pattern, size_t pos,
+                           Re2FlagState* state, bool* scoped, size_t* end_pos) {
+  Re2FlagState next = *state;
+  bool clearing = false;
+  bool saw_flag = false;
+  bool saw_flag_after_minus = false;
+  size_t i = pos;
+  while (i < pattern.size()) {
+    const char c = pattern[i];
+    if (c == '-') {
+      if (clearing) {
+        return false;
+      }
+      clearing = true;
+      ++i;
+      continue;
+    }
+    if (IsRe2FlagChar(c)) {
+      const bool val = !clearing;
+      if (c == 'i') {
+        next.ignore_case = val;
+      } else if (c == 's') {
+        next.dotall = val;
+      } else if (c == 'm') {
+        next.multiline = val;
+      } else if (c == 'U') {
+        next.ungreedy = val;
+      }
+      saw_flag = true;
+      if (clearing) {
+        saw_flag_after_minus = true;
+      }
+      ++i;
+      continue;
+    }
+    if ((c == ')' || c == ':') && saw_flag &&
+        (!clearing || saw_flag_after_minus)) {
+      *state = next;
+      *scoped = (c == ':');
+      *end_pos = i;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+void AppendCaseInsensitiveRange(std::string* out, char lo, char hi) {
+  out->push_back(lo);
+  out->push_back('-');
+  out->push_back(hi);
+  // Emit any opposite-case ASCII letters in [lo, hi] not already covered.
+  const auto u_lo = static_cast<unsigned char>(lo);
+  const auto u_hi = static_cast<unsigned char>(hi);
+  auto emit_extra = [&](unsigned char r_lo, unsigned char r_hi, int delta) {
+    const unsigned char a = std::max(u_lo, r_lo);
+    const unsigned char b = std::min(u_hi, r_hi);
+    if (a > b) {
+      return;
+    }
+    const auto alt_lo = static_cast<unsigned char>(static_cast<int>(a) + delta);
+    const auto alt_hi = static_cast<unsigned char>(static_cast<int>(b) + delta);
+    if (alt_lo >= u_lo && alt_hi <= u_hi) {
+      return;  // Already covered by the original range.
+    }
+    out->push_back(static_cast<char>(alt_lo));
+    if (alt_lo != alt_hi) {
+      out->push_back('-');
+      out->push_back(static_cast<char>(alt_hi));
+    }
+  };
+  emit_extra('a', 'z', 'A' - 'a');
+  emit_extra('A', 'Z', 'a' - 'A');
+}
+
+bool HasPotentialRe2InlineFlags(std::string_view pattern) {
+  size_t pos = 0;
+  while ((pos = pattern.find("(?", pos)) != std::string_view::npos) {
+    if (pos + 2 < pattern.size()) {
+      const char next = pattern[pos + 2];
+      if (IsRe2FlagChar(next) || next == '-') {
+        return true;
+      }
+    }
+    pos += 2;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::string RewriteRe2InlineFlags(
+    std::string_view pattern, bool utf8_dot,
+    std::regex_constants::syntax_option_type* out_flags) {
+  if (out_flags != nullptr) {
+    *out_flags = std::regex_constants::ECMAScript;
+  }
+  if (!HasPotentialRe2InlineFlags(pattern)) {
+    return utf8_dot ? Utf8RegexPattern(pattern) : std::string(pattern);
+  }
+
+  constexpr std::string_view kUtf8DotNoNl =
+      R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0\xE1\xE3-\xEF][\x80-\xBF]{2}|\xE2[\x81-\xBF][\x80-\xBF]|\xE2\x80[\x80-\xA7\xAA-\xBF]|[\xF0-\xF4][\x80-\xBF]{3}))";
+  constexpr std::string_view kUtf8DotAll =
+      R"((?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}))";
+
+  std::string out;
+  out.reserve(pattern.size() * 2);
+  std::vector<Re2FlagState> stack;
+  stack.push_back(Re2FlagState{});
+  bool any_multiline = false;
+  bool in_class = false;
+  bool class_start = false;
+
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const Re2FlagState& cur = stack.back();
+    const char ch = pattern[i];
+
+    if (ch == '\\' && i + 1 < pattern.size()) {
+      const char next = pattern[i + 1];
+      if (next == 'x' && i + 3 < pattern.size()) {
+        out.append(pattern.substr(i, 4));
+        i += 3;
+      } else if (next == 'u' && i + 5 < pattern.size()) {
+        out.append(pattern.substr(i, 6));
+        i += 5;
+      } else {
+        out.append(pattern.substr(i, 2));
+        ++i;
+      }
+      class_start = false;
+      continue;
+    }
+
+    if (in_class) {
+      if (class_start && ch == '^') {
+        out.push_back(ch);
+        class_start = false;
+        continue;
+      }
+      if (ch == ']' && !class_start) {
+        out.push_back(ch);
+        in_class = false;
+        continue;
+      }
+      class_start = false;
+      if (ch == '[') {
+        const size_t posix_end = FindPosixBracketEnd(pattern, i);
+        if (posix_end != std::string_view::npos) {
+          out.append(pattern.substr(i, posix_end - i + 1));
+          i = posix_end;
+          continue;
+        }
+      }
+      if (cur.ignore_case && i + 2 < pattern.size() && pattern[i + 1] == '-' &&
+          pattern[i + 2] != ']' && pattern[i + 2] != '\\') {
+        const char hi = pattern[i + 2];
+        if (static_cast<unsigned char>(ch) <= static_cast<unsigned char>(hi)) {
+          AppendCaseInsensitiveRange(&out, ch, hi);
+          i += 2;
+          continue;
+        }
+      }
+      out.push_back(ch);
+      if (cur.ignore_case && IsAsciiAlpha(ch)) {
+        out.push_back(ToggleAsciiCase(ch));
+      }
+      continue;
+    }
+
+    if (ch == '[') {
+      in_class = true;
+      class_start = true;
+      out.push_back(ch);
+      continue;
+    }
+
+    if (ch == '(') {
+      if (i + 1 < pattern.size() && pattern[i + 1] == '?') {
+        Re2FlagState next = cur;
+        bool scoped = false;
+        size_t end_pos = 0;
+        if (TryParseRe2FlagHeader(pattern, i + 2, &next, &scoped, &end_pos)) {
+          if (next.multiline) {
+            any_multiline = true;
+          }
+          if (scoped) {
+            stack.push_back(next);
+            out.append("(?:");
+          } else {
+            stack.back() = next;
+          }
+          i = end_pos;
+          continue;
+        }
+      }
+      stack.push_back(cur);
+      out.push_back(ch);
+      continue;
+    }
+
+    if (ch == ')') {
+      if (stack.size() > 1) {
+        stack.pop_back();
+      }
+      out.push_back(ch);
+      continue;
+    }
+
+    if (ch == '.') {
+      if (cur.dotall) {
+        out.append(utf8_dot ? kUtf8DotAll : "[\\s\\S]");
+      } else if (utf8_dot) {
+        out.append(kUtf8DotNoNl);
+      } else {
+        out.push_back('.');
+      }
+      continue;
+    }
+
+    if (cur.ungreedy && (ch == '*' || ch == '+' || ch == '?')) {
+      out.push_back(ch);
+      if (i + 1 < pattern.size() && pattern[i + 1] == '?') {
+        ++i;  // Already lazy -> becomes greedy under (?U).
+      } else {
+        out.push_back('?');
+      }
+      continue;
+    }
+
+    if (cur.ungreedy && ch == '{') {
+      const size_t close = pattern.find('}', i + 1);
+      if (close != std::string_view::npos) {
+        out.append(pattern.substr(i, close - i + 1));
+        i = close;
+        if (i + 1 < pattern.size() && pattern[i + 1] == '?') {
+          ++i;
+        } else {
+          out.push_back('?');
+        }
+        continue;
+      }
+    }
+
+    if (cur.ignore_case && IsAsciiAlpha(ch)) {
+      out.push_back('[');
+      out.push_back(ch);
+      out.push_back(ToggleAsciiCase(ch));
+      out.push_back(']');
+      continue;
+    }
+
+    out.push_back(ch);
+  }
+
+  if (out_flags != nullptr && any_multiline) {
+    *out_flags |= std::regex_constants::multiline;
+  }
+  return out;
+}
+
+}  // namespace regex_guard_detail
+
 StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern) {
   if (pattern.find('.') == std::string::npos) {
     return CompileCheckedRegex(pattern);
   }
-  return regex_guard_detail::CompileCheckedPattern<Utf8RegexPattern>(pattern);
+  return regex_guard_detail::CompileCheckedPattern<
+      [](const std::string& original,
+         std::regex_constants::syntax_option_type* out_flags) -> std::string {
+        return regex_guard_detail::RewriteRe2InlineFlags(
+            original, /*utf8_dot=*/true, out_flags);
+      }>(pattern);
 }
 
 StatusOr<bool> CheckedRegexContains(std::string_view input,
@@ -1883,12 +2183,9 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
 
   // Validate repetition on the source pattern. The wildcard expansion has
   // one disjoint, fixed-width alternative for each possible lead byte.
-  ASSIGN_OR_RETURN(
-      std::regex, compiled,
-      byte_mode || pattern.find('.') == std::string_view::npos
-          ? CompileCheckedRegex(std::string(pattern))
-          : regex_guard_detail::CompileCheckedPattern<Utf8RegexPattern>(
-                std::string(pattern)));
+  ASSIGN_OR_RETURN(std::regex, compiled,
+                   byte_mode ? CompileCheckedRegex(std::string(pattern))
+                             : CompileCheckedUtf8Regex(std::string(pattern)));
   const size_t group = compiled.mark_count();
   if (group > 1) {
     return StatusError(StatusCode::kInvalidArgument,

@@ -411,9 +411,10 @@ StatusOr<std::shared_ptr<const DecodedLsmBlock>> LoadAndDecodeLsmBlock(
       if (!ConsumeVarint(data, payload_size, &off, &packed)) {
         return Status::kCorrupt;
       }
-      lsn += UnZigZag(packed >> 1U);
+      const int64_t delta = UnZigZag(packed >> 1U);
       // Keys must not descend inside a block (Find binary-searches).
-      if (lsn < 0 || (i > 0 && entry.key < blk->entries[i - 1].key)) {
+      if (__builtin_add_overflow(lsn, delta, &lsn) || lsn < 0 ||
+          (i > 0 && entry.key < blk->entries[i - 1].key)) {
         return Status::kCorrupt;
       }
       entry.committed_lsn = static_cast<lsn_t>(lsn);
@@ -560,7 +561,7 @@ void EvictedPageTable::Clear() noexcept {
 }
 
 void BoundedFreeIdSet::Insert(page_id_t pid) {
-  if (pid == 0) {
+  if (pid == 0 || pid == std::numeric_limits<page_id_t>::max()) {
     return;
   }
   auto next = by_lo_.upper_bound(pid);
@@ -637,6 +638,15 @@ bool BoundedFreeIdSet::TryPop(page_id_t* pid_out) noexcept {
       by_lo_.erase(it);
       continue;
     }
+    if (it->second == std::numeric_limits<page_id_t>::max()) {
+      // UINT64_MAX is the invalid-page sentinel; never hand it out.
+      if (it->first == it->second) {
+        by_lo_.erase(it);
+      } else {
+        --it->second;
+      }
+      continue;
+    }
     *pid_out = it->second;
     if (it->first == it->second) {
       by_lo_.erase(it);
@@ -661,7 +671,7 @@ void BoundedFreeIdSet::LoadRanges(
     std::span<const std::pair<page_id_t, page_id_t>> ranges) {
   by_lo_.clear();
   for (const auto& [lo, hi] : ranges) {
-    if (lo != 0 && lo <= hi) {
+    if (lo != 0 && hi != std::numeric_limits<page_id_t>::max() && lo <= hi) {
       by_lo_.emplace(lo, hi);
       if (by_lo_.size() > kMaxRanges) {
         by_lo_.erase(by_lo_.begin());

@@ -190,6 +190,10 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
                          {value});
 }
 
+// Reads a disable flag via platform::GetEnv (serialized only against
+// platform::SetEnv/UnsetEnv, not raw POSIX setenv). Callers must not mutate
+// environment variables concurrently with active query workers; use
+// SetBytecodeDisabledForProcess() for thread-safe runtime toggling.
 inline bool EnvDisabled(const char* name) noexcept {
   const char* env = ::tinylamb::platform::GetEnv(name);
   return env != nullptr && env[0] == '1';
@@ -6759,7 +6763,9 @@ bool BytecodeEnabled() {
   if (g_bytecode_disabled_override.load(std::memory_order_acquire)) {
     return false;
   }
-  // Not cached: an embedder may set the environment variable at runtime.
+  // Uncached so single-threaded test harnesses can toggle via platform::SetEnv
+  // between queries. Concurrent runtime toggling while queries are executing
+  // MUST use SetBytecodeDisabledForProcess() instead of setenv/unsetenv.
   return !EnvDisabled("TINYLAMB_DISABLE_BYTECODE");
 }
 

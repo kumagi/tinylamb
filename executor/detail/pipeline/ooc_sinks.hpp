@@ -801,6 +801,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::string label_;
 
   bool opened_{false};
+  bool probe_stream_opened_{false};
   bool probe_eof_{false};
   bool drain_unmatched_build_{false};
   size_t unmatched_build_idx_{0};
@@ -1808,8 +1809,10 @@ class OocApplySource final : public PipelineSource {
 
   // Bounded LRU cache for correlated inner queries
   // (max(kMinJoinMemBudget, B_op / 2)):
+  bool allow_lru_cache_{true};
   std::vector<LruEntry> lru_cache_;
   size_t lru_bytes_{0};
+  size_t active_inner_res_bytes_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> grant_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 

@@ -48,6 +48,7 @@
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/hash_join.hpp"
+#include "executor/lookup_join.hpp"
 #include "executor/parallel_merge_join.hpp"
 #include "executor/parallel_scan.hpp"
 #include "executor/query_memory.hpp"
@@ -1265,6 +1266,208 @@ TEST(SemiReductionGateTest, MarkerIsOffByDefault) {
   inner->PreferDynamicFilter(/*build_left=*/true);
   EXPECT_TRUE(inner->PrefersDynamicFilter());
   EXPECT_TRUE(inner->PrefersSemiReduction());
+}
+
+TEST(HashJoinAuditTest, SingleJoinEvaluatesResidualPredicate) {
+  const Schema combined(
+      "j", {Column("lk", ValueType::kInt64), Column("rk", ValueType::kInt64),
+            Column("rv", ValueType::kInt64)});
+  const Expression residual =
+      BinaryExpressionExp(ColumnValueExp("rv"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+
+  // 1 equi-key match that fails residual -> left + NULL-pad.
+  {
+    auto join = std::make_shared<HashJoin>(
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1})})}),
+        std::vector<slot_t>{0},
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})}),
+        std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSingle, 1,
+        2, 1);
+    join->SetJoinResidual(residual, combined);
+
+    const std::vector<Row> rows = Drain(join.get());
+
+    ASSERT_EQ(join->GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_TRUE(rows[0][1].IsNull());
+    EXPECT_TRUE(rows[0][2].IsNull());
+  }
+
+  // 2 equi-key matches, only 1 passes residual -> succeeds and emits the pass.
+  {
+    auto join = std::make_shared<HashJoin>(
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1})})}),
+        std::vector<slot_t>{0},
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})}),
+                             Row({Value(int64_t{1}), Value(int64_t{20})})}),
+        std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSingle, 1,
+        2, 1);
+    join->SetJoinResidual(residual, combined);
+
+    const std::vector<Row> rows = Drain(join.get());
+
+    ASSERT_EQ(join->GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{20}));
+  }
+
+  // 2 equi-key matches that both pass residual -> cardinality error.
+  {
+    auto join = std::make_shared<HashJoin>(
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1})})}),
+        std::vector<slot_t>{0},
+        std::make_shared<ConstantExecutor>(
+            std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{15})}),
+                             Row({Value(int64_t{1}), Value(int64_t{20})})}),
+        std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kSingle, 1,
+        2, 1);
+    join->SetJoinResidual(residual, combined);
+
+    (void)Drain(join.get());
+
+    EXPECT_EQ(join->GetStatus(), Status::kInvalidArgument);
+  }
+}
+
+TEST(HashJoinAuditTest, MarkJoinEvaluatesResidualPredicate) {
+  const Schema combined(
+      "j", {Column("lk", ValueType::kInt64), Column("rk", ValueType::kInt64),
+            Column("rv", ValueType::kInt64)});
+  const Expression residual =
+      BinaryExpressionExp(ColumnValueExp("rv"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+
+  auto join = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}),
+      std::vector<slot_t>{0},
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})}),
+                           Row({Value(int64_t{2}), Value(int64_t{0})}),
+                           Row({Value(int64_t{2}), Value(int64_t{25})})}),
+      std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kMark, 1, 2,
+      1);
+  join->SetJoinResidual(residual, combined);
+
+  const std::vector<Row> rows = Drain(join.get());
+
+  ASSERT_EQ(join->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1], Value(false));
+  EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows[1][1], Value(true));
+}
+
+TEST(HashJoinAuditTest, SemiReductionDisablesKeyDedupWithResidualPredicate) {
+  const Schema combined(
+      "j", {Column("lk", ValueType::kInt64), Column("rk", ValueType::kInt64),
+            Column("rv", ValueType::kInt64)});
+  const Expression residual =
+      BinaryExpressionExp(ColumnValueExp("rv"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0})));
+  const std::vector<Row> probe{Row({Value(int64_t{1})})};
+  const std::vector<Row> build{Row({Value(int64_t{1}), Value(int64_t{-1})}),
+                               Row({Value(int64_t{1}), Value(int64_t{5})})};
+
+  auto semi = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(probe), std::vector<slot_t>{0},
+      std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0},
+      HashJoinMode::kInMemory, JoinKind::kSemi, 1, 2, 1);
+  semi->EnableSemiReduction();
+  semi->SetJoinResidual(residual, combined);
+
+  const std::vector<Row> semi_rows = Drain(semi.get());
+
+  ASSERT_EQ(semi->GetStatus(), Status::kSuccess);
+  EXPECT_FALSE(semi->SemiReductionActive());
+  ASSERT_EQ(semi_rows.size(), 1U);
+  EXPECT_EQ(semi_rows[0][0], Value(int64_t{1}));
+
+  auto anti = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(probe), std::vector<slot_t>{0},
+      std::make_shared<ConstantExecutor>(build), std::vector<slot_t>{0},
+      HashJoinMode::kInMemory, JoinKind::kAnti, 1, 2, 1);
+  anti->EnableSemiReduction();
+  anti->SetJoinResidual(residual, combined);
+
+  const std::vector<Row> anti_rows = Drain(anti.get());
+
+  ASSERT_EQ(anti->GetStatus(), Status::kSuccess);
+  EXPECT_FALSE(anti->SemiReductionActive());
+  EXPECT_TRUE(anti_rows.empty());
+}
+
+TEST(HashJoinAuditTest, BothSpilledJoinCountsJoinMatches) {
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  const std::string pad(256, 'x');
+  for (int64_t i = 0; i < 80; ++i) {
+    left_rows.push_back(Row({Value(i), Value(std::string(pad))}));
+    right_rows.push_back(Row({Value(i), Value(std::string(pad))}));
+  }
+
+  ScopedQueryMemory budget(static_cast<size_t>(4) * 1024);
+  auto join = std::make_shared<HashJoin>(
+      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
+      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
+      HashJoinMode::kHybrid, JoinKind::kInner, 1, 2, 2);
+
+  const std::vector<Row> rows = Drain(join.get());
+  std::ostringstream dump;
+  join->Dump(dump, 0);
+
+  ASSERT_EQ(join->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 80U);
+  EXPECT_NE(dump.str().find("join_matches=80"), std::string::npos)
+      << dump.str();
+}
+
+TEST(LookupJoinTest, MissingSecondRangeColumnFailsClosed) {
+  auto db_or = Database::Create("lookup_missing_bound_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, right_tbl,
+      db->CreateTable(ctx, Schema("r", {Column("k", ValueType::kInt64)})));
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "r", IndexSchema("r_k_idx", {0})));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_ref, ctx.GetTable("r"));
+  for (int64_t k = 1; k <= 10; ++k) {
+    ASSERT_SUCCESS(right_ref->Insert(ctx.txn_, Row({Value(k)})).GetStatus());
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_ro, ro.GetTable("r"));
+  ASSERT_EQ(right_ro->IndexCount(), 1U);
+  // Left row has only 1 column (lo=2), but second_range_column=1 (hi) is
+  // out of range -> must fail closed with kInvalidArgument, not emit rows.
+  auto join = std::make_shared<LookupJoin>(
+      ro.txn_,
+      std::make_shared<ConstantExecutor>(
+          std::vector<Row>{Row({Value(int64_t{2})})}),
+      std::vector<slot_t>{0}, *right_ro, right_ro->GetIndex(0),
+      std::vector<slot_t>{0}, /*range_position=*/0,
+      BinaryOperation::kGreaterThan, /*second_range_column=*/1,
+      BinaryOperation::kLessThan);
+
+  const std::vector<Row> rows = Drain(join.get());
+
+  EXPECT_TRUE(rows.empty());
+  EXPECT_EQ(join->GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
 }
 
 }  // namespace

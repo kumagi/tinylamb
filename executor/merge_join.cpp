@@ -212,6 +212,27 @@ void MergeJoin::Materialize() {
   if (right_width_ == 0 && !right_rows_.empty()) {
     right_width_ = right_rows_.front().values_.size();
   }
+  const bool is_outer = kind_ == JoinKind::kLeftOuter ||
+                        kind_ == JoinKind::kRightOuter ||
+                        kind_ == JoinKind::kFullOuter;
+  if (is_outer) {
+    if (residual_schema_.ColumnCount() > 0) {
+      const size_t combined_width = residual_schema_.ColumnCount();
+      if (left_width_ == 0 && right_width_ > 0 &&
+          right_width_ <= combined_width) {
+        left_width_ = combined_width - right_width_;
+      } else if (right_width_ == 0 && left_width_ > 0 &&
+                 left_width_ <= combined_width) {
+        right_width_ = combined_width - left_width_;
+      }
+    }
+    if (left_width_ == 0 && !left_columns_.empty()) {
+      left_width_ = *std::ranges::max_element(left_columns_) + 1;
+    }
+    if (right_width_ == 0 && !right_columns_.empty()) {
+      right_width_ = *std::ranges::max_element(right_columns_) + 1;
+    }
+  }
 
   const bool semi = kind_ == JoinKind::kSemi;
   const bool anti = kind_ == JoinKind::kAnti;
@@ -265,10 +286,19 @@ void MergeJoin::Materialize() {
         ++right_end;
       }
       std::vector<char> matched_left(left_end - run_left_begin, 0);
+      size_t pair_evals = 0;
       for (size_t i = run_left_begin;
            i < left_end && residual_error_ == Status::kSuccess; ++i) {
         for (size_t j = right_index;
              j < right_end && residual_error_ == Status::kSuccess; ++j) {
+          if ((++pair_evals & 1023U) == 0) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              output_.clear();
+              FailWith(st);
+              return;
+            }
+          }
           if (!PairPasses(i, j)) {
             continue;
           }
@@ -368,12 +398,21 @@ void MergeJoin::Materialize() {
       const size_t n_tiles =
           engine_decisions::HotRunTileCount(l_cnt, r_cnt, kTileWidth);
       std::vector<std::pair<size_t, size_t>> hits;
+      size_t pair_evals = 0;
       for (size_t t = 0; t < n_tiles && residual_error_ == Status::kSuccess;
            ++t) {
         for (const auto& [li, rj] :
              engine_decisions::HotRunTilePairs(l_cnt, r_cnt, kTileWidth, t)) {
           if (residual_error_ != Status::kSuccess) {
             break;
+          }
+          if ((++pair_evals & 1023U) == 0) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              output_.clear();
+              FailWith(st);
+              return;
+            }
           }
           if (PairPasses(left_index + li, right_index + rj)) {
             hits.emplace_back(li, rj);
@@ -402,10 +441,19 @@ void MergeJoin::Materialize() {
     } else {
       std::vector<char> matched_left(l_cnt, 0);
       std::vector<char> matched_right(r_cnt, 0);
+      size_t pair_evals = 0;
       for (size_t i = left_index;
            i < left_end && residual_error_ == Status::kSuccess; ++i) {
         for (size_t j = right_index;
              j < right_end && residual_error_ == Status::kSuccess; ++j) {
+          if ((++pair_evals & 1023U) == 0) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              output_.clear();
+              FailWith(st);
+              return;
+            }
+          }
           if (!PairPasses(i, j)) {
             continue;
           }

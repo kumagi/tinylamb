@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,11 +44,14 @@ int GetPid();
 int SetEnv(const char* name, const char* value, int overwrite = 1);
 int UnsetEnv(const char* name);
 
-// Reads the current process environment. The returned pointer has the same
-// lifetime rules as getenv: it may be invalidated by a later environment
-// mutation. Use this together with SetEnv/UnsetEnv so reads and writes share
-// the process-environment lock.
+// Reads the current process environment under the process-environment lock and
+// returns a thread-local copy so concurrent SetEnv/UnsetEnv calls on other
+// threads cannot invalidate the returned pointer. Calling GetEnv again for the
+// same `name` on the same thread overwrites that thread's cached copy.
 const char* GetEnv(const char* name);
+
+// Owned-string variant of GetEnv, safe across all subsequent env reads/writes.
+std::optional<std::string> GetEnvString(const char* name);
 
 // Returns an owned, thread-safe message for an errno value.
 std::string StrError(int error);

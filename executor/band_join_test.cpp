@@ -24,6 +24,7 @@
 #include "plan/implementation_rules.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -638,6 +639,52 @@ TEST(BandJoinTest, PostingBandJoinPreservesSignedOverflowError) {
 
   EXPECT_TRUE(output.empty());
   EXPECT_EQ(join.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST(BandJoinTest, SingleJoinRecoversEmptyRightWidthFromOutputSchema) {
+  const Schema left_schema = IntSchema("l", "x");
+  const Schema right_schema(
+      "r", {Column("x", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema combined = left_schema + right_schema;
+  Expression pred = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                                        BinaryOperation::kLessThan,
+                                        ColumnValueExp(ColumnName("r", "x")));
+  BandJoin join(Source({Row({Value(int64_t{1})})}), {0}, Source({}), {0},
+                BinaryOperation::kLessThan, pred, combined, JoinKind::kSingle,
+                /*left_width=*/0, /*right_width=*/0, combined);
+
+  const std::vector<Row> output = Drain(&join);
+
+  ASSERT_EQ(join.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(output.size(), 1U);
+  ASSERT_EQ(output[0].values_.size(), 3U);
+  EXPECT_EQ(output[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(output[0][1].IsNull());
+  EXPECT_TRUE(output[0][2].IsNull());
+}
+
+TEST(BandJoinTest, CandidateEnumerationPollsStatementDeadline) {
+  const Schema combined = IntSchema("l", "x") + IntSchema("r", "x");
+  Expression pred = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                                        BinaryOperation::kLessThan,
+                                        ColumnValueExp(ColumnName("r", "x")));
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  left_rows.reserve(64);
+  right_rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    left_rows.push_back(Row({Value(i)}));
+    right_rows.push_back(Row({Value(i + 100)}));
+  }
+  BandJoin join(Source(std::move(left_rows)), {0},
+                Source(std::move(right_rows)), {0}, BinaryOperation::kLessThan,
+                pred, combined, JoinKind::kInner, 1, 1, combined);
+
+  const Transaction::ScopedThreadStatementDeadline expired(1);
+  const std::vector<Row> output = Drain(&join);
+
+  EXPECT_TRUE(output.empty());
+  EXPECT_EQ(join.GetStatus(), Status::kQueryCanceled);
 }
 
 }  // namespace tinylamb

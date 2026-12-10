@@ -6008,7 +6008,7 @@ bool PreAggregateSurrogateKeyBeforeRollup(  // NOLINT(misc-no-recursion)
       }
       if (e->Type() == TypeTag::kAggregateExp) {
         const auto& agg = e->AsAggregateExpression();
-        if (agg.Distinct() || agg.NeedsGroupContext()) {
+        if (agg.Distinct() || agg.NeedsGroupContext() || agg.HasWhereFilter()) {
           return false;
         }
         const AggregationType at = agg.GetType();

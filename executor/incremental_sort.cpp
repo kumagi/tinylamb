@@ -20,6 +20,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -48,7 +49,16 @@ class PrefixRun final : public ExecutorBase {
         exhausted_(std::move(exhausted)) {}
   size_t NextBatch(DataChunk* destination, size_t max_rows) override {
     destination->Reset();
+    size_t poll_counter = 0;
     while (!done_ && destination->Size() < max_rows) {
+      if ((poll_counter++ & 1023U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          done_ = true;
+          FailWith(st);
+          return 0;
+        }
+      }
       if (first_pending_) {
         first_pending_ = false;
         destination->Append(first_, position_);
@@ -230,7 +240,14 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
   if (sort_error_ != Status::kSuccess) {
     return FailWith(sort_error_);
   }
+  size_t streaming_polls = 0;
   for (;;) {
+    if ((streaming_polls++ & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return FailWith(st);
+      }
+    }
     if (group_sort_) {
       bool got_group_row = false;
       const Status gs = PullGroupSortRow(dst, rp, &got_group_row);
@@ -273,6 +290,12 @@ bool IncrementalSortExecutor::NextStreaming(Row* dst, RowPosition* rp) {
                              sizeof(RowPosition))) {
         bool run_ended = false;
         while (1 + buffered.size() <= remaining_skip_) {
+          if ((++streaming_polls & 1023U) == 0) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              return FailWith(st);
+            }
+          }
           Row candidate;
           RowPosition candidate_position;
           bool got_candidate = false;

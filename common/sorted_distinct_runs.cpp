@@ -84,6 +84,11 @@ Status SortedDistinctRuns::Add(std::span<const uint64_t> sorted) try {
 
 StatusOr<SortedDistinctRuns::Run> SortedDistinctRuns::Merge(const Run& left,
                                                             const Run& right) {
+  if (&left == &right ||
+      (left.file != nullptr && left.file.get() == right.file.get())) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot merge a run with itself");
+  }
   if (fail_next_merge_for_test_) {
     fail_next_merge_for_test_ = false;
     return StatusError(StatusCode::kIOError, "injected distinct merge failure");
@@ -307,5 +312,16 @@ Status SortedDistinctRuns::ForEach(
     levels_.clear();
   }
   return status;
+}
+
+Status SortedDistinctRuns::MergeSelfForTest() {
+  for (const auto& level : levels_) {
+    if (level.has_value()) {
+      ASSIGN_OR_RETURN(Run, merged, Merge(*level, *level));
+      (void)merged;
+      return Status::kSuccess;
+    }
+  }
+  return StatusError(StatusCode::kNotExists, "no run available for self-merge");
 }
 }  // namespace tinylamb

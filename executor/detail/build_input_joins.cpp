@@ -2134,7 +2134,8 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
   const size_t fixed_row_bytes =
       all_fixed_scalar ? (64 + (result.schema.ColumnCount() * 40)) : 0;
   const size_t flush_granularity = Relation::ChargeFlushGranularity();
-  if (relations[fact].HasSharedRowsOnly()) {
+  if (relations[fact].HasColumnarOnly() ||
+      relations[fact].HasSharedRowsOnly()) {
     RETURN_IF_FAIL(relations[fact].EnsureRowsMaterialized());
   }
   const auto probe_range = [&](Relation& output, size_t begin, size_t end) {

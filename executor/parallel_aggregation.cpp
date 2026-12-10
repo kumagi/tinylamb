@@ -34,6 +34,7 @@
 #include "expression/named_expression.hpp"
 #include "page/row_position.hpp"
 #include "table/lstable_bridge.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -1870,15 +1871,22 @@ bool ParallelAggregationExecutor::Execute(Row* destination) {
       error = std::move(failure);
     }
   };
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   for (size_t worker = 0; worker < worker_count_; ++worker) {
     try {
       workers.emplace_back([&, worker] {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         // EXC-SHIM bridge: a child may still surface errors by throwing
         // (Phase 7 removes the last throwing executors); translate them into
         // the Status channel so no exception escapes this executor.
         try {
           DataChunk chunk;
           while (true) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              stop_under_lock(st);
+              return;
+            }
             size_t rows = 0;
             {
               std::unique_lock input_guard(input_mutex);

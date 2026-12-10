@@ -333,6 +333,10 @@ class OutOfLineStore {
       std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
                          OutOfLineValueIdHash>>
       pending_by_txn_;
+  // Shared pending spill file per active transaction so spilling many blobs in
+  // one transaction opens a single unlinked temp fd instead of one per blob.
+  std::unordered_map<txn_id_t, std::shared_ptr<PendingSpillFile>>
+      pending_spill_by_txn_;
   // Recovery staging keyed by (owner -> value_id -> chunks).
   std::unordered_map<txn_id_t,
                      std::unordered_map<OutOfLineValueId, RecoveryPending,

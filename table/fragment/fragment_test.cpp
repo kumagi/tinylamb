@@ -1073,4 +1073,25 @@ TEST(FragmentCompositeAuditTest, TopKFastPathRejectsCorruptChunk) {
 }
 
 }  // namespace
+TEST(FragmentTest, ScanChunkClampsHandCraftedRowGroupCountWithoutThrowing) {
+  const Schema sc("frag_clamp", {Column("k", ValueType::kInt64)});
+  PaxChunk::Footer bad_footer;
+  bad_footer.row_group_count = 0xFFFFFFFFU;
+  bad_footer.column_count = 1;
+  bad_footer.key_column_index = 0;
+  bad_footer.key_column_type = static_cast<uint8_t>(ValueType::kInt64);
+  PaxChunk chunk({}, std::move(bad_footer));
+
+  const ArtifactRef ref{.kind = ArtifactRef::Kind::kChunk,
+                        .chunk = &chunk,
+                        .generation = 0,
+                        .schema = &sc};
+  Fragment frag;
+  frag.access = AccessMode::kFilterScan;
+
+  const StatusOr<ExecResult> res = Execute(Runtime::kNative, {ref}, frag, sc);
+
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+}
+
 }  // namespace tinylamb

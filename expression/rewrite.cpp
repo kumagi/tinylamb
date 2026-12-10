@@ -1320,15 +1320,22 @@ bool StaticallyDouble(const Expression& expression) {
   }
 }
 
+// Opposite-direction guard for rewrites that must abort when the operand
+// *could* be DOUBLE (e.g. `nullif(a, a) -> NULL`, unsound for NaN). Type
+// resolution is schema-free here, so a column reference throws and must be
+// treated as "not proven non-double" rather than "not double" -- otherwise
+// the guard fails open and folds a DOUBLE column's NaN row into NULL.
+bool StaticallyProvesNonDouble(const Expression& expression);
+
 Expression PreserveNumericIdentity(const Expression& input,
                                    const Expression& identity,
                                    BinaryOperation operation) {
-  if (StaticallyNonNumeric(input)) {
+  if (!StaticallyNumeric(input)) {
     return {};
   }
   const bool addition = operation == BinaryOperation::kAdd;
   if (IsInt64Constant(identity)) {
-    return addition && StaticallyDouble(input) ? Expression{} : input;
+    return addition && !StaticallyProvesNonDouble(input) ? Expression{} : input;
   }
   if (StaticallyInt64(input)) {
     return CastExpressionExp(input, "FLOAT64");
@@ -1385,6 +1392,16 @@ bool StaticallyNonBoolean(const Expression& expression) {
       StaticallyNumericDecimal(expression)) {
     return true;
   }
+  if (expression->Type() == TypeTag::kColumnValue) {
+    const Schema* schema = ActiveRewriteSchema();
+    if (schema == nullptr) {
+      return true;
+    }
+    const int offset =
+        schema->Offset(expression->AsColumnValue().GetColumnName());
+    return offset < 0 ||
+           !schema->GetColumn(static_cast<size_t>(offset)).IsBool();
+  }
   if (IsConstant(expression)) {
     const Value& val = expression->AsConstantValue().GetValue();
     if (!val.IsNull() && val.type == ValueType::kInt64) {
@@ -1415,62 +1432,13 @@ bool StaticallyNonBoolean(const Expression& expression) {
   }
   if (expression->Type() == TypeTag::kFunctionCallExp) {
     const std::string& name = expression->AsFunctionCallExpression().FuncName();
-    static const std::unordered_set<std::string> kNonBooleanFuncs = {
-        "abs",
-        "sign",
-        "round",
-        "trunc",
-        "truncate",
-        "ceil",
-        "ceiling",
-        "floor",
-        "safe_negate",
-        "mod",
-        "safe_add",
-        "safe_subtract",
-        "safe_multiply",
-        "safe_divide",
-        "length",
-        "char_length",
-        "character_length",
-        "byte_length",
-        "octet_length",
-        "bit_count",
-        "edit_distance",
-        "strpos",
-        "byte_strpos",
-        "instr",
-        "ascii",
-        "unicode",
-        "regexp_instr",
-        "byte_regexp_instr",
-        "farm_fingerprint",
-        "lax_int64",
-        "lax_uint64",
-        "lax_float64",
-        "date_diff",
-        "datetime_diff",
-        "timestamp_diff",
-        "time_diff",
-        "array_length",
-        "cardinality",
-        "json_int64",
-        "int64",
-        "div",
-        "__bit_and",
-        "__bit_or",
-        "__bit_xor",
-        "__shift_left",
-        "__shift_right"};
-    if (kNonBooleanFuncs.contains(name) || name.starts_with("extract_") ||
-        name.starts_with("unix_")) {
-      return true;
-    }
     if (name == "coalesce" || name == "ifnull" || name == "greatest" ||
         name == "least" || name == "iferror") {
-      return std::ranges::any_of(
-          expression->AsFunctionCallExpression().Args(),
-          [](const Expression& arg) { return StaticallyNonBoolean(arg); });
+      const auto& args = expression->AsFunctionCallExpression().Args();
+      return args.empty() ||
+             std::ranges::any_of(args, [](const Expression& arg) {
+               return StaticallyNonBoolean(arg);
+             });
     }
     if ((name == "nullif" || name == "nulliferror") &&
         !expression->AsFunctionCallExpression().Args().empty()) {
@@ -1482,6 +1450,18 @@ bool StaticallyNonBoolean(const Expression& expression) {
       const auto& args = expression->AsFunctionCallExpression().Args();
       return StaticallyNonBoolean(args[1]) || StaticallyNonBoolean(args[2]);
     }
+    static const std::unordered_set<std::string> kBooleanFuncs = {
+        "regexp_contains",
+        "starts_with",
+        "ends_with",
+        "contains_substr",
+        "is_nan",
+        "is_inf",
+        "like",
+        "ilike",
+        "bool",
+        "lax_bool"};
+    return !kBooleanFuncs.contains(name);
   }
   if (expression->Type() == TypeTag::kCastExp) {
     const std::string& target = expression->AsCastExpression().TargetTypeName();
@@ -2513,7 +2493,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         Binary(BinaryOperation::kAdd, Any("left"),
                Is(TypeTag::kConstantValue, "right")),
         [](const Expression&, const ExpressionBindings& bindings) {
-          if (StaticallyNonNumeric(bindings.at("left")) ||
+          if (IsConstant(bindings.at("left")) ||
+              StaticallyNonNumeric(bindings.at("left")) ||
               MayBeUnsigned(bindings.at("left"))) {
             return Expression{};
           }
@@ -2533,7 +2514,8 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         Binary(BinaryOperation::kSubtract, Any("left"),
                Is(TypeTag::kConstantValue, "right")),
         [](const Expression&, const ExpressionBindings& bindings) {
-          if (StaticallyNonNumeric(bindings.at("left")) ||
+          if (IsConstant(bindings.at("left")) ||
+              StaticallyNonNumeric(bindings.at("left")) ||
               MayBeUnsigned(bindings.at("left"))) {
             return Expression{};
           }

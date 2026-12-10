@@ -4045,6 +4045,10 @@ Status OocApplySource::Open(PipelineContext* ctx) {
   for (const auto& op : outer_.operators) {
     RETURN_IF_FAIL(op->Open(ctx));
   }
+  allow_lru_cache_ =
+      inner_query_ != nullptr && txn_ != nullptr &&
+      !relational_detail::StatementContainsVolatileFunctionCached(
+          txn_->execution_runtime(), *inner_query_);
 
   if (inner_query_ == nullptr && inner_plan_stream_.has_value() &&
       !static_inner_ready_) {
@@ -4117,6 +4121,10 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       cur_outer_row_ = outer_chunk_.RowAt(outer_idx_);
       cur_outer_pos_ = outer_chunk_.PositionAt(outer_idx_);
       matched_any_ = false;
+      if (active_inner_res_bytes_ > 0 && grant_cache_.has_value()) {
+        grant_cache_->Release(active_inner_res_bytes_);
+      }
+      active_inner_res_bytes_ = 0;
       active_inner_rows_.clear();
       active_inner_view_.reset();
       active_inner_idx_ = 0;
@@ -4128,21 +4136,25 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       if (inner_query_ != nullptr) {
         bool cache_hit = false;
         const size_t probe_hash =
-            relational_detail::GroupKeyTransparentHash{}(cur_outer_row_);
-        for (size_t i = lru_cache_.size(); i > 0; --i) {
-          if (lru_cache_[i - 1].key_hash != probe_hash) {
-            continue;
-          }
-          if (EqualRowsExact(lru_cache_[i - 1].key, cur_outer_row_)) {
-            active_inner_view_ = lru_cache_[i - 1].rows;
-            if (i != lru_cache_.size()) {
-              LruEntry moved = std::move(lru_cache_[i - 1]);
-              lru_cache_.erase(lru_cache_.begin() +
-                               static_cast<ptrdiff_t>(i - 1));
-              lru_cache_.push_back(std::move(moved));
+            allow_lru_cache_
+                ? relational_detail::GroupKeyTransparentHash{}(cur_outer_row_)
+                : 0;
+        if (allow_lru_cache_) {
+          for (size_t i = lru_cache_.size(); i > 0; --i) {
+            if (lru_cache_[i - 1].key_hash != probe_hash) {
+              continue;
             }
-            cache_hit = true;
-            break;
+            if (EqualRowsExact(lru_cache_[i - 1].key, cur_outer_row_)) {
+              active_inner_view_ = lru_cache_[i - 1].rows;
+              if (i != lru_cache_.size()) {
+                LruEntry moved = std::move(lru_cache_[i - 1]);
+                lru_cache_.erase(lru_cache_.begin() +
+                                 static_cast<ptrdiff_t>(i - 1));
+                lru_cache_.push_back(std::move(moved));
+              }
+              cache_hit = true;
+              break;
+            }
           }
         }
         if (!cache_hit) {
@@ -4221,6 +4233,10 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
             RETURN_IF_FAIL(active_inner_spill_->Seal());
             RETURN_IF_FAIL(active_inner_spill_->ResetCursor());
             reading_inner_spill_ = true;
+          } else if (!allow_lru_cache_) {
+            active_inner_view_ = std::make_shared<const std::vector<Row>>(
+                std::move(active_inner_rows_));
+            active_inner_res_bytes_ = res_bytes;
           } else if (res_bytes <= cache_budget_bytes_) {
             const size_t entry_bytes =
                 EstimateRowMemoryBytes(cur_outer_row_) + res_bytes + 64;

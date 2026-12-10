@@ -1288,5 +1288,28 @@ TEST(PlatformFileIoExtraTest, MemoryMapMoveFdOpenAndDupPaths) {
   std::filesystem::remove(data_path, ec);
 }
 
+TEST(PlatformEnvTest, GetEnvPointerSurvivesConcurrentSetEnv) {
+  constexpr const char* kVar = "TINYLAMB_GETENV_THREAD_SAFE_TEST";
+  ASSERT_EQ(SetEnv(kVar, "initial_value_for_thread_safety_check", 1), 0);
+
+  const char* ptr = GetEnv(kVar);
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_STREQ(ptr, "initial_value_for_thread_safety_check");
+
+  std::thread mutator([&] {
+    for (int i = 0; i < 64; ++i) {
+      const std::string val = "mutated_value_" + std::to_string(i);
+      (void)SetEnv(kVar, val.c_str(), 1);
+    }
+    (void)UnsetEnv(kVar);
+  });
+  mutator.join();
+
+  // Thread-local copy returned by GetEnv must remain intact after another
+  // thread mutated and unset the variable.
+  EXPECT_STREQ(ptr, "initial_value_for_thread_safety_check");
+  EXPECT_FALSE(GetEnvString(kVar).has_value());
+}
+
 }  // namespace
 }  // namespace tinylamb::platform

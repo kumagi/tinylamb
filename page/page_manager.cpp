@@ -3193,7 +3193,9 @@ Status PageManager::DestroyPage(Transaction& txn, Page* target) {
 }
 
 StatusOr<page_id_t> PageManager::AllocateNextPageIdLocked() {
-  if (max_page_id_ == std::numeric_limits<page_id_t>::max()) {
+  // UINT64_MAX is the invalid-page sentinel (RowPosition::IsValid() == false),
+  // so max_page_id_ must never reach it on increment.
+  if (max_page_id_ >= std::numeric_limits<page_id_t>::max() - 1) {
     return StatusError(StatusCode::kNoSpace, "page ID space exhausted");
   }
   const page_id_t next = ++max_page_id_;
@@ -6799,6 +6801,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
               }
             }
           };
+      Status fixup_read_status = Status::kSuccess;
       if (spilled_fixup_count > 0 && fixup_spill != nullptr &&
           fixup_spill_seg != kInvalidSpillSegmentId) {
         std::vector<CheckpointDiskFixup> spilled_batch;
@@ -6811,9 +6814,12 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           const size_t chunk_bytes =
               static_cast<size_t>(chunk_entries) * kEncodedCheckpointFixupBytes;
           fixup_io_buf.resize(chunk_bytes);
-          if (fixup_spill->Read(fixup_spill_seg, read_offset,
-                                fixup_io_buf.data(),
-                                chunk_bytes) != Status::kSuccess) {
+          const Status read_st = fixup_spill->Read(
+              fixup_spill_seg, read_offset, fixup_io_buf.data(), chunk_bytes);
+          if (read_st != Status::kSuccess) {
+            LOG(WARN) << "WriteFuzzyCheckpoint: failed to read spilled fixups: "
+                      << read_st;
+            fixup_read_status = read_st;
             break;
           }
           read_offset += chunk_bytes;
@@ -6880,6 +6886,9 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
         if (pinned_gens.empty()) {
           CleanupStaleBlocksFiles(target_blocks_gen);
         }
+      }
+      if (fixup_read_status != Status::kSuccess) {
+        return fixup_read_status;
       }
     }
   }
@@ -7082,6 +7091,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     if (!reader.ReadU64(&loaded_ranges[i].first) ||
         !reader.ReadU64(&loaded_ranges[i].second) ||
         loaded_ranges[i].first == 0 ||
+        loaded_ranges[i].second == std::numeric_limits<page_id_t>::max() ||
         loaded_ranges[i].first > loaded_ranges[i].second ||
         (i > 0 && loaded_ranges[i].first <= loaded_ranges[i - 1].second)) {
       return Status::kCorrupt;

@@ -1584,6 +1584,9 @@ StatusOr<RowPosition> Table::Update(Transaction& txn, const RowPosition& pos,
   const bool searched_columns_unchanged =
       original_row.Count() != 0 &&
       std::ranges::all_of(search_indexes_, [&](const Index& idx) {
+        if (idx.sc_.key_.size() != 1) {
+          return false;
+        }
         const slot_t column = idx.sc_.key_.front();
         return column < original_row.Count() && column < input_row.Count() &&
                !KeyColumnChanged(original_row[column], input_row[column]);
@@ -2244,25 +2247,28 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
   if (delete_status == Status::kNotExists) {
     // The snapshot read above proved the row is logically visible, yet its
     // physical image is gone from the slot: RowPage::Read fell back to the
-    // MVCC version chain because the slot is vacant.  That displaced state
-    // is produced by abort-time undo restoring a deleted row into the first
-    // free slot instead of its original one, leaving the index pointing at an
-    // empty slot over a still-visible version.  Failing here turned every
-    // later DELETE of such a
-    // row into a hard error -- the TPC-C Delivery "delivery queue delete
-    // affected too few rows" outage.  Complete the delete logically instead:
-    // the index keys are already removed above and the tombstone below hides
-    // the row from future snapshots while older snapshots keep reading their
-    // own version.  No kDeleteRow record is written on purpose: redoing a
-    // physical delete against a vacant slot would corrupt row accounting after
-    // restart.
+    // MVCC version chain because the slot is vacant. Complete the delete
+    // logically AND append a kDeleteRow WAL record (whose replay is idempotent
+    // on a vacant slot via ApplyCommittedSlot({}, lsn)) so a crash before
+    // checkpoint cannot resurrect the row from an earlier kInsertRow.
     std::string image(original_row.Size(), '\0');
     original_row.Serialize(image.data());
     Status reg_status = txn.RegisterVersionWrite(pos, image, std::nullopt);
     if (reg_status != Status::kSuccess) {
+      source_page.PageUnlock();
+      reinstate_indexes();
       txn.MarkFailed();
       return reg_status;
     }
+    StatusOr<lsn_t> append = txn.DeleteLog(pos.page_id, pos.slot, image);
+    if (!append.HasValue()) {
+      (void)txn.CancelStagedVersion(pos);
+      source_page.PageUnlock();
+      reinstate_indexes();
+      txn.MarkFailed();
+      return append.GetStatus();
+    }
+    source_page->SetPageLSN(std::max(source_page->PageLSN(), append.Value()));
     mutation.RecordVectorDelta(pos);
     return Status::kSuccess;
   }

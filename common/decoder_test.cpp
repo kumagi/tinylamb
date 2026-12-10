@@ -417,4 +417,21 @@ TEST(DecoderTest, DecoderVectorElementBadAllocSetsFailbitWithoutThrowing) {
   EXPECT_TRUE(out.empty());
 }
 
+TEST(DecoderTest, EncoderOstreamFailureReflectedInGetStatus) {
+  class FailingStreambuf final : public std::streambuf {
+   protected:
+    int_type overflow(int_type /*ch*/) override { return traits_type::eof(); }
+    std::streamsize xsputn(const char* /*s*/, std::streamsize /*n*/) override {
+      return 0;
+    }
+  };
+  FailingStreambuf buf;
+  std::ostream failing_os(&buf);
+  Encoder enc(failing_os);
+
+  enc << std::string_view("hello world");
+
+  EXPECT_EQ(enc.GetStatus().GetCode(), StatusCode::kIOError);
+}
+
 }  // namespace tinylamb

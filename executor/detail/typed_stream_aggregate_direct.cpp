@@ -5445,6 +5445,10 @@ StatusOr<std::optional<Relation>> TryRunPaxCompressedJitGroupedQ1(
        fc.op != BinaryOperation::kLessThan)) {
     return std::optional<Relation>{};
   }
+  if (fc.op == BinaryOperation::kLessThan &&
+      fc.int_constant == std::numeric_limits<int64_t>::min()) {
+    return std::optional<Relation>{};
+  }
   const int64_t sd_le = (fc.op == BinaryOperation::kLessThanEquals)
                             ? fc.int_constant
                             : (fc.int_constant - 1);

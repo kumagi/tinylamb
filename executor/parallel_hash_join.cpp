@@ -24,6 +24,7 @@
 #include "executor/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -603,16 +604,30 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
     return true;
   };
 
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   auto probe_worker = [&](size_t thread_id) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
     const size_t chunk_sz = (total_probe + num_threads - 1) / num_threads;
     const size_t start = thread_id * chunk_sz;
     const size_t end = std::min(total_probe, start + chunk_sz);
     auto& out = thread_outputs[thread_id];
+    size_t timeout_poll_counter = 0;
 
     for (size_t i = start; i < end; ++i) {
       if (budget_exceeded.load(std::memory_order_relaxed) ||
           residual_failed.load(std::memory_order_relaxed)) {
         break;
+      }
+      if ((++timeout_poll_counter & 1023U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          std::scoped_lock lock(residual_error_mutex);
+          if (residual_error == Status::kSuccess) {
+            residual_error = st;
+          }
+          residual_failed.store(true, std::memory_order_relaxed);
+          break;
+        }
       }
       const auto& probe_tuple = probe_tuples[i];
       // SQL equality never matches on NULL: a NULL-keyed probe row takes the
@@ -708,6 +723,23 @@ Status SharedBuildParallelHashJoin::ParallelProbe() {
             if (!build_empty_) {
               keep = true;
               for (const Row& build_row : null_aware_build_rows_) {
+                if (residual_failed.load(std::memory_order_relaxed)) {
+                  keep = false;
+                  break;
+                }
+                if ((++timeout_poll_counter & 1023U) == 0) {
+                  if (const Status st =
+                          Transaction::CheckThreadStatementTimeout();
+                      st != Status::kSuccess) {
+                    std::scoped_lock lock(residual_error_mutex);
+                    if (residual_error == Status::kSuccess) {
+                      residual_error = st;
+                    }
+                    residual_failed.store(true, std::memory_order_relaxed);
+                    keep = false;
+                    break;
+                  }
+                }
                 bool any_false = false;
                 for (size_t c = 0; c < left_cols_.size(); ++c) {
                   const Value& pv = probe_tuple.first[left_cols_[c]];

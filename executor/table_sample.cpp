@@ -20,6 +20,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -238,6 +239,10 @@ Status TableSampleExecutor::MaterializeReservoir() {
     }
     DataChunk input;
     while (true) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return st;
+      }
       const size_t count = child_->NextBatch(&input, kDefaultVectorSize);
       if (count == 0) {
         if (child_->GetStatus() != Status::kSuccess) {

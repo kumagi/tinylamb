@@ -7,11 +7,16 @@
 
 #include "common/constants.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 namespace tinylamb {
 bool LimitExecutor::NextInput(Row* dst, RowPosition* position,
                               size_t requested) {
   if (input_offset_ >= input_batch_.Size()) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      return FailWith(st);
+    }
     input_offset_ = 0;
     if (source_->NextBatch(&input_batch_,
                            std::min(requested, kDefaultVectorSize)) == 0) {
@@ -35,7 +40,15 @@ bool LimitExecutor::NextInput(Row* dst, RowPosition* position,
 size_t LimitExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset();
   Row ignored;
+  size_t skip_polls = 0;
   while (skipped_ < offset_) {
+    if ((skip_polls++ & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return 0;
+      }
+    }
     if (!NextInput(&ignored, nullptr, offset_ - skipped_)) {
       FailWithChildOf(*source_);
       return 0;

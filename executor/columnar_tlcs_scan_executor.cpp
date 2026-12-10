@@ -46,6 +46,7 @@
 #include "table/table.hpp"
 #include "table/tlcs_compression.hpp"
 #include "table/tlcs_file.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -628,8 +629,15 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
                                    : std::max<size_t>(512, workers * 64);
     const size_t ncols = spec_.table_schema.ColumnCount();
 
+    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
     while (block_cursor_ < candidate_blocks_.size() &&
            emitted_rows_seen_ < limit_end) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        finished_ = true;
+        return 0;
+      }
       const size_t win_begin = block_cursor_;
       const size_t win_end =
           std::min(candidate_blocks_.size(), win_begin + window_size);
@@ -641,6 +649,7 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
       std::vector<Status> worker_status(active_workers, Status::kSuccess);
 
       auto worker_fn = [&](size_t tid) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         TlcsFile::DecodedBlock blk;
         std::vector<uint8_t> io_scratch;
         std::vector<const TlcsFile::DecodedColumnChunk*> col_ptrs(ncols,
@@ -662,6 +671,11 @@ class ColumnarTlcsScanExecutor final : public ExecutorBase {
         std::vector<uint8_t> null_buf;
 
         for (size_t bi = tid; bi < win_blocks; bi += active_workers) {
+          if (const Status st = Transaction::CheckThreadStatementTimeout();
+              st != Status::kSuccess) {
+            worker_status[tid] = st;
+            return;
+          }
           const uint32_t bidx = candidate_blocks_[win_begin + bi];
           const PaxPrefilterOutcome pf = TryPaxCompressedPrefilterBlock(
               *spec_.tlcs, bidx, pax_int_preds_, pax_covers_all_preds_,
