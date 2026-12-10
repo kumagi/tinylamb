@@ -529,6 +529,67 @@ class OocHashBuildSink final : public PipelineSink {
   bool semi_seen_capped_{false};
 };
 
+// Standalone Forward-pass RPT (Robust Predicate Transfer) sink: scans a small
+// dimension subtree, builds a compact BlockedBloom / ExactSet / MinMax
+// RuntimeFilterGroup (and optional composite tuple filter for multi-column
+// keys), and attaches it to every downstream leaf PipelineSource registered
+// via `AddTarget()`.
+class OocTransferFilterBuildSink final : public PipelineSink {
+ public:
+  OocTransferFilterBuildSink(std::vector<slot_t> src_key_slots,
+                             std::vector<slot_t> dst_key_slots,
+                             std::vector<ValueType> key_types,
+                             std::string label = "RptTransferBuild");
+
+  void AddTarget(std::shared_ptr<PipelineSource> target);
+
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status Consume(PipelineContext* ctx, size_t worker_id,
+                 const DataChunk& input) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+  [[nodiscard]] uint64_t RowsConsumed() const noexcept {
+    return rows_consumed_;
+  }
+  [[nodiscard]] size_t KeysPublished() const noexcept {
+    return keys_published_;
+  }
+  [[nodiscard]] size_t TargetsAttached() const noexcept {
+    return targets_attached_;
+  }
+  [[nodiscard]] const std::string& FilterDescription() const noexcept {
+    return filter_description_;
+  }
+
+ private:
+  struct ColumnState {
+    slot_t src_slot{0};
+    slot_t dst_slot{0};
+    ValueType type{ValueType::kNull};
+    bool compatible{true};
+    RuntimeFilterBuilder int_builder;
+    StringRuntimeFilterBuilder str_builder{/*case_insensitive=*/true};
+  };
+
+  std::vector<slot_t> src_key_slots_;
+  std::vector<slot_t> dst_key_slots_;
+  std::vector<ValueType> key_types_;
+  std::string label_;
+  std::vector<std::shared_ptr<PipelineSource>> targets_;
+  std::vector<ColumnState> columns_;
+  bool track_tuple_{false};
+  bool tuple_compatible_{false};
+  StringRuntimeFilterBuilder tuple_builder_{/*case_insensitive=*/false};
+  std::string tuple_scratch_;
+  uint64_t rows_consumed_{0};
+  size_t keys_published_{0};
+  size_t targets_attached_{0};
+  std::string filter_description_;
+};
+
 class FilteredHashProbe {
  public:
   enum class Mode { kDirect, kCompact };

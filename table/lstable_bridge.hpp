@@ -32,6 +32,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -465,7 +466,9 @@ struct LSTablePageBlock {
   [[nodiscard]] bool MatchesZoneMaps(
       const std::vector<IntegerPeekCompare>* peek_compares,
       const RuntimeFilterGroup* runtime_filter,
-      std::optional<slot_t> runtime_filter_column) const noexcept;
+      std::optional<slot_t> runtime_filter_column,
+      std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
+          extra_runtime_filters = {}) const noexcept;
 };
 
 // Exact row ranges over one immutable, monotonic numeric column. Gaps have

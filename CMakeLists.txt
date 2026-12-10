@@ -681,6 +681,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/columnar_join.cpp
         executor/detail/planning_columnar_keys.cpp
         executor/detail/build_input.cpp
+        executor/detail/relational_rpt_transfer.cpp
         executor/detail/ordered_join_input.cpp
         executor/detail/build_input_joins.cpp
         executor/detail/analytics_factorized_join.cpp
@@ -750,6 +751,8 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_predicate_rules.cpp
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
+        plan/rpt_transfer_graph.cpp
+        plan/rpt_transfer_pass.cpp
         plan/limit_plan.cpp
         plan/sample_plan.cpp
         plan/group_by_plan.cpp
@@ -1416,6 +1419,7 @@ add_simple_test(plan/sort_shape_test.cpp)
 add_simple_test(plan/aggregate_shape_test.cpp)
 add_simple_test(plan/window_shape_test.cpp)
 add_simple_test(plan/phase0_contract_test.cpp)
+add_simple_test(plan/rpt_transfer_pass_test.cpp)
 add_simple_test(plan/full_scan_plan_test.cpp)
 add_simple_test(plan/late_materialization_join_plan_test.cpp)
 add_simple_test(plan/plan_memo_oracle_test.cpp)

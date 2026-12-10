@@ -1231,8 +1231,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   RuntimeFilterBuilder rf_builder;
   const std::vector<slot_t>& probe_cols =
       spec.build_left ? spec.right_cols : spec.left_cols;
+  const bool rf_kind_ok =
+      spec.kind == JoinKind::kInner ||
+      (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool collect_rf = spec.dynamic_filter && !join_ctx_->any_null_safe &&
-                          spec.kind == JoinKind::kInner &&
+                          rf_kind_ok &&
                           build_cols.size() == 1 && probe_cols.size() == 1 &&
                           all_same_int;
   if (collect_rf) {
@@ -1289,6 +1292,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         pushed = spec.runtime_filter_probe_target->AttachRuntimeFilter(
             rf, *spec.runtime_filter_probe_col, effective_type);
       }
+      for (const auto& binding : spec.runtime_filter_bindings) {
+        if (binding.key_index != 0 || !binding.probe_target) {
+          continue;
+        }
+        if (binding.probe_target == spec.runtime_filter_probe_target &&
+            spec.runtime_filter_probe_col.has_value() &&
+            binding.probe_leaf_col == *spec.runtime_filter_probe_col) {
+          continue;
+        }
+        if (rf->RejectsAll() || binding.probe_type == effective_type) {
+          if (binding.probe_target->AttachRuntimeFilter(
+                  rf, binding.probe_leaf_col, effective_type)) {
+            pushed = true;
+          }
+        }
+      }
       join_ctx_->dynamic_filter_published = pushed;
       join_ctx_->dynamic_filter_keys = rf->DistinctKeys();
       join_ctx_->dynamic_filter_description = rf->Describe();
@@ -1332,9 +1351,23 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       std::shared_ptr<const RuntimeFilterGroup> rf =
           str_builder.Build(/*allow_reject_all=*/true);
       if (rf != nullptr && !rf->empty()) {
-        const bool pushed =
+        bool pushed =
             spec.runtime_filter_probe_target->AttachRuntimeFilter(
                 rf, *spec.runtime_filter_probe_col, ValueType::kVarChar);
+        for (const auto& binding : spec.runtime_filter_bindings) {
+          if (binding.key_index != 0 || !binding.probe_target ||
+              binding.probe_type != ValueType::kVarChar) {
+            continue;
+          }
+          if (binding.probe_target == spec.runtime_filter_probe_target &&
+              binding.probe_leaf_col == *spec.runtime_filter_probe_col) {
+            continue;
+          }
+          if (binding.probe_target->AttachRuntimeFilter(
+                  rf, binding.probe_leaf_col, ValueType::kVarChar)) {
+            pushed = true;
+          }
+        }
         join_ctx_->dynamic_filter_published = pushed;
         join_ctx_->dynamic_filter_keys = rf->DistinctKeys();
         join_ctx_->dynamic_filter_description = rf->Describe();
@@ -1345,8 +1378,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       join_ctx_->dynamic_filter_description = "skipped=incompatible_key_type";
     }
   } else if (spec.dynamic_filter && !join_ctx_->any_null_safe &&
-             spec.kind == JoinKind::kInner && build_cols.size() > 1 &&
-             spec.runtime_filter_probe_target &&
+             rf_kind_ok && build_cols.size() > 1 &&
              !spec.runtime_filter_bindings.empty()) {
     bool any_pushed = false;
     size_t total_keys = 0;
@@ -1576,6 +1608,228 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   join_ctx_->resident_guard = std::move(consumer_guard_);
   return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
                                              "BuildComplete");
+}
+
+// --- OocTransferFilterBuildSink ---
+
+OocTransferFilterBuildSink::OocTransferFilterBuildSink(
+    std::vector<slot_t> src_key_slots, std::vector<slot_t> dst_key_slots,
+    std::vector<ValueType> key_types, std::string label)
+    : src_key_slots_(std::move(src_key_slots)),
+      dst_key_slots_(std::move(dst_key_slots)),
+      key_types_(std::move(key_types)),
+      label_(std::move(label)) {}
+
+void OocTransferFilterBuildSink::AddTarget(
+    std::shared_ptr<PipelineSource> target) {
+  if (!target) {
+    return;
+  }
+  for (const auto& existing : targets_) {
+    if (existing == target) {
+      return;
+    }
+  }
+  targets_.push_back(std::move(target));
+}
+
+Status OocTransferFilterBuildSink::Init(PipelineContext* /*ctx*/,
+                                        size_t /*worker_count*/) {
+  const size_t n = std::min(
+      {src_key_slots_.size(), dst_key_slots_.size(), key_types_.size()});
+  columns_.clear();
+  columns_.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    ColumnState st;
+    st.src_slot = src_key_slots_[i];
+    st.dst_slot = dst_key_slots_[i];
+    st.type = key_types_[i];
+    st.compatible =
+        (st.type == ValueType::kInt64 || st.type == ValueType::kDate ||
+         st.type == ValueType::kVarChar);
+    columns_.push_back(std::move(st));
+  }
+  track_tuple_ = (n >= 2);
+  tuple_compatible_ = track_tuple_;
+  for (const auto& col : columns_) {
+    if (!col.compatible) {
+      tuple_compatible_ = false;
+      break;
+    }
+  }
+  tuple_builder_ = StringRuntimeFilterBuilder(/*case_insensitive=*/false);
+  rows_consumed_ = 0;
+  keys_published_ = 0;
+  targets_attached_ = 0;
+  filter_description_.clear();
+  return Status::kSuccess;
+}
+
+Status OocTransferFilterBuildSink::Consume(PipelineContext* /*ctx*/,
+                                           size_t /*worker_id*/,
+                                           const DataChunk& input) {
+  if (input.Empty() || columns_.empty()) {
+    return Status::kSuccess;
+  }
+  const size_t n_rows = input.Size();
+  const size_t n_cols = input.ColumnCount();
+  for (size_t r = 0; r < n_rows; ++r) {
+    ++rows_consumed_;
+    for (auto& col : columns_) {
+      if (!col.compatible) {
+        continue;
+      }
+      if (col.src_slot >= n_cols) {
+        col.compatible = false;
+        continue;
+      }
+      const Value v = input.ColumnAt(col.src_slot).ValueAt(r);
+      if (v.IsNull()) {
+        if (col.type == ValueType::kVarChar) {
+          col.str_builder.ObserveNull();
+        } else {
+          col.int_builder.ObserveNull();
+        }
+        continue;
+      }
+      if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+        if (v.IsUnsigned() || v.type != col.type) {
+          col.compatible = false;
+          continue;
+        }
+        col.int_builder.Observe(v.value.int_value);
+      } else if (col.type == ValueType::kVarChar) {
+        if (v.type != ValueType::kVarChar || v.IsInterval()) {
+          col.compatible = false;
+          continue;
+        }
+        col.str_builder.Observe(v.value.varchar_value);
+      } else {
+        col.compatible = false;
+      }
+    }
+    if (track_tuple_ && tuple_compatible_) {
+      if (rows_consumed_ > StringRuntimeFilterBuilder::kMaxTrackedStringKeys) {
+        tuple_compatible_ = false;
+        continue;
+      }
+      tuple_scratch_.clear();
+      bool any_null = false;
+      for (const auto& col : columns_) {
+        if (!col.compatible || col.src_slot >= n_cols) {
+          tuple_compatible_ = false;
+          break;
+        }
+        const Value v = input.ColumnAt(col.src_slot).ValueAt(r);
+        if (v.IsNull()) {
+          any_null = true;
+          break;
+        }
+        if (v.IsUnsigned()) {
+          tuple_compatible_ = false;
+          break;
+        }
+        if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
+            v.type == col.type) {
+          AppendTupleKeyInt64(&tuple_scratch_, v.value.int_value);
+        } else if (col.type == ValueType::kVarChar &&
+                   v.type == ValueType::kVarChar && !v.IsInterval()) {
+          AppendTupleKeyString(&tuple_scratch_, v.value.varchar_value,
+                               /*case_insensitive=*/true);
+        } else {
+          tuple_compatible_ = false;
+          break;
+        }
+      }
+      if (tuple_compatible_) {
+        if (any_null) {
+          tuple_builder_.ObserveNull();
+        } else {
+          tuple_builder_.Observe(tuple_scratch_);
+        }
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocTransferFilterBuildSink::Finalize(PipelineContext* /*ctx*/) {
+  if (targets_.empty()) {
+    filter_description_ = "skipped=no_target";
+    return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
+                                               "RptTransferComplete");
+  }
+  std::string combined_desc;
+  for (const auto& col : columns_) {
+    if (!col.compatible) {
+      continue;
+    }
+    std::shared_ptr<const RuntimeFilterGroup> rf;
+    if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+      rf = col.int_builder.Build(/*allow_reject_all=*/true);
+    } else if (col.type == ValueType::kVarChar) {
+      rf = col.str_builder.Build(/*allow_reject_all=*/true);
+    }
+    if (rf == nullptr || rf->empty()) {
+      continue;
+    }
+    bool any_attached = false;
+    for (const auto& target : targets_) {
+      if (target->AttachRuntimeFilter(rf, col.dst_slot, col.type)) {
+        any_attached = true;
+        ++targets_attached_;
+      }
+    }
+    if (any_attached) {
+      keys_published_ += rf->DistinctKeys();
+      if (!combined_desc.empty()) {
+        combined_desc += "+";
+      }
+      combined_desc += rf->Describe();
+    }
+  }
+  if (track_tuple_ && tuple_compatible_ && columns_.size() >= 2) {
+    std::shared_ptr<const RuntimeFilterGroup> tuple_rf =
+        tuple_builder_.Build(/*allow_reject_all=*/true);
+    if (tuple_rf != nullptr && !tuple_rf->empty()) {
+      std::vector<bool> ci_flags;
+      ci_flags.reserve(key_types_.size());
+      for (const ValueType vt : key_types_) {
+        ci_flags.push_back(vt == ValueType::kVarChar);
+      }
+      bool any_attached = false;
+      for (const auto& target : targets_) {
+        if (target->AttachCompositeRuntimeFilter(tuple_rf, dst_key_slots_,
+                                                 key_types_, ci_flags)) {
+          any_attached = true;
+          ++targets_attached_;
+        }
+      }
+      if (any_attached) {
+        keys_published_ += tuple_rf->DistinctKeys();
+        if (!combined_desc.empty()) {
+          combined_desc += "+";
+        }
+        combined_desc += "tuple(" + tuple_rf->Describe() + ")";
+      }
+    }
+  }
+  filter_description_ =
+      combined_desc.empty() ? "skipped=unusable_domain" : combined_desc;
+  return std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{},
+                                             "RptTransferComplete");
+}
+
+void OocTransferFilterBuildSink::DumpExplain(std::ostream& out,
+                                             int indent) const {
+  out << std::string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
+      << " rows=" << rows_consumed_ << " keys=" << keys_published_
+      << " targets=" << targets_attached_;
+  if (!filter_description_.empty()) {
+    out << " " << filter_description_;
+  }
+  out << "\n";
 }
 
 FilteredHashProbe::Mode FilteredHashProbe::ChooseMode(
