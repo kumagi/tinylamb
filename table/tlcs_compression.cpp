@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/crc32c.hpp"
+#include "table/fastlanes_bitpack.hpp"
 
 #ifdef TINYLAMB_HAS_ZSTD
 #include <zstd.h>
@@ -1225,14 +1226,54 @@ bool TryEncodeBitPackedFor(std::span<const int64_t> ints, const uint8_t* nulls,
   if (bw == 0 || bw >= 64U) {
     return false;
   }
-  // Header: [u8 bw][u64 le stride] = 9 bytes + packed bits.
-  const size_t total_size = 9U + ((static_cast<size_t>(n) * bw + 7ULL) / 8ULL);
+  // Header: [u8 flags|bw][u64 le stride] = 9 bytes + packed bits.
+  // When n >= 1024 and FastLanes is enabled, set bit 7 (0x80) and encode full
+  // 1024-value tiles in VLDB'25 FastLanes transposed SIMD layout (128 * bw
+  // bytes per tile) followed by any < 1024 remainder packed with BitWriter.
+  const bool use_fastlanes =
+      n >= fastlanes::kTileSize && fastlanes::IsFastLanesEnabled();
+  const uint32_t full_tiles = use_fastlanes ? (n / fastlanes::kTileSize) : 0U;
+  const uint32_t rem_rows = use_fastlanes ? (n % fastlanes::kTileSize) : n;
+  const size_t tile_bytes = fastlanes::TileByteSize(bw);
+  const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
+  const size_t total_size = 9U + static_cast<size_t>(full_tiles) * tile_bytes +
+                            rem_bytes;
   if (total_size >= byte_aligned_size) {
     return false;
   }
   out->reserve(total_size);
-  out->push_back(static_cast<uint8_t>(bw));
+  out->push_back(static_cast<uint8_t>(
+      bw | (use_fastlanes ? fastlanes::kHeaderFastLanesFlag : 0U)));
   AppendU64Le(out, stride);
+  if (use_fastlanes) {
+    std::array<uint64_t, fastlanes::kTileSize> qbuf{};
+    for (uint32_t t = 0; t < full_tiles; ++t) {
+      const uint32_t base_r = t * fastlanes::kTileSize;
+      for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+        const uint32_t r = base_r + i;
+        qbuf[i] = (nulls == nullptr || nulls[r] == 0)
+                      ? ((static_cast<uint64_t>(ints[r]) - base_u) / stride)
+                      : 0ULL;
+      }
+      const size_t dst_off = out->size();
+      out->resize(dst_off + tile_bytes);
+      fastlanes::PackTile1024U64(qbuf.data(), bw, out->data() + dst_off);
+    }
+    if (rem_rows > 0) {
+      BitWriter writer(out);
+      const uint32_t tail_base = full_tiles * fastlanes::kTileSize;
+      for (uint32_t i = 0; i < rem_rows; ++i) {
+        const uint32_t r = tail_base + i;
+        const uint64_t q =
+            (nulls == nullptr || nulls[r] == 0)
+                ? ((static_cast<uint64_t>(ints[r]) - base_u) / stride)
+                : 0ULL;
+        writer.WriteBits(q, bw);
+      }
+      writer.Finish();
+    }
+    return out->size() == total_size;
+  }
   BitWriter writer(out);
   for (uint32_t r = 0; r < n; ++r) {
     uint64_t q = 0;
@@ -1295,7 +1336,8 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
   if (encoded.size() < 9U) {
     return false;
   }
-  const unsigned bw = encoded[0];
+  const bool is_fastlanes = (encoded[0] & fastlanes::kHeaderFastLanesFlag) != 0;
+  const unsigned bw = encoded[0] & 0x7FU;
   if (bw == 0 || bw >= 64U) {
     return false;
   }
@@ -1304,11 +1346,51 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
   if (!ReadU64Le(encoded, &pos, &stride) || stride == 0) {
     return false;
   }
+  const auto base_u = static_cast<uint64_t>(min_int);
+  if (is_fastlanes) {
+    const uint32_t full_tiles = n / fastlanes::kTileSize;
+    const uint32_t rem_rows = n % fastlanes::kTileSize;
+    const size_t tile_bytes = fastlanes::TileByteSize(bw);
+    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
+    if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
+      return false;
+    }
+    const uint8_t* tile_ptr = encoded.data() + pos;
+    for (uint32_t t = 0; t < full_tiles; ++t) {
+      fastlanes::UnpackTile1024ForI64(
+          tile_ptr + static_cast<size_t>(t) * tile_bytes, bw, base_u, stride,
+          out + static_cast<size_t>(t) * fastlanes::kTileSize);
+    }
+    if (rem_rows > 0) {
+      const size_t tail_pos = pos + tiles_total_bytes;
+      int64_t* tail_out = out + static_cast<size_t>(full_tiles) * fastlanes::kTileSize;
+      if (bw <= 56U) {
+        const uint8_t* tail_payload = encoded.data() + tail_pos;
+        if (stride == 1ULL) {
+          UnpackBitPackedForFast56<true>(tail_payload, rem_bytes, rem_rows, bw,
+                                         base_u, 1ULL, tail_out);
+        } else {
+          UnpackBitPackedForFast56<false>(tail_payload, rem_bytes, rem_rows, bw,
+                                          base_u, stride, tail_out);
+        }
+      } else {
+        BitReader reader(encoded, tail_pos);
+        for (uint32_t i = 0; i < rem_rows; ++i) {
+          uint64_t q = 0;
+          if (!reader.ReadBits(bw, &q)) {
+            return false;
+          }
+          tail_out[i] = static_cast<int64_t>(base_u + (q * stride));
+        }
+      }
+    }
+    return true;
+  }
   const size_t expected_payload = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
   if (encoded.size() - pos != expected_payload) {
     return false;
   }
-  const auto base_u = static_cast<uint64_t>(min_int);
   if (bw <= 56U) {
     const uint8_t* const payload = encoded.data() + pos;
     if (stride == 1ULL) {
@@ -1337,7 +1419,8 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
   if (encoded.size() < 9U) {
     return false;
   }
-  const unsigned bw = encoded[0];
+  const bool is_fastlanes = (encoded[0] & fastlanes::kHeaderFastLanesFlag) != 0;
+  const unsigned bw = encoded[0] & 0x7FU;
   if (bw == 0 || bw >= 64U) {
     return false;
   }
@@ -1346,12 +1429,61 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
   if (!ReadU64Le(encoded, &pos, &stride) || stride == 0) {
     return false;
   }
+  const auto base_u = static_cast<uint64_t>(min_int);
+  const uint64_t value_mask = (uint64_t{1} << bw) - 1ULL;
+  if (is_fastlanes) {
+    const uint32_t full_tiles = n / fastlanes::kTileSize;
+    const uint32_t tiled_rows = full_tiles * fastlanes::kTileSize;
+    const uint32_t rem_rows = n - tiled_rows;
+    const size_t tile_bytes = fastlanes::TileByteSize(bw);
+    const size_t tiles_total_bytes = static_cast<size_t>(full_tiles) * tile_bytes;
+    const size_t rem_bytes = (static_cast<size_t>(rem_rows) * bw + 7ULL) / 8ULL;
+    if (encoded.size() - pos != tiles_total_bytes + rem_bytes) {
+      return false;
+    }
+    const uint8_t* const tiles_base = encoded.data() + pos;
+    const uint8_t* const tail_base = tiles_base + tiles_total_bytes;
+    for (size_t j = 0; j < rows.size(); ++j) {
+      const uint32_t r = rows[j];
+      if (r >= n) {
+        return false;
+      }
+      uint64_t q = 0;
+      if (r < tiled_rows) {
+        const uint32_t tile_idx = r / fastlanes::kTileSize;
+        const uint32_t local_idx = r % fastlanes::kTileSize;
+        q = fastlanes::UnpackOneFromTile1024(
+            tiles_base + static_cast<size_t>(tile_idx) * tile_bytes, bw,
+            local_idx);
+      } else {
+        const uint32_t tr = r - tiled_rows;
+        const size_t bit_pos = static_cast<size_t>(tr) * bw;
+        size_t byte_pos = bit_pos >> 3U;
+        auto bit_off = static_cast<unsigned>(bit_pos & 7U);
+        unsigned filled = 0;
+        while (filled < bw) {
+          if (byte_pos >= rem_bytes) {
+            return false;
+          }
+          const unsigned avail = 8U - bit_off;
+          const unsigned take = std::min(avail, bw - filled);
+          const uint64_t take_mask = (uint64_t{1} << take) - 1ULL;
+          const uint64_t bits =
+              (static_cast<uint64_t>(tail_base[byte_pos++]) >> bit_off) &
+              take_mask;
+          q |= (bits << filled);
+          filled += take;
+          bit_off = 0;
+        }
+      }
+      out[j] = static_cast<int64_t>(base_u + (q * stride));
+    }
+    return true;
+  }
   const size_t expected_payload = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
   if (encoded.size() - pos != expected_payload) {
     return false;
   }
-  const auto base_u = static_cast<uint64_t>(min_int);
-  const uint64_t value_mask = (uint64_t{1} << bw) - 1ULL;
   const uint8_t* const payload = encoded.data() + pos;
   const size_t payload_size = expected_payload;
   for (size_t j = 0; j < rows.size(); ++j) {
