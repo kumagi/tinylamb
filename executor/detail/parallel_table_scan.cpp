@@ -6336,8 +6336,10 @@ bool TryParallelTableScan(
         std::vector<std::unique_ptr<LSTableStore::LazyBlockScratch>>
             pending_scratches;
         std::unique_ptr<LSTableStore::LazyBlockScratch> active_scratch;
-        std::shared_ptr<const void> active_transient_keep;
-        std::vector<std::shared_ptr<const void>> pending_transient_keeps;
+        using TransientKeepPtr = std::shared_ptr<
+            const std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>>;
+        TransientKeepPtr active_transient_keep;
+        std::vector<TransientKeepPtr> pending_transient_keeps;
         const auto release_pending_scratches = [&]() {
           for (auto& s : pending_scratches) {
             s->transient.clear();
@@ -6593,8 +6595,76 @@ bool TryParallelTableScan(
               out_off += ps.count;
             }
           }
-          for (auto& tk : pending_transient_keeps) {
-            out_chunk.AppendKeepaliveUnique(tk);
+          if (!pending_transient_keeps.empty()) {
+            bool any_non_flat = false;
+            bool any_uniform_str = false;
+            size_t surviving_str_bytes = 0;
+            for (const ColumnarColumn& col : out_chunk.columns) {
+              if (col.encoding != ColumnarColumn::Encoding::kFlat) {
+                any_non_flat = true;
+                break;
+              }
+              if (col.is_uniform && !col.strings.empty() &&
+                  (col.type == ValueType::kVarChar ||
+                   col.type == ValueType::kBytes)) {
+                any_uniform_str = true;
+                for (const std::string_view sv : col.strings) {
+                  surviving_str_bytes += sv.size();
+                }
+              }
+            }
+            if (any_non_flat) {
+              for (auto& tk : pending_transient_keeps) {
+                out_chunk.AppendKeepaliveUnique(tk);
+              }
+            } else if (any_uniform_str && surviving_str_bytes > 0) {
+              size_t transient_varchar_bytes = 0;
+              for (const auto& tk : pending_transient_keeps) {
+                if (tk == nullptr) {
+                  continue;
+                }
+                for (const auto& dec : *tk) {
+                  if (dec != nullptr) {
+                    transient_varchar_bytes += dec->owned_varchar_bytes.size();
+                  }
+                }
+              }
+              if (transient_varchar_bytes > 0) {
+                if (surviving_str_bytes * 4 < transient_varchar_bytes) {
+                  // Copy sparse surviving strings into the chunk's compact
+                  // arena so the 32K-row decoded TLCS blocks can be freed
+                  // immediately instead of pinning gigabytes in kQuery.
+                  ChunkStringArena* arena = out_chunk.EnsureArena();
+                  for (ColumnarColumn& col : out_chunk.columns) {
+                    if (col.is_uniform && !col.strings.empty() &&
+                        (col.type == ValueType::kVarChar ||
+                         col.type == ValueType::kBytes)) {
+                      for (std::string_view& sv : col.strings) {
+                        if (!sv.empty()) {
+                          sv = arena->Store(sv);
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  for (auto& tk : pending_transient_keeps) {
+                    if (tk == nullptr) {
+                      continue;
+                    }
+                    bool has_vc = false;
+                    for (const auto& dec : *tk) {
+                      if (dec != nullptr && !dec->owned_varchar_bytes.empty()) {
+                        has_vc = true;
+                        break;
+                      }
+                    }
+                    if (has_vc) {
+                      out_chunk.AppendKeepaliveUnique(tk);
+                    }
+                  }
+                }
+              }
+            }
           }
           worker_columnar[w].AppendChunk(std::move(out_chunk));
           pending_blocks.clear();
@@ -7338,11 +7408,19 @@ bool TryParallelTableScan(
                   lstable_store->MaterializeBlockView(bi, active_scratch.get());
               if (mat_blk == nullptr) {
                 abort_columnar_scan.store(true, std::memory_order_relaxed);
+                const Status mat_err =
+                    ProcessMemoryBudget::Global().UnderMemoryPressure()
+                        ? StatusError(StatusCode::kMemoryLimitExceeded,
+                                      "lazy columnar block materialization "
+                                      "exceeded memory budget")
+                        : StatusError(StatusCode::kIOError,
+                                      "lazy columnar block materialization "
+                                      "failed");
                 std::scoped_lock lock(error_mu);
                 if (error != nullptr && *error == Status::kSuccess) {
-                  *error = Status::kIOError;
+                  *error = mat_err;
                 } else if (error == nullptr && error_ex == Status::kSuccess) {
-                  error_ex = Status::kIOError;
+                  error_ex = mat_err;
                 }
                 break;
               }
@@ -7352,7 +7430,6 @@ bool TryParallelTableScan(
                     std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>>(
                     std::move(active_scratch->transient));
                 active_scratch->transient.clear();
-                worker_columnar[w].AppendKeepalive(keep);
                 active_transient_keep = std::move(keep);
               }
               blk = mat_blk;
