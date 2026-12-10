@@ -1525,8 +1525,20 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     if (StatusOr<std::shared_ptr<TableStatistics>> stats =
             context.GetStats(statement.Sources()[i].table);
-        stats.HasValue()) {
+        stats.HasValue() && stats.Value()->Rows() > 0) {
       estimated_rows[i] = stats.Value()->Rows();
+    } else if (StatusOr<std::shared_ptr<Table>> tbl =
+                   context.GetTable(statement.Sources()[i].table);
+               tbl.HasValue()) {
+      if (const uint64_t bc = tbl.Value()->BackingColumnarRowCount(); bc > 0) {
+        estimated_rows[i] = static_cast<size_t>(bc);
+      } else if (const auto ls = tbl.Value()->GetLSTableStore();
+                 ls != nullptr && ls->total_rows > 0) {
+        estimated_rows[i] = static_cast<size_t>(ls->total_rows);
+      } else if (const auto pls = tbl.Value()->GetProjectedLSTableStore();
+                 pls != nullptr && pls->total_rows > 0) {
+        estimated_rows[i] = static_cast<size_t>(pls->total_rows);
+      }
     }
   }
   std::vector<size_t> load_order;
@@ -1989,24 +2001,54 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     // 1-pass compressed-domain LLVM JIT aggregate directly over the fact's
     // `.tlcs` file (even when the fact has local predicates like DS_INV or when
     // dimensions lack explicit PRIMARY KEY constraints like DS_Q07).
+    auto has_only_neighbour = [&](size_t node, size_t target) -> bool {
+      if (filter_neighbours[node].empty()) {
+        return false;
+      }
+      for (size_t nb : filter_neighbours[node]) {
+        if (nb != target) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const auto has_known_rows = [&](size_t rel_idx) -> bool {
+      return estimated_rows[rel_idx] > 0 &&
+             estimated_rows[rel_idx] != std::numeric_limits<size_t>::max();
+    };
+    const bool known_large_star_fact =
+        has_known_rows(index) && estimated_rows[index] >= 65536;
+    const bool unknown_stats_star_center =
+        !has_known_rows(index) && relations.size() >= 3 &&
+        !filter_neighbours[index].empty();
     if (fusion != nullptr && fusion->eligible && !fusion->fired &&
         !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
-        relations.size() >= 3 && relations.size() <= 6 && base_sources[index] &&
-        !deferred_derived[index] && estimated_rows[index] >= 65536 &&
-        estimated_rows[index] != std::numeric_limits<size_t>::max()) {
+        relations.size() >= 2 && relations.size() <= 6 && base_sources[index] &&
+        !deferred_derived[index] &&
+        (known_large_star_fact || unknown_stats_star_center)) {
       bool all_others_small_dim = true;
       bool any_other_unloaded = false;
       for (size_t other : load_order) {
         if (other == index) {
           continue;
         }
-        const size_t dim_cap =
-            local_predicates[other].empty() ? 250000U : 2500000U;
-        if (!base_sources[other] || deferred_derived[other] ||
-            estimated_rows[other] > dim_cap ||
-            estimated_rows[other] * 4 > estimated_rows[index]) {
+        if (!base_sources[other] || deferred_derived[other]) {
           all_others_small_dim = false;
           break;
+        }
+        if (known_large_star_fact && has_known_rows(other)) {
+          const size_t dim_cap =
+              local_predicates[other].empty() ? 250000U : 2500000U;
+          if (estimated_rows[other] > dim_cap ||
+              estimated_rows[other] * 4 > estimated_rows[index]) {
+            all_others_small_dim = false;
+            break;
+          }
+        } else {
+          if (relations.size() < 3 || !has_only_neighbour(other, index)) {
+            all_others_small_dim = false;
+            break;
+          }
         }
         if (!loaded[other]) {
           any_other_unloaded = true;
@@ -2038,6 +2080,26 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                   tlcs_star_compatible = false;
                   break;
                 }
+              }
+            }
+          } else if (!projections[index].empty()) {
+            // Uncompacted Insert/Heap table backed by LSTableStore: defer the
+            // fact table behind small dims when all projected columns are
+            // signed INT64/DATE/DOUBLE.
+            const Schema& fschema = b_table.Value()->GetSchema();
+            tlcs_star_compatible = true;
+            for (const slot_t col : projections[index]) {
+              if (col >= fschema.ColumnCount()) {
+                tlcs_star_compatible = false;
+                break;
+              }
+              const Column& fc = fschema.GetColumn(col);
+              if (fc.IsUnsigned() ||
+                  (fc.Type() != ValueType::kInt64 &&
+                   fc.Type() != ValueType::kDate &&
+                   fc.Type() != ValueType::kDouble)) {
+                tlcs_star_compatible = false;
+                break;
               }
             }
           }
@@ -5071,7 +5133,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           break;
         }
       }
-      if (all_others_loaded && active_cnt >= 3 && active_cnt <= 6) {
+      if (all_others_loaded && active_cnt >= 2 && active_cnt <= 6) {
         bool residual_all_binary_equi =
             std::ranges::all_of(join_residual, [&](const Expression& expr) {
               return std::ranges::any_of(
@@ -5102,6 +5164,45 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                   *pushed_projection_applied = false;
                 }
                 return std::move(*direct_tlcs_star);
+              }
+            } else if (clean_tlcs == nullptr) {
+              std::shared_ptr<const LSTableStore> store =
+                  GetOrBuildLSTableStore(context.txn_, *b_table.Value(), true,
+                                         &projections[idx]);
+              bool store_valid =
+                  store != nullptr && !store->is_block_lazy &&
+                  store->total_rows >= 65536 &&
+                  store->layout_generation ==
+                      b_table.Value()->LayoutGeneration() &&
+                  store->first_pid == b_table.Value()->FirstPageId();
+              if (store_valid) {
+                if (store->uncommitted_owner_txn != 0) {
+                  store_valid =
+                      (store->uncommitted_owner_txn == context.txn_.ID());
+                } else if (!context.txn_.IsReadOnly() &&
+                           !context.txn_.WriteSetEmpty()) {
+                  store_valid = false;
+                } else if (context.txn_.HasAnyPageVersionChains()) {
+                  for (const page_id_t pid : store->page_ids) {
+                    if (context.txn_.HasPageVersionChains(pid)) {
+                      store_valid = false;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (store_valid) {
+                ASSIGN_OR_RETURN(std::optional<Relation>, direct_ls_star,
+                                 (TrySmallDimStarDirectLsStoreAggregate(
+                                     context, *b_table.Value(), store, idx,
+                                     *load_preds_ptr, relations, absorbed,
+                                     predicates, outer, ctes, fusion)));
+                if (direct_ls_star.has_value()) {
+                  if (pushed_projection_applied != nullptr) {
+                    *pushed_projection_applied = false;
+                  }
+                  return std::move(*direct_ls_star);
+                }
               }
             }
           }

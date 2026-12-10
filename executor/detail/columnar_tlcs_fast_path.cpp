@@ -57,8 +57,10 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/pax_jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_compression.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/value.hpp"
@@ -754,6 +756,600 @@ bool TryFoldBlockDenseGroupsFastAggs(
   return true;
 }
 
+// Direct TLCS compressed-domain OR-disjunction scalar aggregation using
+// `PaxCompressedJit::FusedDictDisjScalarAggChunk` (handles `kNarrowDict`,
+// `kPaxNativeVarChar`, `kFor`, `kNarrowDict` INT64, and paged/mmap modes
+// without materializing `LSTableStore` or `ColumnarTable`).
+StatusOr<std::optional<Relation>> TryRunColumnarTlcsDictDisjScalarAggregate(
+    const TlcsFile& tlcs, const SelectStatement& stmt,
+    const std::vector<slot_t>& projection, const Schema& qualified_schema,
+    const Schema& table_schema, const TypedAggregationPlan& plan,
+    ExecutionRuntime* runtime, bool dbg) {
+  if (!PaxCompressedJit::IsAvailable() ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
+      !plan.key_offsets.empty() || !stmt.GroupBy().empty() ||
+      !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
+      !plan.null_filters.empty() || !plan.filter_compares.empty() ||
+      !plan.inlist_compares.empty() || plan.filter_disjunctions.size() != 1 ||
+      plan.aggregates.empty() ||
+      tlcs.TotalRows() > static_cast<uint64_t>(INT64_MAX)) {
+    return std::optional<Relation>{};
+  }
+  const auto& raw_branches = plan.filter_disjunctions[0];
+  if (raw_branches.empty() ||
+      raw_branches.size() >
+          PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches) {
+    return std::optional<Relation>{};
+  }
+
+  // Validate aggregates: COUNT(*), non-distinct COUNT(col), non-distinct
+  // INT64 SUM(col), sharing at most one value column.
+  std::optional<slot_t> val_full_col;
+  bool has_sum = false;
+  for (const auto& input : plan.aggregates) {
+    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+      continue;
+    }
+    if (input.aggregate->Distinct() || !input.column.has_value() ||
+        input.int_expr.has_value() || input.double_expr.has_value() ||
+        input.conditional.has_value()) {
+      return std::optional<Relation>{};
+    }
+    const auto agg_type = input.aggregate->GetType();
+    if (agg_type != AggregationType::kSum &&
+        agg_type != AggregationType::kCount) {
+      return std::optional<Relation>{};
+    }
+    const slot_t full_col =
+        projection.empty() ? *input.column : projection[*input.column];
+    if (full_col >= table_schema.ColumnCount()) {
+      return std::optional<Relation>{};
+    }
+    const Column& col_def = table_schema.GetColumn(full_col);
+    if (agg_type == AggregationType::kSum) {
+      if (col_def.Type() != ValueType::kInt64 || col_def.IsUnsigned()) {
+        return std::optional<Relation>{};
+      }
+      has_sum = true;
+    }
+    if (val_full_col.has_value() && *val_full_col != full_col) {
+      return std::optional<Relation>{};
+    }
+    val_full_col = full_col;
+  }
+
+  // Preload DirGroups once to inspect per-block metadata and prove INT64 SUM
+  // non-overflow.
+  const uint32_t block_count = tlcs.BlockCount();
+  const uint32_t dg_count = tlcs.DirGroupCount();
+  const uint32_t dg_size = tlcs.DirGroupSize();
+  std::vector<std::shared_ptr<const TlcsFile::DirGroup>> dir_groups(dg_count);
+  for (uint32_t g = 0; g < dg_count; ++g) {
+    ASSIGN_OR_RETURN(std::shared_ptr<const TlcsFile::DirGroup>, grp,
+                     tlcs.GetDirGroup(g));
+    dir_groups[g] = std::move(grp);
+  }
+
+  bool sum_needs_i128 = false;
+  if (has_sum && val_full_col.has_value()) {
+    platform::Int128 max_pos_sum = 0;
+    platform::Int128 min_neg_sum = 0;
+    for (uint32_t bidx = 0; bidx < block_count; ++bidx) {
+      const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
+      const auto& meta = blk.columns[*val_full_col];
+      if (meta.encoding == TlcsColumnEncoding::kConstNull ||
+          blk.row_count == 0) {
+        continue;
+      }
+      if (!meta.has_min_max) {
+        sum_needs_i128 = true;
+        break;
+      }
+      if (meta.max_int > 0) {
+        max_pos_sum += static_cast<platform::Int128>(meta.max_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (max_pos_sum > static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::max())) {
+          sum_needs_i128 = true;
+          break;
+        }
+      }
+      if (meta.min_int < 0) {
+        min_neg_sum += static_cast<platform::Int128>(meta.min_int) *
+                       static_cast<platform::Int128>(blk.row_count);
+        if (min_neg_sum < static_cast<platform::Int128>(
+                              std::numeric_limits<int64_t>::min())) {
+          sum_needs_i128 = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Validate and pre-prepare each OR branch.
+  struct PreparedTlcsBranch {
+    slot_t full_col{0};
+    const std::vector<TypedFilterCompare>* compares{nullptr};
+    bool has_narrow_dict{false};
+    PaxCompressedJit::DictDisjBranchRef::MatchKind narrow_match_kind{
+        PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode};
+    uint32_t narrow_eq_code{0};
+    uint32_t narrow_dict_size{0};
+    std::vector<uint64_t> narrow_bits;
+    size_t narrow_match_cnt{0};
+    std::optional<PaxCompressedJit::CompiledContainsDfa> contains_dfa;
+  };
+  auto eval_branch_sv = [](const void* ctx, std::string_view sv) -> bool {
+    const auto* cmps =
+        static_cast<const std::vector<TypedFilterCompare>*>(ctx);
+    for (const TypedFilterCompare& cmp : *cmps) {
+      if (!MatchTypedStringCompare(sv, cmp)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::vector<PreparedTlcsBranch> branches;
+  branches.reserve(raw_branches.size());
+  for (const auto& br : raw_branches) {
+    if (br.empty()) {
+      return std::optional<Relation>{};
+    }
+    std::optional<slot_t> br_proj_col;
+    for (const TypedFilterCompare& cmp : br) {
+      if (!cmp.constant_payload || !cmp.string_payload ||
+          cmp.left >= qualified_schema.ColumnCount() ||
+          qualified_schema.GetColumn(cmp.left).Type() != ValueType::kVarChar) {
+        return std::optional<Relation>{};
+      }
+      if (cmp.op != BinaryOperation::kEquals &&
+          cmp.op != BinaryOperation::kNotEquals &&
+          cmp.op != BinaryOperation::kLike &&
+          cmp.op != BinaryOperation::kNotLike) {
+        return std::optional<Relation>{};
+      }
+      if (!br_proj_col.has_value()) {
+        br_proj_col = cmp.left;
+      } else if (*br_proj_col != cmp.left) {
+        return std::optional<Relation>{};
+      }
+    }
+    const slot_t full_col =
+        projection.empty() ? *br_proj_col : projection[*br_proj_col];
+    if (full_col >= table_schema.ColumnCount()) {
+      return std::optional<Relation>{};
+    }
+    PreparedTlcsBranch pb;
+    pb.full_col = full_col;
+    pb.compares = &br;
+
+    // Precompile Shift-And DFA if this branch is a single literal LIKE '%s%'.
+    if (br.size() == 1 && br[0].op == BinaryOperation::kLike &&
+        br[0].string_match == TypedFilterCompare::StringMatchKind::kContains &&
+        !br[0].string_constant.empty() && br[0].string_constant.size() <= 63) {
+      pb.contains_dfa = PaxCompressedJit::CompiledContainsDfa::Compile(
+          br[0].string_constant, /*allow_underscore_wildcard=*/false);
+    }
+
+    // Pre-evaluate against file-wide narrow dictionary once if present.
+    if (full_col < tlcs.Dicts().size()) {
+      const auto& dict = tlcs.Dicts()[full_col];
+      const size_t n_entries = dict.StringEntryCount();
+      if (dict.value_type == ValueType::kVarChar && n_entries > 0) {
+        pb.has_narrow_dict = true;
+        pb.narrow_dict_size = static_cast<uint32_t>(n_entries);
+        pb.narrow_bits.assign((n_entries + 63) / 64, 0ULL);
+        size_t match_cnt = 0;
+        uint32_t last_match = 0;
+        for (size_t code = 0; code < n_entries; ++code) {
+          if (eval_branch_sv(&br, dict.StringEntryAt(code))) {
+            ++match_cnt;
+            last_match = static_cast<uint32_t>(code);
+            pb.narrow_bits[code >> 6] |= uint64_t{1} << (code & 63);
+          }
+        }
+        pb.narrow_match_cnt = match_cnt;
+        if (match_cnt == 1) {
+          pb.narrow_match_kind =
+              PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
+          pb.narrow_eq_code = last_match;
+          pb.narrow_bits.clear();
+        } else if (match_cnt == 0) {
+          pb.narrow_match_kind =
+              PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
+          pb.narrow_dict_size = 0;
+          pb.narrow_bits.clear();
+        } else {
+          pb.narrow_match_kind =
+              PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
+        }
+      }
+    }
+    branches.push_back(std::move(pb));
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  const size_t workers = std::min<size_t>(
+      std::max<size_t>(1, ParallelWorkerCount(block_count)),
+      std::max<size_t>(1, static_cast<size_t>(block_count)));
+  std::vector<uint64_t> w_cnt(workers, 0);
+  std::vector<uint64_t> w_vcnt(workers, 0);
+  std::vector<__int128> w_sum(workers, 0);
+  std::atomic<bool> failed{false};
+
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+    const uint32_t b_begin =
+        static_cast<uint32_t>((static_cast<uint64_t>(block_count) * w) /
+                              workers);
+    const uint32_t b_end =
+        static_cast<uint32_t>((static_cast<uint64_t>(block_count) * (w + 1)) /
+                              workers);
+    if (b_begin >= b_end) {
+      return;
+    }
+    TlcsFile::MmapReadContext rctx;
+    std::array<std::vector<uint8_t>,
+               PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches>
+        br_d_scratch;
+    std::array<std::vector<uint8_t>,
+               PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches>
+        br_n_scratch;
+    std::array<std::vector<uint8_t>,
+               PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches>
+        br_mask_bufs;
+    std::array<std::vector<uint8_t>,
+               PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches>
+        br_nulls_bufs;
+    std::vector<uint8_t> val_d_scratch;
+    std::vector<uint8_t> val_n_scratch;
+    std::vector<uint8_t> val_nulls_buf;
+    std::vector<uint8_t> io_scratch;
+    TlcsFile::DecodedBlock dec_blk;
+    TlcsFile::DecodedBlock val_dec_blk;
+
+    uint64_t lc = 0;
+    uint64_t lvc = 0;
+    __int128 ls = 0;
+
+    for (uint32_t bidx = b_begin;
+         bidx < b_end && !failed.load(std::memory_order_relaxed); ++bidx) {
+      const auto& blk = dir_groups[bidx / dg_size]->blocks[bidx % dg_size];
+      const uint32_t n = blk.row_count;
+      if (n == 0) {
+        continue;
+      }
+
+      // 1. Prepare OR branches for this block.
+      PaxCompressedJit::DictDisjScalarAggSpec spec{};
+      bool block_all_match = false;
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        const PreparedTlcsBranch& pb = branches[bi];
+        const auto& bmeta = blk.columns[pb.full_col];
+        if (bmeta.encoding == TlcsColumnEncoding::kConstNull) {
+          continue;
+        }
+        TlcsFile::MmapPaxNativeColumn mcol;
+        const bool got_mmap = tlcs.TryGetMmapPaxNativeColumn(
+            bidx, pb.full_col, &mcol, &br_d_scratch[bi], &br_n_scratch[bi],
+            &rctx);
+        if (got_mmap && mcol.encoding == TlcsColumnEncoding::kNarrowDict &&
+            pb.has_narrow_dict) {
+          if (pb.narrow_match_cnt == 0) {
+            continue;
+          }
+          if (mcol.is_const_code) {
+            const uint32_t cc = mcol.const_code;
+            bool hit = false;
+            if (cc != LSTableColumnDictionary::kNullCode) {
+              if (pb.narrow_match_kind ==
+                  PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode) {
+                hit = (cc == pb.narrow_eq_code);
+              } else if (cc < pb.narrow_dict_size) {
+                hit = ((pb.narrow_bits[cc >> 6] >> (cc & 63)) & 1ULL) != 0ULL;
+              }
+            }
+            if (hit) {
+              block_all_match = true;
+              break;
+            }
+            continue;
+          }
+          if (mcol.raw_bytes.size() < n) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          auto& dst = spec.branches[spec.num_branches++];
+          dst.match_kind = pb.narrow_match_kind;
+          dst.code_bytes = 1;
+          dst.has_null_code = mcol.has_null;
+          dst.null_code = LSTableColumnDictionary::kNullCode;
+          dst.eq_code = pb.narrow_eq_code;
+          dst.dict_size = pb.narrow_dict_size;
+          dst.codes = mcol.raw_bytes.data();
+          dst.bits = pb.narrow_bits.empty() ? nullptr : pb.narrow_bits.data();
+        } else if (got_mmap &&
+                   mcol.encoding == TlcsColumnEncoding::kPaxNativeVarChar &&
+                   PaxCompressedJit::MatchPaxNativeVarCharBlock(
+                       mcol.raw_bytes, n, pb.compares, eval_branch_sv,
+                       pb.contains_dfa ? &*pb.contains_dfa : nullptr,
+                       &br_mask_bufs[bi])) {
+          auto& dst = spec.branches[spec.num_branches++];
+          dst.match_kind =
+              PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
+          dst.code_bytes = 1;
+          dst.eq_code = 1;
+          dst.codes = br_mask_bufs[bi].data();
+          if (mcol.has_null) {
+            if (!tlcs_compression::DecodeCompactNulls(mcol.nulls_bytes, n,
+                                                      &br_nulls_bufs[bi])) {
+              failed.store(true, std::memory_order_relaxed);
+              return;
+            }
+            dst.nulls = br_nulls_bufs[bi].data();
+          }
+        } else {
+          const slot_t col_arr[1] = {pb.full_col};
+          if (tlcs.DecodeBlockColumns(bidx, col_arr, table_schema, &dec_blk,
+                                      /*materialize_dict_ints=*/false,
+                                      &io_scratch) != Status::kSuccess) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          const auto& dc = dec_blk.Column(0);
+          br_mask_bufs[bi].resize(n);
+          uint8_t* mp = br_mask_bufs[bi].data();
+          for (uint32_t r = 0; r < n; ++r) {
+            mp[r] = (!dc.IsNull(r) && eval_branch_sv(pb.compares,
+                                                     dc.VarcharAt(r)))
+                        ? 1U
+                        : 0U;
+          }
+          auto& dst = spec.branches[spec.num_branches++];
+          dst.match_kind =
+              PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
+          dst.code_bytes = 1;
+          dst.eq_code = 1;
+          dst.codes = mp;
+        }
+      }
+
+      if (!block_all_match && spec.num_branches == 0) {
+        continue;
+      }
+
+      // 2. Prepare optional value column for COUNT(col) / SUM(col).
+      bool val_all_null = false;
+      spec.val_encoding =
+          PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone;
+      spec.sum_needs_i128 = sum_needs_i128;
+      if (val_full_col.has_value()) {
+        const auto& vmeta = blk.columns[*val_full_col];
+        if (vmeta.encoding == TlcsColumnEncoding::kConstNull) {
+          val_all_null = true;
+        } else {
+          TlcsFile::MmapPaxNativeColumn vcol;
+          const bool got_v = tlcs.TryGetMmapPaxNativeColumn(
+              bidx, *val_full_col, &vcol, &val_d_scratch, &val_n_scratch,
+              &rctx);
+          bool val_prepared = false;
+          if (got_v && vcol.encoding == TlcsColumnEncoding::kNarrowDict &&
+              vcol.dict != nullptr && !vcol.dict->IntEntries().empty()) {
+            if (vcol.has_null) {
+              if (!tlcs_compression::DecodeCompactNulls(vcol.nulls_bytes, n,
+                                                        &val_nulls_buf)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+              spec.val_nulls = val_nulls_buf.data();
+            }
+            if (vcol.is_const_code) {
+              if (vcol.const_code == LSTableColumnDictionary::kNullCode) {
+                val_all_null = true;
+              } else if (vcol.const_code < vcol.dict->IntEntries().size()) {
+                spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                    ValEncoding::kConstI64;
+                spec.val_base = vcol.dict->IntEntries()[vcol.const_code];
+              }
+              val_prepared = true;
+            } else if (vcol.raw_bytes.size() >= n) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kNarrowDictI64;
+              spec.val_ptr = vcol.raw_bytes.data();
+              spec.val_dict = vcol.dict->IntEntries().data();
+              spec.val_dict_size =
+                  static_cast<uint32_t>(vcol.dict->IntEntries().size());
+              val_prepared = true;
+            }
+          } else if (got_v && vcol.encoding == TlcsColumnEncoding::kFor &&
+                     !vcol.is_unsigned) {
+            if (vcol.has_null) {
+              if (!tlcs_compression::DecodeCompactNulls(vcol.nulls_bytes, n,
+                                                        &val_nulls_buf)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+              spec.val_nulls = val_nulls_buf.data();
+            }
+            spec.val_base = vcol.for_base;
+            if (vcol.for_width == 0) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kConstI64;
+              val_prepared = true;
+            } else if (vcol.for_width == 1 && vcol.raw_bytes.size() >= n) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kForU8;
+              spec.val_ptr = vcol.raw_bytes.data();
+              val_prepared = true;
+            } else if (vcol.for_width == 2 &&
+                       vcol.raw_bytes.size() >= static_cast<size_t>(n) * 2) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kForU16;
+              spec.val_ptr = vcol.raw_bytes.data();
+              val_prepared = true;
+            } else if (vcol.for_width == 4 &&
+                       vcol.raw_bytes.size() >= static_cast<size_t>(n) * 4) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kForU32;
+              spec.val_ptr = vcol.raw_bytes.data();
+              val_prepared = true;
+            } else if (vcol.for_width == 8 && vcol.for_base == 0 &&
+                       vcol.raw_bytes.size() >= static_cast<size_t>(n) * 8) {
+              spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                  ValEncoding::kFlatI64;
+              spec.val_ptr = vcol.raw_bytes.data();
+              val_prepared = true;
+            }
+          }
+          if (!val_prepared) {
+            const slot_t vcol_arr[1] = {*val_full_col};
+            if (tlcs.DecodeBlockColumns(bidx, vcol_arr, table_schema,
+                                        &val_dec_blk,
+                                        /*materialize_dict_ints=*/true,
+                                        &io_scratch) != Status::kSuccess) {
+              failed.store(true, std::memory_order_relaxed);
+              return;
+            }
+            const auto& vdc = val_dec_blk.Column(0);
+            spec.val_encoding = PaxCompressedJit::DictDisjScalarAggSpec::
+                ValEncoding::kFlatI64;
+            spec.val_ptr =
+                reinterpret_cast<const uint8_t*>(vdc.int_cells.data());
+            spec.val_nulls = vdc.has_null ? vdc.nulls.data() : nullptr;
+          }
+        }
+      }
+
+      // 3. Execute fused JIT kernel (or constant-match fast path).
+      if (block_all_match) {
+        br_mask_bufs[0].assign(n, 1U);
+        spec.num_branches = 1;
+        spec.branches[0] = PaxCompressedJit::DictDisjBranchRef{
+            .match_kind =
+                PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode,
+            .code_bytes = 1,
+            .eq_code = 1,
+            .codes = br_mask_bufs[0].data(),
+        };
+      }
+      PaxCompressedJit::DictDisjScalarAggResult blk_res{};
+      if (!PaxCompressedJit::FusedDictDisjScalarAggChunk(n, spec, &blk_res)) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      lc += blk_res.matched_rows;
+      if (val_full_col.has_value() && !val_all_null) {
+        lvc += blk_res.non_null_values;
+        ls += blk_res.sum;
+      }
+    }
+    w_cnt[w] = lc;
+    w_vcnt[w] = lvc;
+    w_sum[w] = ls;
+  }));
+  if (failed.load(std::memory_order_relaxed)) {
+    return std::optional<Relation>{};
+  }
+
+  uint64_t total_cnt = 0;
+  uint64_t total_vcnt = 0;
+  __int128 total_sum = 0;
+  for (size_t w = 0; w < workers; ++w) {
+    total_cnt += w_cnt[w];
+    total_vcnt += w_vcnt[w];
+    total_sum += w_sum[w];
+  }
+  if (has_sum && total_vcnt > 0 &&
+      (total_sum < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+       total_sum > static_cast<__int128>(std::numeric_limits<int64_t>::max()))) {
+    return std::optional<Relation>{};
+  }
+
+  std::vector<Value> finished;
+  finished.reserve(plan.aggregates.size());
+  for (const auto& input : plan.aggregates) {
+    if (IsCountStar(*input.aggregate)) {
+      finished.emplace_back(static_cast<int64_t>(total_cnt));
+    } else if (input.aggregate->GetType() == AggregationType::kCount) {
+      finished.emplace_back(static_cast<int64_t>(total_vcnt));
+    } else {
+      if (total_vcnt == 0) {
+        finished.emplace_back();
+      } else {
+        finished.emplace_back(static_cast<int64_t>(total_sum));
+      }
+    }
+  }
+
+  Relation output(runtime);
+  std::vector<Column> columns;
+  columns.reserve(stmt.SelectList().size());
+  for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+    ValueType col_type = ValueType::kNull;
+    bool col_unsigned = false;
+    if (i < plan.emit_items.size()) {
+      const auto& item = plan.emit_items[i];
+      if (item.constant) {
+        col_type = ValueTypeOf(*item.constant);
+        col_unsigned = item.constant->IsUnsigned();
+      } else if (item.post_agg == nullptr) {
+        col_type = ValueType::kInt64;
+      }
+    }
+    columns.emplace_back(ProjectionName(stmt.SelectList()[i], i), col_type);
+    columns.back().SetUnsigned(col_unsigned);
+  }
+  if (!stmt.HasLimit() || (stmt.Offset() == 0 && stmt.Limit() > 0)) {
+    std::vector<Value> values;
+    values.reserve(plan.emit_items.size());
+    for (const TypedEmitItem& item : plan.emit_items) {
+      if (const PostAggExpr* post_agg = item.post_agg.get()) {
+        std::vector<Value> cells;
+        cells.reserve(post_agg->slots.size());
+        for (const auto& slot : post_agg->slots) {
+          cells.push_back(finished[slot.index]);
+        }
+        ASSIGN_OR_RETURN(Value, evaluated,
+                         post_agg->expr->TryEvaluate(Row(std::move(cells)),
+                                                     post_agg->eval_schema));
+        values.push_back(std::move(evaluated));
+      } else if (item.constant) {
+        values.push_back(*item.constant);
+      } else {
+        values.push_back(finished[item.index]);
+      }
+    }
+    for (size_t i = 0; i < columns.size() && i < values.size(); ++i) {
+      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
+        columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
+        columns[i].SetUnsigned(values[i].IsUnsigned());
+      }
+    }
+    output.AddRow(Row(std::move(values)));
+    RETURN_IF_FAIL(output.GetStatus());
+  }
+  output.schema = Schema("", std::move(columns));
+  if (runtime != nullptr) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    runtime->scan_rows += tlcs.TotalRows();
+    runtime->dictionary_aggregations += 1;
+    runtime->dictionary_aggregate_rows += tlcs.TotalRows();
+    runtime->aggregate_groups += 1;
+    runtime->aggregate_ms += elapsed_ms;
+  }
+  if (dbg) {
+    (void)std::fprintf(
+        stderr,
+        "[TLCS-AGG-OK] dict-disj-scalar blocks=%u rows=%llu matched=%llu\n",
+        block_count, static_cast<unsigned long long>(tlcs.TotalRows()),
+        static_cast<unsigned long long>(total_cnt));
+  }
+  return std::optional<Relation>(std::move(output));
+}
+
 }  // namespace
 
 StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
@@ -798,6 +1394,17 @@ StatusOr<std::optional<Relation>> TryRunColumnarTlcsAggregate(
       ResolveCleanBackingTlcs(table, context);
   if (tlcs == nullptr || tlcs->BlockCount() == 0) {
     return dbg_bail("no clean tlcs");
+  }
+
+  if (typed_plan != nullptr && !typed_plan->filter_disjunctions.empty() &&
+      stream_rf == nullptr && !having_expr) {
+    ASSIGN_OR_RETURN(std::optional<Relation>, disj_result,
+                     TryRunColumnarTlcsDictDisjScalarAggregate(
+                         *tlcs, stmt, projection, qualified_schema,
+                         table_schema, *typed_plan, runtime, dbg));
+    if (disj_result.has_value()) {
+      return disj_result;
+    }
   }
 
   // Compile predicates into full table slots.

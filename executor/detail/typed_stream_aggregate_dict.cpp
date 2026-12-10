@@ -4,6 +4,7 @@
 #include "common/platform/process.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
 #include "executor/detail/typed_stream_aggregate_internal.hpp"
+#include "expression/pax_jit.hpp"
 
 namespace tinylamb::relational_detail {
 
@@ -1059,7 +1060,310 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
   Merged merged;
   std::vector<Counts> local;
   const bool use_shared_atomic = can_shared_atomic && all_encoded;
-  if (use_shared_atomic) {
+  bool jit_done = false;
+  bool used_partitioned_jit = false;
+  {
+    const bool dict_jit_disabled =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_DICT_JIT") != nullptr;
+    const size_t dict_rows = dictionary.DictionaryCodeCount();
+    const bool is_narrow = dictionary.active;
+    const bool is_wide =
+        !dictionary.active &&
+        (dictionary.wide_code_bytes == 2 || dictionary.wide_code_bytes == 4);
+    const bool can_jit_dict_agg =
+        !dict_jit_disabled && !summarized && all_encoded &&
+        distinct_dictionary == nullptr && dependent_count == 0 &&
+        numeric_inputs.size() <= 1 && encoded_filters.empty() &&
+        (is_narrow || is_wide) && domain > 0 && null_code <= UINT32_MAX &&
+        dict_rows > 0 && dict_rows <= UINT32_MAX;
+    if (can_jit_dict_agg) {
+      size_t partition_min_domain = 65536;
+      if (const char* env =
+              ::tinylamb::platform::GetEnv("TINYLAMB_DICT_PARTITION_MIN_DOMAIN");
+          env != nullptr && *env != '\0') {
+        const long long parsed = std::atoll(env);
+        if (parsed >= 16) {
+          partition_min_domain = static_cast<size_t>(parsed);
+        }
+      }
+      const uint8_t code_bytes =
+          is_narrow ? uint8_t{1} : static_cast<uint8_t>(dictionary.wide_code_bytes);
+      const bool packed = !is_narrow && (dictionary.packed_code_bits != 0);
+      const bool has_num = !numeric_inputs.empty();
+      const int64_t* vals_base = has_num ? numeric_inputs[0] : nullptr;
+      const bool has_allowed =
+          std::ranges::any_of(allowed, [](uint8_t v) { return v == 0; });
+      const uint8_t* allowed_ptr = has_allowed ? allowed.data() : nullptr;
+      const uint8_t* raw_codes_base =
+          packed ? nullptr
+                 : (is_narrow ? dictionary.NarrowCodes().data()
+                              : dictionary.WideCodes().data());
+      constexpr size_t kUnpackTile = 16384;
+      auto unpack_range = [&](size_t pos, uint32_t n, uint8_t* scratch) {
+        if (code_bytes == 2) {
+          auto* out16 = reinterpret_cast<uint16_t*>(scratch);
+          for (uint32_t i = 0; i < n; ++i) {
+            out16[i] = static_cast<uint16_t>(dictionary.DictionaryCodeAt(pos + i));
+          }
+        } else {
+          auto* out32 = reinterpret_cast<uint32_t*>(scratch);
+          for (uint32_t i = 0; i < n; ++i) {
+            out32[i] = dictionary.DictionaryCodeAt(pos + i);
+          }
+        }
+      };
+
+      if (domain >= partition_min_domain && workers > 1) {
+        // Large-domain 2-pass Radix Partitioning + L2-resident non-atomic
+        // LLVM-JIT aggregation (eliminates L3 thrashing & atomic_ref RMW).
+        const uint32_t domain_bits =
+            std::max<uint32_t>(1U, static_cast<uint32_t>(std::bit_width(domain - 1)));
+        const uint32_t part_bits =
+            std::clamp<uint32_t>(domain_bits > 14U ? (domain_bits - 14U) : 4U,
+                                 4U, 8U);
+        const uint32_t num_parts = uint32_t{1} << part_bits;
+        const uint32_t part_shift =
+            domain_bits > part_bits ? (domain_bits - part_bits) : 0U;
+        const uint32_t local_domain = uint32_t{1} << part_shift;
+        const uint8_t local_code_bytes = (part_shift <= 16U) ? uint8_t{2} : uint8_t{4};
+
+        const size_t scatter_bytes =
+            (dict_rows * (local_code_bytes + (has_num ? sizeof(int64_t) : 0U))) +
+            (workers * static_cast<size_t>(local_domain) *
+             sizeof(PaxCompressedJit::DictGroupAggSlot));
+        if (QueryMemoryBudget::Global().CanReserve(scatter_bytes)) {
+          QueryMemoryCharge scatter_charge(scatter_bytes);
+          PaxCompressedJit::DictGroupAggSpec spec{};
+          spec.code_bytes = code_bytes;
+          spec.has_val = has_num;
+          spec.has_allowed = has_allowed;
+          spec.emit_prefetch = (local_domain >= 2048U);
+          spec.null_code = static_cast<uint32_t>(null_code);
+          spec.partition_bits = part_bits;
+          spec.partition_shift = part_shift;
+          spec.local_code_bytes = local_code_bytes;
+
+          std::vector<std::vector<uint32_t>> worker_counts(
+              workers, std::vector<uint32_t>(num_parts, 0U));
+          std::atomic<bool> failed{false};
+          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+            const size_t begin = (dict_rows * w) / workers;
+            const size_t end = (dict_rows * (w + 1)) / workers;
+            if (begin >= end) {
+              return;
+            }
+            if (!packed) {
+              if (!PaxCompressedJit::DictRadixCountChunk(
+                      static_cast<uint32_t>(end - begin), spec,
+                      raw_codes_base + (begin * code_bytes), allowed_ptr,
+                      worker_counts[w].data())) {
+                failed.store(true, std::memory_order_relaxed);
+              }
+            } else {
+              std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
+              for (size_t pos = begin;
+                   pos < end && !failed.load(std::memory_order_relaxed);
+                   pos += kUnpackTile) {
+                const uint32_t tn = static_cast<uint32_t>(
+                    std::min<size_t>(kUnpackTile, end - pos));
+                unpack_range(pos, tn, scratch.data());
+                if (!PaxCompressedJit::DictRadixCountChunk(
+                        tn, spec, scratch.data(), allowed_ptr,
+                        worker_counts[w].data())) {
+                  failed.store(true, std::memory_order_relaxed);
+                }
+              }
+            }
+          }));
+          if (!failed.load(std::memory_order_relaxed)) {
+            std::vector<uint32_t> part_begin(num_parts + 1, 0U);
+            std::vector<std::vector<uint32_t>> worker_offsets(
+                workers, std::vector<uint32_t>(num_parts, 0U));
+            uint32_t cursor = 0;
+            for (uint32_t p = 0; p < num_parts; ++p) {
+              part_begin[p] = cursor;
+              for (size_t w = 0; w < workers; ++w) {
+                worker_offsets[w][p] = cursor;
+                cursor += worker_counts[w][p];
+              }
+            }
+            part_begin[num_parts] = cursor;
+            const size_t total_kept = cursor;
+            std::vector<uint8_t> scattered_codes(total_kept * local_code_bytes);
+            std::vector<int64_t> scattered_vals(has_num ? total_kept : 0U);
+
+            RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+              const size_t begin = (dict_rows * w) / workers;
+              const size_t end = (dict_rows * (w + 1)) / workers;
+              if (begin >= end) {
+                return;
+              }
+              if (!packed) {
+                if (!PaxCompressedJit::DictRadixScatterChunk(
+                        static_cast<uint32_t>(end - begin), spec,
+                        raw_codes_base + (begin * code_bytes),
+                        has_num ? (vals_base + begin) : nullptr, allowed_ptr,
+                        worker_offsets[w].data(), scattered_codes.data(),
+                        has_num ? scattered_vals.data() : nullptr)) {
+                  failed.store(true, std::memory_order_relaxed);
+                }
+              } else {
+                std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
+                for (size_t pos = begin;
+                     pos < end && !failed.load(std::memory_order_relaxed);
+                     pos += kUnpackTile) {
+                  const uint32_t tn = static_cast<uint32_t>(
+                      std::min<size_t>(kUnpackTile, end - pos));
+                  unpack_range(pos, tn, scratch.data());
+                  if (!PaxCompressedJit::DictRadixScatterChunk(
+                          tn, spec, scratch.data(),
+                          has_num ? (vals_base + pos) : nullptr, allowed_ptr,
+                          worker_offsets[w].data(), scattered_codes.data(),
+                          has_num ? scattered_vals.data() : nullptr)) {
+                    failed.store(true, std::memory_order_relaxed);
+                  }
+                }
+              }
+            }));
+            if (!failed.load(std::memory_order_relaxed)) {
+              merged.slots.resize(domain);
+              merged.sums.resize(numeric_inputs.size() * domain, 0);
+              std::atomic<uint32_t> next_part{0};
+              RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t) {
+                std::vector<PaxCompressedJit::DictGroupAggSlot> local_table(
+                    local_domain);
+                while (!failed.load(std::memory_order_relaxed)) {
+                  const uint32_t p =
+                      next_part.fetch_add(1U, std::memory_order_relaxed);
+                  if (p >= num_parts) {
+                    break;
+                  }
+                  const uint32_t base = part_begin[p];
+                  const uint32_t cnt = part_begin[p + 1] - base;
+                  if (cnt == 0U) {
+                    continue;
+                  }
+                  std::memset(local_table.data(), 0,
+                              local_table.size() *
+                                  sizeof(PaxCompressedJit::DictGroupAggSlot));
+                  if (!PaxCompressedJit::DictGroupAggPartitionChunk(
+                          cnt, spec,
+                          scattered_codes.data() +
+                              (static_cast<size_t>(base) * local_code_bytes),
+                          has_num ? (scattered_vals.data() + base) : nullptr,
+                          local_table.data())) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                  }
+                  const size_t global_base =
+                      static_cast<size_t>(p) << part_shift;
+                  const size_t max_lc = std::min<size_t>(
+                      local_domain,
+                      global_base < domain ? (domain - global_base) : 0U);
+                  for (size_t lc = 0; lc < max_lc; ++lc) {
+                    const auto& sl = local_table[lc];
+                    if (sl.count != 0U) {
+                      const size_t gc = global_base + lc;
+                      merged.slots[gc].count = sl.count;
+                      merged.slots[gc].first = gc;
+                      if (has_num) {
+                        merged.sums[gc] = sl.sum;
+                      }
+                    }
+                  }
+                }
+              }));
+              if (!failed.load(std::memory_order_relaxed)) {
+                jit_done = true;
+                used_partitioned_jit = true;
+              }
+            }
+          }
+        }
+      } else if (domain < partition_min_domain) {
+        // Small/medium-domain direct AoS LLVM-JIT aggregation (avoids 2x
+        // PagedDomainAccumulator page-table indirections and branchy code loads).
+        const size_t direct_bytes =
+            workers * domain * sizeof(PaxCompressedJit::DictGroupAggSlot);
+        if (direct_bytes <= size_t{32} * 1024 * 1024 &&
+            QueryMemoryBudget::Global().CanReserve(direct_bytes)) {
+          QueryMemoryCharge direct_charge(direct_bytes);
+          PaxCompressedJit::DictGroupAggSpec spec{};
+          spec.code_bytes = code_bytes;
+          spec.has_val = has_num;
+          spec.has_allowed = has_allowed;
+          spec.emit_prefetch = (domain >= 4096U);
+          spec.null_code = static_cast<uint32_t>(null_code);
+
+          std::vector<std::vector<PaxCompressedJit::DictGroupAggSlot>> w_slots(
+              workers, std::vector<PaxCompressedJit::DictGroupAggSlot>(domain));
+          std::atomic<bool> failed{false};
+          RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+            const size_t begin = (dict_rows * w) / workers;
+            const size_t end = (dict_rows * (w + 1)) / workers;
+            if (begin >= end) {
+              return;
+            }
+            if (!packed) {
+              if (!PaxCompressedJit::DictGroupAggDirectChunk(
+                      static_cast<uint32_t>(end - begin), spec,
+                      raw_codes_base + (begin * code_bytes),
+                      has_num ? (vals_base + begin) : nullptr, allowed_ptr,
+                      w_slots[w].data())) {
+                failed.store(true, std::memory_order_relaxed);
+              }
+            } else {
+              std::vector<uint8_t> scratch(kUnpackTile * code_bytes);
+              for (size_t pos = begin;
+                   pos < end && !failed.load(std::memory_order_relaxed);
+                   pos += kUnpackTile) {
+                const uint32_t tn = static_cast<uint32_t>(
+                    std::min<size_t>(kUnpackTile, end - pos));
+                unpack_range(pos, tn, scratch.data());
+                if (!PaxCompressedJit::DictGroupAggDirectChunk(
+                        tn, spec, scratch.data(),
+                        has_num ? (vals_base + pos) : nullptr, allowed_ptr,
+                        w_slots[w].data())) {
+                  failed.store(true, std::memory_order_relaxed);
+                }
+              }
+            }
+          }));
+          if (!failed.load(std::memory_order_relaxed)) {
+            merged.slots.resize(domain);
+            merged.sums.resize(numeric_inputs.size() * domain, 0);
+            const size_t merge_workers =
+                ParallelWorkerCount(std::max<size_t>(1, domain / 4096));
+            RETURN_IF_FAIL(RunParallelTasks(merge_workers, [&](size_t w) {
+              const size_t begin = (domain * w) / merge_workers;
+              const size_t end = (domain * (w + 1)) / merge_workers;
+              for (size_t code = begin; code < end; ++code) {
+                uint64_t total_c = 0;
+                int64_t total_s = 0;
+                for (size_t sw = 0; sw < workers; ++sw) {
+                  total_c += w_slots[sw][code].count;
+                  if (has_num) {
+                    total_s += w_slots[sw][code].sum;
+                  }
+                }
+                if (total_c != 0U) {
+                  merged.slots[code].count = total_c;
+                  merged.slots[code].first = code;
+                  if (has_num) {
+                    merged.sums[code] = total_s;
+                  }
+                }
+              }
+            }));
+            jit_done = true;
+          }
+        }
+      }
+    }
+  }
+  if (jit_done) {
+    // Populated directly by PaxCompressedJit AoS/Radix kernels above.
+  } else if (use_shared_atomic) {
     // High-cardinality dictionary domains (>=64K groups) have negligible
     // cross-thread key collisions; accumulating directly into one shared
     // L3-resident table via relaxed atomics avoids O(W * domain) memory
@@ -1734,6 +2038,9 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
     runtime->aggregate_updates += input_rows * plan.aggregates.size();
     runtime->aggregate_groups += groups.size();
     ++runtime->dictionary_aggregations;
+    if (used_partitioned_jit) {
+      ++runtime->partitioned_dictionary_aggregations;
+    }
     runtime->dictionary_summary_aggregations += summarized ? 1 : 0;
     runtime->dictionary_aggregate_rows += summarized ? 0 : store.total_rows;
     if (statement.HasLimit()) {
@@ -3804,6 +4111,360 @@ StatusOr<bool> TryFoldDictionaryAggregateRows(
   return StatusError(StatusCode::kRuntimeError, error.what());
 } catch (...) {
   return StatusError(StatusCode::kRuntimeError, "dictionary row fold failed");
+}
+
+// Single-pass branchless LLVM-JIT scalar COUNT(*)/SUM(INT64) with OR
+// dictionary-domain predicates (e.g. BigBench B4: `search_word LIKE '%data%' OR
+// country_code = 'US'`). Pre-evaluates each branch predicate once over its
+// dictionary domain (collapsing to `kEqCode` or an L1-resident `kBitset`),
+// executes `PaxCompressedJit::FusedDictDisjScalarAggChunk` in parallel tiles
+// with zero row materialization, and evaluates any `post_agg` expressions
+// (such as `COALESCE(SUM(ad_revenue), 0)`) once on the final scalar row.
+StatusOr<std::optional<Relation>> TryDirectDictDisjScalarAggregate(
+    const LSTableStore& store, const TypedAggregationPlan& plan,
+    const SelectStatement& statement, const std::vector<slot_t>& projection,
+    const Schema& schema, ExecutionRuntime* runtime) try {
+  if (!PaxCompressedJit::IsAvailable() ||
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr ||
+      !plan.key_offsets.empty() || !statement.GroupBy().empty() ||
+      statement.Having() || statement.Distinct() || statement.WithTies() ||
+      !plan.dependent_key_programs.empty() || !plan.filter_programs.empty() ||
+      !plan.null_filters.empty() || !plan.filter_compares.empty() ||
+      !plan.inlist_compares.empty() || plan.filter_disjunctions.size() != 1 ||
+      plan.aggregates.empty() ||
+      store.total_rows > static_cast<uint64_t>(INT64_MAX)) {
+    return std::optional<Relation>{};
+  }
+  const auto& raw_branches = plan.filter_disjunctions[0];
+  if (raw_branches.empty() ||
+      raw_branches.size() > PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches) {
+    return std::optional<Relation>{};
+  }
+
+  // Validate aggregates: only COUNT(*), non-distinct COUNT(col), and
+  // non-distinct bounded INT64 SUM(col), sharing at most one value column.
+  std::optional<slot_t> sum_full_col;
+  const int64_t* sum_col_data = nullptr;
+  for (const auto& input : plan.aggregates) {
+    if (IsCountStar(*input.aggregate) && !input.aggregate->Distinct()) {
+      continue;
+    }
+    if (input.aggregate->Distinct() || !input.column.has_value() ||
+        input.int_expr.has_value() || input.double_expr.has_value() ||
+        input.conditional.has_value()) {
+      return std::optional<Relation>{};
+    }
+    const auto agg_type = input.aggregate->GetType();
+    if (agg_type != AggregationType::kSum &&
+        agg_type != AggregationType::kCount) {
+      return std::optional<Relation>{};
+    }
+    const slot_t full_col =
+        projection.empty() ? *input.column : projection[*input.column];
+    if (sum_full_col.has_value() && *sum_full_col != full_col) {
+      return std::optional<Relation>{};
+    }
+    if (agg_type == AggregationType::kSum) {
+      const int64_t* data =
+          BoundedIntegerAggregateColumn(store, input, projection);
+      if (data == nullptr) {
+        return std::optional<Relation>{};
+      }
+      sum_col_data = data;
+    } else {
+      if (full_col >= store.column_has_null.size() ||
+          store.column_has_null[full_col] != 0) {
+        return std::optional<Relation>{};
+      }
+    }
+    sum_full_col = full_col;
+  }
+
+  // Pre-evaluate each OR branch once over its VARCHAR dictionary domain.
+  struct PreparedBranch {
+    const LSTableColumnDictionary* dict{nullptr};
+    uint8_t code_bytes{1};
+    bool packed{false};
+    bool has_null_code{false};
+    uint32_t null_code{0};
+    PaxCompressedJit::DictDisjBranchRef::MatchKind match_kind{
+        PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode};
+    uint32_t eq_code{0};
+    uint32_t dict_size{0};
+    std::vector<uint64_t> bits;
+  };
+  std::vector<PreparedBranch> branches;
+  branches.reserve(raw_branches.size());
+  for (const auto& br : raw_branches) {
+    if (br.empty()) {
+      return std::optional<Relation>{};
+    }
+    std::optional<slot_t> br_proj_col;
+    for (const TypedFilterCompare& cmp : br) {
+      if (!cmp.constant_payload || !cmp.string_payload ||
+          cmp.left >= schema.ColumnCount() ||
+          schema.GetColumn(cmp.left).Type() != ValueType::kVarChar) {
+        return std::optional<Relation>{};
+      }
+      if (cmp.op != BinaryOperation::kEquals &&
+          cmp.op != BinaryOperation::kNotEquals &&
+          cmp.op != BinaryOperation::kLike &&
+          cmp.op != BinaryOperation::kNotLike) {
+        return std::optional<Relation>{};
+      }
+      if (!br_proj_col.has_value()) {
+        br_proj_col = cmp.left;
+      } else if (*br_proj_col != cmp.left) {
+        return std::optional<Relation>{};
+      }
+    }
+    const slot_t full_col =
+        projection.empty() ? *br_proj_col : projection[*br_proj_col];
+    if (full_col >= store.dictionaries.size()) {
+      return std::optional<Relation>{};
+    }
+    const auto& dict = store.dictionaries[full_col];
+    if (dict.value_type != ValueType::kVarChar ||
+        dict.DictionaryCodeCount() != store.total_rows) {
+      return std::optional<Relation>{};
+    }
+    const bool is_narrow = dict.active;
+    const bool is_wide =
+        !dict.active && (dict.wide_code_bytes == 2 || dict.wide_code_bytes == 4);
+    if (!is_narrow && !is_wide) {
+      return std::optional<Relation>{};
+    }
+    const size_t n_entries = dict.StringEntryCount();
+    if (n_entries > 65536) {
+      return std::optional<Relation>{};
+    }
+    PreparedBranch pb;
+    pb.dict = &dict;
+    pb.code_bytes = is_narrow ? 1 : dict.wide_code_bytes;
+    pb.packed = !is_narrow && (dict.packed_code_bits != 0);
+    pb.has_null_code =
+        full_col < store.column_has_null.size() &&
+        store.column_has_null[full_col] != 0;
+    pb.null_code = is_narrow ? uint32_t{LSTableColumnDictionary::kNullCode}
+                             : static_cast<uint32_t>(n_entries);
+    pb.dict_size = static_cast<uint32_t>(n_entries);
+    pb.bits.assign((n_entries + 63) / 64, 0ULL);
+
+    size_t match_cnt = 0;
+    uint32_t last_match = 0;
+    for (size_t code = 0; code < n_entries; ++code) {
+      const std::string_view sv = dict.StringEntryAt(code);
+      bool ok = true;
+      for (const TypedFilterCompare& cmp : br) {
+        if (!MatchTypedStringCompare(sv, cmp)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        ++match_cnt;
+        last_match = static_cast<uint32_t>(code);
+        pb.bits[code >> 6] |= uint64_t{1} << (code & 63);
+      }
+    }
+    if (match_cnt == 1) {
+      pb.match_kind = PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
+      pb.eq_code = last_match;
+      pb.bits.clear();
+    } else if (match_cnt == 0) {
+      pb.match_kind = PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
+      pb.dict_size = 0;
+      pb.bits.clear();
+    } else {
+      pb.match_kind = PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
+    }
+    branches.push_back(std::move(pb));
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  uint64_t total_cnt = 0;
+  uint64_t total_vcnt = 0;
+  __int128 total_sum = 0;
+
+  if (store.total_rows > 0) {
+    constexpr size_t kTileRows = 16384;
+    const size_t workers = std::min<size_t>(
+        std::max<size_t>(1, ParallelWorkerCount(
+                                (store.total_rows + kTileRows - 1) / kTileRows)),
+        std::max<size_t>(1, (store.total_rows + kTileRows - 1) / kTileRows));
+    std::vector<uint64_t> w_cnt(workers, 0);
+    std::vector<uint64_t> w_vcnt(workers, 0);
+    std::vector<__int128> w_sum(workers, 0);
+    std::atomic<bool> failed{false};
+
+    RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+      const size_t begin = (store.total_rows * w) / workers;
+      const size_t end = (store.total_rows * (w + 1)) / workers;
+      if (begin >= end) {
+        return;
+      }
+      std::array<std::vector<uint8_t>,
+                 PaxCompressedJit::DictDisjScalarAggSpec::kMaxBranches>
+          unpack_bufs;
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        if (branches[bi].packed) {
+          unpack_bufs[bi].resize(kTileRows * branches[bi].code_bytes);
+        }
+      }
+      uint64_t lc = 0;
+      uint64_t lvc = 0;
+      __int128 ls = 0;
+      for (size_t pos = begin; pos < end && !failed.load(std::memory_order_relaxed);
+           pos += kTileRows) {
+        const uint32_t tile_n =
+            static_cast<uint32_t>(std::min<size_t>(kTileRows, end - pos));
+        PaxCompressedJit::DictDisjScalarAggSpec spec{};
+        spec.num_branches = static_cast<uint32_t>(branches.size());
+        for (size_t bi = 0; bi < branches.size(); ++bi) {
+          const PreparedBranch& pb = branches[bi];
+          auto& dst = spec.branches[bi];
+          dst.match_kind = pb.match_kind;
+          dst.code_bytes = pb.code_bytes;
+          dst.has_null_code = pb.has_null_code;
+          dst.null_code = pb.null_code;
+          dst.eq_code = pb.eq_code;
+          dst.dict_size = pb.dict_size;
+          dst.bits = pb.bits.empty() ? nullptr : pb.bits.data();
+          if (pb.packed) {
+            if (pb.code_bytes == 2) {
+              auto* out16 =
+                  reinterpret_cast<uint16_t*>(unpack_bufs[bi].data());
+              for (uint32_t i = 0; i < tile_n; ++i) {
+                out16[i] =
+                    static_cast<uint16_t>(pb.dict->DictionaryCodeAt(pos + i));
+              }
+            } else {
+              auto* out32 =
+                  reinterpret_cast<uint32_t*>(unpack_bufs[bi].data());
+              for (uint32_t i = 0; i < tile_n; ++i) {
+                out32[i] = pb.dict->DictionaryCodeAt(pos + i);
+              }
+            }
+            dst.codes = unpack_bufs[bi].data();
+          } else if (pb.code_bytes == 1) {
+            dst.codes = pb.dict->NarrowCodes().data() + pos;
+          } else {
+            dst.codes = pb.dict->WideCodes().data() + (pos * pb.code_bytes);
+          }
+        }
+        if (sum_col_data != nullptr) {
+          spec.val_encoding =
+              PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
+          spec.val_ptr =
+              reinterpret_cast<const uint8_t*>(sum_col_data + pos);
+          spec.sum_needs_i128 = false;
+        } else {
+          spec.val_encoding =
+              PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone;
+        }
+        PaxCompressedJit::DictDisjScalarAggResult tile_res{};
+        if (!PaxCompressedJit::FusedDictDisjScalarAggChunk(tile_n, spec,
+                                                            &tile_res)) {
+          failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        lc += tile_res.matched_rows;
+        lvc += (sum_col_data != nullptr) ? tile_res.non_null_values
+                                         : tile_res.matched_rows;
+        ls += tile_res.sum;
+      }
+      w_cnt[w] = lc;
+      w_vcnt[w] = lvc;
+      w_sum[w] = ls;
+    }));
+    if (failed.load(std::memory_order_relaxed)) {
+      return std::optional<Relation>{};
+    }
+    for (size_t w = 0; w < workers; ++w) {
+      total_cnt += w_cnt[w];
+      total_vcnt += w_vcnt[w];
+      total_sum += w_sum[w];
+    }
+  }
+
+  std::vector<Value> finished;
+  finished.reserve(plan.aggregates.size());
+  for (const auto& input : plan.aggregates) {
+    if (IsCountStar(*input.aggregate)) {
+      finished.emplace_back(static_cast<int64_t>(total_cnt));
+    } else if (input.aggregate->GetType() == AggregationType::kCount) {
+      finished.emplace_back(static_cast<int64_t>(total_vcnt));
+    } else {
+      if (total_vcnt == 0) {
+        finished.emplace_back();
+      } else {
+        finished.emplace_back(static_cast<int64_t>(total_sum));
+      }
+    }
+  }
+
+  Relation output(runtime);
+  std::vector<Column> columns;
+  columns.reserve(statement.SelectList().size());
+  for (size_t i = 0; i < statement.SelectList().size(); ++i) {
+    ValueType col_type = ValueType::kNull;
+    bool col_unsigned = false;
+    if (i < plan.emit_items.size()) {
+      const auto& item = plan.emit_items[i];
+      if (item.constant) {
+        col_type = ValueTypeOf(*item.constant);
+        col_unsigned = item.constant->IsUnsigned();
+      } else if (item.post_agg == nullptr) {
+        col_type = ValueType::kInt64;
+      }
+    }
+    columns.emplace_back(ProjectionName(statement.SelectList()[i], i),
+                         col_type);
+    columns.back().SetUnsigned(col_unsigned);
+  }
+  if (!statement.HasLimit() ||
+      (statement.Offset() == 0 && statement.Limit() > 0)) {
+    std::vector<Value> values;
+    values.reserve(plan.emit_items.size());
+    for (const TypedEmitItem& item : plan.emit_items) {
+      if (const PostAggExpr* post_agg = item.post_agg.get()) {
+        std::vector<Value> cells;
+        cells.reserve(post_agg->slots.size());
+        for (const auto& slot : post_agg->slots) {
+          cells.push_back(finished[slot.index]);
+        }
+        ASSIGN_OR_RETURN(Value, evaluated,
+                         post_agg->expr->TryEvaluate(Row(std::move(cells)),
+                                                     post_agg->eval_schema));
+        values.push_back(std::move(evaluated));
+      } else if (item.constant) {
+        values.push_back(*item.constant);
+      } else {
+        values.push_back(finished[item.index]);
+      }
+    }
+    for (size_t i = 0; i < columns.size() && i < values.size(); ++i) {
+      if (columns[i].Type() == ValueType::kNull && !values[i].IsNull()) {
+        columns[i] = Column(columns[i].Name(), ValueTypeOf(values[i]));
+        columns[i].SetUnsigned(values[i].IsUnsigned());
+      }
+    }
+    output.AddRow(Row(std::move(values)));
+    RETURN_IF_FAIL(output.GetStatus());
+  }
+  output.schema = Schema("", std::move(columns));
+  if (runtime != nullptr) {
+    runtime->dictionary_aggregations += 1;
+    runtime->dictionary_aggregate_rows += store.total_rows;
+    runtime->aggregate_groups += 1;
+    runtime->aggregate_ms += ElapsedMs(started);
+  }
+  return std::optional<Relation>(std::move(output));
+} catch (const std::exception& error) {
+  return StatusError(StatusCode::kRuntimeError, error.what());
+} catch (...) {
+  return StatusError(StatusCode::kRuntimeError,
+                     "direct dict disjunctive scalar aggregate failed");
 }
 
 }  // namespace tinylamb::relational_detail
