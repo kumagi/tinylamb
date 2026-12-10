@@ -200,15 +200,71 @@ bool BloomRuntimeFilter::Reject(int64_t key) const {
   return false;
 }
 
+size_t BlockedBloomRuntimeFilter::WordsForKeys(size_t distinct_keys) {
+  // Target ~12 bits/key (3 bits per 64-bit register block -> ~1.1% FPR),
+  // rounded up to a power-of-two word count, minimum 8 words (512 bits).
+  const size_t want_bits =
+      distinct_keys > std::numeric_limits<size_t>::max() / 12
+          ? std::numeric_limits<size_t>::max()
+          : std::max<size_t>(512, distinct_keys * 12);
+  const size_t want_words = (want_bits + 63) / 64;
+  constexpr size_t kMaxWords =
+      sizeof(size_t) >= 8 ? (size_t{1} << 28) : (size_t{1} << 24);
+  size_t words = 8;
+  while (words < want_words && words < kMaxWords) {
+    words <<= 1U;
+  }
+  return words;
+}
+
+BlockedBloomRuntimeFilter::BlockedBloomRuntimeFilter(
+    std::vector<uint64_t> blocks, size_t distinct_keys)
+    : blocks_(std::move(blocks)),
+      block_mask_(blocks_.empty() ? 0 : blocks_.size() - 1),
+      distinct_keys_(distinct_keys) {
+  if (blocks_.empty() || (blocks_.size() & (blocks_.size() - 1)) != 0) {
+    blocks_.clear();
+    blocks_.shrink_to_fit();
+    block_mask_ = 0;
+    disabled_ = true;
+  }
+}
+
+bool BlockedBloomRuntimeFilter::Reject(int64_t key) const {
+  if (disabled_) [[unlikely]] {
+    return false;
+  }
+  const uint64_t z = MixKey(key);
+  const uint64_t m = WordMask(z);
+  return (blocks_[(z >> 32U) & block_mask_] & m) != m;
+}
+
+std::unique_ptr<BlockedBloomRuntimeFilter>
+BlockedBloomRuntimeFilter::BuildFromKeys(std::span<const int64_t> keys,
+                                         size_t distinct_keys) {
+  const size_t nwords = WordsForKeys(distinct_keys);
+  std::vector<uint64_t> blocks(nwords, 0);
+  const uint64_t mask = static_cast<uint64_t>(nwords - 1);
+  for (const int64_t key : keys) {
+    const uint64_t z = MixKey(key);
+    blocks[(z >> 32U) & mask] |= WordMask(z);
+  }
+  return std::make_unique<BlockedBloomRuntimeFilter>(std::move(blocks),
+                                                     distinct_keys);
+}
+
 RuntimeFilterGroup::RuntimeFilterGroup(
     std::vector<std::unique_ptr<RuntimeFilter>> parts,
     const std::vector<int64_t>* sorted_distinct_keys)
     : parts_(std::move(parts)) {
   std::erase(parts_, nullptr);
+  size_t non_minmax_parts = 0;
+  const BlockedBloomRuntimeFilter* single_blocked = nullptr;
   for (const auto& part : parts_) {
     switch (part->Kind()) {
       case RuntimeFilterKind::kRejectAll:
         reject_all_ = true;
+        ++non_minmax_parts;
         break;
       case RuntimeFilterKind::kMinMax: {
         const auto& mm = dynamic_cast<const MinMaxRuntimeFilter&>(
@@ -224,6 +280,7 @@ RuntimeFilterGroup::RuntimeFilterGroup(
         break;
       }
       case RuntimeFilterKind::kExactSet: {
+        ++non_minmax_parts;
         const auto& exact = dynamic_cast<const ExactSetRuntimeFilter&>(
             *part);  // NOLINT(cppcoreguidelines-pro-type-static-cast-downcast)
         const auto& keys = exact.Keys();
@@ -242,9 +299,21 @@ RuntimeFilterGroup::RuntimeFilterGroup(
         }
         break;
       }
-      case RuntimeFilterKind::kBloom:
+      case RuntimeFilterKind::kBloom: {
+        ++non_minmax_parts;
+        if (const auto* bb =
+                dynamic_cast<const BlockedBloomRuntimeFilter*>(part.get());
+            bb != nullptr && !bb->disabled() && !bb->Blocks().empty()) {
+          single_blocked = bb;
+        }
         break;
+      }
     }
+  }
+  if (!reject_all_ && non_minmax_parts == 1 && single_blocked != nullptr) {
+    blocked_bloom_words_ = single_blocked->Blocks().data();
+    blocked_bloom_mask_ = single_blocked->BlockMask();
+    blocked_bloom_only_ = true;
   }
   if (has_bounds_ && lo_ > hi_) {
     reject_all_ = true;
@@ -529,19 +598,8 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   if (keys_.size() > 1000000 && keys_.size() > max_exact_keys) {
     parts.push_back(
         std::make_unique<MinMaxRuntimeFilter>(lo_, hi_, keys_.size()));
-    const size_t bits = BloomRuntimeFilter::BitsForKeys(keys_.size());
-    std::vector<uint64_t> words(bits / 64, 0);
-    const size_t mask = bits - 1;
-    for (const int64_t key : keys_) {
-      for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes;
-           ++probe) {
-        const size_t bit =
-            static_cast<size_t>(BloomRuntimeFilter::Hash(key, probe)) & mask;
-        words[bit >> 6] |= uint64_t{1} << (bit & 63);
-      }
-    }
-    parts.push_back(std::make_unique<BloomRuntimeFilter>(std::move(words), bits,
-                                                         keys_.size()));
+    parts.push_back(
+        BlockedBloomRuntimeFilter::BuildFromKeys(keys_, keys_.size()));
     return std::make_shared<const RuntimeFilterGroup>(std::move(parts));
   }
   std::vector<int64_t> distinct = keys_;
@@ -559,18 +617,8 @@ std::shared_ptr<const RuntimeFilterGroup> RuntimeFilterBuilder::Build(
   }
   parts.push_back(
       std::make_unique<MinMaxRuntimeFilter>(lo, hi, distinct.size()));
-  const size_t bits = BloomRuntimeFilter::BitsForKeys(distinct.size());
-  std::vector<uint64_t> words(bits / 64, 0);
-  for (const int64_t key : distinct) {
-    for (unsigned probe = 0; probe < BloomRuntimeFilter::kHashProbes; ++probe) {
-      const size_t bit =
-          static_cast<size_t>(BloomRuntimeFilter::Hash(key, probe)) &
-          (bits - 1);
-      words[bit / 64] |= uint64_t{1} << (bit % 64);
-    }
-  }
-  parts.push_back(std::make_unique<BloomRuntimeFilter>(std::move(words), bits,
-                                                       distinct.size()));
+  parts.push_back(
+      BlockedBloomRuntimeFilter::BuildFromKeys(distinct, distinct.size()));
   return std::make_shared<const RuntimeFilterGroup>(std::move(parts),
                                                     &distinct);
 }

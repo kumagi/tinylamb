@@ -815,7 +815,9 @@ void ExtractColumnsFromStore(
 bool LSTablePageBlock::MatchesZoneMaps(
     const std::vector<IntegerPeekCompare>* peek_compares,
     const RuntimeFilterGroup* runtime_filter,
-    std::optional<slot_t> runtime_filter_column) const noexcept {
+    std::optional<slot_t> runtime_filter_column,
+    std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
+        extra_runtime_filters) const noexcept {
   if (row_count == 0) {
     return false;
   }
@@ -887,6 +889,27 @@ bool LSTablePageBlock::MatchesZoneMaps(
         return false;
       }
       if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
+        return false;
+      }
+    }
+  }
+  for (const auto& [col_id, rf] : extra_runtime_filters) {
+    if (rf == nullptr) {
+      continue;
+    }
+    if (rf->RejectsAll()) {
+      return false;
+    }
+    if (!columns.Contains(col_id)) {
+      continue;
+    }
+    const LSTableColumnBlock& col = columns[col_id];
+    if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
+        !col.is_unsigned) {
+      if (!col.has_min_max) {
+        return false;
+      }
+      if (rf->RejectRange(col.min_int, col.max_int)) {
         return false;
       }
     }
