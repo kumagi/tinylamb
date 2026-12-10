@@ -5751,4 +5751,172 @@ TEST(PostgresServerExtraTest,
   }
 }
 
+TEST(PostgresServerExtraTest, TemplatedSelectMetadataSkipsFrontendReparse) {
+  const std::string path =
+      "postgres_server_templated_meta_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+
+    std::string run_error;
+    int run_result = -1;
+    std::jthread server_thread([&]() { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+    FdGuard guard(client);
+
+    auto parse_row_desc = [](const std::string& wire)
+        -> std::vector<std::pair<std::string, uint32_t>> {
+      std::vector<std::pair<std::string, uint32_t>> cols;
+      size_t pos = 0;
+      while (pos + 5 <= wire.size()) {
+        const char tag = wire[pos];
+        const uint32_t len =
+            (static_cast<uint32_t>(static_cast<unsigned char>(wire[pos + 1]))
+             << 24) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(wire[pos + 2]))
+             << 16) |
+            (static_cast<uint32_t>(static_cast<unsigned char>(wire[pos + 3]))
+             << 8) |
+            static_cast<uint32_t>(static_cast<unsigned char>(wire[pos + 4]));
+        if (len < 4 || pos + 1 + len > wire.size()) {
+          break;
+        }
+        if (tag == 'T') {
+          size_t p = pos + 5;
+          if (p + 2 > pos + 1 + len) {
+            break;
+          }
+          const uint16_t count = static_cast<uint16_t>(
+              (static_cast<uint16_t>(static_cast<unsigned char>(wire[p]))
+               << 8) |
+              static_cast<uint16_t>(static_cast<unsigned char>(wire[p + 1])));
+          p += 2;
+          for (uint16_t i = 0; i < count && p < pos + 1 + len; ++i) {
+            const size_t nul = wire.find('\0', p);
+            if (nul == std::string::npos || nul + 1 + 18 > pos + 1 + len) {
+              break;
+            }
+            std::string name = wire.substr(p, nul - p);
+            const size_t oid_off = nul + 1 + 6;
+            const uint32_t oid =
+                (static_cast<uint32_t>(
+                     static_cast<unsigned char>(wire[oid_off]))
+                 << 24) |
+                (static_cast<uint32_t>(
+                     static_cast<unsigned char>(wire[oid_off + 1]))
+                 << 16) |
+                (static_cast<uint32_t>(
+                     static_cast<unsigned char>(wire[oid_off + 2]))
+                 << 8) |
+                static_cast<uint32_t>(
+                    static_cast<unsigned char>(wire[oid_off + 3]));
+            cols.emplace_back(std::move(name), oid);
+            p = nul + 1 + 18;
+          }
+          break;
+        }
+        pos += 1 + len;
+      }
+      return cols;
+    };
+
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("CREATE TABLE quotes "
+                             "(batch_id INT64, sym INT64, bid INT64)")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(client)), 'I');
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("INSERT INTO quotes VALUES "
+                                     "(0, 1, 900), (0, 2, 910), (1, 1, 920), "
+                                     "(2, 2, 930), (3, 3, 940), (4, 4, 950), "
+                                     "(5, 5, 960), (6, 6, 970)")));
+    ASSERT_EQ(ReadyForQueryStatus(ReadUntilReady(client)), 'I');
+
+    // Warm each template shape once.
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("SELECT COUNT(*), SUM(bid) FROM quotes "
+                                     "WHERE batch_id < 1 AND sym = 1")));
+    const std::string warm_agg = ReadUntilReady(client);
+    ASSERT_EQ(ReadyForQueryStatus(warm_agg), 'I');
+    ASSERT_TRUE(SendAll(
+        client, QueryMessage("SELECT sym, COUNT(*), SUM(bid) FROM "
+                             "quotes WHERE batch_id = 0 GROUP BY sym")));
+    const std::string warm_grp = ReadUntilReady(client);
+    ASSERT_EQ(ReadyForQueryStatus(warm_grp), 'I');
+    ASSERT_TRUE(
+        SendAll(client, QueryMessage("SELECT sym = 1 AS is_match FROM quotes "
+                                     "WHERE batch_id < 1")));
+    const std::string warm_bool = ReadUntilReady(client);
+    ASSERT_EQ(ReadyForQueryStatus(warm_bool), 'I');
+
+    const size_t cached_before =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+    std::string replay_agg;
+    std::string replay_grp;
+    std::string replay_bool;
+    for (int b = 2; b <= 6; ++b) {
+      ASSERT_TRUE(SendAll(
+          client,
+          QueryMessage(
+              "SELECT COUNT(*), SUM(bid) FROM quotes WHERE batch_id < " +
+              std::to_string(b) + " AND sym = " + std::to_string(b))));
+      replay_agg = ReadUntilReady(client);
+      ASSERT_EQ(ReadyForQueryStatus(replay_agg), 'I');
+
+      ASSERT_TRUE(SendAll(
+          client,
+          QueryMessage("SELECT sym, COUNT(*), SUM(bid) FROM quotes WHERE "
+                       "batch_id = " +
+                       std::to_string(b) + " GROUP BY sym")));
+      replay_grp = ReadUntilReady(client);
+      ASSERT_EQ(ReadyForQueryStatus(replay_grp), 'I');
+
+      ASSERT_TRUE(SendAll(
+          client, QueryMessage("SELECT sym = " + std::to_string(b) +
+                               " AS is_match FROM quotes WHERE batch_id < " +
+                               std::to_string(b))));
+      replay_bool = ReadUntilReady(client);
+      ASSERT_EQ(ReadyForQueryStatus(replay_bool), 'I');
+    }
+    const size_t cached_after =
+        GoogleSqlFrontend::CachedStatementCountForTest();
+
+    EXPECT_EQ(cached_after, cached_before);
+    const auto agg_cols = parse_row_desc(replay_agg);
+    ASSERT_EQ(agg_cols.size(), 2U);
+    EXPECT_EQ(agg_cols[0].first, "COUNT(*)");
+    EXPECT_EQ(agg_cols[0].second, 20U);
+    EXPECT_EQ(agg_cols[1].first, "SUM(bid)");
+    EXPECT_EQ(agg_cols[1].second, 20U);
+
+    const auto grp_cols = parse_row_desc(replay_grp);
+    ASSERT_EQ(grp_cols.size(), 3U);
+    EXPECT_EQ(grp_cols[0].first, "sym");
+    EXPECT_EQ(grp_cols[0].second, 20U);
+    EXPECT_EQ(grp_cols[1].first, "COUNT(*)");
+    EXPECT_EQ(grp_cols[1].second, 20U);
+    EXPECT_EQ(grp_cols[2].first, "SUM(bid)");
+    EXPECT_EQ(grp_cols[2].second, 20U);
+
+    const auto bool_cols = parse_row_desc(replay_bool);
+    ASSERT_EQ(bool_cols.size(), 1U);
+    EXPECT_EQ(bool_cols[0].first, "is_match");
+    EXPECT_EQ(bool_cols[0].second, 16U);
+
+    server.RequestStop();
+    server_thread.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

@@ -47,7 +47,9 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/rewrite.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -542,15 +544,329 @@ bool IsBooleanAstExpression(const GoogleSqlAstNode& node) {
   return false;
 }
 
-bool HasBooleanExpressionSqlHint(std::string_view sql) {
-  if (sql.find_first_of("=<>!") != std::string_view::npos) {
-    return true;
+bool IsSqlIdentChar(unsigned char c) {
+  return std::isalnum(c) != 0 || c == '_' || c == '$';
+}
+
+bool MatchAsciiKeyword(std::string_view sql, size_t pos,
+                       std::string_view upper_kw) {
+  if (pos + upper_kw.size() > sql.size()) {
+    return false;
   }
+  if (pos > 0 && IsSqlIdentChar(static_cast<unsigned char>(sql[pos - 1]))) {
+    return false;
+  }
+  if (pos + upper_kw.size() < sql.size() &&
+      IsSqlIdentChar(static_cast<unsigned char>(sql[pos + upper_kw.size()]))) {
+    return false;
+  }
+  for (size_t i = 0; i < upper_kw.size(); ++i) {
+    if (AsciiToUpper(sql[pos + i]) != upper_kw[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void SkipSqlStringOrIdent(std::string_view sql, size_t* pos, char quote) {
+  size_t i = *pos + 1;
+  while (i < sql.size()) {
+    if (quote == '\'' && sql[i] == '\\' && i + 1 < sql.size()) {
+      i += 2;
+      continue;
+    }
+    if (sql[i] == quote) {
+      ++i;
+      if (i < sql.size() && sql[i] == quote) {
+        ++i;
+        continue;
+      }
+      break;
+    }
+    ++i;
+  }
+  *pos = i;
+}
+
+void SkipSqlWhitespaceAndComments(std::string_view sql, size_t* pos) {
+  size_t i = *pos;
+  while (i < sql.size()) {
+    if (std::isspace(static_cast<unsigned char>(sql[i])) != 0) {
+      ++i;
+      continue;
+    }
+    if (sql[i] == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      i += 2;
+      while (i < sql.size() && sql[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      i += 2;
+      while (i < sql.size()) {
+        if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+          i += 2;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    break;
+  }
+  *pos = i;
+}
+
+// Returns the slice of `sql` containing the top-level SELECT list when `sql`
+// begins directly with `SELECT`, or std::nullopt for `WITH` / parenthesized
+// queries so callers can conservatively scan the full text.
+std::optional<std::string_view> ExtractTopLevelSelectListSlice(
+    std::string_view sql) {
+  size_t i = 0;
+  SkipSqlWhitespaceAndComments(sql, &i);
+  if (!MatchAsciiKeyword(sql, i, "SELECT")) {
+    return std::nullopt;
+  }
+  i += 6;
+  const size_t start = i;
+  int paren_depth = 0;
+  static constexpr std::string_view kTerminators[] = {
+      "FROM",  "WHERE", "GROUP", "HAVING",    "QUALIFY", "WINDOW", "ORDER",
+      "LIMIT", "FETCH", "UNION", "INTERSECT", "EXCEPT",  "INTO",   "FOR"};
+  while (i < sql.size()) {
+    const char ch = sql[i];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      SkipSqlStringOrIdent(sql, &i, ch);
+      continue;
+    }
+    if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+      i += 2;
+      while (i < sql.size() && sql[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      i += 2;
+      while (i < sql.size()) {
+        if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+          i += 2;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '(') {
+      ++paren_depth;
+      ++i;
+      continue;
+    }
+    if (ch == ')') {
+      if (paren_depth > 0) {
+        --paren_depth;
+      }
+      ++i;
+      continue;
+    }
+    if (paren_depth == 0) {
+      if (ch == ';') {
+        return sql.substr(start, i - start);
+      }
+      if (std::isalpha(static_cast<unsigned char>(ch)) != 0) {
+        for (const std::string_view kw : kTerminators) {
+          if (MatchAsciiKeyword(sql, i, kw)) {
+            return sql.substr(start, i - start);
+          }
+        }
+        while (i < sql.size() &&
+               IsSqlIdentChar(static_cast<unsigned char>(sql[i]))) {
+          ++i;
+        }
+        continue;
+      }
+    }
+    ++i;
+  }
+  return sql.substr(start);
+}
+
+bool HasBooleanExpressionSqlHint(std::string_view sql) {
+  const std::optional<std::string_view> select_slice =
+      ExtractTopLevelSelectListSlice(sql);
+  const std::string_view scan = select_slice.value_or(sql);
   static constexpr std::string_view kKeywords[] = {
-      "true", "false", "bool", "not",     "and",   "or",
-      "is",   "in",    "like", "between", "exists"};
-  for (const std::string_view kw : kKeywords) {
-    if (ContainsAsciiCaseInsensitive(sql, kw)) {
+      "TRUE", "FALSE", "BOOL", "BOOLEAN", "NOT",     "AND",   "OR",
+      "IS",   "IN",    "LIKE", "ILIKE",   "BETWEEN", "EXISTS"};
+  size_t i = 0;
+  while (i < scan.size()) {
+    const char ch = scan[i];
+    if (ch == '\'') {
+      SkipSqlStringOrIdent(scan, &i, '\'');
+      continue;
+    }
+    if (ch == '-' && i + 1 < scan.size() && scan[i + 1] == '-') {
+      i += 2;
+      while (i < scan.size() && scan[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '/' && i + 1 < scan.size() && scan[i + 1] == '*') {
+      i += 2;
+      while (i < scan.size()) {
+        if (scan[i] == '*' && i + 1 < scan.size() && scan[i + 1] == '/') {
+          i += 2;
+          break;
+        }
+        ++i;
+      }
+      continue;
+    }
+    if (ch == '=' || ch == '<' || ch == '>' || ch == '!') {
+      return true;
+    }
+    if (std::isalpha(static_cast<unsigned char>(ch)) != 0 || ch == '_') {
+      const size_t word_start = i;
+      while (i < scan.size() &&
+             IsSqlIdentChar(static_cast<unsigned char>(scan[i]))) {
+        ++i;
+      }
+      const std::string_view word = scan.substr(word_start, i - word_start);
+      for (const std::string_view kw : kKeywords) {
+        if (word.size() == kw.size()) {
+          bool eq = true;
+          for (size_t k = 0; k < kw.size(); ++k) {
+            if (AsciiToUpper(word[k]) != kw[k]) {
+              eq = false;
+              break;
+            }
+          }
+          if (eq) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+    ++i;
+  }
+  return false;
+}
+
+template <typename ValueT>
+class ShardedFingerprintCache {
+ public:
+  static constexpr size_t kShards = 16;
+  static constexpr size_t kMaxEntriesPerShard = 64;
+  static constexpr size_t kMaxKeyBytes = 4096;
+
+  std::optional<ValueT> Find(const std::string& key) {
+    if (key.empty() || key.size() > kMaxKeyBytes) {
+      return std::nullopt;
+    }
+    Shard& shard = ShardFor(key);
+    std::scoped_lock lock(shard.mu);
+    const auto it = shard.entries.find(key);
+    if (it == shard.entries.end()) {
+      return std::nullopt;
+    }
+    it->second.last_used = clock_.fetch_add(1, std::memory_order_relaxed);
+    return it->second.value;
+  }
+
+  void Store(const std::string& key, ValueT value) {
+    if (key.empty() || key.size() > kMaxKeyBytes) {
+      return;
+    }
+    Shard& shard = ShardFor(key);
+    std::scoped_lock lock(shard.mu);
+    if (shard.entries.size() >= kMaxEntriesPerShard &&
+        shard.entries.find(key) == shard.entries.end()) {
+      auto oldest = shard.entries.begin();
+      for (auto it = std::next(oldest); it != shard.entries.end(); ++it) {
+        if (it->second.last_used < oldest->second.last_used) {
+          oldest = it;
+        }
+      }
+      shard.entries.erase(oldest);
+    }
+    shard.entries.insert_or_assign(
+        key, Entry{std::move(value),
+                   clock_.fetch_add(1, std::memory_order_relaxed)});
+  }
+
+ private:
+  struct Entry {
+    ValueT value;
+    uint64_t last_used{0};
+  };
+  struct Shard {
+    std::mutex mu;
+    std::unordered_map<std::string, Entry> entries;
+  };
+
+  Shard& ShardFor(const std::string& key) {
+    return shards_[std::hash<std::string>{}(key) % kShards];
+  }
+
+  std::array<Shard, kShards> shards_;
+  std::atomic<uint64_t> clock_{1};
+};
+
+ShardedFingerprintCache<std::vector<uint8_t>>& BoolMaskCache() {
+  static auto* cache = new ShardedFingerprintCache<std::vector<uint8_t>>();
+  return *cache;
+}
+
+ShardedFingerprintCache<std::vector<std::string>>& ResultColumnNameCache() {
+  static auto* cache = new ShardedFingerprintCache<std::vector<std::string>>();
+  return *cache;
+}
+
+bool ExpressionDependsOnLiteral(const Expression& expr) {
+  if (!expr) {
+    return false;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kConstantValue:
+    case TypeTag::kQueryExp:
+    case TypeTag::kWindowFunctionExp:
+    case TypeTag::kIntervalExp:
+    case TypeTag::kLambdaExp:
+      return true;
+    case TypeTag::kAggregateExp: {
+      const auto& agg = expr->AsAggregateExpression();
+      if (agg.HasWhereFilter() || agg.SecondaryArg() ||
+          !agg.TrailingArgs().empty() || !agg.InnerOrderBy().empty() ||
+          agg.HasInnerGroupBy() ||
+          agg.Having() != AggregateHavingModifier::kNone) {
+        return true;
+      }
+      return ExpressionDependsOnLiteral(agg.Child());
+    }
+    default:
+      break;
+  }
+  for (const Expression& child : ExpressionChildren(expr)) {
+    if (ExpressionDependsOnLiteral(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SelectNamesDependOnLiterals(const SelectStatement& select) {
+  for (const NamedExpression& item : select.SelectList()) {
+    if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
+        item.expression->AsColumnValue().GetColumnName().name == "*") {
+      return true;
+    }
+    if (!item.name.empty()) {
+      continue;
+    }
+    if (ExpressionDependsOnLiteral(item.expression)) {
       return true;
     }
   }
@@ -593,37 +909,54 @@ void AnnotateBooleanColumnsFromSql(std::string_view sql,
   if (!has_candidate || !HasBooleanExpressionSqlHint(sql)) {
     return;
   }
-  const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-  if (!parsed.ok) {
-    return;
+  std::string fingerprint;
+  try {
+    fingerprint = ExtractSqlTemplate(sql).fingerprint;
+  } catch (const std::exception&) {
+    fingerprint.clear();
   }
-  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-  if (!ast.HasValue() || ast.Value() == nullptr) {
-    return;
+  std::vector<uint8_t> bool_mask;
+  if (std::optional<std::vector<uint8_t>> cached =
+          BoolMaskCache().Find(fingerprint);
+      cached.has_value()) {
+    bool_mask = std::move(*cached);
+  } else {
+    const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+    if (!parsed.ok) {
+      return;
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue() || ast.Value() == nullptr) {
+      return;
+    }
+    if (const GoogleSqlAstNode* select = FindTopLevelSelectNode(*ast.Value())) {
+      if (const GoogleSqlAstNode* select_list = select->Child("SelectList")) {
+        const std::vector<const GoogleSqlAstNode*> select_cols =
+            select_list->Children("SelectColumn");
+        bool_mask.resize(select_cols.size(), 0);
+        for (size_t i = 0; i < select_cols.size(); ++i) {
+          const GoogleSqlAstNode* expr_node = nullptr;
+          for (const auto& child : select_cols[i]->children) {
+            if (child->kind != "Alias" && child->kind != "Location") {
+              expr_node = child.get();
+              break;
+            }
+          }
+          if (expr_node != nullptr && expr_node->kind != "Star" &&
+              expr_node->kind != "DotStar" &&
+              IsBooleanAstExpression(*expr_node)) {
+            bool_mask[i] = 1;
+          }
+        }
+      }
+    }
+    BoolMaskCache().Store(fingerprint, bool_mask);
   }
-  const GoogleSqlAstNode* select = FindTopLevelSelectNode(*ast.Value());
-  if (select == nullptr) {
-    return;
-  }
-  const GoogleSqlAstNode* select_list = select->Child("SelectList");
-  if (select_list == nullptr) {
-    return;
-  }
-  const std::vector<const GoogleSqlAstNode*> select_cols =
-      select_list->Children("SelectColumn");
-  if (select_cols.size() != count) {
+  if (bool_mask.size() != count) {
     return;
   }
   for (size_t i = 0; i < count; ++i) {
-    const GoogleSqlAstNode* expr_node = nullptr;
-    for (const auto& child : select_cols[i]->children) {
-      if (child->kind != "Alias" && child->kind != "Location") {
-        expr_node = child.get();
-        break;
-      }
-    }
-    if (expr_node == nullptr || expr_node->kind == "Star" ||
-        expr_node->kind == "DotStar" || !IsBooleanAstExpression(*expr_node)) {
+    if (bool_mask[i] == 0) {
       continue;
     }
     if (columns->size() != count) {
@@ -2563,31 +2896,46 @@ class PostgresServer::
       return names;
     }
     if (!sql.empty()) {
-      const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-      if (parsed.ok) {
-        auto ast = GoogleSqlAstParser::Parse(parsed.ast);
-        if (ast.HasValue() && ast.Value() != nullptr) {
-          const std::string_view visit_sql =
-              parsed.source_sql.empty() ? sql
-                                        : std::string_view(parsed.source_sql);
-          auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
-          if (visited.HasValue() && visited.Value() != nullptr &&
-              visited.Value()->Type() == StatementType::kSelect) {
-            const auto& select =
-                static_cast<const SelectStatement&>(*visited.Value());
-            std::vector<std::string> ast_names;
-            ExpandSelectListNamesFromAst(select, {}, &ast_names);
-            if (!ast_names.empty()) {
-              if (had_star || cols.empty() || ast_names.size() == cols.size()) {
-                return ast_names;
+      std::string fingerprint;
+      try {
+        fingerprint = ExtractSqlTemplate(sql).fingerprint;
+      } catch (const std::exception&) {
+        fingerprint.clear();
+      }
+      std::vector<std::string> ast_names;
+      if (std::optional<std::vector<std::string>> cached =
+              ResultColumnNameCache().Find(fingerprint);
+          cached.has_value()) {
+        ast_names = std::move(*cached);
+      } else {
+        const GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
+        if (parsed.ok) {
+          auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+          if (ast.HasValue() && ast.Value() != nullptr) {
+            const std::string_view visit_sql =
+                parsed.source_sql.empty() ? sql
+                                          : std::string_view(parsed.source_sql);
+            auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), visit_sql);
+            if (visited.HasValue() && visited.Value() != nullptr &&
+                visited.Value()->Type() == StatementType::kSelect) {
+              const auto& select =
+                  static_cast<const SelectStatement&>(*visited.Value());
+              ExpandSelectListNamesFromAst(select, {}, &ast_names);
+              if (!ast_names.empty() && !SelectNamesDependOnLiterals(select)) {
+                ResultColumnNameCache().Store(fingerprint, ast_names);
               }
-              if (ast_names.size() == names.size()) {
-                for (size_t i = 0; i < names.size(); ++i) {
-                  if (is_unresolved(names[i]) && !ast_names[i].empty()) {
-                    names[i] = ast_names[i];
-                  }
-                }
-              }
+            }
+          }
+        }
+      }
+      if (!ast_names.empty()) {
+        if (had_star || cols.empty() || ast_names.size() == cols.size()) {
+          return ast_names;
+        }
+        if (ast_names.size() == names.size()) {
+          for (size_t i = 0; i < names.size(); ++i) {
+            if (is_unresolved(names[i]) && !ast_names[i].empty()) {
+              names[i] = ast_names[i];
             }
           }
         }
