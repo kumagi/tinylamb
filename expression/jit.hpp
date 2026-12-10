@@ -368,9 +368,11 @@ struct JitStageAggSpec {
 // Per-aggregate accumulator state passed across chunks and merged across
 // parallel workers for `JitStageProgram` scalar aggregate stages.
 struct JitStageAggState {
-  int64_t value{0};     // count, sum, min, or max
-  uint64_t count{0};    // non-null count (0 => NULL result for SUM/MIN/MAX)
-  uint8_t overflow{0};  // set to 1 on checked int64 SUM overflow
+  int64_t value{0};       // count, sum, min, or max
+  uint64_t count{0};      // non-null count (0 => NULL result for SUM/MIN/MAX)
+  uint8_t overflow{0};    // set to 1 on checked int64 SUM overflow
+  int64_t min_prefix{0};  // min running SUM prefix seen on this worker
+  int64_t max_prefix{0};  // max running SUM prefix seen on this worker
 };
 
 // Stage-wide fused LLVM ORC JIT module compiling a whole pipeline stage into a
@@ -437,7 +439,8 @@ class JitStageProgram {
   [[nodiscard]] bool ExecuteFilterProject(
       std::span<const JitColumnInput> columns, size_t count,
       std::span<int64_t* const> out_values, std::span<uint8_t* const> out_nulls,
-      size_t* out_count, std::span<uint8_t> out_any_nulls = {}) const;
+      size_t* out_count, std::span<uint8_t> out_any_nulls = {},
+      uint32_t* out_selected_indices = nullptr) const;
 
   // Runs Mode 2 (Filter + Scalar Aggregate) over `count` rows, updating
   // `states` (size `OutputCount()`) in place.

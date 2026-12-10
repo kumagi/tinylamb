@@ -29,7 +29,7 @@ transaction's own writes).
 
 DML source scans (`UPDATE`, `DELETE`, `MERGE`, and `SELECT ... FOR UPDATE`,
 i.e., `lock_rows_ = true` in `table/full_scan_iterator.cpp` and
-`index/index_scan.cpp`) acquire the row's MVCC write intent first and then
+`executor/index_scan.cpp`) acquire the row's MVCC write intent first and then
 evaluate predicates and `SET` expressions against the **latest committed head
 version** (READ COMMITTED-style re-evaluation) rather than the `BEGIN` snapshot.
 This prevents lost updates without raising serialization errors (explicit

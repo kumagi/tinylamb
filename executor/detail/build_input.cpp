@@ -2020,9 +2020,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     };
     const bool known_large_star_fact =
         has_known_rows(index) && estimated_rows[index] >= 65536;
-    const bool unknown_stats_star_center =
-        !has_known_rows(index) && relations.size() >= 3 &&
-        !filter_neighbours[index].empty();
+    const bool unknown_stats_star_center = !has_known_rows(index) &&
+                                           relations.size() >= 3 &&
+                                           !filter_neighbours[index].empty();
     if (fusion != nullptr && fusion->eligible && !fusion->fired &&
         !fusion->aggregates.empty() && fusion->aggregates.size() <= 4 &&
         relations.size() >= 2 && relations.size() <= 6 && base_sources[index] &&
@@ -2096,10 +2096,9 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                 break;
               }
               const Column& fc = fschema.GetColumn(col);
-              if (fc.IsUnsigned() ||
-                  (fc.Type() != ValueType::kInt64 &&
-                   fc.Type() != ValueType::kDate &&
-                   fc.Type() != ValueType::kDouble)) {
+              if (fc.IsUnsigned() || (fc.Type() != ValueType::kInt64 &&
+                                      fc.Type() != ValueType::kDate &&
+                                      fc.Type() != ValueType::kDouble)) {
                 tlcs_star_compatible = false;
                 break;
               }
@@ -2673,6 +2672,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           bucket_lo[kDirBuckets] = nb_count - 1;
           const ValueType p_type = lkp.payload_type;
           const bool p_unsigned = lkp.payload_unsigned;
+          const bool p_interval = lkp.payload_interval;
           const DeferredBlkMeta* const meta_ptr = blk_meta.data();
 
           auto run_col_lookup = [&](size_t w) {
@@ -2699,6 +2699,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
               out_col.type = p_type;
               out_col.is_uniform = true;
               out_col.is_unsigned = p_unsigned;
+              out_col.is_interval = p_interval;
               out_col.has_null = false;
               out_col.encoding = ColumnarColumn::Encoding::kFlat;
               if (p_type == ValueType::kInt64 || p_type == ValueType::kDate) {
@@ -3001,6 +3002,11 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
               if (lkp.payload_type == ValueType::kVarChar) {
                 const std::string_view sv = pay_b.VarcharAt(r_in_b);
                 resolved.type = ValueType::kVarChar;
+                if (lkp.payload_interval) {
+                  resolved.SetInterval();
+                } else if (lkp.payload_collation != 0) {
+                  resolved.SetCollation(lkp.payload_collation);
+                }
                 resolved.value.varchar_value = sv;
               } else if (lkp.payload_type == ValueType::kDouble) {
                 resolved =
@@ -3803,12 +3809,15 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                             .target_proj_col = tgt_proj_col,
                             .payload_type = p_type,
                             .payload_unsigned = p_unsigned,
+                            .payload_interval = payload_col.IsInterval(),
+                            .payload_collation = payload_col.GetCollation(),
                         });
                   } else if (tgt.HasColumnarOnly() && tgt.columnar != nullptr) {
                     // Columnar in-place/append 1:1 PK payload absorption
                     // (avoids Row materialization when target is ColumnarTable,
                     // e.g. lineitem <- orders in Q9, lineitem <- supplier in
                     // Q8).
+                    const bool p_interval = payload_col.IsInterval();
                     auto mutable_tbl =
                         std::const_pointer_cast<ColumnarTable>(tgt.columnar);
                     auto& chunks = mutable_tbl->chunks;
@@ -3827,6 +3836,18 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                       for (size_t ci = w; ci < nchunks; ci += nworkers) {
                         ColumnarChunk& ch = chunks[ci];
                         if (ch.rows == 0) {
+                          ColumnarColumn empty_col;
+                          empty_col.type = p_type;
+                          empty_col.is_uniform = true;
+                          empty_col.is_unsigned = p_unsigned;
+                          empty_col.is_interval = p_interval;
+                          empty_col.has_null = false;
+                          empty_col.encoding = ColumnarColumn::Encoding::kFlat;
+                          if (keep_pk_col) {
+                            ch.columns.push_back(std::move(empty_col));
+                          } else {
+                            ch.columns[*target_col] = std::move(empty_col);
+                          }
                           continue;
                         }
                         const ColumnarColumn& key_col = ch.columns[*target_col];
@@ -3836,6 +3857,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         out_col.type = p_type;
                         out_col.is_uniform = true;
                         out_col.is_unsigned = p_unsigned;
+                        out_col.is_interval = p_interval;
                         out_col.has_null = false;
                         out_col.encoding = ColumnarColumn::Encoding::kFlat;
                         if (p_type == ValueType::kInt64 ||
@@ -4128,14 +4150,28 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                         }
                       }
                     }
-                    const auto assign_text = [](Value& dst,
-                                                std::string_view text,
-                                                const Value* owned) {
+                    const bool p_interval = payload_col.IsInterval();
+                    const uint8_t p_collation = payload_col.GetCollation();
+                    const auto assign_text = [p_interval, p_collation](
+                                                 Value& dst,
+                                                 std::string_view text,
+                                                 const Value* owned) {
                       if (owned != nullptr) {
                         dst = *owned;
+                        if (dst.type == ValueType::kVarChar) {
+                          if (p_interval) {
+                            dst.SetInterval();
+                          } else if (p_collation != 0 && dst.Collation() == 0) {
+                            dst.SetCollation(p_collation);
+                          }
+                        }
                       } else {
                         dst.type = ValueType::kVarChar;
-                        dst.SetCollation(0);
+                        if (p_interval) {
+                          dst.SetInterval();
+                        } else {
+                          dst.SetCollation(p_collation);
+                        }
                         dst.owned_data.clear();
                         dst.value.varchar_value = text;
                       }
@@ -4385,18 +4421,16 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                       tgt.rows.resize(out_idx);
                     }
                   }
-                  Column new_payload_col(payload_col.Name(), payload_col.Type(),
-                                         Constraint(Constraint::kNothing));
-                  new_payload_col.SetUnsigned(payload_col.IsUnsigned());
+                  Column new_payload_col = payload_col.WithConstraint(
+                      Constraint(Constraint::kNothing));
                   std::vector<Column> new_cols;
                   new_cols.reserve(tgt.schema.ColumnCount() +
                                    (keep_pk_col ? 1 : 0));
                   for (size_t ci = 0; ci < tgt.schema.ColumnCount(); ++ci) {
                     if (ci == *target_col) {
                       if (keep_pk_col) {
-                        Column new_pk_col(pk_col.Name(), pk_col.Type(),
-                                          Constraint(Constraint::kNothing));
-                        new_pk_col.SetUnsigned(pk_col.IsUnsigned());
+                        Column new_pk_col = pk_col.WithConstraint(
+                            Constraint(Constraint::kNothing));
                         new_cols.push_back(std::move(new_pk_col));
                       } else {
                         new_cols.push_back(new_payload_col);
@@ -5198,11 +5232,11 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                 }
               }
               if (store_valid) {
-                ASSIGN_OR_RETURN(std::optional<Relation>, direct_ls_star,
-                                 (TrySmallDimStarDirectLsStoreAggregate(
-                                     context, *b_table.Value(), store, idx,
-                                     *load_preds_ptr, relations, absorbed,
-                                     predicates, outer, ctes, fusion)));
+                ASSIGN_OR_RETURN(
+                    std::optional<Relation>, direct_ls_star,
+                    (TrySmallDimStarDirectLsStoreAggregate(
+                        context, *b_table.Value(), store, idx, *load_preds_ptr,
+                        relations, absorbed, predicates, outer, ctes, fusion)));
                 if (direct_ls_star.has_value()) {
                   if (pushed_projection_applied != nullptr) {
                     *pushed_projection_applied = false;
@@ -5799,14 +5833,10 @@ deferred_multi_payload_phase:
             .target_proj_col = static_cast<slot_t>(columns.size()),
             .payload_type = source.Type(),
             .payload_unsigned = source.IsUnsigned(),
+            .payload_interval = source.IsInterval(),
+            .payload_collation = source.GetCollation(),
         });
-        Column appended(source.Name(), source.Type(), Constraint(),
-                        source.Scale());
-        appended.SetUnsigned(source.IsUnsigned());
-        appended.SetInterval(source.IsInterval());
-        appended.SetIntegerBits(source.IntegerBits());
-        appended.SetHint(source.Hint());
-        columns.push_back(std::move(appended));
+        columns.push_back(source.WithConstraint(Constraint()));
       }
       deferred_probe->runtime_filter.extra.push_back(ScanRuntimeFilter{
           .group = std::move(exact),
@@ -6473,6 +6503,8 @@ run_zero_payload_first:
                 .target_proj_col = *target_col,
                 .payload_type = p_type,
                 .payload_unsigned = payload_col.IsUnsigned(),
+                .payload_interval = payload_col.IsInterval(),
+                .payload_collation = payload_col.GetCollation(),
             });
             pinned_stores.push_back(std::move(store));
           } else if (append_payload ||
@@ -6922,9 +6954,8 @@ run_zero_payload_first:
               }
             }
           }
-          Column new_payload_col(payload_col.Name(), payload_col.Type(),
-                                 Constraint(Constraint::kNothing));
-          new_payload_col.SetUnsigned(payload_col.IsUnsigned());
+          Column new_payload_col =
+              payload_col.WithConstraint(Constraint(Constraint::kNothing));
           std::vector<Column> new_cols;
           new_cols.reserve(tgt.schema.ColumnCount() + (append_payload ? 1 : 0));
           for (size_t ci = 0; ci < tgt.schema.ColumnCount(); ++ci) {
@@ -7396,6 +7427,7 @@ run_zero_payload_first:
                   dst.type = src.type;
                   dst.is_uniform = true;
                   dst.is_unsigned = src.is_unsigned;
+                  dst.is_interval = src.is_interval;
                   dst.encoding = ColumnarColumn::Encoding::kFlat;
                   dst.has_null = false;
                   ChunkStringArena* arena = (src.type == ValueType::kVarChar)
@@ -7580,7 +7612,7 @@ run_zero_payload_first:
 
   // A truthy TINYLAMB_LEGACY_PLANNER restores per-call estimation behavior;
   // an explicit "0"/"false" must leave the optimized path active.
-  static const bool legacy_planner = [] {
+  const bool legacy_planner = [] {
     const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
     return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
            std::string_view(env) != "false";

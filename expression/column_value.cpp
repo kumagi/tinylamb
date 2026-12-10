@@ -104,6 +104,11 @@ StatusOr<Value> ColumnValue::TryEvaluate(const Row& row,
                                          const Schema& schema) const {
   const int offset = ResolveOffset(schema, col_name_);
   if (offset >= 0) {
+    if (static_cast<size_t>(offset) >= row.Count()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "column " + col_name_.ToString() + " out of row range");
+    }
     return row[static_cast<size_t>(offset)];
   }
   return StatusError(StatusCode::kInvalidArgument,
@@ -121,12 +126,22 @@ StatusOr<Value> ColumnValue::TryEvaluate(const Row* left,
   if (left != nullptr) {
     const int left_offset = ResolveOffset(left_schema, col_name_);
     if (left_offset >= 0) {
+      if (static_cast<size_t>(left_offset) >= left->Count()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "column " + col_name_.ToString() + " out of row range");
+      }
       return (*left)[static_cast<size_t>(left_offset)];
     }
   }
   if (right != nullptr) {
     const int right_offset = ResolveOffset(right_schema, col_name_);
     if (right_offset >= 0) {
+      if (static_cast<size_t>(right_offset) >= right->Count()) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "column " + col_name_.ToString() + " out of row range");
+      }
       return (*right)[static_cast<size_t>(right_offset)];
     }
   }

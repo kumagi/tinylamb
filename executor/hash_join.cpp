@@ -1207,7 +1207,7 @@ Status HashJoin::Materialize() {
     // not existence-only -- they emit or null-pad build columns -- so they keep
     // the unrestricted intake no matter what the plan asked for.
     const bool existence_only =
-        semi_reduction_ &&
+        semi_reduction_ && !residual_predicate_ &&
         (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti ||
          (kind_ == JoinKind::kNullAwareAnti && left_cols_.size() == 1));
     if (existence_only) {
@@ -1263,6 +1263,28 @@ Status HashJoin::MaterializeSingle() {
                        "SingleJoin requires the empty right input width");
   }
   std::string scratch;
+  Row combined_scratch;
+  const auto pair_passes = [&](const PositionedRow& left,
+                               const PositionedRow& right) -> StatusOr<bool> {
+    if (!residual_predicate_) {
+      return true;
+    }
+    combined_scratch.values_.clear();
+    combined_scratch.values_.reserve(left.first.values_.size() +
+                                     right.first.values_.size());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    left.first.values_.begin(),
+                                    left.first.values_.end());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    right.first.values_.begin(),
+                                    right.first.values_.end());
+    StatusOr<Value> value =
+        residual_predicate_->TryEvaluate(combined_scratch, residual_schema_);
+    if (!value.HasValue()) {
+      return value.GetStatus();
+    }
+    return !value.Value().IsNull() && value.Value().Truthy();
+  };
 
   const std::optional<ValueType> int_mode =
       JoinIntModeType(left_rows, left_cols_, right_rows, right_cols_);
@@ -1283,12 +1305,25 @@ Status HashJoin::MaterializeSingle() {
     size_t matched_right_index = 0;
     for (size_t entry = first; entry != JoinHashIndex::kNil;
          entry = build.index.ChainNext(entry)) {
-      matched_right_index = build.index.RowIndex(entry);
+      const size_t right_index = build.index.RowIndex(entry);
+      StatusOr<bool> passes = pair_passes(left, right_rows[right_index]);
+      if (!passes.HasValue()) {
+        return passes.GetStatus();
+      }
+      if (!passes.Value()) {
+        continue;
+      }
+      matched_right_index = right_index;
       ++match_count;
       if (match_count > 1) {
         return StatusError(StatusCode::kInvalidArgument,
                            "SingleJoin subquery returned more than 1 row");
       }
+    }
+    if (match_count == 0) {
+      output_.emplace_back(left.first + Row(std::vector<Value>(right_width_)),
+                           left.second);
+      continue;
     }
     output_.emplace_back(left.first + right_rows[matched_right_index].first,
                          left.second);
@@ -1319,17 +1354,54 @@ Status HashJoin::MaterializeMarkJoin() {
     output_.emplace_back(row, pos);
   };
 
-  const auto probe_lookup = [&](const PositionedRow& probe,
-                                const SideIndex& build) -> int {
+  Row combined_scratch;
+  const auto pair_passes = [&](const PositionedRow& left,
+                               const PositionedRow& right) -> StatusOr<bool> {
+    if (!residual_predicate_) {
+      return true;
+    }
+    combined_scratch.values_.clear();
+    combined_scratch.values_.reserve(left.first.values_.size() +
+                                     right.first.values_.size());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    left.first.values_.begin(),
+                                    left.first.values_.end());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    right.first.values_.begin(),
+                                    right.first.values_.end());
+    StatusOr<Value> value =
+        residual_predicate_->TryEvaluate(combined_scratch, residual_schema_);
+    if (!value.HasValue()) {
+      return value.GetStatus();
+    }
+    return !value.Value().IsNull() && value.Value().Truthy();
+  };
+
+  const auto probe_lookup =
+      [&](const PositionedRow& probe, const SideIndex& build,
+          const std::vector<PositionedRow>& build_rows) -> StatusOr<int> {
     const KeyRef k = KeyOf(probe.first, left_cols_, build.mode, build.int_type,
                            &scratch, NullSafeArg());
     if (!k.valid) {
       return k.has_null ? -1 : 0;
     }
-    return build.index.Find(k.hash, k.int_key, k.byte_key) !=
-                   JoinHashIndex::kNil
-               ? 1
-               : 0;
+    const size_t first = build.index.Find(k.hash, k.int_key, k.byte_key);
+    if (first == JoinHashIndex::kNil) {
+      return 0;
+    }
+    if (!residual_predicate_) {
+      return 1;
+    }
+    for (size_t entry = first; entry != JoinHashIndex::kNil;
+         entry = build.index.ChainNext(entry)) {
+      ASSIGN_OR_RETURN(
+          bool, passes,
+          pair_passes(probe, build_rows[build.index.RowIndex(entry)]));
+      if (passes) {
+        return 1;
+      }
+    }
+    return 0;
   };
 
   size_t build_total = s.right.rows.size();
@@ -1341,36 +1413,37 @@ Status HashJoin::MaterializeMarkJoin() {
     const SideIndex build =
         BuildSideIndex(s.right.rows, right_cols_, int_mode, NullSafeArg());
     const auto process_probe_rows =
-        [&](const std::vector<PositionedRow>& rows) {
-          for (const PositionedRow& probe : rows) {
-            int match = probe_lookup(probe, build);
-            Value marker;
-            if (match == 1) {
-              marker = Value(true);
-            } else if (match == 0) {
-              if (s.right.has_null_key) {
-                marker = Value();
-              } else {
-                marker = Value(false);
-              }
-            } else {
-              if (build_total == 0) {
-                marker = Value(false);
-              } else {
-                marker = Value();
-              }
-            }
-            emit_row(probe.first + Row({marker}), probe.second);
+        [&](const std::vector<PositionedRow>& rows) -> Status {
+      for (const PositionedRow& probe : rows) {
+        ASSIGN_OR_RETURN(int, match, probe_lookup(probe, build, s.right.rows));
+        Value marker;
+        if (match == 1) {
+          marker = Value(true);
+        } else if (match == 0) {
+          if (s.right.has_null_key) {
+            marker = Value();
+          } else {
+            marker = Value(false);
           }
-        };
+        } else {
+          if (build_total == 0) {
+            marker = Value(false);
+          } else {
+            marker = Value();
+          }
+        }
+        emit_row(probe.first + Row({marker}), probe.second);
+      }
+      return Status::kSuccess;
+    };
 
     if (!s.left.Spilled()) {
-      process_probe_rows(s.left.rows);
+      RETURN_IF_FAIL(process_probe_rows(s.left.rows));
     } else {
       for (SpillFile& part : s.left.spills) {
         ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
                          (part.ReadAllPositioned()));
-        process_probe_rows(h_read);
+        RETURN_IF_FAIL(process_probe_rows(h_read));
       }
     }
     output_charge_.Add(output_bytes);
@@ -1391,7 +1464,9 @@ Status HashJoin::MaterializeMarkJoin() {
     }
 
     const std::optional<PreparedProbeKeys> probe_keys =
-        TryPrepareProbeKeys(rows, left_cols_, int_mode, NullSafeArg());
+        residual_predicate_
+            ? std::nullopt
+            : TryPrepareProbeKeys(rows, left_cols_, int_mode, NullSafeArg());
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
       ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
                        (s.right.spills[p].ReadAllPositioned()));
@@ -1404,11 +1479,17 @@ Status HashJoin::MaterializeMarkJoin() {
         if (match_state[i] == 1 || match_state[i] == -1) {
           continue;
         }
-        const int found =
-            probe_keys.has_value()
-                ? probe_keys->Lookup(build, i)
-                : LookupProbeRow(build, rows[i].first, left_cols_, int_mode,
-                                 NullSafeArg(), &scratch_key);
+        int found = 0;
+        if (residual_predicate_) {
+          ASSIGN_OR_RETURN(int, match,
+                           probe_lookup(rows[i], build, right_part));
+          found = match;
+        } else {
+          found = probe_keys.has_value()
+                      ? probe_keys->Lookup(build, i)
+                      : LookupProbeRow(build, rows[i].first, left_cols_,
+                                       int_mode, NullSafeArg(), &scratch_key);
+        }
         if (found == 1) {
           match_state[i] = 1;
         }
@@ -1618,11 +1699,6 @@ Status HashJoin::MaterializeOuter() {
 }
 
 Status HashJoin::MaterializeSemiAnti() {
-  // The equi-key semi/anti emit path has no residual-predicate evaluation;
-  // the plan factory currently guarantees none reaches it. Fail loudly if
-  // that gate is ever relaxed instead of silently dropping the predicate.
-  CHECK_MSG(!residual_predicate_,
-            "semi/anti join with equi keys cannot carry a residual predicate");
   state_ = std::make_unique<JoinState>();
   JoinState& s = *state_;
   RETURN_IF_FAIL(IntakeBothSides());
@@ -1642,6 +1718,9 @@ Status HashJoin::MaterializeSemiAnti() {
 }
 
 Status HashJoin::MaterializeSemiAntiReduced() {
+  CHECK_MSG(!residual_predicate_,
+            "semi-reduction cannot deduplicate keys when a residual predicate "
+            "is set");
   state_ = std::make_unique<JoinState>();
   JoinState& s = *state_;
   s.left.null_safe = NullSafeArg();
@@ -1811,18 +1890,55 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     output_bytes += EstimateRowBytes(probe.first);
     output_.emplace_back(probe.first, probe.second);
   };
+  Row combined_scratch;
+  const auto pair_passes = [&](const PositionedRow& left,
+                               const PositionedRow& right) -> StatusOr<bool> {
+    if (!residual_predicate_) {
+      return true;
+    }
+    combined_scratch.values_.clear();
+    combined_scratch.values_.reserve(left.first.values_.size() +
+                                     right.first.values_.size());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    left.first.values_.begin(),
+                                    left.first.values_.end());
+    combined_scratch.values_.insert(combined_scratch.values_.end(),
+                                    right.first.values_.begin(),
+                                    right.first.values_.end());
+    StatusOr<Value> value =
+        residual_predicate_->TryEvaluate(combined_scratch, residual_schema_);
+    if (!value.HasValue()) {
+      return value.GetStatus();
+    }
+    return !value.Value().IsNull() && value.Value().Truthy();
+  };
   // Existence lookup of one probe row against an already-built index.
   // Returns: 0 = no match, 1 = match, -1 = NULL key (never matches).
-  const auto probe_lookup = [&](const PositionedRow& probe,
-                                const SideIndex& side) -> int {
+  const auto probe_lookup =
+      [&](const PositionedRow& probe, const SideIndex& side,
+          const std::vector<PositionedRow>& build_rows) -> StatusOr<int> {
     const KeyRef k = KeyOf(probe.first, left_cols_, side.mode, side.int_type,
                            &scratch, NullSafeArg());
     if (!k.valid) {
       return k.has_null ? -1 : 0;
     }
-    return side.index.Find(k.hash, k.int_key, k.byte_key) != JoinHashIndex::kNil
-               ? 1
-               : 0;
+    const size_t first = side.index.Find(k.hash, k.int_key, k.byte_key);
+    if (first == JoinHashIndex::kNil) {
+      return 0;
+    }
+    if (!residual_predicate_) {
+      return 1;
+    }
+    for (size_t entry = first; entry != JoinHashIndex::kNil;
+         entry = side.index.ChainNext(entry)) {
+      ASSIGN_OR_RETURN(
+          bool, passes,
+          pair_passes(probe, build_rows[side.index.RowIndex(entry)]));
+      if (passes) {
+        return 1;
+      }
+    }
+    return 0;
   };
   // A NULL probe key can never match, so kAnti (NOT EXISTS decorrelation)
   // must emit it exactly like a no-match row: nested-loop and merge joins
@@ -1930,9 +2046,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     // Fall back to the same three-valued comparison as spilled partitions.
   }
 
-  // General exact 3VL fallback for multi-column kNullAwareAnti (spilled,
-  // >= 3 columns, residual predicates, or NaN / cross-type / CI keys).
-  if (null_aware && left_cols_.size() >= 2) {
+  // General exact 3VL fallback for kNullAwareAnti (multi-column or residual
+  // predicates, where 3VL interacts with NULL keys and residual evaluation).
+  if (null_aware && (left_cols_.size() >= 2 || residual_predicate_)) {
     auto eval_tuple_match = [&](const Row& probe_row,
                                 const Row& build_row) -> StatusOr<int> {
       bool all_true = true;
@@ -2065,20 +2181,24 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
     // through an existence check.
     const SideIndex side_index =
         BuildSideIndex(s.right.rows, right_cols_, int_mode, NullSafeArg());
-    const auto stream_left = [&](const std::vector<PositionedRow>& rows) {
+    const auto stream_left =
+        [&](const std::vector<PositionedRow>& rows) -> Status {
       for (const PositionedRow& probe : rows) {
-        if (probe_survives(probe_lookup(probe, side_index))) {
+        ASSIGN_OR_RETURN(int, st,
+                         probe_lookup(probe, side_index, s.right.rows));
+        if (probe_survives(st)) {
           emit_probe(probe);
         }
       }
+      return Status::kSuccess;
     };
     if (!s.left.Spilled()) {
-      stream_left(s.left.rows);
+      RETURN_IF_FAIL(stream_left(s.left.rows));
     } else {
       for (SpillFile& part : s.left.spills) {
         ASSIGN_OR_RETURN(std::vector<PositionedRow>, h_read,
                          (part.ReadAllPositioned()));
-        stream_left(h_read);
+        RETURN_IF_FAIL(stream_left(h_read));
       }
     }
     output_charge_.Add(output_bytes);
@@ -2104,7 +2224,9 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
       }
     }
     const std::optional<PreparedProbeKeys> probe_keys =
-        TryPrepareProbeKeys(s.left.rows, left_cols_, int_mode, NullSafeArg());
+        residual_predicate_ ? std::nullopt
+                            : TryPrepareProbeKeys(s.left.rows, left_cols_,
+                                                  int_mode, NullSafeArg());
     for (size_t p = 0; p < kReactiveSpillPartitions; ++p) {
       ASSIGN_OR_RETURN(std::vector<PositionedRow>, right_part,
                        (s.right.spills[p].ReadAllPositioned()));
@@ -2118,11 +2240,18 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
             matched[i] == ProbeState::kNull) {
           continue;
         }
-        const int state =
-            probe_keys.has_value()
-                ? probe_keys->Lookup(side_index, i)
-                : LookupProbeRow(side_index, s.left.rows[i].first, left_cols_,
-                                 int_mode, NullSafeArg(), &scratch);
+        int state = 0;
+        if (residual_predicate_) {
+          ASSIGN_OR_RETURN(
+              int, st, probe_lookup(s.left.rows[i], side_index, right_part));
+          state = st;
+        } else {
+          state =
+              probe_keys.has_value()
+                  ? probe_keys->Lookup(side_index, i)
+                  : LookupProbeRow(side_index, s.left.rows[i].first, left_cols_,
+                                   int_mode, NullSafeArg(), &scratch);
+        }
         if (state == 1) {
           matched[i] = ProbeState::kMatch;
         } else if (state < 0) {
@@ -2160,7 +2289,8 @@ Status HashJoin::EmitSemiAnti(std::optional<ValueType> int_mode,
       const SideIndex side_index =
           BuildSideIndex(right_part, right_cols_, int_mode, NullSafeArg());
       for (const PositionedRow& probe : left_part) {
-        if (probe_survives(probe_lookup(probe, side_index))) {
+        ASSIGN_OR_RETURN(int, st, probe_lookup(probe, side_index, right_part));
+        if (probe_survives(st)) {
           emit_probe(probe);
         }
       }
@@ -2561,7 +2691,9 @@ Status HashJoin::SetupBothSpilled() {
     return error;
   }
   size_t output_bytes = 0;
+  join_matches_ = 0;
   for (const auto& part : s.part_outputs) {
+    join_matches_ += part.size();
     for (const auto& item : part) {
       output_bytes += EstimateRowBytes(item.first);
     }

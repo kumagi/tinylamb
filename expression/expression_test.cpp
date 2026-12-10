@@ -407,6 +407,23 @@ TEST(ExpressionTest, ColumnValue_Evaluate_ResolvesColumnFromRow) {
   ASSERT_EQ(ColumnValueExp("date")->Evaluate(row, sc), Value(9));
 }
 
+TEST(ExpressionTest, ColumnValue_TryEvaluate_RejectsOutOfRangeRow) {
+  Schema sc("sc",
+            {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  Row narrow({Value(1)});
+  Row empty({});
+
+  const StatusOr<Value> single = ColumnValueExp("b")->TryEvaluate(narrow, sc);
+  const StatusOr<Value> joined_left =
+      ColumnValueExp("b")->TryEvaluate(&narrow, sc, &empty, sc);
+  const StatusOr<Value> joined_right = ColumnValueExp("b")->TryEvaluate(
+      &empty, Schema("l", {Column("a", ValueType::kInt64)}), &narrow, sc);
+
+  EXPECT_EQ(single.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(joined_left.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(joined_right.GetStatus(), Status::kInvalidArgument);
+}
+
 TEST(ExpressionTest, UnaryExpression_Evaluate_ComputesExpectedResults) {
   Row dummy({});
   Schema dummy_schema;

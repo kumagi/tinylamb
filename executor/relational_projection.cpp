@@ -4316,7 +4316,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       fast_order_items.push_back(order_item);
     }
   }
-  static const bool fast_emit_disabled = [] {
+  const bool fast_emit_disabled = [] {
     const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_LEGACY_PLANNER");
     return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
            std::string_view(env) != "false";

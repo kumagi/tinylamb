@@ -2413,10 +2413,13 @@ struct ValidatedProgram {
     } else if (inst.opcode == BytecodeOp::kUnaryInt64) {
       key.append(std::to_string(static_cast<uint32_t>(inst.unary)));
     } else if (inst.opcode == BytecodeOp::kJump ||
-               inst.opcode == BytecodeOp::kJumpIfFalse ||
-               inst.opcode == BytecodeOp::kJumpIfTrue ||
                inst.opcode == BytecodeOp::kJumpIfNotNull) {
       key.append(std::to_string(inst.jump_target));
+    } else if (inst.opcode == BytecodeOp::kJumpIfFalse ||
+               inst.opcode == BytecodeOp::kJumpIfTrue) {
+      key.append(std::to_string(inst.jump_target));
+      key.push_back(',');
+      key.append(std::to_string(inst.operand));
     } else if (inst.opcode == BytecodeOp::kPop ||
                inst.opcode == BytecodeOp::kDup) {
       key.append(std::to_string(inst.operand));
@@ -4987,7 +4990,13 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
   if (!ValidateRuntimeColumns(impl_->spec, columns)) {
     return false;
   }
+  if (out_values == nullptr || out_nulls == nullptr) {
+    return false;
+  }
   const size_t val_bytes = count * sizeof(int64_t);
+  if (ByteSpansOverlap(out_values, val_bytes, out_nulls, count)) {
+    return false;
+  }
   for (const JitColumnInput& col : columns) {
     if (InputColumnOverlaps(col, count, out_values, val_bytes) ||
         InputColumnOverlaps(col, count, out_nulls, count)) {
@@ -5180,10 +5189,12 @@ bool JitBranchlessProgram::FilterFirstMatch(
 // Stage-Wide Fused LLVM ORC JIT Module (`JitStageProgram`)
 // ============================================================================
 
-static_assert(sizeof(JitStageAggState) == 24);
+static_assert(sizeof(JitStageAggState) == 40);
 static_assert(offsetof(JitStageAggState, value) == 0);
 static_assert(offsetof(JitStageAggState, count) == 8);
 static_assert(offsetof(JitStageAggState, overflow) == 16);
+static_assert(offsetof(JitStageAggState, min_prefix) == 24);
+static_assert(offsetof(JitStageAggState, max_prefix) == 32);
 
 namespace {
 
@@ -5246,10 +5257,13 @@ void AppendExprCacheKey(const ValidatedProgram& prog,
     } else if (inst.opcode == BytecodeOp::kUnaryInt64) {
       key->append(std::to_string(static_cast<uint32_t>(inst.unary)));
     } else if (inst.opcode == BytecodeOp::kJump ||
-               inst.opcode == BytecodeOp::kJumpIfFalse ||
-               inst.opcode == BytecodeOp::kJumpIfTrue ||
                inst.opcode == BytecodeOp::kJumpIfNotNull) {
       key->append(std::to_string(inst.jump_target));
+    } else if (inst.opcode == BytecodeOp::kJumpIfFalse ||
+               inst.opcode == BytecodeOp::kJumpIfTrue) {
+      key->append(std::to_string(inst.jump_target));
+      key->push_back(',');
+      key->append(std::to_string(inst.operand));
     } else if (inst.opcode == BytecodeOp::kPop ||
                inst.opcode == BytecodeOp::kDup) {
       key->append(std::to_string(inst.operand));
@@ -5380,7 +5394,8 @@ struct JitStageProgram::Impl {
   using CompiledColDesc = JitBranchlessProgram::Impl::CompiledColDesc;
   using FilterProjectFn = uint8_t (*)(
       const CompiledColDesc* cols, uint64_t count, int64_t* const* out_values,
-      uint8_t* const* out_nulls, uint8_t* out_any_nulls, uint64_t* out_count);
+      uint8_t* const* out_nulls, uint8_t* out_any_nulls, uint64_t* out_count,
+      uint32_t* out_selected_indices);
   using FilterAggFn = uint8_t (*)(const CompiledColDesc* cols, uint64_t count,
                                   JitStageAggState* states,
                                   uint64_t* out_selected_rows);
@@ -5625,6 +5640,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   }
   inner_params.push_back(ptr_ty);  // out_any_nulls
   inner_params.push_back(ptr_ty);  // out_count
+  inner_params.push_back(ptr_ty);  // out_selected_indices (nullable)
 
   auto* inner_fn_ty = llvm::FunctionType::get(i8, inner_params, false);
   auto* inner_fn =
@@ -5651,6 +5667,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   }
   llvm::Value* out_any_nulls = arg_it++;
   llvm::Value* out_count = arg_it++;
+  llvm::Value* out_sel_indices = arg_it++;
 
   llvm::Function* sadd =
       IntrinsicDecl(module, llvm::Intrinsic::sadd_with_overflow, {i64});
@@ -5668,12 +5685,17 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
                : nullptr;
   auto* survive_bb = llvm::BasicBlock::Create(ctx, "survive", inner_fn);
   auto* store_bb = llvm::BasicBlock::Create(ctx, "store", inner_fn);
+  auto* store_sel_bb = llvm::BasicBlock::Create(ctx, "store_sel", inner_fn);
+  auto* store_done_bb = llvm::BasicBlock::Create(ctx, "store_done", inner_fn);
   auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", inner_fn);
   auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
   auto* err_bb = llvm::BasicBlock::Create(ctx, "err", inner_fn);
 
   builder.SetInsertPoint(entry);
   EmitStageBitpackBounds(builder, stage, count, &in_args);
+  llvm::Value* has_sel_out = builder.CreateICmpNE(
+      out_sel_indices,
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)));
   builder.CreateBr(loop);
 
   builder.SetInsertPoint(loop);
@@ -5757,6 +5779,15 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
     next_any_nulls[j] =
         builder.CreateOr(any_null_phis[j], out_lanes[j].is_null);
   }
+  builder.CreateCondBr(has_sel_out, store_sel_bb, store_done_bb);
+
+  builder.SetInsertPoint(store_sel_bb);
+  llvm::Type* i32 = builder.getInt32Ty();
+  builder.CreateStore(builder.CreateTrunc(index, i32),
+                      builder.CreateGEP(i32, out_sel_indices, out_idx));
+  builder.CreateBr(store_done_bb);
+
+  builder.SetInsertPoint(store_done_bb);
   llvm::Value* next_out_idx = builder.CreateAdd(out_idx, builder.getInt64(1));
   builder.CreateBr(latch_bb);
 
@@ -5767,12 +5798,12 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   if (has_pred) {
     auto* out_phi = builder.CreatePHI(i64, 2, "latch_out_idx");
     out_phi->addIncoming(out_idx, pred_check_bb);
-    out_phi->addIncoming(next_out_idx, store_bb);
+    out_phi->addIncoming(next_out_idx, store_done_bb);
     latch_out_idx = out_phi;
     for (size_t j = 0; j < m; ++j) {
       auto* null_phi = builder.CreatePHI(i1, 2, "latch_any_null");
       null_phi->addIncoming(any_null_phis[j], pred_check_bb);
-      null_phi->addIncoming(next_any_nulls[j], store_bb);
+      null_phi->addIncoming(next_any_nulls[j], store_done_bb);
       latch_any_nulls[j] = null_phi;
     }
   }
@@ -5800,7 +5831,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   // arrays into direct `ReadOnly` / `NoAlias` arguments.
   auto* col_desc_ty = llvm::StructType::get(ctx, {ptr_ty, ptr_ty, ptr_ty, i64});
   auto* outer_fn_ty = llvm::FunctionType::get(
-      i8, {ptr_ty, i64, ptr_ty, ptr_ty, ptr_ty, ptr_ty}, false);
+      i8, {ptr_ty, i64, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty}, false);
   auto* outer_fn = llvm::Function::Create(
       outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
   auto oarg = outer_fn->arg_begin();
@@ -5810,6 +5841,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   llvm::Value* arr_out_nulls = oarg++;
   llvm::Value* o_any_nulls = oarg++;
   llvm::Value* o_out_count = oarg++;
+  llvm::Value* o_sel_indices = oarg++;
 
   auto* outer_entry = llvm::BasicBlock::Create(ctx, "entry", outer_fn);
   builder.SetInsertPoint(outer_entry);
@@ -5828,6 +5860,7 @@ bool EmitStageFilterProjectKernelPair(llvm::Module* module,
   }
   call_args.push_back(o_any_nulls);
   call_args.push_back(o_out_count);
+  call_args.push_back(o_sel_indices);
   llvm::Value* rc = builder.CreateCall(inner_fn, call_args);
   builder.CreateRet(rc);
   return true;
@@ -5843,7 +5876,8 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   llvm::Type* i64 = builder.getInt64Ty();
   llvm::Type* i8 = builder.getInt8Ty();
   auto* pad7_ty = llvm::ArrayType::get(i8, 7);
-  auto* agg_state_ty = llvm::StructType::get(ctx, {i64, i64, i8, pad7_ty});
+  auto* agg_state_ty =
+      llvm::StructType::get(ctx, {i64, i64, i8, pad7_ty, i64, i64});
 
   const size_t k = stage.referenced_columns.size();
   const size_t a_cnt = stage.agg_kinds.size();
@@ -5907,6 +5941,8 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   EmitStageBitpackBounds(builder, stage, count, &in_args);
   std::vector<llvm::Value*> init_vals(a_cnt);
   std::vector<llvm::Value*> init_cnts(a_cnt);
+  std::vector<llvm::Value*> init_min_pfx(a_cnt, nullptr);
+  std::vector<llvm::Value*> init_max_pfx(a_cnt, nullptr);
   for (size_t a = 0; a < a_cnt; ++a) {
     llvm::Value* v_ptr = builder.CreateGEP(
         agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(0)});
@@ -5914,6 +5950,14 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
         agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(1)});
     init_vals[a] = builder.CreateLoad(i64, v_ptr);
     init_cnts[a] = builder.CreateLoad(i64, c_ptr);
+    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
+      llvm::Value* min_ptr = builder.CreateGEP(
+          agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(4)});
+      llvm::Value* max_ptr = builder.CreateGEP(
+          agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(5)});
+      init_min_pfx[a] = builder.CreateLoad(i64, min_ptr);
+      init_max_pfx[a] = builder.CreateLoad(i64, max_ptr);
+    }
   }
   builder.CreateBr(loop);
 
@@ -5922,6 +5966,8 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   auto* sel_rows = builder.CreatePHI(i64, 2, "sel_rows");
   std::vector<llvm::PHINode*> acc_val_phis(a_cnt);
   std::vector<llvm::PHINode*> acc_cnt_phis(a_cnt);
+  std::vector<llvm::PHINode*> acc_min_pfx_phis(a_cnt, nullptr);
+  std::vector<llvm::PHINode*> acc_max_pfx_phis(a_cnt, nullptr);
   index->addIncoming(builder.getInt64(0), entry);
   sel_rows->addIncoming(builder.getInt64(0), entry);
   for (size_t a = 0; a < a_cnt; ++a) {
@@ -5929,6 +5975,12 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
     acc_cnt_phis[a] = builder.CreatePHI(i64, 2, "acc_cnt");
     acc_val_phis[a]->addIncoming(init_vals[a], entry);
     acc_cnt_phis[a]->addIncoming(init_cnts[a], entry);
+    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
+      acc_min_pfx_phis[a] = builder.CreatePHI(i64, 2, "acc_min_pfx");
+      acc_max_pfx_phis[a] = builder.CreatePHI(i64, 2, "acc_max_pfx");
+      acc_min_pfx_phis[a]->addIncoming(init_min_pfx[a], entry);
+      acc_max_pfx_phis[a]->addIncoming(init_max_pfx[a], entry);
+    }
   }
   builder.CreateCondBr(builder.CreateICmpULT(index, count), pred_bb, exit_bb);
 
@@ -5977,6 +6029,8 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
 
   std::vector<llvm::Value*> next_acc_vals(a_cnt);
   std::vector<llvm::Value*> next_acc_cnts(a_cnt);
+  std::vector<llvm::Value*> next_acc_min_pfx(a_cnt, nullptr);
+  std::vector<llvm::Value*> next_acc_max_pfx(a_cnt, nullptr);
   std::vector<llvm::Value*> sum_ovf_flags(a_cnt, nullptr);
   llvm::Value* any_sum_ovf = builder.getFalse();
 
@@ -6015,8 +6069,17 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
             builder.CreateAnd(not_null, builder.CreateExtractValue(pair, 1));
         sum_ovf_flags[a] = ovf;
         any_sum_ovf = builder.CreateOr(any_sum_ovf, ovf);
-        next_acc_vals[a] =
+        llvm::Value* updated_sum =
             builder.CreateSelect(not_null, sum_next, acc_val_phis[a]);
+        next_acc_vals[a] = updated_sum;
+        llvm::Value* is_lt =
+            builder.CreateICmpSLT(updated_sum, acc_min_pfx_phis[a]);
+        next_acc_min_pfx[a] =
+            builder.CreateSelect(is_lt, updated_sum, acc_min_pfx_phis[a]);
+        llvm::Value* is_gt =
+            builder.CreateICmpSGT(updated_sum, acc_max_pfx_phis[a]);
+        next_acc_max_pfx[a] =
+            builder.CreateSelect(is_gt, updated_sum, acc_max_pfx_phis[a]);
         break;
       }
       case JitStageAggKind::kMinInt64: {
@@ -6066,6 +6129,8 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   llvm::Value* latch_sel_rows = next_sel_rows;
   std::vector<llvm::Value*> latch_acc_vals = next_acc_vals;
   std::vector<llvm::Value*> latch_acc_cnts = next_acc_cnts;
+  std::vector<llvm::Value*> latch_acc_min_pfx = next_acc_min_pfx;
+  std::vector<llvm::Value*> latch_acc_max_pfx = next_acc_max_pfx;
   if (has_pred) {
     auto* sel_phi = builder.CreatePHI(i64, 2, "latch_sel");
     sel_phi->addIncoming(sel_rows, pred_check_bb);
@@ -6081,6 +6146,18 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
       c_phi->addIncoming(acc_cnt_phis[a], pred_check_bb);
       c_phi->addIncoming(next_acc_cnts[a], survive_pred_bb);
       latch_acc_cnts[a] = c_phi;
+
+      if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
+        auto* min_phi = builder.CreatePHI(i64, 2, "latch_min_pfx");
+        min_phi->addIncoming(acc_min_pfx_phis[a], pred_check_bb);
+        min_phi->addIncoming(next_acc_min_pfx[a], survive_pred_bb);
+        latch_acc_min_pfx[a] = min_phi;
+
+        auto* max_phi = builder.CreatePHI(i64, 2, "latch_max_pfx");
+        max_phi->addIncoming(acc_max_pfx_phis[a], pred_check_bb);
+        max_phi->addIncoming(next_acc_max_pfx[a], survive_pred_bb);
+        latch_acc_max_pfx[a] = max_phi;
+      }
     }
   }
   llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
@@ -6090,6 +6167,10 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
   for (size_t a = 0; a < a_cnt; ++a) {
     acc_val_phis[a]->addIncoming(latch_acc_vals[a], latch_bb);
     acc_cnt_phis[a]->addIncoming(latch_acc_cnts[a], latch_bb);
+    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
+      acc_min_pfx_phis[a]->addIncoming(latch_acc_min_pfx[a], latch_bb);
+      acc_max_pfx_phis[a]->addIncoming(latch_acc_max_pfx[a], latch_bb);
+    }
   }
 
   builder.SetInsertPoint(exit_bb);
@@ -6100,6 +6181,14 @@ bool EmitStageFilterAggKernelPair(llvm::Module* module,
         agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(1)});
     builder.CreateStore(acc_val_phis[a], v_ptr);
     builder.CreateStore(acc_cnt_phis[a], c_ptr);
+    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
+      llvm::Value* min_ptr = builder.CreateGEP(
+          agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(4)});
+      llvm::Value* max_ptr = builder.CreateGEP(
+          agg_state_ty, states_ptr, {builder.getInt64(a), builder.getInt32(5)});
+      builder.CreateStore(acc_min_pfx_phis[a], min_ptr);
+      builder.CreateStore(acc_max_pfx_phis[a], max_ptr);
+    }
   }
   builder.CreateStore(sel_rows, out_sel_ptr);
   builder.CreateRet(builder.getInt8(0));
@@ -6434,13 +6523,21 @@ bool JitStageProgram::MergeAggState(JitStageAggKind kind, JitStageAggState* dst,
       if (dst->count == 0) {
         dst->value = src.value;
         dst->count = src.count;
+        dst->min_prefix = src.min_prefix;
+        dst->max_prefix = src.max_prefix;
         return true;
       }
       int64_t next = 0;
-      if (__builtin_add_overflow(dst->value, src.value, &next)) {
+      int64_t next_min = 0;
+      int64_t next_max = 0;
+      if (__builtin_add_overflow(dst->value, src.min_prefix, &next_min) ||
+          __builtin_add_overflow(dst->value, src.max_prefix, &next_max) ||
+          __builtin_add_overflow(dst->value, src.value, &next)) {
         dst->overflow = 1;
         return false;
       }
+      dst->min_prefix = std::min(dst->min_prefix, next_min);
+      dst->max_prefix = std::max(dst->max_prefix, next_max);
       dst->value = next;
       dst->count += src.count;
       return true;
@@ -6501,7 +6598,8 @@ TINYLAMB_JIT_CALL_BOUNDARY
 bool JitStageProgram::ExecuteFilterProject(
     std::span<const JitColumnInput> columns, size_t count,
     std::span<int64_t* const> out_values, std::span<uint8_t* const> out_nulls,
-    size_t* out_count, std::span<uint8_t> out_any_nulls) const {
+    size_t* out_count, std::span<uint8_t> out_any_nulls,
+    uint32_t* out_selected_indices) const {
   if (!impl_ || impl_->spec.mode != StageMode::kFilterProject ||
       out_count == nullptr) {
     return false;
@@ -6523,6 +6621,17 @@ bool JitStageProgram::ExecuteFilterProject(
     return false;
   }
   const size_t val_bytes = count * sizeof(int64_t);
+  const size_t sel_bytes = count * sizeof(uint32_t);
+  if (out_selected_indices != nullptr) {
+    if (count > std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+    for (const JitColumnInput& col : columns) {
+      if (InputColumnOverlaps(col, count, out_selected_indices, sel_bytes)) {
+        return false;
+      }
+    }
+  }
   for (size_t j = 0; j < m; ++j) {
     if (out_values[j] == nullptr || out_nulls[j] == nullptr) {
       return false;
@@ -6534,6 +6643,13 @@ bool JitStageProgram::ExecuteFilterProject(
       }
     }
     if (ByteSpansOverlap(out_values[j], val_bytes, out_nulls[j], count)) {
+      return false;
+    }
+    if (out_selected_indices != nullptr &&
+        (ByteSpansOverlap(out_values[j], val_bytes, out_selected_indices,
+                          sel_bytes) ||
+         ByteSpansOverlap(out_nulls[j], count, out_selected_indices,
+                          sel_bytes))) {
       return false;
     }
     for (size_t j2 = j + 1; j2 < m; ++j2) {
@@ -6562,9 +6678,9 @@ bool JitStageProgram::ExecuteFilterProject(
                  any_input_nulls, descs.data());
     uint64_t written = 0;
     auto fn = any_input_nulls ? impl_->fp_nullable : impl_->fp_nonnull;
-    const uint8_t err =
-        fn(descs.data(), static_cast<uint64_t>(count), out_values.data(),
-           out_nulls.data(), any_null_acc.data(), &written);
+    const uint8_t err = fn(descs.data(), static_cast<uint64_t>(count),
+                           out_values.data(), out_nulls.data(),
+                           any_null_acc.data(), &written, out_selected_indices);
     if (err != 0) {
       return false;
     }
@@ -6589,12 +6705,21 @@ bool JitStageProgram::ExecuteFilterProject(
       slice_vals[j] = out_values[j] + total_out;
       slice_nulls[j] = out_nulls[j] + total_out;
     }
+    uint32_t* slice_sel = out_selected_indices != nullptr
+                              ? out_selected_indices + total_out
+                              : nullptr;
     uint64_t slice_written = 0;
     const uint8_t err = impl_->fp_nullable(
         descs.data(), static_cast<uint64_t>(slice), slice_vals.data(),
-        slice_nulls.data(), slice_any_nulls.data(), &slice_written);
+        slice_nulls.data(), slice_any_nulls.data(), &slice_written, slice_sel);
     if (err != 0) {
       return false;
+    }
+    if (slice_sel != nullptr && offset > 0) {
+      const auto base = static_cast<uint32_t>(offset);
+      for (uint64_t i = 0; i < slice_written; ++i) {
+        slice_sel[i] += base;
+      }
     }
     total_out += static_cast<size_t>(slice_written);
     for (size_t j = 0; j < m; ++j) {

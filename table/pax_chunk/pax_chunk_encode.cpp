@@ -728,7 +728,7 @@ bool HuffDictCodeLengths(const std::vector<uint32_t>& freq,
 //   param stores d (mirrors kDict/kOpDict).
 EncodedCol EncHuffDictI64(const std::vector<int64_t>& vals, size_t budget,
                           int known_distinct) {
-  if (vals.empty()) {
+  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
     return {};
   }
   // Exact-size floor from the profiler's distinct count: every wire term is
@@ -4288,7 +4288,7 @@ EncodedCol EncDictXStr(const std::vector<std::string_view>& sv) {
 // region. See the kTemplate enum block for the wire and the gate rationale.
 EncodedCol EncTemplateStr(const std::vector<std::string_view>& sv) {
   const auto n = static_cast<uint32_t>(sv.size());
-  if (n < 8) {
+  if (n < 8 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   // Distinct-count fence: below 97 distinct the dictionary family stores
@@ -4445,7 +4445,7 @@ EncodedCol EncTemplateStr(const std::vector<std::string_view>& sv) {
 // EQ fold. See the kDStream enum block for the wire and the gate rationale.
 EncodedCol EncDStreamStr(const std::vector<std::string_view>& sv) {
   const auto n = static_cast<uint32_t>(sv.size());
-  if (n < 8) {
+  if (n < 8 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   // Distinct-count fence: below 97 distinct the dictionary family stores
@@ -5110,7 +5110,7 @@ EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
 
 EncodedCol EncDeltaPForI64(const std::vector<int64_t>& values, size_t budget) {
   const size_t n = values.size();
-  if (n == 0 || n > static_cast<size_t>(UINT16_MAX) + 1) {
+  if (n == 0 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   for (size_t i = 1; i < n; ++i) {
@@ -5461,6 +5461,9 @@ EncodedCol EncWaveletI64(const std::vector<int64_t>& vals, size_t budget) {
 }
 
 EncodedCol EncWaveletRI64(const std::vector<int64_t>& vals) {
+  if (vals.empty() || vals.size() > PaxChunk::kRowGroupSize) {
+    return {};
+  }
   EncodedCol e = EncWaveletI64(vals);
   if (e.buf.empty()) {
     return {};
@@ -5922,7 +5925,7 @@ EncodedCol EncS4I64(const std::vector<int64_t>& vals, size_t budget) {
 // bit for bit instead of trapping.
 EncodedCol EncD2PforI64(const std::vector<int64_t>& vals, size_t budget) {
   const size_t n = vals.size();
-  if (n < 3 || n > static_cast<size_t>(UINT16_MAX) + 1) {
+  if (n < 3 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   const auto ncp = static_cast<uint32_t>(
@@ -6219,7 +6222,7 @@ void InterpEmit(const std::vector<int64_t>& vals, uint32_t i0, uint32_t i1,
 EncodedCol EncInterpI64(const std::vector<int64_t>& vals, size_t budget) {
   static_cast<void>(budget);
   const size_t n = vals.size();
-  if (n == 0) {
+  if (n == 0 || n > PaxChunk::kRowGroupSize) {
     return {};
   }
   for (size_t i = 1; i < n; ++i) {

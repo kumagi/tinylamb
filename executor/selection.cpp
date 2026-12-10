@@ -39,16 +39,13 @@
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
-
-bool IsStructJson(std::string_view s) {
-  return s.size() >= 2 && s.front() == '{' && s.back() == '}';
-}
 
 BinaryOperation Flip(BinaryOperation operation) {
   switch (operation) {
@@ -177,7 +174,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
             } else if (col_type == ValueType::kVarChar && !value.IsInterval() &&
                        value.Collation() == 0 && !col_meta.IsInterval() &&
                        col_meta.GetCollation() == 0 &&
-                       !IsStructJson(value.value.varchar_value)) {
+                       PlainStringComparable(value.value.varchar_value)) {
               simd_filter_ = SimdFilter{
                   .kind = SimdFilterKind::kStringConst,
                   .column = col_idx,
@@ -270,6 +267,12 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
 size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(schema_, max_rows);
   while (destination->Size() < max_rows) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      destination->Reset();
+      FailWith(st);
+      return 0;
+    }
     const size_t requested = max_rows - destination->Size();
     if (src_->NextBatch(&input_batch_, requested) == 0) {
       if (src_->GetStatus() != Status::kSuccess) {
@@ -440,18 +443,18 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
           const size_t n = l_strings.size();
           simd_lhs_views_.resize(n);
           simd_rhs_views_.resize(n);
-          bool has_struct_json_pair = false;
+          bool has_special_pair = false;
           for (size_t i = 0; i < n; ++i) {
             simd_lhs_views_[i] = l_strings[i];
             simd_rhs_views_[i] = r_strings[i];
             if (!lhs.IsNull(i) && !rhs.IsNull(i) &&
-                IsStructJson(simd_lhs_views_[i]) &&
-                IsStructJson(simd_rhs_views_[i])) {
-              has_struct_json_pair = true;
+                !PlainStringComparable(simd_lhs_views_[i]) &&
+                !PlainStringComparable(simd_rhs_views_[i])) {
+              has_special_pair = true;
               break;
             }
           }
-          if (!has_struct_json_pair) {
+          if (!has_special_pair) {
             SimdComparisonKernel::CompareStringVectors(
                 simd_lhs_views_.data(), simd_rhs_views_.data(), n,
                 simd_filter_.operation, &mask);

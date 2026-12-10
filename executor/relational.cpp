@@ -1547,7 +1547,7 @@ bool IsUniqueNotNullKey(const Column& col) {
 Status ValidateGroupedColumns(
     const SelectStatement& statement, const Expression& having_expr,
     const std::vector<Expression>& resolved_order_expressions,
-    const Schema& input_schema) {
+    const Schema& input_schema, const Scope* outer) {
   const auto resolve_select_alias = [&](std::string_view name) -> Expression {
     for (const NamedExpression& proj : statement.SelectList()) {
       if (!proj.name.empty() && IdentifierEquals(proj.name, name) &&
@@ -1831,6 +1831,171 @@ Status ValidateGroupedColumns(
     }
     return Status::kSuccess;
   };
+
+  auto column_exists =
+      [&](const ColumnName& col, bool allow_select_alias,
+          const std::unordered_set<std::string>& lambda_params) -> bool {
+    if (col.name.empty() || col.name == "*") {
+      return true;
+    }
+    if (LocalColumnOffset(input_schema, col).has_value()) {
+      return true;
+    }
+    for (const Scope* s = outer; s != nullptr; s = s->outer) {
+      if (s->schema != nullptr &&
+          LocalColumnOffset(*s->schema, col).has_value()) {
+        return true;
+      }
+    }
+    if (!col.schema.empty()) {
+      // Allow STRUCT field access (`s.field` or `t.s.field`) when the leading
+      // column exists in `input_schema` or an outer scope.
+      const size_t dot = col.schema.find('.');
+      const std::string lead =
+          dot == std::string::npos ? col.schema : col.schema.substr(0, dot);
+      const ColumnName bare_lead("", lead);
+      if (LocalColumnOffset(input_schema, bare_lead).has_value()) {
+        return true;
+      }
+      if (dot != std::string::npos) {
+        const ColumnName qual_lead(lead, col.schema.substr(dot + 1));
+        if (LocalColumnOffset(input_schema, qual_lead).has_value()) {
+          return true;
+        }
+      }
+      for (const Scope* s = outer; s != nullptr; s = s->outer) {
+        if (s->schema != nullptr &&
+            LocalColumnOffset(*s->schema, bare_lead).has_value()) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (lambda_params.contains(AsciiToLower(col.name))) {
+      return true;
+    }
+    if (allow_select_alias && resolve_select_alias(col.name)) {
+      return true;
+    }
+    for (const SelectSource& src : statement.Sources()) {
+      for (const std::string& uc : src.using_columns) {
+        if (IdentifierEquals(uc, col.name)) {
+          return true;
+        }
+      }
+      if ((!src.alias.empty() && IdentifierEquals(src.alias, col.name)) ||
+          (!src.table.empty() && IdentifierEquals(src.table, col.name))) {
+        return true;
+      }
+    }
+    for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
+      if (IdentifierEquals(input_schema.GetColumn(i).Name().schema, col.name)) {
+        return true;
+      }
+    }
+    for (const Scope* s = outer; s != nullptr; s = s->outer) {
+      if (s->schema == nullptr) {
+        continue;
+      }
+      for (size_t i = 0; i < s->schema->ColumnCount(); ++i) {
+        if (IdentifierEquals(s->schema->GetColumn(i).Name().schema, col.name)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  std::unordered_set<std::string> lambda_params;
+  const std::function<Status(const Expression&, bool)> validate_existence =
+      [&](const Expression& expr, bool allow_select_alias) -> Status {
+    if (!expr) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kQueryExp) {
+      return validate_existence(expr->AsQueryExpression().Test(),
+                                allow_select_alias);
+    }
+    if (expr->Type() == TypeTag::kLambdaExp) {
+      const auto& lam = expr->AsLambdaExpression();
+      std::vector<std::string> inserted;
+      for (const std::string& p : lam.Parameters()) {
+        std::string lower = AsciiToLower(p);
+        if (lambda_params.insert(lower).second) {
+          inserted.push_back(std::move(lower));
+        }
+      }
+      const Status st = validate_existence(lam.Body(), allow_select_alias);
+      for (const std::string& p : inserted) {
+        lambda_params.erase(p);
+      }
+      return st;
+    }
+    if (expr->Type() == TypeTag::kAggregateExp) {
+      const auto& agg = expr->AsAggregateExpression();
+      RETURN_IF_FAIL(validate_existence(agg.Child(), false));
+      RETURN_IF_FAIL(validate_existence(agg.SecondaryArg(), false));
+      RETURN_IF_FAIL(validate_existence(agg.HavingCondition(), false));
+      RETURN_IF_FAIL(validate_existence(agg.WhereFilter(), false));
+      for (const Expression& extra : agg.ExtraArgs()) {
+        RETURN_IF_FAIL(validate_existence(extra, false));
+      }
+      for (const auto& term : agg.InnerOrderBy()) {
+        RETURN_IF_FAIL(validate_existence(term.expression, false));
+      }
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kWindowFunctionExp) {
+      const auto& window = expr->AsWindowFunctionCallExpression();
+      for (const Expression& arg : window.args) {
+        RETURN_IF_FAIL(validate_existence(arg, allow_select_alias));
+      }
+      RETURN_IF_FAIL(validate_existence(window.where_filter, false));
+      for (const auto& term : window.inner_order_by) {
+        RETURN_IF_FAIL(validate_existence(term.expression, false));
+      }
+      for (const Expression& p : window.partition_by) {
+        RETURN_IF_FAIL(validate_existence(p, allow_select_alias));
+      }
+      for (const auto& term : window.order_by) {
+        RETURN_IF_FAIL(validate_existence(term.expression, allow_select_alias));
+      }
+      RETURN_IF_FAIL(
+          validate_existence(window.frame_start.offset, allow_select_alias));
+      RETURN_IF_FAIL(
+          validate_existence(window.frame_end.offset, allow_select_alias));
+      return Status::kSuccess;
+    }
+    const Expression check_expr = unwrap_star(expr);
+    if (check_expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = check_expr->AsColumnValue().GetColumnName();
+      if (!column_exists(col, allow_select_alias, lambda_params)) {
+        const std::string col_display =
+            col.schema.empty() ? col.name : (col.schema + "." + col.name);
+        return StatusError(StatusCode::kInvalidArgument,
+                           "column " + col_display + " not found");
+      }
+      return Status::kSuccess;
+    }
+    for (const Expression& child : ExpressionChildren(expr)) {
+      RETURN_IF_FAIL(validate_existence(child, allow_select_alias));
+    }
+    return Status::kSuccess;
+  };
+
+  for (const Expression& g : statement.GroupBy()) {
+    RETURN_IF_FAIL(validate_existence(g, true));
+  }
+  for (const NamedExpression& proj : statement.SelectList()) {
+    RETURN_IF_FAIL(validate_existence(proj.expression, false));
+  }
+  RETURN_IF_FAIL(validate_existence(having_expr, true));
+  if (statement.Qualify()) {
+    RETURN_IF_FAIL(validate_existence(statement.Qualify(), true));
+  }
+  for (const Expression& order_expression : resolved_order_expressions) {
+    RETURN_IF_FAIL(validate_existence(order_expression, true));
+  }
 
   for (const NamedExpression& proj : statement.SelectList()) {
     RETURN_IF_FAIL(validate_expr(proj.expression, "SELECT list",
@@ -2334,11 +2499,17 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                            "CORRESPONDING/ON set operation match is not "
                            "supported in relational execution");
       }
+      const SetOperationKind operation =
+          i < tree.kinds.size() ? tree.kinds[i] : SetOperationKind::kUnionAll;
+      const bool intersects = operation == SetOperationKind::kIntersect ||
+                              operation == SetOperationKind::kIntersectAll;
       if (match.by_name) {
+        const Schema& target_schema =
+            intersects ? terms.back().schema : terms.front().schema;
         std::vector<std::string> target_names;
-        target_names.reserve(terms.front().schema.ColumnCount());
-        for (size_t c = 0; c < terms.front().schema.ColumnCount(); ++c) {
-          target_names.push_back(terms.front().schema.GetColumn(c).Name().name);
+        target_names.reserve(target_schema.ColumnCount());
+        for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
+          target_names.push_back(target_schema.GetColumn(c).Name().name);
         }
         ASSIGN_OR_RETURN(
             std::vector<size_t>, alignment,
@@ -2366,10 +2537,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         RETURN_IF_FAIL(aligned.GetStatus());
         branch = std::move(aligned);
       }
-      const SetOperationKind operation =
-          i < tree.kinds.size() ? tree.kinds[i] : SetOperationKind::kUnionAll;
-      const bool intersects = operation == SetOperationKind::kIntersect ||
-                              operation == SetOperationKind::kIntersectAll;
       if (intersects) {
         ASSIGN_OR_RETURN(Relation, folded_pair,
                          (apply_pair(std::move(terms.back()), std::move(branch),
@@ -3281,12 +3448,19 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                              "CORRESPONDING/ON set operation match is not "
                              "supported in relational execution");
         }
+        const SetOperationKind operation =
+            i < statement.SetOperationKinds().size()
+                ? statement.SetOperationKinds()[i]
+                : SetOperationKind::kUnionAll;
+        const bool intersects = operation == SetOperationKind::kIntersect ||
+                                operation == SetOperationKind::kIntersectAll;
         if (match.by_name) {
+          const Schema& target_schema =
+              intersects ? terms.back().schema : terms.front().schema;
           std::vector<std::string> target_names;
-          target_names.reserve(terms.front().schema.ColumnCount());
-          for (size_t c = 0; c < terms.front().schema.ColumnCount(); ++c) {
-            target_names.push_back(
-                terms.front().schema.GetColumn(c).Name().name);
+          target_names.reserve(target_schema.ColumnCount());
+          for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
+            target_names.push_back(target_schema.GetColumn(c).Name().name);
           }
           ASSIGN_OR_RETURN(
               std::vector<size_t>, alignment,
@@ -3315,12 +3489,6 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           RETURN_IF_FAIL(aligned.GetStatus());
           branch = std::move(aligned);
         }
-        const SetOperationKind operation =
-            i < statement.SetOperationKinds().size()
-                ? statement.SetOperationKinds()[i]
-                : SetOperationKind::kUnionAll;
-        const bool intersects = operation == SetOperationKind::kIntersect ||
-                                operation == SetOperationKind::kIntersectAll;
         if (intersects) {
           ASSIGN_OR_RETURN(Relation, folded_pair,
                            (apply_pair(std::move(terms.back()),
@@ -3489,8 +3657,9 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         for (const auto& term : stmt.OrderBy()) {
           prebuilt_order_keys.push_back(term.expression);
         }
-        RETURN_IF_FAIL(ValidateGroupedColumns(
-            stmt, having_expr, prebuilt_order_keys, qualified_table_schema));
+        RETURN_IF_FAIL(ValidateGroupedColumns(stmt, having_expr,
+                                              prebuilt_order_keys,
+                                              qualified_table_schema, outer));
         TypedAggregationPlan typed_plan = PlanTypedAggregation(
             stmt, having_expr, qualified_schema, aggregate_expressions,
             non_query_predicates, /*allow_composite_select=*/true);
@@ -3753,7 +3922,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                         &seen_aggregates);
     }
     RETURN_IF_FAIL(ValidateGroupedColumns(
-        stmt, having_expr, resolved_order_keys, qualified_table_schema));
+        stmt, having_expr, resolved_order_keys, qualified_table_schema, outer));
 
     struct GroupState {
       Row representative;
@@ -4845,11 +5014,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     RankLimitGuard& operator=(const RankLimitGuard&) = delete;
     RankLimitGuard(RankLimitGuard&&) = delete;
     RankLimitGuard& operator=(RankLimitGuard&&) = delete;
-    ~RankLimitGuard() {
+    void Reset() {
       if (runtime != nullptr) {
         runtime->grouping_rank_limit = std::move(saved);
+        runtime = nullptr;
       }
     }
+    ~RankLimitGuard() { Reset(); }
   } rank_guard;
   if (auto* runtime = context.execution_runtime();
       runtime != nullptr && statement.Sources().size() == 1 &&
@@ -5006,6 +5177,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                  fusion_spec.eligible ? &fusion_spec : nullptr, false,
                  input_columnar, pushed_projection_ptr,
                  &pushed_projection_applied));
+  rank_guard.Reset();
   if (auto* runtime = context.execution_runtime()) {
     runtime->build_input_ms += ElapsedMs(build_input_begin);
   }

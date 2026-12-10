@@ -508,41 +508,6 @@ bool IsDynamicNthCall(const WindowFunctionCallExpression& call) {
          !IsStaticScalarExpr(call.args[1]);
 }
 
-bool RangeDistanceWithin(const Value& key, const Value& candidate, double off,
-                         bool inclusive_le) {
-  // Mirror window_eval.cpp's DistanceWithin: keep INT64 exact (including the
-  // unsigned domain) and subtract in ExtendedFloat. Converting to double
-  // first collapses differences near 2^63 and wrongly opens RANGE bounds.
-  const auto numeric = [](const Value& v) -> platform::ExtendedFloat {
-    if (v.type == ValueType::kInt64) {
-      return v.IsUnsigned()
-                 ? static_cast<platform::ExtendedFloat>(
-                       static_cast<uint64_t>(v.value.int_value))
-                 : static_cast<platform::ExtendedFloat>(v.value.int_value);
-    }
-    return static_cast<platform::ExtendedFloat>(NumericValueOf(v));
-  };
-  const platform::ExtendedFloat diff = numeric(key) - numeric(candidate);
-  const auto bound = static_cast<platform::ExtendedFloat>(off);
-  return inclusive_le ? diff <= bound : diff >= bound;
-}
-
-bool RangeCandidateAtMostKeyPlusOffset(const Value& candidate, const Value& key,
-                                       double off) {
-  const platform::ExtendedFloat limit =
-      FrameNumericOf(key) + static_cast<platform::ExtendedFloat>(off);
-  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-  return cand <= limit;
-}
-
-bool RangeCandidateAtLeastKeyMinusOffset(const Value& candidate,
-                                         const Value& key, double off) {
-  const platform::ExtendedFloat limit =
-      FrameNumericOf(key) - static_cast<platform::ExtendedFloat>(off);
-  const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-  return cand >= limit;
-}
-
 // True for a DOUBLE NaN.  NaN sorts before (ASC) / after (DESC) the finite
 // run yet never satisfies a bound comparison, so it breaks the ordered
 // scan's early-stop assumption: window_eval has no early stop (it scans
@@ -557,7 +522,7 @@ struct RangeBoundSpec {
   WindowFrameBoundType type{WindowFrameBoundType::kCurrentRow};
   bool is_interval{false};
   IntervalValue interval;
-  double numeric{0.0};
+  platform::ExtendedFloat numeric{0};
 };
 
 StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
@@ -611,13 +576,13 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
     return StatusError(StatusCode::kInvalidArgument,
                        "RANGE offset must be numeric");
   }
-  const double off = NumericValueOf(off_val);
+  const platform::ExtendedFloat off = FrameNumericOf(off_val);
   if (std::isnan(off)) {
     return StatusError(
         StatusCode::kInvalidArgument,
         "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
   }
-  if (off < 0) {
+  if (off < static_cast<platform::ExtendedFloat>(0)) {
     return StatusError(
         StatusCode::kInvalidArgument,
         "Window frame offset for PRECEDING or FOLLOWING must be non-negative");
@@ -661,11 +626,13 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
   RangeFrameScanner(const SpillStore* store, SpillSegmentId seg_id,
                     uint64_t total_rows, std::span<const slot_t> order_slots,
-                    bool ascending, RangeBoundSpec start_bound,
-                    RangeBoundSpec end_bound, size_t buffer_bytes)
+                    bool ascending, bool nulls_first,
+                    RangeBoundSpec start_bound, RangeBoundSpec end_bound,
+                    size_t buffer_bytes)
       : total_rows_(total_rows),
         order_slots_(order_slots),
         ascending_(ascending),
+        nulls_first_(nulls_first),
         start_bound_(start_bound),
         end_bound_(end_bound),
         store_(store),
@@ -841,11 +808,19 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
           break;
         }
         std::optional<int64_t> boundary;
+        platform::ExtendedFloat limit{0};
         if (start_bound_.is_interval) {
           ASSIGN_OR_RETURN(int64_t, b,
                            RangeIntervalBoundaryDays(key, ascending_ ? -1 : 1,
                                                      start_bound_.interval));
           boundary = b;
+        } else {
+          limit = ascending_ ? FrameNumericOf(key) - start_bound_.numeric
+                             : FrameNumericOf(key) + start_bound_.numeric;
+          if (std::isnan(limit)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "RANGE offset arithmetic resulted in NaN");
+          }
         }
         while (true) {
           if (!lo_ahead_valid_) {
@@ -863,19 +838,9 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             lo_idx = k;
             break;
           }
-          if (lo_ahead_key_.IsNull()) {
-            lo_ahead_valid_ = false;
-            continue;
-          }
-          const bool ok =
-              boundary.has_value()
-                  ? (ascending_ ? lo_ahead_key_.value.int_value >= *boundary
-                                : lo_ahead_key_.value.int_value <= *boundary)
-                  : (ascending_
-                         ? RangeDistanceWithin(key, lo_ahead_key_,
-                                               start_bound_.numeric, true)
-                         : RangeCandidateAtMostKeyPlusOffset(
-                               lo_ahead_key_, key, start_bound_.numeric));
+          const bool ok = boundary.has_value()
+                              ? DateAtOrAfterLimit(lo_ahead_key_, *boundary)
+                              : AtOrAfterLimit(lo_ahead_key_, limit);
           if (ok) {
             lo_idx = lo_ahead_idx_;
             break;
@@ -905,11 +870,19 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
           break;
         }
         std::optional<int64_t> boundary;
+        platform::ExtendedFloat limit{0};
         if (start_bound_.is_interval) {
           ASSIGN_OR_RETURN(int64_t, b,
                            RangeIntervalBoundaryDays(key, ascending_ ? 1 : -1,
                                                      start_bound_.interval));
           boundary = b;
+        } else {
+          limit = ascending_ ? FrameNumericOf(key) + start_bound_.numeric
+                             : FrameNumericOf(key) - start_bound_.numeric;
+          if (std::isnan(limit)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "RANGE offset arithmetic resulted in NaN");
+          }
         }
         while (true) {
           if (!lo_ahead_valid_) {
@@ -922,19 +895,9 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             lo_ahead_idx_ = lo_next_idx_++;
             lo_ahead_valid_ = true;
           }
-          if (lo_ahead_key_.IsNull()) {
-            lo_ahead_valid_ = false;
-            continue;
-          }
-          const bool ok =
-              boundary.has_value()
-                  ? (ascending_ ? lo_ahead_key_.value.int_value >= *boundary
-                                : lo_ahead_key_.value.int_value <= *boundary)
-                  : (ascending_
-                         ? RangeDistanceWithin(lo_ahead_key_, key,
-                                               start_bound_.numeric, false)
-                         : RangeCandidateAtMostKeyPlusOffset(
-                               lo_ahead_key_, key, -start_bound_.numeric));
+          const bool ok = boundary.has_value()
+                              ? DateAtOrAfterLimit(lo_ahead_key_, *boundary)
+                              : AtOrAfterLimit(lo_ahead_key_, limit);
           if (ok) {
             lo_idx = lo_ahead_idx_;
             break;
@@ -958,6 +921,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         break;
       case WindowFrameBoundType::kOffsetFollowing: {
         std::optional<int64_t> boundary;
+        platform::ExtendedFloat limit{0};
         if (end_bound_.is_interval) {
           ASSIGN_OR_RETURN(int64_t, b,
                            RangeIntervalBoundaryDays(key, ascending_ ? 1 : -1,
@@ -971,10 +935,17 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         }
         if (!boundary.has_value() && IsNaNOrderKey(key)) {
           // NaN key: no candidate compares, so window_eval's end bound is
-          // `reached.value_or(peer_end)` = peer_end.  Skip the scan and any
-          // stale hi_last_reached_ carry-over.
+          // peer_end. Skip the scan and any stale hi_last_reached_ carry-over.
           hi_idx = peer_end_;
           break;
+        }
+        if (!boundary.has_value()) {
+          limit = ascending_ ? FrameNumericOf(key) + end_bound_.numeric
+                             : FrameNumericOf(key) - end_bound_.numeric;
+          if (std::isnan(limit)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "RANGE offset arithmetic resulted in NaN");
+          }
         }
         while (true) {
           if (!hi_ahead_valid_) {
@@ -987,31 +958,11 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             hi_ahead_idx_ = hi_next_idx_++;
             hi_ahead_valid_ = true;
           }
-          if (hi_ahead_key_.IsNull()) {
-            if (saw_non_null_in_hi_) {
-              break;
-            }
-            hi_ahead_valid_ = false;
-            continue;
-          }
-          saw_non_null_in_hi_ = true;
-          const bool ok =
-              boundary.has_value()
-                  ? (ascending_ ? hi_ahead_key_.value.int_value <= *boundary
-                                : hi_ahead_key_.value.int_value >= *boundary)
-                  : (ascending_ ? RangeDistanceWithin(hi_ahead_key_, key,
-                                                      end_bound_.numeric, true)
-                                : RangeCandidateAtLeastKeyMinusOffset(
-                                      hi_ahead_key_, key, end_bound_.numeric));
+          const bool ok = boundary.has_value()
+                              ? DateAtOrBeforeLimit(hi_ahead_key_, *boundary)
+                              : AtOrBeforeLimit(hi_ahead_key_, limit);
           if (ok) {
             hi_last_reached_ = hi_ahead_idx_;
-            hi_ahead_valid_ = false;
-            continue;
-          }
-          if (IsNaNOrderKey(hi_ahead_key_)) {
-            // NaN candidate: never satisfies the comparison, but window_eval
-            // scans past it (no early stop), so do not treat it as the end
-            // of the matching run.
             hi_ahead_valid_ = false;
             continue;
           }
@@ -1020,13 +971,12 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         if (hi_last_reached_.has_value()) {
           // NOLINTNEXTLINE(bugprone-optional-value-conversion) deliberate
           hi_idx = *hi_last_reached_;
-        } else if (!end_bound_.is_interval) {
-          hi_idx = peer_end_;
         }
         break;
       }
       case WindowFrameBoundType::kOffsetPreceding: {
         std::optional<int64_t> boundary;
+        platform::ExtendedFloat limit{0};
         if (end_bound_.is_interval) {
           ASSIGN_OR_RETURN(int64_t, b,
                            RangeIntervalBoundaryDays(key, ascending_ ? -1 : 1,
@@ -1043,7 +993,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
                 StatusCode::kInvalidArgument,
                 "RANGE numeric offset requires a numeric order key");
           }
-          if (end_bound_.numeric == 0.0) {
+          if (end_bound_.numeric == static_cast<platform::ExtendedFloat>(0)) {
             hi_idx = peer_end_;
             break;
           }
@@ -1054,6 +1004,14 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
           // semantics (analytic_window_frames.test:2435-2449).
           hi_idx = peer_end_;
           break;
+        }
+        if (!boundary.has_value()) {
+          limit = ascending_ ? FrameNumericOf(key) - end_bound_.numeric
+                             : FrameNumericOf(key) + end_bound_.numeric;
+          if (std::isnan(limit)) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "RANGE offset arithmetic resulted in NaN");
+          }
         }
         while (true) {
           if (!hi_ahead_valid_) {
@@ -1066,45 +1024,11 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
             hi_ahead_idx_ = hi_next_idx_++;
             hi_ahead_valid_ = true;
           }
-          if (hi_ahead_idx_ > k) {
-            break;
-          }
-          if (hi_ahead_key_.IsNull()) {
-            if (saw_non_null_in_hi_) {
-              break;
-            }
-            hi_ahead_valid_ = false;
-            continue;
-          }
-          saw_non_null_in_hi_ = true;
-          bool ok = false;
-          if (boundary.has_value()) {
-            ok = ascending_ ? hi_ahead_key_.value.int_value <= *boundary
-                            : hi_ahead_key_.value.int_value >= *boundary;
-          } else {
-            const double off = end_bound_.numeric;
-            const bool key_int = key.type == ValueType::kInt64;
-            const platform::ExtendedFloat asc_limit =
-                key_int ? FrameNumericOf(key) -
-                              static_cast<platform::ExtendedFloat>(off)
-                        : static_cast<platform::ExtendedFloat>(
-                              NumericValueOf(key) - off);
-            const platform::ExtendedFloat desc_limit =
-                key_int ? FrameNumericOf(key) +
-                              static_cast<platform::ExtendedFloat>(off)
-                        : static_cast<platform::ExtendedFloat>(
-                              NumericValueOf(key) + off);
-            const platform::ExtendedFloat cand = FrameNumericOf(hi_ahead_key_);
-            ok = ascending_ ? (cand <= asc_limit) : (cand >= desc_limit);
-          }
+          const bool ok = boundary.has_value()
+                              ? DateAtOrBeforeLimit(hi_ahead_key_, *boundary)
+                              : AtOrBeforeLimit(hi_ahead_key_, limit);
           if (ok) {
             hi_last_reached_ = hi_ahead_idx_;
-            hi_ahead_valid_ = false;
-            continue;
-          }
-          if (IsNaNOrderKey(hi_ahead_key_)) {
-            // NaN candidate: never satisfies the comparison; window_eval
-            // keeps scanning (no early stop), so do not end the run here.
             hi_ahead_valid_ = false;
             continue;
           }
@@ -1134,9 +1058,50 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
   }
 
  private:
+  bool AtOrAfterLimit(const Value& candidate,
+                      platform::ExtendedFloat limit) const {
+    if (candidate.IsNull()) {
+      return !nulls_first_;
+    }
+    if (IsNaNOrderKey(candidate)) {
+      return !ascending_;
+    }
+    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
+    return ascending_ ? cand >= limit : cand <= limit;
+  }
+
+  bool AtOrBeforeLimit(const Value& candidate,
+                       platform::ExtendedFloat limit) const {
+    if (candidate.IsNull()) {
+      return nulls_first_;
+    }
+    if (IsNaNOrderKey(candidate)) {
+      return ascending_;
+    }
+    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
+    return ascending_ ? cand <= limit : cand >= limit;
+  }
+
+  bool DateAtOrAfterLimit(const Value& candidate, int64_t boundary) const {
+    if (candidate.IsNull()) {
+      return !nulls_first_;
+    }
+    return ascending_ ? candidate.value.int_value >= boundary
+                      : candidate.value.int_value <= boundary;
+  }
+
+  bool DateAtOrBeforeLimit(const Value& candidate, int64_t boundary) const {
+    if (candidate.IsNull()) {
+      return nulls_first_;
+    }
+    return ascending_ ? candidate.value.int_value <= boundary
+                      : candidate.value.int_value >= boundary;
+  }
+
   uint64_t total_rows_{0};
   std::span<const slot_t> order_slots_;
   bool ascending_{true};
+  bool nulls_first_{true};
   RangeBoundSpec start_bound_;
   RangeBoundSpec end_bound_;
 
@@ -1169,7 +1134,6 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool hi_ahead_valid_{false};
   uint64_t hi_ahead_idx_{0};
   Value hi_ahead_key_;
-  bool saw_non_null_in_hi_{false};
   std::optional<uint64_t> hi_last_reached_;
 };
 
@@ -3598,9 +3562,12 @@ class SkewCallStream {
       ASSIGN_OR_RETURN(RangeBoundSpec, espec, ParseRangeBoundSpec(end_b, txn_));
       const bool asc =
           call_.order_by.empty() ? true : call_.order_by[0].ascending;
+      const bool nulls_first =
+          call_.order_by.empty() ? asc
+                                 : call_.order_by[0].nulls_first.value_or(asc);
       range_scanner_ = std::make_unique<RangeFrameScanner>(
-          store_, seg_id_, total_rows_, order_slots_, asc, sspec, espec,
-          std::max<size_t>(4096, budget_bytes_ / 4));
+          store_, seg_id_, total_rows_, order_slots_, asc, nulls_first, sspec,
+          espec, std::max<size_t>(4096, budget_bytes_ / 4));
       RETURN_IF_FAIL(range_scanner_->Open());
 
       if (dynamic_nth) {

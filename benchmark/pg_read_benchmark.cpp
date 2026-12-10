@@ -344,6 +344,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> measuring{false};
   std::atomic<bool> stopping{false};
   std::atomic<uint64_t> completed{0};
+  std::atomic<uint64_t> warmup_errors{0};
   std::atomic<uint64_t> errors{0};
   const std::string query_message = QueryMessage(options.query);
   std::vector<std::thread> clients;
@@ -353,7 +354,7 @@ int main(int argc, char** argv) {
       clients.emplace_back([&] {
         const SocketFd fd = Connect(options);
         if (!IsValidSocketFd(fd)) {
-          errors.fetch_add(1);
+          warmup_errors.fetch_add(1);
           ready.arrive_and_drop();
           return;
         }
@@ -366,7 +367,11 @@ int main(int argc, char** argv) {
           const bool started_in_window = measuring.load();
           bool server_error = false;
           if (!SendAll(fd, query_message)) {
-            errors.fetch_add(1);
+            if (started_in_window || measuring.load()) {
+              errors.fetch_add(1);
+            } else {
+              warmup_errors.fetch_add(1);
+            }
             break;
           }
           const ReadStatus status = ReadUntilReady(
@@ -376,7 +381,11 @@ int main(int argc, char** argv) {
             break;
           }
           if (status != ReadStatus::kReady || server_error) {
-            errors.fetch_add(1);
+            if (started_in_window || measuring.load()) {
+              errors.fetch_add(1);
+            } else {
+              warmup_errors.fetch_add(1);
+            }
             break;
           }
           if (started_in_window && measuring.load()) {
@@ -406,6 +415,7 @@ int main(int argc, char** argv) {
   ready.arrive_and_wait();
   std::this_thread::sleep_for(std::chrono::seconds(options.warmup_seconds));
   completed.store(0);
+  errors.store(0);
   measuring.store(true);
   const auto start = std::chrono::steady_clock::now();
   std::this_thread::sleep_for(
@@ -423,6 +433,7 @@ int main(int argc, char** argv) {
             << "warmup_seconds=" << options.warmup_seconds << '\n'
             << "measurement_seconds=" << options.measurement_seconds << '\n'
             << "completed_queries=" << transactions << '\n'
+            << "warmup_errors=" << warmup_errors.load() << '\n'
             << "errors=" << errors.load() << '\n'
             << "qps=" << static_cast<double>(transactions) / elapsed << '\n';
   if (transactions == 0 && errors.load() == 0) {

@@ -19,6 +19,7 @@
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/columnar_join.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/relational_regression_test.hpp"
 #include "expression/bytecode.hpp"
 #include "table/tlcs_file.hpp"
@@ -1602,6 +1603,109 @@ TEST_F(RelationalRegressionTest, RangePrefilterKeepsResidualsNullsAndBounds) {
       }
     }
     ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(RelationalRegressionTest,
+       StageJitFusedFilterProjectPreservesRowPositions) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{1})));
+  const std::vector<NamedExpression> exprs{
+      NamedExpression("a", ColumnValueExp("a"))};
+  DataChunk input;
+  input.Initialize(schema, 2);
+  input.Append(Row({Value(int64_t{1})}), RowPosition(11, 3));
+  input.Append(Row({Value(int64_t{2})}), RowPosition(22, 4));
+
+  FusedFilterProjectOp op(pred, exprs, std::vector<size_t>{0}, schema, schema);
+  DataChunk output;
+  bool exhausted = false;
+  ASSERT_EQ(op.Process(nullptr, input, &output, &exhausted), Status::kSuccess);
+
+  ASSERT_EQ(output.Size(), 1U);
+  EXPECT_EQ(output.RowAt(0), Row({Value(int64_t{2})}));
+  EXPECT_EQ(output.PositionAt(0), RowPosition(22, 4));
+}
+
+TEST_F(RelationalRegressionTest,
+       RankLimitGuardDoesNotLeakIntoScalarSubqueryRollup) {
+  RelationalRun(*rs_,
+                "CREATE TABLE rank_leak_t (cat INT64, sub INT64, d DOUBLE)");
+  RelationalRun(*rs_,
+                "INSERT INTO rank_leak_t VALUES "
+                "(1,1,10.0),(1,2,30.0),(1,3,20.0),(2,1,5.0),(2,2,7.0)");
+
+  const std::vector<Row> rows =
+      RelationalRun(*rs_,
+                    "SELECT cat, sub, amt, "
+                    "RANK() OVER (PARTITION BY cat ORDER BY amt DESC) AS rnk, "
+                    "(SELECT SUM(amt) FROM (SELECT cat, sub, SUM(d) AS amt "
+                    "FROM rank_leak_t GROUP BY ROLLUP(cat, sub))) AS leak_sum "
+                    "FROM (SELECT cat, sub, SUM(d) AS amt "
+                    "FROM rank_leak_t GROUP BY ROLLUP(cat, sub)) "
+                    "QUALIFY rnk <= 1 ORDER BY cat, amt DESC");
+
+  ASSERT_FALSE(rows.empty());
+  for (const Row& row : rows) {
+    EXPECT_DOUBLE_EQ(row[4].value.double_value, 216.0);
+  }
+}
+
+TEST_F(RelationalRegressionTest,
+       ByNameSetOperationAlignsIntersectSegmentAgainstBackTerm) {
+  const std::vector<Row> valid =
+      RelationalRun(*rs_,
+                    "SELECT 1 AS a, 10 AS b UNION ALL SELECT 2 AS x, 20 AS y "
+                    "INTERSECT DISTINCT BY NAME SELECT 20 AS y, 2 AS x");
+
+  ASSERT_EQ(valid.size(), 2U);
+  EXPECT_EQ(valid[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(valid[1], Row({Value(int64_t{2}), Value(int64_t{20})}));
+
+  TransactionContext ctx = rs_->BeginContext();
+  SqlEngine engine(*rs_);
+  StatusOr<Executor> invalid =
+      engine.Prepare(ctx,
+                     "SELECT 1 AS a, 0 AS b UNION ALL SELECT 2 AS x, 20 AS y "
+                     "INTERSECT DISTINCT BY NAME SELECT 2 AS a, 20 AS b");
+  bool failed = !invalid.HasValue();
+  if (!failed) {
+    Row row;
+    while (invalid.Value()->Next(&row, nullptr)) {
+    }
+    failed = invalid.Value()->GetStatus() != Status::kSuccess;
+  }
+  EXPECT_TRUE(failed);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(RelationalRegressionTest, GroupedHavingUnknownColumnFailsOnEmptyTable) {
+  RelationalRun(
+      *rs_, "CREATE TABLE empty_having_t (id INT64, val INT64, mask INT64)");
+
+  for (std::string_view sql : {
+           "SELECT mgr, SUM(mask) FROM empty_having_t GROUP BY mgr HAVING "
+           "SUM(mask) > 0",
+           "SELECT id, SUM(mask) FROM empty_having_t GROUP BY id HAVING "
+           "SUM(mgr) > 0",
+           "SELECT id, SUM(mask) FROM empty_having_t GROUP BY id HAVING "
+           "mgr > 0",
+           "SELECT SUM(mask) FROM empty_having_t HAVING SUM(mgr) > 0",
+       }) {
+    TransactionContext ctx = rs_->BeginContext();
+    SqlEngine engine(*rs_);
+    StatusOr<Executor> prep = engine.Prepare(ctx, sql);
+    bool failed = !prep.HasValue();
+    if (!failed) {
+      Row row;
+      while (prep.Value()->Next(&row, nullptr)) {
+      }
+      failed = prep.Value()->GetStatus() != Status::kSuccess;
+    }
+    EXPECT_TRUE(failed) << sql;
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 }
 

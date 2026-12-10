@@ -741,8 +741,17 @@ TEST(ExpressionRewriteTest, XorBooleanIdentityRefusesNonBooleanSurvivor) {
 }
 
 TEST(ExpressionRewriteTest, IdempotenceAndAbsorption) {
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Column cx("x", ValueType::kInt64);
+  cx.SetBool(true);
+  Column cy("y", ValueType::kInt64);
+  cy.SetBool(true);
+  Column cz("z", ValueType::kInt64);
+  cz.SetBool(true);
+  const Schema bool_schema("t", {cx, cy, cz});
+  auto rewrite = [&](const Expression& expression) {
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&bool_schema);
+    return rewriter.Rewrite(expression);
   };
   Expression x = ColumnValueExp("x");
   Expression y = ColumnValueExp("y");
@@ -892,8 +901,11 @@ TEST(ExpressionRewriteTest, FloatingIdentitiesKeepResultTypeAndSignedZero) {
 }
 
 TEST(ExpressionRewriteTest, ArithmeticIdentitiesAndDoubleNegation) {
-  auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  const Schema int_schema("t", {Column("x", ValueType::kInt64)});
+  auto rewrite = [&](const Expression& expression) {
+    ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+    rewriter.set_schema(&int_schema);
+    return rewriter.Rewrite(expression);
   };
   Expression x = ColumnValueExp("x");
 
@@ -4223,6 +4235,72 @@ TEST(ExpressionRewriteTest,
   EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(and_like, schema));
   EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(and_starts, schema));
   EXPECT_TRUE(SafeToReduceEvaluationCountWithSchema(not_in, schema));
+}
+
+TEST(ExpressionRewriteTest, StaticallyNonBooleanRejectsNonBoolInt64Columns) {
+  Column bool_col("b", ValueType::kInt64);
+  bool_col.SetBool(true);
+  const Schema schema("t", {Column("i", ValueType::kInt64), bool_col});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  const Expression i = ColumnValueExp("i");
+  const Expression b = ColumnValueExp("b");
+
+  const Expression i_and_i =
+      rewriter.Rewrite(BinaryExpressionExp(i, BinaryOperation::kAnd, i));
+  const Expression not_not_i = rewriter.Rewrite(UnaryExpressionExp(
+      UnaryExpressionExp(i, UnaryOperation::kNot), UnaryOperation::kNot));
+  const Expression i_and_true = rewriter.Rewrite(BinaryExpressionExp(
+      i, BinaryOperation::kAnd, ConstantValueExp(Value(1))));
+  const Expression i_xor_false = rewriter.Rewrite(BinaryExpressionExp(
+      i, BinaryOperation::kXor, ConstantValueExp(Value(0))));
+  const Expression coal = FunctionCallExp("coalesce", {i, i});
+  const Expression coal_and_coal =
+      rewriter.Rewrite(BinaryExpressionExp(coal, BinaryOperation::kAnd, coal));
+  const Expression b_and_b =
+      rewriter.Rewrite(BinaryExpressionExp(b, BinaryOperation::kAnd, b));
+
+  EXPECT_EQ(i_and_i->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_not_i->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(i_and_true->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(i_xor_false->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(coal_and_coal->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(b_and_b->Type(), TypeTag::kColumnValue);
+}
+
+TEST(ExpressionRewriteTest, PreserveNumericIdentityFailsClosedWithoutSchema) {
+  const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  const Expression x = ColumnValueExp("x");
+
+  const Expression add_zero = rewriter.Rewrite(BinaryExpressionExp(
+      x, BinaryOperation::kAdd, ConstantValueExp(Value(0))));
+  const Expression sub_zero = rewriter.Rewrite(BinaryExpressionExp(
+      x, BinaryOperation::kSubtract, ConstantValueExp(Value(0))));
+  const Expression mul_one = rewriter.Rewrite(BinaryExpressionExp(
+      x, BinaryOperation::kMultiply, ConstantValueExp(Value(1))));
+
+  EXPECT_EQ(add_zero->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(sub_zero->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(mul_one->Type(), TypeTag::kBinaryExp);
+}
+
+TEST(ExpressionRewriteTest, CanonicalizeNegativeConstantSkipsConstantLeft) {
+  const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  const Expression sub_ovf = BinaryExpressionExp(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::max())),
+      BinaryOperation::kSubtract, ConstantValueExp(Value(int64_t{-1})));
+  const Expression add_ovf = BinaryExpressionExp(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::min())),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{-1})));
+
+  const Expression rewritten_sub = rewriter.Rewrite(sub_ovf);
+  const Expression rewritten_add = rewriter.Rewrite(add_ovf);
+
+  ASSERT_EQ(rewritten_sub->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rewritten_sub->AsBinaryExpression().Op(),
+            BinaryOperation::kSubtract);
+  ASSERT_EQ(rewritten_add->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rewritten_add->AsBinaryExpression().Op(), BinaryOperation::kAdd);
 }
 
 }  // namespace tinylamb

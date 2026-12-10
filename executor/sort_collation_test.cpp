@@ -30,6 +30,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -724,6 +725,40 @@ TEST(SortCollationTest, MergeAppendFoldsACollatedKey) {
       CiSortKeys(Collate(Name(), "und:ci")));
   EXPECT_EQ(DrainNames(merge),
             (std::vector<std::string>{"apple", "Banana", "Cherry", "date"}));
+}
+
+TEST(SortCollationTest, SortExecutorOrdersUntaggedEnumStringsByEnumRank) {
+  const std::vector<Row> rows{Row({Value("TESTENUM0")}),
+                              Row({Value("TESTENUMNEGATIVE")}),
+                              Row({Value("TESTENUM1")})};
+  auto sort = std::make_shared<SortExecutor>(
+      std::make_shared<ConstantExecutor>(rows), NameSchema(), SortKeys(Name()));
+
+  const std::vector<std::string> names = DrainNames(sort);
+
+  EXPECT_EQ(sort->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(names, (std::vector<std::string>{"TESTENUMNEGATIVE", "TESTENUM0",
+                                             "TESTENUM1"}));
+}
+
+TEST(SortCollationTest, SortAndIncrementalSortPollStatementDeadline) {
+  std::vector<Row> rows;
+  rows.reserve(16);
+  for (int64_t i = 0; i < 16; ++i) {
+    rows.push_back(Row({Value(i), Value("x")}));
+  }
+  auto sort = std::make_shared<SortExecutor>(
+      std::make_shared<ConstantExecutor>(rows), TextSchema(), SortKeys(Key()));
+  auto inc_sort = std::make_shared<IncrementalSortExecutor>(
+      std::make_shared<ConstantExecutor>(rows), TextSchema(), SortKeys(Name()),
+      SortKeys(Key()));
+
+  const Transaction::ScopedThreadStatementDeadline expired(1);
+  DataChunk chunk;
+  EXPECT_EQ(sort->NextBatch(&chunk), 0U);
+  EXPECT_EQ(sort->GetStatus(), Status::kQueryCanceled);
+  EXPECT_EQ(inc_sort->NextBatch(&chunk), 0U);
+  EXPECT_EQ(inc_sort->GetStatus(), Status::kQueryCanceled);
 }
 
 }  // namespace tinylamb

@@ -89,14 +89,27 @@ bool MultiIndexCoveringScan::FillFromImage(Row* values,
 
 void MultiIndexCoveringScan::Build() {
   built_ = true;
+  size_t timeout_poll_counter = 0;
   // The planner orders the participants with the narrowest range first, so
   // the intersection table starts from the smallest side.
   for (size_t i = 0; i < participants_.size(); ++i) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      FailWith(st);
+      return;
+    }
     const Participant& participant = participants_[i];
     IndexScanIterator iter(table_, *participant.index, txn_,
                            participant.begin_key, participant.end_key, true,
                            false, &guards_[i]);
     for (; iter.IsValid(); ++iter) {
+      if ((++timeout_poll_counter & 1023U) == 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          FailWith(st);
+          return;
+        }
+      }
       const RowPosition pos = iter.Position();
       if (!pos.IsValid()) {
         continue;

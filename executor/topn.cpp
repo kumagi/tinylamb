@@ -21,6 +21,7 @@
 #include "page/row_position.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/lstable_bridge.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -106,6 +107,11 @@ Status TopNExecutor::Materialize() {
 
       DataChunk chunk;
       while (source_->NextBatch(&chunk) != 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          FailWith(st);
+          return st;
+        }
         for (size_t i = 0; i < chunk.Size(); ++i) {
           ++input_rows_;
           probe.keys.clear();
@@ -174,6 +180,11 @@ Status TopNExecutor::Materialize() {
     } else {
       DataChunk chunk;
       while (source_->NextBatch(&chunk) != 0) {
+        if (const Status st = Transaction::CheckThreadStatementTimeout();
+            st != Status::kSuccess) {
+          FailWith(st);
+          return st;
+        }
         rows_.reserve(rows_.size() + chunk.Size());
         for (size_t i = 0; i < chunk.Size(); ++i) {
           ++input_rows_;
@@ -667,6 +678,11 @@ Status TopNExecutor::Materialize() {
     DataChunk chunk;
     Candidate candidate;
     while (source_->NextBatch(&chunk) != 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return st;
+      }
       for (size_t i = 0; i < chunk.Size(); ++i) {
         ++input_rows_;
         candidate.sequence = sequence++;
@@ -688,6 +704,11 @@ Status TopNExecutor::Materialize() {
   } else if (!folded) {
     DataChunk chunk;
     while (source_->NextBatch(&chunk) != 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return st;
+      }
       for (size_t i = 0; i < chunk.Size(); ++i) {
         ++input_rows_;
         Candidate candidate{.row = chunk.RowAt(i),

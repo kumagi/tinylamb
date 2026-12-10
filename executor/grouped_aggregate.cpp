@@ -33,6 +33,7 @@
 #include "executor/spill_file.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/collation.hpp"
+#include "transaction/transaction.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -719,6 +720,7 @@ Status HashAggregateExecutor::BuildSerial() {
   DataChunk batch;
   bool partitioning = false;
   while (child_->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     input_rows_ += batch.Size();
     for (size_t row = 0; row < batch.Size(); ++row) {
       const Row image = batch.RowAt(row);
@@ -836,15 +838,22 @@ Status HashAggregateExecutor::BuildParallel() {
       error = std::move(failure);
     }
   };
+  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
   for (size_t w = 0; w < workers; ++w) {
     try {
       threads.emplace_back([&, w] {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         // EXC-SHIM bridge: a child may still surface errors by throwing
         // (Phase 7 removes the last throwing executors); translate them into
         // the Status channel so no exception escapes this executor.
         try {
           DataChunk batch;
           while (true) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              stop_under_lock(st);
+              return;
+            }
             size_t rows = 0;
             {
               std::unique_lock input_guard(input_mutex);
@@ -993,6 +1002,7 @@ Status SortAggregateExecutor::Build() {
   DataChunk batch;
   std::vector<Value> scratch;
   while (sorter_->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     input_rows_ += batch.Size();
     for (size_t row = 0; row < batch.Size(); ++row) {
       const Row image = batch.RowAt(row);
@@ -1110,6 +1120,7 @@ Status StreamAggregateExecutor::Build() {
   DataChunk batch;
   std::vector<Value> scratch;
   while (child_->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     input_rows_ += batch.Size();
     for (size_t row = 0; row < batch.Size(); ++row) {
       const Row image = batch.RowAt(row);

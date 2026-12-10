@@ -552,7 +552,8 @@ void ScanChunk(const PaxChunk& chunk, const Schema& sc, const Fragment& frag,
                const std::vector<slot_t>& needed, uint32_t artifact_index,
                uint64_t generation, ScanState* state) {
   const PaxChunk::Footer& footer = chunk.GetFooter();
-  const uint32_t groups = footer.row_group_count;
+  const uint32_t groups = static_cast<uint32_t>(
+      std::min<size_t>(footer.row_group_count, footer.row_counts.size()));
   if (groups == 0) {
     return;
   }

@@ -33,6 +33,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
@@ -93,6 +94,13 @@ void AppendMemComparableValue(const Value& v, std::string* out) {
     case ValueType::kVarChar: {
       const std::string_view s(v.value.varchar_value.data(),
                                v.value.varchar_value.size());
+      const int rank = EnumRank(s);
+      if (rank >= 0) {
+        out->push_back(static_cast<char>(ValueType::kVarChar));
+        out->append("TESTENUM", 8);
+        out->push_back(static_cast<char>(rank));
+        break;
+      }
       out->push_back(static_cast<char>(ValueType::kVarChar));
       if (s.empty()) {
         out->append(9, '\0');
@@ -754,6 +762,7 @@ Status SortExecutor::Materialize() {
   Status encode_error{Status::kSuccess};
   DataChunk batch;
   while (source_->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     for (size_t i = 0; i < batch.Size(); ++i) {
       Row row = batch.RowAt(i);
       const RowPosition position = batch.PositionAt(i);

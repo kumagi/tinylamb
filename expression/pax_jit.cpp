@@ -14389,6 +14389,22 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
     return false;
   }
 
+  // Stage all emissions until the entire block has been validated and decoded
+  // so a late sub-region/row failure never leaves partial mutations in the
+  // caller's aggregate table (which would be double-counted on fallback).
+  struct StagedEmit {
+    size_t offset;
+    size_t len;
+    uint64_t count;
+  };
+  std::string staged_buf;
+  std::vector<StagedEmit> staged_emits;
+  auto stage_emit = [&](std::string_view key, uint64_t cnt) {
+    const size_t off = staged_buf.size();
+    staged_buf.append(key.data(), key.size());
+    staged_emits.push_back(StagedEmit{off, key.size(), cnt});
+  };
+
   std::vector<uint8_t> null_buf;
   const uint8_t* nulls = nullptr;
   if (has_null) {
@@ -14550,7 +14566,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
         if (!expand_to_buf(codes, clen)) {
           return false;
         }
-        emit_fn(emit_ctx, std::string_view(expand_buf), 1ULL);
+        stage_emit(std::string_view(expand_buf), 1ULL);
         return true;
       };
 
@@ -14815,7 +14831,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
               continue;
             }
             if (contains_plain(estr, elen)) {
-              emit_fn(emit_ctx, std::string_view(estr, elen), 1ULL);
+              stage_emit(std::string_view(estr, elen), 1ULL);
             }
             continue;
           }
@@ -14837,7 +14853,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
               return false;
             }
             if (contains_plain(expand_buf.data(), expand_buf.size())) {
-              emit_fn(emit_ctx, std::string_view(expand_buf), 1ULL);
+              stage_emit(std::string_view(expand_buf), 1ULL);
             }
             continue;
           }
@@ -14999,8 +15015,8 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
         if (tr.lit_len[nseg] > 0) {
           expand_buf.append(tr.lit[nseg], tr.lit_len[nseg]);
         }
-        emit_fn(emit_ctx, std::string_view(expand_buf),
-                static_cast<uint64_t>(slot.cnt));
+        stage_emit(std::string_view(expand_buf),
+                   static_cast<uint64_t>(slot.cnt));
       };
 
       const uint64_t st0 = lit_ops[0].or_m;
@@ -15158,7 +15174,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
             return false;
           }
           if (counts[c] != 0ULL && contains_plain(dp, slen)) {
-            emit_fn(emit_ctx, std::string_view(dp, slen), counts[c]);
+            stage_emit(std::string_view(dp, slen), counts[c]);
           }
           dp += slen;
         }
@@ -15223,7 +15239,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
             }
           }
           if (contains_plain(expand_buf.data(), expand_buf.size())) {
-            emit_fn(emit_ctx, std::string_view(expand_buf), counts[c]);
+            stage_emit(std::string_view(expand_buf), counts[c]);
           }
         }
       } else {
@@ -15344,7 +15360,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
             expand_buf.append(fsst_sym[fc - 1U]);
           }
         }
-        emit_fn(emit_ctx, std::string_view(expand_buf), 1ULL);
+        stage_emit(std::string_view(expand_buf), 1ULL);
       }
     } else if (reg.scheme == PaxChunk::Scheme::kConst) {
       if (reg.Size() < 4) {
@@ -15365,7 +15381,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
           }
         }
         if (cnt > 0) {
-          emit_fn(emit_ctx, std::string_view(cstr, clen), cnt);
+          stage_emit(std::string_view(cstr, clen), cnt);
         }
       }
     } else if (reg.scheme == PaxChunk::Scheme::kDict ||
@@ -15401,7 +15417,7 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
         }
         for (uint32_t c = 0; c < vd.ncodes; ++c) {
           if (code_cnt[c] > 0) {
-            emit_fn(emit_ctx, vd.entries[c], code_cnt[c]);
+            stage_emit(vd.entries[c], code_cnt[c]);
           }
         }
       }
@@ -15410,6 +15426,10 @@ bool PaxCompressedJit::GroupedVarCharContainsCountBlock(
     }
 
     row_base += sub_n;
+  }
+  for (const StagedEmit& e : staged_emits) {
+    emit_fn(emit_ctx, std::string_view(staged_buf.data() + e.offset, e.len),
+            e.count);
   }
   return true;
 }

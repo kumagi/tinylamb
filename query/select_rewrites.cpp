@@ -3406,11 +3406,10 @@ bool FlattenDerivedSources(SelectStatement* outer, TransactionContext& ctx,
   // relational route (Q9 SF1 paired runs: ~2.46s derived vs ~2.93s
   // flattened -- the derived path materializes the filtered core once and
   // the grouped finish reads the small relation).
-  static const bool scalar_functions_cascades = [] {
-    const char* hatch =
-        ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
-    return hatch != nullptr && std::string_view(hatch) == "1";
-  }();
+  const char* hatch =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+  const bool scalar_functions_cascades =
+      hatch != nullptr && std::string_view(hatch) == "1";
   if (scalar_functions_cascades && outer->Sources().size() == 1 &&
       outer->Sources()[0].query != nullptr &&
       FlattenGroupedDerivedJoinCore(outer)) {

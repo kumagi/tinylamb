@@ -45,6 +45,9 @@
 #include "executor/index_scan.hpp"
 #include "executor/insert.hpp"
 #include "executor/late_materialization_join.hpp"
+#include "executor/limit.hpp"
+#include "executor/merge_append.hpp"
+#include "executor/merge_join.hpp"
 #include "executor/minmax_index.hpp"
 #include "executor/parallel_aggregation.hpp"
 #include "executor/parallel_hash_join.hpp"
@@ -52,13 +55,16 @@
 #include "executor/pdqsort.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
+#include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/set_operation.hpp"
 #include "executor/sort.hpp"
 #include "executor/table_sample.hpp"
 #include "executor/topn.hpp"
+#include "executor/unnest.hpp"
 #include "executor/values.hpp"
+#include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -2807,6 +2813,199 @@ TEST(ExecutorExtraTest,
   EXPECT_EQ(counts["sample_dim"], 1U);
   EXPECT_EQ(counts["vs_dim"], 1U);
   EXPECT_EQ(counts["distinct_dim"], 1U);
+}
+
+TEST(ExecutorExtraTest, MergeJoinFullOuterEmptyLeftRecoversPadWidth) {
+  const Schema left_schema(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema right_schema("r", {Column("k", ValueType::kInt64)});
+  const Schema combined = left_schema + right_schema;
+  MergeJoin join(
+      std::make_shared<ConstantExecutor>(std::vector<Row>{}), {0},
+      std::make_shared<ConstantExecutor>(std::vector<Row>{Row({Value(7)})}),
+      {0}, JoinKind::kFullOuter, /*left_width=*/0, /*right_width=*/0,
+      Expression(), combined);
+
+  DataChunk out;
+  ASSERT_EQ(join.NextBatch(&out), 1U);
+  ASSERT_EQ(join.GetStatus(), Status::kSuccess);
+  const Row row = out.RowAt(0);
+  ASSERT_EQ(row.values_.size(), 3U);
+  EXPECT_TRUE(row[0].IsNull());
+  EXPECT_TRUE(row[1].IsNull());
+  EXPECT_EQ(row[2], Value(int64_t{7}));
+}
+
+TEST(ExecutorExtraTest, SelectionSimdStringHandlesTimestampTextSemantics) {
+  const Schema schema("t", {Column("a", ValueType::kVarChar),
+                            Column("b", ValueType::kVarChar)});
+  const std::vector<Row> rows{
+      Row({Value("2024-01-01T10:00:00+09:00"), Value("2024-01-01T01:00:00Z")}),
+      Row({Value("2024-01-01T10:00:00+09:00"), Value("2024-01-01T02:00:00Z")})};
+
+  // Const comparison: 10:00+09 == 01:00Z in instant order, not byte order.
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Expression pred =
+        BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value("2024-01-01T01:00:00Z")));
+    Selection sel(pred, schema, std::move(src));
+    DataChunk out;
+    ASSERT_EQ(sel.NextBatch(&out), 2U);
+    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
+  }
+
+  // Col-col comparison: 10:00+09 == 01:00Z for row 0, and 10:00+09 < 02:00Z for
+  // row 1 (byte order would invert the '<').
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp("a"), BinaryOperation::kLessThan, ColumnValueExp("b"));
+    Selection sel(pred, schema, std::move(src));
+    DataChunk out;
+    ASSERT_EQ(sel.NextBatch(&out), 1U);
+    EXPECT_EQ(sel.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(out.RowAt(0)[1], Value("2024-01-01T02:00:00Z"));
+  }
+}
+
+TEST(ExecutorExtraTest, UnnestExecutorPreservesSpilledRelation) {
+  const std::string name = "unnest_spill_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  TransactionContext tx = db->BeginContext();
+
+  std::vector<Value> elems;
+  elems.reserve(1500);
+  for (int64_t i = 0; i < 1500; ++i) {
+    elems.emplace_back(i);
+  }
+  Expression array_expr =
+      ConstantValueExp(Value::Array(std::move(elems), "INT64"));
+  auto child = std::make_shared<ConstantExecutor>(std::vector<Row>{Row({})});
+  const Schema out_schema("u", {Column("x", ValueType::kInt64)});
+
+  // Tiny query budget forces UnnestValueToRelation's Relation to spill to disk.
+  struct ScopedBudgetReset {
+    size_t previous{QueryMemoryBudget::Global().Limit()};
+    explicit ScopedBudgetReset(size_t bytes) {
+      QueryMemoryBudget::Global().ResetForTest(bytes);
+    }
+    ~ScopedBudgetReset() { QueryMemoryBudget::Global().ResetForTest(previous); }
+  };
+  ScopedBudgetReset tiny_budget(8192);
+  UnnestExecutor unnest(tx, Schema(), child, array_expr, "u", "",
+                        /*left_outer=*/false, out_schema);
+
+  size_t total = 0;
+  DataChunk batch;
+  while (const size_t n = unnest.NextBatch(&batch)) {
+    total += n;
+  }
+
+  EXPECT_EQ(unnest.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(total, 1500U);
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    rows.push_back(Row({Value(i)}));
+  }
+
+  // Selection
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Selection sel(BinaryExpressionExp(ColumnValueExp("k"),
+                                      BinaryOperation::kGreaterThanEquals,
+                                      ConstantValueExp(Value(int64_t{0}))),
+                  schema, std::move(src));
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(sel.NextBatch(&out), 0U);
+    EXPECT_EQ(sel.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // Projection
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    Projection proj({NamedExpression("k", ColumnValueExp("k"))}, schema,
+                    std::move(src));
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(proj.NextBatch(&out), 0U);
+    EXPECT_EQ(proj.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // LimitExecutor
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    LimitExecutor lim(std::move(src), /*limit=*/10, /*offset=*/32);
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(lim.NextBatch(&out), 0U);
+    EXPECT_EQ(lim.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // TopNExecutor
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    TopNExecutor topn(std::move(src), schema,
+                      {TopNExecutor::Key{.expression = ColumnValueExp("k"),
+                                         .ascending = true,
+                                         .nulls_first = std::nullopt}},
+                      /*limit=*/5, /*offset=*/0);
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(topn.NextBatch(&out), 0U);
+    EXPECT_EQ(topn.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // MergeAppendExecutor
+  {
+    auto s1 = std::make_shared<ConstantExecutor>(rows);
+    auto s2 = std::make_shared<ConstantExecutor>(rows);
+    MergeAppendExecutor ma({std::move(s1), std::move(s2)}, {schema, schema},
+                           schema,
+                           {SortExecutor::Key{.expression = ColumnValueExp("k"),
+                                              .ascending = true,
+                                              .nulls_first = std::nullopt}});
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(ma.NextBatch(&out), 0U);
+    EXPECT_EQ(ma.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // ParallelAggregationExecutor (worker deadline inheritance + poll)
+  {
+    auto src = std::make_shared<ConstantExecutor>(rows);
+    ParallelAggregationExecutor pagg(
+        std::move(src), schema,
+        {NamedExpression("c", AggregateExpressionExp(AggregationType::kCount,
+                                                     ColumnValueExp("k")))},
+        /*worker_count=*/2);
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(pagg.NextBatch(&out), 0U);
+    EXPECT_EQ(pagg.GetStatus(), Status::kQueryCanceled);
+  }
+
+  // ZigZagJoin LoadLeft poll (all-NULL left input)
+  {
+    std::vector<Row> null_left(16, Row({Value()}));
+    auto left = std::make_shared<ConstantExecutor>(null_left);
+    auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{});
+    ZigZagJoin zz(
+        std::move(left), {0}, std::move(right), {0}, BinaryOperation::kLessThan,
+        ConstantValueExp(Value(int64_t{1})), schema + schema, schema + schema);
+    const Transaction::ScopedThreadStatementDeadline expired(1);
+    DataChunk out;
+    EXPECT_EQ(zz.NextBatch(&out), 0U);
+    EXPECT_EQ(zz.GetStatus(), Status::kQueryCanceled);
+  }
 }
 
 }  // namespace tinylamb

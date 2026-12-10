@@ -441,9 +441,10 @@ Status BandJoin::Materialize() {
     right_width_ = right_rows_.front().first.values_.size();
   }
   // When one side is empty its row width cannot be inferred from data. Outer
-  // join output_schema still describes both sides, so recover the missing
-  // width before constructing the NULL-padded row.
-  if (IsOuter(kind_) && output_schema_.ColumnCount() > 0) {
+  // and single join output_schema still describe both sides, so recover the
+  // missing width before constructing the NULL-padded row.
+  if ((IsOuter(kind_) || kind_ == JoinKind::kSingle) &&
+      output_schema_.ColumnCount() > 0) {
     const size_t output_width = output_schema_.ColumnCount();
     if (left_width_ == 0 && right_width_ <= output_width) {
       left_width_ = output_width - right_width_;
@@ -527,7 +528,15 @@ Status BandJoin::Materialize() {
 
   const PostingBandSpec posting_spec = CompilePostingBandSpec(key_type);
   have_previous_key = false;
+  size_t timeout_poll_counter = 0;
   for (const auto& left_item : left_rows_) {
+    if ((++timeout_poll_counter & 1023U) == 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        FailWith(st);
+        return st;
+      }
+    }
     Status type_status =
         validate_key_type(left_item.first, left_columns_.front());
     if (type_status != Status::kSuccess) {
@@ -561,6 +570,13 @@ Status BandJoin::Materialize() {
         matched = begin < end;
       } else {
         for (size_t right_index = begin; right_index < end; ++right_index) {
+          if ((++timeout_poll_counter & 1023U) == 0) {
+            if (const Status st = Transaction::CheckThreadStatementTimeout();
+                st != Status::kSuccess) {
+              FailWith(st);
+              return st;
+            }
+          }
           const size_t row_index = right_keys_[right_index].row_index;
           if (!posting_spec.covers_all_conjuncts) {
             StatusOr<bool> passes =

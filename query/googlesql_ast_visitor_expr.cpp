@@ -5621,11 +5621,10 @@ bool NeedsRelationalEvaluation(
           return true;
         }
       }
-      static const bool scalar_functions_cascades = [] {
-        const char* hatch =
-            ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
-        return hatch != nullptr && std::string_view(hatch) == "1";
-      }();
+      const char* hatch =
+          ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+      const bool scalar_functions_cascades =
+          hatch != nullptr && std::string_view(hatch) == "1";
       return !scalar_functions_cascades;
     }
     case TypeTag::kWindowFunctionExp:

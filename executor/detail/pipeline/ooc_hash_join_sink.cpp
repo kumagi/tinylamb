@@ -3323,15 +3323,21 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
       join_ctx_->reduced_probe_store != nullptr) {
     RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ResetCursor());
   } else {
-    if (join_ctx_->semi_intake_completed && join_ctx_->semi_probe_rescan) {
+    const bool needs_reset =
+        probe_stream_opened_ ||
+        (join_ctx_->semi_intake_completed && join_ctx_->semi_probe_rescan);
+    if (needs_reset) {
       if (probe_source_ == nullptr || !probe_source_->CanReset()) {
         return StatusError(
             StatusCode::kRuntimeError,
-            "semi-reduction rescan probe source is not resettable");
+            probe_stream_opened_
+                ? "cannot retry hash probe open: probe source is not resettable"
+                : "semi-reduction rescan probe source is not resettable");
       }
       RETURN_IF_FAIL(probe_source_->Reset(ctx));
     }
     if (probe_source_) {
+      probe_stream_opened_ = true;
       RETURN_IF_FAIL(probe_source_->Open(ctx));
     }
     for (const auto& op : probe_ops_) {

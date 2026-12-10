@@ -1845,6 +1845,24 @@ Status ParseDirGroupBody(std::span<const uint8_t> raw, uint32_t block_count,
       return StatusError(StatusCode::kCorrupt, "tlcs dir group pid truncated");
     }
   }
+  if (block_count > 0) {
+    if (pids_out->front() != meta.first_pid ||
+        pids_out->back() != meta.last_pid) {
+      return StatusError(StatusCode::kCorrupt,
+                         "tlcs dir group first/last pid mismatch");
+    }
+    for (uint32_t i = 0; i < block_count; ++i) {
+      const page_id_t p = (*pids_out)[i];
+      if (p < meta.min_pid || p > meta.max_pid) {
+        return StatusError(StatusCode::kCorrupt,
+                           "tlcs dir group pid outside min/max metadata");
+      }
+      if (meta.pids_monotonic && i > 0 && p <= (*pids_out)[i - 1]) {
+        return StatusError(StatusCode::kCorrupt,
+                           "tlcs dir group pids not strictly monotonic");
+      }
+    }
+  }
   size_t dpos = 0;
   blocks_out->resize(block_count);
   for (uint32_t bi = 0; bi < block_count; ++bi) {
@@ -3486,6 +3504,23 @@ Status TlcsFile::LoadDirGroupPids(uint32_t group_idx,
       return StatusError(StatusCode::kCorrupt, "tlcs pid span truncated");
     }
   }
+  if (gm.block_count > 0) {
+    if (pids_out->front() != gm.first_pid || pids_out->back() != gm.last_pid) {
+      return StatusError(StatusCode::kCorrupt,
+                         "tlcs dir group first/last pid mismatch");
+    }
+    for (uint32_t i = 0; i < gm.block_count; ++i) {
+      const page_id_t p = (*pids_out)[i];
+      if (p < gm.min_pid || p > gm.max_pid) {
+        return StatusError(StatusCode::kCorrupt,
+                           "tlcs dir group pid outside min/max metadata");
+      }
+      if (gm.pids_monotonic && i > 0 && p <= (*pids_out)[i - 1]) {
+        return StatusError(StatusCode::kCorrupt,
+                           "tlcs dir group pids not strictly monotonic");
+      }
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -3529,9 +3564,12 @@ bool TlcsFile::TryBuildPidIndex() const noexcept {
       }
       for (const page_id_t pid : pids) {
         if (use_flat) {
-          if (pid < flat.size() &&
-              flat[pid] == LSTableStore::kInvalidBlockIndex) {
-            flat[pid] = bidx;
+          if (pid < flat.size()) {
+            if (flat[pid] == LSTableStore::kInvalidBlockIndex) {
+              flat[pid] = bidx;
+            }
+          } else {
+            map.emplace(pid, bidx);
           }
         } else {
           map.emplace(pid, bidx);  // first occurrence wins, as in the scan.

@@ -51,8 +51,8 @@ class Encoder {
   Encoder& operator<<(ValueType v);
   Encoder& operator<<(bool v);
 
-  // A format error stops further writes. The record must be discarded on
-  // failure. Stream I/O errors are reported separately by the ostream.
+  // A format error or output stream failure stops further writes. The record
+  // must be discarded on failure.
   void SetFormatError(const char* msg) noexcept {
     if (format_error_ == nullptr) {
       format_error_ = msg;
@@ -62,12 +62,15 @@ class Encoder {
     if (format_error_ != nullptr) {
       return StatusError(StatusCode::kTooBigData, format_error_);
     }
+    if (stream_failed_ || (os_ != nullptr && os_->fail())) {
+      return StatusError(StatusCode::kIOError, "encoder output stream failed");
+    }
     return Status::kSuccess;
   }
 
   template <typename T>
   Encoder& operator<<(const std::vector<T>& vec) {
-    if (format_error_ != nullptr) {
+    if (format_error_ != nullptr || stream_failed_) {
       return *this;
     }
     const uint64_t size = vec.size();
@@ -78,7 +81,7 @@ class Encoder {
     *this << size;
     for (const auto& elm : vec) {
       *this << elm;
-      if (format_error_ != nullptr) {
+      if (format_error_ != nullptr || stream_failed_) {
         break;
       }
     }
@@ -93,18 +96,26 @@ class Encoder {
 
  private:
   void Write(const char* data, size_t size) {
-    if (format_error_ != nullptr) {
+    if (format_error_ != nullptr || stream_failed_) {
       return;
     }
     if (bytes_ != nullptr) {
       bytes_->append(data, size);
     } else {
+      if (os_->fail()) {
+        stream_failed_ = true;
+        return;
+      }
       os_->write(data, static_cast<std::streamsize>(size));
+      if (os_->fail()) {
+        stream_failed_ = true;
+      }
     }
   }
   std::ostream* os_{nullptr};
   std::string* bytes_{nullptr};
   const char* format_error_{nullptr};
+  bool stream_failed_{false};
 };
 
 template <typename T>

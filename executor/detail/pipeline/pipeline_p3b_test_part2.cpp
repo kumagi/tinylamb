@@ -6776,5 +6776,253 @@ TEST(PipelineP3bTest,
   db->DeleteAll();
 }
 
+TEST(PipelineP3bTest, AdaptiveHashProbeOpenRetryResetsProbeSource) {
+  auto db_or = Database::Create("p3b_probe_retry_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  const Schema s("s", {Column("k", ValueType::kInt64),
+                       Column("pad", ValueType::kVarChar)});
+  const std::string pad(256, 'p');
+  std::vector<Row> build_rows;
+  std::vector<Row> probe_rows;
+  for (int64_t i = 0; i < 40; ++i) {
+    build_rows.push_back(Row({Value(i), Value(std::string(pad))}));
+    probe_rows.push_back(Row({Value(i), Value(std::string(pad))}));
+  }
+
+  class FailOnceResettableSource final : public PipelineSource {
+   public:
+    explicit FailOnceResettableSource(std::vector<Row> rows, Schema schema)
+        : rows_(std::move(rows)), schema_(std::move(schema)) {}
+
+    Status Open(PipelineContext*) override { return Status::kSuccess; }
+    bool CanReset() const noexcept override { return true; }
+    Status Reset(PipelineContext*) override {
+      pos_ = 0;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                             size_t max_rows) override {
+      out->Reset(schema_);
+      if (pos_ >= rows_.size()) {
+        return false;
+      }
+      if (!failed_once_ && pos_ >= 10) {
+        failed_once_ = true;
+        return StatusError(StatusCode::kIOError, "injected probe failure");
+      }
+      const size_t n =
+          std::min<size_t>({max_rows, size_t{10}, rows_.size() - pos_});
+      for (size_t i = 0; i < n; ++i) {
+        out->Append(rows_[pos_++]);
+      }
+      return true;
+    }
+    std::string Describe() const override { return "FailOnce"; }
+    void Explain(std::ostream& o, int) const override { o << "FailOnce"; }
+
+   private:
+    std::vector<Row> rows_;
+    Schema schema_;
+    size_t pos_{0};
+    bool failed_once_{false};
+  };
+
+  const TestKnobsGuard budget(8192, /*always_spill=*/true);
+  OocHashJoinSpec spec;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.left_schema = s;
+  spec.right_schema = s;
+  spec.kind = JoinKind::kInner;
+  spec.key_null_safe = {false};
+  spec.build_left = false;
+  auto jctx = std::make_shared<OocHashJoinContext>(spec);
+
+  TransactionContext txn = db->BeginContext();
+  PipelineContext pctx(&txn, QueryMemoryGrant{}, 8192, {});
+  OocHashBuildSink build_sink(jctx, "RetryBuild");
+  ASSERT_EQ(build_sink.Init(&pctx, 1), Status::kSuccess);
+  DataChunk bchunk(s, build_rows.size());
+  for (const Row& r : build_rows) {
+    bchunk.Append(r);
+  }
+  ASSERT_EQ(build_sink.Consume(&pctx, 0, bchunk), Status::kSuccess);
+  ASSERT_EQ(build_sink.Finalize(&pctx).GetStatus(), Status::kSuccess);
+  ASSERT_TRUE(jctx->spilled);
+
+  auto probe_src = std::make_shared<FailOnceResettableSource>(probe_rows, s);
+  OocAdaptiveHashProbeSource join_src(jctx, probe_src, {}, "RetryProbe");
+
+  // First Open fails mid-way through PrepareGracePartitions after pulling the
+  // first 10 probe rows.
+  EXPECT_EQ(join_src.Open(&pctx), Status::kIOError);
+
+  // Retry Open must reset probe_src so the prefix 0..9 is not lost.
+  ASSERT_EQ(join_src.Open(&pctx), Status::kSuccess);
+  DataChunk out;
+  size_t total = 0;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, join_src.NextBatch(&pctx, &out, 32));
+    if (!got) {
+      break;
+    }
+    total += out.Size();
+  }
+
+  EXPECT_EQ(total, 40U);
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, OocApplyDoesNotCacheVolatileInnerSubquery) {
+  auto db_or = Database::Create("p3b_volatile_apply_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  SqlEngine eng(*db);
+  {
+    TransactionContext setup = db->BeginContext();
+    auto ct = eng.Execute(setup, "CREATE TABLE tv (a INT64)");
+    ASSERT_TRUE(ct.HasValue()) << eng.LastError();
+    ct.Value().Drain();
+    auto ins = eng.Execute(
+        setup, "INSERT INTO tv VALUES (1),(1),(1),(1),(1),(1),(1),(1)");
+    ASSERT_TRUE(ins.HasValue()) << eng.LastError();
+    EXPECT_EQ(ins.Value().AffectedRows(), 8);
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  auto res = eng.Execute(
+      ro,
+      "SELECT a, s.r FROM tv, "
+      "LATERAL (SELECT CAST(RAND() * 1000000000 AS INT64) AS r) AS s");
+  ASSERT_TRUE(res.HasValue()) << eng.LastError();
+  const auto rows = res.Value().Collect();
+  ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 8U);
+
+  std::unordered_set<int64_t> distinct_r;
+  for (const Row& r : rows) {
+    distinct_r.insert(r[1].value.int_value);
+  }
+  EXPECT_GT(distinct_r.size(), 1U);
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, OocWindowRangeRespectsNullsFirstAndPrecision) {
+  auto db_or = Database::Create("p3b_win_range_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  SqlEngine eng(*db);
+  {
+    TransactionContext setup = db->BeginContext();
+    auto ct1 = eng.Execute(
+        setup, "CREATE TABLE wr (g INT64, o INT64, uf DOUBLE, x INT64)");
+    ASSERT_TRUE(ct1.HasValue()) << eng.LastError();
+    ct1.Value().Drain();
+    std::string sql = "INSERT INTO wr VALUES ";
+    for (int i = 0; i < 30; ++i) {
+      if (i > 0) {
+        sql += ",";
+      }
+      const std::string o_str = (i % 10 == 0) ? "NULL" : std::to_string(i % 5);
+      const std::string uf_str =
+          (i % 10 == 0) ? "CAST('NaN' AS DOUBLE)" : std::to_string(i % 5);
+      sql += "(1," + o_str + "," + uf_str + ",10)";
+    }
+    auto ins1 = eng.Execute(setup, sql);
+    ASSERT_TRUE(ins1.HasValue()) << eng.LastError();
+    EXPECT_EQ(ins1.Value().AffectedRows(), 30);
+
+    auto ct2 =
+        eng.Execute(setup, "CREATE TABLE wp (g INT64, k INT64, x INT64)");
+    ASSERT_TRUE(ct2.HasValue()) << eng.LastError();
+    ct2.Value().Drain();
+    auto ins2 = eng.Execute(setup,
+                            "INSERT INTO wp VALUES "
+                            "(1, 0, 1), (1, 1, 1), (1, 9007199254740993, 1)");
+    ASSERT_TRUE(ins2.HasValue()) << eng.LastError();
+    EXPECT_EQ(ins2.Value().AffectedRows(), 3);
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  const TestKnobsGuard budget(8192, /*always_spill=*/true);
+  TransactionContext ro = db->BeginReadOnlyContext();
+
+  // #39674: ASC NULLS LAST + FOLLOWING past all finite keys includes NULL run.
+  {
+    auto res = eng.Execute(
+        ro,
+        "SELECT o, s FROM ("
+        "SELECT o, SUM(x) OVER (PARTITION BY g ORDER BY o ASC NULLS LAST "
+        "RANGE BETWEEN 100 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM wr"
+        ") WHERE o IS NOT NULL");
+    ASSERT_TRUE(res.HasValue()) << eng.LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 27U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1], Value(int64_t{30}));
+    }
+  }
+
+  // #39674: DESC + FOLLOWING past all finite keys includes NaN run.
+  {
+    auto res = eng.Execute(
+        ro,
+        "SELECT uf, s FROM ("
+        "SELECT uf, SUM(x) OVER (PARTITION BY g ORDER BY uf DESC "
+        "RANGE BETWEEN 10000.0 FOLLOWING AND UNBOUNDED FOLLOWING) AS s FROM wr"
+        ") WHERE NOT IS_NAN(uf)");
+    ASSERT_TRUE(res.HasValue()) << eng.LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 27U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1], Value(int64_t{30}));
+    }
+  }
+
+  // #39674: ASC NULLS FIRST + UNBOUNDED PRECEDING AND 10 PRECEDING -> NULL run.
+  {
+    auto res = eng.Execute(
+        ro,
+        "SELECT o, s FROM ("
+        "SELECT o, SUM(x) OVER (PARTITION BY g ORDER BY o ASC NULLS FIRST "
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND 10 PRECEDING) AS s FROM wr"
+        ") WHERE o IS NOT NULL");
+    ASSERT_TRUE(res.HasValue()) << eng.LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 27U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1], Value(int64_t{30}));
+    }
+  }
+
+  // #39675: RANGE offset 2^53+1 keeps full precision (includes k=0).
+  {
+    auto res = eng.Execute(
+        ro,
+        "SELECT k, COUNT(x) OVER (PARTITION BY g ORDER BY k "
+        "RANGE BETWEEN 9007199254740993 PRECEDING AND CURRENT ROW) AS c "
+        "FROM wp ORDER BY k");
+    ASSERT_TRUE(res.HasValue()) << eng.LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[2][0], Value(int64_t{9007199254740993LL}));
+    EXPECT_EQ(rows[2][1], Value(int64_t{3}));
+  }
+
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

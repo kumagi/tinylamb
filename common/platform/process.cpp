@@ -42,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -144,14 +145,31 @@ int GetPid() {
 #endif
 }
 
-const char* GetEnv(const char* name) {
+std::optional<std::string> GetEnvString(const char* name) {
   if (name == nullptr) {
-    return nullptr;
+    return std::nullopt;
   }
   std::scoped_lock lock(ProcessEnvironmentMutex());
-  // Project environment reads and writes go through this lock. The pointer
-  // follows getenv's lifetime and must not be retained across SetEnv calls.
-  return std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+  const char* raw = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+  if (raw == nullptr) {
+    return std::nullopt;
+  }
+  return std::string(raw);
+}
+
+const char* GetEnv(const char* name) {
+  std::optional<std::string> value = GetEnvString(name);
+  if (!value.has_value()) {
+    return nullptr;
+  }
+  // Keep a per-thread, per-key copy so concurrent SetEnv/UnsetEnv on another
+  // thread cannot free the string while the caller still holds the pointer.
+  // std::unordered_map guarantees node/reference stability across inserts of
+  // other keys.
+  thread_local std::unordered_map<std::string, std::string> tl_env_cache;
+  auto& slot = tl_env_cache[name];
+  slot = std::move(*value);
+  return slot.c_str();
 }
 
 std::string StrError(int error) {

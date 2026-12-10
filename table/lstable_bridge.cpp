@@ -2929,9 +2929,17 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
        gbudget.ColumnarUsed() <= lazy_cache_cap - decoded->charged_bytes);
   auto charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
-  const bool budgeted = allow_permanent_cache &&
-                        (decoded->charged_bytes == 0 ||
-                         charge->TryAddWithReclaim(decoded->charged_bytes));
+  bool budgeted = allow_permanent_cache &&
+                  (decoded->charged_bytes == 0 ||
+                   charge->TryAddWithReclaim(decoded->charged_bytes));
+  // Re-check the lazy permanent-cache cap after the atomic reservation to
+  // close the TOCTOU window where concurrent resolvers all pass the pre-check
+  // and collectively push permanent lazy_owners past half of the columnar pool.
+  if (budgeted && transient_out != nullptr && lazy_cache_cap > 0 &&
+      decoded->charged_bytes > 0 && gbudget.ColumnarUsed() > lazy_cache_cap) {
+    charge.reset();
+    budgeted = false;
+  }
   if (budgeted) {
     decoded->memory_charge = std::move(charge);
     std::scoped_lock lk(

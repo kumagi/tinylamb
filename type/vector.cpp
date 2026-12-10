@@ -682,7 +682,12 @@ Status SplitVectorBlock::WriteToFile(
                        "SplitVectorBlock::WriteToFile row_keys size mismatch");
   }
   const std::string tmp_path = path + ".tmp";
-  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  const int fd = platform::OpenFile(
+      tmp_path,
+      platform::OpenFlags{.mode = platform::OpenMode::kReadWrite,
+                          .create = true,
+                          .truncate = true},
+      0644);
   if (fd < 0) {
     return StatusError(StatusCode::kIOError,
                        "failed to open split vector file for writing");
@@ -802,14 +807,15 @@ SplitVectorFileReader& SplitVectorFileReader::operator=(
 
 StatusOr<uint64_t> SplitVectorFileReader::ReadCheckpointLSN(
     const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY);
+  const int fd = platform::OpenFile(
+      path, platform::OpenFlags{.mode = platform::OpenMode::kReadOnly});
   if (fd < 0) {
     return StatusError(StatusCode::kNotExists,
                        "split vector file not found: " + path);
   }
   SplitFileHeader hdr{};
   const Status st = PreadAllFd(fd, &hdr, sizeof(hdr), 0);
-  ::close(fd);
+  platform::ReleaseFile(fd);
   RETURN_IF_FAIL(st);
   if (hdr.magic != kFormatMagic || hdr.version != kFormatVersion ||
       hdr.dim == 0 || hdr.dim > kMaxVectorDimension) {
@@ -820,7 +826,8 @@ StatusOr<uint64_t> SplitVectorFileReader::ReadCheckpointLSN(
 
 StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
     const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY);
+  const int fd = platform::OpenFile(
+      path, platform::OpenFlags{.mode = platform::OpenMode::kReadOnly});
   if (fd < 0) {
     return StatusError(StatusCode::kNotExists,
                        "split vector file not found: " + path);

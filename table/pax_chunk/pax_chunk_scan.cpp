@@ -7104,6 +7104,28 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           const uint64_t cks =
               (n + kDeltaCheckpointEvery - 1) / kDeltaCheckpointEvery;
           region_need = 8 + (8 * cks) + (((n > 0 ? (n - 1) * prm : 0) + 7) / 8);
+          if (region_need > have) {
+            trace(84, region_need);
+            return w;
+          }
+          if (n > 0) {
+            uint64_t v = rd(off, 8);
+            if (rd(off + 8, 8) != v) {
+              trace(84, v);
+              return w;
+            }
+            const char* packed = b.data() + off + 8 + (8 * cks);
+            for (uint64_t j = 1; j < n; ++j) {
+              v += UnpackBitAt(packed, (j - 1) * prm, static_cast<int>(prm));
+              if (j % kDeltaCheckpointEvery == 0) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(off + 8 + (blk * 8), 8) != v) {
+                  trace(84, blk);
+                  return w;
+                }
+              }
+            }
+          }
           break;
         }
         case 6:  // BITMAP: [tv 8B][fv 8B][ceil(n/8) bitmap]
@@ -7400,6 +7422,67 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           region_need = 2 + (ncp * 20) + 1;
+          // Replay the Rice stream to verify every checkpoint (v, d1, bit_off)
+          // matches the linear bulk decode.
+          if (n > 1) {
+            const uint64_t offs_off = off + 2 + (ncp * 16);
+            if (rd(offs_off, 4) != 0) {
+              trace(97, rd(offs_off, 4));
+              return w;
+            }
+            const char* stream = b.data() + k_off + 1;
+            const uint64_t stream_bytes = (off + have) - (k_off + 1);
+            const uint64_t stream_bits = stream_bytes * 8;
+            BitReader br(stream, stream + stream_bytes);
+            uint64_t bit_pos = 0;
+            uint64_t v = rd(off + 2, 8);
+            uint64_t d1 = rd(off + 10, 8);
+            const int rk = static_cast<int>(prm);
+            for (uint64_t j = 1; j < n; ++j) {
+              if (j % kDeltaCheckpointEvery == 1 && j > 1) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(offs_off + (blk * 4), 4) != bit_pos) {
+                  trace(97, bit_pos);
+                  return w;
+                }
+              }
+              uint64_t q = 0;
+              while (true) {
+                if (bit_pos >= stream_bits) {
+                  trace(97, bit_pos);
+                  return w;
+                }
+                ++bit_pos;
+                if (br.get1() == 0) {
+                  break;
+                }
+                if (++q > kRiceQMax) {
+                  trace(97, q);
+                  return w;
+                }
+              }
+              uint64_t rem = 0;
+              if (rk > 0) {
+                if (bit_pos + static_cast<uint64_t>(rk) > stream_bits) {
+                  trace(97, bit_pos);
+                  return w;
+                }
+                rem = br.get(rk);
+                bit_pos += static_cast<uint64_t>(rk);
+              }
+              const uint64_t zz = (rk >= 64) ? rem : ((q << rk) | rem);
+              d1 += (zz >> 1) ^ (0ULL - (zz & 1ULL));
+              v += d1;
+              if (j % kDeltaCheckpointEvery == 0) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(off + 2 + (blk * 16), 8) != v ||
+                    rd(off + 2 + (blk * 16) + 8, 8) != d1) {
+                  trace(97, blk);
+                  return w;
+                }
+              }
+            }
+          }
           break;
         }
         case 18:  // Chimp: [first 8B][bitstream], self-delimiting like Gorilla
@@ -7421,6 +7504,58 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           region_need = 2 + (ncp * 12);
+          if (region_need > have) {
+            trace(98, region_need);
+            return w;
+          }
+          // Replay LEB128 deltas to pin every checkpoint value and byte offset.
+          if (n > 1) {
+            const uint64_t offs_off = off + 2 + (ncp * 8);
+            const uint64_t base_off = off + 2 + (ncp * 12);
+            if (base_off + 1 > off + have || rd(offs_off, 4) != 1) {
+              trace(98, base_off);
+              return w;
+            }
+            uint64_t v = rd(off + 2, 8);
+            uint64_t pos = 1;  // deltas[0] placeholder byte
+            const uint64_t stream_len = (off + have) - base_off;
+            for (uint64_t j = 1; j < n; ++j) {
+              if (j % kDeltaCheckpointEvery == 1 && j > 1) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(offs_off + (blk * 4), 4) != pos) {
+                  trace(98, pos);
+                  return w;
+                }
+              }
+              uint64_t z = 0;
+              bool done = false;
+              for (int bi = 0; bi < 10; ++bi) {
+                if (pos >= stream_len) {
+                  trace(98, pos);
+                  return w;
+                }
+                const auto byte =
+                    static_cast<uint8_t>(b.data()[base_off + pos++]);
+                z |= static_cast<uint64_t>(byte & 0x7FU) << (bi * 7);
+                if ((byte & 0x80U) == 0) {
+                  done = true;
+                  break;
+                }
+              }
+              if (!done) {
+                trace(98, pos);
+                return w;
+              }
+              v += (z >> 1) ^ (0ULL - (z & 1ULL));
+              if (j % kDeltaCheckpointEvery == 0) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(off + 2 + (blk * 8), 8) != v) {
+                  trace(98, blk);
+                  return w;
+                }
+              }
+            }
+          }
           break;
         }
         case 20: {  // ALP: [exp u8][backend u8][nexc u16][exc 10B x][inner]
@@ -7545,6 +7680,51 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
               return w;
             }
             prev_ro = ro;
+          }
+          // Walk the entry stream to pin every restart offset to its exact
+          // entry boundary (with plen == 0) and, when the sorted flag (bit 15)
+          // is set, verify the decoded strings are non-decreasing.
+          if (region_need > have) {
+            trace(100, region_need);
+            return w;
+          }
+          {
+            const bool sorted_flag = (prm & 0x8000U) != 0;
+            const char* fstream = b.data() + off + 6 + (nrestart * 4);
+            uint64_t fpos = 0;
+            std::string cur_s;
+            std::string prev_s;
+            for (uint64_t i = 0; i < n; ++i) {
+              if (i % re == 0) {
+                const uint64_t ridx = i / re;
+                if (rd(off + 6 + (ridx * 4), 4) != fpos) {
+                  trace(100, fpos);
+                  return w;
+                }
+              }
+              if (fpos + 4 > stream_len) {
+                trace(100, fpos);
+                return w;
+              }
+              const uint32_t hdr = ReadBE32(fstream + fpos);
+              const uint32_t plen = hdr >> 16;
+              const uint32_t slen = hdr & 0xFFFFU;
+              if ((i % re == 0 && plen != 0) || plen > cur_s.size() ||
+                  slen > stream_len - fpos - 4) {
+                trace(100, hdr);
+                return w;
+              }
+              if (sorted_flag && i > 0) {
+                prev_s = cur_s;
+              }
+              cur_s.resize(plen);
+              cur_s.append(fstream + fpos + 4, slen);
+              if (sorted_flag && i > 0 && cur_s < prev_s) {
+                trace(100, i);
+                return w;
+              }
+              fpos += 4 + slen;
+            }
           }
           break;
         }
@@ -8099,6 +8279,24 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
           }
           region_need =
               2 + (ncp * 8) + 1 + (((n > 0 ? (n - 1) * prm : 0) + 7) / 8);
+          if (region_need > have) {
+            trace(109, region_need);
+            return w;
+          }
+          if (n > 0) {
+            uint64_t x = rd(off + 2, 8);
+            const char* packed = b.data() + off + 2 + (ncp * 8) + 1;
+            for (uint64_t j = 1; j < n; ++j) {
+              x ^= UnpackBitAt(packed, (j - 1) * prm, static_cast<int>(prm));
+              if (j % kDeltaCheckpointEvery == 0) {
+                const uint64_t blk = j / kDeltaCheckpointEvery;
+                if (rd(off + 2 + (blk * 8), 8) != x) {
+                  trace(109, blk);
+                  return w;
+                }
+              }
+            }
+          }
           break;
         }
         case 32:    // GORILLA-C: [ncp u16][ckpts ncp x 8B]
@@ -8138,6 +8336,108 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
                 return w;
               }
               prev_bit = ob;
+            }
+            // Pin ck[0] == first and replay the bitstream to verify every
+            // checkpoint value and resume bit offset matches bulk decode.
+            const uint64_t first_val = rd(offs_off + (ncp * 4), 8);
+            if (rd(off + 2, 8) != first_val) {
+              trace(110, first_val);
+              return w;
+            }
+            const char* gstream = b.data() + off + tbl;
+            BitReader br(gstream, b.data() + off + have);
+            uint64_t bit_pos = 0;
+            uint64_t prev = first_val;
+            int prev_lz = 0;
+            int prev_tz = 64;
+            for (uint64_t i = 1; i < n; ++i) {
+              if (i % kDeltaCheckpointEvery == 1 && i > 1) {
+                const uint64_t blk = i / kDeltaCheckpointEvery;
+                if (rd(offs_off + (blk * 4), 4) != bit_pos) {
+                  trace(110, bit_pos);
+                  return w;
+                }
+              }
+              if (scheme == 32) {
+                if (bit_pos >= stream_bits) {
+                  trace(110, bit_pos);
+                  return w;
+                }
+                ++bit_pos;
+                if (br.get1() != 0) {
+                  if (bit_pos + 11 > stream_bits) {
+                    trace(110, bit_pos);
+                    return w;
+                  }
+                  const int lz = static_cast<int>(br.get(5));
+                  const int tz = static_cast<int>(br.get(6));
+                  bit_pos += 11;
+                  int mw = std::clamp(64 - lz - tz, 0, 64);
+                  if (bit_pos + static_cast<uint64_t>(mw) > stream_bits) {
+                    trace(110, bit_pos);
+                    return w;
+                  }
+                  const uint64_t m = br.get(mw);
+                  bit_pos += static_cast<uint64_t>(mw);
+                  prev ^= (mw >= 64 ? m : (m << tz));
+                }
+              } else {
+                if (bit_pos >= stream_bits) {
+                  trace(110, bit_pos);
+                  return w;
+                }
+                ++bit_pos;
+                if (br.get1() == 0) {
+                  // identical
+                } else {
+                  if (bit_pos >= stream_bits) {
+                    trace(110, bit_pos);
+                    return w;
+                  }
+                  ++bit_pos;
+                  if (br.get1() == 0) {
+                    const int width = 64 - prev_lz - prev_tz;
+                    if (width > 0 && width <= 64) {
+                      if (bit_pos + static_cast<uint64_t>(width) >
+                          stream_bits) {
+                        trace(110, bit_pos);
+                        return w;
+                      }
+                      uint64_t m = 0;
+                      for (int t = 0; t < width; ++t) {
+                        m = (m << 1) | static_cast<uint64_t>(br.get1());
+                      }
+                      bit_pos += static_cast<uint64_t>(width);
+                      prev ^= (m << prev_tz);
+                    }
+                  } else {
+                    if (bit_pos + 11 > stream_bits) {
+                      trace(110, bit_pos);
+                      return w;
+                    }
+                    const int lz = static_cast<int>(br.get(5));
+                    const int tz = static_cast<int>(br.get(6));
+                    bit_pos += 11;
+                    int mw = std::clamp(64 - lz - tz, 0, 64);
+                    if (bit_pos + static_cast<uint64_t>(mw) > stream_bits) {
+                      trace(110, bit_pos);
+                      return w;
+                    }
+                    const uint64_t m = br.get(mw);
+                    bit_pos += static_cast<uint64_t>(mw);
+                    prev ^= (mw >= 64 ? m : (m << tz));
+                    prev_lz = lz;
+                    prev_tz = tz;
+                  }
+                }
+              }
+              if (i % kDeltaCheckpointEvery == 0) {
+                const uint64_t blk = i / kDeltaCheckpointEvery;
+                if (rd(off + 2 + (blk * 8), 8) != prev) {
+                  trace(110, blk);
+                  return w;
+                }
+              }
             }
           }
           region_need = tbl;  // the bitstream itself is variably sized
@@ -8771,6 +9071,40 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
             return w;
           }
           region_need = 2 + (16 * ncp) + ineed;
+          // Replay the second-difference walk to verify every checkpoint
+          // (val, sdp) matches the linear bulk decode.
+          {
+            D2PforRegion d2p{};
+            if (!ParseD2PforRegion(b.data() + off, static_cast<uint32_t>(n),
+                                   prm, b.data() + off + region_need, &d2p)) {
+              trace(154, region_need);
+              return w;
+            }
+            uint64_t val = rd(off + 2, 8);
+            uint64_t sd = rd(off + 10, 8);
+            for (uint32_t k = 0; k + 1 < n; ++k) {
+              val += sd;
+              const uint32_t row = k + 1;
+              if (row % kD2PforCheckpointEvery == 0 || row == n - 1) {
+                // Check every checkpoint blk whose anchor row min(blk*C, n-1)
+                // == row.
+                for (uint64_t blk = 1; blk < ncp; ++blk) {
+                  const uint64_t r =
+                      std::min<uint64_t>(blk * kD2PforCheckpointEvery, n - 1);
+                  if (r == row) {
+                    if (rd(off + 2 + (blk * 16), 8) != val ||
+                        rd(off + 2 + (blk * 16) + 8, 8) != sd) {
+                      trace(154, blk);
+                      return w;
+                    }
+                  }
+                }
+              }
+              if (k + 2 < n) {
+                sd += static_cast<uint64_t>(D2PforSecondDiff(d2p, k));
+              }
+            }
+          }
           break;
         }
         case 50: {  // STREAM-VBYTE: [stream_len u32 BE][nblk u16]
@@ -9372,8 +9706,331 @@ WalkResult ValidateWalk(const std::vector<char>& b) {
 }  // namespace
 
 Status PaxChunk::ValidateChunkBytes(const std::vector<char>& bytes) {
-  return ValidateWalk(bytes).ok ? Status::kSuccess : Status::kCorruption;
+  return PaxChunk::Deserialize(bytes).GetStatus();
 }
+
+namespace {
+
+bool IsVarcharOnlySchemeByte(uint8_t enc) {
+  switch (static_cast<PaxChunk::Scheme>(enc)) {
+    case PaxChunk::Scheme::kFsst:
+    case PaxChunk::Scheme::kFrontCode:
+    case PaxChunk::Scheme::kTemplate:
+    case PaxChunk::Scheme::kDStream:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool VerifyXorCellContains(const XorCell& cell, int64_t value) {
+  const size_t m = cell.table.size();
+  if (m == 0) {
+    return false;
+  }
+  const uint64_t h = XorHash64(value, cell.seed);
+  const uint64_t h0 = h % m;
+  const uint64_t h1 = XorRotL(h, 21) % m;
+  const uint64_t h2 = XorRotL(h, 42) % m;
+  const auto fp = static_cast<uint8_t>(h & 0xFFU);
+  return static_cast<uint8_t>(cell.table[h0] ^ cell.table[h1] ^
+                              cell.table[h2]) == fp;
+}
+
+// Verifies that footer metadata sections trusted by exact-answer kernels
+// (zone maps, all-column zone maps, col_sums/rg_sums, hash index, inverted
+// index, and Xor8 pre-filters) match the decoded column data.
+bool ValidateDeserializedFooterMetadata(const PaxChunk& chunk) {
+  const PaxChunk::Footer& f = chunk.GetFooter();
+  const uint32_t rg = f.row_group_count;
+  const slot_t cc = f.column_count;
+  const size_t cell_count = static_cast<size_t>(rg) * cc;
+
+  uint64_t total_rows = 0;
+  for (uint32_t g = 0; g < rg; ++g) {
+    total_rows += f.row_counts[g];
+  }
+
+  std::vector<int64_t> buf;
+
+  // 1. Key-column zone maps and hash index.
+  if (f.zone_map_present || f.hash_idx_present) {
+    if (f.key_column_type != static_cast<uint8_t>(ValueType::kInt64) ||
+        f.key_column_index >= cc) {
+      return false;
+    }
+    const slot_t key_col = f.key_column_index;
+    for (uint32_t g = 0; g < rg; ++g) {
+      const size_t zi = (static_cast<size_t>(g) * cc) + key_col;
+      if (zi >= f.encodings.size() ||
+          IsVarcharOnlySchemeByte(f.encodings[zi])) {
+        return false;
+      }
+    }
+    if (f.zone_map_present &&
+        (f.group_min_keys.size() != rg || f.group_max_keys.size() != rg)) {
+      return false;
+    }
+    std::vector<int64_t> exp_hash_keys;
+    std::vector<uint32_t> exp_hash_rows;
+    uint32_t hash_mask = 0;
+    if (f.hash_idx_present) {
+      if (f.hash_idx_log2 > 31) {
+        return false;
+      }
+      const size_t sz = size_t{1} << f.hash_idx_log2;
+      if (f.hash_keys.size() != sz || f.hash_rows.size() != sz) {
+        return false;
+      }
+      exp_hash_keys.assign(sz, INT64_MIN);
+      exp_hash_rows.assign(sz, UINT32_MAX);
+      hash_mask = static_cast<uint32_t>(sz - 1);
+    }
+    uint64_t base_row = 0;
+    for (uint32_t g = 0; g < rg; ++g) {
+      const uint32_t rc = f.row_counts[g];
+      buf.resize(rc);
+      if (rc > 0) {
+        chunk.DecodeInt64ColumnRg(key_col, g, buf.data());
+      }
+      bool has_non_null = false;
+      int64_t mn = INT64_MAX;
+      int64_t mx = INT64_MIN;
+      for (uint32_t r = 0; r < rc; ++r) {
+        if (chunk.IsCellNull(g, key_col, r)) {
+          continue;
+        }
+        const int64_t k = buf[r];
+        has_non_null = true;
+        mn = std::min(mn, k);
+        mx = std::max(mx, k);
+        if (f.hash_idx_present) {
+          auto h = static_cast<uint64_t>(k);
+          h ^= h >> 33;
+          h *= 0xFF51AFD7ED558CCDULL;
+          h ^= h >> 33;
+          auto s = static_cast<uint32_t>(h & hash_mask);
+          size_t probes = 0;
+          while (exp_hash_rows[s] != UINT32_MAX && exp_hash_keys[s] != k) {
+            s = (s + 1) & hash_mask;
+            if (++probes >= exp_hash_rows.size()) {
+              return false;
+            }
+          }
+          if (exp_hash_rows[s] == UINT32_MAX) {
+            exp_hash_keys[s] = k;
+            exp_hash_rows[s] = static_cast<uint32_t>(base_row + r);
+          }
+        }
+      }
+      if (f.zone_map_present) {
+        if (!has_non_null || f.group_min_keys[g] != mn ||
+            f.group_max_keys[g] != mx ||
+            f.group_min_keys[g] > f.group_max_keys[g] ||
+            (g > 0 && f.group_max_keys[g - 1] > f.group_min_keys[g])) {
+          return false;
+        }
+      }
+      base_row += rc;
+    }
+    if (f.hash_idx_present &&
+        (f.hash_keys != exp_hash_keys || f.hash_rows != exp_hash_rows)) {
+      return false;
+    }
+  }
+
+  // 2. All-column zone maps, col_sums, and rg_sums.
+  if (f.col_stats_present || f.all_zm_present || f.rg_sums_present) {
+    if (f.all_zm_present && (f.all_zone_mins.size() != cell_count ||
+                             f.all_zone_maxs.size() != cell_count)) {
+      return false;
+    }
+    if (f.rg_sums_present && f.rg_sums.size() != cell_count) {
+      return false;
+    }
+    if (f.col_stats_present &&
+        (f.col_sum_valid.size() != cc || f.col_counts.size() != cc ||
+         f.col_sums.size() != cc)) {
+      return false;
+    }
+    for (slot_t c = 0; c < cc; ++c) {
+      bool is_varchar_col = false;
+      bool check_azm = false;
+      for (uint32_t g = 0; g < rg; ++g) {
+        const size_t zi = (static_cast<size_t>(g) * cc) + c;
+        if (IsVarcharOnlySchemeByte(f.encodings[zi])) {
+          is_varchar_col = true;
+          break;
+        }
+        if (f.all_zm_present && (f.all_zone_mins[zi] != INT64_MIN ||
+                                 f.all_zone_maxs[zi] != INT64_MAX)) {
+          check_azm = true;
+        }
+      }
+      const bool check_sum = f.col_stats_present && (f.col_sum_valid[c] != 0U);
+      if (is_varchar_col) {
+        if (check_sum || check_azm) {
+          return false;
+        }
+        continue;
+      }
+      if (!check_sum && !check_azm) {
+        continue;
+      }
+      int64_t col_sum = 0;
+      uint64_t col_nulls = 0;
+      for (uint32_t g = 0; g < rg; ++g) {
+        const uint32_t rc = f.row_counts[g];
+        const size_t zi = (static_cast<size_t>(g) * cc) + c;
+        buf.resize(rc);
+        if (rc > 0) {
+          chunk.DecodeInt64ColumnRg(c, g, buf.data());
+        }
+        bool has_non_null = false;
+        int64_t mn = INT64_MAX;
+        int64_t mx = INT64_MIN;
+        int64_t rg_sum = 0;
+        bool rg_overflow = false;
+        for (uint32_t r = 0; r < rc; ++r) {
+          if (chunk.IsCellNull(g, c, r)) {
+            ++col_nulls;
+            continue;
+          }
+          const int64_t v = buf[r];
+          has_non_null = true;
+          mn = std::min(mn, v);
+          mx = std::max(mx, v);
+          if (check_sum && !rg_overflow) {
+            int64_t next_s = 0;
+            if (__builtin_add_overflow(rg_sum, v, &next_s)) {
+              rg_overflow = true;
+            } else {
+              rg_sum = next_s;
+            }
+          }
+        }
+        if (check_azm) {
+          const int64_t stored_mn = f.all_zone_mins[zi];
+          const int64_t stored_mx = f.all_zone_maxs[zi];
+          if (has_non_null) {
+            if (stored_mn > stored_mx || stored_mn > mn || stored_mx < mx) {
+              return false;
+            }
+          } else {
+            // All-null group: writer stores [0, 0], [INT64_MAX, INT64_MIN], or
+            // unbounded [INT64_MIN, INT64_MAX].
+            if (!(stored_mn == 0 && stored_mx == 0) &&
+                !(stored_mn == INT64_MAX && stored_mx == INT64_MIN) &&
+                !(stored_mn == INT64_MIN && stored_mx == INT64_MAX)) {
+              return false;
+            }
+          }
+        }
+        if (check_sum) {
+          if (rg_overflow) {
+            return false;
+          }
+          if (f.rg_sums_present && f.rg_sums[zi] != rg_sum) {
+            return false;
+          }
+          int64_t next_col_sum = 0;
+          if (__builtin_add_overflow(col_sum, rg_sum, &next_col_sum)) {
+            return false;
+          }
+          col_sum = next_col_sum;
+        }
+      }
+      if (check_sum) {
+        if (f.col_sums[c] != col_sum || f.col_counts[c] != total_rows) {
+          return false;
+        }
+        if (f.ext_stats_present && c < f.col_nulls.size() &&
+            f.col_nulls[c] != col_nulls) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // 3. Inverted secondary index.
+  if (f.inv_idx_present) {
+    for (size_t ci = 0; ci < f.inv_index.size(); ++ci) {
+      const InvertedCell& cell = f.inv_index[ci];
+      if (cell.group >= rg || cell.column >= cc) {
+        return false;
+      }
+      if (ci > 0) {
+        const InvertedCell& prev = f.inv_index[ci - 1];
+        if (cell.group < prev.group ||
+            (cell.group == prev.group && cell.column <= prev.column)) {
+          return false;
+        }
+      }
+      const size_t zi = (static_cast<size_t>(cell.group) * cc) + cell.column;
+      if (IsVarcharOnlySchemeByte(f.encodings[zi])) {
+        return false;
+      }
+      const uint32_t rc = f.row_counts[cell.group];
+      buf.resize(rc);
+      if (rc > 0) {
+        chunk.DecodeInt64ColumnRg(cell.column, cell.group, buf.data());
+      }
+      uint64_t listed_rows = 0;
+      for (size_t vi = 0; vi < cell.postings.size(); ++vi) {
+        const InvertedPosting& posting = cell.postings[vi];
+        if (vi > 0 && posting.value <= cell.postings[vi - 1].value) {
+          return false;
+        }
+        for (size_t ri = 0; ri < posting.rows.size(); ++ri) {
+          const uint16_t row = posting.rows[ri];
+          if (row >= rc || (ri > 0 && row <= posting.rows[ri - 1]) ||
+              buf[row] != posting.value) {
+            return false;
+          }
+        }
+        listed_rows += posting.rows.size();
+      }
+      if (listed_rows != rc) {
+        return false;
+      }
+    }
+  }
+
+  // 4. Xor8 pre-filter cells.
+  if (f.xor_present) {
+    for (size_t ci = 0; ci < f.xor_cells.size(); ++ci) {
+      const XorCell& cell = f.xor_cells[ci];
+      if (cell.group >= rg || cell.column >= cc || cell.table.empty()) {
+        return false;
+      }
+      if (ci > 0) {
+        const XorCell& prev = f.xor_cells[ci - 1];
+        if (cell.group < prev.group ||
+            (cell.group == prev.group && cell.column <= prev.column)) {
+          return false;
+        }
+      }
+      const size_t zi = (static_cast<size_t>(cell.group) * cc) + cell.column;
+      if (IsVarcharOnlySchemeByte(f.encodings[zi])) {
+        return false;
+      }
+      const uint32_t rc = f.row_counts[cell.group];
+      buf.resize(rc);
+      if (rc > 0) {
+        chunk.DecodeInt64ColumnRg(cell.column, cell.group, buf.data());
+      }
+      for (uint32_t r = 0; r < rc; ++r) {
+        if (!VerifyXorCellContains(cell, buf[r])) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+}  // namespace
 
 StatusOr<PaxChunk> PaxChunk::Deserialize(std::vector<char> bytes) {
   const WalkResult walk = ValidateWalk(bytes);
@@ -9638,6 +10295,9 @@ StatusOr<PaxChunk> PaxChunk::Deserialize(std::vector<char> bytes) {
   chunk.patas_metadata_trusted_ = true;
   chunk.fastpfor_metadata_trusted_ = true;
   chunk.deltafastpfor_metadata_trusted_ = true;
+  if (!ValidateDeserializedFooterMetadata(chunk)) {
+    return Status::kCorruption;
+  }
   return chunk;
 }
 

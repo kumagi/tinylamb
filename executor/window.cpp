@@ -24,6 +24,7 @@
 #include "expression/named_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -169,6 +170,10 @@ bool WindowExecutor::EnsureComputed() {
     std::vector<Row> input;
     DataChunk batch;
     while (child_->NextBatch(&batch) != 0) {
+      if (const Status st = Transaction::CheckThreadStatementTimeout();
+          st != Status::kSuccess) {
+        return FailWith(st);
+      }
       // No reserve: reserve(size()+batch) exhausts capacity every batch and
       // copies all buffered rows; push_back growth is already amortized.
       for (size_t i = 0; i < batch.Size(); ++i) {
@@ -208,6 +213,10 @@ bool WindowExecutor::DrainIntoSpills(
   const relational_detail::CteMap empty_ctes;
   DataChunk batch;
   while (child_->NextBatch(&batch) != 0) {
+    if (const Status st = Transaction::CheckThreadStatementTimeout();
+        st != Status::kSuccess) {
+      return FailWith(st);
+    }
     for (size_t i = 0; i < batch.Size(); ++i) {
       const Row row = batch.RowAt(i);
       std::vector<Value> key;

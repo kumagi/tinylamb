@@ -645,6 +645,10 @@ inline std::mutex& RegexCompileMutex() {
   return mu;
 }
 
+std::string RewriteRe2InlineFlags(
+    std::string_view pattern, bool utf8_dot,
+    std::regex_constants::syntax_option_type* out_flags);
+
 template <auto Transform>
 StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
   struct Entry {
@@ -679,7 +683,25 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
     // classic ctype<char> narrow table before the first compilation: libstdc++
     // lazily populates std::ctype<char>::_M_narrow[256] without locks, which
     // races when multiple threads compile regexes concurrently (#39156).
-    const std::string& transformed = Transform(pattern);
+    std::regex_constants::syntax_option_type syntax_flags =
+        std::regex_constants::ECMAScript;
+    std::string transformed_storage;
+    const std::string* transformed_ptr = nullptr;
+    if constexpr (std::is_invocable_v<
+                      decltype(Transform), const std::string&,
+                      std::regex_constants::syntax_option_type*>) {
+      transformed_storage = Transform(pattern, &syntax_flags);
+      transformed_ptr = &transformed_storage;
+    } else {
+      decltype(auto) res = Transform(pattern);
+      if constexpr (std::is_lvalue_reference_v<decltype(res)>) {
+        transformed_ptr = &res;
+      } else {
+        transformed_storage = std::move(res);
+        transformed_ptr = &transformed_storage;
+      }
+    }
+    const std::string& transformed = *transformed_ptr;
     std::regex compiled = [&] {
       std::scoped_lock lock(RegexCompileMutex());
       static bool ctype_narrow_warmed = false;
@@ -691,7 +713,7 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
         }
         ctype_narrow_warmed = true;
       }
-      return std::regex(transformed);
+      return std::regex(transformed, syntax_flags);
     }();
     // std::regex exposes no introspection; charge 16x the pattern text as a
     // conservative estimate of its NFA/submatch programs plus fixed overhead.
@@ -743,9 +765,10 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
 
 inline StatusOr<std::regex> CompileCheckedRegex(const std::string& pattern) {
   return regex_guard_detail::CompileCheckedPattern<
-      [](const std::string& original) -> const std::string& {
-        return original;  // NOLINT(bugprone-return-const-ref-from-parameter):
-                          // consumed immediately by std::regex
+      [](const std::string& original,
+         std::regex_constants::syntax_option_type* out_flags) -> std::string {
+        return regex_guard_detail::RewriteRe2InlineFlags(
+            original, /*utf8_dot=*/false, out_flags);
       }>(pattern);
 }
 

@@ -44,6 +44,8 @@ struct DeferredLSTablePkLookup {
   slot_t target_proj_col{0};
   ValueType payload_type{ValueType::kNull};
   bool payload_unsigned{false};
+  bool payload_interval{false};
+  uint8_t payload_collation{0};
 };
 
 struct DeferredLSTableProbe {

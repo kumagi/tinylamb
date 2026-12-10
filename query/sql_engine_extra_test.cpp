@@ -2897,4 +2897,125 @@ TEST_F(SqlEngineExtraTest, UnanalyzedHashJoinBuildsSmallerTable) {
   EXPECT_EQ(fwd[0][1], rev[0][1]);
 }
 
+TEST_F(SqlEngineExtraTest, ScalarFnCascadesEnvToggleIsNotFrozen) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39622 (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39622 VALUES (1, -5), (1, 3), (2, -2)");
+
+  const char* prev =
+      ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+  const std::string saved = prev != nullptr ? std::string(prev) : std::string();
+  const bool had_prev = prev != nullptr;
+
+  ::tinylamb::platform::SetEnv("TINYLAMB_SCALAR_FN_CASCADES", "0");
+  const auto rows_off =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT k, ABS(SUM(v)) AS s FROM t_39622 GROUP BY k ORDER BY k");
+
+  ::tinylamb::platform::SetEnv("TINYLAMB_SCALAR_FN_CASCADES", "1");
+  const auto rows_on =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT k, ABS(SUM(v)) AS s FROM t_39622 GROUP BY k ORDER BY k");
+
+  if (had_prev) {
+    ::tinylamb::platform::SetEnv("TINYLAMB_SCALAR_FN_CASCADES", saved.c_str());
+  } else {
+    ::tinylamb::platform::UnsetEnv("TINYLAMB_SCALAR_FN_CASCADES");
+  }
+
+  ASSERT_EQ(rows_off.size(), 2U);
+  EXPECT_EQ(rows_off, rows_on);
+  EXPECT_EQ(rows_on[0][1], Value(int64_t{2}));
+  EXPECT_EQ(rows_on[1][1], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, VectorSearchDeferredDrainAndStarAndOrderByAlias) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE vs_39706 (id INT64, s STRING, v VECTOR(2))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO vs_39706 VALUES "
+         "(1, 'b', CAST('[1,0]' AS VECTOR(2))), "
+         "(2, 'a', CAST('[0,1]' AS VECTOR(2)))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VECTOR INDEX vs_39706_idx ON vs_39706 (v)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  // #39706: SELECT * and ORDER BY select-alias on VECTOR_SEARCH.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const auto star_rows =
+        RunSql(engine_.get(), &ro,
+               "SELECT * FROM VECTOR_SEARCH(TABLE vs_39706, 'v', "
+               "CAST('[1,0]' AS VECTOR(2)), top_k => 2)");
+    const auto alias_rows =
+        RunSql(engine_.get(), &ro,
+               "SELECT id AS x, s FROM VECTOR_SEARCH(TABLE vs_39706, 'v', "
+               "CAST('[1,0]' AS VECTOR(2)), top_k => 2) ORDER BY x DESC");
+
+    ASSERT_EQ(star_rows.size(), 2U);
+    ASSERT_EQ(star_rows[0].Count(), 4U);
+    ASSERT_EQ(alias_rows.size(), 2U);
+    EXPECT_EQ(alias_rows[0][0], Value(int64_t{2}));
+    EXPECT_EQ(alias_rows[1][0], Value(int64_t{1}));
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+
+  // #39665: Executor returned by Prepare must survive TransactionContext
+  // destruction before draining.
+  Executor deferred;
+  {
+    TransactionContext temp = database_->BeginReadOnlyContext();
+    auto prep = engine_->Prepare(
+        temp,
+        "SELECT id FROM VECTOR_SEARCH(TABLE vs_39706, 'v', "
+        "CAST('[1,0]' AS VECTOR(2)), top_k => 2) ORDER BY id ASC");
+    ASSERT_TRUE(prep.HasValue()) << engine_->LastError();
+    deferred = prep.MoveValue();
+    EXPECT_EQ(temp.Abort(), Status::kSuccess);
+  }
+  std::vector<Row> drained;
+  Row r;
+  while (deferred->Next(&r, nullptr)) {
+    drained.push_back(r);
+  }
+  ASSERT_EQ(deferred->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(drained.size(), 2U);
+  EXPECT_EQ(drained[0][0], Value(int64_t{1}));
+  EXPECT_EQ(drained[1][0], Value(int64_t{2}));
+}
+
+TEST_F(SqlEngineExtraTest, GroupedStarDeferredOrderByOrdinalAndCollate) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE t_39704 (id INT64, k INT64, s STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t_39704 VALUES "
+         "(1, 10, 'B'), (2, 20, 'a'), (3, 10, 'C'), (4, 20, 'd')");
+
+  const auto ordered = RunSql(engine_.get(), context_.get(),
+                              "SELECT * FROM t_39704 GROUP BY ALL ORDER BY 3");
+  const auto limited =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT * FROM t_39704 GROUP BY ALL ORDER BY 3 LIMIT 2");
+  const auto collated = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT * FROM t_39704 GROUP BY id, k, s ORDER BY 3 COLLATE 'und:ci'");
+
+  ASSERT_EQ(ordered.size(), 4U);
+  EXPECT_EQ(ordered[0][2], Value("B"));
+  EXPECT_EQ(ordered[1][2], Value("C"));
+  EXPECT_EQ(ordered[2][2], Value("a"));
+  EXPECT_EQ(ordered[3][2], Value("d"));
+
+  ASSERT_EQ(limited.size(), 2U);
+  EXPECT_EQ(limited[0][2], Value("B"));
+  EXPECT_EQ(limited[1][2], Value("C"));
+
+  ASSERT_EQ(collated.size(), 4U);
+  EXPECT_EQ(collated[0][2], Value("a"));
+  EXPECT_EQ(collated[1][2], Value("B"));
+  EXPECT_EQ(collated[2][2], Value("C"));
+  EXPECT_EQ(collated[3][2], Value("d"));
+}
+
 }  // namespace tinylamb

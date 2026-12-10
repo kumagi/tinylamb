@@ -2110,13 +2110,17 @@ class PostgresServer::
       return false;
     }
     if (!AddPollFd(listener_fd_, platform::kPollReadable, error) ||
-        !AddPollFd(waker_.ReadFd(), platform::kPollReadable, error)) {
+        (!waker_registered_ &&
+         !AddPollFd(waker_.ReadFd(), platform::kPollReadable, error))) {
       // listener_fd_ must not stay valid here: a Listen() retry would
       // early-return at the top and never register the waker/read workers.
+      static_cast<void>(poller_.Remove(listener_fd_));
       platform::CloseSocket(listener_fd_);
       listener_fd_ = platform::kInvalidSocketFd;
       return false;
     }
+    waker_registered_ = true;
+    waker_.Drain();
     // Open (and recover) the database only after listen address, bind, event
     // poller, and authentication policy have all succeeded, so a bad --host or
     // bind error never creates database files or runs destructive --force WAL
@@ -2130,6 +2134,7 @@ class PostgresServer::
                  ToString(created.GetStatus());
         waker_.Close();
         poller_.Close();
+        waker_registered_ = false;
         platform::CloseSocket(listener_fd_);
         listener_fd_ = platform::kInvalidSocketFd;
         return false;
@@ -2153,7 +2158,9 @@ class PostgresServer::
     // listener when the process hits EMFILE/ENFILE (level-triggered epoll
     // would otherwise spin forever on the readable listener).
 #ifdef TINYLAMB_OS_POSIX
-    reserve_fd_ = platform::OpenFile("/dev/null", {});
+    if (reserve_fd_ < 0) {
+      reserve_fd_ = platform::OpenFile("/dev/null", {});
+    }
 #endif
     StartReadWorkers();
     return true;
@@ -8691,6 +8698,12 @@ class PostgresServer::
       platform::CloseSocket(listener_fd_);
       listener_fd_ = platform::kInvalidSocketFd;
     }
+#ifdef TINYLAMB_OS_POSIX
+    if (reserve_fd_ >= 0) {
+      platform::CloseFile(reserve_fd_);
+      reserve_fd_ = -1;
+    }
+#endif
     // Notify every active client with FATAL 57P01 (admin_shutdown) before
     // closing its socket, and cancel any in-flight worker query cleanly.
     const std::string admin_shutdown = pgwire::ErrorResponse(
@@ -8772,7 +8785,14 @@ class PostgresServer::
         read_worker_running_[worker] = true;
       }
       if (task.cleanup_only) {
-        AbortOpenTransaction(*task.session);
+        if (task.session) {
+          try {
+            AbortOpenTransaction(*task.session);
+          } catch (...) {
+            task.session->transaction.reset();
+            task.session->transaction_status = 'I';
+          }
+        }
         pending_worker_tasks_.fetch_sub(1);
         {
           std::scoped_lock lock(read_task_mutex_);
@@ -10004,6 +10024,7 @@ class PostgresServer::
   // Registration is logically const for the event loop's bookkeeping.
   mutable platform::EventPoller poller_;
   int reserve_fd_{-1};
+  bool waker_registered_{false};
   platform::Waker waker_;
   uint16_t bound_port_{0};
   std::atomic<bool> deferred_commits_enabled_{false};

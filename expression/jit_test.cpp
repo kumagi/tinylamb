@@ -2088,4 +2088,153 @@ TEST(JitTest, StageFilterAggregateAllOpsEmptyNullOverflowAndMultiChunk) {
   EXPECT_EQ(w1.overflow, 1);
 }
 
+TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto x_bc = BytecodeCompiler::Compile(
+      ColumnValueExp("x"), schema, BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(x_bc.has_value());
+  const std::array<JitStageAggSpec, 1> specs{
+      JitStageAggSpec{.kind = JitStageAggKind::kSumInt64, .expr = &*x_bc}};
+  auto stage = JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
+  if (!stage.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<int64_t, 1> w0_vals{std::numeric_limits<int64_t>::max()};
+  const std::array<int64_t, 2> w1_vals{1, -1};
+  std::array<JitStageAggState, 1> w0_state{};
+  std::array<JitStageAggState, 1> w1_state{};
+  ASSERT_TRUE(stage->ExecuteFilterAggregate(
+      std::array<JitColumnInput, 1>{{{.values = w0_vals.data()}}}, 1,
+      w0_state));
+  ASSERT_TRUE(stage->ExecuteFilterAggregate(
+      std::array<JitColumnInput, 1>{{{.values = w1_vals.data()}}}, 2,
+      w1_state));
+
+  EXPECT_FALSE(JitStageProgram::MergeAggState(JitStageAggKind::kSumInt64,
+                                              &w0_state[0], w1_state[0]));
+  EXPECT_EQ(w0_state[0].overflow, 1);
+
+  const std::array<int64_t, 1> n0_vals{std::numeric_limits<int64_t>::min()};
+  const std::array<int64_t, 2> n1_vals{-1, 1};
+  std::array<JitStageAggState, 1> n0_state{};
+  std::array<JitStageAggState, 1> n1_state{};
+  ASSERT_TRUE(stage->ExecuteFilterAggregate(
+      std::array<JitColumnInput, 1>{{{.values = n0_vals.data()}}}, 1,
+      n0_state));
+  ASSERT_TRUE(stage->ExecuteFilterAggregate(
+      std::array<JitColumnInput, 1>{{{.values = n1_vals.data()}}}, 2,
+      n1_state));
+
+  EXPECT_FALSE(JitStageProgram::MergeAggState(JitStageAggKind::kSumInt64,
+                                              &n0_state[0], n1_state[0]));
+  EXPECT_EQ(n0_state[0].overflow, 1);
+}
+
+TEST(JitTest, CacheKeyDistinguishesJumpStrictBoolOperand) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto make_prog = [](uint16_t strict_operand) {
+    BytecodeProgram prog;
+    prog.SetResultType(ValueType::kInt64);
+    prog.AddInstruction(
+        BytecodeInstruction{.opcode = BytecodeOp::kLoadColumn, .operand = 0});
+    prog.AddInstruction(BytecodeInstruction{.opcode = BytecodeOp::kJumpIfTrue,
+                                            .operand = strict_operand,
+                                            .jump_target = 3});
+    prog.AddInstruction(
+        BytecodeInstruction{.opcode = BytecodeOp::kLoadColumn, .operand = 1});
+    prog.AddInstruction(BytecodeInstruction{.opcode = BytecodeOp::kBinaryInt64,
+                                            .binary = BinaryOperation::kOr});
+    return prog;
+  };
+  const BytecodeProgram lax_prog = make_prog(0);
+  const BytecodeProgram strict_prog = make_prog(1);
+
+  auto jit_lax = JitBranchlessProgram::Compile(lax_prog, schema);
+  auto jit_strict = JitBranchlessProgram::Compile(strict_prog, schema);
+  if (!jit_lax.has_value() || !jit_strict.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<int64_t, 1> a_vals{2};
+  const std::array<int64_t, 1> b_vals{0};
+  const std::array<JitColumnInput, 2> cols{
+      {{.values = a_vals.data()}, {.values = b_vals.data()}}};
+  int64_t out_val = 0;
+  uint8_t out_null = 0;
+
+  EXPECT_TRUE(
+      jit_lax->Evaluate(cols, 1, &out_val, &out_null, nullptr, nullptr));
+  EXPECT_FALSE(
+      jit_strict->Evaluate(cols, 1, &out_val, &out_null, nullptr, nullptr));
+
+  const auto a_bc = BytecodeCompiler::Compile(
+      ColumnValueExp("a"), schema, BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(a_bc.has_value());
+  const std::array<BytecodeProgram, 1> outs{*a_bc};
+  auto stage_lax =
+      JitStageProgram::CompileFilterProject(&lax_prog, outs, schema);
+  auto stage_strict =
+      JitStageProgram::CompileFilterProject(&strict_prog, outs, schema);
+  ASSERT_TRUE(stage_lax.has_value());
+  ASSERT_TRUE(stage_strict.has_value());
+
+  std::array<int64_t*, 1> out_vals{&out_val};
+  std::array<uint8_t*, 1> out_nulls{&out_null};
+  size_t out_cnt = 0;
+  EXPECT_TRUE(
+      stage_lax->ExecuteFilterProject(cols, 1, out_vals, out_nulls, &out_cnt));
+  EXPECT_FALSE(stage_strict->ExecuteFilterProject(cols, 1, out_vals, out_nulls,
+                                                  &out_cnt));
+}
+
+TEST(JitTest, BranchlessEvaluateRejectsAliasedOutputBuffers) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  const auto bc = BytecodeCompiler::Compile(ColumnValueExp("a"), schema,
+                                            BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(bc.has_value());
+  auto jit = JitBranchlessProgram::Compile(*bc, schema);
+  if (!jit.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<int64_t, 1> a_vals{9};
+  const std::array<JitColumnInput, 1> cols{{{.values = a_vals.data()}}};
+  int64_t buf = 0;
+
+  EXPECT_FALSE(jit->Evaluate(cols, 1, &buf, reinterpret_cast<uint8_t*>(&buf),
+                             nullptr, nullptr));
+}
+
+TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{1})));
+  const std::array<Expression, 1> outs{ColumnValueExp("a")};
+  auto stage = JitStageProgram::TryCompileFilterProject(pred, outs, schema);
+  if (!stage.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<int64_t, 4> a_vals{0, 5, 1, 9};
+  const std::array<JitColumnInput, 1> cols{{{.values = a_vals.data()}}};
+  std::array<int64_t, 4> out_v{};
+  std::array<uint8_t, 4> out_n{};
+  std::array<uint32_t, 4> sel_idx{};
+  std::array<int64_t*, 1> out_vals{out_v.data()};
+  std::array<uint8_t*, 1> out_nulls{out_n.data()};
+  size_t out_cnt = 0;
+
+  ASSERT_TRUE(stage->ExecuteFilterProject(cols, 4, out_vals, out_nulls,
+                                          &out_cnt, {}, sel_idx.data()));
+
+  ASSERT_EQ(out_cnt, 2U);
+  EXPECT_EQ(out_v[0], 5);
+  EXPECT_EQ(out_v[1], 9);
+  EXPECT_EQ(sel_idx[0], 1U);
+  EXPECT_EQ(sel_idx[1], 3U);
+}
+
 }  // namespace tinylamb

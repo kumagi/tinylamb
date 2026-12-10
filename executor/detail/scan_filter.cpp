@@ -4444,14 +4444,18 @@ std::optional<PrebuiltScalarComparePredicate> TryCompilePrebuiltScalarCompare(
   // dominate (measured: Q2 -100 ms at SF1 with the build reused, +170 ms
   // when the grouped execution re-pays the join).  Off until the build can
   // share the statement's own join.
-  static const bool scalar_peel_enabled = [] {
+  const bool scalar_peel_enabled = [] {
     const char* env =
         ::tinylamb::platform::GetEnv("TINYLAMB_ENABLE_PREBUILT_SCALAR");
     return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
            std::string_view(env) != "false";
   }();
-  static const bool scalar_peel_debug =
-      ::tinylamb::platform::GetEnv("TINYLAMB_PREBUILT_SCALAR_DEBUG") != nullptr;
+  const bool scalar_peel_debug = [] {
+    const char* env =
+        ::tinylamb::platform::GetEnv("TINYLAMB_PREBUILT_SCALAR_DEBUG");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0" &&
+           std::string_view(env) != "false";
+  }();
   const auto bail = [&](const char* why) {
     if (scalar_peel_debug) {
       std::cerr << "[prebuilt-scalar] not peeled: " << why

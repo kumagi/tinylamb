@@ -257,7 +257,9 @@ struct OutOfLineStore::PendingSpillFile {
     }
   }
 
+  std::mutex append_mu;
   Status Append(std::string_view data, uint64_t* out_offset) {
+    std::lock_guard<std::mutex> lock(append_mu);
     if (fd < 0) {
       return StatusError(StatusCode::kIOError,
                          "pending out-of-line spill file is not open");
@@ -417,8 +419,22 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
       pos += n;
     }
   } else {
-    ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, spill_file,
-                     OpenPendingSpillFile());
+    std::shared_ptr<PendingSpillFile> spill_file;
+    {
+      std::lock_guard<std::mutex> lock(dir_mu_);
+      if (const auto it = pending_spill_by_txn_.find(txn_id);
+          it != pending_spill_by_txn_.end()) {
+        spill_file = it->second;
+      }
+    }
+    if (spill_file == nullptr) {
+      ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, opened,
+                       OpenPendingSpillFile());
+      std::lock_guard<std::mutex> lock(dir_mu_);
+      auto [it, inserted] =
+          pending_spill_by_txn_.emplace(txn_id, std::move(opened));
+      spill_file = it->second;
+    }
     uint64_t base_offset = 0;
     RETURN_IF_FAIL(spill_file->Append(payload, &base_offset));
     entry.spill_file = std::move(spill_file);
@@ -452,19 +468,27 @@ StatusOr<OutOfLineValueId> OutOfLineStore::StagePendingValue(
 }
 
 void OutOfLineStore::CommitTxn(txn_id_t txn_id) {
-  std::lock_guard<std::mutex> lock(dir_mu_);
-  const auto it = pending_by_txn_.find(txn_id);
-  if (it == pending_by_txn_.end()) {
-    return;
-  }
-  if (!it->second.empty()) {
-    const uint64_t epoch = ++commit_epoch_;
-    for (auto& [id, entry] : it->second) {
-      entry->commit_epoch = epoch;
-      committed_mem_.emplace(id, std::move(entry));
+  std::shared_ptr<PendingSpillFile> dropped_spill;
+  {
+    std::lock_guard<std::mutex> lock(dir_mu_);
+    if (const auto sit = pending_spill_by_txn_.find(txn_id);
+        sit != pending_spill_by_txn_.end()) {
+      dropped_spill = std::move(sit->second);
+      pending_spill_by_txn_.erase(sit);
     }
+    const auto it = pending_by_txn_.find(txn_id);
+    if (it == pending_by_txn_.end()) {
+      return;
+    }
+    if (!it->second.empty()) {
+      const uint64_t epoch = ++commit_epoch_;
+      for (auto& [id, entry] : it->second) {
+        entry->commit_epoch = epoch;
+        committed_mem_.emplace(id, std::move(entry));
+      }
+    }
+    pending_by_txn_.erase(it);
   }
-  pending_by_txn_.erase(it);
 }
 
 uint64_t OutOfLineStore::CurrentCommitEpoch() const {
@@ -476,8 +500,14 @@ void OutOfLineStore::AbortTxn(txn_id_t txn_id) {
   std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
                      OutOfLineValueIdHash>
       dropped;
+  std::shared_ptr<PendingSpillFile> dropped_spill;
   {
     std::lock_guard<std::mutex> lock(dir_mu_);
+    if (const auto sit = pending_spill_by_txn_.find(txn_id);
+        sit != pending_spill_by_txn_.end()) {
+      dropped_spill = std::move(sit->second);
+      pending_spill_by_txn_.erase(sit);
+    }
     if (const auto it = pending_by_txn_.find(txn_id);
         it != pending_by_txn_.end()) {
       dropped = std::move(it->second);
@@ -837,7 +867,15 @@ Status OutOfLineStore::StageRecoveryChunk(txn_id_t owner,
     if (spill_file_to_store == nullptr) {
       ASSIGN_OR_RETURN(std::shared_ptr<PendingSpillFile>, opened,
                        OpenPendingSpillFile());
-      spill_file_to_store = std::move(opened);
+      // Install or adopt the canonical spill_file under dir_mu_ BEFORE
+      // appending so concurrent StageRecoveryChunk calls for the same
+      // (owner, id) always append to the same file and never orphan offsets.
+      std::lock_guard<std::mutex> lock(dir_mu_);
+      auto& pending = recovery_staging_[owner][id];
+      if (pending.spill_file == nullptr) {
+        pending.spill_file = std::move(opened);
+      }
+      spill_file_to_store = pending.spill_file;
     }
     uint64_t spill_offset = 0;
     RETURN_IF_FAIL(spill_file_to_store->Append(payload, &spill_offset));
@@ -1463,6 +1501,7 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
   {
     decltype(committed_mem_) dropped_committed_mem;
     decltype(pending_by_txn_) dropped_pending;
+    decltype(pending_spill_by_txn_) dropped_pending_spills;
     decltype(recovery_staging_) dropped_recovery;
     {
       std::lock_guard<std::mutex> lock(dir_mu_);
@@ -1472,9 +1511,11 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
       committed_disk_ = std::move(loaded_vals);
       dropped_committed_mem = std::move(committed_mem_);
       dropped_pending = std::move(pending_by_txn_);
+      dropped_pending_spills = std::move(pending_spill_by_txn_);
       dropped_recovery = std::move(recovery_staging_);
       committed_mem_.clear();
       pending_by_txn_.clear();
+      pending_spill_by_txn_.clear();
       recovery_staging_.clear();
     }
   }
@@ -1559,6 +1600,7 @@ void OutOfLineStore::ResetInMemory() {
   {
     decltype(committed_mem_) dropped_committed_mem;
     decltype(pending_by_txn_) dropped_pending;
+    decltype(pending_spill_by_txn_) dropped_pending_spills;
     decltype(recovery_staging_) dropped_recovery;
     {
       std::lock_guard<std::mutex> lock(dir_mu_);
@@ -1569,9 +1611,11 @@ void OutOfLineStore::ResetInMemory() {
       committed_disk_.clear();
       dropped_committed_mem = std::move(committed_mem_);
       dropped_pending = std::move(pending_by_txn_);
+      dropped_pending_spills = std::move(pending_spill_by_txn_);
       dropped_recovery = std::move(recovery_staging_);
       committed_mem_.clear();
       pending_by_txn_.clear();
+      pending_spill_by_txn_.clear();
       recovery_staging_.clear();
     }
   }

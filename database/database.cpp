@@ -272,10 +272,18 @@ std::vector<ViewSqlTok> TokenizeViewSql(std::string_view sql) {
     }
     if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
       i += 2;
-      while (i + 1 < sql.size() && (sql[i] != '*' || sql[i + 1] != '/')) {
-        ++i;
+      size_t depth = 1;
+      while (i < sql.size() && depth > 0) {
+        if (i + 1 < sql.size() && sql[i] == '/' && sql[i + 1] == '*') {
+          ++depth;
+          i += 2;
+        } else if (i + 1 < sql.size() && sql[i] == '*' && sql[i + 1] == '/') {
+          --depth;
+          i += 2;
+        } else {
+          ++i;
+        }
       }
-      i = std::min(sql.size(), i + 2);
       continue;
     }
     if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
@@ -3657,7 +3665,18 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
   // the readers (GetStatistics) and DropTable; writing under the caller's
   // raw spelling left the refresh invisible for differently-cased references.
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
-  const std::string canonical(tbl.GetSchema().Name());
+  const Schema& schema = tbl.GetSchema();
+  if (ts.Columns() != schema.ColumnCount()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TableStatistics column count does not match schema");
+  }
+  for (slot_t c = 0; c < schema.ColumnCount(); ++c) {
+    if (ts.Column(c).Type() != schema.GetColumn(c).Type()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "TableStatistics column type does not match schema");
+    }
+  }
+  const std::string canonical(schema.Name());
   bool any_written = false;
   const Status updated =
       WriteSplitStatistics(statistics_, ctx.txn_, canonical, ts, &any_written);
@@ -3694,7 +3713,9 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
     return tbl_or.GetStatus();
   }
   Table tbl = tbl_or.MoveValue();
-  ASSIGN_OR_RETURN(TableStatistics, stats, GetStatistics(ctx, schema_name));
+  // Build fresh statistics from the current table schema rather than loading
+  // existing stats first, so ANALYZE can repair a corrupt on-disk stats record.
+  TableStatistics stats(tbl.GetSchema());
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl));
   return UpdateStatistics(ctx, schema_name, stats);
 }
@@ -3827,7 +3848,17 @@ StatusOr<OutOfLineGcResult> Database::CollectOutOfLineGarbage(
   }
   {
     TransactionContext ctx = BeginReadOnlyContext();
-    ASSIGN_OR_RETURN(std::vector<std::string>, tables, TryListTables(ctx));
+    // Enumerate the catalog directly (not TryListTables, which skips TEMP
+    // tables for SQL listing semantics) so committed temp-table rows' OOL
+    // values are marked live and never reclaimed by CompactForGc.
+    std::vector<std::string> tables;
+    {
+      BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
+      for (; iter.IsValid(); ++iter) {
+        tables.push_back(iter.Key());
+      }
+      RETURN_IF_FAIL(iter.GetStatus());
+    }
     for (const std::string& tname : tables) {
       StatusOr<std::shared_ptr<Table>> tbl_or = ctx.GetTable(tname);
       if (!tbl_or.HasValue()) {

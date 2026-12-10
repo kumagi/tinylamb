@@ -6306,4 +6306,40 @@ TEST(PostgresServerExtraTest,
   }
 }
 
+TEST(PostgresServerExtraTest, ListenAndRunCanRestartAfterRequestStop) {
+  const std::string path = "postgres_restart_" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      std::string error;
+      ASSERT_TRUE(server.Listen(&error)) << "cycle=" << cycle << " " << error;
+      std::jthread server_thread([&] {
+        std::string run_err;
+        EXPECT_EQ(server.Run(&run_err), 0) << run_err;
+      });
+      const int fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(fd, 0) << "cycle=" << cycle;
+      ASSERT_TRUE(
+          SendAll(fd, QueryMessage("SELECT " + std::to_string(cycle + 1))));
+      const std::string reply = ReadUntilReady(fd);
+      EXPECT_EQ(ReadyForQueryStatus(reply), 'I');
+      EXPECT_NE(reply.find(pgwire::DataRow(Row({Value(int64_t{cycle + 1})}))),
+                std::string::npos)
+          << reply;
+      close(fd);
+      server.RequestStop();
+      server_thread.join();
+    }
+  }
+
+  auto database = Database::Create(path).MoveValue();
+  if (database != nullptr) {
+    database->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
