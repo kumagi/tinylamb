@@ -154,7 +154,8 @@ std::string Unhex(std::string_view text) {
 
 void Check(const Status& status) {
   if (status != Status::kSuccess) {
-    throw std::runtime_error(status.GetMessage());
+    throw std::runtime_error(status.GetMessage().empty() ? ToString(status)
+                                                         : status.GetMessage());
   }
 }
 
@@ -166,7 +167,9 @@ void Ddl(Database& db, std::string_view sql) {
     // Some DDL/parser routes return a Status without populating LastError();
     // fall back to the Status text so the failure is not an empty exception.
     const std::string message = engine.LastError().empty()
-                                    ? result.GetStatus().GetMessage()
+                                    ? (result.GetStatus().GetMessage().empty()
+                                           ? ToString(result.GetStatus())
+                                           : result.GetStatus().GetMessage())
                                     : engine.LastError();
     throw std::runtime_error(message);
   }
@@ -305,7 +308,12 @@ void Query(Database& db, std::string_view sql, bool profile) {
   const auto begin = std::chrono::steady_clock::now();
   auto result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
-    throw std::runtime_error(engine.LastError());
+    const std::string message = engine.LastError().empty()
+                                    ? (result.GetStatus().GetMessage().empty()
+                                           ? ToString(result.GetStatus())
+                                           : result.GetStatus().GetMessage())
+                                    : engine.LastError();
+    throw std::runtime_error(message);
   }
   auto rows = result.Value().Collect();
   const double ms = std::chrono::duration<double, std::milli>(

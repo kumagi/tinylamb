@@ -15,6 +15,7 @@
 
 #include "benchmark/tpch_queries.hpp"
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
@@ -1287,6 +1288,145 @@ TEST_F(SqlEngineTpchTest,
     }
   }
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineTpchTest,
+       Q10LateMaterializationLazyTlcsStaysBoundedUnderTightColumnarCache) {
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Run(*database_, ctx,
+        "CREATE TABLE nation (n_nationkey INT64, n_name STRING, "
+        "n_regionkey INT64, n_comment STRING);");
+    Run(*database_, ctx,
+        "CREATE TABLE customer (c_custkey INT64, c_name STRING, "
+        "c_address STRING, c_nationkey INT64, c_phone STRING, "
+        "c_acctbal DOUBLE, c_mktsegment STRING, c_comment STRING);");
+    Run(*database_, ctx,
+        "CREATE TABLE orders (o_orderkey INT64, o_custkey INT64, "
+        "o_orderstatus STRING, o_totalprice DOUBLE, o_orderdate DATE, "
+        "o_orderpriority STRING, o_clerk STRING, o_shippriority INT64, "
+        "o_comment STRING);");
+    Run(*database_, ctx,
+        "CREATE TABLE lineitem (l_orderkey INT64, l_partkey INT64, "
+        "l_suppkey INT64, l_linenumber INT64, l_quantity DOUBLE, "
+        "l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, "
+        "l_returnflag STRING, l_linestatus STRING, l_shipdate DATE, "
+        "l_commitdate DATE, l_receiptdate DATE, l_shipinstruct STRING, "
+        "l_shipmode STRING, l_comment STRING);");
+    auto nation = ctx.GetTable("nation").MoveValue();
+    auto customer = ctx.GetTable("customer").MoveValue();
+    auto orders = ctx.GetTable("orders").MoveValue();
+    auto lineitem = ctx.GetTable("lineitem").MoveValue();
+    for (int64_t n = 0; n < 25; ++n) {
+      ASSERT_TRUE(
+          nation
+              ->Insert(ctx.txn_,
+                       Row({Value(n), Value("NATION_" + std::to_string(n)),
+                            Value(n % 5), Value("comment")}))
+              .HasValue());
+    }
+    const std::string addr_pad(40, 'A');
+    const std::string comment_pad(100, 'C');
+    constexpr int64_t kCustomers = 40000;
+    for (int64_t c = 1; c <= kCustomers; ++c) {
+      ASSERT_TRUE(
+          customer
+              ->Insert(
+                  ctx.txn_,
+                  Row({Value(c), Value("Customer#" + std::to_string(c)),
+                       Value(addr_pad + "_" + std::to_string(c)), Value(c % 25),
+                       Value("10-123-" + std::to_string(c % 10000)),
+                       Value(static_cast<double>(c % 1000)), Value("BUILDING"),
+                       Value(comment_pad + "_" + std::to_string(c))}))
+              .HasValue());
+    }
+    constexpr int64_t kOrders = 40000;
+    const Value match_date = Value::Date("1994-03-15");
+    const Value other_date = Value::Date("1995-01-01");
+    for (int64_t o = 1; o <= kOrders; ++o) {
+      ASSERT_TRUE(
+          orders
+              ->Insert(ctx.txn_, Row({Value(o), Value((o % kCustomers) + 1),
+                                      Value("F"), Value(100.0),
+                                      (o % 20 == 0) ? match_date : other_date,
+                                      Value("1-URGENT"), Value("Clerk#1"),
+                                      Value(int64_t{0}), Value("ok")}))
+              .HasValue());
+    }
+    constexpr int64_t kLineitems = 80000;
+    const Value ship_date = Value::Date("1994-04-01");
+    for (int64_t l = 1; l <= kLineitems; ++l) {
+      const int64_t okey = (l % kOrders) + 1;
+      ASSERT_TRUE(
+          lineitem
+              ->Insert(
+                  ctx.txn_,
+                  Row({Value(okey), Value(int64_t{1}), Value(int64_t{1}),
+                       Value(int64_t{1}), Value(10.0),
+                       Value(static_cast<double>((l % 500) + 100)), Value(0.05),
+                       Value(0.02), Value((l % 3 == 0) ? "R" : "A"), Value("F"),
+                       ship_date, ship_date, ship_date, Value("NONE"),
+                       Value("AIR"), Value("ok")}))
+              .HasValue());
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  for (const char* tbl : {"nation", "customer", "orders", "lineitem"}) {
+    TransactionContext ctx = database_->BeginContext();
+    ASSERT_EQ(database_->CompactTableToTlcs(ctx, tbl), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    Run(*database_, ctx, "ANALYZE;");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const std::string q10_sql =
+      "SELECT c_custkey, c_name, "
+      "       sum(l_extendedprice * (1 - l_discount)) AS revenue, "
+      "       c_acctbal, n_name, c_address, c_phone, c_comment "
+      "FROM customer, orders, lineitem, nation "
+      "WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey "
+      "  AND o_orderdate >= DATE '1994-02-01' "
+      "  AND o_orderdate < DATE '1994-05-01' "
+      "  AND l_returnflag = 'R' AND c_nationkey = n_nationkey "
+      "GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, "
+      "         c_address, c_comment "
+      "ORDER BY revenue DESC, c_custkey ASC LIMIT 20";
+
+  struct ScopedColumnarLimit {
+    size_t saved;
+    explicit ScopedColumnarLimit(size_t bytes)
+        : saved(ProcessMemoryBudget::Global().ColumnarPoolLimit()) {
+      ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(bytes);
+    }
+    ~ScopedColumnarLimit() {
+      ProcessMemoryBudget::Global().SetColumnarPoolLimitForTest(saved);
+    }
+  };
+  std::string plan;
+  std::vector<Row> lazy_rows;
+  size_t query_used_after_lazy = 0;
+  {
+    const ScopedColumnarLimit tight_columnar(size_t{4} << 20);
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    plan = RowsToExplainText(Run(*database_, ro, "EXPLAIN " + q10_sql));
+    lazy_rows = Run(*database_, ro, q10_sql);
+    query_used_after_lazy = ProcessMemoryBudget::Global().QueryUsed();
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  std::vector<Row> baseline_rows;
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    baseline_rows = Run(*database_, ro, q10_sql);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  EXPECT_NE(plan.find("__tpch_topn_core"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("__tpch_late_d0"), std::string::npos) << plan;
+  EXPECT_EQ(lazy_rows.size(), 20U);
+  EXPECT_EQ(lazy_rows, baseline_rows);
+  EXPECT_LT(query_used_after_lazy, size_t{4} << 20);
 }
 
 }  // namespace
