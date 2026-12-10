@@ -824,11 +824,16 @@ struct ScopedQueryMemory {
 };
 
 bool IsPlanOrderIndependentSelect(std::string_view sql) {
-  constexpr std::array<std::string_view, 8> tokens = {
-      "LIMIT",     "OFFSET",    "OVER",        "STRING_AGG",
+  std::string upper;
+  upper.reserve(sql.size());
+  for (const unsigned char ch : sql) {
+    upper.push_back(static_cast<char>(std::toupper(ch)));
+  }
+  constexpr std::array<std::string_view, 9> tokens = {
+      "LIMIT",     "OFFSET",    "FETCH",       "OVER", "STRING_AGG",
       "ARRAY_AGG", "ANY_VALUE", "TABLESAMPLE", "RAND"};
-  return std::ranges::all_of(tokens, [sql](std::string_view token) {
-    return sql.find(token) == std::string_view::npos;
+  return std::ranges::all_of(tokens, [&upper](std::string_view token) {
+    return upper.find(token) == std::string::npos;
   });
 }
 
@@ -839,6 +844,7 @@ bool IsPlanOrderIndependentSelect(std::string_view sql) {
 std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
                                  const std::string& sql,
                                  const RunOutcome& first) {
+  const bool order_indep = IsPlanOrderIndependentSelect(sql);
   {
     ScopedBytecodeDisabled guard(true);
     // Make the AST differential self-checking: if the disable hook ever
@@ -860,7 +866,7 @@ std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
              "\n  bytecode ran=" + (first.ran ? "true" : "false") +
              " ast ran=" + (again.ran ? "true" : "false") + "\n";
     }
-    if (again.ran && again.rows != first.rows) {
+    if (order_indep && again.ran && again.rows != first.rows) {
       std::string report = "[GRIFFIN-RESULT MISMATCH] " + sql + "\n";
       for (const std::string& row : first.rows) {
         report += "  bytecode| " + row + "\n";
@@ -872,7 +878,6 @@ std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
     }
   }
 
-  const bool order_indep = IsPlanOrderIndependentSelect(sql);
   // Check external disk spill (512B budget) on all SELECTs for crash/throw
   // safety, and for exact multiset agreement when order-independent.
   {

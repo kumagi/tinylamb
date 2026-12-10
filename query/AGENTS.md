@@ -135,9 +135,11 @@ plain `CORRESPONDING` into `corresponding`, and an `ON/BY (col_list)` into
 `columns`, then hands the match to the `AddSetOperation` that introduces the
 branch. `SelectStatement::MatchFor(pair_index)` resolves it per term (falling
 back to the head-level `union_by_name_` flag for hand-built statements).
-`ExecuteRecursiveCte` is the consumer that binds values by name; **non-recursive
-set operations still match positionally and silently ignore the mode**, so no
-test should pin the positional answer for them.
+Both `ExecuteRecursiveCte` and non-recursive set operations (routed to the
+relational executor via `sql_engine.cpp`) honor `BY NAME` column binding;
+`CORRESPONDING` and `ON/BY (col_list)` are rejected explicitly (`not supported
+in relational execution`) rather than silently falling back to positional
+matching.
 
 WITH lists are resolved in dependency order, not declaration order, and the
 check runs before any rewrite: `SqlEngine::PrepareStatement` calls

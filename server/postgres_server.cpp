@@ -588,6 +588,55 @@ void SkipSqlStringOrIdent(std::string_view sql, size_t* pos, char quote) {
   *pos = i;
 }
 
+bool SkipSqlBlockComment(std::string_view sql, size_t* pos) {
+  size_t i = *pos + 2;
+  size_t depth = 1;
+  while (i < sql.size() && depth > 0) {
+    if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      ++depth;
+      i += 2;
+      continue;
+    }
+    if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+      --depth;
+      i += 2;
+      continue;
+    }
+    ++i;
+  }
+  *pos = i;
+  return depth == 0;
+}
+
+bool TrySkipDollarQuotedString(std::string_view sql, size_t* pos) {
+  const size_t start = *pos;
+  if (start >= sql.size() || sql[start] != '$') {
+    return false;
+  }
+  size_t j = start + 1;
+  if (j < sql.size() && sql[j] != '$') {
+    const auto first = static_cast<unsigned char>(sql[j]);
+    if (std::isalpha(first) == 0 && first != '_' && first < 0x80U) {
+      return false;
+    }
+    ++j;
+    while (j < sql.size() && sql[j] != '$') {
+      const auto ch = static_cast<unsigned char>(sql[j]);
+      if (std::isalnum(ch) == 0 && ch != '_' && ch < 0x80U) {
+        return false;
+      }
+      ++j;
+    }
+  }
+  if (j >= sql.size() || sql[j] != '$') {
+    return false;
+  }
+  const std::string_view tag = sql.substr(start, j - start + 1);
+  const size_t close = sql.find(tag, j + 1);
+  *pos = close == std::string_view::npos ? sql.size() : close + tag.size();
+  return true;
+}
+
 void SkipSqlWhitespaceAndComments(std::string_view sql, size_t* pos) {
   size_t i = *pos;
   while (i < sql.size()) {
@@ -603,14 +652,7 @@ void SkipSqlWhitespaceAndComments(std::string_view sql, size_t* pos) {
       continue;
     }
     if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      i += 2;
-      while (i < sql.size()) {
-        if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-          i += 2;
-          break;
-        }
-        ++i;
-      }
+      SkipSqlBlockComment(sql, &i);
       continue;
     }
     break;
@@ -640,6 +682,9 @@ std::optional<std::string_view> ExtractTopLevelSelectListSlice(
       SkipSqlStringOrIdent(sql, &i, ch);
       continue;
     }
+    if (ch == '$' && TrySkipDollarQuotedString(sql, &i)) {
+      continue;
+    }
     if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
       i += 2;
       while (i < sql.size() && sql[i] != '\n') {
@@ -648,14 +693,7 @@ std::optional<std::string_view> ExtractTopLevelSelectListSlice(
       continue;
     }
     if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      i += 2;
-      while (i < sql.size()) {
-        if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-          i += 2;
-          break;
-        }
-        ++i;
-      }
+      SkipSqlBlockComment(sql, &i);
       continue;
     }
     if (ch == '(') {
@@ -706,6 +744,9 @@ bool HasBooleanExpressionSqlHint(std::string_view sql) {
       SkipSqlStringOrIdent(scan, &i, '\'');
       continue;
     }
+    if (ch == '$' && TrySkipDollarQuotedString(scan, &i)) {
+      continue;
+    }
     if (ch == '-' && i + 1 < scan.size() && scan[i + 1] == '-') {
       i += 2;
       while (i < scan.size() && scan[i] != '\n') {
@@ -714,14 +755,7 @@ bool HasBooleanExpressionSqlHint(std::string_view sql) {
       continue;
     }
     if (ch == '/' && i + 1 < scan.size() && scan[i + 1] == '*') {
-      i += 2;
-      while (i < scan.size()) {
-        if (scan[i] == '*' && i + 1 < scan.size() && scan[i + 1] == '/') {
-          i += 2;
-          break;
-        }
-        ++i;
-      }
+      SkipSqlBlockComment(scan, &i);
       continue;
     }
     if (ch == '=' || ch == '<' || ch == '>' || ch == '!') {
@@ -753,6 +787,186 @@ bool HasBooleanExpressionSqlHint(std::string_view sql) {
     ++i;
   }
   return false;
+}
+
+std::vector<uint32_t> ExtractBareParamSelectColumnOids(
+    std::string_view sql, const std::vector<uint32_t>& param_types) {
+  if (param_types.empty()) {
+    return {};
+  }
+  const std::optional<std::string_view> slice_opt =
+      ExtractTopLevelSelectListSlice(sql);
+  if (!slice_opt.has_value()) {
+    return {};
+  }
+  std::string_view slice = *slice_opt;
+  size_t pos = 0;
+  SkipSqlWhitespaceAndComments(slice, &pos);
+  if (MatchAsciiKeyword(slice, pos, "DISTINCT")) {
+    pos += 8;
+    SkipSqlWhitespaceAndComments(slice, &pos);
+    if (MatchAsciiKeyword(slice, pos, "ON")) {
+      pos += 2;
+      SkipSqlWhitespaceAndComments(slice, &pos);
+      if (pos < slice.size() && slice[pos] == '(') {
+        int depth = 1;
+        ++pos;
+        while (pos < slice.size() && depth > 0) {
+          const char ch = slice[pos];
+          if (ch == '\'' || ch == '"' || ch == '`') {
+            SkipSqlStringOrIdent(slice, &pos, ch);
+            continue;
+          }
+          if (ch == '$' && TrySkipDollarQuotedString(slice, &pos)) {
+            continue;
+          }
+          if (ch == '-' && pos + 1 < slice.size() && slice[pos + 1] == '-') {
+            pos += 2;
+            while (pos < slice.size() && slice[pos] != '\n') {
+              ++pos;
+            }
+            continue;
+          }
+          if (ch == '/' && pos + 1 < slice.size() && slice[pos + 1] == '*') {
+            SkipSqlBlockComment(slice, &pos);
+            continue;
+          }
+          if (ch == '(') {
+            ++depth;
+          } else if (ch == ')') {
+            --depth;
+          }
+          ++pos;
+        }
+      }
+    }
+  } else if (MatchAsciiKeyword(slice, pos, "ALL")) {
+    pos += 3;
+  }
+
+  std::vector<std::string_view> items;
+  size_t item_start = pos;
+  int paren_depth = 0;
+  while (pos < slice.size()) {
+    const char ch = slice[pos];
+    if (ch == '\'' || ch == '"' || ch == '`') {
+      SkipSqlStringOrIdent(slice, &pos, ch);
+      continue;
+    }
+    if (ch == '$' && TrySkipDollarQuotedString(slice, &pos)) {
+      continue;
+    }
+    if (ch == '-' && pos + 1 < slice.size() && slice[pos + 1] == '-') {
+      pos += 2;
+      while (pos < slice.size() && slice[pos] != '\n') {
+        ++pos;
+      }
+      continue;
+    }
+    if (ch == '/' && pos + 1 < slice.size() && slice[pos + 1] == '*') {
+      SkipSqlBlockComment(slice, &pos);
+      continue;
+    }
+    if (ch == '(') {
+      ++paren_depth;
+      ++pos;
+      continue;
+    }
+    if (ch == ')') {
+      if (paren_depth > 0) {
+        --paren_depth;
+      }
+      ++pos;
+      continue;
+    }
+    if (paren_depth == 0 && ch == ',') {
+      items.push_back(slice.substr(item_start, pos - item_start));
+      ++pos;
+      item_start = pos;
+      continue;
+    }
+    ++pos;
+  }
+  items.push_back(slice.substr(item_start));
+
+  auto parse_bare_param_oid = [&](std::string_view item) -> uint32_t {
+    size_t i = 0;
+    SkipSqlWhitespaceAndComments(item, &i);
+    size_t open_parens = 0;
+    while (i < item.size() && item[i] == '(') {
+      ++open_parens;
+      ++i;
+      SkipSqlWhitespaceAndComments(item, &i);
+    }
+    if (i >= item.size() || item[i] != '$') {
+      return 0;
+    }
+    ++i;
+    const size_t digits_start = i;
+    size_t param_idx = 0;
+    while (i < item.size() &&
+           std::isdigit(static_cast<unsigned char>(item[i])) != 0) {
+      const size_t digit = static_cast<size_t>(item[i] - '0');
+      if (param_idx > param_types.size()) {
+        return 0;
+      }
+      param_idx = param_idx * 10 + digit;
+      ++i;
+    }
+    if (i == digits_start || param_idx == 0 || param_idx > param_types.size()) {
+      return 0;
+    }
+    if (i < item.size() &&
+        IsSqlIdentChar(static_cast<unsigned char>(item[i]))) {
+      return 0;
+    }
+    SkipSqlWhitespaceAndComments(item, &i);
+    for (size_t p = 0; p < open_parens; ++p) {
+      if (i >= item.size() || item[i] != ')') {
+        return 0;
+      }
+      ++i;
+      SkipSqlWhitespaceAndComments(item, &i);
+    }
+    if (i == item.size()) {
+      return param_types[param_idx - 1];
+    }
+    if (MatchAsciiKeyword(item, i, "AS")) {
+      i += 2;
+      SkipSqlWhitespaceAndComments(item, &i);
+      if (i >= item.size()) {
+        return 0;
+      }
+    }
+    const char ch = item[i];
+    if (ch == '"' || ch == '`') {
+      SkipSqlStringOrIdent(item, &i, ch);
+    } else if (std::isalpha(static_cast<unsigned char>(ch)) != 0 || ch == '_') {
+      while (i < item.size() &&
+             IsSqlIdentChar(static_cast<unsigned char>(item[i]))) {
+        ++i;
+      }
+    } else {
+      return 0;
+    }
+    SkipSqlWhitespaceAndComments(item, &i);
+    return i == item.size() ? param_types[param_idx - 1] : 0;
+  };
+
+  std::vector<uint32_t> oids;
+  oids.reserve(items.size());
+  bool any_nonzero = false;
+  for (const std::string_view item : items) {
+    const uint32_t oid = parse_bare_param_oid(item);
+    if (oid != 0) {
+      any_nonzero = true;
+    }
+    oids.push_back(oid);
+  }
+  if (!any_nonzero) {
+    return {};
+  }
+  return oids;
 }
 
 template <typename ValueT>
@@ -1302,6 +1516,9 @@ bool IsCopyFrom(std::string_view sql) {
       }
       continue;
     }
+    if (c == '$' && TrySkipDollarQuotedString(sql, &pos)) {
+      continue;
+    }
     if (pos + 1 < sql.size() && c == '-' && sql[pos + 1] == '-') {
       pos = sql.find('\n', pos + 2);
       if (pos == std::string_view::npos) {
@@ -1310,11 +1527,9 @@ bool IsCopyFrom(std::string_view sql) {
       continue;
     }
     if (pos + 1 < sql.size() && c == '/' && sql[pos + 1] == '*') {
-      const size_t end = sql.find("*/", pos + 2);
-      if (end == std::string_view::npos) {
+      if (!SkipSqlBlockComment(sql, &pos)) {
         return false;
       }
-      pos = end + 2;
       continue;
     }
     if (c == '(') {
@@ -1675,6 +1890,17 @@ std::string CommandTag(StatementType type, int64_t affected_rows) {
   return "OK";
 }
 
+// Normalize a trailing ".db" suffix (matching CLI main.cpp) so passing
+// "warehouse.db" opens warehouse.db + warehouse.log rather than silently
+// creating warehouse.db.db + warehouse.db.log.
+std::string NormalizeDatabasePrefix(std::string path) {
+  if (path.size() > 3 && path.ends_with(".db") &&
+      path[path.size() - 4] != '/' && path[path.size() - 4] != '\\') {
+    path.resize(path.size() - 3);
+  }
+  return path;
+}
+
 }  // namespace
 
 // Pins the thread-local UDF definition registry to one connection for the
@@ -1714,7 +1940,8 @@ class PostgresServer::
  public:
   // NOLINTNEXTLINE(cert-msc32-c,cert-msc51-cpp): RNG is entropy-seeded below.
   Impl(std::string database_path, PostgresServerOptions options)
-      : database_path_(std::move(database_path)), options_(std::move(options)) {
+      : database_path_(NormalizeDatabasePrefix(std::move(database_path))),
+        options_(std::move(options)) {
     try {
       std::random_device entropy;
       std::seed_seq seed{entropy(), entropy(), entropy(), entropy()};
@@ -2249,6 +2476,7 @@ class PostgresServer::
     std::vector<std::string> column_names;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
+    std::vector<uint32_t> select_param_oids;
     std::vector<pgwire::ColumnDescription> column_descriptions;
     std::vector<uint16_t> result_formats;
     size_t row_count{0};
@@ -2299,6 +2527,7 @@ class PostgresServer::
       std::string query;
       std::vector<uint16_t> result_formats;
       std::optional<std::vector<ValueType>> result_column_types;
+      std::vector<uint32_t> select_param_oids;
       bool source_has_params{false};
       bool described{false};
       bool is_select{false};
@@ -3179,10 +3408,13 @@ class PostgresServer::
     if (message.find("out of range") != std::string_view::npos) {
       return "22003";
     }
+    if (message.find("invalid byte sequence") != std::string_view::npos) {
+      return "22021";
+    }
     if (message.find("invalid input syntax") != std::string_view::npos ||
         message.find("invalid binary") != std::string_view::npos ||
-        message.find("invalid byte sequence") != std::string_view::npos ||
-        message.find("infinite DATE") != std::string_view::npos) {
+        message.find("infinite DATE") != std::string_view::npos ||
+        message.find("infinite TIMESTAMP") != std::string_view::npos) {
       return "22P02";
     }
     return "08P01";
@@ -3956,6 +4188,15 @@ class PostgresServer::
       Queue(client, pgwire::NegotiateProtocolVersion(pgwire::kProtocolVersion30,
                                                      unsupported));
     }
+    for (const auto& [name, value] : startup->parameters) {
+      if (!IsValidUtf8Text(name) || !IsValidUtf8Text(value)) {
+        Queue(client, pgwire::ErrorResponse(
+                          "invalid byte sequence for encoding \"UTF8\"",
+                          "22021", "FATAL"));
+        client.close_after_write = true;
+        return false;
+      }
+    }
     client.user = user->second;
     const auto database = startup->parameters.find("database");
     client.database =
@@ -4727,6 +4968,8 @@ class PostgresServer::
     portal.query = std::move(bound_query);
     portal.result_formats = std::move(msg.result_formats);
     portal.result_column_types = it->second.result_column_types;
+    portal.select_param_oids = ExtractBareParamSelectColumnOids(
+        it->second.query, it->second.param_types);
     portal.source_has_params = (expected_params > 0);
     if (auto existing = client.portals.find(msg.portal_name);
         existing != client.portals.end()) {
@@ -4892,8 +5135,12 @@ class PostgresServer::
             AnnotateBooleanColumnsFromSql(probe_sql, col_names, probed_types,
                                           &probed_columns);
             if (col_count <= std::numeric_limits<uint16_t>::max()) {
+              const std::vector<uint32_t> param_col_oids =
+                  ExtractBareParamSelectColumnOids(it->second.query,
+                                                   it->second.param_types);
               row_desc_wire = pgwire::RowDescription(BuildColumnDescriptions(
-                  col_names, Row(), col_count, probed_types, probed_columns));
+                  col_names, Row(), col_count, probed_types, probed_columns,
+                  param_col_oids));
             }
           }
         }
@@ -5032,7 +5279,8 @@ class PostgresServer::
           if (formats_ok && col_count <= std::numeric_limits<uint16_t>::max()) {
             row_desc_wire = pgwire::RowDescription(
                 BuildColumnDescriptions(col_names, Row(), col_count,
-                                        probed_types, probed_columns),
+                                        probed_types, probed_columns,
+                                        portal.select_param_oids),
                 portal.result_formats);
           }
         }
@@ -5153,6 +5401,7 @@ class PostgresServer::
       };
       stream->emit_ready_for_query_on_finish = false;
       stream->in_statement_block = true;
+      stream->row_count = 0;
       if (!stream->statements) {
         stream->statements =
             std::make_shared<const std::vector<pgwire::SqlStatement>>();
@@ -5180,7 +5429,8 @@ class PostgresServer::
               if (!stream->header_sent) {
                 stream->column_descriptions = BuildColumnDescriptions(
                     stream->column_names, Row(), stream->column_names.size(),
-                    stream->column_types, stream->columns);
+                    stream->column_types, stream->columns,
+                    stream->select_param_oids);
                 if (stream->emit_row_description) {
                   auto row_desc = pgwire::TryRowDescription(
                       stream->column_descriptions, stream->result_formats);
@@ -5244,7 +5494,7 @@ class PostgresServer::
                   BuildSampleRowFromChunk(stream->chunk,
                                           stream->chunk_row_count),
                   stream->column_names.size(), stream->column_types,
-                  stream->columns);
+                  stream->columns, stream->select_param_oids);
               if (stream->emit_row_description) {
                 auto row_desc = pgwire::TryRowDescription(
                     stream->column_descriptions, stream->result_formats);
@@ -5787,6 +6037,7 @@ class PostgresServer::
         stream->column_names = std::move(col_names);
         stream->column_types = std::move(col_types);
         stream->columns = result->Columns();
+        stream->select_param_oids = portal.select_param_oids;
         AnnotateBooleanColumnsFromSql(stmt.text, stream->column_names,
                                       stream->column_types, &stream->columns);
         stream->result_formats = portal.result_formats;
@@ -6541,7 +6792,8 @@ class PostgresServer::
   static std::vector<pgwire::ColumnDescription> BuildColumnDescriptions(
       const std::vector<std::string>& names, const Row& sample,
       size_t fallback_count, const std::vector<ValueType>& declared_types,
-      const std::vector<Column>& declared_columns = {}) {
+      const std::vector<Column>& declared_columns = {},
+      const std::vector<uint32_t>& param_col_oids = {}) {
     size_t column_count = names.empty() ? fallback_count : names.size();
     if (!sample.values_.empty()) {
       column_count = sample.values_.size();
@@ -6569,6 +6821,16 @@ class PostgresServer::
         if (col.IsBool()) {
           columns[i].pg_type_oid = pgwire::kPgBoolTypeOid;  // bool
           columns[i].pg_type_length = 1;
+          columns[i].pg_type_modifier = -1;
+        } else if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+                   col.IntegerBits() == 16) {
+          columns[i].pg_type_oid = 21;  // int2
+          columns[i].pg_type_length = 2;
+          columns[i].pg_type_modifier = -1;
+        } else if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+                   col.IntegerBits() == 32) {
+          columns[i].pg_type_oid = 23;  // int4
+          columns[i].pg_type_length = 4;
           columns[i].pg_type_modifier = -1;
         } else if (col.IsFloat32()) {
           columns[i].pg_type_oid = 700;  // float4
@@ -6633,6 +6895,83 @@ class PostgresServer::
           columns[i].pg_type_modifier = -1;
         }
       }
+      if (param_col_oids.size() == column_count && param_col_oids[i] != 0) {
+        switch (param_col_oids[i]) {
+          case pgwire::kPgBoolTypeOid:
+            columns[i].pg_type_oid = pgwire::kPgBoolTypeOid;
+            columns[i].pg_type_length = 1;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kInt64;
+            break;
+          case 21:  // int2
+            columns[i].pg_type_oid = 21;
+            columns[i].pg_type_length = 2;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kInt64;
+            break;
+          case 23:  // int4
+            columns[i].pg_type_oid = 23;
+            columns[i].pg_type_length = 4;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kInt64;
+            break;
+          case 20:  // int8
+            columns[i].pg_type_oid = 20;
+            columns[i].pg_type_length = 8;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kInt64;
+            break;
+          case 700:  // float4
+            columns[i].pg_type_oid = 700;
+            columns[i].pg_type_length = 4;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kDouble;
+            break;
+          case 701:  // float8
+            columns[i].pg_type_oid = 701;
+            columns[i].pg_type_length = 8;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kDouble;
+            break;
+          case 1082:  // date
+            columns[i].pg_type_oid = 1082;
+            columns[i].pg_type_length = 4;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kDate;
+            break;
+          case pgwire::kPgNumericTypeOid:  // numeric
+            columns[i].pg_type_oid = pgwire::kPgNumericTypeOid;
+            columns[i].pg_type_length = -1;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kNumeric;
+            break;
+          case 17:  // bytea
+            columns[i].pg_type_oid = 17;
+            columns[i].pg_type_length = -1;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kBytes;
+            break;
+          case 25:    // text
+          case 114:   // json
+          case 1042:  // bpchar
+          case 1043:  // varchar
+            columns[i].pg_type_oid = param_col_oids[i];
+            columns[i].pg_type_length = -1;
+            columns[i].pg_type_modifier = -1;
+            columns[i].type = ValueType::kVarChar;
+            break;
+          case pgwire::kPgVectorTypeOid:  // vector
+            columns[i].pg_type_oid = pgwire::kPgVectorTypeOid;
+            columns[i].pg_type_length = -1;
+            if (columns[i].pg_type_modifier == 0) {
+              columns[i].pg_type_modifier = -1;
+            }
+            columns[i].type = ValueType::kBytes;
+            break;
+          default:
+            break;
+        }
+      }
     }
     return columns;
   }
@@ -6686,7 +7025,8 @@ class PostgresServer::
             if (!stream->header_sent) {
               stream->column_descriptions = BuildColumnDescriptions(
                   stream->column_names, Row(), stream->column_names.size(),
-                  stream->column_types, stream->columns);
+                  stream->column_types, stream->columns,
+                  stream->select_param_oids);
               if (stream->emit_row_description) {
                 ASSIGN_OR_RETURN(
                     std::string, row_desc,
@@ -6711,7 +7051,7 @@ class PostgresServer::
                 stream->column_names,
                 BuildSampleRowFromChunk(stream->chunk, stream->chunk_row_count),
                 stream->column_names.size(), stream->column_types,
-                stream->columns);
+                stream->columns, stream->select_param_oids);
             if (stream->emit_row_description) {
               ASSIGN_OR_RETURN(
                   std::string, row_desc,
@@ -6751,7 +7091,7 @@ class PostgresServer::
         if (!stream->header_sent) {
           stream->column_descriptions = BuildColumnDescriptions(
               stream->column_names, Row(), stream->column_names.size(),
-              stream->column_types, stream->columns);
+              stream->column_types, stream->columns, stream->select_param_oids);
           if (stream->emit_row_description) {
             ASSIGN_OR_RETURN(
                 std::string, row_desc,
@@ -6777,7 +7117,7 @@ class PostgresServer::
       if (!stream->header_sent) {
         stream->column_descriptions = BuildColumnDescriptions(
             stream->column_names, row, stream->column_names.size(),
-            stream->column_types, stream->columns);
+            stream->column_types, stream->columns, stream->select_param_oids);
         if (stream->emit_row_description) {
           ASSIGN_OR_RETURN(
               std::string, row_desc,
@@ -7636,6 +7976,14 @@ class PostgresServer::
   static uint32_t PgTypeOidForColumn(const Column& col) {
     if (col.IsBool()) {
       return pgwire::kPgBoolTypeOid;
+    }
+    if (col.Type() == ValueType::kInt64 && !col.IsUnsigned()) {
+      if (col.IntegerBits() == 16) {
+        return 21;
+      }
+      if (col.IntegerBits() == 32) {
+        return 23;
+      }
     }
     if (col.IsFloat32()) {
       return 700;
@@ -9757,6 +10105,14 @@ bool PostgresServer::RegistersTempObject(std::string_view sql) {
     return index + 1 < count && IdentifierEquals(words[index + 1], "FUNCTION");
   }
   return false;
+}
+
+bool PostgresServer::HasBooleanExpressionSqlHintForTest(std::string_view sql) {
+  return HasBooleanExpressionSqlHint(sql);
+}
+
+bool PostgresServer::IsCopyFromForTest(std::string_view sql) {
+  return IsCopyFrom(sql);
 }
 
 bool PostgresServer::Listen(std::string* error) { return impl_->Listen(error); }

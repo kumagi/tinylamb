@@ -510,7 +510,7 @@ class OnlineColumnDict {
       }
       double d = 0.0;
       std::memcpy(&d, &raw, sizeof(d));
-      if (std::isnan(d)) {
+      if (std::isnan(d) || (d == 0.0 && std::signbit(d))) {
         RollbackDoubles(saved_size, added_slots);
         overflowed_ = true;
         return false;
@@ -2024,8 +2024,9 @@ bool ColumnPayloadSpansValid(const TlcsFile::DirGroup& group,
           }
           break;
         case TlcsColumnEncoding::kConstNull:
-          if (!is_int_like && m.type != ValueType::kDouble &&
-              !IsByteStringType(m.type)) {
+          if ((!is_int_like && m.type != ValueType::kDouble &&
+               !IsByteStringType(m.type)) ||
+              m.data_size != 0 || m.aux_size != 0) {
             return false;
           }
           break;
@@ -2232,6 +2233,26 @@ bool IsCompressedNumericEncoding(TlcsColumnEncoding enc) noexcept {
          enc == TlcsColumnEncoding::kPaxNativeNumeric;
 }
 
+bool DecompressZstdFrameForBlockDecode(
+    std::span<const uint8_t> encoded, uint8_t* inner_tag_out,
+    uint8_t* inner_subtag_out, tlcs_compression::ZstdDecodedFrame* frame,
+    std::vector<uint8_t>* fallback_buf, std::span<const uint8_t>* payload_out) {
+  if (tlcs_compression::DecompressZstdFrameScoped(encoded, inner_tag_out,
+                                                  inner_subtag_out, frame)) {
+    *payload_out = frame->payload;
+    return true;
+  }
+  // If `kColumnar` has a tight OOC limit smaller than a single valid large
+  // frame (> kMaxRetainedZstdScratchBytes), fall back to a short-lived local
+  // buffer so valid blocks do not fail with false StatusCode::kCorrupt.
+  if (!tlcs_compression::DecompressZstdFrame(encoded, inner_tag_out,
+                                             inner_subtag_out, fallback_buf)) {
+    return false;
+  }
+  *payload_out = *fallback_buf;
+  return true;
+}
+
 bool DecodeCompressedVarCharPayload(
     TlcsColumnEncoding enc, std::span<const uint8_t> raw, const uint8_t* nulls,
     uint32_t n, std::vector<uint8_t>* bytes_out,
@@ -2261,11 +2282,12 @@ bool DecodeCompressedVarCharPayload(
       uint8_t tag = 0;
       uint8_t subtag = 0;
       tlcs_compression::ZstdDecodedFrame frame;
-      if (!tlcs_compression::DecompressZstdFrameScoped(raw, &tag, &subtag,
-                                                       &frame)) {
+      std::vector<uint8_t> fallback_buf;
+      std::span<const uint8_t> inner;
+      if (!DecompressZstdFrameForBlockDecode(raw, &tag, &subtag, &frame,
+                                             &fallback_buf, &inner)) {
         return false;
       }
-      const std::span<const uint8_t> inner = frame.payload;
       if (tag == 0U) {
         if (!selected_rows.empty() && selected_rows_applied != nullptr) {
           *selected_rows_applied = true;
@@ -2312,11 +2334,12 @@ bool DecodeCompressedNumericPayload(const TlcsFile::ColumnMeta& meta,
     uint8_t inner_tag = 0;
     uint8_t inner_fw = 0;
     tlcs_compression::ZstdDecodedFrame frame;
-    if (!tlcs_compression::DecompressZstdFrameScoped(raw, &inner_tag, &inner_fw,
-                                                     &frame)) {
+    std::vector<uint8_t> fallback_buf;
+    std::span<const uint8_t> inner;
+    if (!DecompressZstdFrameForBlockDecode(raw, &inner_tag, &inner_fw, &frame,
+                                           &fallback_buf, &inner)) {
       return false;
     }
-    const std::span<const uint8_t> inner = frame.payload;
     const auto inner_enc = static_cast<TlcsColumnEncoding>(inner_tag);
     if (inner_enc == TlcsColumnEncoding::kBitPackedFor) {
       return tlcs_compression::DecodeBitPackedFor(inner, n, meta.for_base, dst);
@@ -2640,6 +2663,10 @@ bool DecodeColumnBlockFromFile(
   }
 
   if (IsByteStringType(sm.type)) {
+    if (sm.encoding == TlcsColumnEncoding::kConstNull) {
+      dc.varchar_ends.assign(src_b.row_count, 0U);
+      return true;
+    }
     if (IsCompressedVarCharEncoding(sm.encoding)) {
       std::span<const uint8_t> enc;
       if (using_mmap) {
@@ -2666,6 +2693,11 @@ bool DecodeColumnBlockFromFile(
       return DecodeCompressedVarCharPayload(sm.encoding, enc, nulls_ptr,
                                             src_b.row_count, &dc.varchar_bytes,
                                             &dc.varchar_ends);
+    }
+    if (sm.encoding != TlcsColumnEncoding::kVarChar ||
+        sm.aux_size !=
+            static_cast<uint64_t>(src_b.row_count) * sizeof(uint32_t)) {
+      return false;
     }
     if (using_mmap) {
       dc.varchar_bytes_view =
@@ -4621,11 +4653,12 @@ StatusOr<bool> TlcsFile::TryMatchCompressedVarCharContains(
   uint8_t tag = 0;
   uint8_t subtag = 0;
   tlcs_compression::ZstdDecodedFrame frame;
-  if (!tlcs_compression::DecompressZstdFrameScoped(enc, &tag, &subtag,
-                                                   &frame)) {
+  std::vector<uint8_t> fallback_buf;
+  std::span<const uint8_t> inner;
+  if (!DecompressZstdFrameForBlockDecode(enc, &tag, &subtag, &frame,
+                                         &fallback_buf, &inner)) {
     return StatusError(StatusCode::kCorrupt, "tlcs zstd frame decode failed");
   }
-  const std::span<const uint8_t> inner = frame.payload;
   if (tag == 0U) {
     if (!tlcs_compression::MatchZstdVarCharUnpackedContains(
             inner, nulls_ptr, n, needle, matching_rows_out)) {
@@ -6612,8 +6645,11 @@ std::shared_ptr<const LSTableBlockLayout> TlcsFile::BuildBlockLayout(
       layout->flat_page_to_block.assign(max_pid + 1,
                                         LSTableStore::kInvalidBlockIndex);
       for (size_t i = 0; i < layout->page_ids.size(); ++i) {
-        layout->flat_page_to_block[layout->page_ids[i]] =
-            static_cast<uint32_t>(i);
+        if (layout->flat_page_to_block[layout->page_ids[i]] ==
+            LSTableStore::kInvalidBlockIndex) {
+          layout->flat_page_to_block[layout->page_ids[i]] =
+              static_cast<uint32_t>(i);
+        }
       }
     }
   }
@@ -7748,8 +7784,11 @@ std::shared_ptr<LSTableStore> TlcsFile::BuildResidentStoreInternal(
       store->flat_page_to_block.assign(max_pid + 1,
                                        LSTableStore::kInvalidBlockIndex);
       for (size_t i = 0; i < store->page_ids.size(); ++i) {
-        store->flat_page_to_block[store->page_ids[i]] =
-            static_cast<uint32_t>(i);
+        if (store->flat_page_to_block[store->page_ids[i]] ==
+            LSTableStore::kInvalidBlockIndex) {
+          store->flat_page_to_block[store->page_ids[i]] =
+              static_cast<uint32_t>(i);
+        }
       }
     }
   }

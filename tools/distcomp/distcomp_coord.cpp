@@ -49,9 +49,24 @@ bool ParseIntArg(const char* text, int* out) {
   return true;
 }
 
+std::atomic<bool> g_stop_requested{false};
+
 void WaitClientClose(int fd) {
   char dummy = 0;
-  for (;;) {
+  while (!g_stop_requested.load(std::memory_order_acquire)) {
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int ready = ::poll(&pfd, 1, 200);
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (ready == 0) {
+      continue;
+    }
     const ssize_t n = ::read(fd, &dummy, 1);
     if (n > 0 || (n < 0 && errno == EINTR)) {
       continue;
@@ -66,7 +81,6 @@ void WaitClientClose(int fd) {
 
 std::mutex g_trace_mu;
 FILE* g_trace = nullptr;
-std::atomic<bool> g_stop_requested{false};
 
 void OnShutdownSignal(int /*sig*/) {
   g_stop_requested.store(true, std::memory_order_release);
@@ -165,18 +179,48 @@ class Coordinator {
     int idx = 0;  // local slot id when local, remote slot id otherwise
   };
 
+  // Authenticate a freshly warmed TCP connection with kProtocolAuthPing so the
+  // worker clears its 5-second pre-auth deadline and keeps the slot alive via
+  // TCP keepalive until the first real compile job arrives.
+  [[nodiscard]] int ConnectAndAuthWarmup() const {
+    int fd = ConnectRemote();
+    if (fd < 0) {
+      return -1;
+    }
+    std::string ping;
+    distcomp::AppendStr(ping, token_);
+    distcomp::AppendU32(ping, distcomp::kProtocolAuthPing);
+    std::string ack;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    if (!distcomp::SendFrame(fd, ping) ||
+        !distcomp::RecvFrame(fd, ack, deadline, &g_stop_requested)) {
+      ::close(fd);
+      return -1;
+    }
+    const auto* p = reinterpret_cast<const uint8_t*>(ack.data());
+    const auto* end = p + ack.size();
+    uint32_t magic = 0;
+    if (!distcomp::ReadU32(p, end, magic) ||
+        magic != distcomp::kProtocolAuthPing || p != end) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  }
+
   void WarmupConnections() {
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(remote_cap_));
     for (int i = 0; i < remote_cap_; ++i) {
       try {
         threads.emplace_back([this, i] {
-          int fd = ConnectRemote();
+          int fd = ConnectAndAuthWarmup();
           std::scoped_lock lk(mu_);
           remote_slots_[static_cast<size_t>(i)].fd = fd;
         });
       } catch (const std::system_error&) {
-        int fd = ConnectRemote();
+        int fd = ConnectAndAuthWarmup();
         std::scoped_lock lk(mu_);
         remote_slots_[static_cast<size_t>(i)].fd = fd;
       }
@@ -459,7 +503,19 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
     if (a == "-c") {
       has_c = true;
     } else if (a == "-E" || a == "-S" || a == "-M" || a == "-MM" ||
-               a.starts_with("@") || a == "-x") {
+               a.starts_with("@") || a == "-x" || a == "--coverage" ||
+               a == "-fprofile-arcs" || a == "-ftest-coverage" ||
+               a == "-fcoverage-mapping" || a == "-fprofile-generate" ||
+               a.starts_with("-fprofile-generate=") ||
+               a == "-fprofile-instr-generate" ||
+               a.starts_with("-fprofile-instr-generate=") ||
+               a == "-fcs-profile-generate" ||
+               a.starts_with("-fcs-profile-generate=") ||
+               a == "-gsplit-dwarf" || a.starts_with("-gsplit-dwarf=") ||
+               a == "-save-temps" || a.starts_with("-save-temps=") ||
+               a == "-save-stats" || a.starts_with("-save-stats=") ||
+               a == "-ftime-trace" || a.starts_with("-ftime-trace=") ||
+               a == "-fstack-usage" || a == "-MJ" || a.starts_with("-MJ")) {
       return false;
     } else if (a == "-o" && i + 1 < argv.size()) {
       o_path = argv[++i];
@@ -484,7 +540,7 @@ bool IsDistributableCompile(const std::vector<std::string>& argv,
 void HandleLocalClient(Coordinator& coord, int ufd) {
   const int64_t t_recv_us = NowUs();
   std::string req;
-  if (!distcomp::RecvFrame(ufd, req)) {
+  if (!distcomp::RecvFrame(ufd, req, std::nullopt, &g_stop_requested)) {
     ::close(ufd);
     return;
   }
@@ -565,10 +621,40 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     return;
   }
   Coordinator::SlotAssign slot = *maybe_slot;
+  struct SlotGuard {
+    Coordinator* coord = nullptr;
+    Coordinator::SlotAssign slot{};
+    int remote_fd = -1;
+    bool active = false;
+
+    void Release(int new_remote_fd = -1) noexcept {
+      if (!active) {
+        return;
+      }
+      active = false;
+      if (slot.local) {
+        coord->ReleaseLocal(slot.idx);
+      } else {
+        coord->ReleaseRemote(slot.idx, new_remote_fd);
+      }
+    }
+
+    ~SlotGuard() {
+      if (active) {
+        if (slot.local) {
+          coord->ReleaseLocal(slot.idx);
+        } else {
+          coord->ReleaseRemote(slot.idx, remote_fd);
+        }
+      }
+    }
+  };
+  SlotGuard slot_guard{&coord, slot,
+                       slot.local ? -1 : coord.GetRemoteFd(slot.idx), true};
   const int64_t t_acq_us = NowUs();
   if (slot.local) {
     if (!IsClientAlive(ufd)) {
-      coord.ReleaseLocal(slot.idx);
+      slot_guard.Release();
       ::close(ufd);
       return;
     }
@@ -578,14 +664,14 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
     // Wait for client to finish local compile and close the socket.
     wait_client_close();
     const int64_t t_end_us = NowUs();
-    coord.ReleaseLocal(slot.idx);
+    slot_guard.Release();
     trace("compile", "local", slot.idx, t_acq_us, t_end_us, 0, 0, o_path,
           nullptr);
     ::close(ufd);
     return;
   }
   if (!IsClientAlive(ufd)) {
-    coord.ReleaseRemote(slot.idx, coord.GetRemoteFd(slot.idx));
+    slot_guard.Release(slot_guard.remote_fd);
     ::close(ufd);
     return;
   }
@@ -639,26 +725,35 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   distcomp::AppendU64(forward_req, job_id);
   forward_req.append(req);
 
-  int rfd = coord.GetRemoteFd(slot.idx);
+  int rfd = slot_guard.remote_fd;
   if (rfd < 0) {
     rfd = coord.ConnectRemote();
+    slot_guard.remote_fd = rfd;
   }
 
   std::string remote_resp;
   bool remote_ok = false;
   if (rfd >= 0) {
     if (distcomp::SendFrame(rfd, forward_req) &&
-        distcomp::RecvFrame(rfd, remote_resp)) {
+        distcomp::RecvFrame(rfd, remote_resp, std::nullopt,
+                            &g_stop_requested)) {
       remote_ok = true;
     } else {
       ::close(rfd);
-      rfd = coord.ConnectRemote();
-      if (rfd >= 0 && distcomp::SendFrame(rfd, forward_req) &&
-          distcomp::RecvFrame(rfd, remote_resp)) {
-        remote_ok = true;
-      } else if (rfd >= 0) {
-        ::close(rfd);
-        rfd = -1;
+      rfd = -1;
+      slot_guard.remote_fd = -1;
+      if (!g_stop_requested.load(std::memory_order_acquire)) {
+        rfd = coord.ConnectRemote();
+        slot_guard.remote_fd = rfd;
+        if (rfd >= 0 && distcomp::SendFrame(rfd, forward_req) &&
+            distcomp::RecvFrame(rfd, remote_resp, std::nullopt,
+                                &g_stop_requested)) {
+          remote_ok = true;
+        } else if (rfd >= 0) {
+          ::close(rfd);
+          rfd = -1;
+          slot_guard.remote_fd = -1;
+        }
       }
     }
   }
@@ -705,11 +800,11 @@ void HandleLocalClient(Coordinator& coord, int ufd) {
   };
 
   if (!remote_ok) {
-    coord.ReleaseRemote(slot.idx, rfd);
+    slot_guard.Release(rfd);
     fallback_local("remote-fallback", 0, 0, o_path);
     return;
   }
-  coord.ReleaseRemote(slot.idx, rfd);
+  slot_guard.Release(rfd);
   const int64_t t_remote_end_us = NowUs();
 
   const auto* rp = reinterpret_cast<const uint8_t*>(remote_resp.data());
@@ -951,12 +1046,26 @@ int main(int argc, char** argv) {
   while (!g_stop_requested.load(std::memory_order_acquire)) {
     int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) {
-      if (errno == EINTR) {
+      const int err = errno;
+      if (err == EINTR) {
         if (g_stop_requested.load(std::memory_order_acquire)) {
           break;
         }
         continue;
       }
+      if (err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED ||
+          err == EPROTO) {
+        reap_finished();
+        continue;
+      }
+      if (err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS) {
+        errno = err;
+        std::perror("accept (transient, retrying)");
+        reap_finished();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        continue;
+      }
+      errno = err;
       std::perror("accept");
       exit_code = 1;
       break;

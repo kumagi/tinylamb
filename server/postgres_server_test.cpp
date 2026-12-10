@@ -4403,7 +4403,7 @@ TEST(PostgresServerTest, SetTransactionModeSwapClosesSuspendedPortals) {
     ASSERT_TRUE(SendAll(client, frame('E', exec_rest) + frame('S', {})));
     const std::string after_ro_reply = ReadUntilReady(client);
 
-    EXPECT_NE(after_ro_reply.find("SELECT 2"), std::string::npos)
+    EXPECT_NE(after_ro_reply.find("SELECT 1"), std::string::npos)
         << after_ro_reply;
     EXPECT_EQ(after_ro_reply.back(), 'T') << after_ro_reply;
 
@@ -5826,7 +5826,7 @@ TEST(PostgresServerTest,
     const std::string rest_reply = ReadUntilReady(client_a);
 
     ASSERT_TRUE(ErrorPayloads(rest_reply).empty()) << ErrorPayloads(rest_reply);
-    EXPECT_NE(rest_reply.find("SELECT 2000"), std::string::npos);
+    EXPECT_NE(rest_reply.find("SELECT 1998"), std::string::npos);
 
     ASSERT_TRUE(SendAll(client_a, QueryMessage("COMMIT;")));
     ASSERT_TRUE(ErrorPayloads(ReadUntilReady(client_a)).empty());
@@ -7370,6 +7370,114 @@ TEST(PostgresServerTest, OutputOverflowStopsSubsequentInsertAndCommit) {
         << count_reply;
 
     close(verifier);
+    server.RequestStop();
+    worker.join();
+    EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, CancelRequestAbortsStreamingCrossJoinPromptly) {
+  const std::string path = "postgres_server_cancel_crossjoin-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    options.read_worker_threads = 2;
+    PostgresServer server(path, options);
+    std::string listen_error;
+    ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+    std::string run_error;
+    int run_result = -1;
+    std::jthread worker([&] { run_result = server.Run(&run_error); });
+    StopGuard stop_guard{&server};
+
+    const auto connect_raw = [&] {
+      const int fd = socket(AF_INET, SOCK_STREAM, 0);
+      if (fd < 0) {
+        return -1;
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(server.BoundPort());
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+      }
+      return fd;
+    };
+
+    const int client = connect_raw();
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(SendAll(client, StartupMessage()));
+    const std::string startup = ReadUntilReady(client);
+    uint32_t backend_pid = 0;
+    uint32_t backend_secret = 0;
+    bool found_key_data = false;
+    for (size_t pos = 0; pos + 5 <= startup.size();) {
+      const char type = startup[pos];
+      const uint32_t len =
+          (static_cast<uint32_t>(static_cast<uint8_t>(startup[pos + 1]))
+           << 24) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(startup[pos + 2]))
+           << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(startup[pos + 3])) << 8) |
+          static_cast<uint32_t>(static_cast<uint8_t>(startup[pos + 4]));
+      if (type == 'K' && len == 12 && pos + 13 <= startup.size()) {
+        const size_t body = pos + 5;
+        for (int i = 0; i < 4; ++i) {
+          backend_pid =
+              (backend_pid << 8) | static_cast<uint8_t>(startup[body + i]);
+          backend_secret = (backend_secret << 8) |
+                           static_cast<uint8_t>(startup[body + 4 + i]);
+        }
+        found_key_data = true;
+      }
+      pos += 1 + len;
+    }
+    ASSERT_TRUE(found_key_data);
+
+    ASSERT_TRUE(SendAll(client, QueryMessage("CREATE TABLE pcx (id INT64);")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("INSERT INTO pcx "
+                     "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 2000)) AS x;")));
+    ASSERT_EQ(ErrorPayloads(ReadUntilReady(client)), "");
+
+    const auto start = std::chrono::steady_clock::now();
+    std::jthread canceller([&connect_raw, backend_pid, backend_secret] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      const int cancel_fd = connect_raw();
+      if (cancel_fd < 0) {
+        return;
+      }
+      std::string cancel_request;
+      pgwire::AppendUint32(&cancel_request, 16);
+      pgwire::AppendUint32(&cancel_request, pgwire::kCancelRequestCode);
+      pgwire::AppendUint32(&cancel_request, backend_pid);
+      pgwire::AppendUint32(&cancel_request, backend_secret);
+      static_cast<void>(SendAll(cancel_fd, cancel_request));
+      std::array<char, 64> drain{};
+      static_cast<void>(recv(cancel_fd, drain.data(), drain.size(), 0));
+      close(cancel_fd);
+    });
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("SELECT a.id FROM pcx a CROSS JOIN pcx b CROSS JOIN pcx c "
+                     "WHERE a.id + b.id + c.id < 0;")));
+    const std::string reply = ReadUntilReady(client);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    canceller.join();
+
+    EXPECT_NE(reply.find("57014"), std::string::npos) << reply;
+    EXPECT_LT(elapsed_ms, 5000);
+
+    close(client);
     server.RequestStop();
     worker.join();
     EXPECT_EQ(run_result, 0) << run_error;

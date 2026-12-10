@@ -179,6 +179,13 @@ bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
                                 cte_name);
 }
 
+Status CheckPipelineCancel(PipelineContext* ctx) noexcept {
+  if (ctx != nullptr && ctx->txn != nullptr) {
+    return ctx->txn->txn_.CheckStatementTimeout();
+  }
+  return Transaction::CheckThreadStatementTimeout();
+}
+
 StatusOr<bool> PullStreamChunk(
     PipelineContext* ctx, PipelineSource* src,
     const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
@@ -189,6 +196,7 @@ StatusOr<bool> PullStreamChunk(
     return false;
   }
   while (true) {
+    RETURN_IF_FAIL(CheckPipelineCancel(ctx));
     DataChunk batch;
     ASSIGN_OR_RETURN(bool, got, src->NextBatch(ctx, &batch, max_rows));
     if (!got || batch.Empty()) {
@@ -1796,7 +1804,11 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
       bool stop_right_scan = false;
       bool short_circuited = false;
       bool cache_exhausted = false;
+      size_t replay_evals = 0;
       while (out->Size() < max_rows) {
+        if ((++replay_evals & 1023U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
           if (!out->Empty() && right_cache_->Spilled()) {
             return true;
@@ -2345,7 +2357,11 @@ StatusOr<bool> OocCrossJoinProbeSource::NextDisjunctiveBatch(
   DisjunctiveJoinIndex& idx = *disj_index_;
   out->Reset(cross_ctx_->output_schema, max_rows);
 
+  size_t disj_evals = 0;
   while (out->Size() < max_rows) {
+    if ((disj_evals++ & 1023U) == 0) {
+      RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+    }
     if (!idx.has_cur_left) {
       if (in_left_idx_ >= in_left_chunk_.Size()) {
         in_left_chunk_.Reset();
@@ -2455,6 +2471,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
   out->Reset(cross_ctx_->output_schema, max_rows);
 
   while (out->Size() < max_rows) {
+    RETURN_IF_FAIL(CheckPipelineCancel(ctx));
     if (flushing_right_unmatched_) {
       while (out->Size() < max_rows) {
         if (cur_right_row_idx_ >= cur_right_chunk_.Size()) {
@@ -2517,7 +2534,11 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       // one left row before advancing to the next left row. A single shared
       // right pass would instead be right-major and change the output of
       // LIMIT / window / streaming consumers.
+      size_t pair_evals = 0;
       while (out->Size() < max_rows) {
+        if ((++pair_evals & 1023U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (left_scan_idx_ >= left_block_.size()) {
           scanning_right_ = false;
           if (left_outer || semi || anti) {
@@ -2786,6 +2807,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
   out->Reset(cross_ctx_->output_schema, max_rows);
 
   while (out->Size() < max_rows) {
+    RETURN_IF_FAIL(CheckPipelineCancel(ctx));
     if (!has_cur_left_) {
       RETURN_IF_FAIL(PullNextLeftRow(ctx));
       if (!has_cur_left_) {
@@ -2826,7 +2848,11 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       }
       bool short_circuited = false;
       bool cache_exhausted = false;
+      size_t replay_evals = 0;
       while (out->Size() < max_rows) {
+        if ((++replay_evals & 1023U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
           if (!out->Empty() && right_cache_->Spilled()) {
             return true;
@@ -2890,7 +2916,11 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     if (right_phase_ == RightScanPhase::kStreamRight) {
       RETURN_IF_FAIL(EnsureRightOpened(ctx));
       bool done_left_row = false;
+      size_t stream_evals = 0;
       while (out->Size() < max_rows) {
+        if ((++stream_evals & 1023U) == 0) {
+          RETURN_IF_FAIL(CheckPipelineCancel(ctx));
+        }
         if (cur_right_idx_ >= cur_right_chunk_.Size()) {
           if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
             return true;

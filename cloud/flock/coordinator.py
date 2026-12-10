@@ -3,11 +3,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import Timer
+from threading import TIMEOUT_MAX, Timer
 import time
 
 import join
@@ -39,13 +40,18 @@ def collect(stream, attempt, budget):
         rows.extend(frame["rows"])
 
 
+MAX_TIMEOUT_SECONDS = min(86400 * 365, int(TIMEOUT_MAX))
+
+
 def _positive_int(value):
     try:
         parsed = int(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from exc
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(f"must be a positive integer, got {parsed}")
+    if parsed <= 0 or parsed > MAX_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer in 1..{MAX_TIMEOUT_SECONDS}, got {parsed}"
+        )
     return parsed
 
 
@@ -80,8 +86,12 @@ def _validate_snapshot(cap):
 
 
 def run(commands, cap, header, sqls, timeout, transfer_mode=None):
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
-        raise ValueError("timeout must be a positive number")
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
+            not math.isfinite(timeout) or timeout <= 0 or
+            timeout > MAX_TIMEOUT_SECONDS):
+        raise ValueError(
+            f"timeout must be a finite positive number <= {MAX_TIMEOUT_SECONDS}"
+        )
     _validate_cluster(commands)
     manifest = _validate_snapshot(cap)
     digest = hashlib.sha256(cap["manifest"].encode()).hexdigest()

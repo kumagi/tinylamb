@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -310,7 +311,8 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   const uint16_t port = PickEphemeralPort();
   const std::string token = "test-secret-token";
 
-  std::string tmp_tmpl = "/tmp/distcomp_dedup_test_XXXXXX";
+  std::string tmp_tmpl =
+      (fs::temp_directory_path() / "distcomp_dedup_test_XXXXXX").string();
   char* tmp_c = ::mkdtemp(tmp_tmpl.data());
   CHECK(tmp_c != nullptr);
   const fs::path tmp_dir(tmp_c);
@@ -351,6 +353,7 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   pid_t worker_pid = ::fork();
   CHECK(worker_pid >= 0);
   if (worker_pid == 0) {
+    ::prctl(PR_SET_PDEATHSIG, SIGTERM);
     ::setenv("DISTCOMP_TOKEN", token.c_str(), 1);
     std::string port_str = std::to_string(port);
     ::execl(worker_bin.c_str(), worker_bin.c_str(), "--bind", "127.0.0.1",
@@ -390,6 +393,9 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   ::close(fd1);
 
   DecodedResponse d1 = DecodeWorkerResponse(raw_resp1);
+  if (d1.exit_code != 0) {
+    std::cerr << "d1.exit_code=" << d1.exit_code << " err=" << d1.err << "\n";
+  }
   CHECK(d1.exit_code == 0);
   CHECK(d1.out == "compiler-stdout\n");
   CHECK(d1.o_bytes == "OBJ-PAYLOAD");
@@ -448,20 +454,118 @@ void TestWorkerEndToEndDeduplication(const std::string& worker_bin) {
   CHECK(distcomp::SendFrame(fd6, zero_id_req));
   CHECK(!distcomp::RecvFrame(fd6, bad_resp));
   ::close(fd6);
+
+  // 4. Auth ping (#39694) authenticates a connection and returns an ack frame.
+  int fd7 = ConnectLocalhost(port);
+  CHECK(fd7 >= 0);
+  std::string ping_req;
+  distcomp::AppendStr(ping_req, token);
+  distcomp::AppendU32(ping_req, distcomp::kProtocolAuthPing);
+  CHECK(distcomp::SendFrame(fd7, ping_req));
+  std::string ping_ack;
+  CHECK(distcomp::RecvFrame(fd7, ping_ack));
+  {
+    const auto* p = reinterpret_cast<const uint8_t*>(ping_ack.data());
+    const auto* end = p + ping_ack.size();
+    uint32_t magic = 0;
+    CHECK(distcomp::ReadU32(p, end, magic));
+    CHECK(magic == distcomp::kProtocolAuthPing);
+    CHECK(p == end);
+  }
+  ::close(fd7);
+
+  // 5. Pre-exec failures (#39693): missing cwd and missing compiler return
+  // exit 127 with a non-empty diagnostic on stderr.
+  int fd8 = ConnectLocalhost(port);
+  CHECK(fd8 >= 0);
+  const std::string bad_cwd_req =
+      BuildWorkerRequest(token, distcomp::kProtocolMagicVersion, 4001,
+                         (tmp_dir / "no_such_dir").string(), {"/bin/true"});
+  CHECK(distcomp::SendFrame(fd8, bad_cwd_req));
+  std::string bad_cwd_resp;
+  CHECK(distcomp::RecvFrame(fd8, bad_cwd_resp));
+  DecodedResponse d_cwd = DecodeWorkerResponse(bad_cwd_resp);
+  CHECK(d_cwd.exit_code == 127);
+  CHECK(d_cwd.err.find("chdir failed") != std::string::npos);
+
+  const std::string bad_bin_req =
+      BuildWorkerRequest(token, distcomp::kProtocolMagicVersion, 4002,
+                         tmp_dir.string(), {"/nonexistent/distcomp_no_bin"});
+  CHECK(distcomp::SendFrame(fd8, bad_bin_req));
+  std::string bad_bin_resp;
+  CHECK(distcomp::RecvFrame(fd8, bad_bin_resp));
+  DecodedResponse d_bin = DecodeWorkerResponse(bad_bin_resp);
+  CHECK(d_bin.exit_code == 127);
+  CHECK(d_bin.err.find("execvp failed") != std::string::npos);
+  ::close(fd8);
+
+  // 6. Artifact-read FIFO safety (#39691): a compiler wrapper that creates a
+  // FIFO at -o must fail promptly instead of blocking in open(O_RDONLY).
+  const fs::path fifo_script = tmp_dir / "fifo_cc.sh";
+  {
+    std::ofstream s(fifo_script);
+    s << "#!/bin/sh\n"
+      << "set -eu\n"
+      << "out=\"\"\n"
+      << "while [ $# -gt 0 ]; do\n"
+      << "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\n"
+      << "done\n"
+      << "mkfifo \"$out\"\n";
+  }
+  CHECK(::chmod(fifo_script.c_str(), 0755) == 0);
+  int fd9 = ConnectLocalhost(port);
+  CHECK(fd9 >= 0);
+  const std::string fifo_req = BuildWorkerRequest(
+      token, distcomp::kProtocolMagicVersion, 4003, tmp_dir.string(),
+      {fifo_script.string(), "-c", "-o", "fifo.o"});
+  CHECK(distcomp::SendFrame(fd9, fifo_req));
+  std::string fifo_resp;
+  const auto fifo_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  CHECK(distcomp::RecvFrame(fd9, fifo_resp, fifo_deadline));
+  DecodedResponse d_fifo = DecodeWorkerResponse(fifo_resp);
+  CHECK(d_fifo.exit_code != 0);
+  CHECK(d_fifo.err.find("non-regular") != std::string::npos);
+
+  // 7. Mid-frame partial header + SIGTERM (#39687): worker must shut down
+  // cleanly within 2 seconds instead of hanging in RecvFrame.
+  const uint8_t partial_hdr[2] = {0x00, 0x00};
+  CHECK(distcomp::WriteAll(fd9, partial_hdr, sizeof(partial_hdr)));
+  ::kill(worker_pid, SIGTERM);
+  bool reaped = false;
+  for (int i = 0; i < 100; ++i) {
+    int st = 0;
+    const pid_t w = ::waitpid(worker_pid, &st, WNOHANG);
+    if (w == worker_pid) {
+      reaped = true;
+      worker_guard.pid = -1;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ::close(fd9);
+  CHECK(reaped);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
+  if (argc < 2) {
+    std::cerr << "usage: " << argv[0]
+              << " <path-to-distcomp_worker> | --unit-only\n";
+    return 2;
+  }
   TestProtocolU64RoundTrip();
   TestCompletedReplayDeduplicates();
   TestInFlightJoinDeduplicates();
   TestLruEvictionByCountAndBytes();
   TestUncacheableAndLeaderFailure();
-  if (argc >= 2) {
-    TestWorkerEndToEndDeduplication(argv[1]);
+  if (std::string(argv[1]) == "--unit-only") {
+    std::cout << "distcomp_job_cache_test: UNIT TESTS PASSED (E2E skipped)\n";
+    return 0;
   }
+  TestWorkerEndToEndDeduplication(argv[1]);
   std::cout << "distcomp_job_cache_test: ALL PASSED\n";
   return 0;
 }

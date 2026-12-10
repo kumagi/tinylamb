@@ -1358,7 +1358,9 @@ std::optional<std::string> SingleUniqueKeyEquality(
     if (unique_col.Type() != other_col.Type() ||
         unique_col.IsUnsigned() != other_col.IsUnsigned() ||
         unique_col.IsInterval() != other_col.IsInterval() ||
-        unique_col.GetTextDomain() != other_col.GetTextDomain()) {
+        unique_col.GetTextDomain() != other_col.GetTextDomain() ||
+        unique_col.GetCollation() != other_col.GetCollation() ||
+        CollationOf(unique_col.GetCollation()) == Collation::kCaseInsensitive) {
       return std::nullopt;
     }
   }
@@ -8349,13 +8351,22 @@ const RuleSet& RuleSet::Default() {
                        nullptr;
               case TypeTag::kBinaryExp: {
                 const auto& b = expr->AsBinaryExpression();
-                if (b.Op() == BinaryOperation::kDivide ||
-                    b.Op() == BinaryOperation::kModulo ||
-                    b.Op() == BinaryOperation::kShiftLeft ||
-                    b.Op() == BinaryOperation::kShiftRight) {
-                  return false;
+                switch (b.Op()) {
+                  case BinaryOperation::kEquals:
+                  case BinaryOperation::kNotEquals:
+                  case BinaryOperation::kLessThan:
+                  case BinaryOperation::kLessThanEquals:
+                  case BinaryOperation::kGreaterThan:
+                  case BinaryOperation::kGreaterThanEquals:
+                  case BinaryOperation::kIsDistinctFrom:
+                  case BinaryOperation::kIsNotDistinctFrom:
+                  case BinaryOperation::kAnd:
+                  case BinaryOperation::kOr:
+                  case BinaryOperation::kXor:
+                    return self(self, b.Left()) && self(self, b.Right());
+                  default:
+                    return false;
                 }
-                return self(self, b.Left()) && self(self, b.Right());
               }
               case TypeTag::kUnaryExp: {
                 const auto& u = expr->AsUnaryExpression();
@@ -8369,16 +8380,6 @@ const RuleSet& RuleSet::Default() {
                        std::ranges::all_of(children, [&](const Expression& ch) {
                          return self(self, ch);
                        });
-              }
-              case TypeTag::kFunctionCallExp: {
-                const auto& fn = expr->AsFunctionCallExpression();
-                if (GetFunctionVolatility(fn.FuncName()) !=
-                    Volatility::kImmutable) {
-                  return false;
-                }
-                return std::ranges::all_of(
-                    fn.Args(),
-                    [&](const Expression& ch) { return self(self, ch); });
               }
               default:
                 return false;

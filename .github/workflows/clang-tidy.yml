@@ -12,7 +12,7 @@ jobs:
           fetch-depth: 0
 
       - name: install deps
-        run: sudo apt-get update && sudo apt-get install -y cmake clang clang-tidy clang-tools
+        run: sudo apt-get update && sudo apt-get install -y cmake clang clang-tidy clang-tools libicu-dev
 
       - name: configure
         run: CC=clang CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DTINYLAMB_ENABLE_GOOGLESQL=OFF

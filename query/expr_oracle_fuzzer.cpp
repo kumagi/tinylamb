@@ -75,7 +75,7 @@ EngineOutcome RunScalar(Database& db, TransactionContext& ctx,
       outcome.error = st.GetMessage();
       return outcome;
     }
-    if (rows.size() != 1 || rows[0].Size() < 1) {
+    if (rows.size() != 1 || rows[0].Count() < 1) {
       return outcome;  // unexpected shape: skip rather than misreport
     }
     outcome.ran = true;
@@ -1149,7 +1149,7 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
   bool engine_threw = false;
   try {
     while (qr.Value().Next(&row)) {
-      if (row.Size() >= 1 && !row[0].IsNull()) {
+      if (row.Count() >= 1 && !row[0].IsNull()) {
         engine_ids.push_back(row[0].value.int_value);
       }
     }

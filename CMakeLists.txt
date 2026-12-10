@@ -1195,6 +1195,8 @@ if(BUILD_TESTING)
         list(APPEND _test_env
              "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions")
         list(APPEND _test_env
+             "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions")
+        list(APPEND _test_env
              "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
 # Test listing runs right after each link. The 5 s default is too
 # tight under a fully parallel build, and on macOS the first launch of
@@ -1260,6 +1262,8 @@ if(BUILD_TESTING)
              "TINYLAMB_PLANCACHE_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/plancache_regressions")
         list(APPEND _scale_test_env
              "TINYLAMB_OOC_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/ooc_regressions")
+        list(APPEND _scale_test_env
+             "TINYLAMB_EXPR_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/query/testdata/expr_regressions")
         list(APPEND _scale_test_env
              "TINYLAMB_EXPR_FUZZ_REGRESSION_DIR=${CMAKE_SOURCE_DIR}/expression/testdata/expression_fuzzer_regressions")
         set(_discovery_mode "")
@@ -1780,6 +1784,37 @@ if(BUILD_TESTING)
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/import_test.py"
                      "$<TARGET_FILE:tinylamb_import>")
     set_tests_properties(tinylamb_offline_import PROPERTIES TIMEOUT 60)
+    add_test(NAME tinylamb_cloud_scripts
+             COMMAND "${Python3_EXECUTABLE}" -m unittest -q cloud.cloud_scripts_test
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(tinylamb_cloud_scripts PROPERTIES TIMEOUT 60)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(distcomp_worker tools/distcomp/distcomp_worker.cpp)
+      tinylamb_apply_options(distcomp_worker)
+      target_link_libraries(distcomp_worker PRIVATE tinylamb_common Threads::Threads)
+
+      add_executable(distcomp_coord tools/distcomp/distcomp_coord.cpp)
+      tinylamb_apply_options(distcomp_coord)
+      target_link_libraries(distcomp_coord PRIVATE tinylamb_common Threads::Threads)
+
+      add_executable(distcomp_job_cache_test tools/distcomp/distcomp_job_cache_test.cpp)
+      tinylamb_apply_options(distcomp_job_cache_test)
+      target_link_libraries(distcomp_job_cache_test PRIVATE tinylamb_common Threads::Threads)
+
+      add_test(NAME distcomp_job_cache_test
+               COMMAND distcomp_job_cache_test "$<TARGET_FILE:distcomp_worker>")
+      set(_distcomp_test_env "")
+      if(TINYLAMB_ENABLE_TSAN)
+        if(TINYLAMB_TSAN_DETECT_DEADLOCKS)
+          set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=1 die_after_fork=0")
+        else()
+          set(_distcomp_test_env "TSAN_OPTIONS=detect_deadlocks=0 die_after_fork=0")
+        endif()
+      endif()
+      set_tests_properties(distcomp_job_cache_test PROPERTIES
+                           ENVIRONMENT "${_distcomp_test_env}"
+                           TIMEOUT 60)
+    endif()
     set(_comparison_py_dir "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/comparison")
     set(_comparison_py_work "${CMAKE_CURRENT_BINARY_DIR}/python-comparison-tests")
     file(MAKE_DIRECTORY "${_comparison_py_work}")

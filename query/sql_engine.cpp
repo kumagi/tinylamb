@@ -2496,6 +2496,21 @@ class StatementClockFolder {
         if (src.unnest) {
           src.unnest = RewriteExpr(src.unnest, &any);
         }
+        if (src.sample.has_value()) {
+          if (src.sample->size) {
+            src.sample->size = RewriteExpr(src.sample->size, &any);
+          }
+          if (src.sample->repeatable_seed.has_value() &&
+              *src.sample->repeatable_seed) {
+            *src.sample->repeatable_seed =
+                RewriteExpr(*src.sample->repeatable_seed, &any);
+          }
+          for (Expression& part : src.sample->partition_by) {
+            if (part) {
+              part = RewriteExpr(part, &any);
+            }
+          }
+        }
       }
       if (any) {
         select.SetSources(std::move(sources));
@@ -2650,6 +2665,70 @@ class StatementClockFolder {
   bool folded_any_{false};
   std::unordered_set<const SelectStatement*> visited_;
 };
+
+// Deep-clones ColumnValue nodes inside an unnamed SELECT-list expression so
+// later in-place column qualification (`a` -> `t.a`) does not alter the
+// display-name template used on compiled-plan cache replay.
+Expression CloneColumnValuesForDisplay(  // NOLINT(misc-no-recursion)
+    const Expression& expr) {
+  if (!expr) {
+    return expr;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kColumnValue:
+      return ColumnValueExp(expr->AsColumnValue().GetColumnName());
+    case TypeTag::kBinaryExp: {
+      const auto& b = expr->AsBinaryExpression();
+      return BinaryExpressionExp(CloneColumnValuesForDisplay(b.Left()), b.Op(),
+                                 CloneColumnValuesForDisplay(b.Right()));
+    }
+    case TypeTag::kUnaryExp: {
+      const auto& u = expr->AsUnaryExpression();
+      return UnaryExpressionExp(CloneColumnValuesForDisplay(u.Child()), u.Op());
+    }
+    case TypeTag::kFunctionCallExp: {
+      const auto& fn = expr->AsFunctionCallExpression();
+      std::vector<Expression> args;
+      args.reserve(fn.Args().size());
+      for (const Expression& arg : fn.Args()) {
+        args.push_back(CloneColumnValuesForDisplay(arg));
+      }
+      return FunctionCallExp(fn.FuncName(), std::move(args));
+    }
+    case TypeTag::kCaseExp: {
+      const auto& c = expr->AsCaseExpression();
+      std::vector<std::pair<Expression, Expression>> clauses;
+      clauses.reserve(c.when_clauses_.size());
+      for (const auto& [cond, val] : c.when_clauses_) {
+        clauses.emplace_back(CloneColumnValuesForDisplay(cond),
+                             CloneColumnValuesForDisplay(val));
+      }
+      return CaseExpressionExp(std::move(clauses),
+                               CloneColumnValuesForDisplay(c.else_clause_));
+    }
+    case TypeTag::kInExp: {
+      const auto& in = expr->AsInExpression();
+      std::vector<Expression> list;
+      list.reserve(in.list_.size());
+      for (const Expression& item : in.list_) {
+        list.push_back(CloneColumnValuesForDisplay(item));
+      }
+      return InExpressionExp(CloneColumnValuesForDisplay(in.child_),
+                             std::move(list));
+    }
+    case TypeTag::kArrayExp: {
+      const auto& arr = expr->AsArrayExpression();
+      std::vector<Expression> elems;
+      elems.reserve(arr.Elements().size());
+      for (const Expression& elem : arr.Elements()) {
+        elems.push_back(CloneColumnValuesForDisplay(elem));
+      }
+      return ArrayExpressionExp(std::move(elems), arr.ElementSqlType());
+    }
+    default:
+      return expr;
+  }
+}
 
 }  // namespace
 
@@ -5249,6 +5328,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelectStatement& select,
           }
           order_expression =
               projection_items[static_cast<size_t>(*ordinal - 1)].expression;
+        } else if (const std::optional<CollatedOrdinal> collated =
+                       AsCollatedOrdinal(order_expression);
+                   collated.has_value()) {
+          if (collated->ordinal < 1 ||
+              std::cmp_greater(collated->ordinal, visible_columns) ||
+              !projection_items[static_cast<size_t>(collated->ordinal - 1)]
+                   .expression) {
+            last_error_ = "ORDER BY ordinal out of range";
+            return Status::kInvalidArgument;
+          }
+          order_expression = ApplyCollationSpec(
+              projection_items[static_cast<size_t>(collated->ordinal - 1)]
+                  .expression,
+              collated->spec);
         }
       }
       sort_ascending.push_back(term.ascending);
@@ -6631,7 +6724,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     }
   }
   result_column_names_.reserve(select->SelectList().size());
-  for (const NamedExpression& item : select->SelectList()) {
+  std::vector<std::optional<size_t>> result_column_select_index;
+  std::vector<Expression> raw_column_name_expressions;
+  result_column_select_index.reserve(select->SelectList().size());
+  raw_column_name_expressions.reserve(select->SelectList().size());
+  for (size_t select_idx = 0; select_idx < select->SelectList().size();
+       ++select_idx) {
+    const NamedExpression& item = select->SelectList()[select_idx];
     // Expand `*` (and `t.*`, respecting `EXCEPT` modifiers) to the resolved
     // source column names here so pgwire RowDescription sees the real N
     // column names rather than a single `*` / `?column?`. Falls back to
@@ -6689,18 +6788,33 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
             }
           }
           result_column_names_.push_back(col_name);
+          result_column_select_index.push_back(std::nullopt);
+          raw_column_name_expressions.emplace_back();
           // NOLINTNEXTLINE(modernize-use-emplace) explicit construction is
           // clear
         }
       }
       if (result_column_names_.size() == before) {
         result_column_names_.push_back("*");  // NOLINT(modernize-use-emplace)
+        result_column_select_index.push_back(std::nullopt);
+        raw_column_name_expressions.emplace_back();
       }
     } else {
       result_column_names_.push_back(
           !item.name.empty()
               ? item.name
               : (item.expression ? item.expression->ToString() : "?"));
+      if (item.name.empty() && item.expression) {
+        result_column_select_index.push_back(select_idx);
+        raw_column_name_expressions.push_back(
+            (!plan_cache_fingerprint_.empty() &&
+             !plan_cache_parameters_.empty())
+                ? CloneColumnValuesForDisplay(item.expression)
+                : Expression{});
+      } else {
+        result_column_select_index.push_back(std::nullopt);
+        raw_column_name_expressions.emplace_back();
+      }
     }
   }
   const auto declared_cast_type = [&](size_t column) {
@@ -7414,8 +7528,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     literal_slots.parameters = &plan_cache_parameters_;
   }
   std::vector<Expression> slotted_select;
+  std::vector<size_t> slotted_select_cursor_start;
   slotted_select.reserve(select->SelectList().size());
+  slotted_select_cursor_start.reserve(select->SelectList().size());
   for (const NamedExpression& item : select->SelectList()) {
+    slotted_select_cursor_start.push_back(literal_slots.cursor);
     slotted_select.push_back(literal_slots.Apply(item.expression));
   }
   std::vector<Expression> slotted_joins;
@@ -8201,6 +8318,41 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       !clustered_order_before && !AnyResolvedTableHasClusteredOrder(ctx)) {
     auto shape = std::make_shared<CompiledPlan::SelectShape>();
     shape->column_names = result_column_names_;
+    if (slotted_select.size() == select->SelectList().size()) {
+      std::vector<Expression> name_exprs(result_column_names_.size());
+      bool any_parametric = false;
+      for (size_t i = 0; i < result_column_select_index.size() &&
+                         i < result_column_names_.size();
+           ++i) {
+        if (result_column_select_index[i].has_value()) {
+          const size_t idx = *result_column_select_index[i];
+          if (idx < slotted_select.size() && slotted_select[idx] &&
+              ContainsParameterSlot(slotted_select[idx])) {
+            Expression candidate;
+            if (i < raw_column_name_expressions.size() &&
+                raw_column_name_expressions[i] &&
+                idx < slotted_select_cursor_start.size()) {
+              size_t cursor = slotted_select_cursor_start[idx];
+              bool ok = true;
+              candidate =
+                  SlotizeLiterals(raw_column_name_expressions[i], &cursor, &ok,
+                                  &plan_cache_parameters_, nullptr);
+              if (!ok || !ContainsParameterSlot(candidate)) {
+                candidate.reset();
+              }
+            }
+            if (!candidate) {
+              candidate = slotted_select[idx];
+            }
+            name_exprs[i] = std::move(candidate);
+            any_parametric = true;
+          }
+        }
+      }
+      if (any_parametric) {
+        shape->column_name_expressions = std::move(name_exprs);
+      }
+    }
     shape->column_types = result_column_types_;
     shape->columns = result_columns_;
     // The ordering must be captured from the values the executor tail was
@@ -8250,6 +8402,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
     if (!dml_fold_applied_) {
       compiled->parameter_slots =
           InstallPlanSlots(plan, plan_cache_parameters_);
+      if (!compiled->parameter_slots.empty() &&
+          !shape->column_name_expressions.empty()) {
+        for (Expression& expr : shape->column_name_expressions) {
+          if (expr) {
+            (void)CollectParameterSlots(&expr, &compiled->parameter_slots);
+          }
+        }
+      }
     }
     compiled->plan = plan;
     // The plan tree borrows fill-time Tables (and their indexes) that only
@@ -8468,6 +8628,17 @@ std::optional<Executor> SqlEngine::ServeFromPlanCache(
         result_column_names_ = compiled->select_shape->column_names;
         result_column_types_ = compiled->select_shape->column_types;
         result_columns_ = compiled->select_shape->columns;
+        const auto& name_exprs =
+            compiled->select_shape->column_name_expressions;
+        for (size_t i = 0;
+             i < name_exprs.size() && i < result_column_names_.size(); ++i) {
+          if (name_exprs[i]) {
+            result_column_names_[i] = name_exprs[i]->ToString();
+            if (i < result_columns_.size()) {
+              result_columns_[i].Name().name = result_column_names_[i];
+            }
+          }
+        }
         PlanCacheStats().replays.fetch_add(1, std::memory_order_relaxed);
         Executor timed = std::make_shared<TimedSelectReuse>(
             std::move(*served), fingerprint, compiled);

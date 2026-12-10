@@ -395,6 +395,10 @@ struct CompiledPlan {
   // the fill-time bound statement so hits replay it without re-binding.
   struct SelectShape {
     std::vector<std::string> column_names;
+    // Parallel to column_names: non-null for unnamed SELECT-list items whose
+    // expression contains ParameterSlots, so replay re-derives the column name
+    // via ToString() after rebinding slots.
+    std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
     std::vector<Expression> order_expressions;

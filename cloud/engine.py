@@ -40,6 +40,7 @@ class Engine:
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["CLOUD_WORK"])
         self.path = Path(self.temp.name)
         self.proc = self.conn = self.port = None
+        self._frozen = False
         timeout = float(os.environ.get("CLOUD_ENGINE_STARTUP_TIMEOUT", "30"))
         try:
             if manifest:
@@ -103,7 +104,9 @@ class Engine:
             self.close()
             raise
 
-    def freeze(self):
+    def _stop_process(self):
+        """Shut down conn and proc, returning 'timeout' if killed after timeout."""
+        timed_out = False
         try:
             if self.conn:
                 self.conn.finish()
@@ -115,15 +118,25 @@ class Engine:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait()
-                    raise RuntimeError("engine shutdown timed out")
-            if self.proc and self.proc.returncode:
-                raise RuntimeError("engine exited abnormally")
+                    timed_out = True
         finally:
+            self._frozen = True
             _release_port(self.port)
             self.port = None
+        return timed_out
+
+    def freeze(self):
+        if self._frozen:
+            return
+        timed_out = self._stop_process()
+        if timed_out:
+            raise RuntimeError("engine shutdown timed out")
+        if self.proc and self.proc.returncode:
+            raise RuntimeError("engine exited abnormally")
 
     def close(self):
         try:
-            self.freeze()
+            if not self._frozen:
+                self._stop_process()
         finally:
             self.temp.cleanup()

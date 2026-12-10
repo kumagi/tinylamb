@@ -380,6 +380,8 @@ bool CollectResolvedExprRelations(
 bool ComparableEquijoinColumns(const Column& a, const Column& b) noexcept {
   return !a.IsInterval() && !b.IsInterval() && a.Type() == b.Type() &&
          a.IsUnsigned() == b.IsUnsigned() &&
+         a.GetTextDomain() == b.GetTextDomain() &&
+         a.GetCollation() == b.GetCollation() &&
          (a.Type() == ValueType::kInt64 || a.Type() == ValueType::kDate ||
           a.Type() == ValueType::kDouble || a.Type() == ValueType::kVarChar);
 }

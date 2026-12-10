@@ -18,9 +18,15 @@ python3 -m venv "$state/venv"
 # as the selected server (the server executable normally lives in build/).
 build=$(dirname "$engine")
 repo=$(dirname "$build")
+optional_libs=()
+for lib in zstd re2; do
+  if printf 'int main() { return 0; }\n' | "${CXX:-c++}" -x c++ - -o /dev/null "-l$lib" 2>/dev/null; then
+    optional_libs+=("-l$lib")
+  fi
+done
 "${CXX:-c++}" -std=c++20 -I"$repo" "$app/checkpoint.cpp" -o "$state/checkpoint.new" \
   -Wl,--start-group "$build"/libtinylamb_{database,table,index,page,type,common,expression,executor}.a \
-  -Wl,--end-group -lzstd -lre2 $("${LLVM_CONFIG:-llvm-config}" --libfiles 2>/dev/null || true) -pthread
+  -Wl,--end-group "${optional_libs[@]}" $("${LLVM_CONFIG:-llvm-config}" --libfiles 2>/dev/null || true) -pthread
 mv "$state/checkpoint.new" "$state/checkpoint"
 if [[ ! -s "$state/password" ]]; then openssl rand -hex 24 > "$state/password"; fi
 host_short=$(hostname -s)

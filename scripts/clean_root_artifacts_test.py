@@ -54,6 +54,35 @@ class CleanRootArtifactsTest(unittest.TestCase):
             self.assertFalse(spill2.exists())
             self.assertTrue(keep1.exists())
 
+    def test_removal_failure_exits_nonzero_and_does_not_print_removed(self):
+        import io
+        from unittest import mock
+        import scripts.clean_root_artifacts as mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spill = root / "tinylamb-spill-99999.bin"
+            spill.write_bytes(b"locked")
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", [
+                    "clean_root_artifacts.py",
+                    "--include-temp",
+                    "--temp-min-age",
+                    "0",
+                    str(root),
+                ]), \
+                mock.patch.object(mod, "resolve_temp_dirs", return_value=[root]), \
+                mock.patch.object(os, "remove", side_effect=PermissionError("denied")), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+                rc = mod.main()
+
+            self.assertEqual(rc, 1)
+            self.assertNotIn("removed:", stdout.getvalue())
+            self.assertIn("failed to remove", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

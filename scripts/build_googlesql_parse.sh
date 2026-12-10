@@ -548,7 +548,39 @@ int RunZygoteDaemon(const char* sock_path, const LanguageOptions& language) {
     return 1;
   }
 
+  const pid_t initial_ppid = ::getppid();
+  bool auto_zygote = false;
+  if (const char* slash = std::strrchr(sock_path, '/'); slash != nullptr) {
+    std::string parent(sock_path, static_cast<size_t>(slash - sock_path));
+    const char* pslash = std::strrchr(parent.c_str(), '/');
+    const char* base = pslash != nullptr ? (pslash + 1) : parent.c_str();
+    auto_zygote = (std::strncmp(base, "tinylamb-gsql-", 14) == 0);
+  }
+
   while (!g_zygote_stop) {
+#ifndef __linux__
+    if (auto_zygote) {
+      if (::getppid() != initial_ppid) {
+        break;
+      }
+      struct pollfd lpfd{};
+      lpfd.fd = listen_fd;
+      lpfd.events = POLLIN;
+      const int prc = ::poll(&lpfd, 1, 1000);
+      if (prc == 0) {
+        continue;
+      }
+      if (prc < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+    }
+#else
+    (void)initial_ppid;
+    (void)auto_zygote;
+#endif
     const int conn_fd = ::accept(listen_fd, nullptr, nullptr);
     if (conn_fd < 0) {
       if (errno == EINTR) {
