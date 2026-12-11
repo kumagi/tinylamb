@@ -428,6 +428,7 @@ tinylamb_add_layer(tinylamb_common
         common/decoder.cpp
         common/runtime_filter.cpp
         common/parallel_work.cpp
+        common/fused_csv_parser.cpp
         common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
@@ -1381,6 +1382,7 @@ add_simple_test(common/fulltext_analyzer_test.cpp)
 add_simple_test(recovery/log_record_batch_test.cpp)
 add_simple_test(common/runtime_filter_test.cpp)
 add_simple_test(common/parallel_work_test.cpp)
+add_simple_test(common/fused_csv_parser_test.cpp)
 add_simple_test(type/value_test.cpp)
 add_simple_test(type/numeric_test.cpp)
 add_simple_test(type/collation_test.cpp)
