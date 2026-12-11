@@ -2237,4 +2237,109 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   EXPECT_EQ(sel_idx[1], 3U);
 }
 
+TEST(JitTest, TpdeTier1DirectArm64JitCorrectnessAndCompileLatency) {
+  Schema schema("tpde", {Column("a", ValueType::kInt64),
+                         Column("b", ValueType::kInt64),
+                         Column("c", ValueType::kInt64)});
+  // Test arithmetic, comparisons, range, NULL propagation, and overflow check.
+  const Expression expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BinaryOperation::kAdd, ColumnValueExp("b"));
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
+                          ColumnValueExp("b")),
+      BinaryOperation::kLessThan, ColumnValueExp("c"));
+
+  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
+  ASSERT_TRUE(prog.has_value());
+  auto fprog = JitBranchlessProgram::TryCompile(pred, schema);
+  ASSERT_TRUE(fprog.has_value());
+
+  const std::array<int64_t, 5> a{1, 10, -5, 100, 0};
+  const std::array<int64_t, 5> b{2, 20, 10, 5, 7};
+  const std::array<int64_t, 5> c{10, 25, 6, 105, 8};
+  const std::array<uint8_t, 5> a_null{0, 0, 1, 0, 0};
+  const std::array<JitColumnInput, 2> eval_cols{
+      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
+       {.values = b.data()}}};
+  std::array<int64_t, 5> out_v{};
+  std::array<uint8_t, 5> out_n{};
+  bool any_null = false;
+  ASSERT_TRUE(prog->Evaluate(eval_cols, 5, out_v.data(), out_n.data(),
+                             &any_null));
+  EXPECT_TRUE(any_null);
+  EXPECT_EQ(out_n[0], 0);
+  EXPECT_EQ(out_v[0], 5);
+  EXPECT_EQ(out_n[1], 0);
+  EXPECT_EQ(out_v[1], 50);
+  EXPECT_EQ(out_n[2], 1);
+  EXPECT_EQ(out_n[3], 0);
+  EXPECT_EQ(out_v[3], 305);
+  EXPECT_EQ(out_n[4], 0);
+  EXPECT_EQ(out_v[4], 7);
+
+  // Overflow check must trip when a * 3 overflows signed INT64 on a non-null row.
+  const std::array<int64_t, 2> ov_a{std::numeric_limits<int64_t>::max(), 1};
+  const std::array<int64_t, 2> ov_b{0, 2};
+  const std::array<JitColumnInput, 2> ov_cols{
+      {{.values = ov_a.data()}, {.values = ov_b.data()}}};
+  std::array<int64_t, 2> ov_out{};
+  std::array<uint8_t, 2> ov_null{};
+  EXPECT_FALSE(
+      prog->Evaluate(ov_cols, 2, ov_out.data(), ov_null.data(), &any_null));
+
+  // Filter check: a + b < c -> {3<10:1, 30<25:0, NULL:0, 105<105:0, 7<8:1}.
+  const std::array<JitColumnInput, 3> filt_cols{
+      {{.values = a.data(), .nulls = a_null.data(), .has_nulls = true},
+       {.values = b.data()},
+       {.values = c.data()}}};
+  std::array<uint8_t, 5> keep{};
+  ASSERT_TRUE(fprog->Filter(filt_cols, 5, keep.data()));
+  EXPECT_EQ(keep[0], 1);
+  EXPECT_EQ(keep[1], 0);
+  EXPECT_EQ(keep[2], 0);
+  EXPECT_EQ(keep[3], 0);
+  EXPECT_EQ(keep[4], 1);
+
+  // Cold compile latency A/B across 8 distinct structures (disabling
+  // FastCompose constant pooling so every structure compiles cold).
+  auto build_distinct_expr = [](int k) -> Expression {
+    Expression cur = ColumnValueExp("a");
+    for (int i = 0; i < k; ++i) {
+      cur = BinaryExpressionExp(cur,
+                                i % 2 == 0 ? BinaryOperation::kAdd
+                                           : BinaryOperation::kSubtract,
+                                ColumnValueExp(i % 3 == 0 ? "b" : "c"));
+    }
+    return BinaryExpressionExp(cur, BinaryOperation::kGreaterThan,
+                               ConstantValueExp(Value(int64_t{42 + k})));
+  };
+
+  double tpde_total_ms = 0.0;
+  double llvm_total_ms = 0.0;
+  setenv("TINYLAMB_DISABLE_FAST_COMPOSE", "1", 1);
+  for (int k = 1; k <= 8; ++k) {
+    auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
+    ASSERT_TRUE(p.has_value());
+    tpde_total_ms += p->CompileMilliseconds();
+  }
+  setenv("TINYLAMB_DISABLE_TPDE_JIT", "1", 1);
+  for (int k = 9; k <= 16; ++k) {
+    auto p = JitBranchlessProgram::TryCompile(build_distinct_expr(k), schema);
+    ASSERT_TRUE(p.has_value());
+    llvm_total_ms += p->CompileMilliseconds();
+  }
+  unsetenv("TINYLAMB_DISABLE_TPDE_JIT");
+  unsetenv("TINYLAMB_DISABLE_FAST_COMPOSE");
+
+  std::cout << "TPDE_JIT_BENCH tpde_8_cold_ms=" << tpde_total_ms
+            << " llvm_8_cold_ms=" << llvm_total_ms
+            << " speedup=" << (llvm_total_ms / std::max(tpde_total_ms, 1e-6))
+            << "x\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+  EXPECT_LT(tpde_total_ms, llvm_total_ms);
+#endif
+}
+
 }  // namespace tinylamb

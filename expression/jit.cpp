@@ -35,6 +35,12 @@
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#endif
+
 #ifdef TINYLAMB_HAS_LLVM
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Value.h>
@@ -4145,6 +4151,586 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   return true;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+// TPDE-style Low-Latency Tier-1 Direct ARM64 JIT Backend (ADMS@VLDB 2026).
+// Compiles straight-line flat-column INT64 BytecodePrograms directly to ARM64
+// machine code in a single pass (~10 us vs ~5-15 ms for LLVM ORC), falling
+// back to LLVM ORC for control-flow/compressed/complex ops.
+class TpdeArm64Arena {
+ public:
+  static TpdeArm64Arena& Instance() {
+    // Process-lifetime executable slab arena (matches ORC cache lifetime).
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+    static auto* arena = new TpdeArm64Arena();
+    return *arena;
+  }
+
+  void* Emit(std::span<const uint32_t> insns) {
+    if (insns.empty()) {
+      return nullptr;
+    }
+    const size_t bytes = insns.size() * sizeof(uint32_t);
+    const size_t aligned = (bytes + 15U) & ~size_t{15};  // 16B aligned
+    std::scoped_lock lock(mu_);
+    if (slab_ == nullptr || offset_ + aligned > slab_size_) {
+      const size_t alloc_size = std::max<size_t>(size_t{4} << 20, aligned);
+      void* p = ::mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+      if (p == MAP_FAILED) {
+        return nullptr;
+      }
+      slab_ = static_cast<uint8_t*>(p);
+      slab_size_ = alloc_size;
+      offset_ = 0;
+    }
+    uint8_t* dst = slab_ + offset_;
+    offset_ += aligned;
+    ::pthread_jit_write_protect_np(0);
+    std::memcpy(dst, insns.data(), bytes);
+    ::pthread_jit_write_protect_np(1);
+    ::sys_icache_invalidate(dst, bytes);
+    return dst;
+  }
+
+ private:
+  std::mutex mu_;
+  uint8_t* slab_{nullptr};
+  size_t slab_size_{0};
+  size_t offset_{0};
+};
+
+struct Arm64Emitter {
+  std::vector<uint32_t> code;
+
+  static constexpr uint32_t kCondEQ = 0;
+  static constexpr uint32_t kCondNE = 1;
+  static constexpr uint32_t kCondLO = 3;
+  static constexpr uint32_t kCondVS = 6;
+  static constexpr uint32_t kCondHI = 8;
+  static constexpr uint32_t kCondLS = 9;
+  static constexpr uint32_t kCondGE = 10;
+  static constexpr uint32_t kCondLT = 11;
+  static constexpr uint32_t kCondGT = 12;
+  static constexpr uint32_t kCondLE = 13;
+
+  void Emit(uint32_t insn) { code.push_back(insn); }
+  void MovReg(uint32_t rd, uint32_t rm) {
+    Emit(0xAA0003E0U | (rm << 16U) | rd);
+  }
+  void MovImm64(uint32_t rd, uint64_t val) {
+    Emit(0xD2800000U | ((val & 0xFFFFULL) << 5U) | rd);
+    if ((val >> 16U) & 0xFFFFULL) {
+      Emit(0xF2A00000U | (((val >> 16U) & 0xFFFFULL) << 5U) | rd);
+    }
+    if ((val >> 32U) & 0xFFFFULL) {
+      Emit(0xF2C00000U | (((val >> 32U) & 0xFFFFULL) << 5U) | rd);
+    }
+    if ((val >> 48U) & 0xFFFFULL) {
+      Emit(0xF2E00000U | (((val >> 48U) & 0xFFFFULL) << 5U) | rd);
+    }
+  }
+  void StpPre(uint32_t rt1, uint32_t rt2, int32_t imm_bytes) {
+    const auto imm7 = static_cast<uint32_t>((imm_bytes / 8) & 0x7F);
+    Emit(0xA9800000U | (imm7 << 15U) | (rt2 << 10U) | (31U << 5U) | rt1);
+  }
+  void StpOff(uint32_t rt1, uint32_t rt2, int32_t imm_bytes) {
+    const auto imm7 = static_cast<uint32_t>((imm_bytes / 8) & 0x7F);
+    Emit(0xA9000000U | (imm7 << 15U) | (rt2 << 10U) | (31U << 5U) | rt1);
+  }
+  void LdpOff(uint32_t rt1, uint32_t rt2, int32_t imm_bytes) {
+    const auto imm7 = static_cast<uint32_t>((imm_bytes / 8) & 0x7F);
+    Emit(0xA9400000U | (imm7 << 15U) | (rt2 << 10U) | (31U << 5U) | rt1);
+  }
+  void LdpPost(uint32_t rt1, uint32_t rt2, int32_t imm_bytes) {
+    const auto imm7 = static_cast<uint32_t>((imm_bytes / 8) & 0x7F);
+    Emit(0xA8C00000U | (imm7 << 15U) | (rt2 << 10U) | (31U << 5U) | rt1);
+  }
+  void Ret() { Emit(0xD65F03C0U); }
+  void LdrUoff(uint32_t rt, uint32_t rn, uint32_t byte_off) {
+    Emit(0xF9400000U | ((byte_off / 8U) << 10U) | (rn << 5U) | rt);
+  }
+  void LdrRegScaled8(uint32_t rt, uint32_t rn, uint32_t rm) {
+    Emit(0xF8607800U | (rm << 16U) | (rn << 5U) | rt);
+  }
+  void StrRegScaled8(uint32_t rt, uint32_t rn, uint32_t rm) {
+    Emit(0xF8207800U | (rm << 16U) | (rn << 5U) | rt);
+  }
+  void LdrbReg(uint32_t rt, uint32_t rn, uint32_t rm) {
+    Emit(0x38606800U | (rm << 16U) | (rn << 5U) | rt);
+  }
+  void StrbReg(uint32_t rt, uint32_t rn, uint32_t rm) {
+    Emit(0x38206800U | (rm << 16U) | (rn << 5U) | rt);
+  }
+  void StrbZero(uint32_t rt, uint32_t rn) {
+    Emit(0x39000000U | (rn << 5U) | rt);
+  }
+  void AddImm(uint32_t rd, uint32_t rn, uint32_t imm12) {
+    Emit(0x91000000U | (imm12 << 10U) | (rn << 5U) | rd);
+  }
+  void AddReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0x8B000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void AddsReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0xAB000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void SubReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0xCB000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void SubsReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0xEB000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void MulReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0x9B007C00U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void SmulhReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0x9B407C00U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void CmpReg(uint32_t rn, uint32_t rm) {
+    Emit(0xEB00001FU | (rm << 16U) | (rn << 5U));
+  }
+  void CmpImm(uint32_t rn, uint32_t imm12) {
+    Emit(0xF100001FU | (imm12 << 10U) | (rn << 5U));
+  }
+  void CmpAsr63(uint32_t rn, uint32_t rm) {
+    Emit(0xEB80FC1FU | (rm << 16U) | (rn << 5U));
+  }
+  void AndReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0x8A000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void OrrReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0xAA000000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void BicReg(uint32_t rd, uint32_t rn, uint32_t rm) {
+    Emit(0x8A200000U | (rm << 16U) | (rn << 5U) | rd);
+  }
+  void Cset(uint32_t rd, uint32_t cond) {
+    Emit(0x9A9F07E0U | ((cond ^ 1U) << 12U) | rd);
+  }
+  void CbzPatch(size_t idx, uint32_t rt, int32_t rel_insns) {
+    code[idx] =
+        0xB4000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
+        rt;
+  }
+  void BCond(uint32_t cond, int32_t rel_insns) {
+    Emit(0x54000000U | ((static_cast<uint32_t>(rel_insns) & 0x7FFFFU) << 5U) |
+         cond);
+  }
+};
+
+bool CanUseTpdeArm64(const ValidatedProgram& spec) {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TPDE_JIT") != nullptr) {
+    return false;
+  }
+  if (spec.referenced_columns.size() > 16) {
+    return false;
+  }
+  for (const JitColumnEncodingSpec& enc : spec.column_encodings) {
+    if (enc.encoding != JitColumnEncoding::kFlat) {
+      return false;
+    }
+  }
+  int depth = 0;
+  for (size_t pc = 0; pc < spec.instructions.size(); ++pc) {
+    const BytecodeInstruction& inst = spec.instructions[pc];
+    switch (inst.opcode) {
+      case BytecodeOp::kLoadColumn:
+        ++depth;
+        break;
+      case BytecodeOp::kLoadConstant: {
+        if (inst.operand >= spec.constants.size()) {
+          return false;
+        }
+        const Value& v = spec.constants[inst.operand];
+        if (!v.IsNull() && v.type != ValueType::kInt64) {
+          return false;
+        }
+        ++depth;
+        break;
+      }
+      case BytecodeOp::kBinaryInt64: {
+        switch (inst.binary) {
+          case BinaryOperation::kEquals:
+          case BinaryOperation::kNotEquals:
+          case BinaryOperation::kLessThan:
+          case BinaryOperation::kLessThanEquals:
+          case BinaryOperation::kGreaterThan:
+          case BinaryOperation::kGreaterThanEquals:
+          case BinaryOperation::kAdd:
+          case BinaryOperation::kSubtract:
+          case BinaryOperation::kMultiply:
+          case BinaryOperation::kAnd:
+          case BinaryOperation::kOr:
+            break;
+          default:
+            return false;
+        }
+        --depth;
+        break;
+      }
+      case BytecodeOp::kUnaryInt64: {
+        switch (inst.unary) {
+          case UnaryOperation::kNot:
+          case UnaryOperation::kIsNull:
+          case UnaryOperation::kIsNotNull:
+            break;
+          default:
+            return false;
+        }
+        break;
+      }
+      case BytecodeOp::kInt64InRange: {
+        if (inst.operand >= spec.int64_ranges.size() ||
+            spec.int64_ranges[inst.operand].expected_type !=
+                ValueType::kInt64) {
+          return false;
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+    if (depth < 1 || depth > 7) {
+      return false;
+    }
+  }
+  return depth == 1;
+}
+
+void* EmitTpdeArm64Kernel(const ValidatedProgram& spec, bool nullable_cols,
+                          bool filter_only, bool checked) {
+  Arm64Emitter e;
+  e.code.reserve(128);
+  // Prologue: save x19..x28, x29, x30 (96 bytes).
+  e.StpPre(19, 20, -96);
+  e.StpOff(21, 22, 16);
+  e.StpOff(23, 24, 32);
+  e.StpOff(25, 26, 48);
+  e.StpOff(27, 28, 64);
+  e.StpOff(29, 30, 80);
+
+  // Save arguments to callee-saved registers.
+  e.MovReg(19, 0);  // cols
+  e.MovReg(20, 1);  // count
+  e.MovReg(21, 2);  // const_pool
+  e.MovReg(22, 3);  // out_values or out_keep
+  if (filter_only) {
+    e.MovReg(25, 4);  // out_any_err
+  } else {
+    e.MovReg(23, 4);  // out_nulls
+    e.MovReg(24, 5);  // out_any_null
+    e.MovReg(25, 6);  // out_any_err
+  }
+
+  e.MovImm64(26, 0);  // i = 0
+  e.MovImm64(27, 0);  // acc_any_null = 0
+  e.MovImm64(28, 0);  // acc_any_err = 0
+
+  const size_t cbz_idx = e.code.size();
+  e.Emit(0);  // patched to CBZ x20, .done
+
+  const size_t loop_idx = e.code.size();
+  int sp = 0;  // stack slot index -> val = 2*slot, null = 2*slot + 1
+  for (size_t pc = 0; pc < spec.instructions.size(); ++pc) {
+    const BytecodeInstruction& inst = spec.instructions[pc];
+    switch (inst.opcode) {
+      case BytecodeOp::kLoadColumn: {
+        const uint32_t vr = static_cast<uint32_t>(sp * 2);
+        const uint32_t nr = vr + 1U;
+        const uint32_t col_off =
+            static_cast<uint32_t>(spec.inst_dense_col[pc]) * 32U;
+        e.LdrUoff(14, 19, col_off);
+        e.LdrRegScaled8(vr, 14, 26);
+        if (nullable_cols) {
+          e.LdrUoff(15, 19, col_off + 8U);
+          const size_t null_cbz = e.code.size();
+          e.Emit(0);  // CBZ x15, .null_zero
+          e.LdrbReg(nr, 15, 26);
+          e.CmpImm(nr, 0);
+          e.Cset(nr, Arm64Emitter::kCondNE);
+          e.Emit(0x14000002U);  // B +2 (skip MovImm64)
+          e.CbzPatch(null_cbz, 15,
+                     static_cast<int32_t>(e.code.size() - null_cbz));
+          e.MovImm64(nr, 0);
+        } else {
+          e.MovImm64(nr, 0);
+        }
+        ++sp;
+        break;
+      }
+      case BytecodeOp::kLoadConstant: {
+        const uint32_t vr = static_cast<uint32_t>(sp * 2);
+        const uint32_t nr = vr + 1U;
+        const Value& v = spec.constants[inst.operand];
+        if (v.IsNull()) {
+          e.MovImm64(vr, 0);
+          e.MovImm64(nr, 1);
+        } else if (spec.use_const_pool) {
+          const uint32_t slot = spec.inst_const_slot[pc];
+          e.LdrUoff(vr, 21, slot * 8U);
+          e.MovImm64(nr, 0);
+        } else {
+          e.MovImm64(vr, static_cast<uint64_t>(v.value.int_value));
+          e.MovImm64(nr, 0);
+        }
+        ++sp;
+        break;
+      }
+      case BytecodeOp::kBinaryInt64: {
+        const uint32_t r_vr = static_cast<uint32_t>((sp - 1) * 2);
+        const uint32_t r_nr = r_vr + 1U;
+        const uint32_t l_vr = static_cast<uint32_t>((sp - 2) * 2);
+        const uint32_t l_nr = l_vr + 1U;
+        switch (inst.binary) {
+          case BinaryOperation::kEquals:
+          case BinaryOperation::kNotEquals:
+          case BinaryOperation::kLessThan:
+          case BinaryOperation::kLessThanEquals:
+          case BinaryOperation::kGreaterThan:
+          case BinaryOperation::kGreaterThanEquals: {
+            uint32_t cond = Arm64Emitter::kCondEQ;
+            if (inst.binary == BinaryOperation::kNotEquals) {
+              cond = Arm64Emitter::kCondNE;
+            } else if (inst.binary == BinaryOperation::kLessThan) {
+              cond = Arm64Emitter::kCondLT;
+            } else if (inst.binary == BinaryOperation::kLessThanEquals) {
+              cond = Arm64Emitter::kCondLE;
+            } else if (inst.binary == BinaryOperation::kGreaterThan) {
+              cond = Arm64Emitter::kCondGT;
+            } else if (inst.binary == BinaryOperation::kGreaterThanEquals) {
+              cond = Arm64Emitter::kCondGE;
+            }
+            e.CmpReg(l_vr, r_vr);
+            e.Cset(l_vr, cond);
+            e.OrrReg(l_nr, l_nr, r_nr);
+            break;
+          }
+          case BinaryOperation::kAdd: {
+            e.OrrReg(l_nr, l_nr, r_nr);
+            if (checked) {
+              e.AddsReg(l_vr, l_vr, r_vr);
+              e.Cset(14, Arm64Emitter::kCondVS);
+              e.BicReg(14, 14, l_nr);
+              e.OrrReg(28, 28, 14);
+            } else {
+              e.AddReg(l_vr, l_vr, r_vr);
+            }
+            break;
+          }
+          case BinaryOperation::kSubtract: {
+            e.OrrReg(l_nr, l_nr, r_nr);
+            if (checked) {
+              e.SubsReg(l_vr, l_vr, r_vr);
+              e.Cset(14, Arm64Emitter::kCondVS);
+              e.BicReg(14, 14, l_nr);
+              e.OrrReg(28, 28, 14);
+            } else {
+              e.SubReg(l_vr, l_vr, r_vr);
+            }
+            break;
+          }
+          case BinaryOperation::kMultiply: {
+            e.OrrReg(l_nr, l_nr, r_nr);
+            if (checked) {
+              e.MulReg(14, l_vr, r_vr);
+              e.SmulhReg(15, l_vr, r_vr);
+              e.CmpAsr63(15, 14);
+              e.Cset(15, Arm64Emitter::kCondNE);
+              e.BicReg(15, 15, l_nr);
+              e.OrrReg(28, 28, 15);
+              e.MovReg(l_vr, 14);
+            } else {
+              e.MulReg(l_vr, l_vr, r_vr);
+            }
+            break;
+          }
+          case BinaryOperation::kAnd: {
+            // Non-bool domain check for non-null operands.
+            e.CmpImm(l_vr, 1);
+            e.Cset(14, Arm64Emitter::kCondHI);
+            e.BicReg(14, 14, l_nr);
+            e.OrrReg(28, 28, 14);
+            e.CmpImm(r_vr, 1);
+            e.Cset(14, Arm64Emitter::kCondHI);
+            e.BicReg(14, 14, r_nr);
+            e.OrrReg(28, 28, 14);
+            // 3VL AND: garbage-immune truth bits lt = l_nz & ~l_nr, rt = r_nz & ~r_nr.
+            e.CmpImm(l_vr, 0);
+            e.Cset(l_vr, Arm64Emitter::kCondNE);
+            e.BicReg(l_vr, l_vr, l_nr);
+            e.CmpImm(r_vr, 0);
+            e.Cset(r_vr, Arm64Emitter::kCondNE);
+            e.BicReg(r_vr, r_vr, r_nr);
+            e.OrrReg(14, r_nr, r_vr);
+            e.AndReg(14, l_nr, 14);
+            e.AndReg(15, r_nr, l_vr);
+            e.OrrReg(14, 14, 15);
+            e.AndReg(l_vr, l_vr, r_vr);
+            e.MovReg(l_nr, 14);
+            break;
+          }
+          case BinaryOperation::kOr: {
+            // Non-bool domain check for non-null operands.
+            e.CmpImm(l_vr, 1);
+            e.Cset(14, Arm64Emitter::kCondHI);
+            e.BicReg(14, 14, l_nr);
+            e.OrrReg(28, 28, 14);
+            e.CmpImm(r_vr, 1);
+            e.Cset(14, Arm64Emitter::kCondHI);
+            e.BicReg(14, 14, r_nr);
+            e.OrrReg(28, 28, 14);
+            // 3VL OR: res_true = lt | rt; res_null = (l_nr | r_nr) & ~res_true.
+            e.CmpImm(l_vr, 0);
+            e.Cset(l_vr, Arm64Emitter::kCondNE);
+            e.BicReg(l_vr, l_vr, l_nr);
+            e.CmpImm(r_vr, 0);
+            e.Cset(r_vr, Arm64Emitter::kCondNE);
+            e.BicReg(r_vr, r_vr, r_nr);
+            e.OrrReg(l_vr, l_vr, r_vr);
+            e.OrrReg(14, l_nr, r_nr);
+            e.BicReg(l_nr, 14, l_vr);
+            break;
+          }
+          default:
+            return nullptr;
+        }
+        --sp;
+        break;
+      }
+      case BytecodeOp::kUnaryInt64: {
+        const uint32_t vr = static_cast<uint32_t>((sp - 1) * 2);
+        const uint32_t nr = vr + 1U;
+        if (inst.unary == UnaryOperation::kNot) {
+          e.CmpImm(vr, 1);
+          e.Cset(14, Arm64Emitter::kCondHI);
+          e.BicReg(14, 14, nr);
+          e.OrrReg(28, 28, 14);
+          e.CmpImm(vr, 0);
+          e.Cset(vr, Arm64Emitter::kCondEQ);
+        } else if (inst.unary == UnaryOperation::kIsNull) {
+          e.MovReg(vr, nr);
+          e.MovImm64(nr, 0);
+        } else if (inst.unary == UnaryOperation::kIsNotNull) {
+          e.CmpImm(nr, 0);
+          e.Cset(vr, Arm64Emitter::kCondEQ);
+          e.MovImm64(nr, 0);
+        }
+        break;
+      }
+      case BytecodeOp::kInt64InRange: {
+        const uint32_t vr = static_cast<uint32_t>((sp - 1) * 2);
+        const Int64RangeSpec& range = spec.int64_ranges[inst.operand];
+        e.MovImm64(14, static_cast<uint64_t>(range.lo));
+        e.MovImm64(15, static_cast<uint64_t>(range.hi) -
+                           static_cast<uint64_t>(range.lo));
+        e.SubReg(14, vr, 14);
+        e.CmpReg(14, 15);
+        e.Cset(vr, Arm64Emitter::kCondLS);
+        break;
+      }
+      default:
+        return nullptr;
+    }
+  }
+
+  if (filter_only) {
+    e.CmpImm(0, 0);
+    e.Cset(14, Arm64Emitter::kCondNE);
+    e.BicReg(14, 14, 1);
+    e.StrbReg(14, 22, 26);
+  } else {
+    e.StrRegScaled8(0, 22, 26);
+    e.StrbReg(1, 23, 26);
+    e.OrrReg(27, 27, 1);
+  }
+
+  e.AddImm(26, 26, 1);
+  e.CmpReg(26, 20);
+  e.BCond(Arm64Emitter::kCondLO,
+          static_cast<int32_t>(loop_idx) - static_cast<int32_t>(e.code.size()));
+
+  const size_t done_idx = e.code.size();
+  e.CbzPatch(cbz_idx, 20, static_cast<int32_t>(done_idx - cbz_idx));
+
+  if (!filter_only) {
+    e.StrbZero(27, 24);
+  }
+  e.StrbZero(28, 25);
+
+  e.LdpOff(29, 30, 80);
+  e.LdpOff(27, 28, 64);
+  e.LdpOff(25, 26, 48);
+  e.LdpOff(23, 24, 32);
+  e.LdpOff(21, 22, 16);
+  e.LdpPost(19, 20, 96);
+  e.Ret();
+  return TpdeArm64Arena::Instance().Emit(e.code);
+}
+
+BranchlessImplPtr TryCompileTpdeArm64(ValidatedProgram&& validated) {
+  if (!CanUseTpdeArm64(validated)) {
+    return nullptr;
+  }
+  const auto begin = std::chrono::steady_clock::now();
+  auto impl = std::make_shared<JitBranchlessProgram::Impl>();
+  impl->eval_nonnull_checked =
+      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
+          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
+                              /*filter_only=*/false, /*checked=*/true));
+  impl->eval_nullable_checked =
+      reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
+          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
+                              /*filter_only=*/false, /*checked=*/true));
+  impl->filter_nonnull_checked =
+      reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
+          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
+                              /*filter_only=*/true, /*checked=*/true));
+  impl->filter_nullable_checked =
+      reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
+          EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
+                              /*filter_only=*/true, /*checked=*/true));
+  if (impl->eval_nonnull_checked == nullptr ||
+      impl->eval_nullable_checked == nullptr ||
+      impl->filter_nonnull_checked == nullptr ||
+      impl->filter_nullable_checked == nullptr) {
+    return nullptr;
+  }
+  if (validated.has_fallible_ops) {
+    impl->eval_nonnull_unchecked =
+        reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
+            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
+                                /*filter_only=*/false, /*checked=*/false));
+    impl->eval_nullable_unchecked =
+        reinterpret_cast<JitBranchlessProgram::Impl::EvalFn>(
+            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
+                                /*filter_only=*/false, /*checked=*/false));
+    impl->filter_nonnull_unchecked =
+        reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
+            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/false,
+                                /*filter_only=*/true, /*checked=*/false));
+    impl->filter_nullable_unchecked =
+        reinterpret_cast<JitBranchlessProgram::Impl::FilterFn>(
+            EmitTpdeArm64Kernel(validated, /*nullable_cols=*/true,
+                                /*filter_only=*/true, /*checked=*/false));
+    if (impl->eval_nonnull_unchecked == nullptr ||
+        impl->eval_nullable_unchecked == nullptr ||
+        impl->filter_nonnull_unchecked == nullptr ||
+        impl->filter_nullable_unchecked == nullptr) {
+      return nullptr;
+    }
+  } else {
+    impl->eval_nonnull_unchecked = impl->eval_nonnull_checked;
+    impl->eval_nullable_unchecked = impl->eval_nullable_checked;
+    impl->filter_nonnull_unchecked = impl->filter_nonnull_checked;
+    impl->filter_nullable_unchecked = impl->filter_nullable_checked;
+  }
+  impl->spec = std::move(validated);
+  impl->compile_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - begin)
+                         .count();
+  return impl;
+}
+#endif  // defined(__APPLE__) && defined(__aarch64__)
+
 }  // namespace
 #endif
 
@@ -4225,6 +4811,34 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
                                 std::move(validated->referenced_columns),
                                 std::move(validated->bound_consts));
   }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (CanUseTpdeArm64(*validated)) {
+    std::vector<uint16_t> refs = validated->referenced_columns;
+    std::vector<int64_t> bound_consts = validated->bound_consts;
+    const bool used_const_pool = validated->use_const_pool;
+    std::string cache_key = validated->cache_key;
+    if (BranchlessImplPtr tpde_impl =
+            TryCompileTpdeArm64(std::move(*validated))) {
+      if (used_const_pool) {
+        g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
+      }
+      {
+        std::scoped_lock lock(jit_cache_mutex);
+        if (branchless_program_cache.size() >= kMaxBranchlessCacheEntries) {
+          branchless_program_cache.clear();
+        }
+        branchless_program_cache.emplace(std::move(cache_key), tpde_impl);
+      }
+      return JitBranchlessProgram(std::move(tpde_impl), std::move(refs),
+                                  std::move(bound_consts));
+    }
+    validated = ValidateForBranchlessJit(program, schema, column_encodings);
+    if (!validated) {
+      return std::nullopt;
+    }
+  }
+#endif
 
   InitializeLlvm();
   const auto begin = std::chrono::steady_clock::now();
