@@ -577,7 +577,7 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
                        "RANGE offset must be numeric");
   }
   const platform::ExtendedFloat off = FrameNumericOf(off_val);
-  if (std::isnan(off)) {
+  if (platform::IsNaN(off)) {
     return StatusError(
         StatusCode::kInvalidArgument,
         "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
@@ -817,7 +817,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         } else {
           limit = ascending_ ? FrameNumericOf(key) - start_bound_.numeric
                              : FrameNumericOf(key) + start_bound_.numeric;
-          if (std::isnan(limit)) {
+          if (platform::IsNaN(limit)) {
             return StatusError(StatusCode::kInvalidArgument,
                                "RANGE offset arithmetic resulted in NaN");
           }
@@ -879,7 +879,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         } else {
           limit = ascending_ ? FrameNumericOf(key) + start_bound_.numeric
                              : FrameNumericOf(key) - start_bound_.numeric;
-          if (std::isnan(limit)) {
+          if (platform::IsNaN(limit)) {
             return StatusError(StatusCode::kInvalidArgument,
                                "RANGE offset arithmetic resulted in NaN");
           }
@@ -942,7 +942,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         if (!boundary.has_value()) {
           limit = ascending_ ? FrameNumericOf(key) + end_bound_.numeric
                              : FrameNumericOf(key) - end_bound_.numeric;
-          if (std::isnan(limit)) {
+          if (platform::IsNaN(limit)) {
             return StatusError(StatusCode::kInvalidArgument,
                                "RANGE offset arithmetic resulted in NaN");
           }
@@ -1008,7 +1008,7 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         if (!boundary.has_value()) {
           limit = ascending_ ? FrameNumericOf(key) - end_bound_.numeric
                              : FrameNumericOf(key) + end_bound_.numeric;
-          if (std::isnan(limit)) {
+          if (platform::IsNaN(limit)) {
             return StatusError(StatusCode::kInvalidArgument,
                                "RANGE offset arithmetic resulted in NaN");
           }
