@@ -229,7 +229,14 @@ RptGraphSolveResult SolveRptTransferGraph(
     }
   }
 
-  // 5. Standalone promotion for Forward inputs of any Backward source.
+  // 5. Standalone promotion for Forward inputs of any standalone Forward or
+  // Backward source (e.g. region -> nation -> customer in TPC-H Q5).
+  for (size_t u = 0; u < n; ++u) {
+    if (fwd_edge_for_child[u].has_value() &&
+        !fwd_edge_for_child[u]->piggyback) {
+      needs_standalone_inputs[u] = true;
+    }
+  }
   for (const size_t p : bfs_order) {
     if (!needs_standalone_inputs[p]) {
       continue;
