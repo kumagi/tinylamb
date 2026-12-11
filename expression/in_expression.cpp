@@ -16,14 +16,22 @@
 
 #include "expression/in_expression.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <ostream>
 #include <string>
+#include <typeinfo>
 #include <unordered_set>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/process.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
@@ -34,11 +42,153 @@
 namespace tinylamb {
 
 namespace {
+
+constexpr size_t kFastInMinListSize = 4;
+constexpr uint64_t kMaxDenseBitsetSpan = 65535ULL;
+
+std::atomic<bool> g_fast_in_disabled{[]() {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_IN");
+  return env != nullptr && env[0] != '\0' && env[0] != '0';
+}()};
+
+[[nodiscard]] inline uint64_t MixInt64(int64_t v) noexcept {
+  uint64_t x = static_cast<uint64_t>(v);
+  x ^= x >> 33U;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33U;
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33U;
+  return x;
+}
+
+CompiledInConstantSet CompileConstantSet(const std::vector<Expression>& list) {
+  CompiledInConstantSet out;
+  if (list.size() < kFastInMinListSize) {
+    return out;
+  }
+
+  bool has_null = false;
+  bool seen_non_null = false;
+  ValueType domain = ValueType::kNull;
+  std::vector<int64_t> int_vals;
+  std::vector<std::string_view> str_vals;
+
+  for (const Expression& item : list) {
+    if (!item) {
+      return {};
+    }
+    const ExpressionBase& node_ref = *item;
+    if (typeid(node_ref) != typeid(ConstantValue)) {
+      return {};
+    }
+    const Value& val = item->AsConstantValue().GetValue();
+    if (val.IsNull()) {
+      has_null = true;
+      continue;
+    }
+    if (!seen_non_null) {
+      if ((val.type == ValueType::kInt64 && !val.IsUnsigned() &&
+           val.Collation() == 0) ||
+          (val.type == ValueType::kDate && val.Collation() == 0)) {
+        domain = val.type;
+        int_vals.reserve(list.size());
+      } else if (val.type == ValueType::kVarChar && val.Collation() == 0 &&
+                 !val.IsInterval() && !val.IsJson()) {
+        domain = ValueType::kVarChar;
+        str_vals.reserve(list.size());
+      } else {
+        return {};
+      }
+      seen_non_null = true;
+    }
+    if (domain == ValueType::kInt64) {
+      if (val.type != ValueType::kInt64 || val.IsUnsigned() ||
+          val.Collation() != 0) {
+        return {};
+      }
+      int_vals.push_back(val.value.int_value);
+    } else if (domain == ValueType::kDate) {
+      if (val.type != ValueType::kDate || val.Collation() != 0) {
+        return {};
+      }
+      int_vals.push_back(val.value.int_value);
+    } else {
+      if (val.type != ValueType::kVarChar || val.Collation() != 0 ||
+          val.IsInterval() || val.IsJson()) {
+        return {};
+      }
+      str_vals.emplace_back(val.value.varchar_value);
+    }
+  }
+
+  if (!seen_non_null) {
+    return {};
+  }
+
+  out.domain_type = domain;
+  out.has_null = has_null;
+  out.compiled_list_size = list.size();
+
+  if (domain == ValueType::kInt64 || domain == ValueType::kDate) {
+    int64_t mn = int_vals[0];
+    int64_t mx = int_vals[0];
+    for (const int64_t v : int_vals) {
+      mn = std::min(mn, v);
+      mx = std::max(mx, v);
+    }
+    out.min_val = mn;
+    out.max_val = mx;
+    const uint64_t span =
+        static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+    if (span <= kMaxDenseBitsetSpan) {
+      out.kind = CompiledInConstantSet::Kind::kIntBitset;
+      out.bitset.assign((span >> 6U) + 1U, 0ULL);
+      for (const int64_t v : int_vals) {
+        const uint64_t off =
+            static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
+        out.bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
+      }
+    } else {
+      out.kind = CompiledInConstantSet::Kind::kIntHash;
+      size_t cap = 8;
+      while (cap < int_vals.size() * 2U) {
+        cap <<= 1U;
+      }
+      out.hash_keys.assign(cap, 0);
+      out.hash_occupied.assign(cap, 0);
+      out.hash_mask = cap - 1U;
+      for (const int64_t v : int_vals) {
+        size_t idx = static_cast<size_t>(MixInt64(v)) & out.hash_mask;
+        while (out.hash_occupied[idx] != 0) {
+          if (out.hash_keys[idx] == v) {
+            break;
+          }
+          idx = (idx + 1U) & out.hash_mask;
+        }
+        out.hash_keys[idx] = v;
+        out.hash_occupied[idx] = 1;
+      }
+    }
+  } else {
+    out.kind = CompiledInConstantSet::Kind::kStringHash;
+    out.string_set.reserve(str_vals.size());
+    for (const std::string_view sv : str_vals) {
+      out.string_set.emplace(sv);
+    }
+  }
+
+  return out;
+}
+
 template <typename... Args>
 StatusOr<Value> TryMembership(const ExpressionBase& child,
                               const std::vector<Expression>& list,
-                              Args&&... args) {
+                              const InExpression& self, Args&&... args) {
   ASSIGN_OR_RETURN(Value, child_value, child.TryEvaluate(args...));
+  if (std::optional<Value> fast = self.TryFastProbe(child_value);
+      fast.has_value()) {
+    return std::move(*fast);
+  }
   // IN is an existential comparison: an empty candidate set has no TRUE
   // or UNKNOWN comparison, so membership is FALSE even for a NULL probe.
   // This also matches IN over an empty subquery (and NOT IN becomes TRUE).
@@ -75,6 +225,72 @@ StatusOr<Value> TryMembership(const ExpressionBase& child,
 }
 }  // namespace
 
+std::optional<Value> CompiledInConstantSet::Probe(
+    const Value& test) const noexcept {
+  if (kind == Kind::kNone) {
+    return std::nullopt;
+  }
+  if (test.IsNull()) {
+    return Value();
+  }
+  if (kind == Kind::kIntBitset || kind == Kind::kIntHash) {
+    if (test.type != domain_type || test.IsUnsigned() ||
+        test.Collation() != 0) {
+      return std::nullopt;
+    }
+    const int64_t v = test.value.int_value;
+    if (v < min_val || v > max_val) {
+      return has_null ? Value() : Value(false);
+    }
+    if (kind == Kind::kIntBitset) {
+      const uint64_t off =
+          static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val);
+      const bool hit = ((bitset[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
+      if (hit) {
+        return Value(true);
+      }
+      return has_null ? Value() : Value(false);
+    }
+    size_t idx = static_cast<size_t>(MixInt64(v)) & hash_mask;
+    while (hash_occupied[idx] != 0) {
+      if (hash_keys[idx] == v) {
+        return Value(true);
+      }
+      idx = (idx + 1U) & hash_mask;
+    }
+    return has_null ? Value() : Value(false);
+  }
+  if (kind == Kind::kStringHash) {
+    if (test.type != ValueType::kVarChar || test.Collation() != 0 ||
+        test.IsInterval() || test.IsJson()) {
+      return std::nullopt;
+    }
+    if (string_set.contains(std::string_view(test.value.varchar_value))) {
+      return Value(true);
+    }
+    return has_null ? Value() : Value(false);
+  }
+  return std::nullopt;
+}
+
+InExpression::InExpression(Expression child, std::vector<Expression> list)
+    : child_(std::move(child)),
+      list_(std::move(list)),
+      compiled_(CompileConstantSet(list_)) {}
+
+std::optional<Value> InExpression::TryFastProbe(
+    const Value& test) const noexcept {
+  if (g_fast_in_disabled.load(std::memory_order_relaxed) ||
+      !compiled_.ValidForSize(list_.size())) {
+    return std::nullopt;
+  }
+  return compiled_.Probe(test);
+}
+
+void InExpression::SetFastInDisabledForTest(bool disabled) noexcept {
+  g_fast_in_disabled.store(disabled, std::memory_order_relaxed);
+}
+
 std::unordered_set<ColumnName> InExpression::TouchedColumns() const {
   std::unordered_set<ColumnName> result;
   // Guard against null children on hand-built or rewrite-damaged trees.
@@ -95,7 +311,7 @@ StatusOr<Value> InExpression::TryEvaluate(const Row& row,
     return StatusError(StatusCode::kInvalidArgument,
                        "IN expression has null child");
   }
-  return TryMembership(*child_, list_, row, schema);
+  return TryMembership(*child_, list_, *this, row, schema);
 }
 
 StatusOr<Value> InExpression::TryEvaluate(const Row* left,
@@ -106,7 +322,8 @@ StatusOr<Value> InExpression::TryEvaluate(const Row* left,
     return StatusError(StatusCode::kInvalidArgument,
                        "IN expression has null child");
   }
-  return TryMembership(*child_, list_, left, left_schema, right, right_schema);
+  return TryMembership(*child_, list_, *this, left, left_schema, right,
+                       right_schema);
 }
 
 // Context-aware form: same three-valued membership as the plain evaluator
@@ -117,7 +334,7 @@ StatusOr<Value> InExpression::TryEvaluate(const Row& row, const Schema& schema,
     return StatusError(StatusCode::kInvalidArgument,
                        "IN expression has null child");
   }
-  return TryMembership(*child_, list_, row, schema, context);
+  return TryMembership(*child_, list_, *this, row, schema, context);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
