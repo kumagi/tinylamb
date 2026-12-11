@@ -3432,13 +3432,12 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     }
     can_reuse_rpt[i] = true;
   }
-  ASSIGN_OR_RETURN(
-      RelationalRptTransferResult, rpt_transfer,
-      RunRelationalRptTransfer(
-          context, statement, outer, ctes, relations, base_sources,
-          deferred_derived, loaded, estimated_rows, projections, can_reuse_rpt,
-          allow_col_rpt, local_predicates, predicates,
-          fusion != nullptr && fusion->eligible));
+  ASSIGN_OR_RETURN(RelationalRptTransferResult, rpt_transfer,
+                   RunRelationalRptTransfer(
+                       context, statement, outer, ctes, relations, base_sources,
+                       deferred_derived, loaded, estimated_rows, projections,
+                       can_reuse_rpt, allow_col_rpt, local_predicates,
+                       predicates, fusion != nullptr && fusion->eligible));
   if (rpt_transfer.empty_short_circuit) {
     Relation empty(context.execution_runtime());
     empty.schema = std::move(empty_input_schema);
@@ -3458,6 +3457,23 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       relations[i] = std::move(*rpt_transfer.reused_relations[i]);
       loaded[i] = true;
       RETURN_IF_FAIL(relations[i].GetStatus());
+      if (context.execution_runtime() != nullptr &&
+          i < rpt_transfer.filters_per_source.size() &&
+          !rpt_transfer.filters_per_source[i].empty()) {
+        const RelationalRptFilter& rf = rpt_transfer.filters_per_source[i][0];
+        if (rf.group && !rf.group->empty()) {
+          TableKeyFilter& stored =
+              context.execution_runtime()->table_key_filters[TableKeyFilterKey(
+                  statement.Sources()[i])];
+          stored.filter = rf.group;
+          stored.type = rf.type;
+          stored.key_count = rf.group->DistinctKeys();
+          stored.column = rf.full_col;
+          stored.SetOwner(statement);
+          stored.source_expr = nullptr;
+          stored.exact_in = false;
+        }
+      }
       propagate_small_domain(i);
     }
   }
@@ -5194,7 +5210,8 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
     if (direct_base_scan && idx < rpt_transfer.filters_per_source.size() &&
         !rpt_transfer.filters_per_source[idx].empty()) {
       const auto& proj = projections[idx];
-      for (const RelationalRptFilter& rf : rpt_transfer.filters_per_source[idx]) {
+      for (const RelationalRptFilter& rf :
+           rpt_transfer.filters_per_source[idx]) {
         if (!rf.group || rf.group->empty()) {
           continue;
         }
