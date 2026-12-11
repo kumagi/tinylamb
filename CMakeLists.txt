@@ -1622,6 +1622,7 @@ add_simple_test(executor/dynamic_filter_join_test.cpp)
 add_simple_test(executor/fast_compose_token_hash_test.cpp)
 add_simple_test(executor/hash_semi_reduction_test.cpp)
 add_simple_test(executor/parachute_filter_test.cpp)
+add_simple_test(executor/generalized_unnest_test.cpp)
 add_simple_test(executor/split_join_test.cpp)
 add_simple_test(executor/multi_index_covering_scan_test.cpp)
 

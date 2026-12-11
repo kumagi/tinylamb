@@ -2509,10 +2509,18 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     }
   }
   if (index == nullptr) {
+    const bool allow_derived_unnest =
+        !SubqueryEnvDisabled("TINYLAMB_DISABLE_GENERALIZED_UNNEST") &&
+        statement.Sources().size() == 1 &&
+        statement.Sources()[0].query != nullptr &&
+        !statement.Sources()[0].is_lateral &&
+        StatementUsesOnlyScopes(context, *statement.Sources()[0].query, {},
+                                ctes);
     if (statement.Sources().empty() ||
         std::ranges::any_of(statement.Sources(),
-                            [](const SelectSource& source) {
-                              return source.query != nullptr ||
+                            [allow_derived_unnest](const SelectSource& source) {
+                              return (!allow_derived_unnest &&
+                                      source.query != nullptr) ||
                                      source.unnest != nullptr ||
                                      source.is_lateral ||
                                      source.sample.has_value() ||
@@ -2616,9 +2624,10 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     const void* domain_relation = nullptr;
     uint64_t domain_serial = 0;
     std::vector<Expression> applied_scan_predicates;
-    if (source_cte) {
-      // Index the materialized rows once, then memoize aggregate answers per
-      // outer key exactly as for a base table. No scan predicates were applied.
+    if (source_cte ||
+        (statement.Sources().size() == 1 && from.query != nullptr)) {
+      // Index the materialized rows once (CTE or uncorrelated derived table),
+      // then probe per outer key. No scan predicates were applied.
       auto loaded = LoadSource(context, from, &outer, ctes);
       if (!loaded.HasValue()) {
         return std::nullopt;
@@ -3173,7 +3182,18 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
     const bool residual_exists_fast_path =
         simple_exists_projection && !aggregate_only && integer_key &&
         created->local_columns.size() == 1 && !probe_predicates.empty();
-    if (references_outer && !residual_exists_fast_path) {
+    // BTW 2025 ("Improving Unnesting of Complex Queries", Neumann):
+    // When a correlated subquery has both a correlation equality key and
+    // residual outer-dependent predicates/expressions (e.g. inner.k = outer.k
+    // AND inner.val > outer.thresh with COUNT/SUM/scalar), bucket the inner
+    // relation by the correlation key once (applying only inner-local
+    // build_predicates) and evaluate the residual + FinishQuery over only the
+    // matching bucket instead of falling back to O(|Outer| * |Inner|) Apply.
+    const bool generalized_residual_unnest =
+        references_outer && !residual_exists_fast_path &&
+        !SubqueryEnvDisabled("TINYLAMB_DISABLE_GENERALIZED_UNNEST");
+    if (references_outer && !residual_exists_fast_path &&
+        !generalized_residual_unnest) {
       context.execution_runtime()->unindexable_queries.insert(&statement);
       return std::nullopt;
     }
@@ -3186,7 +3206,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       return std::nullopt;
     }
     Status group_error{Status::kSuccess};
-    if (aggregate_only) {
+    if (aggregate_only && !generalized_residual_unnest) {
       // One-pass hash aggregate into finished scalar results. Storing only
       // aggregates (not every lineitem row) keeps Q17-style subqueries small.
       created->preaggregated = true;
@@ -4156,7 +4176,7 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
           }
         }
       }
-    } else if (exists_only &&
+    } else if (!generalized_residual_unnest && exists_only &&
                std::ranges::all_of(
                    created->cache_outer_columns,
                    [&](const ColumnName& column) {
@@ -4192,7 +4212,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
         return std::nullopt;  // Fall back to the generic (diagnostic) path.
       }
       created->exists_key_set = true;
-    } else if (quantified_probe != nullptr && quantified_answer != nullptr &&
+    } else if (!generalized_residual_unnest && quantified_probe != nullptr &&
+               quantified_answer != nullptr &&
                !exists_only &&
                !SubqueryEnvDisabled(
                    "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY") &&
@@ -4272,7 +4293,8 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       }
       created->quantified_value_type = proj_type;
       created->has_quantified_int_summaries = true;
-    } else if (scalar_answer != nullptr && scalar_error != nullptr &&
+    } else if (!generalized_residual_unnest && scalar_answer != nullptr &&
+               scalar_error != nullptr &&
                !exists_only && quantified_probe == nullptr &&
                !SubqueryEnvDisabled("TINYLAMB_DISABLE_DEMAND_SCALAR") &&
                !aggregate_only &&
@@ -4330,13 +4352,15 @@ std::optional<Relation> ExecuteCorrelatedSingleSource(
       }
       created->has_demand_int_scalars = true;
     } else {
+      const std::vector<Expression>& bucket_build_predicates =
+          generalized_residual_unnest ? build_predicates : local_predicates;
       const Status iteration = source.ForEachRow([&](const Row& row) {
         if (HasNullKey(row, created->local_columns)) {
           return;
         }
-        if (!local_predicates.empty()) {
+        if (!bucket_build_predicates.empty()) {
           Scope scope{.row = &row, .schema = &source.schema, .outer = nullptr};
-          for (const Expression& predicate : local_predicates) {
+          for (const Expression& predicate : bucket_build_predicates) {
             if (group_error != Status::kSuccess) {
               return;
             }
