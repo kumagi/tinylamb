@@ -1,0 +1,142 @@
+// Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "cloud/flock/flock_coordinator.hpp"
+#include "type/date.hpp"
+
+namespace {
+
+std::vector<std::string> SplitComma(const std::string& s) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    if (!item.empty()) out.push_back(item);
+  }
+  return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    tinylamb::SetDefaultTimeZone("UTC");
+    std::vector<std::string> endpoints;
+    std::string source_db;
+    std::vector<std::string> attach_dbs;
+    std::string work_dir = "/tmp/tinylamb_flock_work";
+    std::vector<std::string> shard_tables;
+    std::vector<std::string> sqls;
+    std::string mode = "catalog";
+    tinylamb::flock::PlannerOptions options;
+
+    for (int i = 1; i < argc; ++i) {
+      std::string arg = argv[i];
+      if (arg == "--endpoints" && i + 1 < argc) {
+        endpoints = SplitComma(argv[++i]);
+      } else if (arg == "--source-db" && i + 1 < argc) {
+        source_db = argv[++i];
+      } else if (arg == "--attach-dbs" && i + 1 < argc) {
+        attach_dbs = SplitComma(argv[++i]);
+      } else if (arg == "--work-dir" && i + 1 < argc) {
+        work_dir = argv[++i];
+      } else if (arg == "--shards" && i + 1 < argc) {
+        shard_tables = SplitComma(argv[++i]);
+      } else if (arg == "--sql" && i + 1 < argc) {
+        sqls.push_back(argv[++i]);
+      } else if (arg == "--sql-file" && i + 1 < argc) {
+        std::ifstream f(argv[++i]);
+        sqls.emplace_back(std::istreambuf_iterator<char>(f),
+                          std::istreambuf_iterator<char>());
+      } else if (arg == "--mode" && i + 1 < argc) {
+        mode = argv[++i];
+      } else if (arg == "--group-shuffle") {
+        options.group_shuffle = true;
+      } else if (arg == "--count-threshold") {
+        options.count_threshold = true;
+      } else if ((arg == "--transfer" || arg == "--transfer-mode") &&
+                 i + 1 < argc) {
+        options.transfer_mode = argv[++i];
+        if (options.transfer_mode != "off" &&
+            options.transfer_mode != "forward" &&
+            options.transfer_mode != "both") {
+          std::cerr << "invalid --transfer-mode: " << options.transfer_mode
+                    << " (expected off, forward, or both)\n";
+          return 2;
+        }
+      } else if (arg == "--broadcast-budget" && i + 1 < argc) {
+        const std::string val = argv[++i];
+        try {
+          if (val.empty() || val[0] == '-') {
+            throw std::invalid_argument("negative value");
+          }
+          size_t pos = 0;
+          options.broadcast_budget_bytes = std::stoull(val, &pos);
+          if (pos != val.size()) {
+            throw std::invalid_argument("trailing characters");
+          }
+        } catch (const std::exception&) {
+          std::cerr << "invalid --broadcast-budget: " << val
+                    << " (expected non-negative integer bytes)\n";
+          return 2;
+        }
+      } else if (arg == "--help" || arg == "-h") {
+        std::cerr << "usage: tinylamb_flock_coord --endpoints H1:P1,H2:P2 "
+                     "(--source-db PREFIX --shards t1,t2 | --attach-dbs P1,P2) "
+                     "[--work-dir DIR] [--mode catalog|join|transfer] "
+                     "[--group-shuffle|--count-threshold] "
+                     "[--transfer-mode off|forward|both] "
+                     "[--broadcast-budget BYTES] "
+                     "--sql 'SELECT ...'\n";
+        return 0;
+      } else {
+        std::cerr << "unknown or incomplete argument: " << arg << "\n";
+        return 2;
+      }
+    }
+
+    if (endpoints.empty() || (source_db.empty() && attach_dbs.empty()) ||
+        sqls.empty()) {
+      std::cerr << "missing required --endpoints, --source-db/--attach-dbs, or --sql\n";
+      return 2;
+    }
+
+    tinylamb::flock::FlockCoordinator coord(endpoints);
+    if (!attach_dbs.empty()) {
+      coord.AttachDatabases(attach_dbs);
+    } else {
+      coord.PrepareCluster(source_db, work_dir, shard_tables);
+    }
+
+    for (const auto& sql : sqls) {
+      tinylamb::flock::QueryResult res;
+      if (mode == "join") {
+        res = coord.ExecuteJoinSql(sql, options);
+      } else if (mode == "transfer") {
+        res = coord.ExecuteTransferSql(sql, options);
+      } else {
+        res = coord.ExecuteSql(sql, options);
+      }
+      std::cout << "strategy=" << res.strategy
+                << " rows=" << res.rows.size()
+                << " wall_ms=" << (static_cast<double>(res.wall_us) / 1000.0)
+                << "\n";
+      for (const auto& r : res.rows) {
+        for (size_t c = 0; c < r.Count(); ++c) {
+          if (c > 0) std::cout << '|';
+          std::cout << (r[c].IsNull() ? "NULL" : r[c].AsString());
+        }
+        std::cout << "\n";
+      }
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "tinylamb_flock_coord error: " << e.what() << "\n";
+    return 1;
+  }
+}

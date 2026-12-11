@@ -1,0 +1,207 @@
+syntax = "proto3";
+
+package tinylamb.flock.proto;
+
+message StringList {
+  repeated string items = 1;
+}
+
+message Value {
+  oneof kind {
+    bool is_null = 1;
+    int64 int_value = 2;
+    double double_value = 3;
+    string string_value = 4;
+    bytes bytes_value = 5;
+    bool bool_value = 6;
+  }
+}
+
+message Row {
+  repeated Value values = 1;
+}
+
+message RowBatch {
+  repeated Row rows = 1;
+}
+
+message RowBlockFrame {
+  uint32 dest_rank = 1;
+  uint32 row_count = 2;
+  bytes row_block = 3;
+}
+
+message DomainFilter {
+  enum Encoding {
+    EXACT = 0;
+    BLOOM = 1;
+  }
+  Encoding encoding = 1;
+  repeated int64 exact_keys = 2;
+  bytes bloom_bits = 3;
+}
+
+message FieldSpec {
+  string table = 1;
+  string column = 2;
+  string label = 3;
+}
+
+message TableMeta {
+  string name = 1;
+  uint64 rows = 2;
+  repeated string columns = 3;
+  map<string, string> column_types = 4;
+  repeated string integer_columns = 5;
+  repeated string shuffle_key_columns = 6;
+}
+
+message KeyShardSpec {
+  string table = 1;
+  string key_column = 2;
+}
+
+message JoinEdge {
+  string parent_alias = 1;
+  string parent_col = 2;
+  string child_alias = 3;
+  string child_col = 4;
+}
+
+message TransferAgg {
+  string kind = 1;    // "count" or "sum"
+  string alias = 2;
+  string column = 3;  // empty for COUNT(*)
+}
+
+message TransferPlanSpec {
+  string root_alias = 1;
+  string mode = 2;  // "off", "forward", "both"
+  map<string, string> scans = 3;
+  map<string, StringList> columns = 4;
+  repeated JoinEdge edges = 5;
+  repeated TransferAgg aggregates = 6;
+}
+
+message JoinPlanSpec {
+  string build_table = 1;
+  string probe_table = 2;
+  string build_sql = 3;
+  string probe_sql = 4;
+  string build_types = 5;   // e.g. "II", "IS"
+  string probe_types = 6;
+  string strategy = 7;      // "shuffle" or "broadcast"
+  bool count_only = 8;
+  repeated uint32 projection = 9;
+  uint64 estimated_build_bytes = 10;
+  uint64 build_rows = 11;
+  uint64 probe_rows = 12;
+}
+
+message QueryPlan {
+  uint32 query_id = 1;
+  string sql = 2;
+  string drive_table = 3;
+  string strategy = 4;
+  string map_sql = 5;
+  string reduce_sql = 6;
+  repeated FieldSpec fields = 7;
+  string nonempty_column = 8;
+  uint32 group_shuffle_limit = 9;
+  uint32 count_threshold_limit = 10;
+  bool count_prefix = 11;
+  string owner_key = 12;
+  repeated string branch_maps = 13;
+  TransferPlanSpec transfer_plan = 14;
+  JoinPlanSpec join_plan = 15;
+  Value leading_constant = 16;
+}
+
+message LoadDatabaseRequest {
+  uint32 rank = 1;
+  uint32 world_size = 2;
+  string db_prefix = 3;
+  string source_db_prefix = 4;
+  repeated string shard_tables = 5;
+  repeated KeyShardSpec key_shards = 6;
+}
+
+message LoadDatabaseResponse {
+  bool ok = 1;
+  string error = 2;
+  uint32 rank = 3;
+  repeated TableMeta tables = 4;
+}
+
+message SetTopologyRequest {
+  uint32 rank = 1;
+  repeated string endpoints = 2;
+}
+
+message SetTopologyResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ExecuteQueryRequest {
+  uint64 attempt = 1;
+  QueryPlan plan = 2;
+  string transfer_mode_override = 3;
+}
+
+message ExecutionStats {
+  uint64 mapped_rows = 1;
+  uint64 cross_rows = 2;
+  uint64 local_rows = 3;
+  uint64 received_rows = 4;
+  uint64 peer_bytes_sent = 5;
+  uint64 peer_bytes_received = 6;
+  uint64 spill_bytes = 7;
+  uint64 map_us = 8;
+  uint64 exchange_us = 9;
+  uint64 finish_us = 10;
+  uint64 total_us = 11;
+  string effective_strategy = 12;
+  bool count_fallback = 13;
+}
+
+message ExecuteQueryResponse {
+  bool ok = 1;
+  string error = 2;
+  uint64 attempt = 3;
+  repeated Row rows = 4;
+  ExecutionStats stats = 5;
+}
+
+message ExchangePacket {
+  uint64 attempt = 1;
+  string channel = 2;
+  uint32 src_rank = 3;
+  bool is_end = 4;
+  uint64 total_sent_rows = 5;
+  oneof payload {
+    RowBlockFrame block_frame = 6;
+    RowBatch row_batch = 7;
+    DomainFilter domain_filter = 8;
+  }
+}
+
+message ExchangeAck {
+  bool ok = 1;
+  string error = 2;
+  uint64 received_packets = 3;
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {
+  bool ok = 1;
+}
+
+service FlockNode {
+  rpc LoadDatabase(LoadDatabaseRequest) returns (LoadDatabaseResponse);
+  rpc SetTopology(SetTopologyRequest) returns (SetTopologyResponse);
+  rpc ExecuteQuery(ExecuteQueryRequest) returns (ExecuteQueryResponse);
+  rpc ExchangeStream(stream ExchangePacket) returns (ExchangeAck);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
