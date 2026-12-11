@@ -1,0 +1,263 @@
+// Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "cloud/flock/proto/flock.pb.h"
+#include "cloud/flock/catalog_worker.hpp"
+#include "database/database.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb::flock {
+
+inline void ValueToProto(const Value& cell, proto::Value* out) {
+  if (cell.IsNull()) {
+    out->set_is_null(true);
+  } else if (cell.type == ValueType::kInt64) {
+    out->set_int_value(cell.AsInt64());
+  } else if (cell.type == ValueType::kDouble) {
+    const double v = cell.AsDouble();
+    if (!std::isfinite(v)) {
+      throw std::runtime_error("nonfinite double in flock result");
+    }
+    out->set_double_value(v);
+  } else if (cell.type == ValueType::kVarChar) {
+    out->set_string_value(std::string(cell.AsStringView()));
+  } else {
+    out->set_string_value(cell.AsString());
+  }
+}
+
+inline Value ProtoToValue(const proto::Value& cell) {
+  switch (cell.kind_case()) {
+    case proto::Value::kIntValue:
+      return Value(cell.int_value());
+    case proto::Value::kDoubleValue:
+      return Value(cell.double_value());
+    case proto::Value::kStringValue:
+      return Value(std::string(cell.string_value()));
+    case proto::Value::kBytesValue:
+      return Value(std::string(cell.bytes_value()));
+    case proto::Value::kBoolValue:
+      return Value(static_cast<int64_t>(cell.bool_value() ? 1 : 0));
+    case proto::Value::kIsNull:
+    case proto::Value::KIND_NOT_SET:
+    default:
+      return Value();
+  }
+}
+
+inline void RowToProto(const Row& row, proto::Row* out) {
+  out->mutable_values()->Reserve(static_cast<int>(row.Count()));
+  for (size_t i = 0; i < row.Count(); ++i) {
+    ValueToProto(row[i], out->add_values());
+  }
+}
+
+inline Row ProtoToRow(const proto::Row& row) {
+  std::vector<Value> vals;
+  vals.reserve(static_cast<size_t>(row.values_size()));
+  for (const auto& v : row.values()) {
+    vals.push_back(ProtoToValue(v));
+  }
+  return Row(std::move(vals));
+}
+
+// Fast native C++ domain filter for predicate transfer (exact set up to 2048
+// keys, automatically promoting to a 64 KiB 5-probe Bloom filter).
+class FlockDomainFilter {
+ public:
+  static constexpr size_t kExactLimit = 2048;
+  static constexpr size_t kBloomBytes = 65536;
+  static constexpr size_t kBloomBits = kBloomBytes * 8;
+
+  void Add(int64_t key) {
+    if (!is_bloom_) {
+      exact_.insert(key);
+      if (exact_.size() > kExactLimit) {
+        Promote();
+      }
+      return;
+    }
+    InsertBloom(key);
+  }
+
+  void Promote() {
+    if (is_bloom_) {
+      return;
+    }
+    is_bloom_ = true;
+    bloom_.assign(kBloomBytes, 0);
+    for (int64_t k : exact_) {
+      InsertBloom(k);
+    }
+    exact_.clear();
+  }
+
+  [[nodiscard]] bool Contains(int64_t key) const {
+    if (!is_bloom_) {
+      return exact_.contains(key);
+    }
+    auto [h1, h2] = HashPair(key);
+    const uint64_t step = h2 | 1ULL;
+    for (uint64_t i = 0; i < 5; ++i) {
+      const size_t bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
+      if ((bloom_[bit >> 3] & (1U << (bit & 7))) == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool IsBloom() const { return is_bloom_; }
+
+  void ToProto(proto::DomainFilter* out) const {
+    if (is_bloom_) {
+      out->set_encoding(proto::DomainFilter::BLOOM);
+      out->set_bloom_bits(bloom_.data(), bloom_.size());
+    } else {
+      out->set_encoding(proto::DomainFilter::EXACT);
+      std::vector<int64_t> sorted(exact_.begin(), exact_.end());
+      std::sort(sorted.begin(), sorted.end());
+      out->mutable_exact_keys()->Reserve(static_cast<int>(sorted.size()));
+      for (int64_t k : sorted) {
+        out->add_exact_keys(k);
+      }
+    }
+  }
+
+  void MergeFromProto(const proto::DomainFilter& part) {
+    if (part.encoding() == proto::DomainFilter::EXACT) {
+      if (static_cast<size_t>(part.exact_keys_size()) > kExactLimit) {
+        throw std::runtime_error("invalid exact transfer domain size");
+      }
+      for (int64_t k : part.exact_keys()) {
+        Add(k);
+      }
+      return;
+    }
+    if (part.bloom_bits().size() != kBloomBytes) {
+      throw std::runtime_error("invalid bloom transfer domain size");
+    }
+    Promote();
+    const auto* src = reinterpret_cast<const uint64_t*>(part.bloom_bits().data());
+    auto* dst = reinterpret_cast<uint64_t*>(bloom_.data());
+    constexpr size_t kWords = kBloomBytes / sizeof(uint64_t);
+    for (size_t i = 0; i < kWords; ++i) {
+      dst[i] |= src[i];
+    }
+  }
+
+ private:
+  static std::pair<uint64_t, uint64_t> HashPair(int64_t key) {
+    uint64_t x = static_cast<uint64_t>(key);
+    // SplitMix64 two independent rounds.
+    uint64_t z1 = x + 0x9e3779b97f4a7c15ULL;
+    z1 = (z1 ^ (z1 >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z1 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebULL;
+    z1 = z1 ^ (z1 >> 31);
+
+    uint64_t z2 = z1 + 0x9e3779b97f4a7c15ULL;
+    z2 = (z2 ^ (z2 >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z2 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111ebULL;
+    z2 = z2 ^ (z2 >> 31);
+    return {z1, z2};
+  }
+
+  void InsertBloom(int64_t key) {
+    auto [h1, h2] = HashPair(key);
+    const uint64_t step = h2 | 1ULL;
+    for (uint64_t i = 0; i < 5; ++i) {
+      const size_t bit = static_cast<size_t>((h1 + i * step) % kBloomBits);
+      bloom_[bit >> 3] |= static_cast<uint8_t>(1U << (bit & 7));
+    }
+  }
+
+  bool is_bloom_{false};
+  std::unordered_set<int64_t> exact_;
+  std::vector<uint8_t> bloom_;
+};
+
+inline std::vector<proto::TableMeta> InspectDatabaseMeta(Database& db) {
+  std::vector<proto::TableMeta> out;
+  auto ctx = db.BeginReadOnlyContext();
+  for (const auto& name : Take(db.TryListTables(ctx))) {
+    if (name.rfind("tlflock_", 0) == 0) {
+      continue;
+    }
+    const auto table = Take(db.GetTable(ctx, name));
+    auto stats = db.GetStatistics(ctx, name);
+    proto::TableMeta meta;
+    meta.set_name(name);
+    meta.set_rows(stats.HasValue() ? stats.Value().Rows() : 0);
+    const auto& schema = table.GetSchema();
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      const auto& col = schema.GetColumn(i);
+      const std::string& col_name = col.Name().name;
+      meta.add_columns(col_name);
+      if (col.Type() == ValueType::kInt64) {
+        (*meta.mutable_column_types())[col_name] = "I";
+        meta.add_integer_columns(col_name);
+        meta.add_shuffle_key_columns(col_name);
+      } else if (col.Type() == ValueType::kDouble) {
+        (*meta.mutable_column_types())[col_name] = "D";
+      } else if (col.Type() == ValueType::kVarChar) {
+        (*meta.mutable_column_types())[col_name] = "S";
+        if (col.GetCollation() == 0 && !col.IsInterval()) {
+          meta.add_shuffle_key_columns(col_name);
+        }
+      } else {
+        (*meta.mutable_column_types())[col_name] = "S";
+      }
+    }
+    out.push_back(std::move(meta));
+  }
+  Check(ctx.PreCommit());
+  return out;
+}
+
+inline Schema BuildExchangeSchema(
+    Database& db,
+    const google::protobuf::RepeatedPtrField<proto::FieldSpec>& fields) {
+  auto ctx = db.BeginReadOnlyContext();
+  std::vector<Column> cols;
+  cols.reserve(static_cast<size_t>(fields.size()));
+  for (const auto& f : fields) {
+    Column c(f.label(), f.table() == "-" && f.column() == "double"
+                            ? ValueType::kDouble
+                        : f.table() == "-" && f.column() == "string"
+                            ? ValueType::kVarChar
+                            : ValueType::kInt64);
+    if (f.table() != "-") {
+      auto src = Take(db.GetTable(ctx, f.table()));
+      bool found = false;
+      for (size_t i = 0; i < src.GetSchema().ColumnCount(); ++i) {
+        if (src.GetSchema().GetColumn(i).Name().name == f.column()) {
+          c = src.GetSchema().GetColumn(i).WithConstraint({});
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        throw std::runtime_error("unknown exchange column: " + f.table() + "." +
+                                 f.column());
+      }
+    }
+    c.Name() = ColumnName("tlflock_exchange", f.label());
+    cols.push_back(std::move(c));
+  }
+  Check(ctx.PreCommit());
+  return Schema("tlflock_exchange", std::move(cols));
+}
+
+}  // namespace tinylamb::flock

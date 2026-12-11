@@ -1990,5 +1990,58 @@ TEST(OocPrimitivesTest, EstimateChunkMemoryBytesNestedAndHeterogeneous) {
   EXPECT_GT(est, sizeof(DataChunk));
 }
 
+TEST(ChunkCodecTest, ForBitPackSpillCompressionAndRoundTrip) {
+  DataChunk chunk;
+  constexpr size_t kRows = 8192;
+  for (size_t i = 0; i < kRows; ++i) {
+    // High-cardinality join keys (>256 distinct) where dict/RLE both miss.
+    const int64_t customer_sk = 100000 + static_cast<int64_t>((i * 7919) % 50000);
+    const int64_t item_sk = 5000 + static_cast<int64_t>((i * 104729) % 12000);
+    const int64_t date_sk = 2451000 + static_cast<int64_t>((i * 13) % 1825);
+    const Value nullable_key =
+        (i % 17 == 0) ? Value() : Value(static_cast<int64_t>(i * 3));
+    chunk.Append(Row({Value(customer_sk), Value(item_sk), Value(date_sk),
+                      nullable_key}));
+  }
+
+  // Baseline without FOR+BitPack.
+  std::string base_buf;
+  double base_ms = 0.0;
+  {
+    setenv("TINYLAMB_DISABLE_OOC_FOR_BP", "1", 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_EQ(EncodeDataChunk(chunk, &base_buf), Status::kSuccess);
+    DataChunk decoded;
+    std::string_view sv(base_buf);
+    ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+    const auto t1 = std::chrono::steady_clock::now();
+    base_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    unsetenv("TINYLAMB_DISABLE_OOC_FOR_BP");
+  }
+
+  // With FOR+BitPack (default).
+  std::string opt_buf;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_EQ(EncodeDataChunk(chunk, &opt_buf), Status::kSuccess);
+  DataChunk decoded;
+  std::string_view sv(opt_buf);
+  ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double opt_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  ASSERT_EQ(decoded.Size(), kRows);
+  for (size_t i = 0; i < kRows; i += 23) {
+    EXPECT_EQ(decoded.RowAt(i), chunk.RowAt(i));
+  }
+
+  std::cout << "OOC_FOR_BP_BENCH base_bytes=" << base_buf.size()
+            << " opt_bytes=" << opt_buf.size()
+            << " ratio=" << (static_cast<double>(base_buf.size()) /
+                             static_cast<double>(opt_buf.size()))
+            << "x base_ms=" << base_ms << " opt_ms=" << opt_ms << "\n";
+  EXPECT_LT(opt_buf.size() * 2, base_buf.size());
+}
+
 }  // namespace
 }  // namespace tinylamb

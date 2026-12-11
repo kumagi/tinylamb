@@ -127,6 +127,8 @@ struct CollectedColumn {
   // Fraction of adjacent non-NULL pairs in scan (physical) order that are
   // non-decreasing. 1.0 for sorted input, ~0.5 for random input.
   double correlation{1.0};
+  double degree_l2_norm{0.0};
+  double degree_linf_norm{0.0};
 };
 
 bool SameValue(const Value& left, const Value& right) {
@@ -245,6 +247,18 @@ class ColumnCollector {
     // population size.
     result.lowest.assign(lowest_.begin(), lowest_.end());
     result.highest.assign(highest_.rbegin(), highest_.rend());
+
+    double sum_sq = 0.0;
+    double max_deg = 0.0;
+    for (const ValueFrequency& vf : values) {
+      const auto c = static_cast<double>(vf.count);
+      sum_sq += c * c;
+      if (c > max_deg) {
+        max_deg = c;
+      }
+    }
+    result.degree_l2_norm = std::sqrt(sum_sq);
+    result.degree_linf_norm = max_deg;
 
     result.most_common = values;
     std::ranges::sort(result.most_common, [](const ValueFrequency& left,
@@ -1413,6 +1427,75 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   return std::clamp(pairs, 0.0, cross) + null_pairs;
 }
 
+double ColumnStats::DegreeL2Norm() const {
+  if (degree_l2_norm_ > 0.0) {
+    return degree_l2_norm_;
+  }
+  if (non_null_count_ == 0 || distinct_count_ == 0) {
+    return 0.0;
+  }
+  // Conservative fallback from MCVs + remaining mass when constructed without
+  // direct Lp measurement (e.g. legacy catalog decode).
+  double sum_sq = 0.0;
+  double rem_mass = static_cast<double>(non_null_count_);
+  double rem_ndv = static_cast<double>(distinct_count_);
+  for (const ValueFrequency& vf : most_common_values_) {
+    const double c = std::min(rem_mass, static_cast<double>(vf.count));
+    sum_sq += c * c;
+    rem_mass -= c;
+    if (c > 0.0 && rem_ndv > 0.0) {
+      rem_ndv -= 1.0;
+    }
+  }
+  if (rem_mass > 0.0) {
+    const double denom = std::max(1.0, rem_ndv);
+    const double avg = rem_mass / denom;
+    sum_sq += denom * avg * avg;
+  }
+  return std::sqrt(sum_sq);
+}
+
+double ColumnStats::DegreeLinfNorm() const {
+  if (degree_linf_norm_ > 0.0) {
+    return degree_linf_norm_;
+  }
+  if (!most_common_values_.empty()) {
+    return static_cast<double>(most_common_values_.front().count);
+  }
+  if (non_null_count_ > 0 && distinct_count_ >= non_null_count_) {
+    return 1.0;
+  }
+  return 0.0;
+}
+
+double ColumnStats::EstimateLpJoinUpperBound(const ColumnStats& other,
+                                             bool null_safe) const {
+  const auto l1_l = static_cast<double>(non_null_count_);
+  const auto l1_r = static_cast<double>(other.non_null_count_);
+  const double null_pairs = null_safe
+                                ? static_cast<double>(null_count_) *
+                                      static_cast<double>(other.null_count_)
+                                : 0.0;
+  if (l1_l == 0.0 || l1_r == 0.0) {
+    return null_pairs;
+  }
+  double bound = l1_l * l1_r;
+  const double linf_l = DegreeLinfNorm();
+  const double linf_r = other.DegreeLinfNorm();
+  const double l2_l = DegreeL2Norm();
+  const double l2_r = other.DegreeL2Norm();
+  if (linf_r > 0.0) {
+    bound = std::min(bound, l1_l * linf_r);
+  }
+  if (linf_l > 0.0) {
+    bound = std::min(bound, linf_l * l1_r);
+  }
+  if (l2_l > 0.0 && l2_r > 0.0) {
+    bound = std::min(bound, l2_l * l2_r);
+  }
+  return bound + null_pairs;
+}
+
 double TableStatistics::EstimateDistinctRows(
     const std::vector<size_t>& columns) const {
   if (row_count_ == 0) {
@@ -1605,6 +1688,20 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
   scale_frequencies(lowest_values_);
   scale_frequencies(highest_values_);
   scale_frequencies(most_common_values_);
+  if (non_null_count_ == 0) {
+    degree_l2_norm_ = 0.0;
+    degree_linf_norm_ = 0.0;
+  } else {
+    const auto nn = static_cast<double>(non_null_count_);
+    if (degree_linf_norm_ > 0.0) {
+      degree_linf_norm_ =
+          std::clamp(degree_linf_norm_ * std::max(1.0, multiplier), 1.0, nn);
+    }
+    if (degree_l2_norm_ > 0.0) {
+      const double scaled_l2 = degree_l2_norm_ * std::max(0.0, multiplier);
+      degree_l2_norm_ = std::clamp(scaled_l2, std::sqrt(nn), nn);
+    }
+  }
   return *this;
 }
 
@@ -1623,6 +1720,9 @@ void ColumnStats::Duplicate(size_t multiplier) {
   multiply_frequencies(lowest_values_);
   multiply_frequencies(highest_values_);
   multiply_frequencies(most_common_values_);
+  const auto mult_d = static_cast<double>(multiplier);
+  degree_l2_norm_ *= mult_d;
+  degree_linf_norm_ *= mult_d;
 }
 
 ColumnStats ColumnStats::FromRawParts(
@@ -1836,6 +1936,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     stats.highest_values_ = std::move(collected.highest);
     stats.most_common_values_ = std::move(collected.most_common);
     stats.correlation_ = collected.correlation;
+    stats.degree_l2_norm_ = collected.degree_l2_norm;
+    stats.degree_linf_norm_ = collected.degree_linf_norm;
     if (is_vector_col[i] && scanned_rows > 0) {
       VectorReservoir& res = vector_reservoirs[i];
       StatusOr<VectorColumnStatistics> vs_or =
@@ -2257,6 +2359,19 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
         std::min(scaled.non_null_count_,
                  ScaleCount(stats.distinct_count_, distinct_multiplier));
     scaled.correlation_ = stats.correlation_;
+    if (scaled.non_null_count_ > 0) {
+      const auto nn = static_cast<double>(scaled.non_null_count_);
+      const double orig_linf = stats.DegreeLinfNorm();
+      if (orig_linf > 0.0) {
+        scaled.degree_linf_norm_ =
+            std::clamp(orig_linf * std::max(1.0, multiplier), 1.0, nn);
+      }
+      const double orig_l2 = stats.DegreeL2Norm();
+      if (orig_l2 > 0.0) {
+        scaled.degree_l2_norm_ =
+            std::clamp(orig_l2 * std::max(0.0, multiplier), std::sqrt(nn), nn);
+      }
+    }
     result.stats_->push_back(std::move(scaled));
   }
   return result;
@@ -2691,11 +2806,14 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
   out.reserve(impl_->collectors.size());
   for (size_t i = 0; i < impl_->collectors.size(); ++i) {
     CollectedColumn collected = impl_->collectors[i].Finish();
-    out.push_back(ColumnStats::FromRawParts(
+    ColumnStats cs = ColumnStats::FromRawParts(
         impl_->types[i], collected.non_null_count, collected.null_count,
         collected.distinct_count, std::move(collected.histogram),
         std::move(collected.lowest), std::move(collected.highest),
-        std::move(collected.most_common), collected.correlation));
+        std::move(collected.most_common), collected.correlation);
+    cs.degree_l2_norm_ = collected.degree_l2_norm;
+    cs.degree_linf_norm_ = collected.degree_linf_norm;
+    out.push_back(std::move(cs));
   }
   return out;
 }

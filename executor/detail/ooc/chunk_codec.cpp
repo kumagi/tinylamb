@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -46,6 +48,9 @@ constexpr uint8_t kCollationMask = 0x03U;
 constexpr uint8_t kFlagEncodingBit1 = 1U << 7;
 constexpr uint32_t kMaxFrameRows = 1U << 16;
 constexpr uint32_t kMinCompactRows = 4;
+// Sentinel run_count inside kRle for FOR+BitPacking (Saving Private Hash Join,
+// VLDB 2025). Never collides with valid RLE runs because run_count <= kMaxFrameRows.
+constexpr uint32_t kForBitPackSentinel = 0xFFFFFFFEU;
 constexpr size_t kMaxDictEntries = 256;
 constexpr size_t kDictHashSlots = 512;
 constexpr size_t kDictHashMask = kDictHashSlots - 1;
@@ -97,6 +102,9 @@ struct IntColumnPlan {
   std::array<int64_t, kMaxDictEntries> dict_vals{};
   std::vector<uint8_t> dict_codes;
   uint32_t run_count{0};
+  bool use_for_bp{false};
+  int64_t for_base{0};
+  uint8_t for_bit_width{0};
 };
 
 IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
@@ -110,6 +118,8 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
   bool has_non_null = false;
   bool is_constant = true;
   int64_t const_val = 0;
+  int64_t min_val = 0;
+  int64_t max_val = 0;
 
   // Track RLE runs (nulls extend the current run so nulls don't split runs).
   uint32_t runs = 0;
@@ -134,6 +144,8 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
     if (!has_non_null) {
       has_non_null = true;
       const_val = v;
+      min_val = v;
+      max_val = v;
       run_val = v;
       run_started = true;
       if (runs == 0) {
@@ -142,6 +154,12 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
     } else {
       if (v != const_val) {
         is_constant = false;
+      }
+      if (v < min_val) {
+        min_val = v;
+      }
+      if (v > max_val) {
+        max_val = v;
       }
       if (v != run_val) {
         run_val = v;
@@ -186,13 +204,37 @@ IntColumnPlan AnalyzeIntColumn(const ColumnVector& col, uint32_t row_count,
           ? (sizeof(uint16_t) +
              (static_cast<size_t>(dict_size) * sizeof(int64_t)) + row_count)
           : std::numeric_limits<size_t>::max();
+  size_t for_bp_bytes = std::numeric_limits<size_t>::max();
+  uint8_t for_bw = 0;
+  if (has_non_null && std::getenv("TINYLAMB_DISABLE_OOC_FOR_BP") == nullptr) {
+    const uint64_t span =
+        static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
+    for_bw = span == 0 ? 0 : static_cast<uint8_t>(64 - std::countl_zero(span));
+    if (for_bw >= 1 && for_bw <= 48) {
+      const size_t packed_words =
+          (static_cast<size_t>(row_count) * for_bw + 63U) / 64U;
+      for_bp_bytes = sizeof(uint32_t) + sizeof(int64_t) + sizeof(uint8_t) +
+                     (packed_words * sizeof(uint64_t));
+    }
+  }
 
-  if (rle_bytes < threshold && rle_bytes <= dict_bytes) {
+  const size_t best_compact = std::min({rle_bytes, dict_bytes, for_bp_bytes});
+  if (best_compact >= threshold) {
+    return plan;
+  }
+  if (for_bp_bytes == best_compact) {
+    plan.encoding = ColumnEncoding::kRle;
+    plan.use_for_bp = true;
+    plan.for_base = min_val;
+    plan.for_bit_width = for_bw;
+    return plan;
+  }
+  if (rle_bytes == best_compact) {
     plan.encoding = ColumnEncoding::kRle;
     plan.run_count = runs;
     return plan;
   }
-  if (dict_bytes < threshold) {
+  if (dict_bytes == best_compact) {
     plan.encoding = ColumnEncoding::kDictionary;
     plan.dict_size = dict_size;
     plan.dict_codes.resize(row_count);
@@ -551,6 +593,39 @@ Status EncodeDataChunkPayload(const DataChunk& chunk, std::string* dst) try {
           dst->resize(codes_off + row_count);
           std::memcpy(dst->data() + codes_off, int_plan.dict_codes.data(),
                       row_count);
+        } else if (col_encoding == ColumnEncoding::kRle && int_plan.use_for_bp) {
+          AppendPod(kForBitPackSentinel, dst);
+          AppendPod(int_plan.for_base, dst);
+          AppendPod(int_plan.for_bit_width, dst);
+          const uint8_t bw = int_plan.for_bit_width;
+          const size_t packed_words =
+              (static_cast<size_t>(row_count) * bw + 63U) / 64U;
+          const size_t pack_off = dst->size();
+          dst->resize(pack_off + (packed_words * sizeof(uint64_t)), '\0');
+          uint64_t acc = 0;
+          unsigned bit_pos = 0;
+          size_t word_idx = 0;
+          const auto base_u = static_cast<uint64_t>(int_plan.for_base);
+          char* out_base = dst->data() + pack_off;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            const uint64_t delta =
+                (any_null && col.IsNull(r))
+                    ? 0ULL
+                    : (static_cast<uint64_t>(vals[r]) - base_u);
+            acc |= (delta << bit_pos);
+            bit_pos += bw;
+            if (bit_pos >= 64U) {
+              std::memcpy(out_base + (word_idx * sizeof(uint64_t)), &acc,
+                          sizeof(uint64_t));
+              ++word_idx;
+              bit_pos -= 64U;
+              acc = bit_pos > 0 ? (delta >> (bw - bit_pos)) : 0ULL;
+            }
+          }
+          if (bit_pos > 0) {
+            std::memcpy(out_base + (word_idx * sizeof(uint64_t)), &acc,
+                        sizeof(uint64_t));
+          }
         } else if (col_encoding == ColumnEncoding::kRle) {
           AppendPod(int_plan.run_count, dst);
           int64_t cur_val = 0;
@@ -896,6 +971,63 @@ Status DecodeDataChunkPayload(std::string_view* src, DataChunk* chunk_out) try {
         } else if (col_encoding == ColumnEncoding::kRle) {
           uint32_t run_count = 0;
           RETURN_IF_FAIL(ReadPod(src, &run_count));
+          if (run_count == kForBitPackSentinel) {
+            int64_t base_val = 0;
+            uint8_t bw = 0;
+            RETURN_IF_FAIL(ReadPod(src, &base_val));
+            RETURN_IF_FAIL(ReadPod(src, &bw));
+            if (bw < 1 || bw > 48) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "invalid FOR bit width in DataChunk frame");
+            }
+            const size_t packed_words =
+                (static_cast<size_t>(row_count) * bw + 63U) / 64U;
+            const size_t packed_bytes = packed_words * sizeof(uint64_t);
+            if (src->size() < packed_bytes) {
+              return StatusError(
+                  StatusCode::kCorrupt,
+                  "truncated FOR bit-packed column in DataChunk frame");
+            }
+            const char* packed = src->data();
+            src->remove_prefix(packed_bytes);
+            ints_scratch.resize(row_count);
+            const uint64_t mask = (uint64_t{1} << bw) - 1ULL;
+            const auto base_u = static_cast<uint64_t>(base_val);
+            uint64_t cur_word = 0;
+            size_t word_idx = 0;
+            if (packed_words > 0) {
+              std::memcpy(&cur_word, packed, sizeof(uint64_t));
+            }
+            unsigned bit_pos = 0;
+            for (uint32_t r = 0; r < row_count; ++r) {
+              uint64_t delta = (cur_word >> bit_pos) & mask;
+              bit_pos += bw;
+              if (bit_pos >= 64U) {
+                ++word_idx;
+                bit_pos -= 64U;
+                if (word_idx < packed_words) {
+                  std::memcpy(&cur_word,
+                              packed + (word_idx * sizeof(uint64_t)),
+                              sizeof(uint64_t));
+                  if (bit_pos > 0) {
+                    delta |= (cur_word & ((uint64_t{1} << bit_pos) - 1ULL))
+                             << (bw - bit_pos);
+                  }
+                }
+              }
+              const auto val = static_cast<int64_t>(base_u + delta);
+              if (vt == ValueType::kDate &&
+                  (nulls_ptr == nullptr || nulls_ptr[r] == 0) &&
+                  Value::DateFromDays(val).DateDays() != val) {
+                return StatusError(StatusCode::kCorrupt,
+                                   "out-of-range DATE in DataChunk frame");
+              }
+              ints_scratch[r] = val;
+            }
+            col.AppendIntBatch(vt, is_unsigned, ints_scratch.data(), nulls_ptr,
+                               row_count, zm);
+            break;
+          }
           if (run_count == 0 || run_count > row_count) {
             return StatusError(StatusCode::kCorrupt,
                                "invalid RLE run count in DataChunk frame");
