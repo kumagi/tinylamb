@@ -2086,6 +2086,9 @@ constexpr size_t kMaxJitReferencedColumns = 32;
 constexpr size_t kZeroNullSliceRows = 4096;
 alignas(64) constexpr std::array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
 
+std::atomic<size_t> g_fast_compose_stencil_hits{0};
+std::atomic<size_t> g_fast_compose_stencil_misses{0};
+
 struct ValidatedProgram {
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
 
@@ -2097,6 +2100,9 @@ struct ValidatedProgram {
   std::vector<uint16_t> inst_dense_col;
   std::vector<size_t> depths;
   bool has_fallible_ops{false};
+  bool use_const_pool{false};
+  std::vector<uint32_t> inst_const_slot;
+  std::vector<int64_t> bound_consts;
   std::string cache_key;
 };
 
@@ -2117,6 +2123,8 @@ struct ValidatedProgram {
   out.reciprocals = program.Reciprocals();
   const size_t n = out.instructions.size();
   out.inst_dense_col.assign(n, 0);
+  out.use_const_pool = JitBranchlessProgram::IsFastComposeEnabled();
+  out.inst_const_slot.assign(n, 0);
 
   std::unordered_map<uint16_t, uint16_t> col_to_dense;
   for (size_t pc = 0; pc < n; ++pc) {
@@ -2325,8 +2333,8 @@ struct ValidatedProgram {
   //     (Goal_BoundComparison_UnusedScale, Goal_NullPolicy_DeadLiteral,
   //      Goal_BoundComparison_CompileOnce, Goal_BoundComparison_Substitute)
   std::string key;
-  key.reserve((n * 12) + 32);
-  key.append("cols=");
+  key.reserve((n * 12) + 40);
+  key.append(out.use_const_pool ? "fc=1;cols=" : "fc=0;cols=");
   key.append(std::to_string(out.referenced_columns.size()));
   key.push_back(';');
   for (size_t pc = 0; pc < n; ++pc) {
@@ -2344,6 +2352,12 @@ struct ValidatedProgram {
       const Value& c = out.constants[inst.operand];
       if (c.IsNull()) {
         key.append("N");
+      } else if (out.use_const_pool) {
+        const auto slot = static_cast<uint32_t>(out.bound_consts.size());
+        out.inst_const_slot[pc] = slot;
+        out.bound_consts.push_back(c.value.int_value);
+        key.push_back('P');
+        key.append(std::to_string(slot));
       } else {
         key.push_back('I');
         key.append(std::to_string(c.value.int_value));
@@ -2429,11 +2443,13 @@ bool FitsI64(platform::Int128 v) noexcept {
 struct JitBranchlessProgram::Impl {
   using EvalFn = void (*)(const int64_t* const* col_values,
                           const uint8_t* const* col_nulls, uint64_t count,
-                          int64_t* out_values, uint8_t* out_nulls,
-                          uint8_t* out_any_null, uint8_t* out_any_err);
+                          const int64_t* const_pool, int64_t* out_values,
+                          uint8_t* out_nulls, uint8_t* out_any_null,
+                          uint8_t* out_any_err);
   using FilterFn = void (*)(const int64_t* const* col_values,
                             const uint8_t* const* col_nulls, uint64_t count,
-                            uint8_t* out_keep, uint8_t* out_any_err);
+                            const int64_t* const_pool, uint8_t* out_keep,
+                            uint8_t* out_any_err);
 
 #ifdef TINYLAMB_HAS_LLVM
   std::unique_ptr<llvm::orc::LLJIT> jit;
@@ -2498,7 +2514,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   //     out_values (NoAlias), out_nulls (NoAlias),
   //     out_any_null (NoAlias), out_any_err (NoAlias)
   std::vector<llvm::Type*> inner_params;
-  inner_params.reserve((nullable_cols ? 2 * k : k) + 5);
+  inner_params.reserve((nullable_cols ? 2 * k : k) + 6);
   for (size_t u = 0; u < k; ++u) {
     inner_params.push_back(ptr_ty);
   }
@@ -2508,6 +2524,8 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
     }
   }
   inner_params.push_back(i64);  // count
+  const size_t const_pool_param = inner_params.size();
+  inner_params.push_back(ptr_ty);  // const_pool
   const size_t first_out_param = inner_params.size();
   if (filter_only) {
     inner_params.push_back(ptr_ty);  // out_keep
@@ -2534,6 +2552,8 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   for (size_t p = 0; p < input_ptr_count; ++p) {
     inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::ReadOnly);
   }
+  inner_fn->addParamAttr(static_cast<unsigned>(const_pool_param),
+                         llvm::Attribute::ReadOnly);
   for (size_t p = first_out_param; p < inner_params.size(); ++p) {
     inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
   }
@@ -2550,6 +2570,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
     }
   }
   llvm::Value* count = arg_it++;
+  llvm::Value* const_pool = arg_it++;
   llvm::Value* out_keep = nullptr;
   llvm::Value* out_values = nullptr;
   llvm::Value* out_nulls = nullptr;
@@ -2584,6 +2605,14 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   auto* exit = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
 
   builder.SetInsertPoint(entry);
+  std::vector<llvm::Value*> preloaded_consts;
+  if (spec.use_const_pool && !spec.bound_consts.empty()) {
+    preloaded_consts.resize(spec.bound_consts.size());
+    for (size_t cidx = 0; cidx < spec.bound_consts.size(); ++cidx) {
+      preloaded_consts[cidx] = builder.CreateLoad(
+          i64, builder.CreateGEP(i64, const_pool, builder.getInt64(cidx)));
+    }
+  }
   builder.CreateBr(loop);
 
   builder.SetInsertPoint(loop);
@@ -2722,6 +2751,9 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
         if (c.IsNull()) {
           stk.push_back(
               {.bits = builder.getInt64(0), .is_null = builder.getTrue()});
+        } else if (spec.use_const_pool) {
+          stk.push_back({.bits = preloaded_consts[spec.inst_const_slot[pc]],
+                         .is_null = builder.getFalse()});
         } else {
           stk.push_back({.bits = builder.getInt64(c.value.int_value),
                          .is_null = builder.getFalse()});
@@ -3165,9 +3197,10 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   // Emit thin C-ABI outer trampoline unpacking pointer arrays into direct args.
   std::vector<llvm::Type*> outer_params =
       filter_only
-          ? std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64, ptr_ty, ptr_ty}
-          : std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64,   ptr_ty,
-                                     ptr_ty, ptr_ty, ptr_ty};
+          ? std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64, ptr_ty, ptr_ty,
+                                     ptr_ty}
+          : std::vector<llvm::Type*>{ptr_ty, ptr_ty, i64,    ptr_ty,
+                                     ptr_ty, ptr_ty, ptr_ty, ptr_ty};
   auto* outer_fn_ty = llvm::FunctionType::get(void_ty, outer_params, false);
   auto* outer_fn = llvm::Function::Create(
       outer_fn_ty, llvm::Function::ExternalLinkage, outer_name, *module);
@@ -3175,6 +3208,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
   llvm::Value* arr_vals = oarg++;
   llvm::Value* arr_nulls = oarg++;
   llvm::Value* o_count = oarg++;
+  llvm::Value* o_const_pool = oarg++;
 
   auto* outer_entry = llvm::BasicBlock::Create(ctx, "entry", outer_fn);
   builder.SetInsertPoint(outer_entry);
@@ -3191,6 +3225,7 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
     }
   }
   call_args.push_back(o_count);
+  call_args.push_back(o_const_pool);
   while (oarg != outer_fn->arg_end()) {
     call_args.push_back(oarg++);
   }
@@ -3202,10 +3237,30 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
 }  // namespace
 #endif
 
+bool JitBranchlessProgram::IsFastComposeEnabled() noexcept {
+  return ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_FAST_COMPOSE") ==
+         nullptr;
+}
+
+JitBranchlessProgram::FastComposeStats
+JitBranchlessProgram::GetFastComposeStats() noexcept {
+  return {.stencil_hits =
+              g_fast_compose_stencil_hits.load(std::memory_order_relaxed),
+          .stencil_misses =
+              g_fast_compose_stencil_misses.load(std::memory_order_relaxed)};
+}
+
+void JitBranchlessProgram::ResetFastComposeStats() noexcept {
+  g_fast_compose_stencil_hits.store(0, std::memory_order_relaxed);
+  g_fast_compose_stencil_misses.store(0, std::memory_order_relaxed);
+}
+
 JitBranchlessProgram::JitBranchlessProgram(
-    std::shared_ptr<Impl> impl, std::vector<uint16_t> referenced_columns)
+    std::shared_ptr<Impl> impl, std::vector<uint16_t> referenced_columns,
+    std::vector<int64_t> bound_consts)
     : impl_(std::move(impl)),
-      referenced_columns_(std::move(referenced_columns)) {}
+      referenced_columns_(std::move(referenced_columns)),
+      bound_consts_(std::move(bound_consts)) {}
 JitBranchlessProgram::JitBranchlessProgram(JitBranchlessProgram&&) noexcept =
     default;
 JitBranchlessProgram& JitBranchlessProgram::operator=(
@@ -3230,8 +3285,12 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
     return it == branchless_program_cache.end() ? nullptr : it->second;
   };
   if (auto cached = find_compiled()) {
+    if (validated->use_const_pool) {
+      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
+    }
     return JitBranchlessProgram(std::move(cached),
-                                std::move(validated->referenced_columns));
+                                std::move(validated->referenced_columns),
+                                std::move(validated->bound_consts));
   }
 
   // Only the first miss for a key needs to build the LLVM module. Shard the
@@ -3241,8 +3300,12 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
       std::hash<std::string>{}(validated->cache_key) % compile_mutexes.size();
   std::unique_lock compile_lock(compile_mutexes[stripe]);
   if (auto cached = find_compiled()) {
+    if (validated->use_const_pool) {
+      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
+    }
     return JitBranchlessProgram(std::move(cached),
-                                std::move(validated->referenced_columns));
+                                std::move(validated->referenced_columns),
+                                std::move(validated->bound_consts));
   }
 
   InitializeLlvm();
@@ -3350,10 +3413,15 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
   }
 
   std::vector<uint16_t> refs = validated->referenced_columns;
+  std::vector<int64_t> bound_consts = validated->bound_consts;
+  const bool used_const_pool = validated->use_const_pool;
   impl->spec = std::move(*validated);
   impl->compile_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - begin)
                          .count();
+  if (used_const_pool) {
+    g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
+  }
   // Retain an evicted LLJIT until after both cache and stripe locks are
   // released; its destructor can be expensive and must not run under either.
   BranchlessImplPtr evicted;
@@ -3368,7 +3436,8 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
   }
   // LLJIT destruction can be expensive; do it outside the shared cache lock.
   compile_lock.unlock();
-  return JitBranchlessProgram(std::move(impl), std::move(refs));
+  return JitBranchlessProgram(std::move(impl), std::move(refs),
+                              std::move(bound_consts));
 #endif
 }
 
@@ -3471,10 +3540,13 @@ bool JitBranchlessProgram::ProveOverflowFree(
           stk.push_back(
               {.may_be_nonnull = false, .may_be_null = true, .lo = 0, .hi = 0});
         } else {
+          const int64_t val = spec.use_const_pool
+                                  ? bound_consts_[spec.inst_const_slot[pc]]
+                                  : c.value.int_value;
           stk.push_back({.may_be_nonnull = true,
                          .may_be_null = false,
-                         .lo = c.value.int_value,
-                         .hi = c.value.int_value});
+                         .lo = val,
+                         .hi = val});
         }
         edges.push_back(
             {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
@@ -3905,6 +3977,8 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
 
   std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
   std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  const int64_t* const_pool =
+      bound_consts_.empty() ? nullptr : bound_consts_.data();
 
   if (!any_input_nulls) {
     for (size_t u = 0; u < k; ++u) {
@@ -3914,8 +3988,8 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     uint8_t any_err = 0;
     const Impl::EvalFn fn =
         unchecked ? impl_->eval_nonnull_unchecked : impl_->eval_nonnull_checked;
-    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), out_values,
-       out_nulls, &any_null, &any_err);
+    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), const_pool,
+       out_values, out_nulls, &any_null, &any_err);
     if (out_has_any_null != nullptr) {
       *out_has_any_null = any_null != 0;
     }
@@ -3936,7 +4010,8 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     uint8_t slice_null = 0;
     uint8_t slice_err = 0;
     fn(val_ptrs.data(), null_ptrs.data(), static_cast<uint64_t>(slice),
-       out_values + offset, out_nulls + offset, &slice_null, &slice_err);
+       const_pool, out_values + offset, out_nulls + offset, &slice_null,
+       &slice_err);
     if (slice_err != 0) {
       return false;
     }
@@ -3986,6 +4061,8 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
 
   std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
   std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  const int64_t* const_pool =
+      bound_consts_.empty() ? nullptr : bound_consts_.data();
 
   if (!any_input_nulls) {
     for (size_t u = 0; u < k; ++u) {
@@ -3994,8 +4071,8 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
     uint8_t any_err = 0;
     const Impl::FilterFn fn = unchecked ? impl_->filter_nonnull_unchecked
                                         : impl_->filter_nonnull_checked;
-    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), out_keep,
-       &any_err);
+    fn(val_ptrs.data(), nullptr, static_cast<uint64_t>(count), const_pool,
+       out_keep, &any_err);
     return any_err == 0;
   }
 
@@ -4011,7 +4088,7 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
     }
     uint8_t slice_err = 0;
     fn(val_ptrs.data(), null_ptrs.data(), static_cast<uint64_t>(slice),
-       out_keep + offset, &slice_err);
+       const_pool, out_keep + offset, &slice_err);
     if (slice_err != 0) {
       return false;
     }
@@ -4057,6 +4134,8 @@ bool JitBranchlessProgram::FilterFirstMatch(
 
   std::array<const int64_t*, kMaxJitReferencedColumns> val_ptrs{};
   std::array<const uint8_t*, kMaxJitReferencedColumns> null_ptrs{};
+  const int64_t* const_pool =
+      bound_consts_.empty() ? nullptr : bound_consts_.data();
   constexpr size_t kBallotLanes = 64;
   std::array<uint8_t, kBallotLanes> keep_buf{};
 
@@ -4078,7 +4157,7 @@ bool JitBranchlessProgram::FilterFirstMatch(
     }
     uint8_t slice_err = 0;
     fn(val_ptrs.data(), any_input_nulls ? null_ptrs.data() : nullptr,
-       static_cast<uint64_t>(slice), keep_buf.data(), &slice_err);
+       static_cast<uint64_t>(slice), const_pool, keep_buf.data(), &slice_err);
     if (slice_err != 0) {
       return false;
     }

@@ -296,14 +296,25 @@ class JitBranchlessProgram {
                                       size_t count, size_t* out_match_row,
                                       bool* out_used_unchecked = nullptr) const;
 
+  struct FastComposeStats {
+    size_t stencil_hits{0};
+    size_t stencil_misses{0};
+  };
+
+  [[nodiscard]] static bool IsFastComposeEnabled() noexcept;
+  [[nodiscard]] static FastComposeStats GetFastComposeStats() noexcept;
+  static void ResetFastComposeStats() noexcept;
+
   [[nodiscard]] double CompileMilliseconds() const noexcept;
   [[nodiscard]] bool HasUncheckedFastPath() const noexcept;
 
  private:
   JitBranchlessProgram(std::shared_ptr<Impl> impl,
-                       std::vector<uint16_t> referenced_columns);
+                       std::vector<uint16_t> referenced_columns,
+                       std::vector<int64_t> bound_consts = {});
   std::shared_ptr<Impl> impl_;
   std::vector<uint16_t> referenced_columns_;
+  std::vector<int64_t> bound_consts_;
 };
 
 // Shared SplitMix64 finalizer for packed 2x32 keys so C++ hash-table/radix
