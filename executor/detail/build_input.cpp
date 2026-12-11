@@ -7650,6 +7650,22 @@ run_zero_payload_first:
     }
   }
 
+  // VLDB'26 Per-Split Query Plans: execute 3-way chain equi-joins by
+  // partitioning the bridge relation into skew splits with opposite join
+  // orders per split, avoiding monolithic intermediate blowup.
+  if (!star_joined && all_inner_equi_sources && non_absorbed_count == 3 &&
+      !deferred_probe_rel.has_value() && IsSplitJoinEnabled() &&
+      IsPerSplitPlanEnabled()) {
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, chain_split_joined,
+        TryPerSplitChainJoin(context, relations, absorbed, predicates,
+                             join_residual, all_inner_equi_sources,
+                             non_absorbed_count));
+    if (chain_split_joined.has_value()) {
+      star_joined = std::move(*chain_split_joined);
+    }
+  }
+
   // Pick the best starting table.  The naive approach (smallest row
   // count) can be suboptimal for star-like join graphs where the
   // smallest table is a leaf with only one connection.  Simulate the
