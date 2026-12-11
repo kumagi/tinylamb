@@ -1,0 +1,929 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/detail/split_join.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "common/platform/process.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/columnar_table.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
+#include "type/schema.hpp"
+#include "type/value_type.hpp"
+
+namespace tinylamb::relational_detail {
+
+namespace {
+
+thread_local SplitJoinStats g_last_split_join_stats;
+
+constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
+constexpr size_t kSplitJoinBatchSize = 4096;
+
+inline uint64_t Mix64(uint64_t x) noexcept {
+  x ^= x >> 30U;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27U;
+  x *= 0x94d049bb133111ebULL;
+  return x ^ (x >> 31U);
+}
+
+inline uint64_t HashPair64(int64_t a, int64_t b) noexcept {
+  const uint64_t ha = Mix64(static_cast<uint64_t>(a) + 0x9e3779b97f4a7c15ULL);
+  const uint64_t hb = Mix64(static_cast<uint64_t>(b) + 0x517cc1b727220a95ULL);
+  return Mix64(ha ^ (hb + 0x9e3779b97f4a7c15ULL + (ha << 6U) + (ha >> 2U)));
+}
+
+struct RowRef {
+  uint32_t chunk_idx{0};
+  uint32_t row_idx{0};
+};
+
+// Flat CSR hash index: maps int64_t key -> contiguous slice of (other_key, row).
+class IntKeyCsrIndex {
+ public:
+  struct Entry {
+    int64_t other_key{0};
+    uint32_t row_id{0};
+  };
+  struct Range {
+    const Entry* data{nullptr};
+    uint32_t size{0};
+  };
+
+  void Build(const ColumnarTable& tbl, slot_t key_col, slot_t other_col) {
+    // Pass 1: count distinct keys and per-key degree.
+    const size_t est_cap = std::max<size_t>(64, NextPow2(tbl.total_rows * 2 + 16));
+    keys_.assign(est_cap, 0);
+    offsets_.assign(est_cap, kEmptySlot);
+    counts_.assign(est_cap, 0);
+    mask_ = est_cap - 1;
+
+    std::vector<uint32_t> occupied_slots;
+    occupied_slots.reserve(std::min<size_t>(tbl.total_rows, est_cap));
+    size_t total_valid = 0;
+
+    for (const ColumnarChunk& ch : tbl.chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      const ColumnarColumn& kc = ch.columns[key_col];
+      const ColumnarColumn& oc = ch.columns[other_col];
+      for (uint32_t r = 0; r < ch.rows; ++r) {
+        if (kc.IsNull(r) || oc.IsNull(r)) {
+          continue;
+        }
+        const int64_t k = kc.IntAt(r);
+        const uint32_t slot = FindOrInsertSlot(k, &occupied_slots);
+        ++counts_[slot];
+        ++total_valid;
+      }
+    }
+
+    // Prefix sum into offsets_ and allocate contiguous entries_.
+    entries_.resize(total_valid);
+    uint32_t cursor = 0;
+    for (uint32_t slot : occupied_slots) {
+      offsets_[slot] = cursor;
+      cursor += counts_[slot];
+    }
+
+    // Pass 2: scatter entries into contiguous slices.
+    std::vector<uint32_t> write_pos(occupied_slots.size(), 0);
+    std::vector<uint32_t> cursors = offsets_;
+    uint32_t global_row = 0;
+    for (const ColumnarChunk& ch : tbl.chunks) {
+      const ColumnarColumn& kc = ch.columns[key_col];
+      const ColumnarColumn& oc = ch.columns[other_col];
+      for (uint32_t r = 0; r < ch.rows; ++r, ++global_row) {
+        if (kc.IsNull(r) || oc.IsNull(r)) {
+          continue;
+        }
+        const int64_t k = kc.IntAt(r);
+        const uint32_t slot = FindSlot(k);
+        const uint32_t pos = cursors[slot]++;
+        entries_[pos] = Entry{.other_key = oc.IntAt(r), .row_id = global_row};
+      }
+    }
+  }
+
+  [[nodiscard]] Range Find(int64_t key) const noexcept {
+    if (mask_ == 0) {
+      return {};
+    }
+    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (keys_[slot] == key) {
+        return Range{.data = entries_.data() + offsets_[slot],
+                     .size = counts_[slot]};
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    return {};
+  }
+
+ private:
+  static size_t NextPow2(size_t v) noexcept {
+    size_t p = 64;
+    while (p < v) {
+      p <<= 1U;
+    }
+    return p;
+  }
+
+  uint32_t FindOrInsertSlot(int64_t key, std::vector<uint32_t>* occupied) {
+    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (keys_[slot] == key) {
+        return slot;
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    keys_[slot] = key;
+    offsets_[slot] = 0;  // mark occupied
+    occupied->push_back(slot);
+    return slot;
+  }
+
+  uint32_t FindSlot(int64_t key) const noexcept {
+    uint32_t slot = static_cast<uint32_t>(Mix64(static_cast<uint64_t>(key)) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (keys_[slot] == key) {
+        return slot;
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    return kEmptySlot;
+  }
+
+  size_t mask_{0};
+  std::vector<int64_t> keys_;
+  std::vector<uint32_t> offsets_;
+  std::vector<uint32_t> counts_;
+  std::vector<Entry> entries_;
+};
+
+// Flat CSR hash index: maps (int64_t k0, int64_t k1) -> contiguous row_id slice.
+class PairKeyCsrIndex {
+ public:
+  struct Range {
+    const uint32_t* data{nullptr};
+    uint32_t size{0};
+  };
+
+  void Build(const ColumnarTable& tbl, slot_t col0, slot_t col1) {
+    const size_t est_cap = std::max<size_t>(64, NextPow2(tbl.total_rows * 2 + 16));
+    k0_.assign(est_cap, 0);
+    k1_.assign(est_cap, 0);
+    offsets_.assign(est_cap, kEmptySlot);
+    counts_.assign(est_cap, 0);
+    mask_ = est_cap - 1;
+
+    std::vector<uint32_t> occupied_slots;
+    occupied_slots.reserve(std::min<size_t>(tbl.total_rows, est_cap));
+    size_t total_valid = 0;
+
+    for (const ColumnarChunk& ch : tbl.chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      const ColumnarColumn& c0 = ch.columns[col0];
+      const ColumnarColumn& c1 = ch.columns[col1];
+      for (uint32_t r = 0; r < ch.rows; ++r) {
+        if (c0.IsNull(r) || c1.IsNull(r)) {
+          continue;
+        }
+        const uint32_t slot =
+            FindOrInsertSlot(c0.IntAt(r), c1.IntAt(r), &occupied_slots);
+        ++counts_[slot];
+        ++total_valid;
+      }
+    }
+
+    row_ids_.resize(total_valid);
+    uint32_t cursor = 0;
+    for (uint32_t slot : occupied_slots) {
+      offsets_[slot] = cursor;
+      cursor += counts_[slot];
+    }
+
+    std::vector<uint32_t> cursors = offsets_;
+    uint32_t global_row = 0;
+    for (const ColumnarChunk& ch : tbl.chunks) {
+      const ColumnarColumn& c0 = ch.columns[col0];
+      const ColumnarColumn& c1 = ch.columns[col1];
+      for (uint32_t r = 0; r < ch.rows; ++r, ++global_row) {
+        if (c0.IsNull(r) || c1.IsNull(r)) {
+          continue;
+        }
+        const uint32_t slot = FindSlot(c0.IntAt(r), c1.IntAt(r));
+        row_ids_[cursors[slot]++] = global_row;
+      }
+    }
+  }
+
+  [[nodiscard]] Range Find(int64_t a, int64_t b) const noexcept {
+    if (mask_ == 0) {
+      return {};
+    }
+    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (k0_[slot] == a && k1_[slot] == b) {
+        return Range{.data = row_ids_.data() + offsets_[slot],
+                     .size = counts_[slot]};
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    return {};
+  }
+
+ private:
+  static size_t NextPow2(size_t v) noexcept {
+    size_t p = 64;
+    while (p < v) {
+      p <<= 1U;
+    }
+    return p;
+  }
+
+  uint32_t FindOrInsertSlot(int64_t a, int64_t b,
+                            std::vector<uint32_t>* occupied) {
+    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (k0_[slot] == a && k1_[slot] == b) {
+        return slot;
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    k0_[slot] = a;
+    k1_[slot] = b;
+    offsets_[slot] = 0;
+    occupied->push_back(slot);
+    return slot;
+  }
+
+  uint32_t FindSlot(int64_t a, int64_t b) const noexcept {
+    uint32_t slot = static_cast<uint32_t>(HashPair64(a, b) & mask_);
+    while (offsets_[slot] != kEmptySlot) {
+      if (k0_[slot] == a && k1_[slot] == b) {
+        return slot;
+      }
+      slot = static_cast<uint32_t>((slot + 1U) & mask_);
+    }
+    return kEmptySlot;
+  }
+
+  size_t mask_{0};
+  std::vector<int64_t> k0_;
+  std::vector<int64_t> k1_;
+  std::vector<uint32_t> offsets_;
+  std::vector<uint32_t> counts_;
+  std::vector<uint32_t> row_ids_;
+};
+
+bool IsSimpleColumnarTable(const ColumnarTable& tbl) {
+  for (const ColumnarChunk& ch : tbl.chunks) {
+    if (ch.rows == 0) {
+      continue;
+    }
+    for (const ColumnarColumn& col : ch.columns) {
+      if (!col.is_uniform) {
+        return false;
+      }
+      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate &&
+          col.type != ValueType::kDouble && col.type != ValueType::kVarChar &&
+          col.type != ValueType::kNull) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::vector<RowRef> BuildRowRefTable(const ColumnarTable& tbl) {
+  std::vector<RowRef> refs;
+  refs.reserve(tbl.total_rows);
+  for (uint32_t ci = 0; ci < tbl.chunks.size(); ++ci) {
+    const uint32_t nrows = static_cast<uint32_t>(tbl.chunks[ci].rows);
+    for (uint32_t ri = 0; ri < nrows; ++ri) {
+      refs.push_back(RowRef{.chunk_idx = ci, .row_idx = ri});
+    }
+  }
+  return refs;
+}
+
+void AppendMaterializedCols(const ColumnarTable& src_tbl,
+                            const Schema& src_schema,
+                            const std::vector<RowRef>& refs,
+                            const std::vector<uint32_t>& row_ids,
+                            size_t dst_col_offset, ColumnarChunk* dst_chunk) {
+  const size_t ncols = src_schema.ColumnCount();
+  const size_t nrows = row_ids.size();
+  for (size_t c = 0; c < ncols; ++c) {
+    ColumnarColumn& dst = dst_chunk->columns[dst_col_offset + c];
+    ValueType vt = src_schema.GetColumn(c).Type();
+    bool is_unsigned = false;
+    bool is_interval = false;
+    for (const ColumnarChunk& ch : src_tbl.chunks) {
+      if (ch.rows > 0 && ch.columns[c].type != ValueType::kNull) {
+        vt = ch.columns[c].type;
+        is_unsigned = ch.columns[c].is_unsigned;
+        is_interval = ch.columns[c].is_interval;
+        break;
+      }
+    }
+    dst.type = vt;
+    dst.is_uniform = true;
+    dst.is_unsigned = is_unsigned;
+    dst.is_interval = is_interval;
+    dst.encoding = ColumnarColumn::Encoding::kFlat;
+    dst.has_null = false;
+
+    ChunkStringArena* arena =
+        (vt == ValueType::kVarChar) ? dst.EnsureLocalArena() : nullptr;
+    if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+      dst.ints.reserve(nrows);
+    } else if (vt == ValueType::kDouble) {
+      dst.doubles.reserve(nrows);
+    } else if (vt == ValueType::kVarChar) {
+      dst.strings.reserve(nrows);
+    }
+
+    for (size_t out_r = 0; out_r < nrows; ++out_r) {
+      const RowRef ref = refs[row_ids[out_r]];
+      const ColumnarColumn& src = src_tbl.chunks[ref.chunk_idx].columns[c];
+      if (src.IsNull(ref.row_idx)) {
+        dst.AppendNull(out_r);
+      } else if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+        dst.AppendInt(src.IntAt(ref.row_idx));
+      } else if (vt == ValueType::kDouble) {
+        dst.AppendDouble(src.DoubleAt(ref.row_idx));
+      } else if (vt == ValueType::kVarChar) {
+        dst.AppendString(arena->Store(src.StringAt(ref.row_idx)));
+      } else {
+        dst.AppendNull(out_r);
+      }
+    }
+  }
+}
+
+struct ExtraEqCheck {
+  // 0 = R, 1 = S, 2 = T
+  uint8_t left_rel{0};
+  slot_t left_col{0};
+  uint8_t right_rel{0};
+  slot_t right_col{0};
+};
+
+struct PairHash {
+  size_t operator()(const std::pair<int64_t, int64_t>& p) const noexcept {
+    return static_cast<size_t>(HashPair64(p.first, p.second));
+  }
+};
+
+}  // namespace
+
+bool IsSplitJoinEnabled() {
+  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_JOIN");
+  return env == nullptr || env[0] == '\0' || std::string_view(env) == "0" ||
+         std::string_view(env) == "false";
+}
+
+bool HasCyclicTriangleInStatement(const SelectStatement& statement) {
+  const auto& sources = statement.Sources();
+  if (sources.size() < 3) {
+    return false;
+  }
+  std::unordered_map<std::string, size_t> alias_to_idx;
+  alias_to_idx.reserve(sources.size() * 2);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const SelectSource& src = sources[i];
+    if ((src.join_type != JoinType::kInner &&
+         src.join_type != JoinType::kCross) ||
+        src.from_nested_join || src.unnest || !src.using_columns.empty() ||
+        src.sample.has_value()) {
+      return false;
+    }
+    const std::string key = src.alias.empty() ? src.table : src.alias;
+    if (!key.empty()) {
+      alias_to_idx.emplace(key, i);
+    }
+  }
+
+  std::vector<std::vector<uint8_t>> adj(sources.size(),
+                                        std::vector<uint8_t>(sources.size(), 0));
+  auto collect_expr = [&](auto&& self, const Expression& expr) -> void {
+    if (!expr) {
+      return;
+    }
+    if (expr->Type() == TypeTag::kBinaryExp) {
+      const auto& be = expr->AsBinaryExpression();
+      if (be.Op() == BinaryOperation::kAnd) {
+        self(self, be.Left());
+        self(self, be.Right());
+        return;
+      }
+      if (be.Op() == BinaryOperation::kEquals && be.Left() && be.Right() &&
+          be.Left()->Type() == TypeTag::kColumnValue &&
+          be.Right()->Type() == TypeTag::kColumnValue) {
+        const auto& lc = be.Left()->AsColumnValue().GetColumnName();
+        const auto& rc = be.Right()->AsColumnValue().GetColumnName();
+        if (!lc.schema.empty() && !rc.schema.empty()) {
+          auto lit = alias_to_idx.find(lc.schema);
+          auto rit = alias_to_idx.find(rc.schema);
+          if (lit != alias_to_idx.end() && rit != alias_to_idx.end() &&
+              lit->second != rit->second) {
+            adj[lit->second][rit->second] = 1;
+            adj[rit->second][lit->second] = 1;
+          }
+        }
+      }
+    }
+  };
+  collect_expr(collect_expr, statement.WhereClause());
+  for (const SelectSource& src : sources) {
+    if (src.join_condition) {
+      collect_expr(collect_expr, src.join_condition);
+    }
+  }
+  const size_t n = sources.size();
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      if (adj[i][j] == 0) {
+        continue;
+      }
+      for (size_t k = j + 1; k < n; ++k) {
+        if (adj[j][k] != 0 && adj[i][k] != 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const SplitJoinStats& LastSplitJoinStats() { return g_last_split_join_stats; }
+
+void ResetLastSplitJoinStats() { g_last_split_join_stats = SplitJoinStats{}; }
+
+StatusOr<std::optional<Relation>> TryCyclicSplitJoin(
+    TransactionContext& context, std::vector<Relation>& relations,
+    std::vector<uint8_t>& absorbed, std::vector<PredicateInfo>& predicates,
+    std::vector<Expression>& join_residual, bool all_inner_equi_sources,
+    size_t non_absorbed_count, SplitJoinStats* stats,
+    const SplitJoinOptions& options) {
+  if (!IsSplitJoinEnabled() || !all_inner_equi_sources ||
+      non_absorbed_count < 3) {
+    return std::optional<Relation>{std::nullopt};
+  }
+
+  // Extract binary int64/date column-equality edges between active, non-spilled
+  // relations.
+  struct EdgeCol {
+    slot_t col_u{0};
+    slot_t col_v{0};
+    size_t pred_idx{0};
+  };
+  std::map<std::pair<size_t, size_t>, std::vector<EdgeCol>> edge_map;
+  for (size_t pi = 0; pi < predicates.size(); ++pi) {
+    const PredicateInfo& p = predicates[pi];
+    if (!p.resolved || p.contains_query || p.sources.size() != 2 ||
+        !IsColumnEqualityPredicate(p.expression) ||
+        p.expression->AsBinaryExpression().Op() != BinaryOperation::kEquals) {
+      continue;
+    }
+    auto it = p.sources.begin();
+    const size_t sa = *it++;
+    const size_t sb = *it;
+    if (sa >= relations.size() || sb >= relations.size() || sa == sb ||
+        absorbed[sa] != 0U || absorbed[sb] != 0U || relations[sa].HasSpill() ||
+        relations[sb].HasSpill()) {
+      continue;
+    }
+    const auto& be = p.expression->AsBinaryExpression();
+    const ColumnName& ln = be.Left()->AsColumnValue().GetColumnName();
+    const ColumnName& rn = be.Right()->AsColumnValue().GetColumnName();
+    auto la = LocalColumnOffset(relations[sa].schema, ln);
+    auto rb = LocalColumnOffset(relations[sb].schema, rn);
+    if (!la || !rb) {
+      la = LocalColumnOffset(relations[sa].schema, rn);
+      rb = LocalColumnOffset(relations[sb].schema, ln);
+    }
+    if (!la || !rb) {
+      continue;
+    }
+    const ValueType ta = relations[sa].schema.GetColumn(*la).Type();
+    const ValueType tb = relations[sb].schema.GetColumn(*rb).Type();
+    if ((ta != ValueType::kInt64 && ta != ValueType::kDate) || ta != tb) {
+      continue;
+    }
+    const size_t u = std::min(sa, sb);
+    const size_t v = std::max(sa, sb);
+    const slot_t cu = static_cast<slot_t>(sa < sb ? *la : *rb);
+    const slot_t cv = static_cast<slot_t>(sa < sb ? *rb : *la);
+    edge_map[{u, v}].push_back(EdgeCol{.col_u = cu, .col_v = cv, .pred_idx = pi});
+  }
+
+  // Collect active relation indices and search for a 3-clique (triangle)
+  // (u, v, w) where edges (u,v), (v,w), (u,w) all exist.
+  std::vector<size_t> active;
+  for (size_t i = 0; i < relations.size(); ++i) {
+    if (i < absorbed.size() && absorbed[i] == 0U && !relations[i].HasSpill()) {
+      active.push_back(i);
+    }
+  }
+  if (active.size() < 3) {
+    return std::optional<Relation>{std::nullopt};
+  }
+
+  bool found_tri = false;
+  size_t tri_u = 0;
+  size_t tri_v = 0;
+  size_t tri_w = 0;
+  for (size_t i = 0; i < active.size() && !found_tri; ++i) {
+    for (size_t j = i + 1; j < active.size() && !found_tri; ++j) {
+      if (!edge_map.contains({active[i], active[j]})) {
+        continue;
+      }
+      for (size_t k = j + 1; k < active.size(); ++k) {
+        if (edge_map.contains({active[j], active[k]}) &&
+            edge_map.contains({active[i], active[k]})) {
+          tri_u = active[i];
+          tri_v = active[j];
+          tri_w = active[k];
+          found_tri = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!found_tri) {
+    return std::optional<Relation>{std::nullopt};
+  }
+
+  // Choose orientation (R, S, T) with smallest relation as driver R.
+  std::array<size_t, 3> order{tri_u, tri_v, tri_w};
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return relations[a].TotalRows() < relations[b].TotalRows();
+  });
+  const size_t r_idx = order[0];
+  const size_t s_idx = order[1];
+  const size_t t_idx = order[2];
+
+  auto get_edge_cols = [&](size_t a, size_t b) {
+    const auto& vec = edge_map.at({std::min(a, b), std::max(a, b)});
+    std::vector<EdgeCol> out;
+    out.reserve(vec.size());
+    for (const EdgeCol& e : vec) {
+      if (a < b) {
+        out.push_back(e);
+      } else {
+        out.push_back(EdgeCol{
+            .col_u = e.col_v, .col_v = e.col_u, .pred_idx = e.pred_idx});
+      }
+    }
+    return out;
+  };
+
+  const std::vector<EdgeCol> edges_rs = get_edge_cols(r_idx, s_idx);
+  const std::vector<EdgeCol> edges_st = get_edge_cols(s_idx, t_idx);
+  const std::vector<EdgeCol> edges_tr = get_edge_cols(t_idx, r_idx);
+
+  // Primary triangle join keys:
+  //   R.col_rb = S.col_sb  (attribute b)
+  //   S.col_sc = T.col_tc  (attribute c)
+  //   T.col_ta = R.col_ra  (attribute a)
+  const slot_t col_rb = edges_rs[0].col_u;
+  const slot_t col_sb = edges_rs[0].col_v;
+  const slot_t col_sc = edges_st[0].col_u;
+  const slot_t col_tc = edges_st[0].col_v;
+  const slot_t col_ta = edges_tr[0].col_u;
+  const slot_t col_ra = edges_tr[0].col_v;
+
+  // Any extra equality predicates on the same 3 pairs are verified inline.
+  std::vector<ExtraEqCheck> extra_checks;
+  std::vector<size_t> consumed_preds;
+  consumed_preds.push_back(edges_rs[0].pred_idx);
+  consumed_preds.push_back(edges_st[0].pred_idx);
+  consumed_preds.push_back(edges_tr[0].pred_idx);
+  for (size_t i = 1; i < edges_rs.size(); ++i) {
+    extra_checks.push_back(ExtraEqCheck{0, edges_rs[i].col_u, 1, edges_rs[i].col_v});
+    consumed_preds.push_back(edges_rs[i].pred_idx);
+  }
+  for (size_t i = 1; i < edges_st.size(); ++i) {
+    extra_checks.push_back(ExtraEqCheck{1, edges_st[i].col_u, 2, edges_st[i].col_v});
+    consumed_preds.push_back(edges_st[i].pred_idx);
+  }
+  for (size_t i = 1; i < edges_tr.size(); ++i) {
+    extra_checks.push_back(ExtraEqCheck{2, edges_tr[i].col_u, 0, edges_tr[i].col_v});
+    consumed_preds.push_back(edges_tr[i].pred_idx);
+  }
+
+  // Convert R, S, T to ColumnarTable (non-destructive if we bail out early).
+  auto to_col =
+      [](const Relation& rel) -> StatusOr<std::shared_ptr<const ColumnarTable>> {
+    if (rel.HasColumnarOnly()) {
+      return rel.columnar;
+    }
+    ASSIGN_OR_RETURN(std::shared_ptr<ColumnarTable>, built,
+                     BuildColumnarTableFromRows(rel.schema, rel.rows));
+    return std::shared_ptr<const ColumnarTable>(std::move(built));
+  };
+  ASSIGN_OR_RETURN(std::shared_ptr<const ColumnarTable>, r_tbl,
+                   to_col(relations[r_idx]));
+  ASSIGN_OR_RETURN(std::shared_ptr<const ColumnarTable>, s_tbl,
+                   to_col(relations[s_idx]));
+  ASSIGN_OR_RETURN(std::shared_ptr<const ColumnarTable>, t_tbl,
+                   to_col(relations[t_idx]));
+
+  if (!IsSimpleColumnarTable(*r_tbl) || !IsSimpleColumnarTable(*s_tbl) ||
+      !IsSimpleColumnarTable(*t_tbl)) {
+    return std::optional<Relation>{std::nullopt};
+  }
+
+  // Build combined output schema: R + S + T.
+  std::vector<Column> out_cols;
+  out_cols.reserve(relations[r_idx].schema.ColumnCount() +
+                   relations[s_idx].schema.ColumnCount() +
+                   relations[t_idx].schema.ColumnCount());
+  for (size_t c = 0; c < relations[r_idx].schema.ColumnCount(); ++c) {
+    out_cols.push_back(relations[r_idx].schema.GetColumn(c));
+  }
+  for (size_t c = 0; c < relations[s_idx].schema.ColumnCount(); ++c) {
+    out_cols.push_back(relations[s_idx].schema.GetColumn(c));
+  }
+  for (size_t c = 0; c < relations[t_idx].schema.ColumnCount(); ++c) {
+    out_cols.push_back(relations[t_idx].schema.GetColumn(c));
+  }
+  Schema combined_schema("", std::move(out_cols));
+
+  SplitJoinStats local_stats;
+  local_stats.triangles_executed = 1;
+  const size_t max_rows =
+      std::max({r_tbl->total_rows, s_tbl->total_rows, t_tbl->total_rows});
+  const size_t delta =
+      options.degree_threshold > 0
+          ? options.degree_threshold
+          : std::max<size_t>(
+                16, static_cast<size_t>(
+                        std::ceil(std::sqrt(static_cast<double>(max_rows)))));
+  local_stats.degree_threshold_used = delta;
+
+  auto out_tbl = std::make_shared<ColumnarTable>();
+
+  if (r_tbl->total_rows > 0 && s_tbl->total_rows > 0 && t_tbl->total_rows > 0) {
+    // Build flat CSR indexes on S and T.
+    IntKeyCsrIndex s_by_b;
+    PairKeyCsrIndex s_by_bc;
+    s_by_b.Build(*s_tbl, col_sb, col_sc);
+    s_by_bc.Build(*s_tbl, col_sb, col_sc);
+
+    IntKeyCsrIndex t_by_a;
+    PairKeyCsrIndex t_by_ac;
+    t_by_a.Build(*t_tbl, col_ta, col_tc);
+    t_by_ac.Build(*t_tbl, col_ta, col_tc);
+
+    const std::vector<RowRef> r_refs = BuildRowRefTable(*r_tbl);
+    const std::vector<RowRef> s_refs = BuildRowRefTable(*s_tbl);
+    const std::vector<RowRef> t_refs = BuildRowRefTable(*t_tbl);
+
+    const size_t r_ncols = relations[r_idx].schema.ColumnCount();
+    const size_t s_ncols = relations[s_idx].schema.ColumnCount();
+    const size_t total_ncols = combined_schema.ColumnCount();
+
+    std::vector<uint32_t> batch_r;
+    std::vector<uint32_t> batch_s;
+    std::vector<uint32_t> batch_t;
+    batch_r.reserve(kSplitJoinBatchSize);
+    batch_s.reserve(kSplitJoinBatchSize);
+    batch_t.reserve(kSplitJoinBatchSize);
+
+    auto flush_batch = [&]() {
+      if (batch_r.empty()) {
+        return;
+      }
+      ColumnarChunk ch;
+      ch.rows = batch_r.size();
+      ch.columns.resize(total_ncols);
+      AppendMaterializedCols(*r_tbl, relations[r_idx].schema, r_refs, batch_r,
+                             0, &ch);
+      AppendMaterializedCols(*s_tbl, relations[s_idx].schema, s_refs, batch_s,
+                             r_ncols, &ch);
+      AppendMaterializedCols(*t_tbl, relations[t_idx].schema, t_refs, batch_t,
+                             r_ncols + s_ncols, &ch);
+      out_tbl->AppendChunk(std::move(ch));
+      local_stats.output_rows += batch_r.size();
+      batch_r.clear();
+      batch_s.clear();
+      batch_t.clear();
+    };
+
+    auto passes_extra = [&](uint32_t rr, uint32_t sr, uint32_t tr) -> bool {
+      if (extra_checks.empty()) {
+        return true;
+      }
+      auto read_int = [&](uint8_t which, slot_t col, int64_t* out) -> bool {
+        const ColumnarTable* tbl =
+            which == 0 ? r_tbl.get() : (which == 1 ? s_tbl.get() : t_tbl.get());
+        const RowRef ref =
+            which == 0 ? r_refs[rr] : (which == 1 ? s_refs[sr] : t_refs[tr]);
+        const ColumnarColumn& c = tbl->chunks[ref.chunk_idx].columns[col];
+        if (c.IsNull(ref.row_idx)) {
+          return false;
+        }
+        *out = c.IntAt(ref.row_idx);
+        return true;
+      };
+      for (const ExtraEqCheck& chk : extra_checks) {
+        int64_t lv = 0;
+        int64_t rv = 0;
+        if (!read_int(chk.left_rel, chk.left_col, &lv) ||
+            !read_int(chk.right_rel, chk.right_col, &rv) || lv != rv) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    auto emit_triple = [&](uint32_t rr, uint32_t sr, uint32_t tr) {
+      if (!passes_extra(rr, sr, tr)) {
+        return;
+      }
+      batch_r.push_back(rr);
+      batch_s.push_back(sr);
+      batch_t.push_back(tr);
+      if (batch_r.size() >= kSplitJoinBatchSize) {
+        flush_batch();
+      }
+    };
+
+    // Memoize Heavy-Heavy (a, b) -> list of (s_row, t_row) pairs when (a, b)
+    // repeats in R (bounded to avoid excessive memory).
+    std::unordered_map<std::pair<int64_t, int64_t>,
+                       std::vector<std::pair<uint32_t, uint32_t>>, PairHash>
+        heavy_pair_cache;
+    constexpr size_t kMaxHeavyCachePairs = 16384;
+
+    uint32_t global_r = 0;
+    for (const ColumnarChunk& rch : r_tbl->chunks) {
+      const ColumnarColumn& col_a = rch.columns[col_ra];
+      const ColumnarColumn& col_b = rch.columns[col_rb];
+      for (uint32_t r = 0; r < rch.rows; ++r, ++global_r) {
+        if (col_a.IsNull(r) || col_b.IsNull(r)) {
+          continue;
+        }
+        const int64_t a = col_a.IntAt(r);
+        const int64_t b = col_b.IntAt(r);
+        const IntKeyCsrIndex::Range s_range = s_by_b.Find(b);
+        if (s_range.size == 0) {
+          continue;
+        }
+        const IntKeyCsrIndex::Range t_range = t_by_a.Find(a);
+        if (t_range.size == 0) {
+          continue;
+        }
+
+        if (s_range.size <= delta && s_range.size <= t_range.size) {
+          // Branch 1: Light on S[b] — iterate S[b], probe T[(a, c)].
+          ++local_stats.light_s_probes;
+          for (uint32_t si = 0; si < s_range.size; ++si) {
+            const IntKeyCsrIndex::Entry& se = s_range.data[si];
+            const PairKeyCsrIndex::Range t_hits = t_by_ac.Find(a, se.other_key);
+            for (uint32_t ti = 0; ti < t_hits.size; ++ti) {
+              emit_triple(global_r, se.row_id, t_hits.data[ti]);
+            }
+          }
+        } else if (t_range.size <= delta && t_range.size < s_range.size) {
+          // Branch 2: Light on T[a] — iterate T[a], probe S[(b, c)].
+          ++local_stats.light_t_probes;
+          for (uint32_t ti = 0; ti < t_range.size; ++ti) {
+            const IntKeyCsrIndex::Entry& te = t_range.data[ti];
+            const PairKeyCsrIndex::Range s_hits = s_by_bc.Find(b, te.other_key);
+            for (uint32_t si = 0; si < s_hits.size; ++si) {
+              emit_triple(global_r, s_hits.data[si], te.row_id);
+            }
+          }
+        } else {
+          // Branch 3: Heavy-Heavy (deg_S(b) > Delta && deg_T(a) > Delta).
+          // Intersect smaller side against the other's pair index, with
+          // memoization for repeated (a, b) heavy pairs.
+          ++local_stats.heavy_heavy_probes;
+          const auto cache_key = std::pair{a, b};
+          auto cit = heavy_pair_cache.find(cache_key);
+          if (cit != heavy_pair_cache.end()) {
+            ++local_stats.heavy_cache_hits;
+            for (const auto& [sr, tr] : cit->second) {
+              emit_triple(global_r, sr, tr);
+            }
+          } else {
+            const bool cache_this =
+                heavy_pair_cache.size() < kMaxHeavyCachePairs;
+            std::vector<std::pair<uint32_t, uint32_t>> matched_pairs;
+            if (s_range.size <= t_range.size) {
+              for (uint32_t si = 0; si < s_range.size; ++si) {
+                const IntKeyCsrIndex::Entry& se = s_range.data[si];
+                const PairKeyCsrIndex::Range t_hits =
+                    t_by_ac.Find(a, se.other_key);
+                for (uint32_t ti = 0; ti < t_hits.size; ++ti) {
+                  if (cache_this) {
+                    matched_pairs.emplace_back(se.row_id, t_hits.data[ti]);
+                  }
+                  emit_triple(global_r, se.row_id, t_hits.data[ti]);
+                }
+              }
+            } else {
+              for (uint32_t ti = 0; ti < t_range.size; ++ti) {
+                const IntKeyCsrIndex::Entry& te = t_range.data[ti];
+                const PairKeyCsrIndex::Range s_hits =
+                    s_by_bc.Find(b, te.other_key);
+                for (uint32_t si = 0; si < s_hits.size; ++si) {
+                  if (cache_this) {
+                    matched_pairs.emplace_back(s_hits.data[si], te.row_id);
+                  }
+                  emit_triple(global_r, s_hits.data[si], te.row_id);
+                }
+              }
+            }
+            if (cache_this) {
+              heavy_pair_cache.emplace(cache_key, std::move(matched_pairs));
+            }
+          }
+        }
+      }
+    }
+    flush_batch();
+  }
+
+  g_last_split_join_stats = local_stats;
+  if (stats != nullptr) {
+    *stats = local_stats;
+  }
+
+  // Remove consumed equality predicates from join_residual, and ensure any
+  // remaining multi-source predicates wholly within {r_idx, s_idx, t_idx}
+  // (such as non-equality residuals like `r.v + s.v > 20`) are queued in
+  // join_residual so build_input.cpp evaluates them via FilterRelation.
+  std::unordered_set<size_t> consumed_set(consumed_preds.begin(),
+                                          consumed_preds.end());
+  for (size_t pidx : consumed_preds) {
+    const Expression& expr = predicates[pidx].expression;
+    std::erase(join_residual, expr);
+  }
+  for (size_t pi = 0; pi < predicates.size(); ++pi) {
+    if (consumed_set.contains(pi)) {
+      continue;
+    }
+    const PredicateInfo& p = predicates[pi];
+    if (!p.resolved || p.sources.size() < 2) {
+      continue;
+    }
+    const bool in_tri = std::ranges::all_of(p.sources, [&](size_t s) {
+      return s == r_idx || s == s_idx || s == t_idx;
+    });
+    if (in_tri &&
+        std::ranges::find(join_residual, p.expression) == join_residual.end()) {
+      join_residual.push_back(p.expression);
+    }
+  }
+
+  Relation joined(context.execution_runtime());
+  joined.schema = std::move(combined_schema);
+  joined.SetColumnarTable(std::move(out_tbl), false);
+
+  if (non_absorbed_count == 3) {
+    return std::optional<Relation>{std::move(joined)};
+  }
+
+  // Fold the triangle into relations[r_idx], mark s_idx & t_idx absorbed,
+  // and remap predicates referencing s_idx or t_idx to r_idx.
+  relations[r_idx] = std::move(joined);
+  absorbed[s_idx] = 1;
+  absorbed[t_idx] = 1;
+  for (PredicateInfo& p : predicates) {
+    if (!p.resolved) {
+      continue;
+    }
+    const bool had_s = p.sources.erase(s_idx) > 0;
+    const bool had_t = p.sources.erase(t_idx) > 0;
+    if (had_s || had_t) {
+      p.sources.insert(r_idx);
+    }
+  }
+  return std::optional<Relation>{std::nullopt};
+}
+
+}  // namespace tinylamb::relational_detail

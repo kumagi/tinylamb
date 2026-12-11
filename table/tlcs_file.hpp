@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -394,7 +395,9 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const RuntimeFilterGroup* runtime_filter,
       std::optional<slot_t> runtime_filter_column,
       const std::vector<VarcharPeekCompare>* varchar_peeks = nullptr,
-      const Schema* schema = nullptr) const noexcept;
+      const Schema* schema = nullptr,
+      std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
+          extra_runtime_filters = {}) const noexcept;
 
   // Reads the integer/date zone-map [min_out, max_out] for `(block_idx, col)`.
   // Returns false if the block is empty, out of range, non-integer, or lacks

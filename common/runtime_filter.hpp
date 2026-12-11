@@ -194,6 +194,51 @@ class BloomRuntimeFilter final : public RuntimeFilter {
   bool disabled_{false};
 };
 
+// 64-bit register-blocked Bloom filter: all 3 probe bits for a key live inside
+// a single 64-bit word, so Reject() performs exactly one memory load and one
+// bitmask test (halving cache misses vs. scattered 2-probe Bloom while
+// lowering FPR at ~12 bits/key and staying directly SIMD/JIT-friendly).
+class BlockedBloomRuntimeFilter final : public RuntimeFilter {
+ public:
+  BlockedBloomRuntimeFilter(std::vector<uint64_t> blocks, size_t distinct_keys);
+
+  [[nodiscard]] RuntimeFilterKind Kind() const override {
+    return RuntimeFilterKind::kBloom;
+  }
+  [[nodiscard]] bool Reject(int64_t key) const override;
+  [[nodiscard]] size_t DistinctKeys() const override { return distinct_keys_; }
+  [[nodiscard]] size_t MemoryBytes() const override {
+    return sizeof(*this) + (blocks_.capacity() * sizeof(uint64_t));
+  }
+  [[nodiscard]] std::span<const uint64_t> Blocks() const noexcept {
+    return blocks_;
+  }
+  [[nodiscard]] uint64_t BlockMask() const noexcept { return block_mask_; }
+  [[nodiscard]] bool disabled() const noexcept { return disabled_; }
+
+  static uint64_t MixKey(int64_t key) noexcept {
+    auto z = static_cast<uint64_t>(key);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return z;
+  }
+  static uint64_t WordMask(uint64_t z) noexcept {
+    return (uint64_t{1} << (z & 63U)) |
+           (uint64_t{1} << ((z >> 6U) & 63U)) |
+           (uint64_t{1} << ((z >> 12U) & 63U));
+  }
+  static size_t WordsForKeys(size_t distinct_keys);
+  [[nodiscard]] static std::unique_ptr<BlockedBloomRuntimeFilter>
+  BuildFromKeys(std::span<const int64_t> keys, size_t distinct_keys);
+
+ private:
+  std::vector<uint64_t> blocks_;
+  uint64_t block_mask_{0};
+  size_t distinct_keys_{0};
+  bool disabled_{false};
+};
+
 // The build side contributed no usable key at all, so no probe row can match.
 // (An inner equi-join against an all-NULL / empty build side is empty.)
 class RejectAllRuntimeFilter final : public RuntimeFilter {
@@ -246,6 +291,11 @@ class RuntimeFilterGroup final {
       const uint64_t off =
           static_cast<uint64_t>(key) - static_cast<uint64_t>(lo_);
       return (dense_bits_[off >> 6] & (uint64_t{1} << (off & 63))) == 0;
+    }
+    if (blocked_bloom_only_) {
+      const uint64_t z = BlockedBloomRuntimeFilter::MixKey(key);
+      const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+      return (blocked_bloom_words_[(z >> 32U) & blocked_bloom_mask_] & m) != m;
     }
     for (const std::unique_ptr<RuntimeFilter>& part : parts_) {
       if (part->Reject(key)) {
@@ -355,6 +405,15 @@ class RuntimeFilterGroup final {
     return string_case_insensitive_;
   }
   [[nodiscard]] bool RejectString(std::string_view key) const noexcept;
+  [[nodiscard]] const uint64_t* BlockedBloomWords() const noexcept {
+    return blocked_bloom_words_;
+  }
+  [[nodiscard]] uint64_t BlockedBloomMask() const noexcept {
+    return blocked_bloom_mask_;
+  }
+  [[nodiscard]] bool IsInlineBlockedBloom() const noexcept {
+    return blocked_bloom_only_;
+  }
   void RecordRejected(uint64_t n = 1) const noexcept {
     rejected_rows_.fetch_add(n, std::memory_order_relaxed);
   }
@@ -375,17 +434,18 @@ class RuntimeFilterGroup final {
 
  private:
   // `parts_` is immutable after construction and holds heap-allocated filters;
-  // `exact_keys_` borrows from an `ExactSetRuntimeFilter` owned by `parts_`
-  // and therefore stays valid for the lifetime of this group (including across
-  // moves of `parts_`). Must be declared after `parts_` so destruction order
-  // tears down `exact_keys_` before `parts_`.
+  // `exact_keys_` and `blocked_bloom_words_` borrow from parts owned by
+  // `parts_` and therefore stay valid for the lifetime of this group.
   std::vector<std::unique_ptr<RuntimeFilter>> parts_;
   std::vector<uint64_t> dense_bits_;
   const std::vector<int64_t>* exact_keys_{nullptr};
+  const uint64_t* blocked_bloom_words_{nullptr};
+  uint64_t blocked_bloom_mask_{0};
   int64_t lo_{0};
   int64_t hi_{0};
   bool has_bounds_{false};
   bool has_dense_bits_{false};
+  bool blocked_bloom_only_{false};
   bool reject_all_{false};
   bool has_string_filter_{false};
   bool string_case_insensitive_{false};

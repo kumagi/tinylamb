@@ -36,6 +36,7 @@
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -1608,6 +1609,40 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     mode = KeyMode::kSingleVarChar;
   }
 
+  // VLDB'26 Compressed-Token Direct Hashing: when a single-VARCHAR build key
+  // is dictionary-encoded with one shared dictionary across all build chunks,
+  // index directly by dictionary token code without hashing strings.
+  const LSTableColumnDictionary* build_shared_dict = nullptr;
+  size_t build_dict_nd = 0;
+  bool use_token_hash = false;
+  if (mode == KeyMode::kSingleVarChar &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TOKEN_HASH") == nullptr) {
+    const slot_t bcol_idx = build_cols[0];
+    bool all_same_dict = true;
+    for (const ColumnarChunk& ch : build_tbl->chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      const ColumnarColumn& col = ch.columns[bcol_idx];
+      if (col.encoding != ColumnarColumn::Encoding::kDictionary ||
+          col.dict == nullptr) {
+        all_same_dict = false;
+        break;
+      }
+      if (build_shared_dict == nullptr) {
+        build_shared_dict = col.dict;
+        build_dict_nd = col.DictEntryCount();
+      } else if (col.dict != build_shared_dict) {
+        all_same_dict = false;
+        break;
+      }
+    }
+    if (all_same_dict && build_shared_dict != nullptr && build_dict_nd > 0 &&
+        build_dict_nd <= 1048576) {
+      use_token_hash = true;
+    }
+  }
+
   struct ChunkSliceTask {
     uint32_t chunk_idx{0};
     uint32_t row_begin{0};
@@ -1622,6 +1657,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   static constexpr size_t kColumnarBuildShards = 64;
   const size_t build_workers =
       (!probe_disabled && max_w > 1 && mode != KeyMode::kEmptyNull &&
+       !use_token_hash &&
        ((mode == KeyMode::kEncoded && n_build >= 4096) || n_build >= 16384))
           ? std::min<size_t>(
                 {kParallelProbeMaxWorkers, max_w, (n_build + 2047) / 2048})
@@ -1636,6 +1672,8 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
   FlatIntKeyMap<uint32_t> int_map;
   FlatCompositeIntMap comp_map;
   FlatStringViewMap str_map;
+  std::vector<uint32_t> token_heads;
+  bool token_str_fallback_ready = false;
   std::vector<FlatIntKeyMap<uint32_t>> int_shards;
   std::vector<FlatCompositeIntMap> comp_shards;
   std::vector<FlatStringViewMap> str_shards;
@@ -1902,6 +1940,69 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
 
   if (mode == KeyMode::kPacked2x32 ||
       (mode == KeyMode::kEmptyNull && packed_built_chunk_map)) {
+  } else if (use_token_hash) {
+    token_heads.assign(build_dict_nd, kColumnarEmptyBucket);
+    const slot_t bcol_idx = build_cols[0];
+    for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
+      const ColumnarChunk& ch = build_tbl->chunks[bc];
+      const uint32_t base = chunk_base_bid[bc];
+      const auto rows = static_cast<uint32_t>(ch.rows);
+      const ColumnarColumn& col = ch.columns[bcol_idx];
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t bid = base + r;
+        build_chunk_of[bid] = bc;
+        build_row_of[bid] = r;
+        const uint32_t code = col.DictCodeAt(r);
+        if (col.has_null &&
+            (code == ColumnarColumn::kNullDictCode || code >= build_dict_nd)) {
+          continue;
+        }
+        next_in_bucket[bid] = token_heads[code];
+        token_heads[code] = bid;
+      }
+    }
+    bool any_non_shared_probe = false;
+    const slot_t pcol_idx = probe_cols[0];
+    for (const ColumnarChunk& pch : probe_tbl->chunks) {
+      if (pch.rows == 0) {
+        continue;
+      }
+      const ColumnarColumn& pcol = pch.columns[pcol_idx];
+      if (pcol.encoding != ColumnarColumn::Encoding::kDictionary ||
+          pcol.dict != build_shared_dict) {
+        any_non_shared_probe = true;
+        break;
+      }
+    }
+    if (any_non_shared_probe) {
+      size_t active_entries = 0;
+      for (size_t d = 0; d < build_dict_nd; ++d) {
+        if (token_heads[d] != kColumnarEmptyBucket) {
+          ++active_entries;
+        }
+      }
+      str_map.Reserve(active_entries);
+      for (size_t d = 0; d < build_dict_nd; ++d) {
+        const uint32_t h_bid = token_heads[d];
+        if (h_bid == kColumnarEmptyBucket) {
+          continue;
+        }
+        bool ins = false;
+        uint32_t* slot_head =
+            str_map.TryEmplace(build_shared_dict->StringEntryAt(d), &ins);
+        if (ins) {
+          *slot_head = h_bid;
+        } else {
+          uint32_t tail = h_bid;
+          while (next_in_bucket[tail] != kColumnarEmptyBucket) {
+            tail = next_in_bucket[tail];
+          }
+          next_in_bucket[tail] = *slot_head;
+          *slot_head = h_bid;
+        }
+      }
+      token_str_fallback_ready = true;
+    }
   } else if (!sharded) {
     for (uint32_t bc = 0; bc < build_tbl->chunks.size(); ++bc) {
       const uint32_t base = chunk_base_bid[bc];
@@ -2390,7 +2491,7 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
                                                                             h);
   };
   auto find_str = [&](std::string_view sv) noexcept -> const uint32_t* {
-    if (!sharded) {
+    if (token_str_fallback_ready || !sharded) {
       return str_map.Find(sv);
     }
     const uint64_t h = FlatStringViewMap::HashSv(sv);
@@ -2618,6 +2719,58 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
     out_chunks->push_back(std::move(out_ch));
   };
 
+  // VLDB'26 SplitJoin skew-resilient heavy-bucket CSR compaction:
+  // When a single-int64 build side has duplicate heavy-hitter keys (len >= 16),
+  // compact those chains into a contiguous array so probing avoids pointer
+  // chasing through `next_in_bucket` and bulk-appends match spans.
+  std::vector<uint32_t> heavy_csr_rows;
+  std::vector<uint32_t> heavy_csr_off;
+  std::vector<uint32_t> heavy_csr_len;
+  if (mode == KeyMode::kSingleInt64 && !has_active_residuals &&
+      !want_build_nulls && !probe_outer_emit && n_build >= 64 &&
+      n_probe >= 256 && IsSplitJoinEnabled()) {
+    size_t distinct_keys = 0;
+    if (sharded) {
+      for (const auto& shard : int_shards) {
+        distinct_keys += shard.Size();
+      }
+    } else {
+      distinct_keys = int_map.Size();
+    }
+    if (distinct_keys < n_build && (n_build - distinct_keys) >= 16) {
+      std::vector<uint8_t> is_child(n_build, 0);
+      for (size_t b = 0; b < n_build; ++b) {
+        const uint32_t nxt = next_in_bucket[b];
+        if (nxt != kColumnarEmptyBucket) {
+          is_child[nxt] = 1;
+        }
+      }
+      constexpr uint32_t kHeavyBucketMinLen = 16;
+      for (size_t b = 0; b < n_build; ++b) {
+        if (is_child[b] != 0 || next_in_bucket[b] == kColumnarEmptyBucket) {
+          continue;
+        }
+        uint32_t len = 0;
+        for (uint32_t cur = static_cast<uint32_t>(b);
+             cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+          ++len;
+        }
+        if (len >= kHeavyBucketMinLen) {
+          if (heavy_csr_len.empty()) {
+            heavy_csr_off.assign(n_build, 0);
+            heavy_csr_len.assign(n_build, 0);
+          }
+          heavy_csr_off[b] = static_cast<uint32_t>(heavy_csr_rows.size());
+          heavy_csr_len[b] = len;
+          for (uint32_t cur = static_cast<uint32_t>(b);
+               cur != kColumnarEmptyBucket; cur = next_in_bucket[cur]) {
+            heavy_csr_rows.push_back(cur);
+          }
+        }
+      }
+    }
+  }
+
   auto worker_fn = [&](size_t wid) {
     WorkerOutput& wout = worker_outputs[wid];
     SrcIntLeafCache probe_leaf_cache;
@@ -2784,6 +2937,18 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
                    bid = next_in_bucket[bid]) {
                 ++wout.comparisons;
               }
+            }
+          } else if (!has_active_residuals && !want_build_nulls &&
+                     !heavy_csr_len.empty() && heavy_csr_len[head] != 0) {
+            const uint32_t len = heavy_csr_len[head];
+            const uint32_t off = heavy_csr_off[head];
+            wout.comparisons += len;
+            matched = true;
+            match_p_rows.insert(match_p_rows.end(), len, pr);
+            match_b_ids.insert(match_b_ids.end(), heavy_csr_rows.data() + off,
+                               heavy_csr_rows.data() + off + len);
+            if (match_p_rows.size() >= kColumnarChunkRows) {
+              flush_matches();
             }
           } else {
             bool loaded_probe_res = false;
@@ -3107,7 +3272,21 @@ StatusOr<std::optional<Relation>> TryColumnarHashJoin(
         }
       } else if (mode == KeyMode::kSingleVarChar) {
         const ColumnarColumn& pcol = pchunk.columns[probe_cols[0]];
-        if (pcol.encoding == ColumnarColumn::Encoding::kConstant) {
+        if (use_token_hash &&
+            pcol.encoding == ColumnarColumn::Encoding::kDictionary &&
+            pcol.dict == build_shared_dict) {
+          for (uint32_t r = task.row_begin; r < task.row_end; ++r) {
+            const uint32_t code = pcol.DictCodeAt(r);
+            const uint32_t head =
+                (pcol.has_null && (code == ColumnarColumn::kNullDictCode ||
+                                   code >= build_dict_nd))
+                    ? kColumnarEmptyBucket
+                    : token_heads[code];
+            if (!handle_candidates(r, head)) {
+              return;
+            }
+          }
+        } else if (pcol.encoding == ColumnarColumn::Encoding::kConstant) {
           uint32_t head = kColumnarEmptyBucket;
           if (!pcol.IsNull(0)) {
             if (const uint32_t* found = find_str(pcol.StringAt(0))) {

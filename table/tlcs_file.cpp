@@ -3961,7 +3961,9 @@ bool TlcsFile::BlockMatchesZoneMaps(
     const RuntimeFilterGroup* runtime_filter,
     std::optional<slot_t> runtime_filter_column,
     const std::vector<VarcharPeekCompare>* varchar_peeks,
-    const Schema* schema) const noexcept try {
+    const Schema* schema,
+    std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
+        extra_runtime_filters) const noexcept try {
   if (block_idx >= block_count_ || dir_group_size_ == 0) {
     return false;
   }
@@ -4060,6 +4062,27 @@ bool TlcsFile::BlockMatchesZoneMaps(
           return false;
         }
       } else if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
+        return false;
+      }
+    }
+  }
+  for (const auto& [col_id, rf] : extra_runtime_filters) {
+    if (rf == nullptr) {
+      continue;
+    }
+    if (rf->RejectsAll()) {
+      return false;
+    }
+    if (col_id >= blk.columns.size()) {
+      continue;
+    }
+    const ColumnMeta& col = blk.columns[col_id];
+    if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+      if (!col.has_min_max) {
+        if (col.encoding == TlcsColumnEncoding::kConstNull) {
+          return false;
+        }
+      } else if (rf->RejectRange(col.min_int, col.max_int)) {
         return false;
       }
     }

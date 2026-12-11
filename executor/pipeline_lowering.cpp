@@ -9,6 +9,7 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -58,6 +59,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/rpt_transfer_pass.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
@@ -71,6 +73,51 @@
 
 namespace tinylamb {
 namespace {
+
+struct RptLoweringTracker {
+  struct JoinBuildRecord {
+    std::shared_ptr<OocHashJoinContext> join_ctx;
+    size_t build_stage_id{0};
+  };
+
+  bool recording_transfer_scan{false};
+  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+      main_leaf_sources;
+  std::unordered_map<const PlanBase*, size_t> main_leaf_first_stage;
+  std::unordered_map<const PlanBase*, std::vector<std::shared_ptr<PipelineSource>>>
+      transfer_leaf_sources;
+  std::unordered_map<const ProductPlan*, JoinBuildRecord> join_builds;
+
+  void RecordLeafSource(const PlanBase* leaf,
+                        const std::shared_ptr<PipelineSource>& src,
+                        size_t cur_stage_count) {
+    if (leaf == nullptr || src == nullptr) {
+      return;
+    }
+    if (recording_transfer_scan) {
+      transfer_leaf_sources[leaf].push_back(src);
+    } else {
+      main_leaf_sources[leaf].push_back(src);
+      main_leaf_first_stage.try_emplace(leaf, cur_stage_count);
+    }
+  }
+};
+
+thread_local RptLoweringTracker* g_rpt_tracker = nullptr;
+
+class ScopedRptTracker {
+ public:
+  explicit ScopedRptTracker(RptLoweringTracker* tracker)
+      : prev_(g_rpt_tracker) {
+    g_rpt_tracker = tracker;
+  }
+  ScopedRptTracker(const ScopedRptTracker&) = delete;
+  ScopedRptTracker& operator=(const ScopedRptTracker&) = delete;
+  ~ScopedRptTracker() { g_rpt_tracker = prev_; }
+
+ private:
+  RptLoweringTracker* prev_{nullptr};
+};
 
 bool IsStreamingLeafPlan(const PlanBase* base) noexcept {
   return dynamic_cast<const FullScanPlan*>(base) != nullptr ||
@@ -1440,6 +1487,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     out->schema = plan->GetSchema();
     out->scan_origin.reset();
     if (SupportsScanFilterOrigin(base)) {
+      if (g_rpt_tracker != nullptr) {
+        g_rpt_tracker->RecordLeafSource(base, src, graph->stages.size());
+      }
       LoweredStream::ScanOrigin origin;
       origin.leaves.push_back(LoweredStream::LeafRef{
           .leaf_source = std::move(src), .leaf_schema = out->schema});
@@ -1530,6 +1580,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             out->schema = sel->Src()->GetSchema();
             out->scan_origin.reset();
             if (SupportsScanFilterOrigin(fsp)) {
+              if (g_rpt_tracker != nullptr) {
+                g_rpt_tracker->RecordLeafSource(fsp, src, graph->stages.size());
+              }
               LoweredStream::ScanOrigin origin;
               origin.leaves.push_back(LoweredStream::LeafRef{
                   .leaf_source = std::move(src), .leaf_schema = out->schema});
@@ -2289,6 +2342,14 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             .sink = std::move(build_sink),
             .output_binding = nullptr,
         });
+        if (g_rpt_tracker != nullptr &&
+            !g_rpt_tracker->recording_transfer_scan) {
+          g_rpt_tracker->join_builds[prod] =
+              RptLoweringTracker::JoinBuildRecord{
+                  .join_ctx = join_ctx,
+                  .build_stage_id = build_stage_id,
+              };
+        }
       }
 
       LoweredStream probe_stream;
@@ -3203,9 +3264,158 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     graph.plan_explain_text = oss.str();
   }
 
+  RptLoweringTracker rpt_tracker;
+  struct StandaloneSinkRecord {
+    std::shared_ptr<OocTransferFilterBuildSink> sink;
+    const PlanBase* dst_leaf{nullptr};
+  };
+  std::vector<StandaloneSinkRecord> standalone_sinks;
+  RptTransferPlan rpt_plan;
+  if (plan != nullptr &&
+      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT") == nullptr) {
+    RptTransferOptions rpt_opts;
+    if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_BACKWARD") !=
+        nullptr) {
+      rpt_opts.enable_backward = false;
+    }
+    rpt_plan = ExtractRptForwardPlan(plan, rpt_opts);
+  }
+
   LoweredStream stream;
-  RETURN_IF_FAIL(
-      LowerNode(plan, ctx, options.custom_plan_lowerer, &graph, &stream));
+  {
+    ScopedRptTracker tracker_guard(rpt_plan.empty() ? nullptr : &rpt_tracker);
+    for (const RptTransferEdge& edge : rpt_plan.edges) {
+      if (edge.producer_join != nullptr || !edge.src_subtree ||
+          edge.src_leaf == nullptr || edge.dst_leaf == nullptr ||
+          edge.src_key_slots.empty()) {
+        continue;
+      }
+      rpt_tracker.recording_transfer_scan = true;
+      rpt_tracker.transfer_leaf_sources.clear();
+      LoweredStream xfer_stream;
+      RETURN_IF_FAIL(LowerNode(edge.src_subtree, ctx,
+                               options.custom_plan_lowerer, &graph,
+                               &xfer_stream));
+      rpt_tracker.recording_transfer_scan = false;
+      if (auto it = rpt_tracker.transfer_leaf_sources.find(edge.src_leaf);
+          it != rpt_tracker.transfer_leaf_sources.end()) {
+        for (const auto& prev : standalone_sinks) {
+          if (prev.dst_leaf == edge.src_leaf) {
+            for (const auto& src : it->second) {
+              prev.sink->AddTarget(src);
+            }
+          }
+        }
+      }
+      const char* const stage_label =
+          edge.direction == RptTransferDirection::kBackward
+              ? "RptTransferBuildBwd"
+              : "RptTransferBuild";
+      auto sink = std::make_shared<OocTransferFilterBuildSink>(
+          edge.src_key_slots, edge.dst_key_slots, edge.key_types, stage_label);
+      const size_t xfer_stage_id = graph.stages.size();
+      graph.stages.push_back(PipelineStage{
+          .id = xfer_stage_id,
+          .name = sink->Describe(),
+          .source = std::move(xfer_stream.source),
+          .operators = std::move(xfer_stream.operators),
+          .sink = sink,
+          .output_binding = nullptr,
+      });
+      standalone_sinks.push_back(StandaloneSinkRecord{
+          .sink = std::move(sink),
+          .dst_leaf = edge.dst_leaf,
+      });
+    }
+
+    RETURN_IF_FAIL(
+        LowerNode(plan, ctx, options.custom_plan_lowerer, &graph, &stream));
+  }
+
+  for (const auto& rec : standalone_sinks) {
+    if (auto it = rpt_tracker.main_leaf_sources.find(rec.dst_leaf);
+        it != rpt_tracker.main_leaf_sources.end()) {
+      for (const auto& target : it->second) {
+        rec.sink->AddTarget(target);
+      }
+    }
+  }
+  for (const RptTransferEdge& edge : rpt_plan.edges) {
+    if (edge.producer_join == nullptr || edge.dst_leaf == nullptr ||
+        edge.src_key_slots.empty()) {
+      continue;
+    }
+    const auto jb_it = rpt_tracker.join_builds.find(edge.producer_join);
+    const auto dst_it = rpt_tracker.main_leaf_sources.find(edge.dst_leaf);
+    const auto stage_it = rpt_tracker.main_leaf_first_stage.find(edge.dst_leaf);
+    if (jb_it == rpt_tracker.join_builds.end() ||
+        dst_it == rpt_tracker.main_leaf_sources.end() ||
+        stage_it == rpt_tracker.main_leaf_first_stage.end()) {
+      continue;
+    }
+    const auto& jb = jb_it->second;
+    if (jb.build_stage_id >= stage_it->second || jb.join_ctx == nullptr ||
+        jb.join_ctx->any_null_safe ||
+        jb.join_ctx->spec.build_left != edge.producer_builds_left) {
+      continue;
+    }
+    OocHashJoinSpec& spec = jb.join_ctx->spec;
+    const std::vector<slot_t>& build_cols =
+        spec.build_left ? spec.left_cols : spec.right_cols;
+    bool any_added = false;
+    for (size_t k = 0;
+         k < edge.src_key_slots.size() && k < edge.dst_key_slots.size() &&
+         k < edge.key_types.size();
+         ++k) {
+      size_t key_idx = build_cols.size();
+      for (size_t bi = 0; bi < build_cols.size(); ++bi) {
+        if (build_cols[bi] == edge.src_key_slots[k]) {
+          key_idx = bi;
+          break;
+        }
+      }
+      if (key_idx >= build_cols.size()) {
+        continue;
+      }
+      for (const auto& dst_src : dst_it->second) {
+        if (!dst_src) {
+          continue;
+        }
+        const bool dup = std::ranges::any_of(
+            spec.runtime_filter_bindings,
+            [&](const OocHashJoinSpec::RuntimeFilterBinding& b) {
+              return b.key_index == key_idx &&
+                     b.probe_leaf_col == edge.dst_key_slots[k] &&
+                     b.probe_target == dst_src;
+            });
+        if (dup) {
+          continue;
+        }
+        spec.runtime_filter_bindings.push_back(
+            OocHashJoinSpec::RuntimeFilterBinding{
+                .key_index = key_idx,
+                .probe_leaf_col = edge.dst_key_slots[k],
+                .probe_type = edge.key_types[k],
+                .probe_target = dst_src,
+            });
+        any_added = true;
+      }
+    }
+    if (any_added) {
+      spec.dynamic_filter = true;
+      if (!spec.runtime_filter_probe_target &&
+          !spec.runtime_filter_bindings.empty()) {
+        spec.runtime_filter_probe_target =
+            spec.runtime_filter_bindings[0].probe_target;
+        if (build_cols.size() == 1) {
+          spec.runtime_filter_probe_col =
+              spec.runtime_filter_bindings[0].probe_leaf_col;
+          spec.runtime_filter_probe_type =
+              spec.runtime_filter_bindings[0].probe_type;
+        }
+      }
+    }
+  }
 
   if (options.apply_post_distinct &&
       (plan == nullptr || !plan->EnforcesDistinct())) {

@@ -1,0 +1,358 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/platform/process.hpp"
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "executor/detail/split_join.hpp"
+#include "query/sql_engine.hpp"
+#include "type/row.hpp"
+
+namespace tinylamb {
+namespace {
+
+class ScopedDisableSplitJoin {
+ public:
+  ScopedDisableSplitJoin() {
+    const char* prev =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_SPLIT_JOIN");
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_SPLIT_JOIN", "1", 1);
+  }
+  ~ScopedDisableSplitJoin() {
+    if (had_prev_) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_SPLIT_JOIN", prev_.c_str(),
+                                   1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_SPLIT_JOIN");
+    }
+  }
+
+ private:
+  bool had_prev_{false};
+  std::string prev_;
+};
+
+class SplitJoinTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    db_path_ = "split_join_test-" + RandomString(12);
+    db_ = Database::Create(db_path_).MoveValue();
+    engine_ = std::make_unique<SqlEngine>(*db_);
+  }
+
+  void TearDown() override {
+    engine_.reset();
+    if (db_) {
+      db_->DeleteAll();
+    }
+    db_.reset();
+  }
+
+  void Exec(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    auto res = engine_->Execute(ctx, sql);
+    ASSERT_TRUE(res.HasValue())
+        << sql << " failed: " << res.GetStatus() << " " << engine_->LastError();
+    (void)res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  std::vector<Row> QueryRows(const std::string& sql) {
+    TransactionContext ctx = db_->BeginContext();
+    auto res = engine_->Execute(ctx, sql);
+    EXPECT_TRUE(res.HasValue())
+        << sql << " failed: " << res.GetStatus() << " " << engine_->LastError();
+    if (!res.HasValue()) {
+      (void)ctx.Abort();
+      return {};
+    }
+    std::vector<Row> rows = res.Value().Collect();
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+    return rows;
+  }
+
+  std::string db_path_;
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<SqlEngine> engine_;
+};
+
+TEST_F(SplitJoinTest, CyclicTriangleSkewedHubParityAndZeroBlowup) {
+  Exec("CREATE TABLE r (a BIGINT, b BIGINT, payload BIGINT)");
+  Exec("CREATE TABLE s (b BIGINT, c BIGINT, label VARCHAR)");
+  Exec("CREATE TABLE t (c BIGINT, a BIGINT, weight DOUBLE)");
+
+  // Classic AGM worst-case triangle skew:
+  // - Heavy hub b = 0 in R (120 rows: a = 1..120) and S (120 rows: c = 1..120)
+  //   creates 14,400 pairwise R ⋈ S intermediates, while only 3 close in T!
+  // - Heavy-Heavy hub (a=0, b=0, c=1001) has 20 rows on each of a=0, b=0,
+  //   c=1001 across R, S, T so regardless of driver orientation deg > Delta.
+  // - Light keys (a = 500..519, b = 500..519, c = 500..519) exercise Light-S
+  //   and Light-T branches.
+  // - NULL keys must be ignored.
+  {
+    std::string r_vals = "INSERT INTO r VALUES (0, 0, 999)";
+    for (int i = 1; i <= 19; ++i) {
+      r_vals += ", (0, 0, " + std::to_string(1000 + i) + ")";
+    }
+    for (int i = 1; i <= 120; ++i) {
+      r_vals += ", (" + std::to_string(i) + ", 0, " + std::to_string(i * 10) +
+                ")";
+    }
+    for (int i = 500; i < 520; ++i) {
+      r_vals += ", (" + std::to_string(i) + ", " + std::to_string(i) + ", " +
+                std::to_string(i) + ")";
+    }
+    r_vals += ", (NULL, 0, 1), (1, NULL, 2)";
+    Exec(r_vals);
+  }
+  {
+    std::string s_vals = "INSERT INTO s VALUES (0, 1001, 'hh_0')";
+    for (int i = 1; i <= 19; ++i) {
+      s_vals += ", (0, 1001, 'hh_" + std::to_string(i) + "')";
+    }
+    for (int i = 1; i <= 120; ++i) {
+      s_vals += ", (0, " + std::to_string(i) + ", 'hub_" + std::to_string(i) +
+                "')";
+    }
+    for (int i = 500; i < 520; ++i) {
+      s_vals += ", (" + std::to_string(i) + ", " + std::to_string(i) +
+                ", 'light_" + std::to_string(i) + "')";
+    }
+    s_vals += ", (NULL, 1, 'null_b'), (0, NULL, 'null_c')";
+    Exec(s_vals);
+  }
+  {
+    std::string t_vals = "INSERT INTO t VALUES (1, 1, 1.5), (50, 50, 2.5), "
+                         "(120, 120, 3.5)";
+    for (int i = 1; i <= 20; ++i) {
+      t_vals += ", (1001, 0, 0.25)";
+    }
+    for (int i = 500; i < 520; ++i) {
+      t_vals += ", (" + std::to_string(i) + ", " + std::to_string(i) + ", 7.0)";
+    }
+    t_vals += ", (NULL, 0, 0.0), (1, NULL, 0.0)";
+    Exec(t_vals);
+  }
+
+  const std::string sql =
+      "SELECT r.a, s.b, t.c, r.payload, s.label, t.weight "
+      "FROM r "
+      "JOIN s ON r.b = s.b "
+      "JOIN t ON s.c = t.c AND t.a = r.a "
+      "ORDER BY r.a, s.b, t.c, r.payload, s.label";
+
+  relational_detail::ResetLastSplitJoinStats();
+  const auto split_rows = QueryRows(sql);
+  const auto stats = relational_detail::LastSplitJoinStats();
+  EXPECT_EQ(stats.triangles_executed, 1U);
+  EXPECT_EQ(stats.peak_intermediate_rows, 0U);
+  EXPECT_GT(stats.light_s_probes + stats.light_t_probes, 0U);
+  EXPECT_GT(stats.heavy_heavy_probes, 0U);
+  EXPECT_GT(stats.heavy_cache_hits, 0U);
+
+  std::vector<Row> baseline_rows;
+  {
+    ScopedDisableSplitJoin disable;
+    baseline_rows = QueryRows(sql);
+  }
+
+  ASSERT_EQ(split_rows.size(), baseline_rows.size());
+  EXPECT_EQ(split_rows.size(), 8023U);  // 20*20*20 (0,0,1001) + 3 hub + 20 light
+  for (size_t i = 0; i < split_rows.size(); ++i) {
+    EXPECT_EQ(split_rows[i], baseline_rows[i]) << "Mismatch at row " << i;
+  }
+}
+
+TEST_F(SplitJoinTest, CyclicTriangleWithResidualAndEmptyClosure) {
+  Exec("CREATE TABLE r (a BIGINT, b BIGINT, v BIGINT)");
+  Exec("CREATE TABLE s (b BIGINT, c BIGINT, v BIGINT)");
+  Exec("CREATE TABLE t (c BIGINT, a BIGINT, v BIGINT)");
+
+  Exec("INSERT INTO r VALUES (1, 10, 5), (1, 10, 15), (2, 20, 30)");
+  Exec("INSERT INTO s VALUES (10, 100, 7), (10, 100, 20), (20, 200, 1)");
+  Exec("INSERT INTO t VALUES (100, 1, 2), (200, 2, 100)");
+
+  const std::string sql =
+      "SELECT r.a, s.c, r.v + s.v + t.v AS total "
+      "FROM r JOIN s ON r.b = s.b "
+      "JOIN t ON s.c = t.c AND t.a = r.a "
+      "WHERE r.v + s.v > 20 "
+      "ORDER BY r.a, s.c, total";
+
+  relational_detail::ResetLastSplitJoinStats();
+  const auto split_rows = QueryRows(sql);
+  EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 1U);
+
+  std::vector<Row> baseline_rows;
+  {
+    ScopedDisableSplitJoin disable;
+    baseline_rows = QueryRows(sql);
+  }
+  ASSERT_EQ(split_rows.size(), baseline_rows.size());
+  for (size_t i = 0; i < split_rows.size(); ++i) {
+    EXPECT_EQ(split_rows[i], baseline_rows[i]);
+  }
+
+  // Empty closure: R ⋈ S has matches, but T has no closing edges.
+  Exec("DELETE FROM t");
+  Exec("INSERT INTO t VALUES (999, 999, 0)");
+  const auto empty_rows = QueryRows(sql);
+  EXPECT_TRUE(empty_rows.empty());
+}
+
+TEST_F(SplitJoinTest, FourWayLollipopJoinFoldsTriangle) {
+  Exec("CREATE TABLE r (a BIGINT, b BIGINT)");
+  Exec("CREATE TABLE s (b BIGINT, c BIGINT)");
+  Exec("CREATE TABLE t (c BIGINT, a BIGINT)");
+  Exec("CREATE TABLE u (a BIGINT, tag VARCHAR)");
+
+  Exec("INSERT INTO r VALUES (1, 2), (2, 3), (3, 4)");
+  Exec("INSERT INTO s VALUES (2, 10), (3, 20), (4, 30)");
+  Exec("INSERT INTO t VALUES (10, 1), (20, 2), (99, 3)");
+  Exec("INSERT INTO u VALUES (1, 'one'), (2, 'two'), (2, 'two_b'), (3, 'tri')");
+
+  const std::string sql =
+      "SELECT r.a, s.b, t.c, u.tag "
+      "FROM r JOIN s ON r.b = s.b "
+      "JOIN t ON s.c = t.c AND t.a = r.a "
+      "JOIN u ON u.a = r.a "
+      "ORDER BY r.a, s.b, t.c, u.tag";
+
+  relational_detail::ResetLastSplitJoinStats();
+  const auto split_rows = QueryRows(sql);
+  EXPECT_EQ(relational_detail::LastSplitJoinStats().triangles_executed, 1U);
+
+  std::vector<Row> baseline_rows;
+  {
+    ScopedDisableSplitJoin disable;
+    baseline_rows = QueryRows(sql);
+  }
+  ASSERT_EQ(split_rows.size(), baseline_rows.size());
+  EXPECT_EQ(split_rows.size(), 3U);  // (1,'one'), (2,'two'), (2,'two_b')
+  for (size_t i = 0; i < split_rows.size(); ++i) {
+    EXPECT_EQ(split_rows[i], baseline_rows[i]);
+  }
+}
+
+TEST_F(SplitJoinTest, SkewedManyToManyBinaryJoinCsrParity) {
+  Exec("CREATE TABLE build_t (k BIGINT, bv BIGINT)");
+  Exec("CREATE TABLE probe_t (k BIGINT, pv BIGINT)");
+
+  // 100 duplicate rows on hot key k=42 + 100 unique keys on build_t.
+  {
+    std::string bsql = "INSERT INTO build_t VALUES (NULL, -1)";
+    for (int i = 0; i < 100; ++i) {
+      bsql += ", (42, " + std::to_string(i) + ")";
+    }
+    for (int i = 1000; i < 1100; ++i) {
+      bsql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    Exec(bsql);
+  }
+  // 400 probe rows hitting hot key k=42 + 100 hitting unique keys -> 40,100
+  // matches.
+  {
+    std::string psql = "INSERT INTO probe_t VALUES (NULL, -1)";
+    for (int i = 0; i < 400; ++i) {
+      psql += ", (42, " + std::to_string(i) + ")";
+    }
+    for (int i = 1000; i < 1100; ++i) {
+      psql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    Exec(psql);
+  }
+
+  const std::string sql =
+      "SELECT COUNT(*), SUM(build_t.bv), SUM(probe_t.pv) "
+      "FROM probe_t JOIN build_t ON probe_t.k = build_t.k";
+
+  const auto split_rows = QueryRows(sql);
+  std::vector<Row> baseline_rows;
+  {
+    ScopedDisableSplitJoin disable;
+    baseline_rows = QueryRows(sql);
+  }
+  ASSERT_EQ(split_rows.size(), 1U);
+  ASSERT_EQ(baseline_rows.size(), 1U);
+  EXPECT_EQ(split_rows[0], baseline_rows[0]);
+  EXPECT_EQ(split_rows[0][0].value.int_value, 40100);
+}
+
+TEST_F(SplitJoinTest, TriangleMicrobenchmark) {
+  // 500x500 hub skew -> 250,000 pairwise R ⋈ S intermediates vs 5 real triangles.
+  Exec("CREATE TABLE br (a BIGINT, b BIGINT)");
+  Exec("CREATE TABLE bs (b BIGINT, c BIGINT)");
+  Exec("CREATE TABLE bt (c BIGINT, a BIGINT)");
+
+  {
+    std::string r_sql = "INSERT INTO br VALUES (0, 0)";
+    std::string s_sql = "INSERT INTO bs VALUES (0, 0)";
+    for (int i = 1; i <= 500; ++i) {
+      r_sql += ", (" + std::to_string(i) + ", 0)";
+      s_sql += ", (0, " + std::to_string(i) + ")";
+    }
+    Exec(r_sql);
+    Exec(s_sql);
+    Exec("INSERT INTO bt VALUES (1, 1), (100, 100), (250, 250), (400, 400), "
+         "(500, 500)");
+  }
+
+  const std::string sql =
+      "SELECT br.a, bs.b, bt.c "
+      "FROM br JOIN bs ON br.b = bs.b "
+      "JOIN bt ON bs.c = bt.c AND bt.a = br.a "
+      "ORDER BY br.a";
+
+  // Warmup both paths once to exclude one-time planner/cache initialization.
+  (void)QueryRows(sql);
+  {
+    ScopedDisableSplitJoin disable;
+    (void)QueryRows(sql);
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  const auto split_rows = QueryRows(sql);
+  auto t1 = std::chrono::steady_clock::now();
+
+  std::vector<Row> base_rows;
+  std::chrono::steady_clock::time_point t2;
+  std::chrono::steady_clock::time_point t3;
+  {
+    ScopedDisableSplitJoin disable;
+    t2 = std::chrono::steady_clock::now();
+    base_rows = QueryRows(sql);
+    t3 = std::chrono::steady_clock::now();
+  }
+
+  const double split_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double base_ms =
+      std::chrono::duration<double, std::milli>(t3 - t2).count();
+  std::cout << "[SplitJoin Microbench 500x500 hub triangle] SplitJoin="
+            << split_ms << "ms vs Pairwise=" << base_ms << "ms ("
+            << (base_ms / std::max(0.001, split_ms)) << "x speedup)\n";
+
+  ASSERT_EQ(split_rows.size(), base_rows.size());
+  EXPECT_EQ(split_rows.size(), 5U);
+  for (size_t i = 0; i < split_rows.size(); ++i) {
+    EXPECT_EQ(split_rows[i], base_rows[i]);
+  }
+}
+
+}  // namespace
+}  // namespace tinylamb
