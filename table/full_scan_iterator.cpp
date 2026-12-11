@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -761,10 +762,18 @@ void FullScanIterator::SeekVisibleRow() {
       break;
     }
     if (!stub_zone_maps_pass_ && pos_.slot < stub_block_row_count_) {
+      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
+      const size_t n_extra =
+          std::min(extra_runtime_filters_.size(), extra_zm.size());
+      for (size_t ei = 0; ei < n_extra; ++ei) {
+        extra_zm[ei] = {extra_runtime_filters_[ei].column,
+                        extra_runtime_filters_[ei].group};
+      }
       stub_zone_maps_pass_ = backing_tlcs_->BlockMatchesZoneMaps(
           stub_block_idx_, peek_compares_, runtime_filter_, key_column_,
           varchar_peek_compares_,
-          table_ != nullptr ? &table_->GetSchema() : nullptr);
+          table_ != nullptr ? &table_->GetSchema() : nullptr,
+          std::span{extra_zm.data(), n_extra});
     }
     if (!stub_zone_maps_pass_ || pos_.slot >= stub_block_row_count_) {
       if (!AdvanceFromStubPage()) {
@@ -1183,6 +1192,8 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
         const bool has_rf = (runtime_filter_ != nullptr &&
                              key_column_.has_value() && *key_column_ < ncols);
         const bool rf_dense = has_rf && runtime_filter_->has_dense_bits();
+        const bool rf_blocked =
+            has_rf && !rf_dense && runtime_filter_->IsInlineBlockedBloom();
         const uint64_t rf_lo_u =
             rf_dense ? static_cast<uint64_t>(runtime_filter_->Lo()) : 0ULL;
         const uint64_t rf_span_u =
@@ -1190,6 +1201,14 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                      : 0ULL;
         const uint64_t* const rf_bits =
             rf_dense ? runtime_filter_->dense_bits_data() : nullptr;
+        const bool rf_bb_has_bounds =
+            rf_blocked && runtime_filter_->has_bounds();
+        const int64_t rf_bb_lo = rf_blocked ? runtime_filter_->Lo() : 0;
+        const int64_t rf_bb_hi = rf_blocked ? runtime_filter_->Hi() : 0;
+        const uint64_t* const rf_bb_words =
+            rf_blocked ? runtime_filter_->BlockedBloomWords() : nullptr;
+        const uint64_t rf_bb_mask =
+            rf_blocked ? runtime_filter_->BlockedBloomMask() : 0ULL;
         const size_t rf_byte_off =
             has_rf ? (sizeof(slot_t) +
                       (sizeof(uint64_t) * static_cast<size_t>(*key_column_)))
@@ -1229,6 +1248,20 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                 ++pos_.slot;
                 continue;
               }
+            } else if (rf_blocked) {
+              if (rf_bb_has_bounds && (key < rf_bb_lo || key > rf_bb_hi)) {
+                runtime_filter_->RecordRejected();
+                ++pos_.slot;
+                continue;
+              }
+              const uint64_t h = BlockedBloomRuntimeFilter::MixKey(key);
+              const uint64_t w = rf_bb_words[h & rf_bb_mask];
+              const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+              if ((w & m) != m) {
+                runtime_filter_->RecordRejected();
+                ++pos_.slot;
+                continue;
+              }
             } else if (runtime_filter_->Reject(key)) {
               runtime_filter_->RecordRejected();
               ++pos_.slot;
@@ -1252,6 +1285,23 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                 if (off > span_u ||
                     ((erf.group->dense_bits_data()[off >> 6] >> (off & 63)) &
                      uint64_t{1}) == 0) {
+                  erf.group->RecordRejected();
+                  extra_rejected = true;
+                  break;
+                }
+              } else if (erf.group->IsInlineBlockedBloom()) {
+                if (erf.group->has_bounds() &&
+                    (ekey < erf.group->Lo() || ekey > erf.group->Hi())) {
+                  erf.group->RecordRejected();
+                  extra_rejected = true;
+                  break;
+                }
+                const uint64_t h = BlockedBloomRuntimeFilter::MixKey(ekey);
+                const uint64_t w =
+                    erf.group->BlockedBloomWords()[h &
+                                                   erf.group->BlockedBloomMask()];
+                const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+                if ((w & m) != m) {
                   erf.group->RecordRejected();
                   extra_rejected = true;
                   break;
@@ -2054,10 +2104,19 @@ void FullScanIterator::SeekLSTableRow() {
       lstable_row_cursor_ = 0;
       continue;
     }
-    if (lstable_row_cursor_ == 0 &&
-        !blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_)) {
-      ++lstable_page_cursor_;
-      continue;
+    if (lstable_row_cursor_ == 0) {
+      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
+      const size_t n_extra =
+          std::min(extra_runtime_filters_.size(), extra_zm.size());
+      for (size_t ei = 0; ei < n_extra; ++ei) {
+        extra_zm[ei] = {extra_runtime_filters_[ei].column,
+                        extra_runtime_filters_[ei].group};
+      }
+      if (!blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_,
+                                std::span{extra_zm.data(), n_extra})) {
+        ++lstable_page_cursor_;
+        continue;
+      }
     }
     for (; lstable_row_cursor_ < blk->row_count; ++lstable_row_cursor_) {
       if (LSTableRowMatches(*blk, lstable_row_cursor_)) {
@@ -2182,10 +2241,19 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
       lstable_row_cursor_ = 0;
       continue;
     }
-    if (lstable_row_cursor_ == 0 &&
-        !blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_)) {
-      ++lstable_page_cursor_;
-      continue;
+    if (lstable_row_cursor_ == 0) {
+      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
+      const size_t n_extra =
+          std::min(extra_runtime_filters_.size(), extra_zm.size());
+      for (size_t ei = 0; ei < n_extra; ++ei) {
+        extra_zm[ei] = {extra_runtime_filters_[ei].column,
+                        extra_runtime_filters_[ei].group};
+      }
+      if (!blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_,
+                                std::span{extra_zm.data(), n_extra})) {
+        ++lstable_page_cursor_;
+        continue;
+      }
     }
     if (!blk->has_any_null && !batch->capture_positions &&
         LSTableBlockAllRowsMatch(*blk)) {
@@ -2759,6 +2827,13 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
   auto run_runtime_filter = [&](slot_t col_idx, const RuntimeFilterGroup* rf,
                                 const std::unordered_set<int64_t>* kf) {
     const size_t before = initialized ? stub_match_rows_.size() : initial_count;
+    if (rf != nullptr && rf->RejectsAll()) {
+      stub_match_rows_.clear();
+      if (before > 0) {
+        rf->RecordRejected(before);
+      }
+      return false;
+    }
     if (col_idx >= stub_cache_->col_chunk_idx.size()) {
       stub_match_rows_.clear();
       if (rf != nullptr && before > 0) {
@@ -2805,6 +2880,40 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
                  ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
         });
       }
+    } else if (rf != nullptr && rf->IsInlineBlockedBloom()) {
+      const bool has_bounds = rf->has_bounds();
+      const int64_t bb_lo = rf->Lo();
+      const int64_t bb_hi = rf->Hi();
+      const uint64_t* const words = rf->BlockedBloomWords();
+      const uint64_t mask = rf->BlockedBloomMask();
+      if (no_null) {
+        apply_pred([cells, has_bounds, bb_lo, bb_hi, words,
+                    mask](uint32_t r) noexcept {
+          const int64_t v = cells[r];
+          if (has_bounds && (v < bb_lo || v > bb_hi)) {
+            return false;
+          }
+          const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
+          const uint64_t w = words[h & mask];
+          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+          return (w & m) == m;
+        });
+      } else {
+        apply_pred([&col, cells, has_bounds, bb_lo, bb_hi, words,
+                    mask](uint32_t r) noexcept {
+          if (col.IsNull(r)) {
+            return false;
+          }
+          const int64_t v = cells[r];
+          if (has_bounds && (v < bb_lo || v > bb_hi)) {
+            return false;
+          }
+          const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
+          const uint64_t w = words[h & mask];
+          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+          return (w & m) == m;
+        });
+      }
     } else if (rf != nullptr) {
       if (no_null) {
         apply_pred(
@@ -2829,11 +2938,6 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
       rf->RecordRejected(before - stub_match_rows_.size());
     }
     return !stub_match_rows_.empty();
-  };
-  const auto run_primary_filter = [&] {
-    return !key_column_.has_value() ||
-           (runtime_filter_ == nullptr && key_filter_ == nullptr) ||
-           run_runtime_filter(*key_column_, runtime_filter_, key_filter_);
   };
 
   auto run_peek_compares = [&]() -> bool {
@@ -2896,20 +3000,88 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     return true;
   };
 
-  // Run dense runtime_filter_ FIRST when available (typically 0.5%–10%
-  // selective on fact->dim joins) before peek_compares_.
-  if (runtime_filter_ != nullptr && runtime_filter_->has_dense_bits() &&
-      key_column_.has_value()) {
-    if (!run_primary_filter() || !run_peek_compares()) {
+  // Collect primary + extra integer runtime filters and order by estimated
+  // selectivity (RejectsAll first, then smallest DistinctKeys, preferring
+  // dense bitset / inline blocked bloom before peek_compares_).
+  struct IntFilterEntry {
+    slot_t col{0};
+    const RuntimeFilterGroup* rf{nullptr};
+    const std::unordered_set<int64_t>* kf{nullptr};
+    bool selective{false};
+    bool rejects_all{false};
+    size_t distinct_keys{std::numeric_limits<size_t>::max()};
+    bool dense{false};
+  };
+  std::array<IntFilterEntry, 16> int_filters{};
+  size_t n_int_filters = 0;
+  auto push_int_filter = [&](slot_t col, const RuntimeFilterGroup* rf,
+                             const std::unordered_set<int64_t>* kf) {
+    if (n_int_filters >= int_filters.size()) {
       return;
     }
-  } else {
-    if (!run_peek_compares() || !run_primary_filter()) {
+    const bool rejects_all = rf != nullptr && rf->RejectsAll();
+    const bool dense = rf != nullptr && rf->has_dense_bits();
+    const bool selective =
+        rf != nullptr &&
+        (rejects_all || dense || rf->IsInlineBlockedBloom());
+    const size_t distinct = rejects_all
+                                ? 0
+                                : (rf != nullptr
+                                       ? rf->DistinctKeys()
+                                       : std::numeric_limits<size_t>::max());
+    int_filters[n_int_filters++] = IntFilterEntry{
+        .col = col,
+        .rf = rf,
+        .kf = kf,
+        .selective = selective,
+        .rejects_all = rejects_all,
+        .distinct_keys = distinct,
+        .dense = dense,
+    };
+  };
+  if (key_column_.has_value() &&
+      (runtime_filter_ != nullptr || key_filter_ != nullptr)) {
+    push_int_filter(*key_column_, runtime_filter_, key_filter_);
+  }
+  size_t extra_absorbed = 0;
+  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+    if (n_int_filters < int_filters.size()) {
+      push_int_filter(filter.column, filter.group, nullptr);
+      ++extra_absorbed;
+    } else {
+      break;
+    }
+  }
+  std::sort(int_filters.begin(), int_filters.begin() + n_int_filters,
+            [](const IntFilterEntry& a, const IntFilterEntry& b) noexcept {
+              if (a.rejects_all != b.rejects_all) {
+                return a.rejects_all > b.rejects_all;
+              }
+              if (a.distinct_keys != b.distinct_keys) {
+                return a.distinct_keys < b.distinct_keys;
+              }
+              return a.dense > b.dense;
+            });
+  for (size_t fi = 0; fi < n_int_filters; ++fi) {
+    if (int_filters[fi].selective &&
+        !run_runtime_filter(int_filters[fi].col, int_filters[fi].rf,
+                            int_filters[fi].kf)) {
       return;
     }
   }
-  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
-    if (!run_runtime_filter(filter.column, filter.group, nullptr)) {
+  if (!run_peek_compares()) {
+    return;
+  }
+  for (size_t fi = 0; fi < n_int_filters; ++fi) {
+    if (!int_filters[fi].selective &&
+        !run_runtime_filter(int_filters[fi].col, int_filters[fi].rf,
+                            int_filters[fi].kf)) {
+      return;
+    }
+  }
+  for (size_t ei = extra_absorbed; ei < extra_runtime_filters_.size(); ++ei) {
+    if (!run_runtime_filter(extra_runtime_filters_[ei].column,
+                            extra_runtime_filters_[ei].group, nullptr)) {
       return;
     }
   }
@@ -3252,10 +3424,18 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
     ClearStubBlockState();
     return 0;
   }
+  std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
+  const size_t n_extra =
+      std::min(extra_runtime_filters_.size(), extra_zm.size());
+  for (size_t ei = 0; ei < n_extra; ++ei) {
+    extra_zm[ei] = {extra_runtime_filters_[ei].column,
+                    extra_runtime_filters_[ei].group};
+  }
   if (!tlcs->BlockMatchesZoneMaps(
           stub_block_idx_, peek_compares_, runtime_filter_, key_column_,
           varchar_peek_compares_,
-          table_ != nullptr ? &table_->GetSchema() : nullptr) ||
+          table_ != nullptr ? &table_->GetSchema() : nullptr,
+          std::span{extra_zm.data(), n_extra}) ||
       pos_.slot >= stub_block_row_count_) {
     if (!AdvanceFromStubPage()) {
       pos_.page_id = ~0ULL;

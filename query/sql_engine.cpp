@@ -53,6 +53,7 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/typed_stream_aggregate.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -7533,6 +7534,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
           }) ||
       relational_detail::ContainsAggregate(select->Having());
   if (multi_relation && has_aggregate && !has_table_sample) {
+    return emit_relational();
+  }
+  if (select->Sources().size() >= 3 && !has_table_sample &&
+      relational_detail::IsSplitJoinEnabled() &&
+      relational_detail::HasCyclicTriangleInStatement(*select)) {
     return emit_relational();
   }
   // Computed scalar aggregates otherwise decode Rows into one parallel

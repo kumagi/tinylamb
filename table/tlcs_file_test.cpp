@@ -5193,5 +5193,99 @@ TEST(TlcsFileTest, LargeZstdVarCharDecodesUnderTightColumnarBudget) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, BlockMatchesZoneMapsPrunesByExtraRuntimeFilters) {
+  const std::string prefix = "tlcs_extra_rf_zm_" + RandomString();
+  Schema schema("erf_zm_tbl", {Column("k1", ValueType::kInt64),
+                               Column("k2", ValueType::kInt64),
+                               Column("val", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  page_id_t first_pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "erf_zm_tbl"));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 128; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(1000 + i), Value(i * 10)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "erf_zm_tbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  Schema stored_schema;
+  ASSIGN_OR_ASSERT_FAIL(
+      std::shared_ptr<TlcsFile>, tlcs,
+      TlcsFile::OpenWithStoredSchema(tlcs_path, &stored_schema));
+  ASSERT_GE(tlcs->BlockCount(), 1U);
+
+  // Primary filter on col 0 overlaps [0, 127].
+  RuntimeFilterBuilder primary_builder;
+  primary_builder.Observe(0);
+  primary_builder.Observe(127);
+  const std::shared_ptr<const RuntimeFilterGroup> primary_rf =
+      primary_builder.Build();
+
+  // Extra filter on col 1 is disjoint from [1000, 1127] -> must prune every
+  // block even though primary_rf passes.
+  RuntimeFilterBuilder disjoint_builder;
+  disjoint_builder.Observe(5000);
+  disjoint_builder.Observe(5010);
+  const std::shared_ptr<const RuntimeFilterGroup> disjoint_extra =
+      disjoint_builder.Build();
+  const std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 1>
+      disjoint_span{{{1, disjoint_extra.get()}}};
+  for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+    EXPECT_TRUE(
+        tlcs->BlockMatchesZoneMaps(b, nullptr, primary_rf.get(), slot_t{0}));
+    EXPECT_FALSE(tlcs->BlockMatchesZoneMaps(b, nullptr, primary_rf.get(),
+                                            slot_t{0}, nullptr, nullptr,
+                                            disjoint_span));
+  }
+
+  // Empty (RejectsAll) extra filter -> must prune every block.
+  RuntimeFilterBuilder empty_builder;
+  const std::shared_ptr<const RuntimeFilterGroup> empty_extra =
+      empty_builder.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(empty_extra, nullptr);
+  ASSERT_TRUE(empty_extra->RejectsAll());
+  const std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 1> empty_span{
+      {{1, empty_extra.get()}}};
+  for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+    EXPECT_FALSE(tlcs->BlockMatchesZoneMaps(
+        b, nullptr, primary_rf.get(), slot_t{0}, nullptr, nullptr, empty_span));
+  }
+
+  // Overlapping extra filter on col 1 -> must keep at least one block.
+  RuntimeFilterBuilder overlap_builder;
+  overlap_builder.Observe(1005);
+  overlap_builder.Observe(1010);
+  const std::shared_ptr<const RuntimeFilterGroup> overlap_extra =
+      overlap_builder.Build();
+  const std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 1>
+      overlap_span{{{1, overlap_extra.get()}}};
+  size_t overlap_hits = 0;
+  for (uint32_t b = 0; b < tlcs->BlockCount(); ++b) {
+    if (tlcs->BlockMatchesZoneMaps(b, nullptr, primary_rf.get(), slot_t{0},
+                                   nullptr, nullptr, overlap_span)) {
+      ++overlap_hits;
+    }
+  }
+  EXPECT_GE(overlap_hits, 1U);
+
+  tlcs.reset();
+  std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
+  cleanup->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

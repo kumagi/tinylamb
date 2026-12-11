@@ -460,11 +460,20 @@ class PaxCompressedJit {
 
   struct Star2DimAggState {
     __extension__ using Int128 = __int128;
+    struct CntSumI64 {
+      uint64_t cnt{0};
+      int64_t sum{0};
+    };
     uint8_t* seen{nullptr};
     std::array<uint64_t*, Star2DimAggSpec::kMaxAggs> cnt{};
     std::array<Int128*, Star2DimAggSpec::kMaxAggs> sum_i{};
     std::array<Int128*, Star2DimAggSpec::kMaxAggs> pos_i{};
     std::array<Int128*, Star2DimAggSpec::kMaxAggs> neg_i{};
+    // Optional AoS 64-bit fast-path accumulator for SUM/AVG(INT64) when the
+    // caller proves total sum fits in int64_t (or [-2^53, 2^53] for AVG) so
+    // pos_i/neg_i and i128 arithmetic can be omitted. When non-null for agg
+    // `a`, takes precedence over `cnt[a]`/`sum_i[a]`/`pos_i[a]`/`neg_i[a]`.
+    std::array<CntSumI64*, Star2DimAggSpec::kMaxAggs> cnt_sum_i64{};
     std::array<double*, Star2DimAggSpec::kMaxAggs> sum_d{};
     uint64_t matched_rows{0};
   };
@@ -739,6 +748,21 @@ class PaxCompressedJit {
   static_assert(offsetof(CollapsedProbeAggSlot, pos_i128) == 32);
   static_assert(offsetof(CollapsedProbeAggSlot, neg_i128) == 48);
 
+  // 32-byte fast-path accumulator slot when caller proves SUM cannot overflow
+  // int64 across the entire query (`sum_needs_i128 == false`).
+  // `count_star` and `sum_i64` sit adjacent in the first 16 bytes so ARM64
+  // can fuse loads/stores into a single `ldp`/`stp` pair.
+  struct alignas(16) CollapsedProbeAggSlot64 {
+    uint64_t count_star{0};
+    int64_t sum_i64{0};
+    uint64_t agg_count{0};
+    uint64_t reserved{0};
+  };
+  static_assert(sizeof(CollapsedProbeAggSlot64) == 32);
+  static_assert(offsetof(CollapsedProbeAggSlot64, count_star) == 0);
+  static_assert(offsetof(CollapsedProbeAggSlot64, sum_i64) == 8);
+  static_assert(offsetof(CollapsedProbeAggSlot64, agg_count) == 16);
+
   struct CollapsedProbeAggSpec {
     enum class CodeEncoding : uint8_t {
       kU8Borrowed = 0,
@@ -756,11 +780,13 @@ class PaxCompressedJit {
     CodeEncoding join_code_enc{CodeEncoding::kU32Vec};
     bool join_has_null{false};
     bool join_has_null_bitmap{false};
+    bool assume_join_codes_in_bounds{false};
 
     CodeEncoding group_code_enc{CodeEncoding::kU8Borrowed};
     bool group_has_null{false};
     bool group_has_null_bitmap{false};
     bool group_has_remap{false};
+    bool assume_group_codes_in_bounds{false};
 
     ValEncoding val_enc{ValEncoding::kNone};
     uint8_t val_for_width{0};  // 0, 1, 2, 4, or 8 when val_enc == kForI64
@@ -770,6 +796,12 @@ class PaxCompressedJit {
     bool has_count_star{true};
     bool has_sum{false};
     bool track_agg_count{false};
+    bool sum_needs_i128{true};  // false -> use 64-bit `slots64` fast path
+    // When `has_sum && !sum_needs_i128`, guard each matched non-null value
+    // against `|v| <= sum_abs_lim` (`(uint64_t)v + lim <= 2 * lim`) in-loop
+    // without a separate pre-scan; sets `*out_overflow = 1` and returns early
+    // if any value exceeds the bound.
+    bool sum_check_bound{false};
 
     uint32_t prefetch_dist{16};  // 0 disables llvm.prefetch
 
@@ -796,6 +828,9 @@ class PaxCompressedJit {
 
     size_t row_count{0};
     CollapsedProbeAggSlot* slots{nullptr};
+    CollapsedProbeAggSlot64* slots64{nullptr};
+    uint64_t sum_abs_lim{0};
+    uint8_t* out_overflow{nullptr};
   };
 
   using CollapsedProbeAggFn = void (*)(const CollapsedProbeAggArgs*);

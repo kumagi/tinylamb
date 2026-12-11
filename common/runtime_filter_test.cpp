@@ -768,5 +768,52 @@ TEST(RuntimeFilterTest, StringFilterRespectsCollationNullAndBloom) {
   EXPECT_FALSE(bad_non_pow2->RejectString("probe"));
 }
 
+TEST(RuntimeFilterTest, BlockedBloomZeroFalseNegativesLowFprAndInlineFastPath) {
+  // Build 10,000 sparse keys (span > kMaxDenseSpan so builder emits
+  // MinMax + BlockedBloom rather than a dense bitmap).
+  constexpr size_t kKeys = 10000;
+  std::vector<int64_t> build_keys;
+  build_keys.reserve(kKeys);
+  RuntimeFilterBuilder builder;
+  for (size_t i = 0; i < kKeys; ++i) {
+    const int64_t k = static_cast<int64_t>(i) * 100003LL - 500'000'000LL;
+    build_keys.push_back(k);
+    builder.Observe(k);
+  }
+  const auto group = builder.Build(/*allow_reject_all=*/true,
+                                   /*max_exact_keys=*/1024);
+  ASSERT_NE(group, nullptr);
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kBloom));
+  EXPECT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
+  EXPECT_TRUE(group->IsInlineBlockedBloom());
+  EXPECT_NE(group->BlockedBloomWords(), nullptr);
+  EXPECT_GT(group->BlockedBloomMask(), 0U);
+
+  // Zero false negatives on all build keys.
+  for (const int64_t k : build_keys) {
+    EXPECT_FALSE(group->Reject(k));
+  }
+
+  // False-positive rate on 50,000 in-range non-member keys must stay < 3%.
+  constexpr size_t kProbes = 50000;
+  size_t fp = 0;
+  for (size_t i = 0; i < kProbes; ++i) {
+    const int64_t probe = static_cast<int64_t>(i) * 100003LL - 500'000'000LL + 7;
+    if (!group->Reject(probe)) {
+      ++fp;
+    }
+  }
+  const double fpr = static_cast<double>(fp) / static_cast<double>(kProbes);
+  EXPECT_LT(fpr, 0.03) << "BlockedBloom FPR too high: " << fpr;
+
+  // Malformed non-power-of-two block counts must safely disable pruning.
+  BlockedBloomRuntimeFilter bad_empty({}, 0);
+  EXPECT_TRUE(bad_empty.disabled());
+  EXPECT_FALSE(bad_empty.Reject(42));
+  BlockedBloomRuntimeFilter bad_non_pow2(std::vector<uint64_t>(3, 0), 10);
+  EXPECT_TRUE(bad_non_pow2.disabled());
+  EXPECT_FALSE(bad_non_pow2.Reject(42));
+}
+
 }  // namespace
 }  // namespace tinylamb

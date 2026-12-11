@@ -1,0 +1,821 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "plan/rpt_transfer_pass.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/constants.hpp"
+#include "common/platform/process.hpp"
+#include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
+#include "common/status_or.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/executor_base.hpp"
+#include "executor/hash_join_mode.hpp"
+#include "executor/join_kind.hpp"
+#include "executor/pipeline_lowering.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/plan.hpp"
+#include "plan/product_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "query/sql_engine.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+#include "type/value_type.hpp"
+
+namespace tinylamb {
+namespace {
+
+class ScopedDisableRpt {  // NOLINT(cppcoreguidelines-special-member-functions)
+ public:
+  ScopedDisableRpt() {
+    const char* prev = ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT");
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_RPT", "1", 1);
+  }
+  ScopedDisableRpt(const ScopedDisableRpt&) = delete;
+  ScopedDisableRpt& operator=(const ScopedDisableRpt&) = delete;
+  ~ScopedDisableRpt() {
+    if (had_prev_) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_RPT", prev_.c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_RPT");
+    }
+  }
+
+ private:
+  bool had_prev_{false};
+  std::string prev_;
+};
+
+class ScopedDisableRptBackward {  // NOLINT(cppcoreguidelines-special-member-functions)
+ public:
+  ScopedDisableRptBackward() {
+    const char* prev =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_RPT_BACKWARD");
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_RPT_BACKWARD", "1", 1);
+  }
+  ScopedDisableRptBackward(const ScopedDisableRptBackward&) = delete;
+  ScopedDisableRptBackward& operator=(const ScopedDisableRptBackward&) = delete;
+  ~ScopedDisableRptBackward() {
+    if (had_prev_) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_RPT_BACKWARD",
+                                   prev_.c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_RPT_BACKWARD");
+    }
+  }
+
+ private:
+  bool had_prev_{false};
+  std::string prev_;
+};
+
+std::vector<Row> Drain(ExecutorBase* executor) {
+  std::vector<Row> rows;
+  Row row;
+  RowPosition position;
+  while (executor->Next(&row, &position)) {
+    rows.push_back(std::move(row));
+    row = Row();
+  }
+  return rows;
+}
+
+std::vector<std::string> Text(const std::vector<Row>& rows) {
+  std::vector<std::string> out;
+  out.reserve(rows.size());
+  for (const Row& row : rows) {
+    std::string text;
+    for (size_t i = 0; i < row.values_.size(); ++i) {
+      if (i != 0) {
+        text.push_back('|');
+      }
+      std::ostringstream cell;
+      cell << row[i];
+      text.append(cell.str());
+    }
+    out.push_back(std::move(text));
+  }
+  return out;
+}
+
+std::vector<std::string> SortedText(const std::vector<Row>& rows) {
+  std::vector<std::string> out = Text(rows);
+  std::ranges::sort(out);
+  return out;
+}
+
+TableStatistics MakeStats(const Schema& schema, size_t rows) {
+  TableStatistics ts(schema);
+  std::vector<ColumnStats> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    cols.emplace_back(schema.GetColumn(i).Type());
+  }
+  ts.Assign(rows, std::move(cols));
+  return ts;
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for ExtractRptForwardPlan and PipelineLowering stage emission.
+// ---------------------------------------------------------------------------
+
+class RptTransferPassTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    prefix_ = "rpt_pass_test-" + RandomString();
+    database_ = Database::Create(prefix_).MoveValue();
+    TransactionContext setup = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        database_->CreateTable(
+            setup, Schema("fact", {Column("d1_k", ValueType::kInt64),
+                                   Column("d2_k", ValueType::kInt64),
+                                   Column("v", ValueType::kInt64)})));
+    fact_ = std::make_unique<Table>(std::move(fact));
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, d1,
+        database_->CreateTable(
+            setup, Schema("d1", {Column("k", ValueType::kInt64),
+                                 Column("d2_k", ValueType::kInt64)})));
+    d1_ = std::make_unique<Table>(std::move(d1));
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, d2,
+        database_->CreateTable(
+            setup, Schema("d2", {Column("k", ValueType::kInt64),
+                                 Column("flag", ValueType::kInt64)})));
+    d2_ = std::make_unique<Table>(std::move(d2));
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+
+  void TearDown() override {
+    fact_.reset();
+    d1_.reset();
+    d2_.reset();
+    database_->DeleteAll();
+  }
+
+  std::string prefix_;
+  std::unique_ptr<Database> database_;
+  std::unique_ptr<Table> fact_;
+  std::unique_ptr<Table> d1_;
+  std::unique_ptr<Table> d2_;
+};
+
+TEST_F(RptTransferPassTest, SnowflakeThreeTableForwardOrder) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 200));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 10));
+
+  // (fact JOIN d1 ON fact.d1_k = d1.k) JOIN d2 ON d1.d2_k = d2.k
+  Plan join1 = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1, std::vector<ColumnName>{ColumnName("d1", "d2_k")}, d2_scan,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  EXPECT_EQ(rpt.components_analyzed, 1U);
+  ASSERT_EQ(rpt.edges.size(), 2U);
+
+  // Bottom-up Forward order: D2 -> D1 (hop 1) must precede D1 -> Fact (hop 2).
+  EXPECT_EQ(rpt.edges[0].src_leaf, d2_scan.get());
+  EXPECT_EQ(rpt.edges[0].dst_leaf, d1_scan.get());
+  EXPECT_EQ(rpt.edges[0].hop_depth, 1U);
+  EXPECT_EQ(rpt.edges[0].src_key_slots, (std::vector<slot_t>{0}));
+  EXPECT_EQ(rpt.edges[0].dst_key_slots, (std::vector<slot_t>{1}));
+
+  EXPECT_EQ(rpt.edges[1].src_leaf, d1_scan.get());
+  EXPECT_EQ(rpt.edges[1].dst_leaf, fact_scan.get());
+  EXPECT_EQ(rpt.edges[1].hop_depth, 2U);
+  EXPECT_EQ(rpt.edges[1].src_key_slots, (std::vector<slot_t>{0}));
+  EXPECT_EQ(rpt.edges[1].dst_key_slots, (std::vector<slot_t>{0}));
+}
+
+TEST_F(RptTransferPassTest, CyclicTriangleBreaksCycleViaSpanningTree) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 5000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 200));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 20));
+
+  // Triangle: fact.d1_k = d1.k, fact.d2_k = d2.k, AND d1.d2_k = d2.k.
+  Plan join1 = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1,
+      std::vector<ColumnName>{ColumnName("fact", "d2_k"),
+                              ColumnName("d1", "d2_k")},
+      d2_scan,
+      std::vector<ColumnName>{ColumnName("d2", "k"), ColumnName("d2", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  EXPECT_EQ(rpt.components_analyzed, 1U);
+  // A 3-node spanning tree has at most 2 edges, with no duplicate pairs.
+  EXPECT_LE(rpt.edges.size(), 2U);
+  EXPECT_FALSE(rpt.edges.empty());
+  std::set<std::pair<const PlanBase*, const PlanBase*>> seen;
+  for (const RptTransferEdge& edge : rpt.edges) {
+    EXPECT_NE(edge.src_leaf, fact_scan.get())
+        << "LargestRoot (fact) must be a sink, never a forward source";
+    EXPECT_TRUE(seen.emplace(edge.src_leaf, edge.dst_leaf).second);
+  }
+}
+
+TEST_F(RptTransferPassTest, LeftOuterJoinIsolatesPreservedSide) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+
+  Plan left_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kLeftOuter);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(left_join);
+  EXPECT_TRUE(rpt.empty());
+}
+
+TEST_F(RptTransferPassTest, UnselectiveSourcePrunedByRatio) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 600));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 500));
+
+  Plan join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  EXPECT_TRUE(rpt.empty());
+  EXPECT_GE(rpt.edges_pruned_unselective, 1U);
+}
+
+TEST_F(RptTransferPassTest, NullSafeEquiJoinIsExcluded) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+
+  auto join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  join->SetJoinNotes({true}, Expression());
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  EXPECT_TRUE(rpt.empty());
+}
+
+TEST_F(RptTransferPassTest,
+       PipelineLoweringEmitsRptTransferBuildStageForSnowflake) {
+  // Populate tables so we can also verify end-to-end pruning telemetry.
+  {
+    TransactionContext w = database_->BeginContext();
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          d2_->Insert(w.txn_, Row({Value(i), Value(int64_t{1})})).GetStatus());
+    }
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          d1_->Insert(w.txn_, Row({Value(i), Value(i % 100)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          fact_->Insert(w.txn_, Row({Value(i % 200), Value(i % 100), Value(i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.txn_.PreCommit());
+  }
+
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 2000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 200));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 10));
+
+  // Bushy/right-deep shape: (d2 JOIN d1) JOIN fact.
+  // Here d1 is inside a 2-leaf build subtree, so d1 -> fact cannot piggyback
+  // on a single-leaf HashBuild and must emit a standalone RptTransferBuild.
+  Plan dim_join = std::make_shared<ProductPlan>(
+      d2_scan, std::vector<ColumnName>{ColumnName("d2", "k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "d2_k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  Plan top_join = std::make_shared<ProductPlan>(
+      dim_join, std::vector<ColumnName>{ColumnName("d1", "k")}, fact_scan,
+      std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(top_join, ctx));
+    size_t rpt_stage_count = 0;
+    for (const PipelineStage& stage : graph.stages) {
+      if (stage.name.starts_with("RptTransferBuild")) {
+        ++rpt_stage_count;
+      }
+    }
+    EXPECT_GE(rpt_stage_count, 1U);
+    ASSERT_FALSE(graph.stages.empty());
+    EXPECT_TRUE(graph.stages.front().name.starts_with("RptTransferBuild"))
+        << "Standalone RPT stages must precede main-plan stages";
+  }
+  {
+    ResetRuntimeFilterPushdownTelemetry();
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(top_join, ctx));
+    const std::vector<Row> with_rpt = Drain(exec.get());
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    const auto telemetry = GetRuntimeFilterPushdownTelemetry();
+    uint64_t total_rejected = 0;
+    for (const auto& rec : telemetry) {
+      total_rejected += rec.rejected_rows;
+    }
+    EXPECT_GT(total_rejected, 0U)
+        << "Expected RPT filter pushdown to reject non-matching rows";
+
+    ScopedDisableRpt disable_rpt;
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph_off,
+                          PipelineLowering::Lower(top_join, ctx));
+    for (const PipelineStage& stage : graph_off.stages) {
+      EXPECT_FALSE(stage.name.starts_with("RptTransferBuild")) << stage.name;
+    }
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec_off,
+                          PipelineLowering::LowerToExecutor(top_join, ctx));
+    const std::vector<Row> without_rpt = Drain(exec_off.get());
+    EXPECT_EQ(exec_off->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(SortedText(with_rpt), SortedText(without_rpt));
+  }
+  EXPECT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(RptTransferPassTest,
+       BackwardPassStarJoinPrunesLargeUnselectiveDimensionWithoutEcho) {
+  // Star join: d2 (50 rows, selective) -> fact (50000 rows) <- d1 (5000 rows,
+  // unselective). Expect Forward d2 -> fact (promoted to standalone) and
+  // Backward fact -> d1, with NO echo back to d2.
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 50000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 500));
+  Expression flag_eq = BinaryExpressionExp(
+      ColumnValueExp("flag"), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  Plan d2_sel = std::make_shared<SelectionPlan>(
+      d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 50));
+
+  auto join1 = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  // Even when join1 already prefers native dynamic filter, Backward on fact
+  // must promote d2 -> fact to standalone so fact's Backward scan sees it.
+  join1->PreferDynamicFilter(/*build_left=*/false);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  EXPECT_EQ(rpt.components_analyzed, 1U);
+  EXPECT_GE(rpt.forward_edges, 1U);
+  EXPECT_EQ(rpt.backward_edges, 1U);
+  ASSERT_EQ(rpt.edges.size(), rpt.forward_edges + rpt.backward_edges);
+
+  bool saw_fwd_d2_to_fact = false;
+  bool saw_bwd_fact_to_d1 = false;
+  bool saw_bwd_echo_to_d2 = false;
+  size_t last_fwd_idx = 0;
+  size_t first_bwd_idx = rpt.edges.size();
+  for (size_t i = 0; i < rpt.edges.size(); ++i) {
+    const RptTransferEdge& e = rpt.edges[i];
+    if (e.direction == RptTransferDirection::kForward) {
+      last_fwd_idx = i;
+      if (e.src_leaf == d2_scan.get() && e.dst_leaf == fact_scan.get()) {
+        saw_fwd_d2_to_fact = true;
+        EXPECT_EQ(e.producer_join, nullptr)
+            << "Forward edge feeding a Backward source must be standalone";
+      }
+    } else {
+      first_bwd_idx = std::min(first_bwd_idx, i);
+      EXPECT_EQ(e.producer_join, nullptr);
+      if (e.src_leaf == fact_scan.get() && e.dst_leaf == d1_scan.get()) {
+        saw_bwd_fact_to_d1 = true;
+        EXPECT_EQ(e.hop_depth, 1U);
+        EXPECT_EQ(e.src_key_slots, (std::vector<slot_t>{0}));
+        EXPECT_EQ(e.dst_key_slots, (std::vector<slot_t>{0}));
+      }
+      if (e.dst_leaf == d2_scan.get()) {
+        saw_bwd_echo_to_d2 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_fwd_d2_to_fact);
+  EXPECT_TRUE(saw_bwd_fact_to_d1);
+  EXPECT_FALSE(saw_bwd_echo_to_d2);
+  EXPECT_LT(last_fwd_idx, first_bwd_idx)
+      << "Forward edges must precede Backward edges in topological order";
+
+  RptTransferOptions no_bwd_opts;
+  no_bwd_opts.enable_backward = false;
+  const RptTransferPlan fwd_only = ExtractRptForwardPlan(join2, no_bwd_opts);
+  EXPECT_EQ(fwd_only.backward_edges, 0U);
+}
+
+TEST_F(RptTransferPassTest, BackwardPassSingleBranchDoesNotEcho) {
+  // Single selective branch d1 (2000 rows) -> fact (50000 rows, no local pred).
+  // No Backward edge should echo back to d1.
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 50000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 2000));
+  Plan join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  EXPECT_EQ(rpt.backward_edges, 0U);
+}
+
+TEST_F(RptTransferPassTest, BackwardPassTwoHopChainFromLargestRoot) {
+  // Chain: fact (50000 rows, selective local pred) -> d1 (5000 rows) -> d2
+  // (3000 rows). Expect 2-hop Backward chain: fact -> d1 (hop 1), d1 -> d2
+  // (hop 2).
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 50000));
+  Expression v_gt = BinaryExpressionExp(
+      ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{7})));
+  Plan fact_sel = std::make_shared<SelectionPlan>(
+      fact_scan, v_gt, MakeStats(fact_->GetSchema(), 50000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 5000));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 3000));
+  ASSERT_GT(fact_sel->EmitRowCount(), d1_scan->EmitRowCount());
+
+  Plan join1 = std::make_shared<ProductPlan>(
+      fact_sel, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1, std::vector<ColumnName>{ColumnName("d1", "d2_k")}, d2_scan,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  EXPECT_EQ(rpt.backward_edges, 2U);
+  std::vector<const RptTransferEdge*> bwd;
+  for (const RptTransferEdge& e : rpt.edges) {
+    if (e.direction == RptTransferDirection::kBackward) {
+      bwd.push_back(&e);
+    }
+  }
+  ASSERT_EQ(bwd.size(), 2U);
+  EXPECT_EQ(bwd[0]->src_leaf, fact_scan.get());
+  EXPECT_EQ(bwd[0]->dst_leaf, d1_scan.get());
+  EXPECT_EQ(bwd[0]->hop_depth, 1U);
+  EXPECT_EQ(bwd[1]->src_leaf, d1_scan.get());
+  EXPECT_EQ(bwd[1]->dst_leaf, d2_scan.get());
+  EXPECT_EQ(bwd[1]->hop_depth, 2U);
+}
+
+TEST_F(RptTransferPassTest,
+       PipelineLoweringEmitsBackwardStageAndPrunesDimensionTable) {
+  // Populate star join: d2 (20 rows, only k=3 matches flag=1), d1 (2000 rows,
+  // unselective), fact (4000 rows where d2_k=3 only pairs with d1_k in [0, 9]).
+  {
+    TransactionContext w = database_->BeginContext();
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          d2_->Insert(w.txn_, Row({Value(i), Value(int64_t{i == 3 ? 1 : 0})}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          d1_->Insert(w.txn_, Row({Value(i), Value(i % 20)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 4000; ++i) {
+      const int64_t d2_k = i % 20;
+      const int64_t d1_k = (d2_k == 3) ? (i % 10) : (i % 2000);
+      ASSERT_SUCCESS(
+          fact_->Insert(w.txn_, Row({Value(d1_k), Value(d2_k), Value(i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.txn_.PreCommit());
+  }
+
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 4000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 2000));
+  Plan d2_scan =
+      std::make_shared<FullScanPlan>(*d2_, MakeStats(d2_->GetSchema(), 20));
+  Expression flag_eq = BinaryExpressionExp(
+      ColumnValueExp("flag"), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  Plan d2_sel = std::make_shared<SelectionPlan>(
+      d2_scan, flag_eq, MakeStats(d2_->GetSchema(), 1));
+
+  Plan join1 = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d2_k")}, d2_sel,
+      std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan join2 = std::make_shared<ProductPlan>(
+      join1, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(join2, ctx));
+    size_t fwd_idx = graph.stages.size();
+    size_t bwd_idx = graph.stages.size();
+    for (size_t i = 0; i < graph.stages.size(); ++i) {
+      const std::string& name = graph.stages[i].name;
+      if (name.starts_with("RptTransferBuildBwd")) {
+        bwd_idx = std::min(bwd_idx, i);
+      } else if (name.starts_with("RptTransferBuild")) {
+        fwd_idx = std::min(fwd_idx, i);
+      }
+    }
+    EXPECT_LT(fwd_idx, graph.stages.size())
+        << "Expected standalone Forward stage feeding Backward source";
+    EXPECT_LT(bwd_idx, graph.stages.size())
+        << "Expected standalone Backward stage RptTransferBuildBwd";
+    EXPECT_LT(fwd_idx, bwd_idx)
+        << "Forward stage must precede Backward stage";
+  }
+  {
+    ResetRuntimeFilterPushdownTelemetry();
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(join2, ctx));
+    const std::vector<Row> with_bwd = Drain(exec.get());
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(with_bwd.size(), 200U);
+    const auto telemetry = GetRuntimeFilterPushdownTelemetry();
+    uint64_t total_rejected = 0;
+    for (const auto& rec : telemetry) {
+      total_rejected += rec.rejected_rows;
+    }
+    // Both fact (~3800 rejected) and d1 (~1990 rejected) should be pruned.
+    EXPECT_GT(total_rejected, 5000U);
+
+    std::vector<Row> without_bwd;
+    {
+      ScopedDisableRptBackward disable_bwd;
+      ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph_no_bwd,
+                            PipelineLowering::Lower(join2, ctx));
+      for (const PipelineStage& stage : graph_no_bwd.stages) {
+        EXPECT_FALSE(stage.name.starts_with("RptTransferBuildBwd"))
+            << stage.name;
+      }
+      ASSIGN_OR_ASSERT_FAIL(Executor, exec_no_bwd,
+                            PipelineLowering::LowerToExecutor(join2, ctx));
+      without_bwd = Drain(exec_no_bwd.get());
+      EXPECT_EQ(exec_no_bwd->GetStatus(), Status::kSuccess);
+    }
+    EXPECT_EQ(SortedText(with_bwd), SortedText(without_bwd));
+
+    std::vector<Row> without_rpt;
+    {
+      ScopedDisableRpt disable_rpt;
+      ASSIGN_OR_ASSERT_FAIL(Executor, exec_off,
+                            PipelineLowering::LowerToExecutor(join2, ctx));
+      without_rpt = Drain(exec_off.get());
+      EXPECT_EQ(exec_off->GetStatus(), Status::kSuccess);
+    }
+    EXPECT_EQ(SortedText(with_bwd), SortedText(without_rpt));
+  }
+  EXPECT_SUCCESS(ctx.Abort());
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end SQL equivalence & pruning telemetry tests (RPT on vs off).
+// ---------------------------------------------------------------------------
+
+class RptEndToEndSqlTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    prefix_ = "rpt_e2e_test-" + RandomString();
+    database_ = Database::Create(prefix_).MoveValue();
+    TransactionContext setup = database_->BeginContext();
+
+    // 3-table INT64 snowflake: d2 (100 rows, 3 match flag=1) -> d1 (1000 rows)
+    // -> fact (12000 rows), with NULLs and duplicates on every level.
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, d2,
+        database_->CreateTable(
+            setup, Schema("d2", {Column("id", ValueType::kInt64),
+                                 Column("flag", ValueType::kInt64),
+                                 Column("code", ValueType::kVarChar)})));
+    for (int64_t i = 0; i < 100; ++i) {
+      const int64_t flag = (i == 5 || i == 17 || i == 42) ? 1 : 0;
+      ASSERT_SUCCESS(
+          d2.Insert(setup.txn_, Row({Value(i), Value(flag),
+                                     Value("c" + std::to_string(i))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        d2.Insert(setup.txn_, Row({Value(), Value(int64_t{1}), Value()}))
+            .GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, d1,
+        database_->CreateTable(
+            setup, Schema("d1", {Column("id", ValueType::kInt64),
+                                 Column("d2_id", ValueType::kInt64),
+                                 Column("code", ValueType::kVarChar)})));
+    for (int64_t i = 0; i < 1000; ++i) {
+      const Value d2_id = (i % 50 == 0) ? Value() : Value(i % 100);
+      const Value code =
+          (i % 50 == 0) ? Value() : Value("c" + std::to_string(i % 100));
+      ASSERT_SUCCESS(
+          d1.Insert(setup.txn_, Row({Value(i), d2_id, code})).GetStatus());
+    }
+    // Duplicate d1.id to verify multi-match semantics.
+    ASSERT_SUCCESS(
+        d1.Insert(setup.txn_,
+                  Row({Value(int64_t{5}), Value(int64_t{5}), Value("c5")}))
+            .GetStatus());
+
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        database_->CreateTable(
+            setup, Schema("fact", {Column("d1_id", ValueType::kInt64),
+                                   Column("code", ValueType::kVarChar),
+                                   Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 12000; ++i) {
+      const Value d1_id = (i % 97 == 0) ? Value() : Value(i % 1000);
+      const Value code =
+          (i % 97 == 0) ? Value() : Value("c" + std::to_string(i % 100));
+      ASSERT_SUCCESS(
+          fact.Insert(setup.txn_, Row({d1_id, code, Value(i % 17)}))
+              .GetStatus());
+    }
+
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+    std::vector<Row> analyzed;
+    ASSERT_SUCCESS(Run("ANALYZE", &analyzed));
+  }
+
+  void TearDown() override { database_->DeleteAll(); }
+
+  Status Run(std::string_view sql, std::vector<Row>* rows) {
+    TransactionContext context = database_->BeginContext();
+    SqlEngine engine(*database_);
+    StatusOr<Executor> prepared = engine.Prepare(context, sql);
+    if (!prepared.HasValue()) {
+      EXPECT_SUCCESS(context.Abort());
+      return prepared.GetStatus();
+    }
+    *rows = Drain(prepared.Value().get());
+    if (prepared.Value()->GetStatus() != Status::kSuccess) {
+      const Status status = prepared.Value()->GetStatus();
+      EXPECT_SUCCESS(context.Abort());
+      return status;
+    }
+    return context.PreCommit();
+  }
+
+  std::vector<Row> RunAndAssertMatchesDisabledRpt(std::string_view sql) {
+    std::vector<Row> with_rpt;
+    EXPECT_SUCCESS(Run(sql, &with_rpt));
+    std::vector<Row> without_bwd;
+    {
+      ScopedDisableRptBackward disable_bwd;
+      EXPECT_SUCCESS(Run(sql, &without_bwd));
+    }
+    EXPECT_EQ(SortedText(with_rpt), SortedText(without_bwd))
+        << "SQL (vs no-bwd): " << sql;
+    std::vector<Row> without_rpt;
+    {
+      ScopedDisableRpt disable_rpt;
+      EXPECT_SUCCESS(Run(sql, &without_rpt));
+    }
+    EXPECT_EQ(SortedText(with_rpt), SortedText(without_rpt)) << "SQL: " << sql;
+    return with_rpt;
+  }
+
+  std::string prefix_;
+  std::unique_ptr<Database> database_;
+};
+
+TEST_F(RptEndToEndSqlTest, SnowflakeTwoHopInt64MatchesAndPrunes) {
+  const std::vector<Row> rows = RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*), SUM(f.v) "
+      "FROM fact f "
+      "JOIN d1 ON f.d1_id = d1.id "
+      "JOIN d2 ON d1.d2_id = d2.id "
+      "WHERE d2.flag = 1");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_GT(rows[0][0].value.int_value, 0);
+
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT f.d1_id, d2.id, f.v "
+      "FROM fact f "
+      "JOIN d1 ON f.d1_id = d1.id "
+      "JOIN d2 ON d1.d2_id = d2.id "
+      "WHERE d2.flag = 1 "
+      "ORDER BY f.d1_id, f.v "
+      "LIMIT 25");
+}
+
+TEST_F(RptEndToEndSqlTest, SnowflakeTwoHopVarcharAndCompositeKeys) {
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT d2.code, COUNT(*), SUM(f.v) "
+      "FROM fact f "
+      "JOIN d1 ON f.d1_id = d1.id AND f.code = d1.code "
+      "JOIN d2 ON d1.d2_id = d2.id AND d1.code = d2.code "
+      "WHERE d2.flag = 1 "
+      "GROUP BY d2.code "
+      "ORDER BY d2.code");
+
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*) "
+      "FROM fact f "
+      "JOIN d1 ON f.code = d1.code "
+      "JOIN d2 ON d1.code = d2.code "
+      "WHERE d2.flag = 1");
+}
+
+TEST_F(RptEndToEndSqlTest, OuterSemiAntiAndNullSafeInMultiTableQueries) {
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*), SUM(f.v) "
+      "FROM fact f "
+      "LEFT JOIN d1 ON f.d1_id = d1.id "
+      "LEFT JOIN d2 ON d1.d2_id = d2.id AND d2.flag = 1");
+
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*) "
+      "FROM fact f "
+      "WHERE f.d1_id IN ("
+      "  SELECT d1.id FROM d1 JOIN d2 ON d1.d2_id = d2.id WHERE d2.flag = 1"
+      ")");
+
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*) "
+      "FROM fact f "
+      "WHERE f.d1_id NOT IN ("
+      "  SELECT d1.id FROM d1 JOIN d2 ON d1.d2_id = d2.id "
+      "  WHERE d2.flag = 1 AND d1.id IS NOT NULL"
+      ")");
+
+  RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*) "
+      "FROM d1 "
+      "JOIN d2 ON d1.d2_id IS NOT DISTINCT FROM d2.id "
+      "WHERE d2.flag = 1");
+}
+
+}  // namespace
+}  // namespace tinylamb

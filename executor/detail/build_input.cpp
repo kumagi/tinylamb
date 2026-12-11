@@ -46,8 +46,10 @@
 #include "executor/detail/fused_grouped_join.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/relational_rpt_transfer.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/scan_tuple_filter.hpp"
+#include "executor/detail/split_join.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -3393,6 +3395,72 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       }
     }
   }
+  const bool fusion_columnar_rpt = fusion != nullptr && fusion->eligible &&
+                                   plain_inner_sources && !selects_star &&
+                                   join_residual.empty();
+  const bool allow_col_rpt = (columnar_output || fusion_columnar_rpt) &&
+                             !has_nested_join && !has_ordered_join;
+  std::vector<bool> can_reuse_rpt(relations.size(), false);
+  const bool has_scoped_extra_rfs =
+      context.execution_runtime() != nullptr &&
+      !context.execution_runtime()->scoped_extra_table_rfs.empty();
+  for (size_t i = 0; i < relations.size(); ++i) {
+    if (!base_sources[i] || deferred_derived[i] || loaded[i] ||
+        statement.Sources()[i].sample.has_value() ||
+        !post_load_exists_predicates[i].empty() ||
+        InputTupleFilter(statement, fusion, i) != nullptr ||
+        pushed_projection != nullptr || has_scoped_extra_rfs ||
+        projections[i].empty()) {
+      continue;
+    }
+    if (!pk_absorption_disabled && local_predicates[i].empty() &&
+        projections[i].size() == 2) {
+      continue;
+    }
+    if (fusion != nullptr && fusion->eligible &&
+        (is_large_fact(i) || estimated_rows[i] >= 32768)) {
+      continue;
+    }
+    if (context.execution_runtime() != nullptr) {
+      const auto& filters = context.execution_runtime()->table_key_filters;
+      const auto stored =
+          filters.find(TableKeyFilterKey(statement.Sources()[i]));
+      if (stored != filters.end() && stored->second.OwnedBy(statement) &&
+          !stored->second.empty()) {
+        continue;
+      }
+    }
+    can_reuse_rpt[i] = true;
+  }
+  ASSIGN_OR_RETURN(
+      RelationalRptTransferResult, rpt_transfer,
+      RunRelationalRptTransfer(
+          context, statement, outer, ctes, relations, base_sources,
+          deferred_derived, loaded, estimated_rows, projections, can_reuse_rpt,
+          allow_col_rpt, local_predicates, predicates,
+          fusion != nullptr && fusion->eligible));
+  if (rpt_transfer.empty_short_circuit) {
+    Relation empty(context.execution_runtime());
+    empty.schema = std::move(empty_input_schema);
+    *where_fully_applied = true;
+    if (pushed_projection_applied != nullptr) {
+      *pushed_projection_applied = false;
+    }
+    if (auto* runtime = context.execution_runtime()) {
+      runtime->empty_build_short_circuit = true;
+      runtime->planning_ms += ElapsedMs(planning_begin);
+    }
+    return empty;
+  }
+  for (size_t i = 0;
+       i < rpt_transfer.reused_relations.size() && i < relations.size(); ++i) {
+    if (rpt_transfer.reused_relations[i].has_value() && !loaded[i]) {
+      relations[i] = std::move(*rpt_transfer.reused_relations[i]);
+      loaded[i] = true;
+      RETURN_IF_FAIL(relations[i].GetStatus());
+      propagate_small_domain(i);
+    }
+  }
   for (size_t position = 0; position < load_order.size(); ++position) {
     for (size_t i = 0; i < selective.size(); ++i) {
       selective[i] = static_cast<uint8_t>(selective_source(i));
@@ -5123,6 +5191,56 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
         }
       }
     }
+    if (direct_base_scan && idx < rpt_transfer.filters_per_source.size() &&
+        !rpt_transfer.filters_per_source[idx].empty()) {
+      const auto& proj = projections[idx];
+      for (const RelationalRptFilter& rf : rpt_transfer.filters_per_source[idx]) {
+        if (!rf.group || rf.group->empty()) {
+          continue;
+        }
+        slot_t target_col = rf.full_col;
+        if (!proj.empty()) {
+          const auto pit = std::ranges::find(proj, rf.full_col);
+          if (pit == proj.end()) {
+            continue;
+          }
+          target_col = static_cast<slot_t>(std::distance(proj.begin(), pit));
+        }
+        // Deduplicate per projected column: replace only if strictly more
+        // selective so binding.extra is never bloated with duplicate columns.
+        bool matched_existing = false;
+        if (binding.enabled() && binding.column == target_col) {
+          matched_existing = true;
+          if (rf.group->DistinctKeys() < binding.group->DistinctKeys()) {
+            binding.group = rf.group;
+            binding.type = rf.type;
+          }
+        } else {
+          for (ScanRuntimeFilter& ext : binding.extra) {
+            if (ext.column == target_col) {
+              matched_existing = true;
+              if (rf.group->DistinctKeys() < ext.group->DistinctKeys()) {
+                ext.group = rf.group;
+                ext.type = rf.type;
+              }
+              break;
+            }
+          }
+        }
+        if (!matched_existing) {
+          ScanRuntimeFilter injected{
+              .group = rf.group,
+              .column = target_col,
+              .type = rf.type,
+          };
+          if (!binding.enabled()) {
+            binding = std::move(injected);
+          } else if (binding.extra.size() < 7) {
+            binding.extra.push_back(std::move(injected));
+          }
+        }
+      }
+    }
     const std::vector<Expression>* load_preds_ptr = &local_predicates[idx];
     std::vector<Expression> filtered_local_preds;
     if (direct_base_scan && exact_in_source_expr != nullptr &&
@@ -5467,6 +5585,7 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
                     allow_col || allow_star_fact_col,
                     allow_pushed ? pushed_projection : nullptr,
                     allow_pushed ? &call_pushed_applied : nullptr)));
+
     relations[idx] = std::move(loaded_rel);
     loaded[idx] = true;
     // The ordered outer/USING path returned above. A newly filtered empty
@@ -7514,6 +7633,20 @@ run_zero_payload_first:
           break;
         }
       }
+    }
+  }
+
+  // VLDB'26 SplitJoin: execute cyclic 3-cliques (triangles) with light/heavy
+  // degree splitting over flat CSR indexes to avoid O(N^2) pairwise blowup.
+  if (!star_joined && all_inner_equi_sources && non_absorbed_count >= 3 &&
+      !deferred_probe_rel.has_value() && IsSplitJoinEnabled()) {
+    ASSIGN_OR_RETURN(
+        std::optional<Relation>, split_joined,
+        TryCyclicSplitJoin(context, relations, absorbed, predicates,
+                           join_residual, all_inner_equi_sources,
+                           non_absorbed_count));
+    if (split_joined.has_value()) {
+      star_joined = std::move(*split_joined);
     }
   }
 

@@ -2911,11 +2911,121 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
         const size_t cw = std::min(workers, std::max<size_t>(1, nchunks));
         const bool want_sum = !sum_ais.empty();
         const bool want_val_agg = want_sum || !count_val_ais.empty();
+
+        // Check whether any chunk's value column can contain NULLs, and prove
+        // whether 64-bit SUM accumulation is guaranteed overflow-free across
+        // the entire query (`sum(|v * w|) <= INT64_MAX`).
+        bool any_val_has_null = false;
+        bool use_slots64 = !want_sum;
+        uint64_t sum_abs_lim = 0;
+        if (want_val_agg && val_col.has_value()) {
+          for (const ColumnarChunk& ch : chunks) {
+            if (ch.rows == 0) {
+              continue;
+            }
+            const ColumnarColumn& vc = ch.columns[*val_col];
+            if (vc.has_null ||
+                (vc.encoding == ColumnarColumn::Encoding::kConstant &&
+                 vc.const_is_null)) {
+              any_val_has_null = true;
+              break;
+            }
+          }
+        }
+        if (want_sum && val_col.has_value()) {
+          uint64_t max_weight = 0;
+          for (const uint64_t w : collapsed_cnt) {
+            if (w > max_weight) {
+              max_weight = w;
+            }
+          }
+          __extension__ using U128 = unsigned __int128;
+          const U128 denom =
+              static_cast<U128>(max_weight) * static_cast<U128>(total_probe);
+          if (max_weight == 0) {
+            use_slots64 = true;
+          } else if (denom > 0 && denom <= static_cast<U128>(INT64_MAX)) {
+            const uint64_t safe_abs =
+                static_cast<uint64_t>(static_cast<U128>(INT64_MAX) / denom);
+            const uint64_t max_safe_cap =
+                static_cast<uint64_t>(INT64_MAX) / 2U;
+            sum_abs_lim = std::min(safe_abs, max_safe_cap);
+            auto abs_fits = [lim = sum_abs_lim](int64_t v) noexcept -> bool {
+              if (v == INT64_MIN) {
+                return false;
+              }
+              const uint64_t av = static_cast<uint64_t>(v < 0 ? -v : v);
+              return av <= lim;
+            };
+            bool all_safe = true;
+            for (const ColumnarChunk& ch : chunks) {
+              if (ch.rows == 0) {
+                continue;
+              }
+              const ColumnarColumn& vc = ch.columns[*val_col];
+              switch (vc.encoding) {
+                case ColumnarColumn::Encoding::kConstant:
+                  if (!vc.const_is_null && !abs_fits(vc.const_int)) {
+                    all_safe = false;
+                  }
+                  break;
+                case ColumnarColumn::Encoding::kFrameOfReference: {
+                  if (vc.for_width == 8) {
+                    // Checked in-loop by JIT via `sum_check_bound` (zero extra pass).
+                    break;
+                  }
+                  const uint64_t span =
+                      (vc.for_width == 0)
+                          ? 0ULL
+                          : (vc.for_width == 1)
+                                ? 255ULL
+                                : (vc.for_width == 2) ? 65535ULL : 4294967295ULL;
+                  __extension__ using I128 = __int128;
+                  const I128 lo = static_cast<I128>(vc.for_base);
+                  const I128 hi = lo + static_cast<I128>(span);
+                  const I128 lim128 = static_cast<I128>(sum_abs_lim);
+                  if (lo < -lim128 || hi > lim128) {
+                    all_safe = false;
+                  }
+                  break;
+                }
+                case ColumnarColumn::Encoding::kDictionary: {
+                  for (const int64_t v : vc.dict->IntEntries()) {
+                    if (!abs_fits(v)) {
+                      all_safe = false;
+                      break;
+                    }
+                  }
+                  break;
+                }
+                case ColumnarColumn::Encoding::kFlat:
+                  // Checked in-loop by JIT via `sum_check_bound` (zero extra pass).
+                  break;
+                default:
+                  all_safe = false;
+                  break;
+              }
+              if (!all_safe) {
+                break;
+              }
+            }
+            use_slots64 = all_safe;
+          }
+        }
+
+        using Slot64 = PaxCompressedJit::CollapsedProbeAggSlot64;
+        const bool need_track_agg_count = want_val_agg && any_val_has_null;
         std::atomic<bool> jit_b_fallback{false};
 
         RETURN_IF_FAIL(RunParallelTasks(cw, [&](size_t w) {
           WorkerLocal& wl = locals[w];
-          std::vector<Slot> local_slots(total_slots);
+          std::vector<Slot> local_slots;
+          std::vector<Slot64> local_slots64;
+          if (use_slots64) {
+            local_slots64.resize(total_slots);
+          } else {
+            local_slots.resize(total_slots);
+          }
           std::vector<uint32_t> flat_sids;
           const size_t cb = (nchunks * w) / cw;
           const size_t ce = (nchunks * (w + 1)) / cw;
@@ -2933,7 +3043,11 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             Spec spec;
             Args args;
             args.row_count = ch.rows;
-            args.slots = local_slots.data();
+            if (use_slots64) {
+              args.slots64 = local_slots64.data();
+            } else {
+              args.slots = local_slots.data();
+            }
 
             // Join key column (dictionary or flat VarChar -> L1 sid buffer).
             if (jc.encoding == ColumnarColumn::Encoding::kDictionary) {
@@ -2952,6 +3066,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                 spec.join_has_null_bitmap = false;
                 args.join_codes = jc.dict_codes.data();
               }
+              spec.assume_join_codes_in_bounds = !jc.has_null;
               args.dict_weights = join_dict_weights[jdi].data();
               args.join_dict_n =
                   static_cast<uint32_t>(join_dict_weights[jdi].size());
@@ -2999,6 +3114,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               spec.join_code_enc = CodeEnc::kU32Vec;
               spec.join_has_null = true;
               spec.join_has_null_bitmap = false;
+              spec.assume_join_codes_in_bounds = false;
               args.join_codes = flat_sids.data();
               args.dict_weights = collapsed_cnt.data();
               args.join_dict_n = static_cast<uint32_t>(collapsed_cnt.size());
@@ -3020,6 +3136,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               args.group_codes = gc.dict_codes.data();
             }
             spec.group_has_remap = need_group_remap;
+            spec.assume_group_codes_in_bounds = !gc.has_null;
             args.group_remap =
                 need_group_remap ? gk_remaps[gdi].data() : nullptr;
             args.group_dict_n = static_cast<uint32_t>(
@@ -3030,8 +3147,10 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             // Always track count_star so we detect active groups & matched rows.
             spec.has_count_star = true;
             spec.has_sum = want_sum;
-            spec.track_agg_count = want_val_agg;
+            spec.track_agg_count = need_track_agg_count;
+            spec.sum_needs_i128 = !use_slots64;
             spec.prefetch_dist = (ch.rows >= 32) ? 16U : 0U;
+            uint8_t chunk_overflow = 0;
 
             if (want_val_agg && val_col.has_value()) {
               const ColumnarColumn& vc = ch.columns[*val_col];
@@ -3039,16 +3158,23 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                 case ColumnarColumn::Encoding::kFlat:
                   spec.val_enc = ValEnc::kFlatI64;
                   spec.val_has_null = vc.has_null;
+                  spec.sum_check_bound = (use_slots64 && want_sum);
                   args.val_data = vc.ints.data();
                   args.val_nulls = vc.has_null ? vc.nulls.data() : nullptr;
+                  args.sum_abs_lim = sum_abs_lim;
+                  args.out_overflow = &chunk_overflow;
                   break;
                 case ColumnarColumn::Encoding::kFrameOfReference:
                   spec.val_enc = ValEnc::kForI64;
                   spec.val_for_width = vc.for_width;
                   spec.val_has_null = vc.has_null;
+                  spec.sum_check_bound =
+                      (use_slots64 && want_sum && vc.for_width == 8);
                   args.val_data = vc.for_bytes;
                   args.val_nulls = vc.has_null ? vc.borrowed_nulls : nullptr;
                   args.val_for_base_or_const = vc.for_base;
+                  args.sum_abs_lim = sum_abs_lim;
+                  args.out_overflow = &chunk_overflow;
                   break;
                 case ColumnarColumn::Encoding::kDictionary: {
                   const auto vints = vc.dict->IntEntries();
@@ -3087,7 +3213,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
               }
             }
 
-            if (!PaxCompressedJit::CollapsedProbeAggChunk(spec, args)) {
+            if (!PaxCompressedJit::CollapsedProbeAggChunk(spec, args) ||
+                chunk_overflow != 0) {
               jit_b_fallback.store(true, std::memory_order_relaxed);
               return;
             }
@@ -3100,11 +3227,17 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           // Materialize non-empty direct slots into WorkerLocal for standard
           // merge + FinishAggSlot + projection emission.
           for (size_t gid = 0; gid < total_slots; ++gid) {
-            const Slot& sl = local_slots[gid];
-            if (sl.count_star == 0) {
+            const uint64_t cs = use_slots64 ? local_slots64[gid].count_star
+                                            : local_slots[gid].count_star;
+            if (cs == 0) {
               continue;
             }
-            wl.matched_comparisons += sl.count_star;
+            const uint64_t ac =
+                need_track_agg_count
+                    ? (use_slots64 ? local_slots64[gid].agg_count
+                                   : local_slots[gid].agg_count)
+                    : cs;
+            wl.matched_comparisons += cs;
             const size_t local_gi = wl.group_keys.size();
             if (gid == null_gid) {
               wl.group_keys.push_back({Value()});
@@ -3118,18 +3251,28 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
             }
             AggSlotState* dst = wl.flat_group_aggs.data() + (local_gi * n_aggs);
             for (const slot_t ai : count_star_ais) {
-              dst[ai].count = sl.count_star;
+              dst[ai].count = cs;
             }
             for (const slot_t ai : count_val_ais) {
-              dst[ai].count = sl.agg_count;
+              dst[ai].count = ac;
             }
             for (const slot_t ai : sum_ais) {
-              if (sl.agg_count > 0) {
+              if (ac > 0) {
                 dst[ai].numeric_mode = 1;
-                dst[ai].count = sl.agg_count;
-                dst[ai].sum_i128 = static_cast<platform::Int128>(sl.sum_i128);
-                dst[ai].pos_i128 = static_cast<platform::Int128>(sl.pos_i128);
-                dst[ai].neg_i128 = static_cast<platform::Int128>(sl.neg_i128);
+                dst[ai].count = ac;
+                if (use_slots64) {
+                  const int64_t s64 = local_slots64[gid].sum_i64;
+                  dst[ai].sum_i128 = static_cast<platform::Int128>(s64);
+                  dst[ai].pos_i128 =
+                      s64 > 0 ? static_cast<platform::Int128>(s64) : 0;
+                  dst[ai].neg_i128 =
+                      s64 < 0 ? static_cast<platform::Int128>(s64) : 0;
+                } else {
+                  const Slot& sl = local_slots[gid];
+                  dst[ai].sum_i128 = static_cast<platform::Int128>(sl.sum_i128);
+                  dst[ai].pos_i128 = static_cast<platform::Int128>(sl.pos_i128);
+                  dst[ai].neg_i128 = static_cast<platform::Int128>(sl.neg_i128);
+                }
               }
             }
           }
@@ -8655,6 +8798,70 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     return std::optional<Relation>(empty_or.MoveValue());
   }
 
+  // Prove per-aggregate 64-bit AoS eligibility (omits i128 + pos_i/neg_i +
+  // sign branch) and `seen` elision (any COUNT(*) or NOT NULL agg column's
+  // cnt > 0 is equivalent to seen != 0) using table-level column synopses.
+  uint64_t active_total_rows = 0;
+  if (use_tlcs) {
+    active_total_rows = fact_tlcs->TotalRows();
+  } else {
+    for (uint32_t b : active_blocks) {
+      active_total_rows += fact_store->blocks[b].row_count;
+    }
+  }
+  std::array<bool, kMaxStarAggs> agg_use_i64_aos{};
+  size_t seen_via_agg = SIZE_MAX;
+  for (size_t ai = 0; ai < n_aggs; ++ai) {
+    if (pax_agg_kind[ai] == 0) {
+      if (seen_via_agg == SIZE_MAX) {
+        seen_via_agg = ai;
+      }
+      continue;
+    }
+    const slot_t acol = agg_fact_cols[ai];
+    bool has_syn = false;
+    bool syn_has_null = true;
+    int64_t syn_min = std::numeric_limits<int64_t>::max();
+    int64_t syn_max = std::numeric_limits<int64_t>::min();
+    if (use_tlcs) {
+      if (fact_tlcs->HasColumnSynopses() &&
+          acol < fact_tlcs->ColumnSynopses().size()) {
+        const auto& syn = fact_tlcs->ColumnSynopses()[acol];
+        has_syn = true;
+        syn_has_null = syn.has_null;
+        syn_min = syn.min_int;
+        syn_max = syn.max_int;
+      }
+    } else if (acol < fact_store->column_min_int.size() &&
+               acol < fact_store->column_max_int.size() &&
+               acol < fact_store->column_has_null.size()) {
+      has_syn = true;
+      syn_has_null = (fact_store->column_has_null[acol] != 0);
+      syn_min = fact_store->column_min_int[acol];
+      syn_max = fact_store->column_max_int[acol];
+    }
+    if (has_syn && !syn_has_null && seen_via_agg == SIZE_MAX) {
+      seen_via_agg = ai;
+    }
+    if (pax_agg_kind[ai] == 2 && has_syn && syn_min <= syn_max) {
+      const platform::Int128 abs_min =
+          (syn_min < 0) ? -static_cast<platform::Int128>(syn_min)
+                        : static_cast<platform::Int128>(syn_min);
+      const platform::Int128 abs_max =
+          (syn_max < 0) ? -static_cast<platform::Int128>(syn_max)
+                        : static_cast<platform::Int128>(syn_max);
+      const platform::Int128 max_abs = std::max(abs_min, abs_max);
+      const platform::Int128 limit =
+          (agg_kinds[ai] == SimpleAggKind::kAvg)
+              ? (platform::Int128{1} << 53)
+              : static_cast<platform::Int128>(
+                    std::numeric_limits<int64_t>::max());
+      if (static_cast<platform::Int128>(active_total_rows) * max_abs <= limit) {
+        agg_use_i64_aos[ai] = true;
+      }
+    }
+  }
+
   const size_t workers = ParallelWorkerCount(active_blocks.size());
   struct WorkerAgg {
     std::vector<uint8_t> seen;
@@ -8662,6 +8869,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     std::array<std::vector<__int128>, kMaxStarAggs> sum_i;
     std::array<std::vector<__int128>, kMaxStarAggs> pos_i;
     std::array<std::vector<__int128>, kMaxStarAggs> neg_i;
+    std::array<std::vector<PaxCompressedJit::Star2DimAggState::CntSumI64>,
+               kMaxStarAggs>
+        cnt_sum_i64;
     std::array<std::vector<double>, kMaxStarAggs> sum_d;
     uint64_t matched{0};
   };
@@ -8704,10 +8914,17 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     // Parallelize accumulator allocation + zero-fill across workers (avoids
     // ~12ms serial page-fault storm on high-group queries like DS_Q07 51K).
     WorkerAgg& wl = locals[w];
-    wl.seen.assign(dense_total_groups, 0);
     PaxCompressedJit::Star2DimAggState st;
-    st.seen = wl.seen.data();
+    if (seen_via_agg == SIZE_MAX) {
+      wl.seen.assign(dense_total_groups, 0);
+      st.seen = wl.seen.data();
+    }
     for (size_t ai = 0; ai < n_aggs; ++ai) {
+      if (agg_use_i64_aos[ai]) {
+        wl.cnt_sum_i64[ai].assign(dense_total_groups, {});
+        st.cnt_sum_i64[ai] = wl.cnt_sum_i64[ai].data();
+        continue;
+      }
       wl.cnt[ai].assign(dense_total_groups, 0);
       st.cnt[ai] = wl.cnt[ai].data();
       if (pax_agg_kind[ai] == 2) {
@@ -9023,10 +9240,21 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
       std::array<AggSlotState, kMaxStarAggs> merged{};
       std::array<size_t, kMaxStarDims> dim_codes{};
       size_t out_groups = 0;
+      auto worker_has_group = [&](const WorkerAgg& wl, size_t gid) -> bool {
+        if (seen_via_agg != SIZE_MAX) {
+          if (agg_use_i64_aos[seen_via_agg]) {
+            return !wl.cnt_sum_i64[seen_via_agg].empty() &&
+                   wl.cnt_sum_i64[seen_via_agg][gid].cnt != 0U;
+          }
+          return !wl.cnt[seen_via_agg].empty() &&
+                 wl.cnt[seen_via_agg][gid] != 0U;
+        }
+        return !wl.seen.empty() && wl.seen[gid] != 0U;
+      };
       for (size_t gid = 0; gid < dense_total_groups; ++gid) {
         bool any = false;
         for (const auto& wl : locals) {
-          if (!wl.seen.empty() && wl.seen[gid] != 0U) {
+          if (worker_has_group(wl, gid)) {
             any = true;
             break;
           }
@@ -9038,20 +9266,29 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
           merged[ai] = AggSlotState{};
         }
         for (const auto& wl : locals) {
-          if (wl.seen.empty() || wl.seen[gid] == 0U) {
+          if (!worker_has_group(wl, gid)) {
             continue;
           }
           for (size_t ai = 0; ai < n_aggs; ++ai) {
             AggSlotState part;
-            part.count = wl.cnt[ai][gid];
-            if (pax_agg_kind[ai] == 2 && part.count > 0) {
-              part.numeric_mode = 1;
-              part.sum_i128 = wl.sum_i[ai][gid];
-              part.pos_i128 = wl.pos_i[ai][gid];
-              part.neg_i128 = wl.neg_i[ai][gid];
-            } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
-              part.numeric_mode = 2;
-              part.sum_dbl = wl.sum_d[ai][gid];
+            if (agg_use_i64_aos[ai]) {
+              const auto& cs = wl.cnt_sum_i64[ai][gid];
+              part.count = cs.cnt;
+              if (part.count > 0) {
+                part.numeric_mode = 1;
+                part.sum_i128 = static_cast<platform::Int128>(cs.sum);
+              }
+            } else {
+              part.count = wl.cnt[ai][gid];
+              if (pax_agg_kind[ai] == 2 && part.count > 0) {
+                part.numeric_mode = 1;
+                part.sum_i128 = wl.sum_i[ai][gid];
+                part.pos_i128 = wl.pos_i[ai][gid];
+                part.neg_i128 = wl.neg_i[ai][gid];
+              } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
+                part.numeric_mode = 2;
+                part.sum_dbl = wl.sum_d[ai][gid];
+              }
             }
             if (!MergeAggSlot(&merged[ai], part, agg_kinds[ai], 1)) {
               return std::optional<Relation>{};
@@ -9126,10 +9363,20 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
 
   std::vector<Row> final_rep_rows;
   std::vector<std::vector<AggSlotState>> final_group_aggs;
+  auto worker_has_group_rep = [&](const WorkerAgg& wl, size_t gid) -> bool {
+    if (seen_via_agg != SIZE_MAX) {
+      if (agg_use_i64_aos[seen_via_agg]) {
+        return !wl.cnt_sum_i64[seen_via_agg].empty() &&
+               wl.cnt_sum_i64[seen_via_agg][gid].cnt != 0U;
+      }
+      return !wl.cnt[seen_via_agg].empty() && wl.cnt[seen_via_agg][gid] != 0U;
+    }
+    return !wl.seen.empty() && wl.seen[gid] != 0U;
+  };
   for (size_t gid = 0; gid < dense_total_groups; ++gid) {
     bool any = false;
     for (const auto& wl : locals) {
-      if (!wl.seen.empty() && wl.seen[gid] != 0U) {
+      if (worker_has_group_rep(wl, gid)) {
         any = true;
         break;
       }
@@ -9139,20 +9386,29 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
     }
     std::vector<AggSlotState> merged(n_aggs);
     for (const auto& wl : locals) {
-      if (wl.seen.empty() || wl.seen[gid] == 0U) {
+      if (!worker_has_group_rep(wl, gid)) {
         continue;
       }
       for (size_t ai = 0; ai < n_aggs; ++ai) {
         AggSlotState part;
-        part.count = wl.cnt[ai][gid];
-        if (pax_agg_kind[ai] == 2 && part.count > 0) {
-          part.numeric_mode = 1;
-          part.sum_i128 = wl.sum_i[ai][gid];
-          part.pos_i128 = wl.pos_i[ai][gid];
-          part.neg_i128 = wl.neg_i[ai][gid];
-        } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
-          part.numeric_mode = 2;
-          part.sum_dbl = wl.sum_d[ai][gid];
+        if (agg_use_i64_aos[ai]) {
+          const auto& cs = wl.cnt_sum_i64[ai][gid];
+          part.count = cs.cnt;
+          if (part.count > 0) {
+            part.numeric_mode = 1;
+            part.sum_i128 = static_cast<platform::Int128>(cs.sum);
+          }
+        } else {
+          part.count = wl.cnt[ai][gid];
+          if (pax_agg_kind[ai] == 2 && part.count > 0) {
+            part.numeric_mode = 1;
+            part.sum_i128 = wl.sum_i[ai][gid];
+            part.pos_i128 = wl.pos_i[ai][gid];
+            part.neg_i128 = wl.neg_i[ai][gid];
+          } else if (pax_agg_kind[ai] == 3 && part.count > 0) {
+            part.numeric_mode = 2;
+            part.sum_dbl = wl.sum_d[ai][gid];
+          }
         }
         if (!MergeAggSlot(&merged[ai], part, agg_kinds[ai], 1)) {
           return std::optional<Relation>{};
