@@ -1642,6 +1642,10 @@ StatusOr<Value> TryEvaluate(  // NOLINT(misc-no-recursion)
       ASSIGN_OR_RETURN(
           Value, test,
           (TryEvaluate(value.child_, scope, aggregates, context, ctes)));
+      if (std::optional<Value> fast = value.TryFastProbe(test);
+          fast.has_value()) {
+        return std::move(*fast);
+      }
 
       bool found = false;
       bool saw_null = !value.list_.empty() && test.IsNull();
