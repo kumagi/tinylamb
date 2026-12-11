@@ -2586,8 +2586,9 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
     const slot_t gk_col = *direct_group_probe_cols[0];
     const Column& gk_schema_col = probe_rel.schema.GetColumn(gk_col);
     const ValueType gk_type = gk_schema_col.Type();
-    bool eligible = (gk_type == ValueType::kVarChar) ||
-                    (gk_type == ValueType::kInt64 && !gk_schema_col.IsUnsigned());
+    bool eligible =
+        (gk_type == ValueType::kVarChar) ||
+        (gk_type == ValueType::kInt64 && !gk_schema_col.IsUnsigned());
 
     std::vector<slot_t> count_star_ais;
     std::vector<slot_t> sum_ais;
@@ -2599,9 +2600,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           count_star_ais.push_back(ai);
           continue;
         }
-        if (!agg_direct_col[ai] ||
-            (agg_kinds[ai] != SimpleAggKind::kSum &&
-             agg_kinds[ai] != SimpleAggKind::kCount)) {
+        if (!agg_direct_col[ai] || (agg_kinds[ai] != SimpleAggKind::kSum &&
+                                    agg_kinds[ai] != SimpleAggKind::kCount)) {
           eligible = false;
           break;
         }
@@ -2843,8 +2843,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
       std::shared_ptr<QueryMemoryCharge> weights_charge;
       bool weights_budget_ok = eligible;
       if (eligible && total_unique_join_entries > 0) {
-        weights_charge = TryReserveQueryMemory(total_unique_join_entries *
-                                               sizeof(uint64_t));
+        weights_charge =
+            TryReserveQueryMemory(total_unique_join_entries * sizeof(uint64_t));
         weights_budget_ok = static_cast<bool>(weights_charge);
       }
       if (eligible && weights_budget_ok) {
@@ -2947,8 +2947,7 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
           } else if (denom > 0 && denom <= static_cast<U128>(INT64_MAX)) {
             const uint64_t safe_abs =
                 static_cast<uint64_t>(static_cast<U128>(INT64_MAX) / denom);
-            const uint64_t max_safe_cap =
-                static_cast<uint64_t>(INT64_MAX) / 2U;
+            const uint64_t max_safe_cap = static_cast<uint64_t>(INT64_MAX) / 2U;
             sum_abs_lim = std::min(safe_abs, max_safe_cap);
             auto abs_fits = [lim = sum_abs_lim](int64_t v) noexcept -> bool {
               if (v == INT64_MIN) {
@@ -2971,15 +2970,14 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                   break;
                 case ColumnarColumn::Encoding::kFrameOfReference: {
                   if (vc.for_width == 8) {
-                    // Checked in-loop by JIT via `sum_check_bound` (zero extra pass).
+                    // Checked in-loop by JIT via `sum_check_bound` (zero extra
+                    // pass).
                     break;
                   }
-                  const uint64_t span =
-                      (vc.for_width == 0)
-                          ? 0ULL
-                          : (vc.for_width == 1)
-                                ? 255ULL
-                                : (vc.for_width == 2) ? 65535ULL : 4294967295ULL;
+                  const uint64_t span = (vc.for_width == 0)   ? 0ULL
+                                        : (vc.for_width == 1) ? 255ULL
+                                        : (vc.for_width == 2) ? 65535ULL
+                                                              : 4294967295ULL;
                   __extension__ using I128 = __int128;
                   const I128 lo = static_cast<I128>(vc.for_base);
                   const I128 hi = lo + static_cast<I128>(span);
@@ -2999,7 +2997,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                   break;
                 }
                 case ColumnarColumn::Encoding::kFlat:
-                  // Checked in-loop by JIT via `sum_check_bound` (zero extra pass).
+                  // Checked in-loop by JIT via `sum_check_bound` (zero extra
+                  // pass).
                   break;
                 default:
                   all_safe = false;
@@ -3144,7 +3143,8 @@ StatusOr<std::optional<Relation>> TryCollapsedRightGroupedJoin(
                                                  : gc.dict->IntEntryCount());
             args.null_gid = null_gid;
 
-            // Always track count_star so we detect active groups & matched rows.
+            // Always track count_star so we detect active groups & matched
+            // rows.
             spec.has_count_star = true;
             spec.has_sum = want_sum;
             spec.track_agg_count = need_track_agg_count;
@@ -4664,9 +4664,11 @@ StatusOr<std::optional<Relation>> TryFactorizedJoinTreeAggregate(
         const size_t dense_cap = Relation::HasAmpleMemoryBudget()
                                      ? (16ULL * 1024ULL * 1024ULL)
                                      : (4ULL * 1024ULL * 1024ULL);
+        const size_t dense_mult =
+            Relation::HasAmpleMemoryBudget() ? 16ULL : 4ULL;
         const size_t max_dense_span = std::min<size_t>(
             dense_cap,
-            std::max<size_t>(kMaxDenseKeySpan, rel.TotalRows() * 4ULL));
+            std::max<size_t>(kMaxDenseKeySpan, rel.TotalRows() * dense_mult));
         if (span > 0 && span <= max_dense_span) {
           sum.use_dense = true;
           sum.dense_min = bmin;
@@ -8694,7 +8696,8 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
   // stride (`fact_gkey_stride = 1`).
   std::vector<size_t> cards(n_dims, 1);
   std::vector<size_t> strides(n_dims, 1);
-  size_t dense_total_groups = has_fact_gkey ? static_cast<size_t>(fact_gkey_span) : 1;
+  size_t dense_total_groups =
+      has_fact_gkey ? static_cast<size_t>(fact_gkey_span) : 1;
   constexpr uint32_t kFactGkeyStride = 1;
   for (size_t di = n_dims; di-- > 0;) {
     const size_t c = dims[dim_order[di]].unique_gkey_tuples.size();
@@ -8953,10 +8956,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
                               uint32_t expected_rc,
                               PaxCompressedJit::CompressedColRef* out) -> bool {
       if (use_tlcs) {
-        if (!fact_tlcs->TryGetMmapPaxNativeColumn(b, col, &mcols[slot_i],
-                                                  &d_scratch[slot_i],
-                                                  &n_scratch[slot_i],
-                                                  &read_ctx)) {
+        if (!fact_tlcs->TryGetMmapPaxNativeColumn(
+                b, col, &mcols[slot_i], &d_scratch[slot_i], &n_scratch[slot_i],
+                &read_ctx)) {
           return false;
         }
         *out = to_col_ref(mcols[slot_i]);
@@ -9430,9 +9432,9 @@ StatusOr<std::optional<Relation>> TrySmallDimStarDirectAggregateImpl(
       }
     }
     if (has_fact_gkey) {
-      const size_t dst_slot =
-          use_compact_rep ? fact_gkey_compact_slot
-                          : (ar_schema_offset[fact_ar] + fact_gkey_col);
+      const size_t dst_slot = use_compact_rep
+                                  ? fact_gkey_compact_slot
+                                  : (ar_schema_offset[fact_ar] + fact_gkey_col);
       rep.values_[dst_slot] = make_fact_gkey_val(rem);
     }
     EnsureOwnedStringValues(&rep);

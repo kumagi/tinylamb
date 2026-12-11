@@ -4668,6 +4668,21 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
       if (key_column && best_driver_selective && !other_selective) {
         continue;
       }
+      // Do not spend single-threaded O(driver_rows) time building a
+      // RuntimeFilter from a large unfiltered driver (e.g. H2O H5 12M-row y ->
+      // 20M-row x), or from a large driver that is not materially smaller than
+      // the target table.
+      if (!other_selective &&
+          (driver_rows > 250000 ||
+           (estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
+            driver_rows * 4 > estimated_rows[idx]))) {
+        continue;
+      }
+      if (driver_rows > 100000 &&
+          estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
+          driver_rows * 2 > estimated_rows[idx]) {
+        continue;
+      }
       const BinaryExpression& binary =
           predicate.expression->AsBinaryExpression();
       const ColumnName& lhs = binary.Left()->AsColumnValue().GetColumnName();
@@ -4884,6 +4899,31 @@ StatusOr<Relation> BuildInput(TransactionContext& context,
           if (key_column.has_value() && *key_column == projected_col &&
               best_driver_selective && best_driver_exact &&
               relations[member.rel].TotalRows() >= best_driver_rows) {
+            continue;
+          }
+          const size_t member_rows = relations[member.rel].TotalRows();
+          const bool member_is_selective =
+              is_derived_selective(member.rel) ||
+              (estimated_rows[member.rel] >= 100 &&
+               member_rows * 10 <= estimated_rows[member.rel] * 8) ||
+              !local_predicates[member.rel].empty() ||
+              (context.execution_runtime() != nullptr && [&] {
+                const auto stored =
+                    context.execution_runtime()->table_key_filters.find(
+                        TableKeyFilterKey(statement.Sources()[member.rel]));
+                return stored != context.execution_runtime()
+                                     ->table_key_filters.end() &&
+                       stored->second.OwnedBy(statement);
+              }());
+          if (!member_is_selective &&
+              (member_rows > 250000 ||
+               (estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
+                member_rows * 4 > estimated_rows[idx]))) {
+            continue;
+          }
+          if (member_rows > 100000 &&
+              estimated_rows[idx] < std::numeric_limits<size_t>::max() &&
+              member_rows * 2 > estimated_rows[idx]) {
             continue;
           }
           const CachedDriverFilter& built =
