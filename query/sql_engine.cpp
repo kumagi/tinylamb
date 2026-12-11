@@ -7538,7 +7538,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
   }
   if (select->Sources().size() >= 3 && !has_table_sample &&
       relational_detail::IsSplitJoinEnabled() &&
-      relational_detail::HasCyclicTriangleInStatement(*select)) {
+      (relational_detail::HasCyclicTriangleInStatement(*select) ||
+       (relational_detail::IsPerSplitPlanEnabled() &&
+        relational_detail::HasThreeWayChainInStatement(*select)))) {
     return emit_relational();
   }
   // Computed scalar aggregates otherwise decode Rows into one parallel
