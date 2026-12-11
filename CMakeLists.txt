@@ -1391,6 +1391,7 @@ add_simple_test(type/constraint_test.cpp)
 add_simple_test(type/column_test.cpp)
 add_simple_test(type/schema_test.cpp)
 add_simple_test(page/page_manager_test.cpp)
+add_simple_test(page/predictive_translation_test.cpp)
 add_simple_test(page/page_lsm_store_test.cpp)
 # These tests supply global allocation operators to count or fail allocations.
 # Keep TSan instrumentation and its C runtime, which intercepts malloc/free.
