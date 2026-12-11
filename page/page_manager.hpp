@@ -17,6 +17,7 @@
 #ifndef TINYLAMB_PAGE_MANAGER_HPP
 #define TINYLAMB_PAGE_MANAGER_HPP
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -527,6 +528,11 @@ class PageManager {
   void CloseDatabaseFile();
 
   [[nodiscard]] const std::string& DbPath() const { return db_name_; }
+  static void SetPredictiveTranslationDisabledForTest(bool disabled);
+  [[nodiscard]] static bool IsPredictiveTranslationDisabled();
+  [[nodiscard]] uint64_t PredictiveTranslationHits() const noexcept {
+    return predictive_translation_hits_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t CacheHits() const noexcept {
     return cache_hits_.load(std::memory_order_relaxed);
   }
@@ -705,6 +711,50 @@ class PageManager {
 
   mutable std::mutex blocks_mu_;
   std::map<page_id_t, std::shared_ptr<Page>> blocks_;
+  // SIGMOD 2026 ("Predictive Translation: High-Performance Buffer Management
+  // Without the Trade-Offs", Zinsmeister et al.): direct-mapped preferred-frame
+  // translation table checked in O(1) before falling back to the O(log N)
+  // blocks_ map. Kept strictly consistent under blocks_mu_ on every erase,
+  // clear, or replacement so no evicted page is ever retained.
+  static constexpr size_t kPredictedFrameSlots = 8192;
+  struct PredictedFrameSlot {
+    page_id_t pid{0};
+    std::shared_ptr<Page> page;
+  };
+  mutable std::unique_ptr<std::array<PredictedFrameSlot, kPredictedFrameSlots>>
+      predicted_frames_;
+  mutable std::atomic<uint64_t> predictive_translation_hits_{0};
+
+  [[nodiscard]] static constexpr size_t PredictFrameIndex(
+      page_id_t pid) noexcept {
+    return static_cast<size_t>(pid) & (kPredictedFrameSlots - 1);
+  }
+  void UpdatePredictedFrameLocked(page_id_t pid,
+                                  const std::shared_ptr<Page>& page) const {
+    if (IsPredictiveTranslationDisabled() || pid == 0 || page == nullptr) {
+      return;
+    }
+    if (predicted_frames_ == nullptr) {
+      predicted_frames_ =
+          std::make_unique<std::array<PredictedFrameSlot, kPredictedFrameSlots>>();
+    }
+    auto& slot = (*predicted_frames_)[PredictFrameIndex(pid)];
+    slot.pid = pid;
+    slot.page = page;
+  }
+  void InvalidatePredictedFrameLocked(page_id_t pid) const noexcept {
+    if (predicted_frames_ == nullptr || pid == 0) {
+      return;
+    }
+    auto& slot = (*predicted_frames_)[PredictFrameIndex(pid)];
+    if (slot.pid == pid) {
+      slot.pid = 0;
+      slot.page.reset();
+    }
+  }
+  void ClearPredictedFramesLocked() const noexcept {
+    predicted_frames_.reset();
+  }
   EvictedPageTable evicted_pages_;
   size_t evicted_dir_emergency_bytes_{0};
   size_t evicted_dir_untracked_bytes_{0};
