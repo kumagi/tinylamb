@@ -247,4 +247,55 @@ TEST(VectorColumnStatisticsTest, BuildStreamsWithBoundedSampleAndExactCounts) {
   EXPECT_EQ(total_assigned, 60U);
 }
 
+TEST(LpBoundStatisticsTest, NormsAndHolderJoinUpperBound) {
+  Schema fk_schema("fk", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector fk_col(fk_schema);
+  // 1000 rows: heavy key 0 appears 500 times, keys 1..500 appear once each.
+  for (int i = 0; i < 500; ++i) {
+    fk_col.BeginRow();
+    fk_col.AddInt(0, 0);
+  }
+  for (int i = 1; i <= 500; ++i) {
+    fk_col.BeginRow();
+    fk_col.AddInt(0, i);
+  }
+  const auto fk_stats = fk_col.FinishStats();
+  ASSERT_EQ(fk_stats.size(), 1U);
+  EXPECT_DOUBLE_EQ(fk_stats[0].DegreeLinfNorm(), 500.0);
+  // sqrt(500^2 + 500 * 1^2) = sqrt(250500) ~= 500.49975
+  EXPECT_NEAR(fk_stats[0].DegreeL2Norm(), std::sqrt(250500.0), 1e-6);
+
+  Schema pk_schema("pk", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector pk_col(pk_schema);
+  // 500 unique keys: Linf = 1, L2 = sqrt(500).
+  for (int i = 0; i < 500; ++i) {
+    pk_col.BeginRow();
+    pk_col.AddInt(0, i);
+  }
+  const auto pk_stats = pk_col.FinishStats();
+  ASSERT_EQ(pk_stats.size(), 1U);
+  EXPECT_DOUBLE_EQ(pk_stats[0].DegreeLinfNorm(), 1.0);
+  EXPECT_NEAR(pk_stats[0].DegreeL2Norm(), std::sqrt(500.0), 1e-6);
+
+  // FK-PK join: L1_fk * Linf_pk = 1000 * 1 = 1000 (exact upper bound, far
+  // tighter than L2_fk * L2_pk ~= 11,191 or cross = 500,000).
+  EXPECT_DOUBLE_EQ(fk_stats[0].EstimateLpJoinUpperBound(pk_stats[0]), 1000.0);
+
+  // Skewed many-to-many join: L2_fk * L2_skew2 beats L1 * Linf when both
+  // sides have moderate max degree but concentrated mass.
+  Schema m2m_schema("m2m", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector m2m_col(m2m_schema);
+  // 200 distinct keys each appearing 5 times: L1 = 1000, Linf = 5, L2 = sqrt(5000) ~= 70.71.
+  for (int i = 0; i < 200; ++i) {
+    for (int j = 0; j < 5; ++j) {
+      m2m_col.BeginRow();
+      m2m_col.AddInt(0, i);
+    }
+  }
+  const auto m2m_stats = m2m_col.FinishStats();
+  // L1*Linf = 1000*5 = 5000, L2*L2 = 5000 (exact!), cross = 1,000,000.
+  EXPECT_NEAR(m2m_stats[0].EstimateLpJoinUpperBound(m2m_stats[0]), 5000.0,
+              1e-6);
+}
+
 }  // namespace tinylamb

@@ -2827,5 +2827,76 @@ TEST(PaxChunkCodecsTest, DeserializeRejectsCorruptedFooterMetadata) {
   EXPECT_FALSE(PaxChunk::Deserialize(mutated).HasValue());
 }
 
+TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {
+  const Schema sc("optfsst", {Column("id", ValueType::kInt64),
+                              Column("path", ValueType::kVarChar),
+                              Column("desc", ValueType::kVarChar)});
+  constexpr size_t kRows = 4096;
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  static constexpr const char* kPrefixes[] = {
+      "/catalog/electronics/department/",
+      "/catalog/home-garden/department/",
+      "/analytics/queries/tpcds/report/",
+      "/assets/images/products/gallery/"};
+  static constexpr const char* kAdjs[] = {
+      "enterprise-grade", "high-efficiency", "ultra-compact", "water-resistant",
+      "multi-channel",    "precision-built", "zero-latency",  "next-generation"};
+  static constexpr const char* kNouns[] = {
+      "controller", "sensor-module", "workstation", "storage-array",
+      "power-unit", "transceiver",   "processor",   "display-panel"};
+  for (size_t i = 0; i < kRows; ++i) {
+    std::string path = std::string(kPrefixes[i % 4]) + "item-" +
+                       std::to_string(100000 + (i * 37) % 90000) +
+                       "/campaign_" + std::to_string(i % 19) + "_en_US";
+    std::string desc = std::string("SKU-") + std::to_string(i) + ": " +
+                       kAdjs[(i * 3) % 8] + " " + kNouns[(i * 5) % 8] +
+                       " with extended warranty and standard packaging #" +
+                       std::to_string((i * 13) % 500);
+    rows.emplace_back(std::vector<Value>{
+        Value(static_cast<int64_t>(i)), Value(std::move(path)),
+        Value(std::move(desc))});
+  }
+  const auto run = fuzz::MakeRun(rows, sc, 1);
+
+  ScopedEnvVar force_fsst("TINYLAMB_FORCE_SCHEME", "FSST");
+
+  size_t legacy_bytes = 0;
+  double legacy_ms = 0.0;
+  {
+    ScopedEnvVar disable_opt("TINYLAMB_DISABLE_OPTFSST", "1");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto legacy_chunk = PaxChunk::BuildFromSortedRun(run, sc, true);
+    const auto t1 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(legacy_chunk.HasValue()) << legacy_chunk.GetStatus();
+    legacy_bytes = legacy_chunk.Value().Data().size();
+    legacy_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto opt_chunk = PaxChunk::BuildFromSortedRun(run, sc, true);
+  const auto t1 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(opt_chunk.HasValue()) << opt_chunk.GetStatus();
+  const size_t opt_bytes = opt_chunk.Value().Data().size();
+  const double opt_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  const auto parsed = PaxChunk::Deserialize(opt_chunk.Value().Data());
+  ASSERT_TRUE(parsed.HasValue()) << parsed.GetStatus();
+  for (size_t i = 0; i < kRows; i += 17) {
+    const auto got = parsed.Value().ReadRow(i, sc);
+    ASSERT_TRUE(got.HasValue());
+    EXPECT_EQ(got.Value(), rows[i]);
+  }
+
+  std::cout << "OPTFSST_BENCH legacy_bytes=" << legacy_bytes
+            << " opt_bytes=" << opt_bytes
+            << " ratio=" << (static_cast<double>(legacy_bytes) /
+                             static_cast<double>(opt_bytes))
+            << "x legacy_ms=" << legacy_ms << " opt_ms=" << opt_ms
+            << " speedup=" << (legacy_ms / std::max(opt_ms, 1e-6)) << "x\n";
+  EXPECT_LT(opt_bytes, legacy_bytes);
+}
+
 }  // namespace
 }  // namespace tinylamb

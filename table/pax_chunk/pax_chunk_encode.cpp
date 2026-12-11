@@ -1680,6 +1680,15 @@ EncodedCol EncOpDictStr(const std::vector<std::string_view>& sv) {
 //   [n u32 BE offsets into code stream][code stream (u8 per code)]
 // Random access uses the per-string offset table. Symbols are decoded into an
 // owned std::string (no aliasing), so callers may hold the Value safely.
+// OptFSST (ADMS@VLDB 2026) decoder-compatible encoder:
+// 1. Sample-guided iterative symbol table construction (count1 + count2 +
+//    count3 over emitted tokens, supporting 1..8 byte symbols) with
+//    conflict-aware gain scoring.
+// 2. Right-to-left dynamic programming optimal parsing per string to emit the
+//    minimum-byte code stream for the chosen symbol table.
+// Wire format is 100% identical to baseline FSST. Set
+// TINYLAMB_DISABLE_OPTFSST=1 to fall back to the legacy overlapping-substring
+// greedy encoder.
 EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
   EncodedCol e;
   e.scheme = Scheme::kFsst;
@@ -1688,38 +1697,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     AppendBE16(e.buf, 0);
     return e;
   }
-  // Mine candidate symbols: every substring of length 2..8, scored by
-  // freq * (len - 1) (benefit over literal encoding). A candidate is keyed
-  // by its little-endian byte load (the upper bytes of a shorter substring
-  // are zero), with one open-addressed map per length -- no std::string is
-  // materialized per candidate, and the u64 keys keep lookups cache-local.
-  // The maps grow on demand from a small table instead of sizing for the
-  // worst case up front: distinct candidates are far fewer than the
-  // total_candidates bound, and a 7x multi-megabyte table set turns every
-  // per-position probe into a cache miss.
-  std::array<FlatMapI64, 7> freq_by_len{
-      FlatMapI64(16), FlatMapI64(16), FlatMapI64(16), FlatMapI64(16),
-      FlatMapI64(16), FlatMapI64(16), FlatMapI64(16)};
-  for (const std::string_view s : sv) {
-    const char* p = s.data();
-    const size_t L = s.size();
-    for (size_t pos = 0; pos < L; ++pos) {
-      const size_t maxL = std::min<size_t>(8, L - pos);
-      uint64_t raw = 0;
-      std::memcpy(&raw, p + pos, maxL);  // zero-padded beyond maxL
-      for (size_t l = 2; l <= maxL; ++l) {
-        // (1ULL << 64) is UB (shifts to 1): an 8-byte key needs no mask.
-        const uint64_t key = l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
-        ++*freq_by_len[l - 2].UpsertSlot(key);
-      }
-    }
-  }
-  // Score and pick the 254 best symbols. A deterministic tie-break on
-  // (score, key) keeps the symbol table stable across runs; the format is
-  // self-describing, so any deterministic choice encodes and decodes fine.
-  // Only the top nsym candidates are consumed, so a bounded min-heap of the
-  // best-so-far set (front = worst kept) replaces the full materialize +
-  // partial_sort: one comparison per candidate plus nsym log nsym heap work.
+
   struct Candidate {
     uint64_t key;
     uint64_t score;
@@ -1729,78 +1707,371 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     if (a.score != b.score) {
       return a.score > b.score;
     }
+    if (a.len != b.len) {
+      return a.len > b.len;
+    }
     return a.key > b.key;
   };
   constexpr size_t kMaxSymbols = 254;
+
+  const bool use_optfsst = std::getenv("TINYLAMB_DISABLE_OPTFSST") == nullptr;
+
   std::vector<Candidate> top;
-  top.reserve(kMaxSymbols);
-  for (size_t l = 2; l <= 8; ++l) {
-    freq_by_len[l - 2].ForEach([&](uint64_t key, uint64_t freq) {
-      const Candidate cand{.key = key,
-                           .score = freq * static_cast<uint64_t>(l - 1),
-                           .len = static_cast<uint32_t>(l)};
-      if (top.size() < kMaxSymbols) {
-        top.push_back(cand);
-        std::push_heap(top.begin(), top.end(), cand_better);
-        return;
+  std::array<uint8_t, 256> code_len1{};
+  std::array<FlatMapI64, 7> code_by_len{
+      FlatMapI64(256), FlatMapI64(256), FlatMapI64(256), FlatMapI64(256),
+      FlatMapI64(256), FlatMapI64(256), FlatMapI64(256)};
+  uint8_t active_lens_mask = 0;
+
+  auto rebuild_lookup = [&](const std::vector<Candidate>& syms) {
+    code_len1.fill(0);
+    for (auto& m : code_by_len) {
+      m = FlatMapI64(256);
+    }
+    active_lens_mask = 0;
+    for (uint32_t c = 0; c < syms.size(); ++c) {
+      const Candidate& cand = syms[c];
+      const auto code = static_cast<uint8_t>(c + 1);
+      if (cand.len == 1) {
+        code_len1[cand.key & 0xFFU] = code;
+      } else if (cand.len >= 2 && cand.len <= 8) {
+        code_by_len[cand.len - 2].InsertNew(cand.key, code);
+        active_lens_mask |= static_cast<uint8_t>(1U << (cand.len - 2));
       }
-      if (cand_better(cand, top.front())) {
-        std::pop_heap(top.begin(), top.end(), cand_better);
-        top.back() = cand;
-        std::push_heap(top.begin(), top.end(), cand_better);
+    }
+  };
+
+  if (use_optfsst) {
+    // Build a deterministic ~16 KiB stride sample of non-empty strings.
+    constexpr size_t kSampleByteBudget = 16384;
+    size_t total_bytes = 0;
+    for (const std::string_view s : sv) {
+      total_bytes += s.size();
+    }
+    if (total_bytes == 0) {
+      return {};
+    }
+    std::vector<std::string_view> sample;
+    if (total_bytes <= kSampleByteBudget) {
+      sample.reserve(n);
+      for (const std::string_view s : sv) {
+        if (!s.empty()) {
+          sample.push_back(s);
+        }
       }
-    });
+    } else {
+      const size_t stride =
+          std::max<size_t>(1, total_bytes / kSampleByteBudget);
+      size_t sampled_bytes = 0;
+      sample.reserve(std::min<size_t>(n, 1024));
+      for (uint32_t i = 0; i < n && sampled_bytes < kSampleByteBudget;
+           i += static_cast<uint32_t>(stride)) {
+        if (!sv[i].empty()) {
+          sample.push_back(sv[i]);
+          sampled_bytes += sv[i].size();
+        }
+      }
+      if (sample.empty()) {
+        for (const std::string_view s : sv) {
+          if (!s.empty()) {
+            sample.push_back(s);
+            sampled_bytes += s.size();
+            if (sampled_bytes >= kSampleByteBudget) {
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // OptFSST iterative symbol mining: 3 generations of tokenizing the sample
+    // with the current symbol table, counting emitted singles (count1),
+    // adjacent pairs (count2), and adjacent triples (count3) up to 8 bytes.
+    struct Tok {
+      uint64_t key;
+      uint8_t len;
+    };
+    std::vector<Tok> toks;
+    toks.reserve(256);
+
+    constexpr int kGenerations = 3;
+    for (int gen = 0; gen < kGenerations; ++gen) {
+      std::array<uint64_t, 256> freq1{};
+      std::array<FlatMapI64, 7> freq_by_len{
+          FlatMapI64(64), FlatMapI64(64), FlatMapI64(64), FlatMapI64(64),
+          FlatMapI64(64), FlatMapI64(64), FlatMapI64(64)};
+
+      for (const std::string_view s : sample) {
+        const char* p = s.data();
+        const size_t L = s.size();
+        toks.clear();
+        size_t pos = 0;
+        while (pos < L) {
+          uint8_t matched_len = 0;
+          uint64_t matched_key = 0;
+          if (active_lens_mask != 0 && L - pos >= 2) {
+            const size_t maxL = std::min<size_t>(8, L - pos);
+            uint64_t raw = 0;
+            std::memcpy(&raw, p + pos, maxL);
+            for (int l = static_cast<int>(maxL); l >= 2; --l) {
+              if ((active_lens_mask &
+                   static_cast<uint8_t>(1U << (l - 2))) == 0) {
+                continue;
+              }
+              const uint64_t key =
+                  l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
+              if (code_by_len[static_cast<size_t>(l) - 2].Find(key) !=
+                  nullptr) {
+                matched_len = static_cast<uint8_t>(l);
+                matched_key = key;
+                break;
+              }
+            }
+          }
+          if (matched_len == 0) {
+            matched_len = 1;
+            matched_key = static_cast<uint8_t>(p[pos]);
+          }
+          toks.push_back(Tok{.key = matched_key, .len = matched_len});
+          pos += matched_len;
+        }
+
+        const size_t nt = toks.size();
+        for (size_t i = 0; i < nt; ++i) {
+          const Tok& t0 = toks[i];
+          if (t0.len == 1) {
+            ++freq1[t0.key & 0xFFU];
+          } else {
+            ++*freq_by_len[t0.len - 2].UpsertSlot(t0.key);
+          }
+          if (i + 1 < nt) {
+            const Tok& t1 = toks[i + 1];
+            const uint32_t len12 = static_cast<uint32_t>(t0.len) + t1.len;
+            if (len12 <= 8) {
+              const uint64_t key12 =
+                  t0.key | (t1.key << (static_cast<uint32_t>(t0.len) * 8U));
+              ++*freq_by_len[len12 - 2].UpsertSlot(key12);
+              if (i + 2 < nt) {
+                const Tok& t2 = toks[i + 2];
+                const uint32_t len123 = len12 + t2.len;
+                if (len123 <= 8) {
+                  const uint64_t key123 =
+                      key12 | (t2.key << (len12 * 8U));
+                  ++*freq_by_len[len123 - 2].UpsertSlot(key123);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Select top-254 symbols by net byte gain: count * len (with header
+      // cost deduction on final generation to avoid useless 1-hit symbols).
+      top.clear();
+      top.reserve(kMaxSymbols);
+      auto consider = [&](uint64_t key, uint32_t len, uint64_t freq) {
+        if (freq == 0) {
+          return;
+        }
+        const uint64_t gross = freq * static_cast<uint64_t>(len);
+        const uint64_t header_cost =
+            (gen + 1 == kGenerations) ? static_cast<uint64_t>(len + 1) : 0ULL;
+        if (gross <= header_cost) {
+          return;
+        }
+        const Candidate cand{
+            .key = key, .score = gross - header_cost, .len = len};
+        if (top.size() < kMaxSymbols) {
+          top.push_back(cand);
+          std::push_heap(top.begin(), top.end(), cand_better);
+          return;
+        }
+        if (cand_better(cand, top.front())) {
+          std::pop_heap(top.begin(), top.end(), cand_better);
+          top.back() = cand;
+          std::push_heap(top.begin(), top.end(), cand_better);
+        }
+      };
+
+      for (uint32_t b = 0; b < 256; ++b) {
+        if (freq1[b] > 0) {
+          consider(b, 1, freq1[b]);
+        }
+      }
+      for (uint32_t l = 2; l <= 8; ++l) {
+        freq_by_len[l - 2].ForEach(
+            [&](uint64_t key, uint64_t freq) { consider(key, l, freq); });
+      }
+      if (top.empty()) {
+        break;
+      }
+      std::sort_heap(top.begin(), top.end(), cand_better);
+      rebuild_lookup(top);
+    }
+  } else {
+    // Legacy baseline: single-pass overlapping substring frequency mining.
+    std::array<FlatMapI64, 7> freq_by_len{
+        FlatMapI64(16), FlatMapI64(16), FlatMapI64(16), FlatMapI64(16),
+        FlatMapI64(16), FlatMapI64(16), FlatMapI64(16)};
+    for (const std::string_view s : sv) {
+      const char* p = s.data();
+      const size_t L = s.size();
+      for (size_t pos = 0; pos < L; ++pos) {
+        const size_t maxL = std::min<size_t>(8, L - pos);
+        uint64_t raw = 0;
+        std::memcpy(&raw, p + pos, maxL);
+        for (size_t l = 2; l <= maxL; ++l) {
+          const uint64_t key =
+              l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
+          ++*freq_by_len[l - 2].UpsertSlot(key);
+        }
+      }
+    }
+    top.reserve(kMaxSymbols);
+    for (size_t l = 2; l <= 8; ++l) {
+      freq_by_len[l - 2].ForEach([&](uint64_t key, uint64_t freq) {
+        const Candidate cand{.key = key,
+                             .score = freq * static_cast<uint64_t>(l - 1),
+                             .len = static_cast<uint32_t>(l)};
+        if (top.size() < kMaxSymbols) {
+          top.push_back(cand);
+          std::push_heap(top.begin(), top.end(), cand_better);
+          return;
+        }
+        if (cand_better(cand, top.front())) {
+          std::pop_heap(top.begin(), top.end(), cand_better);
+          top.back() = cand;
+          std::push_heap(top.begin(), top.end(), cand_better);
+        }
+      });
+    }
+    if (!top.empty()) {
+      std::sort_heap(top.begin(), top.end(), cand_better);
+      rebuild_lookup(top);
+    }
   }
+
   const auto nsym = static_cast<uint32_t>(top.size());
   if (nsym == 0) {
     return {};
   }
-  std::sort_heap(top.begin(), top.end(), cand_better);
-  // Encode each string into a code vector: longest symbol match wins. The
-  // symbol table is probed by u64 key instead of a linear scan over 254
-  // std::strings.
-  std::array<FlatMapI64, 7> code_by_len{
-      FlatMapI64(254), FlatMapI64(254), FlatMapI64(254), FlatMapI64(254),
-      FlatMapI64(254), FlatMapI64(254), FlatMapI64(254)};
-  for (uint32_t c = 0; c < nsym; ++c) {
-    const Candidate& cand = top[c];
-    code_by_len[cand.len - 2].InsertNew(cand.key, static_cast<uint64_t>(c) + 1);
-  }
-  // Concatenated code stream plus a per-string offset table: one scratch
-  // buffer instead of a heap allocation per string, and the stream is
-  // appended to the region with two bulk copies instead of per-byte
-  // push_backs.
+
+  // Concatenated code stream plus a per-string offset table.
   std::vector<uint8_t> stream;
   stream.reserve(1024);
   std::vector<uint32_t> ends(n);
-  for (uint32_t i = 0; i < n; ++i) {
-    const std::string_view s = sv[i];
-    const char* p = s.data();
-    const size_t L = s.size();
-    size_t pos = 0;
-    while (pos < L) {
-      int bestL = 0;
-      const size_t maxL = std::min<size_t>(8, L - pos);
-      uint64_t raw = 0;
-      std::memcpy(&raw, p + pos, maxL);
-      for (int l = static_cast<int>(maxL); l >= 2; --l) {
-        const uint64_t key = l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
-        if (const uint64_t* code =
-                code_by_len[static_cast<size_t>(l) - 2].Find(key)) {
-          stream.push_back(static_cast<uint8_t>(*code));
-          bestL = l;
-          break;
+
+  if (use_optfsst) {
+    // OptFSST right-to-left DP optimal parsing for each string.
+    thread_local std::vector<uint32_t> dp_cost;
+    thread_local std::vector<uint8_t> dp_len;
+    thread_local std::vector<uint8_t> dp_code;
+
+    for (uint32_t i = 0; i < n; ++i) {
+      const std::string_view s = sv[i];
+      const char* p = s.data();
+      const size_t L = s.size();
+      if (L == 0) {
+        ends[i] = static_cast<uint32_t>(stream.size());
+        continue;
+      }
+      if (L == 1) {
+        const auto b = static_cast<uint8_t>(p[0]);
+        if (code_len1[b] != 0) {
+          stream.push_back(code_len1[b]);
+        } else {
+          stream.push_back(0);
+          stream.push_back(b);
+        }
+        ends[i] = static_cast<uint32_t>(stream.size());
+        continue;
+      }
+
+      if (dp_cost.size() < L + 1) {
+        dp_cost.resize(L + 1);
+        dp_len.resize(L);
+        dp_code.resize(L);
+      }
+      dp_cost[L] = 0;
+      for (size_t pos = L; pos-- > 0;) {
+        const auto b = static_cast<uint8_t>(p[pos]);
+        const uint8_t c1 = code_len1[b];
+        uint32_t best_cost = (c1 != 0 ? 1U : 2U) + dp_cost[pos + 1];
+        uint8_t best_len = c1 != 0 ? 1U : 0U;  // 0 = escape
+        uint8_t best_code = c1;
+
+        if (active_lens_mask != 0 && L - pos >= 2) {
+          const size_t maxL = std::min<size_t>(8, L - pos);
+          uint64_t raw = 0;
+          std::memcpy(&raw, p + pos, maxL);
+          for (size_t l = 2; l <= maxL; ++l) {
+            if ((active_lens_mask &
+                 static_cast<uint8_t>(1U << (l - 2))) == 0) {
+              continue;
+            }
+            const uint64_t key =
+                l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
+            if (const uint64_t* code = code_by_len[l - 2].Find(key)) {
+              const uint32_t cand_cost = 1U + dp_cost[pos + l];
+              if (cand_cost < best_cost ||
+                  (cand_cost == best_cost && l > best_len)) {
+                best_cost = cand_cost;
+                best_len = static_cast<uint8_t>(l);
+                best_code = static_cast<uint8_t>(*code);
+              }
+            }
+          }
+        }
+        dp_cost[pos] = best_cost;
+        dp_len[pos] = best_len;
+        dp_code[pos] = best_code;
+      }
+
+      size_t pos = 0;
+      while (pos < L) {
+        const uint8_t step = dp_len[pos];
+        if (step == 0) {
+          stream.push_back(0);
+          stream.push_back(static_cast<uint8_t>(p[pos]));
+          pos += 1;
+        } else {
+          stream.push_back(dp_code[pos]);
+          pos += step;
         }
       }
-      if (bestL == 0) {
-        stream.push_back(0);  // escape
-        stream.push_back(static_cast<uint8_t>(p[pos]));
-        pos += 1;
-      } else {
-        pos += static_cast<size_t>(bestL);
-      }
+      ends[i] = static_cast<uint32_t>(stream.size());
     }
-    ends[i] = static_cast<uint32_t>(stream.size());
+  } else {
+    for (uint32_t i = 0; i < n; ++i) {
+      const std::string_view s = sv[i];
+      const char* p = s.data();
+      const size_t L = s.size();
+      size_t pos = 0;
+      while (pos < L) {
+        int bestL = 0;
+        const size_t maxL = std::min<size_t>(8, L - pos);
+        uint64_t raw = 0;
+        std::memcpy(&raw, p + pos, maxL);
+        for (int l = static_cast<int>(maxL); l >= 2; --l) {
+          const uint64_t key =
+              l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
+          if (const uint64_t* code =
+                  code_by_len[static_cast<size_t>(l) - 2].Find(key)) {
+            stream.push_back(static_cast<uint8_t>(*code));
+            bestL = l;
+            break;
+          }
+        }
+        if (bestL == 0) {
+          stream.push_back(0);  // escape
+          stream.push_back(static_cast<uint8_t>(p[pos]));
+          pos += 1;
+        } else {
+          pos += static_cast<size_t>(bestL);
+        }
+      }
+      ends[i] = static_cast<uint32_t>(stream.size());
+    }
   }
   // ends[] and the total-stream-length field are u32: an input whose code
   // stream exceeds 4 GiB would wrap both and emit a self-inconsistent

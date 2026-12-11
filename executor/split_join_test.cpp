@@ -45,6 +45,31 @@ class ScopedDisableSplitJoin {
   std::string prev_;
 };
 
+class ScopedDisablePerSplitPlan {
+ public:
+  ScopedDisablePerSplitPlan() {
+    const char* prev =
+        ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PER_SPLIT_PLAN");
+    if (prev != nullptr) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_PER_SPLIT_PLAN", "1", 1);
+  }
+  ~ScopedDisablePerSplitPlan() {
+    if (had_prev_) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_PER_SPLIT_PLAN",
+                                   prev_.c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_PER_SPLIT_PLAN");
+    }
+  }
+
+ private:
+  bool had_prev_{false};
+  std::string prev_;
+};
+
 class SplitJoinTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -351,6 +376,107 @@ TEST_F(SplitJoinTest, TriangleMicrobenchmark) {
   EXPECT_EQ(split_rows.size(), 5U);
   for (size_t i = 0; i < split_rows.size(); ++i) {
     EXPECT_EQ(split_rows[i], base_rows[i]);
+  }
+}
+
+TEST_F(SplitJoinTest, PerSplitChainJoinSymmetricSkewParityAndMicrobench) {
+  // VLDB'26 Per-Split Query Plans adversarial 3-way chain R(a) ⋈ S(a,b) ⋈ T(b):
+  // - Heavy left hub a=0 in R (400 rows) joined with 400 dead-end S rows
+  //   creates 160,000 wasted (R ⋈ S) intermediates under any left-first plan.
+  // - Heavy right hub b=0 in T (400 rows) joined with 400 dead-end S rows
+  //   creates 160,000 wasted (S ⋈ T) intermediates under any right-first plan.
+  // - Per-Split Query Plans partitions S into opposite-order splits and drops
+  //   dead hubs before expansion.
+  Exec("CREATE TABLE cr (a BIGINT, rv BIGINT)");
+  Exec("CREATE TABLE cs (a BIGINT, b BIGINT, sv BIGINT)");
+  Exec("CREATE TABLE ct (b BIGINT, tv BIGINT)");
+
+  {
+    std::string r_sql = "INSERT INTO cr VALUES (NULL, -1)";
+    for (int i = 0; i < 400; ++i) {
+      r_sql += ", (0, " + std::to_string(i) + ")";
+    }
+    for (int i = 100; i < 150; ++i) {
+      r_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    Exec(r_sql);
+  }
+  {
+    std::string t_sql = "INSERT INTO ct VALUES (NULL, -1)";
+    for (int i = 0; i < 400; ++i) {
+      t_sql += ", (0, " + std::to_string(i) + ")";
+    }
+    for (int i = 100; i < 150; ++i) {
+      t_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    Exec(t_sql);
+  }
+  {
+    std::string s_sql = "INSERT INTO cs VALUES (NULL, 0, -1), (0, NULL, -1)";
+    // 400 dead-end left-hub rows + 1 live left-hub row (a=0, b=100)
+    for (int i = 0; i < 400; ++i) {
+      s_sql += ", (0, " + std::to_string(5000 + i) + ", 1)";
+    }
+    s_sql += ", (0, 100, 7)";
+    // 400 dead-end right-hub rows + 1 live right-hub row (a=100, b=0)
+    for (int i = 0; i < 400; ++i) {
+      s_sql += ", (" + std::to_string(6000 + i) + ", 0, 2)";
+    }
+    s_sql += ", (100, 0, 9)";
+    // 50 light 1:1 rows
+    for (int i = 100; i < 150; ++i) {
+      s_sql += ", (" + std::to_string(i) + ", " + std::to_string(i) + ", 3)";
+    }
+    Exec(s_sql);
+  }
+
+  const std::string sql =
+      "SELECT cr.a, cs.b, cr.rv, cs.sv, ct.tv "
+      "FROM cr JOIN cs ON cr.a = cs.a "
+      "JOIN ct ON cs.b = ct.b "
+      "ORDER BY cr.a, cs.b, cr.rv, ct.tv";
+
+  // Warmup both paths once.
+  (void)QueryRows(sql);
+  {
+    ScopedDisablePerSplitPlan disable;
+    (void)QueryRows(sql);
+  }
+
+  relational_detail::ResetLastSplitJoinStats();
+  auto t0 = std::chrono::steady_clock::now();
+  const auto per_split_rows = QueryRows(sql);
+  auto t1 = std::chrono::steady_clock::now();
+  const auto stats = relational_detail::LastSplitJoinStats();
+
+  EXPECT_EQ(stats.chain_joins_executed, 1U);
+  EXPECT_EQ(stats.per_split_plans_executed, 2U);
+  EXPECT_GT(stats.split_plan_left_first_rows, 0U);
+  EXPECT_GT(stats.split_plan_right_first_rows, 0U);
+
+  std::vector<Row> mono_rows;
+  std::chrono::steady_clock::time_point t2;
+  std::chrono::steady_clock::time_point t3;
+  {
+    ScopedDisablePerSplitPlan disable;
+    t2 = std::chrono::steady_clock::now();
+    mono_rows = QueryRows(sql);
+    t3 = std::chrono::steady_clock::now();
+  }
+
+  const double per_split_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double mono_ms =
+      std::chrono::duration<double, std::milli>(t3 - t2).count();
+  std::cout << "[Per-Split Chain Microbench 400x400 symmetric skew] PerSplit="
+            << per_split_ms << "ms vs Monolithic=" << mono_ms << "ms ("
+            << (mono_ms / std::max(0.001, per_split_ms)) << "x speedup)\n";
+
+  ASSERT_EQ(per_split_rows.size(), mono_rows.size());
+  // 400 (a=0,b=100) + 400 (a=100,b=0) + 50 light = 850 rows
+  EXPECT_EQ(per_split_rows.size(), 850U);
+  for (size_t i = 0; i < per_split_rows.size(); ++i) {
+    EXPECT_EQ(per_split_rows[i], mono_rows[i]) << "Mismatch at row " << i;
   }
 }
 
