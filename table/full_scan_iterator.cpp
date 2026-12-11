@@ -1255,7 +1255,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                 continue;
               }
               const uint64_t h = BlockedBloomRuntimeFilter::MixKey(key);
-              const uint64_t w = rf_bb_words[h & rf_bb_mask];
+              const uint64_t w = rf_bb_words[(h >> 32U) & rf_bb_mask];
               const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
               if ((w & m) != m) {
                 runtime_filter_->RecordRejected();
@@ -1298,8 +1298,9 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                 }
                 const uint64_t h = BlockedBloomRuntimeFilter::MixKey(ekey);
                 const uint64_t w =
-                    erf.group->BlockedBloomWords()[h &
-                                                   erf.group->BlockedBloomMask()];
+                    erf.group
+                        ->BlockedBloomWords()[(h >> 32U) &
+                                              erf.group->BlockedBloomMask()];
                 const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
                 if ((w & m) != m) {
                   erf.group->RecordRejected();
@@ -2894,7 +2895,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
             return false;
           }
           const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
-          const uint64_t w = words[h & mask];
+          const uint64_t w = words[(h >> 32U) & mask];
           const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
           return (w & m) == m;
         });
@@ -2909,7 +2910,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
             return false;
           }
           const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
-          const uint64_t w = words[h & mask];
+          const uint64_t w = words[(h >> 32U) & mask];
           const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
           return (w & m) == m;
         });
@@ -3022,13 +3023,11 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     const bool rejects_all = rf != nullptr && rf->RejectsAll();
     const bool dense = rf != nullptr && rf->has_dense_bits();
     const bool selective =
-        rf != nullptr &&
-        (rejects_all || dense || rf->IsInlineBlockedBloom());
-    const size_t distinct = rejects_all
-                                ? 0
-                                : (rf != nullptr
-                                       ? rf->DistinctKeys()
-                                       : std::numeric_limits<size_t>::max());
+        rf != nullptr && (rejects_all || dense || rf->IsInlineBlockedBloom());
+    const size_t distinct =
+        rejects_all ? 0
+                    : (rf != nullptr ? rf->DistinctKeys()
+                                     : std::numeric_limits<size_t>::max());
     int_filters[n_int_filters++] = IntFilterEntry{
         .col = col,
         .rf = rf,
