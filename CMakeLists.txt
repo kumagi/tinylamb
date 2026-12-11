@@ -944,9 +944,73 @@ set(_import_layers ${TINYLAMB_LAYER_LIBS})
 list(REMOVE_ITEM _import_layers tinylamb_executor)
 tinylamb_link_layer_group(tinylamb_import PRIVATE ${_import_layers})
 
-add_executable(tinylamb_worker cloud/flock/worker.cpp)
-tinylamb_apply_options(tinylamb_worker)
-target_link_libraries(tinylamb_worker PRIVATE tinylamb::sql)
+
+option(TINYLAMB_ENABLE_FLOCK_GRPC
+       "Build C++ Protobuf/gRPC distributed Flock runtime and planner" ON)
+if(TINYLAMB_ENABLE_FLOCK_GRPC)
+    find_package(Protobuf CONFIG QUIET
+                 HINTS /opt/homebrew/lib/cmake/protobuf
+                       /usr/local/lib/cmake/protobuf)
+    find_package(gRPC CONFIG QUIET
+                 HINTS /opt/homebrew/lib/cmake/grpc
+                       /usr/local/lib/cmake/grpc)
+    find_program(TINYLAMB_PROTOC_EXECUTABLE protoc
+                 HINTS /opt/homebrew/bin /usr/local/bin)
+    find_program(TINYLAMB_GRPC_CPP_PLUGIN grpc_cpp_plugin
+                 HINTS /opt/homebrew/bin /usr/local/bin)
+    if(Protobuf_FOUND AND gRPC_FOUND AND TINYLAMB_PROTOC_EXECUTABLE AND TINYLAMB_GRPC_CPP_PLUGIN)
+        set(_flock_proto_src "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/proto/flock.proto")
+        set(_flock_proto_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        set(_flock_proto_out_dir "${_flock_proto_gen_dir}/cloud/flock/proto")
+        file(MAKE_DIRECTORY "${_flock_proto_out_dir}")
+        set(_flock_pb_cc "${_flock_proto_out_dir}/flock.pb.cc")
+        set(_flock_pb_h "${_flock_proto_out_dir}/flock.pb.h")
+        set(_flock_grpc_cc "${_flock_proto_out_dir}/flock.grpc.pb.cc")
+        set(_flock_grpc_h "${_flock_proto_out_dir}/flock.grpc.pb.h")
+        add_custom_command(
+            OUTPUT "${_flock_pb_cc}" "${_flock_pb_h}" "${_flock_grpc_cc}" "${_flock_grpc_h}"
+            COMMAND "${TINYLAMB_PROTOC_EXECUTABLE}"
+                    "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}"
+                    "--cpp_out=${_flock_proto_gen_dir}"
+                    "--grpc_out=${_flock_proto_gen_dir}"
+                    "--plugin=protoc-gen-grpc=${TINYLAMB_GRPC_CPP_PLUGIN}"
+                    "${_flock_proto_src}"
+            DEPENDS "${_flock_proto_src}"
+            COMMENT "Generating C++ Protobuf and gRPC sources for flock.proto"
+            VERBATIM)
+        add_library(tinylamb_flock_proto STATIC "${_flock_pb_cc}" "${_flock_grpc_cc}")
+        target_compile_features(tinylamb_flock_proto PUBLIC cxx_std_20)
+        target_include_directories(tinylamb_flock_proto PUBLIC "${_flock_proto_gen_dir}")
+        target_link_libraries(tinylamb_flock_proto PUBLIC gRPC::grpc++ protobuf::libprotobuf)
+
+        add_library(tinylamb_flock_lib STATIC
+                    cloud/flock/flock_exchange.cpp
+                    cloud/flock/flock_planner.cpp
+                    cloud/flock/flock_node.cpp
+                    cloud/flock/flock_coordinator.cpp)
+        add_library(tinylamb::flock ALIAS tinylamb_flock_lib)
+        target_compile_features(tinylamb_flock_lib PUBLIC cxx_std_20)
+        tinylamb_apply_options(tinylamb_flock_lib)
+        target_include_directories(tinylamb_flock_lib PUBLIC
+                                   ${CMAKE_CURRENT_SOURCE_DIR}
+                                   "${_flock_proto_gen_dir}")
+        target_link_libraries(tinylamb_flock_lib PUBLIC
+                              tinylamb_flock_proto
+                              tinylamb::sql)
+
+        add_executable(tinylamb_flock_node cloud/flock/flock_node_main.cpp)
+        tinylamb_apply_options(tinylamb_flock_node)
+        target_link_libraries(tinylamb_flock_node PRIVATE tinylamb::flock)
+
+        add_executable(tinylamb_flock_coord cloud/flock/flock_coord_main.cpp)
+        tinylamb_apply_options(tinylamb_flock_coord)
+        target_link_libraries(tinylamb_flock_coord PRIVATE tinylamb::flock)
+
+        message(STATUS "Flock C++ gRPC/Protobuf runtime enabled")
+    else()
+        message(STATUS "Flock C++ gRPC/Protobuf runtime skipped (Protobuf/gRPC not found)")
+    endif()
+endif()
 
 add_executable(tinylamb_server server/postgres_server_main.cpp)
 tinylamb_apply_options(tinylamb_server)
@@ -1604,6 +1668,9 @@ add_simple_test(cli_main_test.cpp)
 add_dependencies(cli_main_test tinylamb)
 add_simple_test(common/spill/spill_store_test.cpp)
 add_simple_test(type/row_block_codec_test.cpp)
+if(TARGET tinylamb::flock)
+    add_simple_test(cloud/flock/flock_cpp_test.cpp LIBS tinylamb::flock)
+endif()
 add_simple_test(executor/detail/ooc/ooc_primitives_test.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)
@@ -1770,25 +1837,6 @@ endif()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
-    add_test(NAME tinylamb_flock_protocol
-             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/flock_test.py")
-    set_tests_properties(tinylamb_flock_protocol PROPERTIES TIMEOUT 60)
-    add_test(NAME tinylamb_flock_join
-             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/join_test.py"
-                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
-    set_tests_properties(tinylamb_flock_join PROPERTIES TIMEOUT 60)
-    add_test(NAME tinylamb_flock_transfer
-             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/transfer_test.py"
-                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
-    set_tests_properties(tinylamb_flock_transfer PROPERTIES TIMEOUT 60)
-    add_test(NAME tinylamb_flock_catalog
-             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/catalog_test.py"
-                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
-    set_tests_properties(tinylamb_flock_catalog PROPERTIES TIMEOUT 60)
-    add_test(NAME tinylamb_flock_native_batch
-             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/flock/native_batch_test.py"
-                     "$<TARGET_FILE:tinylamb_import>" "$<TARGET_FILE:tinylamb_worker>")
-    set_tests_properties(tinylamb_flock_native_batch PROPERTIES TIMEOUT 60)
     add_test(NAME tinylamb_offline_import
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cloud/import_test.py"
                      "$<TARGET_FILE:tinylamb_import>")

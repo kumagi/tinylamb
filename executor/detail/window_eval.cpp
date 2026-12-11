@@ -812,7 +812,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
       return std::nullopt;
     }
     const platform::ExtendedFloat off = FrameNumericOf(off_val);
-    if (std::isnan(off)) {
+    if (platform::IsNaN(off)) {
       frame_error = StatusError(
           StatusCode::kInvalidArgument,
           "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
@@ -971,7 +971,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         }
         const platform::ExtendedFloat limit =
             asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
-        if (std::isnan(limit)) {
+        if (platform::IsNaN(limit)) {
           frame_error = StatusError(StatusCode::kInvalidArgument,
                                     "RANGE offset arithmetic resulted in NaN");
           return std::nullopt;
@@ -1029,7 +1029,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         }
         const platform::ExtendedFloat limit =
             asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
-        if (std::isnan(limit)) {
+        if (platform::IsNaN(limit)) {
           frame_error = StatusError(StatusCode::kInvalidArgument,
                                     "RANGE offset arithmetic resulted in NaN");
           return std::nullopt;
@@ -1097,7 +1097,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         }
         const platform::ExtendedFloat limit =
             asc ? FrameNumericOf(key) + off : FrameNumericOf(key) - off;
-        if (std::isnan(limit)) {
+        if (platform::IsNaN(limit)) {
           frame_error = StatusError(StatusCode::kInvalidArgument,
                                     "RANGE offset arithmetic resulted in NaN");
           return std::nullopt;
@@ -1171,7 +1171,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
         }
         const platform::ExtendedFloat limit =
             asc ? FrameNumericOf(key) - off : FrameNumericOf(key) + off;
-        if (std::isnan(limit)) {
+        if (platform::IsNaN(limit)) {
           frame_error = StatusError(StatusCode::kInvalidArgument,
                                     "RANGE offset arithmetic resulted in NaN");
           return std::nullopt;
@@ -2108,7 +2108,7 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
         static_cast<platform::ExtendedFloat>(samp ? (n - 1) : n);
     const platform::ExtendedFloat variance = ss / denom;
     return Value(
-        static_cast<double>(take_sqrt ? std::sqrt(variance) : variance));
+        static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
   };
   if (fn == "VAR_POP" || fn == "VAR_SAMP" || fn == "VARIANCE") {
     return frame_variance(fn != "VAR_POP", /*take_sqrt=*/false);
