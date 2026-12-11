@@ -2124,6 +2124,72 @@ double JoinCardinality(
     const double min_key = *std::ranges::min_element(key_selectivities);
     estimate = std::min(cross, cross * std::max(backoff, min_key));
   }
+  // LpBound / CorrBound (SIGMOD 2025/2026): cap the join cardinality estimate
+  // with the tightest per-key Holder-inequality upper bound across all equality
+  // keys: min(L1_L * Linf_R, Linf_L * L1_R, L2_L * L2_R) + null_pairs.
+  static const bool kLpBoundEnabled =
+      std::getenv("TINYLAMB_DISABLE_LPBOUND") == nullptr;
+  if (kLpBoundEnabled && !equalities.empty()) {
+    double lp_upper = cross;
+    for (size_t key = 0; key < equalities.size(); ++key) {
+      const auto& [left_column, right_column] = equalities[key];
+      const bool matches_null =
+          null_safe != nullptr && key < null_safe->size() && (*null_safe)[key];
+      const int lo = left.plan->GetSchema().Offset(left_column);
+      const int ro = right.plan->GetSchema().Offset(right_column);
+      const auto& left_stats = left.plan->GetStats();
+      const auto& right_stats = right.plan->GetStats();
+      if (lo >= 0 && ro >= 0 &&
+          static_cast<size_t>(lo) < left_stats.Columns() &&
+          static_cast<size_t>(ro) < right_stats.Columns()) {
+        const auto& l = left_stats.Column(static_cast<size_t>(lo));
+        const auto& r = right_stats.Column(static_cast<size_t>(ro));
+        if (l.Unmeasured() || r.Unmeasured()) {
+          continue;
+        }
+        const auto l_tot = static_cast<double>(l.NonNullCount() + l.NullCount());
+        const auto r_tot = static_cast<double>(r.NonNullCount() + r.NullCount());
+        if (l_tot <= 0.0 || r_tot <= 0.0) {
+          continue;
+        }
+        const double l_scale = left.estimated_rows / l_tot;
+        const double r_scale = right.estimated_rows / r_tot;
+        const double eff_l1_l =
+            static_cast<double>(l.NonNullCount()) * l_scale;
+        const double eff_l1_r =
+            static_cast<double>(r.NonNullCount()) * r_scale;
+        const double null_pairs =
+            matches_null
+                ? (static_cast<double>(l.NullCount()) * l_scale) *
+                      (static_cast<double>(r.NullCount()) * r_scale)
+                : 0.0;
+        double key_bound = eff_l1_l * eff_l1_r;
+        const double linf_l = l.DegreeLinfNorm();
+        const double linf_r = r.DegreeLinfNorm();
+        const double l2_l = l.DegreeL2Norm();
+        const double l2_r = r.DegreeL2Norm();
+        if (linf_r > 0.0) {
+          const double eff_linf_r =
+              std::min(linf_r * std::max(1.0, r_scale), eff_l1_r);
+          key_bound = std::min(key_bound, eff_l1_l * eff_linf_r);
+        }
+        if (linf_l > 0.0) {
+          const double eff_linf_l =
+              std::min(linf_l * std::max(1.0, l_scale), eff_l1_l);
+          key_bound = std::min(key_bound, eff_linf_l * eff_l1_r);
+        }
+        if (l2_l > 0.0 && l2_r > 0.0) {
+          const double eff_l2_l =
+              std::min(l2_l * std::max(1.0, l_scale), eff_l1_l);
+          const double eff_l2_r =
+              std::min(l2_r * std::max(1.0, r_scale), eff_l1_r);
+          key_bound = std::min(key_bound, eff_l2_l * eff_l2_r);
+        }
+        lp_upper = std::min(lp_upper, key_bound + null_pairs);
+      }
+    }
+    estimate = std::min(estimate, lp_upper);
+  }
   // Diagnostic for join-order quality investigations (zero cost when unset):
   // per-key selectivity inputs are the difference between a sound join order
   // and a collapsed estimate, so print both sides of each key.
