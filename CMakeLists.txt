@@ -436,6 +436,7 @@ tinylamb_add_layer(tinylamb_common
         common/regex_guard.cpp
         common/dynamic_flat_filter.cpp
         common/memento_filter.cpp
+        common/kll_sketch.cpp
         common/ultraloglog.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
@@ -1429,6 +1430,7 @@ add_simple_test(common/string_util_test.cpp)
 add_simple_test(common/dynamic_flat_filter_test.cpp)
 add_simple_test(common/memento_filter_test.cpp)
 add_simple_test(common/sieve_cache_test.cpp)
+add_simple_test(common/kll_sketch_test.cpp)
 add_simple_test(common/ultraloglog_test.cpp)
 add_simple_test(common/sublime_sketch_test.cpp)
 add_simple_test(common/fulltext_analyzer_test.cpp)

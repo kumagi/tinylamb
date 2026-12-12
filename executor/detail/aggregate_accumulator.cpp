@@ -726,7 +726,22 @@ Status AggregateAccumulator::TryApplyCore(
     }
     case AggregationType::kApproxQuantiles:
       RETURN_IF_FAIL(TryRecordQuantileParam(trailing_values));
-      quantile_values_.push_back(value);
+      if (quantile_kll_.has_value()) {
+        quantile_kll_->Update(value);
+      } else if (quantile_values_.size() >= kApproxQuantilesExactCap &&
+                 quantile_count_valid_ && quantile_count_ <= 1024 &&
+                 KllQuantilesEnabled()) {
+        // Transition from O(N) exact buffer to bounded-memory SIGMOD'25 KLL
+        // compactor sketch once a group exceeds 4096 rows.
+        quantile_kll_.emplace(KllSketch<Value, QuantileValueLess>::kDefaultK);
+        for (const Value& buffered : quantile_values_) {
+          quantile_kll_->Update(buffered);
+        }
+        std::vector<Value>().swap(quantile_values_);
+        quantile_kll_->Update(value);
+      } else {
+        quantile_values_.push_back(value);
+      }
       break;
     case AggregationType::kHllInit:
     case AggregationType::kKllInitInt64:
@@ -2432,24 +2447,41 @@ StatusOr<Value> AggregateAccumulator::TryFinish() {
         return Value();
       }
       const int64_t number = quantile_count_;
-      if (quantile_values_.empty()) {
-        return Value();
-      }
-      std::sort(quantile_values_.begin(), quantile_values_.end(),
-                [](const Value& a, const Value& b) {
-                  return CompareForOrderBy(a, b) < 0;
-                });
       std::vector<Value> picked;
-      const auto n = static_cast<int64_t>(quantile_values_.size());
-      for (int64_t i = 0; i <= number; ++i) {
-        const int64_t index = std::min<int64_t>((i * n) / number, n - 1);
-        picked.push_back(quantile_values_[static_cast<size_t>(index)]);
-      }
       std::string element_type = resolved_element_type_;
-      if (element_type.empty()) {
-        ASSIGN_OR_RETURN(std::string, inferred_type,
-                         (TryQuantilesElementTypeName(quantile_values_)));
-        element_type = std::move(inferred_type);
+      if (quantile_kll_.has_value()) {
+        if (quantile_kll_->Count() == 0) {
+          return Value();
+        }
+        picked = quantile_kll_->Quantiles(number);
+        RecordKllQuantilesQuery();
+        if (element_type.empty()) {
+          if (!quantile_kll_element_type_.empty()) {
+            element_type = quantile_kll_element_type_;
+          } else {
+            ASSIGN_OR_RETURN(std::string, inferred_type,
+                             (TryQuantilesElementTypeName(picked)));
+            element_type = std::move(inferred_type);
+          }
+        }
+      } else {
+        if (quantile_values_.empty()) {
+          return Value();
+        }
+        std::sort(quantile_values_.begin(), quantile_values_.end(),
+                  [](const Value& a, const Value& b) {
+                    return CompareForOrderBy(a, b) < 0;
+                  });
+        const auto n = static_cast<int64_t>(quantile_values_.size());
+        for (int64_t i = 0; i <= number; ++i) {
+          const int64_t index = std::min<int64_t>((i * n) / number, n - 1);
+          picked.push_back(quantile_values_[static_cast<size_t>(index)]);
+        }
+        if (element_type.empty()) {
+          ASSIGN_OR_RETURN(std::string, inferred_type,
+                           (TryQuantilesElementTypeName(quantile_values_)));
+          element_type = std::move(inferred_type);
+        }
       }
       if (element_type == "BOOL") {
         // Boolean inputs materialize as text; report canonical INT64
