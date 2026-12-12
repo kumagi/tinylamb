@@ -24,12 +24,24 @@
 #include <utility>
 
 #include "common/crc32c.hpp"
+#include "common/diva_range_filter.hpp"
 #include "common/exception_status.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
 
 namespace tinylamb {
+
+bool LsmRunBlockMeta::MayContain(std::string_view key) const {
+  return !filter || filter->MayContain(key);
+}
+bool LsmRunBlockMeta::MayContainRange(std::string_view lo,
+                                      std::string_view hi) const {
+  return !filter || filter->MayContainRange(lo, hi);
+}
+size_t LsmRunBlockMeta::FilterBytes() const {
+  return filter ? sizeof(DivaRangeFilter) + filter->MemoryBytes() : 0;
+}
 
 namespace {
 
@@ -213,6 +225,11 @@ class LsmRunStreamWriter {
     if (e.deleted) {
       has_tombstones_ = true;
     }
+    // Include tombstones: missing one could resurrect an older run's value.
+    // Bound scratch space even for very large, prefix-compressed keys.
+    if (filter_keys_.size() == block_count_ && e.key.size() <= 128) {
+      filter_keys_.push_back(e.key);
+    }
     ++total_entries_;
     if (!v2_) {
       AppendLe(&block_buf_, static_cast<uint64_t>(e.committed_lsn));
@@ -273,7 +290,14 @@ class LsmRunStreamWriter {
                 sizeof(block_count_));
     const uint32_t crc = Crc32C(block_buf_.data(), block_buf_.size());
     AppendLe(&block_buf_, crc);
+    std::shared_ptr<DivaRangeFilter> filter;
+    if (block_count_ >= 64 && filter_keys_.size() == block_count_) {
+      filter = std::make_shared<DivaRangeFilter>();
+      filter->BuildFromSorted(filter_keys_);
+    }
+    filter_keys_.clear();
     pending_metas_.push_back(PendingBlock{
+        .filter = std::move(filter),
         .last_key = block_last_key_,
         .rel_offset = io_buf_.size(),
         .length = static_cast<uint32_t>(block_buf_.size()),
@@ -308,6 +332,7 @@ class LsmRunStreamWriter {
           .offset = write_base + pb.rel_offset,
           .length = pb.length,
           .entry_count = pb.entry_count,
+          .filter = std::move(pb.filter),
       });
     }
     io_buf_.clear();
@@ -315,7 +340,9 @@ class LsmRunStreamWriter {
     return Status::kSuccess;
   }
 
+  std::vector<std::string> filter_keys_;
   struct PendingBlock {
+    std::shared_ptr<const DivaRangeFilter> filter;
     std::string last_key;
     uint64_t rel_offset{0};
     uint32_t length{0};

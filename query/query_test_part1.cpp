@@ -116,9 +116,11 @@ TEST_F(QueryTest, NotNullColumnEnforcesInsertAndUpdateAndRewritesCount) {
       << not_null_plan;
   EXPECT_EQ(not_null_plan.find("COUNT(nn."), std::string::npos)
       << not_null_plan;
-  // The decode win: the scan projection under the aggregate lost its only
-  // column.
-  EXPECT_NE(not_null_plan.find("Projection: []"), std::string::npos)
+  // COUNT(a) should plan exactly the same scan as COUNT(*) after the
+  // rewrite, without retaining a projection of the original argument.
+  EXPECT_NE(not_null_plan.find("FullScan: nn"), std::string::npos)
+      << not_null_plan;
+  EXPECT_EQ(not_null_plan.find("Projection: [nn.a"), std::string::npos)
       << not_null_plan;
   const std::string primary_key_plan =
       explain("EXPLAIN SELECT COUNT(k) FROM pk;");

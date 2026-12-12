@@ -1130,7 +1130,7 @@ StatusOr<bool> PageManager::LsmLookupLiveLocked(const LsmTreeState& tree,
                          [](const LsmRunBlockMeta& b, std::string_view k) {
                            return b.last_key < k;
                          });
-    if (bit == run.blocks.end()) {
+    if (bit == run.blocks.end() || !bit->MayContain(key)) {
       continue;
     }
     const auto bidx =
@@ -1207,7 +1207,7 @@ StatusOr<bool> PageManager::LsmLookupCommittedLocked(const LsmTreeState& tree,
                          [](const LsmRunBlockMeta& b, std::string_view k) {
                            return b.last_key < k;
                          });
-    if (bit == run.blocks.end()) {
+    if (bit == run.blocks.end() || !bit->MayContain(key)) {
       continue;
     }
     const auto bidx =
@@ -1276,7 +1276,7 @@ StatusOr<bool> PageManager::LsmLookupCommittedBaselineLocked(
                          [](const LsmRunBlockMeta& b, std::string_view k) {
                            return b.last_key < k;
                          });
-    if (bit == run.blocks.end()) {
+    if (bit == run.blocks.end() || !bit->MayContain(key)) {
       continue;
     }
     const auto bidx =
@@ -4355,6 +4355,16 @@ std::unique_ptr<LsmScanCursor> PageManager::OpenLsmScanCursor(
               });
           if (last != run.blocks.end()) {
             ++last;  // the block whose last key reaches `end` may hold it
+          }
+        }
+        // Only the final fence can straddle the upper bound. Dropping it
+        // preserves contiguous block IDs for the cursor and block cache.
+        if (first == last) {
+          continue;
+        }
+        if (!end.empty() && !(last - 1)->MayContainRange(begin, end)) {
+          if (--last == first) {
+            continue;
           }
         }
         auto slice = std::make_unique<LsmSortedRun>();

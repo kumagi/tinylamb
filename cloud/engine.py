@@ -37,11 +37,13 @@ def _release_port(port):
 
 class Engine:
     def __init__(self, manifest=None):
+        timeout = float(os.environ.get("CLOUD_ENGINE_STARTUP_TIMEOUT", "30"))
+        if not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("invalid CLOUD_ENGINE_STARTUP_TIMEOUT")
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["CLOUD_WORK"])
         self.path = Path(self.temp.name)
         self.proc = self.conn = self.port = None
         self._frozen = False
-        timeout = float(os.environ.get("CLOUD_ENGINE_STARTUP_TIMEOUT", "30"))
         try:
             if manifest:
                 store.restore(self.path, manifest)

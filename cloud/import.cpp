@@ -8,6 +8,7 @@
 #include <iostream>
 #include <sstream>
 
+#include "common/fused_csv_parser.hpp"
 #include "database/database.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/date.hpp"
@@ -100,31 +101,37 @@ Status ReadBlock(const InputRange& range, const Schema& schema,
       block.columns[c].words.reserve(range.rows);
     }
   }
-  std::string_view text = range.text;
-  for (uint32_t r = 0; r < range.rows; ++r) {
-    auto lf = text.find('\n');
-    auto row = text.substr(0, lf);
-    text.remove_prefix(lf + 1);
-    for (size_t c = 0; c < block.columns.size(); ++c) {
-      auto end = row.find('|');
-      Status status = Status::kInvalidArgument;
-      if ((end == std::string_view::npos) == (c + 1 == block.columns.size())) {
-        status = AppendField(row.substr(0, end), schema.GetColumn(c).Type(),
-                             block.columns[c]);
-      }
-      if (!status.ok()) {
-        return StatusError(status.GetCode(),
-                           "invalid field in " + std::string(schema.Name()) +
-                               " at row " +
-                               std::to_string(range.first_row + r + 1) +
-                               ", column " + std::to_string(c + 1));
-      }
-      if (end != std::string_view::npos) {
-        row.remove_prefix(end + 1);
-      }
-    }
-  }
-  return Status::kSuccess;
+  // ImportOfflineTable already schedules complete record ranges in parallel.
+  // Consume directly into each worker's TLCS columns, without a nested pool.
+  const CsvParseOptions options{.delimiter = '|',
+                                .raw_fields = true,
+                                .max_fields = block.columns.size() + 1};
+  uint32_t r = 0;
+  Status status = Status::kSuccess;
+  FusedCsvParser::ParseSequential(
+      range.text, options, [&](const CsvRowView& row) {
+        if (!status.ok()) return;
+        for (size_t c = 0; c < block.columns.size(); ++c) {
+          const bool last = c + 1 == block.columns.size();
+          if (c >= row.Size() || (last && row.Size() != block.columns.size())) {
+            status = Status::kInvalidArgument;
+          } else {
+            status = AppendField(row[c], schema.GetColumn(c).Type(),
+                                 block.columns[c]);
+          }
+          if (!status.ok()) {
+            status = StatusError(status.GetCode(),
+                                 "invalid field in " +
+                                     std::string(schema.Name()) + " at row " +
+                                     std::to_string(range.first_row + r + 1) +
+                                     ", column " + std::to_string(c + 1));
+            return;
+          }
+        }
+        ++r;
+      });
+  RETURN_IF_FAIL(status);
+  return r == range.rows ? Status::kSuccess : Status::kInvalidArgument;
 }
 
 Status LoadParallel(Database& db, const fs::path& input, const Schema& schema,

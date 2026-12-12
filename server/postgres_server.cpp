@@ -60,6 +60,7 @@
 #include "query/statement.hpp"
 #include "recovery/recovery_manager.hpp"
 #include "server/postgres_protocol.hpp"
+#include "server/select_result_names.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -86,6 +87,7 @@ constexpr size_t kMaxPreAuthInputBytes = 10000 + 4;
 // defers the chunk until the queue drains instead of letting this cap drop
 // the bytes and tear the connection down silently (P4601).
 constexpr size_t kMaxQueuedOutputBytes = 4U << 20;  // 4 MiB
+constexpr std::string_view kPgServerVersion = "16.0-tinylamb";
 
 // Inline virtual pg_catalog.pg_type table so PostgreSQL / pgvector drivers can
 // dynamically resolve built-in and VECTOR type OIDs (issue #38876).
@@ -440,16 +442,6 @@ std::optional<std::string> RewritePgCatalogQueries(std::string_view sql) {
     return std::nullopt;
   }
   return out;
-}
-
-StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
-                                       TransactionContext& ctx,
-                                       std::string_view sql) {
-  if (const std::optional<std::string> rewritten = RewritePgCatalogQueries(sql);
-      rewritten.has_value()) {
-    return engine.Execute(ctx, *rewritten);
-  }
-  return engine.Execute(ctx, sql);
 }
 
 const GoogleSqlAstNode* FindTopLevelSelectNode(
@@ -1441,6 +1433,40 @@ std::string_view StripLeadingComments(std::string_view sql) {
     }
     return sql.substr(std::min(pos, sql.size()));
   }
+}
+
+bool IsVersionSelect(std::string_view sql) {
+  sql = StripLeadingComments(sql);
+  if (!MatchAsciiKeyword(sql, 0, "SELECT")) {
+    return false;
+  }
+  sql = StripLeadingComments(sql.substr(6));
+  if (!MatchAsciiKeyword(sql, 0, "VERSION")) {
+    return false;
+  }
+  sql = StripLeadingComments(sql.substr(7));
+  if (!sql.starts_with('(')) {
+    return false;
+  }
+  sql = StripLeadingComments(sql.substr(1));
+  return sql.starts_with(')') && StripLeadingComments(sql.substr(1)).empty();
+}
+
+StatusOr<QueryResult> ExecuteServerSql(SqlEngine& engine,
+                                       TransactionContext& ctx,
+                                       std::string_view sql) {
+  if (IsVersionSelect(sql)) {
+    // PostgreSQL clients use this probe in addition to Startup ParameterStatus.
+    const std::string query = "SELECT 'PostgreSQL " +
+                              std::string(kPgServerVersion) +
+                              " (TinyLamb)' AS version";
+    return engine.Execute(ctx, query);
+  }
+  if (const std::optional<std::string> rewritten = RewritePgCatalogQueries(sql);
+      rewritten.has_value()) {
+    return engine.Execute(ctx, *rewritten);
+  }
+  return engine.Execute(ctx, sql);
 }
 
 std::string_view LeadingKeywordSpan(std::string_view sql) {
@@ -3017,80 +3043,6 @@ class PostgresServer::
     }
   }
 
-  static void ExpandSelectListNamesFromAst(
-      const SelectStatement& sel,
-      const std::unordered_map<std::string, std::shared_ptr<SelectStatement>>&
-          outer_ctes,
-      std::vector<std::string>* out, int depth = 0) {
-    if (depth > 16) {
-      return;
-    }
-    std::unordered_map<std::string, std::shared_ptr<SelectStatement>> ctes =
-        outer_ctes;
-    for (const auto& [name, cte_stmt] : sel.WithQueries()) {
-      ctes[AsciiToLower(name)] = cte_stmt;
-    }
-    const auto eq_ci = [](std::string_view a, std::string_view b) {
-      return AsciiToLower(a) == AsciiToLower(b);
-    };
-    for (const NamedExpression& item : sel.SelectList()) {
-      if (item.expression && item.expression->Type() == TypeTag::kColumnValue &&
-          item.expression->AsColumnValue().GetColumnName().name == "*") {
-        const std::string& qualifier =
-            item.expression->AsColumnValue().GetColumnName().schema;
-        for (const SelectSource& src : sel.Sources()) {
-          const std::string rel = !src.alias.empty() ? src.alias : src.table;
-          if (!qualifier.empty() && !eq_ci(qualifier, src.alias) &&
-              !eq_ci(qualifier, src.table)) {
-            continue;
-          }
-          std::vector<std::string> expanded;
-          if (src.query != nullptr) {
-            ExpandSelectListNamesFromAst(*src.query, ctes, &expanded,
-                                         depth + 1);
-          } else if (!src.table.empty()) {
-            const auto cte_it = ctes.find(AsciiToLower(src.table));
-            if (cte_it != ctes.end() && cte_it->second != nullptr) {
-              ExpandSelectListNamesFromAst(*cte_it->second, ctes, &expanded,
-                                           depth + 1);
-            }
-          }
-          for (std::string& col_name : expanded) {
-            if (item.star_modifiers) {
-              bool excluded = false;
-              for (const std::string& ex :
-                   item.star_modifiers->except_columns) {
-                const size_t dot = ex.find('.');
-                if (dot != std::string::npos) {
-                  if (eq_ci(std::string_view(ex).substr(0, dot), rel) &&
-                      eq_ci(std::string_view(ex).substr(dot + 1), col_name)) {
-                    excluded = true;
-                    break;
-                  }
-                } else if (eq_ci(ex, col_name)) {
-                  excluded = true;
-                  break;
-                }
-              }
-              if (excluded) {
-                continue;
-              }
-            }
-            out->push_back(std::move(col_name));
-          }
-        }
-      } else if (!item.name.empty()) {
-        out->push_back(item.name);
-      } else if (item.expression &&
-                 item.expression->Type() == TypeTag::kColumnValue) {
-        out->push_back(item.expression->AsColumnValue().GetColumnName().name);
-      } else {
-        out->emplace_back(item.expression ? item.expression->ToString()
-                                          : "?column?");
-      }
-    }
-  }
-
   static std::vector<std::string> ResolveResultColumnNames(
       std::string_view sql, const QueryResult& result) {
     std::vector<std::string> names = result.ColumnNames();
@@ -3924,7 +3876,7 @@ class PostgresServer::
     // All startup ParameterStatus frames go into one buffer and one Queue().
     std::string params;
     params.reserve(384);
-    pgwire::AppendParameterStatus(&params, "server_version", "16.0-tinylamb");
+    pgwire::AppendParameterStatus(&params, "server_version", kPgServerVersion);
     pgwire::AppendParameterStatus(&params, "server_version_num", "160000");
     pgwire::AppendParameterStatus(&params, "server_encoding", "UTF8");
     pgwire::AppendParameterStatus(&params, "client_encoding", "UTF8");

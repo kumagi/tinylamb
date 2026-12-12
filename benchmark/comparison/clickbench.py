@@ -22,7 +22,9 @@ from xml.sax.saxutils import escape
 import urllib.parse
 import urllib.request
 
-from tpcds import Worker, cell_equal, compare, normalize, freeze_build_inputs
+import adbc_support
+from tpcds import (Worker, cell_equal, compare, embedded_worker, freeze_build_inputs,
+                   normalize, query_worker)
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = '0b1ff23f94d68b9790e910a4340e4ec020930ca8'
@@ -61,6 +63,10 @@ def translate(query):
                 rewritten.append(r'[\s\S]' if character == '.' and not escaped and not in_class else character)
             pattern.set('this', ''.join(rewritten))
     clickhouse = tree.sql(dialect='duckdb')
+    # GROUP BY validation must see MINUTE as a literal date part.
+    for trunc in tree.find_all(exp.TimestampTrunc):
+        if isinstance(unit := trunc.args.get('unit'), exp.Var):
+            trunc.set('unit', exp.Literal.string(unit.name))
     for length in list(tree.find_all(exp.Length)):
         length.replace(exp.Anonymous(this='BYTE_LENGTH', expressions=[length.this.copy()]))
     return clickhouse, tree.sql(dialect='bigquery')
@@ -132,23 +138,53 @@ def prepare(args):
 
 
 class ClickHouse:
-    def __init__(self, url, database, threads, timeout):
+    def __init__(self, url, database, threads, timeout, *, use_adbc=True):
         self.url = url.rstrip('/') + '/?'
         self.settings = {'database': database, 'max_threads': threads,
                          'output_format_json_quote_64bit_integers': 0,
                          'use_query_cache': 0, 'date_time_input_format': 'best_effort'}
         self.timeout = timeout
+        self.arrow = None
+        if use_adbc:
+            self.arrow = adbc_support.clickhouse(
+                url, database, timeout, max_threads=threads, use_query_cache=0,
+                date_time_input_format='best_effort', output_format_arrow_string_as_string=1)
+        self.transport = self.arrow.transport if self.arrow is not None else 'clickhouse-http-json'
+        self.column_metadata = {}
+
+    def _json(self, sql):
+        request = urllib.request.Request(self.url + urllib.parse.urlencode(self.settings),
+                                         data=(sql + ' FORMAT JSONCompact').encode())
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.load(response)
 
     def query(self, sql):
-        request = urllib.request.Request(self.url + urllib.parse.urlencode(self.settings),
-                                         data=(sql.strip().rstrip(';') + ' FORMAT JSONCompact').encode())
+        sql = sql.strip().rstrip(';')
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                result = json.load(response)
+            if self.arrow is not None:
+                elapsed, rows, schema = self.arrow.sample(sql)
+                # ClickHouse Arrow exports DateTime as UInt32. Obtain the SQL
+                # types once for validation and keep DESCRIBE outside the timer.
+                if sql not in self.column_metadata:
+                    data = self._json(f'DESCRIBE TABLE ({sql})')['data']
+                    self.column_metadata[sql] = [{'name': col[0], 'type': col[1]} for col in data]
+                meta = self.column_metadata[sql]
+                if len(meta) != len(schema):
+                    raise ValueError('Arrow schema and DESCRIBE have different column counts')
+                rows = [tuple(datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
+                              if isinstance(value, int) and 'DateTime' in column['type'] else
+                              value.decode() if isinstance(value, bytes) and 'String' in column['type'] else value
+                              for value, column in zip(row, meta, strict=True)) for row in rows]
+                return {'ms': elapsed, 'rows': normalize(rows), 'meta': meta}
+            result = self._json(sql)
             return {'ms': result['statistics']['elapsed'] * 1000, 'rows': result['data'],
                     'meta': result['meta']}
         except Exception as error:
             return {'error': str(error)}
+
+    def close(self):
+        if self.arrow is not None:
+            self.arrow.close()
 
 
 def duckdb_sql(sql):
@@ -204,27 +240,7 @@ def init_duckdb(args):
 
 
 def duck_worker(args):
-    import duckdb
-    connection = duckdb.connect(str(args.duckdb.resolve()), read_only=True)
-    try:
-        connection.execute(f'SET threads={args.threads}')
-        connection.execute("SET TimeZone='UTC'")
-        print(json.dumps({'ready': True}), flush=True)
-        for line in sys.stdin:
-            try:
-                sql = json.loads(line)
-                start = time.perf_counter_ns()
-                cursor = connection.execute(sql)
-                rows = cursor.fetchall()
-                elapsed = (time.perf_counter_ns() - start) / 1e6
-                metadata = [{'name': column[0], 'type': str(column[1])}
-                            for column in cursor.description]
-                result = {'ms': elapsed, 'rows': normalize(rows), 'meta': metadata}
-            except Exception as error:
-                result = {'error': str(error)}
-            print(json.dumps(result, allow_nan=False), flush=True)
-    finally:
-        connection.close()
+    query_worker(str(args.duckdb.resolve()), json.loads, args.threads, clickbench=True)
 
 
 class DuckDB:
@@ -237,6 +253,10 @@ class DuckDB:
 
     def query(self, sql):
         return self.worker.query(json.dumps(sql))
+
+    @property
+    def transport(self):
+        return self.worker.transport
 
     def close(self):
         self.worker.close()
@@ -295,7 +315,8 @@ def init_clickhouse(args):
                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         (root / 'server.pid').write_text(str(process.pid) + '\n')
-        client = ClickHouse(f'http://127.0.0.1:{args.http_port}', 'default', args.threads, 10)
+        client = ClickHouse(f'http://127.0.0.1:{args.http_port}', 'default', args.threads, 10,
+                            use_adbc=False)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if process.poll() is not None:
@@ -560,19 +581,22 @@ def run(args):
     reference_session = check_clickhouse_utc(client) if reference == 'clickhouse' else {'timezone': 'UTC'}
     version = client.query('SELECT version()')
     binary = args.binary.resolve()
+    driver = adbc_support.embedded_library(binary)
     tracked_diff = subprocess.check_output(['git', '-C', str(ROOT), 'diff', '--binary'])
     manifest = {'dataset': metadata, 'binary_sha256': sha(binary),
                 'threads': args.threads, 'cpus': sorted(cpus), 'server_pid': args.server_pid,
                 'warmups': args.warmups, 'repeats': args.repeats,
                 reference + '_version': version.get('rows'), 'reference': reference, 'reverse': args.reverse,
-                'timer': ('native Execute+Collect; DuckDB execute+fetchall; both include planning' if reference == 'duckdb' else
-                          'native Execute+Collect; ClickHouse statistics.elapsed; both include planning'),
+                'timer': ('ADBC execute through Arrow EOF; validation excluded. Legacy modes use '
+                          'TinyLamb Execute+Collect, DuckDB execute+fetchall, or ClickHouse statistics.elapsed.'),
                 'reference_session': reference_session,
                 'query_result_cache': False, 'validation': 'untimed bag/rank/membership checks',
                 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 'git_head': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
                 'tracked_diff_sha256': hashlib.sha256(tracked_diff).hexdigest(),
                 'harness_sha256': sha(Path(__file__))}
+    if driver is not None:
+        manifest['tinylamb_adbc_sha256'] = sha(driver)
     cache = binary.parent / 'CMakeCache.txt'
     if cache.exists():
         names = {'CMAKE_BUILD_TYPE', 'CMAKE_CXX_COMPILER', 'CMAKE_CXX_FLAGS', 'CMAKE_CXX_FLAGS_RELEASE',
@@ -604,7 +628,8 @@ def run(args):
             raise ValueError('DuckDB database changed after initialization')
     shutil.copy2(binary, out / 'tinylamb_tpcds_compare')
     (out / 'source.patch').write_bytes(tracked_diff)
-    for source in ('clickbench.py', 'clickbench_test.py', 'tpcds.py', 'requirements-tpcds.txt'):
+    for source in ('clickbench.py', 'clickbench_test.py', 'tpcds.py', 'requirements-tpcds.txt',
+                   'adbc_support.py', 'requirements-adbc.txt'):
         shutil.copy2(Path(__file__).parent / source, out / source)
     if cache.exists():
         shutil.copy2(cache, out / 'CMakeCache.txt')
@@ -624,11 +649,15 @@ def run(args):
     (out / 'queries').mkdir(exist_ok=True)
     records = []
     with (out / 'native.log').open('w') as log, (out / 'results.jsonl').open('w') as output:
-        native = Worker([str(binary), str(args.native_db.resolve()), '--serve',
-                         str(dataset / 'tinylamb'), str(args.threads)], log, args.timeout)
+        command = [str(binary), str(args.native_db.resolve()), '--serve',
+                   str(dataset / 'tinylamb'), str(args.threads)]
+        if driver is not None:
+            command = embedded_worker(driver, args.native_db.resolve(), dataset / 'tinylamb', args.threads)
+        native = Worker(command, log, args.timeout)
         try:
             manifest['native_session'] = check_native_utc(native, out / 'queries')
             manifest['reference_session_timezone'] = 'UTC'
+            manifest['transport'] = {'tinylamb': native.transport, reference: client.transport}
             dump(out / 'run.json', manifest)
             for q in range(1, 44):
                 sql = (dataset / 'clickhouse' / f'q{q}.sql').read_text()
@@ -682,8 +711,7 @@ def run(args):
                       ' '.join(f'{e}={record[e].get("median_ms", "ERROR")}' for e in order), flush=True)
         finally:
             native.close()
-            if reference == 'duckdb':
-                client.close()
+            client.close()
             reference_log.close()
     passed = all(r['correct'] for r in records)
     totals = {e: sum(r[e]['median_ms'] for r in records) if all('median_ms' in r[e] for r in records) else None

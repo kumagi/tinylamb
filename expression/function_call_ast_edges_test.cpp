@@ -263,7 +263,7 @@ TEST(FunctionCallSqlEdges, ScalarBatteryOverTable) {
   };
   const std::vector<Expectation> battery = {
       {"SELECT array_to_string([1, 2, 3], '-') FROM t WHERE x = 9", true},
-      {"SELECT byte_left('abcdef', 2) FROM t WHERE x = 9", true},
+      {"SELECT byte_left(b'abcdef', 2) FROM t WHERE x = 9", true},
       {"SELECT code_points_to_bytes([72]) FROM t WHERE x = 9", true},
       {"SELECT code_points_to_bytes(72) FROM t WHERE x = 9", false},
       {"SELECT generate_array(1, 5, 2) FROM t WHERE x = 9", true},
@@ -279,7 +279,7 @@ TEST(FunctionCallSqlEdges, ScalarBatteryOverTable) {
        "FROM t WHERE x = 9",
        true},
       {"SELECT split('a,b,c', ',') FROM t WHERE x = 9", true},
-      {"SELECT reverse(byte_reverse('ab')) FROM t WHERE x = 9", true},
+      {"SELECT reverse(byte_reverse(b'ab')) FROM t WHERE x = 9", true},
       {"SELECT upper(s) FROM t WHERE x = 8", true},
       // Wrong arity rejects the row rather than crashing.
       {"SELECT md5() FROM t WHERE x = 9", false},

@@ -168,6 +168,45 @@ class StreamGroupedJoinTest : public ::testing::TestWithParam<bool> {
        Column(ColumnName("d", "weight"), ValueType::kInt64)}};
 };
 
+TEST(FusedGroupedJoinTest, FullInt64DomainUsesSparseLookupForCountAndSum) {
+  relational_detail::Relation left, right;
+  left.schema = Schema("p", {JoinColumn("p", "k", ValueType::kInt64),
+                             JoinColumn("p", "g", ValueType::kInt64)});
+  right.schema = Schema("d", {JoinColumn("d", "k", ValueType::kInt64),
+                              JoinColumn("d", "v", ValueType::kInt64)});
+  for (int64_t k : {std::numeric_limits<int64_t>::min(),
+                    std::numeric_limits<int64_t>::max()}) {
+    left.rows.emplace_back(std::vector<Value>{Value(k), Value(7)});
+    right.rows.emplace_back(std::vector<Value>{Value(k), Value(3)});
+  }
+  auto database = Database::Create("join-extremes-" + RandomString());
+  ASSERT_TRUE(database.HasValue()) << database.GetStatus();
+  auto context = database.Value()->BeginReadOnlyContext();
+  const auto equality = BinaryExpressionExp(
+      JoinCell("p", "k"), BinaryOperation::kEquals, JoinCell("d", "k"));
+  const auto group = JoinCell("p", "g");
+  for (bool count : {true, false}) {
+    const auto measure =
+        count
+            ? AggregateExpressionExp(AggregationType::kCount, nullptr)
+            : AggregateExpressionExp(AggregationType::kSum, JoinCell("d", "v"));
+    SelectStatement statement({{"g", group}, {"m", measure}}, {"p", "d"},
+                              nullptr);
+    statement.SetGroupBy({group});
+    auto fusion = relational_detail::BuildGroupedJoinFusionSpec(statement);
+
+    auto result = relational_detail::TryFusedGroupedJoin(
+        context, left, right, {equality}, JoinType::kInner, nullptr, {},
+        &fusion);
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    ASSERT_TRUE(result.Value().has_value());
+    ASSERT_SUCCESS(result.Value()->EnsureRowsMaterialized());
+    EXPECT_EQ(result.Value()->rows,
+              std::vector<Row>{Row({Value(7), Value(count ? 2 : 6)})});
+  }
+}
+
 TEST_P(StreamGroupedJoinTest, SignedProbeSumAndNullCounts) {
   auto statement = JoinStatement(JoinType::kInner);
   const auto key = ColumnValueExp(ColumnName("d", "bucket"));

@@ -41,7 +41,9 @@ bool IsSameTable(const std::string& t1, const std::string& t2);
 bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
                              const ColumnName& column);
 
-void InferJoinInequalities(Memo& memo, const Expression& join_predicate);
+Expression QualifyScanConjunct(const Memo& memo, GroupId input,
+                               const Expression& conjunct);
+bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr);
 
 std::string ExpressionIdentity(const Expression& expression);
 

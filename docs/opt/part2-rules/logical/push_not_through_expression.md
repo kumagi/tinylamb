@@ -152,7 +152,7 @@ guard は次の 2 つだけです。
 
 - `merge_selections`: 合成後の述語が
   本 Rule の入力になります。
-- `push_selection_into_scan` / `push_selection_through_join`:
+- `push_selection_into_scan` / `split_selection_over_join`:
   正規形になった連言を下流へ押し込みます。
 - `expression/rewrite.cpp` の式書き換え(`de_morgan` / `not_comparison` /
   `not_is_null` など): スカラー式の層で同種の正規化を行う Rule 群です。

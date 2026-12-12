@@ -55,10 +55,40 @@ TEST(CascadesTest, TopNProjectionVariantsUseDistinctGroups) {
   }
 }
 
+TEST(CascadesTest, SortMergePreservesStrongerInnerOrder) {
+  Memo memo;
+  const GroupId scan = memo.Build({"t"});
+  const GroupId inner = memo.EnsureDerivedGroup({"t"}, "inner_sort");
+  const GroupId outer = memo.EnsureDerivedGroup({"t"}, "outer_sort");
+  const NamedExpression a("a", ColumnValueExp("t.a"));
+  const NamedExpression b("b", ColumnValueExp("t.b"));
+  const LogicalExpression stronger{.operation = LogicalOperator::kSort,
+                                   .children = {scan},
+                                   .target_list = {a, b},
+                                   .sort_ascending = {true, false},
+                                   .sort_nulls_first = {false, true}};
+  ASSERT_TRUE(memo.AddExpression(inner, stronger));
+  ASSERT_TRUE(memo.AddExpression(
+      outer, LogicalExpression{.operation = LogicalOperator::kSort,
+                               .children = {inner},
+                               .target_list = {a},
+                               .sort_ascending = {true},
+                               .sort_nulls_first = {false}}));
+  SearchEngine search(std::move(memo), RuleSet::Default());
+
+  search.Explore(outer);
+
+  EXPECT_TRUE(
+      search.AppliedRuleNames().contains("sort_merge_of_compatible_orders"));
+  EXPECT_TRUE(std::ranges::any_of(search.GetMemo().Get(outer).expressions,
+                                  [&](const LogicalExpression& expr) {
+                                    return expr.Fingerprint() ==
+                                           stronger.Fingerprint();
+                                  }));
+}
+
 TEST(CascadesTest, EliminateDoubleSortRequiresSameKeyExpressions) {
-  // D5 counterexample: eliminate_double_sort must NOT eliminate the outer
-  // sort when the inner sort uses different key expressions, even if the
-  // ascending flags happen to match.
+  // Matching directions are insufficient when the key expressions differ.
   Memo memo;
   const GroupId scan = memo.Build({"t"});
   // Inner: ORDER BY t.a ASC
@@ -103,8 +133,7 @@ TEST(CascadesTest, EliminateDoubleSortRequiresSameKeyExpressions) {
 }
 
 TEST(CascadesTest, EliminateDoubleSortRequiresSameNullsFirst) {
-  // D5 counterexample: eliminate_double_sort must NOT eliminate the outer
-  // sort when nulls_first differs between inner and outer.
+  // Different NULL placements make otherwise identical orders incompatible.
   Memo memo;
   const GroupId scan = memo.Build({"t"});
   // Inner: ORDER BY t.a ASC NULLS FIRST

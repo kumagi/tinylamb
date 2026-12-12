@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <locale>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +36,7 @@
 #include "common/random_string.hpp"
 #include "gtest/gtest.h"
 #include "type/column.hpp"
+#include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -449,6 +451,31 @@ TEST(RowTest, TryDeserializeSparsePreservesSchemaCollation) {
   EXPECT_EQ(sparse_null[1].value.varchar_value, "Beta");
 }
 
+TEST(RowTest, PlannedFixedWidthRejectsInvalidDates) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kDate),
+            Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(RowDecodePlan, full,
+                        RowDecodePlan::Build(schema, {0, 1, 2, 3}));
+  ASSIGN_OR_ASSERT_FAIL(RowDecodePlan, projected,
+                        RowDecodePlan::Build(schema, {1}));
+  for (int64_t days : {kDateMinDays - 1, kDateMaxDays + 1}) {
+    for (const Value& a : {Value(1), Value()}) {
+      // An INT64 payload has the same wire layout as a DATE.
+      const Row source({a, Value(days), Value(2), Value(3)});
+      std::vector<char> image(source.Size());
+      source.Serialize(image.data());
+      Row decoded;
+
+      const auto all = decoded.TryDeserializePlanned(image.data(), full);
+      const auto one = decoded.TryDeserializePlanned(image.data(), projected);
+
+      EXPECT_EQ(all.GetStatus(), Status::kCorrupt);
+      EXPECT_EQ(one.GetStatus(), Status::kCorrupt);
+    }
+  }
+}
+
 TEST(RowTest, TryDeserializePlannedFixedWidthFourPlusColumnsRoundTrip) {
   Schema schema(
       "t", {Column("c0", ValueType::kInt64), Column("c1", ValueType::kDouble),
@@ -592,6 +619,38 @@ TEST(RowTest, TypeTagBytesEncodeDecodeAndIsVariableLength) {
 
   EXPECT_TRUE(bad_dec.Failed());
   EXPECT_EQ(bad_type.GetType(), TypeTag::kInvalid);
+}
+
+TEST(RowTest, VectorTextKeepsSignedHexAndTinyDecimalInputs) {
+  std::string payload;
+
+  ASSERT_EQ(ParseVectorText("[+0x1.8p1,-0X1.0p-1,1e-60]", 3, &payload),
+            Status::kSuccess);
+  const auto text = FormatVectorText(payload);
+
+  ASSERT_TRUE(text.HasValue());
+  EXPECT_EQ(text.Value(), "[3,-0.5,0]");
+  EXPECT_EQ(ParseVectorText("[0x-1]", 1, &payload), Status::kInvalidArgument);
+  EXPECT_EQ(ParseVectorText("[1e60]", 1, &payload), Status::kInvalidArgument);
+}
+
+TEST(RowTest, VectorTextKeepsDecimalPointUnderCommaLocale) {
+  struct Comma : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+  };
+  struct RestoreLocale {
+    std::locale saved;
+    ~RestoreLocale() { std::locale::global(saved); }
+  } restore;
+  std::locale::global(std::locale(std::locale::classic(), new Comma));
+  std::string payload;
+
+  ASSERT_EQ(ParseVectorText("[+1.5,-2.5e0]", 2, &payload), Status::kSuccess);
+  const auto text = FormatVectorText(payload);
+
+  ASSERT_TRUE(text.HasValue());
+  EXPECT_EQ(text.Value(), "[1.5,-2.5]");
+  EXPECT_EQ(ParseVectorText("[+-1]", 1, &payload), Status::kInvalidArgument);
 }
 
 TEST(RowTest, SplitVectorFileReaderRejectsCorruptRowCountBeforeResize) {

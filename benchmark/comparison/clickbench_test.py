@@ -46,6 +46,15 @@ class VerificationTest(unittest.TestCase):
     meta = [{'name': 'key', 'type': 'String'}, {'name': 'n', 'type': 'UInt64'}]
     sql = 'SELECT key, COUNT(*) AS n FROM hits GROUP BY key ORDER BY n DESC LIMIT 1'
 
+    def test_grouped_timestamp_trunc_uses_a_literal_unit_in_tinylamb(self):
+        ref, native = clickbench.translate(
+            "SELECT DATE_TRUNC('MINUTE', EventTime) AS m, COUNT(*) FROM hits "
+            "GROUP BY DATE_TRUNC('MINUTE', EventTime) ORDER BY DATE_TRUNC('MINUTE', EventTime)")
+
+        self.assertIn("DATE_TRUNC('MINUTE', EventTime)", ref)
+        self.assertIn("SELECT TIMESTAMP_TRUNC(EventTime, 'MINUTE') AS m", native)
+        self.assertIn("ORDER BY TIMESTAMP_TRUNC(EventTime, 'MINUTE')", native)
+
     def verify(self, native, expected, complete, sql=None):
         client = Client(complete)
         result = clickbench.verify({'rows': native}, {'rows': expected, 'meta': self.meta},

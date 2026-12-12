@@ -34,10 +34,10 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size);
 std::string ExpressionFuzzReproText(const uint8_t* data, size_t size);
 StatusOr<std::vector<uint8_t>> DecodeExpressionFuzzRepro(std::string_view text);
 
-// Writes `expression_fuzzer_fuzz-repro-<hash>.test` for a violating input
-// into the current working directory (libFuzzer artifact convention; see
-// AGENTS.md "Bug hunting with SQL oracle fuzzers").
-void WriteExpressionFuzzRepro(const uint8_t* data, size_t size);
+// An empty path selects expression_fuzzer_fuzz-repro-<hash>.test in the
+// working directory. Success requires both a complete write and a clean close.
+bool WriteExpressionFuzzRepro(const uint8_t* data, size_t size,
+                              std::string path = {});
 
 }  // namespace tinylamb
 

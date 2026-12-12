@@ -470,6 +470,7 @@ Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
     return Status::kSuccess;
   }
   if (stage_jit_.has_value() && TryProcessJit(input, output)) {
+    selection_->RecordEvaluated(input.Size(), output->Size());
     return Status::kSuccess;
   }
   output->Reset();

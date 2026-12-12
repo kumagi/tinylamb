@@ -25,7 +25,8 @@ class TpccThreeReportTest(unittest.TestCase):
             metrics={'tps':'5'}
             for t in TYPES:
                 metrics.update({t+'.'+k:str(v) for k,v in dict(attempted=1,committed=1,user_rollback=0,engine_aborts=0,
-                                                            tps=1,p50_ms=1,p95_ms=2,p99_ms=3).items()})
+                                                            tps=1,p50_ms=1,p95_ms=2,p99_ms=3,
+                                                            committed_p50_ms=4,committed_p95_ms=5,committed_p99_ms=6).items()})
             self.records.append(dict(engine=engine,trial=1,valid=True,timing_qualified=True,
                                      invariants=dict(valid=True),exit_code=0,seconds=1,metrics=metrics))
             self.fixtures.append(dict(engine=engine,trial=1,valid=True,fingerprints={}))
@@ -57,6 +58,18 @@ class TpccThreeReportTest(unittest.TestCase):
             with self.subTest(case=i):
                 self.save(self.directory,records,self.fixtures)
                 with self.assertRaises(ValueError):load(self.directory)
+
+    def test_success_percentiles_cannot_fall_back_to_attempts(self):
+        metrics = self.records[0]['metrics']
+        for value in ('.1', None):
+            if value is None:
+                del metrics['new_order.committed_p95_ms']
+            else:
+                metrics['new_order.committed_p95_ms'] = value
+            self.save(self.directory, self.records, self.fixtures)
+
+            with self.assertRaisesRegex(ValueError, 'percentiles'):
+                load(self.directory)
 
     def test_monitor_overlap_cannot_be_hidden_by_qualified_flag(self):
         (self.directory/'activity-tinylamb-1.json').write_text(json.dumps([dict(competing={'cc1plus':1})]))

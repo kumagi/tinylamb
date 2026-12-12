@@ -37,6 +37,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/platform/random.hpp"
+#include "common/sublime_sketch.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -248,9 +249,21 @@ class ColumnCollector {
     result.lowest.assign(lowest_.begin(), lowest_.end());
     result.highest.assign(highest_.rbegin(), highest_.rend());
 
+    // Refine only well-supported frequent values. The sketch's collision
+    // floor would otherwise turn singletons into spurious heavy hitters.
+    // Keep the original sample weights for the equi-depth histogram.
+    result.most_common = values;
+    if (sketch_) {
+      for (auto& vf : result.most_common) {
+        if (vf.count < non_null_count_ / 256) continue;
+        const auto estimated =
+            sketch_->Estimate(static_cast<uint64_t>(vf.value.value.int_value));
+        vf.count = std::min<uint64_t>(estimated, non_null_count_);
+      }
+    }
     double sum_sq = 0.0;
     double max_deg = 0.0;
-    for (const ValueFrequency& vf : values) {
+    for (const ValueFrequency& vf : result.most_common) {
       const auto c = static_cast<double>(vf.count);
       sum_sq += c * c;
       if (c > max_deg) {
@@ -260,7 +273,6 @@ class ColumnCollector {
     result.degree_l2_norm = std::sqrt(sum_sq);
     result.degree_linf_norm = max_deg;
 
-    result.most_common = values;
     std::ranges::sort(result.most_common, [](const ValueFrequency& left,
                                              const ValueFrequency& right) {
       if (left.count != right.count) {
@@ -451,6 +463,21 @@ class ColumnCollector {
   // Reservoir sampling (Algorithm R): after the reservoir fills, the n-th
   // value replaces a uniformly chosen slot with probability S/n.
   void Sample(const Value& value) {
+    if (type_ == ValueType::kInt64 && non_null_count_ > kStatSampleSize) {
+      // Seed once from the still-exact reservoir before its first eviction.
+      if (non_null_count_ == kStatSampleSize + 1) {
+        sketch_.emplace();
+        for (const auto& v : sample_) {
+          sketch_->Update(static_cast<uint64_t>(v.value.int_value));
+        }
+      }
+      if (sketch_) {
+        sketch_->Update(static_cast<uint64_t>(value.value.int_value));
+        // Saturated 16-bit tail counters spill into a per-key map. Bound
+        // that spill on huge columns by reverting to the reservoir.
+        if (sketch_->MemoryBytes() > 36 * 1024) sketch_.reset();
+      }
+    }
     if (sample_.size() < kStatSampleSize) {
       if (sample_.capacity() == 0) {
         sample_.reserve(kStatSampleSize);
@@ -471,6 +498,7 @@ class ColumnCollector {
   size_t null_count_{0};
   size_t non_null_count_{0};
   std::vector<Value> sample_;
+  std::optional<SublimeSketch> sketch_;
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   // Physical-order adjacency tracking for the clustering correlation
@@ -1460,7 +1488,9 @@ double ColumnStats::DegreeLinfNorm() const {
     return degree_linf_norm_;
   }
   if (!most_common_values_.empty()) {
-    return static_cast<double>(most_common_values_.front().count);
+    const auto most_frequent = std::ranges::max_element(most_common_values_, {},
+                                                        &ValueFrequency::count);
+    return static_cast<double>(most_frequent->count);
   }
   if (non_null_count_ > 0 && distinct_count_ >= non_null_count_) {
     return 1.0;
@@ -2752,6 +2782,9 @@ StreamingStatsCollector& StreamingStatsCollector::operator=(
     StreamingStatsCollector&&) noexcept = default;
 
 void StreamingStatsCollector::AddRow(const Row& row) {
+  if (!impl_) {
+    return;
+  }
   ++impl_->row_count;
   const size_t n = std::min(row.Count(), impl_->collectors.size());
   for (size_t i = 0; i < n; ++i) {
@@ -2759,17 +2792,21 @@ void StreamingStatsCollector::AddRow(const Row& row) {
   }
 }
 
-void StreamingStatsCollector::BeginRow() { ++impl_->row_count; }
+void StreamingStatsCollector::BeginRow() {
+  if (impl_) {
+    ++impl_->row_count;
+  }
+}
 
 void StreamingStatsCollector::AddNull(slot_t col) {
-  if (col < impl_->collectors.size()) {
+  if (impl_ && col < impl_->collectors.size()) {
     impl_->collectors[col].AddNull();
   }
 }
 
 void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
                                      bool is_unsigned) {
-  if (col < impl_->collectors.size()) {
+  if (impl_ && col < impl_->collectors.size()) {
     Value v(val);
     v.type = impl_->types[col];
     if (is_unsigned && v.type == ValueType::kInt64) {
@@ -2780,13 +2817,13 @@ void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
 }
 
 void StreamingStatsCollector::AddDouble(slot_t col, double val) {
-  if (col < impl_->collectors.size()) {
+  if (impl_ && col < impl_->collectors.size()) {
     impl_->collectors[col].Add(Value(val));
   }
 }
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
-  if (col < impl_->collectors.size()) {
+  if (impl_ && col < impl_->collectors.size()) {
     // The streaming path sees raw TLCS bytes with no Value tag, unlike
     // AddRow()->ColumnCollector::Add(), which calls CompactValue and may carry
     // an existing collation over the truncation.  There is no column-level
@@ -2798,11 +2835,14 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
 }
 
 uint64_t StreamingStatsCollector::RowCount() const noexcept {
-  return impl_->row_count;
+  return impl_ ? impl_->row_count : 0;
 }
 
 std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
   std::vector<ColumnStats> out;
+  if (!impl_) {
+    return out;
+  }
   out.reserve(impl_->collectors.size());
   for (size_t i = 0; i < impl_->collectors.size(); ++i) {
     CollectedColumn collected = impl_->collectors[i].Finish();

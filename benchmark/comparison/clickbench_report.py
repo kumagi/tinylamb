@@ -115,9 +115,16 @@ def report(duck, click, output):
               '|---|---:|---:|---:|---:|']
     lines += [f'| Q{d["query"]} | {d["tinylamb"]["median_ms"]:.3f} | {d["duckdb"]["median_ms"]:.3f} | '
               f'{c["tinylamb"]["median_ms"]:.3f} | {c["clickhouse"]["median_ms"]:.3f} |' for d, c in zip(dr, cr)]
-    lines += ['', 'Raw runs: ' + ', '.join(summary['inputs']), '',
-              'ClickHouse uses server statistics.elapsed; Tinylamb uses Execute+Collect; '
-              'DuckDB uses execute+fetchall. All include planning, but transport boundaries differ.', '',
+    lines += ['', 'Raw runs: ' + ', '.join(summary['inputs']), '']
+    for name, manifest in [('DuckDB comparison', dm), ('ClickHouse comparison', cm)]:
+        if 'transport' in manifest:
+            routes = ', '.join(f'{engine} uses {transport}'
+                               for engine, transport in manifest['transport'].items())
+            lines += [f'- {name}. {routes}. {manifest["timer"]}']
+    if all('transport' not in manifest for manifest in (dm, cm)):
+        lines += ['ClickHouse uses server statistics.elapsed. Tinylamb uses Execute+Collect. '
+                  'DuckDB uses execute+fetchall.']
+    lines += ['',
               'Memory limits are not equal: Tinylamb query working memory defaults to 8 GiB '
               '(column caches and storage are separate); this ClickHouse server uses 32 GiB; '
               'DuckDB uses its automatic default. This is a same-CPU comparison, not an equal-RSS experiment.', '']

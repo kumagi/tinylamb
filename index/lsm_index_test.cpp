@@ -456,6 +456,7 @@ TEST(HnswIndexTest, RejectsZeroNormAndDuplicatePositionsOnBuildAndDeserialize) {
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<HnswIndex>, graph,
                         HnswIndex::Build(2, good_rows));
   std::string blob;
+  EXPECT_EQ(graph->Search(v1, 1, 10, {}, nullptr), Status::kInvalidArgument);
   ASSERT_SUCCESS(graph->Serialize(&blob));
 
   // Header size: magic(4) + version(4) + dim(2) + m(2) + ef_c(2) + ef_s(2) +

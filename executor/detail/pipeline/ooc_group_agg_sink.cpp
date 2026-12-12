@@ -3316,6 +3316,9 @@ Status OocFusedFilterAggSink::Init(PipelineContext* ctx, size_t worker_count) {
                         ? fallback_filter_
                         : std::shared_ptr<PipelineOperator>(
                               fallback_filter_->CloneForWorker());
+      if (!w.filter_op) {
+        w.filter_op = fallback_filter_;
+      }
       RETURN_IF_FAIL(w.filter_op->Open(ctx));
     }
     if (fallback_project_ != nullptr) {
@@ -3323,6 +3326,9 @@ Status OocFusedFilterAggSink::Init(PipelineContext* ctx, size_t worker_count) {
                          ? fallback_project_
                          : std::shared_ptr<PipelineOperator>(
                                fallback_project_->CloneForWorker());
+      if (!w.project_op) {
+        w.project_op = fallback_project_;
+      }
       RETURN_IF_FAIL(w.project_op->Open(ctx));
     }
   }

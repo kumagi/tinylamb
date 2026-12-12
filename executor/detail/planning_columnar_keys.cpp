@@ -544,6 +544,9 @@ std::optional<int64_t> ColumnarHashEstimateKeyTuple(
   uint64_t hash = 0x9e3779b97f4a7c15ULL ^ columns.size();
   for (const slot_t col_idx : columns) {
     const ColumnarColumn& col = chunk.columns[col_idx];
+    if (col.IsNull(r)) {
+      return std::nullopt;
+    }
     uint64_t part = 0;
     if (col.is_uniform && !col.is_unsigned && !col.is_interval) {
       if (col.type == ValueType::kInt64) {

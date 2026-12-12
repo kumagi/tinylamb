@@ -2806,7 +2806,8 @@ Iterator Table::BeginFullScan(Transaction& txn,
   auto owned = std::unique_ptr<FullScanIterator>(new FullScanIterator(
       this, &txn, options.projection, options.key_filter, options.key_column,
       options.peek_compares, options.lock_rows, options.wait_for_write_intent,
-      options.runtime_filter, options.runtime_filter_type));
+      options.runtime_filter, options.runtime_filter_type,
+      options.typed_batches_only));
   return Iterator(owned.release());
 }
 

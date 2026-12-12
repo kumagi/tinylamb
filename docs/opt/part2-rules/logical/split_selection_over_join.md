@@ -1,13 +1,13 @@
 # split_selection_over_join
 
-- 状態: draft / 執筆基準リビジョン: `3880673` (2026-09-12)
-- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録式。共通ヘルパー `PushSingleRelationConjuncts` を使用）
+- 状態: draft / 確認時点: `6e58f454` + 作業ツリーの変更 (2026-12-12)
+- 定義位置: `plan/cascades.cpp` の `RuleSet::Default()`（登録式。ヘルパー `PushSingleRelationConjuncts` を使用）
 
 ## 概要
 
 `split_selection_over_join` は、`Selection(Join(L, R), A AND B)` において、結合の上に置かれた連言述語を分解し、単一のリレーションに閉じた連言を左右両方のスキャングループの scan filter へプッシュダウンする Rule です。
 
-左入力側のみを対象とする `push_selection_through_join` を一般化し、左側・右側の双方に属する局所述語を同時に押し込むことで、結合の入力タプル数を最小化します。
+片側だけに条件がある場合も同じ Rule が処理します。元の `Selection` は述語全体を保持します。
 
 ## 変換前後の関係
 
@@ -18,7 +18,7 @@ graph TD
     J1 --> A1["Scan a"] & B1["Scan b"]
   end
   subgraph after["変換後: 両側の scan filter に連言が分配される"]
-    S2["Selection（残留があればその連言）"] --> J2["Join(a, b)"]
+    S2["Selection: a.x = 1 AND b.z = 2"] --> J2["Join(a, b)"]
     J2 --> A2["Scan a（filter: a.x = 1）"] & B2["Scan b（filter: b.z = 2）"]
   end
 ```
@@ -28,26 +28,24 @@ graph TD
 パターンは `Selection(Join(Any(), Any(), "input"))` であり、対象演算子は `LogicalOperator::kSelection` です。DSL の `Join` パターンは内部結合（`kJoin`）のみにマッチし、実装はさらに共有スキャンの安全性と同じ Group に外部結合 alternative があるかをガードします。
 
 ```cpp
-    // Selection(Join(L, R), A AND B) with A over L and B over R: push both
-    // sides only when shared scans and outer-join alternatives are safe.
     built.Add(Rule(
-        "split_selection_over_join",
-        Selection(Join(Any(), Any(), "input")),
+        "split_selection_over_join", Selection(Join(Any(), Any(), "input")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (!SelectionMayStrengthenSharedScans(memo, group) ||
+          if (!expression.predicate || !*expression.predicate ||
+              !SelectionMayStrengthenSharedScans(memo, group) ||
               HasOuterJoinAlternative(memo, bindings.at("input"))) {
             return;
           }
-          PushSingleRelationConjuncts(memo, *expression.predicate,
-                                      [](const std::string&) { return true; });
+          PushSingleRelationConjuncts(memo, bindings.at("input"),
+                                      *expression.predicate);
         },
         LogicalOperator::kSelection));
 ```
 
 ヘルパー関数 `PushSingleRelationConjuncts` における条件判定は以下の通りです。
 
-1. 連言述語が参照するスキーマ修飾付きリレーション名集合のサイズが厳密に 1 であること（`touched.size() == 1`）。未修飾の列名は所属関係が未確定なため押し込み対象にしません。
+1. 連言述語が参照するスキーマ修飾付きリレーション名集合のサイズが厳密に 1 であること（`touched.size() == 1`）。未修飾の列名は入力のスキーマから所有者を一意に決定できる場合だけ修飾します。修飾した式には拡張述語の安全性検査を適用します。
 2. 複数リレーションにまたがる `OR` 述語については、補助ヘルパー `PushOrLocalConditions` により各リレーションの局所条件として安全に抽出できる場合のみ部分抽出を行います。
 3. `SelectionMayStrengthenSharedScans` が真であり、対象 Group に外部結合 alternative がないこと。両ガードで他の alternative や NULL 補完の意味を変えるプッシュダウンを避けます。
 
@@ -66,14 +64,15 @@ graph TD
 
 ```cpp
     if (touched.size() == 1 && memo.ContainsRelation({*touched.begin()}) &&
-        relation_enabled(*touched.begin())) {
-      memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), conjunct);
+        ((!has_unqualified && SafePlannerExpression(memo, candidate)) ||
+         SafeExtendedScanConjunct(memo, candidate))) {
+      memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), candidate);
       continue;
     }
 ```
 
 1. 連言が単一のリレーションに閉じている場合、`memo.EnsureGroup({*touched.begin()})` で対応する単一リレーショングループを取得し、`MergeScanFilter` で既存の filter 式と AND 結合します。
-2. `MergeScanFilter` は単一リレーション以外のグループへの書き込みを `CHECK_MSG` で拒否し、データ整合性を強制します。
+2. `MergeScanFilter` はサンプリング境界や複数のリレーションを含むグループに対しては、フィルタを変更せずに `false` を返します。
 3. 押し込み先はスキャングループのグループ属性（`Group::filter`）であり、新たなプラン木を生成することなく物理スキャン時の述語として直接機能します。
 
 ## 最適化効果
@@ -84,10 +83,10 @@ graph TD
 
 ## 関連 Rule との相互作用
 
-- `push_selection_through_join`: 左側だけを対象とする先行 Rule です。本 Rule と同じ `MergeScanFilter` を使うため、両方を適用しても scan filter は同じ結果に収束します（冪等性）。
 - `push_selection_into_scan`: 単一表に対する Selection を scan filter に統合します。
 - `infer_join_predicates` / `join_predicate_transitivity`: 等価結合条件から導出された新たな定数等式を scan filter へ注入します。
 
 ## 検証テスト
 
 - `plan/cascades_test_part4.cpp` の `CascadesTest.SplitSelectionOverJoinPushesConjunctsOfBothSides`: `a.x = 1 AND b.z = 2` の Selection から、テーブル `a` と `b` のそれぞれの単一リレーショングループの filter に対応する連言述語が正常に到達することを検証します。
+- `plan/cascades_test_part1.cpp` の `CascadesTest.PushSelectionThroughJoinMovesSingleRelationConjuncts` は、片側だけの条件と両側にまたがる条件が混在する場合を検証します。

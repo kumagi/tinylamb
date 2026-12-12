@@ -125,8 +125,14 @@ export TINYLAMB_GOOGLESQL_BIN=/path/to/execute_query
 python3 benchmark/comparison/reports/lakeserve/run_lakeserve_12suites.py --smoke
 
 # Full 32T / 24 GiB sweep
+export TINYLAMB_BENCH_QUERY_DRIVER=native  # reproduce the published HTTP and embedded timings
 python3 benchmark/comparison/reports/lakeserve/run_lakeserve_12suites.py \
   --threads 32 --out-dir "$LAKESERVE_BENCH_ROOT/results_32t/lakeserve"
 python3 benchmark/comparison/reports/lakeserve/run_tl_dd_32t.py
 python3 benchmark/comparison/reports/lakeserve/plot_tl_dd_ls_32t.py
 ```
+
+For a new Arrow-based run, install the [comparison ADBC dependencies](../../README.md#分析クエリの-adbc-計測)
+and set `TINYLAMB_BENCH_QUERY_DRIVER=adbc`. Point `LAKESERVE_BIN` at Lakeserve
+0.2.1 or later. The runner uses the PostgreSQL endpoint for measured reads
+and HTTP for fixture creation. Pass a fresh `--out-dir` to each runner.

@@ -3968,7 +3968,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
         if (min_k <= max_k) {
           const uint64_t span = static_cast<uint64_t>(max_k) -
                                 static_cast<uint64_t>(min_k) + 1ULL;
-          if (span <= 2'000'000ULL &&
+          // The inclusive span of the full INT64 domain wraps to zero.
+          if (span != 0 && span <= 2'000'000ULL &&
               span <=
                   (static_cast<uint64_t>(left.InMemoryRows().size()) * 8ULL) +
                       1024ULL) {
@@ -4140,7 +4141,8 @@ StatusOr<std::optional<Relation>> TryFusedGroupedJoin(
               dense_int_charge.reset();
             }
           }
-          if (span <= 1'048'576ULL) {
+          // The inclusive span of the full INT64 domain wraps to zero.
+          if (span != 0 && span <= 1'048'576ULL) {
             dense_int_min = min_k;
             dense_int_idxs.assign(static_cast<size_t>(span), kInvalidRightIdx);
             bool unique = true;

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-import math
 import os
 from pathlib import Path
 import stat
@@ -15,7 +13,6 @@ import unittest
 from unittest import mock
 
 CLOUD_DIR = Path(__file__).resolve().parent
-FLOCK_DIR = CLOUD_DIR / "flock"
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -168,28 +165,14 @@ class EngineFreezeCloseTest(unittest.TestCase):
         eng3._frozen = False
         eng3.close()
 
-
-class CoordinatorTimeoutValidationTest(unittest.TestCase):
-    def test_rejects_nan_inf_and_huge_timeouts(self):
-        sys.path.insert(0, str(FLOCK_DIR))
-        try:
-            import coordinator  # type: ignore[import-not-found]
-        finally:
-            if sys.path and sys.path[0] == str(FLOCK_DIR):
-                sys.path.pop(0)
-
-        for bad in (float("nan"), float("inf"), float("-inf"), 0, -1, 10**30, True):
-            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
-                list(coordinator.run([["echo"]], {}, None, None, timeout=bad))
-
-        for bad_cli in ("0", "-5", str(10**30), "nan", "inf"):
-            with self.assertRaises(
-                argparse.ArgumentTypeError,
-                msg=f"expected ArgumentTypeError for {bad_cli!r}",
+    def test_rejects_invalid_startup_timeouts_before_launch(self):
+        engine = self._import_engine()
+        for value in ("nan", "inf", "0", "-5", "1e30", "invalid"):
+            with self.subTest(value=value), mock.patch.dict(
+                os.environ, CLOUD_ENGINE_STARTUP_TIMEOUT=value
             ):
-                coordinator._positive_int(bad_cli)
-
-        self.assertEqual(coordinator._positive_int("180"), 180)
+                with self.assertRaises(ValueError):
+                    engine.Engine()
 
 
 class InstallShSyntaxTest(unittest.TestCase):

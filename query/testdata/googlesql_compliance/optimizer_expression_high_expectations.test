@@ -2,10 +2,11 @@
 # the rewrite quality expected from a high-end commercial SQL optimizer.
 
 [prepare_database]
-CREATE TABLE rewrite_input AS
-SELECT 1 AS id, 10 AS a, 20 AS b, true AS flag, 'alpha' AS s
-UNION ALL SELECT 2, 0, -5, false, 'beta'
-UNION ALL SELECT 3, CAST(NULL AS INT64), 20, CAST(NULL AS BOOL), CAST(NULL AS STRING);
+CREATE TABLE rewrite_input (id INT64, a INT64, b INT64, flag BOOL, s STRING);
+INSERT INTO rewrite_input VALUES
+  (1, 10, 20, true, 'alpha'),
+  (2, 0, -5, false, 'beta'),
+  (3, NULL, 20, NULL, NULL);
 ANALYZE rewrite_input;
 --
 ARRAY<STRUCT<id INT64, a INT64, b INT64, flag BOOL, s STRING>>[]

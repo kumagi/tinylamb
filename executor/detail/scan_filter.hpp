@@ -256,6 +256,8 @@ struct CompiledScanFilter {
   // Bytecode-compiled residual expression for fast row-by-row evaluation.
   // When non-null, MatchScanFilter uses this instead of recursive Evaluate().
   std::optional<BytecodeProgram> residual_bytecode;
+  // Optional pruning hint for this columnar input only. Ignoring it is safe.
+  std::optional<slot_t> witnessed_null_prefix;
 };
 
 bool FastLikeMatch(std::string_view value, std::string_view pattern);

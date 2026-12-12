@@ -167,7 +167,7 @@ graph TD
 
 ## 関連 Rule との相互作用
 
-- `eliminate_double_sort`: ソート同士の重なりを解消する Rule です。本 Rule は「ソートの上流が集約である場合」を担当します。
+- `sort_merge_of_compatible_orders`: ソート同士の重なりを解消する Rule です。本 Rule は「ソートの上流が集約である場合」を担当します。
 - `push_filter_through_sort`: ソートを跨いでフィルタを押し下げる Rule です。
 
 

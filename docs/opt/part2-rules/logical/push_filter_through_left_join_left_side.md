@@ -159,7 +159,7 @@ while the join alternative below carries the push)")。押し込んだ述語は
 
 - `push_limit_through_left_join`: LEFT JOIN の左側への Limit 前倒し。
   同じ「保存側は安全」の論理で動く Limit 版です。
-- `push_selection_through_join` / `split_selection_over_join`: 内側結合
+- `split_selection_over_join`: 内側結合
   (`kJoin`)限定の押し込み。outer join はこちらの専用 Rule が扱います。
 - `outer_to_inner_join_on_null_rejecting_filter`: 述語が NULL を棄却する
   ことを証明できた場合に outer join を inner join に縮む Rule(第2部

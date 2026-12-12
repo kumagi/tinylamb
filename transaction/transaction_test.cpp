@@ -1740,6 +1740,14 @@ TEST(TransactionCycleInstantTest, SimultaneousWaitCycleCriterion) {
 
 // Lean proofs: EngineDecisions.MVCC.{PublicationHoles, UndoPeak, ChainSummary,
 // HistoricalCover, OverlayCache, GuardedDelete, ExistsDurability}
+TEST(TransactionMvccDecisionsTest, QuotaCountsDistinctSurvivingIds) {
+  const std::vector<uint64_t> snapshot{1};
+  const std::vector<uint64_t> inserts{1, 2, 2};
+
+  EXPECT_TRUE(mvcc::IsQuotaGuardedDeleteValid(snapshot, {}, {}, inserts, 2));
+  EXPECT_FALSE(mvcc::IsQuotaGuardedDeleteValid(snapshot, {}, {}, inserts, 3));
+}
+
 TEST(TransactionMvccDecisionsTest, EngineDecisionsMvccPrimitives) {
   // 1. PublicationHoles
   const std::vector<mvcc::SealedWriteTx> hole = {

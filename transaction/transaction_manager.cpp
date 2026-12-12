@@ -2061,11 +2061,17 @@ void TransactionManager::RecordIntentWaitTimeout(const Transaction& txn,
                                                  const RowPosition& rp) {
   const uint64_t timeouts =
       write_intent_wait_timeouts_.fetch_add(1, std::memory_order_relaxed) + 1;
-  // Diagnostic (round 9): name the holder and its registry state so a
-  // timeout postmortem can tell "live holder stuck elsewhere" from "intent
-  // owned by a transaction that already left the registry" (a leak), plus
-  // the current wait-for graph (every intent wait in flight). One line per
-  // timeout is proportionate: each timeout is itself a multi-second stall.
+  const int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  int64_t last = last_intent_timeout_warn_ms_.load(std::memory_order_relaxed);
+  if ((last != 0 && now_ms - last < kIntentTimeoutWarnInterval.count()) ||
+      !last_intent_timeout_warn_ms_.compare_exchange_strong(
+          last, now_ms, std::memory_order_relaxed)) {
+    return;
+  }
+  // Only collect the holder and wait graph for timeouts we will log.
   // Caller holds the row's shard mutex: read the pending owner without
   // re-locking (std::mutex is not recursive; re-locking here deadlocked a
   // benchmark worker inside the very wait loop this hook reports).
@@ -2108,21 +2114,6 @@ void TransactionManager::RecordIntentWaitTimeout(const Transaction& txn,
     holder_state += "}";
   }
   holder_state += " " + DebugDumpAllIndexReservations(txn.ID());
-  const int64_t now_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
-  int64_t last = last_intent_timeout_warn_ms_.load(std::memory_order_relaxed);
-  if (now_ms - last < kIntentTimeoutWarnInterval.count() ||
-      !last_intent_timeout_warn_ms_.compare_exchange_weak(
-          last, now_ms, std::memory_order_relaxed)) {
-    LOG(WARN) << "write-intent wait timed out after "
-              << GetWriteIntentWaitLimit().count() << " ms: txn " << txn.ID()
-              << " gave up on row {" << rp.page_id << "," << rp.slot
-              << "} (rate-limited; total timeouts: " << timeouts << ") "
-              << holder_state;
-    return;
-  }
   LOG(WARN) << "write-intent wait timed out after "
             << GetWriteIntentWaitLimit().count() << " ms: txn " << txn.ID()
             << " gave up on row {" << rp.page_id << "," << rp.slot

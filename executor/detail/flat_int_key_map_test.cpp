@@ -178,6 +178,37 @@ TEST(FlatIntKeyMapTest, GrowToFailurePreservesExistingEntries) {
   }
 }
 
+TEST(FlatIntSetTest, InsertWithoutReservationKeepsAllMembers) {
+  relational_detail::FlatIntSet set;
+
+  for (int64_t i = 0; i < 100; ++i) {
+    set.Insert(2 * i);
+    set.Insert(2 * i);
+  }
+
+  EXPECT_EQ(set.Size(), 100U);
+  for (int64_t i = 0; i < 200; ++i) {
+    EXPECT_EQ(set.Contains(i), i % 2 == 0);
+  }
+}
+
+TEST(FlatIntSetTest, DenseBuildPublishesAfterFinalizeAtInt64Minimum) {
+  constexpr auto lo = std::numeric_limits<int64_t>::min();
+  relational_detail::FlatIntSet set;
+  ASSERT_TRUE(set.TryReserveDense(lo, lo + 10));
+
+  set.InsertDenseAtomic(lo);
+  set.InsertDenseAtomic(lo + 5);
+  set.InsertDenseAtomic(lo + 11);
+  set.FinalizeDenseBounds();
+
+  EXPECT_TRUE(set.DenseOverflowed());
+  EXPECT_EQ(set.Size(), 2U);
+  EXPECT_TRUE(set.Contains(lo));
+  EXPECT_TRUE(set.Contains(lo + 5));
+  EXPECT_FALSE(set.Contains(lo + 11));
+}
+
 TEST(FlatIntSetTest, ConcurrentInsertPublishesAtomicBounds) {
   // Insert used to update has_bounds_/min_key_/max_key_ with plain reads and
   // writes. Several workers could both take the "first insert" branch and

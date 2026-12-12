@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
-#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -673,16 +672,14 @@ bool HasOuterJoinAlternative(const Memo& memo, GroupId group) {
 // multiple tables.  For each table involved, collect the conjuncts from every
 // OR branch that reference only that table.  If every branch has at least one
 // local conjunct for a given table, the local disjunction is pushed to that
-// table's scan filter as a selective pre-filter.  Null-rejection is not
-// analyzed here; callers gate this via `relation_enabled`.
+// table's scan filter as a selective pre-filter. The caller excludes outer
+// joins.
 //
 // Example: OR(AND(t1.a=1, t2.b=2), AND(t1.a=3, t2.b=4))
 //   → t1 scan filter: OR(t1.a=1, t1.a=3)
 //   → t2 scan filter: OR(t2.b=2, t2.b=4)
 namespace {
-void PushOrLocalConditions(
-    Memo& memo, const Expression& or_expr,
-    const std::function<bool(const std::string&)>& relation_enabled) {
+void PushOrLocalConditions(Memo& memo, const Expression& or_expr) {
   if (!or_expr || or_expr->Type() != TypeTag::kBinaryExp ||
       or_expr->AsBinaryExpression().Op() != BinaryOperation::kOr) {
     return;
@@ -704,7 +701,7 @@ void PushOrLocalConditions(
   }
   // For each table, try to extract local conditions from every branch.
   for (const std::string& table : all_tables) {
-    if (!memo.ContainsRelation({table}) || !relation_enabled(table)) {
+    if (!memo.ContainsRelation({table})) {
       continue;
     }
     std::vector<Expression> local_branches;
@@ -750,34 +747,27 @@ void PushOrLocalConditions(
 }
 }  // namespace
 
-// Pushes every single-relation conjunct of `predicate` into the matching scan
-// group's filter. Returns the conjuncts that have no single-relation home and
-// therefore must stay in the Selection. Guard rail (Phase 2): nothing here
-// reasons about null-rejection, so the rule must never be used to push
-// predicates through outer joins (kOuterJoin rules handle null-rejection
-// separately).
+// Add safe scan filters without removing conjuncts from the Selection.
 namespace {
-std::vector<Expression> PushSingleRelationConjuncts(
-    Memo& memo, const Expression& predicate,
-    const std::function<bool(const std::string&)>& relation_enabled) {
-  const auto conjuncts = SplitConjuncts(predicate);
-  std::vector<Expression> residual;
-  residual.reserve(conjuncts.size());
-  for (const Expression& conjunct : conjuncts) {
+void PushSingleRelationConjuncts(Memo& memo, GroupId input,
+                                 const Expression& predicate) {
+  for (const Expression& conjunct : SplitConjuncts(predicate)) {
+    if (!conjunct) continue;
+    const auto columns = conjunct->TouchedColumns();
+    const bool has_unqualified = std::ranges::any_of(
+        columns, [](const ColumnName& col) { return col.schema.empty(); });
+    const Expression candidate =
+        has_unqualified ? QualifyScanConjunct(memo, input, conjunct) : conjunct;
+    if (!candidate) continue;
     std::unordered_set<std::string> touched;
-    bool has_unqualified = false;
-    for (const ColumnName& column : conjunct->TouchedColumns()) {
-      if (column.schema.empty()) {
-        has_unqualified = true;
-      } else {
-        touched.insert(column.schema);
-      }
+    for (const auto& column :
+         has_unqualified ? candidate->TouchedColumns() : columns) {
+      touched.insert(column.schema);
     }
-    if (!has_unqualified && touched.size() == 1 &&
-        SafePlannerExpression(memo, conjunct) &&
-        memo.ContainsRelation({*touched.begin()}) &&
-        relation_enabled(*touched.begin())) {
-      memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), conjunct);
+    if (touched.size() == 1 && memo.ContainsRelation({*touched.begin()}) &&
+        ((!has_unqualified && SafePlannerExpression(memo, candidate)) ||
+         SafeExtendedScanConjunct(memo, candidate))) {
+      memo.MergeScanFilter(memo.EnsureGroup({*touched.begin()}), candidate);
       continue;
     }
     // For cross-table OR predicates, extract per-table local conditions
@@ -786,11 +776,9 @@ std::vector<Expression> PushSingleRelationConjuncts(
         conjunct->Type() == TypeTag::kBinaryExp &&
         conjunct->AsBinaryExpression().Op() == BinaryOperation::kOr &&
         SafePlannerExpression(memo, conjunct)) {
-      PushOrLocalConditions(memo, conjunct, relation_enabled);
+      PushOrLocalConditions(memo, conjunct);
     }
-    residual.push_back(conjunct);
   }
-  return residual;
 }
 }  // namespace
 
@@ -870,35 +858,6 @@ std::vector<NamedExpression> GroupingOutputs(
 }
 }  // namespace
 
-namespace {
-Expression EqualityConstantExpr(const Expression& predicate,
-                                const ColumnName& column) {
-  if (!predicate) {
-    return {};
-  }
-  for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kEquals) {
-      continue;
-    }
-    if (binary.Left()->Type() == TypeTag::kColumnValue &&
-        binary.Right()->Type() == TypeTag::kConstantValue &&
-        binary.Left()->AsColumnValue().GetColumnName() == column) {
-      return binary.Right();
-    }
-    if (binary.Right()->Type() == TypeTag::kColumnValue &&
-        binary.Left()->Type() == TypeTag::kConstantValue &&
-        binary.Right()->AsColumnValue().GetColumnName() == column) {
-      return binary.Left();
-    }
-  }
-  return {};
-}
-}  // namespace
-
 // True when catalog schemas prove `left` and `right` have different ValueTypes
 // or different collations. Cross-type numeric equality (e.g. INT64 `2^53 + 1`
 // vs DOUBLE `2^53`) and mixed-collation string equality (e.g. binary VARCHAR
@@ -961,54 +920,6 @@ bool RelationHasNonBinaryCollation(const Memo& memo,
   }
   return false;
 }
-
-namespace {
-void InferJoinConstants(Memo& memo, const Expression& join_predicate) {
-  if (!join_predicate) {
-    return;
-  }
-  for (const Expression& conjunct : SplitConjuncts(join_predicate)) {
-    if (!conjunct || conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() != BinaryOperation::kEquals || !binary.Left() ||
-        !binary.Right() || binary.Left()->Type() != TypeTag::kColumnValue ||
-        binary.Right()->Type() != TypeTag::kColumnValue) {
-      continue;
-    }
-    const ColumnName left = binary.Left()->AsColumnValue().GetColumnName();
-    const ColumnName right = binary.Right()->AsColumnValue().GetColumnName();
-    if (ColumnsProvenDifferentType(memo, left, right)) {
-      continue;
-    }
-    const auto push = [&](const ColumnName& from, const ColumnName& to) {
-      if (from.schema.empty() || to.schema.empty()) {
-        return;
-      }
-      // A conjunct may reference a table outside this memo's join graph
-      // (e.g. an outer reference under Apply); skip the push instead of
-      // tripping RelationMask's CHECK.
-      if (!memo.ContainsRelation({from.schema, to.schema})) {
-        return;
-      }
-      const Expression constant = EqualityConstantExpr(
-          memo.Get(memo.EnsureGroup({from.schema})).filter, from);
-      if (!constant) {
-        return;
-      }
-      // Share the original constant node. A ParameterSlot copied via
-      // GetValue() would freeze the fill-time literal on the other side.
-      memo.MergeScanFilter(
-          memo.EnsureGroup({to.schema}),
-          BinaryExpressionExp(ColumnValueExp(to), BinaryOperation::kEquals,
-                              constant));
-    };
-    push(left, right);
-    push(right, left);
-  }
-}
-}  // namespace
 
 namespace {
 Expression BuildEqualityOnAllColumns(const Memo& memo,
@@ -1384,7 +1295,8 @@ bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
   return found->second.GetColumn(static_cast<size_t>(offset)).IsNotNull();
 }
 
-void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
+namespace {
+void InferJoinPredicates(Memo& memo, const Expression& join_predicate) {
   if (!join_predicate) {
     return;
   }
@@ -1403,8 +1315,7 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
     if (ColumnsProvenDifferentType(memo, left, right)) {
       continue;
     }
-    const auto push_inequalities = [&](const ColumnName& from,
-                                       const ColumnName& to) {
+    const auto push = [&](const ColumnName& from, const ColumnName& to) {
       if (from.schema.empty() || to.schema.empty()) {
         return;
       }
@@ -1419,6 +1330,7 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
       if (!from_filter) {
         return;
       }
+      bool inferred_constant = false;
       for (const Expression& filter_conjunct : SplitConjuncts(from_filter)) {
         if (!filter_conjunct) {
           continue;
@@ -1470,7 +1382,11 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
           }
           continue;
         }
-        if (op != BinaryOperation::kNotEquals &&
+        // Share the original constant (including parameter slots) on both
+        // sides. A conflicting second equality cannot add useful selectivity.
+        if (op == BinaryOperation::kEquals && inferred_constant) continue;
+        if (op != BinaryOperation::kEquals &&
+            op != BinaryOperation::kNotEquals &&
             op != BinaryOperation::kLessThan &&
             op != BinaryOperation::kLessThanEquals &&
             op != BinaryOperation::kGreaterThan &&
@@ -1480,6 +1396,7 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
         if (f_bin.Left()->Type() == TypeTag::kColumnValue &&
             f_bin.Right()->Type() == TypeTag::kConstantValue) {
           if (f_bin.Left()->AsColumnValue().GetColumnName() == from) {
+            inferred_constant |= op == BinaryOperation::kEquals;
             memo.MergeScanFilter(
                 memo.EnsureGroup({to.schema}),
                 BinaryExpressionExp(ColumnValueExp(to), f_bin.Op(),
@@ -1488,19 +1405,22 @@ void InferJoinInequalities(Memo& memo, const Expression& join_predicate) {
         } else if (f_bin.Right()->Type() == TypeTag::kColumnValue &&
                    f_bin.Left()->Type() == TypeTag::kConstantValue) {
           if (f_bin.Right()->AsColumnValue().GetColumnName() == from) {
-            memo.MergeScanFilter(memo.EnsureGroup({to.schema}),
-                                 BinaryExpressionExp(f_bin.Left(), f_bin.Op(),
-                                                     ColumnValueExp(to)));
+            inferred_constant |= op == BinaryOperation::kEquals;
+            Expression target = ColumnValueExp(to);
+            memo.MergeScanFilter(
+                memo.EnsureGroup({to.schema}),
+                op == BinaryOperation::kEquals
+                    ? BinaryExpressionExp(target, op, f_bin.Left())
+                    : BinaryExpressionExp(f_bin.Left(), op, target));
           }
         }
       }
     };
-    push_inequalities(left, right);
-    push_inequalities(right, left);
+    push(left, right);
+    push(right, left);
   }
 }
 
-namespace {
 std::pair<std::vector<std::string>, std::vector<std::string>>
 GreedyConnectedSplit(const Memo& memo,
                      const std::vector<std::string>& relations) {
@@ -3839,50 +3759,21 @@ const RuleSet& RuleSet::Default() {
           }
         },
         LogicalOperator::kSelection));
-    // Selection(Join(L, R), p) with p touching only relations of L: move the
-    // single-relation conjuncts of p into the scan groups of that side. The
-    // Selection keeps applying whatever could not be pushed (idempotent).
-    // Guard rail: no outer-join pushdown until null-rejection analysis.
-    // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-    //   (push_and_split_selection_over_join_sound)
-    built.Add(Rule(
-        "push_selection_through_join", Selection(Join(Any(), Any(), "input")),
-        [](const Bindings& bindings, Memo& memo, GroupId group,
-           const LogicalExpression& expression) {
-          if (!SelectionMayStrengthenSharedScans(memo, group) ||
-              HasOuterJoinAlternative(memo, bindings.at("input"))) {
-            return;
-          }
-          std::unordered_set<std::string> left_relations;
-          for (const LogicalExpression& join :
-               memo.Get(bindings.at("input")).expressions) {
-            if (join.operation != LogicalOperator::kJoin) {
-              continue;
-            }
-            const std::vector<std::string>& relations =
-                memo.Get(join.children[0]).relations;
-            left_relations.insert(relations.begin(), relations.end());
-          }
-          PushSingleRelationConjuncts(
-              memo, *expression.predicate, [&](const std::string& relation) {
-                return left_relations.contains(relation);
-              });
-        },
-        LogicalOperator::kSelection));
-    // Selection(Join(L, R), A AND B) with A over L and B over R: push both
-    // sides. Guard rail: no outer-join pushdown yet.
+    // Push safe local predicates to scans on either side of an inner join.
+    // The original Selection still checks the full predicate.
     // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
     //   (push_and_split_selection_over_join_sound)
     built.Add(Rule(
         "split_selection_over_join", Selection(Join(Any(), Any(), "input")),
         [](const Bindings& bindings, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (!SelectionMayStrengthenSharedScans(memo, group) ||
+          if (!expression.predicate || !*expression.predicate ||
+              !SelectionMayStrengthenSharedScans(memo, group) ||
               HasOuterJoinAlternative(memo, bindings.at("input"))) {
             return;
           }
-          PushSingleRelationConjuncts(memo, *expression.predicate,
-                                      [](const std::string&) { return true; });
+          PushSingleRelationConjuncts(memo, bindings.at("input"),
+                                      *expression.predicate);
         },
         LogicalOperator::kSelection));
     // Selection(SetOp(children), p) is equivalent to the same set operation
@@ -4913,7 +4804,7 @@ const RuleSet& RuleSet::Default() {
            const LogicalExpression& expression) {
           if (SelectionMayStrengthenSharedScans(memo, group) &&
               expression.predicate) {
-            InferJoinConstants(memo, *expression.predicate);
+            InferJoinPredicates(memo, *expression.predicate);
           }
         },
         LogicalOperator::kJoin));
@@ -5547,85 +5438,6 @@ const RuleSet& RuleSet::Default() {
                                        .children = {base}});
         },
         LogicalOperator::kJoin));
-
-    // eliminate_double_sort: Sort(Sort(X)) -> Sort(X). If the inner Sort
-    // already orders by the same or a superset of keys, the outer Sort is
-    // redundant.
-    // Lean proof: lean/TinylambOpt/WindowTopNDecorrelate.lean
-    //   (sort_merge_and_double_sort_sound)
-    built.Add(Rule(
-        "eliminate_double_sort", Sort(Sort(Any(), "inner")),
-        [](const Bindings& bindings, Memo& memo, GroupId group,
-           const LogicalExpression& expression) {
-          const Group& inner_group = memo.Get(bindings.at("inner"));
-          for (const LogicalExpression& inner : inner_group.expressions) {
-            if (inner.operation != LogicalOperator::kSort) {
-              continue;
-            }
-            // D5 gate: the outer Sort is redundant only when the inner Sort
-            // produces the same ordering for every key the outer consumer
-            // needs. Check ALL of: key expressions, ascending direction,
-            // and NULLS FIRST/LAST.
-            const size_t outer_keys = expression.target_list.size();
-            const size_t inner_keys = inner.target_list.size();
-            if (outer_keys == 0 || outer_keys > inner_keys) {
-              continue;
-            }
-            bool keys_match = true;
-            for (size_t i = 0; i < outer_keys; ++i) {
-              if (!expression.target_list[i].expression ||
-                  !inner.target_list[i].expression ||
-                  expression.target_list[i].expression->ToString() !=
-                      inner.target_list[i].expression->ToString()) {
-                keys_match = false;
-                break;
-              }
-            }
-            if (!keys_match) {
-              continue;
-            }
-            // Check ascending direction prefix.
-            bool dir_match = true;
-            for (size_t i = 0; i < outer_keys; ++i) {
-              if (i >= expression.sort_ascending.size() ||
-                  i >= inner.sort_ascending.size() ||
-                  expression.sort_ascending[i] != inner.sort_ascending[i]) {
-                dir_match = false;
-                break;
-              }
-            }
-            if (!dir_match) {
-              continue;
-            }
-            // Check NULLS FIRST/LAST prefix.
-            bool nulls_match = true;
-            for (size_t i = 0; i < outer_keys; ++i) {
-              if (i >= expression.sort_nulls_first.size() ||
-                  i >= inner.sort_nulls_first.size() ||
-                  expression.sort_nulls_first[i] != inner.sort_nulls_first[i]) {
-                nulls_match = false;
-                break;
-              }
-            }
-            if (!nulls_match) {
-              continue;
-            }
-            bool refs_group = false;
-            for (GroupId c : inner.children) {
-              if (c == group) {
-                refs_group = true;
-                break;
-              }
-            }
-            if (refs_group) {
-              continue;
-            }
-            // The inner Sort provides the same ordering; remove the outer.
-            memo.AddExpression(group, inner);
-            return;
-          }
-        },
-        LogicalOperator::kSort));
 
     // distinct_over_group_by: Distinct(Aggregate(...GROUP BY keys...)) ->
     //   Aggregate(...GROUP BY keys...) since GROUP BY already eliminates
@@ -6376,20 +6188,20 @@ const RuleSet& RuleSet::Default() {
         {LogicalOperator::kJoin, LogicalOperator::kCrossJoin,
          LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}));
 
-    // intersect_to_semijoin: Intersect(L, R) -> SemiJoin(L, R,
-    // equality_on_all_columns)
     // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
     //   (repaired_intersect_to_semijoin_sound,
-    //    cpp_intersect_except_nan_isNotDistinctFrom_bug,
-    //    cpp_intersect_computed_alias_bug)
+    //   repaired_except_to_antijoin_sound,
+    //    cpp_intersect_except_nan_isNotDistinctFrom_bug)
     built.Add(Rule(
-        "intersect_to_semijoin", Pattern::Op(LogicalOperator::kIntersect, {}),
+        "setop_to_existence_join", Pattern::Any(),
         [](const Bindings&, Memo& memo, GroupId group,
            const LogicalExpression& expression) {
-          if (expression.operation != LogicalOperator::kIntersect ||
-              expression.children.size() != 2) {
+          const bool intersect =
+              expression.operation == LogicalOperator::kIntersect;
+          if ((!intersect &&
+               expression.operation != LogicalOperator::kExcept) ||
+              expression.children.size() != 2)
             return;
-          }
           const GroupId left = expression.children[0];
           const GroupId right = expression.children[1];
           const Group& left_group = memo.Get(left);
@@ -6408,13 +6220,10 @@ const RuleSet& RuleSet::Default() {
           if (!equality_predicate) {
             return;
           }
-          // INTERSECT is a DISTINCT set operation: a bare semijoin would
-          // keep left-side multiplicity (L={(1),(1)}, R={(1)} must yield one
-          // row). Wrap the semijoin in a logical Distinct.
-          // Include child GroupIds: without them two set operations over
-          // the same relation set would share one semijoin group (D1).
+          // Both joins preserve left multiplicity. DISTINCT is mandatory,
+          // and the operation and child IDs must distinguish memo groups.
           const std::string tag =
-              "intersect-semi:" +
+              (intersect ? "intersect-semi:" : "except-anti:") +
               ChildGroupIdsFingerprint(expression.children) +
               TargetListFingerprint(expression.target_list) + ":" +
               (expression.predicate && *expression.predicate
@@ -6428,7 +6237,9 @@ const RuleSet& RuleSet::Default() {
           }
           memo.AddExpression(
               join_group,
-              LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+              LogicalExpression{.operation = intersect
+                                                 ? LogicalOperator::kSemiJoin
+                                                 : LogicalOperator::kAntiJoin,
                                 .children = {left, right},
                                 .predicate = equality_predicate,
                                 .target_list = expression.target_list,
@@ -6437,65 +6248,7 @@ const RuleSet& RuleSet::Default() {
               group, LogicalExpression{.operation = LogicalOperator::kDistinct,
                                        .children = {join_group}});
         },
-        LogicalOperator::kIntersect));
-
-    // except_to_antijoin: Except(L, R) -> AntiJoin(L, R,
-    // equality_on_all_columns)
-    // Lean proof: lean/TinylambOpt/SetJoinAndScalarRewrites.lean
-    //   (repaired_except_to_antijoin_sound,
-    //    cpp_intersect_except_nan_isNotDistinctFrom_bug)
-    built.Add(Rule(
-        "except_to_antijoin", Pattern::Op(LogicalOperator::kExcept, {}),
-        [](const Bindings&, Memo& memo, GroupId group,
-           const LogicalExpression& expression) {
-          if (expression.operation != LogicalOperator::kExcept ||
-              expression.children.size() != 2) {
-            return;
-          }
-          const GroupId left = expression.children[0];
-          const GroupId right = expression.children[1];
-          const Group& left_group = memo.Get(left);
-          const Group& right_group = memo.Get(right);
-          std::vector<std::string> intersection;
-          std::ranges::set_intersection(left_group.relations,
-                                        right_group.relations,
-                                        std::back_inserter(intersection));
-          if (!intersection.empty() ||
-              UnionRelations(left_group.relations, right_group.relations) !=
-                  memo.Get(group).relations) {
-            return;
-          }
-          const Expression equality_predicate =
-              BuildEqualityOnAllColumns(memo, expression, left, right);
-          if (!equality_predicate) {
-            return;
-          }
-          // EXCEPT is DISTINCT as well: the antijoin keeps every left-side
-          // duplicate, so wrap it in a logical Distinct.
-          const std::string tag =
-              "except-anti:" + ChildGroupIdsFingerprint(expression.children) +
-              TargetListFingerprint(expression.target_list) + ":" +
-              (expression.predicate && *expression.predicate
-                   ? (*expression.predicate)->ToString()
-                   : std::string("null"));
-          const GroupId join_group =
-              memo.EnsureDerivedGroup(memo.Get(group).relations, tag);
-          if (join_group == group || join_group == left ||
-              join_group == right) {
-            return;
-          }
-          memo.AddExpression(
-              join_group,
-              LogicalExpression{.operation = LogicalOperator::kAntiJoin,
-                                .children = {left, right},
-                                .predicate = equality_predicate,
-                                .target_list = expression.target_list,
-                                .output_schema = expression.output_schema});
-          memo.AddExpression(
-              group, LogicalExpression{.operation = LogicalOperator::kDistinct,
-                                       .children = {join_group}});
-        },
-        LogicalOperator::kExcept));
+        {LogicalOperator::kIntersect, LogicalOperator::kExcept}));
 
     // distinct_and_group_by_interchange: Convert Distinct(Projection(X)) to
     // Aggregation(X, GROUP BY projection_columns) as an alternative

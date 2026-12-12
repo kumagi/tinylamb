@@ -33,6 +33,7 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/fused_grouped_join.hpp"
+#include "executor/detail/parachute_filter.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -1571,6 +1572,25 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         fact_may_have_strings = true;
       }
       const size_t ndims = dimensions.size();
+      // Dense array probes are already cheap. Only prefilter stars with
+      // at least two sparse PK maps, and only when the scratch space fits.
+      std::array<ParachuteKeyMask, 8> allowed{};
+      auto fingerprint_charge =
+          total >= 512 && std::ranges::count_if(dimensions,
+                                                [](const Dimension& d) {
+                                                  return d.dense_rows.empty();
+                                                }) >= 2
+              ? TryReserveQueryMemory(workers * kColumnarChunkRows *
+                                      (2 * sizeof(uint16_t) + sizeof(uint32_t)))
+              : nullptr;
+      if (fingerprint_charge) {
+        for (size_t d = 0; d < ndims; ++d) {
+          if (dimensions[d].dense_rows.empty()) {
+            dimensions[d].keys.ForEach(
+                [&](int64_t key, uint32_t) { allowed[d].Observe(key); });
+          }
+        }
+      }
       const auto probe_chunks = [&](ColumnarTable& out_table, size_t& out_cmp,
                                     bool& out_uniform, size_t c_begin,
                                     size_t c_end) {
@@ -1590,6 +1610,8 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
         std::vector<uint32_t> sel;
         sel.reserve(kColumnarChunkRows);
         std::array<std::vector<uint32_t>, 8> match_rows;
+        std::array<ParachuteFingerprintColumn, 2> fingerprints;
+        std::vector<uint32_t> candidates;
         for (size_t d = 0; d < ndims; ++d) {
           if (!eff_dim_output[d].empty()) {
             match_rows[d].reserve(kColumnarChunkRows);
@@ -1676,7 +1698,30 @@ StatusOr<std::optional<Relation>> TryMaterializedStarJoin(
           }
           std::array<uint32_t, 8> tmp_match{};
           if (all_flat_uniform) {
-            for (size_t r = 0; r < fc.rows; ++r) {
+            bool pruned = false;
+            if (fingerprint_charge && fc.rows >= 512 &&
+                fc.rows <= kColumnarChunkRows) {
+              std::array<uint16_t, 2> masks{};
+              size_t used = 0;
+              for (size_t d = 0; d < ndims && used < 2; ++d) {
+                if (dim_is_const[d] || !dimensions[d].dense_rows.empty())
+                  continue;
+                masks[used] = fingerprints[used].PrepareKeys(
+                    {ints_ptrs[d], fc.rows}, allowed[d]);
+                if (masks[used] != 0) ++used;
+              }
+              if (used == 2) {
+                candidates.reserve(kColumnarChunkRows);
+                ParachuteFilterPairSinglePass(fingerprints[0], masks[0],
+                                              fingerprints[1], masks[1],
+                                              &candidates);
+                pruned = true;
+              }
+            }
+            // All survivors still undergo exact NULL and PK checks.
+            const size_t probes = pruned ? candidates.size() : fc.rows;
+            for (size_t p = 0; p < probes; ++p) {
+              const size_t r = pruned ? candidates[p] : p;
               bool matched = true;
               for (size_t d = 0; d < ndims; ++d) {
                 ++out_cmp;

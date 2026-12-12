@@ -81,6 +81,7 @@ TEST(SortedRunTest, LookupFindIterationAndStreamFormattingWork) {
 
   EXPECT_EQ(run.Size(), 3U);
   EXPECT_EQ(run.Generation(), 42U);
+  EXPECT_EQ(run.Lookup(k1, sc, nullptr), Status::kInvalidArgument);
   EXPECT_EQ(run.Lookup(k1, sc, &found), Status::kSuccess);
   EXPECT_EQ(found[1].AsStringView(), "ten");
   EXPECT_EQ(run.Lookup(k2, sc, &found), Status::kDeleted);

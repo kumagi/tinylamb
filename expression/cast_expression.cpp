@@ -2354,37 +2354,23 @@ StatusOr<Value> TryCastValueCore(const Value& val, const std::string& type_name,
         }
         // Length-parameterized element types (STRING(N)/BYTES(N)) bound each
         // string element.
-        std::optional<size_t> length_limit;
+        std::optional<uint64_t> length_limit;
         std::string length_base;
         {
           const std::string upper_element = ToUpper(element_type);
           const size_t elem_paren = upper_element.find('(');
           if (elem_paren != std::string::npos) {
-            length_base = upper_element.substr(0, elem_paren);
+            length_base = TrimCivilWhitespace(
+                std::string_view(upper_element).substr(0, elem_paren));
             if (length_base == "STRING" || length_base == "BYTES") {
-              try {
-                const int64_t declared =
-                    std::stoll(element_type.substr(elem_paren + 1));
-                if (declared < 0) {
-                  // A negative N must not wrap into a SIZE_MAX limit.
-                  if (!safe) {
-                    return StatusError(StatusCode::kInvalidArgument,
-                                       "invalid length in " + element_type);
-                  }
+              const Status status =
+                  ParseLengthParam(upper_element, &length_limit);
+              if (!status.ok()) {
+                if (safe) {
                   return Value();
                 }
-                length_limit = static_cast<size_t>(declared);
-              } catch (const std::exception&) {
-                // Same contract as a negative N: malformed length is an
-                // invalid type -- error, or NULL under SAFE_CAST.
-                if (!safe) {
-                  return StatusError(StatusCode::kInvalidArgument,
-                                     "invalid length in " + element_type);
-                }
-                return Value();
+                return status;
               }
-            } else {
-              length_base.clear();
             }
           }
         }

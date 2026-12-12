@@ -31,6 +31,7 @@ SF（scale factor）を指定すると、5種類の分析ベンチマークの**
 ```bash
 python3 -m venv /var/tmp/tinylamb-comparison-venv
 /var/tmp/tinylamb-comparison-venv/bin/pip install duckdb==2.0.0 matplotlib==3.11.2 psycopg2-binary==2.9.13
+/var/tmp/tinylamb-comparison-venv/bin/pip install -r benchmark/comparison/requirements-adbc.txt
 ```
 
 - **DuckDB**: 組込み。追加サーバ不要。

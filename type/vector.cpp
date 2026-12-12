@@ -16,18 +16,17 @@
 
 #include "type/vector.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <bit>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <sstream>
 
 #include "common/platform/file_io.hpp"
@@ -83,6 +82,42 @@ void WriteU32BE(char* p, uint32_t v) noexcept {
   p[1] = static_cast<char>((v >> 16U) & 0xFFU);
   p[2] = static_cast<char>((v >> 8U) & 0xFFU);
   p[3] = static_cast<char>(v & 0xFFU);
+}
+
+// Preserve the signed decimal and hexadecimal forms accepted by strtof,
+// independently of the host's decimal separator.
+bool ParseVectorElement(std::string_view number, float* out) {
+  const bool negative = number.starts_with('-');
+  if (negative || number.starts_with('+')) {
+    number.remove_prefix(1);
+  }
+  const bool hex = number.starts_with("0x") || number.starts_with("0X");
+  if (hex) {
+    number.remove_prefix(2);
+  }
+  if (number.empty() || number.starts_with('-')) {
+    return false;
+  }
+  const auto format = hex ? std::chars_format::hex : std::chars_format::general;
+  const char* end = number.data() + number.size();
+  float value = 0;
+  const auto [ptr, ec] = std::from_chars(number.data(), end, value, format);
+  if (ptr != end) {
+    return false;
+  }
+  if (ec == std::errc::result_out_of_range && !hex) {
+    // from_chars reports both overflow and rounding to zero as out of range.
+    // The classic stream accepts the latter, matching strtof.
+    std::istringstream stream{std::string(number)};
+    stream.imbue(std::locale::classic());
+    if (!(stream >> value) || !stream.eof()) {
+      return false;
+    }
+  } else if (ec != std::errc{}) {
+    return false;
+  }
+  *out = negative ? -value : value;
+  return std::isfinite(value);
 }
 
 void SkipSpaces(std::string_view* sv) noexcept {
@@ -190,14 +225,11 @@ Status ParseVectorText(std::string_view text,
       return StatusError(StatusCode::kInvalidArgument,
                          "empty element in vector literal");
     }
-    const std::string token_str(token);
-    errno = 0;
-    char* end_ptr = nullptr;
-    const float val = std::strtof(token_str.c_str(), &end_ptr);
-    if (end_ptr != token_str.c_str() + token_str.size() ||
-        !std::isfinite(val) || (errno == ERANGE && std::isinf(val))) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "invalid or non-finite vector element: " + token_str);
+    float val = 0;
+    if (!ParseVectorElement(token, &val)) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "invalid or non-finite vector element: " + std::string(token));
     }
     if (elems.size() >= kMaxVectorDimension) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -230,6 +262,7 @@ StatusOr<std::string> FormatVectorText(std::string_view payload) {
   std::vector<float> elems;
   RETURN_IF_FAIL(DecodeVectorPayload(payload, &dim, &elems));
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << '[';
   for (uint16_t i = 0; i < dim; ++i) {
     if (i > 0) {
@@ -626,9 +659,9 @@ Status WriteAllFd(int fd, const void* buf, size_t len) {
   const auto* p = static_cast<const char*>(buf);
   size_t off = 0;
   while (off < len) {
-    const ssize_t n = ::write(fd, p + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) {
+    const ssize_t n = platform::Write(fd, p + off, len - off);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
         continue;
       }
       return StatusError(StatusCode::kIOError,
@@ -643,8 +676,8 @@ Status PreadAllFd(int fd, void* buf, size_t len, uint64_t offset) {
   auto* p = static_cast<char*>(buf);
   size_t off = 0;
   while (off < len) {
-    const ssize_t n =
-        ::pread(fd, p + off, len - off, static_cast<off_t>(offset + off));
+    const ssize_t n = platform::Pread(fd, p + off, len - off,
+                                      static_cast<int64_t>(offset + off));
     if (n < 0) {
       if (errno == EINTR) {
         continue;
@@ -747,17 +780,22 @@ Status SplitVectorBlock::WriteToFile(
   if (st == Status::kSuccess && !lo_all_zero && !lo_stream.empty()) {
     st = WriteAllFd(fd, lo_stream.data(), lo_stream.size() * sizeof(uint16_t));
   }
-  if (st == Status::kSuccess && ::fsync(fd) != 0) {
+  if (st == Status::kSuccess && platform::DataSync(fd) != 0) {
     st =
         StatusError(StatusCode::kIOError, "fsync failed for split vector file");
   }
-  ::close(fd);
+  if (platform::CloseFile(fd) != 0 && st == Status::kSuccess) {
+    st =
+        StatusError(StatusCode::kIOError, "close failed for split vector file");
+  }
+  std::error_code ec;
   if (st != Status::kSuccess) {
-    ::unlink(tmp_path.c_str());
+    std::filesystem::remove(tmp_path, ec);
     return st;
   }
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    ::unlink(tmp_path.c_str());
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
     return StatusError(StatusCode::kIOError,
                        "rename failed for split vector file");
   }
@@ -766,7 +804,7 @@ Status SplitVectorBlock::WriteToFile(
 
 SplitVectorFileReader::~SplitVectorFileReader() {
   if (fd_ >= 0) {
-    ::close(fd_);
+    platform::ReleaseFile(fd_);
     fd_ = -1;
   }
 }
@@ -789,7 +827,7 @@ SplitVectorFileReader& SplitVectorFileReader::operator=(
     SplitVectorFileReader&& other) noexcept {
   if (this != &other) {
     if (fd_ >= 0) {
-      ::close(fd_);
+      platform::ReleaseFile(fd_);
     }
     fd_ = other.fd_;
     lo_offset_ = other.lo_offset_;

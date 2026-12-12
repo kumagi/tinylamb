@@ -83,7 +83,8 @@ struct ColumnarPredicateSet {
 
   [[nodiscard]] bool Empty() const noexcept {
     return compares.empty() && inlists.empty() && nulls.empty() &&
-           derived_compares.empty();
+           derived_compares.empty() && contains_prechecks.empty() &&
+           dict_masks.empty();
   }
 };
 

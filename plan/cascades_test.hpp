@@ -162,7 +162,7 @@ struct TopNProvenJoinFixture {
                                          .output_schema = dim_schema});
     if (other_side_filter) {
       // The other side carries a single-relation WHERE conjunct, i.e. the
-      // state after push_selection_through_join merged it into this group's
+      // state after split_selection_over_join merged it into this group's
       // scan filter. It can remove exactly the row the FOREIGN KEY
       // certificate guarantees, so the scan-free FK fallback must not fire.
       memo.MergeScanFilter(

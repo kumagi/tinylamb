@@ -37,12 +37,12 @@ TEST(ConstraintAuditTest, DecodersRejectUnknownDiscriminants) {
     EXPECT_FALSE(Decode<Constraint>(bytes).HasValue()) << tag;
   }
   for (unsigned tag :
-       {static_cast<unsigned>(TypeTag::kLambdaExp) + 1, 127U, 255U}) {
+       {static_cast<unsigned>(TypeTag::kNumeric) + 1, 127U, 255U}) {
     EXPECT_FALSE(
         Decode<Type>(std::string(1, static_cast<char>(tag))).HasValue())
         << tag;
   }
-  for (unsigned tag = 0; tag <= static_cast<unsigned>(TypeTag::kLambdaExp);
+  for (unsigned tag = 0; tag <= static_cast<unsigned>(TypeTag::kNumeric);
        ++tag) {
     EXPECT_TRUE(Decode<Type>(std::string(1, static_cast<char>(tag))).HasValue())
         << tag;
@@ -89,6 +89,9 @@ TEST(ConstraintTest, Size_ForAllConstraintKinds_MatchesByteFootprint) {
       Constraint(Constraint::kForeign, Value("t(id)")),
       Constraint(Constraint::kCheck, Value("c > 0")),
       Constraint(Constraint::kDefault, Value(int64_t{42})),
+      Constraint(Constraint::kDefault,
+                 Value::Struct({{"a", Value(42)},
+                                {"bb", Value::Struct({{"c", Value("x")}})}})),
       Constraint(Constraint::kDefault, Value(1.5)),
   };
   for (const Constraint& c : constraints) {

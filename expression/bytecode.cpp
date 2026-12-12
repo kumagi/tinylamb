@@ -2665,16 +2665,19 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
 }  // namespace
 
 bool StringSetSpec::Contains(std::string_view sv) const noexcept {
-  if (table.empty()) {
+  if (mask >= table.size()) {
     return false;
   }
   const uint64_t h = HashView(sv);
   uint32_t pos = static_cast<uint32_t>(h) & mask;
-  while (table[pos].offset != std::numeric_limits<uint32_t>::max()) {
+  for (size_t probes = 0; probes < table.size(); ++probes) {
     const Slot& s = table[pos];
-    if (s.hash == h && s.len == sv.size() &&
-        (sv.empty() ||
-         std::memcmp(arena.data() + s.offset, sv.data(), sv.size()) == 0)) {
+    if (s.offset == std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+    if (s.hash == h && s.len == sv.size() && s.offset <= arena.size() &&
+        s.len <= arena.size() - s.offset &&
+        std::string_view(arena).substr(s.offset, s.len) == sv) {
       return true;
     }
     pos = (pos + 1U) & mask;

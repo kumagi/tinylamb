@@ -1184,6 +1184,13 @@ class OocSession {
     } else {
       return "malformed index op\n";
     }
+    // A checkpoint can commit an internal transaction. CREATE INDEX
+    // requires a fresh snapshot even when there are no other clients.
+    if (ActiveContext().txn_.HasCommitsAfterSnapshot()) {
+      if (std::string r = OpCommit(); !r.empty()) {
+        return r;
+      }
+    }
     SqlOutcome o = RunSql(ActiveContext(), spec + ";");
     if (!o.ok) {
       // Wide pad keys may exceed the index entry limit.

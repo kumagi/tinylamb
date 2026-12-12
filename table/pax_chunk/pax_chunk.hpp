@@ -812,7 +812,7 @@ class PaxChunk final {
                  // (timestamps ~1.7e9, prices, sorted sensor readings)
                  // where the per-group delta width collapses; the encoder
                  // tries every split 1..63 and the byte race against
-                 // kGorilla/kChimp/kAlp/kPatA decides, so a dense
+                 // kGorilla/kChimp/kAlp/kPatas decides, so a dense
                  // integer-like ramp is NOT automatically its win (the
                  // directory is 19B/group). The NON-NEGATIVE gate is
                  // structural, not a shortcut: with the sign bit set the

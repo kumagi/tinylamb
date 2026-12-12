@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <atomic>
+#include <charconv>
 
 #include "common/platform/process.hpp"
 #include "executor/detail/analytics_factorized_join.hpp"
@@ -7,6 +8,16 @@
 #include "expression/pax_jit.hpp"
 
 namespace tinylamb::relational_detail {
+
+size_t ParseDictPartitionMinDomain(std::string_view text) {
+  size_t value = 0;
+  if (!text.empty()) {
+    const auto* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (ec == std::errc{} && ptr == end && value >= 16) return value;
+  }
+  return 65536;
+}
 
 std::shared_ptr<const LSTableStore> SnapshotColumnStore(
     TransactionContext& context, const Table& table,
@@ -1077,15 +1088,10 @@ StatusOr<std::optional<Relation>> TryDictionaryAggregate(
         (is_narrow || is_wide) && domain > 0 && null_code <= UINT32_MAX &&
         dict_rows > 0 && dict_rows <= UINT32_MAX;
     if (can_jit_dict_agg) {
-      size_t partition_min_domain = 65536;
-      if (const char* env =
-              ::tinylamb::platform::GetEnv("TINYLAMB_DICT_PARTITION_MIN_DOMAIN");
-          env != nullptr && *env != '\0') {
-        const long long parsed = std::atoll(env);
-        if (parsed >= 16) {
-          partition_min_domain = static_cast<size_t>(parsed);
-        }
-      }
+      const char* env =
+          ::tinylamb::platform::GetEnv("TINYLAMB_DICT_PARTITION_MIN_DOMAIN");
+      const size_t partition_min_domain =
+          ParseDictPartitionMinDomain(env ? env : "");
       const uint8_t code_bytes =
           is_narrow ? uint8_t{1} : static_cast<uint8_t>(dictionary.wide_code_bytes);
       const bool packed = !is_narrow && (dictionary.packed_code_bits != 0);

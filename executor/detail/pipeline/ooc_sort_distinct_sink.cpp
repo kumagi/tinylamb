@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -41,6 +42,111 @@ StatusOr<Value> EvalRowExpression(const Expression& expr, const Schema& schema,
 }
 
 namespace {
+
+struct ColumnarSortPosition {
+  size_t batch_index;
+  uint32_t row_index;
+};
+
+size_t BufferedChunkBytes(const DataChunk& chunk) {
+  return EstimateChunkMemoryBytes(chunk) +
+         chunk.Size() * sizeof(ColumnarSortPosition);
+}
+
+class ColumnarIntSortOutput final : public PipelineSource {
+ public:
+  ColumnarIntSortOutput(std::vector<DataChunk> batches, size_t key_slot,
+                        bool ascending, bool nulls_first,
+                        std::optional<std::vector<slot_t>> output_projection,
+                        std::string label,
+                        QueryMemoryGrant::LocalBatchCache memory)
+      : batches_(std::move(batches)),
+        label_(std::move(label)),
+        memory_(std::move(memory)) {
+    if (output_projection.has_value()) {
+      output_projection_.emplace(output_projection->begin(),
+                                 output_projection->end());
+    }
+    size_t count = 0;
+    for (const DataChunk& batch : batches_) {
+      count += batch.Size();
+    }
+    order_.reserve(count);
+    for (size_t batch = 0; batch < batches_.size(); ++batch) {
+      for (uint32_t row = 0; row < batches_[batch].Size(); ++row) {
+        order_.push_back({batch, row});
+      }
+    }
+    // Use input position as the tie-breaker, so equal keys keep input order.
+    const auto less = [&](ColumnarSortPosition a, ColumnarSortPosition b) {
+      const ColumnVector& left = batches_[a.batch_index].ColumnAt(key_slot);
+      const ColumnVector& right = batches_[b.batch_index].ColumnAt(key_slot);
+      const bool left_null = left.IsNull(a.row_index);
+      const bool right_null = right.IsNull(b.row_index);
+      if (left_null != right_null) {
+        return left_null == nulls_first;
+      }
+      if (!left_null) {
+        const auto lhs = left.IntegerData()[a.row_index];
+        const auto rhs = right.IntegerData()[b.row_index];
+        if (lhs != rhs) {
+          return ascending ? lhs < rhs : rhs < lhs;
+        }
+      }
+      return a.batch_index != b.batch_index ? a.batch_index < b.batch_index
+                                            : a.row_index < b.row_index;
+    };
+    if (!std::is_sorted(order_.begin(), order_.end(), less)) {
+      std::sort(order_.begin(), order_.end(), less);
+    }
+  }
+
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+                           size_t max_rows) override {
+    out->Reset();
+    const size_t count =
+        std::min({max_rows, kDefaultVectorSize, order_.size() - cursor_});
+    if (count == 0) {
+      return false;
+    }
+    const size_t end = cursor_ + count;
+    std::array<uint32_t, kDefaultVectorSize> selection;
+    while (cursor_ < end) {
+      const size_t batch = order_[cursor_].batch_index;
+      size_t selected = 0;
+      do {
+        selection[selected++] = order_[cursor_++].row_index;
+      } while (cursor_ < end && order_[cursor_].batch_index == batch);
+      if (output_projection_.has_value()) {
+        out->AppendGatherProjected(batches_[batch], selection.data(), selected,
+                                   *output_projection_);
+      } else {
+        out->AppendGather(batches_[batch], selection.data(), selected);
+      }
+    }
+    // Sort outputs do not expose the input tuples' storage positions.
+    for (size_t i = 0; i < count; ++i) {
+      out->SetPositionAt(i, RowPosition());
+    }
+    if (cursor_ == order_.size()) {
+      std::vector<DataChunk>().swap(batches_);
+      std::vector<ColumnarSortPosition>().swap(order_);
+      cursor_ = 0;
+      memory_.ReleaseAll();
+    }
+    return true;
+  }
+
+  std::string Describe() const override { return label_ + " (columnar INT64)"; }
+
+ private:
+  std::vector<DataChunk> batches_;
+  std::optional<std::vector<size_t>> output_projection_;
+  std::string label_;
+  QueryMemoryGrant::LocalBatchCache memory_;
+  std::vector<ColumnarSortPosition> order_;
+  size_t cursor_{0};
+};
 
 class ExternalSorterOutputSource final : public PipelineSource {
  public:
@@ -738,6 +844,36 @@ OocSortSink::OocSortSink(std::vector<KeySpec> keys, Schema input_schema,
       label_(std::move(label)),
       payload_cols_(input_schema_.ColumnCount()) {}
 
+std::optional<size_t> OocSortSink::ColumnarKeySlot() const {
+  if (label_ != "BufferedSort" || keys_.size() != 1 || limit_.has_value() ||
+      offset_ != 0 || keys_[0].collation != Collation::kNone) {
+    return std::nullopt;
+  }
+  const KeySpec& key = keys_[0];
+  std::optional<size_t> slot = key.column_slot;
+  if (!slot.has_value() && key.expression &&
+      key.expression->Type() == TypeTag::kColumnValue) {
+    const int offset =
+        input_schema_.Offset(key.expression->AsColumnValue().GetColumnName());
+    if (offset >= 0) {
+      slot = static_cast<size_t>(offset);
+    }
+  }
+  if (!slot.has_value() || *slot >= input_schema_.ColumnCount()) {
+    return std::nullopt;
+  }
+  const Column& column = input_schema_.GetColumn(*slot);
+  return column.Type() == ValueType::kInt64 && !column.IsUnsigned()
+             ? slot
+             : std::nullopt;
+}
+
+size_t OocSortSink::PreferredColumnarGrantBytes() const {
+  // The retained payload plus its permutation can exceed the generic
+  // 256 KiB request even for a few batches of wide tuples without statistics.
+  return ColumnarKeySlot().has_value() ? size_t{512} << 10 : 0;
+}
+
 void OocSortSink::SetOutputProjection(std::vector<slot_t> output_slots,
                                       Schema output_schema) {
   output_projection_ = std::move(output_slots);
@@ -753,6 +889,17 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   spilled_ = false;
   finalized_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
+  columnar_batches_.clear();
+  columnar_memory_.reset();
+  const bool valid_projection =
+      !output_projection_.has_value() ||
+      std::ranges::all_of(*output_projection_, [&](slot_t slot) {
+        return slot < input_schema_.ColumnCount();
+      });
+  if (worker_count_ == 1 && valid_projection && ColumnarKeySlot().has_value() &&
+      !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    columnar_memory_.emplace(&ctx->grant, size_t{16} << 10);
+  }
   const size_t total_budget = ctx->OperatorBudgetBytes();
   per_worker_budget_ =
       worker_count_ > 1
@@ -884,10 +1031,50 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
   return Status::kSuccess;
 }
 
+Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
+  if (!columnar_batches_.empty()) {
+    RETURN_IF_FAIL(
+        EnsureWorkerSorter(ctx, 0, columnar_batches_.front().ColumnCount()));
+    for (DataChunk& buffered : columnar_batches_) {
+      DataChunk batch = std::move(buffered);
+      columnar_memory_->Release(BufferedChunkBytes(batch));
+      columnar_memory_->FlushUnusedCache();
+      RETURN_IF_FAIL(workers_[0].sorter->AddChunk(batch));
+      workers_[0].input_rows += batch.Size();
+    }
+    std::vector<DataChunk>().swap(columnar_batches_);
+  }
+  columnar_memory_.reset();
+  return Status::kSuccess;
+}
+
+Status OocSortSink::OnSpillRequested(PipelineContext* ctx) {
+  return columnar_memory_.has_value() ? FallBackToRowSort(ctx)
+                                      : Status::kSuccess;
+}
+
 Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
                             const DataChunk& input) {
   if (input.Empty()) {
     return Status::kSuccess;
+  }
+  if (columnar_memory_.has_value()) {
+    const size_t key_slot = *direct_slots_[0];
+    const size_t bytes = BufferedChunkBytes(input);
+    const size_t held = columnar_memory_->HeldBytes();
+    if (worker_id == 0 && input.HasLayout(input_schema_) &&
+        input.Size() <= std::numeric_limits<uint32_t>::max() &&
+        input.ColumnAt(key_slot).Type() == ValueType::kInt64 &&
+        !input.ColumnAt(key_slot).IsUnsigned() &&
+        !input.ColumnAt(key_slot).IsHeterogeneous() &&
+        !ctx->grant.SpillRequested() &&
+        bytes <= per_worker_budget_ - std::min(per_worker_budget_, held) &&
+        columnar_memory_->Reserve(bytes)) {
+      columnar_batches_.push_back(input);
+      ctx->ooc_metrics.RecordOperatorPeakBytes(columnar_memory_->HeldBytes());
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(FallBackToRowSort(ctx));
   }
   RETURN_IF_FAIL(EnsureWorkerSorter(ctx, worker_id, input.ColumnCount()));
   WorkerState& w = workers_[worker_id];
@@ -928,6 +1115,21 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     PipelineContext* /*ctx*/) {
+  if (columnar_memory_.has_value()) {
+    input_rows_ = 0;
+    for (const DataChunk& batch : columnar_batches_) {
+      input_rows_ += batch.Size();
+    }
+    output_rows_ = input_rows_;
+    finalized_ = true;
+    auto source = std::make_shared<ColumnarIntSortOutput>(
+        std::move(columnar_batches_), *direct_slots_[0], keys_[0].ascending,
+        keys_[0].nulls_first.value_or(keys_[0].ascending), output_projection_,
+        label_ + "Output", std::move(*columnar_memory_));
+    columnar_memory_.reset();
+    consumer_guard_.reset();
+    return std::shared_ptr<PipelineSource>(std::move(source));
+  }
   std::vector<std::unique_ptr<ExternalSorter>> active_sorters;
   std::vector<OocSortKey> merge_keys;
   bool have_payload_cols = false;

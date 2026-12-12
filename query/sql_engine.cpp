@@ -4225,7 +4225,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         source.alias.empty() ? source.table : source.alias;
     if (!seen_relations.insert(AsciiToLower(relation)).second) {
       last_error_ = "duplicate FROM relation; use distinct aliases";
-      return Status::kUnknown;
+      return Status::kInvalidArgument;
     }
     core.from_.push_back(relation);
     if (!source.alias.empty() && source.alias != source.table) {
@@ -7540,7 +7540,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
       relational_detail::IsSplitJoinEnabled() &&
       (relational_detail::HasCyclicTriangleInStatement(*select) ||
        (relational_detail::IsPerSplitPlanEnabled() &&
-        relational_detail::HasThreeWayChainInStatement(*select)))) {
+        relational_detail::HasThreeWayChainInStatement(*select) &&
+        // For a tiny dimension a single pipeline hash build can filter
+        // the entire chain without materializing and partitioning it.
+        std::ranges::none_of(select->Sources(), [&](const auto& source) {
+          const auto stats = ctx.GetStats(source.table);
+          return stats.HasValue() && stats.Value()->Rows() > 0 &&
+                 stats.Value()->Rows() < 32;
+        })))) {
     return emit_relational();
   }
   // Computed scalar aggregates otherwise decode Rows into one parallel
@@ -7788,7 +7795,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelect(
         source.alias.empty() ? source.table : source.alias;
     if (!seen_relations.insert(AsciiToLower(relation)).second) {
       last_error_ = "duplicate FROM relation; use distinct aliases";
-      return Status::kUnknown;
+      return Status::kInvalidArgument;
     }
     query.from_.push_back(relation);
     if (!source.alias.empty() && source.alias != source.table) {

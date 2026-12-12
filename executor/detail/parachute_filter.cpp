@@ -103,6 +103,43 @@ uint16_t ParachuteBinSpec::TranslateIn(
 ParachuteFingerprintColumn::ParachuteFingerprintColumn(ParachuteBinSpec spec)
     : spec_(std::move(spec)) {}
 
+namespace {
+uint16_t KeyBit(int64_t key, size_t byte) noexcept {
+  return static_cast<uint16_t>(
+      1U << ((static_cast<uint64_t>(key) >> (byte * 8)) & 15U));
+}
+}  // namespace
+
+void ParachuteKeyMask::Observe(int64_t pk) noexcept {
+  for (size_t i = 0; i < masks.size(); ++i) masks[i] |= KeyBit(pk, i);
+}
+
+uint16_t ParachuteFingerprintColumn::PrepareKeys(
+    std::span<const int64_t> keys, const ParachuteKeyMask& allowed) {
+  constexpr size_t sample = 32;
+  if (keys.size() < sample || spec_.width != ParachuteBitWidth::kBits16)
+    return 0;
+  size_t best = sample / 2;
+  size_t chosen = 0;
+  for (size_t i = 0; i < allowed.masks.size(); ++i) {
+    const auto mask = allowed.masks[i];
+    if (mask == 0 || mask == 0xffff) continue;
+    size_t hits = 0;
+    for (size_t j = 0; j < sample; ++j)
+      hits += (KeyBit(keys[j * (keys.size() / sample)], i) & mask) != 0;
+    if (hits < best) {
+      best = hits;
+      chosen = i;
+      if (best == 0) break;
+    }
+  }
+  if (best == sample / 2) return 0;
+  row_count_ = keys.size();
+  bits16_.resize(row_count_);
+  for (size_t r = 0; r < row_count_; ++r) bits16_[r] = KeyBit(keys[r], chosen);
+  return allowed.masks[chosen];
+}
+
 void ParachuteFingerprintColumn::BuildFromForeignKeys(
     std::span<const int64_t> fk_keys, std::span<const uint8_t> fk_nulls,
     const std::unordered_map<int64_t, int64_t>& pk_to_attr) {

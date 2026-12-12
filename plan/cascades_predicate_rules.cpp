@@ -445,6 +445,25 @@ std::optional<Expression> RewriteColumnsWithMap(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
+// Qualify against the join input only. Ambiguous names must stay above
+// the join, even when just one of its alternatives could resolve them.
+Expression QualifyScanConjunct(const Memo& memo, GroupId input,
+                               const Expression& conjunct) {
+  auto rewritten = RewriteColumnsWithMap(
+      conjunct, [&](const ColumnName& col) -> std::optional<Expression> {
+        if (!col.schema.empty()) return ColumnValueExp(col);
+        auto owner =
+            ResolveUniqueColumnOwner(memo, memo.Get(input).relations, col.name);
+        if (!owner) return std::nullopt;
+        return ColumnValueExp(ColumnName(*owner, col.name));
+      });
+  return rewritten ? *rewritten : Expression{};
+}
+
+bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr) {
+  return SafeExtendedPlannerExpression(memo, expr);
+}
+
 void RegisterPredicateAndJoinRules(RuleSet& built) {
   using namespace dsl;
   // push_not_through_expression: Push NOT operators through comparisons,
@@ -1059,22 +1078,6 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
           rewritten.predicate =
               CanonicalizeConjuncts(CombineConjuncts(new_conjuncts));
           memo.AddExpression(group, std::move(rewritten));
-        }
-      },
-      LogicalOperator::kJoin));
-
-  // inferred_inequality_pushdown: Infer inequality predicates across
-  // equalities (t1.x > 10 and t1.x = t2.y -> t2.y > 10).
-  // Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
-  //   (same_domain_infer_join_constants_and_inequalities_sound,
-  //    cpp_cross_type_int64_double_nontransitive_bug)
-  built.Add(Rule(
-      "inferred_inequality_pushdown", Join(),
-      [](const Bindings&, Memo& memo, GroupId group,
-         const LogicalExpression& expression) {
-        if (SelectionMayStrengthenSharedScans(memo, group) &&
-            expression.predicate) {
-          InferJoinInequalities(memo, *expression.predicate);
         }
       },
       LogicalOperator::kJoin));
@@ -2740,7 +2743,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
               continue;
             }
             // Any single-relation predicate on the other side already lives in
-            // the other-side group's scan filter (push_selection_through_join
+            // the other-side group's scan filter (split_selection_over_join
             // merges it there). Such a filter can drop the matching row that
             // either the catalog FK certificate or the unfiltered snapshot
             // containment scan proved, causing a pushed TopN prefix to emit
@@ -4319,92 +4322,6 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
                               .children = {input_id},
                               .predicate = CanonicalizeConjuncts(
                                   CombineConjuncts(rewritten_conjuncts))});
-      },
-      LogicalOperator::kSelection));
-
-  // push_extended_selection_over_join: extends split_selection_over_join to
-  // push provably error-free LIKE/NOT LIKE, overflow-free DOUBLE arithmetic,
-  // total scalar functions (LOWER/UPPER/LENGTH/TRIM/ABS(DOUBLE)/COALESCE/
-  // IFNULL), and uniquely-resolvable unqualified columns below inner joins.
-  // Outer joins and shared-scan branches remain strictly excluded.
-  built.Add(Rule(
-      "push_extended_selection_over_join",
-      Selection(Join(Any(), Any(), "input")),
-      [](const Bindings& bindings, Memo& memo, GroupId group,
-         const LogicalExpression& expression) {
-        if (expression.operation != LogicalOperator::kSelection ||
-            expression.children.size() != 1 || !expression.predicate ||
-            !*expression.predicate) {
-          return;
-        }
-        const GroupId input_id = bindings.at("input");
-        if (!SelectionMayStrengthenSharedScans(memo, group)) {
-          return;
-        }
-        const Group& input_group = memo.Get(input_id);
-        if (std::ranges::any_of(
-                input_group.expressions, [](const LogicalExpression& alt) {
-                  return alt.operation == LogicalOperator::kOuterJoin;
-                })) {
-          return;
-        }
-        for (const Expression& conjunct :
-             SplitConjuncts(*expression.predicate)) {
-          if (!conjunct) {
-            continue;
-          }
-          std::unordered_set<std::string> touched_relations;
-          std::unordered_map<std::string, std::string> unqualified_owners;
-          bool resolvable = true;
-          for (const ColumnName& col : conjunct->TouchedColumns()) {
-            if (col.schema.empty()) {
-              const auto owner = ResolveUniqueColumnOwner(
-                  memo, input_group.relations, col.name);
-              if (!owner) {
-                resolvable = false;
-                break;
-              }
-              unqualified_owners[col.name] = *owner;
-              touched_relations.insert(*owner);
-            } else {
-              touched_relations.insert(col.schema);
-            }
-          }
-          if (!resolvable || touched_relations.size() != 1) {
-            continue;
-          }
-          const std::string& target_rel = *touched_relations.begin();
-          if (!memo.ContainsRelation({target_rel})) {
-            continue;
-          }
-          const bool had_unqualified = !unqualified_owners.empty();
-          Expression candidate = conjunct;
-          if (had_unqualified) {
-            auto qualified = RewriteColumnsWithMap(
-                conjunct,
-                [&](const ColumnName& col) -> std::optional<Expression> {
-                  if (!col.schema.empty()) {
-                    return ColumnValueExp(col);
-                  }
-                  const auto it = unqualified_owners.find(col.name);
-                  if (it == unqualified_owners.end()) {
-                    return std::nullopt;
-                  }
-                  return ColumnValueExp(ColumnName(it->second, col.name));
-                });
-            if (!qualified) {
-              continue;
-            }
-            candidate = std::move(*qualified);
-          }
-          if (!had_unqualified && SafePlannerExpression(memo, candidate)) {
-            continue;
-          }
-          if (!SafeExtendedPlannerExpression(memo, candidate)) {
-            continue;
-          }
-          memo.MergeScanFilter(memo.EnsureGroup({target_rel}), candidate);
-        }
       },
       LogicalOperator::kSelection));
 

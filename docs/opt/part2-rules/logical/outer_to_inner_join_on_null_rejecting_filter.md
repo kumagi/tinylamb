@@ -99,7 +99,7 @@ SQL 意味論において、外部結合の結合述語（ON 節 $p$）は NULL 
 ## 関連 Rule との相互作用
 
 - `outer_to_anti_join`: 述語が純粋な `col IS NULL` の連言である場合に、内部結合ではなく AntiJoin への単一化を選択します。
-- `push_filter_through_left_join_left_side`: 外部結合のまま残存する場合の次善策であり、本 Rule が適用された場合は内部結合用の一般的な述語プッシュダウン（`push_selection_through_join`）が適用されます。
+- `push_filter_through_left_join_left_side`: 外部結合のまま残存する場合の次善策であり、本 Rule が適用された場合は内部結合用の一般的な述語プッシュダウン（`split_selection_over_join`）が適用されます。
 - `push_selection_into_scan`: 内部結合の上位に残された述語 $q$ は、後続パスで各テーブルスキャンへ押し込まれます。
 
 ## 検証テスト

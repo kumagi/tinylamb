@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 184 ファイル（基礎編 7、第 2 部 175 [論理解説 93・実装解説 46・式個別 36]、管理文書 2。2026-11-23 照合）の原稿を作成済み。現行コードの登録数は 100 論理・46 物理ルールで、解説ファイル数とは一致しない。
+進捗サマリ: 全 182 ファイル（基礎編 7、第 2 部 173 [論理解説 91・実装解説 46・式個別 36]、管理文書 2。2026-12-12 照合）の原稿を作成済み。現行コードの登録数は 95 論理・46 物理ルールで、解説ファイル数とは一致しない。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -49,7 +49,7 @@
 - [limit_prefix_ordered_window](part2-rules/logical/limit_prefix_ordered_window.md)
 - [json_family_constant_fold](part2-rules/expression/json_family_constant_fold.md)
 
-### 論理 Rule(100 本)
+### 論理 Rule(95 本)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
@@ -64,17 +64,15 @@
 | `semi_join_inner_join_reorder` | A 結合順序 | draft |
 | `merge_selections` | B フィルタ | draft |
 | `push_selection_into_scan` | B フィルタ | draft |
-| `push_selection_through_join` | B フィルタ | draft |
 | `split_selection_over_join` | B フィルタ | draft |
 | `push_filter_through_distinct` | B フィルタ | draft |
 | `push_filter_through_sort` | B フィルタ | draft |
 | `push_filter_through_left_join_left_side` | B フィルタ | draft |
 | `push_selection_through_projection` | B フィルタ | draft |
 | `push_selection_through_aggregation` | B フィルタ | draft |
-| `infer_join_predicates` | B フィルタ | draft |
+| `infer_join_predicates` | B フィルタ | [等式](part2-rules/logical/infer_join_predicates.md)・[範囲ほか](part2-rules/logical/inferred_inequality_pushdown.md) |
 | `infer_filter_from_equivalence_class` | B フィルタ | draft |
 | `join_predicate_transitivity` | B フィルタ | draft |
-| `inferred_inequality_pushdown` | B フィルタ | draft |
 | `dynamic_filter_pushdown_join` | B フィルタ | draft |
 | `functional_dependency_filter_reduction` | B フィルタ | draft |
 | `unnest_filter_pushdown` | B フィルタ | draft |
@@ -88,7 +86,6 @@
 | `join_empty_simplification` | C 削除・簡約 | draft |
 | `setop_empty_simplification` | C 削除・簡約 | draft |
 | `setop_empty_identity` | C 削除・簡約 | draft |
-| `eliminate_double_sort` | C 削除・簡約 | draft |
 | `eliminate_sort_under_unordered_consumer` | C 削除・簡約 | draft |
 | `no_op_window_elimination` | C 削除・簡約 | draft |
 | `self_join_elimination` | C 削除・簡約 | draft |
@@ -122,8 +119,7 @@
 | `full_outer_join_decomposition` | H 結合種別 | draft |
 | `outer_to_inner_join_on_null_rejecting_filter` | H 結合種別 | draft |
 | `in_list_to_semi_join` | H 結合種別 | draft |
-| `intersect_to_semijoin` | H 結合種別 | draft |
-| `except_to_antijoin` | H 結合種別 | draft |
+| `setop_to_existence_join` | H 結合種別 | [INTERSECT](part2-rules/logical/intersect_to_semijoin.md)・[EXCEPT](part2-rules/logical/except_to_antijoin.md) |
 | `push_semi_join_through_inner_join` | H 結合種別 | draft |
 | `push_filter_past_setop` | J 集合演算 | draft |
 | `union_to_union_all_plus_distinct` | J 集合演算 | draft |
@@ -151,7 +147,6 @@
 | `self_join_agg_to_window` | 現行登録 | 未執筆 |
 | `eager_distinct_fact_keys_before_join` | 現行登録 | 未執筆 |
 | `limit_push_through_proven_one_to_one_join` | 現行登録 | 未執筆 |
-| `push_extended_selection_over_join` | 現行登録 | 未執筆 |
 | `push_extended_selection_through_aggregation` | 現行登録 | 未執筆 |
 
 ### 実装 Rule(46 本)

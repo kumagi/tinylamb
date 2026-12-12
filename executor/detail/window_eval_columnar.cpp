@@ -114,7 +114,8 @@ struct FlatNumericColumn {
   std::vector<uint8_t> owned_nulls;
 
   Status Load(const ColumnarTable& table, size_t slot, size_t n) {
-    if (table.chunks.size() == 1 && table.chunks[0].rows == n) {
+    if (n > 0 && table.chunks.size() == 1 &&
+        slot < table.chunks[0].columns.size() && table.chunks[0].rows == n) {
       const ColumnarColumn& c = table.chunks[0].columns[slot];
       if (c.encoding == ColumnarColumn::Encoding::kFlat && c.is_uniform &&
           c.type != ValueType::kNull && (!c.has_null || c.nulls.size() == n)) {
@@ -140,31 +141,34 @@ struct FlatNumericColumn {
       }
     }
 
-    owned_vals.assign(n, T{0});
     bool may_have_null = false;
-    for (const ColumnarChunk& ch : table.chunks) {
-      if (ch.rows == 0) {
-        continue;
-      }
-      const ColumnarColumn& c = ch.columns[slot];
-      if (c.type == ValueType::kNull || c.has_null ||
-          c.encoding == ColumnarColumn::Encoding::kGathered ||
-          (c.encoding == ColumnarColumn::Encoding::kConstant &&
-           c.const_is_null)) {
-        may_have_null = true;
-        break;
-      }
-    }
-    if (may_have_null) {
-      owned_nulls.assign(n, 0);
-    }
-
-    std::vector<size_t> chunk_offsets(table.chunks.size(), 0);
+    std::vector<size_t> chunk_offsets;
+    chunk_offsets.reserve(table.chunks.size());
     size_t acc = 0;
-    for (size_t c_idx = 0; c_idx < table.chunks.size(); ++c_idx) {
-      chunk_offsets[c_idx] = acc;
-      acc += table.chunks[c_idx].rows;
+    for (const ColumnarChunk& ch : table.chunks) {
+      chunk_offsets.push_back(acc);
+      if (ch.rows == 0) continue;
+      if (slot >= ch.columns.size() || ch.rows > n - acc) {
+        return Status::kCorrupt;
+      }
+      acc += ch.rows;
+      const auto& c = ch.columns[slot];
+      if (c.encoding == ColumnarColumn::Encoding::kFlat && c.is_uniform &&
+          c.type != ValueType::kNull) {
+        const size_t size =
+            std::is_same_v<T, int64_t> ? c.ints.size() : c.doubles.size();
+        if (size != ch.rows || (c.has_null && c.nulls.size() != ch.rows)) {
+          return Status::kCorrupt;
+        }
+      }
+      may_have_null |= c.type == ValueType::kNull || c.has_null ||
+                       c.encoding == ColumnarColumn::Encoding::kGathered ||
+                       (c.encoding == ColumnarColumn::Encoding::kConstant &&
+                        c.const_is_null);
     }
+    if (acc != n) return Status::kCorrupt;
+    owned_vals.assign(n, T{0});
+    if (may_have_null) owned_nulls.assign(n, 0);
 
     std::atomic<bool> saw_null{false};
     const size_t workers =
@@ -1583,7 +1587,8 @@ struct FlatStringColumn {
   std::vector<uint8_t> owned_nulls;
 
   Status Load(const ColumnarTable& table, size_t slot, size_t n) {
-    if (table.chunks.size() == 1 && table.chunks[0].rows == n) {
+    if (n > 0 && table.chunks.size() == 1 &&
+        slot < table.chunks[0].columns.size() && table.chunks[0].rows == n) {
       const ColumnarColumn& c = table.chunks[0].columns[slot];
       if (c.encoding == ColumnarColumn::Encoding::kFlat && c.is_uniform &&
           c.type == ValueType::kVarChar && !c.is_interval &&

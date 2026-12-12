@@ -1550,7 +1550,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       if (base.IsNull() || amount_val.IsNull()) {
         return Value();
       }
-      if (amount_val.type != ValueType::kInt64) {
+      if (amount_val.type != ValueType::kInt64 ||
+          (amount_val.IsUnsigned() && amount_val.value.int_value < 0)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "TIME_ADD/TIME_SUB interval amount must be INT64");
       }

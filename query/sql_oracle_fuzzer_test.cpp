@@ -543,6 +543,26 @@ TEST(SqlOracleFuzzer, OrPartitionPreservesDuplicateRows) {
   EXPECT_EQ(ReplayOracleTrace(trace, false), "");
 }
 
+TEST(SqlOracleFuzzer, InvalidNtileBucketCountSkipsProbe) {
+  OracleTrace trace;
+  trace.table = "t9";
+  trace.setup = {
+      "CREATE TABLE t9 (u INT64, a INT64, b INT64, flag BOOL, s VARCHAR(8));",
+      "INSERT INTO t9 VALUES (0, 1, 1, TRUE, 'a');",
+  };
+  for (const int buckets : {0, -1}) {
+    trace.window_probes = {
+        "50|" + std::to_string(buckets) +
+        "|0|2|-1|0|0|SELECT u, NTILE(1) OVER (ORDER BY u) FROM t9;"};
+
+    const auto report = ReplayOracleTrace(trace, false);
+
+    EXPECT_NE(report.find("skipped recorded oracle arm(s): WINDOW"),
+              std::string::npos)
+        << report;
+  }
+}
+
 // The window oracle must catch a wrong model: perturb the EXCLUDE CURRENT ROW
 // flag on the second window probe so the replayed model no longer matches.
 TEST(SqlOracleFuzzer, WindowOracleDetectsWrongModel) {

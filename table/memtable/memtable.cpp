@@ -46,7 +46,7 @@ MemTable::MemTable(const Schema& sc)
       key_type_ == ValueType::kInt64 || key_type_ == ValueType::kDouble;
 }
 
-StatusOr<Row> MemTable::Get(std::string_view key) const {
+StatusOr<Row> MemTable::Get(std::string_view key) const try {
   Row row;
   Status st = Lookup(key, &row);
   if (st == Status::kSuccess) {
@@ -56,6 +56,8 @@ StatusOr<Row> MemTable::Get(std::string_view key) const {
     return Status::kNotExists;
   }
   return st;
+} catch (...) {
+  return StatusFromCurrentException("memtable get failed");
 }
 
 // Point reads consult active first: it holds the newest values. sealed may be
@@ -134,7 +136,11 @@ void PushPriorVersions(SkipList& list, std::string_view key, RowEntry& fresh) {
 }
 }  // namespace
 
-Status MemTable::Lookup(std::string_view key, Row* row_out) const {
+Status MemTable::Lookup(std::string_view key, Row* row_out) const try {
+  if (row_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "MemTable::Lookup requires an output row");
+  }
   const Shard& s = ShardFor(key);
   std::scoped_lock lk(s.lock);
   const RowEntry* e = s.active.Find(key);
@@ -149,6 +155,8 @@ Status MemTable::Lookup(std::string_view key, Row* row_out) const {
   }
   *row_out = e->row;
   return Status::kSuccess;
+} catch (...) {
+  return StatusFromCurrentException("memtable lookup failed");
 }
 
 // Snapshot of one shard: merge-walk sealed (older) and active (newer); on
@@ -464,19 +472,18 @@ Status MemTable::Sync(std::vector<char>* blob_out,
                       std::vector<uint32_t>* row_run_out,
                       size_t* generation_out,
                       std::vector<uint8_t>* deleted_out) try {
+  if (!blob_out || !key_run_out || !row_run_out || !generation_out) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "MemTable::Sync requires blob, key, row and generation outputs");
+  }
   // Reject same-thread re-entrant Sync (e.g. from inside a durability
   // callback) rather than self-deadlocking on flush_mutex_.
   const std::thread::id self_tid = std::this_thread::get_id();
   if (sync_owner_thread_.load(std::memory_order_acquire) == self_tid) {
-    if (blob_out != nullptr) {
-      blob_out->clear();
-    }
-    if (key_run_out != nullptr) {
-      key_run_out->clear();
-    }
-    if (row_run_out != nullptr) {
-      row_run_out->clear();
-    }
+    blob_out->clear();
+    key_run_out->clear();
+    row_run_out->clear();
     if (deleted_out != nullptr) {
       deleted_out->clear();
     }

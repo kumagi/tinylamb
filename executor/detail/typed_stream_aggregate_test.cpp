@@ -819,6 +819,10 @@ TEST_F(ResidentAggregateTest, BoundedGroupsKeepDenseAndSparseArithmeticTotals) {
           .matches = [](const Row& r) { return r[0].AsInt64() > kRows - 40; }},
       FilterCase{.predicates = {compare_id(Op::kNotEquals, 5)},
                  .matches = [](const Row& r) { return r[0].AsInt64() != 5; }},
+      FilterCase{.predicates = {compare_id(Op::kGreaterThanEquals,
+                                           std::numeric_limits<int64_t>::min()),
+                                compare_id(Op::kLessThan, 69)},
+                 .matches = [](const Row& r) { return r[0].AsInt64() < 69; }},
       FilterCase{.predicates = {compare_id(Op::kGreaterThanEquals, 37),
                                 compare_id(Op::kLessThan, 69)},
                  .matches =
@@ -3053,6 +3057,16 @@ TEST_F(CompactAggregateTest, ParallelStatisticsKeepGroupsWithOnlyNullSamples) {
   EXPECT_TRUE(std::ranges::is_permutation(result_opt->rows, expected));
 }
 
+TEST(TypedStreamAggregateTest, DictionaryMinimumRequiresValidDomain) {
+  using relational_detail::ParseDictPartitionMinDomain;
+
+  EXPECT_EQ(ParseDictPartitionMinDomain("16"), 16U);
+  for (const auto* text :
+       {"", "-1", "15", "100junk", "99999999999999999999999"}) {
+    EXPECT_EQ(ParseDictPartitionMinDomain(text), 65536U) << text;
+  }
+}
+
 TEST(TypedStreamAggregateTest, VarcharRunEndOffsetsCrossFourGiB) {
   if (sizeof(size_t) <= sizeof(uint32_t)) {
     GTEST_SKIP() << "The backing vector cannot exceed 4 GiB on this platform";
@@ -3778,10 +3792,29 @@ TEST(TypedStreamAggregateTest, ScalarDictAvgMatchesRowOrderedFold) {
       << "typed and canonical AVG must agree within block-fold tolerance";
   db->DeleteAll();
 }
-// Typed column expression overflow must report the scalar domain's canonical
-// kInvalidArgument "integer overflow on '<op>'" (type/value.cpp /
-// expression/bytecode.cpp).  It previously raised kIsInfinity, a code reserved
-// for SUM-accumulation overflow (executor/aggregation.cpp family).
+TEST(TypedStreamAggregateTest, RowExpressionsRejectMalformedOperandStacks) {
+  using relational_detail::TypedDoubleExprOp;
+  TypedIntExprInput ints;
+  TypedDoubleExprInput doubles;
+  const Row row;
+
+  for (int n : {0, 1, 2}) {
+    ints.ops.clear();
+    doubles.ops.clear();
+    if (n == 1) {
+      ints.ops.push_back({TypedIntExprOp::Kind::kAdd});
+      doubles.ops.push_back({TypedDoubleExprOp::Kind::kSub});
+    } else if (n == 2) {
+      ints.ops.assign(2, {TypedIntExprOp::Kind::kConstant});
+      doubles.ops.assign(2, {TypedDoubleExprOp::Kind::kConstant});
+    }
+
+    EXPECT_EQ(EvaluateTypedIntExprOnRow(ints, row).GetStatus(),
+              Status::kInvalidArgument);
+    EXPECT_TRUE(EvaluateTypedDoubleExprOnRow(doubles, row).IsNull());
+  }
+}
+
 TEST(TypedStreamAggregateTest, TypedColumnEvalOverflowUsesCanonicalStatus) {
   const int64_t kMax = std::numeric_limits<int64_t>::max();
   const int64_t kMin = std::numeric_limits<int64_t>::min();
@@ -3807,19 +3840,18 @@ TEST(TypedStreamAggregateTest, TypedColumnEvalOverflowUsesCanonicalStatus) {
   const StatusOr<Value> mul =
       run({load0, two, {TypedIntExprOp::Kind::kMul}}, row);
   ASSERT_FALSE(mul.HasValue());
-  EXPECT_EQ(mul.GetStatus(), Status::kInvalidArgument);
-  EXPECT_EQ(ToString(mul.GetStatus()),
-            "InvalidArgument: integer overflow on '*'");
+  EXPECT_EQ(mul.GetStatus(), Status::kIsInfinity);
+  EXPECT_EQ(ToString(mul.GetStatus()), "IsInfinity: integer overflow on '*'");
 
   const StatusOr<Value> add =
       run({load0, load0, {TypedIntExprOp::Kind::kAdd}}, row);
   ASSERT_FALSE(add.HasValue());
-  EXPECT_EQ(add.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(add.GetStatus(), Status::kIsInfinity);
 
   const StatusOr<Value> sub =
       run({load0, load1, {TypedIntExprOp::Kind::kSub}}, row);
   ASSERT_FALSE(sub.HasValue());
-  EXPECT_EQ(sub.GetStatus(), Status::kInvalidArgument);
+  EXPECT_EQ(sub.GetStatus(), Status::kIsInfinity);
 
   // Sanity: in-domain programs still evaluate.
   const StatusOr<Value> ok = run({load0, load1, {TypedIntExprOp::Kind::kSub}},

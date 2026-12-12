@@ -14,8 +14,8 @@ and not the real IMDb / StackExchange / LDBC / TPCx-BB data sets.
   LDBC-SNB     multi-hop self joins + aggregations (social network schema)
   BIGBENCH     scan / text / star join pipelines (AMPLab + TPCx-BB like)
 
-Three engines are compared: tinylamb (PostgreSQL v3 server via psycopg2 Simple
-Query), DuckDB (embedded) and ClickHouse (HTTP interface).  Drivers are
+Three engines are compared: tinylamb (PostgreSQL v3 server), DuckDB
+(embedded) and ClickHouse (HTTP interface). Drivers are
 imported lazily; an engine that cannot be reached is reported as unavailable
 and the plot is still produced from the remaining engines.
 
@@ -45,6 +45,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import adbc_support
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINES = ("tinylamb", "duckdb", "clickhouse")
@@ -588,7 +590,7 @@ BIG_QUERIES = (
     Query("B4", "SELECT COUNT(*) AS n, COALESCE(SUM(ad_revenue), 0) AS r "
                 "FROM uservisits WHERE search_word LIKE '%data%' OR country_code = 'US'"),
     Query("B5", """
-        SELECT yr, SUM(revenue) AS total FROM (
+        SELECT CAST(yr AS BIGINT) AS yr, CAST(SUM(revenue) AS BIGINT) AS total FROM (
             SELECT ss.yr, ss.revenue FROM store_sales ss
             JOIN item i ON ss.item_id = i.id WHERE i.price > 100
         ) priced GROUP BY yr ORDER BY yr
@@ -761,7 +763,33 @@ class EngineUnavailable(RuntimeError):
     pass
 
 
-class DuckDBEngine:
+def measure_query(engine, sql):
+    if engine.arrow is not None:
+        elapsed, rows, _ = engine.arrow.sample(sql)
+        return elapsed, rows
+    start = time.perf_counter_ns()
+    rows = engine.query(sql)
+    return (time.perf_counter_ns() - start) / 1e6, rows
+
+
+class QueryEngine:
+    arrow = None
+
+    def prepare_queries(self):
+        if self.arrow is None:
+            self.arrow = self.open_query_adbc()
+
+    @property
+    def transport(self):
+        return self.arrow.transport if self.arrow is not None else "native"
+
+    def close_queries(self):
+        if self.arrow is not None:
+            self.arrow.close()
+            self.arrow = None
+
+
+class DuckDBEngine(QueryEngine):
     name = "duckdb"
 
     def __init__(self, args, work):
@@ -779,19 +807,34 @@ class DuckDBEngine:
 
     def setup(self):
         import duckdb
-        self.conn = duckdb.connect(str(self.path))
-        self.conn.execute(f"SET threads={self.threads}")
+        self.arrow = adbc_support.duckdb(self.path, threads=self.threads, timeout=self.timeout)
+        if self.arrow is None:
+            self.conn = duckdb.connect(str(self.path), config={"threads": str(self.threads)})
+
+    def open_query_adbc(self):
+        # DuckDB's ADBC and native entry points open separate database
+        # instances. Mixed workloads must share the writer's ADBC database.
+        return self.arrow.clone() if self.arrow is not None else None
+
+    def command(self, sql):
+        if self.arrow is not None:
+            self.arrow.command(sql)
+        else:
+            self.conn.execute(sql)
 
     def create_table(self, table):
-        self.conn.execute(f"DROP TABLE IF EXISTS {table.name}")
-        self.conn.execute(table.ddl("duckdb"))
+        self.command(f"DROP TABLE IF EXISTS {table.name}")
+        self.command(table.ddl("duckdb"))
 
     def load(self, table, csv_path):
-        self.conn.execute(
+        self.command(
             f"COPY {table.name} FROM '{csv_path}' "
             f"(FORMAT CSV, HEADER TRUE, NULL '\\N')")
 
     def query(self, sql):
+        if self.arrow is not None:
+            _, rows, _ = self.arrow.sample(sql)
+            return rows
         timer = None
         timed_out = False
         if self.timeout and self.timeout > 0:
@@ -822,6 +865,7 @@ class DuckDBEngine:
         return duckdb.__version__
 
     def close(self):
+        self.close_queries()
         if self.conn is not None:
             self.conn.close()
             self.conn = None
@@ -873,7 +917,7 @@ class _PrefixedFile:
         return self._file.read(size)
 
 
-class ClickHouseEngine:
+class ClickHouseEngine(QueryEngine):
     """HTTP interface; can also spawn a dedicated local server like clickbench.py."""
 
     name = "clickhouse"
@@ -997,6 +1041,10 @@ class ClickHouseEngine:
         self._request(f"CREATE DATABASE IF NOT EXISTS {self.database}",
                       query={"database": "default"})
 
+    def open_query_adbc(self):
+        return adbc_support.clickhouse(self.url, self.database, self.timeout,
+                                       output_format_arrow_string_as_string=1)
+
     def create_table(self, table):
         self._request(f"DROP TABLE IF EXISTS {self.database}.{table.name}")
         self._request(f"CREATE TABLE IF NOT EXISTS {self.database}.{table.ddl('clickhouse').split('IF NOT EXISTS ', 1)[1]}")
@@ -1022,6 +1070,7 @@ class ClickHouseEngine:
 
     def close(self):
         try:
+            self.close_queries()
             if self.process is not None:
                 self.process.terminate()
                 try:
@@ -1049,7 +1098,7 @@ def _click_value(field, kind):
         return field
 
 
-class TinylambEngine:
+class TinylambEngine(QueryEngine):
     name = "tinylamb"
 
     def __init__(self, args, work):
@@ -1104,6 +1153,13 @@ class TinylambEngine:
 
     def setup(self):
         pass
+
+    def open_query_adbc(self):
+        from psycopg2.extensions import make_dsn
+        endpoint = self.endpoint
+        dsn = make_dsn(**endpoint) if isinstance(endpoint, dict) else endpoint
+        dsn = make_dsn(dsn, connect_timeout=3)
+        return adbc_support.postgresql(dsn, engine="tinylamb", timeout=self.args.timeout)
 
     def create_table(self, table):
         with self.conn.cursor() as cur:
@@ -1172,6 +1228,7 @@ class TinylambEngine:
 
     def close(self):
         try:
+            self.close_queries()
             if self.conn is not None:
                 self.conn.close()
                 self.conn = None
@@ -1278,6 +1335,7 @@ def run_benchmark(args, out):
                     for table in family.tables:
                         engine.create_table(table)
                         engine.load(table, dataset / family.key / f"{table.name}.csv")
+                engine.prepare_queries()
                 available[name] = engine
             except Exception as exc:  # driver errors vary by engine; always clean up
                 unavailable[name] = f"{type(exc).__name__}: {exc}"
@@ -1300,9 +1358,7 @@ def run_benchmark(args, out):
                     samples, first_answer, last_answer, error = [], None, None, None
                     try:
                         for i in range(args.warmup + args.repeats):
-                            start = time.perf_counter()
-                            rows = engine.query(query.sql)
-                            elapsed = (time.perf_counter() - start) * 1000.0
+                            elapsed, rows = measure_query(engine, query.sql)
                             if first_answer is None:
                                 first_answer = rows
                             else:
@@ -1317,6 +1373,7 @@ def run_benchmark(args, out):
                         error = f"{type(exc).__name__}: {exc}"
                     per_engine[name] = {
                         "engine": name, "family": family.key, "query": query.name,
+                        "transport": engine.transport,
                         "status": "error" if error else "ok", "error": error,
                         "samples_ms": samples,
                         "median_ms": statistics.median(samples) if samples else None,

@@ -85,6 +85,8 @@
 
 namespace tinylamb::relational_detail {
 
+[[nodiscard]] size_t ParseDictPartitionMinDomain(std::string_view text);
+
 StatusOr<std::optional<Relation>> TryRunDirectLSTableScalarFast(
     const LSTableStore& store, const TypedAggregationPlan& plan,
     const SelectStatement& stmt, const Expression& having_expr,

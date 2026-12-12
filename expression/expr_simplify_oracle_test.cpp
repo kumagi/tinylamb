@@ -9,6 +9,7 @@
 
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "type/row.hpp"
@@ -17,6 +18,23 @@
 
 namespace tinylamb {
 namespace {
+
+TEST(ExprSimplifyOracle,
+     SerializesIncompleteStringCallsWithoutIndexingMissingArguments) {
+  const auto length = FunctionCallExp("length", {});
+  const auto starts =
+      FunctionCallExp("starts_with", {ConstantValueExp(Value("a"))});
+
+  EXPECT_EQ(ToSimplifySql(length), "LENGTH()");
+  EXPECT_EQ(ToSimplifySql(starts), "STARTS_WITH('a')");
+}
+
+TEST(ExprSimplifyOracle, DiagnosticsPreserveUnsignedMagnitude) {
+  const auto value = Value(-1).WithUnsigned();
+
+  EXPECT_EQ(FormatSimplifyValue(value), "18446744073709551615");
+  EXPECT_EQ(FormatSimplifyValue(Value(-1)), "-1");
+}
 
 // Seeded rewrite-equivalence sweep: every generated tree must evaluate
 // identically before and after the default rewrite set.

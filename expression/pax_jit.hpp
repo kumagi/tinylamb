@@ -270,6 +270,8 @@ struct PaxJitQ1Result {
 // mask evaluation; any unsupported scheme or truncated bitmap safely falls back
 // to PaxChunk's verified decoder so results are always exact across all 68
 // schemes.
+class FsstLikePattern;
+
 class PaxCompressedJit {
  public:
   // Returns true if LLVM ORC JIT is compiled in and available.
@@ -681,7 +683,8 @@ class PaxCompressedJit {
   [[nodiscard]] static bool MatchPaxNativeVarCharBlock(
       std::span<const uint8_t> raw_bytes, uint32_t row_count,
       const void* match_ctx, VarCharMatchFn match_fn,
-      const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out);
+      const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out,
+      const FsstLikePattern* fsst_like = nullptr);
 
   // AoS 16-byte accumulator slot for dictionary-encoded GROUP BY aggregation
   // (keeps `sum` and `count` in the same cache line to halve random L3/TLB

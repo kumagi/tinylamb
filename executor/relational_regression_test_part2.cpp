@@ -1246,6 +1246,35 @@ TEST(ResidentSetOperationTest,
   }
 }
 
+TEST(ResidentSetOperationTest, MultiUnionDeduplicatesFullRowsAcrossSlices) {
+  using relational_detail::Relation;
+  Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Relation inputs[3];
+  std::vector<Relation*> batch;
+  for (int i = 0; i < 3; ++i) {
+    std::vector<Row> rows(4096, Row({Value(1), Value()}));
+    rows[100] = Row({Value(1), Value(i)});
+    rows.back() = Row({Value(2), Value()});
+    ASSIGN_OR_ASSERT_FAIL(
+        std::shared_ptr<relational_detail::ColumnarTable>, table,
+        relational_detail::BuildColumnarTableFromRows(schema, rows));
+    inputs[i].schema = schema;
+    inputs[i].SetColumnarTable(std::move(table), true);
+    batch.push_back(&inputs[i]);
+  }
+
+  const bool applied = relational_detail::TryColumnarMultiUnion(batch);
+
+  ASSERT_TRUE(applied);
+  ASSERT_SUCCESS(inputs[0].EnsureRowsMaterialized());
+  const std::vector<Row> expected{
+      Row({Value(1), Value()}), Row({Value(2), Value()}),
+      Row({Value(1), Value(0)}), Row({Value(1), Value(1)}),
+      Row({Value(1), Value(2)})};
+  EXPECT_TRUE(std::ranges::is_permutation(inputs[0].rows, expected));
+}
+
 TEST(ResidentSetOperationTest,
      ColumnarSetOperationsMaterializeNullableDoubles) {
   using relational_detail::Relation;

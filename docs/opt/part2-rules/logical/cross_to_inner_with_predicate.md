@@ -92,7 +92,7 @@ $$\sigma_p(L \times R) \equiv L \bowtie_p R$$
 ## 関連 Rule との相互作用
 
 - `join_to_cross_if_no_predicate`: 本 Rule の対称対です。述語のない内側結合をクロス積へ正規化します。
-- `split_selection_over_join` / `push_selection_through_join`: Selection の述語を分解・押し下げる Rule 群です。単側述語は押し下げ Rule により各枝へ下り、結合述語として残った要素が本 Rule により内側結合へ集約されます。
+- `split_selection_over_join`: Selection の述語を分解・押し下げる Rule です。単側述語は押し下げ Rule により各枝へ下り、結合述語として残った要素が本 Rule により内側結合へ集約されます。
 - `push_selection_into_scan`: 本 Rule によって結合に組み込まれた単側述語が存在する場合、下流の走査系 Rule との連携でスキャン側へさらに押し下げられる余地が生まれます。
 
 ## 検証テスト

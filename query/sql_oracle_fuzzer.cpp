@@ -2648,7 +2648,6 @@ std::string ReplayOracleTrace(const OracleTrace& trace, bool verbose,
   if (ctx.txn_.PreCommit() != Status::kSuccess) {
     return "oracle replay setup commit failed";
   }
-  ctx = db.BeginContext();
   std::string report;
   // A Check* returning false means "recorded arm could not be executed:
   // oracle skipped". Discarding that bool let a truncated or tampered
@@ -2664,6 +2663,10 @@ std::string ReplayOracleTrace(const OracleTrace& trace, bool verbose,
       skipped_arms += name;
     }
   };
+  // TROC commits its shadow tables. Take the snapshot for the other probes
+  // afterwards so CREATE INDEX will not reject it as stale.
+  run_arm(CheckTroc(db, trace, &report, verbose), "TROC");
+  ctx = db.BeginContext();
   run_arm(CheckTlp(db, ctx, trace.tlp, &report, verbose), "TLP");
   run_arm(CheckTlpAgg(db, ctx, trace.tlp_agg, &report, verbose), "TLP_AGG");
   run_arm(CheckUnionAll(db, ctx, trace.unionall, &report, verbose),
@@ -2678,7 +2681,6 @@ std::string ReplayOracleTrace(const OracleTrace& trace, bool verbose,
   run_arm(CheckWindow(db, ctx, trace, &report, verbose), "WINDOW");
   run_arm(CheckSkip(db, ctx, trace, &report, verbose), "SKIP");
   run_arm(CheckTopTies(db, ctx, trace, &report, verbose), "TOP_TIES");
-  run_arm(CheckTroc(db, trace, &report, verbose), "TROC");
   run_arm(CheckExpected(db, ctx, trace.setop, trace.setop_expect,
                         /*ordered=*/false, "SETOP", &report, verbose),
           "SETOP");

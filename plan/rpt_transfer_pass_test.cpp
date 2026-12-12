@@ -294,6 +294,43 @@ TEST_F(RptTransferPassTest, UnselectiveSourcePrunedByRatio) {
   EXPECT_GE(rpt.edges_pruned_unselective, 1U);
 }
 
+TEST_F(RptTransferPassTest, SmallJoinKeepsFilterLocalUntilProbeGrows) {
+  auto make_join = [&](size_t probe_rows) {
+    Plan probe = std::make_shared<FullScanPlan>(
+        *fact_, MakeStats(fact_->GetSchema(), probe_rows));
+    Plan build =
+        std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 4));
+    return std::make_shared<ProductPlan>(
+        probe, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, build,
+        std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+  };
+
+  const auto small = ExtractRptForwardPlan(make_join(8));
+  const auto large = ExtractRptForwardPlan(make_join(10000));
+
+  EXPECT_TRUE(small.empty());
+  EXPECT_EQ(large.forward_edges, 1U);
+}
+
+TEST_F(RptTransferPassTest, SemiReductionDoesNotRescanProbeKeys) {
+  Plan probe =
+      std::make_shared<FullScanPlan>(*fact_, MakeStats(fact_->GetSchema(), 5));
+  Plan build =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 200));
+  auto join = std::make_shared<ProductPlan>(
+      probe, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, build,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kSemi);
+
+  const auto plain = ExtractRptForwardPlan(join);
+  join->PreferSemiReduction();
+  const auto reduced = ExtractRptForwardPlan(join);
+
+  EXPECT_EQ(plain.forward_edges, 1U);
+  EXPECT_TRUE(reduced.empty());
+}
+
 TEST_F(RptTransferPassTest, NullSafeEquiJoinIsExcluded) {
   Plan fact_scan = std::make_shared<FullScanPlan>(
       *fact_, MakeStats(fact_->GetSchema(), 10000));

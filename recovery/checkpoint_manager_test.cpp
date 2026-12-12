@@ -482,8 +482,7 @@ TEST_F(CheckpointManagerTest,
   // WAL above the lag threshold even when no compaction callback fires;
   // previously the interval was only an enable/disable boolean and the WAL
   // grew unboundedly without LSM activity.
-  CheckpointManager watchdog(prefix_ + "_lag.db.last_checkpoint", tm_.get(),
-                             pm_->GetPool(), 1);
+  CheckpointManager watchdog(prefix_ + "_lag", tm_.get(), pm_->GetPool(), 1);
   watchdog.SetWalLagCheckpointBytesForTest(1);
   watchdog.Start();
   for (int i = 0; i < 8; ++i) {
@@ -518,8 +517,7 @@ TEST_F(CheckpointManagerTest, StopThenStartRestartsWorker) {
   // T3687: Stop() joins the worker thread out of existence; Start() must
   // re-arm and spawn a fresh worker.  Before the fix Start() after Stop()
   // was a silent no-op and this checkpoint never arrived.
-  CheckpointManager manager(prefix_ + "_restart.db.last_checkpoint", tm_.get(),
-                            pm_->GetPool(), 1);
+  CheckpointManager manager(prefix_ + "_restart", tm_.get(), pm_->GetPool(), 1);
   manager.SetWalLagCheckpointBytesForTest(1);
   manager.Start();
   manager.Stop();
@@ -547,8 +545,8 @@ TEST_F(CheckpointManagerTest, StopThenStartRestartsWorker) {
 
 TEST_F(CheckpointManagerTest,
        RequestCompactionBeforeStartDoesNotRunUntilStart) {
-  CheckpointManager manager(prefix_ + "_prestart.db.last_checkpoint", tm_.get(),
-                            pm_->GetPool(), 1);
+  CheckpointManager manager(prefix_ + "_prestart", tm_.get(), pm_->GetPool(),
+                            1);
   Transaction t = tm_->Begin();
   const RowPosition rp(6, 0);
   ASSERT_TRUE(t.AddWriteSet(rp, "old"));
@@ -577,8 +575,7 @@ TEST_F(CheckpointManagerTest, ConcurrentStartStopDoesNotDeadlock) {
   // callback registration (outside worker_wait_mu_), leaving a stale or
   // missing callback. Hammer the lifecycle transition from two threads and
   // make sure neither path deadlocks and the manager stays reusable.
-  CheckpointManager manager(prefix_ + "_race.db.last_checkpoint", tm_.get(),
-                            pm_.get(), 1);
+  CheckpointManager manager(prefix_ + "_race", tm_.get(), pm_.get(), 1);
   std::thread starter([&] {
     for (int i = 0; i < 32; ++i) {
       manager.Start();
@@ -834,8 +831,8 @@ TEST_F(CheckpointManagerTest,
   }
   ASSERT_SUCCESS(logger_->WaitForDurable(logger_->BufferedLSN()));
 
-  CheckpointManager watchdog(prefix_ + "_pinned_idle.db.last_checkpoint",
-                             tm_.get(), pm_->GetPool(), 1);
+  CheckpointManager watchdog(prefix_ + "_pinned_idle", tm_.get(),
+                             pm_->GetPool(), 1);
   watchdog.SetWalLagCheckpointBytesForTest(256);
   watchdog.Start();
 

@@ -1804,16 +1804,20 @@ StatusOr<Expression> VisitFunction(
       }
       continue;
     }
-    // Lower bare time-part identifiers (e.g. HOUR, MINUTE, SECOND,
-    // MILLISECOND, MICROSECOND) in TIME_TRUNC(t, part) and
-    // TIME_DIFF(t1, t2, part) to string constants so they do not become
-    // unresolved column references.
+    // Date parts are syntax. Resolve them before column validation and
+    // projection pruning, even when the source has a column of that name.
     const std::string_view base_fn_name =
         (name.starts_with("safe.") && name.size() > 5)
             ? std::string_view(name).substr(5)
             : std::string_view(name);
-    if (((base_fn_name == "time_trunc" && arguments.size() == 1) ||
-         (base_fn_name == "time_diff" && arguments.size() == 2)) &&
+    const bool truncates =
+        base_fn_name == "time_trunc" || base_fn_name == "date_trunc" ||
+        base_fn_name == "datetime_trunc" || base_fn_name == "timestamp_trunc";
+    const bool diffs =
+        base_fn_name == "time_diff" || base_fn_name == "date_diff" ||
+        base_fn_name == "datetime_diff" || base_fn_name == "timestamp_diff";
+    if (((truncates && arguments.size() == 1) ||
+         (diffs && arguments.size() == 2)) &&
         (child.kind == "PathExpression" || child.kind == "Identifier")) {
       std::string part_name;
       if (child.kind == "Identifier") {
@@ -2983,6 +2987,10 @@ StatusOr<Expression> VisitAnalyticFunctionCall(const GoogleSqlAstNode& node) {
     if (fn.starts_with("SAFE.") && fn.size() > 5) {
       is_safe_call = true;
       fn.erase(0, 5);
+      if (fn.starts_with("HLL_COUNT.")) {
+        return AstError<Expression>(
+            "Function calls with SAFE are not supported");
+      }
     }
     if (fn == "MEDIAN") {
       // Same PERCENTILE_CONT(x, 0.5) alias as the aggregate route; the
@@ -4764,7 +4772,8 @@ StatusOr<Expression> VisitExpression(
       if (expr->Type() == TypeTag::kConstantValue) {
         const Value& v = expr->AsConstantValue().GetValue();
         if (v.type == ValueType::kInt64) {
-          if (!IntervalValue::TryFromInteger(v.value.int_value, unit)
+          if ((v.IsUnsigned() && v.value.int_value < 0) ||
+              !IntervalValue::TryFromInteger(v.value.int_value, unit)
                    .HasValue()) {
             return StatusError(
                 StatusCode::kInvalidArgument,
@@ -4818,7 +4827,8 @@ StatusOr<Expression> VisitExpression(
       if (StatusOr<Value> v = expr->TryEvaluate(dummy_row, dummy_schema);
           v.HasValue()) {
         if (v.Value().type == ValueType::kInt64) {
-          if (!IntervalValue::TryFromInteger(v.Value().value.int_value, unit)
+          if ((v.Value().IsUnsigned() && v.Value().value.int_value < 0) ||
+              !IntervalValue::TryFromInteger(v.Value().value.int_value, unit)
                    .HasValue()) {
             return StatusError(StatusCode::kInvalidArgument,
                                "unsupported INTERVAL literal: folded interval");

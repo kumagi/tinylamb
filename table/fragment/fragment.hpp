@@ -325,7 +325,7 @@ struct ConjunctQuote {
 // One output group.
 struct GroupOutput {
   std::vector<int64_t> key;
-  int64_t sum = 0;  // SUM uses two's-complement int64 truncation.
+  int64_t sum = 0;  // SUM overflow returns kIsInfinity.
   int64_t min_val = 0;
   int64_t max_val = 0;
   uint64_t count = 0;

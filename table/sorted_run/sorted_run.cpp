@@ -102,7 +102,7 @@ bool SortedRun::Entry::BuildRowInto(const std::vector<char>& blob,
                                     const Schema& sc, Row* out) const {
   // Same guards as BuildRow: a tombstone's row_offset_ points at the key
   // length prefix, not at a payload.
-  if (is_deleted_) {
+  if (out == nullptr || is_deleted_) {
     return false;
   }
   if (row_offset_ >= blob.size()) {
@@ -145,6 +145,10 @@ size_t SortedRun::LowerBound(std::string_view key) const {
 
 Status SortedRun::Lookup(std::string_view key, const Schema& sc,
                          Row* row_out) const {
+  if (row_out == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SortedRun::Lookup requires an output row");
+  }
   size_t pos = LowerBound(key);
   if (pos >= index_.size()) {
     return Status::kNotExists;

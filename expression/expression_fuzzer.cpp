@@ -1150,18 +1150,27 @@ StatusOr<std::vector<uint8_t>> DecodeExpressionFuzzRepro(
   return bytes;
 }
 
-void WriteExpressionFuzzRepro(const uint8_t* data, size_t size) {
-  const std::string path =
-      "expression_fuzzer_fuzz-repro-" + Fnv1aHex(data, size) + ".test";
+bool WriteExpressionFuzzRepro(const uint8_t* data, size_t size,
+                              std::string path) {
+  if (path.empty()) {
+    path = "expression_fuzzer_fuzz-repro-" + Fnv1aHex(data, size) + ".test";
+  }
+  const std::string text = ExpressionFuzzReproText(data, size);
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): closed below.
   std::FILE* file = std::fopen(path.c_str(), "wb");
   if (file == nullptr) {
-    return;
+    (void)std::fprintf(stderr, "cannot open repro: %s\n", path.c_str());
+    return false;
   }
-  const std::string text = ExpressionFuzzReproText(data, size);
-  (void)std::fwrite(text.data(), 1, text.size(), file);
-  (void)std::fclose(file);  // NOLINT(cppcoreguidelines-owning-memory)
+  const size_t written = std::fwrite(text.data(), 1, text.size(), file);
+  const int error =
+      std::fclose(file);  // NOLINT(cppcoreguidelines-owning-memory)
+  if (written != text.size() || error != 0) {
+    (void)std::fprintf(stderr, "repro write failed: %s\n", path.c_str());
+    return false;
+  }
   (void)std::fprintf(stderr, "repro written: %s\n", path.c_str());
+  return true;
 }
 
 }  // namespace tinylamb

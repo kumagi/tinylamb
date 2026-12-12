@@ -22,6 +22,7 @@
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
@@ -1896,6 +1897,55 @@ TEST(PipelineP3bTest, DisjunctiveCrossJoinSkewSetOpAndWindowEdgeCoverage) {
   }
 
   db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, SkewQuantilesFilterBeforeDistinct) {
+  TestKnobsGuard guard(16384, true);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(RandomString()));
+  auto txn = db->BeginContext();
+  const Schema input(
+      "t", {Column("x", ValueType::kInt64), Column("keep", ValueType::kInt64)});
+  const Schema output(
+      "o", {Column("x", ValueType::kInt64), Column("keep", ValueType::kInt64),
+            Column("w", ValueType::kNull)});
+  std::vector<Row> inputs;
+  for (int64_t i = -499; i <= 500; ++i) {
+    inputs.emplace_back(Row(
+        {Value(std::max<int64_t>(0, i)), Value(i >= 0 && i <= 400 ? 1 : 0)}));
+  }
+  inputs.emplace_back(Row({Value(0), Value(1)}));
+  for (const std::string fn :
+       {"PERCENTILE_CONT", "PERCENTILE_DISC", "APPROX_QUANTILES"}) {
+    SCOPED_TRACE(fn);
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = fn;
+    call->args = {
+        ColumnValueExp("x"),
+        ConstantValueExp(fn == "APPROX_QUANTILES" ? Value(2) : Value(0.5))};
+    call->where_filter = ColumnValueExp("keep");
+    call->distinct = true;
+    auto sink = std::make_shared<OocWindowSink>(
+        input, output, std::vector<NamedExpression>{{"w", call}}, false, true,
+        16384);
+
+    Status st;
+    const auto rows = ExecuteSink(output, inputs, sink, &st, nullptr, &txn);
+
+    ASSERT_EQ(st, Status::kSuccess);
+    ASSERT_EQ(rows.size(), inputs.size());
+    const auto& result = rows.front()[2];
+    if (fn == "APPROX_QUANTILES") {
+      ASSERT_TRUE(result.IsArray());
+      EXPECT_EQ(result.ArrayElements(),
+                (std::vector<Value>{Value(0), Value(200), Value(400)}));
+    } else if (fn == "PERCENTILE_CONT") {
+      EXPECT_EQ(result, Value(200.0));
+    } else {
+      EXPECT_EQ(result, Value(200));
+    }
+  }
+  EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
 }
 
 TEST(PipelineP3bTest, DirectOocWindowAndSetOpSkewCoverage) {
@@ -4105,6 +4155,9 @@ TEST(PipelineP3bTest,
 }
 
 TEST(PipelineP3bTest, InnerBuildDerivedKeyPushdownInThreeTableChain) {
+  // Measure the filter published by the inner hash build in isolation.
+  // Standalone RPT scans also report rejected rows for d1_mid.
+  ScopedEnvVar disable_rpt("TINYLAMB_DISABLE_RPT", "1");
   const std::string prefix = "p3b_inner_build_pt_" + RandomString();
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
 
@@ -5304,6 +5357,60 @@ TEST(PipelineP3bTest,
   ASSERT_EQ(post_actual.size(), 64U);
   EXPECT_EQ(post_actual[0], Row({Value("val_0")}));
   EXPECT_EQ(post_actual[63], Row({Value("val_63")}));
+}
+
+TEST(PipelineP3bTest, FoldedProbeDomainKeepsBinaryBuildKeysDistinct) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(RandomString()));
+  auto txn = db->BeginContext();
+  const Schema schema("t", {Column("k", ValueType::kVarChar)});
+  const std::vector<Row> left{Row({Value("A")})};
+  const std::vector<Row> right{Row({Value("a")}), Row({Value("A")}),
+                               Row({Value("A")})};
+
+  for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = schema;
+    spec.right_schema = schema;
+    spec.kind = kind;
+    spec.build_left = false;
+    spec.semi_reduction = true;
+    auto join = std::make_shared<OocHashJoinContext>(spec);
+    auto probe = std::make_shared<RowVectorSource>(left);
+    PipelineGraph graph;
+    graph.output_schema = schema;
+    graph.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Intake",
+                      .source = probe,
+                      .operators = {},
+                      .sink = std::make_shared<OocSemiProbeIntakeSink>(join),
+                      .output_binding = nullptr});
+    graph.stages.push_back(
+        PipelineStage{.id = 1,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(right),
+                      .operators = {},
+                      .sink = std::make_shared<OocHashBuildSink>(join),
+                      .output_binding = nullptr});
+    graph.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "Output",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            join, probe, std::vector<std::shared_ptr<PipelineOperator>>{}),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(&txn, std::move(graph));
+    auto rows = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(rows, kind == JoinKind::kSemi ? left : std::vector<Row>{});
+    EXPECT_EQ(join->semi_duplicate_keys_pruned, 1U);
+  }
 }
 
 TEST(PipelineP3bTest,
@@ -6608,6 +6715,28 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
   EXPECT_EQ(pipe_mod, legacy_mod);
 
   db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, FusedFilterAggSharesStatelessWorkerFallbacks) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const std::array<JitStageAggSpec, 1> specs{
+      {{.kind = JitStageAggKind::kCountStar, .expr = nullptr}}};
+  auto program =
+      JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
+  if (!program) {
+    GTEST_SKIP() << "stage JIT unavailable";
+  }
+  auto op = std::make_shared<RenameOp>("x", "t");
+  OocFusedFilterAggSink sink(
+      std::move(*program), {JitStageAggKind::kCountStar}, op, op, schema,
+      schema, {AggregateExpressionExp(AggregationType::kCount, nullptr)},
+      nullptr, schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+  const auto status = sink.Init(&ctx, 2);
+
+  EXPECT_EQ(status, Status::kSuccess);
+  EXPECT_EQ(sink.WorkerCount(), 2U);
 }
 
 TEST(PipelineP3bTest,

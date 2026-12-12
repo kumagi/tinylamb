@@ -859,6 +859,11 @@ StatusOr<std::optional<Relation>> ExecutePartitionedDistinct(
       req.agg_specs[static_cast<size_t>(distinct_agg_idx)];
   const size_t n_phys = km.phys_specs.size();
 
+  // The spill record encodes one null bit per physical key in a byte.
+  if (n_phys == 0 || n_phys > 8) {
+    return std::optional<Relation>{};
+  }
+
   // Sample up to 4 blocks to classify group cardinality (low-card skewed
   // Q09/Q10/Q11/Q12 vs high-card Q14).
   const size_t sample_blocks = std::min<size_t>(4, req.candidate_blocks.size());

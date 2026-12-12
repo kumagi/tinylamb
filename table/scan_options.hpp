@@ -36,6 +36,9 @@ struct TableScanOptions {
   // TryAddWriteSet (fail fast on a foreign pending intent).
   bool lock_rows = false;
   bool wait_for_write_intent = true;
+  // The caller consumes only DecodeNextTypedBatch(). Start at the first
+  // physical slot and let the batch decoder resolve visibility and decode.
+  bool typed_batches_only = false;
 };
 
 }  // namespace tinylamb

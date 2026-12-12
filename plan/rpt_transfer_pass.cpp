@@ -300,6 +300,24 @@ void EmitTransferEdgesForComponent(const JoinComponent& comp,
     return;
   }
   ++out->components_analyzed;
+  if (n == 2 && comp.edges.size() == 1) {
+    // Semi reduction already scans the probe key domain. Repeating the
+    // scan cannot benefit another join in a two-table component.
+    const auto* join = comp.edges.front().join_plan;
+    if (join && join->PrefersSemiReduction()) {
+      return;
+    }
+    // A small inner hash join checks the exact key set during probing.
+    // When both sides are tiny, avoid publishing another filter to the
+    // scan and keep all probe statistics with that single lookup.
+    constexpr size_t kSmallJoinRows = 64;
+    if (join && join->Kind() == JoinKind::kInner &&
+        std::ranges::all_of(comp.leaves, [](const LeafInfo& leaf) {
+          return leaf.est_rows > 0 && leaf.est_rows <= kSmallJoinRows;
+        })) {
+      return;
+    }
+  }
 
   std::vector<RptGraphNode> nodes;
   nodes.reserve(n);

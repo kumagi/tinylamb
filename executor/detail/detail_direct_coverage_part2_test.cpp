@@ -478,7 +478,8 @@ TEST(ExecutorDetailDirectPart2Test,
 
     // UTF-8 multi-byte ASCII() & DATETIME/TIMESTAMP INTERVAL forms.
     for (std::string_view q : {
-             "SELECT ASCII('é'), ASCII('あ'), ASCII('😀'), UNICODE('😀')",
+             "SELECT SAFE.ASCII('é'), SAFE.ASCII('あ'), SAFE.ASCII('😀'), "
+             "UNICODE('😀')",
              "SELECT DATETIME_ADD(DATETIME '2024-01-15 00:00:00', INTERVAL 5 "
              "MINUTE), "
              "DATETIME_ADD(DATETIME '2024-01-15 00:00:00', INTERVAL 5 SECOND), "
@@ -1034,7 +1035,7 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
       out.push_back(r[0].AsInt64());
       return Status::kSuccess;
     }));
-    EXPECT_GE(out.size(), 2U);
+    ASSERT_GE(out.size(), 2U);
     EXPECT_EQ(out[0], 2);
     EXPECT_EQ(out[1], 2);
     QueryMemoryBudget::Global().ResetForTest(restore_budget.prev);
@@ -1063,7 +1064,7 @@ TEST(ExecutorDetailDirectPart2Test, RelationalSortLimitTopNAndDistinctWinners) {
       lengths.push_back(static_cast<int64_t>(r[0].value.varchar_value.size()));
       return Status::kSuccess;
     }));
-    EXPECT_EQ(lengths.size(), 3U);
+    ASSERT_EQ(lengths.size(), 3U);
     EXPECT_EQ(lengths[0], 200);
   }
 
@@ -1371,6 +1372,10 @@ TEST(ExecutorDetailDirectPart2Test, PlanningColumnarKeysAndRowJoinPaths) {
   EXPECT_FALSE(TryColumnarEncodeJoinKeyNonNull(
       col_tbl->chunks[0], std::span<const slot_t>{str_cols}, 0, true, nullptr,
       &scratch, &ckey));
+  EXPECT_FALSE(ColumnarHashEstimateKeyTuple(col_tbl->chunks[0],
+                                            std::span<const slot_t>{cols}, 0,
+                                            &scratch)
+                   .has_value());
   EXPECT_TRUE(ColumnarHashEstimateKeyTuple(col_tbl->chunks[0],
                                            std::span<const slot_t>{cols}, 1,
                                            &scratch)

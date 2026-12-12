@@ -1177,6 +1177,12 @@ TEST_F(TransactionCoverageTest, IntentWaitTimeoutBumpsTheTimeoutGauge) {
   // can see the latch-cycle rate without parsing logs.
   EXPECT_EQ(tm_->RuntimeStats().write_intent_wait_timeouts,
             timeouts_before + 1);
+  // Suppression of a repeated warning must not suppress the counter.
+  Transaction again = tm_->Begin();
+  EXPECT_FALSE(again.AddWriteSet(rp));
+  EXPECT_EQ(tm_->RuntimeStats().write_intent_wait_timeouts,
+            timeouts_before + 2);
+  ASSERT_EQ(tm_->Abort(again), Status::kSuccess);
   ASSERT_EQ(tm_->Abort(holder), Status::kSuccess);
   ASSERT_EQ(tm_->Abort(waiter_txn), Status::kSuccess);
 }

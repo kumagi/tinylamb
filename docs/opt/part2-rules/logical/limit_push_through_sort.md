@@ -86,7 +86,7 @@ $\text{OFFSET } m$ はソート後に適用する必要があり、ソート前�
 
 - `push_filter_through_sort`: 行選択フィルタはソートと可換であるため先行して押し込まれますが、本 Rule はソートと行数制限の融合を担います。
 - `topn_push_through_projection`: 融合によって生成された $\text{TopN}$ ノードは、さらに下層の射影ノードを越えて押し込むことが可能です。
-- `eliminate_double_sort`: TopN 化されずに残存した完全ソートノードの重複除去を担います。
+- `sort_merge_of_compatible_orders`: TopN 化されずに残存した完全ソートノードの重複除去を担います。
 
 ## 検証テスト
 

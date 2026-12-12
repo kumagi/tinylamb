@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -145,15 +146,18 @@ struct LexPairKey {
   return a.x < b.x || (a.x == b.x && a.y <= b.y);
 }
 
-[[nodiscard]] constexpr LexPairKey LeastKeyInRectAboveFence(
+[[nodiscard]] constexpr std::optional<LexPairKey> LeastKeyInRectAboveFence(
     LexPairKey fence, uint64_t x_lo, uint64_t y_lo, uint64_t y_hi) noexcept {
   if (fence.x < x_lo) {
-    return {.x = x_lo, .y = y_lo};
+    return LexPairKey{.x = x_lo, .y = y_lo};
   }
   if (fence.y <= y_hi) {
-    return {.x = fence.x, .y = std::max(y_lo, fence.y)};
+    return LexPairKey{.x = fence.x, .y = std::max(y_lo, fence.y)};
   }
-  return {.x = fence.x + 1, .y = y_lo};
+  if (fence.x == std::numeric_limits<uint64_t>::max()) {
+    return std::nullopt;
+  }
+  return LexPairKey{.x = fence.x + 1, .y = y_lo};
 }
 
 [[nodiscard]] constexpr bool GranuleIntersectsRect(LexPairKey first,
@@ -164,8 +168,8 @@ struct LexPairKey {
   if (x_lo > x_hi || y_lo > y_hi) {
     return false;
   }
-  const LexPairKey cand = LeastKeyInRectAboveFence(first, x_lo, y_lo, y_hi);
-  return cand.x <= x_hi && LexPairLe(cand, last);
+  const auto cand = LeastKeyInRectAboveFence(first, x_lo, y_lo, y_hi);
+  return cand && cand->x <= x_hi && LexPairLe(*cand, last);
 }
 
 // DefaultGroups.Goal: compute exact GROUP BY multiplicity of a target tuple

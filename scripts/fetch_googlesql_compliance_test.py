@@ -7,7 +7,10 @@ import json
 import unittest
 from unittest import mock
 
-import scripts.fetch_googlesql_compliance as mod
+if __package__:
+    from . import fetch_googlesql_compliance as mod
+else:
+    import fetch_googlesql_compliance as mod
 
 
 class _FakeResponse(io.BytesIO):

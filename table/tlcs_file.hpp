@@ -54,10 +54,11 @@ struct VarcharPeekCompare;
 // On-disk v3 TLCS column encoding tags (stable wire format — do not renumber).
 // Default writer reachability (with PaxNative enabled, the default):
 //   - Active default writer tags: kNarrowDict (1), kFor (2, all-NULL /
-//     fallback), kPaxNativeNumeric (12), and for VARCHAR/BYTES columns the
-//     strictly smallest among kTemporalText (5), kVarCharFrontDict (6),
-//     kZstdVarChar (10), kPaxNativeVarChar (13), kVarCharPhraseTable (9,
-//     non-Zstd builds), and raw kVarChar (4).
+//     fallback), and kPaxNativeNumeric (12). VARCHAR/BYTES compression
+//     prefers kTemporalText (5) or its kZstdVarChar (10) wrapper if smaller
+//     than raw. Other candidates include kVarCharFrontDict (6), kZstdVarChar,
+//     kPaxNativeVarChar (13), kVarCharPhraseTable (9, non-Zstd builds),
+//     and raw kVarChar (4).
 //   - Legacy / fallback numeric writer tags (emitted when
 //     TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1,
 //     TINYLAMB_DISABLE_TLCS_COMPRESSION=1, or PaxNative serialization fails):

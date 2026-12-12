@@ -40,6 +40,20 @@ TEST(ExpressionFuzzerReplayTest, ReproTextRoundTrips) {
   EXPECT_EQ(decoded.Value(), bytes);
 }
 
+#ifdef __linux__
+TEST(ExpressionFuzzerReplayTest, ReproReportsBufferedWriteFailure) {
+  const auto bytes = SampleBytes();
+  if (!std::filesystem::exists("/dev/full")) {
+    GTEST_SKIP() << "/dev/full unavailable";
+  }
+
+  const bool written =
+      WriteExpressionFuzzRepro(bytes.data(), bytes.size(), "/dev/full");
+
+  EXPECT_FALSE(written);
+}
+#endif
+
 TEST(ExpressionFuzzerReplayTest, DecoderRejectsMalformedInput) {
   EXPECT_FALSE(DecodeExpressionFuzzRepro("deadbee").HasValue());  // odd nibbles
   EXPECT_FALSE(DecodeExpressionFuzzRepro("deadbe z").HasValue());  // bad digit

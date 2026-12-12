@@ -2351,6 +2351,35 @@ TEST(FunctionCallTest, JsonAccessorDepthLimitErrorsAndMalformedReturnsNull) {
   EXPECT_EQ(val_string_brackets.Value(), Value(std::string(300, '[')));
 }
 
+TEST(FunctionCallTest, ArrayToStringFormatsNumericElements) {
+  const auto n = Numeric128::Parse("-5.5");
+  ASSERT_TRUE(n.HasValue());
+  const auto array =
+      Value::Array({Value::Numeric(n.Value()), Value()}, "NUMERIC");
+  const auto call = FunctionCallExp(
+      "array_to_string", {ConstantValueExp(array), ConstantValueExp(Value(",")),
+                          ConstantValueExp(Value("missing"))});
+
+  const auto result = call->TryEvaluate(Row(), Schema());
+
+  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+  EXPECT_EQ(result.Value(), Value("-5.5,missing"));
+}
+
+TEST(FunctionCallTest, TimeArithmeticRejectsOutOfRangeUnsignedHours) {
+  const auto interval = FunctionCallExp(
+      "make_interval", {ConstantValueExp(Value(-1).WithUnsigned()),
+                        ConstantValueExp(Value("hour"))});
+  const auto base = ConstantValueExp(Value("00:00:00"));
+
+  for (const auto* fn : {"time_add", "time_sub"}) {
+    const auto result =
+        FunctionCallExp(fn, {base, interval})->TryEvaluate(Row(), Schema());
+
+    EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
 TEST(FunctionCallTest, ModNumericAndFloat64Semantics) {
   const auto n55 = Numeric128::Parse("5.5");
   const auto n2 = Numeric128::Parse("2");

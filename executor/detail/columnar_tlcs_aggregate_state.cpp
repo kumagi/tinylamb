@@ -534,12 +534,15 @@ Status MergeAggState(const ColAggSpec& spec, RuntimeAggState& dst,
     case ColAggKind::kCountDistinctVarChar:
       if (src.distinct_strs != nullptr) {
         if (!dst.distinct_strs) {
-          dst.distinct_strs = std::move(src.distinct_strs);
-        } else {
-          for (const std::string_view s : src.distinct_strs->values) {
-            RETURN_IF_FAIL(InsertDistinctString(*dst.distinct_strs, s, arena));
-          }
+          ASSIGN_OR_RETURN(std::unique_ptr<DistinctStringValues>, values,
+                           (MakeDistinctValues<DistinctStringValues>()));
+          dst.distinct_strs = std::move(values);
         }
+        // The source arena may be released as soon as this merge returns.
+        for (const std::string_view s : src.distinct_strs->values) {
+          RETURN_IF_FAIL(InsertDistinctString(*dst.distinct_strs, s, arena));
+        }
+        src.distinct_strs.reset();
         dst.has_value = true;
       }
       break;

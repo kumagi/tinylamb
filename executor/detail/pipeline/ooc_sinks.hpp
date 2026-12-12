@@ -75,6 +75,7 @@ class OocSortSink final : public PipelineSink {
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
                  const DataChunk& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override;
@@ -90,6 +91,7 @@ class OocSortSink final : public PipelineSink {
     });
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  [[nodiscard]] size_t PreferredColumnarGrantBytes() const;
 
   void SetOutputProjection(std::vector<slot_t> output_slots,
                            Schema output_schema);
@@ -116,6 +118,8 @@ class OocSortSink final : public PipelineSink {
   [[nodiscard]] Status EnsureWorkerSorter(PipelineContext* ctx,
                                           size_t worker_id,
                                           size_t payload_cols);
+  [[nodiscard]] std::optional<size_t> ColumnarKeySlot() const;
+  [[nodiscard]] Status FallBackToRowSort(PipelineContext* ctx);
 
   std::vector<KeySpec> keys_;
   Schema input_schema_;
@@ -136,6 +140,8 @@ class OocSortSink final : public PipelineSink {
   bool finalized_{false};
   std::vector<WorkerState> workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::vector<DataChunk> columnar_batches_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> columnar_memory_;
 };
 
 // --- 2. OOC Distinct Sink (`RecursivePartitioner` + `ExternalSorter` skew) ---

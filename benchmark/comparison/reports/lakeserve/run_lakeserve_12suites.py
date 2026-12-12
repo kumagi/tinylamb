@@ -4,6 +4,7 @@ import argparse
 import datetime
 import hashlib
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from decimal import Decimal
 
 BASE = Path(os.environ.get("BENCH_BASE", str(Path.home() / "evo-bench-12suites")))
 LS_ROOT = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench")))
@@ -27,16 +29,19 @@ COMPARISON_DIR = Path(os.environ.get("COMPARISON_DIR", str(Path(__file__).resolv
 duckdb = None
 ab = None
 cbi = None
+adbc_support = None
 FAMILIES_BY_KEY = {}
 
 ALL_SFS = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 THREADS = 8
 HTTP_PORT = 15280
 SC_PORT = 15202
+PG_PORT = 15632
+TRANSPORT = "http-json"
 
 
 def _init_runtime(threads: int):
-    global duckdb, ab, cbi, FAMILIES_BY_KEY
+    global duckdb, ab, cbi, adbc_support, FAMILIES_BY_KEY, TRANSPORT
     os.environ["TZ"] = "UTC"
     if hasattr(time, "tzset"):
         time.tzset()
@@ -56,9 +61,20 @@ def _init_runtime(threads: int):
     import duckdb as _duckdb
     import analytics_bench as _ab
     import cloud_bi_bench as _cbi
+    import adbc_support as _adbc_support
     duckdb = _duckdb
     ab = _ab
     cbi = _cbi
+    adbc_support = _adbc_support
+    TRANSPORT = "http-json"
+    if adbc_support.manager() is not None and importlib.util.find_spec("adbc_driver_postgresql"):
+        help_text = subprocess.check_output([str(LS_BIN), "start", "--help"], text=True)
+        if "--pg-address" in help_text:
+            TRANSPORT = "adbc-lakeserve-pgwire"
+        else:
+            adbc_support.unavailable("Lakeserve PostgreSQL ADBC requires Lakeserve 0.2.1 or later")
+    elif adbc_support.mode() == "adbc":
+        adbc_support.unavailable("Install adbc-driver-postgresql from requirements-adbc.txt")
     FAMILIES_BY_KEY = {f.key: f for f in ab.FAMILIES}
 
 
@@ -112,6 +128,15 @@ class LakeserveServer:
         self.proc = None
         self.log_f = None
         self.session = None
+        self.arrow = None
+
+    def open_query_adbc(self):
+        if TRANSPORT == "adbc-lakeserve-pgwire":
+            return adbc_support.postgresql(
+                f"postgresql://lakeserve@127.0.0.1:{PG_PORT}/default"
+                "?sslmode=disable&connect_timeout=5",
+                engine="lakeserve", timeout=300.0)
+        return None
 
     def __enter__(self):
         if self.data_dir.exists():
@@ -129,15 +154,17 @@ class LakeserveServer:
         )
         self.log_f = (self.data_dir / "server.log").open("w")
         try:
+            command = [
+                str(LS_BIN), "start",
+                "--config", str(cfg),
+                "--data-dir", str(self.data_dir),
+                "--address", f"127.0.0.1:{self.sc_port}",
+                "--http-address", f"127.0.0.1:{self.http_port}",
+            ]
+            if TRANSPORT == "adbc-lakeserve-pgwire":
+                command.extend(["--pg-address", f"127.0.0.1:{PG_PORT}"])
             self.proc = subprocess.Popen(
-                [
-                    str(LS_BIN),
-                    "start",
-                    "--config", str(cfg),
-                    "--data-dir", str(self.data_dir),
-                    "--address", f"127.0.0.1:{self.sc_port}",
-                    "--http-address", f"127.0.0.1:{self.http_port}",
-                ],
+                command,
                 stdout=self.log_f,
                 stderr=subprocess.STDOUT,
             )
@@ -146,15 +173,23 @@ class LakeserveServer:
                 try:
                     res = self.query("SELECT 1", timeout=5.0)
                     if "rows" in res:
-                        return self
+                        break
                 except Exception:
                     time.sleep(0.15)
-            raise RuntimeError(f"Lakeserve failed to start; see {self.data_dir / 'server.log'}")
+            else:
+                raise RuntimeError(f"Lakeserve failed to start; see {self.data_dir / 'server.log'}")
+            self.arrow = self.open_query_adbc()
+            if TRANSPORT == "adbc-lakeserve-pgwire" and self.arrow is None:
+                raise RuntimeError("Install adbc-driver-postgresql from requirements-adbc.txt")
+            return self
         except BaseException:
             self.__exit__(None, None, None)
             raise
 
     def __exit__(self, *exc):
+        if self.arrow is not None:
+            self.arrow.close()
+            self.arrow = None
         if self.proc is not None:
             if self.proc.poll() is None:
                 self.proc.terminate()
@@ -218,7 +253,7 @@ def adapt_sql_for_lakeserve(sql: str, suite: str = "") -> str:
     elif suite == "clickbench":
         s = re.sub(r'\bBYTE_LENGTH\s*\(', 'OCTET_LENGTH(', s, flags=re.IGNORECASE)
         s = re.sub(
-            r'TIMESTAMP_TRUNC\s*\(\s*([^,]+?)\s*,\s*MINUTE\s*\)',
+            r"TIMESTAMP_TRUNC\s*\(\s*([^,]+?)\s*,\s*(?:MINUTE|'MINUTE')\s*\)",
             r"DATE_TRUNC('MINUTE', \1)",
             s,
             flags=re.IGNORECASE,
@@ -229,6 +264,8 @@ def adapt_sql_for_lakeserve(sql: str, suite: str = "") -> str:
 
 
 def _normalize_value(value):
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
     if isinstance(value, float) and not math.isfinite(value):
         return {"nonfinite": "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"}
     if isinstance(value, (datetime.date, datetime.datetime)):
@@ -288,12 +325,16 @@ def run_sql_timed(srv: LakeserveServer, sql: str, suite: str = "", repeats: int 
     samples = []
     first_summary = None
     for rep in range(warmup + repeats):
-        t0 = time.perf_counter()
-        res = srv.query(s, timeout=timeout)
-        ms = (time.perf_counter() - t0) * 1000.0
-        if "rows" not in res or not isinstance(res["rows"], list):
-            raise RuntimeError("Missing or invalid 'rows' in Lakeserve response")
-        rows = res["rows"]
+        if srv.arrow is not None:
+            srv.arrow.timeout = timeout
+            ms, rows, _ = srv.arrow.sample(s)
+        else:
+            t0 = time.perf_counter()
+            res = srv.query(s, timeout=timeout)
+            ms = (time.perf_counter() - t0) * 1000.0
+            rows = res.get("rows")
+            if not isinstance(rows, list):
+                raise RuntimeError("Missing or invalid 'rows' in Lakeserve response")
         summary = _summarize_rows(rows)
         if first_summary is None:
             first_summary = summary
@@ -323,7 +364,7 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
         out_path = suite_dir / f"{tag}.json"
         if out_path.exists():
             d = json.loads(out_path.read_text())
-            if d.get("threads", 8) == THREADS:
+            if d.get("threads", 8) == THREADS and d.get("transport", "http-json") == TRANSPORT:
                 print(f"[ls:{suite}] SF={sf_label(sf):4s} (cached): {d['total_s']:.3f}s ({d['ok']}/{n_q}), size={d['bytes']/1024**2:.2f}MiB", flush=True)
                 continue
         db_path = duck_cb_db(sf) if suite == "clickbench" else duck_tpc_db(suite, sf)
@@ -359,7 +400,7 @@ def bench_tpc_or_cb(suite: str, sfs: list[float], n_q: int, q_dir: Path):
             shutil.rmtree(ls_dir, ignore_errors=True)
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        rec = {"sf": sf, "threads": THREADS, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
+        rec = {"sf": sf, "threads": THREADS, "transport": TRANSPORT, "total_s": tot, "ok": ok, "total_q": n_q, "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
         out_path.write_text(json.dumps(rec, indent=2))
         print(f"[ls:{suite}] SF={sf_label(sf):4s}: {tot:.3f}s ({ok}/{n_q}), size={wh_bytes/1024**2:.2f}MiB", flush=True)
         if errors:
@@ -381,8 +422,8 @@ def bench_analytics(sfs: list[float]):
         out_path = ana_dir / f"{tag}.json"
         if out_path.exists():
             d = json.loads(out_path.read_text())
-            cached_threads = d[fams[0]].get("threads", 8) if fams and fams[0] in d else 8
-            if cached_threads == THREADS:
+            first = d.get(fams[0], {})
+            if first.get("threads", 8) == THREADS and first.get("transport", "http-json") == TRANSPORT:
                 print(f"[ls:analytics] SF={sf_label(sf):4s} (cached): " + " | ".join(f"{f}={d[f]['total_s']:.3f}s({d[f]['ok']})" for f in fams), flush=True)
                 continue
         ds_root = BASE / "sf_scaling_12/analytics" / tag / "dataset"
@@ -445,6 +486,7 @@ def bench_analytics(sfs: list[float]):
                 tot = sum(v for v in per_q.values() if v is not None) / 1000.0
                 sf_res[fam] = {
                     "threads": THREADS,
+                    "transport": TRANSPORT,
                     "total_s": tot,
                     "ok": ok,
                     "total_q": len(spec.queries),
@@ -476,7 +518,7 @@ def bench_cloud_bi():
     if out_path.exists():
         d = json.loads(out_path.read_text())
         first_val = next(iter(d.values()), {})
-        if first_val.get("threads", 8) == THREADS:
+        if first_val.get("threads", 8) == THREADS and first_val.get("transport", "http-json") == TRANSPORT:
             print(f"[ls:cloud_bi] (cached): {json.dumps({k: round(v['total_s']*1000, 2) for k, v in d.items()})}", flush=True)
             return
 
@@ -536,7 +578,7 @@ def bench_cloud_bi():
 
         ok = sum(1 for v in per_q.values() if v is not None)
         tot = sum(v for v in per_q.values() if v is not None) / 1000.0
-        res[label] = {"threads": THREADS, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
+        res[label] = {"threads": THREADS, "transport": TRANSPORT, "total_s": tot, "ok": ok, "total_q": len(cases), "bytes": wh_bytes, "per_q": per_q, "results": q_results, "errors": errors}
         print(f"[ls:cloud_bi] {label:26s}: {tot*1000:.2f}ms ({ok}/{len(cases)}), size={wh_bytes/1024:.1f}KiB", flush=True)
         if errors:
             for k, v in errors.items():
@@ -551,6 +593,7 @@ def bench_cloud_bi():
                 def execute(self, sql):
                     srv.query(sql)
                 _request = execute
+                open_query_adbc = staticmethod(srv.open_query_adbc)
                 def query(self, sql):
                     resp = srv.query(sql)
                     if "rows" not in resp or not isinstance(resp["rows"], list):
@@ -570,7 +613,7 @@ def bench_cloud_bi():
             recs = cbi.mixed(_Adapter())
             wh_bytes = srv.warehouse_bytes()
             tot = sum(statistics.median(r["ms"]) for r in recs if r.get("ms")) / 1000.0
-            res["CostBench (Mixed)"] = {"threads": THREADS, "total_s": tot, "ok": len(recs), "total_q": len(recs), "bytes": wh_bytes, "records": recs}
+            res["CostBench (Mixed)"] = {"threads": THREADS, "transport": TRANSPORT, "total_s": tot, "ok": len(recs), "total_q": len(recs), "bytes": wh_bytes, "records": recs}
             print(f"[ls:cloud_bi] {'CostBench (Mixed)':26s}: {tot*1000:.2f}ms, size={wh_bytes/1024:.1f}KiB", flush=True)
     finally:
         shutil.rmtree(ls_dir, ignore_errors=True)

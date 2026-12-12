@@ -706,7 +706,8 @@ TEST(ScanFilterTest, MorselMembershipPreservesNullAndSparseKeysWithStaleStats) {
               .GetStatus());
     }
     TableStatistics stats(member_schema);
-    stats.Assign(65'536, std::vector<ColumnStats>(2));
+    stats.Assign(65'536, {ColumnStats(ValueType::kInt64),
+                          ColumnStats(ValueType::kVarChar)});
     ASSERT_SUCCESS(database->UpdateStatistics(writer, "members", stats));
     ASSERT_SUCCESS(writer.PreCommit());
   }
@@ -922,6 +923,31 @@ TEST(ScanFilterTest, ColumnarRuntimeFiltersCombineAcrossEncodings) {
   ASSERT_SUCCESS(error);
   ASSERT_SUCCESS(result.EnsureRowsMaterialized());
   EXPECT_EQ(result.rows, std::vector<Row>(3, Row({Value(4), day1})));
+}
+
+TEST(ScanFilterTest, ParallelRowsApplyExtraRuntimeFilters) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  relational_detail::Relation input, result;
+  input.schema = Schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  result.schema = input.schema;
+  for (int i = 0; i < 16384; ++i) {
+    input.AddRow(Row({Value(4), i % 2 == 0 ? Value(1) : Value()}));
+  }
+  const ScanRuntimeFilter filter{
+      .group = RuntimeFilterBuilder::FromKeys({4}),
+      .column = 0,
+      .extra = {{.group = RuntimeFilterBuilder::FromKeys({1}), .column = 1}}};
+  Status error = Status::kSuccess;
+
+  const bool applied = relational_detail::TryParallelFilterRows(
+      reader, input, {}, input.schema, nullptr, {}, &filter, &result, &error);
+
+  ASSERT_TRUE(applied);
+  ASSERT_SUCCESS(error);
+  EXPECT_EQ(result.TotalRows(), 8192U);
 }
 
 TEST(ScanFilterTest, StringMembershipPreservesNullEmptyAndCollationSemantics) {

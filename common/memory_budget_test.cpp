@@ -406,6 +406,9 @@ TEST(MemoryBudgetTest, RssGatedReclaimPurgesRetainedHeapBeforeRefusing) {
   }
   b.ResetForTest(static_cast<size_t>((gate * 8 / 7) + 8), 0, 0,
                  /*check_rss_pressure=*/true);
+  // ResetForTest clears the RSS sample. CanReserve reads only the cached
+  // value, so sample the retained heap before checking the gate.
+  (void)b.SampledRssBytes(/*force_refresh=*/true);
   const bool refused_before =
       !b.CanReserve(MemoryPoolKind::kQuery, size_t{64} << 10);
   std::this_thread::sleep_for(std::chrono::milliseconds(25));

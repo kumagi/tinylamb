@@ -76,6 +76,122 @@ TEST_F(RelationalRegressionTest, StreamHavingFoldsUncorrelatedScalar) {
                           "SUM(v)>4 ORDER BY k"));
 }
 
+TEST_F(RelationalRegressionTest, SameTableHavingThresholdFollowsSnapshot) {
+  RelationalRun(
+      *rs_, "CREATE TABLE Profit (k INT64, store INT64, v INT64, addr INT64)");
+  RelationalRun(
+      *rs_, "INSERT INTO Profit VALUES (1,4,10,NULL),(2,4,20,1),(3,5,80,NULL)");
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, profit, rs_->GetTable(writer, "Profit"));
+    for (int i = 0; i < 16400; ++i) {
+      ASSERT_SUCCESS(
+          profit
+              .Insert(writer.txn_, Row({Value(3), Value(5), Value(i), Value()}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, "Profit"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  constexpr auto sql =
+      "SELECT k FROM Profit WHERE store=4 GROUP BY k "
+      "HAVING AVG(v) > (SELECT AVG(v) FROM Profit "
+      "WHERE store=4 AND addr IS NULL GROUP BY store)";
+
+  const auto first = RelationalRun(*rs_, sql, true);
+  RelationalRun(*rs_, "INSERT INTO Profit VALUES (1,4,40,NULL)");
+  const auto second = RelationalRun(*rs_, sql, true);
+
+  EXPECT_EQ(first, std::vector<Row>({Row({Value(2)})}));
+  EXPECT_TRUE(second.empty());
+}
+
+TEST_F(RelationalRegressionTest, DisjunctiveDimensionsKeepFactMultiplicity) {
+  RelationalRun(*rs_, "CREATE TABLE Places (pk INT64, zip STRING)");
+  RelationalRun(*rs_, "CREATE TABLE Buyers (bk INT64, addr INT64)");
+  RelationalRun(*rs_, "CREATE TABLE Products (ik INT64, model STRING)");
+  RelationalRun(*rs_, "INSERT INTO Places VALUES (1,'AB1'),(2,NULL),(3,'XY1')");
+  RelationalRun(*rs_, "INSERT INTO Buyers VALUES (1,1),(2,2),(3,3)");
+  RelationalRun(*rs_,
+                "INSERT INTO Products VALUES (1,'m'),(2,'m'),(3,'n'),(4,NULL)");
+  RelationalRun(
+      *rs_, "CREATE TABLE Purchased (buyer INT64, item INT64, price INT64)");
+  RelationalRun(*rs_,
+                "INSERT INTO Purchased VALUES "
+                "(1,2,10),(1,2,10),(2,2,20),(1,4,30),(3,4,40),(99,2,50)");
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, fact, rs_->GetTable(writer, "Purchased"));
+    for (int i = 0; i < 2048; ++i) {
+      ASSERT_SUCCESS(
+          fact.Insert(writer.txn_, Row({Value(3), Value(3), Value(1)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  for (const char* name : {"Places", "Buyers", "Products", "Purchased"}) {
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto result = RelationalRun(
+      *rs_,
+      "SELECT buyer, SUM(price) FROM Purchased,Buyers,Places,Products "
+      "WHERE buyer=bk AND addr=pk AND item=ik AND "
+      "(SUBSTR(zip,1,2) IN ('AB','CD') OR model IN (SELECT model FROM Products "
+      "WHERE ik IN (1,4))) "
+      "GROUP BY buyer ORDER BY buyer",
+      true);
+
+  EXPECT_EQ(result, std::vector<Row>({Row({Value(1), Value(50)}),
+                                      Row({Value(2), Value(20)})}));
+}
+
+TEST_F(RelationalRegressionTest,
+       OrderedGroupBoundaryRequiresPassingDistinctGroups) {
+  RelationalRun(*rs_,
+                "CREATE TABLE Visits (id INT64, region INT64, category INT64)");
+  RelationalRun(*rs_, "CREATE TABLE Seen (sid INT64)");
+  RelationalRun(*rs_, "INSERT INTO Seen VALUES (0),(1),(3)");
+  {
+    auto writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, visits, rs_->GetTable(writer, "Visits"));
+    for (int i = 0; i < 20000; ++i) {
+      ASSERT_SUCCESS(
+          visits
+              .Insert(writer.txn_,
+                      Row({Value(i % 4), i % 4 == 3 ? Value(1) : Value(),
+                           Value(i % 4)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, "Visits"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string sql =
+      "SELECT region,category,COUNT(*) FROM Visits WHERE "
+      "EXISTS (SELECT 1 FROM Seen WHERE sid=id) GROUP BY region,category ORDER "
+      "BY region ";
+
+  const auto first =
+      RelationalRun(*rs_, sql + "NULLS FIRST,category LIMIT 2", true);
+  const auto insufficient =
+      RelationalRun(*rs_, sql + "NULLS FIRST,category LIMIT 3", true);
+  const auto last =
+      RelationalRun(*rs_, sql + "NULLS LAST,category LIMIT 1", true);
+
+  const Row a({Value(), Value(0), Value(5000)});
+  const Row b({Value(), Value(1), Value(5000)});
+  const Row c({Value(1), Value(3), Value(5000)});
+  EXPECT_EQ(first, std::vector<Row>({a, b}));
+  EXPECT_EQ(insufficient, std::vector<Row>({a, b, c}));
+  EXPECT_EQ(last, std::vector<Row>({c}));
+}
+
 TEST_F(RelationalRegressionTest, DerivedCrossJoinStarPreservesFromOrder) {
   const auto rows =
       RelationalRun(*rs_,

@@ -63,6 +63,29 @@ Value Eval(const Expression& expression) {
 
 }  // namespace
 
+TEST(ExprExtraTest, ArrayCastUsesScalarLengthParameters) {
+  const auto input =
+      ConstantValueExp(Value::Array({Value("abc"), Value()}, "STRING"));
+  for (const auto* type : {"ARRAY<STRING(MAX)>", "ARRAY<BYTES(MAX)>"}) {
+    const auto result =
+        CastExpressionExp(input, type)->TryEvaluate(Row(), Schema());
+
+    ASSERT_TRUE(result.HasValue()) << result.GetStatus();
+    const auto& values = result.Value().ArrayElements();
+    ASSERT_EQ(values.size(), 2U);
+    EXPECT_EQ(values[0].value.varchar_value, "abc");
+    EXPECT_TRUE(values[1].IsNull());
+  }
+  for (const auto* type : {"ARRAY<STRING(0)>", "ARRAY<BYTES(10x)>"}) {
+    EXPECT_FALSE(CastExpressionExp(input, type)
+                     ->TryEvaluate(Row(), Schema())
+                     .HasValue());
+    EXPECT_TRUE(CastExpressionExp(input, type, true)
+                    ->Evaluate(Row(), Schema())
+                    .IsNull());
+  }
+}
+
 TEST(ExprExtraTest, Int64DividePromotesToDouble) {
   // INT64 `/` follows GoogleSQL semantics: exact division into FLOAT64, so
   // truncating integer division never hides fractional results.

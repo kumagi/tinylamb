@@ -198,16 +198,17 @@ ARRAY<STRUCT<dept_id INT64, sale_id INT64, amount INT64>>[
 ]
 ==
 
+# FullScanPlan only certifies clustered ordering for a full-width scan.
 [mode=explain]
 [plan_contains=IncrementalSort presorted=sale_id]
 [plan_not_contains=FullSort]
 [name=partially_ordered_input_uses_incremental_sort]
-SELECT sale_id, dept_id, amount
+SELECT sale_id, dept_id, rep, amount
 FROM opt_sales ORDER BY sale_id, amount DESC
 --
-ARRAY<STRUCT<sale_id INT64, dept_id INT64, amount INT64>>[
-  {1, 10, 100}, {2, 10, 50}, {3, 10, 75}, {4, 20, 200},
-  {5, 20, 100}, {6, 20, 50}, {7, 30, 300}, {8, 30, NULL}
+ARRAY<STRUCT<sale_id INT64, dept_id INT64, rep STRING, amount INT64>>[
+  {1, 10, "a", 100}, {2, 10, "a", 50}, {3, 10, "b", 75}, {4, 20, "c", 200},
+  {5, 20, "c", 100}, {6, 20, "d", 50}, {7, 30, "e", 300}, {8, 30, "e", NULL}
 ]
 ==
 

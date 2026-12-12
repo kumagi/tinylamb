@@ -462,6 +462,9 @@ inline bool EvaluateTypedDoubleExprCells(const TypedDoubleExprInput& expr,
         break;
     }
   }
+  if (sp != 1) {
+    return false;
+  }
   *out = stack[0];
   return true;
 }
@@ -499,8 +502,8 @@ inline bool EvaluateTypedIntExprCells(const TypedIntExprInput& expr,
         }
         int64_t v = 0;
         if (__builtin_add_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *error = StatusError(StatusCode::kInvalidArgument,
-                               "integer overflow on '+'");
+          *error =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '+'");
           return false;
         }
         stack[sp - 2] = v;
@@ -515,8 +518,8 @@ inline bool EvaluateTypedIntExprCells(const TypedIntExprInput& expr,
         }
         int64_t v = 0;
         if (__builtin_sub_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *error = StatusError(StatusCode::kInvalidArgument,
-                               "integer overflow on '-'");
+          *error =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '-'");
           return false;
         }
         stack[sp - 2] = v;
@@ -531,8 +534,8 @@ inline bool EvaluateTypedIntExprCells(const TypedIntExprInput& expr,
         }
         int64_t v = 0;
         if (__builtin_mul_overflow(stack[sp - 2], stack[sp - 1], &v)) {
-          *error = StatusError(StatusCode::kInvalidArgument,
-                               "integer overflow on '*'");
+          *error =
+              StatusError(StatusCode::kIsInfinity, "integer overflow on '*'");
           return false;
         }
         stack[sp - 2] = v;
@@ -540,6 +543,11 @@ inline bool EvaluateTypedIntExprCells(const TypedIntExprInput& expr,
         break;
       }
     }
+  }
+  if (sp != 1) {
+    *error = StatusError(StatusCode::kInvalidArgument,
+                         "typed INT expression requires one result");
+    return false;
   }
   *out = stack[0];
   return true;

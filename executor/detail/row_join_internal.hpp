@@ -566,7 +566,8 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
 }
 
 // Bytes of inner rows one nested-loop chunk may hold: a bounded share of
-// the query memory budget, mirroring partition_budget_bytes() above.
+// the query memory budget, mirroring partition_budget_bytes() in
+// planning_heuristics.cpp.
 inline size_t NestedLoopInnerChunkBytes() {
   const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   if (budget.Unlimited()) {

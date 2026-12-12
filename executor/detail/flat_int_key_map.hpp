@@ -273,8 +273,8 @@ class FlatIntKeyMap {
 // into a distinct-member set (Q22 probes the 950K-row orders build, Q20 the
 // 800K-row partsupp build), where unordered_set<Value>'s per-element node
 // allocation and Value hashing dominate the build.  The set is built once
-// (Reserve + Insert) and only probed afterwards: no tombstones, no growth,
-// capacity fixed from the member count with FlatIntKeyMap's load rule.
+// (Reserve + Insert) and only probed afterwards. A single writer builds the
+// hash table. Reserve avoids growth when the member count is known.
 // Duplicate keys re-probe to an occupied equal slot and are dropped.
 class FlatIntSet {
  public:
@@ -429,6 +429,8 @@ class FlatIntSet {
     uint64_t bits_{0};
   };
 
+  // Bulk build only. Like DenseWriter, this publishes bits without maintaining
+  // size or bounds. Join all writers and call FinalizeDenseBounds before reads.
   void InsertDenseAtomic(int64_t key) noexcept {
     if (!dense_mode_ || key < dense_min_ || key > dense_max_) {
       dense_overflow_.store(true, std::memory_order_relaxed);
@@ -484,6 +486,22 @@ class FlatIntSet {
     if (dense_mode_ && (key < dense_min_ || key > dense_max_)) {
       dense_overflow_.store(true, std::memory_order_relaxed);
       return;
+    }
+    if (!dense_mode_ && Size() + 1 >= slots_.size()) [[unlikely]] {
+      // Keep at least one unused slot so unsuccessful probes terminate, even
+      // if the caller skipped Reserve or underestimated the member count.
+      std::vector<Slot> next(CapacityFor(Size() + 1));
+      slots_.swap(next);
+      mask_ = slots_.size() - 1;
+      for (const Slot& old : next) {
+        if (old.used != 0) {
+          size_t slot = SlotOf(old.key);
+          while (slots_[slot].used != 0) {
+            slot = (slot + 1) & mask_;
+          }
+          slots_[slot] = old;
+        }
+      }
     }
     // Writers may overlap (the dense build uses several workers).  Publish the
     // range with atomic RMWs so concurrent inserts converge on the true

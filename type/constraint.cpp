@@ -60,6 +60,13 @@ size_t EncoderValueSize(const Value& v) {
       }
       return bytes;
     }
+    case ValueType::kStruct: {
+      size_t bytes = sizeof(uint8_t) + sizeof(uint32_t);
+      for (const auto& [name, field] : v.StructFields()) {
+        bytes += sizeof(bin_size_t) + name.size() + EncoderValueSize(field);
+      }
+      return bytes;
+    }
     default:
       // Encoder writes only the tag byte for an out-of-range type.
       return sizeof(uint8_t);

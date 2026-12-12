@@ -29,10 +29,11 @@ struct SparseMinimumTable {
 };
 
 struct PrefixNullableSum {
-  std::vector<int64_t> prefix_sum;
+  std::vector<platform::Int128> prefix_sum;
   std::vector<size_t> prefix_count;
   void Build(const std::vector<std::optional<int64_t>>& xs);
-  // Returns (sum, non_null_count) over [l, r).
+  // Return (sum, non_null_count) over [l, r), or (0, 0) for invalid ranges.
+  // Only the final sum saturates to int64_t.
   [[nodiscard]] std::pair<int64_t, size_t> Query(size_t l, size_t r) const;
 };
 
@@ -40,7 +41,8 @@ struct PrefixNullableSum {
 [[nodiscard]] std::vector<int64_t> SlidingMinimum(
     const std::vector<int64_t>& xs, size_t w);
 
-// Exact NTILE(m) bucket index (0-based) for row `i` in `n` rows (`m > 0`).
+// Exact NTILE(m) bucket index (0-based) for row `i` in `n` rows. Zero if m ==
+// 0.
 [[nodiscard]] size_t TileArithmetic(size_t n, size_t m, size_t i);
 
 // Count session boundaries across sorted timestamps where `ts[i] - ts[i-1] >
@@ -133,7 +135,7 @@ struct IntInterval {
 [[nodiscard]] IntInterval RoundedBucketPreimage(int64_t d, int64_t k);
 
 // ModularLookup: returns `x mod m` solving `(a * x + bias) ≡ target (mod m)`
-// given modular inverse `inv` of `a` mod `m` (`m > 0`).
+// given modular inverse `inv` of `a` mod `m`. Zero if m <= 0.
 [[nodiscard]] int64_t ModularLookup(int64_t m, int64_t inv, int64_t bias,
                                     int64_t target);
 
@@ -245,6 +247,7 @@ struct IntInterval {
 struct BitPlane8x64 {
   std::array<uint64_t, 8> planes{};
   static BitPlane8x64 FromBytes(const std::array<uint8_t, 64>& vals) noexcept;
+  // Lanes outside [0, 64) return zero.
   [[nodiscard]] uint8_t At(size_t lane) const noexcept;
 };
 
@@ -286,8 +289,8 @@ struct BitPlane8x64 {
     std::vector<int64_t> xs,
     const std::vector<std::tuple<size_t, size_t, int64_t>>& edits);
 
-// DistinctSeams: O(|pages|) distinct count across globally sorted non-empty
-// pages (given each page's internal distinct count + first/last values).
+// DistinctSeams: scan globally sorted pages, skipping empty pages and
+// counting equal values spanning page boundaries only once.
 [[nodiscard]] size_t DistinctSeamsCount(
     const std::vector<std::vector<int64_t>>& sorted_pages);
 
@@ -307,7 +310,7 @@ struct BitPlane8x64 {
                                           const std::vector<int64_t>& b);
 
 // TriangleBound: AGM / Loomis-Whitney upper bound `floor(sqrt(|R|*|S|*|T|))`.
-[[nodiscard]] uint64_t TriangleAglBound(size_t nr, size_t ns, size_t nt);
+[[nodiscard]] uint64_t TriangleAgmBound(size_t nr, size_t ns, size_t nt);
 
 // FrequentCandidates: Misra-Gries heavy hitters sketch with `slots` counters.
 [[nodiscard]] std::unordered_map<int64_t, size_t> MisraGriesCandidates(
@@ -364,6 +367,7 @@ using KeyBag = std::unordered_map<int64_t, int64_t>;
 struct BinaryLiftingTable {
   std::vector<std::vector<size_t>> up;
   void Build(const std::vector<size_t>& next, size_t max_log);
+  // Return SIZE_MAX for invalid graphs, nodes or jumps needing more levels.
   [[nodiscard]] size_t Jump(size_t s, uint64_t k) const;
 };
 

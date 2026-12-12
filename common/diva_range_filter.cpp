@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "index/diva_range_filter.hpp"
+#include "common/diva_range_filter.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -78,7 +78,9 @@ std::string DivaRangeFilter::ShortestSeparator(std::string_view prev_max,
 }
 
 void DivaRangeFilter::Build(std::vector<std::string_view> keys) {
-  std::sort(keys.begin(), keys.end());
+  if (!std::is_sorted(keys.begin(), keys.end())) {
+    std::sort(keys.begin(), keys.end());
+  }
   pivots_.clear();
   blocks_.clear();
   key_count_ = 0;
@@ -100,6 +102,12 @@ void DivaRangeFilter::Build(std::vector<std::string_view> keys) {
   std::vector<size_t> block_starts;
   block_starts.push_back(0);
   pivots_.emplace_back();  // Block 0 lower bound is -infinity ("").
+  // Keep the unbounded prefix separate so even the first data block
+  // strips the shared prefix of binary index keys.
+  if (!keys.front().empty()) {
+    pivots_.emplace_back(keys.front());
+    block_starts.push_back(0);
+  }
   size_t block_start = 0;
   for (size_t i = 1; i < n; ++i) {
     if (keys[i] == keys[i - 1]) {

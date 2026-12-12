@@ -140,6 +140,19 @@ TEST(LsmRunWriterTest, PrefixCompressedBlocksRoundTrip) {
 
   EXPECT_EQ(count, entries.size());
   EXPECT_TRUE(tombstones);
+  ASSERT_FALSE(blocks.empty());
+  EXPECT_GT(blocks.front().FilterBytes(), 0U);
+  EXPECT_FALSE(blocks.front().MayContain("gram00|00000001"));
+  EXPECT_FALSE(
+      blocks.front().MayContainRange("gram00|00000001", "gram00|00000006"));
+  size_t checked = 0;
+  for (const auto& block : blocks) {
+    for (size_t i = 0; i < block.entry_count; ++i) {
+      const auto& key = entries.at(checked++).key;
+      ASSERT_TRUE(block.MayContain(key));
+      ASSERT_TRUE(block.MayContainRange(key, key));
+    }
+  }
   EXPECT_GT(blocks.size(), 4U);         // the per-block entry cap splits them
   EXPECT_LT(end, entries.size() * 20);  // well under the v1 ~37 B/entry
   LsmBlockCache cache;

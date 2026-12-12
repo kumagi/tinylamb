@@ -50,6 +50,22 @@
 namespace tinylamb {
 
 namespace {
+bool AssignFixed(Value& dst, ValueType type, uint64_t bits) {
+  if (type == ValueType::kDouble) {
+    dst.value.double_value = std::bit_cast<double>(bits);
+  } else {
+    const auto value = static_cast<int64_t>(bits);
+    if (type == ValueType::kDate &&
+        (value < kDateMinDays || value > kDateMaxDays)) [[unlikely]] {
+      return false;
+    }
+    dst.value.int_value = value;
+  }
+  dst.type = type;
+  dst.SetCollation(0);
+  return true;
+}
+
 #ifdef TINYLAMB_ROW_BSWAP_X86
 bool HasAvx2RowBswap() noexcept {
   static const bool supported = __builtin_cpu_supports("avx2");
@@ -70,15 +86,10 @@ __attribute__((target("avx2"))) slot_t DecodeFixedNoNullAvx2(
     alignas(32) std::array<uint64_t, 4> lanes{};
     _mm256_store_si256(reinterpret_cast<__m256i*>(lanes.data()), swapped);
     for (slot_t k = 0; k < 4; ++k) {
-      Value& dst = out[i + k];
-      const ValueType vt = types[i + k];
-      if (vt == ValueType::kDouble) {
-        dst.value.double_value = std::bit_cast<double>(lanes[k]);
-      } else {
-        dst.value.int_value = static_cast<int64_t>(lanes[k]);
+      if (!AssignFixed(out[i + k], types[i + k], lanes[k])) [[unlikely]] {
+        // Leave the invalid lane to the scalar tail for the error report.
+        return i + k;
       }
-      dst.type = vt;
-      dst.SetCollation(0);
     }
   }
   return i;
@@ -1490,15 +1501,6 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
   // null bitmap has every cell present, so the kept slots also sit at
   // constant payload offsets (independent loads instead of a cursor chain).
   if (plan.all_fixed && !plan.has_unsigned) {
-    const auto assign_fixed = [](Value& dst, ValueType vt, uint64_t bits) {
-      if (vt == ValueType::kDouble) {
-        dst.value.double_value = std::bit_cast<double>(bits);
-      } else {
-        dst.value.int_value = static_cast<int64_t>(bits);
-      }
-      dst.type = vt;
-      dst.SetCollation(0);
-    };
     Value* const out = values_.data();
     if (!has_null) [[likely]] {
       if (kept_count == plan.stored_count) {
@@ -1513,7 +1515,11 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
           uint64_t bits = 0;
           std::memcpy(&bits, src, sizeof(bits));
           src += sizeof(bits);
-          assign_fixed(out[i], types[i], TINYLAMB_BSWAP64(bits));
+          if (!AssignFixed(out[i], types[i], TINYLAMB_BSWAP64(bits)))
+              [[unlikely]] {
+            return StatusError(StatusCode::kCorrupt,
+                               "corrupt date: day count out of range");
+          }
         }
       } else {
         const char* const payload = src;
@@ -1524,7 +1530,11 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
           }
           uint64_t bits = 0;
           std::memcpy(&bits, payload + (i * sizeof(bits)), sizeof(bits));
-          assign_fixed(out[slot], types[i], TINYLAMB_BSWAP64(bits));
+          if (!AssignFixed(out[slot], types[i], TINYLAMB_BSWAP64(bits)))
+              [[unlikely]] {
+            return StatusError(StatusCode::kCorrupt,
+                               "corrupt date: day count out of range");
+          }
         }
         src = payload + (static_cast<size_t>(count) * sizeof(uint64_t));
       }
@@ -1545,7 +1555,11 @@ StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
       std::memcpy(&bits, src, sizeof(bits));
       src += sizeof(bits);
       if (slot != RowDecodePlan::kNoSlot) {
-        assign_fixed(out[slot], types[i], TINYLAMB_BSWAP64(bits));
+        if (!AssignFixed(out[slot], types[i], TINYLAMB_BSWAP64(bits)))
+            [[unlikely]] {
+          return StatusError(StatusCode::kCorrupt,
+                             "corrupt date: day count out of range");
+        }
       }
     }
     return static_cast<size_t>(src - original_offset);

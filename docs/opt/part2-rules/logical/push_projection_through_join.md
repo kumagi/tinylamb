@@ -94,7 +94,7 @@ $$\Pi_A (L \Join_p R) \equiv \Pi_A (\Pi_{U_L}(L) \Join_p \Pi_{U_R}(R))$$
 ## 関連 Rule との相互作用
 
 - `merge_projections`: 事前射影が既存のスキャン射影等と隣接した場合に、多段射影を 1 段に折り畳みます。登録されているのはこの 1 本のみで、同名の別バリエーションは存在しません。
-- `push_selection_through_join`: 述語の先行評価と並行して適用され、行数と行幅の双方を削減します。
+- `split_selection_over_join`: 述語の先行評価と並行して適用され、行数と行幅の双方を削減します。
 
 ## 検証テスト
 

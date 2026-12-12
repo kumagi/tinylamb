@@ -20,6 +20,7 @@
 #include "common/constants.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -2187,7 +2188,7 @@ TEST(GoogleSqlAstTest, DollarInIdentifierBoundaryConsistentInFetchAndTemplate) {
   EXPECT_EQ(dollar_ident.parameters[0], Value(int64_t{5}));
 
   if (!GoogleSqlFrontend::Available()) {
-    return;
+    GTEST_SKIP() << "GoogleSQL frontend unavailable for FETCH rewrite";
   }
   // `a$offset` must not be mistaken for an OFFSET clause before FETCH FIRST;
   // the frontend rewrites FETCH FIRST to LIMIT 2 without truncating at
@@ -2228,21 +2229,8 @@ TEST(GoogleSqlAstTest, ParseSucceedsUnderSigChldIgnored) {
   } guard{prev_handler};
 
   // Disable zygote so this exercises the direct spawn + reap loop.
-  const char* prev_zygote = std::getenv("TINYLAMB_NO_ZYGOTE");
-  const std::string saved_zygote = prev_zygote != nullptr ? prev_zygote : "";
-  const bool had_zygote = prev_zygote != nullptr;
-  ::setenv("TINYLAMB_NO_ZYGOTE", "1", 1);
-  struct EnvGuard {
-    bool had;
-    std::string val;
-    ~EnvGuard() {
-      if (had) {
-        ::setenv("TINYLAMB_NO_ZYGOTE", val.c_str(), 1);
-      } else {
-        ::unsetenv("TINYLAMB_NO_ZYGOTE");
-      }
-    }
-  } env_guard{had_zygote, saved_zygote};
+  ScopedEnvVar disable_auto("TINYLAMB_DISABLE_AUTO_ZYGOTE", "1");
+  ScopedEnvVar disable_socket("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK", nullptr);
 
   GoogleSqlParseResult parsed =
       GoogleSqlFrontend::Parse("SELECT 1234567 AS sigchld_reap_test");

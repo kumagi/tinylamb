@@ -469,7 +469,11 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) try {
     // either buffers it in full or appends it to the segment in one call.
     // A failed append can then leave the original batch ready to retry.
     RETURN_IF_FAIL(bw.writer->Flush());
-    RETURN_IF_FAIL(FlushBucket(&bw));
+    if (!bw.batch.empty()) {
+      RETURN_IF_FAIL(WriteRowBlock(bw.writer.get(), bw.batch, &bw.scratch));
+      bw.batch.clear();
+      bw.batch_bytes = 0;
+    }
     ASSIGN_OR_RETURN(SpillSegmentId, id, bw.writer->Finish(false));
     pending_partitions_.push_back(PendingPartition{
         .segment_id = id,

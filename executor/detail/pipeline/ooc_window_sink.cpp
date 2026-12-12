@@ -2712,10 +2712,6 @@ class SkewCallStream {
         const_val_ = Value();
         return Status::kSuccess;
       }
-      SegmentRowReader scan(store_, seg_id_,
-                            std::max<size_t>(4096, budget_bytes_ / 4));
-      RETURN_IF_FAIL(scan.Open());
-
       ExternalSorter::Options opts;
       opts.spill_store = store_;
       opts.memory_budget_bytes = budget_bytes_;
@@ -2728,32 +2724,12 @@ class SkewCallStream {
       ExternalSorter sorter(std::move(opts));
 
       Row first_row;
-      bool have_first = false;
       uint64_t null_count = 0;
       uint64_t non_null_count = 0;
-      Row r;
-      while (true) {
-        ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
-        if (!got) {
-          break;
-        }
-        if (!have_first) {
-          first_row = r;
-          have_first = true;
-        }
-        if (call_.where_filter != nullptr) {
-          ASSIGN_OR_RETURN(
-              Value, wf,
-              EvalWindowExpr(call_.where_filter, r, input_schema_, txn_));
-          if (!relational_detail::Truthy(wf)) {
-            continue;
-          }
-        }
-        ASSIGN_OR_RETURN(Value, v,
-                         EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+      RETURN_IF_FAIL(ForEachQuantileInput(&first_row, [&](Value v) -> Status {
         if (v.IsNull()) {
           ++null_count;
-          continue;
+          return Status::kSuccess;
         }
         std::optional<double> parsed;
         if (v.type == ValueType::kVarChar && !v.IsInterval()) {
@@ -2783,11 +2759,12 @@ class SkewCallStream {
         RETURN_IF_FAIL(sorter.AddRow(
             Row({std::move(sort_key), std::move(v), std::move(parsed_val)})));
         ++non_null_count;
-      }
+        return Status::kSuccess;
+      }));
 
       const uint64_t effective_nulls = call_.respect_nulls ? null_count : 0;
       const uint64_t total_frame_count = effective_nulls + non_null_count;
-      if (!have_first || total_frame_count == 0) {
+      if (total_frame_count == 0) {
         mode_ = Mode::kConstantValue;
         const_val_ = Value();
         return Status::kSuccess;
@@ -3076,9 +3053,6 @@ class SkewCallStream {
         const_val_ = Value();
         return Status::kSuccess;
       }
-      SegmentRowReader scan(store_, seg_id_,
-                            std::max<size_t>(4096, budget_bytes_ / 4));
-      RETURN_IF_FAIL(scan.Open());
       ExternalSorter::Options opts;
       opts.spill_store = store_;
       opts.memory_budget_bytes = budget_bytes_;
@@ -3087,25 +3061,13 @@ class SkewCallStream {
           .column_index = 0, .ascending = true, .nulls_first = true}};
       ExternalSorter sorter(opts);
 
-      bool have_first = false;
       Row first_row;
       uint64_t kept_count = 0;
       std::string elem_type = "INT64";
       bool have_elem_type = false;
-      Row r;
-      while (true) {
-        ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
-        if (!got) {
-          break;
-        }
-        if (!have_first) {
-          first_row = r;
-          have_first = true;
-        }
-        ASSIGN_OR_RETURN(Value, v,
-                         EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+      RETURN_IF_FAIL(ForEachQuantileInput(&first_row, [&](Value v) -> Status {
         if (!call_.respect_nulls && v.IsNull()) {
-          continue;
+          return Status::kSuccess;
         }
         if (!have_elem_type && !v.IsNull()) {
           elem_type = v.IsArray() ? ("ARRAY<" + v.ArrayElementSqlType() + ">")
@@ -3114,8 +3076,9 @@ class SkewCallStream {
         }
         RETURN_IF_FAIL(sorter.AddRow(Row({std::move(v)})));
         ++kept_count;
-      }
-      if (!have_first || kept_count == 0) {
+        return Status::kSuccess;
+      }));
+      if (kept_count == 0) {
         mode_ = Mode::kConstantValue;
         const_val_ = Value();
         return Status::kSuccess;
@@ -4465,6 +4428,67 @@ class SkewCallStream {
   }
 
  private:
+  // Match the in-memory window evaluator: filter first, then keep the first
+  // original value for each canonical key. A skewed partition can exceed RAM,
+  // so use a spillable sort instead of keeping all distinct keys in a set.
+  template <typename Emit>
+  Status ForEachQuantileInput(Row* first_row, Emit emit) {
+    SegmentRowReader scan(store_, seg_id_,
+                          std::max<size_t>(4096, budget_bytes_ / 4));
+    RETURN_IF_FAIL(scan.Open());
+    std::unique_ptr<ExternalSorter> distinct;
+    if (call_.distinct) {
+      ExternalSorter::Options opts;
+      opts.spill_store = store_;
+      opts.memory_budget_bytes = budget_bytes_;
+      opts.grant = grant_;
+      opts.keys = {
+          OocSortKey{.column_index = 0, .ascending = true, .nulls_first = true},
+          OocSortKey{
+              .column_index = 1, .ascending = true, .nulls_first = true}};
+      opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+      distinct = std::make_unique<ExternalSorter>(std::move(opts));
+    }
+    Row r;
+    bool first = true;
+    int64_t seq = 0;
+    while (true) {
+      ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
+      if (!got) break;
+      if (first) {
+        *first_row = r;
+        first = false;
+      }
+      if (call_.where_filter != nullptr) {
+        ASSIGN_OR_RETURN(
+            Value, wf,
+            EvalWindowExpr(call_.where_filter, r, input_schema_, txn_));
+        if (!relational_detail::Truthy(wf)) continue;
+      }
+      ASSIGN_OR_RETURN(Value, val,
+                       EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+      if (!distinct) {
+        RETURN_IF_FAIL(emit(std::move(val)));
+      } else {
+        Value canon = relational_detail::CanonicalDistinctValue(val);
+        RETURN_IF_FAIL(distinct->AddRow(
+            Row({std::move(canon), Value(seq++), std::move(val)})));
+      }
+    }
+    if (!distinct) return Status::kSuccess;
+    RETURN_IF_FAIL(distinct->Finish());
+    std::optional<Value> previous;
+    while (true) {
+      ASSIGN_OR_RETURN(bool, got, distinct->NextRow(&r));
+      if (!got) break;
+      if (previous && relational_detail::DistinctValueEqual{}(*previous, r[0]))
+        continue;
+      previous = r[0];
+      RETURN_IF_FAIL(emit(std::move(r[2])));
+    }
+    return Status::kSuccess;
+  }
+
   enum class Mode : uint8_t {
     kConstantValue,
     kRowNumber,

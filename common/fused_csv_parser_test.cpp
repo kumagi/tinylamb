@@ -26,6 +26,27 @@ void MergeAgg(AggState& dst, const AggState& src) {
   dst.quoted_len += src.quoted_len;
 }
 
+TEST(FusedCsvParserTest, ParallelRawImportKeepsQuotesCrAndTrailingEmptyFields) {
+  const CsvParseOptions options{.delimiter = '|',
+                                .num_threads = 4,
+                                .min_parallel_bytes = 1,
+                                .raw_fields = true,
+                                .max_fields = 4};
+  std::string data;
+  for (int i = 0; i < 3000; ++i) data += "1|\"a\r|\n";
+
+  const auto count = FusedCsvParser::ParseFused<int>(
+      data, options, [] { return 0; },
+      [](int& n, const CsvRowView& row) {
+        if (row.Size() == 3 && row[0] == "1" && row[1] == "\"a\r" &&
+            row[2].empty())
+          ++n;
+      },
+      [](int& n, int part) { n += part; });
+
+  EXPECT_EQ(count, 3000);
+}
+
 TEST(FusedCsvParserTest, CorrectnessQuotedEscapedAndMultiline) {
   const std::string csv =
       "id,name,note,price\r\n"

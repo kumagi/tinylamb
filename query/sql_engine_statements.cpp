@@ -156,15 +156,16 @@ std::string LowerAsciiCopy(std::string_view text) { return AsciiToLower(text); }
 
 StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     Database* database, TransactionContext& ctx, const Table& target) {
+  if (database == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "foreign key checks require a database");
+  }
   std::vector<ReferencedByCheck> checks;
   const std::string target_name = std::string(target.GetSchema().Name());
   // Session-local TEMP TABLEs are hidden from Database::TryListTables and must
   // never pollute the process-global ReferencedByCache, so scan the current
   // session's temp registry separately for child FK edges referencing target.
   const auto append_session_temp_children = [&]() -> Status {
-    if (database == nullptr) {
-      return Status::kSuccess;
-    }
     const auto* temp_reg = FindTempTableRegistry(database->CatalogInstanceId());
     if (temp_reg == nullptr || temp_reg->empty()) {
       return Status::kSuccess;
@@ -206,7 +207,7 @@ StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     }
     return Status::kSuccess;
   };
-  if (database != nullptr && !ctx.txn_.IsCatalogDirty() &&
+  if (!ctx.txn_.IsCatalogDirty() &&
       ctx.txn_.SnapshotTimestamp() >= database->LastCatalogCommitTimestamp()) {
     const uint64_t epoch = database->SchemaEpoch();
     const std::string target_lower = LowerAsciiCopy(target_name);
@@ -1104,7 +1105,12 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql) {
     return std::nullopt;
   }
   remainder = strip_tail(remainder);
-  std::ignore = consume(&remainder, "TABLE");
+  // A bare TABLE may itself be the requested relation.
+  auto after_table = remainder;
+  if (consume(&after_table, "TABLE") && !trim(after_table).empty() &&
+      trim(after_table).front() != ',') {
+    remainder = after_table;
+  }
   remainder = trim(remainder);
 
   AnalyzeRequest request;

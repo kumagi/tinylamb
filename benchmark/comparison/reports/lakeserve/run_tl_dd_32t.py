@@ -29,14 +29,17 @@ TMP_DIR = BASE / "sf_scaling_12/tmp"
 duckdb = None
 tpcds = None
 ab = None
+adbc_support = None
 
 SFS = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 FAMS = ["job", "stats_ceb", "h2o", "ldbc_snb", "bigbench"]
 
 
-def _init_runtime(threads: int):
-    global duckdb, tpcds, ab, OUT_ROOT, TL_OUT, DD_OUT
-    OUT_ROOT = Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) / f"results_{threads}t"
+def _init_runtime(threads: int, out_dir: Path | None = None):
+    global duckdb, tpcds, ab, adbc_support, OUT_ROOT, TL_OUT, DD_OUT
+    OUT_ROOT = out_dir if out_dir is not None else (
+        Path(os.environ.get("LAKESERVE_BENCH_ROOT", str(Path.home() / "lakeserve-bench"))) /
+        f"results_{threads}t")
     TL_OUT = OUT_ROOT / "tinylamb"
     DD_OUT = OUT_ROOT / "duckdb"
     os.environ["TZ"] = "UTC"
@@ -66,9 +69,11 @@ def _init_runtime(threads: int):
     import duckdb as _duckdb
     import tpcds as _tpcds
     import analytics_bench as _ab
+    import adbc_support as _adbc_support
     duckdb = _duckdb
     tpcds = _tpcds
     ab = _ab
+    adbc_support = _adbc_support
 
 
 def sf_tag(sf: float) -> str:
@@ -185,13 +190,19 @@ def bench_tl_worker(
     ref_summaries: dict | None = None,
 ):
     meta = _cache_meta(THREADS, TL_CMP, tl_db, q_dir, n_q)
+    driver = adbc_support.embedded_library(TL_CMP)
+    command = [str(TL_CMP), str(tl_db), "--serve", str(q_dir), str(THREADS)]
+    if driver is not None:
+        meta["transport"] = "adbc-tinylamb-embedded"
+        meta["adbc_sha256"] = tpcds.sha(driver)
+        command = tpcds.embedded_worker(driver, tl_db, q_dir, THREADS)
     cached = _load_valid_cache(cache_path, meta)
     if cached is not None:
         res, res_meta = cached
         return res, res_meta.get("results", {}), res_meta.get("errors", {})
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = cache_path.with_suffix(".log").open("w")
-    worker = tpcds.Worker([str(TL_CMP), str(tl_db), "--serve", str(q_dir), str(THREADS)], log_f, timeout_s)
+    worker = tpcds.Worker(command, log_f, timeout_s)
     res = {}
     q_summaries = {}
     errors = {}
@@ -260,19 +271,27 @@ def bench_tl_worker(
 def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
     meta = _cache_meta(THREADS, None, db_path, q_dir, n_q)
     meta["duckdb_version"] = getattr(duckdb, "__version__", None)
+    arrow = adbc_support.duckdb(db_path, threads=THREADS, read_only=True)
+    if arrow is not None:
+        meta["transport"] = arrow.transport
     cached = _load_valid_cache(cache_path, meta)
     if cached is not None:
+        if arrow is not None:
+            arrow.close()
         res, res_meta = cached
         return res, res_meta.get("results", {}), {}
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(db_path), read_only=True)
-    con.execute(f"SET threads={THREADS}")
-    con.execute("SET memory_limit='24GB'")
+    connection = arrow if arrow is not None else duckdb.connect(str(db_path), read_only=True)
     res = {}
     q_summaries = {}
     norm_rows_by_q = {}
     errors = {}
     try:
+        if arrow is not None:
+            arrow.command("SET memory_limit='24GB'")
+        else:
+            connection.execute(f"SET threads={THREADS}")
+            connection.execute("SET memory_limit='24GB'")
         for q in range(1, n_q + 1):
             q_key = str(q)
             sql = (q_dir / f"q{q}.sql").read_text().strip()
@@ -286,9 +305,12 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
             first_summary = None
             try:
                 for rep in range(4):
-                    t0 = time.perf_counter()
-                    rows = con.execute(sql).fetchall()
-                    ms = (time.perf_counter() - t0) * 1000.0
+                    if arrow is not None:
+                        ms, rows, _ = arrow.sample(sql)
+                    else:
+                        t0 = time.perf_counter()
+                        rows = connection.execute(sql).fetchall()
+                        ms = (time.perf_counter() - t0) * 1000.0
                     norm_rows = tpcds.normalize(rows) if tpcds is not None else _normalize_value(rows)
                     summary = _summarize_rows(norm_rows)
                     if first_summary is None:
@@ -313,7 +335,7 @@ def bench_dd_db(cache_path: Path, db_path: Path, q_dir: Path, n_q: int):
                 res[q_key] = None
                 errors[q_key] = str(e)[:300]
     finally:
-        con.close()
+        connection.close()
     _save_cache(cache_path, res, meta, {"results": q_summaries, "errors": errors})
     return res, q_summaries, norm_rows_by_q
 
@@ -322,9 +344,10 @@ def main():
     global THREADS
     ap = argparse.ArgumentParser(description="Benchmark TinyLamb and DuckDB across 12 suites at 32T / 24 GiB.")
     ap.add_argument("--threads", type=int, default=THREADS)
+    ap.add_argument("--out-dir", type=Path, help="separate new measurements from earlier runs")
     args = ap.parse_args()
     THREADS = args.threads
-    _init_runtime(THREADS)
+    _init_runtime(THREADS, args.out_dir)
     t_all = time.monotonic()
 
     # 1. TPC-H, TPC-DS, ClickBench for TinyLamb (v4, 32T) and DuckDB (2.0.0, 32T)

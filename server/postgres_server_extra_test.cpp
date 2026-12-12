@@ -888,6 +888,27 @@ TEST(PostgresServerExtraTest, AuditStartupAdvertisesBackslashEscapes) {
   close(fd);
 }
 
+TEST(PostgresServerExtraTest, SelectVersionReportsServerVersion) {
+  PostgresServerOptions options;
+  options.port = 0;
+  PostgresServer server("postgres_version-" + RandomString(), options);
+  std::string error;
+  ASSERT_TRUE(server.Listen(&error)) << error;
+  std::jthread thread([&] { EXPECT_EQ(server.Run(&error), 0) << error; });
+  StopGuard stop(&server);
+  const FdGuard client(ConnectClient(server.BoundPort()));
+  ASSERT_GE(client.get(), 0);
+
+  ASSERT_TRUE(SendAll(client.get(), QueryMessage("SELECT version();")));
+  const std::string reply = ReadUntilReady(client.get());
+
+  EXPECT_EQ(
+      reply,
+      pgwire::RowDescription({{"version", ValueType::kVarChar}}) +
+          pgwire::DataRow(Row({Value("PostgreSQL 16.0-tinylamb (TinyLamb)")})) +
+          pgwire::CommandComplete("SELECT 1") + pgwire::ReadyForQuery('I'));
+}
+
 TEST(PostgresServerExtraTest, AuditCommitStartsAnotherImplicitBlock) {
   const std::string path = "postgres_server_extra_test-" + RandomString();
   PostgresServerOptions options;
@@ -5515,12 +5536,20 @@ TEST(PostgresServerExtraTest,
     ASSERT_GT(burst.size(), options.max_message_bytes + 5);
     ASSERT_TRUE(SendAll(fd, burst));
 
+    // One recv can return several responses. Consume the entire burst
+    // together and verify each row and its idle marker in wire order.
+    const std::string reply = ReadUntilReady(fd, kCount);
+    EXPECT_EQ(reply.find("54000"), std::string::npos) << reply;
+    const std::string ready = pgwire::ReadyForQuery('I');
+    size_t cursor = 0;
     for (int i = 0; i < kCount; ++i) {
-      const std::string reply = ReadUntilReady(fd);
-      ASSERT_EQ(ReadyForQueryStatus(reply), 'I')
-          << "frame " << i << ": " << reply;
-      EXPECT_EQ(reply.find("54000"), std::string::npos) << reply;
+      const auto end = reply.find(ready, cursor);
+      ASSERT_NE(end, std::string::npos) << "frame " << i;
+      const auto row = pgwire::DataRow(Row({Value(i)}));
+      EXPECT_LT(reply.find(row, cursor), end) << "frame " << i;
+      cursor = end + ready.size();
     }
+    EXPECT_EQ(cursor, reply.size());
 
     server.RequestStop();
     server_thread.join();
