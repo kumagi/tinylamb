@@ -53,6 +53,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/binary_fuse_filter.hpp"
 #include "common/constants.hpp"
 #include "common/dynamic_flat_filter.hpp"
 #include "common/memento_filter.hpp"
@@ -242,6 +243,33 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   bool disabled_{false};
 };
 
+// Graf & Lemire (ACM JEA 2022) 3-wise Binary Fuse-8 filter wrapper for
+// immutable hash-join runtime filters (~9.04 bits/key, ~0.39% FPR).
+class BinaryFuseRuntimeFilter final : public RuntimeFilter {
+ public:
+  explicit BinaryFuseRuntimeFilter(BinaryFuseFilter filter)
+      : filter_(std::move(filter)) {}
+
+  [[nodiscard]] RuntimeFilterKind Kind() const override {
+    return RuntimeFilterKind::kBloom;
+  }
+  [[nodiscard]] bool Reject(int64_t key) const override {
+    return !filter_.ContainsI64(key);
+  }
+  [[nodiscard]] size_t DistinctKeys() const override { return filter_.Size(); }
+  [[nodiscard]] size_t MemoryBytes() const override {
+    return sizeof(*this) + filter_.MemoryBytes() - sizeof(BinaryFuseFilter);
+  }
+  [[nodiscard]] const BinaryFuseFilter* RawFilter() const noexcept {
+    return &filter_;}
+
+  [[nodiscard]] static std::unique_ptr<BinaryFuseRuntimeFilter> BuildFromKeys(
+      std::span<const int64_t> sorted_distinct_keys);
+
+ private:
+  BinaryFuseFilter filter_;
+};
+
 // SIGMOD'26 Dynamic Flat Filter wrapper for streaming overflow builds.
 class DynamicFlatRuntimeFilter final : public RuntimeFilter {
  public:
@@ -375,6 +403,8 @@ class RuntimeFilterGroup final {
       const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
       rejected =
           (blocked_bloom_words_[(z >> 32U) & blocked_bloom_mask_] & m) != m;
+    } else if (binary_fuse_filter_ != nullptr) {
+      rejected = !binary_fuse_filter_->ContainsI64(key);
     } else if (dynamic_flat_filter_ != nullptr) {
       rejected = !dynamic_flat_filter_->Contains(static_cast<uint64_t>(key));
     } else {
@@ -523,6 +553,9 @@ class RuntimeFilterGroup final {
   [[nodiscard]] bool IsInlineBlockedBloom() const noexcept {
     return blocked_bloom_only_;
   }
+  [[nodiscard]] bool HasBinaryFuse() const noexcept {
+    return binary_fuse_filter_ != nullptr;
+  }
   void RecordRejected(uint64_t n = 1) const noexcept {
     rejected_rows_.fetch_add(n, std::memory_order_relaxed);
   }
@@ -550,6 +583,7 @@ class RuntimeFilterGroup final {
   const std::vector<int64_t>* exact_keys_{nullptr};
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
+  const BinaryFuseFilter* binary_fuse_filter_{nullptr};
   const DynamicFlatFilter* dynamic_flat_filter_{nullptr};
   std::shared_ptr<const MementoFilter> memento_filter_;
   int64_t lo_{0};

@@ -434,6 +434,7 @@ tinylamb_add_layer(tinylamb_common
         common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
+        common/binary_fuse_filter.cpp
         common/dynamic_flat_filter.cpp
         common/memento_filter.cpp
         common/kll_sketch.cpp
@@ -1427,6 +1428,7 @@ add_simple_test(common/decoder_test.cpp)
 add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
 add_simple_test(common/string_util_test.cpp)
+add_simple_test(common/binary_fuse_filter_test.cpp)
 add_simple_test(common/dynamic_flat_filter_test.cpp)
 add_simple_test(common/memento_filter_test.cpp)
 add_simple_test(common/sieve_cache_test.cpp)
