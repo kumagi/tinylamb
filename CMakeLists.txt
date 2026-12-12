@@ -556,6 +556,7 @@ tinylamb_add_layer(tinylamb_table
         table/full_scan_iterator.cpp
         table/lstable_bridge.cpp
         table/fastlanes_bitpack.cpp
+        table/alp_compression.cpp
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
         table/table_statistics.cpp
@@ -1556,6 +1557,12 @@ add_simple_test(plan/late_materialization_join_plan_test.cpp)
 add_simple_test(plan/plan_memo_oracle_test.cpp)
 add_simple_test(table/table_statistics_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
+add_simple_test(table/alp_compression_test.cpp)
+if(TINYLAMB_ZSTD_LIBRARY AND TINYLAMB_ZSTD_INCLUDE_DIR)
+    target_compile_definitions(alp_compression_test PRIVATE TINYLAMB_HAS_ZSTD=1)
+    target_include_directories(alp_compression_test PRIVATE "${TINYLAMB_ZSTD_INCLUDE_DIR}")
+    target_link_libraries(alp_compression_test PRIVATE "${TINYLAMB_ZSTD_LIBRARY}")
+endif()
 add_simple_test(table/tlcs_compression_test.cpp)
 add_simple_test(table/tlcs_file_test.cpp)
 add_simple_test(query/query_test_part1.cpp
