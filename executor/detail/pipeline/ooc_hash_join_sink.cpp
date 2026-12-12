@@ -935,7 +935,9 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   join_ctx_->any_null_safe = std::ranges::any_of(
       join_ctx_->spec.key_null_safe, [](bool safe) { return safe; });
   consumer_guard_.emplace(&ctx->grant);
-  budget_bytes_ = ctx->OperatorBudgetBytes();
+  budget_bytes_ = join_ctx_->planned_budget_bytes > 0
+                      ? join_ctx_->planned_budget_bytes
+                      : ctx->OperatorBudgetBytes();
   const size_t refill =
       budget_bytes_ > 0
           ? std::min<size_t>(
@@ -983,7 +985,9 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx) {
   }
   const size_t fanout = size_t{1} << join_ctx_->root_fanout_bits;
   const size_t active_budget =
-      ctx != nullptr ? ctx->OperatorBudgetBytes() : budget_bytes_;
+      join_ctx_->planned_budget_bytes > 0
+          ? join_ctx_->planned_budget_bytes
+          : (ctx != nullptr ? ctx->OperatorBudgetBytes() : budget_bytes_);
   const size_t wbuf =
       GraceWriterBufferBytesFor(active_budget, fanout, join_ctx_->io_buf_bytes);
   const size_t batch_cap = GraceWriteBatchBytesFor(active_budget, fanout);
@@ -1454,7 +1458,9 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
                               ? (size_t{1} << join_ctx_->root_fanout_bits)
                               : bucket_writers_.size();
     const size_t active_budget =
-        ctx != nullptr ? ctx->OperatorBudgetBytes() : budget_bytes_;
+        join_ctx_->planned_budget_bytes > 0
+            ? join_ctx_->planned_budget_bytes
+            : (ctx != nullptr ? ctx->OperatorBudgetBytes() : budget_bytes_);
     const size_t batch_cap = GraceWriteBatchBytesFor(active_budget, fanout);
     const size_t total_cap = GraceTotalStagingCapFor(active_budget);
     auto spill_one_row = [&](Row&& srow) -> Status {
@@ -3132,7 +3138,9 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   // further divides by fanout before sizing each writer, so the fanout writer
   // buffers together stay within that slice -- do not substitute a raw pool
   // total here or N writers would each size off the entire pool.
-  const size_t active_budget = ctx->OperatorBudgetBytes();
+  const size_t active_budget = join_ctx_->planned_budget_bytes > 0
+                                   ? join_ctx_->planned_budget_bytes
+                                   : ctx->OperatorBudgetBytes();
   const size_t wbuf =
       GraceWriterBufferBytesFor(active_budget, fanout, join_ctx_->io_buf_bytes);
   const size_t batch_cap = GraceWriteBatchBytesFor(active_budget, fanout);
@@ -3303,7 +3311,9 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   if (cache_ptr != nullptr) {
     cache_ptr->ReleaseAll();
   }
-  size_t budget = ctx->OperatorBudgetBytes();
+  size_t budget = join_ctx_->planned_budget_bytes > 0
+                      ? join_ctx_->planned_budget_bytes
+                      : ctx->OperatorBudgetBytes();
   const bool grant_limited = ctx->grant.GrantedBytes() > 0;
   if (grant_limited) {
     const size_t avail =

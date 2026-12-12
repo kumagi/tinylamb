@@ -23,6 +23,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/data_chunk.hpp"
+#include "executor/detail/ooc/join_memory_planner.hpp"
 #include "executor/executor_base.hpp"
 #include "type/schema.hpp"
 
@@ -231,6 +232,13 @@ class PipelineSink {
     (void)row_count;
     return std::shared_ptr<PipelineSource>{};
   }
+  // Saving Private Hash Join (PVLDB 2025): optional demand hook for
+  // concurrent hash joins sharing a pipeline's memory grant.
+  [[nodiscard]] virtual std::optional<JoinMemoryDemand>
+  ConcurrentJoinMemoryDemand() const noexcept {
+    return std::nullopt;
+  }
+  virtual void SetPlannedMemoryBudget(size_t bytes) noexcept { (void)bytes; }
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
